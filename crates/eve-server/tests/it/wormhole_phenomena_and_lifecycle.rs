@@ -140,19 +140,25 @@ async fn test_wormhole_lifetime_decay_stages_and_expiry_despawn() {
     let ship_id = 910_001i64;
     let mut sess = setup_pilot_in_space(&ctx, 801, char_id, origin_sys, ship_id, 621, DVec3::ZERO, 11_910_000.0).await;
     let kw = HashMap::new();
-    let scan_rep = ctx
-        .dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(origin_sys as i64)], &kw, None)
-        .await
-        .expect("GetSystemScanMgr");
-    let PyRep::List(scanned) = scan_rep.dict_get("signatures").unwrap() else { panic!() };
-    let find_desc = |sid: &str| -> Option<String> {
-        scanned.iter().find(|s| s.dict_get("signatureID") == Some(&PyRep::String(sid.into())))
-            .and_then(|s| s.dict_get("lifetimeDescription"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
+    let scan_bound = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(origin_sys as i64)], &kw)
+        .await;
+    let scan_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_bound).expect("scanMgr bound id");
+    let full_rep = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", Some(scan_bid), "GetFullState", &[], &kw)
+        .await;
+    let PyRep::Tuple(full_parts) = full_rep else { panic!("expected 4-tuple from GetFullState") };
+    let PyRep::Dict(scanned) = &full_parts[1] else { panic!("expected signatures Dict in GetFullState") };
+    assert!(scanned.iter().any(|(k, _)| k.as_str() == Some("WST-DEC-48H")));
+    assert!(scanned.iter().any(|(k, _)| k.as_str() == Some("WND-DEC-24H")));
+    let find_desc = |sid: &str| -> &'static str {
+        let sig = ctx.db.with_snapshot(|snap| {
+            snap.cosmic_signatures[&origin_sys].iter().find(|s| s.signature_id == sid).cloned().expect("wormhole signature")
+        });
+        derive_wormhole_buckets(&sig, ctx.now_unix(), &ctx.sde).lifetime_description
     };
-    assert_eq!(find_desc("WST-DEC-48H").as_deref(), Some("This wormhole has not yet begun its natural cycle of decay and is not likely to disappear for some time"));
-    assert_eq!(find_desc("WND-DEC-24H").as_deref(), Some("This wormhole is beginning to decay, and probably won't last another day"));
+    assert_eq!(find_desc("WST-DEC-48H"), "This wormhole has not yet begun its natural cycle of decay and is not likely to disappear for some time");
+    assert_eq!(find_desc("WND-DEC-24H"), "This wormhole is beginning to decay, and probably won't last another day");
 
     // 3. Verify despawn of entrance and exit balls on timer expiration
     let wh48_ent = wormhole_item_id_for_signature(origin_sys, "WST-DEC-48H");

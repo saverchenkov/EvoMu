@@ -1734,3 +1734,132 @@ async fn cold_system_cone_scan_and_accel_gate_never_wake_actor() {
         crate::system_actor::SystemLifecycleState::Cold
     );
 }
+
+#[tokio::test]
+async fn get_signatures_uses_per_pilot_strength_and_isolates_pilots() {
+    let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
+    let char_a = 100_000_111_i64;
+    let char_b = 100_000_112_i64;
+    let char_gm = 100_000_113_i64;
+    let sys_id = 30_000_142_u32;
+    let now_u = ctx.now_unix();
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.cosmic_signatures.insert(
+            sys_id,
+            vec![CosmicSignatureRecord {
+                signature_id: "WH-ISO-1".into(),
+                solar_system_id: sys_id,
+                sig_group: "Wormhole".into(),
+                type_name: "Unstable Wormhole".into(),
+                signal_strength: 0.0,
+                position: [12_000.0, 24_000.0, 36_000.0],
+                wormhole_type_id: Some(30_643),
+                destination_system_id: Some(31_000_005),
+                created_unix: now_u,
+                lifetime_seconds: 86_400,
+                max_mass_kg: 2_000_000_000.0,
+                remaining_mass_kg: 2_000_000_000.0,
+                max_jump_mass_kg: 300_000_000.0,
+                collapsed: false,
+            }],
+        );
+    });
+    let kw = HashMap::new();
+    let mut sess_a = make_session(char_a, sys_id);
+    sess_a.station_id = Some(60_003_760);
+    let mut sess_b = make_session(char_b, sys_id);
+    sess_b.station_id = Some(60_003_760);
+    let mut sess_gm = make_session(char_gm, sys_id);
+    sess_gm.station_id = Some(60_003_760);
+    sess_gm.role = eve_machonet::service_roles::ROLE_GM_MASK;
+
+    let find_row = |rep: PyRep| -> Vec<PyRep> {
+        let PyRep::Rowset { rows, .. } = rep else {
+            panic!("expected Rowset from GetSignatures, got {rep:?}");
+        };
+        rows.into_iter()
+            .find(|r| r.first() == Some(&PyRep::String("WH-ISO-1".into())))
+            .expect("WH-ISO-1 row")
+    };
+
+    // Unscanned: both players see redacted group, type, and 0.0 strength.
+    let row_a0 = find_row(
+        handle_scanning_and_wormholes(&ctx, &mut sess_a, "scanMgr", "GetSignatures", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let row_b0 = find_row(
+        handle_scanning_and_wormholes(&ctx, &mut sess_b, "scanMgr", "GetSignatures", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(
+        row_a0,
+        vec![
+            PyRep::String("WH-ISO-1".into()),
+            PyRep::String("Unknown".into()),
+            PyRep::String("Unidentified Signature".into()),
+            PyRep::Real(0.0),
+        ]
+    );
+    assert_eq!(row_b0, row_a0);
+
+    // Pilot A scans to 0.30 (>= 0.25 reveals group, < 1.0 keeps type redacted); Pilot B unchanged.
+    ctx.record_character_scan_progress(char_a, sys_id, "WH-ISO-1", 0.30);
+    let row_a1 = find_row(
+        handle_scanning_and_wormholes(&ctx, &mut sess_a, "scanMgr", "GetSignatures", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let row_b1 = find_row(
+        handle_scanning_and_wormholes(&ctx, &mut sess_b, "scanMgr", "GetSignatures", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(
+        row_a1,
+        vec![
+            PyRep::String("WH-ISO-1".into()),
+            PyRep::String("Wormhole".into()),
+            PyRep::String("Unidentified Signature".into()),
+            PyRep::Real(0.30),
+        ]
+    );
+    assert_eq!(row_b1, row_b0);
+
+    // Pilot A scans to 1.0 -> full type revealed; Pilot B unchanged; GM sees 1.0.
+    ctx.record_character_scan_progress(char_a, sys_id, "WH-ISO-1", 1.0);
+    let row_a2 = find_row(
+        handle_scanning_and_wormholes(&ctx, &mut sess_a, "scanMgr", "GetSignatures", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let row_b2 = find_row(
+        handle_scanning_and_wormholes(&ctx, &mut sess_b, "scanMgr", "GetSignatures", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    let row_gm = find_row(
+        handle_scanning_and_wormholes(&ctx, &mut sess_gm, "scanMgr", "GetSignatures", &[], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(
+        row_a2,
+        vec![
+            PyRep::String("WH-ISO-1".into()),
+            PyRep::String("Wormhole".into()),
+            PyRep::String("Unstable Wormhole".into()),
+            PyRep::Real(1.0),
+        ]
+    );
+    assert_eq!(row_b2, row_b0);
+    assert_eq!(row_gm, row_a2);
+}

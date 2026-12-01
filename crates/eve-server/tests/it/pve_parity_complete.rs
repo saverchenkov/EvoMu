@@ -4904,37 +4904,259 @@ async fn test_p1_track_d_regressions_issues_12_55_56_57() {
         });
     });
 
-    // Unscanned signature redacts coordinates, group, type, and destinationSystemID
-    let scan_unscanned = ctx1
-        .dispatch_rpc(&mut sess_a, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(30_000_142)], &kw, None)
-        .await
-        .expect("GetSystemScanMgr");
-    let Some(PyRep::List(sigs_a0)) = scan_unscanned.dict_get("signatures") else { panic!("signatures list") };
-    let sec_sig_a0 = sigs_a0.iter().find(|s| s.dict_get("signatureID") == Some(&PyRep::String("SEC-56".into()))).expect("SEC-56");
-    assert_eq!(sec_sig_a0.dict_get("x"), Some(&PyRep::None));
-    assert_eq!(sec_sig_a0.dict_get("destinationSystemID"), Some(&PyRep::None));
-    assert_eq!(sec_sig_a0.dict_get("group"), Some(&PyRep::String("Unknown".into())));
+    // Seed probe launchers & probes for Pilot A (1 probe -> unscanned <0.25, then 8 probes -> resolved 1.0)
+    ctx1.db.with_mut_snapshot(|snap| {
+        snap.skills.entry(90_000_001).or_default().remove(&25810);
+        if let Some(sk) = snap.skills.get_mut(&90_000_001).and_then(|m| m.get_mut(&3412)) {
+            sk.level = 1;
+        }
+        snap.items.insert(
+            750_000_301,
+            InventoryItemRecord {
+                item_id: 750_000_301,
+                type_id: 17_938,
+                owner_id: 90_000_001,
+                location_id: 750_000_201,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            750_000_302,
+            InventoryItemRecord {
+                item_id: 750_000_302,
+                type_id: 30_013,
+                owner_id: 90_000_001,
+                location_id: 750_000_201,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 10,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        eve_testkit::legal_fixture::ensure_legal_active_ship_skills_in_snap(snap, &ctx1.sde, 90_000_001);
+    });
+    ctx1.invalidate_ship_fitting(750_000_201);
+    crate::common::borrow_wire_harness(&ctx1, &mut sess_a)
+        .call_ok("dogmaIM", None, "SetModuleOnline", &[PyRep::Integer(750_000_201), PyRep::Integer(750_000_301)], &kw)
+        .await;
 
-    // Record 100% scan progress for Pilot A only; Pilot B still sees 0.0 and redacted coordinates
-    ctx1.record_character_scan_progress(90_000_001, 30_000_142, "SEC-56", 1.0);
-    let scan_a1 = ctx1
-        .dispatch_rpc(&mut sess_a, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(30_000_142)], &kw, None)
+    // Unscanned signature redacts coordinates, group, type, and destinationSystemID across GetFullState, GetSignatures, and RequestScans
+    let scan_unscanned_bound = crate::common::borrow_wire_harness(&ctx1, &mut sess_a)
+        .call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(30_000_142)], &kw)
+        .await;
+    let scan_bid_a = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_unscanned_bound)
+        .expect("Pilot A scanMgr bound id");
+
+    let full_a0 = crate::common::borrow_wire_harness(&ctx1, &mut sess_a)
+        .call_ok("scanMgr", Some(scan_bid_a), "GetFullState", &[], &kw)
+        .await;
+    let PyRep::Tuple(full_a0_parts) = full_a0 else { panic!("expected 4-tuple from GetFullState") };
+    let PyRep::Dict(full_a0_sigs) = &full_a0_parts[1] else { panic!("expected signatures Dict") };
+    let full_a0_sec = full_a0_sigs
+        .iter()
+        .find(|(k, _)| k.as_str() == Some("SEC-56"))
+        .map(|(_, v)| v)
+        .expect("SEC-56 in Pilot A GetFullState");
+    assert!(full_a0_sec.dict_get("deviation").and_then(PyRep::as_f64).unwrap_or(0.0) > 0.0);
+    assert_ne!(
+        full_a0_sec.dict_get("position"),
+        Some(&PyRep::Tuple(vec![PyRep::Real(123_456.0), PyRep::Real(234_567.0), PyRep::Real(345_678.0)]))
+    );
+    assert!(full_a0_sec.dict_get("destinationSystemID").is_none());
+
+    let sigs_a0 = crate::common::borrow_wire_harness(&ctx1, &mut sess_a)
+        .call_ok("scanMgr", None, "GetSignatures", &[], &kw)
+        .await;
+    let PyRep::Rowset { rows: sigs_a0_rows, .. } = sigs_a0 else { panic!("expected Rowset from GetSignatures") };
+    let row_a0 = sigs_a0_rows
+        .iter()
+        .find(|r| r.first() == Some(&PyRep::String("SEC-56".into())))
+        .expect("SEC-56 in Pilot A GetSignatures");
+    assert_eq!(row_a0.get(1), Some(&PyRep::String("Unknown".into())));
+    assert_eq!(row_a0.get(2), Some(&PyRep::String("Unidentified Signature".into())));
+    assert_eq!(row_a0.get(3), Some(&PyRep::Real(0.0)));
+    assert_eq!(row_a0.len(), 4);
+
+    let mut one_probe_kw = HashMap::new();
+    one_probe_kw.insert("probeCount".into(), PyRep::Integer(1));
+    one_probe_kw.insert("rangeStep".into(), PyRep::Integer(1));
+    let launch_a0 = crate::common::borrow_wire_harness(&ctx1, &mut sess_a)
+        .call_ok("dogmaIM", None, "Activate", &[PyRep::Integer(750_000_301), PyRep::String("launchProbes".into())], &one_probe_kw)
+        .await;
+    assert_eq!(launch_a0.dict_get("launchedCount").and_then(PyRep::as_i64), Some(1));
+    let PyRep::List(req_a0) = crate::common::borrow_wire_harness(&ctx1, &mut sess_a)
+        .call_ok("scanMgr", Some(scan_bid_a), "RequestScans", &[PyRep::List(vec![])], &kw)
         .await
-        .unwrap();
-    let Some(PyRep::List(sigs_a1)) = scan_a1.dict_get("signatures") else { panic!() };
-    let sec_sig_a1 = sigs_a1.iter().find(|s| s.dict_get("signatureID") == Some(&PyRep::String("SEC-56".into()))).unwrap();
-    assert_eq!(sec_sig_a1.dict_get("x"), Some(&PyRep::Real(123_456.0)));
-    assert_eq!(sec_sig_a1.dict_get("destinationSystemID"), Some(&PyRep::Integer(31_000_005)));
+    else {
+        panic!("expected list from RequestScans")
+    };
+    let req_a0_sec = req_a0
+        .iter()
+        .find(|r| r.dict_get("signatureID") == Some(&PyRep::String("SEC-56".into())))
+        .expect("SEC-56 in Pilot A RequestScans");
+    assert_eq!(req_a0_sec.dict_get("resolved"), Some(&PyRep::Bool(false)));
+    assert_eq!(req_a0_sec.dict_get("x"), Some(&PyRep::None));
+    assert_eq!(req_a0_sec.dict_get("y"), Some(&PyRep::None));
+    assert_eq!(req_a0_sec.dict_get("z"), Some(&PyRep::None));
+    assert_eq!(req_a0_sec.dict_get("group"), Some(&PyRep::String("Unknown".into())));
+    assert!(req_a0_sec.dict_get("destinationSystemID").is_none());
+
+    // Resolve SEC-56 for Pilot A via 8 launched probes; Pilot B still sees redacted state across all 3 RPCs
+    let rec_a = crate::common::borrow_wire_harness(&ctx1, &mut sess_a)
+        .call_ok("scanMgr", Some(scan_bid_a), "RecoverProbes", &[], &kw)
+        .await;
+    assert!(matches!(rec_a, PyRep::List(_)));
+    let mut pinpoint_kw = HashMap::new();
+    pinpoint_kw.insert("rangeStep".into(), PyRep::Integer(1));
+    let launch_a1 = crate::common::borrow_wire_harness(&ctx1, &mut sess_a)
+        .call_ok("dogmaIM", None, "Activate", &[PyRep::Integer(750_000_301), PyRep::String("launchProbes".into())], &pinpoint_kw)
+        .await;
+    assert_eq!(launch_a1.dict_get("launchedCount").and_then(PyRep::as_i64), Some(8));
+    let PyRep::List(req_a1) = crate::common::borrow_wire_harness(&ctx1, &mut sess_a)
+        .call_ok("scanMgr", Some(scan_bid_a), "RequestScans", &[PyRep::List(vec![])], &kw)
+        .await
+    else {
+        panic!("expected list from RequestScans")
+    };
+    let req_a1_sec = req_a1
+        .iter()
+        .find(|r| r.dict_get("signatureID") == Some(&PyRep::String("SEC-56".into())))
+        .expect("SEC-56 in Pilot A resolved RequestScans");
+    assert_eq!(req_a1_sec.dict_get("resolved"), Some(&PyRep::Bool(true)));
+    assert_eq!(req_a1_sec.dict_get("x"), Some(&PyRep::Real(123_456.0)));
+    assert_eq!(req_a1_sec.dict_get("y"), Some(&PyRep::Real(234_567.0)));
+    assert_eq!(req_a1_sec.dict_get("z"), Some(&PyRep::Real(345_678.0)));
+    assert!(req_a1_sec.dict_get("destinationSystemID").is_none());
+
+    let full_a1 = crate::common::borrow_wire_harness(&ctx1, &mut sess_a)
+        .call_ok("scanMgr", Some(scan_bid_a), "GetFullState", &[], &kw)
+        .await;
+    let PyRep::Tuple(full_a1_parts) = full_a1 else { panic!("expected 4-tuple from GetFullState") };
+    let PyRep::Dict(full_a1_sigs) = &full_a1_parts[1] else { panic!("expected signatures Dict") };
+    let full_a1_sec = full_a1_sigs
+        .iter()
+        .find(|(k, _)| k.as_str() == Some("SEC-56"))
+        .map(|(_, v)| v)
+        .expect("SEC-56 in Pilot A resolved GetFullState");
+    assert_eq!(full_a1_sec.dict_get("deviation"), Some(&PyRep::Real(0.0)));
+    assert_eq!(
+        full_a1_sec.dict_get("position"),
+        Some(&PyRep::Tuple(vec![PyRep::Real(123_456.0), PyRep::Real(234_567.0), PyRep::Real(345_678.0)]))
+    );
+    assert!(full_a1_sec.dict_get("destinationSystemID").is_none());
+
+    let sigs_a1 = crate::common::borrow_wire_harness(&ctx1, &mut sess_a)
+        .call_ok("scanMgr", None, "GetSignatures", &[], &kw)
+        .await;
+    let PyRep::Rowset { rows: sigs_a1_rows, .. } = sigs_a1 else { panic!("expected Rowset from GetSignatures") };
+    let row_a1 = sigs_a1_rows
+        .iter()
+        .find(|r| r.first() == Some(&PyRep::String("SEC-56".into())))
+        .expect("SEC-56 in Pilot A resolved GetSignatures");
+    assert_eq!(row_a1.get(1), Some(&PyRep::String("Wormhole".into())));
+    assert_eq!(row_a1.get(2), Some(&PyRep::String("Unstable Wormhole".into())));
+    assert_eq!(row_a1.get(3), Some(&PyRep::Real(1.0)));
 
     let mut sess_b = create_in_space_session(&ctx1, 9502, 90_000_002, 30_000_142, 750_000_202, 587).await;
-    let scan_b1 = ctx1
-        .dispatch_rpc(&mut sess_b, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(30_000_142)], &kw, None)
+    ctx1.db.with_mut_snapshot(|snap| {
+        snap.skills.entry(90_000_002).or_default().remove(&25810);
+        if let Some(sk) = snap.skills.get_mut(&90_000_002).and_then(|m| m.get_mut(&3412)) {
+            sk.level = 1;
+        }
+        snap.items.insert(
+            750_000_401,
+            InventoryItemRecord {
+                item_id: 750_000_401,
+                type_id: 17_938,
+                owner_id: 90_000_002,
+                location_id: 750_000_202,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            750_000_402,
+            InventoryItemRecord {
+                item_id: 750_000_402,
+                type_id: 30_013,
+                owner_id: 90_000_002,
+                location_id: 750_000_202,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        eve_testkit::legal_fixture::ensure_legal_active_ship_skills_in_snap(snap, &ctx1.sde, 90_000_002);
+    });
+    ctx1.invalidate_ship_fitting(750_000_202);
+    crate::common::borrow_wire_harness(&ctx1, &mut sess_b)
+        .call_ok("dogmaIM", None, "SetModuleOnline", &[PyRep::Integer(750_000_202), PyRep::Integer(750_000_401)], &kw)
+        .await;
+    let scan_b1_bound = crate::common::borrow_wire_harness(&ctx1, &mut sess_b)
+        .call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(30_000_142)], &kw)
+        .await;
+    let scan_bid_b = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_b1_bound)
+        .expect("Pilot B scanMgr bound id");
+
+    let full_b1 = crate::common::borrow_wire_harness(&ctx1, &mut sess_b)
+        .call_ok("scanMgr", Some(scan_bid_b), "GetFullState", &[], &kw)
+        .await;
+    let PyRep::Tuple(full_b1_parts) = full_b1 else { panic!("expected 4-tuple from GetFullState") };
+    let PyRep::Dict(full_b1_sigs) = &full_b1_parts[1] else { panic!("expected signatures Dict") };
+    let full_b1_sec = full_b1_sigs
+        .iter()
+        .find(|(k, _)| k.as_str() == Some("SEC-56"))
+        .map(|(_, v)| v)
+        .expect("SEC-56 in Pilot B GetFullState");
+    assert!(full_b1_sec.dict_get("deviation").and_then(PyRep::as_f64).unwrap_or(0.0) > 0.0);
+    assert_ne!(
+        full_b1_sec.dict_get("position"),
+        Some(&PyRep::Tuple(vec![PyRep::Real(123_456.0), PyRep::Real(234_567.0), PyRep::Real(345_678.0)]))
+    );
+    assert!(full_b1_sec.dict_get("destinationSystemID").is_none());
+
+    let sigs_b1 = crate::common::borrow_wire_harness(&ctx1, &mut sess_b)
+        .call_ok("scanMgr", None, "GetSignatures", &[], &kw)
+        .await;
+    let PyRep::Rowset { rows: sigs_b1_rows, .. } = sigs_b1 else { panic!("expected Rowset from GetSignatures") };
+    let row_b1 = sigs_b1_rows
+        .iter()
+        .find(|r| r.first() == Some(&PyRep::String("SEC-56".into())))
+        .expect("SEC-56 in Pilot B GetSignatures");
+    assert_eq!(row_b1.get(1), Some(&PyRep::String("Unknown".into())));
+    assert_eq!(row_b1.get(2), Some(&PyRep::String("Unidentified Signature".into())));
+    assert_eq!(row_b1.get(3), Some(&PyRep::Real(0.0)));
+
+    let launch_b1 = crate::common::borrow_wire_harness(&ctx1, &mut sess_b)
+        .call_ok("dogmaIM", None, "Activate", &[PyRep::Integer(750_000_401), PyRep::String("launchProbes".into())], &pinpoint_kw)
+        .await;
+    assert_eq!(launch_b1.dict_get("launchedCount").and_then(PyRep::as_i64), Some(1));
+    let PyRep::List(req_b1) = crate::common::borrow_wire_harness(&ctx1, &mut sess_b)
+        .call_ok("scanMgr", Some(scan_bid_b), "RequestScans", &[PyRep::List(vec![])], &kw)
         .await
-        .unwrap();
-    let Some(PyRep::List(sigs_b1)) = scan_b1.dict_get("signatures") else { panic!() };
-    let sec_sig_b1 = sigs_b1.iter().find(|s| s.dict_get("signatureID") == Some(&PyRep::String("SEC-56".into()))).unwrap();
-    assert_eq!(sec_sig_b1.dict_get("x"), Some(&PyRep::None));
-    assert_eq!(sec_sig_b1.dict_get("destinationSystemID"), Some(&PyRep::None));
+    else {
+        panic!("expected list from RequestScans")
+    };
+    let req_b1_sec = req_b1
+        .iter()
+        .find(|r| r.dict_get("signatureID") == Some(&PyRep::String("SEC-56".into())))
+        .expect("SEC-56 in Pilot B RequestScans");
+    assert_eq!(req_b1_sec.dict_get("resolved"), Some(&PyRep::Bool(false)));
+    assert_eq!(req_b1_sec.dict_get("x"), Some(&PyRep::None));
+    assert_eq!(req_b1_sec.dict_get("y"), Some(&PyRep::None));
+    assert_eq!(req_b1_sec.dict_get("z"), Some(&PyRep::None));
+    assert_eq!(req_b1_sec.dict_get("group"), Some(&PyRep::String("Unknown".into())));
+    assert!(req_b1_sec.dict_get("destinationSystemID").is_none());
 
     // 3. Issue #57: Drifter Hive NPCs have SDE-derived CombatState (> default 450/450/350 HP)
     ensure_special_sites_spawned(&ctx1).await;
@@ -5561,17 +5783,37 @@ async fn test_pve_dungeon_system_authentic_lifecycle() {
     assert_eq!(dsg_did, 98);
 
     // Initially redacted until scanned to 100% via scanMgr.RequestScans
-    let scan_pre = rpc(&ctx, &mut sess, "scanMgr", "GetSystemScanMgr", &[PyRep::Integer(i64::from(JITA))])
+    let scan_pre_bound = rpc(&ctx, &mut sess, "scanMgr", "GetSystemScanMgr", &[PyRep::Integer(i64::from(JITA))])
         .await
         .expect("GetSystemScanMgr");
-    let PyRep::List(pre_sigs) = scan_pre.dict_get("signatures").expect("signatures") else {
-        panic!("Expected signatures list");
-    };
-    let dsg_pre = pre_sigs
+    let scan_pre_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_pre_bound)
+        .expect("scanMgr bound id");
+    let full_pre = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", Some(scan_pre_bid), "GetFullState", &[], &HashMap::new())
+        .await;
+    let PyRep::Tuple(full_pre_parts) = full_pre else { panic!("expected 4-tuple from GetFullState") };
+    let PyRep::Dict(full_pre_sigs) = &full_pre_parts[1] else { panic!("expected signatures Dict") };
+    let dsg_full_pre = full_pre_sigs
         .iter()
-        .find(|s| s.dict_get("signatureID") == Some(&PyRep::String("DSG-30000142".into())))
-        .expect("DSG-30000142 signature entry");
-    assert_eq!(dsg_pre.dict_get("x"), Some(&PyRep::None));
+        .find(|(k, _)| k.as_str() == Some("DSG-30000142"))
+        .map(|(_, v)| v)
+        .expect("DSG-30000142 in GetFullState");
+    assert!(dsg_full_pre.dict_get("deviation").and_then(PyRep::as_f64).unwrap_or(0.0) > 0.0);
+    assert_ne!(
+        dsg_full_pre.dict_get("position"),
+        Some(&PyRep::Tuple(vec![PyRep::Real(dsg_pos[0]), PyRep::Real(dsg_pos[1]), PyRep::Real(dsg_pos[2])]))
+    );
+    let sigs_pre = rpc(&ctx, &mut sess, "scanMgr", "GetSignatures", &[])
+        .await
+        .expect("GetSignatures pre-scan");
+    let PyRep::Rowset { rows: sigs_pre_rows, .. } = sigs_pre else { panic!("expected Rowset from GetSignatures") };
+    let dsg_row_pre = sigs_pre_rows
+        .iter()
+        .find(|r| r.first() == Some(&PyRep::String("DSG-30000142".into())))
+        .expect("DSG-30000142 in GetSignatures");
+    assert_eq!(dsg_row_pre.get(1), Some(&PyRep::String("Unknown".into())));
+    assert_eq!(dsg_row_pre.get(2), Some(&PyRep::String("Unidentified Signature".into())));
+    assert_eq!(dsg_row_pre.get(3), Some(&PyRep::Real(0.0)));
 
     let probes: Vec<PyRep> = (0..8)
         .map(|_| PyRep::List(vec![PyRep::Real(dsg_pos[0]), PyRep::Real(dsg_pos[1]), PyRep::Real(dsg_pos[2])]))
@@ -5585,6 +5827,30 @@ async fn test_pve_dungeon_system_authentic_lifecycle() {
     )
     .await
     .expect("RequestScans pinpoints DSG-30000142");
+    let full_post = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", Some(scan_pre_bid), "GetFullState", &[], &HashMap::new())
+        .await;
+    let PyRep::Tuple(full_post_parts) = full_post else { panic!("expected 4-tuple from GetFullState") };
+    let PyRep::Dict(full_post_sigs) = &full_post_parts[1] else { panic!("expected signatures Dict") };
+    let dsg_full_post = full_post_sigs
+        .iter()
+        .find(|(k, _)| k.as_str() == Some("DSG-30000142"))
+        .map(|(_, v)| v)
+        .expect("DSG-30000142 in GetFullState post-scan");
+    assert_eq!(dsg_full_post.dict_get("deviation"), Some(&PyRep::Real(0.0)));
+    assert_eq!(
+        dsg_full_post.dict_get("position"),
+        Some(&PyRep::Tuple(vec![PyRep::Real(dsg_pos[0]), PyRep::Real(dsg_pos[1]), PyRep::Real(dsg_pos[2])]))
+    );
+    let sigs_post = rpc(&ctx, &mut sess, "scanMgr", "GetSignatures", &[])
+        .await
+        .expect("GetSignatures post-scan");
+    let PyRep::Rowset { rows: sigs_post_rows, .. } = sigs_post else { panic!("expected Rowset from GetSignatures") };
+    let dsg_row_post = sigs_post_rows
+        .iter()
+        .find(|r| r.first() == Some(&PyRep::String("DSG-30000142".into())))
+        .expect("DSG-30000142 in GetSignatures post-scan");
+    assert_eq!(dsg_row_post.get(3), Some(&PyRep::Real(1.0)));
 
     // 2. Warp to scanned deadspace entry gate via live beyonce.CmdWarpToStuff
     rpc(

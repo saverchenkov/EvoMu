@@ -385,6 +385,6 @@ async fn sov_prospecting_respawn_and_system_mining_site_seeding() {
             Some("machoNet:26000"),
         )
         .await;
-    assert!(scan_mgr_res.is_ok());
+    assert!(matches!(scan_mgr_res, Ok(eve_proto::PyRep::SubStruct(_))));
 }
 

@@ -427,16 +427,22 @@ pub(crate) async fn handle_scanning_and_wormholes(
                 };
             let anom_ids: std::collections::HashSet<&str> =
                 anom_ids_owned.iter().map(String::as_str).collect();
+            let is_gm = session.has_gm_role();
             let rows: Vec<Vec<PyRep>> = signatures
                 .into_iter()
                 .filter(|sig| !is_anomaly_colliding_signature(sig, &anom_ids))
                 .map(|sig| {
-                    let group = if sig.signal_strength >= 0.25 {
+                    let eff_strength = if is_gm {
+                        1.0
+                    } else {
+                        ctx.effective_signature_signal_strength(char_id, sys_id, &sig)
+                    };
+                    let group = if eff_strength >= 0.25 {
                         sig.sig_group
                     } else {
                         "Unknown".into()
                     };
-                    let type_name = if sig.signal_strength >= 1.0 {
+                    let type_name = if eff_strength >= 1.0 {
                         sig.type_name
                     } else {
                         "Unidentified Signature".into()
@@ -445,7 +451,7 @@ pub(crate) async fn handle_scanning_and_wormholes(
                         PyRep::String(sig.signature_id),
                         PyRep::String(group),
                         PyRep::String(type_name),
-                        PyRep::Real(sig.signal_strength),
+                        PyRep::Real(eff_strength),
                     ]
                 })
                 .collect();

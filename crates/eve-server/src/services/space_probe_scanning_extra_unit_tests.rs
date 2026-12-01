@@ -110,6 +110,7 @@ async fn get_system_scan_mgr_reveal_thresholds_and_anomaly_filtering() {
     let kw = HashMap::new();
 
     ctx.db.with_mut_snapshot(|snap| {
+        snap.skills.remove(&char_id);
         snap.cosmic_signatures.insert(
             sys_id,
             vec![
@@ -118,8 +119,8 @@ async fn get_system_scan_mgr_reveal_thresholds_and_anomaly_filtering() {
                     solar_system_id: sys_id,
                     sig_group: "Relic Site".into(),
                     type_name: "Ruined Guristas Monument".into(),
-                    position: [10_000.0, 0.0, 0.0],
-                    signal_strength: 0.10,
+                    position: [0.0, 0.0, 0.0],
+                    signal_strength: 0.0,
                     wormhole_type_id: None,
                     destination_system_id: None,
                     created_unix: now_unix,
@@ -134,8 +135,8 @@ async fn get_system_scan_mgr_reveal_thresholds_and_anomaly_filtering() {
                     solar_system_id: sys_id,
                     sig_group: "Data Site".into(),
                     type_name: "Central Guristas Sparking Transmitter".into(),
-                    position: [20_000.0, 0.0, 0.0],
-                    signal_strength: 0.30,
+                    position: [20.0 * crate::services::space_destiny::AU_IN_METERS, 0.0, 0.0],
+                    signal_strength: 0.0,
                     wormhole_type_id: None,
                     destination_system_id: None,
                     created_unix: now_unix,
@@ -150,8 +151,8 @@ async fn get_system_scan_mgr_reveal_thresholds_and_anomaly_filtering() {
                     solar_system_id: sys_id,
                     sig_group: "Gas Site".into(),
                     type_name: "Barren Perimeter Reservoir".into(),
-                    position: [30_000.0, 0.0, 0.0],
-                    signal_strength: 0.80,
+                    position: [40.0 * crate::services::space_destiny::AU_IN_METERS, 0.0, 0.0],
+                    signal_strength: 0.0,
                     wormhole_type_id: None,
                     destination_system_id: None,
                     created_unix: now_unix,
@@ -166,8 +167,8 @@ async fn get_system_scan_mgr_reveal_thresholds_and_anomaly_filtering() {
                     solar_system_id: sys_id,
                     sig_group: "Wormhole".into(),
                     type_name: "Unstable Wormhole".into(),
-                    position: [40_000.0, 0.0, 0.0],
-                    signal_strength: 1.0,
+                    position: [60.0 * crate::services::space_destiny::AU_IN_METERS, 0.0, 0.0],
+                    signal_strength: 0.0,
                     wormhole_type_id: Some(30_670),
                     destination_system_id: Some(31_000_005),
                     created_unix: now_unix,
@@ -224,29 +225,193 @@ async fn get_system_scan_mgr_reveal_thresholds_and_anomaly_filtering() {
     .await
     .unwrap()
     .unwrap();
-    let PyRep::List(sigs) = rep.dict_get("signatures").unwrap() else {
-        panic!("expected signatures list");
+    let scan_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&rep).expect("GetSystemScanMgr bound id");
+    let bound = ctx.verify_bound_object(&sess, scan_bid).expect("verified bound object");
+    let full_rep = handle_scan_and_wormhole_extras(
+        &ctx,
+        &mut sess,
+        Some(&bound),
+        "scanMgr",
+        "GetFullState",
+        &[],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let PyRep::Tuple(full_parts) = full_rep else {
+        panic!("expected 4-tuple from GetFullState");
     };
-    assert_eq!(sigs.len(), 4);
-    // SIG-000 (< 0.25): Unknown group, Unidentified Signature
-    assert_eq!(sigs[0].dict_get("group"), Some(&PyRep::String("Unknown".into())));
-    assert_eq!(sigs[0].dict_get("groupName"), Some(&PyRep::None));
-    // SIG-030 (0.25..0.75): Data Site group revealed, name still Unidentified
-    assert_eq!(sigs[1].dict_get("group"), Some(&PyRep::String("Data Site".into())));
+    let PyRep::Dict(full_anoms) = &full_parts[0] else {
+        panic!("expected anomaly Dict");
+    };
+    let PyRep::Dict(full_sigs) = &full_parts[1] else {
+        panic!("expected signature Dict");
+    };
+    assert_eq!(full_sigs.len(), 4);
+    assert_eq!(full_anoms.len(), 1);
+    assert!(full_anoms.iter().any(|(k, _)| k.as_str() == Some("ANOM-ACTIVE")));
+    assert!(!full_anoms.iter().any(|(k, _)| k.as_str() == Some("ANOM-CLEARED")));
+
+    let anoms_rep = handle_scan_and_wormhole_extras(
+        &ctx,
+        &mut sess,
+        Some(&bound),
+        "scanMgr",
+        "GetAnomalies",
+        &[],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let PyRep::List(anoms_list) = anoms_rep else {
+        panic!("expected list from GetAnomalies");
+    };
+    assert_eq!(anoms_list.len(), 1);
+    assert_eq!(anoms_list[0].dict_get("anomalyID"), Some(&PyRep::String("ANOM-ACTIVE".into())));
+
+    let run_scan_with_probes = |count: usize, pos: [f64; 3]| {
+        let probes: Vec<ActiveScannerProbe> = (0..count)
+            .map(|idx| ActiveScannerProbe {
+                probe_id: 940_000 + idx as i64,
+                probe_type_id: 30_013,
+                owner_char_id: char_id,
+                ship_id: 100_000_001,
+                launcher_module_id: 940_100,
+                solar_system_id: sys_id,
+                position: pos,
+                destination: pos,
+                range_step: 1,
+                scan_range_m: 0.25 * crate::services::space_destiny::AU_IN_METERS,
+                base_sensor_strength: 40.0,
+                max_flight_time_s: 4_000.0,
+                launched_at_unix: now_unix,
+                state: PROBE_STATE_IDLE,
+                warp_end_ft: None,
+            })
+            .collect();
+        probe_test_helpers::clear_probes(&ctx);
+        probe_test_helpers::seed_probes(&ctx, probes);
+    };
+
+    // Band 1: SIG-000 (< 0.25): 1 probe -> 40*0.20 / 42 = 0.1904 -> Unknown group, Unidentified Signature, x = None
+    run_scan_with_probes(1, [0.0, 0.0, 0.0]);
+    let PyRep::List(rows0) = handle_scan_and_wormhole_extras(
+        &ctx,
+        &mut sess,
+        Some(&bound),
+        "scanMgr",
+        "RequestScans",
+        &[PyRep::List(vec![])],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    else {
+        panic!("expected list from RequestScans");
+    };
+    let s0 = rows0
+        .iter()
+        .find(|r| r.dict_get("signatureID") == Some(&PyRep::String("SIG-000".into())))
+        .unwrap();
+    assert_eq!(s0.dict_get("group"), Some(&PyRep::String("Unknown".into())));
+    assert_eq!(s0.dict_get("groupName"), Some(&PyRep::None));
+    assert_eq!(s0.dict_get("x"), Some(&PyRep::None));
+
+    // Band 2: SIG-030 (0.25..0.75): 3 probes on difficulty-4 (72.0) -> 24/72 = 0.333 -> Data Site, Unidentified Signature
+    run_scan_with_probes(3, [20.0 * crate::services::space_destiny::AU_IN_METERS, 0.0, 0.0]);
+    let PyRep::List(rows1) = handle_scan_and_wormhole_extras(
+        &ctx,
+        &mut sess,
+        Some(&bound),
+        "scanMgr",
+        "RequestScans",
+        &[PyRep::List(vec![])],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    else {
+        panic!("expected list from RequestScans");
+    };
+    let s1 = rows1
+        .iter()
+        .find(|r| r.dict_get("signatureID") == Some(&PyRep::String("SIG-030".into())))
+        .unwrap();
+    assert_eq!(s1.dict_get("group"), Some(&PyRep::String("Data Site".into())));
     assert_eq!(
-        sigs[1].dict_get("type"),
+        s1.dict_get("type"),
         Some(&PyRep::String("Unidentified Signature".into()))
     );
-    // SIG-080 (0.75..1.0): group & siteName & difficultyLevel revealed, not yet warpable
+    assert_eq!(s1.dict_get("x"), Some(&PyRep::None));
+
+    // Band 3: SIG-080 (0.75..1.0): 5 probes on difficulty-3 (42.0) -> 40/42 = 0.952 -> group & siteName & difficultyLevel revealed, not yet warpable
+    run_scan_with_probes(5, [40.0 * crate::services::space_destiny::AU_IN_METERS, 0.0, 0.0]);
+    let PyRep::List(rows2) = handle_scan_and_wormhole_extras(
+        &ctx,
+        &mut sess,
+        Some(&bound),
+        "scanMgr",
+        "RequestScans",
+        &[PyRep::List(vec![])],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    else {
+        panic!("expected list from RequestScans");
+    };
+    let s2 = rows2
+        .iter()
+        .find(|r| r.dict_get("signatureID") == Some(&PyRep::String("SIG-080".into())))
+        .unwrap();
     assert_eq!(
-        sigs[2].dict_get("siteName"),
+        s2.dict_get("siteName"),
         Some(&PyRep::String("Barren Perimeter Reservoir".into()))
     );
-    assert!(sigs[2].dict_get("difficultyLevel").is_some());
-    assert_eq!(sigs[2].dict_get("resolved"), Some(&PyRep::Bool(false)));
-    // SIG-100 (1.0): resolved + wormhole stages & buckets populated
-    assert_eq!(sigs[3].dict_get("resolved"), Some(&PyRep::Bool(true)));
-    assert!(sigs[3].dict_get("massStabilityBucket").is_some());
+    assert!(s2.dict_get("difficultyLevel").is_some());
+    assert_eq!(s2.dict_get("resolved"), Some(&PyRep::Bool(false)));
+    assert_eq!(s2.dict_get("x"), Some(&PyRep::None));
+
+    // Band 4: SIG-100 (1.0): 6 probes -> resolved + coordinates + wormhole stages & descriptions populated
+    run_scan_with_probes(6, [60.0 * crate::services::space_destiny::AU_IN_METERS, 0.0, 0.0]);
+    let PyRep::List(rows3) = handle_scan_and_wormhole_extras(
+        &ctx,
+        &mut sess,
+        Some(&bound),
+        "scanMgr",
+        "RequestScans",
+        &[PyRep::List(vec![])],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    else {
+        panic!("expected list from RequestScans");
+    };
+    let s3 = rows3
+        .iter()
+        .find(|r| r.dict_get("signatureID") == Some(&PyRep::String("SIG-100".into())))
+        .unwrap();
+    assert_eq!(s3.dict_get("resolved"), Some(&PyRep::Bool(true)));
+    assert_eq!(
+        s3.dict_get("x"),
+        Some(&PyRep::Real(60.0 * crate::services::space_destiny::AU_IN_METERS))
+    );
+    assert!(s3.dict_get("massStabilityDescription").is_some());
+    let sig_100 = ctx.db.with_snapshot(|snap| {
+        snap.cosmic_signatures[&sys_id]
+            .iter()
+            .find(|s| s.signature_id == "SIG-100")
+            .cloned()
+            .unwrap()
+    });
+    assert!(!crate::services::space_destiny::derive_wormhole_buckets(&sig_100, now_unix, &ctx.sde).mass_stability_bucket.is_empty());
 
     // GetAnomalies filters out cleared anomaly and rejects remote bound system for non-GM
     let remote_bound = BoundObjectEntry {

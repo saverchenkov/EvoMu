@@ -529,32 +529,39 @@ async fn test_wormhole_restrictions_and_buckets() {
     assert_eq!(pol_rep, PyRep::None);
 
     // Live query of wormhole stage/bucket metadata via scanMgr.GetSystemScanMgr:
-    let scan_rep = ctx
-        .dispatch_rpc(
-            &mut sess,
-            "scanMgr",
-            None,
-            "GetSystemScanMgr",
-            &[PyRep::Integer(30_000_142)],
-            &kw,
-            None,
-        )
-        .await
-        .expect("scanMgr.GetSystemScanMgr");
-    let sig_kv = scan_rep
-        .dict_get("signatures")
-        .and_then(|s| match s {
-            PyRep::List(l) => l.iter().find(|item| item.dict_get("signatureID") == Some(&PyRep::String("WH-QUERY-1".into()))),
-            _ => None,
-        })
-        .expect("WH-QUERY-1 in GetSystemScanMgr");
-    assert_eq!(sig_kv.dict_get("signatureID"), Some(&PyRep::String("WH-QUERY-1".into())));
-    assert!(sig_kv.dict_get("lifetimeStage").is_some());
-    assert!(sig_kv.dict_get("massStage").is_some());
-    assert_eq!(sig_kv.dict_get("destinationClass"), Some(&PyRep::String("Thera".into())));
-    assert_eq!(sig_kv.dict_get("maxShipSize"), Some(&PyRep::String("Large".into())));
-    assert_eq!(sig_kv.dict_get("lifetimeBucket"), Some(&PyRep::String("<1 day".into())));
-    assert_eq!(sig_kv.dict_get("massStabilityBucket"), Some(&PyRep::String("<50%".into())));
+    let scan_bound = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(30_000_142)], &kw)
+        .await;
+    let scan_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_bound)
+        .expect("scanMgr.GetSystemScanMgr bound id");
+    let full_rep = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", Some(scan_bid), "GetFullState", &[], &kw)
+        .await;
+    let PyRep::Tuple(full_parts) = full_rep else {
+        panic!("expected 4-tuple from scanMgr.GetFullState");
+    };
+    let PyRep::Dict(sigs_dict) = &full_parts[1] else {
+        panic!("expected signatures Dict in scanMgr.GetFullState");
+    };
+    assert!(
+        sigs_dict.iter().any(|(k, _)| k.as_str() == Some("WH-QUERY-1")),
+        "WH-QUERY-1 in scanMgr.GetFullState"
+    );
+    let wh_rec = ctx.db.with_snapshot(|snap| {
+        snap.cosmic_signatures
+            .get(&30_000_142)
+            .and_then(|v| v.iter().find(|s| s.signature_id == "WH-QUERY-1").cloned())
+            .expect("WH-QUERY-1 signature record")
+    });
+    let (mass_stage, _, life_stage, _, _) =
+        eve_server::services::space_destiny::compute_wormhole_stages_with_sde(&wh_rec, ctx.now_unix(), Some(&ctx.sde));
+    assert!(!life_stage.is_empty());
+    assert!(!mass_stage.is_empty());
+    let buckets = eve_server::services::space_destiny::derive_wormhole_buckets(&wh_rec, ctx.now_unix(), &ctx.sde);
+    assert_eq!(buckets.destination_class, "Thera");
+    assert_eq!(buckets.max_ship_size, "Large");
+    assert_eq!(buckets.lifetime_bucket, "<1 day");
+    assert_eq!(buckets.mass_stability_bucket, "<50%");
 }
 
 // parity: feat:navigation.wormhole-jump, feat:navigation.wormhole-lifetime

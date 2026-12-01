@@ -582,7 +582,9 @@ pub(crate) async fn handle_dogma_ops(
                 return Some(Err(e));
             }
             let attrs = get_all_item_attributes(ctx, char_id, session.ship_id.unwrap_or(0), item_id);
-            let entries = attrs
+            let mut sorted_attrs: Vec<(u16, f64)> = attrs.into_iter().collect();
+            sorted_attrs.sort_unstable_by_key(|&(k, _)| k);
+            let entries = sorted_attrs
                 .into_iter()
                 .map(|(k, v)| (PyRep::Integer(k as i64), PyRep::Real(v)))
                 .collect();

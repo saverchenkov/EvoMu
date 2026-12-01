@@ -406,33 +406,39 @@ async fn test_wormhole_statics_decay_stages_respawn_and_k162_materialization() {
             s.signal_strength = 1.0;
         }
     });
-    let scan_early = ctx
-        .dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(decay_sys as i64)], &kw, None)
-        .await
-        .expect("GetSystemScanMgr early");
-    let PyRep::List(early_sigs) = scan_early.dict_get("signatures").unwrap() else { panic!() };
-    let find_sig_desc = |sigs: &[PyRep], sid: &str| -> Option<String> {
-        sigs.iter()
-            .find(|s| s.dict_get("signatureID") == Some(&PyRep::String(sid.into())))
-            .and_then(|s| s.dict_get("lifetimeDescription"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
+    let scan_early_bound = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(decay_sys as i64)], &kw)
+        .await;
+    let early_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_early_bound).expect("early scanMgr bound id");
+    let full_early = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", Some(early_bid), "GetFullState", &[], &kw)
+        .await;
+    let PyRep::Tuple(early_parts) = full_early else { panic!("expected 4-tuple from GetFullState") };
+    let PyRep::Dict(early_sigs) = &early_parts[1] else { panic!("expected signatures Dict in GetFullState") };
+    for sid in ["WST-DEC-48H", "WND-DEC-36H", "WND-DEC-24H", "WND-DEC-16H"] {
+        assert!(early_sigs.iter().any(|(k, _)| k.as_str() == Some(sid)), "{sid} visible in GetFullState");
+    }
+    let find_sig_desc = |sid: &str| -> &'static str {
+        let sig = ctx.db.with_snapshot(|snap| {
+            snap.cosmic_signatures[&decay_sys].iter().find(|s| s.signature_id == sid).cloned().expect("wormhole signature")
+        });
+        eve_server::services::space_destiny::derive_wormhole_buckets(&sig, ctx.now_unix(), &ctx.sde).lifetime_description
     };
     assert_eq!(
-        find_sig_desc(early_sigs, "WST-DEC-48H").as_deref(),
-        Some("This wormhole has not yet begun its natural cycle of decay and is not likely to disappear for some time")
+        find_sig_desc("WST-DEC-48H"),
+        "This wormhole has not yet begun its natural cycle of decay and is not likely to disappear for some time"
     );
     assert_eq!(
-        find_sig_desc(early_sigs, "WND-DEC-36H").as_deref(),
-        Some("This wormhole has not yet begun its natural cycle of decay and is not likely to disappear for some time")
+        find_sig_desc("WND-DEC-36H"),
+        "This wormhole has not yet begun its natural cycle of decay and is not likely to disappear for some time"
     );
     assert_eq!(
-        find_sig_desc(early_sigs, "WND-DEC-24H").as_deref(),
-        Some("This wormhole is beginning to decay, and probably won't last another day")
+        find_sig_desc("WND-DEC-24H"),
+        "This wormhole is beginning to decay, and probably won't last another day"
     );
     assert_eq!(
-        find_sig_desc(early_sigs, "WND-DEC-16H").as_deref(),
-        Some("This wormhole is beginning to decay, and probably won't last another day")
+        find_sig_desc("WND-DEC-16H"),
+        "This wormhole is beginning to decay, and probably won't last another day"
     );
 
     // Advance +13h (total +14h): 16h wormhole has 2h remaining (<4h -> reaching end of natural lifetime, wormholeAge = 2)
@@ -466,14 +472,19 @@ async fn test_wormhole_statics_decay_stages_respawn_and_k162_materialization() {
         ctx.systems.get_or_spawn(decay_dest).get_ball_snapshot(k16_exit_id).await.unwrap().is_some(),
         "Destination exit wormhole ball must spawn when remaining lifetime drops below 15h"
     );
-    let scan_eol = ctx
-        .dispatch_rpc(&mut sess, "scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(decay_sys as i64)], &kw, None)
-        .await
-        .expect("GetSystemScanMgr eol");
-    let PyRep::List(eol_sigs) = scan_eol.dict_get("signatures").unwrap() else { panic!() };
+    let scan_eol_bound = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(decay_sys as i64)], &kw)
+        .await;
+    let eol_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_eol_bound).expect("eol scanMgr bound id");
+    let full_eol = crate::common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("scanMgr", Some(eol_bid), "GetFullState", &[], &kw)
+        .await;
+    let PyRep::Tuple(eol_parts) = full_eol else { panic!("expected 4-tuple from GetFullState") };
+    let PyRep::Dict(eol_sigs) = &eol_parts[1] else { panic!("expected signatures Dict in GetFullState") };
+    assert!(eol_sigs.iter().any(|(k, _)| k.as_str() == Some("WND-DEC-16H")));
     assert_eq!(
-        find_sig_desc(eol_sigs, "WND-DEC-16H").as_deref(),
-        Some("This wormhole is reaching the end of its natural lifetime and is likely to collapse very soon")
+        find_sig_desc("WND-DEC-16H"),
+        "This wormhole is reaching the end of its natural lifetime and is likely to collapse very soon"
     );
 
     // Advance +35h (total +49h): step ONLY the SystemActor periodic tick (no client scan/jump RPC!)

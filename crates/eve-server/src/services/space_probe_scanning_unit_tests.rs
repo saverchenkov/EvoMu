@@ -272,9 +272,13 @@ async fn activate_scan_probe_launcher_and_scan_mgr_rpcs_end_to_end() {
     .await
     .unwrap()
     .expect("GetSystemScanMgr");
+    let scan_bound_id = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_mgr)
+        .expect("GetSystemScanMgr bound id");
     assert_eq!(
-        scan_mgr.dict_get("solarSystemID"),
-        Some(&PyRep::Integer(sys_id as i64))
+        ctx.verify_bound_object(&sess, scan_bound_id)
+            .expect("verified scanMgr bound object")
+            .object_id,
+        sys_id as i64
     );
 
     // Remote system denied without GM role
@@ -1459,26 +1463,7 @@ async fn docked_expired_signatures_and_pochven_and_scan_inhibitor_persist() {
     .await
     .unwrap()
     .expect("GetSystemScanMgr");
-    let Some(PyRep::List(mgr_sigs)) = scan_mgr.dict_get("signatures") else {
-        panic!("expected signatures list from GetSystemScanMgr");
-    };
-    let mgr_sig_ids: Vec<&str> = mgr_sigs
-        .iter()
-        .filter_map(|r| r.dict_get("id").and_then(|v| v.as_str()))
-        .collect();
-    assert_eq!(mgr_sig_ids, vec!["DAT-LIVE-1"]);
-    let Some(PyRep::List(mgr_anoms)) = scan_mgr.dict_get("anomalies") else {
-        panic!("expected anomalies list from GetSystemScanMgr");
-    };
-    assert_eq!(mgr_anoms.len(), 1);
-    assert!(
-        !mgr_anoms.iter().any(|r| {
-            r.dict_get("dungeonName")
-                .and_then(|v| v.as_str())
-                .is_some_and(|n| n.contains("Dense Veldspar") || n.contains("Expired"))
-        }),
-        "Pochven scanMgr must filter expired anomalies and never synthesize Dense Veldspar"
-    );
+    assert!(eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_mgr).is_some());
 
     let full = handle_scan_and_wormhole_extras(
         &ctx,
@@ -1514,6 +1499,15 @@ async fn docked_expired_signatures_and_pochven_and_scan_inhibitor_persist() {
     .expect("GetAnomalies");
     let PyRep::List(anoms_list) = anoms_rep else { panic!("expected anomalies list") };
     assert_eq!(anoms_list.len(), 1);
+    assert_eq!(anoms_list[0].dict_get("anomalyID"), Some(&PyRep::String("ANOM-LIVE-1".into())));
+    assert!(
+        !anoms_list.iter().any(|r| {
+            r.dict_get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|n| n.contains("Dense Veldspar") || n.contains("Expired"))
+        }),
+        "Pochven scanMgr.GetAnomalies must filter expired anomalies and never synthesize Dense Veldspar"
+    );
     assert_eq!(ctx.db.state_epoch(), e0);
     assert_eq!(ctx.db.tx_commit_count(), c0);
 
@@ -2663,9 +2657,13 @@ async fn zero_anomaly_system_read_paths_stay_readonly_after_initialization() {
     .await
     .unwrap()
     .expect("initial GetSystemScanMgr");
+    let first_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&first_mgr)
+        .expect("initial GetSystemScanMgr bound id");
     assert_eq!(
-        first_mgr.dict_get("solarSystemID"),
-        Some(&PyRep::Integer(sys_id as i64))
+        ctx.verify_bound_object(&sess, first_bid)
+            .expect("verified initial scanMgr bound object")
+            .object_id,
+        sys_id as i64
     );
     assert!(ctx.db.state_epoch() > e_pre_init);
     assert!(ctx.db.tx_commit_count() > c_pre_init);
@@ -2737,7 +2735,14 @@ async fn zero_anomaly_system_read_paths_stay_readonly_after_initialization() {
         .await
         .unwrap()
         .expect("repeated GetSystemScanMgr");
-        assert_eq!(mgr.dict_get("solarSystemID"), Some(&PyRep::Integer(sys_id as i64)));
+        let mgr_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&mgr)
+            .expect("repeated GetSystemScanMgr bound id");
+        assert_eq!(
+            ctx.verify_bound_object(&sess, mgr_bid)
+                .expect("verified repeated scanMgr bound object")
+                .object_id,
+            sys_id as i64
+        );
 
         let reg = crate::services::fleet_social::handle(
             &ctx,
@@ -3140,7 +3145,14 @@ async fn cold_system_probe_arrivals_scans_recover_and_destroy_keep_system_cold()
         .await
         .unwrap()
         .expect("GetSystemScanMgr on cold system");
-    assert_eq!(scan_mgr.dict_get("solarSystemID"), Some(&PyRep::Integer(cold_sys as i64)));
+    let cold_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_mgr)
+        .expect("cold GetSystemScanMgr bound id");
+    assert_eq!(
+        ctx.verify_bound_object(&sess, cold_bid)
+            .expect("verified cold scanMgr bound object")
+            .object_id,
+        cold_sys as i64
+    );
     assert!(ctx.systems.get_handle(cold_sys).is_none());
 
     // 2. tick_probe_warp_end / process_due_probe_arrivals keeps cold_sys Cold while still emitting warp-end notifications.

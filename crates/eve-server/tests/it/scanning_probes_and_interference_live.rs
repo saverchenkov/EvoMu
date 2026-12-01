@@ -105,9 +105,20 @@ async fn test_live_probe_launch_warp_scan_and_state_transitions() {
     let origin = ball_pos(&ctx, HIGHSEC, ship).await;
 
     // Seed cosmic signatures in HIGHSEC via GetSystemScanMgr
-    let scan_mgr = ok(&ctx, &mut p, "scanMgr", "GetSystemScanMgr", &[]).await;
+    let scan_mgr_bound = ok(&ctx, &mut p, "scanMgr", "GetSystemScanMgr", &[]).await;
+    let scan_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_mgr_bound)
+        .expect("scanMgr.GetSystemScanMgr bound id");
+    let full_rep = crate::common::borrow_wire_harness(&ctx, &mut p.sess)
+        .call_ok("scanMgr", Some(scan_bid), "GetFullState", &[], &HashMap::new())
+        .await;
+    let PyRep::Tuple(full_parts) = full_rep else {
+        panic!("expected 4-tuple from scanMgr.GetFullState");
+    };
+    let PyRep::Dict(sigs_dict) = &full_parts[1] else {
+        panic!("expected signatures Dict in scanMgr.GetFullState");
+    };
     assert!(
-        matches!(scan_mgr.dict_get("signatures"), Some(PyRep::List(l)) if !l.is_empty()),
+        !sigs_dict.is_empty(),
         "System must have cosmic signatures for scan results"
     );
 

@@ -509,7 +509,7 @@ pub fn handle(
         }
 
         ("map", "GetStationCount") => {
-            let mut counts: HashMap<i64, i64> = HashMap::new();
+            let mut counts: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
             for st in ctx.sde.stations.values() {
                 *counts.entry(i64::from(st.solar_system_id)).or_insert(0) += 1;
             }

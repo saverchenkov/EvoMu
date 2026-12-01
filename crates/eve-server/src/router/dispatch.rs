@@ -337,7 +337,7 @@ impl ServerContext {
             (c, s.as_ref())
         };
         let start_time = std::time::Instant::now();
-        let (mut res, tx_poisoned) = Box::pin(async {
+        let (res, tx_poisoned) = Box::pin(async {
             let mut res = match CatchUnwindFuture(dispatch_rpc_inner_boxed(
                 active_ctx,
                 session,
@@ -651,19 +651,6 @@ impl ServerContext {
                         for notif in notifs {
                             session.push_notification(notif.event, notif.args);
                         }
-                    }
-                }
-            }
-        }
-
-        if caller_trace == Some("machoNet:26000") {
-            let effective_service = bound_id
-                .and_then(|bid| self.owned_bound_service_for_metrics(session, bid))
-                .unwrap_or_else(|| service.to_string());
-            if effective_service == "scanMgr" && matches!(method, "GetSystemScanMgr") {
-                if let Ok(ref rep) = res {
-                    if let Some(bid) = rep.dict_get("boundID").and_then(|v| v.as_i64()) {
-                        res = Ok(self.bound_object_rep(bid as u64, caller_trace));
                     }
                 }
             }

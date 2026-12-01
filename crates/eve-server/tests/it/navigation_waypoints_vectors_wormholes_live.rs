@@ -366,7 +366,7 @@ async fn test_navigation_wormhole_statics_live() {
     let mut p = crate::common::gm_pilot_in_space(&ctx, 1003, char_id, 606, c2_sys).await;
     p.sess.solar_system_id = Some(c2_sys);
 
-    let scan_rep = ctx
+    let scan_rep_bound = ctx
         .dispatch_rpc(
             &mut p.sess,
             "scanMgr",
@@ -378,85 +378,41 @@ async fn test_navigation_wormhole_statics_live() {
         )
         .await
         .expect("scanMgr.GetSystemScanMgr");
+    let scan_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&scan_rep_bound)
+        .expect("scanMgr.GetSystemScanMgr bound id");
+    let full_rep = crate::common::borrow_wire_harness(&ctx, &mut p.sess)
+        .call_ok("scanMgr", Some(scan_bid), "GetFullState", &[], &HashMap::new())
+        .await;
+    let PyRep::Tuple(full_parts) = full_rep else { panic!("expected 4-tuple from GetFullState") };
+    let PyRep::Dict(sigs) = &full_parts[1] else { panic!("expected signatures Dict in GetFullState") };
 
-    let sigs = scan_rep
-        .dict_get("signatures")
-        .and_then(|v| match v {
-            PyRep::List(l) => Some(l.clone()),
-            _ => None,
-        })
-        .expect("signatures list");
-
-
-    let wst_sig = sigs
+    let wst_sig_id = sigs
         .iter()
-        .find(|s| {
-            s.dict_get("signatureID")
-                .and_then(|v| match v {
-                    PyRep::String(str) => Some(str.starts_with("WST-")),
-                    _ => None,
-                })
-                .unwrap_or(false)
-        })
+        .find_map(|(k, _)| k.as_str().filter(|s| s.starts_with("WST-")).map(str::to_string))
         .expect("WST- static signature in C2 system");
-    let wst_sig_id = match wst_sig.dict_get("signatureID").unwrap() {
-        PyRep::String(s) => s.clone(),
-        _ => panic!(),
-    };
-
-    let wst2_sig = sigs
-        .iter()
-        .find(|s| {
-            s.dict_get("signatureID")
-                .and_then(|v| match v {
-                    PyRep::String(str) => Some(str.starts_with("WST2-")),
-                    _ => None,
-                })
-                .unwrap_or(false)
-        })
-        .expect("WST2- static signature in C2 system");
-    assert!(wst2_sig.dict_get("signatureID").is_some());
+    assert!(
+        sigs.iter().any(|(k, _)| k.as_str().is_some_and(|s| s.starts_with("WST2-"))),
+        "WST2- static signature in C2 system"
+    );
 
     // 3. Static replacement wormhole respawns automatically on collapse
     ctx.advance_secs(86_401); // Advance past 24h lifetime to expire the static
-    let post_collapse_scan = ctx
-        .dispatch_rpc(
-            &mut p.sess,
-            "scanMgr",
-            None,
-            "GetSystemScanMgr",
-            &[PyRep::Integer(c2_sys as i64)],
-            &HashMap::new(),
-            None,
-        )
-        .await
-        .expect("scanMgr.GetSystemScanMgr after collapse");
-
-    let post_sigs = post_collapse_scan
-        .dict_get("signatures")
-        .and_then(|v| match v {
-            PyRep::List(l) => Some(l.clone()),
-            _ => None,
-        })
-        .expect("post signatures list");
+    let post_collapse_bound = crate::common::borrow_wire_harness(&ctx, &mut p.sess)
+        .call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(c2_sys as i64)], &HashMap::new())
+        .await;
+    let post_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&post_collapse_bound)
+        .expect("post collapse scanMgr bound id");
+    let post_full_rep = crate::common::borrow_wire_harness(&ctx, &mut p.sess)
+        .call_ok("scanMgr", Some(post_bid), "GetFullState", &[], &HashMap::new())
+        .await;
+    let PyRep::Tuple(post_parts) = post_full_rep else { panic!("expected 4-tuple from GetFullState") };
+    let PyRep::Dict(post_sigs) = &post_parts[1] else { panic!("expected post signatures Dict in GetFullState") };
 
     // The old static signature must be replaced with a fresh replacement static
-    let respawned_wst = post_sigs
+    let new_sig_id = post_sigs
         .iter()
-        .find(|s| {
-            s.dict_get("signatureID")
-                .and_then(|v| match v {
-                    PyRep::String(str) => Some(str.starts_with("WST-")),
-                    _ => None,
-                })
-                .unwrap_or(false)
-        })
+        .find_map(|(k, _)| k.as_str().filter(|s| s.starts_with("WST-")).map(str::to_string))
         .expect("Fresh replacement WST static must be seeded");
-
-    let new_sig_id = match respawned_wst.dict_get("signatureID").unwrap() {
-        PyRep::String(s) => s.clone(),
-        _ => panic!(),
-    };
     assert_ne!(new_sig_id, wst_sig_id, "Replacement static must receive a new signature ID");
 }
 
@@ -585,7 +541,7 @@ async fn test_navigation_wormhole_info_buckets_live() {
     let mut p = crate::common::gm_pilot_in_space(&ctx, 1004, char_id, 606, c3_sys).await;
     p.sess.solar_system_id = Some(c3_sys);
 
-    let initial_scan = ctx
+    let initial_scan_bound = ctx
         .dispatch_rpc(
             &mut p.sess,
             "scanMgr",
@@ -597,64 +553,61 @@ async fn test_navigation_wormhole_info_buckets_live() {
         )
         .await
         .expect("scanMgr.GetSystemScanMgr");
+    let init_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&initial_scan_bound)
+        .expect("initial scanMgr bound id");
+    let init_full = crate::common::borrow_wire_harness(&ctx, &mut p.sess)
+        .call_ok("scanMgr", Some(init_bid), "GetFullState", &[], &HashMap::new())
+        .await;
+    let PyRep::Tuple(init_parts) = init_full else { panic!("expected 4-tuple from GetFullState") };
+    let PyRep::Dict(sigs) = &init_parts[1] else { panic!("expected signatures Dict in GetFullState") };
 
-    let sigs = initial_scan
-        .dict_get("signatures")
-        .and_then(|v| match v {
-            PyRep::List(l) => Some(l.clone()),
-            _ => None,
-        })
-        .expect("signatures list");
-
-    let wh_sig = sigs
+    let wh_sig_id = sigs
         .iter()
-        .find(|s| {
-            s.dict_get("signatureID")
-                .and_then(|v| match v {
-                    PyRep::String(str) => Some(str.starts_with("WST-")),
-                    _ => None,
-                })
-                .unwrap_or(false)
-        })
+        .find_map(|(k, _)| k.as_str().filter(|s| s.starts_with("WST-")).map(str::to_string))
         .expect("WST signature in C3 system");
-    let wh_sig_id = match wh_sig.dict_get("signatureID").unwrap() {
-        PyRep::String(s) => s.clone(),
-        _ => panic!(),
-    };
 
     // Record probe scan resolution for this pilot to reveal full show-info buckets
     ctx.record_character_scan_progress(char_id, c3_sys, &wh_sig_id, 1.0);
 
-    let resolved_scan = ctx
-        .dispatch_rpc(
-            &mut p.sess,
-            "scanMgr",
-            None,
-            "GetSystemScanMgr",
-            &[PyRep::Integer(c3_sys as i64)],
-            &HashMap::new(),
-            None,
-        )
-        .await
-        .expect("resolved scanMgr.GetSystemScanMgr");
-
-    let resolved_sigs = resolved_scan
-        .dict_get("signatures")
-        .and_then(|v| match v {
-            PyRep::List(l) => Some(l.clone()),
-            _ => None,
-        })
-        .expect("resolved signatures list");
-
-    let resolved_wh = resolved_sigs
+    let resolved_scan_bound = crate::common::borrow_wire_harness(&ctx, &mut p.sess)
+        .call_ok("scanMgr", None, "GetSystemScanMgr", &[PyRep::Integer(c3_sys as i64)], &HashMap::new())
+        .await;
+    let resolved_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&resolved_scan_bound)
+        .expect("resolved scanMgr bound id");
+    let resolved_full = crate::common::borrow_wire_harness(&ctx, &mut p.sess)
+        .call_ok("scanMgr", Some(resolved_bid), "GetFullState", &[], &HashMap::new())
+        .await;
+    let PyRep::Tuple(res_parts) = resolved_full else { panic!("expected 4-tuple from GetFullState") };
+    let PyRep::Dict(resolved_sigs) = &res_parts[1] else { panic!("expected resolved signatures Dict") };
+    let resolved_kv = resolved_sigs
         .iter()
-        .find(|s| s.dict_get("signatureID") == Some(&PyRep::String(wh_sig_id.clone())))
-        .expect("resolved wormhole signature");
+        .find(|(k, _)| k.as_str() == Some(wh_sig_id.as_str()))
+        .map(|(_, v)| v)
+        .expect("resolved wormhole signature in GetFullState");
+    assert_eq!(resolved_kv.dict_get("deviation"), Some(&PyRep::Real(0.0)));
 
-    assert!(resolved_wh.dict_get("lifetimeBucket").is_some());
-    assert!(resolved_wh.dict_get("massStabilityBucket").is_some());
-    assert!(resolved_wh.dict_get("maxShipSize").is_some());
-    assert!(resolved_wh.dict_get("destinationClass").is_some());
-    assert!(resolved_wh.dict_get("lifetimeDescription").is_some());
-    assert!(resolved_wh.dict_get("massStabilityDescription").is_some());
+    let sig_rows = crate::common::borrow_wire_harness(&ctx, &mut p.sess)
+        .call_ok("scanMgr", None, "GetSignatures", &[], &HashMap::new())
+        .await;
+    let PyRep::Rowset { rows, .. } = sig_rows else { panic!("expected Rowset from GetSignatures") };
+    let wh_row = rows
+        .iter()
+        .find(|r| r.first() == Some(&PyRep::String(wh_sig_id.clone())))
+        .expect("WST row in GetSignatures");
+    assert_eq!(wh_row.get(1), Some(&PyRep::String("Wormhole".into())));
+    assert_eq!(wh_row.get(3), Some(&PyRep::Real(1.0)));
+
+    let wh_sig_rec = ctx.db.with_snapshot(|snap| {
+        snap.cosmic_signatures
+            .get(&c3_sys)
+            .and_then(|v| v.iter().find(|s| s.signature_id == wh_sig_id).cloned())
+            .expect("WST signature record")
+    });
+    let buckets = eve_server::services::space_destiny::derive_wormhole_buckets(&wh_sig_rec, ctx.now_unix(), &ctx.sde);
+    assert!(!buckets.lifetime_bucket.is_empty());
+    assert!(!buckets.mass_stability_bucket.is_empty());
+    assert!(!buckets.max_ship_size.is_empty());
+    assert!(!buckets.destination_class.is_empty());
+    assert!(!buckets.lifetime_description.is_empty());
+    assert!(!buckets.mass_stability_description.is_empty());
 }
