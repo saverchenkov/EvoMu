@@ -1931,6 +1931,331 @@ async fn get_messages_for_epic_arc_missions_emits_identical_v24_cached_envelope_
     assert!(!shape_outcome.had_unexercised_collection_elements);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mission_tracker_get_mission_info_items_matches_v24_agent_shapes() {
+    use eve_testkit::client_contract::{
+        validate_reply_shape_with_metrics, validate_rpc_reply_for_call, ClientContractRatchet,
+    };
+
+    let mut ctx = make_test_context();
+    let char_id = 90_000_001_i64;
+    let kw = HashMap::new();
+    ctx.db
+        .acquire_online_lock(1, 78_411, Some(char_id), true, 1_750_000_000)
+        .unwrap();
+
+    let enc_agent = 3_018_921_i64;
+    let courier_agent = 3_018_922_i64;
+    let trade_agent = 3_018_923_i64;
+    let mining_agent = 3_018_924_i64;
+    let offered_agent = 3_018_925_i64;
+    let completed_agent = 3_018_926_i64;
+    let mining_mid = 990_004_u32;
+
+    let mut sde = (*ctx.sde).clone();
+    sde.missions.insert(
+        mining_mid,
+        eve_sde::MissionTemplate {
+            mission_id: mining_mid,
+            title: "Mining Mission Test".into(),
+            is_courier: false,
+            lp_alpha: 0,
+            lp_omega: 0,
+            has_standing_rewards: false,
+            content_template: Some(
+                "agent.missionTemplatizedContent_BasicMiningMission".into(),
+            ),
+            dungeon_id: None,
+        },
+    );
+    ctx.sde = Arc::new(sde);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::insert(
+            snap,
+            MissionFixture::accepted(char_id, 990_001, enc_agent, 30_000_144)
+                .npcs_remaining(3),
+        );
+        mission_fixture::insert(
+            snap,
+            MissionFixture::accepted(char_id, 990_002, courier_agent, 30_000_142)
+                .required_delivery_type_id(Some(34))
+                .required_delivery_qty(50)
+                .destination_station_id(Some(60_003_761)),
+        );
+        mission_fixture::insert(
+            snap,
+            MissionFixture::accepted(char_id, 990_003, trade_agent, 30_000_142)
+                .required_delivery_type_id(Some(38))
+                .required_delivery_qty(20),
+        );
+        mission_fixture::insert_with_sde(
+            snap,
+            &ctx.sde,
+            MissionFixture::accepted(char_id, mining_mid, mining_agent, 30_000_142)
+                .required_delivery_type_id(Some(1230))
+                .required_delivery_qty(500),
+        );
+        mission_fixture::insert(
+            snap,
+            MissionFixture::offered(char_id, 990_005, offered_agent, 30_000_142),
+        );
+        mission_fixture::insert(
+            snap,
+            MissionFixture::new(
+                char_id,
+                990_006,
+                completed_agent,
+                30_000_142,
+                eve_db::MissionState::Completed.as_str(),
+            ),
+        );
+    });
+
+    let mut sess = char_session(char_id, 98_000_001);
+    sess.session_id = 78_411;
+
+    // 1. Encounter mission in another system -> ["TravelTo", solar_system_id]
+    let enc_travel = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(enc_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems encounter travel");
+    assert_eq!(
+        enc_travel,
+        PyRep::List(vec![
+            PyRep::String("TravelTo".into()),
+            PyRep::String("30000144".into()),
+        ])
+    );
+
+    // Same system with remaining NPCs -> ["DestroyAll"]
+    sess.solar_system_id = Some(30_000_144);
+    let enc_destroy = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(enc_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems encounter destroy");
+    assert_eq!(
+        enc_destroy,
+        PyRep::List(vec![PyRep::String("DestroyAll".into())])
+    );
+
+    // Encounter objectives complete -> ["AllObjectivesComplete", agent_id]
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::edit(snap, char_id, 990_001, |m| m.npcs_remaining = 0);
+    });
+    let enc_done = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(enc_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems encounter complete");
+    assert_eq!(
+        enc_done,
+        PyRep::List(vec![
+            PyRep::String("AllObjectivesComplete".into()),
+            PyRep::String(enc_agent.to_string()),
+        ])
+    );
+
+    // 2. Courier missing -> present in transit -> docked at destination complete
+    sess.solar_system_id = Some(30_000_142);
+    sess.station_id = Some(60_003_760);
+    let courier_missing = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(courier_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems courier missing");
+    assert_eq!(
+        courier_missing,
+        PyRep::List(vec![
+            PyRep::String("TransportItemsMissing".into()),
+            PyRep::String("34".into()),
+            PyRep::String("50".into()),
+        ])
+    );
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let item_id = snap.alloc_entity_id();
+        snap.items.insert(
+            item_id,
+            InventoryItemRecord {
+                item_id,
+                type_id: 34,
+                owner_id: char_id,
+                location_id: 60_003_760,
+                flag: InventoryFlag::Hangar,
+                quantity: 50,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let courier_present = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(courier_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems courier present");
+    assert_eq!(
+        courier_present,
+        PyRep::List(vec![
+            PyRep::String("TransportItemsPresent".into()),
+            PyRep::String("34".into()),
+            PyRep::String("60003761".into()),
+            PyRep::String("50".into()),
+        ])
+    );
+
+    sess.station_id = Some(60_003_761);
+    let courier_done = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(courier_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems courier complete");
+    assert_eq!(
+        courier_done,
+        PyRep::List(vec![
+            PyRep::String("AllObjectivesComplete".into()),
+            PyRep::String(courier_agent.to_string()),
+        ])
+    );
+
+    // 3. Trade & Mining missing -> complete
+    let trade_missing = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(trade_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems trade missing");
+    assert_eq!(
+        trade_missing,
+        PyRep::List(vec![
+            PyRep::String("MissionFetch".into()),
+            PyRep::String("38".into()),
+            PyRep::String("20".into()),
+        ])
+    );
+
+    let mining_missing = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "missionTrackerMgr",
+            None,
+            "GetMissionInfoItems",
+            &[PyRep::Integer(mining_agent)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetMissionInfoItems mining missing");
+    assert_eq!(
+        mining_missing,
+        PyRep::List(vec![
+            PyRep::String("MissionFetchMine".into()),
+            PyRep::String("1230".into()),
+            PyRep::String("500".into()),
+        ])
+    );
+
+    // 4. Offered, already-turned-in Completed, unmatched agent, and missing args -> []
+    for query in [
+        vec![PyRep::Integer(offered_agent)],
+        vec![PyRep::Integer(completed_agent)],
+        vec![PyRep::Integer(9_999_999)],
+        vec![],
+    ] {
+        let rep = ctx
+            .dispatch_rpc(
+                &mut sess,
+                "missionTrackerMgr",
+                None,
+                "GetMissionInfoItems",
+                &query,
+                &kw,
+                None,
+            )
+            .await
+            .expect("GetMissionInfoItems empty case");
+        assert_eq!(rep, PyRep::List(Vec::new()), "query {query:?} must return []");
+    }
+
+    // 5. Contract validator check against client_expectations.json
+    let contracts = ClientContractRatchet::load_default_cached();
+    let shape = contracts.expectations["rpc"]["missionTrackerMgr.GetMissionInfoItems"]["reply_shape"]
+        .as_object()
+        .expect("missionTrackerMgr.GetMissionInfoItems reply_shape");
+    for rep in [&enc_travel, &enc_destroy, &enc_done, &courier_missing, &courier_present, &trade_missing, &mining_missing] {
+        let arg = [PyRep::Integer(enc_agent)];
+        let outcome = validate_rpc_reply_for_call(
+            None,
+            &contracts.expectations,
+            "missionTrackerMgr",
+            "GetMissionInfoItems",
+            &arg,
+            rep,
+        );
+        assert!(outcome.violations.is_empty(), "violations for {rep:?}: {:#?}", outcome.violations);
+        let direct = validate_reply_shape_with_metrics(
+            None,
+            "missionTrackerMgr.GetMissionInfoItems",
+            rep,
+            shape,
+        );
+        assert!(direct.violations.is_empty(), "direct violations for {rep:?}: {:#?}", direct.violations);
+        assert!(direct.paths_checked > 0);
+        assert!(!direct.had_unexercised_collection_elements);
+    }
+}
+
 #[cfg(test)]
 #[path = "agents_standings_arcs_extra_unit_tests.rs"]
 mod agents_standings_arcs_extra_unit_tests;

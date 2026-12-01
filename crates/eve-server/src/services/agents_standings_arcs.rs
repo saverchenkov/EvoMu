@@ -2538,6 +2538,103 @@ pub(crate) fn handle_agent_has_epic_missions_for_character(
     Some(Ok(PyRep::Bool(available)))
 }
 
+fn character_has_required_delivery(
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    m: &eve_db::MissionInstance,
+) -> bool {
+    m.required_delivery().is_none_or(|(req_tid, req_q)| {
+        snap.items
+            .values()
+            .filter(|it| it.owner_id == char_id && it.type_id == req_tid)
+            .map(|it| it.quantity)
+            .sum::<i32>()
+            >= req_q
+    })
+}
+
+fn mission_info_items_for_instance(
+    ctx: &ServerContext,
+    session: &SessionState,
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    m: &eve_db::MissionInstance,
+) -> Vec<PyRep> {
+    let str_list = |parts: Vec<String>| -> Vec<PyRep> {
+        parts.into_iter().map(PyRep::String).collect()
+    };
+    let encounter_or_complete = || {
+        if m.npcs_remaining() > 0 {
+            if m.solar_system_id > 0 && session.solar_system_id != Some(m.solar_system_id) {
+                str_list(vec!["TravelTo".into(), m.solar_system_id.to_string()])
+            } else {
+                str_list(vec!["DestroyAll".into()])
+            }
+        } else {
+            str_list(vec!["AllObjectivesComplete".into(), m.agent_id.to_string()])
+        }
+    };
+    let has_delivery = character_has_required_delivery(snap, char_id, m);
+
+    match m.kind {
+        eve_db::MissionKind::Courier => {
+            if !has_delivery {
+                if let Some((req_tid, req_q)) = m.required_delivery() {
+                    return str_list(vec![
+                        "TransportItemsMissing".into(),
+                        req_tid.to_string(),
+                        req_q.max(1).to_string(),
+                    ]);
+                }
+            }
+            if let Some(dsid) = m
+                .destination_station_id()
+                .filter(|&sid| session.station_id != Some(sid))
+            {
+                if let Some((req_tid, req_q)) = m.required_delivery() {
+                    return str_list(vec![
+                        "TransportItemsPresent".into(),
+                        req_tid.to_string(),
+                        dsid.to_string(),
+                        req_q.max(1).to_string(),
+                    ]);
+                }
+                let dest_sys = ctx
+                    .sde
+                    .stations
+                    .get(&dsid)
+                    .map_or(m.solar_system_id, |s| s.solar_system_id);
+                if dest_sys > 0 && session.solar_system_id != Some(dest_sys) {
+                    return str_list(vec!["TravelTo".into(), dest_sys.to_string()]);
+                }
+            }
+            encounter_or_complete()
+        }
+        eve_db::MissionKind::Trade
+        | eve_db::MissionKind::Mining
+        | eve_db::MissionKind::Heraldry
+        | eve_db::MissionKind::DataCenterTurnIn
+        | eve_db::MissionKind::ResearchTurnIn => {
+            if !has_delivery {
+                if let Some((req_tid, req_q)) = m.required_delivery() {
+                    let key = if m.kind == eve_db::MissionKind::Mining {
+                        "MissionFetchMine"
+                    } else {
+                        "MissionFetch"
+                    };
+                    return str_list(vec![
+                        key.into(),
+                        req_tid.to_string(),
+                        req_q.max(1).to_string(),
+                    ]);
+                }
+            }
+            encounter_or_complete()
+        }
+        eve_db::MissionKind::Encounter => encounter_or_complete(),
+    }
+}
+
 pub(crate) fn handle_mission_tracker_list(
     ctx: &ServerContext,
     session: &SessionState,
@@ -2545,6 +2642,24 @@ pub(crate) fn handle_mission_tracker_list(
     args: &[PyRep],
 ) -> Option<Result<PyRep, BridgeRpcError>> {
     let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+    if method == "GetMissionInfoItems" {
+        let Some(agent_id) = args.first().and_then(|a| a.as_i64()).filter(|&id| id > 0) else {
+            return Some(Ok(PyRep::List(Vec::new())));
+        };
+        let items = ctx.db.with_snapshot(|snap| {
+            let mut active: Vec<&eve_db::MissionInstance> = snap
+                .missions
+                .iter_by_character(char_id)
+                .filter(|m| m.state == eve_db::MissionState::Accepted && m.agent_id == agent_id)
+                .collect();
+            active.sort_by_key(|m| m.template_id);
+            active
+                .first()
+                .map(|m| mission_info_items_for_instance(ctx, session, snap, char_id, m))
+                .unwrap_or_default()
+        });
+        return Some(Ok(PyRep::List(items)));
+    }
     let filter_mid = args.first().and_then(|a| a.as_i64()).and_then(|v| u32::try_from(v).ok());
     let items = ctx.db.with_snapshot(|snap| {
         let mut list: Vec<PyRep> = snap
@@ -2552,15 +2667,8 @@ pub(crate) fn handle_mission_tracker_list(
             .iter_by_character(char_id)
             .filter(|m| m.state.is_active() && filter_mid.is_none_or(|f| f == m.template_id))
             .map(|m| {
-                let obj_completed = m.npcs_remaining() == 0
-                    && m.required_delivery().is_none_or(|(req_tid, req_q)| {
-                        snap.items
-                            .values()
-                            .filter(|it| it.owner_id == char_id && it.type_id == req_tid)
-                            .map(|it| it.quantity)
-                            .sum::<i32>()
-                            >= req_q
-                    });
+                let obj_completed =
+                    m.npcs_remaining() == 0 && character_has_required_delivery(snap, char_id, m);
                 PyRep::Dict(vec![
                     (
                         PyRep::String("missionID".into()),

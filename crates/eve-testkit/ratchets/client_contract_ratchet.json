@@ -389,6 +389,7 @@
     "marketProxy.GetSystemAsks",
     "marketProxy.PlacePlexSellOrder",
     "missionTrackerMgr.GetAllMissionObjectives",
+    "missionTrackerMgr.GetMissionInfoItems",
     "missionTrackerMgr.IsInActiveDungeonID",
     "monolithTaskTrackerMgr.HasEverWarped",
     "moonExtractions.GetExtractionAndEventIDFromStructureID",
