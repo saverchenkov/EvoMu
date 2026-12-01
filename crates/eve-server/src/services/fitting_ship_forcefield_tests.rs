@@ -560,3 +560,172 @@ fn bf_1180_get_ship_configuration_and_configure_ship_validation() {
         "InvalidArgument"
     );
 }
+
+#[tokio::test]
+async fn indexed_pos_forcefield_queries_isolate_system_and_fuel_bay() {
+    let ctx = test_ctx_with_custom(|sde| {
+        sde.types.insert(
+            993_001,
+            custom_inv_type(sde, 993_001, 365, 23, "Indexed Test Control Tower", &[(680, 20_000.0), (2, 100.0)]),
+        );
+    });
+
+    let sys_id = 30_000_142_u32;
+    let other_sys_id = 30_000_144_u32;
+    let owner_id = 90_000_001_i64;
+    let outsider_id = 90_000_002_i64;
+    let outsider_ship = 96_700_010_i64;
+    let empty_bay_tower = 96_700_100_i64;
+    let unfueled_tower = 96_700_101_i64;
+    let unfueled_entry = 96_700_102_i64;
+    let fueled_tower = 96_700_103_i64;
+    let fueled_entry = 96_700_104_i64;
+    let other_sys_tower = 96_700_105_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for idx in 0..400_i64 {
+            snap.items.insert(
+                96_750_000 + idx,
+                InventoryItemRecord {
+                    item_id: 96_750_000 + idx,
+                    type_id: 34,
+                    owner_id: outsider_id,
+                    location_id: if idx % 2 == 0 { sys_id as i64 } else { other_sys_id as i64 },
+                    flag: InventoryFlag::None,
+                    quantity: 10,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+
+        for (tid_id, loc, pos) in [
+            (empty_bay_tower, sys_id as i64, [0.0, 0.0, 0.0]),
+            (unfueled_tower, sys_id as i64, [200_000.0, 0.0, 0.0]),
+            (fueled_tower, sys_id as i64, [400_000.0, 0.0, 0.0]),
+            (other_sys_tower, other_sys_id as i64, [0.0, 0.0, 0.0]),
+        ] {
+            snap.items.insert(
+                tid_id,
+                InventoryItemRecord {
+                    item_id: tid_id,
+                    type_id: 993_001,
+                    owner_id,
+                    location_id: loc,
+                    flag: InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+            snap.item_positions.insert(tid_id, pos);
+            snap.starbase_settings.insert(
+                tid_id,
+                StarbaseDetailSettings {
+                    allow_corporation_members: false,
+                    ..Default::default()
+                },
+            );
+        }
+
+        snap.items.insert(
+            unfueled_entry,
+            InventoryItemRecord {
+                item_id: unfueled_entry,
+                type_id: 4051,
+                owner_id,
+                location_id: unfueled_tower,
+                flag: InventoryFlag::SpecializedFuelBay,
+                quantity: 0,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            fueled_entry,
+            InventoryItemRecord {
+                item_id: fueled_entry,
+                type_id: 4051,
+                owner_id,
+                location_id: fueled_tower,
+                flag: InventoryFlag::SpecializedFuelBay,
+                quantity: 25,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+
+    let empty_bp = eve_destiny::Ballpark::new(sys_id);
+    let now_unix = ctx.now_unix();
+    ctx.db.with_snapshot(|snap| {
+        assert!(pos_tower_has_fuel(snap, empty_bay_tower));
+        assert!(!pos_tower_has_fuel(snap, unfueled_tower));
+        assert!(pos_tower_has_fuel(snap, fueled_tower));
+
+        assert!(is_pos_forcefield_protected_in_snap(
+            snap,
+            &ctx.sde,
+            None,
+            sys_id,
+            outsider_ship,
+            DVec3::new(5_000.0, 0.0, 0.0),
+        ));
+        assert!(!is_pos_forcefield_protected_in_snap(
+            snap,
+            &ctx.sde,
+            None,
+            sys_id,
+            outsider_ship,
+            DVec3::new(205_000.0, 0.0, 0.0),
+        ));
+        assert!(is_pos_forcefield_protected_in_snap(
+            snap,
+            &ctx.sde,
+            None,
+            sys_id,
+            outsider_ship,
+            DVec3::new(405_000.0, 0.0, 0.0),
+        ));
+        assert!(is_pos_forcefield_blocked_in_snap(
+            snap,
+            &ctx.sde,
+            &empty_bp,
+            sys_id,
+            outsider_id,
+            outsider_ship,
+            &[DVec3::new(405_000.0, 0.0, 0.0)],
+            now_unix,
+        ));
+        assert!(!is_pos_forcefield_blocked_in_snap(
+            snap,
+            &ctx.sde,
+            &empty_bp,
+            sys_id,
+            outsider_id,
+            outsider_ship,
+            &[DVec3::new(205_000.0, 0.0, 0.0)],
+            now_unix,
+        ));
+        snap.items.assert_indexes_consistent();
+    });
+
+    assert!(is_pos_forcefield_protected(&ctx, sys_id, outsider_ship, DVec3::new(405_000.0, 0.0, 0.0)).await);
+    assert!(!is_pos_forcefield_protected(&ctx, sys_id, outsider_ship, DVec3::new(205_000.0, 0.0, 0.0)).await);
+    assert_eq!(
+        check_pos_forcefield_coverage(&ctx, sys_id, outsider_id, outsider_ship, &[DVec3::new(405_000.0, 0.0, 0.0)])
+            .await
+            .unwrap_err()
+            .code,
+        "ForcefieldAccessDenied"
+    );
+    assert!(
+        check_pos_forcefield_coverage(&ctx, sys_id, outsider_id, outsider_ship, &[DVec3::new(205_000.0, 0.0, 0.0)])
+            .await
+            .is_ok()
+    );
+}

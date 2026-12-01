@@ -556,6 +556,7 @@ async fn disconnect_hold_committed_warp_immobilizer_safe_logoff_and_unobserved_f
                 solar_system_id: sys_id,
                 started_unix: now,
                 detonate_at_unix: now + 120,
+                sim_remaining_secs: None,
             },
         );
     });

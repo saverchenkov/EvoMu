@@ -434,14 +434,11 @@ pub struct CombatRuntimeState {
     pub synced_ext_hash: u64,
     #[doc(hidden)]
     pub synced_baseline: Option<std::sync::Arc<eve_db::PersistedCombatCrimewatchState>>,
-    pub self_destruct_countdowns: HashMap<i64, SelfDestructCountdown>,
-    pub self_destruct_generations: HashMap<i64, u64>,
     pub npc_entities: HashMap<i64, ExtendedNpcEntity>,
     pub encounter_waves: HashMap<u32, EncounterWaveDirector>,
     pub behavior_debugging_active: std::collections::HashSet<i64>,
     pub destroyed_npc_cache: HashMap<i64, ExtendedNpcEntity>,
     pub npc_scrambled_ships: HashMap<u32, std::collections::HashSet<i64>>,
-    pub self_destruct_sim_remaining_secs: HashMap<i64, f64>,
     pub(crate) extended_npc_weapon_runtime: crate::combat::npc_ai_weapons_loot::SharedExtendedNpcWeaponRuntime,
 }
 
@@ -464,8 +461,15 @@ struct PersistedCombatExtendedPayload {
     #[allow(dead_code)]
     #[serde(default, skip_serializing)]
     container_lifetimes: HashMap<i64, ContainerLifetimeEntry>,
+    // Legacy self-destruct keys kept readable so pre-change databases decode cleanly, never written,
+    // and ignored on load: durable rows in `snap.sp6_lifecycle.self_destructs` already hold every
+    // countdown, `self_destruct_generations` restarts from 0 (safe because completion tokens exist
+    // only in memory and never survive a restart), and `sim_remaining_secs` is recomputed on step.
+    #[allow(dead_code)]
+    #[serde(default, skip_serializing)]
     self_destruct_countdowns: HashMap<i64, SelfDestructCountdown>,
-    #[serde(default)]
+    #[allow(dead_code)]
+    #[serde(default, skip_serializing)]
     self_destruct_generations: HashMap<i64, u64>,
     // Legacy compatibility only (`#1541` G3s-2b): sentry aggression moved to `SystemActorState`, is
     // never written to disk, and any entries found in an old database are dropped on load.
@@ -489,6 +493,8 @@ struct PersistedCombatExtendedPayload {
     #[serde(default, skip_serializing)]
     ci_sentry_deployed_systems: std::collections::HashSet<u32>,
     npc_scrambled_ships: HashMap<u32, std::collections::HashSet<i64>>,
+    #[allow(dead_code)]
+    #[serde(default, skip_serializing)]
     self_destruct_sim_remaining_secs: HashMap<i64, f64>,
 }
 
@@ -620,24 +626,6 @@ impl CombatRuntimeState {
         }
     }
 
-    /// Returns the monotonic self-destruct generation counter for `ship_id` (`0` if never set) (`#1174`).
-    pub fn self_destruct_generation(&self, ship_id: i64) -> u64 {
-        self.self_destruct_generations.get(&ship_id).copied().unwrap_or(0)
-    }
-
-    /// Increments and returns the monotonic self-destruct generation counter for `ship_id` (`#1174`).
-    pub fn bump_self_destruct_generation(&mut self, ship_id: i64) -> u64 {
-        let next = self
-            .self_destruct_generations
-            .get(&ship_id)
-            .copied()
-            .unwrap_or(0)
-            .wrapping_add(1)
-            .max(1);
-        self.self_destruct_generations.insert(ship_id, next);
-        next
-    }
-
     /// Core persisted crimewatch fields live directly on `WorldStateSnapshot`; no-op hook kept for incremental sync.
     pub fn sync_core_from_persisted(&mut self, _p: &eve_db::PersistedCombatCrimewatchState) {}
 
@@ -645,34 +633,26 @@ impl CombatRuntimeState {
         self.sync_core_from_persisted(p);
 
         if p.extended_runtime_json.is_empty() {
-            self.self_destruct_countdowns.clear();
-            self.self_destruct_generations.clear();
             self.npc_entities.clear();
             self.encounter_waves.clear();
             self.behavior_debugging_active.clear();
             self.destroyed_npc_cache.clear();
             self.npc_scrambled_ships.clear();
-            self.self_destruct_sim_remaining_secs.clear();
         } else if let Ok(ext) =
             serde_json::from_str::<PersistedCombatExtendedPayload>(&p.extended_runtime_json)
         {
-            self.self_destruct_countdowns = ext.self_destruct_countdowns;
-            self.self_destruct_generations = ext.self_destruct_generations;
-            // Legacy `ext.sentry_gun_aggression` entries from pre-G3s-2b databases are dropped on load.
+            // Legacy `ext.self_destruct_*` and `ext.sentry_gun_aggression` entries from pre-G3s
+            // databases decode cleanly and are dropped on load.
             self.npc_entities = ext.npc_entities;
             self.encounter_waves = ext.encounter_waves;
             self.behavior_debugging_active = ext.behavior_debugging_active;
             self.destroyed_npc_cache = ext.destroyed_npc_cache;
             self.npc_scrambled_ships = ext.npc_scrambled_ships;
-            self.self_destruct_sim_remaining_secs = ext.self_destruct_sim_remaining_secs;
         }
     }
 
     fn has_extended_runtime_state(&self) -> bool {
-        !self.self_destruct_countdowns.is_empty()
-            || !self.self_destruct_generations.is_empty()
-            || !self.self_destruct_sim_remaining_secs.is_empty()
-            || !self.npc_entities.is_empty()
+        !self.npc_entities.is_empty()
             || !self.encounter_waves.is_empty()
             || !self.behavior_debugging_active.is_empty()
             || !self.destroyed_npc_cache.is_empty()
@@ -697,14 +677,11 @@ impl CombatRuntimeState {
                 entropic_spools: legacy_spools,
                 in_flight_missiles: legacy_missiles,
                 active_breacher_dots: legacy_breachers,
-                self_destruct_countdowns: self.self_destruct_countdowns.clone(),
-                self_destruct_generations: self.self_destruct_generations.clone(),
                 npc_entities: self.npc_entities.clone(),
                 encounter_waves: self.encounter_waves.clone(),
                 behavior_debugging_active: self.behavior_debugging_active.clone(),
                 destroyed_npc_cache: self.destroyed_npc_cache.clone(),
                 npc_scrambled_ships: self.npc_scrambled_ships.clone(),
-                self_destruct_sim_remaining_secs: self.self_destruct_sim_remaining_secs.clone(),
                 ..Default::default()
             };
             serde_json::to_string(&payload).unwrap_or_default()
@@ -792,104 +769,22 @@ where
     out
 }
 
-fn merge_monotonic_u64_map_3way(
-    base: &HashMap<i64, u64>,
-    db: &HashMap<i64, u64>,
-    ram: &HashMap<i64, u64>,
-) -> HashMap<i64, u64> {
-    let mut out = HashMap::new();
-    for map in [base, db, ram] {
-        for (&k, &v) in map {
-            out.entry(k)
-                .and_modify(|cur: &mut u64| {
-                    if v > *cur {
-                        *cur = v;
-                    }
-                })
-                .or_insert(v);
-        }
-    }
-    out
-}
-
-fn merge_self_destruct_map_by_gen_3way<V: PartialEq + Clone>(
-    base_gen: &HashMap<i64, u64>,
-    db_gen: &HashMap<i64, u64>,
-    ram_gen: &HashMap<i64, u64>,
-    base: &HashMap<i64, V>,
-    db: &HashMap<i64, V>,
-    ram: &HashMap<i64, V>,
-) -> HashMap<i64, V> {
-    let mut out = merge_map_3way(base, db, ram);
-    let mut keys: std::collections::HashSet<i64> = db_gen.keys().copied().collect();
-    keys.extend(ram_gen.keys().copied());
-    keys.extend(base_gen.keys().copied());
-    for k in keys {
-        let dg = db_gen.get(&k).copied().unwrap_or(0);
-        let rg = ram_gen.get(&k).copied().unwrap_or(0);
-        if dg > rg {
-            match db.get(&k) {
-                Some(v) => {
-                    out.insert(k, v.clone());
-                }
-                None => {
-                    out.remove(&k);
-                }
-            }
-        } else if rg > dg {
-            match ram.get(&k) {
-                Some(v) => {
-                    out.insert(k, v.clone());
-                }
-                None => {
-                    out.remove(&k);
-                }
-            }
-        }
-    }
-    out
-}
-
 fn merge_extended_payload_3way(
     base: &PersistedCombatExtendedPayload,
     db: &PersistedCombatExtendedPayload,
     ram: &PersistedCombatExtendedPayload,
 ) -> PersistedCombatExtendedPayload {
-    let self_destruct_generations = merge_monotonic_u64_map_3way(
-        &base.self_destruct_generations,
-        &db.self_destruct_generations,
-        &ram.self_destruct_generations,
-    );
-    let self_destruct_countdowns = merge_self_destruct_map_by_gen_3way(
-        &base.self_destruct_generations,
-        &db.self_destruct_generations,
-        &ram.self_destruct_generations,
-        &base.self_destruct_countdowns,
-        &db.self_destruct_countdowns,
-        &ram.self_destruct_countdowns,
-    );
-    let self_destruct_sim_remaining_secs = merge_self_destruct_map_by_gen_3way(
-        &base.self_destruct_generations,
-        &db.self_destruct_generations,
-        &ram.self_destruct_generations,
-        &base.self_destruct_sim_remaining_secs,
-        &db.self_destruct_sim_remaining_secs,
-        &ram.self_destruct_sim_remaining_secs,
-    );
     let (entropic_spools, in_flight_missiles, active_breacher_dots) =
         db.legacy_weapon_effects_parts();
     PersistedCombatExtendedPayload {
         entropic_spools,
         in_flight_missiles,
         active_breacher_dots,
-        self_destruct_countdowns,
-        self_destruct_generations,
         npc_entities: merge_map_3way(&base.npc_entities, &db.npc_entities, &ram.npc_entities),
         encounter_waves: merge_map_3way(&base.encounter_waves, &db.encounter_waves, &ram.encounter_waves),
         behavior_debugging_active: merge_set_3way(&base.behavior_debugging_active, &db.behavior_debugging_active, &ram.behavior_debugging_active),
         destroyed_npc_cache: merge_map_3way(&base.destroyed_npc_cache, &db.destroyed_npc_cache, &ram.destroyed_npc_cache),
         npc_scrambled_ships: merge_map_3way(&base.npc_scrambled_ships, &db.npc_scrambled_ships, &ram.npc_scrambled_ships),
-        self_destruct_sim_remaining_secs,
         ..Default::default()
     }
 }
@@ -1206,6 +1101,34 @@ pub fn with_mut_combat_runtime_in_snap<R>(
     let out = f(&mut rt);
     rt.apply_runtime_fields_to_persisted(snap.combat_crimewatch_state.as_inner_mut());
     out
+}
+
+/// Returns the monotonic self-destruct generation counter for `ship_id` (`0` if never set) (`#1174`, `#1541`).
+pub fn self_destruct_generation_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    ship_id: i64,
+) -> u64 {
+    snap.sp6_lifecycle
+        .self_destruct_generations
+        .get(&ship_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Increments and returns the monotonic self-destruct generation counter for `ship_id` (`#1174`, `#1541`).
+pub fn bump_self_destruct_generation_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    ship_id: i64,
+) -> u64 {
+    let gens = &mut snap.sp6_lifecycle.as_inner_mut().self_destruct_generations;
+    let next = gens
+        .get(&ship_id)
+        .copied()
+        .unwrap_or(0)
+        .wrapping_add(1)
+        .max(1);
+    gens.insert(ship_id, next);
+    next
 }
 
 pub fn with_mut_combat_runtime<R>(

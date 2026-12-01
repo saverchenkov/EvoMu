@@ -78,6 +78,17 @@ pub fn can_enter_forcefield(ctx: &ServerContext, char_id: i64, ship_id: i64, tow
         .with_snapshot(|snap| can_enter_forcefield_in_snap_at(snap, char_id, ship_id, tower_id, now))
 }
 
+fn pos_tower_has_fuel(snap: &eve_db::WorldStateSnapshot, tower_id: i64) -> bool {
+    let mut has_any_bay_entry = false;
+    for f in snap.items.items_in_location(tower_id) {
+        has_any_bay_entry = true;
+        if f.quantity > 0 {
+            return true;
+        }
+    }
+    !has_any_bay_entry
+}
+
 pub fn is_pos_forcefield_protected_in_snap(
     snap: &eve_db::WorldStateSnapshot,
     sde: &eve_sde::SdeRegistry,
@@ -86,19 +97,15 @@ pub fn is_pos_forcefield_protected_in_snap(
     entity_id: i64,
     pos: DVec3,
 ) -> bool {
-    for item in snap.items.values() {
+    for item in snap.items.items_in_location(sys_id as i64) {
         if item.item_id != entity_id
-            && item.location_id == sys_id as i64
             && item.singleton
             && sde.types.get(&item.type_id).is_some_and(|t| t.group_id == 365)
             && snap.starbase_settings.contains_key(&item.item_id)
             && snap.module_online_states.get(&item.item_id) != Some(&false)
             && !item.dynamic_attributes.get(&2).is_some_and(|&v| v <= 0.0)
         {
-            let has_any_bay_entry = snap.items.values().any(|f| f.location_id == item.item_id);
-            let has_fuel = !has_any_bay_entry
-                || snap.items.values().any(|f| f.location_id == item.item_id && f.quantity > 0);
-            if !has_fuel {
+            if !pos_tower_has_fuel(snap, item.item_id) {
                 continue;
             }
             let rad = sde
@@ -153,19 +160,15 @@ pub async fn is_pos_forcefield_protected(
 ) -> bool {
     let candidates = ctx.db.with_snapshot(|snap| {
         let mut out: Vec<(i64, f64, Option<DVec3>)> = Vec::new();
-        for item in snap.items.values() {
+        for item in snap.items.items_in_location(sys_id as i64) {
             if item.item_id != entity_id
-                && item.location_id == sys_id as i64
                 && item.singleton
                 && ctx.sde.types.get(&item.type_id).is_some_and(|t| t.group_id == 365)
                 && snap.starbase_settings.contains_key(&item.item_id)
                 && snap.module_online_states.get(&item.item_id) != Some(&false)
                 && !item.dynamic_attributes.get(&2).is_some_and(|&v| v <= 0.0)
             {
-                let has_any_bay_entry = snap.items.values().any(|f| f.location_id == item.item_id);
-                let has_fuel = !has_any_bay_entry
-                    || snap.items.values().any(|f| f.location_id == item.item_id && f.quantity > 0);
-                if !has_fuel {
+                if !pos_tower_has_fuel(snap, item.item_id) {
                     continue;
                 }
                 let rad = ctx
@@ -232,18 +235,14 @@ pub fn is_pos_forcefield_blocked_in_snap(
     positions: &[DVec3],
     now_unix: u64,
 ) -> bool {
-    for item in snap.items.values() {
-        if item.location_id == sys_id as i64
-            && item.singleton
+    for item in snap.items.items_in_location(sys_id as i64) {
+        if item.singleton
             && sde.types.get(&item.type_id).is_some_and(|t| t.group_id == 365)
             && snap.starbase_settings.contains_key(&item.item_id)
             && snap.module_online_states.get(&item.item_id) != Some(&false)
             && !item.dynamic_attributes.get(&2).is_some_and(|&v| v <= 0.0)
         {
-            let has_any_bay_entry = snap.items.values().any(|f| f.location_id == item.item_id);
-            let has_fuel = !has_any_bay_entry
-                || snap.items.values().any(|f| f.location_id == item.item_id && f.quantity > 0);
-            if !has_fuel {
+            if !pos_tower_has_fuel(snap, item.item_id) {
                 continue;
             }
             let rad = sde
@@ -302,18 +301,14 @@ pub async fn check_pos_forcefield_coverage(
 ) -> Result<(), BridgeRpcError> {
     let towers = ctx.db.with_snapshot(|snap| {
         let mut list = Vec::new();
-        for item in snap.items.values() {
-            if item.location_id == sys_id as i64
-                && item.singleton
+        for item in snap.items.items_in_location(sys_id as i64) {
+            if item.singleton
                 && ctx.sde.types.get(&item.type_id).is_some_and(|t| t.group_id == 365)
                 && snap.starbase_settings.contains_key(&item.item_id)
                 && snap.module_online_states.get(&item.item_id) != Some(&false)
                 && !item.dynamic_attributes.get(&2).is_some_and(|&v| v <= 0.0)
             {
-                let has_any_bay_entry = snap.items.values().any(|f| f.location_id == item.item_id);
-                let has_fuel = !has_any_bay_entry
-                    || snap.items.values().any(|f| f.location_id == item.item_id && f.quantity > 0);
-                if !has_fuel {
+                if !pos_tower_has_fuel(snap, item.item_id) {
                     continue;
                 }
                 let rad = ctx

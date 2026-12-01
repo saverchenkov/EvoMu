@@ -4008,6 +4008,315 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
                 fb_rec = json.load(fh)
             self.assertEqual(fb_rec["script"], os.path.realpath(fb_main_script))
 
+    def test_proc01_subtracted_red_main_exemption_and_guards(self):
+        """PROC-01 rubric enforcement must NOT false-promote a `scope='pre_existing'` P1 citing
+        exclusively a mechanically subtracted known-red-main test, while still strictly FAILing
+        on `existing_test_regression`, `own_diff`, unscoped, P0, empty subtracted set, or any
+        non-subtracted test failure."""
+        import copy
+        import tempfile
+        import run_review
+        import review_lib as rl
+
+        sub_full = "combat_weapons_wrecks::gh1082_weapons_and_death::podded_capsule_removeballs_reaches_observers"
+        sub_tuple = (sub_full,)
+
+        # 1. Exact #1639 r3 P1-PRE-01 payload (includes Ballpark::push_remove_ball_ids & file paths).
+        p1_pre_subtracted = {
+            "id": "P1-PRE-01",
+            "severity": "P1",
+            "scope": "pre_existing",
+            "title": "Pre-existing failing/flaky test `podded_capsule_removeballs_reaches_observers` due to same-tick RemoveBalls deferral",
+            "evidence": (
+                "context/tests.txt:36 reports "
+                "`combat_weapons_wrecks::gh1082_weapons_and_death::podded_capsule_removeballs_reaches_observers ... FAILED` "
+                "at `crates/eve-server/tests/it/combat_weapons_wrecks.rs:2052`. "
+                "`Ballpark::push_remove_ball_ids` defers delivery. Untouched by `inventory_fitting.rs`."
+            ),
+            "fix": "Advance tick in `crates/eve-server/tests/it/combat_weapons_wrecks.rs:2022-2054`.",
+        }
+
+        def _so(*findings):
+            return {
+                "verdict": "PASS_WITH_ISSUES",
+                "summary": "pre-existing only",
+                "claims_assessment": [],
+                "blocking_findings": [copy.deepcopy(f) for f in findings],
+            }
+
+        # 1a. Exempted ONLY when subtracted_red_main_tests contains the cited test -> stays PASS_WITH_ISSUES.
+        v_ok, r_ok = run_review._enforce_verdict_rubric(
+            "PASS_WITH_ISSUES",
+            _so(p1_pre_subtracted),
+            changed_files=["crates/eve-server/src/services/inventory_fitting.rs"],
+            subtracted_red_main_tests=sub_tuple,
+        )
+        self.assertEqual(v_ok, "PASS_WITH_ISSUES", r_ok)
+        self.assertEqual(r_ok, [])
+
+        # 1b. Empty subtracted_red_main_tests -> STILL promoted to FAIL (PROC-01 preserved!).
+        v_empty, r_empty = run_review._enforce_verdict_rubric(
+            "PASS_WITH_ISSUES",
+            _so(p1_pre_subtracted),
+            changed_files=["crates/eve-server/src/services/inventory_fitting.rs"],
+            subtracted_red_main_tests=(),
+        )
+        self.assertEqual(v_empty, "FAIL", r_empty)
+
+        # 1c. scope='pre_existing' P1 citing an UN-subtracted test -> STILL promoted to FAIL.
+        p1_pre_other = {
+            "id": "P1-PRE-OTHER",
+            "severity": "P1",
+            "scope": "pre_existing",
+            "title": "Existing test `other_mod::test_unsubtracted` is now flaky",
+            "evidence": "context/tests.txt reports `other_mod::test_unsubtracted ... FAILED`",
+            "fix": "Stabilize test",
+        }
+        v_other, r_other = run_review._enforce_verdict_rubric(
+            "PASS_WITH_ISSUES",
+            _so(p1_pre_other),
+            changed_files=["crates/eve-server/src/services/inventory_fitting.rs"],
+            subtracted_red_main_tests=sub_tuple,
+        )
+        self.assertEqual(v_other, "FAIL", r_other)
+
+        # 1d. Mixed finding citing BOTH subtracted test AND a non-subtracted failure -> STILL promoted to FAIL.
+        mixed_variants = [
+            dict(p1_pre_subtracted, evidence=p1_pre_subtracted["evidence"] + " Also `services::foo::test_new_break ... FAILED`."),
+            dict(p1_pre_subtracted, title="Pre-existing failing tests `podded_capsule_removeballs_reaches_observers` and `test_other_regression`"),
+            dict(p1_pre_subtracted, fix="Also fix why `other_flaky_fn` is flaky in tests."),
+        ]
+        for idx, mf in enumerate(mixed_variants):
+            vm, rm = run_review._enforce_verdict_rubric(
+                "PASS_WITH_ISSUES",
+                _so(mf),
+                changed_files=["crates/eve-server/src/services/inventory_fitting.rs"],
+                subtracted_red_main_tests=sub_tuple,
+            )
+            self.assertEqual(vm, "FAIL", f"mixed variant {idx} must promote to FAIL: {rm}")
+
+        # 1e. scope='existing_test_regression' citing subtracted test -> MUST STILL FAIL (never bypassed!).
+        v_etr, r_etr = run_review._enforce_verdict_rubric(
+            "PASS_WITH_ISSUES",
+            _so(dict(p1_pre_subtracted, scope="existing_test_regression")),
+            changed_files=["crates/eve-server/src/services/inventory_fitting.rs"],
+            subtracted_red_main_tests=sub_tuple,
+        )
+        self.assertEqual(v_etr, "FAIL", r_etr)
+
+        # 1f. scope='own_diff' P1 -> MUST STILL FAIL.
+        v_own, r_own = run_review._enforce_verdict_rubric(
+            "PASS_WITH_ISSUES",
+            _so(dict(p1_pre_subtracted, scope="own_diff")),
+            changed_files=["crates/eve-server/src/services/inventory_fitting.rs"],
+            subtracted_red_main_tests=sub_tuple,
+        )
+        self.assertEqual(v_own, "FAIL", r_own)
+
+        # 1g. Unscoped P1 or P0 citing subtracted test -> MUST STILL FAIL.
+        v_unscoped, _ = run_review._enforce_verdict_rubric(
+            "PASS_WITH_ISSUES",
+            _so(dict(p1_pre_subtracted, scope="")),
+            changed_files=["crates/eve-server/src/services/inventory_fitting.rs"],
+            subtracted_red_main_tests=sub_tuple,
+        )
+        self.assertEqual(v_unscoped, "FAIL")
+        v_p0, _ = run_review._enforce_verdict_rubric(
+            "PASS_WITH_ISSUES",
+            _so(dict(p1_pre_subtracted, severity="P0")),
+            changed_files=["crates/eve-server/src/services/inventory_fitting.rs"],
+            subtracted_red_main_tests=sub_tuple,
+        )
+        self.assertEqual(v_p0, "FAIL")
+
+        # 2. _extract_subtracted_red_main_tests strictness
+        self.assertEqual(
+            run_review._extract_subtracted_red_main_tests({
+                "red_main_subtracted": True,
+                "preexisting_red_main_tests": [sub_full],
+                "new_failures": [],
+            }),
+            sub_tuple,
+        )
+        self.assertEqual(
+            run_review._extract_subtracted_red_main_tests(json.dumps({
+                "red_main_subtracted": True,
+                "preexisting_red_main_tests": [sub_full],
+                "new_failures": [],
+            })),
+            sub_tuple,
+        )
+        self.assertEqual(
+            run_review._extract_subtracted_red_main_tests({
+                "red_main_subtracted": True,
+                "preexisting_red_main_tests": [sub_full],
+                "new_failures": ["other::test_new"],
+            }),
+            (),
+        )
+        self.assertEqual(
+            run_review._extract_subtracted_red_main_tests({
+                "red_main_subtracted": False,
+                "preexisting_red_main_tests": [sub_full],
+                "new_failures": [],
+            }),
+            (),
+        )
+
+        # 3. End-to-end run_review.main() with --external-test-report + known-red-main subtraction (#1668)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.realpath(os.path.join(tmp, "repo"))
+            os.makedirs(repo)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+            with open(os.path.join(repo, "lib.rs"), "w", encoding="utf-8") as fh:
+                fh.write("pub fn f() -> i32 { 1 }\n")
+            subprocess.run(["git", "add", "lib.rs"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+            base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            subprocess.run(["git", "update-ref", "refs/remotes/origin/main", base_sha], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "checkout", "-b", "feat/test-proc01"], cwd=repo, check=True, capture_output=True)
+            with open(os.path.join(repo, "lib.rs"), "w", encoding="utf-8") as fh:
+                fh.write("pub fn f() -> i32 { 2 }\n")
+            subprocess.run(["git", "add", "lib.rs"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat: update f"], cwd=repo, check=True, capture_output=True)
+            head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+            red_path = os.path.join(tmp, "hourly_test_suite_state.json")
+            with open(red_path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "status": "FAIL",
+                    "main_sha": base_sha,
+                    "p0_issue": {"number": 1668},
+                    "failed_tests": [sub_full],
+                }, fh)
+
+            def _write_ext_report(fname, failed_names):
+                out_lines = ["running %d tests" % (10 + len(failed_names))]
+                for nm in failed_names:
+                    out_lines.append("test %s ... FAILED" % nm)
+                out_lines.append("test result: FAILED. 10 passed; %d failed; 0 ignored; 0 measured; 0 filtered out" % len(failed_names))
+                raw_text = "\n".join(out_lines) + "\n"
+                meta = {
+                    "exit": 101 if failed_names else 0,
+                    "santa_blocks": 0,
+                    "passed": 10,
+                    "failed": len(failed_names),
+                    "killed": False,
+                    "scoped": True,
+                    "compile_error": False,
+                    "infra_error": False,
+                    "non_test_failure": False,
+                }
+                doc = {
+                    "host": "Linux build host",
+                    "branch": "feat/test-proc01",
+                    "expected_sha": head_sha,
+                    "verified_sha": head_sha,
+                    "base_sha": base_sha,
+                    "infra_error": False,
+                    "stage2": {"no_default_features_rc": 0, "workspace_tests_check_rc": 0},
+                    "affected_tests": [raw_text, meta],
+                }
+                p = os.path.join(tmp, fname)
+                with open(p, "w", encoding="utf-8") as fh:
+                    json.dump(doc, fh)
+                return p
+
+            def _run_e2e(report_path, reviewer_findings):
+                captured_prompt = {}
+                old_cwd = os.getcwd()
+                try:
+                    os.chdir(repo)
+
+                    def _fake_launch(cmd, *_a, **_kw):
+                        # cmd[2] is the prompt string passed to `agy -p <prompt>`
+                        captured_prompt["text"] = cmd[2]
+                        so_ret = {
+                            "verdict": "PASS_WITH_ISSUES",
+                            "summary": "pre-existing finding only",
+                            "blocking_findings": copy.deepcopy(reviewer_findings),
+                            "claims_assessment": [],
+                            "open_findings_status": [],
+                            "report_markdown": "## Report\n",
+                        }
+                        return "PASS_WITH_ISSUES", so_ret, "conv-proc01", "gemini-pro-next"
+
+                    with mock.patch.object(sys, "argv", [
+                            "run_review.py", "--in-place", "--no-auto-audit",
+                            "--base", base_sha, "--external-test-report", report_path,
+                         ]), \
+                         mock.patch.dict(os.environ, {
+                             "EVOMU_REVIEW_NO_CARRY": "1",
+                             "EVOMU_HOURLY_CI_STATE_PATH": red_path,
+                         }), \
+                         mock.patch.object(run_review, "run_parity", return_value=({"percent_closed": 99.0, "closed_rows": 10, "total_rows": 10, "complete": False}, "# Parity\n")), \
+                         mock.patch.object(run_review, "launch_reviewer", side_effect=_fake_launch), \
+                         mock.patch.object(run_review, "run_compile_precheck", side_effect=AssertionError("no local cargo")), \
+                         mock.patch.object(run_review, "TestRun", side_effect=AssertionError("no local TestRun")), \
+                         mock.patch.object(rl, "archive_review"):
+                        rc = run_review.main()
+                finally:
+                    os.chdir(old_cwd)
+                st = rl.load_state(repo)["reviews"][-1]
+                return rc, st, captured_prompt.get("text", "")
+
+            # 3a. Sole failure is subtracted #1668 + pre_existing P1 citing #1668 -> PASS_WITH_ISSUES (exit 1) & prompt notice!
+            rep_sub = _write_ext_report("ext_sub.json", [sub_full])
+            rc_a, st_a, prompt_a = _run_e2e(rep_sub, [p1_pre_subtracted])
+            self.assertEqual(rc_a, run_review.EXIT["PASS_WITH_ISSUES"], st_a)
+            self.assertEqual(st_a["verdict"], "PASS_WITH_ISSUES")
+            self.assertIn("KNOWN-RED-MAIN SUBTRACTION ACTIVE (#1668)", prompt_a)
+            tsum_a = json.loads(st_a["test_summary"])
+            self.assertTrue(tsum_a.get("red_main_subtracted"))
+            self.assertEqual(tsum_a.get("new_failures"), [])
+
+            # 3b. Sole failure is subtracted #1668, but reviewer cites UN-subtracted test -> FAIL (exit 2)!
+            rc_b, st_b, _ = _run_e2e(rep_sub, [p1_pre_other])
+            self.assertEqual(rc_b, run_review.EXIT["FAIL"], st_b)
+            self.assertEqual(st_b["verdict"], "FAIL")
+
+            # 3c. Sole failure is subtracted #1668, but reviewer marks existing_test_regression -> FAIL (exit 2)!
+            rc_c, st_c, _ = _run_e2e(rep_sub, [dict(p1_pre_subtracted, scope="existing_test_regression")])
+            self.assertEqual(rc_c, run_review.EXIT["FAIL"], st_c)
+            self.assertEqual(st_c["verdict"], "FAIL")
+
+            # 3d. External report has an extra non-red-main failure -> FAIL (exit 2) and NO subtraction prompt notice!
+            rep_new = _write_ext_report("ext_new.json", [sub_full, "services::foo::test_brand_new_failure"])
+            rc_d, st_d, prompt_d = _run_e2e(rep_new, [p1_pre_subtracted])
+            self.assertEqual(rc_d, run_review.EXIT["FAIL"], st_d)
+            self.assertEqual(st_d["verdict"], "FAIL")
+            self.assertNotIn("KNOWN-RED-MAIN SUBTRACTION ACTIVE", prompt_d)
+
+            # 4. code_review_verdict respects mechanically subtracted red-main record on a test-downgraded FAIL
+            #    while rejecting records without red_main_subtracted=True.
+            rdir_sub = os.path.join(tmp, "rev_sub")
+            os.makedirs(rdir_sub)
+            with open(os.path.join(rdir_sub, "result.json"), "w", encoding="utf-8") as fh:
+                json.dump({
+                    "meta": {"test_summary": json.dumps({
+                        "red_main_subtracted": True,
+                        "preexisting_red_main_tests": [sub_full],
+                        "new_failures": [],
+                    })},
+                    "structured": _so(p1_pre_subtracted),
+                }, fh)
+            self.assertEqual(
+                run_review.code_review_verdict({"verdict": "FAIL", "report": os.path.join(rdir_sub, "report.md")}),
+                "PASS_WITH_ISSUES",
+            )
+            rdir_nosub = os.path.join(tmp, "rev_nosub")
+            os.makedirs(rdir_nosub)
+            with open(os.path.join(rdir_nosub, "result.json"), "w", encoding="utf-8") as fh:
+                json.dump({
+                    "meta": {"test_summary": json.dumps({"red_main_subtracted": False})},
+                    "structured": _so(p1_pre_subtracted),
+                }, fh)
+            self.assertIsNone(
+                run_review.code_review_verdict({"verdict": "FAIL", "report": os.path.join(rdir_nosub, "report.md")})
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

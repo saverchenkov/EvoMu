@@ -228,16 +228,21 @@ pub fn collapse_abyssal_pocket_and_pod_pilot_at(
                             snap.items.remove(&cid);
                             snap.item_positions.remove(&cid);
                         }
-                        snap.items.retain(|_, item| !caches.contains(&item.location_id));
+                        let mut cache_child_ids: Vec<ItemId> = Vec::new();
+                        for &cid in caches {
+                            cache_child_ids.extend(snap.items.ids_in_location(cid));
+                        }
+                        for child_id in cache_child_ids {
+                            snap.remove_system_cleanup_item(child_id);
+                        }
                     }
                 }
 
                 let mut extra_balls: Vec<ItemId> = snap
                     .items
-                    .values()
+                    .items_in_location(eff_pocket_sys as i64)
                     .filter(|i| {
                         i.owner_id == pilot_cid
-                            && i.location_id == eff_pocket_sys as i64
                             && (i.type_id == 670 || i.item_id == ship_id)
                             && i.item_id != pilot_sid
                     })
@@ -277,7 +282,10 @@ pub fn collapse_abyssal_pocket_and_pod_pilot_at(
                 snap.items.remove(&pilot_sid);
                 snap.module_online_states.remove(&pilot_sid);
                 snap.sp6_lifecycle.ship_combat_hp.remove(&pilot_sid);
-                snap.items.retain(|_, item| item.location_id != pilot_sid);
+                let ship_child_ids: Vec<ItemId> = snap.items.ids_in_location(pilot_sid).collect();
+                for child_id in ship_child_ids {
+                    snap.remove_system_cleanup_item(child_id);
+                }
                 let cleared_lock = snap.zarzakh_gate_locks.remove(&pilot_cid).map(|(gid, _)| gid);
 
                 if ship_type_id != 670 {
@@ -441,8 +449,11 @@ pub fn evacuate_abyssal_pockets_for_downtime(ctx: &ServerContext) -> i64 {
                 snap.item_positions.remove(&cache_id);
                 snap.items.remove(&subnode_id);
                 snap.item_positions.remove(&subnode_id);
-                snap.items
-                    .retain(|_, item| item.location_id != cache_id && item.location_id != subnode_id);
+                let mut wrap_child_ids: Vec<ItemId> = snap.items.ids_in_location(cache_id).collect();
+                wrap_child_ids.extend(snap.items.ids_in_location(subnode_id));
+                for child_id in wrap_child_ids {
+                    snap.remove_system_cleanup_item(child_id);
+                }
             });
         }
     }
@@ -521,13 +532,12 @@ pub fn evacuate_abyssal_pockets_for_downtime(ctx: &ServerContext) -> i64 {
         let (ship_type, extra_drone_balls) = ctx.db.with_mut_snapshot(|snap| {
             let owned_pocket_drones: Vec<ItemId> = snap
                 .items
-                .iter()
-                .filter_map(|(&iid, item)| {
-                    (item.location_id == *abyss_sys as i64
-                        && item.owner_id == *cid
-                        && ctx.sde.types.get(&item.type_id).is_some_and(|t| t.category_id == 18))
-                    .then_some(iid)
+                .items_in_location(*abyss_sys as i64)
+                .filter(|item| {
+                    item.owner_id == *cid
+                        && ctx.sde.types.get(&item.type_id).is_some_and(|t| t.category_id == 18)
                 })
+                .map(|item| item.item_id)
                 .collect();
             for did in &destroyed_drones {
                 snap.combat_crimewatch_state.record_destroyed_item_id(*did);
@@ -625,12 +635,9 @@ pub fn evacuate_abyssal_pockets_for_downtime(ctx: &ServerContext) -> i64 {
         ctx.db.with_mut_snapshot(|snap| {
             let item_drone_ids: Vec<ItemId> = snap
                 .items
-                .iter()
-                .filter_map(|(&iid, item)| {
-                    (item.location_id == abyss_sys as i64
-                        && ctx.sde.types.get(&item.type_id).is_some_and(|t| t.category_id == 18))
-                    .then_some(iid)
-                })
+                .items_in_location(abyss_sys as i64)
+                .filter(|item| ctx.sde.types.get(&item.type_id).is_some_and(|t| t.category_id == 18))
+                .map(|item| item.item_id)
                 .collect();
             for iid in item_drone_ids {
                 if !orphaned_drone_ids.contains(&iid) {

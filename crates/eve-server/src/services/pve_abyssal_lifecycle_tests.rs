@@ -466,3 +466,99 @@ async fn evacuation_paths_wake_cold_origin_with_cluster_tick_scheduled_work() {
         .unwrap()
         .is_some());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abyssal_downtime_evacuation_cleans_indexed_cache_children_and_drones() {
+    let ctx = build_ctx();
+    let origin_sys: SolarSystemId = 30_000_142;
+    let abyss_sys: SolarSystemId = 32_000_543;
+    let char_id: i64 = 90_543_001;
+    let ship_id: i64 = 1_543_001;
+    let pocket_id: i64 = 7_543;
+    let cache_id: i64 = 1_896_000_000 + pocket_id * 10 + 1;
+    let subnode_id: i64 = cache_id + 500_000;
+    let cache_loot_id: i64 = 1_543_010;
+    let subnode_loot_id: i64 = 1_543_011;
+    let pocket_drone_id: i64 = 1_543_012;
+    let unrelated_kspace_id: i64 = 1_543_999;
+
+    let drone_tid = ctx
+        .sde
+        .types
+        .values()
+        .find(|t| t.category_id == 18)
+        .map(|t| t.type_id)
+        .unwrap_or(2454);
+
+    seed_pilot_and_ship(&ctx, char_id, ship_id, abyss_sys);
+    ctx.db.with_mut_snapshot(|snap| {
+        for (iid, tid, owner, loc) in [
+            (cache_id, 47958_u32, 1_000_125_i64, i64::from(abyss_sys)),
+            (subnode_id, 47959, 1_000_125, i64::from(abyss_sys)),
+            (cache_loot_id, 34, 1_000_125, cache_id),
+            (subnode_loot_id, 34, 1_000_125, subnode_id),
+            (pocket_drone_id, drone_tid, char_id, i64::from(abyss_sys)),
+            (unrelated_kspace_id, 34, char_id, i64::from(origin_sys)),
+        ] {
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: tid,
+                    owner_id: owner,
+                    location_id: loc,
+                    flag: InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let now = ctx.now_unix();
+    with_abyssal_state(&ctx, |st| {
+        st.pockets.insert(
+            char_id,
+            AbyssalPocketSession {
+                pocket_id,
+                character_id: char_id,
+                ship_id,
+                origin_solar_system_id: origin_sys,
+                abyssal_solar_system_id: abyss_sys,
+                origin_position: [10_000.0, 0.0, 0.0],
+                grid_offset: [0.0; 3],
+                filament_type_id: 56131,
+                tier: 1,
+                weather: AbyssalWeatherKind::Electrical,
+                weather_penalty_pct: 30.0,
+                weather_bonus_pct: 50.0,
+                npc_difficulty_mult: 1.0,
+                current_room: 1,
+                rooms: [
+                    sample_room(1, vec![]),
+                    sample_room(2, vec![]),
+                    sample_room(3, vec![]),
+                ],
+                started_at_sec: now,
+                collapse_at_sec: now + 1_200,
+                completed: false,
+                collapsed_destroyed: false,
+                trace_ball_id: 0,
+                fleet_ship_ids: vec![ship_id],
+                ship_room: HashMap::from([(ship_id, 1)]),
+                max_ships: 1,
+            },
+        );
+    });
+
+    assert_eq!(evacuate_abyssal_pockets_for_downtime(&ctx), 1);
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&cache_id));
+        assert!(!snap.items.contains_key(&subnode_id));
+        assert!(!snap.items.contains_key(&cache_loot_id));
+        assert!(!snap.items.contains_key(&subnode_loot_id));
+        assert!(!snap.items.contains_key(&pocket_drone_id));
+        assert!(snap.items.contains_key(&unrelated_kspace_id));
+    });
+}

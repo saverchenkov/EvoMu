@@ -167,26 +167,38 @@ pub fn booster_penalty_attribute_ids(sde: &SdeRegistry) -> HashSet<u16> {
         .unwrap_or_default()
 }
 
+fn is_expired_booster(item: &InventoryItemRecord, now_unix: u64) -> bool {
+    item.flag == InventoryFlag::Booster
+        && item.location_id == item.owner_id
+        && item
+            .dynamic_attributes
+            .get(&DYN_ATTR_BOOSTER_EXPIRY_UNIX)
+            .is_some_and(|&exp| exp > 0.0 && now_unix >= (exp as u64))
+}
+
 /// Purges expired `InventoryFlag::Booster` items from `snap.items`, returning `(ship_ids, removed_records)`.
 pub fn purge_expired_boosters_in_snapshot_with_items(
     snap: &mut WorldStateSnapshot,
     char_filter: Option<i64>,
     now_unix: u64,
 ) -> (Vec<i64>, Vec<(i64, InventoryItemRecord)>) {
-    let expired_records: Vec<(i64, i64, InventoryItemRecord)> = snap
-        .items
-        .values()
-        .filter(|item| {
-            item.flag == InventoryFlag::Booster
-                && item.location_id == item.owner_id
-                && char_filter.is_none_or(|cid| item.owner_id == cid)
-                && item
-                    .dynamic_attributes
-                    .get(&DYN_ATTR_BOOSTER_EXPIRY_UNIX)
-                    .is_some_and(|&exp| exp > 0.0 && now_unix >= (exp as u64))
-        })
-        .map(|item| (item.item_id, item.owner_id, item.clone()))
-        .collect();
+    let expired_records: Vec<(i64, i64, InventoryItemRecord)> = match char_filter {
+        Some(cid) => snap
+            .items
+            .ids_in_location_with_flag(cid, InventoryFlag::Booster)
+            .filter_map(|id| {
+                let item = snap.items.get(&id)?;
+                (item.owner_id == cid && is_expired_booster(item, now_unix))
+                    .then(|| (id, item.owner_id, item.clone()))
+            })
+            .collect(),
+        None => snap
+            .items
+            .values()
+            .filter(|item| is_expired_booster(item, now_unix))
+            .map(|item| (item.item_id, item.owner_id, item.clone()))
+            .collect(),
+    };
     let mut ships = Vec::new();
     let mut removed = Vec::with_capacity(expired_records.len());
     for (item_id, owner_id, rec) in expired_records {
@@ -229,8 +241,7 @@ pub fn purge_expired_boosters_all(ctx: &ServerContext, now_unix: u64) {
             .map(|sid| {
                 let cid = snap
                     .characters
-                    .values()
-                    .find(|c| c.active_ship_id == sid)
+                    .character_by_active_ship(sid)
                     .map(|c| c.character_id)
                     .or_else(|| snap.items.get(&sid).map(|i| i.owner_id))
                     .unwrap_or(0);
@@ -252,11 +263,9 @@ pub fn active_combat_boosters_for_char(
     db.with_snapshot(|snap| {
         let mut items: Vec<&InventoryItemRecord> = snap
             .items
-            .values()
+            .items_in_location_with_flag(char_id, InventoryFlag::Booster)
             .filter(|item| {
                 item.owner_id == char_id
-                    && item.location_id == char_id
-                    && item.flag == InventoryFlag::Booster
                     && !item
                         .dynamic_attributes
                         .get(&DYN_ATTR_BOOSTER_EXPIRY_UNIX)
@@ -301,11 +310,9 @@ pub fn sync_clone_jump_implants_and_boosters(
     // Remove active boosters on `char_id` unless SDE attribute `1916` (`followsJumpClones`) >= 1.0.
     let booster_ids_to_remove: Vec<i64> = snap
         .items
-        .values()
+        .items_in_location_with_flag(char_id, InventoryFlag::Booster)
         .filter(|item| {
             item.owner_id == char_id
-                && item.location_id == char_id
-                && item.flag == InventoryFlag::Booster
                 && sde
                     .types
                     .get(&item.type_id)
@@ -322,12 +329,8 @@ pub fn sync_clone_jump_implants_and_boosters(
     // Rebuild `InventoryFlag::Implant` items on `char_id` to match `snap.active_implants[&char_id]`.
     let old_implant_ids: Vec<i64> = snap
         .items
-        .values()
-        .filter(|item| {
-            item.owner_id == char_id
-                && item.location_id == char_id
-                && item.flag == InventoryFlag::Implant
-        })
+        .items_in_location_with_flag(char_id, InventoryFlag::Implant)
+        .filter(|item| item.owner_id == char_id)
         .map(|item| item.item_id)
         .collect();
     for iid in old_implant_ids {
@@ -420,12 +423,10 @@ pub fn inject_implant(
             .active_implants
             .get(&char_id)
             .is_some_and(|list| list.iter().any(|&tid| implant_slot(&ctx.sde, tid) == Some(slot)));
-        let slot_taken_in_items = snap.items.values().any(|i| {
-            i.owner_id == char_id
-                && i.location_id == char_id
-                && i.flag == InventoryFlag::Implant
-                && implant_slot(&ctx.sde, i.type_id) == Some(slot)
-        });
+        let slot_taken_in_items = snap
+            .items
+            .items_in_location_with_flag(char_id, InventoryFlag::Implant)
+            .any(|i| i.owner_id == char_id && implant_slot(&ctx.sde, i.type_id) == Some(slot));
         if slot_taken_in_active || slot_taken_in_items {
             return Err(BridgeRpcError {
                 code: "ImplantSlotOccupied".into(),
@@ -531,13 +532,8 @@ pub fn destroy_implant(
             })?;
             let matching_rec = snap
                 .items
-                .values()
-                .find(|it| {
-                    it.owner_id == char_id
-                        && it.location_id == char_id
-                        && it.flag == InventoryFlag::Implant
-                        && it.type_id == tid
-                })
+                .items_in_location_with_flag(char_id, InventoryFlag::Implant)
+                .find(|it| it.owner_id == char_id && it.type_id == tid)
                 .cloned();
             let has_in_active = snap
                 .active_implants
@@ -581,11 +577,11 @@ pub fn get_implants(
     let (_, char_id) = ServerContext::require_character(session)?;
     let entries = ctx.db.with_snapshot(|snap| {
         let mut by_slot: HashMap<i64, (i64, TypeId)> = HashMap::new();
-        for item in snap.items.values() {
-            if item.owner_id == char_id
-                && item.location_id == char_id
-                && item.flag == InventoryFlag::Implant
-            {
+        for item in snap
+            .items
+            .items_in_location_with_flag(char_id, InventoryFlag::Implant)
+        {
+            if item.owner_id == char_id {
                 if let Some(slot) = implant_slot(&ctx.sde, item.type_id) {
                     by_slot.insert(slot, (item.item_id, item.type_id));
                 }
@@ -701,12 +697,10 @@ pub fn use_booster(
             }
             ctx.check_type_skill_prerequisites_in_snapshot(snap, char_id, item.type_id)?;
 
-            let slot_occupied = snap.items.values().any(|i| {
-                i.owner_id == char_id
-                    && i.location_id == char_id
-                    && i.flag == InventoryFlag::Booster
-                    && booster_slot(&ctx.sde, i.type_id) == Some(slot)
-            });
+            let slot_occupied = snap
+                .items
+                .items_in_location_with_flag(char_id, InventoryFlag::Booster)
+                .any(|i| i.owner_id == char_id && booster_slot(&ctx.sde, i.type_id) == Some(slot));
             if slot_occupied {
                 return Err(BridgeRpcError {
                     code: "BoosterSlotOccupied".into(),
@@ -867,12 +861,8 @@ pub fn get_boosters(
     let entries = ctx.db.with_snapshot(|snap| {
         let mut items: Vec<&InventoryItemRecord> = snap
             .items
-            .values()
-            .filter(|i| {
-                i.owner_id == char_id
-                    && i.location_id == char_id
-                    && i.flag == InventoryFlag::Booster
-            })
+            .items_in_location_with_flag(char_id, InventoryFlag::Booster)
+            .filter(|i| i.owner_id == char_id)
             .collect();
         items.sort_by_key(|i| i.item_id);
         items
@@ -1016,22 +1006,28 @@ pub fn inject_skillpoints(
                 eve_db::ItemClassPolicy::StackableCommodity,
             )
         };
-        let injector_info = snap
-            .items
-            .values()
-            .filter(|i| {
-                let matches_req = requested_item_id.map(|req| req == i.item_id).unwrap_or(true);
-                matches_req
-                    && (i.type_id == TYPE_LARGE_SKILL_INJECTOR
-                        || i.type_id == TYPE_SMALL_SKILL_INJECTOR
-                        || is_daily_alpha_injector(i.type_id)
-                        || is_non_diminishing_injector(&ctx.sde, i.type_id))
-                    && i.quantity >= 1
-                    && snap.is_item_consumable_by(i, char_id, current_dock, current_ship)
-                    && snap.validate_item_for_consumption(i, &inj_opts).is_ok()
-            })
-            .min_by_key(|i| i.item_id)
-            .map(|i| (i.item_id, i.type_id));
+        let is_eligible_injector = |i: &&InventoryItemRecord| {
+            (i.type_id == TYPE_LARGE_SKILL_INJECTOR
+                || i.type_id == TYPE_SMALL_SKILL_INJECTOR
+                || is_daily_alpha_injector(i.type_id)
+                || is_non_diminishing_injector(&ctx.sde, i.type_id))
+                && i.quantity >= 1
+                && snap.is_item_consumable_by(i, char_id, current_dock, current_ship)
+                && snap.validate_item_for_consumption(i, &inj_opts).is_ok()
+        };
+        let injector_info = match requested_item_id {
+            Some(req) => snap
+                .items
+                .get(&req)
+                .filter(is_eligible_injector)
+                .map(|i| (i.item_id, i.type_id)),
+            None => snap
+                .items
+                .items_owned_by(char_id)
+                .filter(is_eligible_injector)
+                .min_by_key(|i| i.item_id)
+                .map(|i| (i.item_id, i.type_id)),
+        };
 
         let Some((item_id, type_id)) = injector_info else {
             return Err(BridgeRpcError {
@@ -1087,7 +1083,7 @@ pub fn inject_skillpoints(
 
         let rem_non_dim: i64 = if non_dim_yield.is_some() {
             snap.items
-                .values()
+                .items_owned_by(char_id)
                 .filter(|it| {
                     is_non_diminishing_injector(&ctx.sde, it.type_id)
                         && it.quantity > 0
@@ -1187,7 +1183,7 @@ pub fn handle_skill_notifications_and_injections(
             let current_ship = session.ship_id;
             let counts = ctx.db.with_snapshot(|snap| {
                 let mut type_counts: std::collections::BTreeMap<u32, i64> = std::collections::BTreeMap::new();
-                for item in snap.items.values() {
+                for item in snap.items.items_owned_by(char_id) {
                     if is_non_diminishing_injector(&ctx.sde, item.type_id)
                         && item.quantity > 0
                         && snap.is_item_consumable_by(item, char_id, current_dock, current_ship)
