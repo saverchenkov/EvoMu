@@ -6432,7 +6432,7 @@ def _collect_cached_industry_state(sm, sess_dict, has_world_session, skills_stat
                             continue
                         seen_jids.add(jid)
                     inst_id = _coerce_optional_int(_extract_structure_field(jrec, "installerID", "installer_id"))
-                    if char_id is not None and inst_id is not None and inst_id != char_id:
+                    if char_id is None or inst_id != char_id:
                         continue
                     st_raw = _extract_structure_field(jrec, "status", "statusID")
                     is_active_job = False
@@ -6490,6 +6490,12 @@ def _normalize_contract_record(raw_rec, fallback_cid=None):
     e_st = _coerce_optional_int(_extract_structure_field(raw_rec, "endStationID", "end_station_id", "destinationID"))
     if e_st is not None and e_st > 0:
         out["end_station_id"] = e_st
+    acc_id = _coerce_optional_int(_extract_structure_field(raw_rec, "acceptorID", "acceptor_id"))
+    if acc_id is not None and acc_id > 0:
+        out["acceptor_id"] = acc_id
+    for_corp_raw = _extract_structure_field(raw_rec, "forCorp", "for_corp")
+    if isinstance(for_corp_raw, (bool,) + _PY_INT_TYPES):
+        out["for_corp"] = bool(int(for_corp_raw))
     return out
 
 
@@ -6558,6 +6564,8 @@ def _collect_cached_agents_state(sm, sess_dict, has_world_session):
             return
         sys_v = _coerce_optional_int(_extract_structure_field(raw_a, "solarSystemID", "solar_system_id", "solarsystemID"))
         st_v = _coerce_optional_int(_extract_structure_field(raw_a, "stationID", "station_id"))
+        ag_type_v = _coerce_optional_int(_extract_structure_field(raw_a, "agentTypeID", "agent_type_id"))
+        raw_loc_v = _extract_structure_field(raw_a, "isLocator", "is_locator")
         rec = {"agent_id": aid}
         if sys_v is not None and sys_v > 0:
             rec["solar_system_id"] = sys_v
@@ -6567,6 +6575,18 @@ def _collect_cached_agents_state(sm, sess_dict, has_world_session):
             ag_own = raw_a if isinstance(raw_a, dict) else (_safe_own_dict(raw_a) or {})
             if "stationID" in ag_own or "station_id" in ag_own:
                 rec["station_id"] = None
+        if ag_type_v is not None and ag_type_v > 0:
+            rec["agent_type_id"] = ag_type_v
+        if isinstance(raw_loc_v, bool):
+            rec["is_locator"] = raw_loc_v
+        elif isinstance(raw_loc_v, _PY_INT_TYPES):
+            rec["is_locator"] = bool(int(raw_loc_v))
+        elif isinstance(raw_loc_v, _TEXT_TYPES):
+            loc_s = _safe_str(raw_loc_v, 16).strip().lower()
+            if loc_s in ("1", "true", "yes"):
+                rec["is_locator"] = True
+            elif loc_s in ("0", "false", "no"):
+                rec["is_locator"] = False
         if len(agents_by_id) < 200 or str(aid) in agents_by_id:
             cur = agents_by_id.get(str(aid))
             if cur is None:
@@ -7626,15 +7646,16 @@ def _get_state_snapshot(sm):
                         else:
                             sb_attr = (None, None)
                         sb_cap, sb_used = _collect_cached_bay_capacity(sb_flag, sb_list, sb_attr[0], sb_attr[1])
+                        sb_ent = {
+                            "flag_id": int(sb_flag),
+                            "item_count": len(sb_list),
+                            "item_quantities": _aggregate_item_quantities(sb_list),
+                        }
                         if sb_cap is not None and sb_used is not None and sb_cap >= 0.0 and sb_used >= 0.0:
-                            special_bays_out[str(sb_flag)] = {
-                                "flag_id": int(sb_flag),
-                                "capacity_m3": round(sb_cap, 3),
-                                "used_m3": round(sb_used, 3),
-                                "free_m3": round(max(0.0, sb_cap - sb_used), 3),
-                                "item_count": len(sb_list),
-                                "item_quantities": _aggregate_item_quantities(sb_list),
-                            }
+                            sb_ent["capacity_m3"] = round(sb_cap, 3)
+                            sb_ent["used_m3"] = round(sb_used, 3)
+                            sb_ent["free_m3"] = round(max(0.0, sb_cap - sb_used), 3)
+                        special_bays_out[str(sb_flag)] = sb_ent
                     if special_bays_out:
                         inventory_state["special_bays"] = special_bays_out
                 except Exception:

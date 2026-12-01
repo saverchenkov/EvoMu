@@ -7720,13 +7720,14 @@ class PlaytesterBugOracle:
                         if cand_sys is not None:
                             target_system_id = target_system_id or cand_sys
                 elif meth_low in ("cmdjumptostructurebeacon", "cmdbridgetostructurebeacon", "cmdgroupjumptostructurebeacon"):
+                    is_strict_pos = meth_low == "cmdjumptostructurebeacon"
                     if len(args_tuple) >= 2:
                         cand_sys = cls._coerce_positive_int(args_tuple[0])
                         cand_st = cls._coerce_positive_int(args_tuple[1])
                         if cand_sys is not None:
                             target_system_id = target_system_id or cand_sys
                         target_id = target_id or cand_st
-                    elif isinstance(args_tuple[0], dict):
+                    elif (not is_strict_pos) and isinstance(args_tuple[0], dict):
                         cand_sys = cls._coerce_positive_int(
                             args_tuple[0].get("solarSystemID")
                             or args_tuple[0].get("toSolarsystemID")
@@ -7755,7 +7756,7 @@ class PlaytesterBugOracle:
                             if _is_sys_id(cand_sys):
                                 target_system_id = target_system_id or cand_sys
                                 break
-                if target_system_id is None:
+                if target_system_id is None and meth_low not in ("cmdjumptostructurebeacon", "cmdbeaconjumpfleet"):
                     kw_sys = cls._coerce_positive_int(
                         kw_dict.get("solarSystemID")
                         or kw_dict.get("toSolarsystemID")
@@ -8107,7 +8108,7 @@ class PlaytesterBugOracle:
                 )
                 if m_act_id:
                     activity_id = cls._coerce_positive_int(m_act_id.group(1))
-        if not slash_command and meth_low == "slashcmd":
+        if not slash_command and meth_low == "run_gm_slash":
             slash_command = str(kw_dict.get("cmd") or kw_dict.get("command") or "").strip()
 
         if not has_explicit_target_loc:
@@ -14093,6 +14094,12 @@ class PlaytesterBugOracle:
     _SDE_SOLAR_COORDS_CACHE: Optional[Dict[int, Tuple[float, float, float]]] = None
     _SDE_SOLAR_META_CACHE: Optional[Dict[int, Tuple[Optional[int], Optional[float], Optional[int]]]] = None
     _SDE_SHIP_FLOAT_ATTR_CACHE: Dict[Tuple[int, int], Optional[float]] = {}
+    _SDE_TYPE_GROUP_CACHE: Dict[int, Optional[int]] = {}
+    _CYNO_PORTAL_GROUP_IDS = frozenset({658, 590, 897, 4127, 4184, 707, 838, 2020})
+    _INSUFFICIENT_FUEL_MODULE_GROUPS = frozenset({515, 588, 1313, 1815})
+    _INSUFFICIENT_FUEL_MODULE_TYPES = frozenset(
+        {20280, 4292, 27951, 4294, 33400, 28583, 58945, 34593, 34595, 24550, 24552, 24554, 77398, 77399, 77400, 77401}
+    )
     _SLASH_RPC_PAIRS = frozenset(
         {
             ("slash", "slashcmd"),
@@ -14222,6 +14229,34 @@ class PlaytesterBugOracle:
         return cls._sde_ship_type_float_attr(ship_type_id, 868)
 
     @classmethod
+    def _sde_type_group_id(cls, type_id: Optional[int]) -> Optional[int]:
+        """Read `group_id` for `type_id` from local `evomu_sde.sqlite`."""
+        if type_id is None or type_id <= 0:
+            return None
+        tid = int(type_id)
+        if tid in cls._SDE_TYPE_GROUP_CACHE:
+            return cls._SDE_TYPE_GROUP_CACHE[tid]
+        out: Optional[int] = None
+        resolved_sde = _resolve_evomu_sde_path()
+        if resolved_sde is not None:
+            conn = None
+            try:
+                conn = sqlite3.connect(f"file:{resolved_sde.resolve()}?mode=ro", uri=True, timeout=2.0)
+                row = conn.execute("SELECT group_id FROM sde_types WHERE type_id = ?", (tid,)).fetchone()
+                if row:
+                    out = cls._coerce_positive_int(row[0])
+            except Exception:
+                out = None
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        cls._SDE_TYPE_GROUP_CACHE[tid] = out
+        return out
+
+    @classmethod
     def _agent_space_ball_center_distance_m(
         cls,
         ui_state: Dict[str, Any],
@@ -14331,6 +14366,9 @@ class PlaytesterBugOracle:
             c_stat = str(c_rec.get("status") or "").strip().lower()
             if c_stat != "inprogress":
                 return False, None
+            acc_id = cls._coerce_positive_int(c_rec.get("acceptor_id"))
+            if c_rec.get("for_corp") is True or acc_id is None or acc_id != char_id:
+                return False, None
             dest_station = cls._coerce_positive_int(c_rec.get("end_station_id"))
             if dest_station is None:
                 return False, None
@@ -14410,6 +14448,9 @@ class PlaytesterBugOracle:
         """Exempt `ItemCannotBeContracted` ONLY when offered items/descendants are courier cargo or Asset Safety wraps."""
         if not isinstance(ui_state, dict):
             return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        if cls._coerce_positive_int(sess.get("charid")) is None:
+            return False, None
         svc_low = str(ctx.get("service") or "").strip().lower()
         meth_low = str(ctx.get("method") or "").strip().lower()
         if svc_low not in ("contractproxy", "contracts") or meth_low != "createcontract":
@@ -14471,7 +14512,7 @@ class PlaytesterBugOracle:
                 if children_by_parent.get(cand_id):
                     return False, None
                 if _is_wrap_or_container_meta(imeta.get(str(cand_id))) and (
-                    inv_state.get("station_inventory_complete") is False
+                    inv_state.get("station_inventory_complete") is not True
                     or inv_state.get("item_metadata_truncated") is True
                 ):
                     return False, None
@@ -14545,11 +14586,15 @@ class PlaytesterBugOracle:
         """Exempt `IndustrySlotsFull` ONLY when live industry slots & skills confirm `used >= max`."""
         if not isinstance(ui_state, dict):
             return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        if cls._coerce_positive_int(sess.get("charid")) is None:
+            return False, None
+        cur_dock = cls._coerce_positive_int(sess.get("stationid")) or cls._coerce_positive_int(sess.get("structureid"))
+        if cur_dock is None:
+            return False, None
         svc_low = str(ctx.get("service") or "").strip().lower()
         meth_low = str(ctx.get("method") or "").strip().lower()
-        if svc_low not in ("industrymanager", "industrysvc", "industry"):
-            return False, None
-        if meth_low != "installjob":
+        if svc_low != "industrymanager" or meth_low != "installjob":
             return False, None
 
         ind_state = ui_state.get("industry_state") if isinstance(ui_state.get("industry_state"), dict) else {}
@@ -14679,6 +14724,10 @@ class PlaytesterBugOracle:
         ag_sys = cls._coerce_positive_int(ag_rec.get("solar_system_id"))
         if ag_sys is None:
             return False, None
+        if eff_action_id == 12 and cls._coerce_positive_int(ag_rec.get("agent_type_id")) != 4:
+            return False, None
+        if eff_action_id in (15, 16) and ag_rec.get("is_locator") is not True:
+            return False, None
         ag_station = cls._coerce_positive_int(ag_rec.get("station_id"))
 
         # Complete (`DoAction(6)`) from a courier destination station is allowed remotely (`agents_missions_complete.rs`).
@@ -14790,14 +14839,18 @@ class PlaytesterBugOracle:
         elif fb_cap > 0.0 and not has_fb_view:
             return False, None
 
-        def _avail_for_type(tid: int, *, scan_all_bays: bool = False) -> int:
+        def _avail_for_type(tid: int, *, scan_all_bays: bool = False) -> Optional[int]:
             tot = 0
             q_sources: List[Any] = [cargo_q_raw, fuel_q_raw]
-            if scan_all_bays and isinstance(inv_state.get("special_bays"), dict):
-                for fk, bay_rec in inv_state["special_bays"].items():
-                    if str(fk) in ("5", "133"):
-                        continue
-                    if isinstance(bay_rec, dict) and isinstance(bay_rec.get("item_quantities"), dict):
+            if scan_all_bays:
+                if isinstance(inv_state.get("drone_bay_item_quantities"), dict):
+                    q_sources.append(inv_state["drone_bay_item_quantities"])
+                if isinstance(inv_state.get("special_bays"), dict):
+                    for fk, bay_rec in inv_state["special_bays"].items():
+                        if str(fk) in ("5", "133"):
+                            continue
+                        if not isinstance(bay_rec, dict) or not isinstance(bay_rec.get("item_quantities"), dict):
+                            return None
                         q_sources.append(bay_rec["item_quantities"])
             for qmap in q_sources:
                 if isinstance(qmap, dict):
@@ -14960,7 +15013,7 @@ class PlaytesterBugOracle:
             if rep_need is not None and rep_need != need_qty:
                 return False, None
             avail_qty = _avail_for_type(fuel_tid)
-            if rep_have is not None and rep_have != avail_qty:
+            if avail_qty is None or (rep_have is not None and rep_have != avail_qty):
                 return False, None
             if avail_qty >= need_qty:
                 return False, None
@@ -14976,6 +15029,12 @@ class PlaytesterBugOracle:
                 "available_units": avail_qty,
                 "detail": raw_err[:240],
             }
+
+        if cls._coerce_positive_int(sess.get("charid")) is None:
+            return False, None
+        mod_cur_dock = cls._coerce_positive_int(sess.get("stationid")) or cls._coerce_positive_int(sess.get("structureid"))
+        if mod_cur_dock is not None or space.get("in_space") is not True:
+            return False, None
 
         if svc_low == "superweaponmgr":
             if meth_low not in ("activatesinglepointtargetedmodule", "activateslashmodule"):
@@ -15001,6 +15060,32 @@ class PlaytesterBugOracle:
             if not mods or len(fuel_mods) != len(mods):
                 return False, None
         elif not fuel_mods:
+            return False, None
+
+        def _is_cyno_or_portal_mod(m: Dict[str, Any]) -> bool:
+            m_type = cls._coerce_positive_int(m.get("type_id"))
+            m_grp = cls._coerce_positive_int(m.get("group_id"))
+            eff_grp = m_grp if m_grp is not None else cls._sde_type_group_id(m_type)
+            m_name_low = str(m.get("name") or "").lower()
+            return (
+                (eff_grp is not None and eff_grp in cls._CYNO_PORTAL_GROUP_IDS)
+                or m_type in (21096, 28646)
+                or "cynosural" in m_name_low
+                or "cyno" in m_name_low
+                or "jump portal" in m_name_low
+            )
+
+        def _is_insufficient_fuel_family_mod(m: Dict[str, Any]) -> bool:
+            if _is_cyno_or_portal_mod(m):
+                return False
+            m_type = cls._coerce_positive_int(m.get("type_id"))
+            m_grp = cls._coerce_positive_int(m.get("group_id"))
+            eff_grp = m_grp if m_grp is not None else cls._sde_type_group_id(m_type)
+            if eff_grp is not None and eff_grp in cls._INSUFFICIENT_FUEL_MODULE_GROUPS:
+                return True
+            return m_type is not None and m_type in cls._INSUFFICIENT_FUEL_MODULE_TYPES
+
+        if not all(_is_insufficient_fuel_family_mod(m) for m in fuel_mods):
             return False, None
 
         tids = {cls._coerce_positive_int(m.get("fuel_type_id")) for m in fuel_mods}
@@ -15066,7 +15151,7 @@ class PlaytesterBugOracle:
         if rep_need is not None and rep_need != need_qty:
             return False, None
         avail_qty = _avail_for_type(fuel_tid, scan_all_bays=entosis_mode)
-        if rep_have is not None and rep_have != avail_qty:
+        if avail_qty is None or (rep_have is not None and rep_have != avail_qty):
             return False, None
         if avail_qty == 0 and any(_is_non_strict_tactical_mod(m) for m in fuel_mods):
             return False, None
@@ -15304,6 +15389,7 @@ class PlaytesterBugOracle:
         }
         if not known_cmds:
             return False, None
+        known_cmds |= {k.lower() for k in cls._SLASH_COMMAND_MIN_ROLES.keys()}
         is_exact_known = head_low in known_cmds and (
             raw_head == head_low or head_low in cls._SLASH_CASE_INSENSITIVE_CMDS
         )

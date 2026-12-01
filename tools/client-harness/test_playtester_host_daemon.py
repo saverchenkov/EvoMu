@@ -3520,9 +3520,11 @@ class TestSpeedupOptimizations(unittest.TestCase):
             # GH #1230 / #1231: ModuleButton.OnStateChange -> ActivateEffect tasklet UserError(InsufficientFuel / NotEnoughCapacitor)
             low_cap_state = {"ship_state": {"capacitor_gj": 5000.0, "max_capacitor_gj": 50000.0}}
             low_fuel_state = {
+                "session": {"charid": 42},
+                "space": {"in_space": True},
                 "ship_state": {
                     "special_fuel_bay_capacity_m3": 5000.0,
-                    "modules": [{"item_id": 9101, "type_id": 24550, "fuel_type_id": 16274, "fuel_quantity": 50000}],
+                    "modules": [{"item_id": 9101, "type_id": 24550, "group_id": 588, "fuel_type_id": 16274, "fuel_quantity": 50000}],
                 },
                 "inventory_state": {
                     "cargo_seen": True,
