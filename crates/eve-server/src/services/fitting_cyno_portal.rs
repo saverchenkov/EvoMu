@@ -652,7 +652,6 @@ fn consume_or_err_impl(
     ),
     BridgeRpcError,
 > {
-    let db_key = crate::services::tactical_modules::db_ptr_key(&ctx.db);
     ctx.db
         .with_mut_snapshot(|snap| {
             consume_from_ship(snap, ship_id, type_id, qty).map(|consumed| {
@@ -663,10 +662,9 @@ fn consume_or_err_impl(
                     .iter()
                     .map(|(pre, _)| (pre.clone(), snap.items.get(&pre.item_id).cloned()))
                     .collect();
-                let guard = ctx.active_fuel_reserves.begin_reserve(
-                    db_key,
-                    consumed.iter().map(|(pre, _)| pre.item_id),
-                );
+                let guard = ctx
+                    .active_fuel_reserves
+                    .begin_reserve(consumed.iter().map(|(pre, _)| pre.item_id));
                 (consumed, item_diffs, Some(guard))
             })
         })
@@ -681,10 +679,7 @@ pub(super) fn consume_or_err_with_guard(
     msg: impl FnOnce(i64) -> String,
 ) -> Result<ReservedFuelConsumedWithDiffs, BridgeRpcError> {
     consume_or_err_impl(ctx, ship_id, type_id, qty, true, msg).map(|(consumed, diffs, guard)| {
-        let guard = guard.unwrap_or_else(|| {
-            ctx.active_fuel_reserves
-                .begin_reserve(crate::services::tactical_modules::db_ptr_key(&ctx.db), [])
-        });
+        let guard = guard.unwrap_or_else(|| ctx.active_fuel_reserves.begin_reserve([]));
         (consumed, diffs, guard)
     })
 }
@@ -907,10 +902,7 @@ async fn light_cyno(
         (
             Vec::new(),
             Vec::new(),
-            ctx.active_fuel_reserves.begin_reserve(
-                crate::services::tactical_modules::db_ptr_key(&ctx.db),
-                std::iter::empty(),
-            ),
+            ctx.active_fuel_reserves.begin_reserve(std::iter::empty()),
         )
     };
     let mut cycle = self_immobilizing_cycle(
