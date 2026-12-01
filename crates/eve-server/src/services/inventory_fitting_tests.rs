@@ -1780,7 +1780,7 @@ async fn unfitting_charged_probe_launcher_without_explicit_flag_uses_hangar_and_
             char_id,
             eve_db::CharacterRecord {
                 character_id: char_id,
-                user_id: 91_639,
+                user_id: 1,
                 name: "Probe Unfit Test".into(),
                 active_ship_id: ship_id,
                 station_id: Some(station_id),
@@ -1836,11 +1836,11 @@ async fn unfitting_charged_probe_launcher_without_explicit_flag_uses_hangar_and_
     let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db);
     let mut sess = eve_machonet::SessionState::new(91_639);
     sess.session_id = 91_639;
-    sess.user_id = Some(91_639);
+    sess.user_id = Some(1);
     sess.character_id = Some(char_id);
     ctx.sync_session(&mut sess);
     ctx.db
-        .acquire_online_lock(91_639, 91_639, Some(char_id), true, ctx.now_unix())
+        .acquire_online_lock(1, 91_639, Some(char_id), true, ctx.now_unix())
         .expect("char online");
 
     let fit_before = ctx
