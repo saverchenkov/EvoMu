@@ -5318,6 +5318,8 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
     fuel_bay_cap = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "specialFuelBayCapacity", 1549)
     if fuel_bay_cap is not None and fuel_bay_cap >= 0.0:
         ship_state["special_fuel_bay_capacity_m3"] = round(fuel_bay_cap, 3)
+    elif ship_item is not None:
+        ship_state["special_fuel_bay_capacity_m3"] = 0.0
     can_jump_v = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "canJump", 861)
     if can_jump_v is not None:
         ship_state["can_jump"] = bool(can_jump_v > 0.0)
@@ -5327,6 +5329,18 @@ def _collect_ship_dogma_state(sm, sess_dict, has_world_session):
     j_fuel_amt = _read_godma_attr(ship_item, state_mgr, dogma_loc, ship_id, "jumpDriveConsumptionAmount", 868)
     if j_fuel_amt is not None and j_fuel_amt > 0.0:
         ship_state["jump_fuel_per_ly"] = round(j_fuel_amt, 3)
+    if ship_type_id is not None and state_mgr is not None and hasattr(state_mgr, "GetType"):
+        sup_jtype = _push_hygiene_flight_suppress()
+        try:
+            st_obj = state_mgr.GetType(int(ship_type_id))
+        except Exception:
+            st_obj = None
+        finally:
+            _pop_hygiene_flight_suppress(sup_jtype)
+        if st_obj is not None:
+            j_base = _coerce_finite_float(getattr(st_obj, "jumpDriveConsumptionAmount", None))
+            if j_base is not None and j_base > 0.0:
+                ship_state["jump_fuel_per_ly_base"] = round(j_base, 3)
 
     cap_pct = None
     if cap_gj is not None and max_cap_gj is not None and max_cap_gj > 0.0:
@@ -6338,7 +6352,7 @@ def _extract_cached_records_from_obj(src, attr_names):
 
 def _collect_cached_industry_state(sm, sess_dict, has_world_session, skills_state):
     skills_map = (skills_state or {}).get("trained_skill_levels") if isinstance(skills_state, dict) else None
-    has_skills = isinstance(skills_map, dict)
+    has_skills = isinstance(skills_map, dict) and len(skills_map) > 0
     def _sk(sid):
         if not has_skills:
             return None

@@ -2601,7 +2601,7 @@ class TestSpeedupOptimizations(unittest.TestCase):
                     "  File \"carbonui/control/window.py\", line 410, in Open\n"
                     "UserError: User error, msg=WindowBlockedFromOpening, dict={'window_name': u'Inventory'}\n"
                 ),
-                {"is_loading": True},
+                {"is_loading": True, "ui": {"blocked_window_names": ["Inventory"]}},
                 None,
             ),
         )
@@ -2617,7 +2617,7 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 oracle.is_ignorable_client_traceback(headline, trace, ui_state=state, action=act),
                 f"Expected is_ignorable_client_traceback=True for {label}",
             )
-        for idx_sc in (0, 1, 2):
+        for idx_sc in (0, 1, 2, 3):
             act_sc = cases[idx_sc][5] if len(cases[idx_sc]) > 5 else None
             self.assertFalse(oracle.is_expected_user_error(cases[idx_sc][1], "", ui_state=None, action=act_sc))
             self.assertFalse(oracle.is_ignorable_client_traceback(cases[idx_sc][2], cases[idx_sc][3], ui_state=None, action=act_sc))

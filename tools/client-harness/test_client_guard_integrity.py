@@ -12114,7 +12114,7 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         }
         self._assert_verified(c_err, wrong_dock_fx, expected_key="CourierNotAtDestinationStation")
 
-        # Contradictions & missing state fail closed
+        # Contradictions & missing state/metadata fail closed
         at_dest_fx = {
             "session": {"charid": 42, "stationid": 60008494},
             "contracts_state": wrong_dock_fx["contracts_state"],
@@ -12122,6 +12122,24 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         self.assertFalse(self.oracle.is_expected_user_error(c_err, "", ui_state=at_dest_fx))
         self.assertFalse(self.oracle.is_expected_user_error(c_err, "", ui_state={"session": {"charid": 42, "stationid": 60003760}}))
         self.assertFalse(self.oracle.is_expected_user_error(c_err, "CourierNotAtDestinationStation", ui_state=None))
+        # Unrelated contract method or omitted contract_type/status fails closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {**c_err, "method": "CreateContract"},
+                "",
+                ui_state=wrong_dock_fx,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                c_err,
+                "",
+                ui_state={
+                    "session": {"charid": 42, "stationid": 60003760},
+                    "contracts_state": {"contracts_by_id": {"5501": {"contract_id": 5501, "end_station_id": 60008494}}},
+                },
+            )
+        )
 
         # Courier mission completion via agentMgr.DoAction(6, agentID, missionID)
         m_err = {
@@ -12139,8 +12157,17 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             },
         }
         self._assert_verified(m_err, m_fx, expected_key="CourierNotAtDestinationStation")
-        m_at_dest = {"session": {"charid": 42, "stationid": 60008494}, **{"agents_state": m_fx["agents_state"]}}
+        m_at_dest = {"session": {"charid": 42, "stationid": 60008494}, "agents_state": m_fx["agents_state"]}
         self.assertFalse(self.oracle.is_expected_user_error(m_err, "", ui_state=m_at_dest))
+        # Non-DoAction(6) and omitted is_courier fail closed
+        self.assertFalse(self.oracle.is_expected_user_error({**m_err, "args": "(2, 3020034, 7701)"}, "", ui_state=m_fx))
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                m_err,
+                "",
+                ui_state={"session": {"charid": 42, "stationid": 60003760}, "agents_state": {"missions_by_id": {"7701": {"mission_id": 7701, "agent_id": 3020034, "dest_station_id": 60008494}}}},
+            )
+        )
 
     def test_item_cannot_be_contracted_courier_cargo_and_asset_safety_wrap(self):
         err_courier = {
@@ -12215,12 +12242,23 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         }
         self._assert_verified(mfg_err, full_fx, expected_key="IndustrySlotsFull")
 
-        # Under cap or loaded=False or research activity=4 fails closed
+        # Under cap, empty skills {}, unknown activityID=99, loaded=False, or research activity=4 fails closed
         under_cap_fx = {
             **full_fx,
             "industry_state": {**full_fx["industry_state"], "manufacturing_used": 1},
         }
         self.assertFalse(self.oracle.is_expected_user_error(mfg_err, "", ui_state=under_cap_fx))
+        empty_skills_fx = {
+            "skills_state": {"trained_skill_levels": {}},
+            "industry_state": {**full_fx["industry_state"], "manufacturing_used": 1, "manufacturing_max": 1},
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "industryManager", "method": "InstallJob", "args": "({'blueprintID': 8801, 'activityID': 1, 'runs': 1},)", "error": "UserError('IndustrySlotsFull', {})"},
+                "",
+                ui_state=empty_skills_fx,
+            )
+        )
         not_loaded_fx = {
             **full_fx,
             "industry_state": {**full_fx["industry_state"], "jobs_loaded": False},
@@ -12233,6 +12271,19 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             "error": "UserError('IndustrySlotsFull', {})",
         }
         self.assertFalse(self.oracle.is_expected_user_error(sci_mismatch_err, "", ui_state=full_fx))
+        bad_act_err = {
+            "service": "industryManager",
+            "method": "InstallJob",
+            "args": "({'blueprintID': 8801, 'activityID': 99, 'runs': 1},)",
+            "error": "UserError('IndustrySlotsFull', {})",
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                bad_act_err,
+                "",
+                ui_state={**full_fx, "industry_state": {**full_fx["industry_state"], "research_used": 1}},
+            )
+        )
 
     def test_agent_not_colocated_station_space_and_courier_exception(self):
         ag_err = {
@@ -12241,8 +12292,9 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             "args": "(2, 3020034)",
             "error": "UserError('AgentNotCoLocated', {})",
         }
+        # Real docked EVE session populates solarsystemid2 (solarsystemid is None while docked)
         diff_station_fx = {
-            "session": {"charid": 42, "solarsystemid": 30000142, "stationid": 60003760},
+            "session": {"charid": 42, "solarsystemid2": 30000142, "stationid": 60003760},
             "agents_state": {
                 "agents_by_id": {
                     "3020034": {"agent_id": 3020034, "solar_system_id": 30000142, "station_id": 60003754}
@@ -12251,26 +12303,46 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         }
         self._assert_verified(ag_err, diff_station_fx, expected_key="AgentNotCoLocated")
         same_station_fx = {
-            "session": {"charid": 42, "solarsystemid": 30000142, "stationid": 60003754},
+            "session": {"charid": 42, "solarsystemid2": 30000142, "stationid": 60003754},
             "agents_state": diff_station_fx["agents_state"],
         }
         self.assertFalse(self.oracle.is_expected_user_error(ag_err, "", ui_state=same_station_fx))
+        # Unrelated RPC or remote-allowed action=5 fails closed
+        self.assertFalse(self.oracle.is_expected_user_error({**ag_err, "service": "character"}, "", ui_state=diff_station_fx))
+        self.assertFalse(self.oracle.is_expected_user_error({**ag_err, "args": "(5, 3020034)"}, "", ui_state=diff_station_fx))
 
-        # Space agent > 2500m vs <= 2500m
+        # Space agent requires center distance > 2500m; off-grid absent from ballpark or missing center_distance_m fails closed
         sp_ag_fx = {
             "session": {"charid": 42, "solarsystemid": 30000142},
-            "space": {"in_space": True, "nearby_balls": [{"item_id": 3020099, "distance_m": 4200.0}]},
+            "space": {"in_space": True, "nearby_balls": [{"item_id": 3020099, "distance_m": 2200.0, "center_distance_m": 2800.0}]},
             "agents_state": {"agents_by_id": {"3020099": {"agent_id": 3020099, "solar_system_id": 30000142, "station_id": None}}},
         }
         sp_err = {"service": "agentMgr", "method": "DoAction", "args": "(3, 3020099)", "error": "UserError('AgentNotCoLocated', {})"}
         self._assert_verified(sp_err, sp_ag_fx, expected_key="AgentNotCoLocated")
-        sp_near_fx = {**sp_ag_fx, "space": {"in_space": True, "nearby_balls": [{"item_id": 3020099, "distance_m": 1200.0}]}}
+        sp_near_fx = {**sp_ag_fx, "space": {"in_space": True, "nearby_balls": [{"item_id": 3020099, "distance_m": 1200.0, "center_distance_m": 1500.0}]}}
         self.assertFalse(self.oracle.is_expected_user_error(sp_err, "", ui_state=sp_near_fx))
+        sp_surface_only_fx = {**sp_ag_fx, "space": {"in_space": True, "nearby_balls": [{"item_id": 3020099, "distance_m": 4200.0}]}}
+        self.assertFalse(self.oracle.is_expected_user_error(sp_err, "", ui_state=sp_surface_only_fx))
+        sp_offgrid_fx = {
+            **sp_ag_fx,
+            "space": {"in_space": True, "ballpark_ready": True, "nearby_balls_truncated": False, "ballpark_item_ids": [], "ballpark_ids_truncated": False, "nearby_balls": []},
+        }
+        self.assertFalse(self.oracle.is_expected_user_error(sp_err, "", ui_state=sp_offgrid_fx))
 
-        # Courier mission turn-in (action 6) at destination station must fail closed
+        # Unbound 2-arg DoAction(6, agentID) with loaded non-courier mission vs unloaded mission metadata & destination courier turn-in
+        unbound_complete_err = {"service": "agentMgr", "method": "DoAction", "args": "(6, 3020034)", "error": "UserError('AgentNotCoLocated', {})"}
+        self.assertFalse(self.oracle.is_expected_user_error(unbound_complete_err, "", ui_state=diff_station_fx))
+        unbound_non_cour_fx = {
+            "session": {"charid": 42, "solarsystemid2": 30000142, "stationid": 60003760},
+            "agents_state": {
+                "agents_by_id": diff_station_fx["agents_state"]["agents_by_id"],
+                "missions_by_id": {"7702": {"mission_id": 7702, "agent_id": 3020034, "is_courier": False}},
+            },
+        }
+        self._assert_verified(unbound_complete_err, unbound_non_cour_fx, expected_key="AgentNotCoLocated")
         cour_turnin_err = {"service": "agentMgr", "method": "DoAction", "args": "(6, 3020034, 7701)", "error": "UserError('AgentNotCoLocated', {})"}
         cour_dest_fx = {
-            "session": {"charid": 42, "solarsystemid": 30000142, "stationid": 60003760},
+            "session": {"charid": 42, "solarsystemid2": 30000142, "stationid": 60003760},
             "agents_state": {
                 "agents_by_id": diff_station_fx["agents_state"]["agents_by_id"],
                 "missions_by_id": {"7701": {"mission_id": 7701, "agent_id": 3020034, "is_courier": True, "dest_station_id": 60003760}},
@@ -12286,6 +12358,7 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             "error": "UserError('CustomInfo', {'info': 'InsufficientFuel: Insufficient superweapon fuel (type 16274): need 500, have 200'})",
         }
         low_fuel_fx = {
+            "skills_state": {"trained_skill_levels": {"22043": 5, "27906": 5, "21610": 2}},
             "ship_state": {
                 "special_fuel_bay_capacity_m3": 5000.0,
                 "modules": [{"item_id": 9101, "type_id": 24550, "fuel_type_id": 16274, "fuel_quantity": 500}],
@@ -12299,12 +12372,18 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         }
         self._assert_verified(dd_err, low_fuel_fx, expected_key="InsufficientFuel")
 
-        # Unscanned fuel bay on a ship with a fuel bay fails closed!
+        # Unscanned fuel bay on a ship with a fuel bay OR missing special_fuel_bay_capacity_m3 fails closed!
         unscanned_fb_fx = {
             **low_fuel_fx,
             "inventory_state": {"cargo_seen": True, "cargo_item_quantities": {"16274": 50}, "fuel_bay_seen": False},
         }
         self.assertFalse(self.oracle.is_expected_user_error(dd_err, "", ui_state=unscanned_fb_fx))
+        missing_cap_fx = {
+            **low_fuel_fx,
+            "ship_state": {"modules": low_fuel_fx["ship_state"]["modules"]},
+            "inventory_state": {"cargo_seen": True, "cargo_item_quantities": {"16274": 50}, "fuel_bay_seen": False},
+        }
+        self.assertFalse(self.oracle.is_expected_user_error(dd_err, "", ui_state=missing_cap_fx))
 
         # Enough fuel in cargo + fuel bay fails closed!
         enough_fx = {
@@ -12313,18 +12392,59 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         }
         self.assertFalse(self.oracle.is_expected_user_error(dd_err, "", ui_state=enough_fx))
 
-        # Jump drive insufficient fuel
+        # Group-515 Triage Module II uses Tactical Logistics Reconfiguration (75 stront at lvl 5, NOT Siege 250/125)
+        triage_err = {
+            "service": "dogmaIM",
+            "method": "Activate",
+            "args": "(9201, 0)",
+            "error": "UserError('CustomInfo', {'info': 'InsufficientFuel: Insufficient fuel (type 16275): need 75, have 50'})",
+        }
+        triage_fx = {
+            "skills_state": {"trained_skill_levels": {"27906": 5}},
+            "ship_state": {
+                "special_fuel_bay_capacity_m3": 0.0,
+                "modules": [{"item_id": 9201, "type_id": 27951, "group_id": 515, "name": "Triage Module II", "fuel_type_id": 16275, "fuel_quantity": 200}],
+            },
+            "inventory_state": {"cargo_seen": True, "cargo_item_quantities": {"16275": 50}},
+        }
+        self._assert_verified(triage_err, triage_fx, expected_key="InsufficientFuel")
+        # Server wrongly demanding Siege amount (125) or unloaded skills ({}) fails closed!
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {**triage_err, "error": "UserError('CustomInfo', {'info': 'InsufficientFuel: need 125, have 50'})"},
+                "",
+                ui_state=triage_fx,
+            )
+        )
+        self.assertFalse(self.oracle.is_expected_user_error(triage_err, "", ui_state={**triage_fx, "skills_state": {"trained_skill_levels": {}}}))
+
+        # Jump drive insufficient fuel computed independently from coordinates + JFC skill (2.0 LY * 500 * 0.8 = 800)
         jmp_err = {
-            "service": "spaceMgr",
-            "method": "JumpToCyno",
-            "args": "(30000144,)",
+            "service": "structureCynoBeaconMgr",
+            "method": "CmdJumpToStructureBeacon",
+            "args": "(30000144, 900001)",
             "error": "UserError('CustomInfo', {'info': 'InsufficientFuel: Jump requires 800 units of type 16274, only 300 available'})",
         }
         jmp_fx = {
-            "ship_state": {"can_jump": True, "jump_fuel_type_id": 16274, "jump_fuel_per_ly": 500.0, "special_fuel_bay_capacity_m3": 4000.0},
+            "session": {"charid": 42, "solarsystemid": 30000142},
+            "space": {
+                "in_space": True,
+                "solar_system_coords_ly": {"30000142": [0.0, 0.0, 0.0], "30000144": [2.0, 0.0, 0.0]},
+            },
+            "skills_state": {"trained_skill_levels": {"21610": 2}},
+            "ship_state": {"can_jump": True, "jump_fuel_type_id": 16274, "jump_fuel_per_ly_base": 500.0, "special_fuel_bay_capacity_m3": 4000.0},
             "inventory_state": {"cargo_seen": True, "cargo_item_quantities": {}, "fuel_bay_seen": True, "fuel_bay_item_quantities": {"16274": 300}},
         }
         self._assert_verified(jmp_err, jmp_fx, expected_key="InsufficientFuel")
+        # Server overcharge bug (claims need=2000 vs independent 800) fails closed!
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {**jmp_err, "error": "UserError('CustomInfo', {'info': 'InsufficientFuel: Jump requires 2000 units of type 16274, only 300 available'})"},
+                "",
+                ui_state=jmp_fx,
+            )
+        )
+        self.assertFalse(self.oracle.is_expected_user_error(jmp_err, "", ui_state={**jmp_fx, "skills_state": {"trained_skill_levels": {}}}))
 
     def test_ship_out_of_boarding_range_and_docked_bay_host(self):
         b_err = {"service": "ship", "method": "Board", "args": "(7001,)", "error": "UserError('ShipOutOfBoardingRange', {})"}
@@ -12335,6 +12455,8 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         self._assert_verified(b_err, far_fx, expected_key="ShipOutOfBoardingRange")
         near_fx = {**far_fx, "space": {"in_space": True, "ego": {"in_warp": False, "mode": 0}, "nearby_balls": [{"item_id": 7001, "distance_m": 2499.0}]}}
         self.assertFalse(self.oracle.is_expected_user_error(b_err, "", ui_state=near_fx))
+        # Unrelated service/method fails closed
+        self.assertFalse(self.oracle.is_expected_user_error({**b_err, "service": "beyonce", "method": "WarpTo"}, "", ui_state=far_fx))
 
         # Bay host center distance > 2500m in space, and docked wrong-station host
         bay_err = {"service": "ship", "method": "BoardStoredShip", "args": "(8001, 8002)", "error": "UserError('ShipOutOfBoardingRange', {})"}
@@ -12352,15 +12474,23 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
     def test_slash_errors_and_window_blocked_verifiers(self):
         gm_fx = {
             "session": {"charid": 42, "role": 0x6162004000000000},
-            "slash_state": {"commands_loaded": True, "remote_commands": ["advancetime", "giveisk", "heal", "help", "moveme"]},
+            "slash_state": {"commands_loaded": True, "remote_commands": ["advancetime", "giveisk", "heal", "help", "moveme", "structure", "whoami"]},
         }
         player_fx = {"session": {"charid": 42, "role": 0x6000000000000000}}
+        no_role_fx = {"session": {"charid": 42}, "slash_state": gm_fx["slash_state"]}
 
-        # SlashCommandList: empty for player, list for GM; non-"/" or player leak fails closed
+        # SlashCommandList: empty for player, non-empty list for GM; empty GM list or player leak fails closed
         self._assert_verified(
             {"service": "slash", "method": "SlashCmd", "args": "('/',)", "error": "UserError('SlashError', {'reason': 'Commands: []'})"},
             player_fx,
             expected_key="SlashCommandList",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "slash", "method": "SlashCmd", "args": "('/',)", "error": "UserError('SlashError', {'reason': 'Commands: []'})"},
+                "",
+                ui_state=gm_fx,
+            )
         )
         self.assertFalse(
             self.oracle.is_expected_user_error(
@@ -12375,24 +12505,105 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             expected_key="SlashCommandList",
         )
 
-        # InvalidSlashArgument: invalid /giveisk fails OK, valid /giveisk fails closed!
+        # UnknownSlashCommand: unregistered head + exact-case mismatch PASS; known cmd, player, missing role, or unloaded registry FAIL CLOSED
+        self._assert_verified(
+            {"service": "slash", "method": "SlashCmd", "args": "('/unknowncmd',)", "error": "UserError('SlashError', {'reason': \"UnknownSlashCommand: Unknown '/unknowncmd'\"})"},
+            gm_fx,
+            expected_key="UnknownSlashCommand",
+        )
+        self._assert_verified(
+            {"service": "slash", "method": "SlashCmd", "args": "('/WHOAMI',)", "error": "UserError('SlashError', {'reason': \"UnknownSlashCommand: Unknown '/WHOAMI'\"})"},
+            gm_fx,
+            expected_key="UnknownSlashCommand",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "slash", "method": "SlashCmd", "args": "('/STRUCTURE',)", "error": "UserError('SlashError', {'reason': \"UnknownSlashCommand: Unknown '/STRUCTURE'\"})"},
+                "",
+                ui_state=gm_fx,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "slash", "method": "SlashCmd", "args": "('/unknowncmd',)", "error": "UserError('SlashError', {'reason': \"UnknownSlashCommand: Unknown '/unknowncmd'\"})"},
+                "",
+                ui_state=no_role_fx,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "slash", "method": "SlashCmd", "args": "('/unknowncmd',)", "error": "UserError('SlashError', {'reason': \"UnknownSlashCommand: Unknown '/unknowncmd'\"})"},
+                "",
+                ui_state=player_fx,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "slash", "method": "SlashCmd", "args": "('/unknowncmd',)", "error": "UserError('SlashError', {'reason': \"UnknownSlashCommand: Unknown '/unknowncmd'\"})"},
+                "",
+                ui_state={"session": gm_fx["session"], "slash_state": {"commands_loaded": False, "remote_commands": []}},
+            )
+        )
+
+        # InvalidSlashArgument: invalid syntax PASSES; valid server forms & unmodeled fallbacks FAIL CLOSED
         self._assert_verified(
             {"service": "slash", "method": "SlashCmd", "args": "('/giveisk me nope',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: bad amount'})"},
             gm_fx,
             expected_key="InvalidSlashArgument",
         )
+        self._assert_verified(
+            {"service": "slash", "method": "SlashCmd", "args": "('/setattr me badattr 1.0',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: Usage'})"},
+            gm_fx,
+            expected_key="InvalidSlashArgument",
+        )
+        for valid_cmd in (
+            "/giveisk me 1000",
+            "/kill me",
+            "/kill myship",
+            "/heal myship",
+            "/tr 30000142 myship",
+            "/tr noblock 30000142 me",
+            "/load myship 34 10",
+            "/setattr myship 48 100.0",
+            "/whoami",
+            "/soak logi 5",
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "slash", "method": "SlashCmd", "args": f"({valid_cmd!r},)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: Usage: must be a positive integer'})"},
+                    "",
+                    ui_state=gm_fx,
+                ),
+                f"Expected fail-closed for valid/unmodeled {valid_cmd}",
+            )
         self.assertFalse(
             self.oracle.is_expected_user_error(
-                {"service": "slash", "method": "SlashCmd", "args": "('/giveisk me 1000',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: false positive'})"},
+                {"service": "slash", "method": "SlashCmd", "args": "('/giveisk me nope',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: bad'})"},
                 "",
-                ui_state=gm_fx,
+                ui_state=no_role_fx,
             )
         )
 
-        # WindowBlockedFromOpening: confirmed via modal / registry block; normal UI or server RPC fails closed!
+        # WindowBlockedFromOpening: exact blocked window works traceless; broad states require Window.Open frame; cooldown timer & wildcards FAIL CLOSED
         w_err = {"error": "UserError('WindowBlockedFromOpening', {'window_name': 'Inventory'})"}
+        w_tb = '  File "packages/carbonui/control/window.py", line 410, in Open\n'
         self._assert_verified(w_err, {"ui": {"blocked_window_names": ["Inventory"]}}, expected_key="WindowBlockedFromOpening")
-        self._assert_verified(w_err, {"modals": [{"window_id": "modal1"}]}, expected_key="WindowBlockedFromOpening")
+        ok_modal, det_modal = self.oracle.classify_expected_user_error({**w_err, "trace": w_tb}, "", ui_state={"modals": [{"window_id": "modal1"}]})
+        self.assertTrue(ok_modal and det_modal.get("precondition") == "modal_blocks_window_opening")
+        self.assertFalse(self.oracle.is_expected_user_error(w_err, "", ui_state={"modals": [{"window_id": "modal1"}]}))
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"error": "UserError('WindowBlockedFromOpening', {})"},
+                "",
+                ui_state={"ui": {"blocked_window_names": ["Inventory"]}},
+            )
+        )
+        ok_cd, _ = self.oracle.classify_expected_user_error(
+            {**w_err, "trace": w_tb},
+            "",
+            ui_state={"session": {"charid": 42, "mutating": 0}, "timers_state": {"session_change_timer_active": True}},
+        )
+        self.assertFalse(ok_cd)
         self.assertFalse(
             self.oracle.is_expected_user_error(
                 w_err,
@@ -12478,7 +12689,7 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         fake_sm = _Obj(
             RemoteSvc=rpc_bomb,
             services={
-                "godma": _Obj(stateManager=_Obj(invItems={ship_id: ship_obj, 9101: dd_mod}, GetType=lambda tid: None)),
+                "godma": _Obj(stateManager=_Obj(invItems={ship_id: ship_obj, 9101: dd_mod}, GetType=lambda tid: _Obj(jumpDriveConsumptionAmount=1000.0) if tid == 24550 else None)),
                 "invCache": _Obj(inventories=fake_invs, GetInventoryFromId=get_inv_mock),
                 "skills": _Obj(GetSkills=lambda: {"3387": _Obj(trainedSkillLevel=1, trainedSkillPoints=1000.0)}),
                 "industrySvc": _Obj(jobs=[
@@ -12527,6 +12738,7 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         self.assertEqual(snap["ship_state"]["special_fuel_bay_capacity_m3"], 5000.0)
         self.assertIs(snap["ship_state"]["can_jump"], True)
         self.assertEqual(snap["ship_state"]["jump_fuel_type_id"], 16274)
+        self.assertEqual(snap["ship_state"]["jump_fuel_per_ly_base"], 1000.0)
         self.assertEqual(snap["ship_state"]["modules"][0]["fuel_type_id"], 16274)
         self.assertEqual(snap["ship_state"]["modules"][0]["fuel_quantity"], 500)
         self.assertIs(snap["inventory_state"]["fuel_bay_seen"], True)
@@ -12536,6 +12748,12 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         self.assertIs(imeta["91000"]["is_asset_safety_wrap"], True)
         self.assertIs(imeta["91002"]["in_asset_safety_wrap"], True)
         self.assertEqual(snap["ui"]["blocked_window_names"], ["Inventory"])
+
+        # Empty unloaded skills dict {} must keep industry_max=None (never default to 1)
+        unloaded_ind = hook._collect_cached_industry_state(fake_sm, fake_sess.__dict__, True, {"trained_skill_levels": {}})
+        self.assertIsNone(unloaded_ind["manufacturing_max"])
+        self.assertIsNone(unloaded_ind["research_max"])
+        self.assertIsNone(unloaded_ind["reactions_max"])
 
 
 if __name__ == "__main__":
