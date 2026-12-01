@@ -1971,6 +1971,9 @@ async fn mission_tracker_get_mission_info_items_matches_v24_agent_shapes() {
     ctx.sde = Arc::new(sde);
 
     ctx.db.with_mut_snapshot(|snap| {
+        snap.items.retain(|_, it| {
+            !(it.owner_id == char_id && matches!(it.type_id, 34 | 38 | 1230))
+        });
         mission_fixture::insert(
             snap,
             MissionFixture::accepted(char_id, 990_001, enc_agent, 30_000_144)
