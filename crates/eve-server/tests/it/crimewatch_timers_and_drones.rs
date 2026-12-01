@@ -711,7 +711,7 @@ use eve_destiny::{Ball, DamageVector, MovementMode, SlimItemMeta};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_server::router::ServerContext;
-use eve_server::services::combat_crimewatch::with_combat_runtime;
+use eve_server::services::gm_soak_commands::combat_ephemeral_test_helpers::sentry_gun_aggression_count;
 use eve_server::sp6_lifecycle::tick_background_cluster;
 use glam::DVec3;
 use std::collections::HashMap;
@@ -1225,7 +1225,7 @@ async fn test_crimewatch_duel_limited_engagement_and_suspect_looting_ess() {
     rpc(&ctx, &mut sess2, "dogmaIM", None, "Activate", &[PyRep::Integer(83_000_201), PyRep::Integer(s1)]).await.expect("Duelist 2 return fire");
     tick_background_cluster(&ctx).await;
     assert!(ctx.crimewatch.read().unwrap().states.values().all(|st| st.pending_concord_arrival.is_none()), "CONCORD must ignore Limited Engagement");
-    assert!(!with_combat_runtime(&ctx, |rt| rt.sentry_gun_aggression.values().any(|s| s.active_on_grid)), "Sentry guns must ignore Limited Engagement");
+    assert_eq!(sentry_gun_aggression_count(&ctx), 0, "Sentry guns must ignore Limited Engagement");
 
     // Subsequent offensive action after 120s resets LE back to `now + 300s`; after 301s idle, LE expires naturally
     ctx.advance_virtual_clock(120);

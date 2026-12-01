@@ -951,6 +951,18 @@ def _matches_t6_proto_quasar_file(rel):
     return "/quasar_" in rel_u or fname.startswith("quasar_")
 
 
+def _sentinel_canaries_required_for_paths(changed_paths):
+    """Single source of truth for whether always-on Rust sentinels/canaries are required for `changed_paths`.
+
+    Shared by `derive_affected_test_commands` (local test selection) and `main()` (`--external-test-report`
+    validation) so both sides always agree identically on every diff.
+    """
+    return any(
+        f.startswith(("crates/", ".cargo/")) or f in ("Cargo.toml", "Cargo.lock")
+        for f in (changed_paths or ())
+    )
+
+
 def derive_affected_test_commands(root, base, cargo, head="HEAD"):
     """Derive targeted `cargo test -j 4` (and Python `unittest`) commands covering:
     1. Always-on wire/bootstrap sentinels (`rpc_client_contracts`, `login_space_bootstrap_sequence`,
@@ -984,10 +996,7 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD"):
     )
     changed_all = [l.strip() for l in diff_files_out.splitlines() if l.strip()]
     changed_crates = [f for f in changed_all if f.startswith("crates/") and f.endswith((".rs", ".json", ".txt", ".toml", ".proto"))]
-    rust_workspace_touched = any(
-        f.startswith(("crates/", ".cargo/")) or f in ("Cargo.toml", "Cargo.lock")
-        for f in changed_all
-    )
+    rust_workspace_touched = _sentinel_canaries_required_for_paths(changed_all)
     bridge_or_bin_touched = any(
         f.startswith(("client-bridge/", "crates/eve-server/src/bin/"))
         for f in changed_all
@@ -1493,8 +1502,103 @@ def _coalesce_cargo_test_commands(cmds):
 
 
 _RUST_SUMMARY_RE = re.compile(r"^test result: (?:ok|FAILED)\.\s+(\d+) passed;\s+(\d+) failed;", re.M)
+_RUST_EXECUTED_TEST_RE = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (?:ok|FAILED)(?:\s|$)", re.M)
+_EVE_SERVER_IT_CMD_RE = re.compile(r"(?:-p|--package)(?:=|\s+)eve-server\b[^\n]*--test(?:=|\s+)it\b")
+_EVE_SERVER_LIB_CMD_RE = re.compile(r"(?:-p|--package)(?:=|\s+)eve-server\b[^\n]*--lib\b")
+_WORKSPACE_TESTS_CMD_RE = re.compile(r"\bcargo\s+test\b[^\n]*--workspace\b")
 _PY_UNITTEST_RAN_RE = re.compile(r"^Ran (\d+) tests? in [0-9.]+s\s*$", re.M)
 _PY_UNITTEST_STATUS_RE = re.compile(r"^(OK|FAILED)(?:\s*\(([^)]*)\))?\s*$", re.M)
+
+
+def _extract_executed_rust_tests(out):
+    """Return the set of Rust test names that actually executed (`ok` or `FAILED`, excluding `ignored`)."""
+    if not out:
+        return set()
+    return set(_RUST_EXECUTED_TEST_RE.findall(out))
+
+
+def _expected_sentinel_canaries_for_cmds(raw_cmds, full_workspace=False):
+    """Return the ordered list of always-on `SENTINEL_*_CANARY_TESTS` expected to execute for `raw_cmds`."""
+    if full_workspace:
+        return list(SENTINEL_IT_CANARY_TESTS) + list(SENTINEL_LIB_CANARY_TESTS)
+    it_set = set(SENTINEL_IT_CANARY_TESTS)
+    lib_set = set(SENTINEL_LIB_CANARY_TESTS)
+    expected = []
+    seen = set()
+    for cmd in raw_cmds or ():
+        if not cmd or len(cmd) < 4 or os.path.basename(cmd[0]) != "cargo" or cmd[1] != "test":
+            continue
+        is_eve_server = False
+        is_it = False
+        is_lib = False
+        i = 2
+        while i < len(cmd):
+            tok = cmd[i]
+            if tok == "--":
+                break
+            if tok in ("-p", "--package") and i + 1 < len(cmd):
+                if cmd[i + 1] == "eve-server":
+                    is_eve_server = True
+                i += 2
+                continue
+            if tok in ("-p=eve-server", "--package=eve-server"):
+                is_eve_server = True
+            elif tok == "--test" and i + 1 < len(cmd):
+                if cmd[i + 1] == "it":
+                    is_it = True
+                i += 2
+                continue
+            elif tok == "--test=it":
+                is_it = True
+            elif tok == "--lib":
+                is_lib = True
+            i += 1
+        if not is_eve_server or not (is_it or is_lib):
+            continue
+        for tok in cmd:
+            if (is_it and tok in it_set) or (is_lib and tok in lib_set):
+                if tok not in seen:
+                    seen.add(tok)
+                    expected.append(tok)
+    return expected
+
+
+def _expected_sentinel_canaries_for_external_report(raw_text, expected_canaries=None):
+    """Return the always-on `SENTINEL_*_CANARY_TESTS` required in an external Stage 3 report."""
+    if expected_canaries is not None:
+        return list(expected_canaries)
+    if not raw_text:
+        return []
+    if _WORKSPACE_TESTS_CMD_RE.search(raw_text):
+        return list(SENTINEL_IT_CANARY_TESTS) + list(SENTINEL_LIB_CANARY_TESTS)
+    req = []
+    if _EVE_SERVER_IT_CMD_RE.search(raw_text) or "Running tests/it/main.rs" in raw_text:
+        req.extend(SENTINEL_IT_CANARY_TESTS)
+    if _EVE_SERVER_LIB_CMD_RE.search(raw_text) or (
+        "Running unittests src/lib.rs" in raw_text and "eve_server" in raw_text
+    ):
+        req.extend(SENTINEL_LIB_CANARY_TESTS)
+    return req
+
+
+def _find_missing_sentinel_canaries(out, expected_canaries):
+    """Return any `expected_canaries` that did not actually execute (`ok`/`FAILED`) in `out`."""
+    if not expected_canaries:
+        return []
+    executed = _extract_executed_rust_tests(out)
+    return [c for c in expected_canaries if c not in executed]
+
+
+def _format_missing_canaries_detail(missing_canaries, total_expected=None):
+    count_desc = (
+        "%d/%d missing" % (len(missing_canaries), total_expected)
+        if total_expected
+        else "%d missing" % len(missing_canaries)
+    )
+    return (
+        "always-on sentinel canary matched 0 tests (module path drift or not executed; %s): %s"
+        % (count_desc, ", ".join(missing_canaries))
+    )
 
 
 def _parse_test_counts(out):
@@ -1578,11 +1682,12 @@ def _sanitize_external_host_label(raw_host):
     return label
 
 
-def _load_and_validate_external_test_report(path, review_commit_full, base_commit_full):
+def _load_and_validate_external_test_report(path, review_commit_full, base_commit_full, expected_canaries=None):
     """Load and mechanically verify an external Stage 3 test-gate JSON report.
 
-    Raises ValueError on any schema, SHA, Stage 2, infra-error, compile-error, or host-label violation.
-    Callers MUST exit 3 (INVALID / ERROR) and NEVER silently fall back to local tests or record FAIL.
+    Raises ValueError on any schema, SHA, Stage 2, infra-error, compile-error, missing-canary,
+    or host-label violation. Callers MUST exit 3 (INVALID / ERROR) and NEVER silently fall back
+    to local tests or record FAIL.
     """
     if not path or not os.path.isfile(path):
         raise ValueError("external test report not found: %s" % path)
@@ -1620,6 +1725,18 @@ def _load_and_validate_external_test_report(path, review_commit_full, base_commi
             % (base_sha, base_commit_full)
         )
 
+    affected = report.get("affected_tests")
+    if isinstance(affected, list) and len(affected) == 2 and isinstance(affected[1], dict):
+        meta_missing_canaries = affected[1].get("missing_canaries")
+        if meta_missing_canaries:
+            if not isinstance(meta_missing_canaries, list) or not all(isinstance(c, str) for c in meta_missing_canaries):
+                raise ValueError("external test report affected_tests[1].missing_canaries must be a list of strings")
+            raise ValueError(
+                "external test report recorded missing always-on sentinel canary(ies) (%s); "
+                "merge origin/main and re-run Stage 3"
+                % _format_missing_canaries_detail(meta_missing_canaries)
+            )
+
     if report.get("infra_error") is not False:
         raise ValueError(
             "external test report recorded infra_error=%r (external infra error is NOT a review FAIL; "
@@ -1636,7 +1753,6 @@ def _load_and_validate_external_test_report(path, review_commit_full, base_commi
                 "external test report stage2.%s=%r (must be integer 0)" % (rc_key, rc_val)
             )
 
-    affected = report.get("affected_tests")
     if not isinstance(affected, list) or len(affected) != 2:
         raise ValueError("external test report `affected_tests` must be a 2-element list [raw_text, meta]")
     raw_text, meta = affected
@@ -1678,6 +1794,13 @@ def _load_and_validate_external_test_report(path, review_commit_full, base_commi
         )
     if failed_cnt == 0 and re.search(r"^(?:test \S+ \.\.\. FAILED|(?:FAIL|ERROR): \S+)", raw_text, re.M):
         raise ValueError("external test report raw_text contains anchored FAILED/ERROR lines while meta.failed=0")
+    req_canaries = _expected_sentinel_canaries_for_external_report(raw_text, expected_canaries=expected_canaries)
+    missing_canaries = _find_missing_sentinel_canaries(raw_text, req_canaries)
+    if missing_canaries:
+        raise ValueError(
+            "external test report %s; merge origin/main and re-run Stage 3"
+            % _format_missing_canaries_detail(missing_canaries, len(req_canaries))
+        )
 
     header = "[external-test-gate host=%s verified_sha=%s base_sha=%s]\n" % (host, verified_sha, base_sha)
     ingested_text = header + raw_text
@@ -1905,23 +2028,43 @@ def _evaluate_post_review_test_gate(
 ):
     """Evaluate post-review test results with target/ infra-error handling and guarded known-red-main subtraction."""
     tm_out = dict(tm)
-    # 1. Persistent cargo `target/` filesystem/compile race with 0 failed tests -> infra `ERROR`, never code `FAIL`.
-    if tm_out.get("infra_error") and int(tm_out.get("failed", 0) or 0) == 0:
-        detail = tm_out.get("infra_error_detail") or "target/ filesystem/compile race (os error 2)"
+    # 1. Persistent cargo `target/` filesystem/compile race or 0-match always-on sentinel canary with 0 failed
+    #    tests -> gate infra `ERROR` (exit 3), never `PASS` and never code `FAIL`.
+    missing_canaries = list(tm_out.get("missing_canaries") or ())
+    if (tm_out.get("infra_error") or missing_canaries) and int(tm_out.get("failed", 0) or 0) == 0:
+        detail = (
+            tm_out.get("infra_error_detail")
+            or (_format_missing_canaries_detail(missing_canaries) if missing_canaries else "target/ filesystem/compile race (os error 2)")
+        )
+        tm_out["infra_error"] = True
+        tm_out["infra_error_detail"] = detail
         was_passing = verdict in ("PASS", "PASS_WITH_ISSUES")
         if was_passing:
             verdict = "ERROR"
         err_tail = "\n".join(text.splitlines()[-40:])
-        so["summary"] = (
-            "[TEST INFRA ERROR (retried once, 0 failed tests: %s)%s] "
-            % (detail, " -> verdict set to ERROR" if was_passing else "")
-        ) + so.get("summary", "")
-        so["report_markdown"] = (
-            "## Orchestrator Test Infrastructure Error\n\n"
-            "The test phase hit an infrastructure error (`%s`) with `0` failed tests and still failed "
-            "after automatic retry. Recorded as infrastructure `ERROR` rather than code `FAIL`.\n\n```\n%s\n```\n\n"
-            % (detail, err_tail)
-        ) + so.get("report_markdown", "")
+        if missing_canaries:
+            so["summary"] = (
+                "[TEST INFRA ERROR (0 failed tests: %s)%s] "
+                % (detail, " -> verdict set to ERROR" if was_passing else "")
+            ) + so.get("summary", "")
+            so["report_markdown"] = (
+                "## Orchestrator Test Infrastructure Error\n\n"
+                "One or more always-on sentinel canaries matched `0` tests / did not execute (`%s`). "
+                "Update the drifted canary module path(s) in `run_review.py` and re-run; recorded as gate "
+                "infrastructure `ERROR` (exit 3) rather than `PASS` or code `FAIL`.\n\n```\n%s\n```\n\n"
+                % (detail, err_tail)
+            ) + so.get("report_markdown", "")
+        else:
+            so["summary"] = (
+                "[TEST INFRA ERROR (retried once, 0 failed tests: %s)%s] "
+                % (detail, " -> verdict set to ERROR" if was_passing else "")
+            ) + so.get("summary", "")
+            so["report_markdown"] = (
+                "## Orchestrator Test Infrastructure Error\n\n"
+                "The test phase hit an infrastructure error (`%s`) with `0` failed tests and still failed "
+                "after automatic retry. Recorded as infrastructure `ERROR` rather than code `FAIL`.\n\n```\n%s\n```\n\n"
+                % (detail, err_tail)
+            ) + so.get("report_markdown", "")
         return verdict, text, tm_out
 
     tests_ok = (
@@ -1977,6 +2120,24 @@ def _evaluate_post_review_test_gate(
                 tm_out["preexisting_red_main_issue"] = p0_num
                 tm_out["preexisting_red_main_tests"] = preexisting_red_main
                 tm_out["new_failures"] = []
+                if missing_canaries:
+                    detail = tm_out.get("infra_error_detail") or _format_missing_canaries_detail(missing_canaries)
+                    tm_out["infra_error"] = True
+                    tm_out["infra_error_detail"] = detail
+                    was_passing = verdict in ("PASS", "PASS_WITH_ISSUES")
+                    if was_passing:
+                        verdict = "ERROR"
+                    so["summary"] = (
+                        "[TEST INFRA ERROR (0 new test failures; %s)%s] "
+                        % (detail, " -> verdict set to ERROR" if was_passing else "")
+                    ) + so.get("summary", "")
+                    so["report_markdown"] = (
+                        "## Orchestrator Test Infrastructure Error\n\n"
+                        "All failing tests matched known-red-main (#%d), but one or more always-on sentinel "
+                        "canaries matched `0` tests / did not execute (`%s`). Recorded as gate infrastructure "
+                        "`ERROR` (exit 3) rather than `PASS` or code `FAIL`.\n\n"
+                        % (p0_num, detail)
+                    ) + so.get("report_markdown", "")
                 return verdict, text, tm_out
 
     # 3. Real failure (or new failures alongside pre-existing red-main failures): fail hard as usual.
@@ -2276,6 +2437,7 @@ def run_tests(root, sdir, timeout, attest_dir=None, base="main", full_workspace=
     cargo = shutil.which("cargo", path=env.get("PATH")) or "/opt/homebrew/bin/cargo"
     use_full = full_workspace or os.environ.get("EVOMU_FULL_WORKSPACE_TESTS") == "1"
     raw_cmds = [[cargo, "test", "-j", "4", "--workspace", "--no-fail-fast"]] if use_full else derive_affected_test_commands(root, base, cargo)
+    expected_canaries = _expected_sentinel_canaries_for_cmds(raw_cmds, full_workspace=use_full)
     cmds = [_ensure_cargo_j4(c) for c in raw_cmds]
     if not use_full and not compile_prechecked and any(c and os.path.basename(c[0]) == "cargo" and c[-1] in SENTINEL_IT_FILTERS for c in cmds):
         cmds.insert(0, [cargo, "check", "-j", "4", "--workspace", "--bins"])
@@ -2414,6 +2576,23 @@ def run_tests(root, sdir, timeout, attest_dir=None, base="main", full_workspace=
     santa = santa_banner if (santa_banner > 0 or rc == 0 or _TESTS_STARTED_RE.search(out)) else sigkill_hits
     passed, failed = _parse_test_counts(out)
     killed = rc < 0
+    missing_canaries = []
+    if (
+        expected_canaries
+        and not compile_error
+        and not killed
+        and santa == 0
+        and not non_test_failure
+        and not infra_error
+    ):
+        missing_canaries = _find_missing_sentinel_canaries(out, expected_canaries)
+        if missing_canaries:
+            canary_detail = _format_missing_canaries_detail(missing_canaries, len(expected_canaries))
+            outs.append("[review] GATE INFRA ERROR: %s" % canary_detail)
+            out = "\n\n".join(outs)
+            if failed == 0:
+                infra_error = True
+                infra_error_detail = canary_detail
     is_infra = bool(infra_error and failed == 0 and not non_test_failure and not killed)
     scoped = not use_full
     cmd_desc = " ; ".join(" ".join(c) for c in cmds)
@@ -2421,7 +2600,11 @@ def run_tests(root, sdir, timeout, attest_dir=None, base="main", full_workspace=
         "INCOMPLETE (test runner killed by signal %d; tests and parity are partial)" % -rc
         if killed
         else (
-            "INFRA_ERROR (cargo infra/OOM error persisted after retry; 0 failed tests)"
+            (
+                "INFRA_ERROR (always-on sentinel canary matched 0 tests; 0 failed tests)"
+                if missing_canaries
+                else "INFRA_ERROR (cargo infra/OOM error persisted after retry; 0 failed tests)"
+            )
             if is_infra
             else (
                 "DOES_NOT_COMPILE (cargo compile failure; remaining targets aborted)"
@@ -2445,6 +2628,7 @@ def run_tests(root, sdir, timeout, attest_dir=None, base="main", full_workspace=
         "infra_error": is_infra,
         "infra_retried": bool(infra_retried),
         "infra_error_detail": infra_error_detail if is_infra else "",
+        "missing_canaries": list(missing_canaries),
         "non_test_failure": bool(non_test_failure),
     }
 
@@ -3512,9 +3696,25 @@ def main():
         base_full = subprocess.run(
             ["git", "rev-parse", "--verify", base + "^{commit}"], cwd=root, capture_output=True, text=True
         ).stdout.strip()
+        ext_expected_canaries = None
+        if head and base_full:
+            ext_diff_rc, ext_diff_out = sh(
+                ["git", "diff", "--name-only", "%s...%s" % (base_full, head)],
+                root,
+            )
+            if ext_diff_rc == 0:
+                ext_changed_paths = [ln.strip() for ln in ext_diff_out.splitlines() if ln.strip()]
+                ext_expected_canaries = (
+                    list(SENTINEL_IT_CANARY_TESTS) + list(SENTINEL_LIB_CANARY_TESTS)
+                    if _sentinel_canaries_required_for_paths(ext_changed_paths)
+                    else []
+                )
         try:
             external_report = _load_and_validate_external_test_report(
-                os.path.abspath(a.external_test_report), head, base_full
+                os.path.abspath(a.external_test_report),
+                head,
+                base_full,
+                expected_canaries=ext_expected_canaries,
             )
         except ValueError as exc:
             print("[review] INVALID/ERROR: %s" % exc, flush=True)

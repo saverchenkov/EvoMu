@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use eve_destiny::{BallId, Ballpark, CombatState, MovementMode};
+use eve_destiny::{BallId, Ballpark, CombatState, DamageVector, MovementMode};
 use glam::DVec3;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1656,6 +1656,83 @@ fn finish_ball_damage_command(
     ball_opt.map(|ball_snap| (applied, destroyed, ball_snap))
 }
 
+pub(in crate::system_actor) fn apply_ball_damage_in_actor(
+    exec_ctx: &mut ActorExecCtx<'_>,
+    ball_id: BallId,
+    damage: DamageVector,
+) -> Option<(f64, bool, eve_destiny::Ball)> {
+    let is_invuln_stronghold = exec_ctx
+        .actor_st
+        .db_opt
+        .as_ref()
+        .map(|db| {
+            crate::services::insurgency_services::is_stronghold_invulnerable_in_db(
+                db,
+                exec_ctx.solar_system_id,
+                ball_id,
+            )
+        })
+        .unwrap_or(false);
+    let now_unix = exec_ctx
+        .actor_st
+        .db_opt
+        .as_ref()
+        .map(|db| db.clock().now_unix_secs())
+        .unwrap_or(0);
+    let next_pu_seq = exec_ctx.actor_st.next_post_unlock_seq.saturating_add(1);
+    if is_invuln_stronghold {
+        exec_ctx
+            .ballpark
+            .balls
+            .get(&ball_id)
+            .cloned()
+            .map(|b| (0.0, false, b))
+    } else if let Some((applied, destroyed, ball_opt)) =
+        crate::services::mobile_deployables::handle_ball_damage_in_actor_collecting(
+            &exec_ctx.actor_st.db_opt,
+            &exec_ctx.actor_st.sde_opt,
+            exec_ctx.solar_system_id,
+            ball_id,
+            damage,
+            exec_ctx.ballpark,
+            now_unix,
+            Some((
+                &mut exec_ctx.actor_st.post_unlock_shadows.depot_reinforced_until,
+                next_pu_seq,
+            )),
+            exec_ctx.post_unlock_ops,
+        )
+        .or_else(|| {
+            crate::services::fw_gameplay::fw_gameplay_insurgency::handle_fob_ball_damage_in_actor_collecting(
+                exec_ctx.actor_st.db_opt.as_deref(),
+                exec_ctx.solar_system_id,
+                ball_id,
+                damage,
+                exec_ctx.ballpark,
+                now_unix,
+                Some((&mut exec_ctx.actor_st.post_unlock_shadows.fob_states, next_pu_seq)),
+                exec_ctx.post_unlock_ops,
+            )
+        })
+        .or_else(|| exec_ctx.ballpark.apply_damage_to_ball(ball_id, damage))
+    {
+        if applied > 0.0 || damage.total() > 0.0 {
+            let entry = exec_ctx
+                .actor_st
+                .rah_incoming_damage
+                .entry(ball_id)
+                .or_insert([0.0; 4]);
+            entry[0] += damage.em;
+            entry[1] += damage.thermal;
+            entry[2] += damage.kinetic;
+            entry[3] += damage.explosive;
+        }
+        finish_ball_damage_command(exec_ctx, ball_id, applied, destroyed, ball_opt)
+    } else {
+        None
+    }
+}
+
 pub(in crate::system_actor) fn handle_tackle_or_damage_command(
     exec_ctx: &mut ActorExecCtx<'_>,
     cmd: SystemCommand,
@@ -1695,64 +1772,7 @@ pub(in crate::system_actor) fn handle_tackle_or_damage_command(
             None
         }
         SystemCommand::ApplyDamage { ball_id, damage, reply } => {
-            let is_invuln_stronghold = exec_ctx
-                .actor_st
-                .db_opt
-                .as_ref()
-                .map(|db| {
-                    crate::services::insurgency_services::is_stronghold_invulnerable_in_db(
-                        db,
-                        exec_ctx.solar_system_id,
-                        ball_id,
-                    )
-                })
-                .unwrap_or(false);
-            let now_unix = exec_ctx
-                .actor_st
-                .db_opt
-                .as_ref()
-                .map(|db| db.clock().now_unix_secs())
-                .unwrap_or(0);
-            let next_pu_seq = exec_ctx.actor_st.next_post_unlock_seq.saturating_add(1);
-            let out = if is_invuln_stronghold {
-                exec_ctx.ballpark.balls.get(&ball_id).cloned().map(|b| (0.0, false, b))
-            } else if let Some((applied, destroyed, ball_opt)) =
-                crate::services::mobile_deployables::handle_ball_damage_in_actor_collecting(
-                    &exec_ctx.actor_st.db_opt,
-                    &exec_ctx.actor_st.sde_opt,
-                    exec_ctx.solar_system_id,
-                    ball_id,
-                    damage,
-                    exec_ctx.ballpark,
-                    now_unix,
-                    Some((&mut exec_ctx.actor_st.post_unlock_shadows.depot_reinforced_until, next_pu_seq)),
-                    exec_ctx.post_unlock_ops,
-                )
-                .or_else(|| {
-                    crate::services::fw_gameplay::fw_gameplay_insurgency::handle_fob_ball_damage_in_actor_collecting(
-                        exec_ctx.actor_st.db_opt.as_deref(),
-                        exec_ctx.solar_system_id,
-                        ball_id,
-                        damage,
-                        exec_ctx.ballpark,
-                        now_unix,
-                        Some((&mut exec_ctx.actor_st.post_unlock_shadows.fob_states, next_pu_seq)),
-                        exec_ctx.post_unlock_ops,
-                    )
-                })
-                .or_else(|| exec_ctx.ballpark.apply_damage_to_ball(ball_id, damage))
-            {
-                if applied > 0.0 || damage.total() > 0.0 {
-                    let entry = exec_ctx.actor_st.rah_incoming_damage.entry(ball_id).or_insert([0.0; 4]);
-                    entry[0] += damage.em;
-                    entry[1] += damage.thermal;
-                    entry[2] += damage.kinetic;
-                    entry[3] += damage.explosive;
-                }
-                finish_ball_damage_command(exec_ctx, ball_id, applied, destroyed, ball_opt)
-            } else {
-                None
-            };
+            let out = apply_ball_damage_in_actor(exec_ctx, ball_id, damage);
             defer_barrier_cmd_reply(exec_ctx, reply, out);
             None
         }

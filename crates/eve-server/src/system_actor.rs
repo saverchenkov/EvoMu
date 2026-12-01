@@ -4941,6 +4941,34 @@ impl SystemRegistry {
             .collect()
     }
 
+    /// Finds a live `/deadwarp` entry matching `ship_id` first, or any entry for `char_id` across
+    /// live systems' published views without waking any cold system (`G3s-2b`, `#1541`).
+    pub fn find_live_gm_deadwarp_for_ship_or_char(
+        &self,
+        ship_id: i64,
+        char_id: i64,
+    ) -> Option<(SolarSystemId, crate::services::gm_soak_commands::GmDeadwarpState)> {
+        let handles = self.active_system_handles();
+        if ship_id > 0 {
+            for (sys_id, handle) in &handles {
+                if let Some(st) = handle.view().gm_deadwarps.get(&ship_id) {
+                    return Some((*sys_id, st.clone()));
+                }
+            }
+        }
+        for (sys_id, handle) in handles {
+            if let Some(st) = handle
+                .view()
+                .gm_deadwarps
+                .values()
+                .find(|d| d.char_id == char_id)
+            {
+                return Some((sys_id, st.clone()));
+            }
+        }
+        None
+    }
+
     /// Records that PvE special-site ball `ball_id` has been spawned in `solar_system_id`.
     /// Returns `true` only the first time, so destroyed site NPCs are never re-spawned.
     pub fn claim_special_site_ball(&self, solar_system_id: SolarSystemId, ball_id: i64) -> bool {
@@ -5761,6 +5789,9 @@ impl SystemRegistry {
                     view.active_moon_probes.clear();
                     view.moon_probe_epoch = 0;
                     view.npc_spawn_entity_ids = Arc::default();
+                    view.sentry_gun_aggression = Arc::default();
+                    view.gm_logi_soak = Arc::default();
+                    view.gm_deadwarps = Arc::default();
                 });
                 #[cfg(test)]
                 {

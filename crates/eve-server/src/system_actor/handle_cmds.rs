@@ -12,7 +12,7 @@ use super::{
     TickBroadcast, TryRepairCombatOutcome, WarpStateMutOp,
 };
 use eve_db::lock_rank::{held_lock_ranks, AnyRwLock, RankedRwLock, RANK_LEAF};
-use eve_destiny::{Ball, BallId, Ballpark, CombatState, DestinyEvent, MovementMode, SlimItemMeta};
+use eve_destiny::{Ball, BallId, Ballpark, CombatState, DamageVector, DestinyEvent, MovementMode, SlimItemMeta};
 use eve_sde::SolarSystemId;
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
@@ -1365,6 +1365,179 @@ pub(in crate::system_actor) fn handle_sync_handle_command(
             defer_reply(exec_ctx.deferred_replies, reply, ());
             None
         }
+        SystemCommand::ApplySentryGunAggressionStep {
+            solar_system_id,
+            offender_char_id,
+            offender_ship_id,
+            sentry_origin,
+            max_range_m,
+            new_sec_loss_act,
+            volley_damage,
+            reply,
+        } => {
+            let Some(ship_ball) = exec_ctx.ballpark.balls.get(&offender_ship_id) else {
+                defer_reply(exec_ctx.deferred_replies, reply, (false, 0.0, false));
+                return None;
+            };
+            let on_grid = ship_ball.position.distance(sentry_origin) <= max_range_m;
+            let cur_active = exec_ctx
+                .actor_st
+                .sentry_gun_aggression
+                .get(&offender_ship_id)
+                .is_some_and(|s| s.active_on_grid);
+            let will_fire = on_grid && (new_sec_loss_act || cur_active);
+            let (applied, destroyed) = if will_fire {
+                cycles_tackle::apply_ball_damage_in_actor(exec_ctx, offender_ship_id, volley_damage)
+                    .map(|(dmg, dead, _)| (dmg, dead))
+                    .unwrap_or((0.0, false))
+            } else {
+                (0.0, false)
+            };
+            let post_active = if new_sec_loss_act && on_grid {
+                let entry = exec_ctx
+                    .actor_st
+                    .sentry_gun_aggression
+                    .entry(offender_ship_id)
+                    .or_insert(crate::services::combat_crimewatch::SentryAggressionState {
+                        solar_system_id,
+                        offender_char_id,
+                        offender_ship_id,
+                        sentry_origin,
+                        active_on_grid: true,
+                        total_sentry_damage_dealt: 0.0,
+                    });
+                entry.offender_char_id = offender_char_id;
+                entry.sentry_origin = sentry_origin;
+                entry.active_on_grid = true;
+                entry.total_sentry_damage_dealt += applied;
+                true
+            } else if new_sec_loss_act {
+                if let Some(entry) = exec_ctx
+                    .actor_st
+                    .sentry_gun_aggression
+                    .get_mut(&offender_ship_id)
+                {
+                    entry.offender_char_id = offender_char_id;
+                    entry.sentry_origin = sentry_origin;
+                    entry.active_on_grid = false;
+                }
+                false
+            } else if let Some(entry) = exec_ctx
+                .actor_st
+                .sentry_gun_aggression
+                .get_mut(&offender_ship_id)
+            {
+                if !on_grid {
+                    entry.active_on_grid = false;
+                } else if entry.active_on_grid {
+                    entry.sentry_origin = sentry_origin;
+                    entry.total_sentry_damage_dealt += applied;
+                }
+                entry.active_on_grid
+            } else {
+                false
+            };
+            defer_barrier_cmd_reply(exec_ctx, reply, (post_active, applied, destroyed));
+            None
+        }
+        SystemCommand::DeactivateSentryGunAggression { ship_ids, reply } => {
+            match ship_ids {
+                Some(ids) => {
+                    for ship_id in ids {
+                        if let Some(st) = exec_ctx.actor_st.sentry_gun_aggression.get_mut(&ship_id) {
+                            st.active_on_grid = false;
+                        }
+                    }
+                }
+                None => {
+                    for st in exec_ctx.actor_st.sentry_gun_aggression.values_mut() {
+                        st.active_on_grid = false;
+                    }
+                }
+            }
+            defer_reply(exec_ctx.deferred_replies, reply, true);
+            None
+        }
+        SystemCommand::SetGmLogiSoak { mut state, reply } => {
+            let soak_id = exec_ctx.actor_st.allocate_gm_logi_soak_id();
+            state.soak_id = soak_id;
+            exec_ctx.actor_st.gm_logi_soak = Some(*state);
+            defer_reply(exec_ctx.deferred_replies, reply, soak_id);
+            None
+        }
+        SystemCommand::TakeGmLogiSoak {
+            expected_soak_id,
+            reply,
+        } => {
+            let prev = match expected_soak_id {
+                Some(expected) => {
+                    if exec_ctx
+                        .actor_st
+                        .gm_logi_soak
+                        .as_ref()
+                        .is_some_and(|cur| cur.soak_id == expected)
+                    {
+                        exec_ctx.actor_st.gm_logi_soak.take()
+                    } else {
+                        None
+                    }
+                }
+                None => exec_ctx.actor_st.gm_logi_soak.take(),
+            };
+            defer_reply(exec_ctx.deferred_replies, reply, prev);
+            None
+        }
+        SystemCommand::UpdateGmLogiSoakNpcIds {
+            expected_soak_id,
+            npc_ids,
+            reply,
+        } => {
+            let updated = if let Some(cur) = exec_ctx.actor_st.gm_logi_soak.as_mut() {
+                if cur.soak_id == expected_soak_id {
+                    cur.npc_ids = npc_ids;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            defer_reply(exec_ctx.deferred_replies, reply, updated);
+            None
+        }
+        SystemCommand::InsertGmDeadwarp {
+            ship_id,
+            mut state,
+            reply,
+        } => {
+            let deadwarp_id = exec_ctx.actor_st.allocate_gm_deadwarp_id();
+            state.deadwarp_id = deadwarp_id;
+            exec_ctx.actor_st.gm_deadwarps.insert(ship_id, *state);
+            defer_reply(exec_ctx.deferred_replies, reply, deadwarp_id);
+            None
+        }
+        SystemCommand::RemoveGmDeadwarp {
+            ship_id,
+            char_id,
+            reply,
+        } => {
+            let removed = exec_ctx
+                .actor_st
+                .gm_deadwarps
+                .remove(&ship_id)
+                .or_else(|| {
+                    let cid = char_id?;
+                    let key = exec_ctx
+                        .actor_st
+                        .gm_deadwarps
+                        .iter()
+                        .find(|(_, d)| d.char_id == cid)
+                        .map(|(&k, _)| k);
+                    key.and_then(|k| exec_ctx.actor_st.gm_deadwarps.remove(&k))
+                });
+            defer_reply(exec_ctx.deferred_replies, reply, removed);
+            None
+        }
         other => Some(other),
     }
 }
@@ -2608,6 +2781,188 @@ impl SystemHandle {
         )
         .await
         .is_ok()
+    }
+
+    /// Atomically evaluates sentry range, applies volley damage, and updates sentry aggression
+    /// inside this actor, returning `Some((active_on_grid, applied_damage))` on success or `None`
+    /// if stopped/closed. Invokes `on_ball_destroyed_by_damage` outside the actor when destroyed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn apply_sentry_gun_aggression_step(
+        &self,
+        solar_system_id: u32,
+        offender_char_id: i64,
+        offender_ship_id: i64,
+        sentry_origin: DVec3,
+        max_range_m: f64,
+        new_sec_loss_act: bool,
+        volley_damage: DamageVector,
+    ) -> Option<(bool, f64)> {
+        let (post_active, applied, destroyed) = ball_ops::call_actor_reply_with_deadline(
+            self,
+            "ApplySentryGunAggressionStep",
+            ACTOR_CMD_TIMEOUT,
+            |reply| SystemCommand::ApplySentryGunAggressionStep {
+                solar_system_id,
+                offender_char_id,
+                offender_ship_id,
+                sentry_origin,
+                max_range_m,
+                new_sec_loss_act,
+                volley_damage,
+                reply,
+            },
+        )
+        .await
+        .ok()?;
+        if destroyed {
+            let hook = self
+                .npc_death_hook
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(fut) = super::on_ball_destroyed_by_damage(
+                self.solar_system_id,
+                offender_ship_id,
+                None,
+                hook.as_ref(),
+            ) {
+                let _ = fut.await;
+            }
+        }
+        Some((post_active, applied))
+    }
+
+    /// Clears `active_on_grid` on sentry-gun aggression entries for `ship_ids` (or all ships if `None`)
+    /// synchronously (`false` if stopped/closed).
+    pub(crate) fn deactivate_sentry_gun_aggression_sync(&self, ship_ids: Option<Vec<i64>>) -> bool {
+        ball_ops::dispatch_actor_sync_reply_recover_closed(
+            self,
+            "DeactivateSentryGunAggression",
+            ACTOR_CMD_TIMEOUT,
+            ship_ids,
+            |ship_ids, reply| SystemCommand::DeactivateSentryGunAggression { ship_ids, reply },
+        )
+        .into_result(self.solar_system_id)
+        .unwrap_or(false)
+    }
+
+    /// Sets or replaces `/soak logi` state on this live actor, returning `Some(soak_id)` or `None` if stopped/closed.
+    pub(crate) async fn set_gm_logi_soak(
+        &self,
+        state: crate::services::gm_soak_commands::GmLogiSoakState,
+    ) -> Option<u64> {
+        ball_ops::call_actor_reply_with_deadline(
+            self,
+            "SetGmLogiSoak",
+            ACTOR_CMD_TIMEOUT,
+            |reply| SystemCommand::SetGmLogiSoak {
+                state: Box::new(state),
+                reply,
+            },
+        )
+        .await
+        .ok()
+    }
+
+    /// Removes and returns `/soak logi` state when `expected_soak_id` matches (`None` on `expected_soak_id` clears unconditionally; `None` return if absent, mismatched, or stopped).
+    pub(crate) async fn take_gm_logi_soak(
+        &self,
+        expected_soak_id: Option<u64>,
+    ) -> Option<crate::services::gm_soak_commands::GmLogiSoakState> {
+        ball_ops::call_actor_reply_with_deadline(
+            self,
+            "TakeGmLogiSoak",
+            ACTOR_CMD_TIMEOUT,
+            |reply| SystemCommand::TakeGmLogiSoak {
+                expected_soak_id,
+                reply,
+            },
+        )
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Removes and returns `/soak logi` state synchronously when `expected_soak_id` matches (`None` if absent, mismatched, or stopped).
+    pub(crate) fn take_gm_logi_soak_sync(
+        &self,
+        expected_soak_id: Option<u64>,
+    ) -> Option<crate::services::gm_soak_commands::GmLogiSoakState> {
+        ball_ops::dispatch_actor_sync_reply_recover_closed(
+            self,
+            "TakeGmLogiSoak",
+            ACTOR_CMD_TIMEOUT,
+            expected_soak_id,
+            |expected_soak_id, reply| SystemCommand::TakeGmLogiSoak {
+                expected_soak_id,
+                reply,
+            },
+        )
+        .into_result(self.solar_system_id)
+        .ok()
+        .flatten()
+    }
+
+    /// Updates live `npc_ids` on an existing `/soak logi` state matching `expected_soak_id` without resurrecting a stopped soak.
+    pub(crate) fn update_gm_logi_soak_npc_ids_sync(
+        &self,
+        expected_soak_id: u64,
+        npc_ids: Vec<i64>,
+    ) -> bool {
+        ball_ops::dispatch_actor_sync_reply_recover_closed(
+            self,
+            "UpdateGmLogiSoakNpcIds",
+            ACTOR_CMD_TIMEOUT,
+            (expected_soak_id, npc_ids),
+            |(expected_soak_id, npc_ids), reply| SystemCommand::UpdateGmLogiSoakNpcIds {
+                expected_soak_id,
+                npc_ids,
+                reply,
+            },
+        )
+        .into_result(self.solar_system_id)
+        .unwrap_or(false)
+    }
+
+    /// Inserts or replaces a `/deadwarp` state on this live actor, returning `Some(deadwarp_id)` or `None` if stopped/closed.
+    pub(crate) async fn insert_gm_deadwarp(
+        &self,
+        ship_id: i64,
+        state: crate::services::gm_soak_commands::GmDeadwarpState,
+    ) -> Option<u64> {
+        ball_ops::call_actor_reply_with_deadline(
+            self,
+            "InsertGmDeadwarp",
+            ACTOR_CMD_TIMEOUT,
+            |reply| SystemCommand::InsertGmDeadwarp {
+                ship_id,
+                state: Box::new(state),
+                reply,
+            },
+        )
+        .await
+        .ok()
+    }
+
+    /// Removes a `/deadwarp` state matching `ship_id` first or `char_id` (`None` if absent or stopped/closed).
+    pub(crate) async fn remove_gm_deadwarp(
+        &self,
+        ship_id: i64,
+        char_id: Option<i64>,
+    ) -> Option<crate::services::gm_soak_commands::GmDeadwarpState> {
+        ball_ops::call_actor_reply_with_deadline(
+            self,
+            "RemoveGmDeadwarp",
+            ACTOR_CMD_TIMEOUT,
+            |reply| SystemCommand::RemoveGmDeadwarp {
+                ship_id,
+                char_id,
+                reply,
+            },
+        )
+        .await
+        .ok()
+        .flatten()
     }
 }
 
