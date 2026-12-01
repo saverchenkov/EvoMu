@@ -2538,19 +2538,95 @@ pub(crate) fn handle_agent_has_epic_missions_for_character(
     Some(Ok(PyRep::Bool(available)))
 }
 
+fn resolve_effective_mission_delivery(
+    ctx: &ServerContext,
+    m: &eve_db::MissionInstance,
+) -> Option<(u32, i32)> {
+    if let Some((tid, qty)) = m.required_delivery() {
+        return Some((tid, qty.max(1)));
+    }
+    let tmpl_opt = ctx.sde.missions.get(&m.template_id);
+    let agent_opt = ctx.sde.agents.get(&m.agent_id);
+    match m.kind {
+        eve_db::MissionKind::Mining => tmpl_opt.map(|tmpl| {
+            let md = super::agents_missions_helpers::resolve_mining_mission_details(ctx, tmpl);
+            (md.ore_type_id, md.required_units.max(1))
+        }),
+        eve_db::MissionKind::Trade => tmpl_opt.map(|tmpl| {
+            let td = super::agents_missions_helpers::resolve_trade_mission_details(ctx, tmpl);
+            (td.trade_type_id, td.trade_quantity.max(1))
+        }),
+        eve_db::MissionKind::ResearchTurnIn => Some((
+            34,
+            super::agents_missions_helpers::rnd_tritanium_required_qty(
+                agent_opt.map_or(1, |a| a.level),
+            )
+            .max(1),
+        )),
+        eve_db::MissionKind::DataCenterTurnIn => Some((17202, 1)),
+        eve_db::MissionKind::Heraldry => tmpl_opt.map(|tmpl| {
+            let hd = super::agents_missions_helpers::resolve_heraldry_mission_details(ctx, tmpl);
+            (hd.ship_type_id, hd.quantity.max(1))
+        }),
+        eve_db::MissionKind::Courier | eve_db::MissionKind::Encounter => None,
+    }
+}
+
 fn character_has_required_delivery(
+    ctx: &ServerContext,
+    session: &SessionState,
     snap: &eve_db::WorldStateSnapshot,
     char_id: i64,
     m: &eve_db::MissionInstance,
 ) -> bool {
-    m.required_delivery().is_none_or(|(req_tid, req_q)| {
-        snap.items
-            .values()
-            .filter(|it| it.owner_id == char_id && it.type_id == req_tid)
-            .map(|it| it.quantity)
-            .sum::<i32>()
-            >= req_q
-    })
+    let Some((req_tid, req_q)) = resolve_effective_mission_delivery(ctx, m) else {
+        return true;
+    };
+    let active_ship_id = snap
+        .characters
+        .get(&char_id)
+        .map(|c| c.active_ship_id)
+        .filter(|&id| id > 0)
+        .or(session.ship_id);
+    match m.kind {
+        eve_db::MissionKind::Courier => {
+            let Some(dest_station) = m.destination_station_id() else {
+                return false;
+            };
+            let granted_cid = m.granted_courier().and_then(|(cid, _)| cid);
+            super::agents_mission_delivery::count_eligible_courier_delivery_items(
+                snap,
+                char_id,
+                m.template_id,
+                req_tid,
+                active_ship_id,
+                dest_station,
+                granted_cid,
+            ) >= i64::from(req_q.max(1))
+        }
+        eve_db::MissionKind::Trade
+        | eve_db::MissionKind::Mining
+        | eve_db::MissionKind::Heraldry
+        | eve_db::MissionKind::DataCenterTurnIn
+        | eve_db::MissionKind::ResearchTurnIn => {
+            let agent_station_id = ctx
+                .sde
+                .agents
+                .get(&m.agent_id)
+                .and_then(|a| a.station_id)
+                .or(m.origin_station_id);
+            super::agents_mission_delivery::count_eligible_mission_delivery_items(
+                snap,
+                char_id,
+                req_tid,
+                m.kind == eve_db::MissionKind::Mining,
+                agent_station_id,
+                active_ship_id,
+                m.kind == eve_db::MissionKind::Heraldry,
+            ) >= i64::from(req_q.max(1))
+        }
+        eve_db::MissionKind::Encounter => true,
+    }
 }
 
 fn mission_info_items_for_instance(
@@ -2574,12 +2650,18 @@ fn mission_info_items_for_instance(
             str_list(vec!["AllObjectivesComplete".into(), m.agent_id.to_string()])
         }
     };
-    let has_delivery = character_has_required_delivery(snap, char_id, m);
+    let effective_delivery = resolve_effective_mission_delivery(ctx, m);
+    let has_delivery = character_has_required_delivery(ctx, session, snap, char_id, m);
+    let current_station = snap
+        .characters
+        .get(&char_id)
+        .and_then(|c| c.station_id)
+        .or(session.station_id);
 
     match m.kind {
         eve_db::MissionKind::Courier => {
             if !has_delivery {
-                if let Some((req_tid, req_q)) = m.required_delivery() {
+                if let Some((req_tid, req_q)) = effective_delivery {
                     return str_list(vec![
                         "TransportItemsMissing".into(),
                         req_tid.to_string(),
@@ -2589,9 +2671,9 @@ fn mission_info_items_for_instance(
             }
             if let Some(dsid) = m
                 .destination_station_id()
-                .filter(|&sid| session.station_id != Some(sid))
+                .filter(|&sid| current_station != Some(sid))
             {
-                if let Some((req_tid, req_q)) = m.required_delivery() {
+                if let Some((req_tid, req_q)) = effective_delivery {
                     return str_list(vec![
                         "TransportItemsPresent".into(),
                         req_tid.to_string(),
@@ -2616,7 +2698,7 @@ fn mission_info_items_for_instance(
         | eve_db::MissionKind::DataCenterTurnIn
         | eve_db::MissionKind::ResearchTurnIn => {
             if !has_delivery {
-                if let Some((req_tid, req_q)) = m.required_delivery() {
+                if let Some((req_tid, req_q)) = effective_delivery {
                     let key = if m.kind == eve_db::MissionKind::Mining {
                         "MissionFetchMine"
                     } else {
@@ -2668,8 +2750,8 @@ pub(crate) fn handle_mission_tracker_list(
             .iter_by_character(char_id)
             .filter(|m| m.state.is_active() && filter_mid.is_none_or(|f| f == m.template_id))
             .map(|m| {
-                let obj_completed =
-                    m.npcs_remaining() == 0 && character_has_required_delivery(snap, char_id, m);
+                let obj_completed = m.npcs_remaining() == 0
+                    && character_has_required_delivery(ctx, session, snap, char_id, m);
                 PyRep::Dict(vec![
                     (
                         PyRep::String("missionID".into()),

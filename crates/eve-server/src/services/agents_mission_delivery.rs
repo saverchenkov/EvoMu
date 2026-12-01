@@ -76,6 +76,63 @@ pub(crate) fn count_eligible_mission_delivery_items(
         .sum()
 }
 
+/// Evaluates whether `item` is valid mission-tagged courier cargo held in active ship `Cargo`
+/// or `dest_station` `Hangar` and unlocked/unimpounded.
+#[allow(clippy::too_many_arguments)]
+fn is_valid_courier_delivery_item(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    req_tid: u32,
+    courier_tag: &str,
+    active_ship_id: Option<i64>,
+    dest_station: i64,
+    granted_courier_item_id: Option<i64>,
+    item: &InventoryItemRecord,
+) -> bool {
+    item.owner_id == char_id
+        && item.type_id == req_tid
+        && item.quantity > 0
+        && ((active_ship_id == Some(item.location_id) && item.flag == InventoryFlag::Cargo)
+            || (item.location_id == dest_station && item.flag == InventoryFlag::Hangar))
+        && snap
+            .item_custom_names
+            .get(&item.item_id)
+            .is_some_and(|s| s.as_str() == courier_tag)
+        && granted_courier_item_id.is_some_and(|gid| item.item_id >= gid)
+        && !snap.is_item_or_ancestor_locked_or_impounded(item.item_id)
+}
+
+/// Counts unlocked, unimpounded, mission-tagged courier cargo items in active ship `Cargo`
+/// or `dest_station` `Hangar` using `i64` summation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn count_eligible_courier_delivery_items(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    mission_id: u32,
+    req_tid: u32,
+    active_ship_id: Option<i64>,
+    dest_station: i64,
+    granted_courier_item_id: Option<i64>,
+) -> i64 {
+    let courier_tag = format!("courier_cargo:{char_id}:{mission_id}");
+    snap.items
+        .items_owned_by(char_id)
+        .filter(|it| {
+            is_valid_courier_delivery_item(
+                snap,
+                char_id,
+                req_tid,
+                &courier_tag,
+                active_ship_id,
+                dest_station,
+                granted_courier_item_id,
+                it,
+            )
+        })
+        .map(|it| i64::from(it.quantity))
+        .sum()
+}
+
 /// Verifies and consumes mission completion delivery items.
 ///
 /// For courier missions, only items created for the specific courier mission
@@ -115,28 +172,16 @@ pub(crate) fn verify_and_consume_mission_delivery_items(
                 client_error: None,
             });
         }
-        let courier_tag = format!("courier_cargo:{char_id}:{mission_id}");
-        let is_valid_courier_item = |item: &InventoryItemRecord| -> bool {
-            item.owner_id == char_id
-                && item.type_id == req_tid
-                && item.quantity > 0
-                && ((active_ship_id == Some(item.location_id)
-                    && item.flag == InventoryFlag::Cargo)
-                    || (item.location_id == dest_station && item.flag == InventoryFlag::Hangar))
-                && snap
-                    .item_custom_names
-                    .get(&item.item_id)
-                    .is_some_and(|s| s == &courier_tag)
-                && granted_courier_item_id.is_some_and(|gid| item.item_id >= gid)
-                && !snap.is_item_or_ancestor_locked_or_impounded(item.item_id)
-        };
-        let found_qty: i32 = snap
-            .items
-            .values()
-            .filter(|it| is_valid_courier_item(it))
-            .map(|it| it.quantity)
-            .sum();
-        if found_qty < req_units {
+        let found_qty = count_eligible_courier_delivery_items(
+            snap,
+            char_id,
+            mission_id,
+            req_tid,
+            active_ship_id,
+            dest_station,
+            granted_courier_item_id,
+        );
+        if found_qty < i64::from(req_units.max(1)) {
             return Err(BridgeRpcError {
                 code: "MissionIncomplete".into(),
                 message: format!(
@@ -145,11 +190,23 @@ pub(crate) fn verify_and_consume_mission_delivery_items(
                 client_error: None,
             });
         }
+        let courier_tag = format!("courier_cargo:{char_id}:{mission_id}");
         let mut rem = req_units;
         let mut matching_ids: Vec<i64> = snap
             .items
-            .values()
-            .filter(|it| is_valid_courier_item(it))
+            .items_owned_by(char_id)
+            .filter(|it| {
+                is_valid_courier_delivery_item(
+                    snap,
+                    char_id,
+                    req_tid,
+                    &courier_tag,
+                    active_ship_id,
+                    dest_station,
+                    granted_courier_item_id,
+                    it,
+                )
+            })
             .map(|it| it.item_id)
             .collect();
         matching_ids.sort_unstable();
