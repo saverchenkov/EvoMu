@@ -2466,6 +2466,114 @@ async fn get_plex_orders_emits_identical_v24_cached_envelope_with_and_without_ca
     );
 }
 
+#[test]
+fn indexed_plex_hangar_and_contract_container_queries_avoid_full_table_walks() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let corp_id = ctx.db.with_snapshot(|s| s.characters[&char_id].corporation_id);
+    let sess = jita_session(char_id, corp_id);
+    let small_plex_id = 911_543_001_i64;
+    let big_plex_id = 911_543_002_i64;
+    let cont_id = 911_543_010_i64;
+    let cont_child_id = 911_543_011_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for offset in 0..250_i64 {
+            let iid = 911_600_000 + offset;
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: 34,
+                    owner_id: char_id,
+                    location_id: 60_600_000 + offset,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        snap.items.insert(
+            small_plex_id,
+            InventoryItemRecord {
+                item_id: small_plex_id,
+                type_id: PLEX_TYPE_ID,
+                owner_id: char_id,
+                location_id: JITA_STATION_ID,
+                flag: InventoryFlag::Hangar,
+                quantity: 5,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            big_plex_id,
+            InventoryItemRecord {
+                item_id: big_plex_id,
+                type_id: PLEX_TYPE_ID,
+                owner_id: char_id,
+                location_id: JITA_STATION_ID,
+                flag: InventoryFlag::Hangar,
+                quantity: 20,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            cont_id,
+            InventoryItemRecord {
+                item_id: cont_id,
+                type_id: 17366,
+                owner_id: char_id,
+                location_id: JITA_STATION_ID,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            cont_child_id,
+            InventoryItemRecord {
+                item_id: cont_child_id,
+                type_id: 34,
+                owner_id: char_id,
+                location_id: cont_id,
+                flag: InventoryFlag::None,
+                quantity: 100,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    });
+
+    ctx.db.read_state().reset_full_table_walk_counts();
+    ctx.db.with_snapshot(|snap| {
+        let stack = find_sellable_plex_hangar_stack(snap, char_id, JITA_STATION_ID, 10);
+        assert_eq!(stack, Some(big_plex_id));
+        let items = inspect_contract_container_items(
+            &ctx,
+            snap,
+            &sess,
+            char_id,
+            cont_id,
+            Some(JITA_STATION_ID),
+            false,
+            None,
+            1_750_000_000,
+        )
+        .expect("container query")
+        .expect("container visible");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].item_id, cont_child_id);
+    });
+    assert_eq!(
+        ctx.db.read_state().full_table_walk_counts(),
+        (0, 0),
+        "find_sellable_plex_hangar_stack and inspect_contract_container_items must make zero full-table walks"
+    );
+}
+
 #[cfg(test)]
 #[path = "market_contracts_extra_unit_tests.rs"]
 mod market_contracts_extra_unit_tests;

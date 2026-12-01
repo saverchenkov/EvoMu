@@ -48,8 +48,8 @@ pub fn resolve_fitted_analyzer_virus_stats(
     let (mod_type_id, skill_level, bonus_coh, bonus_str) = ctx.db.with_snapshot(|snap| {
         let fitted_analyzers: Vec<u32> = snap
             .items
-            .values()
-            .filter(|i| i.location_id == ship_id && (11..=34).contains(&(i.flag as u16)))
+            .items_in_location(ship_id)
+            .filter(|i| (11..=34).contains(&(i.flag as u16)))
             .filter_map(|i| {
                 let t = ctx.sde.get_type(i.type_id)?;
                 (t.group_id == 538 || t.default_attributes.get(&1909).copied().unwrap_or(0.0) > 0.0)
@@ -105,10 +105,7 @@ pub fn resolve_fitted_analyzer_virus_stats(
         }
 
         // Fitted rigs / subsystems / modules on the ship
-        for item in snap.items.values() {
-            if item.location_id != ship_id {
-                continue;
-            }
+        for item in snap.items.items_in_location(ship_id) {
             let f = item.flag as u16;
             if !((11..=34).contains(&f) || (92..=99).contains(&f) || (125..=132).contains(&f)) {
                 continue;
@@ -133,10 +130,8 @@ pub fn resolve_fitted_analyzer_virus_stats(
         }
 
         // Plugged implants & active boosters on the character
-        for item in snap.items.values() {
-            if item.location_id != char_id
-                || !matches!(item.flag, InventoryFlag::Implant | InventoryFlag::Booster)
-            {
+        for item in snap.items.items_in_location(char_id) {
+            if !matches!(item.flag, InventoryFlag::Implant | InventoryFlag::Booster) {
                 continue;
             }
             let Some(t) = ctx.sde.get_type(item.type_id) else {
@@ -162,10 +157,7 @@ pub fn resolve_fitted_analyzer_virus_stats(
             .or_else(|| snap.characters.get(&char_id).map(|c| c.solar_system_id))
         {
             let sys_loc = i64::from(sys_id);
-            for item in snap.items.values() {
-                if item.location_id != sys_loc || item.flag != InventoryFlag::None {
-                    continue;
-                }
+            for item in snap.items.items_in_location_with_flag(sys_loc, InventoryFlag::None) {
                 let item_bonus = match item.type_id {
                     47382 | 56057 => 25,
                     47381 | 56064 => 10,
@@ -595,11 +587,18 @@ pub async fn handle_second_hack_failure_explosion(
     }
     let _ = is_relic;
     let destroyed_loot_count = ctx.db.with_mut_snapshot(|snap| {
-        let before = snap.items.len();
-        snap.items
-            .retain(|&id, i| id != container_id && i.location_id != container_id);
+        let mut ids_to_remove: Vec<ItemId> = snap.items.ids_in_location(container_id).collect();
+        if snap.items.contains_key(&container_id) && !ids_to_remove.contains(&container_id) {
+            ids_to_remove.push(container_id);
+        }
+        let mut removed = 0usize;
+        for id in ids_to_remove {
+            if snap.remove_system_cleanup_item(id).is_some() {
+                removed += 1;
+            }
+        }
         snap.item_positions.remove(&container_id);
-        before.saturating_sub(snap.items.len())
+        removed
     });
     (true, 0.0, Vec::new(), destroyed_loot_count)
 }
@@ -683,9 +682,16 @@ pub async fn detonate_ghost_site_with_can(
     }
     if !cans_to_destroy.is_empty() {
         ctx.db.with_mut_snapshot(|snap| {
-            snap.items.retain(|&id, item| {
-                !cans_to_destroy.contains(&id) && !cans_to_destroy.contains(&item.location_id)
-            });
+            let mut ids_to_remove: Vec<ItemId> = Vec::new();
+            for &cid in &cans_to_destroy {
+                ids_to_remove.push(cid);
+                ids_to_remove.extend(snap.items.ids_in_location(cid));
+            }
+            ids_to_remove.sort_unstable();
+            ids_to_remove.dedup();
+            for id in ids_to_remove {
+                snap.remove_system_cleanup_item(id);
+            }
             for &cid in &cans_to_destroy {
                 snap.item_positions.remove(&cid);
             }

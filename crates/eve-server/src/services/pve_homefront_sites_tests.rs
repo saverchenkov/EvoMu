@@ -3725,3 +3725,155 @@ mod multi_role_unit_tests {
         assert_eq!(after_balls, expected_remaining);
     }
 }
+
+#[test]
+fn indexed_homefront_raid_crate_count_and_cleanup_avoid_full_table_walks() {
+    let sde = shared_sde();
+    let db = Arc::new(WorldRepository::new_empty());
+    let ctx = ServerContext::with_sde_and_repository(sde, db);
+    let pilot_id = 93_543_001_i64;
+    let sys_id = 30_000_142_u32;
+    let instance_id = 77_543_i64;
+    let depot_id = 8_543_001_i64;
+    let crate_ball_id = 8_543_002_i64;
+    let crate_item_id = 8_543_003_i64;
+    let ball_child_id = 8_543_004_i64;
+    let unrelated_id = 8_543_999_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for offset in 0..250_i64 {
+            let iid = 8_600_000 + offset;
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: 34,
+                    owner_id: pilot_id,
+                    location_id: 60_600_000 + offset,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        snap.items.insert(
+            unrelated_id,
+            InventoryItemRecord {
+                item_id: unrelated_id,
+                type_id: 34,
+                owner_id: pilot_id,
+                location_id: 60_003_760,
+                flag: InventoryFlag::Hangar,
+                quantity: 5,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            depot_id,
+            InventoryItemRecord {
+                item_id: depot_id,
+                type_id: HOMEFRONT_CARGO_CONTAINER_TYPE_ID,
+                owner_id: 1_000_125,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            crate_ball_id,
+            InventoryItemRecord {
+                item_id: crate_ball_id,
+                type_id: HOMEFRONT_CARGO_CONTAINER_TYPE_ID,
+                owner_id: 1_000_125,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            crate_item_id,
+            InventoryItemRecord {
+                item_id: crate_item_id,
+                type_id: HOMEFRONT_RAID_CRATE_TYPE_ID,
+                owner_id: pilot_id,
+                location_id: depot_id,
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            ball_child_id,
+            InventoryItemRecord {
+                item_id: ball_child_id,
+                type_id: HOMEFRONT_RAID_CRATE_TYPE_ID,
+                owner_id: pilot_id,
+                location_id: crate_ball_id,
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+
+        let mut entered_pilots = BTreeMap::new();
+        entered_pilots.insert(pilot_id, HomefrontShipEligibilityRecord::default());
+        snap.dungeon_runtime.homefront_runtimes.insert(
+            instance_id,
+            HomefrontRuntimeRecord {
+                blueprint: HomefrontBlueprintRecord {
+                    dungeon_id: 10_347,
+                    dungeon_name: "IndexedRaid".into(),
+                    time_limit_secs: 900,
+                    ..Default::default()
+                },
+                solar_system_id: sys_id,
+                instance_id,
+                entered_pilots,
+                spawned_ball_ids: vec![crate_ball_id, depot_id],
+                progress: HomefrontProgressRecord::Raid {
+                    haulers_spawned: 1,
+                    haulers_destroyed: 1,
+                    haulers_escaped: 0,
+                    active_hauler_ball_id: None,
+                    active_hauler_tackled: false,
+                    active_hauler_escape_at_sec: 0,
+                    freighter_ball_id: 0,
+                    delivery_depot_ball_id: depot_id,
+                    dropped_crate_ball_ids: vec![crate_ball_id],
+                    dropped_crate_item_ids: vec![crate_item_id],
+                    cargo_dropped: 2,
+                    cargo_delivered: 0,
+                    required_deliveries: 2,
+                },
+                ..Default::default()
+            },
+        );
+
+        snap.reset_full_table_walk_counts();
+        let rec = &snap.dungeon_runtime.homefront_runtimes[&instance_id];
+        let (valid_cnt, per_owner) =
+            count_valid_raid_depot_crates_in_snap(snap, rec).expect("raid count");
+        assert_eq!(valid_cnt, 1);
+        assert_eq!(per_owner.get(&pilot_id).copied(), Some(1));
+
+        let removed = cleanup_homefront_raid_crates_in_snap(snap, instance_id);
+        assert!(removed.contains(&crate_ball_id));
+        assert!(removed.contains(&depot_id));
+        assert_eq!(
+            snap.full_table_walk_counts(),
+            (0, 0),
+            "homefront raid crate count and cleanup must make zero full-table walks"
+        );
+        assert!(!snap.items.contains_key(&crate_ball_id));
+        assert!(!snap.items.contains_key(&crate_item_id));
+        assert!(!snap.items.contains_key(&ball_child_id));
+        assert!(!snap.items.contains_key(&depot_id));
+        assert!(snap.items.contains_key(&unrelated_id));
+    });
+}

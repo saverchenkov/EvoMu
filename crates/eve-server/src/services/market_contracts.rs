@@ -236,13 +236,15 @@ pub(crate) fn sweep_expired_orders_filtered(
                 let _ = snap.adjust_plex_vault(order.owner_id, order.vol_remaining as i64);
             } else {
                 let target_flag = if is_corp_owner { InventoryFlag::Deliveries } else { InventoryFlag::Hangar };
-                let existing = snap.items.values().find(|i| {
+                let existing = snap
+                    .items
+                    .items_in_location_with_flag(order.station_id, target_flag)
+                    .find(|i| {
                         i.owner_id == order.owner_id
-                            && i.location_id == order.station_id
-                            && i.flag == target_flag
                             && i.type_id == order.type_id
                             && !i.singleton
-                    }).map(|i| i.item_id);
+                    })
+                    .map(|i| i.item_id);
                 if let Some(eid) = existing {
                     if let Some(it) = snap.items.get_mut(&eid) {
                         it.quantity = it.quantity.saturating_add(order.vol_remaining);
@@ -477,7 +479,7 @@ fn find_sellable_plex_hangar_stack(
 ) -> Option<i64> {
     let opts = plex_hangar_consume_options(char_id, station_id);
     snap.items
-        .values()
+        .items_in_location_with_flag(station_id, InventoryFlag::Hangar)
         .filter(|i| {
             i.type_id == PLEX_TYPE_ID
                 && i.quantity >= qty_i32
@@ -2185,31 +2187,30 @@ fn inspect_contract_container_items<'a>(
         if cont.owner_id == char_id && !for_corp {
             let items = snap
                 .items
-                .values()
+                .items_in_location(container_id)
                 .filter(|i| {
-                    i.location_id == container_id
-                        && (i.owner_id == char_id
-                            || caller_corp.is_some_and(|cid| {
-                                i.owner_id == cid && {
-                                    let (root_loc, enc_div) = resolve_corp_container_context(snap, i.item_id);
-                                    let eff_flag = if is_corp_division_or_deliveries_flag(i.flag as i64) {
-                                        i.flag as i64
-                                    } else {
-                                        enc_div.unwrap_or(i.flag as i64)
-                                    };
-                                    div_filter.is_none_or(|rf| rf == eff_flag)
-                                        && check_corp_container_query_access(
-                                            ctx,
-                                            snap,
-                                            cid,
-                                            char_id,
-                                            root_loc.or(Some(i.location_id)),
-                                            eff_flag,
-                                            now_unix,
-                                        )
-                                        .is_ok()
-                                }
-                            }))
+                    i.owner_id == char_id
+                        || caller_corp.is_some_and(|cid| {
+                            i.owner_id == cid && {
+                                let (root_loc, enc_div) = resolve_corp_container_context(snap, i.item_id);
+                                let eff_flag = if is_corp_division_or_deliveries_flag(i.flag as i64) {
+                                    i.flag as i64
+                                } else {
+                                    enc_div.unwrap_or(i.flag as i64)
+                                };
+                                div_filter.is_none_or(|rf| rf == eff_flag)
+                                    && check_corp_container_query_access(
+                                        ctx,
+                                        snap,
+                                        cid,
+                                        char_id,
+                                        root_loc.or(Some(i.location_id)),
+                                        eff_flag,
+                                        now_unix,
+                                    )
+                                    .is_ok()
+                            }
+                        })
                 })
                 .collect();
             return Ok(Some(items));
@@ -2233,7 +2234,7 @@ fn inspect_contract_container_items<'a>(
             let mut visible = Vec::new();
             let mut has_corp_candidates = false;
             let mut first_denied: Option<BridgeRpcError> = None;
-            for i in snap.items.values().filter(|i| i.location_id == container_id) {
+            for i in snap.items.items_in_location(container_id) {
                 if !for_corp && i.owner_id == char_id && i.owner_id != cont.owner_id {
                     if div_filter.is_none() {
                         visible.push(i);
@@ -2309,14 +2310,14 @@ fn inspect_contract_container_items<'a>(
         Vec::new()
     } else {
         snap.items
-            .values()
-            .filter(|i| i.location_id == container_id && i.owner_id == char_id)
+            .items_in_location(container_id)
+            .filter(|i| i.owner_id == char_id)
             .collect()
     };
     let corp_items: Vec<(&InventoryItemRecord, Option<i64>, i64)> = snap
         .items
-        .values()
-        .filter(|i| i.location_id == container_id && caller_corp.is_some_and(|cid| i.owner_id == cid))
+        .items_in_location(container_id)
+        .filter(|i| caller_corp.is_some_and(|cid| i.owner_id == cid))
         .filter_map(|i| {
             let (root_loc, enc_div) = resolve_corp_container_context(snap, i.item_id);
             let eff_flag = if is_corp_division_or_deliveries_flag(i.flag as i64) {

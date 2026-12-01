@@ -252,9 +252,8 @@ pub(crate) async fn handle_multi_add(
     for &(old_loc, item_id, old_flag) in &fitted_unfit_ids {
         if (125..=132).contains(&old_flag) {
             let has_remaining_fitted_modules = ctx.db.with_snapshot(|snap| {
-                snap.items.values().any(|other| {
-                    other.location_id == old_loc
-                        && other.item_id != item_id
+                snap.items.items_in_location(old_loc).any(|other| {
+                    other.item_id != item_id
                         && !fitted_unfit_ids
                             .iter()
                             .any(|&(_, unf_id, _)| unf_id == other.item_id)
@@ -428,12 +427,16 @@ pub(crate) async fn handle_multi_add(
                     if frontier.is_empty() {
                         break;
                     }
-                    let next_ids: Vec<i64> = snap
-                        .items
-                        .values()
-                        .filter(|it| frontier.contains(&it.location_id) && !visited.contains(&it.item_id))
-                        .map(|it| it.item_id)
-                        .collect();
+                    let mut next_ids: Vec<i64> = Vec::new();
+                    for &parent_id in &frontier {
+                        for cid in snap.items.ids_in_location(parent_id) {
+                            if !visited.contains(&cid) {
+                                next_ids.push(cid);
+                            }
+                        }
+                    }
+                    next_ids.sort_unstable();
+                    next_ids.dedup();
                     frontier.clear();
                     for cid in next_ids {
                         if visited.insert(cid) {
@@ -982,10 +985,9 @@ async fn handle_multi_add_auto_fit(
         let (ch, ship_t) = validate_auto_fit_ship_in_snap(ctx, snap, session, char_id, ship_id)?;
         let used: HashSet<u16> = snap
             .items
-            .values()
+            .items_in_location(ship_id)
             .filter(|other| {
-                other.location_id == ship_id
-                    && crate::domain::fitting::is_ship_fitting_slot_flag(other.flag)
+                crate::domain::fitting::is_ship_fitting_slot_flag(other.flag)
                     && ctx.sde.types.get(&other.type_id).is_none_or(|t| t.category_id == 7 || t.category_id == 32)
             })
             .map(|other| other.flag as u16)
@@ -1093,11 +1095,13 @@ async fn handle_multi_add_auto_fit(
             fitting_containers_ships::validate_src_container_access_in_snap(
                 ctx, snap, char_id, live_item, ship_id, supplied_pw,
             )?;
-            if snap.items.values().any(|other| {
-                other.location_id == ship_id
-                    && (other.flag as u16) == plan.target_flag
-                    && ctx.sde.types.get(&other.type_id).is_none_or(|t| t.category_id == 7 || t.category_id == 32)
-            }) {
+            if snap
+                .items
+                .items_in_location_with_flag(ship_id, InventoryFlag::from_u16(plan.target_flag))
+                .any(|other| {
+                    ctx.sde.types.get(&other.type_id).is_none_or(|t| t.category_id == 7 || t.category_id == 32)
+                })
+            {
                 return Err(BridgeRpcError::from_user_key(
                     eve_proto::UserErrorKey::SlotAlreadyOccupied,
                 ));
@@ -1786,9 +1790,11 @@ fn handle_list_impl(
                         .corporation_id
                         .or_else(|| snap.characters.get(&char_id).map(|c| c.corporation_id))
                         .unwrap_or(0);
-                    for i in snap.items.values().filter(|i| {
-                        i.location_id == bound_loc_id && flags.contains(&(i.flag as i64))
-                    }) {
+                    for i in snap
+                        .items
+                        .items_in_location(bound_loc_id)
+                        .filter(|i| flags.contains(&(i.flag as i64)))
+                    {
                         let f = i.flag as u16;
                         let corp_match = eve_db::is_corp_hangar_flag(i.flag) && i.owner_id == corp_id;
                         let office_match = matches!(f, 62 | 187)
@@ -1826,11 +1832,8 @@ fn handle_list_impl(
     } else if matches!(ship_list_access, ShipListAccess::Owner) {
         ctx.db.with_snapshot(|snap| {
             snap.items
-                .values()
-                .filter(|i| {
-                    i.location_id == bound_loc_id
-                        && (i.owner_id == char_id || matches!(i.flag as u16, 90 | 138 | 155))
-                })
+                .items_in_location(bound_loc_id)
+                .filter(|i| i.owner_id == char_id || matches!(i.flag as u16, 90 | 138 | 155))
                 .map(|i| item_to_packed_cells(ctx, i))
                 .collect()
         })
@@ -1857,8 +1860,8 @@ fn collect_unit_list_rows(
         }
     }
     snap.items
-        .values()
-        .filter(|i| i.location_id == bound_loc_id && flags_filter.map_or(true, |f| f.contains(&(i.flag as i64))))
+        .items_in_location(bound_loc_id)
+        .filter(|i| flags_filter.map_or(true, |f| f.contains(&(i.flag as i64))))
         .map(|i| item_to_packed_cells(ctx, i))
         .collect()
 }
@@ -1890,10 +1893,9 @@ fn verify_and_collect_foreign_ship_rows(
     if sh.owner_id == char_id || session.has_gm_role() {
         let rows = snap
             .items
-            .values()
+            .items_in_location(bound_loc_id)
             .filter(|i| {
-                i.location_id == bound_loc_id
-                    && (i.owner_id == char_id || matches!(i.flag as u16, 90 | 138 | 155))
+                (i.owner_id == char_id || matches!(i.flag as u16, 90 | 138 | 155))
                     && flags_filter.map_or(true, |f| f.contains(&(i.flag as i64)))
             })
             .map(|i| item_to_packed_cells(ctx, i))
@@ -1934,11 +1936,10 @@ fn verify_and_collect_foreign_ship_rows(
     }
     let rows = snap
         .items
-        .values()
+        .items_in_location(bound_loc_id)
         .filter(|i| {
-            i.location_id == bound_loc_id
-                && ((live_can_sma && matches!(i.flag as u16, 90 | 138))
-                    || (live_can_fh && (i.flag as u16) == 155))
+            ((live_can_sma && matches!(i.flag as u16, 90 | 138))
+                || (live_can_fh && (i.flag as u16) == 155))
                 && flags_filter.map_or(true, |f| f.contains(&(i.flag as i64)))
         })
         .map(|i| item_to_packed_cells(ctx, i))
@@ -1962,7 +1963,7 @@ pub async fn despawn_empty_jetcan_if_needed(
             .items
             .get(&cont_id)
             .is_some_and(|c| c.type_id == 23 && c.flag == InventoryFlag::None)
-            && !snap.items.values().any(|i| i.location_id == cont_id);
+            && snap.items.ids_in_location(cont_id).next().is_none();
         if !is_empty_jetcan {
             return None;
         }
@@ -2251,10 +2252,8 @@ fn validate_multi_add_in_snap(
             if hold_cap > 0.0 {
                 let used_vol: f64 = snap
                     .items
-                    .values()
-                    .filter(|i| {
-                        i.location_id == new_loc && (i.flag as u16) == flag_u16 && !item_ids.contains(&i.item_id)
-                    })
+                    .items_in_location(new_loc)
+                    .filter(|i| (i.flag as u16) == flag_u16 && !item_ids.contains(&i.item_id))
                     .map(|i| {
                         fitting_containers_ships::effective_item_unit_volume(&ctx.sde, i)
                             * (i.quantity as f64)

@@ -513,6 +513,128 @@ async fn test_hack_failure_explosion_and_ghost_site_detonation() {
     assert_eq!(wh_dmg, 12_000.0);
 }
 
+#[tokio::test]
+async fn indexed_hacking_analyzer_and_failure_explosion_avoid_full_table_walks() {
+    let ctx = build_ctx();
+    let char_id = 900_543_i64;
+    let ship_id = 910_543_i64;
+    let sys_id: SolarSystemId = 30_000_142;
+    let container_id = 951_543_001_i64;
+    let loot_id = 951_543_002_i64;
+    let unrelated_id = 951_543_999_i64;
+
+    let (data_tid, _) = find_analyzer_types(&ctx.sde);
+    let hull_tid = ctx
+        .sde
+        .types
+        .values()
+        .find(|t| t.category_id == 6 && t.default_attributes.contains_key(&1915))
+        .map(|t| t.type_id)
+        .unwrap_or(605);
+
+    ctx.db.provision_gm_account("indexed_hacker", "pw", char_id, "IndexedHacker");
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.active_ship_id = ship_id;
+        }
+        for offset in 0..250_i64 {
+            let iid = 952_000_000 + offset;
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: 34,
+                    owner_id: char_id,
+                    location_id: 60_600_000 + offset,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        for rec in [
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: hull_tid,
+                owner_id: char_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                singleton: true,
+                ..Default::default()
+            },
+            InventoryItemRecord {
+                item_id: ship_id + 1,
+                type_id: data_tid,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::MedSlot0,
+                singleton: true,
+                ..Default::default()
+            },
+            InventoryItemRecord {
+                item_id: ship_id + 2,
+                type_id: 47382,
+                owner_id: 1,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                ..Default::default()
+            },
+            InventoryItemRecord {
+                item_id: container_id,
+                type_id: 22266,
+                owner_id: 1_000_125,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                singleton: true,
+                ..Default::default()
+            },
+            InventoryItemRecord {
+                item_id: loot_id,
+                type_id: 34,
+                owner_id: 1_000_125,
+                location_id: container_id,
+                quantity: 10,
+                ..Default::default()
+            },
+            InventoryItemRecord {
+                item_id: unrelated_id,
+                type_id: 34,
+                owner_id: char_id,
+                location_id: 60_003_760,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                ..Default::default()
+            },
+        ] {
+            snap.items.insert(rec.item_id, rec);
+        }
+    });
+
+    let mut session = SessionState::default();
+    session.character_id = Some(char_id);
+    session.solar_system_id = Some(sys_id);
+
+    ctx.db.read_state().reset_full_table_walk_counts();
+    let (coh, _, _, _) =
+        resolve_fitted_analyzer_virus_stats(&ctx, &session, char_id, false).expect("analyzer stats");
+    assert!(coh >= 35);
+    let (exploded, _, _, destroyed) =
+        handle_second_hack_failure_explosion(&ctx, sys_id, "DATA_SITE_1", container_id, false).await;
+    assert!(exploded);
+    assert_eq!(destroyed, 2);
+    assert_eq!(
+        ctx.db.read_state().full_table_walk_counts(),
+        (0, 0),
+        "resolve_fitted_analyzer_virus_stats and handle_second_hack_failure_explosion must make zero full-table walks"
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&container_id));
+        assert!(!snap.items.contains_key(&loot_id));
+        assert!(snap.items.contains_key(&unrelated_id));
+    });
+}
+
 #[cfg(test)]
 #[path = "pve_hacking_board_extra_unit_tests.rs"]
 mod pve_hacking_board_extra_unit_tests;
