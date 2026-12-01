@@ -2037,7 +2037,14 @@ async fn mission_tracker_get_mission_info_items_matches_v24_agent_shapes() {
     );
 
     // Same system with remaining NPCs -> ["DestroyAll"]
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).expect("demo character");
+        ch.solar_system_id = 30_000_144;
+        ch.station_id = None;
+        ch.structure_id = None;
+    });
     sess.solar_system_id = Some(30_000_144);
+    sess.station_id = None;
     let enc_destroy = ctx
         .dispatch_rpc(
             &mut sess,
@@ -2080,6 +2087,12 @@ async fn mission_tracker_get_mission_info_items_matches_v24_agent_shapes() {
     );
 
     // 2. Courier missing -> present in transit -> docked at destination complete
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).expect("demo character");
+        ch.solar_system_id = 30_000_142;
+        ch.station_id = Some(60_003_760);
+        ch.structure_id = None;
+    });
     sess.solar_system_id = Some(30_000_142);
     sess.station_id = Some(60_003_760);
     let courier_missing = ctx
@@ -2142,6 +2155,11 @@ async fn mission_tracker_get_mission_info_items_matches_v24_agent_shapes() {
         ])
     );
 
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).expect("demo character");
+        ch.station_id = Some(60_003_761);
+        ch.structure_id = None;
+    });
     sess.station_id = Some(60_003_761);
     let courier_done = ctx
         .dispatch_rpc(
