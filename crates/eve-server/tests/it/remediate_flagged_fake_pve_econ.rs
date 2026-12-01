@@ -3038,7 +3038,7 @@ async fn quasar_economy_industry_h2c_and_persistence_end_to_end() {
         while let Ok((stream, _)) = listener.accept().await {
             let c = Arc::clone(&srv_ctx);
             tokio::spawn(async move {
-                let _ = eve_server::quasar_grpc::handle_quasar_grpc_connection(stream, c).await;
+                let _ = eve_quasar_grpc::quasar_grpc::handle_quasar_grpc_connection(stream, c).await;
             });
         }
     });

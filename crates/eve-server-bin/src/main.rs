@@ -7,12 +7,13 @@
 //! - TCP Port `26005`: Native V24.01 Quasar Public Gateway HTTP/2 gRPC listener (`EVE_PUBLIC_GATEWAY_ADDRESS=127.0.0.1:26005`).
 
 #![forbid(unsafe_code)]
+#![deny(clippy::large_futures)]
 
 use anyhow::{bail, Result};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeEnvelope, PyRep, MAX_FRAME_SIZE};
+use eve_quasar_grpc::quasar_grpc::handle_quasar_grpc_connection;
 use eve_server::macho_listener::handle_macho_client;
-use eve_server::quasar_grpc::handle_quasar_grpc_connection;
 use eve_server::router::ServerContext;
 use eve_server::sso::handle_http_connection;
 use std::sync::Arc;

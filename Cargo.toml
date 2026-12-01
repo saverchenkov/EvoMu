@@ -8,6 +8,8 @@ members = [
     "crates/eve-destiny",
     "crates/eve-db",
     "crates/eve-server",
+    "crates/eve-quasar-grpc",
+    "crates/eve-server-bin",
     "crates/eve-testkit",
 ]
 

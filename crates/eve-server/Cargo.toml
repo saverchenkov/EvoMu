@@ -40,6 +40,7 @@ testkit = ["eve-db/testkit", "eve-proto/testkit", "dep:eve-testkit"]
 [dev-dependencies]
 eve-db = { path = "../eve-db", features = ["demo-seed", "testkit"] }
 eve-proto = { path = "../eve-proto", features = ["testkit"] }
+eve-quasar-grpc = { path = "../eve-quasar-grpc", features = ["demo-seed", "testkit"] }
 eve-server = { path = ".", features = ["demo-seed", "testkit"] }
 eve-testkit = { path = "../eve-testkit" }
 

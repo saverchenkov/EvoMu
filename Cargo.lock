@@ -330,6 +330,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "eve-quasar-grpc"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "eve-db",
+ "eve-machonet",
+ "eve-proto",
+ "eve-sde",
+ "eve-server",
+ "eve-testkit",
+ "flate2",
+ "h2",
+ "http",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "eve-sde"
 version = "0.1.0"
 dependencies = [
@@ -353,6 +375,7 @@ dependencies = [
  "eve-dogma",
  "eve-machonet",
  "eve-proto",
+ "eve-quasar-grpc",
  "eve-sde",
  "eve-server",
  "eve-testkit",
@@ -371,6 +394,25 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "eve-server-bin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "eve-db",
+ "eve-destiny",
+ "eve-machonet",
+ "eve-proto",
+ "eve-quasar-grpc",
+ "eve-sde",
+ "eve-server",
+ "rusqlite",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
