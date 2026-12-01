@@ -3188,11 +3188,9 @@ mod multi_role_unit_tests {
         assert!(sys_h.view().balls.contains_key(&raid_boss_id));
         assert!(sys_h.view().balls.contains_key(&raid_freighter_id));
         assert!(sys_h.view().balls.contains_key(&raid_depot_id));
-        assert!(
-            !get_homefront_runtime_record(&ctx, raid_lease.instance_id)
-                .unwrap()
-                .pocket_spawn_in_flight
-        );
+        let recovered_rec = get_homefront_runtime_record(&ctx, raid_lease.instance_id).unwrap();
+        assert!(!recovered_rec.pocket_spawn_in_flight);
+        assert!(!recovered_rec.spawned_ball_ids.is_empty());
 
         sys_h
             .test_with_ballpark_mut_async(|bp| bp.pending_events.clear())

@@ -123,6 +123,9 @@ pub(super) fn pocket_anchor_balls_present_in_view(
     rec: &HomefrontRuntimeRecord,
     view: &SystemView,
 ) -> bool {
+    if rec.spawned_ball_ids.is_empty() {
+        return false;
+    }
     if !view.balls.contains_key(&rec.outer_beacon_ball_id)
         || !view.balls.contains_key(&rec.outer_gate_ball_id)
     {

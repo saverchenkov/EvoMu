@@ -1886,9 +1886,10 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_handle(
                 .map(|r| (r, was_spawned)))
         },
     );
-    let Ok(Some((mut rec, already_spawned))) = claim_res else {
+    let Ok(Some((mut rec, was_spawned))) = claim_res else {
         return;
     };
+    let already_spawned = was_spawned && !rec.spawned_ball_ids.is_empty();
 
     struct PocketSpawnLeaseGuard<'a> {
         db: &'a WorldRepository,
