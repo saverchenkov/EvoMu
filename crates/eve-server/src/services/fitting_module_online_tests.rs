@@ -30,7 +30,54 @@ fn setup_test_ctx() -> (ServerContext, i64, u32, i64, i64) {
     mod_t.default_attributes.insert(attr_ids::CPU, 5.0);
     mod_t.default_attributes.insert(attr_ids::POWER, 5.0);
     mod_t.effect_ids = vec![13, 16];
-    sde.types.insert(996_440, mod_t);
+    sde.types.insert(996_440, mod_t.clone());
+
+    let mut rig_t = mod_t.clone();
+    rig_t.type_id = 996_441;
+    rig_t.category_id = 7;
+    rig_t.group_id = 773;
+    rig_t.name = "Test Small Armor Rig".into();
+    rig_t.default_attributes.clear();
+    rig_t.default_attributes.insert(attr_ids::RIG_SIZE, 1.0);
+    rig_t.default_attributes.insert(attr_ids::UPGRADE_COST, 50.0);
+    rig_t.effect_ids = vec![2663];
+    sde.types.insert(996_441, rig_t);
+
+    let mut sub_t = mod_t.clone();
+    sub_t.type_id = 996_442;
+    sub_t.category_id = 32;
+    sub_t.group_id = 954;
+    sub_t.name = "Test Core Subsystem".into();
+    sub_t.default_attributes.clear();
+    sub_t.default_attributes.insert(1374, 2.0);
+    sub_t.default_attributes.insert(1375, 2.0);
+    sub_t.default_attributes.insert(1376, 2.0);
+    sub_t.effect_ids = vec![3772];
+    sde.types.insert(996_442, sub_t);
+
+    let mut low_t = mod_t.clone();
+    low_t.type_id = 996_443;
+    low_t.name = "Test Low Damage Control".into();
+    low_t.effect_ids = vec![11, 16];
+    sde.types.insert(996_443, low_t);
+
+    let mut hi_t = mod_t;
+    hi_t.type_id = 996_444;
+    hi_t.name = "Test High Autocannon".into();
+    hi_t.effect_ids = vec![12, 16];
+    sde.types.insert(996_444, hi_t);
+
+    let mut t3_hull = sde.types.get(&587).expect("seed ship 587").clone();
+    t3_hull.type_id = 996_500;
+    t3_hull.category_id = 6;
+    t3_hull.group_id = 963;
+    t3_hull.name = "Test Strategic Cruiser".into();
+    t3_hull.default_attributes.insert(attr_ids::RIG_SLOTS, 3.0);
+    t3_hull.default_attributes.insert(attr_ids::RIG_SIZE, 1.0);
+    t3_hull.default_attributes.insert(attr_ids::UPGRADE_CAPACITY, 400.0);
+    t3_hull.default_attributes.insert(attr_ids::CPU_OUTPUT, 400.0);
+    t3_hull.default_attributes.insert(attr_ids::POWER_OUTPUT, 400.0);
+    sde.types.insert(996_500, t3_hull);
 
     let mut charge_t = sde.types.get(&440).expect("seed module 440").clone();
     charge_t.type_id = 996_800;
@@ -557,4 +604,374 @@ async fn eco_91_mandatory_db_fitted_checks_block_stale_fit_cargo_stacked_charge_
             );
         }
     });
+}
+
+#[tokio::test]
+async fn issue_1675_rejects_rig_and_subsystem_online_offline_toggles_and_allows_rack_slots() {
+    for flag in [
+        InventoryFlag::LoSlot0,
+        InventoryFlag::LoSlot7,
+        InventoryFlag::MedSlot0,
+        InventoryFlag::MedSlot7,
+        InventoryFlag::HiSlot0,
+        InventoryFlag::HiSlot7,
+    ] {
+        assert!(
+            is_ship_fitted_module_slot(flag),
+            "rack flag {flag:?} must be accepted by is_ship_fitted_module_slot"
+        );
+    }
+    for flag in [
+        InventoryFlag::RigSlot0,
+        InventoryFlag::RigSlot1,
+        InventoryFlag::RigSlot2,
+        InventoryFlag::SubSystemSlot0,
+        InventoryFlag::SubSystemSlot1,
+        InventoryFlag::SubSystemSlot2,
+        InventoryFlag::SubSystemSlot3,
+        InventoryFlag::SubSystemSlot4,
+        InventoryFlag::ServiceSlot0,
+        InventoryFlag::ServiceSlot7,
+        InventoryFlag::Cargo,
+        InventoryFlag::Hangar,
+        InventoryFlag::Implant,
+    ] {
+        assert!(
+            !is_ship_fitted_module_slot(flag),
+            "non-rack flag {flag:?} must be rejected by is_ship_fitted_module_slot"
+        );
+    }
+
+    let (ctx, char_id, sys_id, station_id, ship_id) = setup_test_ctx();
+    let low_mod_id = 960_400_001_i64;
+    let med_mod_id = 960_400_002_i64;
+    let hi_mod_id = 960_400_003_i64;
+    let rig0_id = 960_400_010_i64;
+    let rig1_id = 960_400_011_i64;
+    let rig2_id = 960_400_012_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            low_mod_id,
+            fitted_item(low_mod_id, 996_443, char_id, ship_id, InventoryFlag::LoSlot0, 1),
+        );
+        snap.items.insert(
+            med_mod_id,
+            fitted_item(med_mod_id, 996_440, char_id, ship_id, InventoryFlag::MedSlot0, 1),
+        );
+        snap.items.insert(
+            hi_mod_id,
+            fitted_item(hi_mod_id, 996_444, char_id, ship_id, InventoryFlag::HiSlot1, 1),
+        );
+        for (iid, flag) in [
+            (rig0_id, InventoryFlag::RigSlot0),
+            (rig1_id, InventoryFlag::RigSlot1),
+            (rig2_id, InventoryFlag::RigSlot2),
+        ] {
+            snap.items
+                .insert(iid, fitted_item(iid, 996_441, char_id, ship_id, flag, 1));
+        }
+        // Even if a legacy snapshot had `false` persisted for a rig, rebuild keeps rigs online.
+        snap.module_online_states.insert(rig0_id, false);
+    });
+    ctx.invalidate_ship_fitting(ship_id);
+    let rebuilt_with_rig = ctx
+        .get_or_rebuild_ship_fitting(char_id, ship_id)
+        .expect("rebuild ship with rigs");
+    assert_eq!(
+        rebuilt_with_rig.modules.get(&rig0_id).map(|m| m.state),
+        Some(ModuleState::Online),
+        "rebuild must keep fitted rigs Online even if legacy DB state had false"
+    );
+
+    let mut sess = docked_session(char_id, sys_id, station_id, Some(ship_id));
+    let kw = HashMap::new();
+
+    // Positive low (11), med (19), and high (28) rack toggling
+    for mod_id in [low_mod_id, med_mod_id, hi_mod_id] {
+        let off_rep = handle_dogma_take_module_offline(
+            &ctx,
+            &mut sess,
+            &[PyRep::Integer(ship_id), PyRep::Integer(mod_id)],
+        )
+        .await
+        .expect("rack module TakeModuleOffline must succeed");
+        assert_eq!(off_rep.dict_get("online"), Some(&PyRep::Bool(false)));
+        assert_eq!(
+            ctx.db.with_snapshot(|s| s.module_online_states.get(&mod_id).copied()),
+            Some(false)
+        );
+
+        let on_rep = handle_dogma_set_module_online(
+            &ctx,
+            &mut sess,
+            &[PyRep::Integer(ship_id), PyRep::Integer(mod_id)],
+        )
+        .await
+        .expect("rack module SetModuleOnline must succeed");
+        assert_eq!(on_rep.dict_get("online"), Some(&PyRep::Bool(true)));
+        assert_eq!(
+            ctx.db.with_snapshot(|s| s.module_online_states.get(&mod_id).copied()),
+            Some(true)
+        );
+    }
+
+    // All rig slots reject SetModuleOnline, TakeModuleOffline, Activate("online"), and Deactivate("online")
+    for rig_id in [rig0_id, rig1_id, rig2_id] {
+        let pre_online_state =
+            ctx.db.with_snapshot(|s| s.module_online_states.get(&rig_id).copied());
+
+        for err in [
+            handle_dogma_set_module_online(
+                &ctx,
+                &mut sess,
+                &[PyRep::Integer(ship_id), PyRep::Integer(rig_id)],
+            )
+            .await
+            .expect_err("rig SetModuleOnline must fail"),
+            handle_dogma_take_module_offline(
+                &ctx,
+                &mut sess,
+                &[PyRep::Integer(ship_id), PyRep::Integer(rig_id)],
+            )
+            .await
+            .expect_err("rig TakeModuleOffline must fail"),
+            crate::services::inventory_fitting::fitting_module_cycles::handle_module_cycles(
+                &ctx,
+                &mut sess,
+                None,
+                "dogmaIM",
+                "Activate",
+                &[PyRep::Integer(rig_id), PyRep::String("online".into())],
+                &kw,
+            )
+            .await
+            .expect("Activate handler response")
+            .expect_err("rig Activate(online) must fail"),
+        ] {
+            assert_eq!(err.code, "FittingValidationFailed");
+            assert!(
+                matches!(
+                    err.rejection_facts(),
+                    Some(RejectionFacts::FittingValidationFailed {
+                        ship_id: Some(sid),
+                        item_id: Some(iid),
+                        module_type_id: Some(996_441),
+                        reason,
+                    }) if *sid == ship_id && *iid == rig_id && reason.contains("rigs and subsystems")
+                ),
+                "unexpected rejection facts: {:?}",
+                err.rejection_facts()
+            );
+            assert!(matches!(
+                err.client_error.as_deref(),
+                Some(ClientError::Rejected {
+                    key: UserErrorKey::ModuleFitFailed,
+                    ..
+                })
+            ));
+        }
+
+        let deact_err =
+            crate::services::inventory_fitting::fitting_mining_lasers::handle_mining_and_deactivate(
+                &ctx,
+                &mut sess,
+                None,
+                "dogmaIM",
+                "Deactivate",
+                &[PyRep::Integer(rig_id), PyRep::String("online".into())],
+                &kw,
+            )
+            .await
+            .expect("Deactivate handler response")
+            .expect_err("rig Deactivate(online) must fail");
+        assert!(
+            matches!(
+                deact_err.code.as_str(),
+                "ModuleNotOwnedByShip" | "FittingValidationFailed"
+            ),
+            "unexpected rig Deactivate error: {deact_err:?}"
+        );
+        assert_eq!(
+            ctx.db.with_snapshot(|s| s.module_online_states.get(&rig_id).copied()),
+            pre_online_state,
+            "failed rig toggle must not mutate module_online_states"
+        );
+    }
+
+    // Undocked in space: Activate(rig, "online") must still reject with FittingValidationFailed.
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.station_id = None;
+        let sh = snap.items.get_mut(&ship_id).unwrap();
+        sh.location_id = i64::from(sys_id);
+        sh.flag = InventoryFlag::None;
+    });
+    sess.station_id = None;
+    let space_act_err =
+        crate::services::inventory_fitting::fitting_module_cycles::handle_module_cycles(
+            &ctx,
+            &mut sess,
+            None,
+            "dogmaIM",
+            "Activate",
+            &[PyRep::Integer(rig0_id), PyRep::String("online".into())],
+            &kw,
+        )
+        .await
+        .expect("space Activate handler response")
+        .expect_err("in-space rig Activate(online) must fail");
+    assert_eq!(space_act_err.code, "FittingValidationFailed");
+
+    // T3 Strategic Cruiser with subsystems (125..=129) + rack modules (11, 19, 27)
+    let t3_ship_id = 100_095_001_i64;
+    let sub_ids = [
+        (960_400_020_i64, InventoryFlag::SubSystemSlot0),
+        (960_400_021_i64, InventoryFlag::SubSystemSlot1),
+        (960_400_022_i64, InventoryFlag::SubSystemSlot2),
+        (960_400_023_i64, InventoryFlag::SubSystemSlot3),
+        (960_400_024_i64, InventoryFlag::SubSystemSlot4),
+    ];
+    let t3_lo_id = 960_400_030_i64;
+    let t3_med_id = 960_400_031_i64;
+    let t3_hi_id = 960_400_032_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.station_id = Some(station_id);
+        ch.active_ship_id = t3_ship_id;
+        snap.items.insert(
+            t3_ship_id,
+            fitted_item(t3_ship_id, 996_500, char_id, station_id, InventoryFlag::Hangar, 1),
+        );
+        for (sid, flag) in sub_ids {
+            snap.items
+                .insert(sid, fitted_item(sid, 996_442, char_id, t3_ship_id, flag, 1));
+        }
+        snap.items.insert(
+            t3_lo_id,
+            fitted_item(t3_lo_id, 996_443, char_id, t3_ship_id, InventoryFlag::LoSlot0, 1),
+        );
+        snap.items.insert(
+            t3_med_id,
+            fitted_item(t3_med_id, 996_440, char_id, t3_ship_id, InventoryFlag::MedSlot0, 1),
+        );
+        snap.items.insert(
+            t3_hi_id,
+            fitted_item(t3_hi_id, 996_444, char_id, t3_ship_id, InventoryFlag::HiSlot0, 1),
+        );
+    });
+    sess.station_id = Some(station_id);
+    sess.ship_id = Some(t3_ship_id);
+    ctx.invalidate_ship_fitting(t3_ship_id);
+
+    // T3C rack modules toggle cleanly
+    for rack_id in [t3_lo_id, t3_med_id, t3_hi_id] {
+        let off_rep = handle_dogma_take_module_offline(
+            &ctx,
+            &mut sess,
+            &[PyRep::Integer(t3_ship_id), PyRep::Integer(rack_id)],
+        )
+        .await
+        .expect("T3C rack TakeModuleOffline must succeed");
+        assert_eq!(off_rep.dict_get("online"), Some(&PyRep::Bool(false)));
+        let on_rep = handle_dogma_set_module_online(
+            &ctx,
+            &mut sess,
+            &[PyRep::Integer(t3_ship_id), PyRep::Integer(rack_id)],
+        )
+        .await
+        .expect("T3C rack SetModuleOnline must succeed");
+        assert_eq!(on_rep.dict_get("online"), Some(&PyRep::Bool(true)));
+    }
+
+    // All T3C subsystem slots reject SetModuleOnline, TakeModuleOffline, Activate("online"), and Deactivate("online")
+    for (sub_id, _) in sub_ids {
+        for err in [
+            handle_dogma_set_module_online(
+                &ctx,
+                &mut sess,
+                &[PyRep::Integer(t3_ship_id), PyRep::Integer(sub_id)],
+            )
+            .await
+            .expect_err("subsystem SetModuleOnline must fail"),
+            handle_dogma_take_module_offline(
+                &ctx,
+                &mut sess,
+                &[PyRep::Integer(t3_ship_id), PyRep::Integer(sub_id)],
+            )
+            .await
+            .expect_err("subsystem TakeModuleOffline must fail"),
+            crate::services::inventory_fitting::fitting_module_cycles::handle_module_cycles(
+                &ctx,
+                &mut sess,
+                None,
+                "dogmaIM",
+                "Activate",
+                &[PyRep::Integer(sub_id), PyRep::String("online".into())],
+                &kw,
+            )
+            .await
+            .expect("subsystem Activate response")
+            .expect_err("subsystem Activate(online) must fail"),
+            crate::services::inventory_fitting::fitting_mining_lasers::handle_mining_and_deactivate(
+                &ctx,
+                &mut sess,
+                None,
+                "dogmaIM",
+                "Deactivate",
+                &[PyRep::Integer(sub_id), PyRep::String("online".into())],
+                &kw,
+            )
+            .await
+            .expect("subsystem Deactivate response")
+            .expect_err("subsystem Deactivate(online) must fail"),
+        ] {
+            assert_eq!(err.code, "FittingValidationFailed");
+            assert!(
+                matches!(
+                    err.rejection_facts(),
+                    Some(RejectionFacts::FittingValidationFailed {
+                        ship_id: Some(sid),
+                        item_id: Some(iid),
+                        module_type_id: Some(996_442),
+                        reason,
+                    }) if *sid == t3_ship_id && *iid == sub_id && reason.contains("rigs and subsystems")
+                ),
+                "unexpected subsystem rejection facts: {:?}",
+                err.rejection_facts()
+            );
+        }
+        assert_eq!(
+            ctx.db.with_snapshot(|s| s.module_online_states.get(&sub_id).copied()),
+            None,
+            "failed subsystem toggle must not write module_online_states"
+        );
+    }
+
+    // Domain fitting helper still brings newly fitted rigs and subsystems online in engine.
+    let mut fresh_t3 = ShipFittingEngine::from_sde(t3_ship_id, 996_500, &ctx.sde);
+    assert!(
+        crate::domain::fitting::fit_and_try_online_in_engine(
+            &ctx.sde,
+            &mut fresh_t3,
+            960_400_090,
+            996_442,
+            InventoryFlag::SubSystemSlot0,
+            crate::domain::fitting::FitOnlinePolicy::CheckSkillsAndResources,
+        )
+        .expect("fit subsystem via domain helper"),
+        "newly fitted subsystem must come online in engine"
+    );
+    assert!(
+        crate::domain::fitting::fit_and_try_online_in_engine(
+            &ctx.sde,
+            &mut fresh_t3,
+            960_400_091,
+            996_441,
+            InventoryFlag::RigSlot0,
+            crate::domain::fitting::FitOnlinePolicy::CheckSkillsAndResources,
+        )
+        .expect("fit rig via domain helper"),
+        "newly fitted rig must come online in engine"
+    );
 }

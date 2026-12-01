@@ -2938,7 +2938,7 @@ impl ServerContext {
         let mut auto_offlined = Vec::new();
         let mut fitted_items = Vec::with_capacity(fittable_items.len());
         for item in fittable_items {
-            let want_online = online_states.get(&item.item_id).copied().unwrap_or(true);
+            let is_toggleable = eve_dogma::is_toggleable_module_slot_flag(item.flag as u16);
             if fit
                 .fit_module_with_state(
                     item.item_id,
@@ -2969,7 +2969,12 @@ impl ServerContext {
                     m.charge_quantity = m.charge_quantity.max(1);
                 }
             }
-            fitted_items.push((item.item_id, item.type_id, want_online));
+            if !is_toggleable {
+                let _ = fit.online_fitted_slot_for_fit_or_rebuild(item.item_id, false, &self.sde);
+            } else {
+                let want_online = online_states.get(&item.item_id).copied().unwrap_or(true);
+                fitted_items.push((item.item_id, item.type_id, want_online));
+            }
         }
         fit.recalculate_stats(&self.sde);
         // Pass 1: Online fitted modules whose skill prerequisites are met so skilled modules
@@ -2983,7 +2988,7 @@ impl ServerContext {
                 unskilled_want_online.push(item_id);
                 continue;
             }
-            match fit.set_module_online(item_id, &self.sde) {
+            match fit.online_fitted_slot_for_fit_or_rebuild(item_id, true, &self.sde) {
                 Ok(()) => {
                     if active_states.contains(&item_id) {
                         let _ = fit.activate_module(item_id, false, &self.sde);
@@ -3005,7 +3010,7 @@ impl ServerContext {
             // mutating `snap.module_online_states` (matching pre-fit skill rejection for seeded items
             // while keeping explicitly offline `want_online == false` modules in `fit.modules` for `GetAllInfo`).
             for item_id in unskilled_want_online {
-                match fit.set_module_online_skip_skills(item_id, &self.sde) {
+                match fit.online_fitted_slot_for_fit_or_rebuild(item_id, false, &self.sde) {
                     Ok(()) => {
                         if active_states.contains(&item_id) {
                             let _ = fit.activate_module(item_id, false, &self.sde);

@@ -152,7 +152,7 @@ fn is_module_burned_out(ctx: &ServerContext, item: Option<&InventoryItemRecord>)
 }
 
 fn is_ship_fitted_module_slot(flag: InventoryFlag) -> bool {
-    matches!(flag as u16, 11..=34 | 92..=99 | 125..=132)
+    eve_dogma::is_toggleable_module_slot_flag(flag as u16)
 }
 
 fn is_valid_fitted_ship_module_in_snap<'a>(
@@ -260,13 +260,41 @@ fn validate_ship_module_online_offline_in_snap(
 
     let Some(mod_it) = is_valid_fitted_ship_module_in_snap(snap, ctx, char_id, ship_id, module_id)
     else {
+        let raw_mod = snap.items.get(&module_id);
+        let reason = match raw_mod {
+            Some(m)
+                if m.owner_id == char_id
+                    && m.location_id == ship_id
+                    && m.quantity == 1
+                    && matches!(
+                        ctx.sde
+                            .types
+                            .get(&m.type_id)
+                            .map(|t| t.category_id)
+                            .unwrap_or(0),
+                        eve_sde::classification::cat_ids::MODULE
+                            | eve_sde::classification::cat_ids::SUBSYSTEM
+                    )
+                    && matches!(
+                        eve_sde::classification::classify_slot_flag(m.flag as u16),
+                        eve_sde::classification::SlotKind::Rig
+                            | eve_sde::classification::SlotKind::Subsystem
+                    ) =>
+            {
+                format!(
+                    "Module {module_id} in slot {} cannot be toggled online or offline on ship {ship_id}: rigs and subsystems cannot be toggled online or offline",
+                    m.flag as u16
+                )
+            }
+            _ => format!("Module {module_id} is not fitted on ship {ship_id}"),
+        };
         return Err(module_not_fitted_err(
             ctx,
             char_id,
             ship_id,
             module_id,
-            snap.items.get(&module_id),
-            format!("Module {module_id} is not fitted on ship {ship_id}"),
+            raw_mod,
+            reason,
         ));
     };
 

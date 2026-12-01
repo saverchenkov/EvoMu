@@ -175,18 +175,21 @@ fn build_bonused_ship_state_from_snap(
             } else if let Some(&act_tid) = snap.module_active_charges.get(&item.item_id) {
                 let _ = fit.load_charge(item.item_id, act_tid, 1, sde);
             }
-            if snap.module_online_states.get(&item.item_id).copied().unwrap_or(true) {
+            if !eve_dogma::is_toggleable_module_slot_flag(flag_u16) {
+                let _ = fit.online_fitted_slot_for_fit_or_rebuild(item.item_id, false, sde);
+            } else if snap.module_online_states.get(&item.item_id).copied().unwrap_or(true) {
                 want_online_ids.push(item.item_id);
             }
         }
 
         for item_id in want_online_ids {
             let onlined = if char_id.is_some() {
-                fit.set_module_online(item_id, sde)
-                    .or_else(|_| fit.set_module_online_skip_skills(item_id, sde))
+                fit.online_fitted_slot_for_fit_or_rebuild(item_id, true, sde)
+                    .or_else(|_| fit.online_fitted_slot_for_fit_or_rebuild(item_id, false, sde))
                     .is_ok()
             } else {
-                fit.set_module_online_skip_skills(item_id, sde).is_ok()
+                fit.online_fitted_slot_for_fit_or_rebuild(item_id, false, sde)
+                    .is_ok()
             };
             if onlined && snap.module_active_states.contains(&item_id) {
                 let _ = fit.activate_module(item_id, false, sde);
