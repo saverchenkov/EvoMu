@@ -294,11 +294,19 @@ pub async fn despawn_entities_in_ballpark(
     };
 
     if let Some(sys_id) = clean_npc_runtime_system {
-        if let Ok(mut map) = ctx.npc_spawns.write() {
-            if let Some(mgr) = map.get_mut(&sys_id) {
-                for &id in &valid_ids {
-                    mgr.entities.remove(&id);
-                }
+        if let Some(live_handle) = handle
+            .filter(|h| h.solar_system_id == sys_id)
+            .cloned()
+            .or_else(|| ctx.systems.get_handle(sys_id))
+        {
+            let tracked = live_handle.view().npc_spawn_entity_ids.clone();
+            let to_remove: Vec<i64> = valid_ids
+                .iter()
+                .copied()
+                .filter(|id| tracked.contains(id))
+                .collect();
+            if !to_remove.is_empty() {
+                let _ = live_handle.npc_spawns_remove_entities(to_remove).await;
             }
         }
     }
@@ -908,26 +916,32 @@ pub async fn destroy_entity_in_system(
     .await;
 
     let now_unix = ctx.now_unix();
-    let tracked_res: Option<Result<DestroyedNpcOutcome, String>> = ctx
-        .npc_spawns
-        .write()
-        .ok()
-        .and_then(|mut spawns| {
-            let mgr = spawns.get_mut(&req.sys_id)?;
-            mgr.entities.contains_key(&req.victim_ship_id).then(|| {
-                mgr.handle_npc_destroyed_detailed_with_options(
-                    ctx,
-                    req.sys_id,
-                    req.victim_ship_id,
-                    req.killer_char_id,
-                    now_unix,
-                    NpcDestroyedOptions {
-                        skip_death_hook_duplicates: true,
-                        live_pos_override: Some(victim_pos),
-                    },
+    let tracked_res: Option<Result<DestroyedNpcOutcome, String>> =
+        if handle.view().npc_spawn_entity_ids.contains(&req.victim_ship_id) {
+            if let Some((entity, cs_until)) = handle
+                .npc_spawns_remove_and_cooldown(req.victim_ship_id, now_unix)
+                .await
+            {
+                Some(
+                    crate::combat::npc_ai::finalize_clone_soldier_cooldown_and_npc_death(
+                        ctx,
+                        req.sys_id,
+                        &entity,
+                        cs_until,
+                        req.killer_char_id,
+                        now_unix,
+                        NpcDestroyedOptions {
+                            skip_death_hook_duplicates: true,
+                            live_pos_override: Some(victim_pos),
+                        },
+                    ),
                 )
-            })
-        });
+            } else {
+                None
+            }
+        } else {
+            None
+        };
     crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
         rt.npc_entities.remove(&req.victim_ship_id);
         rt.destroyed_npc_cache.remove(&req.victim_ship_id);
@@ -1024,7 +1038,7 @@ pub async fn destroy_entity_in_system(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::combat::npc_ai::{NpcAiState, NpcCombatEntity, NpcSpawnManager};
+    use crate::combat::npc_ai::{NpcAiState, NpcCombatEntity};
     use eve_destiny::DamageVector;
 
     #[tokio::test]
@@ -1144,12 +1158,11 @@ mod tests {
             )
             .await
             .unwrap();
-        if let Ok(mut spawns) = ctx.npc_spawns.write() {
-            spawns
-                .entry(sys_id)
-                .or_insert_with(NpcSpawnManager::new)
-                .entities
-                .insert(
+        crate::combat::npc_ai::npc_test_helpers::with_or_insert_npc_spawn_manager(
+            &ctx,
+            sys_id,
+            |mgr| {
+                mgr.entities.insert(
                     npc_id,
                     NpcCombatEntity {
                         ball_id: npc_id,
@@ -1169,7 +1182,8 @@ mod tests {
                         has_armor_rep: false,
                     },
                 );
-        }
+            },
+        );
 
         let pre_sec = ctx.db.with_snapshot(|s| s.characters[&cid].security_status);
         let out = destroy_entity_in_system(
@@ -1187,7 +1201,14 @@ mod tests {
         .expect("tracked NPC destroy succeeds");
         assert!(out.wreck_id > 0);
         assert!(out.killmail_id > 0);
-        assert!(ctx.npc_spawns.read().unwrap().get(&sys_id).is_none_or(|m| !m.entities.contains_key(&npc_id)));
+        assert!(
+            crate::combat::npc_ai::npc_test_helpers::with_npc_spawn_manager(
+                &ctx,
+                sys_id,
+                |m| !m.entities.contains_key(&npc_id),
+            )
+            .unwrap_or(true)
+        );
         assert!(handle.get_ball_snapshot(npc_id).await.unwrap().is_none());
         assert!(handle.get_ball_snapshot(out.wreck_id).await.unwrap().is_some());
         ctx.db.with_snapshot(|snap| {
@@ -1311,12 +1332,11 @@ mod tests {
             )
             .await
             .unwrap();
-        if let Ok(mut spawns) = ctx.npc_spawns.write() {
-            spawns
-                .entry(sys_id)
-                .or_insert_with(NpcSpawnManager::new)
-                .entities
-                .insert(
+        crate::combat::npc_ai::npc_test_helpers::with_or_insert_npc_spawn_manager(
+            &ctx,
+            sys_id,
+            |mgr| {
+                mgr.entities.insert(
                     npc_id,
                     NpcCombatEntity {
                         ball_id: npc_id,
@@ -1336,7 +1356,8 @@ mod tests {
                         has_armor_rep: false,
                     },
                 );
-        }
+            },
+        );
 
         let conds_for = |ev: &str| -> Vec<(u32, u32)> {
             ctx.quasar_gateway

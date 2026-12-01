@@ -142,6 +142,15 @@ pub(in crate::system_actor) fn send_view_preserving_atomic_tidi(
                         .or_default()
                         .extend(ctxs.iter().cloned());
                 }
+                if !pending.npc_spawn_entity_ids.is_empty() {
+                    if next.npc_spawn_entity_ids.is_empty() {
+                        next.npc_spawn_entity_ids = Arc::clone(&pending.npc_spawn_entity_ids);
+                    } else {
+                        let mut merged = (*next.npc_spawn_entity_ids).clone();
+                        merged.extend(pending.npc_spawn_entity_ids.iter().copied());
+                        next.npc_spawn_entity_ids = Arc::new(merged);
+                    }
+                }
             }
         }
         *v = Arc::new(next);

@@ -1218,7 +1218,164 @@ pub(in crate::system_actor) fn handle_sync_handle_command(
             defer_reply(exec_ctx.deferred_replies, reply, ());
             None
         }
+        SystemCommand::NpcSpawnsPlanBeltRats {
+            now_unix,
+            skip_if_hibernated_no_due_timer,
+            drifter_alive,
+            rt_until_opt,
+            cs_alive,
+            mordu_alive,
+            officer_alive,
+            reply,
+        } => {
+            let sys_id = exec_ctx.solar_system_id;
+            let mgr = &mut exec_ctx.actor_st.npc_spawns;
+            let plan = if skip_if_hibernated_no_due_timer {
+                let has_due_timer = mgr
+                    .clone_soldier_respawn_timers
+                    .get(&sys_id)
+                    .is_some_and(|&until| now_unix >= until)
+                    || mgr
+                        .respawn_timers
+                        .iter()
+                        .any(|(&(s, _), &until)| s == sys_id && now_unix >= until);
+                if !has_due_timer {
+                    Some((Vec::new(), Vec::new()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let plan = plan.unwrap_or_else(|| {
+                let mut fallback_sde = None;
+                let sde = actor_sde_or_empty(&exec_ctx.actor_st.sde_opt, &mut fallback_sde);
+                mgr.plan_belt_rats_for_system_core(
+                    sde,
+                    exec_ctx.mechanic_rng,
+                    now_unix,
+                    sys_id,
+                    drifter_alive,
+                    rt_until_opt,
+                    cs_alive,
+                    mordu_alive,
+                    officer_alive,
+                )
+            });
+            defer_reply(exec_ctx.deferred_replies, reply, plan);
+            None
+        }
+        SystemCommand::NpcSpawnsCommitEntities { entities, reply } => {
+            let mut fallback_sde = None;
+            let sde = actor_sde_or_empty(&exec_ctx.actor_st.sde_opt, &mut fallback_sde);
+            for (ball_id, entity) in entities {
+                exec_ctx
+                    .actor_st
+                    .npc_spawns
+                    .insert_spawned_entity(sde, ball_id, entity);
+            }
+            exec_ctx.actor_st.npc_spawns_initialized = true;
+            defer_reply(exec_ctx.deferred_replies, reply, ());
+            None
+        }
+        SystemCommand::NpcSpawnsPlanAiStep {
+            npc_ids,
+            ball_kinematics,
+            player_targets,
+            current_tick,
+            dt,
+            reply,
+        } => {
+            let mut fallback_sde = None;
+            let sde = actor_sde_or_empty(&exec_ctx.actor_st.sde_opt, &mut fallback_sde);
+            let plan = exec_ctx.actor_st.npc_spawns.plan_ai_step_for_ids(
+                Some(&npc_ids),
+                sde,
+                &ball_kinematics,
+                &player_targets,
+                current_tick,
+                dt,
+            );
+            defer_reply(exec_ctx.deferred_replies, reply, plan);
+            None
+        }
+        SystemCommand::NpcSpawnsApplyAiCleanup {
+            to_remove,
+            destroyed_target_ids,
+            now_unix,
+            reply,
+        } => {
+            let mut fallback_sde = None;
+            let sde = actor_sde_or_empty(&exec_ctx.actor_st.sde_opt, &mut fallback_sde);
+            let res = exec_ctx
+                .actor_st
+                .npc_spawns
+                .apply_ai_step_cleanup_ids_with_sde(
+                    sde,
+                    exec_ctx.solar_system_id,
+                    to_remove,
+                    destroyed_target_ids,
+                    now_unix,
+                );
+            defer_reply(exec_ctx.deferred_replies, reply, res);
+            None
+        }
+        SystemCommand::NpcSpawnsRemoveAndCooldown {
+            npc_ball_id,
+            now_unix,
+            reply,
+        } => {
+            let mut fallback_sde = None;
+            let sde = actor_sde_or_empty(&exec_ctx.actor_st.sde_opt, &mut fallback_sde);
+            let res = exec_ctx
+                .actor_st
+                .npc_spawns
+                .remove_npc_and_record_cooldown_with_sde(
+                    sde,
+                    exec_ctx.solar_system_id,
+                    npc_ball_id,
+                    now_unix,
+                );
+            defer_reply(exec_ctx.deferred_replies, reply, res);
+            None
+        }
+        SystemCommand::NpcSpawnsRemoveWithGroupRespawn {
+            npc_ball_id,
+            respawn_at,
+            reply,
+        } => {
+            let res = exec_ctx
+                .actor_st
+                .npc_spawns
+                .remove_entity_and_maybe_set_group_respawn(
+                    exec_ctx.solar_system_id,
+                    npc_ball_id,
+                    respawn_at,
+                );
+            defer_reply(exec_ctx.deferred_replies, reply, res);
+            None
+        }
+        SystemCommand::NpcSpawnsRemoveEntities { entity_ids, reply } => {
+            for entity_id in entity_ids {
+                let _ = exec_ctx
+                    .actor_st
+                    .npc_spawns
+                    .remove_tracked_entity(entity_id);
+            }
+            defer_reply(exec_ctx.deferred_replies, reply, ());
+            None
+        }
         other => Some(other),
+    }
+}
+
+fn actor_sde_or_empty<'a>(
+    sde_opt: &'a Option<Arc<eve_sde::SdeRegistry>>,
+    fallback: &'a mut Option<eve_sde::SdeRegistry>,
+) -> &'a eve_sde::SdeRegistry {
+    match sde_opt {
+        Some(sde) => sde.as_ref(),
+        None => fallback.get_or_insert_with(eve_sde::SdeRegistry::default),
     }
 }
 
@@ -2272,6 +2429,185 @@ impl SystemHandle {
 
     pub fn replace_moon_probes_sync(&self, probes: Vec<crate::router::ActiveMoonSurveyProbe>) -> bool {
         self.replace_moon_probes_sync_with_epoch_recover(probes, 0, None)
+    }
+
+    /// Plans belt/special NPC spawns on this live system handle without blocking (`None` if stopped/closed).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn npc_spawns_plan_belt_rats(
+        &self,
+        now_unix: u64,
+        skip_if_hibernated_no_due_timer: bool,
+        drifter_alive: bool,
+        rt_until_opt: Option<u64>,
+        cs_alive: bool,
+        mordu_alive: bool,
+        officer_alive: bool,
+    ) -> Option<(
+        Vec<(u32, eve_sde::NpcSpawnGroupInfo, DVec3)>,
+        Vec<(u32, &'static str, u32, DVec3)>,
+    )> {
+        ball_ops::call_actor_reply_with_deadline(
+            self,
+            "NpcSpawnsPlanBeltRats",
+            ACTOR_CMD_TIMEOUT,
+            |reply| SystemCommand::NpcSpawnsPlanBeltRats {
+                now_unix,
+                skip_if_hibernated_no_due_timer,
+                drifter_alive,
+                rt_until_opt,
+                cs_alive,
+                mordu_alive,
+                officer_alive,
+                reply,
+            },
+        )
+        .await
+        .ok()
+    }
+
+    /// Commits spawned belt/GM NPC entities into this live system's actor (`false` if stopped/closed).
+    pub(crate) async fn npc_spawns_commit_entities(
+        &self,
+        entities: Vec<(i64, crate::combat::npc_ai::NpcCombatEntity)>,
+    ) -> bool {
+        ball_ops::call_actor_reply_with_deadline(
+            self,
+            "NpcSpawnsCommitEntities",
+            ACTOR_CMD_TIMEOUT,
+            |reply| SystemCommand::NpcSpawnsCommitEntities { entities, reply },
+        )
+        .await
+        .is_ok()
+    }
+
+    /// Evaluates NPC AI state transitions and combat actions synchronously on this live system handle.
+    pub(crate) fn npc_spawns_plan_ai_step_sync(
+        &self,
+        npc_ids: HashSet<i64>,
+        ball_kinematics: HashMap<i64, crate::combat::npc_ai::AiBallKinematics>,
+        player_targets: Vec<(i64, DVec3, f64)>,
+        current_tick: u64,
+        dt: f64,
+    ) -> Option<crate::combat::npc_ai::AiStepPlan> {
+        ball_ops::dispatch_actor_sync_reply_recover_closed(
+            self,
+            "NpcSpawnsPlanAiStep",
+            ACTOR_CMD_TIMEOUT,
+            (npc_ids, ball_kinematics, player_targets, current_tick, dt),
+            |(npc_ids, ball_kinematics, player_targets, current_tick, dt), reply| {
+                SystemCommand::NpcSpawnsPlanAiStep {
+                    npc_ids,
+                    ball_kinematics,
+                    player_targets,
+                    current_tick,
+                    dt,
+                    reply,
+                }
+            },
+        )
+        .into_result(self.solar_system_id)
+        .ok()
+    }
+
+    /// Applies post-step AI NPC removal and cooldown recording synchronously on this live handle.
+    pub(crate) fn npc_spawns_apply_ai_cleanup_sync(
+        &self,
+        to_remove: Vec<i64>,
+        destroyed_target_ids: Vec<i64>,
+        now_unix: u64,
+    ) -> Option<crate::combat::npc_ai::AiActorCleanupResult> {
+        ball_ops::dispatch_actor_sync_reply_recover_closed(
+            self,
+            "NpcSpawnsApplyAiCleanup",
+            ACTOR_CMD_TIMEOUT,
+            (to_remove, destroyed_target_ids, now_unix),
+            |(to_remove, destroyed_target_ids, now_unix), reply| {
+                SystemCommand::NpcSpawnsApplyAiCleanup {
+                    to_remove,
+                    destroyed_target_ids,
+                    now_unix,
+                    reply,
+                }
+            },
+        )
+        .into_result(self.solar_system_id)
+        .ok()
+    }
+
+    /// Removes `npc_ball_id` and records its respawn cooldown on this live handle (async).
+    pub(crate) async fn npc_spawns_remove_and_cooldown(
+        &self,
+        npc_ball_id: i64,
+        now_unix: u64,
+    ) -> Option<(crate::combat::npc_ai::NpcCombatEntity, Option<u64>)> {
+        ball_ops::call_actor_reply_with_deadline(
+            self,
+            "NpcSpawnsRemoveAndCooldown",
+            ACTOR_CMD_TIMEOUT,
+            |reply| SystemCommand::NpcSpawnsRemoveAndCooldown {
+                npc_ball_id,
+                now_unix,
+                reply,
+            },
+        )
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Removes `npc_ball_id` and records its respawn cooldown synchronously on this live handle.
+    pub(crate) fn npc_spawns_remove_and_cooldown_sync(
+        &self,
+        npc_ball_id: i64,
+        now_unix: u64,
+    ) -> Option<(crate::combat::npc_ai::NpcCombatEntity, Option<u64>)> {
+        ball_ops::dispatch_actor_sync_reply_recover_closed(
+            self,
+            "NpcSpawnsRemoveAndCooldown",
+            ACTOR_CMD_TIMEOUT,
+            (npc_ball_id, now_unix),
+            |(npc_ball_id, now_unix), reply| SystemCommand::NpcSpawnsRemoveAndCooldown {
+                npc_ball_id,
+                now_unix,
+                reply,
+            },
+        )
+        .into_result(self.solar_system_id)
+        .ok()
+        .flatten()
+    }
+
+    /// Removes `npc_ball_id` and sets its group respawn cooldown when its group empties (`None` if untracked or closed).
+    pub(crate) async fn npc_spawns_remove_with_group_respawn(
+        &self,
+        npc_ball_id: i64,
+        respawn_at: u64,
+    ) -> Option<Option<u32>> {
+        ball_ops::call_actor_reply_with_deadline(
+            self,
+            "NpcSpawnsRemoveWithGroupRespawn",
+            ACTOR_CMD_TIMEOUT,
+            |reply| SystemCommand::NpcSpawnsRemoveWithGroupRespawn {
+                npc_ball_id,
+                respawn_at,
+                reply,
+            },
+        )
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Removes tracked NPC `entity_ids` from this live system's actor (`false` if stopped/closed).
+    pub(crate) async fn npc_spawns_remove_entities(&self, entity_ids: Vec<i64>) -> bool {
+        ball_ops::call_actor_reply_with_deadline(
+            self,
+            "NpcSpawnsRemoveEntities",
+            ACTOR_CMD_TIMEOUT,
+            |reply| SystemCommand::NpcSpawnsRemoveEntities { entity_ids, reply },
+        )
+        .await
+        .is_ok()
     }
 }
 

@@ -537,11 +537,8 @@ pub fn record_rat_kill_military_index(
         return;
     }
     let in_npc_spawns = ctx
-        .npc_spawns
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&solar_system_id)
-        .is_some_and(|mgr| mgr.entities.contains_key(&target_ball_id));
+        .systems
+        .npc_spawn_entity_tracked(solar_system_id, target_ball_id);
     let in_combat_npc = crate::services::combat_crimewatch::has_extended_npc(
         ctx,
         solar_system_id,

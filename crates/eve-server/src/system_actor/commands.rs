@@ -1205,6 +1205,58 @@ pub enum SystemCommand {
         recover_on_late_shutdown: bool,
         reply: oneshot::Sender<()>,
     },
+    /// Plans belt and special NPC spawns for this system using its local `NpcSpawnManager` (`G3r`, `#1541`).
+    NpcSpawnsPlanBeltRats {
+        now_unix: u64,
+        skip_if_hibernated_no_due_timer: bool,
+        drifter_alive: bool,
+        rt_until_opt: Option<u64>,
+        cs_alive: bool,
+        mordu_alive: bool,
+        officer_alive: bool,
+        reply: oneshot::Sender<(
+            Vec<(u32, eve_sde::NpcSpawnGroupInfo, DVec3)>,
+            Vec<(u32, &'static str, u32, DVec3)>,
+        )>,
+    },
+    /// Commits spawned [`crate::combat::npc_ai::NpcCombatEntity`] records into `NpcSpawnManager` (`G3r`, `#1541`).
+    NpcSpawnsCommitEntities {
+        entities: Vec<(i64, crate::combat::npc_ai::NpcCombatEntity)>,
+        reply: oneshot::Sender<()>,
+    },
+    /// Evaluates NPC AI state transitions and combat actions for `npc_ids` (`G3r`, `#1541`).
+    NpcSpawnsPlanAiStep {
+        npc_ids: HashSet<i64>,
+        ball_kinematics: HashMap<i64, crate::combat::npc_ai::AiBallKinematics>,
+        player_targets: Vec<(i64, DVec3, f64)>,
+        current_tick: u64,
+        dt: f64,
+        reply: oneshot::Sender<crate::combat::npc_ai::AiStepPlan>,
+    },
+    /// Removes dead/destroyed NPCs and records respawn cooldowns after AI step world effects (`G3r`, `#1541`).
+    NpcSpawnsApplyAiCleanup {
+        to_remove: Vec<i64>,
+        destroyed_target_ids: Vec<i64>,
+        now_unix: u64,
+        reply: oneshot::Sender<crate::combat::npc_ai::AiActorCleanupResult>,
+    },
+    /// Removes a tracked NPC by ball ID and records its respawn cooldown (`G3r`, `#1541`).
+    NpcSpawnsRemoveAndCooldown {
+        npc_ball_id: i64,
+        now_unix: u64,
+        reply: oneshot::Sender<Option<(crate::combat::npc_ai::NpcCombatEntity, Option<u64>)>>,
+    },
+    /// Removes a tracked NPC and records its group respawn cooldown when the group empties (`G3r`, `#1541`).
+    NpcSpawnsRemoveWithGroupRespawn {
+        npc_ball_id: i64,
+        respawn_at: u64,
+        reply: oneshot::Sender<Option<Option<u32>>>,
+    },
+    /// Unregisters tracked NPC entities from this system's `NpcSpawnManager` (`G3r`, `#1541`).
+    NpcSpawnsRemoveEntities {
+        entity_ids: Vec<i64>,
+        reply: oneshot::Sender<()>,
+    },
     /// Test-only exclusive access to actor `Ballpark` and `SystemActorState` through the mailbox (`#1342`).
     #[cfg(any(test, feature = "testkit"))]
     TestAccess {
@@ -1345,6 +1397,8 @@ impl SystemCommand {
                 | Self::FlushDirtyConditionCheckpointSync { .. }
                 | Self::ShutdownActor { .. }
                 | Self::GetInterdictionLauncherLastFire { .. }
+                | Self::NpcSpawnsPlanBeltRats { .. }
+                | Self::NpcSpawnsPlanAiStep { .. }
         )
     }
 
@@ -1641,6 +1695,13 @@ impl SystemCommand {
             PushMoonProbe,
             DrainArrivedMoonProbes,
             ReplaceMoonProbes,
+            NpcSpawnsPlanBeltRats,
+            NpcSpawnsCommitEntities,
+            NpcSpawnsPlanAiStep,
+            NpcSpawnsApplyAiCleanup,
+            NpcSpawnsRemoveAndCooldown,
+            NpcSpawnsRemoveWithGroupRespawn,
+            NpcSpawnsRemoveEntities,
         )
     }
 }

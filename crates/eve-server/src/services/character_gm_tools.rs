@@ -832,6 +832,7 @@ pub(crate) fn dispatch_spawn_slash<'a>(
         };
 
         let mut spawned_ids = Vec::with_capacity(qty as usize);
+        let mut pending_legacy_npcs = Vec::new();
         for idx in 0..qty {
             let pos = origin + DVec3::new(1_500.0 + (idx as f64) * 250.0, 0.0, 0.0);
             let ball_radius = if inv_type.category_id == 25 {
@@ -1055,15 +1056,13 @@ pub(crate) fn dispatch_spawn_slash<'a>(
                     has_shield_rep: entity.remote_shield_rep > 0.0,
                     has_armor_rep: entity.remote_armor_rep > 0.0,
                 };
-                if let Ok(mut map) = ctx.npc_spawns.write() {
-                    map.entry(sys_id)
-                        .or_insert_with(crate::combat::npc_ai::NpcSpawnManager::new)
-                        .entities
-                        .insert(entity_id, legacy_ent);
-                }
+                pending_legacy_npcs.push((entity_id, legacy_ent));
                 crate::services::combat_crimewatch::insert_extended_npc(ctx, sys_id, entity);
             }
             spawned_ids.push(entity_id);
+        }
+        if !pending_legacy_npcs.is_empty() {
+            let _ = handle.npc_spawns_commit_entities(pending_legacy_npcs).await;
         }
 
         let first_id = spawned_ids.first().copied().unwrap_or(0);

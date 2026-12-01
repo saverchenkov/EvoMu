@@ -15,8 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LockResult, Mutex, OnceLock, PoisonError, RwLock, TryLockError, TryLockResult};
 
-/// Rank `5`: per-system NPC spawner map (`ServerContext::npc_spawns`), outer to
-/// `SystemRegistry::systems` (`10`) and `WorldRepository::inner` (`40`).
+/// Rank `5`: legacy NPC spawner lock rank (previously `ServerContext::npc_spawns`, now moved into
+/// `SystemActorState` under `#1541`), outer to `SystemRegistry::systems` (`10`) and
+/// `WorldRepository::inner` (`40`).
 pub const RANK_NPC_SPAWNS: u16 = 5;
 /// Rank `10`: solar system actor registry (`SystemRegistry::systems`), outer to
 /// `Crimewatch` (`30`) and `WorldRepository::inner` (`40`).

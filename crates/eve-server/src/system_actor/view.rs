@@ -97,6 +97,7 @@ pub struct SystemView {
     pub has_active_weapon_effects: bool,
     pub weapon_effects_needs_sqlite_hydration: bool,
     pub(crate) weapon_effects_coord: Option<Arc<super::WeaponEffectsFlushCoord>>,
+    pub npc_spawn_entity_ids: Arc<HashSet<i64>>,
 }
 
 impl Default for SystemView {
@@ -160,6 +161,7 @@ impl Default for SystemView {
             has_active_weapon_effects: false,
             weapon_effects_needs_sqlite_hydration: false,
             weapon_effects_coord: None,
+            npc_spawn_entity_ids: Arc::default(),
         }
     }
 }
@@ -206,6 +208,7 @@ struct ViewActorSnapshot {
     has_active_weapon_effects: bool,
     weapon_effects_needs_sqlite_hydration: bool,
     weapon_effects_coord: Option<Arc<super::WeaponEffectsFlushCoord>>,
+    npc_spawn_entity_ids: Arc<HashSet<i64>>,
 }
 
 impl SystemView {
@@ -319,6 +322,7 @@ impl SystemView {
                 weapon_effects: st.weapon_effects.clone(),
                 weapon_effects_needs_sqlite_hydration: st.weapon_effects_needs_sqlite_hydration,
                 weapon_effects_coord: Some(Arc::clone(&st.weapon_effects_coord)),
+                npc_spawn_entity_ids: Arc::new(st.npc_spawns.entities.keys().copied().collect()),
             }
         } else if let Some(prev) = previous {
             ViewActorSnapshot {
@@ -361,6 +365,7 @@ impl SystemView {
                 has_active_weapon_effects: prev.has_active_weapon_effects,
                 weapon_effects_needs_sqlite_hydration: prev.weapon_effects_needs_sqlite_hydration,
                 weapon_effects_coord: prev.weapon_effects_coord.clone(),
+                npc_spawn_entity_ids: Arc::clone(&prev.npc_spawn_entity_ids),
             }
         } else {
             ViewActorSnapshot::default()
@@ -433,6 +438,7 @@ impl SystemView {
             has_active_weapon_effects: actor.has_active_weapon_effects,
             weapon_effects_needs_sqlite_hydration: actor.weapon_effects_needs_sqlite_hydration,
             weapon_effects_coord: actor.weapon_effects_coord,
+            npc_spawn_entity_ids: actor.npc_spawn_entity_ids,
         }
     }
 

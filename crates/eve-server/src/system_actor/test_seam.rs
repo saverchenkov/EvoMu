@@ -90,6 +90,207 @@ fn call_test_access_sync<R: Send + 'static>(
     take_test_access_result(slot)
 }
 
+fn try_test_access_sync_recover<P: Send + 'static, R: Send + 'static>(
+    handle: &SystemHandle,
+    mutated: bool,
+    payload: P,
+    f: impl FnOnce(&mut Ballpark, &mut SystemActorState, P) -> R + Send + 'static,
+) -> super::handle_cmds::ActorProbeDispatch<R, P> {
+    let slot: Arc<Mutex<(Option<P>, Option<R>)>> = Arc::new(Mutex::new((Some(payload), None)));
+    let slot_cb = Arc::clone(&slot);
+    let op = TestAccessOp::new(move |bp: &mut Ballpark, st: &mut SystemActorState| {
+        let p = {
+            let mut guard = slot_cb.lock().unwrap_or_else(|e| e.into_inner());
+            guard.0.take().expect("TestAccess payload available")
+        };
+        let val = f(bp, st, p);
+        slot_cb.lock().unwrap_or_else(|e| e.into_inner()).1 = Some(val);
+    });
+    match super::ball_ops::dispatch_actor_sync_reply_recover_closed(
+        handle,
+        "TestAccess",
+        ACTOR_CMD_TIMEOUT,
+        op,
+        |op, reply| SystemCommand::TestAccess { op, mutated, reply },
+    ) {
+        super::ball_ops::ActorSyncDispatch::Done(()) => {
+            let res = slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .1
+                .take()
+                .expect("SystemCommand::TestAccess executed without producing result");
+            super::handle_cmds::ActorProbeDispatch::Done(res)
+        }
+        super::ball_ops::ActorSyncDispatch::ClosedBeforeEnqueue(_) => {
+            let p = slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+                .take()
+                .expect("unexecuted TestAccess retains payload");
+            super::handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(p)
+        }
+        super::ball_ops::ActorSyncDispatch::FailedOrTimedOut(err) => {
+            super::handle_cmds::ActorProbeDispatch::FailedOrTimedOut(err)
+        }
+    }
+}
+
+impl super::SystemRegistry {
+    fn put_npc_spawn_manager_for_test(
+        &self,
+        solar_system_id: eve_sde::SolarSystemId,
+        mgr: crate::combat::npc_ai::NpcSpawnManager,
+        merge_concurrent: bool,
+        keep_if_empty_on_cold: bool,
+    ) {
+        let cell = Arc::new(Mutex::new(Some(mgr)));
+        let res = self.execute_on_probe_system(
+            solar_system_id,
+            Arc::clone(&cell),
+            |handle, cell_ref| {
+                let run_ref = Arc::clone(&cell_ref);
+                match try_test_access_sync_recover(handle, true, (), move |_, st, ()| {
+                    let mut incoming = run_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .expect("npc_spawns put payload");
+                    if merge_concurrent && !st.npc_spawns.is_empty() {
+                        let concurrent = std::mem::take(&mut st.npc_spawns);
+                        incoming.merge_from(concurrent);
+                    }
+                    st.npc_spawns = incoming;
+                    st.npc_spawns_initialized = true;
+                }) {
+                    super::handle_cmds::ActorProbeDispatch::Done(()) => {
+                        super::handle_cmds::ActorProbeDispatch::Done(())
+                    }
+                    super::handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(()) => {
+                        super::handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(cell_ref)
+                    }
+                    super::handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e) => {
+                        super::handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e)
+                    }
+                }
+            },
+            |cell_ref| {
+                let mgr = cell_ref
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                    .expect("cold npc_spawns put payload");
+                let mut guard = self
+                    .parked_npc_spawns
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                if mgr.is_empty() && !keep_if_empty_on_cold {
+                    guard.remove(&solar_system_id);
+                } else if merge_concurrent {
+                    match guard.get_mut(&solar_system_id) {
+                        Some(existing) => {
+                            let concurrent = std::mem::take(existing);
+                            let mut combined = mgr;
+                            combined.merge_from(concurrent);
+                            *existing = combined;
+                        }
+                        None => {
+                            guard.insert(solar_system_id, mgr);
+                        }
+                    }
+                } else {
+                    guard.insert(solar_system_id, mgr);
+                }
+            },
+        );
+        if let Err(err) = res {
+            if !std::thread::panicking() {
+                panic!("npc_test_helpers failed putting manager for {solar_system_id}: {err}");
+            }
+        }
+    }
+
+    /// Inserts or replaces the `NpcSpawnManager` for a live (via `TestAccess`) or Cold (via `parked_npc_spawns`) system.
+    pub fn test_insert_npc_spawn_manager(
+        &self,
+        solar_system_id: eve_sde::SolarSystemId,
+        mgr: crate::combat::npc_ai::NpcSpawnManager,
+    ) {
+        self.put_npc_spawn_manager_for_test(solar_system_id, mgr, false, true);
+    }
+
+    /// Snapshots the `NpcSpawnManager` for a live (via `TestAccess`) or Cold (via `parked_npc_spawns`) system without waking Cold systems.
+    pub fn test_snapshot_npc_spawn_manager(
+        &self,
+        solar_system_id: eve_sde::SolarSystemId,
+    ) -> Option<crate::combat::npc_ai::NpcSpawnManager> {
+        self.execute_on_probe_system(
+            solar_system_id,
+            (),
+            |handle, ()| {
+                try_test_access_sync_recover(handle, false, (), |_, st, ()| {
+                    (st.npc_spawns_initialized || !st.npc_spawns.is_empty())
+                        .then(|| st.npc_spawns.clone())
+                })
+            },
+            |()| {
+                self.parked_npc_spawns
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&solar_system_id)
+                    .cloned()
+            },
+        )
+        .unwrap_or_else(|err| panic!("test_snapshot_npc_spawn_manager failed: {err}"))
+    }
+
+    /// Takes ownership of the `NpcSpawnManager` for `solar_system_id` so a test closure can run on the caller's thread (`R5`).
+    pub fn test_take_npc_spawn_manager(
+        &self,
+        solar_system_id: eve_sde::SolarSystemId,
+        create_if_missing: bool,
+    ) -> Option<crate::combat::npc_ai::NpcSpawnManager> {
+        self.execute_on_probe_system(
+            solar_system_id,
+            (),
+            |handle, ()| {
+                try_test_access_sync_recover(handle, true, (), move |_, st, ()| {
+                    if !create_if_missing && !st.npc_spawns_initialized && st.npc_spawns.is_empty()
+                    {
+                        None
+                    } else {
+                        st.npc_spawns_initialized = false;
+                        Some(std::mem::take(&mut st.npc_spawns))
+                    }
+                })
+            },
+            |()| {
+                let mut guard = self
+                    .parked_npc_spawns
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                match guard.remove(&solar_system_id) {
+                    Some(mgr) => Some(mgr),
+                    None if create_if_missing => Some(crate::combat::npc_ai::NpcSpawnManager::new()),
+                    None => None,
+                }
+            },
+        )
+        .unwrap_or_else(|err| panic!("test_take_npc_spawn_manager failed: {err}"))
+    }
+
+    /// Restores a taken `NpcSpawnManager` back to its live actor (via `TestAccess`) or parked Cold holder (`R5`).
+    pub fn test_restore_npc_spawn_manager(
+        &self,
+        solar_system_id: eve_sde::SolarSystemId,
+        mgr: crate::combat::npc_ai::NpcSpawnManager,
+        keep_if_empty_on_cold: bool,
+    ) {
+        self.put_npc_spawn_manager_for_test(solar_system_id, mgr, true, keep_if_empty_on_cold);
+    }
+}
+
 impl SystemHandle {
     /// Inspects actor-owned `Ballpark` state asynchronously through the actor mailbox.
     pub async fn test_with_ballpark_async<R: Send + 'static>(

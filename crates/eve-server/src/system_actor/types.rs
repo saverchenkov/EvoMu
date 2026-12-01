@@ -855,7 +855,7 @@ pub struct AtomicActivateCycleOutcome {
     pub target_shield_boosted: f64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(in crate::system_actor) struct AdoptedColdProbes {
     pub scanner: HashMap<i64, crate::router::ActiveScannerProbe>,
     pub moon: Vec<crate::router::ActiveMoonSurveyProbe>,
@@ -865,6 +865,8 @@ pub(in crate::system_actor) struct AdoptedColdProbes {
     >,
     pub scanner_epoch: u64,
     pub moon_epoch: u64,
+    pub npc_spawns: Option<crate::combat::npc_ai::NpcSpawnManager>,
+    pub npc_spawn_entity_ids: Arc<HashSet<i64>>,
 }
 
 #[derive(Debug, Default)]
@@ -976,6 +978,10 @@ pub(crate) struct SystemActorState {
     pub(crate) weapon_effects_needs_sqlite_hydration: bool,
     pub(crate) weapon_effects_removed_pre_hydration: super::WeaponEffectsRemovedPreHydration,
     pub(crate) weapon_effects_coord: Arc<super::WeaponEffectsFlushCoord>,
+    /// System-local NPC spawn manager and cooldowns (`G3r`, `#1541`).
+    pub(crate) npc_spawns: crate::combat::npc_ai::NpcSpawnManager,
+    /// Tracks whether `npc_spawns` has been adopted or explicitly initialized by a test helper.
+    pub(crate) npc_spawns_initialized: bool,
 }
 
 #[derive(Debug, Clone, Copy)]

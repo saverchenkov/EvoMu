@@ -919,26 +919,18 @@ pub async fn populate_npc_wreck_on_turret_kill(
         with_mut_combat_runtime(ctx, |rt| rt.destroyed_npc_cache.remove(&npc_ball_id))
     });
     let respawn_at = ctx.now_unix().saturating_add(1_200);
-    let mut spawn_faction_id = None;
-    if let Ok(mut spawns) = ctx.npc_spawns.write() {
-        if let Some(mgr) = spawns.get_mut(&solar_system_id) {
-            if let Some(removed) = mgr.entities.remove(&npc_ball_id) {
-                if removed.faction_id > 0 {
-                    spawn_faction_id = Some(removed.faction_id);
-                }
-                let group_empty = !mgr
-                    .entities
-                    .values()
-                    .any(|e| e.spawn_group_id == removed.spawn_group_id);
-                if group_empty {
-                    mgr.respawn_timers.insert(
-                        (solar_system_id, removed.spawn_group_id),
-                        respawn_at,
-                    );
-                }
-            }
+    let spawn_faction_id = if let Some(handle) = ctx.systems.get_handle(solar_system_id) {
+        if handle.view().npc_spawn_entity_ids.contains(&npc_ball_id) {
+            handle
+                .npc_spawns_remove_with_group_respawn(npc_ball_id, respawn_at)
+                .await
+                .flatten()
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
     let convoy_opt = ctx.living_world.get_convoy(npc_ball_id);
     if convoy_opt.is_some() {
         if wreck_id > 0 {
