@@ -3188,12 +3188,14 @@ def snapshot_review(a, root):
         if not a.no_auto_audit and not a.foreground_audit:
             argv += ["--foreground-audit"]  # the snapshot is deleted afterwards, so no detached audits from it
         env = dict(os.environ, EVOMU_REVIEW_TARGET_DIR=os.path.join(sdir, "target"))
-        print("[review] reviewing commit %s in snapshot %s (current gate from main); you may keep working in %s"
-              % (sha[:9], snap, root), flush=True)
-        main_script = os.path.join(main_root, ".agents", "skills", "evomu-adversarial-review", "scripts", "run_review.py")
-        if not os.path.exists(main_script):
-            main_script = os.path.join(snap, ".agents", "skills", "evomu-adversarial-review", "scripts", "run_review.py")
-        rc = subprocess.run([sys.executable, main_script] + argv, cwd=snap, env=env).returncode
+        print("[review] reviewing commit %s in snapshot %s (current gate from %s); you may keep working in %s"
+              % (sha[:9], snap, gate_ref or "snapshot", root), flush=True)
+        snap_script = os.path.join(snap, ".agents", "skills", "evomu-adversarial-review", "scripts", "run_review.py")
+        if not os.path.exists(snap_script):
+            snap_script = os.path.join(main_root, ".agents", "skills", "evomu-adversarial-review", "scripts", "run_review.py")
+        if not os.path.exists(snap_script):
+            snap_script = os.path.abspath(__file__)
+        rc = subprocess.run([sys.executable, snap_script] + argv, cwd=snap, env=env).returncode
         # Bring results home: run dirs, new review records, latest reports, auditor rows.
         st = rl.load_state(root)
         audited = False

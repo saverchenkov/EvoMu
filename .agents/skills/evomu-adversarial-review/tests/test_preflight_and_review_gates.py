@@ -3833,6 +3833,181 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
         self.assertIn("--external-test-report", skill_txt)
         self.assertIn("[external-test-gate host=... verified_sha=... base_sha=...]", skill_txt)
 
+    def test_snapshot_review_executes_overlaid_snap_script_over_stale_main_root(self):
+        """snapshot_review() must execute snap/.agents/.../run_review.py overlaid from gate_ref
+        rather than a stale primary checkout copy, and fall back cleanly when snap lacks it."""
+        import argparse
+        import tempfile
+        import run_review
+        import review_lib as rl
+
+        script_rel = os.path.join(
+            ".agents", "skills", "evomu-adversarial-review", "scripts", "run_review.py"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            main_root = os.path.realpath(os.path.join(tmp, "repo"))
+            wt_root = os.path.realpath(os.path.join(tmp, "wt-track"))
+            os.makedirs(main_root)
+
+            def _git(cwd, *args):
+                proc = subprocess.run(
+                    ["git", *args], cwd=cwd, capture_output=True, text=True, check=True
+                )
+                return proc.stdout.strip()
+
+            _git(main_root, "init", "-b", "main")
+            _git(main_root, "config", "user.email", "test@example.com")
+            _git(main_root, "config", "user.name", "Test")
+
+            # Commit 1 on `main`: stale main_root run_review.py that exits 99 if invoked.
+            stale_script_path = os.path.join(main_root, script_rel)
+            os.makedirs(os.path.dirname(stale_script_path), exist_ok=True)
+            with open(stale_script_path, "w", encoding="utf-8") as fh:
+                fh.write("#!/usr/bin/env python3\nimport sys\nsys.stderr.write('STALE_MAIN_EXECUTED\\n')\nsys.exit(99)\n")
+            with open(os.path.join(main_root, "lib.txt"), "w", encoding="utf-8") as fh:
+                fh.write("base\n")
+            _git(main_root, "add", ".")
+            _git(main_root, "commit", "-m", "initial stale main")
+            base_main_sha = _git(main_root, "rev-parse", "HEAD")
+
+            # Commit 2 only on `refs/remotes/origin/main` (while primary checkout `main` stays stale!).
+            record_file = os.path.realpath(os.path.join(tmp, "child_exec.json"))
+            new_stub = (
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "rec_path = os.environ['TEST_SNAP_RECORD']\n"
+                "cwd = os.path.realpath(os.getcwd())\n"
+                "sdir = os.path.join(cwd, '.evomu-reviews')\n"
+                "ts = '20261130-235959'\n"
+                "rdir = os.path.join(sdir, ts)\n"
+                "os.makedirs(rdir, exist_ok=True)\n"
+                "rpath = os.path.join(rdir, 'report.md')\n"
+                "with open(rpath, 'w', encoding='utf-8') as fh:\n"
+                "    fh.write('# PASS from overlaid snap script\\n')\n"
+                "with open(os.path.join(sdir, 'latest.md'), 'w', encoding='utf-8') as fh:\n"
+                "    fh.write('# PASS from overlaid snap script\\n')\n"
+                "st = {'reviews': [{'timestamp': ts, 'mode': 'claims', 'verdict': 'PASS', "
+                "'report': rpath, 'tree': 'deadbeef'}]}\n"
+                "with open(os.path.join(sdir, 'state.json'), 'w', encoding='utf-8') as fh:\n"
+                "    json.dump(st, fh)\n"
+                "with open(rec_path, 'w', encoding='utf-8') as fh:\n"
+                "    json.dump({\n"
+                "        'script': os.path.realpath(__file__),\n"
+                "        'cwd': cwd,\n"
+                "        'argv': sys.argv[1:],\n"
+                "        'target_dir': os.environ.get('EVOMU_REVIEW_TARGET_DIR'),\n"
+                "    }, fh)\n"
+                "sys.exit(0)\n"
+            )
+            _git(main_root, "checkout", "-b", "origin-main-staging")
+            with open(stale_script_path, "w", encoding="utf-8") as fh:
+                fh.write(new_stub)
+            _git(main_root, "add", script_rel)
+            _git(main_root, "commit", "-m", "origin/main adds new run_review.py flag")
+            origin_main_sha = _git(main_root, "rev-parse", "HEAD")
+            _git(main_root, "update-ref", "refs/remotes/origin/main", origin_main_sha)
+            # Switch primary checkout back to stale `main` and delete staging branch.
+            _git(main_root, "checkout", "main")
+            _git(main_root, "branch", "-D", "origin-main-staging")
+            self.assertEqual(_git(main_root, "rev-parse", "HEAD"), base_main_sha)
+
+            # Create a linked worktree branched off `origin/main` with a code commit.
+            _git(main_root, "worktree", "add", "-b", "track-branch", wt_root, origin_main_sha)
+            with open(os.path.join(wt_root, "lib.txt"), "w", encoding="utf-8") as fh:
+                fh.write("updated\n")
+            _git(wt_root, "add", "lib.txt")
+            _git(wt_root, "commit", "-m", "track change")
+            track_sha = _git(wt_root, "rev-parse", "HEAD")
+
+            ext_report = os.path.realpath(os.path.join(tmp, "stage3.json"))
+            with open(ext_report, "w", encoding="utf-8") as fh:
+                fh.write("{}\n")
+
+            args = argparse.Namespace(
+                commit="HEAD",
+                mode="claims",
+                claims_file=None,
+                base=origin_main_sha,
+                external_test_report=ext_report,
+                no_auto_audit=True,
+                foreground_audit=False,
+            )
+            fake_argv = [
+                "run_review.py",
+                "--base", origin_main_sha,
+                "--external-test-report", ext_report,
+                "--no-auto-audit",
+            ]
+            with mock.patch.object(sys, "argv", fake_argv), \
+                 mock.patch.dict(os.environ, {"TEST_SNAP_RECORD": record_file}):
+                rc = run_review.snapshot_review(args, wt_root)
+
+            self.assertEqual(rc, 0, "snapshot_review should run overlaid snap script, not stale main_root script")
+            with open(record_file, encoding="utf-8") as fh:
+                rec = json.load(fh)
+            expected_snap_script = os.path.join(rec["cwd"], script_rel)
+            self.assertEqual(rec["script"], expected_snap_script)
+            self.assertNotEqual(rec["script"], os.path.realpath(stale_script_path))
+            self.assertIn("--in-place", rec["argv"])
+            self.assertIn("--from-snapshot", rec["argv"])
+            self.assertIn("--external-test-report", rec["argv"])
+            self.assertIn(ext_report, rec["argv"])
+            self.assertEqual(
+                os.path.realpath(rec["target_dir"]),
+                os.path.realpath(os.path.join(wt_root, ".evomu-reviews", "target")),
+            )
+            # Snapshot worktree cleaned up; results brought home & archived.
+            self.assertFalse(os.path.exists(rec["cwd"]), "snapshot worktree must be removed after review")
+            wt_state = rl.load_state(wt_root)
+            self.assertEqual(len(wt_state["reviews"]), 1)
+            self.assertEqual(wt_state["reviews"][0]["snapshot_commit"], track_sha)
+            self.assertTrue(
+                wt_state["reviews"][0]["report"].startswith(os.path.join(wt_root, ".evomu-reviews")),
+                wt_state["reviews"][0]["report"],
+            )
+            self.assertTrue(os.path.isfile(os.path.join(wt_root, ".evomu-reviews", "latest.md")))
+            arch_index = os.path.join(main_root, ".evomu-reviews", "review_archive", "index.jsonl")
+            self.assertTrue(os.path.isfile(arch_index))
+
+            # Fallback case: repo without `.agents/.../run_review.py` in snapshot falls back to main_root copy.
+            fb_repo = os.path.realpath(os.path.join(tmp, "fb-repo"))
+            fb_record = os.path.realpath(os.path.join(tmp, "fb_exec.json"))
+            os.makedirs(fb_repo)
+            _git(fb_repo, "init", "-b", "main")
+            _git(fb_repo, "config", "user.email", "test@example.com")
+            _git(fb_repo, "config", "user.name", "Test")
+            with open(os.path.join(fb_repo, "file.txt"), "w", encoding="utf-8") as fh:
+                fh.write("v1\n")
+            _git(fb_repo, "add", "file.txt")
+            _git(fb_repo, "commit", "-m", "no agents dir yet")
+            fb_main_script = os.path.join(fb_repo, script_rel)
+            os.makedirs(os.path.dirname(fb_main_script), exist_ok=True)
+            with open(fb_main_script, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, sys\n"
+                    "with open(os.environ['TEST_SNAP_RECORD'], 'w', encoding='utf-8') as f:\n"
+                    "    json.dump({'script': os.path.realpath(__file__)}, f)\n"
+                    "sys.exit(0)\n"
+                )
+            fb_args = argparse.Namespace(
+                commit="HEAD",
+                mode="claims",
+                claims_file=None,
+                base="HEAD",
+                external_test_report=None,
+                no_auto_audit=True,
+                foreground_audit=False,
+            )
+            with mock.patch.object(sys, "argv", ["run_review.py", "--no-auto-audit"]), \
+                 mock.patch.dict(os.environ, {"TEST_SNAP_RECORD": fb_record}):
+                fb_rc = run_review.snapshot_review(fb_args, fb_repo)
+            self.assertEqual(fb_rc, 0)
+            with open(fb_record, encoding="utf-8") as fh:
+                fb_rec = json.load(fh)
+            self.assertEqual(fb_rec["script"], os.path.realpath(fb_main_script))
+
 
 if __name__ == "__main__":
     unittest.main()
