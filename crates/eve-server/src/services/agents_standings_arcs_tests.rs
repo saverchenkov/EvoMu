@@ -1986,6 +1986,34 @@ async fn mission_tracker_get_mission_info_items_matches_v24_agent_shapes() {
             dungeon_id: None,
         },
     );
+    for aid in [
+        enc_agent,
+        courier_agent,
+        trade_agent,
+        mining_agent,
+        offered_agent,
+        completed_agent,
+        heraldry_agent,
+    ] {
+        sde.agents
+            .entry(aid)
+            .and_modify(|a| {
+                a.station_id = Some(60_003_760);
+                a.solar_system_id = Some(30_000_142);
+            })
+            .or_insert_with(|| AgentInfo {
+                agent_id: aid,
+                name: format!("Test Agent {aid}"),
+                corporation_id: 1_000_130,
+                station_id: Some(60_003_760),
+                solar_system_id: Some(30_000_142),
+                level: 1,
+                division_id: 22,
+                agent_type_id: 2,
+                is_locator: false,
+                research_skills: Vec::new(),
+            });
+    }
     ctx.sde = Arc::new(sde);
 
     let courier_item_id = ctx.db.with_mut_snapshot(|snap| {
