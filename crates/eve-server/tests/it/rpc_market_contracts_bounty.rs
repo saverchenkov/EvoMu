@@ -1493,7 +1493,7 @@ async fn test_market_modify_order_margin_shortfall() {
     });
 
     // 3. Buyer attempts to modify order to 100.00 ISK (crossing the 100.00 ISK ask).
-    // Buyer has 0 ISK in wallet, so modification must fail with InsufficientFunds!
+    // Buyer has 0 ISK in wallet, so ModifyCharOrder fails at escrow delta check with InsufficientFunds!
     let err = ctx
         .dispatch_rpc(
             &mut buyer_sess, "marketProxy", None, "ModifyCharOrder",

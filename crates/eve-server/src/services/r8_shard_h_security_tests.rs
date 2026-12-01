@@ -168,7 +168,7 @@ async fn issue_489_junior_accountant_blocked_and_division_roles_enforced() {
             .await
             .expect_err("JuniorAccountant cannot place corp buy order")
             .code,
-        "CorpRoleRequired"
+        "CrpAccessDenied"
     );
     assert_eq!(
         ctx.dispatch_rpc(
@@ -183,7 +183,7 @@ async fn issue_489_junior_accountant_blocked_and_division_roles_enforced() {
         .await
         .expect_err("JuniorAccountant cannot place corp sell order")
         .code,
-        "CorpRoleRequired"
+        "CrpAccessDenied"
     );
     assert_eq!(
         ctx.dispatch_rpc(
@@ -205,7 +205,7 @@ async fn issue_489_junior_accountant_blocked_and_division_roles_enforced() {
             .await
             .expect_err("JuniorAccountant cannot cancel corp order")
             .code,
-        "CorpRoleRequired"
+        "CrpAccessDenied"
     );
     assert_eq!(
         ctx.dispatch_rpc(&mut sess, "billMgr", None, "PayCorporationBill", &[PyRep::Integer(bill_id), PyRep::Integer(1001)], &kw, None)

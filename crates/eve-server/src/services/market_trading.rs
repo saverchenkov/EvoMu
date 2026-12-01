@@ -22,7 +22,10 @@ use crate::formulas::{compute_broker_fee_rate, compute_sales_tax_rate};
 use crate::router::{NotificationTarget, RpcArgs, ServerContext};
 use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, MarketOrderRecord};
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, DBRowDescriptor, ItemQty, PyRep};
+use eve_proto::{
+    BridgeRpcError, ClientError, DBRowDescriptor, InternalFaultKind, ItemQty, PyRep, RpcFault,
+    UserErrorArg, UserErrorKey,
+};
 use eve_sde::TypeId;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -444,28 +447,134 @@ pub(crate) fn sweep_and_notify_expired(ctx: &ServerContext) {
     super::market_contracts::sweep_expired_orders_and_notify(ctx, ctx.now_unix());
 }
 
+pub(crate) struct MarketTxFault(pub(crate) RpcFault);
+
+impl eve_db::FromWalError for MarketTxFault {
+    fn from_wal_error(err: String) -> Self {
+        Self(RpcFault::internal(
+            InternalFaultKind::Database,
+            format!("PersistenceFailure: {err}"),
+        ))
+    }
+}
+
+impl From<RpcFault> for MarketTxFault {
+    #[inline]
+    fn from(fault: RpcFault) -> Self {
+        Self(fault)
+    }
+}
+
+pub(crate) fn try_market_mut_snapshot<T>(
+    db: &eve_db::WorldRepository,
+    f: impl FnOnce(&mut eve_db::WorldStateSnapshot) -> Result<T, RpcFault>,
+) -> Result<T, RpcFault> {
+    db.try_with_mut_snapshot(|snap| f(snap).map_err(MarketTxFault))
+        .map_err(|e| e.0)
+}
+
+pub(crate) fn require_market_character(session: &SessionState) -> Result<(u64, i64), RpcFault> {
+    let uid = session.user_id.ok_or_else(|| {
+        RpcFault::session_mismatch("Unauthorized: authentication required before calling this service")
+    })?;
+    let cid = session.character_id.ok_or_else(|| {
+        RpcFault::session_mismatch(
+            "CharacterNotSelected: character selection required before calling this service",
+        )
+    })?;
+    Ok((uid, cid))
+}
+
+pub(crate) fn market_arg_fault(err: BridgeRpcError) -> RpcFault {
+    RpcFault::internal(InternalFaultKind::InvalidArgument, err.message)
+}
+
+pub(crate) fn crp_access_denied_fault(reason: impl Into<String>) -> RpcFault {
+    RpcFault::client(ClientError::user_with_args(
+        UserErrorKey::CrpAccessDenied,
+        [("reason", UserErrorArg::Str(reason.into()))],
+    ))
+}
+
+pub(crate) fn corp_market_role_fault(err: BridgeRpcError) -> RpcFault {
+    if err.code == "CorporationNotFound" {
+        RpcFault::internal(InternalFaultKind::NotFound, err.message)
+    } else {
+        crp_access_denied_fault(err.message)
+    }
+}
+
+pub(crate) fn upwell_market_fault(err: BridgeRpcError) -> RpcFault {
+    if let Some(ce) = err.client_error {
+        return RpcFault::Client(*ce);
+    }
+    match err.code.as_str() {
+        "MarketHubOffline" | "MarketServiceOffline" | "StructureMarketOffline" => {
+            RpcFault::client(ClientError::user(UserErrorKey::MarketUnavailableToYou))
+        }
+        "StructureNotFound" => RpcFault::internal(InternalFaultKind::NotFound, err.message),
+        _ => RpcFault::internal(InternalFaultKind::InvalidState, err.message),
+    }
+}
+
+pub(crate) fn market_exceeded_order_count_fault(cur_cnt: usize, max_cnt: usize) -> RpcFault {
+    RpcFault::client(ClientError::user_with_args(
+        UserErrorKey::MarketExceededOrderCount,
+        [
+            ("curCnt", UserErrorArg::Int(cur_cnt as i64)),
+            ("maxCnt", UserErrorArg::Int(max_cnt as i64)),
+        ],
+    ))
+}
+
+pub(crate) fn not_enough_money_fault(balance: IskCents, amount: IskCents) -> RpcFault {
+    RpcFault::client(ClientError::user_with_args(
+        UserErrorKey::NotEnoughMoney,
+        [
+            ("balance", UserErrorArg::IskCents(balance)),
+            ("amount", UserErrorArg::IskCents(amount)),
+        ],
+    ))
+}
+
+pub(crate) fn invalid_market_station_fault(
+    station_exists_in_other_region: bool,
+    station_id: i64,
+    reason: impl Into<String>,
+) -> RpcFault {
+    if station_exists_in_other_region {
+        RpcFault::client(ClientError::user(UserErrorKey::MktInvalidRegion))
+    } else {
+        RpcFault::internal(
+            InternalFaultKind::NotFound,
+            format!("Station {station_id} not found: {}", reason.into()),
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn resolve_place_buy_order_station_and_corp_access(
+fn resolve_place_buy_order_station_and_corp_access_fault(
     snap: &eve_db::WorldStateSnapshot,
     station_id: i64,
     region_id: u32,
     char_id: i64,
     station_owner_corp: Option<i64>,
     upwell_opt: Option<(i64, f64, Option<i64>)>,
+    target_station_exists: bool,
     use_corp: bool,
     account_key: u16,
     now_unix: u64,
-) -> Result<(i64, Option<(i64, f64, Option<i64>)>, i64), BridgeRpcError> {
+) -> Result<(i64, Option<(i64, f64, Option<i64>)>, i64), RpcFault> {
     let (owner_corp_id, structure_broker_opt) = if let Some(owner_corp) = station_owner_corp {
         (owner_corp, None)
     } else if let Some((st_corp_id, st_rate, pilot_bps)) = upwell_opt {
         (st_corp_id, Some((st_corp_id, st_rate, pilot_bps)))
     } else {
-        return Err(BridgeRpcError {
-            code: "InvalidMarketStation".into(),
-            message: format!("Station {station_id} is not in region {region_id}"),
-            client_error: None,
-        });
+        return Err(invalid_market_station_fault(
+            target_station_exists,
+            station_id,
+            format!("Station {station_id} is not in region {region_id}"),
+        ));
     };
     let caller_corp_id = snap
         .characters
@@ -479,7 +588,8 @@ fn resolve_place_buy_order_station_and_corp_access(
             char_id,
             account_key,
             now_unix,
-        )?;
+        )
+        .map_err(corp_market_role_fault)?;
     }
     Ok((owner_corp_id, structure_broker_opt, caller_corp_id))
 }
@@ -490,8 +600,20 @@ pub fn handle(
     service: &str,
     method: &str,
     args: &[PyRep],
-    _kwargs: &HashMap<String, PyRep>,
+    kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    handle_fault(ctx, session, service, method, args, kwargs)
+        .map(|res| res.map_err(RpcFault::into_bridge_rpc_error))
+}
+
+pub(crate) fn handle_fault(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    _kwargs: &HashMap<String, PyRep>,
+) -> Option<Result<PyRep, RpcFault>> {
     if service != "marketProxy" {
         return None;
     }
@@ -532,11 +654,10 @@ pub fn handle(
 
         "GetMarketGroupTypes" | "GetTypesInMarketGroup" => {
             let Some(mg_id) = args.first().and_then(|a| a.as_i64()).map(|v| v as u32) else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidArgument".into(),
-                    message: "GetMarketGroupTypes requires marketGroupID integer".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "GetMarketGroupTypes requires marketGroupID integer",
+                )));
             };
             let type_ids = ctx.sde.types_in_market_group(mg_id);
             let rows = type_ids
@@ -567,23 +688,21 @@ pub fn handle(
         }
 
         "GetOrders" => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_market_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let Some(region_id) = session.region_id else {
-                return Some(Err(BridgeRpcError {
-                    code: "NoRegion".into(),
-                    message: "Session has no active region".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidState,
+                    "Session has no active region",
+                )));
             };
             let Some(raw_type_id) = args.first().and_then(|a| a.as_i64()) else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidMarketOrder".into(),
-                    message: "GetOrders requires typeID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "GetOrders requires typeID",
+                )));
             };
             let type_id = raw_type_id as TypeId;
             let now_unix = ctx.now_unix();
@@ -633,24 +752,21 @@ pub fn handle(
         }
 
         "GetStationAsks" => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_market_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let Some(station_id) = session.station_id.or(session.structure_id) else {
-                return Some(Err(BridgeRpcError {
-                    code: "NotDockedAtStation".into(),
-                    message: "GetStationAsks requires being docked at a station or structure"
-                        .into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidState,
+                    "GetStationAsks requires being docked at a station or structure",
+                )));
             };
             let Some(region_id) = session.region_id else {
-                return Some(Err(BridgeRpcError {
-                    code: "NoRegion".into(),
-                    message: "Session has no active region".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidState,
+                    "Session has no active region",
+                )));
             };
             let now_unix = ctx.now_unix();
             let rows = ctx.db.with_snapshot(|snap| {
@@ -674,16 +790,15 @@ pub fn handle(
         }
 
         "GetRegionBest" => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_market_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let Some(region_id) = session.region_id else {
-                return Some(Err(BridgeRpcError {
-                    code: "NoRegion".into(),
-                    message: "Session has no active region".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidState,
+                    "Session has no active region",
+                )));
             };
             let now_unix = ctx.now_unix();
             let rows = ctx.db.with_snapshot(|snap| {
@@ -706,7 +821,7 @@ pub fn handle(
         }
 
         "GetCharOrders" => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_market_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -777,7 +892,7 @@ pub fn handle(
         }
 
         "GetCharEscrow" => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_market_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -847,7 +962,7 @@ pub fn handle(
         }
 
         "PlaceBuyOrder" => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_market_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -855,44 +970,32 @@ pub fn handle(
             let rpc = RpcArgs::new(args, _kwargs);
             let arg_station_id = match rpc.opt_positive_i64(0, "stationID") {
                 Ok(v) => v,
-                Err(e) => return Some(Err(e)),
+                Err(e) => return Some(Err(market_arg_fault(e))),
             };
             let Some(station_id) = arg_station_id.or(docked_station_id) else {
-                return Some(Err(BridgeRpcError {
-                    code: "NotDockedAtStation".into(),
-                    message: "Character must be docked at a station or specify a stationID to place a market order"
-                        .into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidState,
+                    "Character must be docked at a station or specify a stationID to place a market order",
+                )));
             };
             let Some(region_id) = session.region_id else {
-                return Some(Err(BridgeRpcError {
-                    code: "NoRegion".into(),
-                    message: "Session has no active region".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidState,
+                    "Session has no active region",
+                )));
             };
             let raw_type_id = match rpc.req_positive_i64(1, "typeID") {
                 Ok(v) => v,
-                Err(mut e) => {
-                    e.code = "InvalidMarketOrder".into();
-                    return Some(Err(e));
-                }
+                Err(e) => return Some(Err(market_arg_fault(e))),
             };
             let type_id = raw_type_id as TypeId;
             let price_isk = match rpc.req_positive_f64(2, "price") {
                 Ok(v) => v,
-                Err(mut e) => {
-                    e.code = "InvalidMarketOrder".into();
-                    return Some(Err(e));
-                }
+                Err(e) => return Some(Err(market_arg_fault(e))),
             };
             let quantity = match rpc.req_positive_i64(3, "quantity") {
                 Ok(v) => v,
-                Err(mut e) => {
-                    e.code = "InvalidMarketOrder".into();
-                    return Some(Err(e));
-                }
+                Err(e) => return Some(Err(market_arg_fault(e))),
             };
             let is_bid = true;
             let is_buy_stuff_sig = args.len() >= 8 && matches!(args.get(6), Some(PyRep::None));
@@ -900,51 +1003,56 @@ pub fn handle(
             let order_range = if is_v24_buy_sig {
                 match rpc.opt_i64(4, "orderRange") {
                     Ok(v) => v.unwrap_or(-1),
-                    Err(mut e) => { e.code = "InvalidMarketOrder".into(); return Some(Err(e)); }
+                    Err(e) => return Some(Err(market_arg_fault(e))),
                 }
             } else {
                 match rpc.opt_i64_any(99, &["orderRange", "range"]) {
                     Ok(v) => v.unwrap_or(-1),
-                    Err(mut e) => { e.code = "InvalidMarketOrder".into(); return Some(Err(e)); }
+                    Err(e) => return Some(Err(market_arg_fault(e))),
                 }
             };
             let min_volume_i32 = match rpc.opt_positive_i64(5, "minVolume") {
                 Ok(v) => match ItemQty::try_from_i64(v.unwrap_or(1)).and_then(ItemQty::try_into_stack_i32) {
                     Ok(mv) => mv,
-                    Err(e) => return Some(Err(e.into_rpc_error("InvalidMarketOrder"))),
+                    Err(e) => {
+                        return Some(Err(RpcFault::internal(
+                            InternalFaultKind::InvalidArgument,
+                            e.to_string(),
+                        )));
+                    }
                 },
-                Err(mut e) => { e.code = "InvalidMarketOrder".into(); return Some(Err(e)); }
+                Err(e) => return Some(Err(market_arg_fault(e))),
             };
             let duration_days = if is_buy_stuff_sig {
                 match rpc.opt_i64(8, "duration") {
                     Ok(v) => v.unwrap_or(0),
-                    Err(mut e) => { e.code = "InvalidMarketOrder".into(); return Some(Err(e)); }
+                    Err(e) => return Some(Err(market_arg_fault(e))),
                 }
             } else if is_v24_buy_sig {
                 match rpc.opt_i64(6, "duration") {
                     Ok(v) => v.unwrap_or(90),
-                    Err(mut e) => { e.code = "InvalidMarketOrder".into(); return Some(Err(e)); }
+                    Err(e) => return Some(Err(market_arg_fault(e))),
                 }
             } else {
                 match rpc.opt_i64(4, "duration") {
                     Ok(v) => v.unwrap_or(90),
-                    Err(mut e) => { e.code = "InvalidMarketOrder".into(); return Some(Err(e)); }
+                    Err(e) => return Some(Err(market_arg_fault(e))),
                 }
             };
 
             let use_corp = match rpc.opt_boolish(7, "useCorp") {
                 Ok(v) => v.unwrap_or(false),
-                Err(mut e) => { e.code = "InvalidMarketOrder".into(); return Some(Err(e)); }
+                Err(e) => return Some(Err(market_arg_fault(e))),
             };
             let account_key = if is_buy_stuff_sig || (is_v24_buy_sig && matches!(args.get(8), Some(PyRep::Real(_)))) {
                 match rpc.opt_i64(9, "accountKey") {
                     Ok(v) => v.unwrap_or(session.corp_account_key as i64).clamp(1000, 1006) as u16,
-                    Err(mut e) => { e.code = "InvalidMarketOrder".into(); return Some(Err(e)); }
+                    Err(e) => return Some(Err(market_arg_fault(e))),
                 }
             } else {
                 match rpc.opt_i64(8, "accountKey") {
                     Ok(v) => v.unwrap_or(session.corp_account_key as i64).clamp(1000, 1006) as u16,
-                    Err(mut e) => { e.code = "InvalidMarketOrder".into(); return Some(Err(e)); }
+                    Err(e) => return Some(Err(market_arg_fault(e))),
                 }
             };
 
@@ -958,21 +1066,18 @@ pub fn handle(
                         && matches!(order_range, -1 | 0 | 1..=40 | 32767)
                 })
             else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidMarketOrder".into(),
-                    message: "Market order requires finite price > 0, positive quantity, valid range, and duration in [0, 1, 3, 7, 14, 30, 90]"
-                        .into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "Market order requires finite price > 0, positive quantity, valid range, and duration in [0, 1, 3, 7, 14, 30, 90]",
+                )));
             };
             if !super::market_contracts::is_valid_4_sig_fig_price(price_isk) {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidPriceTickSize".into(),
-                    message: format!(
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    format!(
                         "Order price {price_isk} violates EVE 4-significant-figure tick size rule"
                     ),
-                    client_error: None,
-                }));
+                )));
             }
             let station_info = ctx.sde.solar_systems.values().find_map(|sys| {
                 if sys.region_id == region_id || type_id == PLEX_TYPE_ID {
@@ -984,7 +1089,7 @@ pub fn handle(
             let station_owner_corp = station_info.map(|s| s.owner_corporation_id).unwrap_or(0);
             let owner_faction_id = station_info.and_then(|s| s.owner_faction_id);
 
-            let (broker_lvl, _acct_lvl, mt_lvl, vis_lvl, proc_lvl, proc_ok, in_same_region, faction_standing, corp_standing, max_open_orders, m_tier) =
+            let (broker_lvl, _acct_lvl, mt_lvl, vis_lvl, proc_lvl, proc_ok, in_same_region, target_station_exists, faction_standing, corp_standing, max_open_orders, m_tier) =
                 ctx.db.with_snapshot(|snap| {
                     let sk = snap.skills.get(&char_id);
                     let b_lvl = sk.and_then(|m| m.get(&3446)).map(|s| s.level).unwrap_or(0);
@@ -1032,45 +1137,59 @@ pub fn handle(
                         .unwrap_or(0.0);
                     let m_sys = target_sys.unwrap_or(0);
                     let tier = snap.fw_runtime.ihub_tiers.get(&m_sys).copied().unwrap_or(0);
-                    (b_lvl, a_lvl, m_lvl, v_lvl, p_lvl, p_ok, same_reg, f_st, c_st, order_limit, tier)
+                    (b_lvl, a_lvl, m_lvl, v_lvl, p_lvl, p_ok, same_reg, target_sys.is_some(), f_st, c_st, order_limit, tier)
                 });
             // Immediate buys (duration == 0) and PLEX orders are valid from space or remotely within
             // the active region; resting buy orders at a non-docked station require Procurement skill.
             if docked_station_id != Some(station_id) && type_id != PLEX_TYPE_ID {
                 if duration_days == 0 {
                     if !in_same_region {
-                        return Some(Err(BridgeRpcError {
-                            code: if docked_station_id.is_some() { "StationMismatch" } else { "InvalidMarketOrder" }.into(),
-                            message: format!(
+                        return Some(Err(invalid_market_station_fault(
+                            target_station_exists,
+                            station_id,
+                            format!(
                                 "Cannot place immediate market buy at out-of-region station {station_id}"
                             ),
-                            client_error: None,
-                        }));
+                        )));
                     }
                 } else if let Some(docked) = docked_station_id {
                     if !proc_ok {
-                        return Some(Err(BridgeRpcError {
-                            code: "StationMismatch".into(),
-                            message: format!(
-                                "Cannot place market order at station {station_id} while docked at {docked}"
-                            ),
-                            client_error: None,
+                        return Some(Err(if !in_same_region {
+                            invalid_market_station_fault(
+                                target_station_exists,
+                                station_id,
+                                format!(
+                                    "Cannot place market order at station {station_id} while docked at {docked}"
+                                ),
+                            )
+                        } else {
+                            RpcFault::internal(
+                                InternalFaultKind::InvalidState,
+                                format!(
+                                    "Cannot place market order at station {station_id} while docked at {docked}"
+                                ),
+                            )
                         }));
                     }
                 } else if proc_lvl == 0 {
-                    return Some(Err(BridgeRpcError {
-                        code: "NotDockedAtStation".into(),
-                        message: "Character must be docked at a station or structure to place a non-immediate market order"
-                            .into(),
-                        client_error: None,
-                    }));
+                    return Some(Err(RpcFault::internal(
+                        InternalFaultKind::InvalidState,
+                        "Character must be docked at a station or structure to place a non-immediate market order",
+                    )));
                 } else if !proc_ok {
-                    return Some(Err(BridgeRpcError {
-                        code: "InsufficientProcurementSkill".into(),
-                        message: format!(
-                            "Procurement skill level {proc_lvl} is insufficient for remote station {station_id}"
-                        ),
-                        client_error: None,
+                    return Some(Err(if !in_same_region {
+                        invalid_market_station_fault(
+                            target_station_exists,
+                            station_id,
+                            format!("Cannot place market order at out-of-region station {station_id}"),
+                        )
+                    } else {
+                        RpcFault::internal(
+                            InternalFaultKind::InvalidState,
+                            format!(
+                                "Procurement skill level {proc_lvl} is insufficient for remote station {station_id}"
+                            ),
+                        )
                     }));
                 }
             }
@@ -1078,59 +1197,61 @@ pub fn handle(
                 && type_id != PLEX_TYPE_ID
                 && order_range > super::market_contracts::max_remote_jumps_for_skill_level(vis_lvl)
             {
-                return Some(Err(BridgeRpcError {
-                    code: "VisibilitySkillRequired".into(),
-                    message: format!(
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidState,
+                    format!(
                         "Buy order range {order_range} exceeds maximum range {} for Visibility skill level {vis_lvl}",
                         super::market_contracts::max_remote_jumps_for_skill_level(vis_lvl)
                     ),
-                    client_error: None,
-                }));
+                )));
             }
             let order_price = IskCents::from_f64_isk(price_isk);
             if order_price.checked_mul_qty(quantity).is_none() {
-                return Some(Err(BridgeRpcError {
-                    code: "MarketOrderOverflow".into(),
-                    message: "Order total cost overflows 64-bit ISK cents".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "Order total cost overflows 64-bit ISK cents",
+                )));
             }
             let now_unix = ctx.now_unix();
             let station_owner_corp_opt = station_info.map(|s| s.owner_corporation_id);
-            if let Err(e) = ctx.db.with_snapshot(|snap| {
+            if let Err(e) = ctx.db.with_snapshot(|snap| -> Result<(), RpcFault> {
                 let upwell_opt = crate::services::structure_profile_services::check_upwell_market_access_and_rate(
                     ctx, snap, station_id, char_id, now_unix, "MarketHubOffline",
-                )?;
-                let _ = resolve_place_buy_order_station_and_corp_access(
+                )
+                .map_err(upwell_market_fault)?;
+                let _ = resolve_place_buy_order_station_and_corp_access_fault(
                     snap,
                     station_id,
                     region_id,
                     char_id,
                     station_owner_corp_opt,
                     upwell_opt,
+                    target_station_exists,
                     use_corp,
                     account_key,
                     now_unix,
                 )?;
-                Ok::<(), BridgeRpcError>(())
+                Ok(())
             }) {
                 return Some(Err(e));
             }
             sweep_and_notify_expired(ctx);
             let tax_collector = crate::services::wallet_serverops::tax_collector_id(ctx);
 
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
+            let res = try_market_mut_snapshot(&ctx.db, |snap| {
                 let upwell_opt = crate::services::structure_profile_services::apply_due_profiles_and_check_upwell_market(
                     ctx, snap, station_id, char_id, now_unix, "MarketHubOffline",
-                )?;
+                )
+                .map_err(upwell_market_fault)?;
                 let (owner_corp_id, structure_broker_opt, caller_corp_id) =
-                    resolve_place_buy_order_station_and_corp_access(
+                    resolve_place_buy_order_station_and_corp_access_fault(
                         snap,
                         station_id,
                         region_id,
                         char_id,
                         station_owner_corp_opt,
                         upwell_opt,
+                        target_station_exists,
                         use_corp,
                         account_key,
                         now_unix,
@@ -1244,11 +1365,7 @@ pub fn handle(
                                 .unwrap_or(IskCents(0))
                         };
                         let Some(next_buyer_bal) = cur_bal.checked_sub(fill_gross) else {
-                            return Err(BridgeRpcError {
-                                code: "InsufficientFunds".into(),
-                                message: "Not enough ISK to complete immediate buy fill".into(),
-                                client_error: None,
-                            });
+                            return Err(not_enough_money_fault(cur_bal, fill_gross));
                         };
                         let buyer_bal = if use_corp {
                             snap.corporations.get_mut(&caller_corp_id).map(|corp| {
@@ -1390,11 +1507,9 @@ pub fn handle(
                 }
 
                 if duration_days == 0 {
-                    return Err(BridgeRpcError {
-                        code: "ImmediateOrderUnfilled".into(),
-                        message: "Immediate order (duration=0) could not be completely filled against existing orders".into(),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::client(ClientError::user(
+                        UserErrorKey::MktOrderDidNotMatch,
+                    )));
                 }
 
                 let active_open_orders = snap
@@ -1403,9 +1518,9 @@ pub fn handle(
                     .filter(|o| o.owner_id == order_owner_id && !o.is_npc && o.vol_remaining > 0)
                     .count();
                 if active_open_orders >= max_open_orders {
-                    return Err(BridgeRpcError::max_open_orders_reached(
-                        active_open_orders as i64,
-                        max_open_orders as i64,
+                    return Err(market_exceeded_order_count_fault(
+                        active_open_orders,
+                        max_open_orders,
                     ));
                 }
 
@@ -1420,10 +1535,11 @@ pub fn handle(
                 } else {
                     full_esc
                 };
-                let resting_need = broker_fee.checked_add(escrow).ok_or_else(|| BridgeRpcError {
-                    code: "MarketOrderOverflow".into(),
-                    message: "Order escrow + broker fee overflow".into(),
-                    client_error: None,
+                let resting_need = broker_fee.checked_add(escrow).ok_or_else(|| {
+                    RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        "Order escrow + broker fee overflow",
+                    )
                 })?;
                 let cur_bal = if use_corp {
                     snap.corporations
@@ -1437,11 +1553,14 @@ pub fn handle(
                         .unwrap_or(IskCents(0))
                 };
                 if cur_bal.checked_sub(resting_need).is_none() {
-                    return Err(BridgeRpcError {
-                        code: "InsufficientFunds".into(),
-                        message: "Not enough ISK to cover buy order escrow and broker fee".into(),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::client(ClientError::user_with_args(
+                        UserErrorKey::MktNotEnoughCash,
+                        [
+                            ("cashAmount", UserErrorArg::IskCents(escrow)),
+                            ("tax", UserErrorArg::IskCents(broker_fee)),
+                            ("balance", UserErrorArg::IskCents(cur_bal)),
+                        ],
+                    )));
                 }
                 let _ = if use_corp {
                     if let Some(corp) = snap.corporations.get_mut(&caller_corp_id) {
@@ -1569,10 +1688,14 @@ pub fn handle(
         }
 
         "CharGetTransactions" | "CorpGetTransactions" => {
-            crate::services::market_price_history::handle_market_transactions_rpc(ctx, session, method, args)
+            crate::services::market_price_history::handle_market_transactions_rpc_fault(
+                ctx, session, method, args,
+            )
         }
 
-        _ => market_orders_escrow::handle_orders_escrow(ctx, session, service, method, args, _kwargs),
+        _ => market_orders_escrow::handle_orders_escrow_fault(
+            ctx, session, service, method, args, _kwargs,
+        ),
     }
 }
 

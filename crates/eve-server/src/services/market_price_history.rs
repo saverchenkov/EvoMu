@@ -6,7 +6,7 @@
 
 use crate::router::ServerContext;
 use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, TypeId, WorldStateSnapshot};
-use eve_proto::{BridgeRpcError, DBRowDescriptor, DbColumnType, PyRep};
+use eve_proto::{BridgeRpcError, DBRowDescriptor, DbColumnType, InternalFaultKind, PyRep, RpcFault};
 use super::market_contracts::{compute_sales_tax_cents, PLEX_TYPE_ID};
 use super::market_trading::{load_market_order_meta, save_market_order_meta, MarketOrderMeta};
 
@@ -33,6 +33,34 @@ pub(crate) fn execute_crossed_order_fills_on_modify(
     now_unix: u64,
     meta: &mut MarketOrderMeta,
 ) -> Result<ModifyCrossResult, BridgeRpcError> {
+    execute_crossed_order_fills_on_modify_fault(
+        ctx,
+        snap,
+        order_id,
+        new_price,
+        escrow_fraction,
+        is_corp_order,
+        caller_corp_id,
+        char_id,
+        now_unix,
+        meta,
+    )
+    .map_err(RpcFault::into_bridge_rpc_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_crossed_order_fills_on_modify_fault(
+    ctx: &ServerContext,
+    snap: &mut WorldStateSnapshot,
+    order_id: i64,
+    new_price: IskCents,
+    escrow_fraction: f64,
+    is_corp_order: bool,
+    caller_corp_id: i64,
+    char_id: i64,
+    now_unix: u64,
+    meta: &mut MarketOrderMeta,
+) -> Result<ModifyCrossResult, RpcFault> {
     let order = match snap.market_orders.get(&order_id).cloned() {
         Some(o) => o,
         None => return Ok(ModifyCrossResult {
@@ -128,29 +156,25 @@ pub(crate) fn execute_crossed_order_fills_on_modify(
                 let uncovered = IskCents(fill_cost.0 - escrow_released);
                 if is_corp_order {
                     let div_id = meta.account_key.map(|ak| (ak.saturating_sub(999)).clamp(1, 7) as u8).unwrap_or(1);
-                    let corp_mut = snap.corporations.get_mut(&caller_corp_id).ok_or_else(|| BridgeRpcError {
-                        code: "CorporationNotFound".into(),
-                        message: "Corporation not found".into(),
-                        client_error: None,
+                    let corp_mut = snap.corporations.get_mut(&caller_corp_id).ok_or_else(|| {
+                        RpcFault::internal(InternalFaultKind::NotFound, "Corporation not found")
                     })?;
                     let div_bal = corp_mut.division_balance(div_id);
                     let Some(bal_after) = div_bal.checked_sub(uncovered) else {
-                        return Err(BridgeRpcError {
-                            code: "InsufficientFunds".into(),
-                            message: "Character does not have sufficient funds to cover margin shortfall".into(),
-                            client_error: None,
-                        });
+                        return Err(super::market_trading::not_enough_money_fault(
+                            div_bal,
+                            uncovered,
+                        ));
                     };
                     corp_mut.set_division_balance(div_id, bal_after);
                     snap.append_journal(caller_corp_id, "MarketEscrowShortfall", uncovered, bal_after, format!("Margin shortfall for fill of order {order_id}"));
                 } else {
                     let cur_bal = snap.characters.get(&char_id).map(|c| c.balance).unwrap_or(IskCents(0));
                     if cur_bal.0 < uncovered.0 {
-                        return Err(BridgeRpcError {
-                            code: "InsufficientFunds".into(),
-                            message: "Character does not have sufficient funds to cover margin shortfall".into(),
-                            client_error: None,
-                        });
+                        return Err(super::market_trading::not_enough_money_fault(
+                            cur_bal,
+                            uncovered,
+                        ));
                     }
                     let ch_mut = snap.characters.get_mut(&char_id).unwrap();
                     ch_mut.balance = IskCents(ch_mut.balance.0 - uncovered.0);
@@ -889,15 +913,26 @@ pub(crate) fn extract_type_ids_arg(arg: Option<&PyRep>) -> Option<(Vec<i64>, boo
 }
 
 /// Handles `marketProxy.CharGetTransactions` and `marketProxy.CorpGetTransactions` (`marketSvc.pyj:3741-3948`).
+#[cfg(test)]
 pub(crate) fn handle_market_transactions_rpc(
     ctx: &ServerContext,
     session: &eve_machonet::SessionState,
     method: &str,
     args: &[PyRep],
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    handle_market_transactions_rpc_fault(ctx, session, method, args)
+        .map(|res| res.map_err(RpcFault::into_bridge_rpc_error))
+}
+
+pub(crate) fn handle_market_transactions_rpc_fault(
+    ctx: &ServerContext,
+    session: &eve_machonet::SessionState,
+    method: &str,
+    args: &[PyRep],
+) -> Option<Result<PyRep, RpcFault>> {
     match method {
         "CharGetTransactions" | "CorpGetTransactions" => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match super::market_trading::require_market_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -919,7 +954,7 @@ pub(crate) fn handle_market_transactions_rpc(
             } else {
                 Some(1000)
             };
-            let rows = match ctx.db.with_snapshot(|snap| -> Result<Vec<Vec<PyRep>>, BridgeRpcError> {
+            let rows = match ctx.db.with_snapshot(|snap| -> Result<Vec<Vec<PyRep>>, RpcFault> {
                 let target_owner = if is_corp {
                     let corp_id = snap
                         .characters
@@ -940,11 +975,9 @@ pub(crate) fn handle_market_transactions_rpc(
                                 eve_db::corp_roles::ROLE_JUNIOR_ACCOUNTANT,
                             )
                         {
-                            return Err(BridgeRpcError {
-                                code: "CrpAccessDenied".into(),
-                                message: "Corporation transactions require Accountant or Junior Accountant".into(),
-                                client_error: None,
-                            });
+                            return Err(super::market_trading::crp_access_denied_fault(
+                                "Corporation transactions require Accountant or Junior Accountant",
+                            ));
                         }
                     }
                     corp_id

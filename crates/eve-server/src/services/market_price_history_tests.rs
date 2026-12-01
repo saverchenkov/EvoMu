@@ -465,9 +465,9 @@ fn crossed_modify_fills_cover_corp_upwell_refund_shortfall_and_plex_vault_paths(
             &mut corp_meta,
         )
     }) else {
-        panic!("expected CorporationNotFound");
+        panic!("expected NotFound");
     };
-    assert_eq!(err_missing_corp.code, "CorporationNotFound");
+    assert_eq!(err_missing_corp.code, "NotFound");
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.market_orders.get_mut(&corp_short_buy_id).unwrap().owner_id = corp_buyer_id;
@@ -486,9 +486,9 @@ fn crossed_modify_fills_cover_corp_upwell_refund_shortfall_and_plex_vault_paths(
             &mut corp_meta,
         )
     }) else {
-        panic!("expected InsufficientFunds");
+        panic!("expected NotEnoughMoney");
     };
-    assert_eq!(err_insuff_corp.code, "InsufficientFunds");
+    assert_eq!(err_insuff_corp.code, "NotEnoughMoney");
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.corporations

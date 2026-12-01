@@ -82,31 +82,31 @@ fn place_multi_sell_order_validation_item_discovery_and_fee_guards() {
     sess.region_id = None;
     assert_eq!(
         handle_orders_escrow(&ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder", &[PyRep::List(vec![])], &kw).unwrap().unwrap_err().code,
-        "NoRegion"
+        "InvalidState"
     );
     sess.region_id = Some(THE_FORGE_REGION_ID);
 
     // Non-list first argument, invalid duration, negative expectedBrokersFee, non-KeyVal/Dict entry, station mismatch, zero qty, invalid tick
     for (args, expected_code) in [
-        (vec![PyRep::Integer(1)], "InvalidMultiSellOrder"),
-        (vec![PyRep::List(vec![sell_kv(JITA_STATION_ID, 34, 1, 10.0, 1)]), PyRep::Bool(false), PyRep::Integer(5)], "InvalidMarketOrder"),
-        (vec![PyRep::List(vec![sell_kv(JITA_STATION_ID, 34, 1, 10.0, 1)]), PyRep::Bool(false), PyRep::Integer(90), PyRep::Real(-0.01)], "InvalidMultiSellOrder"),
-        (vec![PyRep::List(vec![PyRep::Integer(99)])], "InvalidMultiSellOrder"),
-        (vec![PyRep::List(vec![sell_kv(JITA_STATION_ID + 1, 34, 1, 10.0, 1)])], "StationMismatch"),
-        (vec![PyRep::List(vec![sell_kv(JITA_STATION_ID, 34, 1, 10.0, 0)])], "InvalidMultiSellOrder"),
-        (vec![PyRep::List(vec![sell_kv(JITA_STATION_ID, 34, 1, 12345.0, 1)])], "InvalidPriceTickSize"),
+        (vec![PyRep::Integer(1)], "InvalidArgument"),
+        (vec![PyRep::List(vec![sell_kv(JITA_STATION_ID, 34, 1, 10.0, 1)]), PyRep::Bool(false), PyRep::Integer(5)], "InvalidArgument"),
+        (vec![PyRep::List(vec![sell_kv(JITA_STATION_ID, 34, 1, 10.0, 1)]), PyRep::Bool(false), PyRep::Integer(90), PyRep::Real(-0.01)], "InvalidArgument"),
+        (vec![PyRep::List(vec![PyRep::Integer(99)])], "InvalidArgument"),
+        (vec![PyRep::List(vec![sell_kv(JITA_STATION_ID + 1, 34, 1, 10.0, 1)])], "InvalidState"),
+        (vec![PyRep::List(vec![sell_kv(JITA_STATION_ID, 34, 1, 10.0, 0)])], "InvalidArgument"),
+        (vec![PyRep::List(vec![sell_kv(JITA_STATION_ID, 34, 1, 12345.0, 1)])], "InvalidArgument"),
     ] {
         let err = handle_orders_escrow(&ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder", &args, &kw).unwrap().unwrap_err();
         assert_eq!(err.code, expected_code);
     }
 
-    // Type without marketGroupID -> ItemNotMarketEligible
+    // Type without marketGroupID -> MktInvalidMarketType
     let non_mkt_tid = ctx.sde.types.values().find(|t| t.market_group_id.is_none()).map(|t| t.type_id).unwrap_or(1);
     let non_mkt_err = handle_orders_escrow(
         &ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder",
         &[PyRep::List(vec![sell_kv(JITA_STATION_ID, non_mkt_tid, 1, 10.0, 1)])], &kw,
     ).unwrap().unwrap_err();
-    assert_eq!(non_mkt_err.code, "ItemNotMarketEligible");
+    assert_eq!(non_mkt_err.code, "MktInvalidMarketType");
 
     // Seed courier item, non-empty ship/container, item inside container, and valid stack
     let (courier_id, ship_with_child_id, cont_item_id, valid_stack_id) = ctx.db.with_mut_snapshot(|s| {
@@ -127,25 +127,25 @@ fn place_multi_sell_order_validation_item_discovery_and_fee_guards() {
     });
 
     for (entry, expected_code) in [
-        (sell_kv(JITA_STATION_ID, 34, 0, 10.0, 5), "ItemCannotBeSold"),
-        (sell_kv(JITA_STATION_ID, 34, courier_id, 10.0, 5), "ItemCannotBeSold"),
-        (sell_kv(JITA_STATION_ID, 35, 0, 10.0, 1), "CannotSellItemWithContents"),
-        (sell_kv(JITA_STATION_ID, 35, ship_with_child_id, 10.0, 1), "CannotSellItemWithContents"),
-        (sell_kv(JITA_STATION_ID, 36, 0, 10.0, 5), "ItemInsideContainer"),
-        (sell_kv(JITA_STATION_ID, 36, cont_item_id, 10.0, 5), "ItemInsideContainer"),
-        (sell_kv(JITA_STATION_ID, 37, valid_stack_id, 10.0, 999), "InsufficientInventoryForSellOrder"),
-        (sell_kv(JITA_STATION_ID, 37, 999_999_999, 10.0, 1), "InsufficientInventoryForSellOrder"),
+        (sell_kv(JITA_STATION_ID, 34, 0, 10.0, 5), "ItemLocked"),
+        (sell_kv(JITA_STATION_ID, 34, courier_id, 10.0, 5), "ItemLocked"),
+        (sell_kv(JITA_STATION_ID, 35, 0, 10.0, 1), "InvalidState"),
+        (sell_kv(JITA_STATION_ID, 35, ship_with_child_id, 10.0, 1), "InvalidState"),
+        (sell_kv(JITA_STATION_ID, 36, 0, 10.0, 5), "InvalidState"),
+        (sell_kv(JITA_STATION_ID, 36, cont_item_id, 10.0, 5), "InvalidState"),
+        (sell_kv(JITA_STATION_ID, 37, valid_stack_id, 10.0, 999), "InvalidState"),
+        (sell_kv(JITA_STATION_ID, 37, 999_999_999, 10.0, 1), "NotFound"),
     ] {
         let err = handle_orders_escrow(&ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder", &[PyRep::List(vec![entry])], &kw).unwrap().unwrap_err();
         assert_eq!(err.code, expected_code);
     }
 
-    // Immediate duration=0 order with no matching bids -> ImmediateOrderUnfilled
+    // Immediate duration=0 order with no matching bids -> MktOrderDidNotMatch
     let imm_err = handle_orders_escrow(
         &ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder",
         &[PyRep::List(vec![sell_kv(JITA_STATION_ID, 37, valid_stack_id, 10.0, 10)]), PyRep::Bool(false), PyRep::Integer(0)], &kw,
     ).unwrap().unwrap_err();
-    assert_eq!(imm_err.code, "ImmediateOrderUnfilled");
+    assert_eq!(imm_err.code, "MktOrderDidNotMatch");
 
     // expectedBrokersFee rate guard (0.001 < actual 0.03) and ISK guard (50.0 < 100.0 floor)
     for fee_arg in [PyRep::Real(0.001), PyRep::Real(50.0)] {
@@ -153,7 +153,7 @@ fn place_multi_sell_order_validation_item_discovery_and_fee_guards() {
             &ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder",
             &[PyRep::List(vec![sell_kv(JITA_STATION_ID, 37, valid_stack_id, 10.0, 10)]), PyRep::Bool(false), PyRep::Integer(90), fee_arg], &kw,
         ).unwrap().unwrap_err();
-        assert_eq!(fee_err.code, "BrokerFeeExceeded");
+        assert_eq!(fee_err.code, "InvalidState");
     }
 }
 
@@ -227,7 +227,7 @@ fn place_multi_sell_corporate_roles_insolvent_margin_bid_and_corp_bid_cover() {
         &ctx, &mut sess, "marketProxy", "PlaceMultiSellOrder",
         &[PyRep::List(vec![dict_entry.clone()]), PyRep::Bool(true), PyRep::Integer(90), PyRep::Real(0.0), PyRep::Integer(1000)], &kw,
     ).unwrap().unwrap_err();
-    assert_eq!(role_err.code, "CorpRoleRequired");
+    assert_eq!(role_err.code, "CrpAccessDenied");
 
     ctx.db.with_mut_snapshot(|s| {
         s.corporations.get_mut(&seller_corp_id).unwrap().member_roles.insert(
@@ -264,8 +264,8 @@ fn cancel_char_order_corporate_roles_and_deliveries_stack_merge() {
     let mut sess = jita_session(member_id, corp_id);
     let kw = HashMap::new();
 
-    assert_eq!(handle_orders_escrow(&ctx, &mut sess, "marketProxy", "CancelCharOrder", &[], &kw).unwrap().unwrap_err().code, "InvalidMarketOrder");
-    assert_eq!(handle_orders_escrow(&ctx, &mut sess, "marketProxy", "CancelCharOrder", &[PyRep::Integer(999_888_777)], &kw).unwrap().unwrap_err().code, "OrderNotFound");
+    assert_eq!(handle_orders_escrow(&ctx, &mut sess, "marketProxy", "CancelCharOrder", &[], &kw).unwrap().unwrap_err().code, "InvalidArgument");
+    assert_eq!(handle_orders_escrow(&ctx, &mut sess, "marketProxy", "CancelCharOrder", &[PyRep::Integer(999_888_777)], &kw).unwrap().unwrap_err().code, "MktNonExistingOrder");
 
     ctx.db.with_mut_snapshot(|s| {
         if let Some(ch) = s.characters.get_mut(&member_id) {
@@ -296,7 +296,7 @@ fn cancel_char_order_corporate_roles_and_deliveries_stack_merge() {
         s.market_order_meta.get_mut(&930_102).unwrap().issued_by = Some(member_id);
     });
 
-    assert_eq!(handle_orders_escrow(&ctx, &mut sess, "marketProxy", "CancelCharOrder", &[PyRep::Integer(930_101)], &kw).unwrap().unwrap_err().code, "CorpRoleRequired");
+    assert_eq!(handle_orders_escrow(&ctx, &mut sess, "marketProxy", "CancelCharOrder", &[PyRep::Integer(930_101)], &kw).unwrap().unwrap_err().code, "CrpAccessDenied");
     assert_eq!(handle_orders_escrow(&ctx, &mut sess, "marketProxy", "CancelCharOrder", &[PyRep::Integer(930_102)], &kw).unwrap().unwrap(), PyRep::Bool(true));
 
     ctx.db.with_mut_snapshot(|s| {
@@ -329,13 +329,13 @@ fn buy_multiple_items_entry_formats_visibility_partial_isk_npc_skill_and_plex() 
 
     assert_eq!(
         handle_orders_escrow(&ctx, &mut sess, "marketProxy", "BuyMultipleItems", &[PyRep::Integer(JITA_STATION_ID + 5), PyRep::List(vec![])], &kw).unwrap().unwrap_err().code,
-        "StationMismatch"
+        "InvalidState"
     );
 
     let vis_req = PyRep::List(vec![PyRep::keyval([("typeID", PyRep::Integer(34)), ("quantity", PyRep::Integer(1)), ("orderRange", PyRep::Integer(5))])]);
     assert_eq!(
         handle_orders_escrow(&ctx, &mut sess, "marketProxy", "BuyMultipleItems", &[vis_req], &kw).unwrap().unwrap_err().code,
-        "InsufficientVisibilitySkill"
+        "InvalidState"
     );
 
     let skill_tid = ctx.sde.types.values().find(|t| t.published && t.category_id == 16).map(|t| t.type_id).unwrap_or(3443);

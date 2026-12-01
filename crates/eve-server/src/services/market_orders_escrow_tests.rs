@@ -62,7 +62,7 @@ fn place_multi_sell_order_validation_and_resting_placement() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(undocked.code, "NotDockedAtStation");
+    assert_eq!(undocked.code, "MarketNotAccessibleInSpace");
     sess.station_id = Some(JITA_STATION_ID);
 
     // Empty itemList fails
@@ -76,7 +76,7 @@ fn place_multi_sell_order_validation_and_resting_placement() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(empty_err.code, "InvalidMultiSellOrder");
+    assert_eq!(empty_err.code, "InvalidArgument");
 
     // Seed two stacks in Jita hangar: 500x type 34 and 1 singleton ship (type 587)
     let (stack_id, singleton_id) = ctx.db.with_mut_snapshot(|s| {
@@ -142,7 +142,7 @@ fn place_multi_sell_order_validation_and_resting_placement() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(sg_err.code, "CannotSellAssembledItem");
+    assert_eq!(sg_err.code, "RepackageBeforeSelling");
 
     // Partial stack sell order: sell 200 of 500 units @ 10 ISK, duration 90 days
     let valid_entry = PyRep::keyval([
@@ -410,7 +410,7 @@ fn cancel_char_order_buy_sell_plex_and_corp_authorization() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(already_err.code, "OrderAlreadyFilled");
+    assert_eq!(already_err.code, "InvalidState");
 
     // Cancelling foreign order fails
     let foreign_err = handle_orders_escrow(
@@ -423,7 +423,7 @@ fn cancel_char_order_buy_sell_plex_and_corp_authorization() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(foreign_err.code, "OrderOwnershipViolation");
+    assert_eq!(foreign_err.code, "MktNotOwner");
 
     ctx.db.with_snapshot(|s| {
         assert_eq!(s.characters[&char_id].balance, IskCents(bal_before.0 + 1200_00));
@@ -1152,21 +1152,21 @@ fn escrow_multi_sell_upwell_errors_overflow_and_cancel_edge_paths() {
         call_escrow_kw(&ctx, &mut sess, "PlaceMultiSellOrder", &[PyRep::List(vec![entry_trit(34, 0, 10.0, 1)])], &kw)
             .unwrap_err()
             .code,
-        "InvalidMarketStation"
+        "NotFound"
     );
     sess.station_id = Some(offline_fort_id);
     assert_eq!(
         call_escrow_kw(&ctx, &mut sess, "PlaceMultiSellOrder", &[PyRep::List(vec![entry_trit(34, 0, 10.0, 1)])], &kw)
             .unwrap_err()
             .code,
-        "MarketHubOffline"
+        "MarketUnavailableToYou"
     );
     sess.station_id = Some(wrong_region_fort_id);
     assert_eq!(
         call_escrow_kw(&ctx, &mut sess, "PlaceMultiSellOrder", &[PyRep::List(vec![entry_trit(34, 0, 10.0, 1)])], &kw)
             .unwrap_err()
             .code,
-        "InvalidMarketStation"
+        "MktInvalidRegion"
     );
 
     // Online Upwell Fortizar: places resting sell order, uses structure broker fee, credits owner corp div1!
@@ -1302,7 +1302,7 @@ fn escrow_multi_sell_upwell_errors_overflow_and_cancel_edge_paths() {
         )
         .unwrap_err()
         .code,
-        "BrokerFeeExceeded"
+        "InvalidState"
     );
     assert_eq!(
         call_escrow_kw(
@@ -1319,7 +1319,7 @@ fn escrow_multi_sell_upwell_errors_overflow_and_cancel_edge_paths() {
         )
         .unwrap_err()
         .code,
-        "BrokerFeeExceeded"
+        "InvalidState"
     );
 
     // Succeed at online Upwell Fortizar -> credits owner_corp_id div 1!
@@ -1375,7 +1375,7 @@ fn escrow_multi_sell_upwell_errors_overflow_and_cancel_edge_paths() {
         )
         .unwrap_err()
         .code,
-        "CannotSellAssembledItem"
+        "RepackageBeforeSelling"
     );
     assert_eq!(
         call_escrow_kw(
@@ -1387,7 +1387,7 @@ fn escrow_multi_sell_upwell_errors_overflow_and_cancel_edge_paths() {
         )
         .unwrap_err()
         .code,
-        "InsufficientInventoryForSellOrder"
+        "InvalidState"
     );
     assert_eq!(
         call_escrow_kw(
@@ -1399,7 +1399,7 @@ fn escrow_multi_sell_upwell_errors_overflow_and_cancel_edge_paths() {
         )
         .unwrap_err()
         .code,
-        "ItemInsideContainer"
+        "InvalidState"
     );
     assert_eq!(
         call_escrow_kw(
@@ -1411,7 +1411,7 @@ fn escrow_multi_sell_upwell_errors_overflow_and_cancel_edge_paths() {
         )
         .unwrap_err()
         .code,
-        "InsufficientInventoryForSellOrder"
+        "InvalidState"
     );
 
     // Explicit stack of trit in Jita + MarketOrderOverflow (huge price) + broker InsufficientFunds
@@ -1442,9 +1442,9 @@ fn escrow_multi_sell_upwell_errors_overflow_and_cancel_edge_paths() {
         )
         .unwrap_err()
         .code,
-        "MarketOrderOverflow"
+        "InvalidArgument"
     );
-    // Personal InsufficientFunds on broker fee (0 ISK balance)
+    // Personal NotEnoughMoney on broker fee (1 ISK cent balance)
     ctx.db.with_mut_snapshot(|s| {
         s.characters.get_mut(&char_id).unwrap().balance = IskCents(1);
     });
@@ -1458,7 +1458,7 @@ fn escrow_multi_sell_upwell_errors_overflow_and_cancel_edge_paths() {
         )
         .unwrap_err()
         .code,
-        "InsufficientFunds"
+        "NotEnoughMoney"
     );
     // Corp InsufficientFunds on broker fee (corp div 1 = 1 ISK cent)
     let corp_trit_id = ctx.db.with_mut_snapshot(|s| {
@@ -1494,7 +1494,7 @@ fn escrow_multi_sell_upwell_errors_overflow_and_cancel_edge_paths() {
         )
         .unwrap_err()
         .code,
-        "InsufficientFunds"
+        "NotEnoughMoney"
     );
     // Restore balances and test MaxOpenOrdersReached
     ctx.db.with_mut_snapshot(|s| {
@@ -1535,7 +1535,7 @@ fn escrow_multi_sell_upwell_errors_overflow_and_cancel_edge_paths() {
         )
         .unwrap_err()
         .code,
-        "MaxOpenOrdersReached"
+        "MarketExceededOrderCount"
     );
 
     // Clear open orders and test immediate sell crossing min_volume skip, insolvent corp bid refund,
@@ -1710,7 +1710,7 @@ fn escrow_multi_sell_upwell_errors_overflow_and_cancel_edge_paths() {
         call_escrow_kw(&ctx, &mut sess, "CancelCharOrder", &[PyRep::Integer(missing_corp_buy)], &kw)
             .unwrap_err()
             .code,
-        "CorporationNotFound"
+        "NotFound"
     );
     ctx.db.with_mut_snapshot(|s| {
         if let Some(ch) = s.characters.get_mut(&char_id) {
@@ -1798,26 +1798,26 @@ fn buy_multiple_items_and_history_cover_remote_procurement_jumps_upwell_and_over
         call_escrow_kw(&ctx, &mut sess, "BuyMultipleItems", &[PyRep::List(vec![])], &kw)
             .unwrap_err()
             .code,
-        "NotDockedAtStation"
+        "InvalidState"
     );
     assert_eq!(
         call_escrow_kw(&ctx, &mut sess, "BuyMultipleItems", &[], &kw)
             .unwrap_err()
             .code,
-        "NotDockedAtStation"
+        "InvalidState"
     );
     sess.station_id = Some(JITA_STATION_ID);
     assert_eq!(
         call_escrow_kw(&ctx, &mut sess, "BuyMultipleItems", &[PyRep::Integer(42)], &kw)
             .unwrap_err()
             .code,
-        "InvalidBuyMultipleItems"
+        "InvalidArgument"
     );
     assert_eq!(
         call_escrow_kw(&ctx, &mut sess, "BuyMultipleItems", &[PyRep::List(vec![])], &kw)
             .unwrap_err()
             .code,
-        "InvalidBuyMultipleItems"
+        "InvalidArgument"
     );
 
     // Invalid entry shape, bad tid/qty/unpublished/negative maxPrice/bad orderRange (L1114-1149, L1191)
@@ -1837,7 +1837,7 @@ fn buy_multiple_items_and_history_cover_remote_procurement_jumps_upwell_and_over
             call_escrow_kw(&ctx, &mut sess, "BuyMultipleItems", &[PyRep::List(vec![bad_entry])], &kw)
                 .unwrap_err()
                 .code,
-            "InvalidBuyMultipleItems"
+            "InvalidArgument"
         );
     }
 
@@ -1848,24 +1848,24 @@ fn buy_multiple_items_and_history_cover_remote_procurement_jumps_upwell_and_over
         call_escrow_kw(&ctx, &mut sess, "BuyMultipleItems", &[valid_entry.clone()], &kw)
             .unwrap_err()
             .code,
-        "MarketServiceOffline"
+        "MarketUnavailableToYou"
     );
     sess.station_id = Some(wrong_region_fort_id);
     assert_eq!(
         call_escrow_kw(&ctx, &mut sess, "BuyMultipleItems", &[valid_entry.clone()], &kw)
             .unwrap_err()
             .code,
-        "InvalidMarketStation"
+        "MktInvalidRegion"
     );
     sess.station_id = Some(69_999_998);
     assert_eq!(
         call_escrow_kw(&ctx, &mut sess, "BuyMultipleItems", &[valid_entry.clone()], &kw)
             .unwrap_err()
             .code,
-        "InvalidMarketStation"
+        "NotFound"
     );
 
-    // 2. Remote entry station validation: offline, wrong region, InsufficientProcurementSkill (L1196, L1200, L1203-1209)
+    // 2. Remote entry station validation: offline, wrong region, Procurement skill
     sess.station_id = Some(JITA_STATION_ID);
     sess.region_id = Some(THE_FORGE_REGION_ID);
     assert_eq!(
@@ -1882,7 +1882,7 @@ fn buy_multiple_items_and_history_cover_remote_procurement_jumps_upwell_and_over
         )
         .unwrap_err()
         .code,
-        "MarketServiceOffline"
+        "MarketUnavailableToYou"
     );
     assert_eq!(
         call_escrow_kw(
@@ -1898,7 +1898,7 @@ fn buy_multiple_items_and_history_cover_remote_procurement_jumps_upwell_and_over
         )
         .unwrap_err()
         .code,
-        "InvalidMarketStation"
+        "MktInvalidRegion"
     );
     assert_eq!(
         call_escrow_kw(
@@ -1914,7 +1914,7 @@ fn buy_multiple_items_and_history_cover_remote_procurement_jumps_upwell_and_over
         )
         .unwrap_err()
         .code,
-        "InsufficientProcurementSkill"
+        "InvalidState"
     );
 
     // Train Procurement (16594) level 5 + Visibility (3447) level 5 so remote station + jump range 40 succeeds!
@@ -2103,14 +2103,14 @@ fn buy_multiple_items_and_history_cover_remote_procurement_jumps_upwell_and_over
         call_escrow_kw(&ctx, &mut sess, "GetOldPriceHistory", &[PyRep::Integer(34)], &kw)
             .unwrap_err()
             .code,
-        "NoRegion"
+        "InvalidState"
     );
     sess.region_id = Some(THE_FORGE_REGION_ID);
     assert_eq!(
         call_escrow_kw(&ctx, &mut sess, "GetOldPriceHistory", &[], &kw)
             .unwrap_err()
             .code,
-        "InvalidMarketOrder"
+        "InvalidArgument"
     );
     let _ = now;
 }
@@ -2595,8 +2595,8 @@ fn sleeper_npc_buy_orders_never_deplete_and_plex_cross_region_escrow_paths() {
             &[PyRep::Integer(34)],
             &kw,
         )
-        .expect_err("Non-PLEX price history with region=None must fail with NoRegion");
-        assert_eq!(err.code, "NoRegion");
+        .expect_err("Non-PLEX price history with region=None must fail with InvalidState");
+        assert_eq!(err.code, "InvalidState");
     }
     let (orders_after, next_eid_after) =
         ctx.db.with_snapshot(|s| (s.market_orders.len(), s.next_entity_id));
@@ -2691,7 +2691,7 @@ fn cancel_char_order_rejects_unowned_order_before_sweeping_expired_orders() {
         &kw,
     )
     .expect_err("Cancelling another character's order must fail");
-    assert_eq!(err.code, "OrderOwnershipViolation");
+    assert_eq!(err.code, "MktNotOwner");
 
     // Unowned cancel failure must NOT trigger a global expiry sweep.
     ctx.db.with_snapshot(|s| {
@@ -2807,7 +2807,7 @@ fn rejected_multi_sell_and_buy_multiple_do_not_sweep_expired_orders() {
         call_escrow_kw(&ctx, &mut sess, "PlaceMultiSellOrder", &[sell_entry(JITA_STATION_ID)], &kw)
             .unwrap_err()
             .code,
-        "InsufficientInventoryForSellOrder"
+        "InvalidState"
     );
     assert_eq!(
         call_escrow_kw(
@@ -2819,21 +2819,21 @@ fn rejected_multi_sell_and_buy_multiple_do_not_sweep_expired_orders() {
         )
         .unwrap_err()
         .code,
-        "CorpRoleRequired"
+        "CrpAccessDenied"
     );
     sess.station_id = Some(offline_fort_id);
     assert_eq!(
         call_escrow_kw(&ctx, &mut sess, "PlaceMultiSellOrder", &[sell_entry(offline_fort_id)], &kw)
             .unwrap_err()
             .code,
-        "MarketHubOffline"
+        "MarketUnavailableToYou"
     );
     sess.station_id = Some(acl_denied_fort_id);
     assert_eq!(
         call_escrow_kw(&ctx, &mut sess, "PlaceMultiSellOrder", &[sell_entry(acl_denied_fort_id)], &kw)
             .unwrap_err()
             .code,
-        "StructureServiceAccessDenied"
+        "StructureServiceUnavailable"
     );
 
     let buy_entry = |st_id: i64, range: i64| {
@@ -2850,27 +2850,27 @@ fn rejected_multi_sell_and_buy_multiple_do_not_sweep_expired_orders() {
         call_escrow_kw(&ctx, &mut sess, "BuyMultipleItems", &[buy_entry(JITA_STATION_ID, 32767)], &kw)
             .unwrap_err()
             .code,
-        "InsufficientVisibilitySkill"
+        "InvalidState"
     );
     assert_eq!(
         call_escrow_kw(&ctx, &mut sess, "BuyMultipleItems", &[buy_entry(JITA_STATION_ID, 99)], &kw)
             .unwrap_err()
             .code,
-        "InvalidBuyMultipleItems"
+        "InvalidArgument"
     );
     sess.station_id = Some(offline_fort_id);
     assert_eq!(
         call_escrow_kw(&ctx, &mut sess, "BuyMultipleItems", &[buy_entry(offline_fort_id, -1)], &kw)
             .unwrap_err()
             .code,
-        "MarketServiceOffline"
+        "MarketUnavailableToYou"
     );
     sess.station_id = Some(acl_denied_fort_id);
     assert_eq!(
         call_escrow_kw(&ctx, &mut sess, "BuyMultipleItems", &[buy_entry(acl_denied_fort_id, -1)], &kw)
             .unwrap_err()
             .code,
-        "StructureServiceAccessDenied"
+        "StructureServiceUnavailable"
     );
 
     ctx.db.with_snapshot(|s| {
@@ -3102,7 +3102,7 @@ fn place_multi_sell_unlocks_unswept_expired_sell_orders_and_enforces_upwell_plex
         )
         .unwrap_err()
         .code,
-        "InsufficientInventoryForSellOrder"
+        "InvalidState"
     );
     ctx.db.with_snapshot(|s| {
         assert_eq!(s.market_orders[&p_trit_exp_oid].vol_remaining, 10);
@@ -3208,7 +3208,7 @@ fn place_multi_sell_unlocks_unswept_expired_sell_orders_and_enforces_upwell_plex
         )
         .unwrap_err()
         .code,
-        "InsufficientInventoryForSellOrder"
+        "InvalidState"
     );
     ctx.db.with_snapshot(|s| {
         assert_eq!(s.market_orders[&c_trit_exp_oid_2].vol_remaining, 6);

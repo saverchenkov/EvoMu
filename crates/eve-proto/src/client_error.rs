@@ -564,7 +564,16 @@ pub enum UserErrorKey {
 
     // --- Market & Wallet ---
     MarketExceededOrderCount,
+    MarketNotAccessibleInSpace,
+    MarketUnavailableToYou,
+    MktInvalidMarketType,
+    MktInvalidRegion,
+    MktNonExistingOrder,
+    MktNotEnoughCash,
+    MktNotOwner,
+    MktOrderDidNotMatch,
     NotEnoughMoney,
+    RepackageBeforeSelling,
 
     // --- Navigation, Docking & Stargates ---
     DockingApproach,
@@ -719,7 +728,7 @@ pub enum UserErrorKey {
 }
 
 impl UserErrorKey {
-    /// Exhaustive slice of all 170 typed [`UserErrorKey`] variants.
+    /// Exhaustive slice of all 179 typed [`UserErrorKey`] variants.
     pub const ALL: &[Self] = &[
         Self::InsureShipFailedSingleContract,
         Self::InsureShipFailedMultipleContracts,
@@ -751,7 +760,16 @@ impl UserErrorKey {
         Self::SlotAlreadyOccupied,
         Self::OwnerMaxFittings,
         Self::MarketExceededOrderCount,
+        Self::MarketNotAccessibleInSpace,
+        Self::MarketUnavailableToYou,
+        Self::MktInvalidMarketType,
+        Self::MktInvalidRegion,
+        Self::MktNonExistingOrder,
+        Self::MktNotEnoughCash,
+        Self::MktNotOwner,
+        Self::MktOrderDidNotMatch,
         Self::NotEnoughMoney,
+        Self::RepackageBeforeSelling,
         Self::DockingApproach,
         Self::DockingRequestDenied,
         Self::CantDockWhileModuleActive,
@@ -926,7 +944,16 @@ impl UserErrorKey {
             Self::SlotAlreadyOccupied => "SlotAlreadyOccupied",
             Self::OwnerMaxFittings => "OwnerMaxFittings",
             Self::MarketExceededOrderCount => "MarketExceededOrderCount",
+            Self::MarketNotAccessibleInSpace => "MarketNotAccessibleInSpace",
+            Self::MarketUnavailableToYou => "MarketUnavailableToYou",
+            Self::MktInvalidMarketType => "MktInvalidMarketType",
+            Self::MktInvalidRegion => "MktInvalidRegion",
+            Self::MktNonExistingOrder => "MktNonExistingOrder",
+            Self::MktNotEnoughCash => "MktNotEnoughCash",
+            Self::MktNotOwner => "MktNotOwner",
+            Self::MktOrderDidNotMatch => "MktOrderDidNotMatch",
             Self::NotEnoughMoney => "NotEnoughMoney",
+            Self::RepackageBeforeSelling => "RepackageBeforeSelling",
             Self::DockingApproach => "DockingApproach",
             Self::DockingRequestDenied => "DockingRequestDenied",
             Self::CantDockWhileModuleActive => "CantDockWhileModuleActive",
@@ -1134,7 +1161,16 @@ impl UserErrorKey {
             Self::SlotAlreadyOccupied => Some(1593),
             Self::OwnerMaxFittings => Some(2859),
             Self::MarketExceededOrderCount => Some(1146),
+            Self::MarketNotAccessibleInSpace => Some(5056),
+            Self::MarketUnavailableToYou => Some(4847),
+            Self::MktInvalidMarketType => Some(1990),
+            Self::MktInvalidRegion => Some(1208),
+            Self::MktNonExistingOrder => Some(1209),
+            Self::MktNotEnoughCash => Some(1210),
+            Self::MktNotOwner => Some(1211),
+            Self::MktOrderDidNotMatch => Some(1214),
             Self::NotEnoughMoney => Some(1347),
+            Self::RepackageBeforeSelling => Some(1489),
             Self::DockingApproach => Some(807),
             Self::DockingRequestDenied => Some(808),
             Self::CantDockWhileModuleActive => Some(2094),
@@ -1311,7 +1347,15 @@ impl UserErrorKey {
             | Self::CanNotUnassembleInThisItemLoc
             | Self::CantRepackageDamagedItem
             | Self::MarketExceededOrderCount
+            | Self::MarketNotAccessibleInSpace
+            | Self::MktInvalidMarketType
+            | Self::MktInvalidRegion
+            | Self::MktNonExistingOrder
+            | Self::MktNotEnoughCash
+            | Self::MktNotOwner
+            | Self::MktOrderDidNotMatch
             | Self::NotEnoughMoney
+            | Self::RepackageBeforeSelling
             | Self::ShipCannotUseStargate
             | Self::DunBlacklistCannotWarp
             | Self::CanOnlyDoInStations
@@ -1444,6 +1488,7 @@ impl UserErrorKey {
             | Self::NotEnoughEnergy
             | Self::StructureDockingDenied
             | Self::StructureServiceUnavailable
+            | Self::MarketUnavailableToYou
             | Self::TargetCantValidate
             | Self::CantTargetWhileCloaked
             | Self::DeniedTargetAfterCloak
@@ -1518,6 +1563,14 @@ impl UserErrorKey {
                 ("curCnt".into(), PyRep::Integer(0)),
                 ("maxCnt".into(), PyRep::Integer(0)),
             ],
+            Self::MktNotEnoughCash => vec![
+                ("cashAmount".into(), PyRep::Real(0.0)),
+                ("tax".into(), PyRep::Real(0.0)),
+                ("balance".into(), PyRep::Real(0.0)),
+            ],
+            Self::MktInvalidMarketType | Self::RepackageBeforeSelling => {
+                vec![("item".into(), PyRep::Integer(0))]
+            }
             Self::SlashError => vec![("reason".into(), PyRep::ascii_bytes(""))],
             Self::DockingRequestDenied => vec![("reason".into(), PyRep::ascii_bytes(""))],
             Self::NoCharges => vec![("launcher".into(), PyRep::ascii_bytes(""))],

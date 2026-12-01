@@ -292,7 +292,7 @@ async fn test_order_limits_from_trade_retail_wholesale_tycoon() {
         let over = rpc(&ctx, &mut s1, "marketProxy", "PlaceBuyOrder", &buy_args(TRITANIUM, 1.0, 1, 1))
             .await
             .unwrap_err();
-        assert_eq!(over.code, "MaxOpenOrdersReached", "order #{} exceeds {limit} for {levels:?}", limit + 1);
+        assert_eq!(over.code, "MarketExceededOrderCount", "order #{} exceeds {limit} for {levels:?}", limit + 1);
     }
 }
 

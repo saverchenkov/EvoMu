@@ -1680,5 +1680,5 @@ async fn test_r3_track3_industry_contracts_market_and_pi_regressions() {
         )
         .await
         .expect_err("BuyMultipleItems with region range and Visibility=0 must fail");
-    assert_eq!(vis_err.code, "InsufficientVisibilitySkill");
+    assert_eq!(vis_err.code, "InvalidState");
 }

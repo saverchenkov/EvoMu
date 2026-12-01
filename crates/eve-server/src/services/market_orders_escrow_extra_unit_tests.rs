@@ -13,7 +13,7 @@ use eve_db::{
     UpwellStructureRecord,
 };
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, PyRep};
+use eve_proto::{BridgeRpcError, ClientError, PyRep, UserErrorArg, UserErrorKey, V24ClientErrorCatalogue};
 use eve_sde::SdeRegistry;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -97,7 +97,7 @@ fn place_multi_sell_order_validation_broker_fee_and_inventory_error_branches() {
     // NoRegion check
     sess.region_id = None;
     let err = call_escrow(&ctx, &mut sess, "PlaceMultiSellOrder", &[PyRep::List(vec![])]).unwrap_err();
-    assert_eq!(err.code, "NoRegion");
+    assert_eq!(err.code, "InvalidState");
     sess.region_id = Some(THE_FORGE_REGION_ID);
 
     let stack_id = ctx.db.with_mut_snapshot(|s| {
@@ -117,7 +117,7 @@ fn place_multi_sell_order_validation_broker_fee_and_inventory_error_branches() {
         (PyRep::String("stationID".into()), PyRep::Integer(JITA_STATION_ID)),
     ]);
 
-    // Invalid duration (5 days is not in [0,1,3,7,14,30,90]) -> InvalidMarketOrder
+    // Invalid duration (5 days is not in [0,1,3,7,14,30,90]) -> InvalidArgument
     let err = call_escrow(
         &ctx,
         &mut sess,
@@ -125,9 +125,9 @@ fn place_multi_sell_order_validation_broker_fee_and_inventory_error_branches() {
         &[PyRep::List(vec![dict_entry.clone()]), PyRep::Bool(false), PyRep::Integer(5)],
     )
     .unwrap_err();
-    assert_eq!(err.code, "InvalidMarketOrder");
+    assert_eq!(err.code, "InvalidArgument");
 
-    // Negative expectedBrokersFee -> InvalidMultiSellOrder
+    // Negative expectedBrokersFee -> InvalidArgument
     let err = call_escrow(
         &ctx,
         &mut sess,
@@ -140,9 +140,9 @@ fn place_multi_sell_order_validation_broker_fee_and_inventory_error_branches() {
         ],
     )
     .unwrap_err();
-    assert_eq!(err.code, "InvalidMultiSellOrder");
+    assert_eq!(err.code, "InvalidArgument");
 
-    // Rate expectedBrokersFee <= 1.0 (0.0001 < actual ~0.03) -> BrokerFeeExceeded
+    // Rate expectedBrokersFee <= 1.0 (0.0001 < actual ~0.03) -> InvalidState
     let err = call_escrow(
         &ctx,
         &mut sess,
@@ -155,9 +155,9 @@ fn place_multi_sell_order_validation_broker_fee_and_inventory_error_branches() {
         ],
     )
     .unwrap_err();
-    assert_eq!(err.code, "BrokerFeeExceeded");
+    assert_eq!(err.code, "InvalidState");
 
-    // Absolute expectedBrokersFee > 1.0 (2.0 ISK < min 100 ISK broker fee) -> BrokerFeeExceeded
+    // Absolute expectedBrokersFee > 1.0 (2.0 ISK < min 100 ISK broker fee) -> InvalidState
     let err = call_escrow(
         &ctx,
         &mut sess,
@@ -170,7 +170,7 @@ fn place_multi_sell_order_validation_broker_fee_and_inventory_error_branches() {
         ],
     )
     .unwrap_err();
-    assert_eq!(err.code, "BrokerFeeExceeded");
+    assert_eq!(err.code, "InvalidState");
 
     // expectedBrokersFee == 0.0 is ignored and succeeds
     let ok = call_escrow(
@@ -194,7 +194,7 @@ fn place_multi_sell_order_validation_broker_fee_and_inventory_error_branches() {
         call_escrow(&ctx, &mut sess, "PlaceMultiSellOrder", &[PyRep::List(vec![bad_station])])
             .unwrap_err()
             .code,
-        "StationMismatch"
+        "InvalidState"
     );
 
     let bad_tick = PyRep::keyval([
@@ -207,7 +207,7 @@ fn place_multi_sell_order_validation_broker_fee_and_inventory_error_branches() {
         call_escrow(&ctx, &mut sess, "PlaceMultiSellOrder", &[PyRep::List(vec![bad_tick])])
             .unwrap_err()
             .code,
-        "InvalidPriceTickSize"
+        "InvalidArgument"
     );
 
     let wrap_entry = PyRep::keyval([
@@ -220,7 +220,7 @@ fn place_multi_sell_order_validation_broker_fee_and_inventory_error_branches() {
         call_escrow(&ctx, &mut sess, "PlaceMultiSellOrder", &[PyRep::List(vec![wrap_entry])])
             .unwrap_err()
             .code,
-        "ItemNotMarketEligible"
+        "MktInvalidMarketType"
     );
 }
 
@@ -277,12 +277,12 @@ fn place_multi_sell_order_damaged_ship_and_container_auto_discovery_errors() {
 
     // 2. Courier cargo item (35), container with contents (3293), and item inside container (37)
     for (item_id, tid, qty, expected) in [
-        (wrapped_id, 35, 10, "ItemCannotBeSold"),
-        (0, 35, 10, "ItemCannotBeSold"),
-        (box_id, 3293, 1, "CannotSellItemWithContents"),
-        (0, 3293, 1, "CannotSellItemWithContents"),
-        (in_box_id, 37, 5, "ItemInsideContainer"),
-        (0, 37, 5, "ItemInsideContainer"),
+        (wrapped_id, 35, 10, "ItemLocked"),
+        (0, 35, 10, "ItemLocked"),
+        (box_id, 3293, 1, "InvalidState"),
+        (0, 3293, 1, "InvalidState"),
+        (in_box_id, 37, 5, "InvalidState"),
+        (0, 37, 5, "InvalidState"),
     ] {
         let entry = PyRep::keyval([
             ("itemID", PyRep::Integer(item_id)),
@@ -639,10 +639,96 @@ fn issue_1630_resolve_multi_sell_entry_source_and_place_multi_sell_prefer_hangar
         &[PyRep::List(vec![over_entry]), PyRep::Bool(false), PyRep::Integer(90)],
     )
     .unwrap_err();
-    assert_eq!(over_err.code, "InsufficientInventoryForSellOrder");
+    assert_eq!(over_err.code, "InvalidState");
     ctx.db.with_snapshot(|s| {
         assert_eq!(s.plex_vault_balance(char_id), 450);
         assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 1);
     });
     assert!(notice_rx.try_recv().is_err());
+}
+
+#[test]
+fn retired_market_multisell_custom_info_fallbacks_emit_typed_user_errors() {
+    let ctx = test_ctx();
+    let catalogue = V24ClientErrorCatalogue::load_embedded().expect("embedded V24 catalogue");
+    let char_id = 90_000_001_i64;
+    let corp_id = ctx.db.with_snapshot(|s| s.characters[&char_id].corporation_id);
+    let mut sess = jita_session(char_id, corp_id);
+
+    let (assembled_ship_id, courier_item_id) = ctx.db.with_mut_snapshot(|s| {
+        s.items.retain(|_, it| it.location_id != JITA_STATION_ID);
+        let assembled_ship_id =
+            insert_item(s, 587, char_id, JITA_STATION_ID, InventoryFlag::Hangar, 1, true);
+        let courier_item_id =
+            insert_item(s, 35, char_id, JITA_STATION_ID, InventoryFlag::Hangar, 10, false);
+        s.item_custom_names
+            .insert(courier_item_id, "courier_cargo:888".into());
+        (assembled_ship_id, courier_item_id)
+    });
+
+    for (entry, expected_key, expected_client) in [
+        (
+            PyRep::keyval([
+                ("itemID", PyRep::Integer(assembled_ship_id)),
+                ("typeID", PyRep::Integer(587)),
+                ("price", PyRep::Real(100_000.0)),
+                ("quantity", PyRep::Integer(1)),
+            ]),
+            UserErrorKey::RepackageBeforeSelling,
+            ClientError::user_with_args(
+                UserErrorKey::RepackageBeforeSelling,
+                [("item", UserErrorArg::Int(587))],
+            ),
+        ),
+        (
+            PyRep::keyval([
+                ("itemID", PyRep::Integer(0)),
+                ("typeID", PyRep::Integer(587)),
+                ("price", PyRep::Real(100_000.0)),
+                ("quantity", PyRep::Integer(1)),
+            ]),
+            UserErrorKey::RepackageBeforeSelling,
+            ClientError::user_with_args(
+                UserErrorKey::RepackageBeforeSelling,
+                [("item", UserErrorArg::Int(587))],
+            ),
+        ),
+        (
+            PyRep::keyval([
+                ("itemID", PyRep::Integer(courier_item_id)),
+                ("typeID", PyRep::Integer(35)),
+                ("price", PyRep::Real(10.0)),
+                ("quantity", PyRep::Integer(5)),
+            ]),
+            UserErrorKey::ItemLocked,
+            ClientError::user_with_args(
+                UserErrorKey::ItemLocked,
+                [("item", UserErrorArg::Str(format!("Courier package {courier_item_id}")))],
+            ),
+        ),
+        (
+            PyRep::keyval([
+                ("itemID", PyRep::Integer(0)),
+                ("typeID", PyRep::Integer(35)),
+                ("price", PyRep::Real(10.0)),
+                ("quantity", PyRep::Integer(5)),
+            ]),
+            UserErrorKey::ItemLocked,
+            ClientError::user_with_args(
+                UserErrorKey::ItemLocked,
+                [("item", UserErrorArg::Str(format!("Courier package {courier_item_id}")))],
+            ),
+        ),
+    ] {
+        let err = call_escrow(&ctx, &mut sess, "PlaceMultiSellOrder", &[PyRep::List(vec![entry])])
+            .unwrap_err();
+        assert_eq!(err.code, expected_key.as_str());
+        assert_eq!(err.client_error.as_deref(), Some(&expected_client));
+        catalogue
+            .validate_client_error(&expected_client)
+            .expect("retired fallback error must satisfy V24 catalogue");
+        let mapped = err.to_client_error_mapped("marketProxy", "PlaceMultiSellOrder");
+        assert!(!mapped.used_unmapped_custom_info_fallback);
+        assert_eq!(mapped.client_error, expected_client);
+    }
 }

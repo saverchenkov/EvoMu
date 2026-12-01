@@ -1112,7 +1112,7 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .await
         .unwrap_err()
         .code,
-        "InvalidPriceTickSize"
+        "InvalidArgument"
     );
     // Negative price & zero qty & invalid duration
     assert_eq!(
@@ -1135,7 +1135,7 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .await
         .unwrap_err()
         .code,
-        "InvalidMarketOrder"
+        "InvalidArgument"
     );
     assert_eq!(
         rpc(
@@ -1157,7 +1157,7 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .await
         .unwrap_err()
         .code,
-        "InvalidMarketOrder"
+        "InvalidArgument"
     );
     assert_eq!(
         rpc(
@@ -1179,7 +1179,7 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .await
         .unwrap_err()
         .code,
-        "InvalidMarketOrder"
+        "InvalidArgument"
     );
     // Immediate order unfilled (duration 0)
     assert_eq!(
@@ -1202,9 +1202,9 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .await
         .unwrap_err()
         .code,
-        "ImmediateOrderUnfilled"
+        "MktOrderDidNotMatch"
     );
-    // Remote buy at another station without Visibility skill -> StationMismatch
+    // Remote buy at non-existent station (OTHER_STATION_ID = 60_003_761) -> NotFound
     assert_eq!(
         rpc(
             &ctx,
@@ -1225,9 +1225,9 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .await
         .unwrap_err()
         .code,
-        "StationMismatch"
+        "NotFound"
     );
-    // Range exceeding Visibility skill level -> VisibilitySkillRequired
+    // Range exceeding Visibility skill level -> InvalidState
     assert_eq!(
         rpc(
             &ctx,
@@ -1248,7 +1248,7 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .await
         .unwrap_err()
         .code,
-        "VisibilitySkillRequired"
+        "InvalidState"
     );
     // Insufficient ISK
     assert_eq!(
@@ -1271,9 +1271,9 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .await
         .unwrap_err()
         .code,
-        "InsufficientFunds"
+        "MktNotEnoughCash"
     );
-    // Corp order from NPC corp -> CorporationNotFound; after joining player corp without roles -> CorpRoleRequired
+    // Corp order from NPC corp -> NotFound; after joining player corp without roles -> CrpAccessDenied
     assert_eq!(
         rpc(
             &ctx,
@@ -1294,7 +1294,7 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .await
         .unwrap_err()
         .code,
-        "CorporationNotFound"
+        "NotFound"
     );
     gm_slash(&ctx, &mut s_demo, &format!("/setskill {TYPE_CORP_MGMT} 1")).await;
     let mkt_corp_rep = rpc(
@@ -1333,7 +1333,7 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .await
         .unwrap_err()
         .code,
-        "CorpRoleRequired"
+        "CrpAccessDenied"
     );
 
     // --- PlaceMultiSellOrder validation errors ---
@@ -1360,7 +1360,7 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .await
         .unwrap_err()
         .code,
-        "InvalidPriceTickSize"
+        "InvalidArgument"
     );
     // Insufficient inventory
     assert_eq!(
@@ -1385,7 +1385,7 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .await
         .unwrap_err()
         .code,
-        "InsufficientInventoryForSellOrder"
+        "InvalidState"
     );
     // Broker fee cap exceeded (maxBrokerFeePercent = 0.0001)
     assert_eq!(
@@ -1410,7 +1410,7 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .await
         .unwrap_err()
         .code,
-        "BrokerFeeExceeded"
+        "InvalidState"
     );
     // Non-market-eligible item (find deterministically from SDE)
     let non_mkt_tid = ctx
@@ -1445,7 +1445,7 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .await
         .unwrap_err()
         .code,
-        "ItemNotMarketEligible"
+        "MktInvalidMarketType"
     );
 
     // --- Place valid sell order, then test ModifyCharOrder & CancelCharOrder edges ---
@@ -1558,7 +1558,7 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .code,
         "InvalidPlexOrder"
     );
-    // CancelCharOrder foreign & missing -> OrderOwnershipViolation / OrderNotFound
+    // CancelCharOrder foreign & missing -> MktNotOwner / MktNonExistingOrder
     assert_eq!(
         rpc(
             &ctx,
@@ -1570,7 +1570,7 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .await
         .unwrap_err()
         .code,
-        "OrderOwnershipViolation"
+        "MktNotOwner"
     );
     assert_eq!(
         rpc(
@@ -1583,7 +1583,7 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .await
         .unwrap_err()
         .code,
-        "OrderNotFound"
+        "MktNonExistingOrder"
     );
 
     // PlacePlexSellOrder wrong station / non-plex error & BuyMultipleItems empty list error
@@ -1615,7 +1615,7 @@ async fn test_market_orders_escrow_corp_auth_and_bounties_edges() {
         .await
         .unwrap_err()
         .code,
-        "InvalidBuyMultipleItems"
+        "InvalidArgument"
     );
 
     // Valid cancel refunds remaining items

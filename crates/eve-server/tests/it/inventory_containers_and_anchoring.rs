@@ -175,7 +175,7 @@ async fn test_container_contents_restrictions_and_manual_reload() {
             ])
         ])
     ]).await.expect_err("Sell order inside container");
-    assert_eq!(err_sell.code, "ItemInsideContainer");
+    assert_eq!(err_sell.code, "InvalidState");
 
     // 5. Deliver item inside container fails with ItemInsideContainer
     let err_deliv = rpc(&ctx, &mut sess, "invbroker", "DeliverToCorpHangar", &[PyRep::List(vec![PyRep::Integer(inside_item_id)]), PyRep::Integer(1)]).await.expect_err("Deliver inside container");

@@ -1561,7 +1561,7 @@ async fn notify_batch9_facilities_industry_trade_and_repackage_errors() {
     )
     .await
     .unwrap_err();
-    assert_eq!(clean_err.code, "CannotSellAssembledItem");
+    assert_eq!(clean_err.code, "RepackageBeforeSelling");
     assert!(!drain_all(&ctx, &mut sess_a, PILOT_A)
         .iter()
         .any(|(e, _)| e == "OnSellRepackageErrors"));
