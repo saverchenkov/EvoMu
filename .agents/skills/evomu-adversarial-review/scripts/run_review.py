@@ -505,7 +505,7 @@ SENTINEL_LIB_FILTER = "macho_listener"
 
 # Always-on surgical historical canaries (user decision 2026-11-20, mined from 49 historical P0 CI breaks,
 # plus fast host-portable workspace source scanners):
-# 13 single tests folded into the already-running `eve-server --test it` and `eve-server --lib` binaries
+# 20 single tests folded into the already-running `eve-server --test it` and `eve-server --lib` binaries
 # (zero extra binary links or SDE loads; excludes slow/flaky/tooling-dependent tests such as
 # `system::test_phase_t_t3_*` and `system::test_phase_t_t5_*`).
 SENTINEL_IT_CANARY_TESTS = (
@@ -519,12 +519,22 @@ SENTINEL_IT_CANARY_TESTS = (
     "combat_npc_crimewatch::test_c3_wrecks_loot_50pct_ownership_killmails_esi_hash_pod_corpse_and_self_destruct",
     "modules_grappler_hull_energizer_and_spool::test_modules_grappler_ehe_mutadaptive_repairer_and_entropic_disintegrator",
     "system::test_phase_0_s8_transactional_snapshot_mutation_and_no_early_return_err",
+    "security_auditor_flags::test_s10_doc_reconciliation_and_labels",
+    "security_auditor_flags::test_e05_lock_rank_ratchet_has_no_stale_or_line_keyed_entries",
 )
 SENTINEL_LIB_CANARY_TESTS = (
     "router::dispatch::dispatch_unit_tests::dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered",
     "router::tests::journeys_and_catalog::test_all_18_e2e_journeys_and_catalog_coverage",
     "router::notify_registry_tests::raw_notify_ratchet_holds_and_migrated_files_stay_clean",
+    "system_actor::system_actor_tests::non_test_eve_server_has_no_poison_dropping_ballpark_or_actor_state_lock_patterns",
+    "services::pve_content_providers::pve_content_providers_tests::no_hidden_lazy_seed_calls_in_production_router_or_services",
+    "router::rpc_fault_policy::rpc_error_facts_services_closure_tests::crate_wide_production_sources_have_zero_raw_amended_live_error_sites",
+    "router::rpc_registry::rpc_registry_tests::compiled_rpc_module_files_match_disk_and_have_non_empty_entries",
+    "router::slash_registry::slash_registry_tests::shrink_only_legacy_slash_prefix_parsing_outside_registry",
 )
+# Tooling-dependent `it::system` tests (`cargo-fuzz`, `cargo-llvm-cov`, `cargo-mutants`) stay out of
+# review/Linux runs even when reverse-dependency selection picks the `system` IT module.
+SYSTEM_IT_SKIP_ARGS = ("--", "--skip", "test_phase_t_t3_", "--skip", "test_phase_t_t5_")
 
 # Path-triggered surgical rules T1..T6 (user decision 2026-11-20)
 T1_CLIENT_CONTRACT_TEST = (
@@ -944,7 +954,7 @@ def _matches_t6_proto_quasar_file(rel):
 def derive_affected_test_commands(root, base, cargo, head="HEAD"):
     """Derive targeted `cargo test -j 4` (and Python `unittest`) commands covering:
     1. Always-on wire/bootstrap sentinels (`rpc_client_contracts`, `login_space_bootstrap_sequence`,
-       `client_harness`, `--lib macho_listener`) plus 13 always-on surgical historical/scanner canaries
+       `client_harness`, `--lib macho_listener`) plus 20 always-on surgical historical/scanner canaries
        (`SENTINEL_IT_CANARY_TESTS`, `SENTINEL_LIB_CANARY_TESTS`) whenever Rust crate files change.
     2. Reverse-import / RPC-service (including core services with `df > 45`, TT-03) / `On*`-notification
        / symbol affected `tests/it/*.rs` (never truncating directly modified `tests/it/*.rs` or `--lib`
@@ -1320,7 +1330,10 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD"):
 
     it_limit = max(MAX_AFFECTED_IT_FILTERS, direct_present_count + max(0, MAX_AFFECTED_IT_FILTERS - 4))
     for submod in selected_server_it[:it_limit]:
-        _add_cmd([cargo, "test", "-p", "eve-server", "--test", "it", submod])
+        if submod == "system":
+            _add_cmd([cargo, "test", "-p", "eve-server", "--test", "it", submod, *SYSTEM_IT_SKIP_ARGS])
+        else:
+            _add_cmd([cargo, "test", "-p", "eve-server", "--test", "it", submod])
 
     non_root_integ = {(c, b) for c, b, s in non_server_integ if s and s not in ("main", "mod")}
     seen_integ = set()
