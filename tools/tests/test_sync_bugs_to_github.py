@@ -2154,5 +2154,408 @@ class SyncBugsTriageDedupTests(unittest.TestCase):
             self.assertEqual(len(fake_gh.comments), 1)
 
 
+class TestGitHubOutputSanitization(unittest.TestCase):
+    """Verify title/body sanitization before gh issue create/comment without mutating signature hashes."""
+
+    def test_sanitize_github_text_redacts_repo_home_hosts_users_and_ssh_keys(self) -> None:
+        fake_home = Path("/".join(("", "var", "custom_homes", "pilot_alice")))
+        fake_repo = fake_home / "workspace" / "EvoMu" / ".worktrees" / "wt-t3d"
+        win_home = "\\".join(("C:", "Users", "pilot_bob"))
+        win_home_lower = "\\".join(("c:", "users", "pilot_bob"))
+        win_home_json = win_home.replace("\\", "\\\\")
+        linux_home = "/".join(("", "home", "pilot_carol"))
+        mixed_sibling = "\\var\\custom_homes\\pilot_alice/workspace/evomu-playtester/crates/eve-server/src/main.rs"
+        raw = (
+            f"Crash in {fake_repo}/tools/client-harness/playtester.py and "
+            f"{mixed_sibling}\n"
+            f"SharedCache: {fake_home}/Library/Application Support/EVE Online\n"
+            f"WinPath: {win_home}\\AppData\\Local\\CCP\\EVE and {win_home_lower}\\cache and {win_home_json}\\\\logs\n"
+            f"Remote Linux: {linux_home}/code/EvoMu/src/lib.rs\n"
+            "Workstation: devbox-99.internal.example and devbox-99. and devbox-99.local\n"
+            "Users: pilot_alice, PILOT_ALICE., and pilot_alice.log\n"
+            "Auth1: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockTestKeyMaterial123456 pilot_alice@devbox-99 keep trailing text\n"
+            "Auth2: ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIMockEcdsaKey1234 comment@host ok\n"
+            "Auth3: sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tMockKey123456 tag@host preserved\n"
+            "AuthPair: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFirstKeyNoComment123 ssh-rsa AAAAB3NzaC1yc2EAAAASecondKeyNoComment456\n"
+            "Keep server client evomu and **Signature Hash:** `0xdeadbeefcafebabe` (or `-2401053088876216514`)"
+        )
+        win_repo = "\\".join(("D:", "Dev", "EvoMu", ".worktrees", "r1"))
+        clean_env = {"USER": "pilot_alice", "USERNAME": "", "LOGNAME": ""}
+        with mock.patch.dict(os.environ, clean_env, clear=False), mock.patch.object(
+            sync_mod.socket, "gethostname", return_value="devbox-99"
+        ), mock.patch.object(
+            sync_mod.socket, "getfqdn", return_value="devbox-99.internal.example"
+        ), mock.patch.object(
+            sync_mod.getpass, "getuser", return_value="pilot_alice"
+        ):
+            cleaned = sync_mod.sanitize_github_text(raw, home_dir=fake_home, repo_root=fake_repo)
+            rel_cleaned = sync_mod.sanitize_github_text("Version 1.2.3 stays intact.", home_dir=".", repo_root=".")
+            win_out = sync_mod.sanitize_github_text(
+                f"{win_repo}\\src\\main.rs and {win_home_lower}/logs",
+                home_dir=win_home,
+                repo_root=win_repo,
+            )
+            # Idempotent when applied twice before gh egress (inside same isolated env)
+            re_cleaned = sync_mod.sanitize_github_text(cleaned, home_dir=fake_home, repo_root=fake_repo)
+            # Home ending in `/home` or `/repo` must NEVER corrupt `<home>` -> `<<user>>` or `'home station'`,
+            # and unset Path.home() (`RuntimeError`) must still degrade safely.
+            app_home = "/".join(("", "app", "home"))
+            ci_out = sync_mod.sanitize_github_text(
+                f"{app_home}/cache and home station and users list and repo path",
+                home_dir=app_home,
+                repo_root=fake_repo,
+            )
+            with mock.patch.object(sync_mod.Path, "home", side_effect=RuntimeError("HOME unset")):
+                no_home_out = sync_mod.sanitize_github_text(f"{linux_home}/work and {fake_repo}/x.py", repo_root=fake_repo)
+
+        # Generic dotless hostnames (`server`, `client`, `ubuntu`, `python`, `evomu`, `localhost.localdomain`)
+        # MUST NOT bypass `_SAFE_LOGIN_NAMES`.
+        for generic_host in ("server", "client", "ubuntu", "python", "evomu", "localhost.localdomain"):
+            with mock.patch.dict(os.environ, {"USER": "", "USERNAME": "", "LOGNAME": ""}, clear=False), mock.patch.object(
+                sync_mod.socket, "gethostname", return_value=generic_host
+            ), mock.patch.object(
+                sync_mod.socket, "getfqdn", return_value=generic_host
+            ), mock.patch.object(
+                sync_mod.getpass, "getuser", return_value="runner"
+            ):
+                preserved = sync_mod.sanitize_github_text(
+                    "```python\n[Client Crash] Zero server requests in evomu on ubuntu localhost.localdomain\n```",
+                    home_dir=fake_home,
+                    repo_root=fake_repo,
+                )
+            self.assertEqual(
+                preserved,
+                "```python\n[Client Crash] Zero server requests in evomu on ubuntu localhost.localdomain\n```",
+            )
+
+        for leaked in (
+            "pilot_alice",
+            "PILOT_ALICE",
+            "pilot_bob",
+            "pilot_carol",
+            "devbox-99",
+            "AAAAC3NzaC1lZDI1NTE5AAAAIMockTestKeyMaterial123456",
+            "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIMockEcdsaKey1234",
+            "AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tMockKey123456",
+            "AAAAC3NzaC1lZDI1NTE5AAAAIFirstKeyNoComment123",
+            "AAAAB3NzaC1yc2EAAAASecondKeyNoComment456",
+            str(fake_home),
+            str(fake_repo),
+        ):
+            self.assertNotIn(leaked, cleaned)
+        self.assertIn("<repo>/tools/client-harness/playtester.py", cleaned)
+        self.assertIn("<repo>/crates/eve-server/src/main.rs", cleaned)
+        self.assertIn("<home>/Library/Application Support/EVE Online", cleaned)
+        self.assertIn(r"<home>\AppData\Local\CCP\EVE", cleaned)
+        self.assertIn(r"<home>\cache", cleaned)
+        self.assertIn(r"<home>\\logs", cleaned)
+        self.assertIn("<home>/code/EvoMu/src/lib.rs", cleaned)
+        self.assertIn("Workstation: <host> and <host>. and <host>.local", cleaned)
+        self.assertIn("Users: <user>, <user>., and <user>.log", cleaned)
+        self.assertIn("Auth1: <ssh-key-redacted> keep trailing text", cleaned)
+        self.assertIn("Auth2: <ssh-key-redacted> ok", cleaned)
+        self.assertIn("Auth3: <ssh-key-redacted> preserved", cleaned)
+        self.assertIn("AuthPair: <ssh-key-redacted> <ssh-key-redacted>\n", cleaned)
+        self.assertIn("Keep server client evomu", cleaned)
+        self.assertIn("**Signature Hash:** `0xdeadbeefcafebabe` (or `-2401053088876216514`)", cleaned)
+        self.assertEqual(rel_cleaned, "Version 1.2.3 stays intact.")
+        self.assertEqual(win_out, r"<repo>\src\main.rs and <home>/logs")
+        self.assertEqual(cleaned, re_cleaned)
+        self.assertEqual(ci_out, "<home>/cache and home station and users list and repo path")
+        self.assertEqual(no_home_out, "<home>/work and <repo>/x.py")
+
+    def test_pre_sanitization_truncation_and_deep_paths_in_titles_bodies_and_comments(self) -> None:
+        deep_home = Path("/".join(("", "var", "deep_home", "pilot_trunc")))
+        long_seg = "team_workspace_directory_that_pushes_repo_path_past_sixty_characters"
+        deep_repo = deep_home / long_seg / "EvoMu" / ".worktrees" / "r99"
+        long_exc_msg = "Connection refused to host corp-macbook-pro-16.internal.example:26000 during handshake"
+        # Exceed MAX_GITHUB_BODY_CHARS (62,000) to force format_markdown_issue pass 3 (`trim_sections=True`)
+        # and `_cap_markdown_body` slicing while asserting no leaked path/host/user survives around boundaries.
+        long_trace = (
+            "Traceback (most recent call last):\n"
+            f'  File "{deep_repo}/tools/client-harness/evomu_site.py", line 99, in connect\n'
+            f'    raise RuntimeError("{long_exc_msg} under {deep_home}/SharedCache")\n'
+            + ("# padding frame " + ("x" * 180) + "\n") * 340
+            + f'# tail anchor {deep_repo}/tail_mod.py on corp-macbook-pro-16\n'
+            + f'RuntimeError: {long_exc_msg} from {deep_repo}/src/net.py\n'
+        )
+        crash_bundle = _make_crash_bundle(
+            stack_hash=-5566778899001122334,
+            stack_key="evomu_site:connect",
+            trace=long_trace,
+        )
+        crash_bundle["server_logs_before"] = [
+            f"[INFO] line {idx} from {deep_repo}/crates/eve-server/src/lib.rs for pilot_trunc"
+            for idx in range(95)
+        ]
+        manual_deep = _make_crash_bundle(
+            stack_hash=-6677889900112233445,
+            stack_key="manual:deep_path",
+            trace="",
+        )
+        manual_deep["manual_report"] = {
+            "report_key": "playtester_step0002_trunc01",
+            "category_id": "client-python",
+            "title": f"Error in {deep_repo}/crates/eve-server/src/main.rs for pilot_trunc",
+            "description": ("Prefix " * 3000) + f"\nBoundary {deep_repo}/desc_leak by pilot_trunc\n" + ("Suffix " * 100),
+            "reproduction_steps": ("Step " * 850) + f"\nRepro {deep_home}/Cache for pilot_trunc\n",
+            "computer_info": ("Info " * 850) + "\nHost: corp-macbook-pro-16.internal.example | User: pilot_trunc",
+        }
+        manual_deep["server_logs_before"] = [f"[INFO] pad {i} {deep_repo}/srv.rs" for i in range(900)]
+
+        with mock.patch.dict(os.environ, {"USER": "pilot_trunc", "USERNAME": "", "LOGNAME": ""}, clear=False), mock.patch.object(
+            sync_mod.Path, "home", return_value=deep_home
+        ), mock.patch.object(
+            sync_mod.socket, "gethostname", return_value="corp-macbook-pro-16"
+        ), mock.patch.object(
+            sync_mod.socket, "getfqdn", return_value="corp-macbook-pro-16.internal.example"
+        ), mock.patch.object(
+            sync_mod.getpass, "getuser", return_value="pilot_trunc"
+        ):
+            orig_compile = sync_mod.sanitize_github_text
+            with mock.patch.object(
+                sync_mod,
+                "sanitize_github_text",
+                side_effect=lambda txt, **kw: orig_compile(
+                    txt,
+                    home_dir=kw.get("home_dir", deep_home),
+                    repo_root=kw.get("repo_root", deep_repo),
+                ),
+            ):
+                crash_title, _ = sync_mod.build_issue_title_and_labels(crash_bundle)
+                manual_title, _ = sync_mod.build_issue_title_and_labels(manual_deep)
+                crash_body = sync_mod.format_markdown_issue(crash_bundle)
+                manual_body = sync_mod.format_markdown_issue(manual_deep)
+                comment_body = sync_mod.format_occurrence_comment(crash_bundle, 2)
+
+        for output in (crash_title, manual_title, crash_body, manual_body, comment_body):
+            for leaked in ("corp-macbook-pro-16", "internal.example", "pilot_trunc", str(deep_home), str(deep_repo), long_seg):
+                self.assertNotIn(leaked, output)
+        self.assertIn("<host>", crash_title)
+        self.assertIn("<repo>/crates/eve-server/src/main.rs", manual_title)
+        self.assertIn("<repo>/tools/client-harness/evomu_site.py", crash_body)
+        self.assertIn("middle of traceback truncated to fit GitHub body limit", crash_body)
+        self.assertLessEqual(len(crash_body), sync_mod.MAX_GITHUB_BODY_CHARS)
+        self.assertLessEqual(len(manual_body), sync_mod.MAX_GITHUB_BODY_CHARS)
+        self.assertIn("_[Description truncated]_", manual_body)
+        self.assertIn("<host>", comment_body)
+
+    def test_gh_issue_create_fallback_and_comment_sanitize_without_altering_hash(self) -> None:
+        fake_home = Path("/".join(("", "tmp", "evomu_test_homes", "pilot_delta")))
+        fake_repo = fake_home / "src" / "EvoMu"
+        real_repo = Path(sync_mod.__file__).resolve().parents[1]
+        other_linux_home = "/".join(("", "home", "pilot_echo"))
+        trace = (
+            "Traceback (most recent call last):\n"
+            f'  File "{real_repo}/tools/client-harness/evomu_site.py", line 42, in on_click\n'
+            f'    raise RuntimeError("Missing cache under {fake_home}/SharedCache as pilot_delta on ws-delta.example")\n'
+            f'RuntimeError: Missing cache under {fake_home}/SharedCache\n'
+        )
+        bundle = _make_crash_bundle(
+            stack_hash=-3344556677889900112,
+            stack_key="evomu_site:on_click",
+            trace=trace,
+        )
+        bundle["server_logs_before"] = [
+            f"[INFO] Loaded workspace {real_repo}/crates/eve-server/src/lib.rs as user pilot_delta on ws-delta.example"
+        ]
+        bundle["manual_report"] = {
+            "report_key": "playtester_step0001_sanit001",
+            "category_id": "client-python",
+            "category_name": "client-python",
+            "title": f"Crash at {real_repo}/tools/x.py for pilot_delta",
+            "description": f"Seen by pilot_delta under {fake_home}/SharedCache on {other_linux_home}/work",
+            "client_logs_tail": [f"Opened {fake_home}/logs/client.log"],
+            "computer_info": f"Repo: {fake_repo} | Host: ws-delta.example | Login: pilot_delta | key ssh-rsa AAAAB3NzaC1yc2EAAAADAQABMockKey12345",
+        }
+        expected_hash = sync_mod._effective_bundle_hash(bundle)
+        expected_unsigned = expected_hash & 0xFFFFFFFFFFFFFFFF
+
+        # Verify fallback `gh issue create` (without `--label`) and `gh issue comment` both sanitize.
+        fake_gh = FakeGitHubCLI()
+
+        def flaky_label_gh(cmd, **kwargs):  # type: ignore[no-untyped-def]
+            if cmd[:3] == ["gh", "issue", "create"] and "--label" in cmd:
+                raise subprocess.CalledProcessError(1, cmd, stderr="label rejected")
+            return fake_gh(cmd, **kwargs)
+
+        def assert_clean(txt: str) -> None:
+            for leaked in (
+                str(fake_home),
+                str(fake_repo),
+                str(real_repo),
+                "pilot_delta",
+                "pilot_echo",
+                "ws-delta.example",
+                "AAAAB3NzaC1yc2EAAAADAQABMockKey12345",
+            ):
+                self.assertNotIn(leaked, txt)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache_file = root / "issue_cache.json"
+            with mock.patch.dict(os.environ, {"USER": "pilot_delta", "USERNAME": "", "LOGNAME": ""}, clear=False), mock.patch.object(
+                sync_mod.Path, "home", return_value=fake_home
+            ), mock.patch.object(
+                sync_mod.socket, "gethostname", return_value="ws-delta"
+            ), mock.patch.object(
+                sync_mod.socket, "getfqdn", return_value="ws-delta.example"
+            ), mock.patch.object(
+                sync_mod.getpass, "getuser", return_value="pilot_delta"
+            ):
+                # Also verify dry-run prints sanitized title/body cleanly.
+                dry_buf = io.StringIO()
+                with contextlib.redirect_stdout(dry_buf):
+                    rc_dry = sync_mod.create_or_update_issue(
+                        "saverchenkov/EvoMu",
+                        bundle,
+                        occurrences=1,
+                        dry_run=True,
+                    )
+                self.assertEqual(rc_dry, 999999)
+                assert_clean(dry_buf.getvalue())
+
+                # Real creation through the label-less fallback `gh issue create` path:
+                with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+                    sync_mod.subprocess, "run", side_effect=flaky_label_gh
+                ):
+                    created_num = sync_mod.create_or_update_issue(
+                        "saverchenkov/EvoMu",
+                        bundle,
+                        occurrences=1,
+                        cache_file=cache_file,
+                    )
+                self.assertIsNotNone(created_num)
+                created = fake_gh.created_issues[0]
+                assert_clean(created["title"])
+                assert_clean(created["body"])
+                self.assertIn("<repo>/tools/x.py", created["title"])
+                self.assertIn("<repo>/tools/client-harness/evomu_site.py", created["body"])
+                self.assertIn("<home>", created["body"])
+                self.assertIn("<host>", created["body"])
+                self.assertIn("<user>", created["body"])
+                self.assertIn("<ssh-key-redacted>", created["body"])
+                self.assertIn(f"**Signature Hash:** `0x{expected_unsigned:016x}` (or `{expected_hash}`)", created["body"])
+
+                # Second occurrence (without cache, forcing `find_existing_issue` signature lookup) MUST dedup onto
+                # the same issue and post a sanitized comment via `gh issue comment`.
+                with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+                    sync_mod.subprocess, "run", side_effect=fake_gh
+                ):
+                    dup_num = sync_mod.create_or_update_issue(
+                        "saverchenkov/EvoMu",
+                        bundle,
+                        occurrences=2,
+                        cache_file=None,
+                    )
+                self.assertEqual(dup_num, created_num)
+                self.assertEqual(len(fake_gh.comments), 1)
+                assert_clean(fake_gh.comments[0]["body"])
+                self.assertIn("<repo>/tools/client-harness/evomu_site.py", fake_gh.comments[0]["body"])
+                self.assertIn("<home>", fake_gh.comments[0]["body"])
+                self.assertIn("<host>", fake_gh.comments[0]["body"])
+                self.assertIn("<user>", fake_gh.comments[0]["body"])
+
+                # Hash computation stays identical before/after.
+                self.assertEqual(sync_mod._effective_bundle_hash(bundle), expected_hash)
+
+    def test_raw_json_multiline_escapes_redos_resistance_and_sentence_delimiters(self) -> None:
+        import time
+
+        custom_home = Path("/".join(("", "opt", "pilot_ws", "pilot_json")))
+        custom_repo = Path("/".join(("", "opt", "org", "EvoMu")))
+        win_home = "\\".join(("C:", "Users", "pilot_winjson"))
+        linux_home = "/".join(("", "home", "pilot_json2"))
+        # BF-01: multiline values serialized into `Raw Session & Diagnostics Metadata` have literal `\n` escapes;
+        # every token on line 2+ MUST be redacted before `json.dumps` and `bundle` must remain unmutated.
+        multiline_bundle = _make_crash_bundle(
+            stack_hash=-7788990011223344556,
+            stack_key="multine:json_escape",
+            trace=(
+                "Thrown at:\n"
+                f"{custom_repo}/crates/eve-server/src/lib.rs(131)\n"
+                f"{linux_home}/work/client.py\n"
+                f"{win_home}\\logs\\eve.log\n"
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMultilineJsonLeakKey123456\n"
+                "devbox-json.internal.example\n"
+                "pilot_json\n"
+            ),
+        )
+        multiline_bundle["manual_report"] = {
+            "report_key": "playtester_step0003_json01",
+            "category_id": "client-python",
+            "title": "Multiline JSON escape test",
+            "description": (
+                "Line 1\n"
+                f"{custom_home}/cache\n"
+                f"{custom_repo}.\n"
+                f"{{{custom_repo}}}\n"
+                "devbox-json.internal.example\n"
+                "pilot_json"
+            ),
+            "computer_info": (
+                "Header\n"
+                "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABMultilineKey654321\n"
+                f"{linux_home}/notes"
+            ),
+        }
+        orig_trace = multiline_bundle["trace"]
+        orig_desc = multiline_bundle["manual_report"]["description"]
+        expected_hash = sync_mod._effective_bundle_hash(multiline_bundle)
+
+        with mock.patch.dict(os.environ, {"USER": "pilot_json", "USERNAME": "", "LOGNAME": ""}, clear=False), mock.patch.object(
+            sync_mod.Path, "home", return_value=custom_home
+        ), mock.patch.object(
+            sync_mod.socket, "gethostname", return_value="devbox-json"
+        ), mock.patch.object(
+            sync_mod.socket, "getfqdn", return_value="devbox-json.internal.example"
+        ), mock.patch.object(
+            sync_mod.getpass, "getuser", return_value="pilot_json"
+        ):
+            orig_sanitize = sync_mod.sanitize_github_text
+            with mock.patch.object(
+                sync_mod,
+                "sanitize_github_text",
+                side_effect=lambda txt, **kw: orig_sanitize(
+                    txt,
+                    home_dir=kw.get("home_dir", custom_home),
+                    repo_root=kw.get("repo_root", custom_repo),
+                ),
+            ):
+                rendered = sync_mod.format_markdown_issue(multiline_bundle)
+
+                # P2-01 delimiter check: sentence-final `.` and `{}` braces on non-home repo & home paths
+                delim_cleaned = sync_mod.sanitize_github_text(
+                    f"Saw {custom_repo}. and {{{custom_repo}}} and {{{linux_home}}} and {custom_repo}.py"
+                )
+
+                # BF-02 ReDoS linear-time test: 80 consecutive backslashes after `C:` must finish nearly instantaneously
+                t0 = time.monotonic()
+                redos_input = "C:" + ("\\" * 80) + "not_users"
+                redos_out = sync_mod.sanitize_github_text(redos_input)
+                elapsed_s = time.monotonic() - t0
+
+        for leaked in (
+            str(custom_home),
+            str(custom_repo),
+            "pilot_json",
+            "pilot_json2",
+            "pilot_winjson",
+            "devbox-json",
+            "AAAAC3NzaC1lZDI1NTE5AAAAIMultilineJsonLeakKey123456",
+            "AAAAB3NzaC1yc2EAAAADAQABMultilineKey654321",
+        ):
+            self.assertNotIn(leaked, rendered)
+        self.assertIn("<repo>/crates/eve-server/src/lib.rs(131)", rendered)
+        self.assertIn("<ssh-key-redacted>", rendered)
+        self.assertEqual(delim_cleaned, f"Saw <repo>. and {{<repo>}} and {{<home>}} and {custom_repo}.py")
+        self.assertEqual(redos_out, redos_input)
+        self.assertLess(elapsed_s, 0.5)
+        # Source bundle and signature hash MUST never be mutated.
+        self.assertEqual(multiline_bundle["trace"], orig_trace)
+        self.assertEqual(multiline_bundle["manual_report"]["description"], orig_desc)
+        self.assertEqual(sync_mod._effective_bundle_hash(multiline_bundle), expected_hash)
+
+
 if __name__ == "__main__":
     unittest.main()
