@@ -143,6 +143,9 @@ pub struct SelfDestructPersistedEntry {
     pub solar_system_id: u32,
     pub started_unix: u64,
     pub detonate_at_unix: u64,
+    /// Time-dilation-scaled remaining seconds (`None` means not computed yet).
+    #[serde(default)]
+    pub sim_remaining_secs: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -215,6 +218,8 @@ pub struct Sp6PersistedState {
     pub disconnected_ships: CowMap<i64, DisconnectedShipEntry>,
     #[serde(default)]
     pub self_destructs: CowMap<i64, SelfDestructPersistedEntry>,
+    #[serde(default)]
+    pub self_destruct_generations: CowMap<i64, u64>,
     #[serde(default)]
     pub abyssal_sessions: CowMap<i64, AbyssalPersistedSession>,
     #[serde(default)]

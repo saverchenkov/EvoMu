@@ -21,11 +21,11 @@ async fn defaults_ephemeral_accessors_and_signature_radius_shield_recharge_edges
     let (mut ctx, _session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
 
     with_mut_combat_ephemeral(&ctx, |rt| {
-        rt.self_destruct_generations.insert(i64::from(sys_id), 123_456);
+        rt.npc_scrambled_ships.insert(sys_id, std::collections::HashSet::from([123_456]));
     });
     assert_eq!(
-        with_combat_ephemeral(&ctx, |rt| rt.self_destruct_generations.get(&i64::from(sys_id)).copied()),
-        Some(123_456)
+        with_combat_ephemeral(&ctx, |rt| rt.npc_scrambled_ships.get(&sys_id).cloned()),
+        Some(std::collections::HashSet::from([123_456]))
     );
 
     // 1. evaluate_effective_signature_radius fallback when ship has no fitting (unregistered char 999_999)
@@ -1079,7 +1079,18 @@ async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
                 is_abandoned: false,
             }
         },
-        "authorized_shipping_storage": [[1, 2]]
+        "authorized_shipping_storage": [[1, 2]],
+        "self_destruct_countdowns": {
+            "1": {
+                "ship_id": 1,
+                "char_id": 2,
+                "solar_system_id": 30000142,
+                "started_unix": 10,
+                "detonate_at_unix": 130
+            }
+        },
+        "self_destruct_generations": {"1": 7},
+        "self_destruct_sim_remaining_secs": {"1": 95.5}
     }).to_string();
     let mut legacy_persisted = eve_db::PersistedCombatCrimewatchState::default();
     legacy_persisted.extended_runtime_json = legacy_json;
@@ -1094,21 +1105,9 @@ async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
     assert!(!repersisted_with_ext.extended_runtime_json.contains("ci_sentry_deployed_systems"));
     assert!(!repersisted_with_ext.extended_runtime_json.contains("container_lifetimes"));
     assert!(!repersisted_with_ext.extended_runtime_json.contains("authorized_shipping_storage"));
-    check_ext_field!(
-        |r: &mut CombatRuntimeState| {
-            r.self_destruct_countdowns.insert(
-                1,
-                SelfDestructCountdown {
-                    ship_id: 1,
-                    char_id: 2,
-                    solar_system_id: 30_000_142,
-                    started_unix: 10,
-                    detonate_at_unix: 130,
-                },
-            );
-        },
-        |r: &mut CombatRuntimeState| r.self_destruct_countdowns.clear()
-    );
+    assert!(!repersisted_with_ext.extended_runtime_json.contains("self_destruct_countdowns"));
+    assert!(!repersisted_with_ext.extended_runtime_json.contains("self_destruct_generations"));
+    assert!(!repersisted_with_ext.extended_runtime_json.contains("self_destruct_sim_remaining_secs"));
     check_ext_field!(
         |r: &mut CombatRuntimeState| {
             r.sentry_gun_aggression.insert(
@@ -1204,7 +1203,9 @@ async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
 
     // 2. `ext_runtime_hash`, `rehydrate_from_persisted_epochs`, and DB-owned B1 no-clobber checks
     let mut rt_ext = CombatRuntimeState::default();
-    rt_ext.self_destruct_generations.insert(30_000_142, 777);
+    rt_ext
+        .npc_scrambled_ships
+        .insert(30_000_142, std::collections::HashSet::from([777]));
     let p_ext = rt_ext.to_persisted();
     let p_empty = CombatRuntimeState::default().to_persisted();
     let h1 = CombatRuntimeState::ext_runtime_hash(&p_ext);
@@ -1214,24 +1215,28 @@ async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
     // `rehydrate_from_persisted_epochs`: triggers ext sync on initial load (synced_db_epoch==0),
     // when force_full==true, or when ext_hash changes; skips ext sync when ext_hash matches.
     let mut rt_rehyd = CombatRuntimeState::default();
-    rt_rehyd.self_destruct_generations.insert(99, 100);
+    rt_rehyd
+        .npc_scrambled_ships
+        .insert(99, std::collections::HashSet::from([100]));
     rt_rehyd.synced_db_epoch = 0;
     rt_rehyd.synced_ext_hash = h2;
     rt_rehyd.rehydrate_from_persisted_epochs(&p_empty, 3, false);
-    assert!(rt_rehyd.self_destruct_generations.is_empty());
+    assert!(rt_rehyd.npc_scrambled_ships.is_empty());
 
     // When db_epoch > 0 and ext_hash matches -> ext NOT overwritten; force_full=true or ext_hash differs -> ext synced
-    rt_rehyd.self_destruct_generations.insert(99, 100);
+    rt_rehyd
+        .npc_scrambled_ships
+        .insert(99, std::collections::HashSet::from([100]));
     rt_rehyd.rehydrate_from_persisted_epochs(&p_empty, 4, false);
-    assert!(rt_rehyd.self_destruct_generations.contains_key(&99));
+    assert!(rt_rehyd.npc_scrambled_ships.contains_key(&99));
     rt_rehyd.rehydrate_from_persisted_epochs(&p_empty, 4, true);
-    assert!(rt_rehyd.self_destruct_generations.is_empty());
+    assert!(rt_rehyd.npc_scrambled_ships.is_empty());
     rt_rehyd.rehydrate_from_persisted_epochs(&p_ext, 5, false);
     assert_eq!(
-        rt_rehyd.self_destruct_generations.get(&30_000_142),
-        Some(&777)
+        rt_rehyd.npc_scrambled_ships.get(&30_000_142),
+        Some(&std::collections::HashSet::from([777]))
     );
-    assert!(!rt_rehyd.self_destruct_generations.contains_key(&99));
+    assert!(!rt_rehyd.npc_scrambled_ships.contains_key(&99));
 
     // `to_persisted_preserving` preserves DB-owned bounty ticks, destroyed IDs, and migrated G3s-1
     // fields untouched, and `PersistedCombatExtendedPayload` never emits them into `extended_runtime_json`.
@@ -1300,16 +1305,18 @@ async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
     // 3. `sync_combat_runtime_from_db`, `flush_combat_runtime_to_db`, `with_mut_combat_runtime`, and `dispatch_combat_rpc`
     let (mut ctx, mut session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
     with_mut_combat_runtime(&ctx, |r| {
-        r.self_destruct_generations.insert(30_000_144, 250);
+        r.npc_scrambled_ships
+            .insert(30_000_144, std::collections::HashSet::from([250]));
     });
     assert_eq!(
-        with_combat_runtime(&ctx, |r| r.self_destruct_generations.get(&30_000_144).copied()),
-        Some(250)
+        with_combat_runtime(&ctx, |r| r.npc_scrambled_ships.get(&30_000_144).cloned()),
+        Some(std::collections::HashSet::from([250]))
     );
     // Explicit `&mut WorldStateSnapshot` runtime mutation inside `with_mut_snapshot` survives subsequent reads
     ctx.db.with_mut_snapshot(|snap| {
         with_mut_combat_runtime_in_snap(snap, |r| {
-            r.self_destruct_generations.insert(30_000_145, 550);
+            r.npc_scrambled_ships
+                .insert(30_000_145, std::collections::HashSet::from([550]));
         });
         snap.combat_crimewatch_state.disapproval_flags.insert(char_id, 44_444);
         snap.combat_crimewatch_state.npc_timers.insert(char_id, 55_555);
@@ -1319,8 +1326,8 @@ async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
     });
     assert_eq!(char_disapproval_flag_until(&ctx, char_id), Some(44_444));
     assert_eq!(
-        with_combat_runtime(&ctx, |r| r.self_destruct_generations.get(&30_000_145).copied()),
-        Some(550)
+        with_combat_runtime(&ctx, |r| r.npc_scrambled_ships.get(&30_000_145).cloned()),
+        Some(std::collections::HashSet::from([550]))
     );
     flush_combat_runtime_to_db(&ctx);
     ctx.db.with_snapshot(|snap| {
@@ -1570,7 +1577,8 @@ fn in_snap_combat_mutations_survive_subsequent_reads_and_roll_back_cleanly_on_ab
     let kr_commit = 880_001i64;
     let commit_res = ctx.db.try_with_mut_snapshot(|snap| -> Result<f64, String> {
         with_mut_combat_runtime_in_snap(snap, |rt| {
-            rt.self_destruct_generations.insert(30_000_199, 330);
+            rt.npc_scrambled_ships
+                .insert(30_000_199, std::collections::HashSet::from([330]));
         });
         snap.combat_crimewatch_state
             .modified_system_securities
@@ -1582,7 +1590,10 @@ fn in_snap_combat_mutations_survive_subsequent_reads_and_roll_back_cleanly_on_ab
     let claimed = commit_res.expect("commit succeeds");
     assert!(claimed > 0.0);
     with_combat_runtime(&ctx, |rt| {
-        assert_eq!(rt.self_destruct_generations.get(&30_000_199).copied(), Some(330));
+        assert_eq!(
+            rt.npc_scrambled_ships.get(&30_000_199).cloned(),
+            Some(std::collections::HashSet::from([330]))
+        );
     });
     ctx.db.with_snapshot(|snap| {
         let cw = &snap.combat_crimewatch_state;
@@ -1598,8 +1609,10 @@ fn in_snap_combat_mutations_survive_subsequent_reads_and_roll_back_cleanly_on_ab
         .with_snapshot(|snap| snap.combat_crimewatch_state.player_bounty_pool[&victim_id]);
     let abort_err = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), String> {
         with_mut_combat_runtime_in_snap(snap, |rt| {
-            rt.self_destruct_generations.insert(30_000_199, 990);
-            rt.self_destruct_generations.insert(30_000_200, 110);
+            rt.npc_scrambled_ships
+                .insert(30_000_199, std::collections::HashSet::from([990]));
+            rt.npc_scrambled_ships
+                .insert(30_000_200, std::collections::HashSet::from([110]));
         });
         snap.combat_crimewatch_state
             .modified_system_securities
@@ -1614,8 +1627,11 @@ fn in_snap_combat_mutations_survive_subsequent_reads_and_roll_back_cleanly_on_ab
     });
     assert_eq!(abort_err, Err("simulated tx abort".to_string()));
     with_combat_runtime(&ctx, |rt| {
-        assert_eq!(rt.self_destruct_generations.get(&30_000_199).copied(), Some(330));
-        assert!(!rt.self_destruct_generations.contains_key(&30_000_200));
+        assert_eq!(
+            rt.npc_scrambled_ships.get(&30_000_199).cloned(),
+            Some(std::collections::HashSet::from([330]))
+        );
+        assert!(!rt.npc_scrambled_ships.contains_key(&30_000_200));
     });
     ctx.db.with_snapshot(|s| {
         assert!(!s.kill_rights.contains_key(&880_002));
@@ -1629,13 +1645,14 @@ fn in_snap_combat_mutations_survive_subsequent_reads_and_roll_back_cleanly_on_ab
     // 3. Panic inside `with_mut_snapshot` / `with_mut_combat_runtime` rolls back both DB and runtime
     let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         with_mut_combat_runtime(&ctx, |rt| {
-            rt.self_destruct_generations.insert(30_000_201, 500);
+            rt.npc_scrambled_ships
+                .insert(30_000_201, std::collections::HashSet::from([500]));
             panic!("simulated runtime closure panic");
         });
     }));
     assert!(panic_res.is_err());
     with_combat_runtime(&ctx, |rt| {
-        assert!(!rt.self_destruct_generations.contains_key(&30_000_201));
+        assert!(!rt.npc_scrambled_ships.contains_key(&30_000_201));
     });
 }
 
@@ -1649,12 +1666,13 @@ fn rehydrate_and_flush_reject_stale_snapshot_when_combat_state_epoch_advances_co
             .disapproval_flags
             .insert(victim_id, 100_000);
         with_mut_combat_runtime_in_snap(snap, |rt| {
-            rt.self_destruct_generations.insert(i64::from(sys_id), 100_000);
+            rt.npc_scrambled_ships
+                .insert(sys_id, std::collections::HashSet::from([100_000]));
         });
     });
     assert_eq!(
-        with_combat_runtime(&ctx, |rt| rt.self_destruct_generations.get(&i64::from(sys_id)).copied()),
-        Some(100_000)
+        with_combat_runtime(&ctx, |rt| rt.npc_scrambled_ships.get(&sys_id).cloned()),
+        Some(std::collections::HashSet::from([100_000]))
     );
     let epoch_e1 = ctx.db.combat_state_epoch();
 
@@ -1672,7 +1690,8 @@ fn rehydrate_and_flush_reject_stale_snapshot_when_combat_state_epoch_advances_co
                     .disapproval_flags
                     .insert(victim_id, 999_000);
                 with_mut_combat_runtime_in_snap(snap, |rt| {
-                    rt.self_destruct_generations.insert(i64::from(sys_id), 999_000);
+                    rt.npc_scrambled_ships
+                        .insert(sys_id, std::collections::HashSet::from([999_000]));
                 });
             });
         }
@@ -1684,8 +1703,8 @@ fn rehydrate_and_flush_reject_stale_snapshot_when_combat_state_epoch_advances_co
         let guard = ctx.combat_ephemeral.read().unwrap();
         assert_eq!(guard.synced_db_epoch, epoch_e2);
         assert_eq!(
-            guard.self_destruct_generations.get(&i64::from(sys_id)).copied(),
-            Some(999_000)
+            guard.npc_scrambled_ships.get(&sys_id).cloned(),
+            Some(std::collections::HashSet::from([999_000]))
         );
     }
     assert_eq!(char_disapproval_flag_until(&ctx, victim_id), Some(999_000));
@@ -1703,7 +1722,8 @@ fn rehydrate_and_flush_reject_stale_snapshot_when_combat_state_epoch_advances_co
                         .disapproval_flags
                         .insert(victim_id, 1_500_000);
                     with_mut_combat_runtime_in_snap(snap, |rt| {
-                        rt.self_destruct_generations.insert(i64::from(sys_id), 1_500_000);
+                        rt.npc_scrambled_ships
+                            .insert(sys_id, std::collections::HashSet::from([1_500_000]));
                     });
                 });
             }
@@ -1716,8 +1736,8 @@ fn rehydrate_and_flush_reject_stale_snapshot_when_combat_state_epoch_advances_co
         let guard = ctx.combat_ephemeral.read().unwrap();
         assert_eq!(guard.synced_db_epoch, epoch_e3);
         assert_eq!(
-            guard.self_destruct_generations.get(&i64::from(sys_id)).copied(),
-            Some(1_500_000)
+            guard.npc_scrambled_ships.get(&sys_id).cloned(),
+            Some(std::collections::HashSet::from([1_500_000]))
         );
     }
     assert_eq!(
@@ -1737,7 +1757,8 @@ fn rehydrate_and_flush_reject_stale_snapshot_when_combat_state_epoch_advances_co
                         .disapproval_flags
                         .insert(victim_id, 2_250_000);
                     with_mut_combat_runtime_in_snap(snap, |rt| {
-                        rt.self_destruct_generations.insert(i64::from(sys_id), 2_250_000);
+                        rt.npc_scrambled_ships
+                            .insert(sys_id, std::collections::HashSet::from([2_250_000]));
                     });
                 });
             }
@@ -1755,8 +1776,8 @@ fn rehydrate_and_flush_reject_stale_snapshot_when_combat_state_epoch_advances_co
         let guard = ctx.combat_ephemeral.read().unwrap();
         assert_eq!(guard.synced_db_epoch, epoch_e4);
         assert_eq!(
-            guard.self_destruct_generations.get(&i64::from(sys_id)).copied(),
-            Some(2_250_000)
+            guard.npc_scrambled_ships.get(&sys_id).cloned(),
+            Some(std::collections::HashSet::from([2_250_000]))
         );
     }
 }
@@ -1774,7 +1795,7 @@ fn flush_merges_dirty_extended_state_with_prior_in_snap_commit_without_clobberin
     // 1. Prior `_in_snap` commit modifies DB-owned (`player_bounty_pool`, `safety_levels`, `drone_settings`, `npc_timers`,
     // `crimewatch_timer_states`, `crimewatch_timer_triggered_at`, `npc_sec_gain_intervals`, `disapproval_flags`,
     // `sec_status_transactions`, `modified_system_securities[&sys_a]`, `clone_soldier_cooldown_until[&sys_a]`,
-    // `bounty_credited_balls`, `aggression_assist_log`) and extended (`self_destruct_generations[&i64::from(sys_a)]`)
+    // `bounty_credited_balls`, `aggression_assist_log`) and extended (`npc_scrambled_ships[&sys_a]`)
     // directly in DB without touching `combat_ephemeral`.
     ctx.db.with_mut_snapshot(|snap| {
         set_char_safety_level_in_snap(snap, victim_id, SafetyLevel::Yellow);
@@ -1826,27 +1847,19 @@ fn flush_merges_dirty_extended_state_with_prior_in_snap_commit_without_clobberin
             }],
         );
         with_mut_combat_runtime_in_snap(snap, |rt| {
-            rt.self_destruct_generations.insert(i64::from(sys_a), 400);
+            rt.npc_scrambled_ships
+                .insert(sys_a, std::collections::HashSet::from([400]));
         });
     });
 
     // 2. Dirty extended runtime edits arrive in `combat_ephemeral` (same map disjoint key `sys_b`,
-    // plus another extended map `self_destruct_countdowns`).
+    // plus another extended field `behavior_debugging_active`).
     {
         let mut guard = ctx.combat_ephemeral.write().unwrap();
         guard
-            .self_destruct_generations
-            .insert(i64::from(sys_b), 250);
-        guard.self_destruct_countdowns.insert(
-            ship_id,
-            SelfDestructCountdown {
-                ship_id,
-                char_id,
-                solar_system_id: sys_b,
-                started_unix: 100,
-                detonate_at_unix: 220,
-            },
-        );
+            .npc_scrambled_ships
+            .insert(sys_b, std::collections::HashSet::from([250]));
+        guard.behavior_debugging_active.insert(ship_id);
     }
 
     // 3. Concurrent `_in_snap` commit firing during flush (no read-to-write TOCTOU window!).
@@ -1887,20 +1900,15 @@ fn flush_merges_dirty_extended_state_with_prior_in_snap_commit_without_clobberin
     );
     with_combat_runtime(&ctx, |rt| {
         assert_eq!(
-            rt.self_destruct_generations.get(&i64::from(sys_a)).copied(),
-            Some(400)
+            rt.npc_scrambled_ships.get(&sys_a).cloned(),
+            Some(std::collections::HashSet::from([400]))
         );
         assert_eq!(
-            rt.self_destruct_generations.get(&i64::from(sys_b)).copied(),
-            Some(250)
+            rt.npc_scrambled_ships.get(&sys_b).cloned(),
+            Some(std::collections::HashSet::from([250]))
         );
         assert!(rt.behavior_debugging_active.contains(&i64::from(sys_a)));
-        assert_eq!(
-            rt.self_destruct_countdowns
-                .get(&ship_id)
-                .map(|c| c.detonate_at_unix),
-            Some(220)
-        );
+        assert!(rt.behavior_debugging_active.contains(&ship_id));
     });
     let persisted = ctx
         .db
@@ -1978,24 +1986,21 @@ fn flush_merges_dirty_extended_state_with_prior_in_snap_commit_without_clobberin
     assert!(!persisted.extended_runtime_json.contains("clone_soldier_cooldown_until"));
     assert!(!persisted.extended_runtime_json.contains("bounty_credited_balls"));
     assert!(!persisted.extended_runtime_json.contains("ci_sentry_deployed_systems"));
+    assert!(!persisted.extended_runtime_json.contains("self_destruct_countdowns"));
+    assert!(!persisted.extended_runtime_json.contains("self_destruct_generations"));
+    assert!(!persisted.extended_runtime_json.contains("self_destruct_sim_remaining_secs"));
     let mut decoded = CombatRuntimeState::default();
     decoded.sync_from_persisted(&persisted);
     assert_eq!(
-        decoded
-            .self_destruct_generations
-            .get(&i64::from(sys_a))
-            .copied(),
-        Some(400)
+        decoded.npc_scrambled_ships.get(&sys_a).cloned(),
+        Some(std::collections::HashSet::from([400]))
     );
     assert_eq!(
-        decoded
-            .self_destruct_generations
-            .get(&i64::from(sys_b))
-            .copied(),
-        Some(250)
+        decoded.npc_scrambled_ships.get(&sys_b).cloned(),
+        Some(std::collections::HashSet::from([250]))
     );
     assert!(decoded.behavior_debugging_active.contains(&i64::from(sys_a)));
-    assert!(decoded.self_destruct_countdowns.contains_key(&ship_id));
+    assert!(decoded.behavior_debugging_active.contains(&ship_id));
 }
 
 #[test]
@@ -2008,12 +2013,12 @@ fn crimewatch_states_epoch_bump_preserves_unpersisted_core_mutation_in_combat_ep
     let cw_ep0 = ctx.db.combat_state_epoch();
     let rt_ep0 = ctx.db.combat_runtime_epoch();
 
-    // Unpersisted mutation in RAM (`self_destruct_generations`).
+    // Unpersisted mutation in RAM (`npc_scrambled_ships`).
     {
         let mut guard = ctx.combat_ephemeral.write().unwrap();
         guard
-            .self_destruct_generations
-            .insert(i64::from(unpersisted_sys), 777_000);
+            .npc_scrambled_ships
+            .insert(unpersisted_sys, std::collections::HashSet::from([777_000]));
     }
 
     // Unrelated commits to `crimewatch_states` and `crimewatch_aggressions` bump `combat_state_epoch`,
@@ -2046,10 +2051,8 @@ fn crimewatch_states_epoch_bump_preserves_unpersisted_core_mutation_in_combat_ep
     // Reading via `with_combat_runtime` or flushing must NOT drop the unpersisted edits.
     with_combat_runtime(&ctx, |rt| {
         assert_eq!(
-            rt.self_destruct_generations
-                .get(&i64::from(unpersisted_sys))
-                .copied(),
-            Some(777_000)
+            rt.npc_scrambled_ships.get(&unpersisted_sys).cloned(),
+            Some(std::collections::HashSet::from([777_000]))
         );
     });
     rehydrate_combat_runtime_with_hook(&ctx, false, || {});
@@ -2057,10 +2060,8 @@ fn crimewatch_states_epoch_bump_preserves_unpersisted_core_mutation_in_combat_ep
 
     with_combat_runtime(&ctx, |rt| {
         assert_eq!(
-            rt.self_destruct_generations
-                .get(&i64::from(unpersisted_sys))
-                .copied(),
-            Some(777_000)
+            rt.npc_scrambled_ships.get(&unpersisted_sys).cloned(),
+            Some(std::collections::HashSet::from([777_000]))
         );
     });
     let mut restored = CombatRuntimeState::default();
@@ -2068,11 +2069,8 @@ fn crimewatch_states_epoch_bump_preserves_unpersisted_core_mutation_in_combat_ep
         restored.sync_from_persisted(&s.combat_crimewatch_state);
     });
     assert_eq!(
-        restored
-            .self_destruct_generations
-            .get(&i64::from(unpersisted_sys))
-            .copied(),
-        Some(777_000)
+        restored.npc_scrambled_ships.get(&unpersisted_sys).cloned(),
+        Some(std::collections::HashSet::from([777_000]))
     );
 }
 

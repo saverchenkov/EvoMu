@@ -21,6 +21,7 @@ macro_rules! for_each_lifecycle_field {
                 safe_logoffs,
                 disconnected_ships,
                 self_destructs,
+                self_destruct_generations,
                 abyssal_sessions,
                 pvp_timers_until,
                 npc_timers_until,
@@ -344,6 +345,7 @@ mod tests {
                 solar_system_id: 30_000_142,
                 started_unix: 1_700_000_200,
                 detonate_at_unix: 1_700_000_320,
+                sim_remaining_secs: None,
             },
         );
         legacy.abyssal_sessions.insert(
@@ -664,10 +666,12 @@ mod tests {
                     solar_system_id: 30_000_142,
                     started_unix: 1_700_000_200,
                     detonate_at_unix: 1_700_000_320,
+                    sim_remaining_secs: Some(74.25),
                 },
             )]
             .into_iter()
             .collect(),
+            self_destruct_generations: [(100_000_013, 7)].into_iter().collect(),
             abyssal_sessions: [(
                 90_000_014,
                 crate::AbyssalPersistedSession {
@@ -925,5 +929,40 @@ mod tests {
             snap.sp6_lifecycle.session_change_timers.get(&77).map(|r| r.expires_unix),
             Some(555)
         );
+    }
+
+    #[test]
+    fn self_destruct_pre_change_rows_without_sim_remaining_or_generations_load_unchanged() {
+        let dir = TempDirGuard::new("pre_change_sd_rows");
+        let db_path = dir.0.join("pre_change_sd.sqlite");
+        {
+            let conn = Connection::open(&db_path).expect("open sqlite");
+            crate::sqlite_store::apply_migrations(&conn).expect("migrations");
+            conn.execute(
+                "INSERT INTO domain_rows (domain, key, value) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    DOMAIN_SP6_LIFECYCLE,
+                    "self_destructs/100000077",
+                    r#"{"ship_id":100000077,"char_id":90000077,"solar_system_id":30000142,"started_unix":1700000200,"detonate_at_unix":1700000320}"#,
+                ],
+            )
+            .expect("insert pre-change self_destructs row without sim_remaining_secs");
+        }
+
+        let reopened = WorldRepository::open_sqlite(&db_path).expect("open pre-change db");
+        reopened.with_snapshot(|snap| {
+            let sd = snap
+                .sp6_lifecycle
+                .self_destructs
+                .get(&100_000_077)
+                .expect("pre-change self-destruct row loaded");
+            assert_eq!(sd.ship_id, 100_000_077);
+            assert_eq!(sd.char_id, 90_000_077);
+            assert_eq!(sd.solar_system_id, 30_000_142);
+            assert_eq!(sd.started_unix, 1_700_000_200);
+            assert_eq!(sd.detonate_at_unix, 1_700_000_320);
+            assert_eq!(sd.sim_remaining_secs, None);
+            assert!(snap.sp6_lifecycle.self_destruct_generations.is_empty());
+        });
     }
 }

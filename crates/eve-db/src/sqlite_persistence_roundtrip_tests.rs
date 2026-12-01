@@ -77,6 +77,7 @@ fn populate_all_domains(snap: &mut WorldStateSnapshot, cid: i64, alt_cid: i64, c
                 solar_system_id: sys_id,
                 started_unix: 1_700_000_650,
                 detonate_at_unix: 1_700_000_777,
+                sim_remaining_secs: None,
             },
         )]),
         abyssal_sessions: crate::cow::CowMap::from([(

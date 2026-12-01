@@ -554,6 +554,7 @@ fn biomass_prepare_blocked_when_ship_keyed_self_destruct_active() {
                 solar_system_id: 30_000_142,
                 started_unix: now_u,
                 detonate_at_unix: now_u + 120,
+                sim_remaining_secs: None,
             },
         );
     });

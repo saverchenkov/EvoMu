@@ -61,6 +61,7 @@ fn test_sp6_persisted_state_and_entries_serde_defaults_and_roundtrip() {
             solar_system_id: 30_000_142,
             started_unix: 1_700_000_000,
             detonate_at_unix: 1_700_000_120,
+            sim_remaining_secs: None,
         },
     );
     full.abyssal_sessions.insert(

@@ -99,14 +99,35 @@ pub fn remove_container_lifetime(
 
 /// Inserts or replaces the active self-destruct countdown for `ship_id`.
 pub fn seed_self_destruct(ctx: &ServerContext, ship_id: i64, cd: SelfDestructCountdown) {
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.self_destruct_countdowns.insert(ship_id, cd);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.sp6_lifecycle.as_inner_mut().self_destructs.insert(
+            ship_id,
+            eve_db::SelfDestructPersistedEntry {
+                ship_id: cd.ship_id,
+                char_id: cd.char_id,
+                solar_system_id: cd.solar_system_id,
+                started_unix: cd.started_unix,
+                detonate_at_unix: cd.detonate_at_unix,
+                sim_remaining_secs: None,
+            },
+        );
     });
 }
 
 /// Returns a cloned snapshot of the active self-destruct countdown for `ship_id`, if present.
 pub fn get_self_destruct(ctx: &ServerContext, ship_id: i64) -> Option<SelfDestructCountdown> {
-    with_combat_runtime(ctx, |rt| rt.self_destruct_countdowns.get(&ship_id).cloned())
+    ctx.db.with_snapshot(|snap| {
+        snap.sp6_lifecycle
+            .self_destructs
+            .get(&ship_id)
+            .map(|e| SelfDestructCountdown {
+                ship_id: e.ship_id,
+                char_id: e.char_id,
+                solar_system_id: e.solar_system_id,
+                started_unix: e.started_unix,
+                detonate_at_unix: e.detonate_at_unix,
+            })
+    })
 }
 
 /// Mutates the active self-destruct countdown for `ship_id` in place if present,
@@ -116,9 +137,24 @@ pub fn mutate_self_destruct(
     ship_id: i64,
     f: impl FnOnce(&mut SelfDestructCountdown),
 ) -> bool {
-    with_mut_combat_runtime(ctx, |rt| {
-        if let Some(cd) = rt.self_destruct_countdowns.get_mut(&ship_id) {
-            f(cd);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(entry) = snap.sp6_lifecycle.as_inner_mut().self_destructs.get_mut(&ship_id) {
+            let mut cd = SelfDestructCountdown {
+                ship_id: entry.ship_id,
+                char_id: entry.char_id,
+                solar_system_id: entry.solar_system_id,
+                started_unix: entry.started_unix,
+                detonate_at_unix: entry.detonate_at_unix,
+            };
+            f(&mut cd);
+            *entry = eve_db::SelfDestructPersistedEntry {
+                ship_id: cd.ship_id,
+                char_id: cd.char_id,
+                solar_system_id: cd.solar_system_id,
+                started_unix: cd.started_unix,
+                detonate_at_unix: cd.detonate_at_unix,
+                sim_remaining_secs: entry.sim_remaining_secs,
+            };
             true
         } else {
             false
@@ -128,12 +164,14 @@ pub fn mutate_self_destruct(
 
 /// Returns `true` if `ship_id` currently has an active self-destruct countdown.
 pub fn contains_self_destruct(ctx: &ServerContext, ship_id: i64) -> bool {
-    with_combat_runtime(ctx, |rt| rt.self_destruct_countdowns.contains_key(&ship_id))
+    ctx.db
+        .with_snapshot(|snap| snap.sp6_lifecycle.self_destructs.contains_key(&ship_id))
 }
 
 /// Returns the total number of active self-destruct countdowns currently tracked.
 pub fn self_destruct_count(ctx: &ServerContext) -> usize {
-    with_combat_runtime(ctx, |rt| rt.self_destruct_countdowns.len())
+    ctx.db
+        .with_snapshot(|snap| snap.sp6_lifecycle.self_destructs.len())
 }
 
 /// Inserts or replaces the `/soak logi` state for `sys_id`.

@@ -59,7 +59,8 @@ fn combat_runtime_state_timers_and_persistence_roundtrip() {
     assert!(is_disapproval_flag_active(&ctx, char_id, now + 179));
     assert!(!is_disapproval_flag_active(&ctx, char_id, now + 180));
 
-    state.self_destruct_generations.insert(30_000_142, now + 180);
+    state.npc_scrambled_ships
+        .insert(30_000_142, std::collections::HashSet::from([i64::try_from(now + 180).unwrap()]));
     let mut current_db = PersistedCombatCrimewatchState::default();
     current_db.aggression_assist_log.insert(
         505,
@@ -186,8 +187,8 @@ fn combat_runtime_state_timers_and_persistence_roundtrip() {
     let mut restored = CombatRuntimeState::default();
     restored.sync_from_persisted(&persisted);
     assert_eq!(
-        restored.self_destruct_generations.get(&30_000_142),
-        Some(&(now + 180))
+        restored.npc_scrambled_ships.get(&30_000_142),
+        Some(&std::collections::HashSet::from([i64::try_from(now + 180).unwrap()]))
     );
 }
 
@@ -834,7 +835,8 @@ fn with_mut_combat_runtime_preserves_db_owned_migrated_fields_no_clobber() {
     // Mutate remaining runtime fields via `with_mut_combat_runtime`, `with_mut_combat_runtime_in_snap`,
     // `flush_combat_runtime_to_db`, and `sync_runtime_to_db`; none may clobber DB-owned fields.
     with_mut_combat_runtime(&ctx, |rt| {
-        rt.self_destruct_generations.insert(ship_id, 1_800_000_999);
+        rt.npc_scrambled_ships
+            .insert(sys_id, std::collections::HashSet::from([ship_id]));
     });
     crate::services::drone_test_helpers::seed_active_drone(
         &ctx,
@@ -1119,6 +1121,11 @@ fn combat_runtime_state_drops_limited_engagements_and_duel_challenges_and_helper
         "ci_sentry_deployed_systems",
         "container_lifetimes",
         "authorized_shipping_storage",
+        "self_destruct_countdowns",
+        "self_destruct_generations",
+        "self_destruct_sim_remaining_secs",
+        "self_destruct_generation",
+        "bump_self_destruct_generation",
         "trigger_npc_timer",
         "is_npc_timer_active",
     ] {
@@ -1283,8 +1290,8 @@ fn flush_does_not_overwrite_db_written_sec_status_transactions_or_disapproval_fl
         cw.disapproval_flags.insert(char_id, 1_800_000_900);
     });
     with_mut_combat_runtime(&ctx, |rt| {
-        rt.self_destruct_generations
-            .insert(i64::from(sys_id), 1_800_000_111);
+        rt.npc_scrambled_ships
+            .insert(sys_id, std::collections::HashSet::from([1_800_000_111]));
     });
     flush_combat_runtime_to_db(&ctx);
 
@@ -1313,8 +1320,8 @@ fn flush_does_not_overwrite_db_written_sec_status_transactions_or_disapproval_fl
     {
         let mut guard = ctx.combat_ephemeral.write().unwrap();
         guard
-            .self_destruct_generations
-            .insert(i64::from(sys_id + 1), 1_800_000_222);
+            .npc_scrambled_ships
+            .insert(sys_id + 1, std::collections::HashSet::from([1_800_000_222]));
     }
     let mut injected = false;
     flush_combat_runtime_to_db_with_hooks(
@@ -1346,9 +1353,9 @@ fn flush_does_not_overwrite_db_written_sec_status_transactions_or_disapproval_fl
     });
     assert_eq!(
         with_combat_runtime(&ctx, |rt| rt
-            .self_destruct_generations
-            .get(&i64::from(sys_id + 1))
-            .copied()),
-        Some(1_800_000_222)
+            .npc_scrambled_ships
+            .get(&(sys_id + 1))
+            .cloned()),
+        Some(std::collections::HashSet::from([1_800_000_222]))
     );
 }
