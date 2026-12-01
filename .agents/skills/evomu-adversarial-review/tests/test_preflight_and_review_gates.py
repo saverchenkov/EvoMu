@@ -3411,6 +3411,8 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
             "10.0.0.1",
             "dev@builder",
             "Linux build host\nFAKE",
+            "Linux build host\n",
+            "\tLinux build host",
             "host:22",
             123,
         ):
@@ -3463,6 +3465,117 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
                 ("empty raw_text", _make_report(head_sha, base_sha, affected_tests=["   ", {"exit": 0, "passed": 1, "failed": 0}])),
                 ("bad affected_tests shape", _make_report(head_sha, base_sha, affected_tests=["only_one"])),
                 ("bad host FQDN", _make_report(head_sha, base_sha, host="worker.corp.example.com")),
+                (
+                    "raw_text count mismatch",
+                    _make_report(
+                        head_sha,
+                        base_sha,
+                        affected_tests=[
+                            "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured\n",
+                            {"exit": 0, "passed": 917, "failed": 0, "santa_blocks": 0},
+                        ],
+                    ),
+                ),
+                (
+                    "raw_text missing summary",
+                    _make_report(
+                        head_sha,
+                        base_sha,
+                        affected_tests=[
+                            "ORCHESTRATOR SUMMARY: exit=0 passed=917 failed=0\n",
+                            {"exit": 0, "passed": 917, "failed": 0, "santa_blocks": 0},
+                        ],
+                    ),
+                ),
+                (
+                    "FAILED line while meta.failed=0",
+                    _make_report(
+                        head_sha,
+                        base_sha,
+                        affected_tests=[
+                            "test services::demo::test_bad ... FAILED\n"
+                            "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured\n",
+                            {"exit": 0, "passed": 5, "failed": 0, "santa_blocks": 0},
+                        ],
+                    ),
+                ),
+                (
+                    "0-test report rejected",
+                    _make_report(
+                        head_sha,
+                        base_sha,
+                        affected_tests=[
+                            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured\n",
+                            {"exit": 0, "passed": 0, "failed": 0, "santa_blocks": 0},
+                        ],
+                    ),
+                ),
+                (
+                    "negative passed count",
+                    _make_report(
+                        head_sha,
+                        base_sha,
+                        affected_tests=[
+                            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured\n",
+                            {"exit": 0, "passed": -1, "failed": 0, "santa_blocks": 0},
+                        ],
+                    ),
+                ),
+                (
+                    "negative failed count",
+                    _make_report(
+                        head_sha,
+                        base_sha,
+                        affected_tests=[
+                            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured\n",
+                            {"exit": 0, "passed": 1, "failed": -1, "santa_blocks": 0},
+                        ],
+                    ),
+                ),
+                (
+                    "santa_blocks=None rejected",
+                    _make_report(
+                        head_sha,
+                        base_sha,
+                        affected_tests=[
+                            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured\n",
+                            {"exit": 0, "passed": 1, "failed": 0, "santa_blocks": None},
+                        ],
+                    ),
+                ),
+                (
+                    "santa_blocks string rejected",
+                    _make_report(
+                        head_sha,
+                        base_sha,
+                        affected_tests=[
+                            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured\n",
+                            {"exit": 0, "passed": 1, "failed": 0, "santa_blocks": "0"},
+                        ],
+                    ),
+                ),
+                (
+                    "santa_blocks bool rejected",
+                    _make_report(
+                        head_sha,
+                        base_sha,
+                        affected_tests=[
+                            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured\n",
+                            {"exit": 0, "passed": 1, "failed": 0, "santa_blocks": False},
+                        ],
+                    ),
+                ),
+                (
+                    "santa_blocks negative rejected",
+                    _make_report(
+                        head_sha,
+                        base_sha,
+                        affected_tests=[
+                            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured\n",
+                            {"exit": 0, "passed": 1, "failed": 0, "santa_blocks": -1},
+                        ],
+                    ),
+                ),
             ]
             for label, payload in bad_cases:
                 _write(rpath, json.dumps(payload))
@@ -3649,6 +3762,68 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
             )
             self.assertIn("services::new_reg::test_broken", json.loads(res_nf["meta"]["test_summary"]).get("new_failures", []))
 
+            # 4e. Unclosed diff-tagged parity row on external report -> downgrades PASS -> FAIL (exit 2)
+            def fake_parity_unclosed(r, sd, ctx_dir, assume_tests_pass=False, out_name="parity.json", md_name="parity.md"):
+                pdoc = {
+                    "summary": {"percent_closed": 98.0, "closed_rows": 9, "total_rows": 10, "complete": False},
+                    "rows": {"feat:demo.row": {"status": "TEST_NOT_PASSING"}},
+                }
+                _write(os.path.join(ctx_dir, out_name), json.dumps(pdoc))
+                _write(os.path.join(ctx_dir, md_name), "# Parity\n")
+                return pdoc["summary"], "# Parity\n"
+
+            _write(rpath, json.dumps(_make_report(head_sha, base_sha)))
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(repo)
+                with mock.patch.object(sys, "argv", ["run_review.py", "--in-place", "--no-auto-audit", "--base", "origin/main", "--external-test-report", rpath]), \
+                     mock.patch.dict(os.environ, {"EVOMU_REVIEW_NO_CARRY": "1", "EVOMU_HOURLY_CI_STATE_PATH": ""}), \
+                     mock.patch.object(run_review, "run_parity", side_effect=fake_parity_unclosed), \
+                     mock.patch.object(run_review, "_collect_diff_parity_rows", return_value={"feat:demo.row"}), \
+                     mock.patch.object(run_review, "launch_reviewer", return_value=("PASS", {"verdict": "PASS", "summary": "ok", "blocking_findings": [], "claims_assessment": [], "open_findings_status": [], "report_markdown": "# R\n"}, "c-u", "gemini-pro-next")), \
+                     mock.patch.object(run_review, "run_compile_precheck", side_effect=AssertionError("no local compile")), \
+                     mock.patch.object(run_review, "TestRun", side_effect=AssertionError("no local TestRun")), \
+                     mock.patch.object(rl, "archive_review"):
+                    rc_uncl = run_review.main()
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(rc_uncl, run_review.EXIT["FAIL"])
+
+            # 4f. Carry-over review + --external-test-report succeeds (does NOT reject as --skip-tests)
+            fake_carry = {
+                "timestamp": "20261130-000000",
+                "head": head_sha,
+                "model": "gemini-pro-next",
+                "verdict": "PASS",
+                "code_verdict": "PASS",
+                "conversation_id": "conv-carry",
+                "report": st_ok["report"],
+            }
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(repo)
+                with mock.patch.object(sys, "argv", ["run_review.py", "--in-place", "--no-auto-audit", "--base", "origin/main", "--external-test-report", rpath]), \
+                     mock.patch.dict(os.environ, {"EVOMU_REVIEW_NO_CARRY": "0", "EVOMU_HOURLY_CI_STATE_PATH": ""}), \
+                     mock.patch.object(run_review, "find_carry_review", return_value=(fake_carry, "pid-1")), \
+                     mock.patch.object(run_review, "run_parity", return_value=({"percent_closed": 99.0, "closed_rows": 10, "total_rows": 10, "complete": False}, "# Parity\n")), \
+                     mock.patch.object(run_review, "launch_reviewer", side_effect=AssertionError("carried verdict should not relaunch LLM")), \
+                     mock.patch.object(run_review, "run_compile_precheck", side_effect=AssertionError("no local compile")), \
+                     mock.patch.object(run_review, "TestRun", side_effect=AssertionError("no local TestRun")), \
+                     mock.patch.object(rl, "archive_review"):
+                    rc_carry = run_review.main()
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(rc_carry, 0)
+
+            # 4g. snapshot_review rejects missing --external-test-report with exit 3 before creating any worktree
+            missing_proc = subprocess.run(
+                [sys.executable, run_review_py, "--external-test-report", os.path.join(tmp, "does_not_exist.json")],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(missing_proc.returncode, 3, missing_proc.stdout + missing_proc.stderr)
+
         # 5. Docs alignment check
         with open(os.path.join(SKILL_DIR, "references", "reviewer_brief.md"), encoding="utf-8") as fh:
             brief_txt = fh.read()
@@ -3656,6 +3831,7 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
             skill_txt = fh.read()
         self.assertIn("[external-test-gate host=", brief_txt)
         self.assertIn("--external-test-report", skill_txt)
+        self.assertIn("[external-test-gate host=... verified_sha=... base_sha=...]", skill_txt)
 
 
 if __name__ == "__main__":

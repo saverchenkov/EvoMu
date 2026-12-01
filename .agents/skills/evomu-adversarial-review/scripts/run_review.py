@@ -1546,6 +1546,11 @@ def _sanitize_external_host_label(raw_host):
         return DEFAULT_EXTERNAL_TEST_HOST
     if not isinstance(raw_host, str):
         raise ValueError("external test report `host` must be a string (got %s)" % type(raw_host).__name__)
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_host):
+        raise ValueError(
+            "external test report `host` label %r contains control characters (must be a plain descriptive label)"
+            % (raw_host,)
+        )
     label = raw_host.strip()
     if not label:
         return DEFAULT_EXTERNAL_TEST_HOST
@@ -1635,16 +1640,39 @@ def _load_and_validate_external_test_report(path, review_commit_full, base_commi
         iv = meta.get(int_key)
         if type(iv) is not int:
             raise ValueError("external test report affected_tests[1].%s must be an integer (got %r)" % (int_key, iv))
+    passed_cnt = meta["passed"]
+    failed_cnt = meta["failed"]
+    if passed_cnt < 0 or failed_cnt < 0:
+        raise ValueError(
+            "external test report counts must be non-negative (passed=%d, failed=%d)" % (passed_cnt, failed_cnt)
+        )
+    if (passed_cnt + failed_cnt) <= 0:
+        raise ValueError("external test report executed 0 tests (passed=0, failed=0); cannot ingest as executed")
+    if "santa_blocks" in meta:
+        sb = meta["santa_blocks"]
+        if type(sb) is not int or sb < 0:
+            raise ValueError(
+                "external test report affected_tests[1].santa_blocks must be a non-negative integer (got %r)" % (sb,)
+            )
+    parsed_passed, parsed_failed = _parse_test_counts(raw_text)
+    if (parsed_passed, parsed_failed) != (passed_cnt, failed_cnt):
+        raise ValueError(
+            "external test report raw_text count mismatch: parsed (passed=%d, failed=%d) != meta (passed=%d, failed=%d)"
+            % (parsed_passed, parsed_failed, passed_cnt, failed_cnt)
+        )
+    if failed_cnt == 0 and re.search(r"^(?:test \S+ \.\.\. FAILED|(?:FAIL|ERROR): \S+)", raw_text, re.M):
+        raise ValueError("external test report raw_text contains anchored FAILED/ERROR lines while meta.failed=0")
 
     header = "[external-test-gate host=%s verified_sha=%s base_sha=%s]\n" % (host, verified_sha, base_sha)
     ingested_text = header + raw_text
     ingested_meta = dict(meta)
-    ingested_meta.setdefault("santa_blocks", 0)
+    if "santa_blocks" not in ingested_meta:
+        ingested_meta["santa_blocks"] = 0
     ingested_meta.setdefault("killed", False)
     ingested_meta.setdefault("compile_error", False)
     ingested_meta.setdefault("infra_error", False)
     ingested_meta.setdefault("scoped", True)
-    ingested_meta["executed"] = True
+    ingested_meta["executed"] = (passed_cnt + failed_cnt) > 0 and not ingested_meta.get("killed")
     ingested_meta["pending"] = False
     ingested_meta["external_host"] = host
     ingested_meta["verified_sha"] = verified_sha
@@ -3756,7 +3784,7 @@ def main():
             if tm_eval != ext_meta:
                 test_meta = dict(
                     tm_eval,
-                    executed=True,
+                    executed=(tm_eval["passed"] + tm_eval["failed"]) > 0 and not tm_eval.get("killed"),
                     pending=False,
                     external_host=ext_host,
                     verified_sha=ext_meta["verified_sha"],
