@@ -522,12 +522,16 @@ fn get_inventory_from_id_compound_string_descriptor_and_extract_item_id_guards()
     let station_id = 60_004_423_i64;
     let sys_id = 30_000_142_u32;
     ctx.db.with_mut_snapshot(|snap| {
-        let mut ch = snap.characters.values().next().cloned().expect("seed char");
-        ch.character_id = char_id;
-        ch.user_id = char_id as u64;
-        ch.station_id = Some(station_id);
-        ch.solar_system_id = sys_id;
-        snap.characters.insert(char_id, ch);
+        snap.characters.insert(
+            char_id,
+            eve_db::CharacterRecord {
+                character_id: char_id,
+                user_id: char_id as u64,
+                station_id: Some(station_id),
+                solar_system_id: sys_id,
+                ..Default::default()
+            },
+        );
     });
     let sess = SessionState {
         session_id: 16_390,

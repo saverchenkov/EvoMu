@@ -3821,22 +3821,27 @@ async fn issue_1631_compound_simulated_ship_and_structure_inventory_round_trip()
     let collided_stub_candidate = SIMULATED_STUB_ID_MIN; // 85_000_000
 
     ctx.db.with_mut_snapshot(|snap| {
-        let mut ch = snap.characters.values().next().cloned().expect("seed char");
-        ch.character_id = char_id;
-        ch.user_id = char_id as u64;
-        ch.name = "Sim Pilot".into();
-        ch.corporation_id = corp_id;
-        ch.solar_system_id = sys_id;
-        ch.station_id = Some(station_id);
-        ch.structure_id = None;
-        ch.active_ship_id = ship_id;
+        let ch = eve_db::CharacterRecord {
+            character_id: char_id,
+            user_id: char_id as u64,
+            name: "Sim Pilot".into(),
+            corporation_id: corp_id,
+            solar_system_id: sys_id,
+            station_id: Some(station_id),
+            structure_id: None,
+            active_ship_id: ship_id,
+            ..Default::default()
+        };
         snap.characters.insert(char_id, ch.clone());
 
-        ch.character_id = other_char_id;
-        ch.user_id = other_char_id as u64;
-        ch.name = "Foreign Target".into();
-        ch.active_ship_id = foreign_ship_id;
-        snap.characters.insert(other_char_id, ch);
+        let other_ch = eve_db::CharacterRecord {
+            character_id: other_char_id,
+            user_id: other_char_id as u64,
+            name: "Foreign Target".into(),
+            active_ship_id: foreign_ship_id,
+            ..ch
+        };
+        snap.characters.insert(other_char_id, other_ch);
 
         snap.items.insert(
             ship_id,
@@ -4283,22 +4288,27 @@ async fn issue_1631_compound_inventory_id_security_location_and_negative_guards(
     let ship_id = 1_000_631_101_i64;
 
     ctx.db.with_mut_snapshot(|snap| {
-        let mut ch = snap.characters.values().next().cloned().expect("seed char");
-        ch.character_id = char_id;
-        ch.user_id = char_id as u64;
-        ch.name = "Guard Pilot".into();
-        ch.corporation_id = corp_id;
-        ch.solar_system_id = sys_id;
-        ch.station_id = Some(station_id);
-        ch.structure_id = None;
-        ch.active_ship_id = ship_id;
+        let ch = eve_db::CharacterRecord {
+            character_id: char_id,
+            user_id: char_id as u64,
+            name: "Guard Pilot".into(),
+            corporation_id: corp_id,
+            solar_system_id: sys_id,
+            station_id: Some(station_id),
+            structure_id: None,
+            active_ship_id: ship_id,
+            ..Default::default()
+        };
         snap.characters.insert(char_id, ch.clone());
 
-        ch.character_id = foreign_char_id;
-        ch.user_id = foreign_char_id as u64;
-        ch.name = "Foreign Hijacker".into();
-        ch.active_ship_id = 0;
-        snap.characters.insert(foreign_char_id, ch);
+        let foreign_ch = eve_db::CharacterRecord {
+            character_id: foreign_char_id,
+            user_id: foreign_char_id as u64,
+            name: "Foreign Hijacker".into(),
+            active_ship_id: 0,
+            ..ch
+        };
+        snap.characters.insert(foreign_char_id, foreign_ch);
 
         snap.items.insert(
             ship_id,
