@@ -434,14 +434,11 @@ pub struct CombatRuntimeState {
     pub synced_ext_hash: u64,
     #[doc(hidden)]
     pub synced_baseline: Option<std::sync::Arc<eve_db::PersistedCombatCrimewatchState>>,
-    pub sentry_gun_aggression: HashMap<(u32, i64), SentryAggressionState>,
     pub npc_entities: HashMap<i64, ExtendedNpcEntity>,
     pub encounter_waves: HashMap<u32, EncounterWaveDirector>,
     pub behavior_debugging_active: std::collections::HashSet<i64>,
     pub destroyed_npc_cache: HashMap<i64, ExtendedNpcEntity>,
     pub npc_scrambled_ships: HashMap<u32, std::collections::HashSet<i64>>,
-    pub gm_logi_soaks: HashMap<u32, crate::services::gm_soak_commands::GmLogiSoakState>,
-    pub gm_deadwarps: HashMap<i64, crate::services::gm_soak_commands::GmDeadwarpState>,
     pub(crate) extended_npc_weapon_runtime: crate::combat::npc_ai_weapons_loot::SharedExtendedNpcWeaponRuntime,
 }
 
@@ -474,6 +471,10 @@ struct PersistedCombatExtendedPayload {
     #[allow(dead_code)]
     #[serde(default, skip_serializing)]
     self_destruct_generations: HashMap<i64, u64>,
+    // Legacy compatibility only (`#1541` G3s-2b): sentry aggression moved to `SystemActorState`, is
+    // never written to disk, and any entries found in an old database are dropped on load.
+    #[allow(dead_code)]
+    #[serde(default, skip_serializing)]
     sentry_gun_aggression: Vec<((u32, i64), SentryAggressionState)>,
     npc_entities: HashMap<i64, ExtendedNpcEntity>,
     encounter_waves: HashMap<u32, EncounterWaveDirector>,
@@ -632,7 +633,6 @@ impl CombatRuntimeState {
         self.sync_core_from_persisted(p);
 
         if p.extended_runtime_json.is_empty() {
-            self.sentry_gun_aggression.clear();
             self.npc_entities.clear();
             self.encounter_waves.clear();
             self.behavior_debugging_active.clear();
@@ -641,7 +641,8 @@ impl CombatRuntimeState {
         } else if let Ok(ext) =
             serde_json::from_str::<PersistedCombatExtendedPayload>(&p.extended_runtime_json)
         {
-            self.sentry_gun_aggression = ext.sentry_gun_aggression.into_iter().collect();
+            // Legacy `ext.self_destruct_*` and `ext.sentry_gun_aggression` entries from pre-G3s
+            // databases decode cleanly and are dropped on load.
             self.npc_entities = ext.npc_entities;
             self.encounter_waves = ext.encounter_waves;
             self.behavior_debugging_active = ext.behavior_debugging_active;
@@ -651,8 +652,7 @@ impl CombatRuntimeState {
     }
 
     fn has_extended_runtime_state(&self) -> bool {
-        !self.sentry_gun_aggression.is_empty()
-            || !self.npc_entities.is_empty()
+        !self.npc_entities.is_empty()
             || !self.encounter_waves.is_empty()
             || !self.behavior_debugging_active.is_empty()
             || !self.destroyed_npc_cache.is_empty()
@@ -673,15 +673,10 @@ impl CombatRuntimeState {
             || !legacy_missiles.is_empty()
             || !legacy_breachers.is_empty()
         {
-            let mut payload = PersistedCombatExtendedPayload {
+            let payload = PersistedCombatExtendedPayload {
                 entropic_spools: legacy_spools,
                 in_flight_missiles: legacy_missiles,
                 active_breacher_dots: legacy_breachers,
-                sentry_gun_aggression: self
-                    .sentry_gun_aggression
-                    .iter()
-                    .map(|(k, v)| (*k, v.clone()))
-                    .collect(),
                 npc_entities: self.npc_entities.clone(),
                 encounter_waves: self.encounter_waves.clone(),
                 behavior_debugging_active: self.behavior_debugging_active.clone(),
@@ -689,7 +684,6 @@ impl CombatRuntimeState {
                 npc_scrambled_ships: self.npc_scrambled_ships.clone(),
                 ..Default::default()
             };
-            payload.sentry_gun_aggression.sort_by_key(|(k, _)| *k);
             serde_json::to_string(&payload).unwrap_or_default()
         } else {
             String::new()
@@ -775,25 +769,6 @@ where
     out
 }
 
-fn merge_pair_vec_3way<K, V>(
-    base: &[(K, V)],
-    db: &[(K, V)],
-    ram: &[(K, V)],
-) -> Vec<(K, V)>
-where
-    K: Eq + Ord + std::hash::Hash + Clone,
-    V: PartialEq + Clone,
-{
-    let base_map: HashMap<K, V> = base.iter().cloned().collect();
-    let db_map: HashMap<K, V> = db.iter().cloned().collect();
-    let ram_map: HashMap<K, V> = ram.iter().cloned().collect();
-    let mut out: Vec<(K, V)> = merge_map_3way(&base_map, &db_map, &ram_map)
-        .into_iter()
-        .collect();
-    out.sort_by(|(a, _), (b, _)| a.cmp(b));
-    out
-}
-
 fn merge_extended_payload_3way(
     base: &PersistedCombatExtendedPayload,
     db: &PersistedCombatExtendedPayload,
@@ -805,7 +780,6 @@ fn merge_extended_payload_3way(
         entropic_spools,
         in_flight_missiles,
         active_breacher_dots,
-        sentry_gun_aggression: merge_pair_vec_3way(&base.sentry_gun_aggression, &db.sentry_gun_aggression, &ram.sentry_gun_aggression),
         npc_entities: merge_map_3way(&base.npc_entities, &db.npc_entities, &ram.npc_entities),
         encounter_waves: merge_map_3way(&base.encounter_waves, &db.encounter_waves, &ram.encounter_waves),
         behavior_debugging_active: merge_set_3way(&base.behavior_debugging_active, &db.behavior_debugging_active, &ram.behavior_debugging_active),

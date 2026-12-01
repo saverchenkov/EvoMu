@@ -1172,7 +1172,8 @@ async fn combat_weapons_auto_target_fof_destruction_upwell_and_salvager_edges() 
 #[tokio::test]
 async fn combat_weapons_ewar_victim_resolution_lowsec_pod_and_sentry_aggression() {
     use crate::rng::TEST_MODE_DEFAULT_SEED;
-    use crate::services::combat_crimewatch::{set_char_safety_level, with_combat_runtime, SafetyLevel};
+    use crate::services::combat_crimewatch::{set_char_safety_level, SafetyLevel};
+    use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::get_sentry_gun_aggression;
 
     let (mut ctx, mut session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
     ctx = ctx.with_seeded_rng(TEST_MODE_DEFAULT_SEED);
@@ -1419,9 +1420,7 @@ async fn combat_weapons_ewar_victim_resolution_lowsec_pod_and_sentry_aggression(
     .unwrap()
     .unwrap();
     assert!(turret_hit.dict_get("appliedDamage").and_then(|v| v.as_f64()).unwrap() > 0.0);
-    assert!(with_combat_runtime(&ctx, |rt| {
-        rt.sentry_gun_aggression.get(&(sys_id, ship_id)).is_some_and(|s| s.active_on_grid)
-    }));
+    assert!(get_sentry_gun_aggression(&ctx, sys_id, ship_id).is_some_and(|s| s.active_on_grid));
 }
 
 #[tokio::test]

@@ -2601,10 +2601,31 @@ async fn observatory_decloak_and_migrated_ball_ops_execute_through_system_handle
         DestinyEvent::AddBalls2 { balls } if balls.iter().any(|b| b.id == pod_id)
     )));
 
-    // 4. StepLogiSoakCycle, UpdateBallDbuffs, EmitLogiSoakStopFx, LaunchDeadwarpReturns, RemoveBallSync
+    // 4. StepLogiSoakCycle, UpdateBallDbuffs, EmitLogiSoakStopFx, StepDeadwarps, RemoveBallSync
+    let soak_id = handle
+        .set_gm_logi_soak(crate::services::gm_soak_commands::GmLogiSoakState {
+            soak_id: 0,
+            solar_system_id: 30_000_142,
+            target_char_id: char_id,
+            target_ship_id: ship_id,
+            npc_type_id: 29_768,
+            npc_ids: vec![npc_id],
+            seed: 1,
+            cycle_count: 0,
+            cycle_interval_ticks: 2,
+            last_cycle_tick: 0,
+            started_unix: 100,
+            last_cycle_unix: 0,
+            total_shield_repaired: 0.0,
+            total_armor_repaired: 0.0,
+        })
+        .await
+        .expect("set_gm_logi_soak");
     let (repaired_s, repaired_a) = handle
         .step_logi_soak_cycle_sync(LogiSoakCycleActorInput {
+            expected_soak_id: soak_id,
             eligible_npcs: vec![npc_id],
+            live_ids: vec![npc_id],
             target_ship_id: ship_id,
             orbit_range_m: 12_000.0,
             shield_total: 250.0,
@@ -2613,8 +2634,11 @@ async fn observatory_decloak_and_migrated_ball_ops_execute_through_system_handle
             fx_duration_ms: 2_000.0,
             fx_parity: 0,
             wire_dbuffs: vec![(10, 15.0, 1_000)],
+            cycle_tick: 1,
+            cycle_unix: 102,
         })
-        .expect("step_logi_soak_cycle_sync");
+        .expect("step_logi_soak_cycle_sync")
+        .expect("matching soak_id must step");
     assert!((repaired_s - 250.0).abs() < 1e-6);
     assert!((repaired_a - 150.0).abs() < 1e-6);
     let ship_cs = handle.view().combat_state(ship_id).unwrap().clone();
@@ -2643,20 +2667,73 @@ async fn observatory_decloak_and_migrated_ball_ops_execute_through_system_handle
     )));
 
     let missing_id: BallId = 830_999_999;
-    let (ok_returns, failed_returns) = handle
-        .launch_deadwarp_returns_sync(vec![
-            (
-                ship_id,
+    let dw_ship_id = handle
+        .insert_gm_deadwarp(
+            ship_id,
+            crate::services::gm_soak_commands::GmDeadwarpState {
+                deadwarp_id: 0,
                 char_id,
-                DVec3::new(100_000_000.0, 0.0, 0.0),
-                DVec3::ZERO,
-                3.0,
-            ),
-            (missing_id, char_id, DVec3::ZERO, DVec3::X * 1_000.0, 3.0),
-        ])
-        .expect("launch_deadwarp_returns_sync");
-    assert_eq!(ok_returns, vec![ship_id]);
-    assert_eq!(failed_returns, vec![missing_id]);
+                solar_system_id: 30_000_142,
+                ship_id,
+                origin_pos: [0.0; 3],
+                anchor_pos: [100_000_000.0, 0.0, 0.0],
+                warp_speed_au_s: 3.0,
+                phase: crate::services::gm_soak_commands::DeadwarpPhase::AtAnchorDelay,
+                started_unix: 100,
+                reached_anchor_unix: Some(102),
+            },
+        )
+        .await
+        .expect("insert_gm_deadwarp ship");
+    let dw_missing_id = handle
+        .insert_gm_deadwarp(
+            missing_id,
+            crate::services::gm_soak_commands::GmDeadwarpState {
+                deadwarp_id: 0,
+                char_id,
+                solar_system_id: 30_000_142,
+                ship_id: missing_id,
+                origin_pos: [1_000.0, 0.0, 0.0],
+                anchor_pos: [0.0; 3],
+                warp_speed_au_s: 3.0,
+                phase: crate::services::gm_soak_commands::DeadwarpPhase::AtAnchorDelay,
+                started_unix: 100,
+                reached_anchor_unix: Some(102),
+            },
+        )
+        .await
+        .expect("insert_gm_deadwarp missing");
+    let dw_out = handle
+        .step_deadwarps_sync(StepDeadwarpsActorInput {
+            to_delay: Vec::new(),
+            launch_returns: vec![
+                (
+                    ship_id,
+                    dw_ship_id,
+                    char_id,
+                    DVec3::new(100_000_000.0, 0.0, 0.0),
+                    DVec3::ZERO,
+                    3.0,
+                ),
+                (
+                    missing_id,
+                    dw_missing_id,
+                    char_id,
+                    DVec3::ZERO,
+                    DVec3::X * 1_000.0,
+                    3.0,
+                ),
+            ],
+            to_remove: Vec::new(),
+        })
+        .expect("step_deadwarps_sync");
+    assert_eq!(dw_out.returned_ok, vec![ship_id]);
+    assert_eq!(dw_out.failed_returns, vec![missing_id]);
+    assert!(!handle.view().gm_deadwarps.contains_key(&missing_id));
+    assert_eq!(
+        handle.view().gm_deadwarps.get(&ship_id).map(|d| d.phase),
+        Some(crate::services::gm_soak_commands::DeadwarpPhase::Returning)
+    );
     assert!(matches!(
         handle.view().movement_mode(ship_id),
         Some(MovementMode::Warp { .. })
@@ -2686,10 +2763,18 @@ async fn observatory_decloak_and_migrated_ball_ops_execute_through_system_handle
     assert!(handle.handoff_in_space_pilot_observer(pod_id, npc_id, false).await.is_err());
     assert!(handle.update_ball_dbuffs_sync(pod_id, vec![]).is_err());
     assert!(handle.emit_logi_soak_stop_fx(vec![npc_id], pod_id, [3_596, 11_357], 2_000.0, 0).await.is_err());
-    assert!(handle.launch_deadwarp_returns_sync(vec![]).is_err());
+    assert!(handle
+        .step_deadwarps_sync(StepDeadwarpsActorInput {
+            to_delay: Vec::new(),
+            launch_returns: Vec::new(),
+            to_remove: Vec::new(),
+        })
+        .is_err());
     assert!(handle
         .step_logi_soak_cycle_sync(LogiSoakCycleActorInput {
+            expected_soak_id: 1,
             eligible_npcs: vec![],
+            live_ids: vec![],
             target_ship_id: pod_id,
             orbit_range_m: 12_000.0,
             shield_total: 0.0,
@@ -2698,6 +2783,8 @@ async fn observatory_decloak_and_migrated_ball_ops_execute_through_system_handle
             fx_duration_ms: 1_000.0,
             fx_parity: 0,
             wire_dbuffs: vec![],
+            cycle_tick: 1,
+            cycle_unix: 1,
         })
         .is_err());
 }

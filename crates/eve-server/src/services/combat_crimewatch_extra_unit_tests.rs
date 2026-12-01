@@ -1011,7 +1011,7 @@ async fn bounty_20pct_cap_aggression_mgr_kill_right_docked_and_grid_8000km_bound
     });
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
     use eve_destiny::DamageVector;
     use eve_sde::attr_ids;
@@ -1080,6 +1080,14 @@ async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
             }
         },
         "authorized_shipping_storage": [[1, 2]],
+        "sentry_gun_aggression": [[[30_000_142_u32, 1_i64], SentryAggressionState {
+            solar_system_id: 30_000_142,
+            offender_char_id: 1,
+            offender_ship_id: 2,
+            sentry_origin: DVec3::ZERO,
+            active_on_grid: true,
+            total_sentry_damage_dealt: 10.0,
+        }]],
         "self_destruct_countdowns": {
             "1": {
                 "ship_id": 1,
@@ -1105,25 +1113,126 @@ async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
     assert!(!repersisted_with_ext.extended_runtime_json.contains("ci_sentry_deployed_systems"));
     assert!(!repersisted_with_ext.extended_runtime_json.contains("container_lifetimes"));
     assert!(!repersisted_with_ext.extended_runtime_json.contains("authorized_shipping_storage"));
+    assert!(!repersisted_with_ext.extended_runtime_json.contains("sentry_gun_aggression"));
     assert!(!repersisted_with_ext.extended_runtime_json.contains("self_destruct_countdowns"));
     assert!(!repersisted_with_ext.extended_runtime_json.contains("self_destruct_generations"));
     assert!(!repersisted_with_ext.extended_runtime_json.contains("self_destruct_sim_remaining_secs"));
-    check_ext_field!(
-        |r: &mut CombatRuntimeState| {
-            r.sentry_gun_aggression.insert(
-                (30_000_142, 1),
-                SentryAggressionState {
-                    solar_system_id: 30_000_142,
-                    offender_char_id: 1,
-                    offender_ship_id: 2,
-                    sentry_origin: DVec3::ZERO,
-                    active_on_grid: true,
-                    total_sentry_damage_dealt: 10.0,
-                },
-            );
-        },
-        |r: &mut CombatRuntimeState| r.sentry_gun_aggression.clear()
-    );
+    // `#1541` G3s-2b: `sentry_gun_aggression` moved to live `SystemActorState`, is never written to
+    // disk, and any pre-change JSON entries decode cleanly and are dropped on load / reload.
+    {
+        use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::{
+            get_sentry_gun_aggression, seed_sentry_gun_aggression, sentry_gun_aggression_count,
+        };
+        let (sentry_ctx, _sentry_sess, _c, _s, sentry_sys) = make_fighter_ctx_and_session();
+        sentry_ctx
+            .systems
+            .wake_for_gm_command_async(sentry_sys, "test_g3s2b_persistence")
+            .await
+            .expect("wake sentry test system");
+        seed_sentry_gun_aggression(
+            &sentry_ctx,
+            sentry_sys,
+            991,
+            SentryAggressionState {
+                solar_system_id: sentry_sys,
+                offender_char_id: 1,
+                offender_ship_id: 991,
+                sentry_origin: DVec3::ZERO,
+                active_on_grid: true,
+                total_sentry_damage_dealt: 10.0,
+            },
+        );
+        let empty_json = with_combat_runtime(&sentry_ctx, |r| r.to_persisted().extended_runtime_json);
+        assert!(empty_json.is_empty());
+        with_mut_combat_runtime(&sentry_ctx, |r| {
+            r.behavior_debugging_active.insert(1);
+        });
+        let encoded_with_ext =
+            with_combat_runtime(&sentry_ctx, |r| r.to_persisted().extended_runtime_json);
+        assert!(!encoded_with_ext.contains("sentry_gun_aggression"));
+        flush_combat_runtime_to_db(&sentry_ctx);
+        let persisted_after_flush = sentry_ctx
+            .db
+            .with_snapshot(|snap| snap.combat_crimewatch_state.extended_runtime_json.clone());
+        assert!(!persisted_after_flush.contains("sentry_gun_aggression"));
+
+        // Pre-change JSON with `sentry_gun_aggression` decodes cleanly across `sync_combat_runtime_from_db`
+        // and simulated save/reload restart leaves live sentry aggression empty.
+        let legacy_sentry_json = serde_json::json!({
+            "behavior_debugging_active": [2],
+            "sentry_gun_aggression": [[[sentry_sys, 991_i64], SentryAggressionState {
+                solar_system_id: sentry_sys,
+                offender_char_id: 1,
+                offender_ship_id: 991,
+                sentry_origin: DVec3::ZERO,
+                active_on_grid: true,
+                total_sentry_damage_dealt: 25.0,
+            }]]
+        })
+        .to_string();
+        sentry_ctx.db.with_mut_snapshot(|snap| {
+            snap.combat_crimewatch_state
+                .as_inner_mut()
+                .extended_runtime_json = legacy_sentry_json;
+        });
+        assert!(sentry_ctx.systems.stop_system(sentry_sys).await);
+        sync_combat_runtime_from_db(&sentry_ctx);
+        sentry_ctx
+            .systems
+            .wake_for_gm_command_async(sentry_sys, "test_g3s2b_reload")
+            .await
+            .expect("re-wake sentry test system");
+        assert!(get_sentry_gun_aggression(&sentry_ctx, sentry_sys, 991).is_none());
+        assert_eq!(sentry_gun_aggression_count(&sentry_ctx), 0);
+        let re_encoded = with_combat_runtime(&sentry_ctx, |r| r.to_persisted().extended_runtime_json);
+        assert!(!re_encoded.contains("sentry_gun_aggression"));
+
+        // Exercise 3-way persistence merge when both DB and RAM mutate extended_runtime_json from a
+        // common base containing legacy `sentry_gun_aggression`: merged JSON must omit it.
+        sentry_ctx.db.with_mut_snapshot(|snap| {
+            snap.combat_crimewatch_state
+                .as_inner_mut()
+                .extended_runtime_json = serde_json::json!({
+                    "behavior_debugging_active": [111],
+                    "sentry_gun_aggression": [[[sentry_sys, 991_i64], SentryAggressionState {
+                        solar_system_id: sentry_sys,
+                        offender_char_id: 1,
+                        offender_ship_id: 991,
+                        sentry_origin: DVec3::ZERO,
+                        active_on_grid: true,
+                        total_sentry_damage_dealt: 5.0,
+                    }]]
+                })
+                .to_string();
+        });
+        sync_combat_runtime_from_db(&sentry_ctx);
+        sentry_ctx.db.with_mut_snapshot(|snap| {
+            snap.combat_crimewatch_state
+                .as_inner_mut()
+                .extended_runtime_json = serde_json::json!({
+                    "behavior_debugging_active": [111, 222],
+                    "sentry_gun_aggression": [[[sentry_sys, 992_i64], SentryAggressionState {
+                        solar_system_id: sentry_sys,
+                        offender_char_id: 1,
+                        offender_ship_id: 992,
+                        sentry_origin: DVec3::ZERO,
+                        active_on_grid: true,
+                        total_sentry_damage_dealt: 6.0,
+                    }]]
+                })
+                .to_string();
+        });
+        with_mut_combat_runtime(&sentry_ctx, |r| {
+            r.behavior_debugging_active.insert(333);
+        });
+        flush_combat_runtime_to_db(&sentry_ctx);
+        let merged_json = sentry_ctx
+            .db
+            .with_snapshot(|snap| snap.combat_crimewatch_state.extended_runtime_json.clone());
+        assert!(!merged_json.contains("sentry_gun_aggression"));
+        assert!(merged_json.contains("222"));
+        assert!(merged_json.contains("333"));
+    }
     let npc_st = ExtendedNpcEntity {
         ball_id: 1,
         type_id: 10_000,
@@ -1301,6 +1410,7 @@ async fn has_extended_runtime_state_fields_epoch_sync_and_sig_radius_mutants() {
     assert!(!preserved.extended_runtime_json.contains("ci_sentry_deployed_systems"));
     assert!(!preserved.extended_runtime_json.contains("container_lifetimes"));
     assert!(!preserved.extended_runtime_json.contains("authorized_shipping_storage"));
+    assert!(!preserved.extended_runtime_json.contains("sentry_gun_aggression"));
 
     // 3. `sync_combat_runtime_from_db`, `flush_combat_runtime_to_db`, `with_mut_combat_runtime`, and `dispatch_combat_rpc`
     let (mut ctx, mut session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();

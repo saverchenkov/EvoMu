@@ -671,18 +671,21 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
             &HashSet::new(),
         );
     }
-    let active_sentry_checks: Vec<(i64, DVec3)> =
-        crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-            rt.sentry_gun_aggression
+    let active_sentry_checks: Vec<(i64, DVec3)> = ctx
+        .systems
+        .get_handle(solar_system_id)
+        .map(|h| {
+            h.view()
+                .sentry_gun_aggression
                 .iter()
-                .filter(|(&(sid, key_ship), st)| {
-                    sid == solar_system_id
-                        && st.active_on_grid
+                .filter(|(&key_ship, st)| {
+                    st.active_on_grid
                         && (st.offender_ship_id <= 0 || st.offender_ship_id == key_ship)
                 })
-                .map(|(&(_, ship_id), st)| (ship_id, st.sentry_origin))
+                .map(|(&ship_id, st)| (ship_id, st.sentry_origin))
                 .collect()
-        });
+        })
+        .unwrap_or_default();
     if npcs_in_sys.is_empty() && !has_scram && active_sentry_checks.is_empty() {
         return;
     }
@@ -836,13 +839,7 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
         }
     };
     if !stale_sentry_ships.is_empty() {
-        crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-            for ship_id in stale_sentry_ships {
-                if let Some(st) = rt.sentry_gun_aggression.get_mut(&(solar_system_id, ship_id)) {
-                    st.active_on_grid = false;
-                }
-            }
-        });
+        let _ = sys_handle.deactivate_sentry_gun_aggression_sync(Some(stale_sentry_ships));
     }
     if npcs_in_sys.is_empty() && !has_scram {
         return;
@@ -1089,19 +1086,16 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
         let active_sentry_origins: HashMap<i64, (i64, DVec3)> = if owner_cids.is_empty() {
             HashMap::new()
         } else {
-            crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-                rt.sentry_gun_aggression
-                    .iter()
-                    .filter(|(&(sid, key_ship), st)| {
-                        sid == solar_system_id
-                            && st.active_on_grid
-                            && (st.offender_ship_id <= 0 || st.offender_ship_id == key_ship)
-                    })
-                    .map(|(&(_, key_ship), st)| {
-                        (key_ship, (st.offender_char_id, st.sentry_origin))
-                    })
-                    .collect()
-            })
+            sys_handle
+                .view()
+                .sentry_gun_aggression
+                .iter()
+                .filter(|(&key_ship, st)| {
+                    st.active_on_grid
+                        && (st.offender_ship_id <= 0 || st.offender_ship_id == key_ship)
+                })
+                .map(|(&key_ship, st)| (key_ship, (st.offender_char_id, st.sentry_origin)))
+                .collect()
         };
 
         let campaign_pirate_cids: HashMap<i64, bool> = owner_cids

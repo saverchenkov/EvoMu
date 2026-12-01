@@ -1143,19 +1143,19 @@ async fn empire_sentry_faction_resolution_on_grid_aggression_and_stage5_corrupti
 
     // On-grid illegal aggression triggers sentry targeting and damage.
     let now = ctx.now_unix();
-    crate::services::combat_crimewatch::with_mut_combat_runtime(&ctx, |rt| {
-        rt.sentry_gun_aggression.insert(
-            (low_sys_id, ship_id),
-            crate::services::combat_crimewatch::SentryAggressionState {
-                solar_system_id: low_sys_id,
-                offender_char_id: char_id,
-                offender_ship_id: ship_id,
-                sentry_origin: DVec3::new(10_000.0, 0.0, 0.0),
-                active_on_grid: true,
-                total_sentry_damage_dealt: 0.0,
-            },
-        );
-    });
+    crate::services::gm_soak_commands::combat_ephemeral_test_helpers::seed_sentry_gun_aggression(
+        &ctx,
+        low_sys_id,
+        ship_id,
+        crate::services::combat_crimewatch::SentryAggressionState {
+            solar_system_id: low_sys_id,
+            offender_char_id: char_id,
+            offender_ship_id: ship_id,
+            sentry_origin: DVec3::new(10_000.0, 0.0, 0.0),
+            active_on_grid: true,
+            total_sentry_damage_dealt: 0.0,
+        },
+    );
     {
         let mut cw = ctx.crimewatch.write().unwrap();
         cw.aggression_mgr
@@ -1308,7 +1308,7 @@ async fn empire_sentry_offgrid_belt_cross_gate_reship_and_grid_exit_scoping() {
         .await
         .unwrap();
 
-    // (a) Off-grid belt illegal PvP (> 500 km from gates/stations, so NO `rt.sentry_gun_aggression`
+    // (a) Off-grid belt illegal PvP (> 500 km from gates/stations, so NO `SystemActorState::sentry_gun_aggression`
     // entry exists, only an unexpired `!is_legal` entry in `cw.aggression_mgr.records`) ->
     // warping to Gate A must NOT trigger Gate A `EmpireSentry`.
     let now = ctx.now_unix();
@@ -1331,19 +1331,19 @@ async fn empire_sentry_offgrid_belt_cross_gate_reship_and_grid_exit_scoping() {
     );
 
     // (b1) Gate A illegal aggression (`sentry_origin = Gate A`) triggers ONLY Gate A sentry, NOT Gate B.
-    crate::services::combat_crimewatch::with_mut_combat_runtime(&ctx, |rt| {
-        rt.sentry_gun_aggression.insert(
-            (low_sys_id, ship_id),
-            crate::services::combat_crimewatch::SentryAggressionState {
-                solar_system_id: low_sys_id,
-                offender_char_id: char_id,
-                offender_ship_id: ship_id,
-                sentry_origin: gate_a_origin,
-                active_on_grid: true,
-                total_sentry_damage_dealt: 0.0,
-            },
-        );
-    });
+    crate::services::gm_soak_commands::combat_ephemeral_test_helpers::seed_sentry_gun_aggression(
+        &ctx,
+        low_sys_id,
+        ship_id,
+        crate::services::combat_crimewatch::SentryAggressionState {
+            solar_system_id: low_sys_id,
+            offender_char_id: char_id,
+            offender_ship_id: ship_id,
+            sentry_origin: gate_a_origin,
+            active_on_grid: true,
+            total_sentry_damage_dealt: 0.0,
+        },
+    );
     step_extended_npc_ai(&ctx, low_sys_id).await;
     assert_eq!(get_npc_entity(&ctx, gate_a_sentry_id).unwrap().target_id, Some(ship_id));
     assert_eq!(get_npc_entity(&ctx, gate_b_sentry_id).unwrap().target_id, None);
@@ -1390,9 +1390,13 @@ async fn empire_sentry_offgrid_belt_cross_gate_reship_and_grid_exit_scoping() {
     let gate_a_ent = get_npc_entity(&ctx, gate_a_sentry_id).unwrap();
     assert_eq!(gate_a_ent.target_id, None);
     assert!(gate_a_ent.aggression_threat.is_empty());
-    assert!(!crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-        rt.sentry_gun_aggression[&(low_sys_id, ship_id)].active_on_grid
-    }));
+    assert!(!crate::services::gm_soak_commands::combat_ephemeral_test_helpers::get_sentry_gun_aggression(
+        &ctx,
+        low_sys_id,
+        ship_id,
+    )
+    .expect("sentry aggression entry seeded")
+    .active_on_grid);
 
     // Returning to Gate A after moving > 500 km off-grid keeps Gate A sentry passive.
     let _ = sys_handle.set_ball_position(ship_id, gate_a_origin).await;
@@ -1400,12 +1404,14 @@ async fn empire_sentry_offgrid_belt_cross_gate_reship_and_grid_exit_scoping() {
     assert_eq!(get_npc_entity(&ctx, gate_a_sentry_id).unwrap().target_id, None);
 
     // (b4) Entering `MovementMode::Warp` while still < 500 km clears `active_on_grid` so arriving back keeps Gate A passive.
-    crate::services::combat_crimewatch::with_mut_combat_runtime(&ctx, |rt| {
-        rt.sentry_gun_aggression
-            .get_mut(&(low_sys_id, ship_id))
-            .unwrap()
-            .active_on_grid = true;
-    });
+    assert!(
+        crate::services::gm_soak_commands::combat_ephemeral_test_helpers::mutate_sentry_gun_aggression(
+            &ctx,
+            low_sys_id,
+            ship_id,
+            |entry| entry.active_on_grid = true,
+        )
+    );
     let _ = sys_handle
         .set_movement_mode(
             ship_id,
@@ -1420,25 +1426,35 @@ async fn empire_sentry_offgrid_belt_cross_gate_reship_and_grid_exit_scoping() {
         )
         .await;
     step_extended_npc_ai(&ctx, low_sys_id).await;
-    assert!(!crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-        rt.sentry_gun_aggression[&(low_sys_id, ship_id)].active_on_grid
-    }));
+    assert!(!crate::services::gm_soak_commands::combat_ephemeral_test_helpers::get_sentry_gun_aggression(
+        &ctx,
+        low_sys_id,
+        ship_id,
+    )
+    .expect("sentry aggression entry seeded")
+    .active_on_grid);
     let _ = sys_handle.set_movement_mode(ship_id, MovementMode::Stop).await;
     step_extended_npc_ai(&ctx, low_sys_id).await;
     assert_eq!(get_npc_entity(&ctx, gate_a_sentry_id).unwrap().target_id, None);
 
     // (b5) Docking / removal from ballpark clears `active_on_grid` as well.
-    crate::services::combat_crimewatch::with_mut_combat_runtime(&ctx, |rt| {
-        rt.sentry_gun_aggression
-            .get_mut(&(low_sys_id, ship_id))
-            .unwrap()
-            .active_on_grid = true;
-    });
+    assert!(
+        crate::services::gm_soak_commands::combat_ephemeral_test_helpers::mutate_sentry_gun_aggression(
+            &ctx,
+            low_sys_id,
+            ship_id,
+            |entry| entry.active_on_grid = true,
+        )
+    );
     let _ = sys_handle.remove_ball(ship_id).await;
     step_extended_npc_ai(&ctx, low_sys_id).await;
-    assert!(!crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-        rt.sentry_gun_aggression[&(low_sys_id, ship_id)].active_on_grid
-    }));
+    assert!(!crate::services::gm_soak_commands::combat_ephemeral_test_helpers::get_sentry_gun_aggression(
+        &ctx,
+        low_sys_id,
+        ship_id,
+    )
+    .expect("sentry aggression entry seeded")
+    .active_on_grid);
 }
 
 #[tokio::test]

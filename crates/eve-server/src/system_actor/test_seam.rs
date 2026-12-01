@@ -364,6 +364,20 @@ impl SystemHandle {
         call_test_access_sync(self, false, move |_, st| f(st))
     }
 
+    /// Inspects actor-owned `SystemActorState` synchronously via `TestAccessOp`, returning `None`
+    /// if the actor closed/stopped before executing.
+    #[cfg(any(test, feature = "testkit"))]
+    pub(crate) fn try_test_with_actor_state<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&SystemActorState) -> R + Send + 'static,
+    ) -> Option<R> {
+        match try_test_access_sync_recover(self, false, f, |_, st, op| op(st)) {
+            super::handle_cmds::ActorProbeDispatch::Done(res) => Some(res),
+            super::handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(_)
+            | super::handle_cmds::ActorProbeDispatch::FailedOrTimedOut(_) => None,
+        }
+    }
+
     /// Mutates actor-owned `SystemActorState` synchronously through the bounded actor bridge and
     /// publishes an updated [`super::SystemView`] before returning.
     #[cfg(test)]
@@ -372,6 +386,20 @@ impl SystemHandle {
         f: impl FnOnce(&mut SystemActorState) -> R + Send + 'static,
     ) -> R {
         call_test_access_sync(self, true, move |_, st| f(st))
+    }
+
+    /// Mutates actor-owned `SystemActorState` synchronously via `TestAccessOp`, returning `None`
+    /// if the actor closed/stopped before executing.
+    #[cfg(any(test, feature = "testkit"))]
+    pub(crate) fn try_test_with_actor_state_mut<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut SystemActorState) -> R + Send + 'static,
+    ) -> Option<R> {
+        match try_test_access_sync_recover(self, true, f, |_, st, op| op(st)) {
+            super::handle_cmds::ActorProbeDispatch::Done(res) => Some(res),
+            super::handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(_)
+            | super::handle_cmds::ActorProbeDispatch::FailedOrTimedOut(_) => None,
+        }
     }
 
     /// Atomically mutates both `Ballpark` and `SystemActorState` synchronously through the bounded
