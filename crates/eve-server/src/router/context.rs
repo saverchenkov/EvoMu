@@ -2938,12 +2938,13 @@ impl ServerContext {
         let mut auto_offlined = Vec::new();
         let mut fitted_items = Vec::with_capacity(fittable_items.len());
         for item in fittable_items {
-            let is_toggleable = eve_dogma::is_toggleable_module_slot_flag(item.flag as u16);
+            let flag_u16 = item.flag as u16;
+            let is_toggleable = eve_dogma::is_toggleable_module_slot_flag(flag_u16);
             if fit
                 .fit_module_with_state(
                     item.item_id,
                     item.type_id,
-                    item.flag as u16,
+                    flag_u16,
                     false,
                     &self.sde,
                 )
@@ -2969,10 +2970,20 @@ impl ServerContext {
                     m.charge_quantity = m.charge_quantity.max(1);
                 }
             }
+            let want_online = online_states.get(&item.item_id).copied().unwrap_or(true);
             if !is_toggleable {
-                let _ = fit.online_fitted_slot_for_fit_or_rebuild(item.item_id, false, &self.sde);
+                if want_online {
+                    let check_skills = matches!(
+                        eve_sde::classification::classify_slot_flag(flag_u16),
+                        eve_sde::classification::SlotKind::Subsystem
+                    );
+                    let _ = fit.online_fitted_slot_for_fit_or_rebuild(
+                        item.item_id,
+                        check_skills,
+                        &self.sde,
+                    );
+                }
             } else {
-                let want_online = online_states.get(&item.item_id).copied().unwrap_or(true);
                 fitted_items.push((item.item_id, item.type_id, want_online));
             }
         }

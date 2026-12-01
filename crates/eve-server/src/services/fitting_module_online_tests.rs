@@ -5,11 +5,13 @@
 use super::*;
 use crate::router::ServerContext;
 use eve_db::clock::VirtualServerClock;
-use eve_db::{InventoryFlag, InventoryItemRecord, TrainedSkillRecord, WorldRepository};
+use eve_db::{
+    InventoryFlag, InventoryItemRecord, SavedFittingRecord, TrainedSkillRecord, WorldRepository,
+};
 use eve_dogma::{FittedModule, ModuleState, ShipFittingEngine};
 use eve_machonet::SessionState;
 use eve_proto::{ClientError, PyRep, RejectionFacts, UserErrorKey};
-use eve_sde::{attr_ids, SdeRegistry};
+use eve_sde::{attr_ids, DogmaEffectType, EffectModifierSpec, SdeRegistry};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -32,6 +34,34 @@ fn setup_test_ctx() -> (ServerContext, i64, u32, i64, i64) {
     mod_t.effect_ids = vec![13, 16];
     sde.types.insert(996_440, mod_t.clone());
 
+    sde.effects.insert(
+        19_641,
+        DogmaEffectType {
+            effect_id: 19_641,
+            name: "testArmorHpRigSubBonus".into(),
+            effect_category: 0,
+            is_offensive: false,
+            is_assistance: false,
+            is_warp_safe: false,
+            disallow_auto_repeat: false,
+            electronic_chance: false,
+            propulsion_chance: false,
+            range_chance: false,
+            guid: None,
+            published: true,
+            modifiers: vec![EffectModifierSpec {
+                domain: "shipID".into(),
+                func: "ItemModifier".into(),
+                modified_attribute_id: attr_ids::ARMOR_HP,
+                modifying_attribute_id: 335,
+                operator: 6,
+                group_id: None,
+                skill_type_id: None,
+                effect_id: Some(19_641),
+            }],
+        },
+    );
+
     let mut rig_t = mod_t.clone();
     rig_t.type_id = 996_441;
     rig_t.category_id = 7;
@@ -41,7 +71,20 @@ fn setup_test_ctx() -> (ServerContext, i64, u32, i64, i64) {
     rig_t.default_attributes.insert(attr_ids::RIG_SIZE, 1.0);
     rig_t.default_attributes.insert(attr_ids::UPGRADE_COST, 50.0);
     rig_t.effect_ids = vec![2663];
-    sde.types.insert(996_441, rig_t);
+    sde.types.insert(996_441, rig_t.clone());
+
+    let mut skilled_rig_t = rig_t;
+    skilled_rig_t.type_id = 996_445;
+    skilled_rig_t.name = "Test Skilled Armor Rig".into();
+    skilled_rig_t
+        .default_attributes
+        .insert(attr_ids::REQUIRED_SKILL_1, 3454.0);
+    skilled_rig_t
+        .default_attributes
+        .insert(attr_ids::REQUIRED_SKILL_1_LEVEL, 5.0);
+    skilled_rig_t.default_attributes.insert(335, 50.0);
+    skilled_rig_t.effect_ids = vec![2663, 19_641];
+    sde.types.insert(996_445, skilled_rig_t);
 
     let mut sub_t = mod_t.clone();
     sub_t.type_id = 996_442;
@@ -53,7 +96,20 @@ fn setup_test_ctx() -> (ServerContext, i64, u32, i64, i64) {
     sub_t.default_attributes.insert(1375, 2.0);
     sub_t.default_attributes.insert(1376, 2.0);
     sub_t.effect_ids = vec![3772];
-    sde.types.insert(996_442, sub_t);
+    sde.types.insert(996_442, sub_t.clone());
+
+    let mut skilled_sub_t = sub_t;
+    skilled_sub_t.type_id = 996_446;
+    skilled_sub_t.name = "Test Skilled Core Subsystem".into();
+    skilled_sub_t
+        .default_attributes
+        .insert(attr_ids::REQUIRED_SKILL_1, 3454.0);
+    skilled_sub_t
+        .default_attributes
+        .insert(attr_ids::REQUIRED_SKILL_1_LEVEL, 5.0);
+    skilled_sub_t.default_attributes.insert(335, 50.0);
+    skilled_sub_t.effect_ids = vec![3772, 19_641];
+    sde.types.insert(996_446, skilled_sub_t);
 
     let mut low_t = mod_t.clone();
     low_t.type_id = 996_443;
@@ -671,7 +727,8 @@ async fn issue_1675_rejects_rig_and_subsystem_online_offline_toggles_and_allows_
             snap.items
                 .insert(iid, fitted_item(iid, 996_441, char_id, ship_id, flag, 1));
         }
-        // Even if a legacy snapshot had `false` persisted for a rig, rebuild keeps rigs online.
+        // Legacy/corrupt `Some(false)` on a passive slot must not be silently promoted to Online,
+        // while normal fitted rigs without a `false` override rebuild as Online.
         snap.module_online_states.insert(rig0_id, false);
     });
     ctx.invalidate_ship_fitting(ship_id);
@@ -680,8 +737,13 @@ async fn issue_1675_rejects_rig_and_subsystem_online_offline_toggles_and_allows_
         .expect("rebuild ship with rigs");
     assert_eq!(
         rebuilt_with_rig.modules.get(&rig0_id).map(|m| m.state),
+        Some(ModuleState::Offline),
+        "rebuild must not promote persisted false rig state to Online"
+    );
+    assert_eq!(
+        rebuilt_with_rig.modules.get(&rig1_id).map(|m| m.state),
         Some(ModuleState::Online),
-        "rebuild must keep fitted rigs Online even if legacy DB state had false"
+        "rebuild must keep normal fitted rigs Online"
     );
 
     let mut sess = docked_session(char_id, sys_id, station_id, Some(ship_id));
@@ -785,12 +847,29 @@ async fn issue_1675_rejects_rig_and_subsystem_online_offline_toggles_and_allows_
             .await
             .expect("Deactivate handler response")
             .expect_err("rig Deactivate(online) must fail");
+        assert_eq!(deact_err.code, "FittingValidationFailed");
         assert!(
             matches!(
-                deact_err.code.as_str(),
-                "ModuleNotOwnedByShip" | "FittingValidationFailed"
+                deact_err.client_error.as_deref(),
+                Some(ClientError::Rejected {
+                    key: UserErrorKey::ModuleFitFailed,
+                    ..
+                })
             ),
-            "unexpected rig Deactivate error: {deact_err:?}"
+            "expected typed ModuleFitFailed rejection for rig Deactivate(online): {deact_err:?}"
+        );
+        assert!(
+            matches!(
+                deact_err.rejection_facts(),
+                Some(RejectionFacts::FittingValidationFailed {
+                    ship_id: Some(sid),
+                    item_id: Some(iid),
+                    module_type_id: Some(996_441),
+                    reason,
+                }) if *sid == ship_id && *iid == rig_id && reason.contains("rigs and subsystems")
+            ),
+            "unexpected rig Deactivate rejection facts: {:?}",
+            deact_err.rejection_facts()
         );
         assert_eq!(
             ctx.db.with_snapshot(|s| s.module_online_states.get(&rig_id).copied()),
@@ -799,7 +878,8 @@ async fn issue_1675_rejects_rig_and_subsystem_online_offline_toggles_and_allows_
         );
     }
 
-    // Undocked in space: Activate(rig, "online") must still reject with FittingValidationFailed.
+    // Undocked in space: Activate(rig, "online") must still reject with FittingValidationFailed
+    // for both legacy-offline and online rigs.
     ctx.db.with_mut_snapshot(|snap| {
         let ch = snap.characters.get_mut(&char_id).unwrap();
         ch.station_id = None;
@@ -808,20 +888,22 @@ async fn issue_1675_rejects_rig_and_subsystem_online_offline_toggles_and_allows_
         sh.flag = InventoryFlag::None;
     });
     sess.station_id = None;
-    let space_act_err =
-        crate::services::inventory_fitting::fitting_module_cycles::handle_module_cycles(
-            &ctx,
-            &mut sess,
-            None,
-            "dogmaIM",
-            "Activate",
-            &[PyRep::Integer(rig0_id), PyRep::String("online".into())],
-            &kw,
-        )
-        .await
-        .expect("space Activate handler response")
-        .expect_err("in-space rig Activate(online) must fail");
-    assert_eq!(space_act_err.code, "FittingValidationFailed");
+    for space_rig_id in [rig0_id, rig1_id] {
+        let space_act_err =
+            crate::services::inventory_fitting::fitting_module_cycles::handle_module_cycles(
+                &ctx,
+                &mut sess,
+                None,
+                "dogmaIM",
+                "Activate",
+                &[PyRep::Integer(space_rig_id), PyRep::String("online".into())],
+                &kw,
+            )
+            .await
+            .expect("space Activate handler response")
+            .expect_err("in-space rig Activate(online) must fail");
+        assert_eq!(space_act_err.code, "FittingValidationFailed");
+    }
 
     // T3 Strategic Cruiser with subsystems (125..=129) + rack modules (11, 19, 27)
     let t3_ship_id = 100_095_001_i64;
@@ -948,6 +1030,43 @@ async fn issue_1675_rejects_rig_and_subsystem_online_offline_toggles_and_allows_
         );
     }
 
+    // Undocked in space: Activate(subsystem, "online") must also reject with FittingValidationFailed.
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.station_id = None;
+        let sh = snap.items.get_mut(&t3_ship_id).unwrap();
+        sh.location_id = i64::from(sys_id);
+        sh.flag = InventoryFlag::None;
+    });
+    sess.station_id = None;
+    let space_sub_act_err =
+        crate::services::inventory_fitting::fitting_module_cycles::handle_module_cycles(
+            &ctx,
+            &mut sess,
+            None,
+            "dogmaIM",
+            "Activate",
+            &[PyRep::Integer(sub_ids[0].0), PyRep::String("online".into())],
+            &kw,
+        )
+        .await
+        .expect("space subsystem Activate handler response")
+        .expect_err("in-space subsystem Activate(online) must fail");
+    assert_eq!(space_sub_act_err.code, "FittingValidationFailed");
+    assert!(
+        matches!(
+            space_sub_act_err.rejection_facts(),
+            Some(RejectionFacts::FittingValidationFailed {
+                ship_id: Some(sid),
+                item_id: Some(iid),
+                module_type_id: Some(996_442),
+                reason,
+            }) if *sid == t3_ship_id && *iid == sub_ids[0].0 && reason.contains("rigs and subsystems")
+        ),
+        "unexpected in-space subsystem rejection facts: {:?}",
+        space_sub_act_err.rejection_facts()
+    );
+
     // Domain fitting helper still brings newly fitted rigs and subsystems online in engine.
     let mut fresh_t3 = ShipFittingEngine::from_sde(t3_ship_id, 996_500, &ctx.sde);
     assert!(
@@ -974,4 +1093,432 @@ async fn issue_1675_rejects_rig_and_subsystem_online_offline_toggles_and_allows_
         .expect("fit rig via domain helper"),
         "newly fitted rig must come online in engine"
     );
+}
+
+#[tokio::test]
+async fn issue_1675_f01_blocks_unskilled_rig_and_subsystem_bypass_paths() {
+    let (ctx, char_id, sys_id, station_id, ship_id) = setup_test_ctx();
+    let t3_ship_id = 100_096_001_i64;
+    let hangar_rig_id = 960_500_001_i64;
+    let hangar_sub_id = 960_500_002_i64;
+    let rig_fit_id = 960_501_i64;
+    let sub_fit_id = 960_502_i64;
+    let now_unix = 1_775_600_000_u64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            // Omega clone grade ensures skill level 5 is not Alpha-capped once trained.
+            ch.clone_grade = 2;
+        }
+        snap.items.insert(
+            t3_ship_id,
+            fitted_item(t3_ship_id, 996_500, char_id, station_id, InventoryFlag::Hangar, 1),
+        );
+        snap.items.insert(
+            hangar_rig_id,
+            fitted_item(hangar_rig_id, 996_445, char_id, station_id, InventoryFlag::Hangar, 1),
+        );
+        snap.items.insert(
+            hangar_sub_id,
+            fitted_item(hangar_sub_id, 996_446, char_id, station_id, InventoryFlag::Hangar, 1),
+        );
+        snap.saved_fittings.insert(
+            rig_fit_id,
+            SavedFittingRecord {
+                fitting_id: rig_fit_id,
+                owner_id: char_id,
+                ship_type_id: 587,
+                name: "Skilled Rig Fit".into(),
+                description: "Issue 1675 F-01 rig skill guard".into(),
+                items: vec![(996_445, InventoryFlag::RigSlot0, 1)],
+            },
+        );
+        snap.saved_fittings.insert(
+            sub_fit_id,
+            SavedFittingRecord {
+                fitting_id: sub_fit_id,
+                owner_id: char_id,
+                ship_type_id: 996_500,
+                name: "Skilled T3C Sub Fit".into(),
+                description: "Issue 1675 F-01 subsystem skill guard".into(),
+                items: vec![(996_446, InventoryFlag::SubSystemSlot0, 1)],
+            },
+        );
+    });
+
+    ctx.invalidate_ship_fitting(ship_id);
+    let base_rifter_armor = ctx
+        .get_or_rebuild_ship_fitting(char_id, ship_id)
+        .expect("base rifter fit")
+        .ship
+        .get_attribute(attr_ids::ARMOR_HP, &ctx.sde);
+    let base_rifter_cluster_armor = ctx.db.with_snapshot(|snap| {
+        let sp6 = crate::sp6_lifecycle::load_sp6_state_from_snap(snap);
+        crate::sp6_lifecycle::build_bonused_ship_state_from_snap(
+            snap, &sp6, &ctx.sde, now_unix, Some(char_id), ship_id, 587, 1.0, 1.0, 1.0, 1.0,
+        )
+        .0
+        .max_armor_hp
+    });
+
+    ctx.invalidate_ship_fitting(t3_ship_id);
+    let base_t3_armor = ctx
+        .get_or_rebuild_ship_fitting(char_id, t3_ship_id)
+        .expect("base t3 fit")
+        .ship
+        .get_attribute(attr_ids::ARMOR_HP, &ctx.sde);
+    let base_t3_cluster_armor = ctx.db.with_snapshot(|snap| {
+        let sp6 = crate::sp6_lifecycle::load_sp6_state_from_snap(snap);
+        crate::sp6_lifecycle::build_bonused_ship_state_from_snap(
+            snap,
+            &sp6,
+            &ctx.sde,
+            now_unix,
+            Some(char_id),
+            t3_ship_id,
+            996_500,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+        )
+        .0
+        .max_armor_hp
+    });
+
+    let mut sess = docked_session(char_id, sys_id, station_id, Some(ship_id));
+    let online_false_kw = HashMap::from([("online".to_string(), PyRep::Bool(false))]);
+    let empty_kw = HashMap::new();
+
+    // 1a. Unskilled pilot calling invbroker.Add(rig, ship, RigSlot0, online=False) is rejected.
+    let rig_add_err = crate::services::inventory_fitting::handle_invbroker_add(
+        &ctx,
+        &mut sess,
+        None,
+        &[
+            PyRep::Integer(hangar_rig_id),
+            PyRep::Integer(ship_id),
+            PyRep::Integer(InventoryFlag::RigSlot0 as i64),
+        ],
+        &online_false_kw,
+    )
+    .await
+    .expect("invbroker.Add response")
+    .expect_err("unskilled rig invbroker.Add(online=False) must fail");
+    assert_eq!(rig_add_err.code, "FittingValidationFailed");
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&hangar_rig_id].location_id, station_id);
+        assert_eq!(snap.items[&hangar_rig_id].flag, InventoryFlag::Hangar);
+        assert_eq!(snap.module_online_states.get(&hangar_rig_id).copied(), None);
+    });
+    ctx.invalidate_ship_fitting(ship_id);
+    let after_rig_add_armor = ctx
+        .get_or_rebuild_ship_fitting(char_id, ship_id)
+        .expect("rifter rebuild after rejected Add")
+        .ship
+        .get_attribute(attr_ids::ARMOR_HP, &ctx.sde);
+    assert!(
+        (after_rig_add_armor - base_rifter_armor).abs() < 1e-6,
+        "rejected rig Add must leave armor unchanged ({after_rig_add_armor} vs {base_rifter_armor})"
+    );
+
+    // 1b. Unskilled pilot calling invbroker.Add(sub, t3c, SubSystemSlot0, online=False) is rejected.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().active_ship_id = t3_ship_id;
+    });
+    sess.ship_id = Some(t3_ship_id);
+    let sub_add_err = crate::services::inventory_fitting::handle_invbroker_add(
+        &ctx,
+        &mut sess,
+        None,
+        &[
+            PyRep::Integer(hangar_sub_id),
+            PyRep::Integer(t3_ship_id),
+            PyRep::Integer(InventoryFlag::SubSystemSlot0 as i64),
+        ],
+        &online_false_kw,
+    )
+    .await
+    .expect("invbroker.Add subsystem response")
+    .expect_err("unskilled subsystem invbroker.Add(online=False) must fail");
+    assert_eq!(sub_add_err.code, "FittingValidationFailed");
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&hangar_sub_id].location_id, station_id);
+        assert_eq!(snap.items[&hangar_sub_id].flag, InventoryFlag::Hangar);
+        assert_eq!(snap.module_online_states.get(&hangar_sub_id).copied(), None);
+    });
+    ctx.invalidate_ship_fitting(t3_ship_id);
+    let t3_after_add = ctx
+        .get_or_rebuild_ship_fitting(char_id, t3_ship_id)
+        .expect("t3 rebuild after rejected Add");
+    assert_eq!(t3_after_add.ship.get_attribute(attr_ids::HI_SLOTS, &ctx.sde), 0.0);
+    assert!(
+        (t3_after_add.ship.get_attribute(attr_ids::ARMOR_HP, &ctx.sde) - base_t3_armor).abs() < 1e-6
+    );
+
+    // 2a. Unskilled pilot calling FitFitting / FitShips with a rig refuses offline fitting.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().active_ship_id = ship_id;
+    });
+    sess.ship_id = Some(ship_id);
+    let fit_fitting_rig_rep = crate::services::fitting_saved_apply::handle_invbroker_fit_fitting(
+        &ctx,
+        &mut sess,
+        None,
+        &[PyRep::Integer(ship_id), PyRep::Integer(rig_fit_id)],
+        &empty_kw,
+    )
+    .expect("FitFitting rig response");
+    match fit_fitting_rig_rep {
+        PyRep::List(entries) => assert!(
+            entries.contains(&PyRep::Tuple(vec![PyRep::Integer(996_445), PyRep::Integer(1)])),
+            "expected unskilled rig in FitFitting missing list: {entries:?}"
+        ),
+        other => panic!("expected FitFitting missing list, got {other:?}"),
+    }
+    let fit_ships_rig_rep = crate::services::fitting_saved_apply::handle_fit_ships(
+        &ctx,
+        &mut sess,
+        &[PyRep::List(vec![PyRep::Integer(ship_id)]), PyRep::Integer(rig_fit_id)],
+        &empty_kw,
+    )
+    .await
+    .expect("FitShips handled")
+    .expect("FitShips rig response");
+    match fit_ships_rig_rep {
+        PyRep::Tuple(parts) if parts.len() == 2 => {
+            assert_eq!(parts[1], PyRep::Integer(ship_id));
+            match &parts[0] {
+                PyRep::List(entries) => assert!(
+                    entries.contains(&PyRep::Tuple(vec![
+                        PyRep::Integer(996_445),
+                        PyRep::Integer(1),
+                    ])),
+                    "expected unskilled rig in FitShips missing list: {entries:?}"
+                ),
+                other => panic!("expected missing list in FitShips tuple, got {other:?}"),
+            }
+        }
+        other => panic!("expected FitShips tuple, got {other:?}"),
+    }
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&hangar_rig_id].location_id, station_id);
+        assert_eq!(snap.items[&hangar_rig_id].flag, InventoryFlag::Hangar);
+        assert_eq!(snap.module_online_states.get(&hangar_rig_id).copied(), None);
+    });
+    ctx.invalidate_ship_fitting(ship_id);
+    let after_fit_rig_armor = ctx
+        .get_or_rebuild_ship_fitting(char_id, ship_id)
+        .expect("rifter rebuild after rejected FitFitting/FitShips")
+        .ship
+        .get_attribute(attr_ids::ARMOR_HP, &ctx.sde);
+    assert!((after_fit_rig_armor - base_rifter_armor).abs() < 1e-6);
+
+    // 2b. Unskilled pilot calling FitFitting / FitShips with a T3C subsystem refuses offline fitting.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().active_ship_id = t3_ship_id;
+    });
+    sess.ship_id = Some(t3_ship_id);
+    let fit_fitting_sub_rep = crate::services::fitting_saved_apply::handle_invbroker_fit_fitting(
+        &ctx,
+        &mut sess,
+        None,
+        &[PyRep::Integer(t3_ship_id), PyRep::Integer(sub_fit_id)],
+        &empty_kw,
+    )
+    .expect("FitFitting subsystem response");
+    match fit_fitting_sub_rep {
+        PyRep::List(entries) => assert!(
+            entries.contains(&PyRep::Tuple(vec![PyRep::Integer(996_446), PyRep::Integer(1)])),
+            "expected unskilled subsystem in FitFitting missing list: {entries:?}"
+        ),
+        other => panic!("expected FitFitting missing list, got {other:?}"),
+    }
+    let fit_ships_sub_rep = crate::services::fitting_saved_apply::handle_fit_ships(
+        &ctx,
+        &mut sess,
+        &[PyRep::List(vec![PyRep::Integer(t3_ship_id)]), PyRep::Integer(sub_fit_id)],
+        &empty_kw,
+    )
+    .await
+    .expect("FitShips handled")
+    .expect("FitShips subsystem response");
+    match fit_ships_sub_rep {
+        PyRep::Tuple(parts) if parts.len() == 2 => {
+            assert_eq!(parts[1], PyRep::Integer(t3_ship_id));
+            match &parts[0] {
+                PyRep::List(entries) => assert!(
+                    entries.contains(&PyRep::Tuple(vec![
+                        PyRep::Integer(996_446),
+                        PyRep::Integer(1),
+                    ])),
+                    "expected unskilled subsystem in FitShips missing list: {entries:?}"
+                ),
+                other => panic!("expected missing list in FitShips tuple, got {other:?}"),
+            }
+        }
+        other => panic!("expected FitShips tuple, got {other:?}"),
+    }
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&hangar_sub_id].location_id, station_id);
+        assert_eq!(snap.items[&hangar_sub_id].flag, InventoryFlag::Hangar);
+        assert_eq!(snap.module_online_states.get(&hangar_sub_id).copied(), None);
+    });
+    ctx.invalidate_ship_fitting(t3_ship_id);
+    let t3_after_fit = ctx
+        .get_or_rebuild_ship_fitting(char_id, t3_ship_id)
+        .expect("t3 rebuild after rejected FitFitting/FitShips");
+    assert_eq!(t3_after_fit.ship.get_attribute(attr_ids::HI_SLOTS, &ctx.sde), 0.0);
+    assert!(
+        (t3_after_fit.ship.get_attribute(attr_ids::ARMOR_HP, &ctx.sde) - base_t3_armor).abs() < 1e-6
+    );
+
+    // 3. Direct rebuild enforcement in both router::context and sp6_lifecycle::cluster_tick:
+    //    (a) Pre-fitted rig on hull with want_online=true stays Online even without skill 3454 lvl 5;
+    //    (b) Legacy/corrupt Some(false) keeps the rig Offline;
+    //    (c) Unskilled T3C subsystem stays Offline (check_skills=true) with zero slots/bonuses;
+    //    (d) Skilled T3C subsystem obeys Some(false) -> Offline, and want_online=true -> Online.
+    ctx.db.with_mut_snapshot(|snap| {
+        let rig_rec = snap.items.get_mut(&hangar_rig_id).unwrap();
+        rig_rec.location_id = ship_id;
+        rig_rec.flag = InventoryFlag::RigSlot0;
+        let sub_rec = snap.items.get_mut(&hangar_sub_id).unwrap();
+        sub_rec.location_id = t3_ship_id;
+        sub_rec.flag = InventoryFlag::SubSystemSlot0;
+    });
+
+    ctx.invalidate_ship_fitting(ship_id);
+    let prerig_fit = ctx
+        .get_or_rebuild_ship_fitting(char_id, ship_id)
+        .expect("pre-rigged ship rebuild");
+    assert_eq!(
+        prerig_fit.modules.get(&hangar_rig_id).map(|m| m.state),
+        Some(ModuleState::Online)
+    );
+    assert!(prerig_fit.ship.get_attribute(attr_ids::ARMOR_HP, &ctx.sde) > base_rifter_armor * 1.4);
+    let prerig_cluster_armor = ctx.db.with_snapshot(|snap| {
+        let sp6 = crate::sp6_lifecycle::load_sp6_state_from_snap(snap);
+        crate::sp6_lifecycle::build_bonused_ship_state_from_snap(
+            snap, &sp6, &ctx.sde, now_unix, Some(char_id), ship_id, 587, 1.0, 1.0, 1.0, 1.0,
+        )
+        .0
+        .max_armor_hp
+    });
+    assert!(prerig_cluster_armor > base_rifter_cluster_armor * 1.4);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.module_online_states.insert(hangar_rig_id, false);
+    });
+    ctx.invalidate_ship_fitting(ship_id);
+    let false_rig_fit = ctx
+        .get_or_rebuild_ship_fitting(char_id, ship_id)
+        .expect("false rig rebuild");
+    assert_eq!(
+        false_rig_fit.modules.get(&hangar_rig_id).map(|m| m.state),
+        Some(ModuleState::Offline)
+    );
+    assert!(
+        (false_rig_fit.ship.get_attribute(attr_ids::ARMOR_HP, &ctx.sde) - base_rifter_armor).abs()
+            < 1e-6
+    );
+    let false_rig_cluster_armor = ctx.db.with_snapshot(|snap| {
+        let sp6 = crate::sp6_lifecycle::load_sp6_state_from_snap(snap);
+        crate::sp6_lifecycle::build_bonused_ship_state_from_snap(
+            snap, &sp6, &ctx.sde, now_unix, Some(char_id), ship_id, 587, 1.0, 1.0, 1.0, 1.0,
+        )
+        .0
+        .max_armor_hp
+    });
+    assert!((false_rig_cluster_armor - base_rifter_cluster_armor).abs() < 1e-6);
+
+    ctx.invalidate_ship_fitting(t3_ship_id);
+    let unskilled_sub_fit = ctx
+        .get_or_rebuild_ship_fitting(char_id, t3_ship_id)
+        .expect("unskilled subsystem rebuild");
+    assert_eq!(
+        unskilled_sub_fit.modules.get(&hangar_sub_id).map(|m| m.state),
+        Some(ModuleState::Offline)
+    );
+    assert_eq!(unskilled_sub_fit.ship.get_attribute(attr_ids::HI_SLOTS, &ctx.sde), 0.0);
+    assert!(
+        (unskilled_sub_fit.ship.get_attribute(attr_ids::ARMOR_HP, &ctx.sde) - base_t3_armor).abs()
+            < 1e-6
+    );
+    let unskilled_sub_cluster_armor = ctx.db.with_snapshot(|snap| {
+        let sp6 = crate::sp6_lifecycle::load_sp6_state_from_snap(snap);
+        crate::sp6_lifecycle::build_bonused_ship_state_from_snap(
+            snap,
+            &sp6,
+            &ctx.sde,
+            now_unix,
+            Some(char_id),
+            t3_ship_id,
+            996_500,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+        )
+        .0
+        .max_armor_hp
+    });
+    assert!((unskilled_sub_cluster_armor - base_t3_cluster_armor).abs() < 1e-6);
+
+    // Train skill 3454 to level 5: Some(false) keeps subsystem Offline; want_online=true brings it Online.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.skills.entry(char_id).or_default().insert(
+            3454,
+            TrainedSkillRecord {
+                type_id: 3454,
+                level: 5,
+                skill_points: 256_000.0,
+            },
+        );
+        snap.module_online_states.insert(hangar_sub_id, false);
+    });
+    ctx.invalidate_ship_fitting(t3_ship_id);
+    let skilled_false_sub_fit = ctx
+        .get_or_rebuild_ship_fitting(char_id, t3_ship_id)
+        .expect("skilled false subsystem rebuild");
+    assert_eq!(
+        skilled_false_sub_fit.modules.get(&hangar_sub_id).map(|m| m.state),
+        Some(ModuleState::Offline)
+    );
+    assert_eq!(
+        skilled_false_sub_fit.ship.get_attribute(attr_ids::HI_SLOTS, &ctx.sde),
+        0.0
+    );
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.module_online_states.remove(&hangar_sub_id);
+    });
+    ctx.invalidate_ship_fitting(t3_ship_id);
+    let skilled_sub_fit = ctx
+        .get_or_rebuild_ship_fitting(char_id, t3_ship_id)
+        .expect("skilled subsystem rebuild");
+    assert_eq!(
+        skilled_sub_fit.modules.get(&hangar_sub_id).map(|m| m.state),
+        Some(ModuleState::Online)
+    );
+    assert_eq!(skilled_sub_fit.ship.get_attribute(attr_ids::HI_SLOTS, &ctx.sde), 2.0);
+    assert!(skilled_sub_fit.ship.get_attribute(attr_ids::ARMOR_HP, &ctx.sde) > base_t3_armor * 1.4);
+    let skilled_sub_cluster_armor = ctx.db.with_snapshot(|snap| {
+        let sp6 = crate::sp6_lifecycle::load_sp6_state_from_snap(snap);
+        crate::sp6_lifecycle::build_bonused_ship_state_from_snap(
+            snap,
+            &sp6,
+            &ctx.sde,
+            now_unix,
+            Some(char_id),
+            t3_ship_id,
+            996_500,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+        )
+        .0
+        .max_armor_hp
+    });
+    assert!(skilled_sub_cluster_armor > base_t3_cluster_armor * 1.4);
 }

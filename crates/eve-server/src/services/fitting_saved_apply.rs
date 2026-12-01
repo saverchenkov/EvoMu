@@ -2894,15 +2894,25 @@ fn validate_and_apply_fitting_with_options(
                 }
                 let online = if is_mod {
                     let dummy_mod_id = snap.next_entity_id + 10_000 + flag_u16 as i64;
-                    crate::domain::fitting::fit_and_try_online_in_engine(
+                    let fit_online_res = crate::domain::fitting::fit_and_try_online_in_engine(
                         &ctx.sde,
                         &mut engine,
                         dummy_mod_id,
                         tid,
                         flag,
                         crate::domain::fitting::FitOnlinePolicy::CheckSkillsAndResources,
-                    )
-                    .unwrap_or(false)
+                    );
+                    if !eve_dogma::is_toggleable_module_slot_flag(flag_u16) {
+                        if !matches!(fit_online_res, Ok(true)) {
+                            let _ = engine.unfit_module(dummy_mod_id, &ctx.sde);
+                            *missing.entry(tid).or_insert(0) += req_qty as i64;
+                            ship_failed = true;
+                            continue;
+                        }
+                        true
+                    } else {
+                        fit_online_res.unwrap_or(false)
+                    }
                 } else {
                     true
                 };

@@ -48,9 +48,6 @@ pub(crate) async fn handle_mining_and_deactivate(
                         .await,
                     );
                 }
-                if let Err(e) = validate_ship_and_fitted_module(ctx, char_id, ship_id, module_id) {
-                    return Some(Err(e));
-                }
                 let prepared = match crate::services::notify_emitters_skills_trade_godma::prepare_dogma_take_module_offline(
                     ctx,
                     session,
