@@ -1859,6 +1859,7 @@ fn indexed_upwell_market_safety_and_ownership_transfer_avoid_full_table_walks() 
 
     ctx.db.with_snapshot(|snap| {
         assert!(structure_allows_market_orders(&ctx, snap, sid));
+        assert_eq!(snap.full_table_walk_counts(), (0, 0));
     });
     handle_move_assets_to_safety(
         &ctx,
@@ -1867,9 +1868,19 @@ fn indexed_upwell_market_safety_and_ownership_transfer_avoid_full_table_walks() 
         false,
     )
     .expect("personal asset safety must succeed");
+    // `WorldStateStore::with_mut_snapshot` runs `delta_commit_listener` post-commit hooks that
+    // walk `characters`; verify zero `.items` full-table walks across the commit boundary.
+    assert_eq!(
+        ctx.db.with_snapshot(|snap| snap.full_table_walk_counts().0),
+        0
+    );
     ctx.db
         .try_with_mut_snapshot(|snap| {
-            transfer_structure_corp_ownership_in_snap(snap, sid, corp_a, corp_b, 30_000_142)
+            snap.reset_full_table_walk_counts();
+            let res =
+                transfer_structure_corp_ownership_in_snap(snap, sid, corp_a, corp_b, 30_000_142);
+            assert_eq!(snap.full_table_walk_counts(), (0, 0));
+            res
         })
         .expect("structure ownership transfer must succeed");
 
@@ -1882,6 +1893,6 @@ fn indexed_upwell_market_safety_and_ownership_transfer_avoid_full_table_walks() 
         assert_eq!(snap.items[&mod_charge_id].owner_id, corp_b);
         assert_eq!(snap.items[&fuel_id].owner_id, corp_b);
         assert_eq!(snap.items[&corp_hangar_id].owner_id, corp_a);
-        assert_eq!(snap.full_table_walk_counts(), (0, 0));
+        assert_eq!(snap.full_table_walk_counts().0, 0);
     });
 }
