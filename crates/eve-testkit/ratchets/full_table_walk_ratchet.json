@@ -127,7 +127,7 @@
       "zero_required": false,
       "owning_issue": 1543,
       "description": "Whole-table .items walks (.iter/.keys/.values/.iter_mut/.values_mut/.retain/.into_iter or `for ... in &[mut] ...items`).",
-      "total": 616,
+      "total": 617,
       "files": {
         "combat/death_pipeline.rs": 12,
         "combat/drones_salvage_tractor.rs": 5,
@@ -243,8 +243,7 @@
         "services/pve_crab_beacons.rs": 1,
         "services/pve_dungeon_runtime.rs": 2,
         "services/pve_hacking_board.rs": 6,
-        "services/pve_homefront_runtime.rs": 1,
-        "services/pve_homefront_sites.rs": 5,
+        "services/pve_homefront_sites.rs": 7,
         "services/pve_incursion_lifecycle.rs": 4,
         "services/pve_incursion_sites.rs": 1,
         "services/pve_metaliminal_storms.rs": 4,
