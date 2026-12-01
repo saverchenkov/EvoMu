@@ -968,7 +968,6 @@ pub(crate) fn snapshot_contains_entity_id(snap: &eve_db::WorldStateSnapshot, id:
 #[derive(Debug, Clone)]
 struct SimulatedShipStubEntry {
     stub_id: i64,
-    session_id: u64,
     char_id: i64,
     bound_location_id: i64,
     is_docked: bool,
@@ -1174,7 +1173,6 @@ fn register_or_reuse_simulated_ship_stub(
             }
             bucket.push_back(SimulatedShipStubEntry {
                 stub_id: cand,
-                session_id: session.session_id,
                 char_id,
                 bound_location_id,
                 is_docked,
