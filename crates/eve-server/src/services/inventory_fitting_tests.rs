@@ -1734,6 +1734,234 @@ async fn toctou_concurrent_dock_stargate_anchor_filament_loot_hacking() {
 }
 
 #[tokio::test]
+async fn unfitting_charged_probe_launcher_without_explicit_flag_uses_hangar_and_clears_fit_1639() {
+    let mut sde = eve_sde::SdeRegistry::with_canonical_seed();
+    let hi_template = sde
+        .lowest_matching_type(|t| t.group_id == 53)
+        .cloned()
+        .expect("canonical SDE seed includes a turret weapon type");
+    let base_template = sde
+        .lowest_matching_type(|t| t.type_id == 34)
+        .or_else(|| sde.lowest_matching_type(|_| true))
+        .cloned()
+        .expect("canonical SDE seed includes a base item type");
+
+    let launcher_tid = 17_938_u32;
+    let probe_tid = 30_013_u32;
+    sde.types.entry(launcher_tid).or_insert_with(|| {
+        let mut launcher = hi_template;
+        launcher.type_id = launcher_tid;
+        launcher.name = "Core Probe Launcher I".into();
+        launcher.volume = 5.0;
+        launcher.capacity = 0.8;
+        launcher
+    });
+    sde.types.entry(probe_tid).or_insert_with(|| {
+        let mut probe = base_template;
+        probe.type_id = probe_tid;
+        probe.group_id = 479;
+        probe.category_id = 8;
+        probe.name = "Core Scanner Probe I".into();
+        probe.volume = 0.1;
+        probe.capacity = 0.0;
+        probe
+    });
+
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let char_id = 91_639_001_i64;
+    let station_id = 60_003_760_i64;
+    let ship_id = 91_639_002_i64;
+    let launcher_id = 91_639_003_i64;
+    let probe_id = 91_639_004_i64;
+    let hi_slot_1 = InventoryFlag::from_u16(28);
+
+    db.with_mut_snapshot(|snap| {
+        snap.characters.insert(
+            char_id,
+            eve_db::CharacterRecord {
+                character_id: char_id,
+                user_id: 91_639,
+                name: "Probe Unfit Test".into(),
+                active_ship_id: ship_id,
+                station_id: Some(station_id),
+                solar_system_id: 30_000_142,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            ship_id,
+            eve_db::InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            launcher_id,
+            eve_db::InventoryItemRecord {
+                item_id: launcher_id,
+                type_id: launcher_tid,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: hi_slot_1,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            probe_id,
+            eve_db::InventoryItemRecord {
+                item_id: probe_id,
+                type_id: probe_tid,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: hi_slot_1,
+                quantity: 8,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(launcher_id, true);
+    });
+
+    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db);
+    let mut sess = eve_machonet::SessionState::new(91_639);
+    sess.user_id = Some(91_639);
+    sess.character_id = Some(char_id);
+    ctx.sync_session(&mut sess);
+
+    let fit_before = ctx
+        .get_or_rebuild_ship_fitting(char_id, ship_id)
+        .expect("fit before unfit");
+    assert_eq!(fit_before.modules.len(), 1);
+    let cpu_before = fit_before.ship.get_attribute(eve_sde::attr_ids::CPU_LOAD, &ctx.sde);
+    let pg_before = fit_before.ship.get_attribute(eve_sde::attr_ids::POWER_LOAD, &ctx.sde);
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    // 1. Two-arg invbroker.Add(launcher_id, station_id) with omitted flag must land in Hangar (4), not Cargo (5).
+    let kw = HashMap::new();
+    let unfit_rep = handle(
+        &ctx,
+        &mut sess,
+        None,
+        "invbroker",
+        "Add",
+        &[PyRep::Integer(launcher_id), PyRep::Integer(station_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("two-arg unfit to station succeeds");
+    assert_eq!(unfit_rep.dict_get("locationID").and_then(|v| v.as_i64()), Some(station_id));
+    assert_eq!(
+        unfit_rep.dict_get("flagID").and_then(|v| v.as_i64()),
+        Some(InventoryFlag::Hangar as i64)
+    );
+
+    let launcher_after = ctx.db.get_item(launcher_id).expect("launcher exists");
+    assert_eq!(launcher_after.location_id, station_id);
+    assert_eq!(launcher_after.flag, InventoryFlag::Hangar);
+    let probe_after = ctx.db.get_item(probe_id).expect("probe exists");
+    assert_eq!(probe_after.location_id, station_id);
+    assert_eq!(probe_after.flag, InventoryFlag::Hangar);
+    assert_eq!(probe_after.quantity, 8);
+    assert!(ctx.db.with_snapshot(|s| !s.module_online_states.contains_key(&launcher_id)));
+
+    let fit_after = ctx
+        .get_or_rebuild_ship_fitting(char_id, ship_id)
+        .expect("fit after unfit");
+    assert!(fit_after.modules.is_empty());
+    let cpu_after = fit_after.ship.get_attribute(eve_sde::attr_ids::CPU_LOAD, &ctx.sde);
+    let pg_after = fit_after.ship.get_attribute(eve_sde::attr_ids::POWER_LOAD, &ctx.sde);
+    assert_eq!(cpu_after, 0.0);
+    assert_eq!(pg_after, 0.0);
+    assert!(cpu_after <= cpu_before && pg_after <= pg_before);
+
+    let notifs = ctx.drain_notifications_for_char(char_id);
+    assert!(
+        notifs.iter().any(|n| n.event == "OnItemChange" && format!("{:?}", n.args).contains(&launcher_id.to_string())),
+        "expected OnItemChange for unfitted launcher, got {notifs:?}"
+    );
+    assert!(
+        notifs.iter().any(|n| n.event == "OnItemChange" && format!("{:?}", n.args).contains(&probe_id.to_string())),
+        "expected OnItemChange for relocated probes, got {notifs:?}"
+    );
+    assert!(notifs.iter().any(|n| n.event == "OnGodmaShipEffect"));
+    assert!(notifs.iter().any(|n| n.event == "OnModuleAttributeChanges"));
+
+    // 2. Re-fit launcher + charge into slot 28, move only the charge to ship Cargo via 2-arg Add,
+    //    and verify no spurious OnGodmaShipEffect is emitted for the charge; then unfit launcher with flag=0.
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(m) = snap.items.get_mut(&launcher_id) {
+            m.location_id = ship_id;
+            m.flag = hi_slot_1;
+            m.singleton = true;
+            m.version += 1;
+        }
+        if let Some(p) = snap.items.get_mut(&probe_id) {
+            p.location_id = ship_id;
+            p.flag = hi_slot_1;
+            p.version += 1;
+        }
+        snap.module_online_states.insert(launcher_id, true);
+    });
+    ctx.invalidate_ship_fitting(ship_id);
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    let charge_rep = handle(
+        &ctx,
+        &mut sess,
+        None,
+        "invbroker",
+        "Add",
+        &[PyRep::Integer(probe_id), PyRep::Integer(ship_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("two-arg charge unload to ship cargo succeeds");
+    assert_eq!(charge_rep.dict_get("locationID").and_then(|v| v.as_i64()), Some(ship_id));
+    assert_eq!(
+        charge_rep.dict_get("flagID").and_then(|v| v.as_i64()),
+        Some(InventoryFlag::Cargo as i64)
+    );
+    let charge_notifs = ctx.drain_notifications_for_char(char_id);
+    assert!(
+        !charge_notifs.iter().any(|n| n.event == "OnGodmaShipEffect"),
+        "unloading a charge via invbroker.Add must not emit module OnGodmaShipEffect: {charge_notifs:?}"
+    );
+
+    let autofit_station_rep = handle(
+        &ctx,
+        &mut sess,
+        None,
+        "invbroker",
+        "Add",
+        &[PyRep::Integer(launcher_id), PyRep::Integer(station_id), PyRep::Integer(0)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("unfit to station with flagAutoFit (0) resolves to Hangar (4)");
+    assert_eq!(
+        autofit_station_rep.dict_get("flagID").and_then(|v| v.as_i64()),
+        Some(InventoryFlag::Hangar as i64)
+    );
+    let launcher_final = ctx.db.get_item(launcher_id).expect("launcher exists");
+    assert_eq!(launcher_final.location_id, station_id);
+    assert_eq!(launcher_final.flag, InventoryFlag::Hangar);
+}
+
+#[tokio::test]
 async fn unfitting_loaded_module_relocates_charge_and_emits_on_item_change_947() {
     let ctx = ServerContext::with_sde_and_repository(
         shared_sde(),
