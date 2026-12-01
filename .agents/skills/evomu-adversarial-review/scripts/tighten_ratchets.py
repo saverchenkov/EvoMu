@@ -391,7 +391,7 @@ def tighten_ratchets(root, write=False, targets=ALL_TARGETS):
                         "client_compat.%s" % cname,
                         bmap if isinstance(bmap, dict) else {},
                         obs_c.get(cname, {}),
-                        zero_required=(cname == "service_caller_trace_comparisons"),
+                        zero_required=True,
                     )
                     file_slack += sl
                     regressions.extend(regs)
