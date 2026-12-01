@@ -138,12 +138,15 @@ pub fn self_destruct_count(ctx: &ServerContext) -> usize {
 
 /// Inserts or replaces the `/soak logi` state for live solar system `sys_id`.
 /// Panics without spawning if `sys_id` has no live system actor.
-pub fn seed_gm_logi_soak(ctx: &ServerContext, sys_id: u32, state: GmLogiSoakState) {
+pub fn seed_gm_logi_soak(ctx: &ServerContext, sys_id: u32, mut state: GmLogiSoakState) {
     let Some(handle) = ctx.systems.get_handle(sys_id) else {
         panic!("seed_gm_logi_soak: solar system {sys_id} actor is not live");
     };
     handle
         .try_test_with_actor_state_mut(move |st| {
+            if state.soak_id == 0 {
+                state.soak_id = st.allocate_gm_logi_soak_id();
+            }
             st.gm_logi_soak = Some(state);
         })
         .unwrap_or_else(|| panic!("seed_gm_logi_soak: solar system {sys_id} actor stopped"));
@@ -159,13 +162,16 @@ pub fn get_gm_logi_soak(ctx: &ServerContext, sys_id: u32) -> Option<GmLogiSoakSt
 
 /// Inserts or replaces the `/deadwarp` state for `ship_id` on its live owning system actor.
 /// Panics without spawning if `state.solar_system_id` has no live system actor.
-pub fn seed_gm_deadwarp(ctx: &ServerContext, ship_id: i64, state: GmDeadwarpState) {
+pub fn seed_gm_deadwarp(ctx: &ServerContext, ship_id: i64, mut state: GmDeadwarpState) {
     let sys_id = state.solar_system_id;
     let Some(handle) = ctx.systems.get_handle(sys_id) else {
         panic!("seed_gm_deadwarp: solar system {sys_id} actor is not live");
     };
     handle
         .try_test_with_actor_state_mut(move |st| {
+            if state.deadwarp_id == 0 {
+                state.deadwarp_id = st.allocate_gm_deadwarp_id();
+            }
             st.gm_deadwarps.insert(ship_id, state);
         })
         .unwrap_or_else(|| panic!("seed_gm_deadwarp: solar system {sys_id} actor stopped"));

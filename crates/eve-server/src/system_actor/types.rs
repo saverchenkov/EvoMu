@@ -987,8 +987,26 @@ pub(crate) struct SystemActorState {
         HashMap<i64, crate::services::combat_crimewatch::SentryAggressionState>,
     /// Ephemeral active `/soak logi` encounter state in this solar system (`G3s-2b`, `#1541`).
     pub(crate) gm_logi_soak: Option<crate::services::gm_soak_commands::GmLogiSoakState>,
+    /// Monotonic non-zero counter for `/soak logi` encounters in this actor (`G3s-2b`, `#1541`).
+    pub(crate) next_gm_logi_soak_id: u64,
     /// Ephemeral active `/deadwarp` round-trip states keyed by ship ID in this solar system (`G3s-2b`, `#1541`).
     pub(crate) gm_deadwarps: HashMap<i64, crate::services::gm_soak_commands::GmDeadwarpState>,
+    /// Monotonic non-zero counter for `/deadwarp` entries in this actor (`G3s-2b`, `#1541`).
+    pub(crate) next_gm_deadwarp_id: u64,
+}
+
+impl SystemActorState {
+    pub(crate) fn allocate_gm_logi_soak_id(&mut self) -> u64 {
+        let id = self.next_gm_logi_soak_id.max(1);
+        self.next_gm_logi_soak_id = id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub(crate) fn allocate_gm_deadwarp_id(&mut self) -> u64 {
+        let id = self.next_gm_deadwarp_id.max(1);
+        self.next_gm_deadwarp_id = id.wrapping_add(1).max(1);
+        id
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1106,10 +1124,12 @@ pub struct SpawnReconnectedShipRequest {
     pub resume_client_warp: bool,
 }
 
-/// Request payload for [`super::SystemCommand::StepLogiSoakCycle`] (`#1342`).
+/// Request payload for [`super::SystemCommand::StepLogiSoakCycle`] (`#1342`, `G3s-2b`).
 #[derive(Debug, Clone)]
 pub struct LogiSoakCycleActorInput {
+    pub expected_soak_id: u64,
     pub eligible_npcs: Vec<BallId>,
+    pub live_ids: Vec<BallId>,
     pub target_ship_id: BallId,
     pub orbit_range_m: f64,
     pub shield_total: f64,
@@ -1118,6 +1138,33 @@ pub struct LogiSoakCycleActorInput {
     pub fx_duration_ms: f64,
     pub fx_parity: u8,
     pub wire_dbuffs: Vec<(i64, f64, i64)>,
+    pub cycle_tick: u64,
+    pub cycle_unix: u64,
+}
+
+/// Request payload for [`super::SystemCommand::StepDeadwarps`] (`G3s-2b`, `#1541`).
+#[derive(Debug, Clone)]
+pub struct StepDeadwarpsActorInput {
+    /// `(ship_id, expected_deadwarp_id, reached_anchor_unix)`
+    pub to_delay: Vec<(BallId, u64, u64)>,
+    /// `(ship_id, expected_deadwarp_id, char_id, curr_pos, origin, warp_speed_au_s)`
+    pub launch_returns: Vec<(BallId, u64, CharacterId, DVec3, DVec3, f64)>,
+    /// `(ship_id, expected_deadwarp_id, expected_phase, arrived_pos)`
+    pub to_remove: Vec<(
+        BallId,
+        u64,
+        crate::services::gm_soak_commands::DeadwarpPhase,
+        Option<[f64; 3]>,
+    )>,
+}
+
+/// Outcome returned by [`super::SystemCommand::StepDeadwarps`] (`G3s-2b`, `#1541`).
+#[derive(Debug, Clone, Default)]
+pub struct StepDeadwarpsActorOutput {
+    pub returned_ok: Vec<BallId>,
+    pub failed_returns: Vec<BallId>,
+    pub committed_arrivals: Vec<(BallId, [f64; 3])>,
+    pub applied: bool,
 }
 
 pub type CharacterId = i64;
