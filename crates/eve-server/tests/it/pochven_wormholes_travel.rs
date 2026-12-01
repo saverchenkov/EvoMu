@@ -595,5 +595,6 @@ async fn test_pochven_wormholes_filaments_gates_and_capital_restrictions() {
         )
         .await
         .expect_err("Capital manufacturing in Pochven must be refused");
-    assert_eq!(cap_mfg_err.code, "CapitalConstructionForbiddenInPochven");
+    assert_eq!(cap_mfg_err.code, "PermissionDenied");
+    assert!(cap_mfg_err.message.contains("Pochven"), "unexpected error: {cap_mfg_err:?}");
 }

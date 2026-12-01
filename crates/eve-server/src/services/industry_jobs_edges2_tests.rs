@@ -266,18 +266,18 @@ fn install_job_param_remote_range_and_reaction_facility_guards() {
         .unwrap()
         .unwrap_err()
         .code,
-        "NotDocked"
+        "MustBeDocked"
     );
 
     let mut sess = char_session(char_id, corp_id, Some(station_id), None);
 
-    // 2. Missing blueprint params, bad runs, bad activity, licensedRuns on non-copy, MaxRunsPerCopyExceeded, UnknownBlueprint
+    // 2. Missing blueprint params, bad runs, bad activity, licensedRuns on non-copy, MaxRunsPerCopy, UnknownBlueprint
     assert_eq!(
         handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[], &kw)
             .unwrap()
             .unwrap_err()
             .code,
-        "InvalidIndustryJobParameters"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_industry_jobs(
@@ -291,7 +291,7 @@ fn install_job_param_remote_range_and_reaction_facility_guards() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidIndustryJobParameters"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_industry_jobs(
@@ -305,7 +305,7 @@ fn install_job_param_remote_range_and_reaction_facility_guards() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidIndustryJobParameters"
+        "InvalidArgument"
     );
     // #964: non-copying activity (activityID=1) ignores V24 licensedRuns and leaves job.licensed_runs = None
     let temp_bpo_id = 96_900_199_i64;
@@ -370,10 +370,10 @@ fn install_job_param_remote_range_and_reaction_facility_guards() {
         .unwrap()
         .unwrap_err()
         .code,
-        "MaxRunsPerCopyExceeded"
+        "InvalidArgument"
     );
 
-    // 3. FacilityNotFound & FacilityOutOfRemoteRange
+    // 3. IndustryFacilityNotFound & RamRangeLimitationJumpsNoSkill
     assert_eq!(
         handle_industry_jobs(
             &ctx,
@@ -391,7 +391,7 @@ fn install_job_param_remote_range_and_reaction_facility_guards() {
         .unwrap()
         .unwrap_err()
         .code,
-        "FacilityNotFound"
+        "IndustryFacilityNotFound"
     );
     let remote_facility = ctx
         .sde
@@ -417,7 +417,7 @@ fn install_job_param_remote_range_and_reaction_facility_guards() {
         .unwrap()
         .unwrap_err()
         .code,
-        "FacilityOutOfRemoteRange"
+        "RamRangeLimitationJumpsNoSkill"
     );
 
     // 4. Reactions facility / sec / reactor / formula / skill guards
@@ -438,7 +438,7 @@ fn install_job_param_remote_range_and_reaction_facility_guards() {
         .unwrap()
         .unwrap_err()
         .code,
-        "FacilityDoesNotSupportReactions"
+        "InvalidState"
     );
 
     let mut hs_ath_sess = char_session(char_id, corp_id, None, Some(athanor_hs));
@@ -459,10 +459,10 @@ fn install_job_param_remote_range_and_reaction_facility_guards() {
         .unwrap()
         .unwrap_err()
         .code,
-        "ReactionsForbiddenInHighSec"
+        "PermissionDenied"
     );
 
-    // In lowsec Athanor: without Composite Reactor service -> CompositeReactorRequired (or MissingReactionSkills/BlueprintNotReactionFormula)
+    // In lowsec Athanor: without Composite Reactor service -> CantAddStructureLimitedToReactionGroup (or StructureServiceUnavailable)
     let mut ls_ath_sess = char_session(char_id, corp_id, None, Some(athanor_ls));
     let rxn_err = handle_industry_jobs(
         &ctx,
@@ -480,7 +480,7 @@ fn install_job_param_remote_range_and_reaction_facility_guards() {
     .unwrap()
     .unwrap_err();
     assert!(
-        matches!(rxn_err.code.as_str(), "CompositeReactorRequired" | "FacilityServiceOffline"),
+        matches!(rxn_err.code.as_str(), "CantAddStructureLimitedToReactionGroup" | "StructureServiceUnavailable"),
         "unexpected error code: {}",
         rxn_err.code
     );
@@ -528,7 +528,7 @@ fn install_job_param_remote_range_and_reaction_facility_guards() {
         .unwrap()
         .unwrap_err()
         .code,
-        "BlueprintNotReactionFormula"
+        "InvalidArgument"
     );
 }
 
@@ -604,7 +604,7 @@ fn install_job_corp_roles_container_locks_bpc_invention_skills_materials_funds_a
         "CrpAccessDenied"
     );
 
-    // 2. Locked BP & password-locked container BP -> BlueprintNotAvailable
+    // 2. Locked BP & password-locked container BP -> IndustryBlueprintNotFound
     assert_eq!(
         handle_industry_jobs(
             &ctx,
@@ -617,7 +617,7 @@ fn install_job_corp_roles_container_locks_bpc_invention_skills_materials_funds_a
         .unwrap()
         .unwrap_err()
         .code,
-        "BlueprintNotAvailable"
+        "IndustryBlueprintNotFound"
     );
     assert_eq!(
         handle_industry_jobs(
@@ -631,10 +631,10 @@ fn install_job_corp_roles_container_locks_bpc_invention_skills_materials_funds_a
         .unwrap()
         .unwrap_err()
         .code,
-        "BlueprintNotAvailable"
+        "IndustryBlueprintNotFound"
     );
 
-    // 3. CannotResearchOrCopyBPC, InsufficientBlueprintRuns, InventionRequiresBPC, MaxTime/MaterialEfficiencyReached
+    // 3. RamCannotResearchABlueprintCopy, RamTooManyProductionRuns, RamCannotInventABlueprintOriginal, MaxTime/MaterialEfficiency
     assert_eq!(
         handle_industry_jobs(
             &ctx,
@@ -647,7 +647,7 @@ fn install_job_corp_roles_container_locks_bpc_invention_skills_materials_funds_a
         .unwrap()
         .unwrap_err()
         .code,
-        "CannotResearchOrCopyBPC"
+        "RamCannotResearchABlueprintCopy"
     );
     assert_eq!(
         handle_industry_jobs(
@@ -661,7 +661,7 @@ fn install_job_corp_roles_container_locks_bpc_invention_skills_materials_funds_a
         .unwrap()
         .unwrap_err()
         .code,
-        "InsufficientBlueprintRuns"
+        "RamTooManyProductionRuns"
     );
     assert_eq!(
         handle_industry_jobs(
@@ -675,7 +675,7 @@ fn install_job_corp_roles_container_locks_bpc_invention_skills_materials_funds_a
         .unwrap()
         .unwrap_err()
         .code,
-        "InventionRequiresBPC"
+        "RamCannotInventABlueprintOriginal"
     );
     assert_eq!(
         handle_industry_jobs(
@@ -689,7 +689,7 @@ fn install_job_corp_roles_container_locks_bpc_invention_skills_materials_funds_a
         .unwrap()
         .unwrap_err()
         .code,
-        "MaxTimeEfficiencyReached"
+        "InvalidState"
     );
     assert_eq!(
         handle_industry_jobs(
@@ -703,10 +703,10 @@ fn install_job_corp_roles_container_locks_bpc_invention_skills_materials_funds_a
         .unwrap()
         .unwrap_err()
         .code,
-        "MaxMaterialEfficiencyReached"
+        "InvalidState"
     );
 
-    // 4. MissingInventionSkills -> add skill -> InsufficientInventionDatacores -> add datacore -> InsufficientDecryptors
+    // 4. RamNeedSkillForJob -> add skill -> RamNeedMoreForJob -> add datacore -> RamNeedMoreForJob (decryptor)
     assert_eq!(
         handle_industry_jobs(
             &ctx,
@@ -719,7 +719,7 @@ fn install_job_corp_roles_container_locks_bpc_invention_skills_materials_funds_a
         .unwrap()
         .unwrap_err()
         .code,
-        "MissingInventionSkills"
+        "RamNeedSkillForJob"
     );
     ctx.db.with_mut_snapshot(|snap| {
         let entry = snap.skills.entry(char_id).or_default();
@@ -739,7 +739,7 @@ fn install_job_corp_roles_container_locks_bpc_invention_skills_materials_funds_a
         .unwrap()
         .unwrap_err()
         .code,
-        "InsufficientInventionDatacores"
+        "RamNeedMoreForJob"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(96_900_210, make_item(96_900_210, 20424, char_id, station_id, InventoryFlag::Hangar, 10, false));
@@ -761,10 +761,10 @@ fn install_job_corp_roles_container_locks_bpc_invention_skills_materials_funds_a
         .unwrap()
         .unwrap_err()
         .code,
-        "InsufficientDecryptors"
+        "RamNeedMoreForJob"
     );
 
-    // 5. InsufficientFunds -> top up -> MissingIndustrySkills -> add skill -> InsufficientManufacturingMaterials -> InvalidInputContainer / InvalidOutputLocation -> BPO stack split success
+    // 5. NotEnoughMoney -> top up -> RamNeedSkillForJob -> add skill -> RamNeedMoreForJob -> NotFound (inputLocation/outputLocation) -> BPO stack split success
     assert_eq!(
         handle_industry_jobs(
             &ctx,
@@ -777,7 +777,7 @@ fn install_job_corp_roles_container_locks_bpc_invention_skills_materials_funds_a
         .unwrap()
         .unwrap_err()
         .code,
-        "InsufficientFunds"
+        "NotEnoughMoney"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.characters.get_mut(&char_id).unwrap().balance = IskCents::from_isk(100_000_000);
@@ -794,7 +794,7 @@ fn install_job_corp_roles_container_locks_bpc_invention_skills_materials_funds_a
         .unwrap()
         .unwrap_err()
         .code,
-        "MissingIndustrySkills"
+        "RamNeedSkillForJob"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.entry(char_id).or_default().insert(3380, TrainedSkillRecord { type_id: 3380, level: 5, skill_points: 256_000.0 });
@@ -811,7 +811,7 @@ fn install_job_corp_roles_container_locks_bpc_invention_skills_materials_funds_a
         .unwrap()
         .unwrap_err()
         .code,
-        "InsufficientManufacturingMaterials"
+        "RamNeedMoreForJob"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(96_900_211, make_item(96_900_211, 34, char_id, station_id, InventoryFlag::Hangar, 5000, false));
@@ -834,7 +834,7 @@ fn install_job_corp_roles_container_locks_bpc_invention_skills_materials_funds_a
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidInputContainer"
+        "NotFound"
     );
     assert_eq!(
         handle_industry_jobs(
@@ -853,7 +853,7 @@ fn install_job_corp_roles_container_locks_bpc_invention_skills_materials_funds_a
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidOutputLocation"
+        "NotFound"
     );
 
     // BPO stack split (qty 5 -> 4 remaining + 1 locked stack)
@@ -934,7 +934,7 @@ fn install_job_invention_rejects_runs_exceeding_bpc_licensed_runs_without_mutati
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_bpo.code, "InventionRequiresBPC");
+    assert_eq!(err_bpo.code, "RamCannotInventABlueprintOriginal");
 
     // 2-run BPC requested with runs = 5 must reject BEFORE snapshot mutation.
     let err_runs = handle_industry_jobs(
@@ -951,7 +951,7 @@ fn install_job_invention_rejects_runs_exceeding_bpc_licensed_runs_without_mutati
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_runs.code, "InsufficientBlueprintRuns");
+    assert_eq!(err_runs.code, "RamTooManyProductionRuns");
 
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.characters[&char_id].balance, IskCents::from_isk(50_000_000));
@@ -1052,7 +1052,7 @@ fn complete_corp_job_enforces_factory_manager_role_and_complete_many_jobs_is_ato
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_member.code, "JobOwnershipViolation");
+    assert_eq!(err_member.code, "IndustryJobAccessDenied");
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.industry_jobs[&corp_job_id].status, "Active");
     });
@@ -1128,7 +1128,7 @@ fn complete_corp_job_enforces_factory_manager_role_and_complete_many_jobs_is_ato
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_batch.code, "JobNotYetComplete");
+    assert_eq!(err_batch.code, "IndustryJobNotReady");
 
     // Atomic rollback: j1 was NOT delivered, BPO1 stays Locked, zero new 587 Rifters minted.
     ctx.db.with_snapshot(|snap| {

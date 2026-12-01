@@ -192,12 +192,14 @@ async fn test_live_industry_capital_and_supercapital_restrictions() {
     let hs_dread = install(&ctx, &mut s1, dread_bpo, JITA_STATION, 1, 1, &[])
         .await
         .expect_err("Dreadnought forbidden in High-Sec");
-    assert_eq!(hs_dread.code, "CapitalConstructionForbiddenInHighSec");
+    assert_eq!(hs_dread.code, "PermissionDenied");
+    assert!(hs_dread.message.contains("High-Sec"), "unexpected error: {hs_dread:?}");
 
     let hs_titan = install(&ctx, &mut s1, titan_bpo, JITA_STATION, 1, 1, &[])
         .await
         .expect_err("Titan forbidden in High-Sec");
-    assert_eq!(hs_titan.code, "SupercapitalRequiresSovereignNullSec");
+    assert_eq!(hs_titan.code, "PermissionDenied");
+    assert!(hs_titan.message.contains("sovereign"), "unexpected error: {hs_titan:?}");
 
     // 2. Jump Freighter BPC is exempt from High-Sec capital ban
     let charon_bpo = buy(&ctx, &mut s1, charon_bp, 1).await[0];
@@ -218,7 +220,7 @@ async fn test_live_industry_capital_and_supercapital_restrictions() {
     ctx.set_mechanic_rng_seed(Some(crate::npc_spawns_pve::find_multi_hit_seed(&ctx, 0.01, 1)));
     let jf_bpc = int(&finish_job(&ctx, &mut s1, &ij).await, "createdBpcItemID");
     let jf_check = install(&ctx, &mut s1, jf_bpc, JITA_STATION, 1, 1, &[]).await.expect_err("JF needs materials");
-    assert_eq!(jf_check.code, "InsufficientManufacturingMaterials");
+    assert_eq!(jf_check.code, "RamNeedMoreForJob");
 
     // 3. Low-Sec Azbel: rejected without Standup Capital Shipyard I (35881), accepted once fitted
     found_corp_with_member(&ctx, &mut s1, &mut s2, "CAPC").await;
@@ -239,7 +241,7 @@ async fn test_live_industry_capital_and_supercapital_restrictions() {
     let no_shipyard = install(&ctx, &mut s1, ls_dread_bpo, azbel_id, 1, 1, &[])
         .await
         .expect_err("Azbel without Capital Shipyard must reject capital");
-    assert_eq!(no_shipyard.code, "FacilityNotCapitalCapable");
+    assert_eq!(no_shipyard.code, "RamBadEndProductForActivity");
 
     // Fit & online Standup Capital Shipyard I into slot 165 -> capital construction gate now passes
     let shipyard_item = items_at(&ctx, PILOT_1, freighter, CAP_SHIPYARD)[0].0;
@@ -250,12 +252,13 @@ async fn test_live_industry_capital_and_supercapital_restrictions() {
     let with_shipyard = install(&ctx, &mut s1, ls_dread_bpo, azbel_id, 1, 1, &[])
         .await
         .expect_err("Capital gate passed, awaits materials");
-    assert_eq!(with_shipyard.code, "InsufficientManufacturingMaterials");
+    assert_eq!(with_shipyard.code, "RamNeedMoreForJob");
 
     let ls_super = install(&ctx, &mut s1, ls_titan_bpo, azbel_id, 1, 1, &[])
         .await
         .expect_err("Titan forbidden in Low-Sec Azbel");
-    assert_eq!(ls_super.code, "SupercapitalRequiresSovereignNullSec");
+    assert_eq!(ls_super.code, "PermissionDenied");
+    assert!(ls_super.message.contains("sovereign"), "unexpected error: {ls_super:?}");
 }
 
 #[tokio::test]
@@ -323,7 +326,7 @@ async fn test_live_industry_facility_tax_and_job_cost_formula() {
     )
     .await
     .expect_err("Non-director cannot set facility tax");
-    assert_eq!(denied.code, "InsufficientCorpRoles");
+    assert_eq!(denied.code, "InsufficientRoles");
 
     rpc(
         &ctx,

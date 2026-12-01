@@ -1615,7 +1615,7 @@ async fn test_mining_reprocessing_curves_scrapmetal_and_prismaticite() {
         ("runs", PyRep::Integer(2)),
     ])];
     let wrong_reactor_err = ctx.dispatch_rpc(&mut sess, "industryManager", None, "InstallJob", &job_args, &kw, None).await.unwrap_err();
-    assert_eq!(wrong_reactor_err.code, "CompositeReactorRequired", "Unrefined Mineral reaction must require Standup Composite Reactor I (45537)");
+    assert_eq!(wrong_reactor_err.code, "CantAddStructureLimitedToReactionGroup", "Unrefined Mineral reaction must require Standup Composite Reactor I (45537)");
 
     // Online Standup Composite Reactor I (45537) -> InstallJob succeeds -> CompleteJob delivers 200x Unrefined Tritanium (90283)
     ctx.db.with_mut_snapshot(|snap| {

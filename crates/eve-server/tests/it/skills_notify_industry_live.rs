@@ -311,10 +311,10 @@ async fn test_live_lifecycle_industry_pause_and_many() {
 
     ctx.advance_secs(12);
     rpc(&ctx, &mut builder.sess, "corpRegistry", "KickOutMember", &[PyRep::Integer(co_worker.char_id)]).await.unwrap();
-    assert_eq!(rpc(&ctx, &mut co_worker.sess, "industryManager", "CancelJob", &[PyRep::Integer(corp_job_id)]).await.unwrap_err().code, "JobOwnershipViolation");
+    assert_eq!(rpc(&ctx, &mut co_worker.sess, "industryManager", "CancelJob", &[PyRep::Integer(corp_job_id)]).await.unwrap_err().code, "IndustryJobAccessDenied");
     ctx.advance_secs(5_000);
-    assert_eq!(rpc(&ctx, &mut co_worker.sess, "industryManager", "CompleteJob", &[PyRep::Integer(corp_job_id)]).await.unwrap_err().code, "JobOwnershipViolation");
-    assert_eq!(rpc(&ctx, &mut co_worker.sess, "industryManager", "CompleteManyJobs", &[PyRep::List(vec![PyRep::Integer(corp_job_id)])]).await.unwrap_err().code, "JobOwnershipViolation");
+    assert_eq!(rpc(&ctx, &mut co_worker.sess, "industryManager", "CompleteJob", &[PyRep::Integer(corp_job_id)]).await.unwrap_err().code, "IndustryJobAccessDenied");
+    assert_eq!(rpc(&ctx, &mut co_worker.sess, "industryManager", "CompleteManyJobs", &[PyRep::List(vec![PyRep::Integer(corp_job_id)])]).await.unwrap_err().code, "IndustryJobAccessDenied");
 }
 
 #[tokio::test]

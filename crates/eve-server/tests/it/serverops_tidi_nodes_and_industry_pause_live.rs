@@ -287,11 +287,11 @@ async fn test_live_industry_pause_resume_and_batch_complete() {
         "Job duration must be extended by the 1800 seconds pause duration"
     );
 
-    // Attempting to complete before extended duration fails with JobNotYetComplete
+    // Attempting to complete before extended duration fails with IndustryJobNotReady
     let premature = rpc(&ctx, &mut s1, "industryManager", "CompleteJob", &[PyRep::Integer(ja_id)])
         .await
         .expect_err("Premature completion must fail");
-    assert_eq!(premature.code, "JobNotYetComplete");
+    assert_eq!(premature.code, "IndustryJobNotReady");
 
     // Advance clock past the extended duration
     ctx.advance_virtual_clock(ja_dur + 1_800 + 100);

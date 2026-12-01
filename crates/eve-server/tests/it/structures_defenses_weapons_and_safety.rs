@@ -257,7 +257,8 @@ async fn test_structure_reactions_moon_drill_and_access_lists() {
         ("blueprintID", PyRep::Integer(hs_bp)), ("blueprintTypeID", PyRep::Integer(i64::from(react_bp_tid))),
         ("facilityID", PyRep::Integer(hs_athanor)), ("activityID", PyRep::Integer(9)), ("runs", PyRep::Integer(1)),
     ])]).await.expect_err("high-sec reaction forbidden");
-    assert_eq!(hs_react_err.code, "ReactionsForbiddenInHighSec");
+    assert_eq!(hs_react_err.code, "PermissionDenied");
+    assert!(hs_react_err.message.contains("high-sec"), "unexpected error: {hs_react_err:?}");
 
     // Low-sec reaction job installed successfully
     ctx.db.with_mut_snapshot(|snap| {

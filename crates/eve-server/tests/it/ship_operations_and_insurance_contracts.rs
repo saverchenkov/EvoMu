@@ -929,7 +929,7 @@ async fn test_r2_track4_corp_hangars_structures_and_market() {
 
     // 2. Issue #97: GetBlueprintDataByOwner & GetJobsByOwner reject foreign owner_id
     let bp_err = ctx.dispatch_rpc(&mut sess, "blueprintManager", None, "GetBlueprintDataByOwner", &[PyRep::Integer(foreign_char_id)], &kw, None).await.unwrap_err();
-    assert_eq!(bp_err.code, "OwnerAccessDenied");
+    assert_eq!(bp_err.code, "IndustryBlueprintAccessDenied");
     let job_err = ctx.dispatch_rpc(&mut sess, "industryManager", None, "GetJobsByOwner", &[PyRep::Integer(foreign_char_id)], &kw, None).await.unwrap_err();
     assert_eq!(job_err.code, "IndustryJobAccessDenied");
 

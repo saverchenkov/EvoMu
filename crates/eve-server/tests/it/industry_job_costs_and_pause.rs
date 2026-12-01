@@ -131,7 +131,7 @@ async fn test_live_job_cost_sci_progression_facility_taxes_and_wallet_journal() 
 
     let tax = |rate: f64| [PyRep::Integer(raitaru_id), PyRep::Dict(vec![(PyRep::Integer(1), PyRep::Real(rate))])];
     let err_cap = rpc(&ctx, &mut s1, "facilityManager", "SetFacilityTaxes", &tax(0.15)).await.expect_err(">10% Upwell tax must be rejected");
-    assert_eq!(err_cap.code, "InvalidFacilityTaxRate");
+    assert_eq!(err_cap.code, "InvalidArgument");
     rpc(&ctx, &mut s1, "facilityManager", "SetFacilityTaxes", &tax(0.065)).await.expect("SetFacilityTaxes 6.5%");
     let pub_prof = rpc(&ctx, &mut s1, "structureProfiles", "CreateProfile", &[PyRep::String("Public Mfg".into()), PyRep::String("".into())])
         .await
@@ -244,7 +244,7 @@ async fn test_live_industry_service_offline_pause_resume_batch_complete_and_ex_c
         let too_early = rpc(&ctx, &mut s1, "industryManager", "CompleteJob", &[PyRep::Integer(jb_id)])
             .await
             .expect_err("Paused job must not complete before extended end time");
-        assert_eq!(too_early.code, "JobNotYetComplete");
+        assert_eq!(too_early.code, "IndustryJobNotReady");
     }
     ctx.advance_virtual_clock(2_000);
     let batch = rpc(&ctx, &mut s1, "industryManager", "CompleteManyJobs", &[PyRep::List(vec![PyRep::Integer(ja_id), PyRep::Integer(jb_id), PyRep::Integer(jc_id)])])
@@ -300,11 +300,11 @@ async fn test_live_industry_service_offline_pause_resume_batch_complete_and_ex_c
     let cancel_err = rpc(&ctx, &mut s2, "industryManager", "CancelJob", &[PyRep::Integer(int(&cj_active, "jobID"))])
         .await
         .expect_err("Ex-corp member must not CancelJob");
-    assert_eq!(cancel_err.code, "JobOwnershipViolation");
+    assert_eq!(cancel_err.code, "IndustryJobAccessDenied");
     let comp_err = rpc(&ctx, &mut s2, "industryManager", "CompleteJob", &[PyRep::Integer(int(&cj_done, "jobID"))])
         .await
         .expect_err("Ex-corp member must not CompleteJob");
-    assert_eq!(comp_err.code, "JobOwnershipViolation");
+    assert_eq!(comp_err.code, "IndustryJobAccessDenied");
 }
 
 #[tokio::test]
@@ -541,7 +541,7 @@ async fn test_wire_completeindustry_and_elapsed_jobs_report_status_ready_and_ali
         )
         .await
         .expect_err("unelapsed Job 2 must reject CompleteJob");
-    assert_eq!(early_err.code, "JobNotYetComplete");
+    assert_eq!(early_err.code, "IndustryJobNotReady");
 
     harness
         .call_ok(
@@ -572,7 +572,7 @@ async fn test_wire_completeindustry_and_elapsed_jobs_report_status_ready_and_ali
         )
         .await
         .expect_err("re-delivering Delivered job must reject CompleteJob");
-    assert_eq!(redeliver_err.code, "InvalidJobState");
+    assert_eq!(redeliver_err.code, "IndustryJobAlreadyCompleted");
 
     // Scenario B: natural elapsed time without `/completeindustry` promotes snapshot-"Active" Job 2
     // to STATUS_READY (3) on both `GetJob` and `GetJobsByOwner`, then delivers cleanly.

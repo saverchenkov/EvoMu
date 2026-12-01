@@ -289,7 +289,8 @@ async fn test_e4_capital_shipyard_restrictions_and_exponential_research() {
     )
     .await
     .expect_err("Capital in High-Sec must fail");
-    assert_eq!(err_hs.code, "CapitalConstructionForbiddenInHighSec");
+    assert_eq!(err_hs.code, "PermissionDenied");
+    assert!(err_hs.message.contains("High-Sec"), "unexpected error: {err_hs:?}");
 
     let ok_fr = rpc_call(
         &ctx,
@@ -372,7 +373,7 @@ async fn test_e4_capital_shipyard_restrictions_and_exponential_research() {
     )
     .await
     .expect_err("Capital without Capital Shipyard must fail");
-    assert_eq!(err_noshipyard.code, "FacilityNotCapitalCapable");
+    assert_eq!(err_noshipyard.code, "RamBadEndProductForActivity");
 
     ctx.db.with_mut_snapshot(|snap| {
         let mut cap_mod = make_item(shipyard_mod_id, 35881, corp_id, azbel_id, InventoryFlag::ServiceSlot1, 1, true);

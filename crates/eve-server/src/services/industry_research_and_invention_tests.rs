@@ -90,7 +90,7 @@ fn install_cancel_and_complete_manufacturing_job_lifecycle() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_slot_full.code, "IndustrySlotsFull");
+    assert_eq!(err_slot_full.code, "MaxFactorySlotUsageReached");
 
     let cancel_rep = handle_industry_jobs(
         &ctx,
@@ -138,7 +138,7 @@ fn install_cancel_and_complete_manufacturing_job_lifecycle() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_not_ready.code, "JobNotYetComplete");
+    assert_eq!(err_not_ready.code, "IndustryJobNotReady");
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.industry_jobs.get_mut(&job_id2).unwrap().start_unix = 0;
@@ -217,7 +217,7 @@ fn research_me_te_copy_and_invention_jobs_execute_and_enforce_caps() {
         .unwrap()
         .unwrap_err()
         .code,
-        "MaxMaterialEfficiencyReached"
+        "InvalidState"
     );
     assert_eq!(
         handle_industry_jobs(
@@ -231,21 +231,22 @@ fn research_me_te_copy_and_invention_jobs_execute_and_enforce_caps() {
         .unwrap()
         .unwrap_err()
         .code,
-        "MaxTimeEfficiencyReached"
+        "InvalidState"
     );
-    assert_eq!(
-        handle_industry_jobs(
-            &ctx,
-            &mut session,
-            "industryManager",
-            "InstallJob",
-            &[PyRep::Integer(688), PyRep::Integer(5), PyRep::Integer(11)],
-            &HashMap::new(),
-        )
-        .unwrap()
-        .unwrap_err()
-        .code,
-        "MaxRunsPerCopyExceeded"
+    let err_copy_runs = handle_industry_jobs(
+        &ctx,
+        &mut session,
+        "industryManager",
+        "InstallJob",
+        &[PyRep::Integer(688), PyRep::Integer(5), PyRep::Integer(11)],
+        &HashMap::new(),
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err_copy_runs.code, "InvalidArgument");
+    assert!(
+        err_copy_runs.message.contains("runs per copy"),
+        "unexpected error: {err_copy_runs:?}"
     );
 
     let me_rep = handle_industry_jobs(

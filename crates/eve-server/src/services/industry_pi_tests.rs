@@ -1564,7 +1564,7 @@ fn cancel_and_complete_job_enforce_db_authoritative_corp_roles_and_membership() 
     });
 
     let kw = HashMap::new();
-    let denied_code = "JobOwnershipViolation";
+    let denied_code = "IndustryJobAccessDenied";
     let assert_job_denied = |sess: &mut SessionState, method: &str, arg: PyRep| {
         let err = handle(&ctx, sess, "industryManager", method, &[arg], &kw, None)
             .unwrap()

@@ -3085,7 +3085,7 @@ async fn test_e4_structure_industry_service_pause_and_many_jobs() {
         let err = rpc(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(691), PyRep::Integer(act_id), PyRep::Integer(1)])
             .await
             .expect_err("InstallJob must fail when Upwell structure has zero service modules fitted");
-        assert_eq!(err.code, "FacilityServiceOffline");
+        assert_eq!(err.code, "StructureServiceUnavailable");
     }
 
     // 1b. Fit Standup Manufacturing Plant I (35878), Standup Research Lab I (35891), Standup Invention Lab I (35886) initially OFFLINE
@@ -3105,7 +3105,7 @@ async fn test_e4_structure_industry_service_pause_and_many_jobs() {
         let err = rpc(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(691), PyRep::Integer(act_id), PyRep::Integer(1)])
             .await
             .expect_err("InstallJob must fail when activity's Standup service module is offline");
-        assert_eq!(err.code, "FacilityServiceOffline");
+        assert_eq!(err.code, "StructureServiceUnavailable");
     }
 
     // Online only Standup Manufacturing Plant I (35878): Manufacturing (1) succeeds, while Research (3), Copying (5), & Invention (8) still fail
@@ -3124,7 +3124,7 @@ async fn test_e4_structure_industry_service_pause_and_many_jobs() {
         let err = rpc(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(691), PyRep::Integer(act_id), PyRep::Integer(1)])
             .await
             .expect_err("Research/Copying/Invention must still fail while only Manufacturing service is online");
-        assert_eq!(err.code, "FacilityServiceOffline");
+        assert_eq!(err.code, "StructureServiceUnavailable");
     }
 
     // Online Standup Research Lab I (35891) and Standup Invention Lab I (35886): ME Research (3), Copying (5), and Invention (8) now succeed!
@@ -3254,12 +3254,12 @@ async fn test_e4_structure_industry_service_pause_and_many_jobs() {
     let cancel_err = rpc(&ctx, &mut sess, "industryManager", "CancelJob", &[PyRep::Integer(corp_job_id)])
         .await
         .expect_err("Ex-member must not cancel corp job");
-    assert_eq!(cancel_err.code, "JobOwnershipViolation");
+    assert_eq!(cancel_err.code, "IndustryJobAccessDenied");
 
     let deliver_err = rpc(&ctx, &mut sess, "industryManager", "CompleteJob", &[PyRep::Integer(corp_job_id)])
         .await
         .expect_err("Ex-member must not deliver corp job");
-    assert_eq!(deliver_err.code, "JobOwnershipViolation");
+    assert_eq!(deliver_err.code, "IndustryJobAccessDenied");
 }
 
 }

@@ -631,7 +631,8 @@ async fn test_industry_research_cost_tax_capital_and_lifecycle_pause() {
         )
         .await
         .expect_err("Dreadnought in High-Sec must fail");
-        assert_eq!(cap_err.code, "CapitalConstructionForbiddenInHighSec");
+        assert_eq!(cap_err.code, "PermissionDenied");
+        assert!(cap_err.message.contains("High-Sec"), "unexpected error: {cap_err:?}");
     }
 
     let jf_bp = ctx

@@ -266,7 +266,7 @@ fn blueprint_facility_and_industry_manager_rpc_end_to_end_branches() {
         .unwrap();
     assert!(mods.dict_get("materialMultiplier").is_some());
 
-    // 3. Cannot copy a BPC -> CannotResearchOrCopyBPC
+    // 3. Cannot copy a BPC -> RamCannotCopyABlueprintCopy
     let copy_bpc_err = handle(
         &ctx,
         &mut sess,
@@ -282,7 +282,7 @@ fn blueprint_facility_and_industry_manager_rpc_end_to_end_branches() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(copy_bpc_err.code, "CannotResearchOrCopyBPC");
+    assert_eq!(copy_bpc_err.code, "RamCannotCopyABlueprintCopy");
 
     // 4. Install a Copy job (activity 5) on the BPO, then complete it via CompleteManyJobs
     let copy_job = handle(
