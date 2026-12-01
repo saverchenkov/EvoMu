@@ -13,7 +13,7 @@ Canonical documentation of every client-code behaviour guard in [`evomu_site.py`
    - Continuous playtester (`playtester.py --continuous`) keeps guards ON and writes hit telemetry into `exec_result.json`, `run_summary.json`, and `memory.json`.
 4. **Monotonic ratchets**:
    - Registered behaviour guards: `<= 15` (may only fall).
-   - `BENIGN_USER_ERROR_MARKERS` in `playtester.py`: `<= 10` (may only fall).
+   - `BENIGN_USER_ERROR_MARKERS` in `playtester.py`: `0` (retired; all rejections state-checked).
 
 ## Classification Table (15 Guards)
 

@@ -6816,18 +6816,11 @@ class PlaytesterBugOracle:
         "blocked drop",
     )
 
-    BENIGN_USER_ERROR_MARKERS = (
-        "couriernotatdestinationstation",
-        "industryslotsfull",
-        "agentnotcolocated",
-        "insufficientfuel",
-        "shipoutofboardingrange",
-        "itemcannotbecontracted",
-        "commands: [",
-        "unknownslashcommand",
-        "invalidslashargument",
-        "windowblockedfromopening",
-    )
+    BENIGN_USER_ERROR_MARKERS = ()
+
+    _RE_SLASH_COMMANDS_LIST = re.compile(r"^Commands:\s*\[(.*)\]$", re.IGNORECASE | re.DOTALL)
+    _RE_SLASH_UNKNOWN = re.compile(r"^UnknownSlashCommand(?:\s*:|\s|$)", re.IGNORECASE)
+    _RE_SLASH_INVALID_ARG = re.compile(r"^InvalidSlashArguments?(?:\s*:|\s|$)", re.IGNORECASE)
 
     _MODULE_FIT_FAILED_DICT_START_RE = re.compile(
         r"(?:UserError\s*:?\s*\(\s*u?['\"]ModuleFitFailed['\"]\s*,\s*"
@@ -7247,6 +7240,17 @@ class PlaytesterBugOracle:
         "cannotusefittinginstructurewithoutdeed": "QuantumCoreRequired",
         "cannotrepairinstructurewithoutdeed": "QuantumCoreRequired",
         "keepstarpersystemlimit": "KeepstarPerSystemLimit",
+        "couriernotatdestinationstation": "CourierNotAtDestinationStation",
+        "industryslotsfull": "IndustrySlotsFull",
+        "agentnotcolocated": "AgentNotCoLocated",
+        "insufficientfuel": "InsufficientFuel",
+        "shipoutofboardingrange": "ShipOutOfBoardingRange",
+        "itemcannotbecontracted": "ItemCannotBeContracted",
+        "slashcommandlist": "SlashCommandList",
+        "unknownslashcommand": "UnknownSlashCommand",
+        "invalidslashargument": "InvalidSlashArgument",
+        "invalidslasharguments": "InvalidSlashArgument",
+        "windowblockedfromopening": "WindowBlockedFromOpening",
     }
     _MIN_WARP_DISTANCE_M = 150000.0
     _MAX_PERIMETER_DISTANCE_M = 2500.0
@@ -7314,6 +7318,16 @@ class PlaytesterBugOracle:
             "StructureServiceUnavailable",
             "QuantumCoreRequired",
             "KeepstarPerSystemLimit",
+            "CourierNotAtDestinationStation",
+            "IndustrySlotsFull",
+            "AgentNotCoLocated",
+            "InsufficientFuel",
+            "ShipOutOfBoardingRange",
+            "ItemCannotBeContracted",
+            "SlashCommandList",
+            "UnknownSlashCommand",
+            "InvalidSlashArgument",
+            "WindowBlockedFromOpening",
         }
     )
     _RE_BARE_USER_ERROR_KEY = re.compile(r"\bUserError\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\b")
@@ -7389,6 +7403,19 @@ class PlaytesterBugOracle:
             canon = cls._STATE_CHECKED_USER_ERROR_ALIASES.get(cand)
             if canon:
                 return canon
+        if (ue_key and str(ue_key).strip().lower() == "slasherror") or (
+            (not ue_key) and "slasherror" in raw_low
+        ):
+            dvals = cls._extract_user_error_dict(raw_err or "")
+            reason_val = dvals.get("reason")
+            if isinstance(reason_val, str):
+                rs = reason_val.strip()
+                if cls._RE_SLASH_COMMANDS_LIST.match(rs):
+                    return "SlashCommandList"
+                if cls._RE_SLASH_UNKNOWN.match(rs):
+                    return "UnknownSlashCommand"
+                if cls._RE_SLASH_INVALID_ARG.match(rs):
+                    return "InvalidSlashArgument"
         return None
 
     @classmethod
@@ -7571,6 +7598,32 @@ class PlaytesterBugOracle:
         deploy_group_id: Optional[int] = cls._coerce_positive_int(
             ctx_err.get("deploy_group_id") if ctx_err else None
         )
+        activity_id: Optional[int] = cls._coerce_positive_int(
+            (ctx_err.get("activity_id") or ctx_err.get("activityID")) if ctx_err else None
+        )
+        contract_id: Optional[int] = cls._coerce_positive_int(
+            (ctx_err.get("contract_id") or ctx_err.get("contractID")) if ctx_err else None
+        )
+        agent_id: Optional[int] = cls._coerce_positive_int(
+            (ctx_err.get("agent_id") or ctx_err.get("agentID")) if ctx_err else None
+        )
+        mission_id: Optional[int] = cls._coerce_positive_int(
+            (ctx_err.get("mission_id") or ctx_err.get("missionID")) if ctx_err else None
+        )
+        agent_action_id: Optional[int] = cls._coerce_positive_int(
+            (ctx_err.get("action_id") or ctx_err.get("actionID")) if ctx_err else None
+        )
+        host_id: Optional[int] = cls._coerce_positive_int(
+            (ctx_err.get("host_id") or ctx_err.get("hostID")) if ctx_err else None
+        )
+        stored_ship_id: Optional[int] = cls._coerce_positive_int(
+            (ctx_err.get("stored_ship_id") or ctx_err.get("storedShipID")) if ctx_err else None
+        )
+        slash_command: str = (
+            str(ctx_err.get("slash_command") or ctx_err.get("command") or "").strip()
+            if ctx_err
+            else ""
+        )
         has_explicit_deploy_coords = False
         has_explicit_target_loc = False
         structure_service = str(ctx_err.get("service_name") or "").strip().lower() if ctx_err else ""
@@ -7662,11 +7715,82 @@ class PlaytesterBugOracle:
                     exp_fac = cls._coerce_positive_int(
                         args_tuple[0].get("facilityID") or args_tuple[0].get("facility_id")
                     )
+                    if activity_id is None:
+                        activity_id = cls._coerce_positive_int(
+                            args_tuple[0].get("activityID") or args_tuple[0].get("activity_id")
+                        )
                 elif len(args_tuple) >= 5:
                     exp_fac = cls._coerce_positive_int(args_tuple[4])
+                if activity_id is None and not isinstance(args_tuple[0], dict):
+                    raw_act_idx = 2 if len(args_tuple) >= 4 else 1
+                    if len(args_tuple) > raw_act_idx:
+                        activity_id = cls._coerce_positive_int(args_tuple[raw_act_idx])
+                if activity_id is None:
+                    activity_id = cls._coerce_positive_int(
+                        kw_dict.get("activityID") or kw_dict.get("activity_id")
+                    )
                 if exp_fac is not None:
                     target_id = exp_fac
                     has_explicit_target_loc = True
+            elif meth_low == "createcontract":
+                raw_c_items = None
+                if isinstance(args_tuple[0], dict):
+                    raw_c_items = args_tuple[0].get("itemList")
+                    if raw_c_items is None:
+                        raw_c_items = args_tuple[0].get("items")
+                elif len(args_tuple) >= 13:
+                    raw_c_items = args_tuple[12]
+                if raw_c_items is None:
+                    raw_c_items = kw_dict.get("itemList")
+                    if raw_c_items is None:
+                        raw_c_items = kw_dict.get("items")
+                if raw_c_items is not None:
+                    c_iids = _collect_id_list(raw_c_items)
+                    if c_iids:
+                        item_ids.extend(i for i in c_iids if i not in item_ids)
+                        item_id = item_id or c_iids[0]
+            elif meth_low == "completecontract":
+                contract_id = contract_id or cls._coerce_positive_int(args_tuple[0])
+            elif meth_low in ("board", "boardstoredship", "launchshipfrombay"):
+                if meth_low == "board":
+                    target_id = target_id or cls._coerce_positive_int(args_tuple[0])
+                elif len(args_tuple) >= 2:
+                    cand_h = cls._coerce_positive_int(args_tuple[0])
+                    cand_s = cls._coerce_positive_int(args_tuple[1])
+                    if cand_h is not None:
+                        host_id = host_id or cand_h
+                        target_id = target_id or cand_h
+                    stored_ship_id = stored_ship_id or cand_s
+                else:
+                    stored_ship_id = stored_ship_id or cls._coerce_positive_int(args_tuple[0])
+            elif meth_low in ("doaction", "getoffer", "locatecharacter", "startresearch", "redeemdatacores"):
+                if meth_low in ("doaction", "getoffer"):
+                    a0 = cls._coerce_positive_int(args_tuple[0]) if len(args_tuple) >= 1 else None
+                    if a0 is not None and 1 <= a0 <= 19:
+                        if agent_action_id is None:
+                            agent_action_id = a0
+                        if len(args_tuple) >= 3:
+                            if container_id is None and agent_id is None:
+                                agent_id = cls._coerce_positive_int(args_tuple[1])
+                            if mission_id is None:
+                                mission_id = cls._coerce_positive_int(args_tuple[2])
+                        elif len(args_tuple) >= 2:
+                            cand_a1 = cls._coerce_positive_int(args_tuple[1])
+                            if cand_a1 is not None:
+                                if container_id is not None or agent_action_id in (5, 6, 7):
+                                    if mission_id is None:
+                                        mission_id = cand_a1
+                                elif agent_id is None:
+                                    agent_id = cand_a1
+                    elif a0 is not None and agent_id is None and container_id is None:
+                        agent_id = a0
+                else:
+                    cand_loc_ag = cls._coerce_positive_int(args_tuple[0])
+                    if cand_loc_ag is not None and agent_id is None:
+                        agent_id = cand_loc_ag
+            elif meth_low in ("slashcmd", "run_gm_slash"):
+                if len(args_tuple) >= 1 and isinstance(args_tuple[0], str):
+                    slash_command = slash_command or args_tuple[0].strip()
             elif meth_low in ("placebuyorder", "placeorder", "placecharorder"):
                 exp_sid = None
                 if isinstance(args_tuple[0], dict):
@@ -7848,6 +7972,27 @@ class PlaytesterBugOracle:
                     if len(args_tuple) >= 3:
                         target_id = target_id or cls._coerce_positive_int(args_tuple[2])
 
+        if svc_low == "agentmgr" and agent_id is None and container_id is not None:
+            agent_id = container_id
+        if agent_id is None:
+            agent_id = cls._coerce_positive_int(kw_dict.get("agentID") or kw_dict.get("agent_id"))
+        if mission_id is None:
+            mission_id = cls._coerce_positive_int(kw_dict.get("missionID") or kw_dict.get("mission_id"))
+        if contract_id is None:
+            contract_id = cls._coerce_positive_int(kw_dict.get("contractID") or kw_dict.get("contract_id"))
+        if activity_id is None and meth_low == "installjob":
+            activity_id = cls._coerce_positive_int(kw_dict.get("activityID") or kw_dict.get("activity_id"))
+            if activity_id is None and isinstance(raw_args, str) and raw_args.strip():
+                norm_ra_act = cls._strip_py2_long_suffixes_outside_quotes(raw_args)
+                m_act_id = re.search(
+                    r"(?:\bactivityID\s*=|['\"]activityID['\"]\s*:)\s*(\d+)",
+                    norm_ra_act,
+                )
+                if m_act_id:
+                    activity_id = cls._coerce_positive_int(m_act_id.group(1))
+        if not slash_command and meth_low == "slashcmd":
+            slash_command = str(kw_dict.get("cmd") or kw_dict.get("command") or "").strip()
+
         if not has_explicit_target_loc:
             if meth_low == "installjob":
                 exp_fac = cls._coerce_positive_int(
@@ -7995,6 +8140,7 @@ class PlaytesterBugOracle:
             if canonical_key in (
                 "NoAmmoLoaded",
                 "IncompatibleAmmo",
+                "InsufficientFuel",
                 "NotEnoughCapacitor",
                 "TargetTooFar",
                 "InvalidTarget",
@@ -8037,6 +8183,24 @@ class PlaytesterBugOracle:
                 act_space_name = str(act.get("target_name") or "").strip()
                 if act_space_name and not target_name:
                     target_name = act_space_name
+
+        if act and not meth_low:
+            if activity_id is None:
+                activity_id = cls._coerce_positive_int(act.get("activity_id") or act.get("activityID"))
+            if contract_id is None:
+                contract_id = cls._coerce_positive_int(act.get("contract_id") or act.get("contractID"))
+            if agent_id is None:
+                agent_id = cls._coerce_positive_int(act.get("agent_id") or act.get("agentID"))
+            if mission_id is None:
+                mission_id = cls._coerce_positive_int(act.get("mission_id") or act.get("missionID"))
+            if host_id is None:
+                host_id = cls._coerce_positive_int(act.get("host_id") or act.get("hostID"))
+            if stored_ship_id is None:
+                stored_ship_id = cls._coerce_positive_int(act.get("stored_ship_id") or act.get("storedShipID"))
+            if target_id is None and canonical_key == "ShipOutOfBoardingRange":
+                target_id = cls._coerce_positive_int(act.get("ship_id") or act.get("host_id") or act.get("target_id"))
+            if not slash_command and isinstance(act.get("command"), str):
+                slash_command = str(act.get("command") or "").strip()
 
         dict_vals = cls._extract_user_error_dict(raw_err)
         if not dict_vals and picked_raw_err:
@@ -8137,6 +8301,14 @@ class PlaytesterBugOracle:
             "launch_count": launch_count,
             "deploy_type_id": deploy_type_id,
             "deploy_group_id": deploy_group_id,
+            "activity_id": activity_id,
+            "contract_id": contract_id,
+            "agent_id": agent_id,
+            "mission_id": mission_id,
+            "agent_action_id": agent_action_id,
+            "host_id": host_id,
+            "stored_ship_id": stored_ship_id,
+            "slash_command": slash_command,
             "has_explicit_deploy_coords": has_explicit_deploy_coords,
             "has_explicit_target_loc": has_explicit_target_loc,
             "structure_service": structure_service,
@@ -13584,6 +13756,1070 @@ class PlaytesterBugOracle:
                 return True, det
         return False, None
 
+    _ROLE_ANY_REMOTE_SLASH = (
+        0x0000000200000000  # ROLE_SPAWN
+        | 0x0000004000000000  # ROLE_GMS
+        | 0x0002000000000000  # ROLE_WORLDMOD
+        | 0x0010000000000000  # ROLE_QA
+        | 0x0020000000000000  # ROLE_GMH
+        | 0x0040000000000000  # ROLE_GML
+        | 0x0100000000000000  # ROLE_ADMIN
+        | 0x0400000000000000  # ROLE_ROLEADMIN
+    )
+    _SLASH_CASE_INSENSITIVE_CMDS = frozenset(
+        {
+            "achievements",
+            "advancetime",
+            "campaign",
+            "chatban",
+            "chatunban",
+            "cleartimers",
+            "completeindustry",
+            "completeskills",
+            "fastcheckout",
+            "fastforward",
+            "ff",
+            "finishjobs",
+            "finishskills",
+            "finishstructure",
+            "fwcapture",
+            "industrytimer",
+            "shutdown",
+            "spawnanomaly",
+            "structure",
+            "structuretimer",
+            "trainskills",
+            "upwelltimer",
+        }
+    )
+    _UI_BLOCKING_VIEWS = frozenset(
+        {
+            "login",
+            "charsel",
+            "charactercreation",
+            "intro",
+            "starmap",
+            "starmap_new",
+            "systemmap",
+            "systemmap_new",
+            "map",
+            "planet",
+            "shiptree",
+            "skill_tree",
+            "skill_plan",
+            "career_portal",
+            "ship_skinr",
+            "paint_tool",
+            "aurumstore",
+            "virtual_goods_store",
+        }
+    )
+    _SHIP_REQUIRED_WINDOW_NAMES = frozenset(
+        {
+            "active ship",
+            "cargohold",
+            "fitting",
+            "fittingwindow",
+            "shiphangar",
+            "drones",
+            "dronebay",
+        }
+    )
+
+    @classmethod
+    def _verify_courier_not_at_destination_station(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `CourierNotAtDestinationStation` ONLY when live station differs from cached courier destination."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        char_id = cls._coerce_positive_int(sess.get("charid"))
+        if char_id is None:
+            return False, None
+        cur_station = cls._coerce_positive_int(sess.get("stationid"))
+        cur_struct = cls._coerce_positive_int(sess.get("structureid"))
+        cur_dock = cur_station or cur_struct
+
+        svc_low = str(ctx.get("service") or "").strip().lower()
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        if svc_low and svc_low not in ("contractproxy", "contracts", "agentmgr"):
+            return False, None
+
+        contract_id = ctx.get("contract_id") or cls._coerce_positive_int(ctx["dict_vals"].get("contractid"))
+        mission_id = ctx.get("mission_id") or cls._coerce_positive_int(ctx["dict_vals"].get("missionid"))
+        agent_id = ctx.get("agent_id") or cls._coerce_positive_int(ctx["dict_vals"].get("agentid"))
+
+        err_dest_m = re.search(
+            r"(?:requires\s+being\s+docked\s+at|destination\s+station)\s+(\d+)",
+            str(raw_err or ""),
+            re.IGNORECASE,
+        )
+        rep_dest = cls._coerce_positive_int(err_dest_m.group(1)) if err_dest_m else None
+
+        is_contract_ctx = (
+            meth_low == "completecontract"
+            or svc_low in ("contractproxy", "contracts")
+            or (contract_id is not None and svc_low != "agentmgr" and meth_low != "doaction")
+        )
+        if is_contract_ctx:
+            if contract_id is None:
+                m_cid = re.search(r"\bcontract\s+(\d+)\b", str(raw_err or ""), re.IGNORECASE)
+                if m_cid:
+                    contract_id = cls._coerce_positive_int(m_cid.group(1))
+            if contract_id is None:
+                return False, None
+            c_state = ui_state.get("contracts_state") if isinstance(ui_state.get("contracts_state"), dict) else {}
+            c_map = c_state.get("contracts_by_id") if isinstance(c_state.get("contracts_by_id"), dict) else {}
+            c_rec = c_map.get(str(contract_id))
+            if not isinstance(c_rec, dict):
+                return False, None
+            c_type = str(c_rec.get("contract_type") or "").strip().lower()
+            if c_type and c_type != "courier":
+                return False, None
+            c_stat = str(c_rec.get("status") or "").strip().lower()
+            if c_stat and c_stat != "inprogress":
+                return False, None
+            dest_station = cls._coerce_positive_int(c_rec.get("end_station_id"))
+            if dest_station is None:
+                return False, None
+            if rep_dest is not None and rep_dest != dest_station:
+                return False, None
+            if cur_dock == dest_station:
+                return False, None
+            return True, {
+                "key": "CourierNotAtDestinationStation",
+                "mechanism": "precondition_verified",
+                "precondition": "courier_contract_not_at_destination",
+                "verified": True,
+                "contract_id": contract_id,
+                "dest_station_id": dest_station,
+                "current_dock_id": cur_dock,
+                "detail": raw_err[:240],
+            }
+
+        a_state = ui_state.get("agents_state") if isinstance(ui_state.get("agents_state"), dict) else {}
+        m_map = a_state.get("missions_by_id") if isinstance(a_state.get("missions_by_id"), dict) else {}
+        if mission_id is None:
+            m_mid = re.search(r"\bmission\s+(\d+)\b", str(raw_err or ""), re.IGNORECASE)
+            if m_mid:
+                mission_id = cls._coerce_positive_int(m_mid.group(1))
+        m_rec: Optional[Dict[str, Any]] = None
+        if mission_id is not None and isinstance(m_map.get(str(mission_id)), dict):
+            m_rec = m_map[str(mission_id)]
+        elif agent_id is not None:
+            agent_matches = [
+                v for v in m_map.values()
+                if isinstance(v, dict) and cls._coerce_positive_int(v.get("agent_id")) == agent_id
+            ]
+            if len(agent_matches) == 1:
+                m_rec = agent_matches[0]
+        if not isinstance(m_rec, dict):
+            return False, None
+        if m_rec.get("is_courier") is False:
+            return False, None
+        dest_station = cls._coerce_positive_int(m_rec.get("dest_station_id"))
+        if dest_station is None:
+            return False, None
+        if rep_dest is not None and rep_dest != dest_station:
+            return False, None
+        if cur_station == dest_station:
+            return False, None
+        return True, {
+            "key": "CourierNotAtDestinationStation",
+            "mechanism": "precondition_verified",
+            "precondition": "courier_mission_not_at_destination",
+            "verified": True,
+            "mission_id": mission_id or cls._coerce_positive_int(m_rec.get("mission_id")),
+            "dest_station_id": dest_station,
+            "current_station_id": cur_station,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_item_cannot_be_contracted(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `ItemCannotBeContracted` ONLY when offered items/descendants are courier cargo or Asset Safety wraps."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        svc_low = str(ctx.get("service") or "").strip().lower()
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        if svc_low and svc_low not in ("contractproxy", "contracts"):
+            return False, None
+        if meth_low and meth_low != "createcontract":
+            return False, None
+
+        inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
+        imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else None
+        if not isinstance(imeta, dict):
+            return False, None
+
+        candidate_ids: List[int] = []
+        for cid in list(ctx.get("item_ids") or []) + ([ctx["item_id"]] if ctx.get("item_id") is not None else []):
+            c_int = cls._coerce_positive_int(cid)
+            if c_int is not None and c_int not in candidate_ids:
+                candidate_ids.append(c_int)
+        if not candidate_ids:
+            m_id = re.search(r"\bItem\s+(\d+)\b", str(raw_err or ""))
+            if m_id:
+                c_int = cls._coerce_positive_int(m_id.group(1))
+                if c_int is not None:
+                    candidate_ids.append(c_int)
+        if not candidate_ids:
+            return False, None
+
+        children_by_parent: Dict[int, List[int]] = {}
+        for k_str, meta_val in imeta.items():
+            c_k = cls._coerce_positive_int(k_str)
+            p_k = cls._coerce_positive_int(meta_val.get("location_id")) if isinstance(meta_val, dict) else None
+            if c_k is not None and p_k is not None:
+                children_by_parent.setdefault(p_k, []).append(c_k)
+
+        expanded_ids: List[int] = []
+        queue: List[int] = list(candidate_ids)
+        seen_q: set = set()
+        while queue:
+            cur_id = queue.pop(0)
+            if cur_id in seen_q:
+                continue
+            seen_q.add(cur_id)
+            expanded_ids.append(cur_id)
+            queue.extend(children_by_parent.get(cur_id, ()))
+
+        def _ancestor_is_safety_wrap(iid: int) -> bool:
+            cur_pid = cls._coerce_positive_int((imeta.get(str(iid)) or {}).get("location_id"))
+            visited: set = set()
+            while cur_pid is not None and cur_pid not in visited:
+                visited.add(cur_pid)
+                pm = imeta.get(str(cur_pid))
+                if not isinstance(pm, dict):
+                    break
+                if cls._coerce_positive_int(pm.get("type_id")) == 60 or pm.get("is_asset_safety_wrap") is True:
+                    return True
+                cur_pid = cls._coerce_positive_int(pm.get("location_id"))
+            return False
+
+        courier_match_id: Optional[int] = None
+        safety_match_id: Optional[int] = None
+        for chk_id in expanded_ids:
+            meta = imeta.get(str(chk_id))
+            if not isinstance(meta, dict):
+                continue
+            cname = str(meta.get("custom_name") or meta.get("name") or "").strip().lower()
+            if meta.get("is_courier_cargo") is True or cname.startswith("courier_cargo:"):
+                courier_match_id = courier_match_id or chk_id
+            if (
+                cls._coerce_positive_int(meta.get("type_id")) == 60
+                or meta.get("is_asset_safety_wrap") is True
+                or meta.get("in_asset_safety_wrap") is True
+                or _ancestor_is_safety_wrap(chk_id)
+            ):
+                safety_match_id = safety_match_id or chk_id
+
+        err_low = str(raw_err or "").lower()
+        wants_courier = "courier mission items" in err_low or "courier_cargo:" in err_low
+        wants_safety = "asset safety wrap" in err_low or "sealed inside one" in err_low
+        if wants_courier and not wants_safety:
+            if courier_match_id is None:
+                return False, None
+            precond, matched_id = "courier_mission_item_non_contractable", courier_match_id
+        elif wants_safety and not wants_courier:
+            if safety_match_id is None:
+                return False, None
+            precond, matched_id = "asset_safety_wrap_non_contractable", safety_match_id
+        elif courier_match_id is not None:
+            precond, matched_id = "courier_mission_item_non_contractable", courier_match_id
+        elif safety_match_id is not None:
+            precond, matched_id = "asset_safety_wrap_non_contractable", safety_match_id
+        else:
+            return False, None
+
+        return True, {
+            "key": "ItemCannotBeContracted",
+            "mechanism": "precondition_verified",
+            "precondition": precond,
+            "verified": True,
+            "item_id": matched_id,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_industry_slots_full(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `IndustrySlotsFull` ONLY when live industry slots & skills confirm `used >= max`."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        svc_low = str(ctx.get("service") or "").strip().lower()
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        if svc_low and svc_low not in ("industrymanager", "industrysvc", "industry"):
+            return False, None
+        if meth_low and meth_low != "installjob":
+            return False, None
+
+        ind_state = ui_state.get("industry_state") if isinstance(ui_state.get("industry_state"), dict) else {}
+        sk_state = ui_state.get("skills_state") if isinstance(ui_state.get("skills_state"), dict) else {}
+        trained = sk_state.get("trained_skill_levels") if isinstance(sk_state.get("trained_skill_levels"), dict) else None
+
+        rpc_act = ctx.get("activity_id")
+        m_act = re.search(r"\bactivity\s+(\d+)\b", str(raw_err or ""), re.IGNORECASE)
+        err_act = cls._coerce_positive_int(m_act.group(1)) if m_act else None
+        if rpc_act is not None and err_act is not None and rpc_act != err_act:
+            return False, None
+        eff_act = rpc_act if rpc_act is not None else err_act
+        if eff_act is None:
+            return False, None
+
+        if eff_act == 1:
+            bucket = "manufacturing"
+            sk_pair = ("3387", "24625")
+        elif eff_act == 9:
+            bucket = "reactions"
+            sk_pair = ("45748", "45749")
+        elif eff_act in (3, 4, 5, 8):
+            bucket = "research"
+            sk_pair = ("3406", "24624")
+        else:
+            bucket = "research"
+            sk_pair = ("3406", "24624")
+
+        used_slots = cls._coerce_nonneg_int(ind_state.get(f"{bucket}_used"))
+        if used_slots is None:
+            return False, None
+        if ind_state.get("jobs_loaded") is False:
+            return False, None
+
+        ind_max = cls._coerce_positive_int(ind_state.get(f"{bucket}_max"))
+        skill_max: Optional[int] = None
+        if isinstance(trained, dict):
+            l1 = max(0, min(5, cls._coerce_nonneg_int(trained.get(sk_pair[0])) or 0))
+            l2 = max(0, min(5, cls._coerce_nonneg_int(trained.get(sk_pair[1])) or 0))
+            skill_max = 1 + l1 + l2
+        if ind_max is not None and skill_max is not None and ind_max != skill_max:
+            return False, None
+        max_slots = ind_max if ind_max is not None else skill_max
+        if max_slots is None or max_slots < 1:
+            return False, None
+
+        m_counts = re.search(r"\b(\d+)\s*/\s*(\d+)\s*slots\b", str(raw_err or ""), re.IGNORECASE)
+        if m_counts:
+            rep_used = cls._coerce_nonneg_int(m_counts.group(1))
+            rep_max = cls._coerce_positive_int(m_counts.group(2))
+            if rep_used != used_slots or rep_max != max_slots:
+                return False, None
+
+        if used_slots < max_slots:
+            return False, None
+        return True, {
+            "key": "IndustrySlotsFull",
+            "mechanism": "precondition_verified",
+            "precondition": f"{bucket}_industry_slots_full",
+            "verified": True,
+            "activity_id": eff_act,
+            "used_slots": used_slots,
+            "max_slots": max_slots,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_agent_not_colocated(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `AgentNotCoLocated` ONLY when live pilot location contradicts cached agent location."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        cur_sys = cls._coerce_positive_int(sess.get("solarsystemid"))
+        if cur_sys is None:
+            return False, None
+        cur_station = cls._coerce_positive_int(sess.get("stationid"))
+        cur_struct = cls._coerce_positive_int(sess.get("structureid"))
+
+        agent_id = ctx.get("agent_id") or cls._coerce_positive_int(ctx["dict_vals"].get("agentid"))
+        if agent_id is None:
+            m_ag = re.search(r"\bAgent\s+(\d+)\b", str(raw_err or ""))
+            if m_ag:
+                agent_id = cls._coerce_positive_int(m_ag.group(1))
+        if agent_id is None:
+            return False, None
+
+        a_state = ui_state.get("agents_state") if isinstance(ui_state.get("agents_state"), dict) else {}
+        ag_map = a_state.get("agents_by_id") if isinstance(a_state.get("agents_by_id"), dict) else {}
+        ag_rec = ag_map.get(str(agent_id))
+        if not isinstance(ag_rec, dict):
+            return False, None
+        ag_sys = cls._coerce_positive_int(ag_rec.get("solar_system_id"))
+        if ag_sys is None:
+            return False, None
+        ag_station = cls._coerce_positive_int(ag_rec.get("station_id"))
+
+        # Courier missions turned in via action_id=6 at destination station are allowed remotely.
+        if ctx.get("agent_action_id") == 6 and cur_station is not None:
+            m_map = a_state.get("missions_by_id") if isinstance(a_state.get("missions_by_id"), dict) else {}
+            mid_ctx = ctx.get("mission_id")
+            m_rec = m_map.get(str(mid_ctx)) if mid_ctx is not None else None
+            if not isinstance(m_rec, dict):
+                cands = [
+                    v for v in m_map.values()
+                    if isinstance(v, dict) and cls._coerce_positive_int(v.get("agent_id")) == agent_id
+                ]
+                if len(cands) == 1:
+                    m_rec = cands[0]
+            if isinstance(m_rec, dict) and m_rec.get("is_courier") is True:
+                if cls._coerce_positive_int(m_rec.get("dest_station_id")) == cur_station:
+                    return False, None
+
+        if cur_sys != ag_sys:
+            precond = "agent_in_different_solar_system"
+        elif ag_station is not None:
+            if cur_station == ag_station:
+                return False, None
+            precond = "agent_in_different_station"
+        else:
+            if cur_station is not None or cur_struct is not None:
+                precond = "space_agent_while_docked"
+            else:
+                space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+                if space.get("in_space") is not True:
+                    return False, None
+                resolved = cls._resolve_space_ball_distance_m(ui_state, target_id=agent_id)
+                if resolved is not None:
+                    if resolved[1] <= 2500.0:
+                        return False, None
+                    precond = "space_agent_out_of_range"
+                else:
+                    in_bp_ids = (
+                        isinstance(space.get("ballpark_item_ids"), list)
+                        and agent_id in {cls._coerce_positive_int(x) for x in space["ballpark_item_ids"]}
+                    )
+                    if in_bp_ids or not cls._is_space_grid_complete(space, by_id=True):
+                        return False, None
+                    precond = "space_agent_not_on_grid"
+
+        return True, {
+            "key": "AgentNotCoLocated",
+            "mechanism": "precondition_verified",
+            "precondition": precond,
+            "verified": True,
+            "agent_id": agent_id,
+            "agent_system_id": ag_sys,
+            "agent_station_id": ag_station,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_insufficient_fuel(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `InsufficientFuel` ONLY when live fuel bay + cargo telemetry confirms `avail < need`."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else {}
+        inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
+
+        cargo_q_raw = inv_state.get("cargo_item_quantities")
+        fuel_q_raw = inv_state.get("fuel_bay_item_quantities")
+        if fuel_q_raw is None and isinstance(inv_state.get("special_bays"), dict):
+            sb_133 = inv_state["special_bays"].get("133")
+            if isinstance(sb_133, dict):
+                fuel_q_raw = sb_133.get("item_quantities")
+        has_cargo_view = (
+            isinstance(cargo_q_raw, dict)
+            or inv_state.get("cargo_seen") is True
+            or inv_state.get("active_ship_inventory_complete") is True
+        )
+        if not has_cargo_view:
+            return False, None
+        fb_cap = cls._coerce_finite_float(ship_state.get("special_fuel_bay_capacity_m3"))
+        if fb_cap is not None and fb_cap > 0.0:
+            has_fb_view = (
+                inv_state.get("fuel_bay_seen") is True
+                or isinstance(fuel_q_raw, dict)
+                or inv_state.get("active_ship_inventory_complete") is True
+            )
+            if not has_fb_view:
+                return False, None
+
+        def _avail_for_type(tid: int) -> int:
+            tot = 0
+            for qmap in (cargo_q_raw, fuel_q_raw):
+                if isinstance(qmap, dict):
+                    tot += max(0, cls._coerce_nonneg_int(qmap.get(str(tid)) or qmap.get(tid)) or 0)
+            return tot
+
+        err_low = str(raw_err or "").lower()
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        m_tid = re.search(r"\btype\s+(\d+)\b", err_low)
+        rep_tid = cls._coerce_positive_int(m_tid.group(1)) if m_tid else None
+        m_need = re.search(r"\b(?:requires?|needs?|needed|quantity)\s+(\d+)\b", err_low)
+        rep_need = cls._coerce_positive_int(m_need.group(1)) if m_need else None
+        m_have = re.search(r"\b(?:have|only|available)\s*:?\s*(\d+)\b", err_low)
+        rep_have = cls._coerce_nonneg_int(m_have.group(1)) if m_have else None
+        if rep_have is None and "missing required" in err_low:
+            rep_have = 0
+
+        is_jump_fuel = (
+            "jump requires" in err_low
+            or meth_low in (
+                "jumptocyno",
+                "jumptobeacon",
+                "jumptofleetmember",
+                "cynojump",
+                "bridgetosolarsystem",
+                "jumpdrive",
+                "beaconjump",
+            )
+        )
+        if is_jump_fuel:
+            if ship_state.get("can_jump") is not True:
+                return False, None
+            fuel_tid = cls._coerce_positive_int(ship_state.get("jump_fuel_type_id"))
+            if fuel_tid is None:
+                return False, None
+            if rep_tid is not None and rep_tid != fuel_tid:
+                return False, None
+            need_qty = rep_need
+            if need_qty is None:
+                return False, None
+            avail_qty = _avail_for_type(fuel_tid)
+            if rep_have is not None and rep_have != avail_qty:
+                return False, None
+            if avail_qty >= need_qty:
+                return False, None
+            return True, {
+                "key": "InsufficientFuel",
+                "mechanism": "precondition_verified",
+                "precondition": "jump_drive_insufficient_fuel",
+                "verified": True,
+                "fuel_type_id": fuel_tid,
+                "required_units": need_qty,
+                "available_units": avail_qty,
+                "detail": raw_err[:240],
+            }
+
+        mods, is_specific = cls._find_matching_ship_modules(
+            ui_state,
+            module_id=ctx.get("module_id"),
+            target_hint=ctx.get("module_hint") or "",
+        )
+        fuel_mods = [
+            m for m in mods
+            if isinstance(m, dict) and cls._coerce_positive_int(m.get("fuel_type_id")) is not None
+        ]
+        if is_specific:
+            if not mods or len(fuel_mods) != len(mods):
+                return False, None
+        elif not fuel_mods:
+            return False, None
+
+        tids = {cls._coerce_positive_int(m.get("fuel_type_id")) for m in fuel_mods}
+        if len(tids) != 1:
+            return False, None
+        fuel_tid = next(iter(tids))
+        if fuel_tid is None:
+            return False, None
+        if rep_tid is not None and rep_tid != fuel_tid:
+            return False, None
+
+        sk_state = ui_state.get("skills_state") if isinstance(ui_state.get("skills_state"), dict) else {}
+        trained = sk_state.get("trained_skill_levels") if isinstance(sk_state.get("trained_skill_levels"), dict) else {}
+
+        def _effective_mod_fuel_need(m: Dict[str, Any]) -> Optional[int]:
+            base_q = cls._coerce_positive_int(m.get("fuel_quantity"))
+            m_name_low = str(m.get("name") or "").lower()
+            m_grp = cls._coerce_positive_int(m.get("group_id"))
+            if "siege" in m_name_low or m_grp == 515:
+                if "22043" in trained:
+                    lvl = max(0, min(5, cls._coerce_nonneg_int(trained.get("22043")) or 0))
+                    skill_q = max(125, 250 - 25 * lvl)
+                    return min(base_q, skill_q) if base_q is not None else skill_q
+            if "triage" in m_name_low:
+                if "27906" in trained:
+                    lvl = max(0, min(5, cls._coerce_nonneg_int(trained.get("27906")) or 0))
+                    skill_q = max(75, 200 - 25 * lvl)
+                    return min(base_q, skill_q) if base_q is not None else skill_q
+            return base_q
+
+        need_vals = [_effective_mod_fuel_need(m) for m in fuel_mods]
+        if not need_vals or any(n is None for n in need_vals) or len(set(need_vals)) != 1:
+            return False, None
+        need_qty = need_vals[0]
+        if need_qty is None or need_qty <= 0:
+            return False, None
+        if rep_need is not None and rep_need != need_qty:
+            return False, None
+        avail_qty = _avail_for_type(fuel_tid)
+        if rep_have is not None and rep_have != avail_qty:
+            return False, None
+        if avail_qty >= need_qty:
+            return False, None
+        return True, {
+            "key": "InsufficientFuel",
+            "mechanism": "precondition_verified",
+            "precondition": "module_insufficient_fuel",
+            "verified": True,
+            "fuel_type_id": fuel_tid,
+            "required_units": need_qty,
+            "available_units": avail_qty,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_ship_out_of_boarding_range(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `ShipOutOfBoardingRange` ONLY when target ship/bay host distance > 2,500 m or wrong dock."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        char_id = cls._coerce_positive_int(sess.get("charid"))
+        if char_id is None:
+            return False, None
+        cur_dock = cls._coerce_positive_int(sess.get("stationid")) or cls._coerce_positive_int(sess.get("structureid"))
+
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        err_low = str(raw_err or "").lower()
+        bay_mode = bool("bay host" in err_low or meth_low in ("boardstoredship", "launchshipfrombay"))
+
+        host_id = ctx.get("host_id")
+        target_id = host_id if host_id is not None else ctx.get("target_id")
+        if target_id is None and not meth_low:
+            m_tid = re.search(r"\b(?:target\s+ship|bay\s+host)\s+(\d+)\b", str(raw_err or ""), re.IGNORECASE)
+            if m_tid:
+                target_id = cls._coerce_positive_int(m_tid.group(1))
+        if target_id is None:
+            return False, None
+
+        m_rdist = re.search(r"\bis\s+([0-9]+(?:\.[0-9]+)?)\s*m\s+away\b", str(raw_err or ""), re.IGNORECASE)
+        if m_rdist:
+            rep_d = cls._coerce_finite_float(m_rdist.group(1))
+            if rep_d is None or rep_d <= cls._MAX_PERIMETER_DISTANCE_M:
+                return False, None
+
+        if cur_dock is not None:
+            if not bay_mode:
+                return False, None
+            inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
+            imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else None
+            if inv_state.get("station_inventory_complete") is not True or not isinstance(imeta, dict):
+                return False, None
+            if target_id == cur_dock:
+                return False, None
+            h_meta = imeta.get(str(target_id))
+            if isinstance(h_meta, dict) and cls._coerce_positive_int(h_meta.get("location_id")) == cur_dock:
+                return False, None
+            return True, {
+                "key": "ShipOutOfBoardingRange",
+                "mechanism": "precondition_verified",
+                "precondition": "bay_host_not_at_dock",
+                "verified": True,
+                "host_id": target_id,
+                "current_dock_id": cur_dock,
+                "detail": raw_err[:240],
+            }
+
+        if space.get("in_space") is not True:
+            return False, None
+        ego = space.get("ego") if isinstance(space.get("ego"), dict) else {}
+        if ego.get("in_warp") is True or ego.get("mode") == 3:
+            return False, None
+
+        dist_m: Optional[float] = None
+        if bay_mode:
+            for bucket in (space.get("nearby_balls"), space.get("overview_entries")):
+                if not isinstance(bucket, list):
+                    continue
+                for b in bucket:
+                    if isinstance(b, dict) and cls._coerce_positive_int(b.get("item_id")) == target_id:
+                        cd = cls._coerce_finite_float(b.get("center_distance_m"))
+                        if cd is None:
+                            cd = cls._coerce_finite_float(b.get("distance_m"))
+                        if cd is not None and cd >= 0.0:
+                            dist_m = cd
+                            break
+                if dist_m is not None:
+                    break
+        else:
+            res_b = cls._resolve_space_ball_distance_m(ui_state, target_id=target_id)
+            if res_b is not None:
+                dist_m = res_b[1]
+
+        if dist_m is None or dist_m <= cls._MAX_PERIMETER_DISTANCE_M:
+            return False, None
+        return True, {
+            "key": "ShipOutOfBoardingRange",
+            "mechanism": "precondition_verified",
+            "precondition": "bay_host_out_of_range" if bay_mode else "target_ship_out_of_boarding_range",
+            "verified": True,
+            "target_id": target_id,
+            "distance_m": round(dist_m, 1),
+            "max_perimeter_m": cls._MAX_PERIMETER_DISTANCE_M,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_slash_command_list(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `SlashError` `'Commands: [...]'` ONLY for `SlashCmd('/')` matching session role visibility."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        role_val = cls._coerce_nonneg_int(sess.get("role"))
+        if role_val is None:
+            return False, None
+
+        svc_low = str(ctx.get("service") or "").strip().lower()
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        if svc_low and svc_low not in ("slash", "publicqatoolsserver"):
+            return False, None
+        if meth_low and meth_low not in ("slashcmd", "fetchremotecommandlist"):
+            return False, None
+
+        slash_cmd = str(ctx.get("slash_command") or "").strip()
+        if meth_low == "slashcmd" and slash_cmd != "/":
+            return False, None
+        if slash_cmd and slash_cmd != "/":
+            return False, None
+
+        reason_val = ctx["dict_vals"].get("reason")
+        if not isinstance(reason_val, str):
+            return False, None
+        m_list = cls._RE_SLASH_COMMANDS_LIST.match(reason_val.strip())
+        if not m_list:
+            return False, None
+        raw_inner = m_list.group(1).strip()
+        if raw_inner:
+            try:
+                parsed_cmds = ast.literal_eval(f"[{raw_inner}]")
+            except (ValueError, SyntaxError):
+                return False, None
+            if not isinstance(parsed_cmds, list) or not all(isinstance(x, str) for x in parsed_cmds):
+                return False, None
+        else:
+            parsed_cmds = []
+
+        is_priv = bool(role_val & cls._ROLE_ANY_REMOTE_SLASH)
+        if not is_priv:
+            if svc_low == "publicqatoolsserver":
+                return False, None
+            if parsed_cmds:
+                return False, None
+
+        return True, {
+            "key": "SlashCommandList",
+            "mechanism": "precondition_verified",
+            "precondition": "slash_command_list_query",
+            "verified": True,
+            "privileged_session": is_priv,
+            "command_count": len(parsed_cmds),
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_unknown_slash_command(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `UnknownSlashCommand` ONLY when invoked command is confirmed absent from loaded registry."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        if cls._coerce_positive_int(sess.get("charid")) is None:
+            return False, None
+        role_val = cls._coerce_nonneg_int(sess.get("role"))
+        if role_val is not None and (role_val & cls._ROLE_ANY_REMOTE_SLASH) == 0:
+            return False, None
+
+        svc_low = str(ctx.get("service") or "").strip().lower()
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        if svc_low and svc_low not in ("slash", "publicqatoolsserver", "slash_gm"):
+            return False, None
+        if meth_low and meth_low not in ("slashcmd", "run_gm_slash"):
+            return False, None
+
+        slash_cmd = str(ctx.get("slash_command") or "").strip()
+        if not slash_cmd or not slash_cmd.startswith("/") or slash_cmd == "/":
+            return False, None
+        raw_head = slash_cmd[1:].split(None, 1)[0].strip()
+        if not raw_head:
+            return False, None
+        head_low = raw_head.lower()
+
+        reason_val = ctx["dict_vals"].get("reason")
+        if str(ctx.get("raw_ue_key") or "").lower() == "slasherror" and not isinstance(reason_val, str):
+            return False, None
+        reason_text = str(reason_val or raw_err or "")
+        m_quoted = re.search(r"'/([A-Za-z0-9_]+)(?:\s[^']*)?'", reason_text)
+        if m_quoted and m_quoted.group(1).lower() != head_low:
+            return False, None
+
+        s_state = ui_state.get("slash_state") if isinstance(ui_state.get("slash_state"), dict) else {}
+        if s_state.get("commands_loaded") is not True or not isinstance(s_state.get("remote_commands"), list):
+            return False, None
+        known_cmds = {
+            str(c).strip().lstrip("/").lower()
+            for c in s_state["remote_commands"]
+            if str(c).strip()
+        }
+        if not known_cmds:
+            return False, None
+        is_exact_known = head_low in known_cmds and (
+            raw_head == head_low or head_low in cls._SLASH_CASE_INSENSITIVE_CMDS
+        )
+        if is_exact_known:
+            return False, None
+
+        return True, {
+            "key": "UnknownSlashCommand",
+            "mechanism": "precondition_verified",
+            "precondition": "unregistered_slash_command",
+            "verified": True,
+            "slash_command_head": raw_head,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _classify_slash_args_invalidity(cls, cmd_head_low: str, tokens: List[str], reason_text: str) -> Optional[bool]:
+        """Return `True` if args violate command grammar, `False` if valid syntax, `None` if unknown."""
+        def _is_pos_int(tok: str) -> bool:
+            v = cls._coerce_positive_int(tok)
+            return v is not None and str(v) == tok.lstrip("+")
+
+        def _is_nonneg_int(tok: str) -> bool:
+            v = cls._coerce_nonneg_int(tok)
+            return v is not None and str(v) == tok.lstrip("+")
+
+        def _is_target_char(tok: str) -> bool:
+            return tok.lower() in ("me", "self") or _is_pos_int(tok)
+
+        def _is_pos_num(tok: str) -> bool:
+            fv = cls._coerce_finite_float(tok)
+            return fv is not None and fv > 0.0
+
+        if cmd_head_low == "giveisk":
+            if len(tokens) == 1:
+                return not _is_pos_int(tokens[0])
+            if len(tokens) == 2:
+                return not (_is_target_char(tokens[0]) and _is_pos_int(tokens[1]))
+            return True
+        if cmd_head_low in ("giveskill", "setskill"):
+            if len(tokens) == 2:
+                s_ok = _is_pos_int(tokens[0])
+                l_v = cls._coerce_nonneg_int(tokens[1])
+                return not (s_ok and l_v is not None and 0 <= l_v <= 5)
+            if len(tokens) == 3:
+                t_ok = _is_target_char(tokens[0])
+                s_ok = _is_pos_int(tokens[1])
+                l_v = cls._coerce_nonneg_int(tokens[2])
+                return not (t_ok and s_ok and l_v is not None and 0 <= l_v <= 5)
+            return True
+        if cmd_head_low in ("giveitem", "createitem", "load"):
+            if len(tokens) == 1:
+                return not _is_pos_int(tokens[0])
+            if len(tokens) == 2:
+                if _is_target_char(tokens[0]) and _is_pos_int(tokens[1]):
+                    return False
+                if _is_pos_int(tokens[0]) and _is_pos_int(tokens[1]):
+                    return False
+                return True
+            if len(tokens) == 3:
+                return not (_is_target_char(tokens[0]) and _is_pos_int(tokens[1]) and _is_pos_int(tokens[2]))
+            return True
+        if cmd_head_low in ("tr", "moveme", "teleport", "translocate"):
+            if not tokens or len(tokens) > 3:
+                return True
+            idx = 0
+            if len(tokens) >= 2 and (tokens[0].lower() in ("me", "self") or (_is_pos_int(tokens[0]) and _is_pos_int(tokens[1]))):
+                idx = 1
+            if idx >= len(tokens) or not _is_pos_int(tokens[idx]):
+                return True
+            rem = tokens[idx + 1 :]
+            return bool(rem and not (len(rem) == 1 and rem[0].lower() == "noblock"))
+        if cmd_head_low in ("advancetime", "fastforward", "ff"):
+            return not (len(tokens) == 1 and _is_pos_num(tokens[0]))
+        if cmd_head_low == "spawn":
+            if len(tokens) == 1:
+                return not _is_pos_int(tokens[0])
+            if len(tokens) == 2:
+                return not ((_is_target_char(tokens[0]) or _is_pos_int(tokens[0])) and _is_pos_int(tokens[1]))
+            if len(tokens) == 3:
+                return not (_is_target_char(tokens[0]) and _is_pos_int(tokens[1]) and _is_pos_int(tokens[2]))
+            return True
+        if cmd_head_low in ("kill", "despawn", "unspawn"):
+            return not (len(tokens) == 1 and _is_pos_int(tokens[0]))
+        if cmd_head_low == "heal":
+            if not tokens:
+                return False
+            return not (len(tokens) == 1 and (_is_pos_int(tokens[0]) or tokens[0].lower() in ("me", "self")))
+        if cmd_head_low == "getattr":
+            if len(tokens) != 2:
+                return True
+            return not _is_target_char(tokens[0])
+        if cmd_head_low == "setattr":
+            if len(tokens) != 3:
+                return True
+            return not (_is_target_char(tokens[0]) and cls._coerce_finite_float(tokens[2]) is not None)
+        if not tokens and ("usage:" in reason_text.lower() or "requires" in reason_text.lower()):
+            return True
+        if tokens and (not _is_nonneg_int(tokens[0])) and "must be a positive integer" in reason_text.lower():
+            return True
+        return None
+
+    @classmethod
+    def _verify_invalid_slash_argument(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `InvalidSlashArgument` ONLY when invoked slash command syntax actually violates usage rules."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        if cls._coerce_positive_int(sess.get("charid")) is None:
+            return False, None
+        role_val = cls._coerce_nonneg_int(sess.get("role"))
+        if role_val is not None and (role_val & cls._ROLE_ANY_REMOTE_SLASH) == 0:
+            return False, None
+
+        svc_low = str(ctx.get("service") or "").strip().lower()
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        if svc_low and svc_low not in ("slash", "publicqatoolsserver", "slash_gm"):
+            return False, None
+        if meth_low and meth_low not in ("slashcmd", "run_gm_slash"):
+            return False, None
+
+        slash_cmd = str(ctx.get("slash_command") or "").strip()
+        if not slash_cmd or not slash_cmd.startswith("/") or slash_cmd == "/":
+            return False, None
+        parts = slash_cmd[1:].split()
+        if not parts:
+            return False, None
+        cmd_head_low = parts[0].strip().lower()
+        arg_tokens = parts[1:]
+
+        reason_val = ctx["dict_vals"].get("reason")
+        if str(ctx.get("raw_ue_key") or "").lower() == "slasherror" and not isinstance(reason_val, str):
+            return False, None
+        reason_text = str(reason_val or raw_err or "")
+
+        invalidity = cls._classify_slash_args_invalidity(cmd_head_low, arg_tokens, reason_text)
+        if invalidity is not True:
+            return False, None
+
+        return True, {
+            "key": "InvalidSlashArgument",
+            "mechanism": "precondition_verified",
+            "precondition": "invalid_slash_argument_syntax",
+            "verified": True,
+            "slash_command_head": cmd_head_low,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_window_blocked_from_opening(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt client-only `WindowBlockedFromOpening` ONLY under `Window.Open` frame + confirmed UI block state."""
+        svc_low = str(ctx.get("service") or "").strip().lower()
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        if svc_low or meth_low:
+            return False, None
+
+        raw_trace_low = str(ctx.get("raw_trace_low") or "")
+        if raw_trace_low and not cls._WINDOW_OPEN_FRAME_RE.search(raw_trace_low):
+            return False, None
+
+        if not isinstance(ui_state, dict):
+            return False, None
+
+        ui_sub = ui_state.get("ui") if isinstance(ui_state.get("ui"), dict) else {}
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        timers = ui_state.get("timers_state") if isinstance(ui_state.get("timers_state"), dict) else {}
+
+        raw_wname = ctx["dict_vals"].get("window_name")
+        if not raw_wname and isinstance(ctx.get("action"), dict) and not meth_low:
+            raw_wname = ctx["action"].get("target") or ctx["action"].get("window_name")
+        win_low = str(raw_wname or "").strip().lower()
+
+        raw_blocked = ui_sub.get("blocked_window_names")
+        if raw_blocked is None:
+            raw_blocked = ui_state.get("blocked_window_names")
+        blocked_set = {
+            str(x).strip().lower()
+            for x in (raw_blocked if isinstance(raw_blocked, list) else [])
+            if str(x).strip()
+        }
+        cur_view = str(ui_state.get("current_view") or ui_state.get("active_view") or "").strip().lower()
+        modals_list = (
+            ui_state.get("modals")
+            if isinstance(ui_state.get("modals"), list)
+            else (ui_sub.get("modals") if isinstance(ui_sub.get("modals"), list) else [])
+        )
+
+        precond: Optional[str] = None
+        if ui_sub.get("window_open_blocked") is True or ui_state.get("window_open_blocked") is True:
+            precond = "window_open_explicitly_blocked"
+        elif blocked_set and ((not win_low) or (win_low in blocked_set)):
+            precond = "window_in_blocked_registry"
+        elif ui_state.get("is_loading") is True:
+            precond = "client_loading_blocks_window"
+        elif cur_view and cur_view in cls._UI_BLOCKING_VIEWS:
+            precond = "view_blocks_window_opening"
+        elif modals_list:
+            precond = "modal_blocks_window_opening"
+        elif bool(sess.get("mutating")) or timers.get("session_change_timer_active") is True:
+            precond = "session_change_blocks_window"
+        elif isinstance(sess, dict) and sess and cls._coerce_positive_int(sess.get("charid")) is None:
+            precond = "no_character_session_blocks_window"
+        elif (
+            win_low in cls._SHIP_REQUIRED_WINDOW_NAMES
+            and cls._coerce_positive_int(sess.get("charid")) is not None
+            and cls._coerce_positive_int(sess.get("shipid")) is None
+        ):
+            precond = "missing_active_ship_blocks_window"
+
+        if precond is None:
+            return False, None
+
+        return True, {
+            "key": "WindowBlockedFromOpening",
+            "mechanism": "precondition_verified",
+            "precondition": precond,
+            "verified": True,
+            "window_name": str(raw_wname) if raw_wname else None,
+            "detail": raw_err[:240],
+        }
+
     @classmethod
     def _verify_state_checked_user_error(
         cls,
@@ -13669,6 +14905,16 @@ class PlaytesterBugOracle:
             "StructureServiceUnavailable": cls._verify_structure_service_unavailable,
             "QuantumCoreRequired": cls._verify_quantum_core_required,
             "KeepstarPerSystemLimit": cls._verify_keepstar_per_system_limit,
+            "CourierNotAtDestinationStation": cls._verify_courier_not_at_destination_station,
+            "IndustrySlotsFull": cls._verify_industry_slots_full,
+            "AgentNotCoLocated": cls._verify_agent_not_colocated,
+            "InsufficientFuel": cls._verify_insufficient_fuel,
+            "ShipOutOfBoardingRange": cls._verify_ship_out_of_boarding_range,
+            "ItemCannotBeContracted": cls._verify_item_cannot_be_contracted,
+            "SlashCommandList": cls._verify_slash_command_list,
+            "UnknownSlashCommand": cls._verify_unknown_slash_command,
+            "InvalidSlashArgument": cls._verify_invalid_slash_argument,
+            "WindowBlockedFromOpening": cls._verify_window_blocked_from_opening,
         }
         fn = verifiers.get(canonical_key)
         if fn is None:
