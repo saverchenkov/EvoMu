@@ -1959,6 +1959,37 @@ async fn seasonal_expired_and_out_of_window_npc_kills_prune_without_rewards_or_c
     let h2 = ctx.systems.get_or_spawn(sys_2);
 
     // Advance +90,000s (>86,400s anomaly lifetime, still inside 7-day season).
+    let boss_ent = crate::services::combat_crimewatch::get_extended_npc(
+        &ctx,
+        sys_1,
+        site_1.boss_npc_ball_id,
+    )
+    .expect("seeded seasonal boss entity");
+    crate::services::combat_crimewatch::mutate_extended_npc(
+        &ctx,
+        sys_1,
+        site_1.boss_npc_ball_id,
+        |ent| {
+            ent.threat_table.insert(pilot, 100.0);
+        },
+    );
+    let standing_spec = crate::services::agents_missions::agents_standings_arcs::resolve_npc_kill_standing_loss_spec(
+        &ctx.sde,
+        boss_ent.type_id,
+        Some(boss_ent.faction_id),
+        None,
+        sys_1,
+    );
+    let standing_before = standing_spec.and_then(|(fid, _)| {
+        ctx.db
+            .with_snapshot(|snap| snap.characters[&pilot].standings.get(&fid).copied())
+    });
+    let wreck_count_before = ctx.db.with_snapshot(|snap| {
+        snap.items
+            .values()
+            .filter(|i| i.owner_id == pilot && i.location_id == i64::from(sys_1))
+            .count()
+    });
     ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(base_unix + 90_000)));
     let exp_ch = on_special_site_npc_destroyed_core(
         &ctx.systems,
@@ -2009,14 +2040,65 @@ async fn seasonal_expired_and_out_of_window_npc_kills_prune_without_rewards_or_c
             .bounty_credited_balls
             .contains(&site_1.boss_npc_ball_id));
     });
+    // Expired sibling escorts are pruned post-commit, while `boss_npc_ball_id` remains
+    // for `router/context.rs:761` (`handle_npc_destroyed_in_space_with_ctx`).
+    for &eid in &site_1.escort_ball_ids {
+        assert!(!crate::services::combat_crimewatch::has_extended_npc(&ctx, sys_1, eid));
+    }
+    assert!(crate::services::combat_crimewatch::has_extended_npc(
+        &ctx,
+        sys_1,
+        site_1.boss_npc_ball_id
+    ));
+    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+        assert!(!rt.destroyed_npc_cache.contains_key(&site_1.boss_npc_ball_id));
+    });
+
+    crate::services::combat_npc_encounters::handle_npc_destroyed_in_space_with_ctx(
+        &ctx,
+        sys_1,
+        site_1.boss_npc_ball_id,
+        Some(pilot),
+    )
+    .await;
     assert!(!crate::services::combat_crimewatch::has_extended_npc(
         &ctx,
         sys_1,
         site_1.boss_npc_ball_id
     ));
-    for &eid in &site_1.escort_ball_ids {
-        assert!(!crate::services::combat_crimewatch::has_extended_npc(&ctx, sys_1, eid));
+    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+        assert!(
+            rt.destroyed_npc_cache.contains_key(&site_1.boss_npc_ball_id),
+            "handle_npc_destroyed_in_space_with_ctx must preserve destroyed_npc_cache entry after expired seasonal cleanup"
+        );
+    });
+    if let Some((loss_fid, _)) = standing_spec {
+        let standing_after = ctx.db.with_snapshot(|snap| {
+            snap.characters[&pilot]
+                .standings
+                .get(&loss_fid)
+                .copied()
+                .unwrap_or(0.0)
+        });
+        assert!(
+            standing_after < standing_before.unwrap_or(0.0),
+            "expired seasonal kill must still apply faction standing loss"
+        );
     }
+    crate::services::combat_npc_encounters::finalize_cycle_destroyed_npcs(&ctx, sys_1).await;
+    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+        assert!(!rt.destroyed_npc_cache.contains_key(&site_1.boss_npc_ball_id));
+    });
+    let wreck_count_after = ctx.db.with_snapshot(|snap| {
+        snap.items
+            .values()
+            .filter(|i| i.owner_id == pilot && i.location_id == i64::from(sys_1))
+            .count()
+    });
+    assert!(
+        wreck_count_after > wreck_count_before,
+        "expired seasonal kill must still produce wreck/loot via destroyed_npc_cache"
+    );
     assert!(crate::services::combat_crimewatch::has_extended_npc(
         &ctx,
         sys_2,

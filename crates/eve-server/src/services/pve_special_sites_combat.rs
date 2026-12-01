@@ -1249,12 +1249,18 @@ pub async fn on_special_site_npc_destroyed_core(
 
     match seasonal_tx {
         Ok(Some(SeasonalKillOutcome::ExpiredCleanup { balls_to_remove })) => {
-            if !balls_to_remove.is_empty() {
+            // Preserve `npc_ball_id` in `npc_entities` so the subsequent
+            // `combat_npc_encounters::handle_npc_destroyed_in_space_with_ctx` hook
+            // (`router/context.rs:761`) still finds `npc` for `destroyed_npc_cache`,
+            // faction standing loss, and Drifter/Sleeper loot, while purging expired siblings.
+            let to_remove: Vec<i64> = balls_to_remove
+                .iter()
+                .copied()
+                .filter(|&bid| bid != npc_ball_id)
+                .collect();
+            if !to_remove.is_empty() {
                 npc_runtime_store::mutate(&_systems.npc_runtime_lock(), |rt| {
-                    let _ = rt.remove_npc_entities_in_system(
-                        solar_system_id,
-                        balls_to_remove.iter().copied(),
-                    );
+                    let _ = rt.remove_npc_entities_in_system(solar_system_id, to_remove);
                 });
             }
             if let Some(sys_handle) = _systems.get_handle(solar_system_id) {
