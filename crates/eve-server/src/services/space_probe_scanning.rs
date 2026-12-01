@@ -12,6 +12,7 @@ use eve_db::types::{CosmicAnomalyRecord, CosmicSignatureRecord, InventoryFlag};
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
+use eve_sde::classification::{classify_slot_flag, SlotKind};
 use eve_sde::SolarSystemId;
 use glam::DVec3;
 use std::collections::{HashMap, HashSet};
@@ -631,7 +632,7 @@ pub async fn activate_scan_probe_launcher(
         ctx.invalidate_ship_fitting(ship_id);
         return Err(probe_system_unavailable_err(err));
     }
-    if matches!(pre_charge_item.flag as u16, 11..=34 | 125..=132) {
+    if crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(pre_charge_item.flag) {
         crate::services::inventory_fitting::fitting_module_cycles::emit_charge_sublocation_quantity_change(
             ctx,
             char_id,
@@ -1873,7 +1874,7 @@ async fn handle_request_scans(
             .values()
             .filter(|i| {
                 i.location_id == ship_id_for_scan
-                    && matches!(i.flag as u16, 11..=34 | 92..=94 | 125..=132)
+                    && crate::domain::fitting::is_ship_fitting_slot_flag(i.flag)
                     && snap.module_online_states.get(&i.item_id).copied().unwrap_or(true)
             })
             .filter_map(|i| {
@@ -2302,7 +2303,7 @@ async fn handle_request_scans(
         let base_ms = 10_000.0_f64;
         let ship_id = caller_ship_id.unwrap_or(0);
         let mod_mult: f64 = s.items.values().filter(|i| {
-            i.location_id == ship_id && matches!(i.flag as u16, 11..=34 | 92..=94 | 125..=132) && s.module_online_states.get(&i.item_id).copied().unwrap_or(true)
+            i.location_id == ship_id && crate::domain::fitting::is_ship_fitting_slot_flag(i.flag) && s.module_online_states.get(&i.item_id).copied().unwrap_or(true)
         }).filter_map(|i| ctx.sde.types.get(&i.type_id)?.default_attributes.get(&1906).copied()).fold(1.0, |acc, pct| acc * (1.0 + pct / 100.0).clamp(0.5, 1.5));
         (base_ms * (1.0 - 0.05 * a_lvl) * (1.0 - 0.10 * acq_lvl) * mod_mult).round().clamp(1_500.0, 20_000.0) as i64
     });
@@ -2529,7 +2530,7 @@ async fn handle_recover_probes(
                     .items
                     .get(&launcher_id)
                     .cloned()
-                    .filter(|i| i.location_id == ship_id && matches!(i.flag as u16, 27..=34))
+                    .filter(|i| i.location_id == ship_id && classify_slot_flag(i.flag as u16) == SlotKind::High)
                 {
                     let cur_clip: i32 = snap.items.values()
                         .filter(|i| i.owner_id == char_id && i.location_id == ship_id && i.flag == li.flag && i.item_id != launcher_id)
@@ -2572,7 +2573,7 @@ async fn handle_recover_probes(
         }
     }
     for (pre_opt, post) in &item_diffs {
-        if matches!(post.flag as u16, 11..=34 | 125..=132)
+        if crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(post.flag)
             && post.quantity > 0
             && ctx.sde.types.get(&post.type_id).is_some_and(|t| t.category_id == 8)
         {

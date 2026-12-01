@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use eve_sde::classification::{classify_slot_flag, SlotKind};
 
 /// Builds the canonical V24 `(flag, targetList)` 2-tuple reply for `dogmaIM.AddTarget`:
 /// `(0, locked_ids)` when `target_id` is already locked, or `(1, [])` while an async lock is in flight.
@@ -139,7 +140,10 @@ fn is_gm_session(session: &SessionState) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn is_structure_combat_gunnery_flag(flag: InventoryFlag, flag_u16: u16) -> bool {
-    matches!(flag_u16, 11..=34 | 158..=163)
+    eve_dogma::is_toggleable_module_slot_flag(flag_u16)
+        || (classify_slot_flag(flag_u16) == SlotKind::Special
+            && flag_u16 != InventoryFlag::StructureDeedBay as u16)
+        || flag_u16 == InventoryFlag::FighterBay as u16
         || matches!(flag, InventoryFlag::SpecializedAmmoHold)
 }
 
@@ -301,12 +305,20 @@ fn authorize_corp_flag_access(
         .get(&root_loc)
         .filter(|st| st.owner_corp_id == caller_corp)
     {
-        let is_structure_equipment_flag =
-            matches!(flag_num, 11..=34 | 92..=94 | 158..=171 | 180)
-                || matches!(
-                    root_flag,
-                    InventoryFlag::SpecializedAmmoHold | InventoryFlag::QuantumCoreRoom
-                );
+        let is_structure_equipment_flag = matches!(
+            classify_slot_flag(root_flag_u16),
+            SlotKind::Low
+                | SlotKind::Med
+                | SlotKind::High
+                | SlotKind::Rig
+                | SlotKind::Service
+                | SlotKind::Special
+        ) || matches!(
+            root_flag,
+            InventoryFlag::FighterBay
+                | InventoryFlag::SpecializedAmmoHold
+                | InventoryFlag::QuantumCoreRoom
+        );
         if is_structure_equipment_flag {
             let equip_roles = eve_db::corp_roles::ROLE_STATION_MANAGER
                 | eve_db::corp_roles::ROLE_EQUIPMENT_CONFIG;
@@ -525,8 +537,8 @@ fn validate_linkable_weapon_pair(
         .unwrap_or(true);
     if first_it.location_id != ship_id
         || second_it.location_id != ship_id
-        || !matches!(first_it.flag as u16, 27..=34)
-        || !matches!(second_it.flag as u16, 27..=34)
+        || classify_slot_flag(first_it.flag as u16) != SlotKind::High
+        || classify_slot_flag(second_it.flag as u16) != SlotKind::High
         || first_it.type_id != second_it.type_id
         || !first_linkable
         || !second_linkable
@@ -980,7 +992,7 @@ fn handle_item_get_info(
                         &mut merged_attrs,
                     );
                 }
-            } else if matches!(item.flag as u16, 11..=34 | 92..=94 | 125..=132) {
+            } else if crate::domain::fitting::is_ship_fitting_slot_flag(item.flag) {
                 if let Ok(fit) = ctx.fit(item.owner_id, item.location_id) {
                     if item_cat == 8 {
                         let slot_flag = item.flag as u16;
@@ -1605,7 +1617,8 @@ pub(crate) async fn handle_dogma_im(
                 if let Some(item) = snap.items.get(&item_id) {
                     let loc = item.location_id;
                     let flag_u16 = item.flag as u16;
-                    let is_struct_slot = matches!(flag_u16, 11..=34 | 92..=94 | 164..=171);
+                    let slot_kind = classify_slot_flag(flag_u16);
+                    let is_struct_slot = crate::domain::fitting::is_structure_fitting_slot_flag(item.flag);
                     let struct_opt = snap.structures.get(&loc);
                     if let Some(st) = struct_opt.filter(|st| is_struct_slot && item.owner_id == st.owner_corp_id) {
                         let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
@@ -1619,8 +1632,8 @@ pub(crate) async fn handle_dogma_im(
                         return Err(BridgeRpcError { code: "ItemNotOwnedByCharacter".into(), message: "Cannot destroy an item not owned by character".into(), client_error: None });
                     } else if Some(item_id) == session.ship_id
                         || snap.characters.get(&char_id).is_some_and(|c| c.active_ship_id == item_id)
-                        || (undocked && (Some(loc) != session.ship_id || !matches!(flag_u16, 11..=34 | 92..=94 | 125..=132 | 164..=171)))
-                        || (!undocked && flag_u16 != 4 && !matches!(flag_u16, 11..=34 | 92..=94 | 125..=132 | 164..=171))
+                        || (undocked && (Some(loc) != session.ship_id || !slot_kind.is_rack_slot()))
+                        || (!undocked && flag_u16 != 4 && !slot_kind.is_rack_slot())
                     {
                         return Err(BridgeRpcError { code: "ItemNotFittedToActiveShip".into(), message: "DestroyFitting requires a fitted item".into(), client_error: None });
                     }
@@ -1628,9 +1641,9 @@ pub(crate) async fn handle_dogma_im(
                     if snap.module_active_states.contains(&item_id) {
                         return Err(BridgeRpcError { code: "ModuleIsActive".into(), message: format!("Module {item_id} cannot be destroyed while active"), client_error: None });
                     }
-                    if (125..=132).contains(&flag_u16) {
+                    if slot_kind == SlotKind::Subsystem {
                         let has_fitted_modules = snap.items.values().any(|other| {
-                            other.location_id == loc && other.item_id != item_id && (11..=34).contains(&(other.flag as u16)) && ctx.sde.types.get(&other.type_id).is_none_or(|t| t.category_id != 8)
+                            other.location_id == loc && other.item_id != item_id && eve_dogma::is_toggleable_module_slot_flag(other.flag as u16) && ctx.sde.types.get(&other.type_id).is_none_or(|t| t.category_id != 8)
                         });
                         if has_fitted_modules {
                             return Err(BridgeRpcError { code: "SubsystemHasFittedModules".into(), message: "Cannot destroy a T3 Strategic Cruiser subsystem while modules are fitted".into(), client_error: None });
@@ -1638,7 +1651,7 @@ pub(crate) async fn handle_dogma_im(
                     }
                     let old_flag = item.flag;
                     let found = (loc, old_flag as i64, item.type_id as i64, item.quantity as i64);
-                    if (11..=34).contains(&flag_u16)
+                    if eve_dogma::is_toggleable_module_slot_flag(flag_u16)
                         && ctx.sde.types.get(&item.type_id).is_none_or(|t| t.category_id != 8)
                     {
                         let charge_ids: Vec<i64> = snap
