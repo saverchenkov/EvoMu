@@ -4984,6 +4984,7 @@ async fn test_p1_track_d_regressions_issues_12_55_56_57() {
 
     let mut one_probe_kw = HashMap::new();
     one_probe_kw.insert("probeCount".into(), PyRep::Integer(1));
+    one_probe_kw.insert("rangeStep".into(), PyRep::Integer(1));
     let launch_a0 = crate::common::borrow_wire_harness(&ctx1, &mut sess_a)
         .call_ok("dogmaIM", None, "Activate", &[PyRep::Integer(750_000_301), PyRep::String("launchProbes".into())], &one_probe_kw)
         .await;
@@ -5010,8 +5011,10 @@ async fn test_p1_track_d_regressions_issues_12_55_56_57() {
         .call_ok("scanMgr", Some(scan_bid_a), "RecoverProbes", &[], &kw)
         .await;
     assert!(matches!(rec_a, PyRep::List(_)));
+    let mut pinpoint_kw = HashMap::new();
+    pinpoint_kw.insert("rangeStep".into(), PyRep::Integer(1));
     let launch_a1 = crate::common::borrow_wire_harness(&ctx1, &mut sess_a)
-        .call_ok("dogmaIM", None, "Activate", &[PyRep::Integer(750_000_301), PyRep::String("launchProbes".into())], &kw)
+        .call_ok("dogmaIM", None, "Activate", &[PyRep::Integer(750_000_301), PyRep::String("launchProbes".into())], &pinpoint_kw)
         .await;
     assert_eq!(launch_a1.dict_get("launchedCount").and_then(PyRep::as_i64), Some(8));
     let PyRep::List(req_a1) = crate::common::borrow_wire_harness(&ctx1, &mut sess_a)
@@ -5135,7 +5138,7 @@ async fn test_p1_track_d_regressions_issues_12_55_56_57() {
     assert_eq!(row_b1.get(3), Some(&PyRep::Real(0.0)));
 
     let launch_b1 = crate::common::borrow_wire_harness(&ctx1, &mut sess_b)
-        .call_ok("dogmaIM", None, "Activate", &[PyRep::Integer(750_000_401), PyRep::String("launchProbes".into())], &kw)
+        .call_ok("dogmaIM", None, "Activate", &[PyRep::Integer(750_000_401), PyRep::String("launchProbes".into())], &pinpoint_kw)
         .await;
     assert_eq!(launch_b1.dict_get("launchedCount").and_then(PyRep::as_i64), Some(1));
     let PyRep::List(req_b1) = crate::common::borrow_wire_harness(&ctx1, &mut sess_b)
