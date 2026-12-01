@@ -73,10 +73,9 @@ fn paperdoll_data_keyval(
         });
     let mut worn_apparel: Vec<u32> = snap
         .items
-        .values()
+        .items_owned_by(target_cid)
         .filter(|i| {
-            i.owner_id == target_cid
-                && matches!(i.flag, InventoryFlag::Wardrobe | InventoryFlag::Pilot)
+            matches!(i.flag, InventoryFlag::Wardrobe | InventoryFlag::Pilot)
                 && ctx
                     .sde
                     .types
@@ -1106,10 +1105,9 @@ pub fn handle_clones_and_sheet(
                         });
                     let mut worn: Vec<u32> = snap
                         .items
-                        .values()
+                        .items_owned_by(char_id)
                         .filter(|i| {
-                            i.owner_id == char_id
-                                && matches!(i.flag, InventoryFlag::Wardrobe | InventoryFlag::Pilot)
+                            matches!(i.flag, InventoryFlag::Wardrobe | InventoryFlag::Pilot)
                                 && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 30)
                         })
                         .map(|i| i.type_id)
@@ -1335,10 +1333,9 @@ pub fn handle_clones_and_sheet(
                         }
                         let mut candidates: Vec<(i64, bool, bool)> = snap
                             .items
-                            .values()
+                            .items_owned_by(char_id)
                             .filter(|i| {
-                                i.owner_id == char_id
-                                    && i.quantity > 0
+                                i.quantity > 0
                                     && !equipped_item_ids.contains(&i.item_id)
                                     && !consumed_source_ids.contains(&i.item_id)
                                     && (i.item_id == id_or_tid || i64::from(i.type_id) == id_or_tid)
@@ -1391,7 +1388,12 @@ pub fn handle_clones_and_sheet(
                                 it.quantity -= 1;
                                 it.version += 1;
                             }
-                            let max_existing = snap.items.keys().copied().max().unwrap_or(0);
+                            let max_existing = snap
+                                .items
+                                .range(..)
+                                .next_back()
+                                .map(|(&id, _)| id)
+                                .unwrap_or(0);
                             let split_id = snap
                                 .next_entity_id
                                 .max(1_000_000_000)
@@ -1422,10 +1424,9 @@ pub fn handle_clones_and_sheet(
                     }
                     let unequip_ids: Vec<i64> = snap
                         .items
-                        .values()
+                        .items_owned_by(char_id)
                         .filter(|it| {
-                            it.owner_id == char_id
-                                && !equipped_item_ids.contains(&it.item_id)
+                            !equipped_item_ids.contains(&it.item_id)
                                 && matches!(it.flag, InventoryFlag::Wardrobe | InventoryFlag::Pilot)
                                 && ctx.sde.types.get(&it.type_id).is_some_and(|t| t.category_id == 30)
                         })
@@ -1441,10 +1442,9 @@ pub fn handle_clones_and_sheet(
                 } else {
                     worn_types = snap
                         .items
-                        .values()
+                        .items_owned_by(char_id)
                         .filter(|i| {
-                            i.owner_id == char_id
-                                && matches!(i.flag, InventoryFlag::Wardrobe | InventoryFlag::Pilot)
+                            matches!(i.flag, InventoryFlag::Wardrobe | InventoryFlag::Pilot)
                                 && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 30)
                         })
                         .map(|i| i.type_id)
@@ -1690,8 +1690,8 @@ pub(crate) fn handle_list_stations(
 
         let mut counts_by_station: std::collections::BTreeMap<i64, (i64, i64, i64)> =
             std::collections::BTreeMap::new();
-        for item in snap.items.values() {
-            if item.owner_id != owner_id || item.quantity <= 0 || item.type_id == 27 {
+        for item in snap.items.items_owned_by(owner_id) {
+            if item.quantity <= 0 || item.type_id == 27 {
                 continue;
             }
             if eve_db::WorldStateSnapshot::is_fitted_slot_flag(item.flag)

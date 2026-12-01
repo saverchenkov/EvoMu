@@ -105,9 +105,9 @@ pub async fn is_near_in_space_fitting_service(ctx: &ServerContext, sys_id: u32, 
 
     let providers: Vec<(i64, bool)> = ctx.db.with_snapshot(|snap| {
         snap.items
-            .values()
+            .items_in_location(sys_id as i64)
             .filter_map(|i| {
-                if i.item_id == ship_id || i.location_id != sys_id as i64 {
+                if i.item_id == ship_id {
                     return None;
                 }
                 let t = ctx.sde.types.get(&i.type_id)?;
@@ -792,8 +792,8 @@ pub(crate) fn validate_ship_bay_item_rules_in_snap(
         });
     }
     // Reject storing ship if it contains non-charge cargo (`category_id != 8` in cargo/holds)
-    let has_non_charge_cargo = snap.items.values().any(|child| {
-        if child.location_id != item_id || child.quantity <= 0 {
+    let has_non_charge_cargo = snap.items.items_in_location(item_id).any(|child| {
+        if child.quantity <= 0 {
             return false;
         }
         let cf = child.flag as u16;
@@ -842,11 +842,10 @@ pub(crate) fn validate_ship_bay_batch_capacity_in_snap(
         }
         let used_sma: f64 = snap
             .items
-            .values()
+            .items_in_location(new_loc)
             // Stored hulls carry `invFlagShipHangar` (90) or `SpecializedShipHold` (138, set by `ship.StoreVessel`).
             .filter(|i| {
-                i.location_id == new_loc
-                    && matches!(i.flag as u16, 90 | 138)
+                matches!(i.flag as u16, 90 | 138)
                     && !excluded_item_ids.contains(&i.item_id)
             })
             .map(|i| effective_item_unit_volume(&ctx.sde, i) * (i.quantity.max(1) as f64))
@@ -873,12 +872,8 @@ pub(crate) fn validate_ship_bay_batch_capacity_in_snap(
         }
         let used_fh: f64 = snap
             .items
-            .values()
-            .filter(|i| {
-                i.location_id == new_loc
-                    && (i.flag as u16) == 155
-                    && !excluded_item_ids.contains(&i.item_id)
-            })
+            .items_in_location_with_flag(new_loc, InventoryFlag::FleetHangar)
+            .filter(|i| !excluded_item_ids.contains(&i.item_id))
             .map(|i| effective_item_unit_volume(&ctx.sde, i) * (i.quantity.max(1) as f64))
             .sum();
         if used_fh + batch_total_vol > fh_cap + 1e-4 {
@@ -1117,8 +1112,8 @@ pub(crate) fn validate_container_capacity_in_snap(
     }
     let used: f64 = snap
         .items
-        .values()
-        .filter(|i| i.location_id == new_loc && !excluded_ids.contains(&i.item_id))
+        .items_in_location(new_loc)
+        .filter(|i| !excluded_ids.contains(&i.item_id))
         .map(|i| effective_item_unit_volume(sde, i) * (i.quantity as f64))
         .sum();
     if used + moving_vol > cap + 1e-4 {
@@ -1335,11 +1330,9 @@ fn validate_container_and_bay_move_impl(
             && (11..=34).contains(&(moving_item.flag as u16))
         {
             snap.items
-                .values()
+                .items_in_location_with_flag(moving_item.location_id, moving_item.flag)
                 .filter(|i| {
-                    i.location_id == moving_item.location_id
-                        && i.flag == moving_item.flag
-                        && i.item_id != item_id
+                    i.item_id != item_id
                         && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 8)
                 })
                 .map(|i| effective_item_unit_volume(&ctx.sde, i) * (i.quantity.max(1) as f64))
@@ -2136,8 +2129,9 @@ pub(crate) fn handle_break_plastic_wrap(
         }
         let parent_loc = wrap.location_id;
         let parent_flag = wrap.flag;
-        for child in snap.items.values_mut() {
-            if child.location_id == wrap_id {
+        let child_ids: Vec<i64> = snap.items.ids_in_location(wrap_id).collect();
+        for cid in child_ids {
+            if let Some(child) = snap.get_any_item_mut(cid) {
                 child.location_id = parent_loc;
                 child.flag = parent_flag;
                 child.version += 1;

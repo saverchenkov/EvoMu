@@ -558,10 +558,11 @@ fn t() {
             ],
         )
 
-        # 4. Commands with extra flags (-- --exact, --ignored, --workspace, --no-fail-fast) stay unmerged
+        # 4. Commands with extra flags (-- --exact, -- --skip, --ignored, --workspace, --no-fail-fast) stay unmerged
         specials = [
             ["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", "foo"],
             ["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", "--", "--exact", "exact_fn"],
+            ["cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", "system", "--", "--skip", "test_phase_t_t3_", "--skip", "test_phase_t_t5_"],
             ["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", "--ignored"],
             ["cargo", "test", "-j", "4", "--workspace", "--no-fail-fast"],
             ["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", "bar"],
@@ -571,6 +572,7 @@ fn t() {
             [
                 ["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", "--", "foo", "bar"],
                 ["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", "--", "--exact", "exact_fn"],
+                ["cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", "system", "--", "--skip", "test_phase_t_t3_", "--skip", "test_phase_t_t5_"],
                 ["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", "--ignored"],
                 ["cargo", "test", "-j", "4", "--workspace", "--no-fail-fast"],
             ],
@@ -1325,10 +1327,13 @@ fn t() {
             "test_homefront_drifter_triglavian_and_metaliminal_storms_e2e",
             "esi_server_tcp_roundtrip_chunked_and_error_guards",
             "rpc_negative_matrix",
+            "test_phase_t_t3_",
+            "test_phase_t_t5_",
         ):
             self.assertFalse(any(forbidden in s for s in all_sentinels), "Forbidden sentinel: %s" % forbidden)
+        self.assertNotIn("system", all_sentinels, "Unfiltered `system` IT filter would drag in tooling-dependent t3/t5")
 
-        # 2. Verify all 12 canary test fn names + all T1..T6 test fn names exist in HEAD crates/
+        # 2. Verify all 20 canary test fn names + all T1..T6 test fn names exist in HEAD crates/
         all_named_tests = (
             list(run_review.SENTINEL_IT_CANARY_TESTS)
             + list(run_review.SENTINEL_LIB_CANARY_TESTS)
@@ -1357,12 +1362,64 @@ fn t() {
             with mock.patch.object(run_review, "sh", side_effect=fake_sh):
                 return run_review.derive_affected_test_commands(REPO_ROOT, "origin/main", "cargo", head="FAKE_SHA")
 
-        # 3. Any Rust change emits all 9 IT canaries + all 3 lib canaries
-        basic_cmds = run_for(["crates/eve-server/src/services/market_orders.rs"])
-        for cflt in run_review.SENTINEL_IT_CANARY_TESTS:
-            self.assertIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", cflt], basic_cmds)
-        for cflt in run_review.SENTINEL_LIB_CANARY_TESTS:
-            self.assertIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", cflt], basic_cmds)
+        # 3. Any Rust change emits all 12 IT canaries (incl. S-8 + security_auditor_flags scanners)
+        #    and all 8 lib canaries (incl. 5 crate-wide source scanners), while never emitting
+        #    tooling-dependent `test_phase_t_t3_*` / `test_phase_t_t5_*` or bare `system`.
+        expected_it_scanners = (
+            "system::test_phase_0_s8_transactional_snapshot_mutation_and_no_early_return_err",
+            "security_auditor_flags::test_s10_doc_reconciliation_and_labels",
+            "security_auditor_flags::test_e05_lock_rank_ratchet_has_no_stale_or_line_keyed_entries",
+        )
+        expected_lib_scanners = (
+            "system_actor::system_actor_tests::non_test_eve_server_has_no_poison_dropping_ballpark_or_actor_state_lock_patterns",
+            "services::pve_content_providers::pve_content_providers_tests::no_hidden_lazy_seed_calls_in_production_router_or_services",
+            "router::rpc_fault_policy::rpc_error_facts_services_closure_tests::crate_wide_production_sources_have_zero_raw_amended_live_error_sites",
+            "router::rpc_registry::rpc_registry_tests::compiled_rpc_module_files_match_disk_and_have_non_empty_entries",
+            "router::slash_registry::slash_registry_tests::shrink_only_legacy_slash_prefix_parsing_outside_registry",
+        )
+        for crate_path in (
+            "crates/eve-server/src/services/market_orders.rs",
+            "crates/eve-db/src/world_snapshot.rs",
+        ):
+            basic_cmds = run_for([crate_path])
+            for cflt in run_review.SENTINEL_IT_CANARY_TESTS:
+                self.assertIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", cflt], basic_cmds)
+            for cflt in run_review.SENTINEL_LIB_CANARY_TESTS:
+                self.assertIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", cflt], basic_cmds)
+            for sflt in expected_it_scanners:
+                self.assertIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", sflt], basic_cmds)
+            for sflt in expected_lib_scanners:
+                self.assertIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", sflt], basic_cmds)
+            self.assertNotIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", "system"], basic_cmds)
+            for cmd in basic_cmds:
+                joined = " ".join(cmd)
+                self.assertNotIn("test_phase_t_t3_", joined)
+                self.assertNotIn("test_phase_t_t5_", joined)
+
+        # 3b. When reverse-dep or direct selection picks `it::system`, it MUST emit `-- --skip test_phase_t_t3_
+        #     --skip test_phase_t_t5_` and stay unmerged through coalescing and sharding.
+        expected_sys_skip_cmd = [
+            "cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", "system",
+            "--", "--skip", "test_phase_t_t3_", "--skip", "test_phase_t_t5_",
+        ]
+        revdep_sys_cmds = run_for(
+            ["crates/eve-server/src/services/cosmetics_helper.rs"],
+            diff_u0=(
+                "+++ b/crates/eve-server/src/services/cosmetics_helper.rs\n"
+                "@@ -1 +1 @@\n"
+                '+let _ = ("shipCosmeticsMgr", "GiveSkin", "ApplySkinToShip", "ActivateSkinLicense");\n'
+            ),
+        )
+        direct_sys_cmds = run_for(["crates/eve-server/tests/it/system.rs"])
+        for label, sys_cmds in (("reverse-dep", revdep_sys_cmds), ("direct", direct_sys_cmds)):
+            self.assertIn(expected_sys_skip_cmd, sys_cmds, "%s did not emit skipped system IT cmd" % label)
+            self.assertNotIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", "system"], sys_cmds)
+            sys_coalesced = run_review._coalesce_cargo_test_commands(sys_cmds)
+            self.assertIn(expected_sys_skip_cmd, sys_coalesced, "%s coalescing dropped/merged system --skip" % label)
+        shard_spec = run_review._parse_eve_server_shard_cmd(expected_sys_skip_cmd)
+        self.assertIsNotNone(shard_spec)
+        self.assertEqual(shard_spec[1], ["--skip", "test_phase_t_t3_", "--skip", "test_phase_t_t5_"])
+        self.assertEqual(shard_spec[2], ["system"])
 
         # 4. T1..T6 path-triggered rules
         # T1 via client_error.rs and via BridgeRpcError diff
