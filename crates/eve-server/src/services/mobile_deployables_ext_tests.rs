@@ -219,6 +219,7 @@ async fn indexed_ext_deployables_and_observatory_character_lookup() {
         .values()
         .find(|t| {
             t.group_id == GROUP_MOBILE_SIPHON
+                && t.capacity > 0.0
                 && t.default_attributes.get(&1928).copied().unwrap_or(0.0) > 0.0
         })
         .map(|t| t.type_id)

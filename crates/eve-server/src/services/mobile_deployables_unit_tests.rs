@@ -471,6 +471,11 @@ async fn indexed_deployable_loot_expiry_and_destruction_preserve_other_items() {
     let actor_loot_id = 950_100_009_i64;
 
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&owner_id) {
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.solar_system_id = sys_id;
+        }
         for idx in 0..400_i64 {
             snap.items.insert(
                 950_500_000 + idx,

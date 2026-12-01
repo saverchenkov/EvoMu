@@ -721,7 +721,7 @@ async fn indexed_pos_forcefield_queries_isolate_system_and_fuel_bay() {
             .await
             .unwrap_err()
             .code,
-        "CantWarpIntoPosForcefield"
+        "ForcefieldAccessDenied"
     );
     assert!(
         check_pos_forcefield_coverage(&ctx, sys_id, outsider_id, outsider_ship, &[DVec3::new(205_000.0, 0.0, 0.0)])
