@@ -86,19 +86,7 @@ pub(crate) fn is_read_only_simulated_stub_method(method: &str) -> bool {
             | "List"
             | "ListByFlags"
             | "GetAvailableTurretSlots"
-            | "GetCapacity"
-            | "GetItem"
-            | "ListIncludingContainers"
-            | "GetContainerContents"
-            | "GetAssetWorth"
-            | "GetPriceForItems"
-            | "ListStations"
-            | "ListStationItems"
-            | "GetInventoryFromId"
-            | "GetInventory"
-            | "HasExistingPasswordSet"
-            | "RetrievePassword"
-            | "ALSCConfigGet"
+            | "GetItemDescriptor"
     )
 }
 
@@ -968,6 +956,7 @@ pub(crate) fn snapshot_contains_entity_id(snap: &eve_db::WorldStateSnapshot, id:
 #[derive(Debug, Clone)]
 struct SimulatedShipStubEntry {
     stub_id: i64,
+    user_id: u64,
     char_id: i64,
     bound_location_id: i64,
     is_docked: bool,
@@ -1018,6 +1007,30 @@ impl SimulatedShipStubState {
                 self.sessions.remove(&session_id);
                 self.last_touch_seq.remove(&session_id);
             }
+        }
+    }
+
+    fn prune_where(&mut self, mut should_remove: impl FnMut(&SimulatedShipStubEntry) -> bool) {
+        let mut empty_sessions = Vec::new();
+        let mut removed_ids = Vec::new();
+        for (&sid, bucket) in &mut self.sessions {
+            bucket.retain(|e| {
+                let drop_entry = should_remove(e);
+                if drop_entry {
+                    removed_ids.push(e.stub_id);
+                }
+                !drop_entry
+            });
+            if bucket.is_empty() {
+                empty_sessions.push(sid);
+            }
+        }
+        for sid in empty_sessions {
+            self.sessions.remove(&sid);
+            self.last_touch_seq.remove(&sid);
+        }
+        for id in removed_ids {
+            self.active_ids.remove(&id);
         }
     }
 }
@@ -1087,6 +1100,7 @@ fn register_or_reuse_simulated_ship_stub(
     type_id: u32,
     canonical_key: &str,
 ) -> Result<i64, BridgeRpcError> {
+    let user_id = ServerContext::require_auth(session)?;
     let is_docked = session.station_id.or(session.structure_id).is_some();
     let reg = simulated_ship_stub_registry(ctx);
     let existing_opt = {
@@ -1096,7 +1110,8 @@ fn register_or_reuse_simulated_ship_stub(
                 .iter()
                 .rev()
                 .find(|e| {
-                    e.char_id == char_id
+                    e.user_id == user_id
+                        && e.char_id == char_id
                         && e.bound_location_id == bound_location_id
                         && e.is_docked == is_docked
                         && e.canonical_key == canonical_key
@@ -1124,7 +1139,8 @@ fn register_or_reuse_simulated_ship_stub(
                 .iter()
                 .rev()
                 .find(|e| {
-                    e.char_id == char_id
+                    e.user_id == user_id
+                        && e.char_id == char_id
                         && e.bound_location_id == bound_location_id
                         && e.is_docked == is_docked
                         && e.canonical_key == canonical_key
@@ -1173,6 +1189,7 @@ fn register_or_reuse_simulated_ship_stub(
             }
             bucket.push_back(SimulatedShipStubEntry {
                 stub_id: cand,
+                user_id,
                 char_id,
                 bound_location_id,
                 is_docked,
@@ -1198,6 +1215,90 @@ fn register_or_reuse_simulated_ship_stub(
     )))
 }
 
+fn is_space_jump_transition_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "stargate_jump"
+            | "wormhole_jump"
+            | "jump_drive"
+            | "cyno_jump"
+            | "filamentJump"
+            | "filament_jump"
+            | "abyssal_entry"
+            | "abyssal_exit"
+            | "void_entry"
+            | "void_exit"
+            | "pvp_arena_entry"
+            | "pvp_arena_exit"
+            | "jump_bridge"
+            | "shipcaster"
+            | "tourney_teleport"
+    )
+}
+
+fn should_invalidate_simulated_stub_entry_on_transition(
+    entry_is_docked: bool,
+    entry_bound_location_id: i64,
+    system_id: u32,
+    active_dock_id: Option<i64>,
+    reason: &str,
+) -> bool {
+    if matches!(reason, "set_account_key" | "login") {
+        return false;
+    }
+    if is_space_jump_transition_reason(reason)
+        || matches!(
+            reason,
+            "logout"
+                | "clone_jump"
+                | "podding"
+                | "self_destruct_clone"
+                | "ship_loss"
+                | "clone_swap"
+                | "teleport"
+                | "slash_teleport"
+                | "death_respawn"
+                | "respawn"
+                | "moveme"
+        )
+    {
+        return true;
+    }
+    let target_docked = active_dock_id.is_some();
+    let target_loc = active_dock_id.unwrap_or_else(|| i64::from(system_id));
+    entry_is_docked != target_docked || entry_bound_location_id != target_loc
+}
+
+/// Returns `true` when an active simulated stub (`GH #1631`) owned by `(session_id, char_id)`
+/// remains valid across transition `(system_id, active_dock_id, reason)`.
+pub(crate) fn is_simulated_stub_valid_across_transition(
+    ctx: &ServerContext,
+    session_id: u64,
+    char_id: i64,
+    item_id: i64,
+    system_id: u32,
+    active_dock_id: Option<i64>,
+    reason: &str,
+) -> bool {
+    let target_docked = active_dock_id.is_some();
+    let target_loc = active_dock_id.unwrap_or_else(|| i64::from(system_id));
+    !should_invalidate_simulated_stub_entry_on_transition(
+        target_docked,
+        target_loc,
+        system_id,
+        active_dock_id,
+        reason,
+    ) && resolve_simulated_ship_stub_type_id_for_session_location(
+        ctx,
+        session_id,
+        char_id,
+        item_id,
+        target_docked,
+        target_loc,
+    )
+    .is_some()
+}
+
 /// Removes all simulated fitting inventory stubs owned by `session_id` (called on disconnect /
 /// session teardown, `GH #1631`).
 pub(crate) fn prune_simulated_ship_stubs_for_session(ctx: &ServerContext, session_id: u64) {
@@ -1206,8 +1307,43 @@ pub(crate) fn prune_simulated_ship_stubs_for_session(ctx: &ServerContext, sessio
     let _ = guard.remove_session_bucket(session_id);
 }
 
-/// Removes specific `(session_id, stub_id)` simulated fitting inventory stubs (called after
-/// session transition invalidation or user binding teardown, `GH #1631`).
+/// Removes all simulated fitting inventory stubs owned by `user_id`, even if their `bound_objects`
+/// handles were already released via `OID-` (`GH #1631`).
+pub(crate) fn prune_simulated_ship_stubs_for_user(ctx: &ServerContext, user_id: u64) {
+    let reg = simulated_ship_stub_registry(ctx);
+    let mut guard = reg.state.write().unwrap_or_else(|e| e.into_inner());
+    guard.prune_where(|e| e.user_id == user_id);
+}
+
+/// Directly prunes simulated fitting stubs for `char_id` whose residency or transition reason is
+/// invalidated by `(system_id, active_dock_id, reason)`, regardless of whether `bound_objects`
+/// still holds a live entry (`OID-` safe, `GH #1631`).
+pub(crate) fn prune_simulated_ship_stubs_for_transition(
+    ctx: &ServerContext,
+    char_id: i64,
+    system_id: u32,
+    active_dock_id: Option<i64>,
+    reason: &str,
+) {
+    if matches!(reason, "set_account_key" | "login") {
+        return;
+    }
+    let reg = simulated_ship_stub_registry(ctx);
+    let mut guard = reg.state.write().unwrap_or_else(|e| e.into_inner());
+    guard.prune_where(|e| {
+        e.char_id == char_id
+            && should_invalidate_simulated_stub_entry_on_transition(
+                e.is_docked,
+                e.bound_location_id,
+                system_id,
+                active_dock_id,
+                reason,
+            )
+    });
+}
+
+/// Removes specific `(session_id, stub_id)` simulated fitting inventory stubs (called on `OID-` /
+/// single bound-object release, `GH #1631`).
 pub(crate) fn prune_simulated_ship_stubs_for_entries(
     ctx: &ServerContext,
     entries: &[(u64, i64)],

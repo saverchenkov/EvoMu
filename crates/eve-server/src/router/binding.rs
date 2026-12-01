@@ -270,30 +270,17 @@ impl ServerContext {
     /// (called on ban, suspension, kick, or session displacement).
     pub fn release_user_bindings(&self, user_id: u64) {
         let notif_slot = self.notification_bound_ids_slot();
-        let mut removed_sim_stubs = Vec::new();
         {
             let mut map = self
                 .bound_objects
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            map.retain(|_, v| {
-                let keep = v.user_id != user_id;
-                if !keep
-                    && v.service == "invbroker"
-                    && crate::services::inventory_bound::is_simulated_ship_stub_id(v.object_id)
-                {
-                    removed_sim_stubs.push((v.session_id, v.object_id));
-                }
-                keep
-            });
+            map.retain(|_, v| v.user_id != user_id);
             self.prune_notification_bound_ids_locked(&notif_slot, &map);
         }
         self.purge_transition_grace_for_user(user_id);
         self.quasar_gateway.unsubscribe_user(user_id);
-        crate::services::inventory_bound::prune_simulated_ship_stubs_for_entries(
-            self,
-            &removed_sim_stubs,
-        );
+        crate::services::inventory_bound::prune_simulated_ship_stubs_for_user(self, user_id);
     }
 
     /// Unified character logoff/disconnect teardown shared across socket disconnects,
@@ -355,6 +342,10 @@ impl ServerContext {
                 self.prune_notification_bound_ids_locked(&notif_slot, &map);
             }
             self.purge_transition_grace_for_session(session_id);
+            crate::services::inventory_bound::prune_simulated_ship_stubs_for_session(
+                self,
+                session_id,
+            );
         } else {
             self.release_session_bindings(session_id);
         }
@@ -807,27 +798,50 @@ impl ServerContext {
             return 0;
         }
         let notif_slot = self.notification_bound_ids_slot();
-        let removed = {
+        let (removed, released_sim_stubs) = {
             let mut map = self
                 .bound_objects
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             let mut count = 0;
+            let mut candidate_sim_stubs = Vec::new();
             for &bid in &target_bids {
                 if map.get(&bid).is_some_and(|e| e.session_id == session_id) {
-                    map.remove(&bid);
-                    count += 1;
+                    if let Some(entry) = map.remove(&bid) {
+                        if entry.service == "invbroker"
+                            && crate::services::inventory_bound::is_simulated_ship_stub_id(
+                                entry.object_id,
+                            )
+                        {
+                            candidate_sim_stubs.push((entry.session_id, entry.object_id));
+                        }
+                        count += 1;
+                    }
                 }
             }
             if count > 0 {
                 self.prune_notification_bound_ids_locked(&notif_slot, &map);
             }
-            count
+            let orphaned_sim_stubs: Vec<(u64, i64)> = candidate_sim_stubs
+                .into_iter()
+                .filter(|&(sid, oid)| {
+                    !map.values().any(|e| {
+                        e.session_id == sid && e.service == "invbroker" && e.object_id == oid
+                    })
+                })
+                .collect();
+            (count, orphaned_sim_stubs)
         };
         self.purge_transition_grace_with(
             |bid, e| e.session_id == session_id && target_bids.contains(bid),
             |_, _| false,
         );
+        if !released_sim_stubs.is_empty() {
+            crate::services::inventory_bound::prune_simulated_ship_stubs_for_entries(
+                self,
+                &released_sim_stubs,
+            );
+        }
         removed
     }
 
@@ -1017,44 +1031,56 @@ impl ServerContext {
         if matches!(reason, "set_account_key" | "login") {
             return Vec::new();
         }
-        let candidates: Vec<(u64, BoundObjectEntry)> = self
-            .bound_objects
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|(_, b)| b.character_id == char_id)
-            .map(|(&bid, b)| (bid, b.clone()))
-            .collect();
-        if candidates.is_empty() {
-            return Vec::new();
-        }
-        let mut to_remove_ids = Vec::new();
-        for (bid, b) in &candidates {
-            if crate::router::binding_auth::should_invalidate_bound_object(
-                self,
-                b,
-                system_id,
-                active_dock_id,
-                reason,
-            ) {
-                to_remove_ids.push(*bid);
+        let removed = {
+            let candidates: Vec<(u64, BoundObjectEntry)> = self
+                .bound_objects
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|(_, b)| b.character_id == char_id)
+                .map(|(&bid, b)| (bid, b.clone()))
+                .collect();
+            if candidates.is_empty() {
+                Vec::new()
+            } else {
+                let mut to_remove_ids = Vec::new();
+                for (bid, b) in &candidates {
+                    if crate::router::binding_auth::should_invalidate_bound_object(
+                        self,
+                        b,
+                        system_id,
+                        active_dock_id,
+                        reason,
+                    ) {
+                        to_remove_ids.push(*bid);
+                    }
+                }
+                if to_remove_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut removed = Vec::with_capacity(to_remove_ids.len());
+                    let notif_slot = self.notification_bound_ids_slot();
+                    let mut map = self
+                        .bound_objects
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    for bid in to_remove_ids {
+                        if let Some(entry) = map.remove(&bid) {
+                            removed.push(entry);
+                        }
+                    }
+                    self.prune_notification_bound_ids_locked(&notif_slot, &map);
+                    removed
+                }
             }
-        }
-        if to_remove_ids.is_empty() {
-            return Vec::new();
-        }
-        let mut removed = Vec::with_capacity(to_remove_ids.len());
-        let notif_slot = self.notification_bound_ids_slot();
-        let mut map = self
-            .bound_objects
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        for bid in to_remove_ids {
-            if let Some(entry) = map.remove(&bid) {
-                removed.push(entry);
-            }
-        }
-        self.prune_notification_bound_ids_locked(&notif_slot, &map);
+        };
+        crate::services::inventory_bound::prune_simulated_ship_stubs_for_transition(
+            self,
+            char_id,
+            system_id,
+            active_dock_id,
+            reason,
+        );
         removed
     }
 
@@ -1090,32 +1116,8 @@ impl ServerContext {
             active_dock_id,
             reason,
         );
-        let invalidated_sim_stubs: Vec<(u64, i64)> = removed
-            .iter()
-            .filter(|entry| {
-                entry.service == "invbroker"
-                    && crate::services::inventory_bound::is_simulated_ship_stub_id(entry.object_id)
-            })
-            .map(|entry| (entry.session_id, entry.object_id))
-            .collect();
-        if !invalidated_sim_stubs.is_empty() {
-            crate::services::inventory_bound::prune_simulated_ship_stubs_for_entries(
-                self,
-                &invalidated_sim_stubs,
-            );
-        }
         if reason != "logout" {
-            let grace_entries: Vec<BoundObjectEntry> = removed
-                .iter()
-                .filter(|entry| {
-                    !(entry.service == "invbroker"
-                        && crate::services::inventory_bound::is_simulated_ship_stub_id(
-                            entry.object_id,
-                        ))
-                })
-                .cloned()
-                .collect();
-            self.record_transition_grace_bindings(&grace_entries, Some(system_id), active_dock_id);
+            self.record_transition_grace_bindings(&removed, Some(system_id), active_dock_id);
         }
         for entry in &removed {
             self.emit_macho_object_disconnect(entry);
@@ -1203,19 +1205,41 @@ impl ServerContext {
     ) -> Result<(), BridgeRpcError> {
         let _ = self.verify_bound_object(session, bound_id)?;
         let notif_slot = self.notification_bound_ids_slot();
-        let removed = {
+        let (removed, orphaned_sim_stub) = {
             let mut map = self
                 .bound_objects
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
             let entry = map.remove(&bound_id);
+            let orphaned = entry.as_ref().and_then(|removed_entry| {
+                if removed_entry.service == "invbroker"
+                    && crate::services::inventory_bound::is_simulated_ship_stub_id(
+                        removed_entry.object_id,
+                    )
+                    && !map.values().any(|e| {
+                        e.session_id == removed_entry.session_id
+                            && e.service == "invbroker"
+                            && e.object_id == removed_entry.object_id
+                    })
+                {
+                    Some((removed_entry.session_id, removed_entry.object_id))
+                } else {
+                    None
+                }
+            });
             if entry.is_some() {
                 self.prune_notification_bound_ids_locked(&notif_slot, &map);
             }
-            entry
+            (entry, orphaned)
         };
         if let Some(entry) = removed {
             self.purge_transition_grace_with(|&bid, _| bid == bound_id, |_, _| false);
+            if let Some(pair) = orphaned_sim_stub {
+                crate::services::inventory_bound::prune_simulated_ship_stubs_for_entries(
+                    self,
+                    &[pair],
+                );
+            }
             self.emit_macho_object_disconnect(&entry);
         }
         Ok(())

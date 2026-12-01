@@ -343,26 +343,15 @@ pub(super) fn should_invalidate_bound_object(
     let inv_in_ctx = inv_in_ctx
         || (entry.service == "invbroker"
             && if crate::services::inventory_bound::is_simulated_ship_stub_id(oid) {
-                let sim_stub_location = active_dock_id.unwrap_or_else(|| i64::from(system_id));
-                !is_space_jump
-                    && !matches!(
-                        reason,
-                        "logout"
-                            | "clone_jump"
-                            | "podding"
-                            | "self_destruct_clone"
-                            | "ship_loss"
-                            | "clone_swap"
-                    )
-                    && crate::services::inventory_bound::resolve_simulated_ship_stub_type_id_for_session_location(
-                        ctx,
-                        entry.session_id,
-                        char_id,
-                        oid,
-                        active_dock_id.is_some(),
-                        sim_stub_location,
-                    )
-                    .is_some()
+                crate::services::inventory_bound::is_simulated_stub_valid_across_transition(
+                    ctx,
+                    entry.session_id,
+                    char_id,
+                    oid,
+                    system_id,
+                    active_dock_id,
+                    reason,
+                )
             } else {
                 crate::services::inventory_bound::resolve_missing_ship_stub_type_id(
                     ctx,

@@ -1001,7 +1001,10 @@ impl ServerContext {
     ) -> Vec<PreparedDepartedBinding> {
         let mut prepared = Vec::new();
         for entry in entries {
-            if entry.session_id == 0 {
+            if entry.session_id == 0
+                || (entry.service == "invbroker"
+                    && crate::services::inventory_bound::is_simulated_ship_stub_id(entry.object_id))
+            {
                 continue;
             }
             let retain_entry = policy_retains_departed_binding(&entry.service);
