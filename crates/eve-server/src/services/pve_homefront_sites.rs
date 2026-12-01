@@ -1942,40 +1942,40 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_handle(
     let boss_id = rec.dispatch_boss_ball_id;
     let boss_tid = bp.dispatch_commander_type_id;
     let boss_pos = pos + DVec3::new(0.0, 0.0, 2_500.0);
-    if !view.balls.contains_key(&boss_id)
-        && (!already_spawned || rec.spawned_ball_ids.contains(&boss_id))
-    {
-        spawn_ball_sync_with_claim(
-            ctx,
-            sys_h,
-            sys_id,
-            Ball {
-                id: boss_id,
-                type_id: boss_tid,
-                position: boss_pos,
-                velocity: DVec3::ZERO,
-                max_velocity: 260.0,
-                inertia: 0.6,
-                mass: 12_000_000.0,
-                radius: 180.0,
-                speed_fraction: 0.0,
-                mode: MovementMode::Stop,
-            },
-            ctx.build_type_combat_state(boss_tid),
-        );
-        register_homefront_npc_entity(
-            ctx,
-            sys_id,
-            boss_id,
-            boss_tid,
-            bp.hostile_faction_id,
-            "HomefrontHostile",
-            boss_pos,
-            bp.damage_profile,
-            140.0,
-            4_500.0,
-            25_000.0,
-        );
+    if !already_spawned || rec.spawned_ball_ids.contains(&boss_id) {
+        if !view.balls.contains_key(&boss_id) {
+            spawn_ball_sync_with_claim(
+                ctx,
+                sys_h,
+                sys_id,
+                Ball {
+                    id: boss_id,
+                    type_id: boss_tid,
+                    position: boss_pos,
+                    velocity: DVec3::ZERO,
+                    max_velocity: 260.0,
+                    inertia: 0.6,
+                    mass: 12_000_000.0,
+                    radius: 180.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                },
+                ctx.build_type_combat_state(boss_tid),
+            );
+            register_homefront_npc_entity(
+                ctx,
+                sys_id,
+                boss_id,
+                boss_tid,
+                bp.hostile_faction_id,
+                "HomefrontHostile",
+                boss_pos,
+                bp.damage_profile,
+                140.0,
+                4_500.0,
+                25_000.0,
+            );
+        }
         spawned.push(boss_id);
     }
 
@@ -1988,42 +1988,42 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_handle(
     let mut escort_ids = Vec::with_capacity(bp.escort_wave_type_ids.len());
     for (idx, &esc_tid) in bp.escort_wave_type_ids.iter().enumerate() {
         let esc_id = base_obj + 20 + (idx as i64);
-        if !view.balls.contains_key(&esc_id)
-            && (!already_spawned || rec.spawned_ball_ids.contains(&esc_id))
-        {
-            let offset = DVec3::new(3_000.0 + (idx as f64) * 1_500.0, -2_000.0, 0.0);
-            let esc_pos = pos + offset;
-            spawn_ball_sync_with_claim(
-                ctx,
-                sys_h,
-                sys_id,
-                Ball {
-                    id: esc_id,
-                    type_id: esc_tid,
-                    position: esc_pos,
-                    velocity: DVec3::ZERO,
-                    max_velocity: 260.0,
-                    inertia: 0.5,
-                    mass: 2_000_000.0,
-                    radius: 120.0,
-                    speed_fraction: 0.0,
-                    mode: MovementMode::Stop,
-                },
-                ctx.build_type_combat_state(esc_tid),
-            );
-            register_homefront_npc_entity(
-                ctx,
-                sys_id,
-                esc_id,
-                esc_tid,
-                bp.hostile_faction_id,
-                escort_tag,
-                esc_pos,
-                bp.damage_profile,
-                90.0,
-                3_500.0,
-                20_000.0,
-            );
+        if !already_spawned || rec.spawned_ball_ids.contains(&esc_id) {
+            if !view.balls.contains_key(&esc_id) {
+                let offset = DVec3::new(3_000.0 + (idx as f64) * 1_500.0, -2_000.0, 0.0);
+                let esc_pos = pos + offset;
+                spawn_ball_sync_with_claim(
+                    ctx,
+                    sys_h,
+                    sys_id,
+                    Ball {
+                        id: esc_id,
+                        type_id: esc_tid,
+                        position: esc_pos,
+                        velocity: DVec3::ZERO,
+                        max_velocity: 260.0,
+                        inertia: 0.5,
+                        mass: 2_000_000.0,
+                        radius: 120.0,
+                        speed_fraction: 0.0,
+                        mode: MovementMode::Stop,
+                    },
+                    ctx.build_type_combat_state(esc_tid),
+                );
+                register_homefront_npc_entity(
+                    ctx,
+                    sys_id,
+                    esc_id,
+                    esc_tid,
+                    bp.hostile_faction_id,
+                    escort_tag,
+                    esc_pos,
+                    bp.damage_profile,
+                    90.0,
+                    3_500.0,
+                    20_000.0,
+                );
+            }
             spawned.push(esc_id);
             escort_ids.push(esc_id);
         }
@@ -6215,12 +6215,12 @@ fn reconcile_raid_depot_in_snap(
                             }
                         }
                     }
-                    // Fallback for mixed-owner stacks where credited totals are not owner-matched.
-                    if remaining_to_deduct > 0 {
-                        if let Some(c) = rec.contributions.get_mut(&char_id) {
-                            c.cargo_delivered = c.cargo_delivered.saturating_sub(remaining_to_deduct);
-                        }
-                    }
+                    // Valid Raid crates are strictly `singleton == true && quantity == 1`, so the
+                    // two owner-matched loops above already guarantee `c.cargo_delivered <= held`
+                    // (and `sum(contributions[*].cargo_delivered) <= delivered_in_depot`). Any
+                    // leftover `remaining_to_deduct` came from uncredited crates deposited by
+                    // unentered pilots and must never reduce an entered pilot's credit for crates
+                    // still held in `delivery_depot_ball_id`.
                 }
                 if *cargo_delivered >= *required_deliveries {
                     complete_insts.push(inst_id);
