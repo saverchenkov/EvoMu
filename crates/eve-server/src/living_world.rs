@@ -194,12 +194,8 @@ impl LivingWorldDirector {
         let hauler_ball_id = convoy_id + 1_000_000;
         db.with_snapshot(|snap| {
             snap.items
-                .values()
-                .filter(|item| {
-                    item.location_id == hauler_ball_id
-                        && item.flag == eve_db::InventoryFlag::Cargo
-                        && item.quantity > 0
-                })
+                .items_in_location_with_flag(hauler_ball_id, eve_db::InventoryFlag::Cargo)
+                .filter(|item| item.quantity > 0)
                 .map(|item| item.quantity)
                 .sum()
         })
@@ -538,9 +534,7 @@ impl LivingWorldDirector {
                 let _ = handle.remove_ball(convoy_id).await;
             }
             db.with_mut_snapshot(|snap| {
-                snap.items.retain(|_, item| {
-                    !(item.location_id == hauler_ball_id && item.flag == eve_db::InventoryFlag::Cargo)
-                });
+                clear_hauler_cargo_in_snap(snap, hauler_ball_id);
             });
             return Err(format!("Convoy {convoy_id} is destroyed"));
         }
@@ -688,9 +682,7 @@ impl LivingWorldDirector {
             } else {
                 // Hauler was destroyed in transit; clear any uncollected cargo items from DB
                 db.with_mut_snapshot(|snap| {
-                    snap.items.retain(|_, item| {
-                        !(item.location_id == hauler_ball_id && item.flag == eve_db::InventoryFlag::Cargo)
-                    });
+                    clear_hauler_cargo_in_snap(snap, hauler_ball_id);
                 });
             }
         } else if hauler_snap.is_none() {
@@ -808,36 +800,15 @@ impl LivingWorldDirector {
                     hauled = true;
                     let _ = handle.remove_ball(hauler_ball_id).await;
                     db.with_mut_snapshot(|snap| {
-                        snap.items.retain(|_, item| {
-                            !(item.location_id == hauler_ball_id && item.flag == eve_db::InventoryFlag::Cargo)
-                        });
-                        if let Some(existing) = snap.items.values_mut().find(|it| {
-                            it.owner_id == 1
-                                && it.location_id == dest_station_id
-                                && it.type_id == ore_type_id
-                                && it.flag == eve_db::InventoryFlag::Hangar
-                                && !it.singleton
-                        }) {
-                            existing.quantity =
-                                existing.quantity.saturating_add(in_transit_cargo as i32);
-                            existing.version += 1;
-                        } else {
-                            let iid = snap.alloc_entity_id();
-                            snap.items.insert(
-                                iid,
-                                eve_db::InventoryItemRecord {
-                                    item_id: iid,
-                                    type_id: ore_type_id,
-                                    owner_id: 1,
-                                    location_id: dest_station_id,
-                                    flag: eve_db::InventoryFlag::Hangar,
-                                    quantity: in_transit_cargo as i32,
-                                    singleton: false,
-                                    version: 1,
-                                    ..Default::default()
-                                },
-                            );
-                        }
+                        clear_hauler_cargo_in_snap(snap, hauler_ball_id);
+                        stack_or_insert_npc_ore_in_snap(
+                            snap,
+                            1,
+                            dest_station_id,
+                            eve_db::InventoryFlag::Hangar,
+                            ore_type_id,
+                            in_transit_cargo as i32,
+                        );
                         let ore_price = snap
                             .market_orders
                             .values()
@@ -911,32 +882,14 @@ impl LivingWorldDirector {
             let loaded_units = final_cargo;
             final_cargo = 0;
             db.with_mut_snapshot(|snap| {
-                if let Some(existing) = snap.items.values_mut().find(|it| {
-                    it.owner_id == owner_corp_id
-                        && it.location_id == hauler_ball_id
-                        && it.type_id == ore_type_id
-                        && it.flag == eve_db::InventoryFlag::Cargo
-                        && !it.singleton
-                }) {
-                    existing.quantity = existing.quantity.saturating_add(loaded_units);
-                    existing.version += 1;
-                } else {
-                    let item_id = snap.alloc_entity_id();
-                    snap.items.insert(
-                        item_id,
-                        eve_db::InventoryItemRecord {
-                            item_id,
-                            type_id: ore_type_id,
-                            owner_id: owner_corp_id,
-                            location_id: hauler_ball_id,
-                            flag: eve_db::InventoryFlag::Cargo,
-                            quantity: loaded_units,
-                            singleton: false,
-                            version: 1,
-                            ..Default::default()
-                        },
-                    );
-                }
+                stack_or_insert_npc_ore_in_snap(
+                    snap,
+                    owner_corp_id,
+                    hauler_ball_id,
+                    eve_db::InventoryFlag::Cargo,
+                    ore_type_id,
+                    loaded_units,
+                );
             });
             if hauler_snap.is_none() {
                 let hauler_tid = hauler_type_for_system(sde, sys_id);
@@ -1375,6 +1328,56 @@ pub struct NpcMiningStepResult {
     pub remaining_asteroid_units: u64,
     pub convoy_cargo_units: u64,
     pub hauled_to_station: bool,
+}
+
+/// Removes all cargo items inside `hauler_ball_id` via the snapshot location/flag index.
+fn clear_hauler_cargo_in_snap(snap: &mut eve_db::WorldStateSnapshot, hauler_ball_id: i64) {
+    let cargo_ids: Vec<i64> = snap
+        .items
+        .ids_in_location_with_flag(hauler_ball_id, eve_db::InventoryFlag::Cargo)
+        .collect();
+    for item_id in cargo_ids {
+        snap.remove_system_cleanup_item(item_id);
+    }
+}
+
+/// Adds `quantity` units of `type_id` onto an existing non-singleton stack in `(location_id, flag)`
+/// owned by `owner_id`, or allocates and inserts a new stack.
+fn stack_or_insert_npc_ore_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    owner_id: i64,
+    location_id: i64,
+    flag: eve_db::InventoryFlag,
+    type_id: TypeId,
+    quantity: i32,
+) {
+    let existing_id = snap
+        .items
+        .items_in_location_with_flag(location_id, flag)
+        .find(|it| it.owner_id == owner_id && it.type_id == type_id && !it.singleton)
+        .map(|it| it.item_id);
+    if let Some(item_id) = existing_id {
+        if let Some(existing) = snap.get_any_item_mut(item_id) {
+            existing.quantity = existing.quantity.saturating_add(quantity);
+            existing.version += 1;
+        }
+    } else {
+        let item_id = snap.alloc_entity_id();
+        snap.items.insert(
+            item_id,
+            eve_db::InventoryItemRecord {
+                item_id,
+                type_id,
+                owner_id,
+                location_id,
+                flag,
+                quantity,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    }
 }
 
 #[cfg(test)]

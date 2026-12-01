@@ -1096,3 +1096,111 @@ async fn group_2b_jettison_drop_and_scoop_all_guard_and_hold_branches() {
     });
 }
 
+#[tokio::test]
+async fn store_vessel_docked_bay_guards_avoid_full_table_walks() {
+    let ctx = test_ctx_with_custom_types(|sde| {
+        sde.types.insert(
+            999_401,
+            custom_inv_type(sde, 999_401, 27, 6, 100_000.0, 500.0, "FEB Host", &[(3020, 5_000.0)]),
+        );
+        sde.types.insert(
+            999_402,
+            custom_inv_type(sde, 999_402, 547, 6, 500_000.0, 500.0, "SMA Host", &[(908, 10_000.0)]),
+        );
+        sde.types.insert(
+            999_403,
+            custom_inv_type(sde, 999_403, 26, 6, 20_000.0, 500.0, "Oversize Cruiser", &[]),
+        );
+        sde.types.insert(
+            999_404,
+            custom_inv_type(sde, 999_404, 25, 6, 2_500.0, 500.0, "Clean Frigate", &[]),
+        );
+    });
+
+    let sys_id = 30_000_142_u32;
+    let station_id = 60_003_760_i64;
+    let corp_id = 98_004_001_i64;
+    let char_id = 91_004_001_i64;
+    let other_char_id = 91_004_002_i64;
+    let caller_ship_id = 1_000_400_001_i64;
+    let piloted_ship_id = 1_000_400_002_i64;
+    let cargo_frig_id = 1_000_400_003_i64;
+    let cargo_ore_id = 1_000_400_004_i64;
+    let feb_host_id = 1_000_400_005_i64;
+    let existing_feb_id = 1_000_400_006_i64;
+    let clean_frig_id = 1_000_400_007_i64;
+    let sma_host_id = 1_000_400_008_i64;
+    let existing_sma_id = 1_000_400_009_i64;
+    let clean_cruiser_id = 1_000_400_010_i64;
+
+    ensure_char(&ctx, char_id, corp_id, Some(station_id), sys_id, caller_ship_id);
+    ensure_char(&ctx, other_char_id, corp_id, Some(station_id), sys_id, piloted_ship_id);
+    insert_item(&ctx, caller_ship_id, 999_404, char_id, station_id, InventoryFlag::Hangar, 1, true);
+    insert_item(&ctx, piloted_ship_id, 999_404, char_id, station_id, InventoryFlag::Hangar, 1, true);
+    insert_item(&ctx, cargo_frig_id, 999_404, char_id, station_id, InventoryFlag::Hangar, 1, true);
+    insert_item(&ctx, cargo_ore_id, 1230, char_id, cargo_frig_id, InventoryFlag::Cargo, 5, false);
+    insert_item(&ctx, feb_host_id, 999_401, char_id, station_id, InventoryFlag::Hangar, 1, true);
+    insert_item(&ctx, existing_feb_id, 999_404, char_id, feb_host_id, InventoryFlag::FrigateEscapeBay, 1, true);
+    insert_item(&ctx, clean_frig_id, 999_404, char_id, station_id, InventoryFlag::Hangar, 1, true);
+    insert_item(&ctx, sma_host_id, 999_402, char_id, station_id, InventoryFlag::Hangar, 1, true);
+    insert_item(&ctx, existing_sma_id, 999_403, char_id, sma_host_id, InventoryFlag::ShipHangar, 1, true);
+    insert_item(&ctx, clean_cruiser_id, 999_403, char_id, station_id, InventoryFlag::Hangar, 1, true);
+
+    let mut sess = make_session(char_id, corp_id, Some(station_id), Some(sys_id), Some(caller_ship_id));
+    ctx.db.with_snapshot(|s| s.reset_full_table_walk_counts());
+
+    let piloted_err = store_ops::handle_store_vessel(
+        &ctx,
+        &mut sess,
+        char_id,
+        Some(station_id),
+        None,
+        &[PyRep::Integer(piloted_ship_id), PyRep::Integer(sma_host_id)],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(piloted_err.code, "UserError");
+
+    let cargo_err = store_ops::handle_store_vessel(
+        &ctx,
+        &mut sess,
+        char_id,
+        Some(station_id),
+        None,
+        &[PyRep::Integer(cargo_frig_id), PyRep::Integer(sma_host_id)],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(cargo_err.code, "ShipHasNonChargeCargo");
+
+    let feb_err = store_ops::handle_store_vessel(
+        &ctx,
+        &mut sess,
+        char_id,
+        Some(station_id),
+        None,
+        &[PyRep::Integer(clean_frig_id), PyRep::Integer(feb_host_id)],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(feb_err.code, "CapacityExceeded");
+
+    let sma_err = store_ops::handle_store_vessel(
+        &ctx,
+        &mut sess,
+        char_id,
+        Some(station_id),
+        None,
+        &[PyRep::Integer(clean_cruiser_id), PyRep::Integer(sma_host_id)],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(sma_err.code, "CapacityExceeded");
+
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.full_table_walk_counts()),
+        (0, 0),
+        "converted fitting_ship_bays_store_ops paths must perform zero full-table walks"
+    );
+}
+
