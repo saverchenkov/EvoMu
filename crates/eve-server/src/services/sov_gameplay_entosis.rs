@@ -224,16 +224,15 @@ async fn precheck_entosis_activation_fault(
         const TYPE_ENTOSIS_LINK_II: u32 = 34_595;
         let module_type_id = snap
             .items
-            .values()
+            .items_in_location(ship_id)
             .filter(|i| {
-                i.location_id == ship_id
-                    && (i.type_id == TYPE_ENTOSIS_LINK_I
-                        || i.type_id == TYPE_ENTOSIS_LINK_II
-                        || ctx
-                            .sde
-                            .types
-                            .get(&i.type_id)
-                            .is_some_and(|t| t.group_id == ENTOSIS_LINK_GROUP_ID))
+                i.type_id == TYPE_ENTOSIS_LINK_I
+                    || i.type_id == TYPE_ENTOSIS_LINK_II
+                    || ctx
+                        .sde
+                        .types
+                        .get(&i.type_id)
+                        .is_some_and(|t| t.group_id == ENTOSIS_LINK_GROUP_ID)
             })
             .map(|i| i.type_id)
             .min()
