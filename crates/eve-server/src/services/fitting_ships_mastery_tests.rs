@@ -2332,9 +2332,9 @@ async fn indexed_ships_mastery_corvette_eject_board_and_trash_zero_item_walks() 
                 },
             );
         }
-        snap.reset_full_table_walk_counts();
     });
 
+    ctx.db.with_snapshot(|snap| snap.reset_full_table_walk_counts());
     ctx.db.with_snapshot(|snap| {
         let corv_group = ctx.sde.types.get(&588).map(|t| t.group_id);
         let found_corv = find_boardable_corvette_in_hangar(
@@ -2401,9 +2401,16 @@ async fn indexed_ships_mastery_corvette_eject_board_and_trash_zero_item_walks() 
     .await
     .expect("handled")
     .expect("Board ok");
-    assert_eq!(board_rep, PyRep::Integer(ship_b));
+    assert!(
+        matches!(board_rep, PyRep::Tuple(ref t) if t.len() == 4),
+        "expected 4-tuple ship_state from ship.Board, got {board_rep:?}"
+    );
     assert_eq!(dock_sess.ship_id, Some(ship_b));
     ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.characters.get(&char_a).expect("char_a").active_ship_id,
+            ship_b
+        );
         assert!(!snap.items.contains_key(&free_pod));
     });
 
@@ -2419,8 +2426,8 @@ async fn indexed_ships_mastery_corvette_eject_board_and_trash_zero_item_walks() 
         }
         snap.item_positions.insert(ship_b, [0.0, 0.0, 0.0]);
         snap.item_positions.insert(jetcan_id, [100.0, 0.0, 0.0]);
-        snap.reset_full_table_walk_counts();
     });
+    ctx.db.with_snapshot(|snap| snap.reset_full_table_walk_counts());
     let mut space_sess = SessionState::new(4);
     space_sess.user_id = Some(1);
     space_sess.character_id = Some(char_a);

@@ -1776,13 +1776,13 @@ fn indexed_paperdoll_and_list_stations_zero_full_walks() {
                 );
             }
             snap.cluster_and_runtime.resculpt_pending.insert(cid);
-            snap.reset_full_table_walk_counts();
             (uid, cid, other, stacked, worn_old)
         });
 
     let mut sess = make_session(user_id, char_id, 1_000_009, Some(station_id), None);
     let kw = HashMap::new();
 
+    ctx.db.with_snapshot(|snap| snap.reset_full_table_walk_counts());
     ctx.db.with_snapshot(|snap| {
         let kv = paperdoll_data_keyval(&ctx, snap, char_id).expect("paperdoll_data_keyval");
         assert_eq!(

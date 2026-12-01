@@ -1707,9 +1707,9 @@ async fn indexed_ops_clear_charges_asset_worth_and_item_locking_zero_full_walks(
                 },
             );
         }
-        snap.reset_full_table_walk_counts();
     });
 
+    ctx.db.with_snapshot(|snap| snap.reset_full_table_walk_counts());
     let kw = HashMap::new();
     let (c_ids, mod_ids) = ctx.db.with_snapshot(|snap| {
         validate_clear_charges_in_snap(&ctx, snap, char_id, ship_id, &HashMap::new())

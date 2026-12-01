@@ -1018,6 +1018,13 @@ async fn indexed_mining_and_reprocess_lookups_zero_item_walks() {
                 quantity: 440,
             }],
         );
+        reg.type_materials.insert(
+            23,
+            vec![TypeMaterialEntry {
+                material_type_id: 34,
+                quantity: 10,
+            }],
+        );
     }
 
     let station_id = 60_003_760_i64;
@@ -1051,10 +1058,9 @@ async fn indexed_mining_and_reprocess_lookups_zero_item_walks() {
             cargo_ore_id,
             make_item(cargo_ore_id, 17470, char_id, ship_id, InventoryFlag::Cargo, 10),
         );
-        snap.items.insert(
-            cont_id,
-            make_item(cont_id, 23, char_id, station_id, InventoryFlag::Hangar, 1),
-        );
+        let mut cont_rec = make_item(cont_id, 23, char_id, station_id, InventoryFlag::Hangar, 1);
+        cont_rec.singleton = false;
+        snap.items.insert(cont_id, cont_rec);
         snap.items.insert(
             cont_child_id,
             make_item(cont_child_id, 34, char_id, cont_id, InventoryFlag::Hangar, 5),
@@ -1070,9 +1076,9 @@ async fn indexed_mining_and_reprocess_lookups_zero_item_walks() {
                 make_item(uid, 34, 90_000_999, 60_003_761, InventoryFlag::Hangar, 50),
             );
         }
-        snap.reset_full_table_walk_counts();
     });
 
+    ctx.db.with_snapshot(|snap| snap.reset_full_table_walk_counts());
     ctx.db.with_snapshot(|snap| {
         assert_eq!(find_corp_office_at_station(snap, corp_id, station_id), Some(office_id));
         let cargo_vol = sum_items_volume_m3(

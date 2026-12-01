@@ -1360,9 +1360,9 @@ fn indexed_biomass_lock_chain_and_delete_character_zero_item_walks() {
                 ..Default::default()
             },
         );
-        snap.reset_full_table_walk_counts();
     });
 
+    ctx.db.with_snapshot(|snap| snap.reset_full_table_walk_counts());
     ctx.db.with_snapshot(|snap| {
         let escrow = snap.direct_escrow_locked_item_ids(None);
         assert!(is_item_or_ancestor_locked_for_biomass(

@@ -1070,9 +1070,9 @@ async fn indexed_container_bay_validation_and_break_plastic_wrap_zero_item_walks
                 },
             );
         }
-        snap.reset_full_table_walk_counts();
     });
 
+    ctx.db.with_snapshot(|snap| snap.reset_full_table_walk_counts());
     ctx.db.with_snapshot(|snap| {
         let dest_carrier = snap.items.get(&carrier_id).expect("carrier");
         let ship_with_cargo = snap.items.get(&stored_ship_id).expect("stored_ship");
