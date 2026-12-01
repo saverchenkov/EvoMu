@@ -468,6 +468,9 @@ fn plex_hangar_consume_options(char_id: i64, station_id: i64) -> eve_db::Consume
     let mut opts = eve_db::ConsumeExactOptions::for_character_stack(char_id);
     opts.required_location_id = Some(station_id);
     opts.required_flag = Some(InventoryFlag::Hangar);
+    // Indexed `items_in_location` checks emptiness in `find_sellable_plex_hangar_stack`,
+    // avoiding `eve-db::is_container_non_empty`'s full `.items` scan inside the same tx.
+    opts.reject_non_empty_container = false;
     opts
 }
 
@@ -484,6 +487,10 @@ fn find_sellable_plex_hangar_stack(
             i.type_id == PLEX_TYPE_ID
                 && i.quantity >= qty_i32
                 && snap.validate_item_for_consumption(i, &opts).is_ok()
+                && !snap
+                    .items
+                    .items_in_location(i.item_id)
+                    .any(|other| other.item_id != i.item_id && other.quantity > 0)
         })
         .min_by_key(|i| i.item_id)
         .map(|i| i.item_id)
