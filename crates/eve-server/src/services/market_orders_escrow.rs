@@ -181,13 +181,14 @@ pub(crate) fn resolve_multi_sell_entry_source_fault(
                     return Ok(None);
                 }
             }
-            if snap
+            if let Some(courier) = snap
                 .items
                 .values()
-                .any(|i| i.type_id == type_id && is_sellable_item(i) && is_courier_item(i.item_id))
+                .find(|i| i.type_id == type_id && is_sellable_item(i) && is_courier_item(i.item_id))
             {
-                return Err(RpcFault::client(ClientError::user(
-                    UserErrorKey::MktAsksMustSpecifyItems,
+                return Err(RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::ItemLocked,
+                    [("item", UserErrorArg::Str(format!("Courier package {}", courier.item_id)))],
                 )));
             }
             if snap.items.values().any(|i| {
@@ -243,8 +244,9 @@ pub(crate) fn resolve_multi_sell_entry_source_fault(
         ));
     }
     if is_courier_item(item_id) {
-        return Err(RpcFault::client(ClientError::user(
-            UserErrorKey::MktAsksMustSpecifyItems,
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::ItemLocked,
+            [("item", UserErrorArg::Str(format!("Courier package {item_id}")))],
         )));
     }
     if item.type_id != type_id || !is_sellable_ignoring_contents(item) {

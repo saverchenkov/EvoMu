@@ -45,7 +45,7 @@ fn v24_catalogue_covers_all_4233_dialogs_and_all_user_error_keys() {
     let catalogue = V24ClientErrorCatalogue::load_embedded().expect("load embedded V24 catalogue");
     assert_eq!(catalogue.version, 1);
     assert_eq!(catalogue.dialog_count(), 4_233);
-    assert_eq!(UserErrorKey::ALL.len(), 180);
+    assert_eq!(UserErrorKey::ALL.len(), 179);
 
     for &key in UserErrorKey::ALL {
         catalogue
@@ -1496,7 +1496,6 @@ fn market_user_error_keys_match_v24_catalogue_and_reject_missing_params() {
     let valid_samples = [
         ClientError::user(UserErrorKey::MarketNotAccessibleInSpace),
         ClientError::user(UserErrorKey::MarketUnavailableToYou),
-        ClientError::user(UserErrorKey::MktAsksMustSpecifyItems),
         ClientError::user_with_args(
             UserErrorKey::MktInvalidMarketType,
             [("item", UserErrorArg::Int(34))],

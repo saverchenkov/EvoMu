@@ -566,7 +566,6 @@ pub enum UserErrorKey {
     MarketExceededOrderCount,
     MarketNotAccessibleInSpace,
     MarketUnavailableToYou,
-    MktAsksMustSpecifyItems,
     MktInvalidMarketType,
     MktInvalidRegion,
     MktNonExistingOrder,
@@ -729,7 +728,7 @@ pub enum UserErrorKey {
 }
 
 impl UserErrorKey {
-    /// Exhaustive slice of all 180 typed [`UserErrorKey`] variants.
+    /// Exhaustive slice of all 179 typed [`UserErrorKey`] variants.
     pub const ALL: &[Self] = &[
         Self::InsureShipFailedSingleContract,
         Self::InsureShipFailedMultipleContracts,
@@ -763,7 +762,6 @@ impl UserErrorKey {
         Self::MarketExceededOrderCount,
         Self::MarketNotAccessibleInSpace,
         Self::MarketUnavailableToYou,
-        Self::MktAsksMustSpecifyItems,
         Self::MktInvalidMarketType,
         Self::MktInvalidRegion,
         Self::MktNonExistingOrder,
@@ -948,7 +946,6 @@ impl UserErrorKey {
             Self::MarketExceededOrderCount => "MarketExceededOrderCount",
             Self::MarketNotAccessibleInSpace => "MarketNotAccessibleInSpace",
             Self::MarketUnavailableToYou => "MarketUnavailableToYou",
-            Self::MktAsksMustSpecifyItems => "MktAsksMustSpecifyItems",
             Self::MktInvalidMarketType => "MktInvalidMarketType",
             Self::MktInvalidRegion => "MktInvalidRegion",
             Self::MktNonExistingOrder => "MktNonExistingOrder",
@@ -1166,7 +1163,6 @@ impl UserErrorKey {
             Self::MarketExceededOrderCount => Some(1146),
             Self::MarketNotAccessibleInSpace => Some(5056),
             Self::MarketUnavailableToYou => Some(4847),
-            Self::MktAsksMustSpecifyItems => Some(1204),
             Self::MktInvalidMarketType => Some(1990),
             Self::MktInvalidRegion => Some(1208),
             Self::MktNonExistingOrder => Some(1209),
@@ -1352,7 +1348,6 @@ impl UserErrorKey {
             | Self::CantRepackageDamagedItem
             | Self::MarketExceededOrderCount
             | Self::MarketNotAccessibleInSpace
-            | Self::MktAsksMustSpecifyItems
             | Self::MktInvalidMarketType
             | Self::MktInvalidRegion
             | Self::MktNonExistingOrder
