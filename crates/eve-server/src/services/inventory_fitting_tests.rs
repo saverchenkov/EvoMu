@@ -1835,9 +1835,13 @@ async fn unfitting_charged_probe_launcher_without_explicit_flag_uses_hangar_and_
 
     let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), db);
     let mut sess = eve_machonet::SessionState::new(91_639);
+    sess.session_id = 91_639;
     sess.user_id = Some(91_639);
     sess.character_id = Some(char_id);
     ctx.sync_session(&mut sess);
+    ctx.db
+        .acquire_online_lock(91_639, 91_639, Some(char_id), true, ctx.now_unix())
+        .expect("char online");
 
     let fit_before = ctx
         .get_or_rebuild_ship_fitting(char_id, ship_id)
@@ -1887,13 +1891,37 @@ async fn unfitting_charged_probe_launcher_without_explicit_flag_uses_hangar_and_
     assert!(cpu_after <= cpu_before && pg_after <= pg_before);
 
     let notifs = ctx.drain_notifications_for_char(char_id);
-    assert!(
-        notifs.iter().any(|n| n.event == "OnItemChange" && format!("{:?}", n.args).contains(&launcher_id.to_string())),
-        "expected OnItemChange for unfitted launcher, got {notifs:?}"
+    let launcher_change = notifs
+        .iter()
+        .find(|n| {
+            n.event == "OnItemChange"
+                && n.args.first().and_then(|r| r.dict_get("itemID")).and_then(PyRep::as_i64)
+                    == Some(launcher_id)
+        })
+        .expect("expected OnItemChange for unfitted launcher");
+    assert_eq!(
+        launcher_change.args[0].dict_get("locationID").and_then(PyRep::as_i64),
+        Some(station_id)
     );
-    assert!(
-        notifs.iter().any(|n| n.event == "OnItemChange" && format!("{:?}", n.args).contains(&probe_id.to_string())),
-        "expected OnItemChange for relocated probes, got {notifs:?}"
+    assert_eq!(
+        launcher_change.args[0].dict_get("flagID").and_then(PyRep::as_i64),
+        Some(InventoryFlag::Hangar as i64)
+    );
+    let probe_change = notifs
+        .iter()
+        .find(|n| {
+            n.event == "OnItemChange"
+                && n.args.first().and_then(|r| r.dict_get("itemID")).and_then(PyRep::as_i64)
+                    == Some(probe_id)
+        })
+        .expect("expected OnItemChange for relocated probes");
+    assert_eq!(
+        probe_change.args[0].dict_get("locationID").and_then(PyRep::as_i64),
+        Some(station_id)
+    );
+    assert_eq!(
+        probe_change.args[0].dict_get("flagID").and_then(PyRep::as_i64),
+        Some(InventoryFlag::Hangar as i64)
     );
     assert!(notifs.iter().any(|n| n.event == "OnGodmaShipEffect"));
     assert!(notifs.iter().any(|n| n.event == "OnModuleAttributeChanges"));
@@ -1935,6 +1963,22 @@ async fn unfitting_charged_probe_launcher_without_explicit_flag_uses_hangar_and_
         Some(InventoryFlag::Cargo as i64)
     );
     let charge_notifs = ctx.drain_notifications_for_char(char_id);
+    let charge_change = charge_notifs
+        .iter()
+        .find(|n| {
+            n.event == "OnItemChange"
+                && n.args.first().and_then(|r| r.dict_get("itemID")).and_then(PyRep::as_i64)
+                    == Some(probe_id)
+        })
+        .expect("expected OnItemChange for unloaded probes");
+    assert_eq!(
+        charge_change.args[0].dict_get("locationID").and_then(PyRep::as_i64),
+        Some(ship_id)
+    );
+    assert_eq!(
+        charge_change.args[0].dict_get("flagID").and_then(PyRep::as_i64),
+        Some(InventoryFlag::Cargo as i64)
+    );
     assert!(
         !charge_notifs.iter().any(|n| n.event == "OnGodmaShipEffect"),
         "unloading a charge via invbroker.Add must not emit module OnGodmaShipEffect: {charge_notifs:?}"
@@ -1959,6 +2003,21 @@ async fn unfitting_charged_probe_launcher_without_explicit_flag_uses_hangar_and_
     let launcher_final = ctx.db.get_item(launcher_id).expect("launcher exists");
     assert_eq!(launcher_final.location_id, station_id);
     assert_eq!(launcher_final.flag, InventoryFlag::Hangar);
+    let autofit_notifs = ctx.drain_notifications_for_char(char_id);
+    let autofit_change = autofit_notifs
+        .iter()
+        .find(|n| {
+            n.event == "OnItemChange"
+                && n.args.first().and_then(|r| r.dict_get("itemID")).and_then(PyRep::as_i64)
+                    == Some(launcher_id)
+        })
+        .expect("expected OnItemChange for flagAutoFit station unfit");
+    assert_eq!(
+        autofit_change.args[0].dict_get("flagID").and_then(PyRep::as_i64),
+        Some(InventoryFlag::Hangar as i64)
+    );
+    assert!(autofit_notifs.iter().any(|n| n.event == "OnGodmaShipEffect"));
+    assert!(autofit_notifs.iter().any(|n| n.event == "OnModuleAttributeChanges"));
 }
 
 #[tokio::test]
