@@ -56,7 +56,7 @@ fn intern_ewar_kind(kind: &str) -> &'static str {
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct PersistedTacticalModulesPayload {
-    /// Tag: `0` => keyed by `db_ptr_key`, `1` => keyed by `instance_id`.
+    /// Tag: `0` => keyed by database identity (legacy tag 0), `1` => keyed by `instance_id`.
     remote_assistance: Vec<((u8, i64), Vec<ProjectedRemoteAssistance>)>,
     lance_caster_lock_until: Vec<((u8, i64), u64)>,
     lance_victim_debuff_until: Vec<((u8, i64), u64)>,

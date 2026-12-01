@@ -945,3 +945,64 @@ async fn indexed_tactical_wormhole_and_rtc_queries_avoid_full_table_walks() {
 
     remove_projected_remote_assistance(&ctx, logi_ship_id, rtc_mod_id);
 }
+
+#[test]
+fn active_fuel_reserve_tracker_isolates_same_item_id_across_distinct_database_contexts() {
+    let sde = shared_sde();
+    let db_a = Arc::new(WorldRepository::with_demo_seed());
+    let db_b = Arc::new(WorldRepository::with_demo_seed());
+    let ctx_a = ServerContext::with_sde_and_repository(Arc::clone(&sde), db_a);
+    let ctx_b = ServerContext::with_sde_and_repository(Arc::clone(&sde), db_b);
+    assert_ne!(ctx_a.db.identity_ptr(), ctx_b.db.identity_ptr());
+    assert!(!Arc::ptr_eq(&ctx_a.active_fuel_reserves, &ctx_b.active_fuel_reserves));
+
+    let shared_item_id = 100_999_001_i64;
+    assert!(!ctx_a.active_fuel_reserves.is_item_reserved(shared_item_id));
+    assert!(!ctx_b.active_fuel_reserves.is_item_reserved(shared_item_id));
+
+    let guard_a = ctx_a.active_fuel_reserves.begin_reserve([shared_item_id]);
+    assert!(ctx_a.active_fuel_reserves.is_item_reserved(shared_item_id));
+    assert!(!ctx_b.active_fuel_reserves.is_item_reserved(shared_item_id));
+    assert_eq!(ctx_a.active_fuel_reserves.active_item_count(), 1);
+    assert_eq!(ctx_a.active_fuel_reserves.active_reserve_count(), 1);
+    assert_eq!(ctx_b.active_fuel_reserves.active_item_count(), 0);
+    assert_eq!(ctx_b.active_fuel_reserves.active_reserve_count(), 0);
+
+    // Same-DB derived handles (clone, scoped dispatch handle, weak upgrade) share the tracker.
+    let cloned_a = ctx_a.clone();
+    let scope_a = Arc::new(crate::router::cache_notifications::DispatchScope::new(
+        Some(90_000_001),
+        &*ctx_a.pending_notifications,
+        &ctx_a.notify_tx,
+    ));
+    let scoped_a = ctx_a.with_dispatch_scope(scope_a);
+    let upgraded_a = ctx_a
+        .downgrade()
+        .upgrade()
+        .expect("live ServerContextWeak must upgrade");
+    assert_eq!(scoped_a.db.identity_ptr(), ctx_a.db.identity_ptr());
+    assert_eq!(upgraded_a.db.identity_ptr(), ctx_a.db.identity_ptr());
+    assert!(cloned_a.active_fuel_reserves.is_item_reserved(shared_item_id));
+    assert!(scoped_a.active_fuel_reserves.is_item_reserved(shared_item_id));
+    assert!(upgraded_a.active_fuel_reserves.is_item_reserved(shared_item_id));
+
+    // Events observed on ctx_b's tracker must not expose ctx_a's reserved item.
+    let row = eve_proto::PyRep::KeyVal(
+        std::iter::once((
+            "itemID".to_string(),
+            eve_proto::PyRep::Integer(shared_item_id),
+        ))
+        .collect(),
+    );
+    ctx_b
+        .active_fuel_reserves
+        .observe_pre_emit_event("OnItemChange", &[row]);
+    assert!(!ctx_a
+        .active_fuel_reserves
+        .has_exposed_since(&guard_a, shared_item_id));
+
+    drop(guard_a);
+    assert!(!ctx_a.active_fuel_reserves.is_item_reserved(shared_item_id));
+    assert_eq!(ctx_a.active_fuel_reserves.active_item_count(), 0);
+    assert_eq!(ctx_a.active_fuel_reserves.active_reserve_count(), 0);
+}

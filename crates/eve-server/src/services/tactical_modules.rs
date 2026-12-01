@@ -29,7 +29,7 @@ struct ActiveFuelReserveEntry {
 #[derive(Debug, Default)]
 struct ActiveFuelReserveMap {
     next_exposed_seq: u64,
-    by_item: HashMap<(usize, i64), ActiveFuelReserveEntry>,
+    by_item: HashMap<i64, ActiveFuelReserveEntry>,
 }
 
 /// Leaf lock rank strictly above `RANK_WORLD_INNER` (40), `RANK_LEAF` (60), and
@@ -59,7 +59,6 @@ impl Default for ActiveFuelReserveTracker {
 /// RAII guard for one active silent fuel reservation across pre-commit async awaits and rollback.
 pub struct ActiveFuelReserveGuard {
     tracker: Arc<ActiveFuelReserveTracker>,
-    db_key: usize,
     item_seqs: Vec<(i64, u64)>,
 }
 
@@ -81,7 +80,6 @@ fn item_row_id(row: &PyRep) -> Option<i64> {
 impl ActiveFuelReserveTracker {
     pub fn begin_reserve(
         self: &Arc<Self>,
-        db_key: usize,
         item_ids: impl IntoIterator<Item = i64>,
     ) -> ActiveFuelReserveGuard {
         let mut unique_ids: Vec<i64> = item_ids.into_iter().collect();
@@ -90,7 +88,6 @@ impl ActiveFuelReserveTracker {
         if unique_ids.is_empty() {
             return ActiveFuelReserveGuard {
                 tracker: Arc::clone(self),
-                db_key,
                 item_seqs: Vec::new(),
             };
         }
@@ -98,7 +95,7 @@ impl ActiveFuelReserveTracker {
         {
             let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             for item_id in unique_ids {
-                let entry = map.by_item.entry((db_key, item_id)).or_default();
+                let entry = map.by_item.entry(item_id).or_default();
                 entry.in_flight_reserves += 1;
                 item_seqs.push((item_id, entry.exposed_seq));
             }
@@ -107,13 +104,12 @@ impl ActiveFuelReserveTracker {
         }
         ActiveFuelReserveGuard {
             tracker: Arc::clone(self),
-            db_key,
             item_seqs,
         }
     }
 
-    fn bump_item(map: &mut ActiveFuelReserveMap, db_key: usize, item_id: i64) {
-        let Some(entry) = map.by_item.get_mut(&(db_key, item_id)) else {
+    fn bump_item(map: &mut ActiveFuelReserveMap, item_id: i64) {
+        let Some(entry) = map.by_item.get_mut(&item_id) else {
             return;
         };
         map.next_exposed_seq = map.next_exposed_seq.saturating_add(1);
@@ -122,7 +118,7 @@ impl ActiveFuelReserveTracker {
 
     /// Bumps `exposed_seq` for any currently tracked active-reservation item IDs present in
     /// `"OnItemChange"` / `"OnMultipleItemChange"` BEFORE notification dispatch/staging.
-    pub fn observe_pre_emit_event(&self, db_key: usize, event: &str, payload_args: &[PyRep]) {
+    pub fn observe_pre_emit_event(&self, event: &str, payload_args: &[PyRep]) {
         if self.active_reserve_count.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -137,7 +133,7 @@ impl ActiveFuelReserveTracker {
             "OnItemChange" => {
                 if let [row, ..] = payload_args {
                     if let Some(id) = item_row_id(row) {
-                        Self::bump_item(&mut map, db_key, id);
+                        Self::bump_item(&mut map, id);
                     }
                 }
             }
@@ -155,7 +151,7 @@ impl ActiveFuelReserveTracker {
                             other => item_row_id(other),
                         };
                         if let Some(id) = id_opt {
-                            Self::bump_item(&mut map, db_key, id);
+                            Self::bump_item(&mut map, id);
                         }
                     }
                 }
@@ -170,18 +166,18 @@ impl ActiveFuelReserveTracker {
         };
         let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         map.by_item
-            .get(&(guard.db_key, item_id))
+            .get(&item_id)
             .is_some_and(|entry| entry.exposed_seq > reserve_seq)
     }
 
-    /// Returns `true` when `(db_key, item_id)` currently holds at least one active fuel reserve guard.
-    pub fn is_item_reserved(&self, db_key: usize, item_id: i64) -> bool {
+    /// Returns `true` when `item_id` currently holds at least one active fuel reserve guard.
+    pub fn is_item_reserved(&self, item_id: i64) -> bool {
         if self.active_reserve_count.load(Ordering::Acquire) == 0 {
             return false;
         }
         let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         map.by_item
-            .get(&(db_key, item_id))
+            .get(&item_id)
             .is_some_and(|entry| entry.in_flight_reserves > 0)
     }
 
@@ -203,7 +199,7 @@ impl Drop for ActiveFuelReserveGuard {
         let mut decremented = 0usize;
         for &(item_id, _) in &self.item_seqs {
             if let std::collections::hash_map::Entry::Occupied(mut occ) =
-                map.by_item.entry((self.db_key, item_id))
+                map.by_item.entry(item_id)
             {
                 decremented += 1;
                 let entry = occ.get_mut();
@@ -262,9 +258,6 @@ pub fn is_clone_vat_bay_active_at(ctx: &ServerContext, ship_id: i64, now_unix: u
 pub fn is_clone_vat_bay_active_required(ctx: &ServerContext, ship_id: i64) -> bool {
     is_clone_vat_bay_active_at(ctx, ship_id, ctx.now_unix())
 }
-
-fn db_key_of(ctx: &ServerContext) -> usize { db_ptr_key(&ctx.db) }
-pub(crate) fn db_ptr_key(db: &Arc<eve_db::WorldRepository>) -> usize { db.identity_ptr() }
 
 /// Returns the latest Unix expiry timestamp of any active navigation-locking effect or link on `ship_id`.
 pub fn ship_navigation_lock_expiry_unix(ctx: &ServerContext, ship_id: i64) -> u64 {
@@ -1495,17 +1488,11 @@ pub mod tactical_test_helpers {
 
     use super::*;
 
-    /// Key scope used by persistence re-key tests (`tag 1` = `instance_id`, `tag 0` = `db_ptr_key`).
+    /// Key scope used by persistence re-key tests (`tag 1` = `instance_id`, `tag 0` = database identity (legacy tag 0)).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum TacticalKeyScope {
         Instance,
         Db,
-    }
-
-    /// Returns `true` when two contexts have distinct database identity keys (`db_ptr_key`).
-    #[cfg(test)]
-    pub(crate) fn ctx_db_keys_differ(a: &ServerContext, b: &ServerContext) -> bool {
-        db_key_of(a) != db_key_of(b)
     }
 
     /// Sets the Disruptive Lance caster navigation lock expiry timestamp for `ship_id` under `scope`.
@@ -1810,8 +1797,7 @@ pub mod tactical_test_helpers {
         ctx: &ServerContext,
         item_ids: impl IntoIterator<Item = i64>,
     ) -> ActiveFuelReserveGuard {
-        ctx.active_fuel_reserves
-            .begin_reserve(db_key_of(ctx), item_ids)
+        ctx.active_fuel_reserves.begin_reserve(item_ids)
     }
 
     /// Returns the number of distinct item stacks currently holding active fuel reserves.
