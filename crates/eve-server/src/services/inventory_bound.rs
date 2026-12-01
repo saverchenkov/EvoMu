@@ -988,7 +988,7 @@ fn is_stub_candidate_free_in_snap(ctx: &ServerContext, cand: i64) -> bool {
     }
     ctx.db.with_snapshot(|snap| {
         !snapshot_contains_entity_id(snap, cand)
-            && !snap.items.values().any(|it| it.location_id == cand)
+            && snap.items.ids_in_location(cand).next().is_none()
     })
 }
 
