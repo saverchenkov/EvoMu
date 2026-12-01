@@ -1868,8 +1868,9 @@ fn indexed_upwell_market_safety_and_ownership_transfer_avoid_full_table_walks() 
         false,
     )
     .expect("personal asset safety must succeed");
-    // `WorldStateStore::with_mut_snapshot` runs `delta_commit_listener` post-commit hooks that
-    // walk `characters`; verify zero `.items` full-table walks across the commit boundary.
+    // `WorldRepository::with_mut_snapshot` runs `delta_commit_listener` post-commit hooks
+    // (`delta_item_corp::resolve_online_non_transitioned_corp_recipients`) that walk `characters`;
+    // verify zero `.items` full-table walks across the commit boundary.
     assert_eq!(
         ctx.db.with_snapshot(|snap| snap.full_table_walk_counts().0),
         0
