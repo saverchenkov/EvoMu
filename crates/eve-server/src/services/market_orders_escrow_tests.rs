@@ -3468,6 +3468,14 @@ fn indexed_multi_sell_and_cancel_order_isolate_owner_and_contents() {
         if let Some(ch) = s.characters.get_mut(&seller_id) {
             ch.balance = IskCents::from_isk(50_000_000);
         }
+        let seeded_ids: Vec<i64> = s
+            .items
+            .ids_owned_by(seller_id)
+            .filter(|id| s.items.get(id).is_some_and(|i| i.type_id == 34 || i.type_id == 587))
+            .collect();
+        for id in seeded_ids {
+            s.items.remove(&id);
+        }
         // Background items owned by another character in Jita must never leak into resolution.
         for idx in 0..400_i64 {
             s.items.insert(
