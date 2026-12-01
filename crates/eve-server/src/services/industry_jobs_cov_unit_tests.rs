@@ -265,19 +265,19 @@ fn queries_auth_params_remote_range_reactions_and_composite_reactor() {
     }
 
     // Parameter validation errors: missing BP, invalid u8 activityID, runs > 1000
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[], &kw).unwrap().unwrap_err().code, "InvalidIndustryJobParameters");
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(500), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "InvalidIndustryJobParameters");
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(1), PyRep::Integer(1001)], &kw).unwrap().unwrap_err().code, "InvalidIndustryJobParameters");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[], &kw).unwrap().unwrap_err().code, "InvalidArgument");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(500), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "InvalidArgument");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(1), PyRep::Integer(1001)], &kw).unwrap().unwrap_err().code, "InvalidArgument");
 
-    // Remote range: FacilityNotFound, FacilityOutOfRemoteRange, and same-system remote station allowed
+    // Remote range: IndustryFacilityNotFound, RamRangeLimitationJumpsNoSkill, and same-system remote station allowed
     assert_eq!(
         handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(10), PyRep::Integer(688), PyRep::Integer(1), PyRep::Integer(1), PyRep::Integer(69_999_999)], &kw).unwrap().unwrap_err().code,
-        "FacilityNotFound"
+        "IndustryFacilityNotFound"
     );
     let remote_st = ctx.sde.stations.values().filter(|s| s.solar_system_id != 30_000_142).min_by_key(|s| s.station_id).unwrap().station_id;
     assert_eq!(
         handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(10), PyRep::Integer(688), PyRep::Integer(3), PyRep::Integer(1), PyRep::Integer(remote_st)], &kw).unwrap().unwrap_err().code,
-        "FacilityOutOfRemoteRange"
+        "RamRangeLimitationJumpsNoSkill"
     );
 
     let same_sys_st = ctx
@@ -307,8 +307,8 @@ fn queries_auth_params_remote_range_reactions_and_composite_reactor() {
     handle_industry_jobs(&ctx, &mut sess, "industryManager", "CompleteJob", &[PyRep::Integer(te_jid)], &kw).unwrap().unwrap();
     ctx.db.with_snapshot(|snap| assert_eq!(snap.items[&71_001].dynamic_attributes.get(&ATTR_BLUEPRINT_TE), Some(&4.0)));
 
-    // Reactions: NPC station, High-sec Athanor, Offline service, CompositeReactorRequired, MissingReactionSkills, BlueprintNotReactionFormula, InsufficientReactionMaterials, and valid Composite + Biochem reactions
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(46_166), PyRep::Integer(9), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "FacilityDoesNotSupportReactions");
+    // Reactions: NPC station, High-sec Athanor, Offline service, CantAddStructureLimitedToReactionGroup, RamNeedSkillForJob, BlueprintNotReactionFormula, RamNeedMoreForJob, and valid Composite + Biochem reactions
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(46_166), PyRep::Integer(9), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "InvalidState");
 
     let lowsec_sys = ctx.sde.solar_systems.values().find(|s| s.solar_system_id < 30_100_000 && s.security_status < 0.40).unwrap().solar_system_id;
     let hs_ath = 1_046_000_001_i64;
@@ -327,31 +327,31 @@ fn queries_auth_params_remote_range_reactions_and_composite_reactor() {
 
     sess.station_id = None;
     sess.structure_id = Some(hs_ath);
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(46_166), PyRep::Integer(9), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "ReactionsForbiddenInHighSec");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(46_166), PyRep::Integer(9), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "PermissionDenied");
 
     sess.structure_id = Some(ls_ath);
     sess.solar_system_id = Some(lowsec_sys);
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(46_166), PyRep::Integer(9), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "FacilityServiceOffline");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(46_166), PyRep::Integer(9), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "StructureServiceUnavailable");
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.get_mut(&ls_ath).unwrap().fuel_blocks = 500;
         snap.items.insert(71_020, mk_item(71_020, 45_539, corp_id, ls_ath, InventoryFlag::ServiceSlot0, 1, true));
         snap.module_online_states.insert(71_020, true);
     });
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(90_274), PyRep::Integer(9), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "CompositeReactorRequired");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(90_274), PyRep::Integer(9), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "CantAddStructureLimitedToReactionGroup");
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(71_021, mk_item(71_021, 45_537, corp_id, ls_ath, InventoryFlag::ServiceSlot1, 1, true));
         snap.module_online_states.insert(71_021, true);
         snap.skills.get_mut(&char_id).unwrap().remove(&45746);
     });
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(46_166), PyRep::Integer(9), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "MissingReactionSkills");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(46_166), PyRep::Integer(9), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "RamNeedSkillForJob");
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.get_mut(&char_id).unwrap().insert(45746, TrainedSkillRecord { type_id: 45746, level: 4, skill_points: 100_000.0 });
     });
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(46_167), PyRep::Integer(9), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "BlueprintNotReactionFormula");
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(90_274), PyRep::Integer(9), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "InsufficientReactionMaterials");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(46_167), PyRep::Integer(9), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "InvalidArgument");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(90_274), PyRep::Integer(9), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "RamNeedMoreForJob");
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(71_030, mk_item(71_030, 34, char_id, ls_ath, InventoryFlag::Hangar, 500, false));
@@ -398,20 +398,20 @@ fn invention_relics_decryptors_failed_rolls_and_bpc_depletion() {
         snap.items.insert(72_003, mk_item(72_003, 30_752, char_id, station_id, InventoryFlag::Hangar, 2, false));
     });
 
-    // BPC errors: CannotResearchOrCopyBPC, InsufficientBlueprintRuns, BlueprintNotInventable, MissingInventionSkills, InsufficientInventionDatacores, InsufficientDecryptors
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(4), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "CannotResearchOrCopyBPC");
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(1), PyRep::Integer(3)], &kw).unwrap().unwrap_err().code, "InsufficientBlueprintRuns");
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(689), PyRep::Integer(8), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "BlueprintNotInventable");
+    // BPC errors: RamCannotResearchABlueprintCopy, RamTooManyProductionRuns, BlueprintNotInventable, RamNeedSkillForJob, RamNeedMoreForJob (datacores & decryptors)
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(4), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "RamCannotResearchABlueprintCopy");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(1), PyRep::Integer(3)], &kw).unwrap().unwrap_err().code, "RamTooManyProductionRuns");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(689), PyRep::Integer(8), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "InvalidArgument");
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.get_mut(&char_id).unwrap().remove(&21791);
     });
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(8), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "MissingInventionSkills");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(8), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "RamNeedSkillForJob");
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.get_mut(&char_id).unwrap().insert(21791, TrainedSkillRecord { type_id: 21791, level: 5, skill_points: 256_000.0 });
     });
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(8), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "InsufficientInventionDatacores");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(8), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "RamNeedMoreForJob");
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(72_010, mk_item(72_010, 20_424, char_id, station_id, InventoryFlag::Hangar, 5, false));
@@ -419,7 +419,7 @@ fn invention_relics_decryptors_failed_rolls_and_bpc_depletion() {
     });
     let mut kw_dec = HashMap::new();
     kw_dec.insert("decryptorID".into(), PyRep::Integer(34_201));
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(8), PyRep::Integer(1)], &kw_dec).unwrap().unwrap_err().code, "InsufficientDecryptors");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(8), PyRep::Integer(1)], &kw_dec).unwrap().unwrap_err().code, "RamNeedMoreForJob");
 
     // Ancient relic (72_003, qty 2) + decryptor succeeds and decrements relic qty to 1 on CompleteJob
     ctx.db.with_mut_snapshot(|snap| {
@@ -489,18 +489,18 @@ fn corp_roles_funds_containers_cancel_refund_and_complete_guards() {
         snap.items.insert(73_011, mk_item(73_011, 3293, other_char, station_id, InventoryFlag::Hangar, 1, true));
     });
 
-    // OwnerAccessDenied on wrong ownerID
+    // PermissionDenied on wrong ownerID
     assert_eq!(
         handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::keyval([("blueprintTypeID", PyRep::Integer(688)), ("ownerID", PyRep::Integer(98_999_999))])], &kw).unwrap().unwrap_err().code,
-        "OwnerAccessDenied"
+        "PermissionDenied"
     );
 
     // Container validation errors: missing & wrong-location input container; missing & wrong-owner output location
     for (k, v, code) in [
-        ("inputContainerID", 999_999_i64, "InvalidInputContainer"),
-        ("inputContainerID", 73_010, "InvalidInputContainer"),
-        ("outputLocationID", 999_999, "InvalidOutputLocation"),
-        ("outputLocationID", 73_011, "InvalidOutputLocation"),
+        ("inputContainerID", 999_999_i64, "NotFound"),
+        ("inputContainerID", 73_010, "InvalidArgument"),
+        ("outputLocationID", 999_999, "NotFound"),
+        ("outputLocationID", 73_011, "InvalidArgument"),
     ] {
         assert_eq!(
             handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::keyval([("blueprintItemID", PyRep::Integer(73_001)), ("blueprintTypeID", PyRep::Integer(688)), (k, PyRep::Integer(v))])], &kw).unwrap().unwrap_err().code,
@@ -508,12 +508,12 @@ fn corp_roles_funds_containers_cancel_refund_and_complete_guards() {
         );
     }
 
-    // Character InsufficientFunds
+    // Character NotEnoughMoney
     ctx.db.with_mut_snapshot(|snap| snap.characters.get_mut(&char_id).unwrap().balance = IskCents(0));
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(1), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "InsufficientFunds");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(1), PyRep::Integer(1)], &kw).unwrap().unwrap_err().code, "NotEnoughMoney");
     ctx.db.with_mut_snapshot(|snap| snap.characters.get_mut(&char_id).unwrap().balance = IskCents::from_f64_isk(1_000_000_000.0));
 
-    // Corp job: missing Factory Manager -> CrpAccessDenied; missing division 2 Take -> CrpAccessDenied; corp InsufficientFunds -> InsufficientFunds
+    // Corp job: missing Factory Manager -> CrpAccessDenied; missing division 2 Take -> CrpAccessDenied; corp NotEnoughMoney -> NotEnoughMoney
     assert_eq!(
         handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::keyval([("blueprintItemID", PyRep::Integer(73_002)), ("blueprintTypeID", PyRep::Integer(688)), ("useCorp", PyRep::Bool(true))])], &kw).unwrap().unwrap_err().code,
         "CrpAccessDenied"
@@ -535,7 +535,7 @@ fn corp_roles_funds_containers_cancel_refund_and_complete_guards() {
     });
     assert_eq!(
         handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::keyval([("blueprintItemID", PyRep::Integer(73_002)), ("blueprintTypeID", PyRep::Integer(688)), ("useCorp", PyRep::Bool(true)), ("inputFlag", PyRep::Integer(InventoryFlag::CorpSAG2 as i64))])], &kw).unwrap().unwrap_err().code,
-        "InsufficientFunds"
+        "NotEnoughMoney"
     );
 
     // Restore corp wallet -> install corp job consuming exact 100x Tritanium (stack 73_003 removed!)
@@ -567,14 +567,14 @@ fn corp_roles_funds_containers_cancel_refund_and_complete_guards() {
     s_other.corporation_id = Some(98_999_999);
     s_other.corp_role = 0;
     ctx.db.with_mut_snapshot(|snap| snap.characters.get_mut(&other_char).unwrap().corporation_id = 98_999_999);
-    assert_eq!(handle_industry_jobs(&ctx, &mut s_other, "industryManager", "CancelJob", &[PyRep::Integer(cj_id)], &kw).unwrap().unwrap_err().code, "JobOwnershipViolation");
-    assert_eq!(handle_industry_jobs(&ctx, &mut s_other, "industryManager", "CompleteJob", &[PyRep::Integer(cj_id)], &kw).unwrap().unwrap_err().code, "JobOwnershipViolation");
+    assert_eq!(handle_industry_jobs(&ctx, &mut s_other, "industryManager", "CancelJob", &[PyRep::Integer(cj_id)], &kw).unwrap().unwrap_err().code, "IndustryJobAccessDenied");
+    assert_eq!(handle_industry_jobs(&ctx, &mut s_other, "industryManager", "CompleteJob", &[PyRep::Integer(cj_id)], &kw).unwrap().unwrap_err().code, "IndustryJobAccessDenied");
 
     ctx.db.with_mut_snapshot(|snap| snap.characters.get_mut(&other_char).unwrap().corporation_id = corp_id);
     s_other.corporation_id = Some(corp_id);
-    assert_eq!(handle_industry_jobs(&ctx, &mut s_other, "industryManager", "CancelJob", &[PyRep::Integer(cj_id)], &kw).unwrap().unwrap_err().code, "JobOwnershipViolation");
+    assert_eq!(handle_industry_jobs(&ctx, &mut s_other, "industryManager", "CancelJob", &[PyRep::Integer(cj_id)], &kw).unwrap().unwrap_err().code, "IndustryJobAccessDenied");
     s_other.corp_role = corp_roles::ROLE_DIRECTOR;
-    assert_eq!(handle_industry_jobs(&ctx, &mut s_other, "industryManager", "CancelJob", &[PyRep::Integer(cj_id)], &kw).unwrap().unwrap_err().code, "JobOwnershipViolation");
+    assert_eq!(handle_industry_jobs(&ctx, &mut s_other, "industryManager", "CancelJob", &[PyRep::Integer(cj_id)], &kw).unwrap().unwrap_err().code, "IndustryJobAccessDenied");
     ctx.db.with_mut_snapshot(|snap| {
         snap.corporations
             .get_mut(&corp_id)
@@ -585,14 +585,14 @@ fn corp_roles_funds_containers_cancel_refund_and_complete_guards() {
     s_other.corp_role = 0;
     handle_industry_jobs(&ctx, &mut s_other, "industryManager", "CancelJob", &[PyRep::Integer(cj_id)], &kw).unwrap().unwrap();
 
-    // CompleteJob error guards: empty args -> JobNotFound, Paused -> FacilityServiceOffline, Cancelled -> InvalidJobState, unlocked BP -> BlueprintMissingOrUnlocked, stranger -> JobOwnershipViolation
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "CompleteJob", &[], &kw).unwrap().unwrap_err().code, "JobNotFound");
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "CompleteJob", &[PyRep::Integer(cj_id)], &kw).unwrap().unwrap_err().code, "InvalidJobState");
+    // CompleteJob error guards: empty args -> IndustryJobNotFound, Paused -> IndustryJobPaused, Cancelled -> InvalidState, unlocked BP -> InvalidState, stranger -> IndustryJobAccessDenied
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "CompleteJob", &[], &kw).unwrap().unwrap_err().code, "IndustryJobNotFound");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "CompleteJob", &[PyRep::Integer(cj_id)], &kw).unwrap().unwrap_err().code, "InvalidState");
 
     let pj_rep = handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(1), PyRep::Integer(1)], &kw).unwrap().unwrap();
     let pj_id = pj_rep.dict_get("jobID").unwrap().as_i64().unwrap();
-    assert_eq!(handle_industry_jobs(&ctx, &mut s_other, "industryManager", "CancelJob", &[PyRep::Integer(pj_id)], &kw).unwrap().unwrap_err().code, "JobOwnershipViolation");
-    assert_eq!(handle_industry_jobs(&ctx, &mut s_other, "industryManager", "CompleteJob", &[PyRep::Integer(pj_id)], &kw).unwrap().unwrap_err().code, "JobOwnershipViolation");
+    assert_eq!(handle_industry_jobs(&ctx, &mut s_other, "industryManager", "CancelJob", &[PyRep::Integer(pj_id)], &kw).unwrap().unwrap_err().code, "IndustryJobAccessDenied");
+    assert_eq!(handle_industry_jobs(&ctx, &mut s_other, "industryManager", "CompleteJob", &[PyRep::Integer(pj_id)], &kw).unwrap().unwrap_err().code, "IndustryJobAccessDenied");
 
     ctx.db.with_mut_snapshot(|snap| {
         let j = snap.industry_jobs.get_mut(&pj_id).unwrap();
@@ -602,7 +602,7 @@ fn corp_roles_funds_containers_cancel_refund_and_complete_guards() {
         snap.structures.insert(9_999_001, UpwellStructureRecord { structure_id: 9_999_001, state: "Destroyed".into(), ..Default::default() });
         j.facility_id = 9_999_001;
     });
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "CompleteJob", &[PyRep::Integer(pj_id)], &kw).unwrap().unwrap_err().code, "FacilityServiceOffline");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "CompleteJob", &[PyRep::Integer(pj_id)], &kw).unwrap().unwrap_err().code, "IndustryJobPaused");
 
     ctx.db.with_mut_snapshot(|snap| {
         let j = snap.industry_jobs.get_mut(&pj_id).unwrap();
@@ -610,7 +610,7 @@ fn corp_roles_funds_containers_cancel_refund_and_complete_guards() {
         j.status = "Active".into();
         snap.items.get_mut(&73_001).unwrap().flag = InventoryFlag::Hangar; // Unlock BP!
     });
-    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "CompleteJob", &[PyRep::Integer(pj_id)], &kw).unwrap().unwrap_err().code, "BlueprintMissingOrUnlocked");
+    assert_eq!(handle_industry_jobs(&ctx, &mut sess, "industryManager", "CompleteJob", &[PyRep::Integer(pj_id)], &kw).unwrap().unwrap_err().code, "InvalidState");
 }
 
 #[test]
@@ -629,13 +629,13 @@ fn lifecycle_cancel_paused_ceo_refund_stacking_and_complete_edge_paths() {
     )
     .is_none());
 
-    // CancelJob on missing job -> JobNotFound
+    // CancelJob on missing job -> IndustryJobNotFound
     assert_eq!(
         handle_industry_jobs(&ctx, &mut sess, "industryManager", "CancelJob", &[PyRep::Integer(999_999)], &kw)
             .unwrap()
             .unwrap_err()
             .code,
-        "JobNotFound"
+        "IndustryJobNotFound"
     );
 
     // Seed corp member roles & CEO & items
@@ -686,13 +686,13 @@ fn lifecycle_cancel_paused_ceo_refund_stacking_and_complete_edge_paths() {
         assert_eq!(total_trit, 200);
     });
 
-    // Cancelling an already-Cancelled job -> InvalidJobState
+    // Cancelling an already-Cancelled job -> InvalidState
     assert_eq!(
         handle_industry_jobs(&ctx, &mut sess, "industryManager", "CancelJob", &[PyRep::Integer(p_jid)], &kw)
             .unwrap()
             .unwrap_err()
             .code,
-        "InvalidJobState"
+        "InvalidState"
     );
 
     // Corp job installed by char_id, cancelled by CEO (other_char) with session.corp_role == 0
@@ -747,13 +747,13 @@ fn lifecycle_cancel_paused_ceo_refund_stacking_and_complete_edge_paths() {
             .unwrap()
             .unwrap_err()
             .code,
-        "JobNotYetComplete"
+        "IndustryJobNotReady"
     );
     handle_industry_jobs(&ctx, &mut sess, "industryManager", "CancelJob", &[PyRep::Integer(early_jid)], &kw).unwrap().unwrap();
 
     // ME research (activity 4) increments ME capped at 10.0; TE research (activity 3) caps TE at 20.0;
     // Copy (activity 5) inherits parent ME/TE & handles licensed_runs: None -> 1;
-    // CompleteManyJobs with empty list -> JobNotFound; with List of 2 jobs -> returns List of 2 results
+    // CompleteManyJobs with empty list -> IndustryJobNotFound; with List of 2 jobs -> returns List of 2 results
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.get_mut(&74_001).unwrap().dynamic_attributes.insert(crate::services::industry_pi::ATTR_BLUEPRINT_ME, 8.0);
         snap.items.get_mut(&74_001).unwrap().dynamic_attributes.insert(ATTR_BLUEPRINT_TE, 18.0);
@@ -808,7 +808,7 @@ fn lifecycle_cancel_paused_ceo_refund_stacking_and_complete_edge_paths() {
             .unwrap()
             .unwrap_err()
             .code,
-        "JobNotFound"
+        "IndustryJobNotFound"
     );
     let many_rep = handle_industry_jobs(
         &ctx,
@@ -1135,5 +1135,553 @@ fn lifecycle_cancel_paused_ceo_refund_stacking_and_complete_edge_paths() {
         &kw,
     )
     .unwrap();
-    assert_eq!(neg_empty.unwrap_err().code, "JobNotFound");
+    assert_eq!(neg_empty.unwrap_err().code, "IndustryJobNotFound");
+}
+
+#[test]
+fn industry_manager_rejections_and_12_retired_fallbacks_have_zero_custom_info_fallback() {
+    let (base_ctx, mut sess, char_id, corp_id, station_id) = build_ctx();
+    let mut sde = (*base_ctx.sde).clone();
+
+    let cap_ship_tid = 19_720_u32;
+    let cap_bp_tid = 99_485_u32;
+    let super_ship_tid = 23_919_u32;
+    let super_bp_tid = 99_030_u32;
+    let long_bp_tid = 99_031_u32;
+
+    let mut cap_ship = mk_type(cap_ship_tid, 485, "Revelation", 1_000_000_000.0);
+    cap_ship.category_id = 6;
+    sde.types.insert(cap_ship_tid, cap_ship);
+    sde.types
+        .insert(cap_bp_tid, mk_type(cap_bp_tid, 105, "Revelation Blueprint", 1_000_000_000.0));
+    sde.blueprints.insert(
+        cap_bp_tid,
+        BlueprintInfo {
+            blueprint_type_id: cap_bp_tid,
+            product_type_id: cap_ship_tid,
+            product_quantity: 1,
+            max_production_limit: 5,
+            manufacturing_time_sec: 120,
+            research_me_time_sec: 100,
+            research_te_time_sec: 100,
+            copy_time_sec: 100,
+            invention_time_sec: 0,
+            invention_base_probability: 0.0,
+            materials: vec![BlueprintMaterial { type_id: 34, quantity: 10 }],
+            activities: HashMap::new(),
+        },
+    );
+
+    let mut super_ship = mk_type(super_ship_tid, 30, "Avatar", 10_000_000_000.0);
+    super_ship.category_id = 6;
+    sde.types.insert(super_ship_tid, super_ship);
+    sde.types
+        .insert(super_bp_tid, mk_type(super_bp_tid, 105, "Avatar Blueprint", 10_000_000_000.0));
+    sde.blueprints.insert(
+        super_bp_tid,
+        BlueprintInfo {
+            blueprint_type_id: super_bp_tid,
+            product_type_id: super_ship_tid,
+            product_quantity: 1,
+            max_production_limit: 5,
+            manufacturing_time_sec: 120,
+            research_me_time_sec: 100,
+            research_te_time_sec: 100,
+            copy_time_sec: 100,
+            invention_time_sec: 0,
+            invention_base_probability: 0.0,
+            materials: vec![BlueprintMaterial { type_id: 34, quantity: 10 }],
+            activities: HashMap::new(),
+        },
+    );
+
+    sde.types
+        .insert(long_bp_tid, mk_type(long_bp_tid, 105, "Long Rifter BP", 1_000_000.0));
+    sde.blueprints.insert(
+        long_bp_tid,
+        BlueprintInfo {
+            blueprint_type_id: long_bp_tid,
+            product_type_id: 587,
+            product_quantity: 1,
+            max_production_limit: 100,
+            manufacturing_time_sec: 2_500_000,
+            research_me_time_sec: 100,
+            research_te_time_sec: 100,
+            copy_time_sec: 100,
+            invention_time_sec: 0,
+            invention_base_probability: 0.0,
+            materials: vec![BlueprintMaterial { type_id: 34, quantity: 10 }],
+            activities: HashMap::new(),
+        },
+    );
+
+    let pochven_sys_id = 30_999_021_u32;
+    let pochven_st_id = 60_999_021_i64;
+    let lowsec_sys_id = 30_999_022_u32;
+    let lowsec_st_id = 60_999_022_i64;
+    let ls_athanor_id = 1_046_990_001_i64;
+
+    let template_sys = sde.solar_systems[&30_000_142].clone();
+    let template_st = sde.stations[&station_id].clone();
+    for (sys_id, reg_id, sec, st_id, sys_name, st_name) in [
+        (pochven_sys_id, 10_000_070_u32, -1.0_f64, pochven_st_id, "CovPochven", "CovPochven Station"),
+        (lowsec_sys_id, 10_000_002_u32, 0.2_f64, lowsec_st_id, "CovLowSec", "CovLowSec Station"),
+    ] {
+        let mut st = template_st.clone();
+        st.station_id = st_id;
+        st.solar_system_id = sys_id;
+        st.region_id = reg_id;
+        st.name = st_name.into();
+        sde.stations.insert(st_id, st.clone());
+
+        let mut sys = template_sys.clone();
+        sys.solar_system_id = sys_id;
+        sys.region_id = reg_id;
+        sys.security_status = sec;
+        sys.wormhole_class_id = None;
+        sys.name = sys_name.into();
+        sys.stations = vec![st];
+        sde.solar_systems.insert(sys_id, sys);
+    }
+
+    let ctx = ServerContext::with_sde_and_repository(Arc::new(sde), Arc::clone(&base_ctx.db));
+    let kw = HashMap::new();
+    let catalogue =
+        eve_proto::V24ClientErrorCatalogue::load_embedded().expect("load embedded V24 catalogue");
+
+    let assert_user_err =
+        |err: eve_proto::BridgeRpcError, expected_key: eve_proto::UserErrorKey, method: &str| {
+            assert!(
+                err.client_error.is_some(),
+                "industryManager.{method} must populate client_error: {err:?}"
+            );
+            let mapped = err.to_client_error_mapped("industryManager", method);
+            assert!(
+                !mapped.used_unmapped_custom_info_fallback,
+                "industryManager.{method} hit CustomInfo fallback: {mapped:?}"
+            );
+            assert!(
+                matches!(
+                    &mapped.client_error,
+                    eve_proto::ClientError::User { key, .. } if *key == expected_key
+                ),
+                "industryManager.{method} expected {expected_key:?}, got {:?}",
+                mapped.client_error
+            );
+            catalogue
+                .validate_client_error(&mapped.client_error)
+                .unwrap_or_else(|v| panic!("industryManager.{method} failed V24 validation: {v:?}"));
+        };
+    let assert_internal_err = |err: eve_proto::BridgeRpcError,
+                               expected_code: &str,
+                               expected_substr: &str,
+                               method: &str| {
+        assert!(
+            err.client_error.is_some(),
+            "industryManager.{method} must populate client_error: {err:?}"
+        );
+        assert_eq!(err.code, expected_code, "industryManager.{method} wrong code: {err:?}");
+        let mapped = err.to_client_error_mapped("industryManager", method);
+        assert!(
+            !mapped.used_unmapped_custom_info_fallback,
+            "industryManager.{method} hit CustomInfo fallback: {mapped:?}"
+        );
+        assert!(
+            matches!(
+                &mapped.client_error,
+                eve_proto::ClientError::Internal(msg) if msg.contains(expected_substr)
+            ),
+            "industryManager.{method} expected Internal({expected_substr:?}), got {:?}",
+            mapped.client_error
+        );
+    };
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.retain(|_, it| !(it.owner_id == char_id && it.type_id == 34));
+        snap.structures.insert(
+            ls_athanor_id,
+            UpwellStructureRecord {
+                structure_id: ls_athanor_id,
+                type_id: 35_835,
+                owner_corp_id: corp_id,
+                solar_system_id: lowsec_sys_id,
+                name: "Cov LowSec Athanor".into(),
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 500,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            78_020,
+            mk_item(78_020, 45_537, corp_id, ls_athanor_id, InventoryFlag::ServiceSlot0, 1, true),
+        );
+        snap.module_online_states.insert(78_020, true);
+
+        snap.items
+            .insert(78_001, mk_item(78_001, long_bp_tid, char_id, station_id, InventoryFlag::Hangar, 1, true));
+        snap.items
+            .insert(78_002, mk_item(78_002, cap_bp_tid, char_id, station_id, InventoryFlag::Hangar, 1, true));
+        snap.items
+            .insert(78_003, mk_item(78_003, cap_bp_tid, char_id, pochven_st_id, InventoryFlag::Hangar, 1, true));
+        snap.items
+            .insert(78_004, mk_item(78_004, cap_bp_tid, char_id, lowsec_st_id, InventoryFlag::Hangar, 1, true));
+        snap.items
+            .insert(78_005, mk_item(78_005, super_bp_tid, char_id, lowsec_st_id, InventoryFlag::Hangar, 1, true));
+
+        let mut maxed_me_bpo =
+            mk_item(78_006, 688, char_id, station_id, InventoryFlag::Hangar, 1, true);
+        maxed_me_bpo
+            .dynamic_attributes
+            .insert(crate::services::industry_pi::ATTR_BLUEPRINT_ME, 10.0);
+        snap.items.insert(78_006, maxed_me_bpo);
+
+        let mut bpc = mk_item(78_007, 688, char_id, station_id, InventoryFlag::Hangar, 1, true);
+        bpc.is_blueprint_copy = true;
+        bpc.blueprint_runs_remaining = Some(2);
+        snap.items.insert(78_007, bpc);
+
+        snap.items
+            .insert(78_008, mk_item(78_008, 688, char_id, station_id, InventoryFlag::Hangar, 1, true));
+        snap.items.insert(
+            78_009,
+            mk_item(78_009, 90_274, char_id, ls_athanor_id, InventoryFlag::Hangar, 1, true),
+        );
+    });
+
+    // 1. InstallJob:InvalidIndustryJobParameters (malformed args + 30d limit)
+    let bad_args =
+        handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[], &kw)
+            .unwrap()
+            .unwrap_err();
+    assert_internal_err(bad_args, "InvalidArgument", "requires", "InstallJob");
+
+    let over_30d = handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "InstallJob",
+        &[PyRep::keyval([
+            ("blueprintID", PyRep::Integer(78_001)),
+            ("activityID", PyRep::Integer(1)),
+            ("runs", PyRep::Integer(2)),
+        ])],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_user_err(
+        over_30d,
+        eve_proto::UserErrorKey::RamProductionTimeExceedsLimits,
+        "InstallJob",
+    );
+
+    // 2. InstallJob:CapitalConstructionForbiddenInHighSec
+    let cap_hs = handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "InstallJob",
+        &[PyRep::keyval([
+            ("blueprintID", PyRep::Integer(78_002)),
+            ("activityID", PyRep::Integer(1)),
+            ("runs", PyRep::Integer(1)),
+        ])],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_internal_err(cap_hs, "PermissionDenied", "High-Sec", "InstallJob");
+
+    // 3. InstallJob:CapitalConstructionForbiddenInPochven
+    sess.station_id = Some(pochven_st_id);
+    sess.solar_system_id = Some(pochven_sys_id);
+    let cap_pochven = handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "InstallJob",
+        &[PyRep::keyval([
+            ("blueprintID", PyRep::Integer(78_003)),
+            ("activityID", PyRep::Integer(1)),
+            ("runs", PyRep::Integer(1)),
+        ])],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_internal_err(cap_pochven, "PermissionDenied", "Pochven", "InstallJob");
+
+    // 4. InstallJob:FacilityNotCapitalCapable & 5. InstallJob:SupercapitalRequiresSovereignNullSec
+    sess.station_id = Some(lowsec_st_id);
+    sess.solar_system_id = Some(lowsec_sys_id);
+    let cap_npc = handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "InstallJob",
+        &[PyRep::keyval([
+            ("blueprintID", PyRep::Integer(78_004)),
+            ("activityID", PyRep::Integer(1)),
+            ("runs", PyRep::Integer(1)),
+        ])],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_user_err(
+        cap_npc,
+        eve_proto::UserErrorKey::RamBadEndProductForActivity,
+        "InstallJob",
+    );
+
+    let super_low = handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "InstallJob",
+        &[PyRep::keyval([
+            ("blueprintID", PyRep::Integer(78_005)),
+            ("activityID", PyRep::Integer(1)),
+            ("runs", PyRep::Integer(1)),
+        ])],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_internal_err(super_low, "PermissionDenied", "sovereign", "InstallJob");
+
+    // 6. InstallJob:MaxMaterialEfficiencyReached
+    sess.station_id = Some(station_id);
+    sess.solar_system_id = Some(30_000_142);
+    let max_me = handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "InstallJob",
+        &[PyRep::keyval([
+            ("blueprintID", PyRep::Integer(78_006)),
+            ("activityID", PyRep::Integer(4)),
+            ("runs", PyRep::Integer(1)),
+        ])],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_internal_err(max_me, "InvalidState", "Material Efficiency", "InstallJob");
+
+    // 7. InstallJob:CannotResearchOrCopyBPC (Research & Copy)
+    let research_bpc = handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "InstallJob",
+        &[PyRep::keyval([
+            ("blueprintID", PyRep::Integer(78_007)),
+            ("activityID", PyRep::Integer(4)),
+            ("runs", PyRep::Integer(1)),
+        ])],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_user_err(
+        research_bpc,
+        eve_proto::UserErrorKey::RamCannotResearchABlueprintCopy,
+        "InstallJob",
+    );
+    let copy_bpc = handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "InstallJob",
+        &[PyRep::keyval([
+            ("blueprintID", PyRep::Integer(78_007)),
+            ("activityID", PyRep::Integer(5)),
+            ("runs", PyRep::Integer(1)),
+        ])],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_user_err(
+        copy_bpc,
+        eve_proto::UserErrorKey::RamCannotCopyABlueprintCopy,
+        "InstallJob",
+    );
+
+    // 8. InstallJob:MissingInventionSkills
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.skills.get_mut(&char_id).unwrap().remove(&21791);
+    });
+    let no_inv_skill = handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "InstallJob",
+        &[PyRep::keyval([
+            ("blueprintID", PyRep::Integer(78_007)),
+            ("activityID", PyRep::Integer(8)),
+            ("runs", PyRep::Integer(1)),
+        ])],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_user_err(
+        no_inv_skill,
+        eve_proto::UserErrorKey::RamNeedSkillForJob,
+        "InstallJob",
+    );
+
+    // 9. InstallJob:InsufficientManufacturingMaterials
+    let no_mfg_mats = handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "InstallJob",
+        &[PyRep::keyval([
+            ("blueprintID", PyRep::Integer(78_008)),
+            ("activityID", PyRep::Integer(1)),
+            ("runs", PyRep::Integer(1)),
+        ])],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_user_err(
+        no_mfg_mats,
+        eve_proto::UserErrorKey::RamNeedMoreForJob,
+        "InstallJob",
+    );
+
+    // 10. InstallJob:InsufficientReactionMaterials
+    sess.station_id = None;
+    sess.structure_id = Some(ls_athanor_id);
+    sess.solar_system_id = Some(lowsec_sys_id);
+    let no_rxn_mats = handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "InstallJob",
+        &[PyRep::keyval([
+            ("blueprintID", PyRep::Integer(78_009)),
+            ("activityID", PyRep::Integer(9)),
+            ("runs", PyRep::Integer(1)),
+        ])],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_user_err(
+        no_rxn_mats,
+        eve_proto::UserErrorKey::RamNeedMoreForJob,
+        "InstallJob",
+    );
+
+    // 11. CompleteJob:JobNotYetComplete & 12. CompleteJob:InvalidJobState (Delivered + Cancelled)
+    sess.structure_id = None;
+    sess.station_id = Some(station_id);
+    sess.solar_system_id = Some(30_000_142);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items
+            .insert(78_010, mk_item(78_010, 34, char_id, station_id, InventoryFlag::Hangar, 500, false));
+    });
+    let j1_rep = handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "InstallJob",
+        &[PyRep::keyval([
+            ("blueprintID", PyRep::Integer(78_008)),
+            ("activityID", PyRep::Integer(1)),
+            ("runs", PyRep::Integer(1)),
+        ])],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    let j1_id = j1_rep.dict_get("jobID").unwrap().as_i64().unwrap();
+
+    let not_ready = handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "CompleteJob",
+        &[PyRep::Integer(j1_id)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_user_err(
+        not_ready,
+        eve_proto::UserErrorKey::IndustryJobNotReady,
+        "CompleteJob",
+    );
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.industry_jobs.get_mut(&j1_id).unwrap().start_unix = 0;
+    });
+    handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "CompleteJob",
+        &[PyRep::Integer(j1_id)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    let already_delivered = handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "CompleteJob",
+        &[PyRep::Integer(j1_id)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_user_err(
+        already_delivered,
+        eve_proto::UserErrorKey::IndustryJobAlreadyCompleted,
+        "CompleteJob",
+    );
+
+    let j2_rep = handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "InstallJob",
+        &[PyRep::keyval([
+            ("blueprintID", PyRep::Integer(78_008)),
+            ("activityID", PyRep::Integer(1)),
+            ("runs", PyRep::Integer(1)),
+        ])],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    let j2_id = j2_rep.dict_get("jobID").unwrap().as_i64().unwrap();
+    handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "CancelJob",
+        &[PyRep::Integer(j2_id)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    let cancelled_complete = handle_industry_jobs(
+        &ctx,
+        &mut sess,
+        "industryManager",
+        "CompleteJob",
+        &[PyRep::Integer(j2_id)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_internal_err(cancelled_complete, "InvalidState", "Cancelled", "CompleteJob");
 }

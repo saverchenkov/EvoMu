@@ -472,7 +472,7 @@ async fn test_mining_prismaticite_reprocessing_and_unrefined_mineral_reactions()
         .dispatch_rpc(&mut sess, "industryManager", None, "InstallJob", &install_args, &kw, None)
         .await
         .expect_err("Unrefined Mineral reaction must require Standup Composite Reactor I (45537)");
-    assert_eq!(bad_err.code, "CompositeReactorRequired");
+    assert_eq!(bad_err.code, "CantAddStructureLimitedToReactionGroup");
 
     // Swap service module to Standup Composite Reactor I (45537) -> InstallJob succeeds
     ctx.db.with_mut_snapshot(|snap| {

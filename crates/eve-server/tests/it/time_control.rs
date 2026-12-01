@@ -197,7 +197,7 @@ async fn test_t7_injectable_server_clock_time_acceleration_and_pause_on_tick() {
         )
         .await
         .expect_err("CompleteJob before endTime must fail");
-    assert_eq!(early_err.code, "JobNotYetComplete");
+    assert_eq!(early_err.code, "IndustryJobNotReady");
 
     // Advance virtual clock past job_dur using 600x time acceleration
     ctx.set_time_acceleration_multiplier(600);

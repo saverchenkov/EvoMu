@@ -418,8 +418,8 @@ async fn test_b30_industry_pause_many_and_owner_notes_persistence() {
     // Ex-member cannot cancel or deliver corp job
     common::sync_legal_corp_member(&ctx2, &mut sess2, P1, 1_000_170, "Republic Military School", "RMS", false, 0, None);
     common::assert_it_legal_fixture(&ctx2, "b30_ind_ex_member", &sess2, false, 0);
-    assert_eq!(rpc(&ctx2, &mut sess2, "industryManager", "CancelJob", &[PyRep::Integer(j_corp)]).await.unwrap_err().code, "JobOwnershipViolation");
-    assert_eq!(rpc(&ctx2, &mut sess2, "industryManager", "CompleteJob", &[PyRep::Integer(j_corp)]).await.unwrap_err().code, "JobOwnershipViolation");
+    assert_eq!(rpc(&ctx2, &mut sess2, "industryManager", "CancelJob", &[PyRep::Integer(j_corp)]).await.unwrap_err().code, "IndustryJobAccessDenied");
+    assert_eq!(rpc(&ctx2, &mut sess2, "industryManager", "CompleteJob", &[PyRep::Integer(j_corp)]).await.unwrap_err().code, "IndustryJobAccessDenied");
     let _ = std::fs::remove_file(&db_path);
 }
 

@@ -176,7 +176,8 @@ async fn test_industry_blueprint_copying_me_te_and_repackage() {
         ("blueprintID", PyRep::Integer(bpo_copy_1)), ("facilityID", PyRep::Integer(JITA_STATION_ID)),
         ("activityID", PyRep::Integer(5)), ("runs", PyRep::Integer((max_limit + 1) as i64)),
     ])], &kw, None).await.expect_err("Copy runs > maxProductionLimit must fail");
-    assert_eq!(over_limit_err.code, "MaxRunsPerCopyExceeded");
+    assert_eq!(over_limit_err.code, "InvalidArgument");
+    assert!(over_limit_err.message.contains("copy runs"), "unexpected error: {over_limit_err:?}");
 
     let copy_unskilled = ctx.dispatch_rpc(&mut sess, "industryManager", None, "InstallJob", &[PyRep::keyval([
         ("blueprintID", PyRep::Integer(bpo_copy_1)), ("facilityID", PyRep::Integer(JITA_STATION_ID)),
@@ -257,13 +258,15 @@ async fn test_industry_blueprint_copying_me_te_and_repackage() {
         ("blueprintID", PyRep::Integer(bpo_me)), ("facilityID", PyRep::Integer(JITA_STATION_ID)),
         ("activityID", PyRep::Integer(4)), ("runs", PyRep::Integer(1)),
     ])], &kw, None).await.expect_err("ME > 10 must fail");
-    assert_eq!(me_cap_err.code, "MaxMaterialEfficiencyReached");
+    assert_eq!(me_cap_err.code, "InvalidState");
+    assert!(me_cap_err.message.contains("Material Efficiency"), "unexpected error: {me_cap_err:?}");
 
     let te_cap_err = ctx.dispatch_rpc(&mut sess, "industryManager", None, "InstallJob", &[PyRep::keyval([
         ("blueprintID", PyRep::Integer(bpo_te)), ("facilityID", PyRep::Integer(JITA_STATION_ID)),
         ("activityID", PyRep::Integer(3)), ("runs", PyRep::Integer(1)),
     ])], &kw, None).await.expect_err("TE > 20 must fail");
-    assert_eq!(te_cap_err.code, "MaxTimeEfficiencyReached");
+    assert_eq!(te_cap_err.code, "InvalidState");
+    assert!(te_cap_err.message.contains("Time Efficiency"), "unexpected error: {te_cap_err:?}");
 
     // 3. Unresearched BPO repackaging vs researched BPO repackaging with reset confirmation
     ctx.dispatch_rpc(&mut sess, "repackagingSvc", None, "RepackageItems", &[PyRep::List(vec![PyRep::Integer(bpo_pack)])], &kw, None)
@@ -360,7 +363,8 @@ async fn test_industry_capital_components_restrictions_and_core_temp() {
         )
         .await
         .expect_err("Reaction in high-sec must fail");
-    assert_eq!(hs_react_err.code, "ReactionsForbiddenInHighSec");
+    assert_eq!(hs_react_err.code, "PermissionDenied");
+    assert!(hs_react_err.message.contains("high-sec"), "unexpected error: {hs_react_err:?}");
 
     let core_temp_mats = ctx.sde.blueprints[&57524].activities["manufacturing"].materials.clone();
     assert!(core_temp_mats.iter().any(|m| matches!(m.type_id, 2867 | 2868 | 2870 | 2872 | 2875)));
@@ -463,7 +467,8 @@ async fn test_industry_capital_components_restrictions_and_core_temp() {
         )
         .await
         .expect_err("Capital ship in high-sec must fail");
-    assert_eq!(hs_cap_err.code, "CapitalConstructionForbiddenInHighSec");
+    assert_eq!(hs_cap_err.code, "PermissionDenied");
+    assert!(hs_cap_err.message.contains("High-Sec"), "unexpected error: {hs_cap_err:?}");
 
     let archon_act = &ctx.sde.blueprints[&23758].activities["manufacturing"];
     assert!(archon_act.materials.iter().any(|m| m.type_id == 57487)); // Core Temperature Regulator
@@ -501,7 +506,7 @@ async fn test_industry_capital_components_restrictions_and_core_temp() {
         )
         .await
         .expect_err("Capital build missing Core Temperature Regulator must fail");
-    assert_eq!(missing_ctr_err.code, "InsufficientManufacturingMaterials");
+    assert_eq!(missing_ctr_err.code, "RamNeedMoreForJob");
 
     ctx.db.with_mut_snapshot(|snap| {
         seed_item(snap, 57487, char_id, ls_azbel_id, InventoryFlag::Hangar, 2, false, false, None);
@@ -547,7 +552,8 @@ async fn test_industry_capital_components_restrictions_and_core_temp() {
         )
         .await
         .expect_err("Supercapital in low-sec must fail");
-    assert_eq!(ls_super_err.code, "SupercapitalRequiresSovereignNullSec");
+    assert_eq!(ls_super_err.code, "PermissionDenied");
+    assert!(ls_super_err.message.contains("sovereign"), "unexpected error: {ls_super_err:?}");
 
     move_pilot(&ctx, &mut sess, char_id, NULLSEC_SOLAR_SYSTEM_ID, None, Some(ns_sotiyo_id));
     let ns_no_upgrade_err = ctx
@@ -567,7 +573,8 @@ async fn test_industry_capital_components_restrictions_and_core_temp() {
         )
         .await
         .expect_err("Supercapital in null-sec without sov hub supercapital upgrade must fail");
-    assert_eq!(ns_no_upgrade_err.code, "SupercapitalRequiresSovereignNullSec");
+    assert_eq!(ns_no_upgrade_err.code, "PermissionDenied");
+    assert!(ns_no_upgrade_err.message.contains("sovereignty"), "unexpected error: {ns_no_upgrade_err:?}");
 
     let erebus_act = &ctx.sde.blueprints[&1002].activities["manufacturing"];
     ctx.db.with_mut_snapshot(|snap| {
@@ -2433,7 +2440,7 @@ pub(crate) mod industry_eiv_scc_surcharge_alpha {
             .dispatch_rpc(&mut sess, "industryManager", None, "CompleteJob", &[PyRep::Integer(pause_jid)], &kw, None)
             .await
             .expect_err("Paused job cannot be delivered while structure service is offline");
-        assert_eq!(complete_paused_err.code, "FacilityServiceOffline");
+        assert_eq!(complete_paused_err.code, "IndustryJobPaused");
 
         let resume_now = ctx.now_unix();
         ctx.db.with_mut_snapshot(|snap| {

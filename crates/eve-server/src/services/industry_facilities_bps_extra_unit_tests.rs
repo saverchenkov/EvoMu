@@ -434,7 +434,7 @@ fn blueprint_reaction_contract_visibility_facility_locations_taxes_and_24h_jobs(
         .unwrap()
         .unwrap_err()
         .code,
-        "CrpAccessDenied"
+        "IndustryBlueprintAccessDenied"
     );
     assert_eq!(
         handle_industry_facilities_bps(
@@ -448,7 +448,7 @@ fn blueprint_reaction_contract_visibility_facility_locations_taxes_and_24h_jobs(
         .unwrap()
         .unwrap_err()
         .code,
-        "UnknownBlueprint"
+        "IndustryBlueprintNotFound"
     );
 
     // GetFacilityLocations with and without explicit facility list, plus GetFacilities
@@ -500,7 +500,7 @@ fn blueprint_reaction_contract_visibility_facility_locations_taxes_and_24h_jobs(
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidFacilityTaxRate"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_industry_facilities_bps(
@@ -514,7 +514,7 @@ fn blueprint_reaction_contract_visibility_facility_locations_taxes_and_24h_jobs(
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidFacilityTaxRate"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_industry_facilities_bps(
@@ -528,7 +528,7 @@ fn blueprint_reaction_contract_visibility_facility_locations_taxes_and_24h_jobs(
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidFacilityTaxRate"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_industry_facilities_bps(
@@ -542,7 +542,7 @@ fn blueprint_reaction_contract_visibility_facility_locations_taxes_and_24h_jobs(
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidFacilityTaxRate"
+        "InvalidArgument"
     );
     handle_industry_facilities_bps(
         &ctx,
@@ -604,7 +604,7 @@ fn blueprint_reaction_contract_visibility_facility_locations_taxes_and_24h_jobs(
         .unwrap()
         .unwrap_err()
         .code,
-        "FacilityNotFound"
+        "IndustryFacilityNotFound"
     );
     assert_eq!(
         handle_industry_facilities_bps(
@@ -618,7 +618,7 @@ fn blueprint_reaction_contract_visibility_facility_locations_taxes_and_24h_jobs(
         .unwrap()
         .unwrap_err()
         .code,
-        "FacilityPermissionDenied"
+        "IndustryFacilityAccessDenied"
     );
 
     // map.GetIndustryJobsOverLast24Hours counts only recent job in Jita
@@ -733,11 +733,11 @@ fn facility_tax_corrupted_json_nested_locations_and_corp_divisional_facilities()
 
     // Unauthenticated guards & character fallback location in GetFacilities / GetFacilityLocations
     let mut unauth = SessionState::new(9);
-    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "facilityManager", "GetFacilities", &[], &kw).unwrap().unwrap_err().code, "Unauthorized");
-    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "facilityManager", "GetFacilityLocations", &[], &kw).unwrap().unwrap_err().code, "Unauthorized");
-    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "facilityManager", "SetFacilityTaxes", &[PyRep::Integer(struct_id), PyRep::Real(0.01)], &kw).unwrap().unwrap_err().code, "Unauthorized");
-    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "blueprintManager", "GetBlueprintData", &[PyRep::Integer(bp_in_npc)], &kw).unwrap().unwrap_err().code, "Unauthorized");
-    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "blueprintManager", "GetBlueprintDataByOwner", &[PyRep::Integer(corp_id)], &kw).unwrap().unwrap_err().code, "Unauthorized");
+    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "facilityManager", "GetFacilities", &[], &kw).unwrap().unwrap_err().code, "UnMachoDestination");
+    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "facilityManager", "GetFacilityLocations", &[], &kw).unwrap().unwrap_err().code, "UnMachoDestination");
+    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "facilityManager", "SetFacilityTaxes", &[PyRep::Integer(struct_id), PyRep::Real(0.01)], &kw).unwrap().unwrap_err().code, "UnMachoDestination");
+    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "blueprintManager", "GetBlueprintData", &[PyRep::Integer(bp_in_npc)], &kw).unwrap().unwrap_err().code, "UnMachoDestination");
+    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "blueprintManager", "GetBlueprintDataByOwner", &[PyRep::Integer(corp_id)], &kw).unwrap().unwrap_err().code, "UnMachoDestination");
 
     let mut sess = SessionState::new(1);
     sess.user_id = Some(char_id as u64);
@@ -801,5 +801,5 @@ fn facility_tax_corrupted_json_nested_locations_and_corp_divisional_facilities()
     assert_ne!(r_bp, PyRep::None);
     let by_owner_filt = handle_industry_facilities_bps(&ctx2, &mut sess2, "blueprintManager", "GetBlueprintDataByOwner", &[PyRep::Integer(char_id), PyRep::Integer(jita_st)], &kw).unwrap().unwrap();
     assert_ne!(by_owner_filt, PyRep::None);
-    assert_eq!(handle_industry_facilities_bps(&ctx2, &mut sess2, "blueprintManager", "GetBlueprintDataByOwner", &[PyRep::Integer(char_id + 99)], &kw).unwrap().unwrap_err().code, "OwnerAccessDenied");
+    assert_eq!(handle_industry_facilities_bps(&ctx2, &mut sess2, "blueprintManager", "GetBlueprintDataByOwner", &[PyRep::Integer(char_id + 99)], &kw).unwrap().unwrap_err().code, "IndustryBlueprintAccessDenied");
 }

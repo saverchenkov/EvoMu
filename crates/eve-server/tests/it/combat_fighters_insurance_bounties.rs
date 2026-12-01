@@ -2850,7 +2850,7 @@ async fn test_parity_lifecycle_industry_and_corp_quit() {
     });
 
     let pause_err = rpc(&ctx, &mut sess, "industryManager", "CompleteJob", &[PyRep::Integer(job2_id)]).await.expect_err("Delivering paused job fails");
-    assert_eq!(pause_err.code, "FacilityServiceOffline");
+    assert_eq!(pause_err.code, "IndustryJobPaused");
 
     // Online facility service again
     ctx.db.with_mut_snapshot(|s| {
@@ -2915,9 +2915,9 @@ async fn test_parity_lifecycle_industry_and_corp_quit() {
     });
 
     let cancel_err = rpc(&ctx, &mut sess, "industryManager", "CancelJob", &[PyRep::Integer(corp_job_id)]).await.expect_err("Ex-member cannot cancel corp job");
-    assert_eq!(cancel_err.code, "JobOwnershipViolation");
+    assert_eq!(cancel_err.code, "IndustryJobAccessDenied");
 
     let deliver_err = rpc(&ctx, &mut sess, "industryManager", "CompleteJob", &[PyRep::Integer(corp_job_id)]).await.expect_err("Ex-member cannot deliver corp job");
-    assert_eq!(deliver_err.code, "JobOwnershipViolation");
+    assert_eq!(deliver_err.code, "IndustryJobAccessDenied");
 }
 }

@@ -10,12 +10,15 @@ use crate::router::rpc_registry::{rpc_entry, RpcDispatchHandler, RpcEntry};
 use crate::router::ServerContext;
 use crate::services::industry_pi::{
     ATTR_BLUEPRINT_ME, ATTR_BLUEPRINT_TE, emit_industry_job,
-    finalize_completed_industry_job_response, load_job_cost_meta, restore_blueprint_flag,
-    save_job_cost_meta, sync_industry_job_pause_states,
+    finalize_completed_industry_job_response_fault, load_job_cost_meta,
+    require_industry_character, restore_blueprint_flag, save_job_cost_meta,
+    sync_industry_job_pause_states, try_industry_mut_snapshot,
 };
 use eve_db::{InventoryFlag, InventoryItemRecord};
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, ItemQty, PyRep};
+use eve_proto::{
+    BridgeRpcError, ClientError, InternalFaultKind, ItemQty, PyRep, RpcFault, UserErrorKey,
+};
 use eve_sde::TypeId;
 use std::collections::HashMap;
 
@@ -104,20 +107,18 @@ struct CompletedJobCommit {
 
 /// Verifies caller authorization over a personal or corporate industry job (`CancelJob` / `CompleteJob`).
 #[allow(clippy::too_many_arguments)]
-fn verify_industry_job_actor_authority(
+fn verify_industry_job_actor_authority_fault(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     session: &SessionState,
     char_id: i64,
-    job_id: i64,
     installer_id: i64,
     facility_id: i64,
     use_corp: bool,
     owner_id: i64,
     allowed_corp_roles: u64,
-    action_verb: &str,
     now_unix: u64,
-) -> Result<(), BridgeRpcError> {
+) -> Result<(), RpcFault> {
     let char_corp = snap
         .characters
         .get(&char_id)
@@ -126,44 +127,28 @@ fn verify_industry_job_actor_authority(
         .unwrap_or(0);
     if use_corp && owner_id > 0 {
         if eve_db::is_npc_corporation(&ctx.sde, owner_id) {
-            return Err(BridgeRpcError {
-                code: "JobOwnershipViolation".into(),
-                message: format!(
-                    "Industry job {job_id} belongs to NPC corporation {owner_id} and cannot be {action_verb} by character {char_id}"
-                ),
-                client_error: None,
-            });
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::IndustryJobAccessDenied,
+            )));
         }
         if char_corp != owner_id {
-            return Err(BridgeRpcError {
-                code: "JobOwnershipViolation".into(),
-                message: format!(
-                    "Industry job {job_id} belongs to corporation {owner_id} and cannot be {action_verb} by ex-member {char_id}"
-                ),
-                client_error: None,
-            });
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::IndustryJobAccessDenied,
+            )));
         }
         let Some(corp) = snap.corporations.get(&char_corp) else {
-            return Err(BridgeRpcError {
-                code: "JobOwnershipViolation".into(),
-                message: format!(
-                    "Industry job {job_id} belongs to unknown corporation {owner_id} and cannot be {action_verb} by character {char_id}"
-                ),
-                client_error: None,
-            });
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::IndustryJobAccessDenied,
+            )));
         };
         if !session.has_gm_role()
             && corp.ceo_id != char_id
             && !corp.members.is_empty()
             && !corp.members.contains(&char_id)
         {
-            return Err(BridgeRpcError {
-                code: "JobOwnershipViolation".into(),
-                message: format!(
-                    "Industry job {job_id} belongs to corporation {owner_id} and cannot be {action_verb} by non-member {char_id}"
-                ),
-                client_error: None,
-            });
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::IndustryJobAccessDenied,
+            )));
         }
         if installer_id != char_id {
             let (is_ceo, eff_roles) = snap.effective_corp_roles_at_db(
@@ -176,25 +161,17 @@ fn verify_industry_job_actor_authority(
                 || is_ceo
                 || (eff_roles & allowed_corp_roles) != 0;
             if !authorized {
-                return Err(BridgeRpcError {
-                    code: "JobOwnershipViolation".into(),
-                    message: format!(
-                        "Industry job {job_id} belongs to corporation {owner_id} and cannot be {action_verb} by character {char_id} without required corporate roles"
-                    ),
-                    client_error: None,
-                });
+                return Err(RpcFault::client(ClientError::user(
+                    UserErrorKey::IndustryJobAccessDenied,
+                )));
             }
         }
         return Ok(());
     }
     if installer_id != char_id {
-        return Err(BridgeRpcError {
-            code: "JobOwnershipViolation".into(),
-            message: format!(
-                "Industry job {job_id} does not belong to character {char_id}"
-            ),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::IndustryJobAccessDenied,
+        )));
     }
     Ok(())
 }
@@ -206,30 +183,38 @@ pub(crate) fn handle_cancel_or_complete_industry_job(
     method: &str,
     args: &[PyRep],
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    handle_cancel_or_complete_industry_job_fault(ctx, session, service, method, args)
+        .map(|res| res.map_err(RpcFault::into_bridge_rpc_error))
+}
+
+pub(crate) fn handle_cancel_or_complete_industry_job_fault(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+) -> Option<Result<PyRep, RpcFault>> {
     match (service, method) {
         ("industryManager", "CancelJob") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_industry_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             let job_id = args.first().and_then(|a| a.as_i64()).unwrap_or(0);
             let now_unix = ctx.now_unix();
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
+            let res = try_industry_mut_snapshot(&ctx.db, |snap| {
                 sync_industry_job_pause_states(snap, now_unix);
                 let Some(job) = snap.industry_jobs.get(&job_id).cloned() else {
-                    return Err(BridgeRpcError {
-                        code: "JobNotFound".into(),
-                        message: format!("Industry job {job_id} does not exist"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::client(ClientError::user(
+                        UserErrorKey::IndustryJobNotFound,
+                    )));
                 };
                 let meta = load_job_cost_meta(snap, job_id).unwrap_or_default();
-                verify_industry_job_actor_authority(
+                verify_industry_job_actor_authority_fault(
                     ctx,
                     snap,
                     session,
                     char_id,
-                    job.job_id,
                     job.installer_id,
                     job.facility_id,
                     meta.use_corp,
@@ -238,15 +223,13 @@ pub(crate) fn handle_cancel_or_complete_industry_job(
                         | eve_db::corp_roles::ROLE_FACTORY_MANAGER
                         | eve_db::corp_roles::ROLE_RENT_FACTORY_FACILITY
                         | eve_db::corp_roles::ROLE_RENT_RESEARCH_FACILITY,
-                    "cancelled",
                     now_unix,
                 )?;
                 if !matches!(job.status.as_str(), "Active" | "Paused" | "Ready") {
-                    return Err(BridgeRpcError {
-                        code: "InvalidJobState".into(),
-                        message: format!("Industry job {job_id} is not Active"),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::InvalidState,
+                        format!("Industry job {job_id} is not Active"),
+                    ));
                 }
                 if let Some(j_mut) = snap.industry_jobs.get_mut(&job_id) {
                     j_mut.status = "Cancelled".into();
@@ -308,7 +291,7 @@ pub(crate) fn handle_cancel_or_complete_industry_job(
         }
 
         ("industryManager", "CompleteJob") | ("industryManager", "CompleteManyJobs") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
+            let (_, char_id) = match require_industry_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -331,61 +314,53 @@ pub(crate) fn handle_cancel_or_complete_industry_job(
                 job_ids.push(0);
             }
             let now_unix = ctx.now_unix();
-            let res = ctx.db.try_with_mut_snapshot(|snap| -> Result<Vec<CompletedJobCommit>, BridgeRpcError> {
+            let res = try_industry_mut_snapshot(&ctx.db, |snap| -> Result<Vec<CompletedJobCommit>, RpcFault> {
                 sync_industry_job_pause_states(snap, now_unix);
                 let mut completed_commits = Vec::with_capacity(job_ids.len());
                 for &job_id in &job_ids {
                     let Some(job) = snap.industry_jobs.get(&job_id).cloned() else {
-                        return Err(BridgeRpcError {
-                            code: "JobNotFound".into(),
-                            message: format!("Industry job {job_id} does not exist"),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::IndustryJobNotFound,
+                        )));
                     };
                     let meta = load_job_cost_meta(snap, job_id).unwrap_or_default();
-                    verify_industry_job_actor_authority(
+                    verify_industry_job_actor_authority_fault(
                         ctx,
                         snap,
                         session,
                         char_id,
-                        job.job_id,
                         job.installer_id,
                         job.facility_id,
                         meta.use_corp,
                         meta.owner_id,
                         eve_db::corp_roles::ROLE_DIRECTOR
                             | eve_db::corp_roles::ROLE_FACTORY_MANAGER,
-                        "delivered",
                         now_unix,
                     )?;
                     if job.status == "Paused" {
-                        return Err(BridgeRpcError {
-                            code: "FacilityServiceOffline".into(),
-                            message: format!(
-                                "Industry job {job_id} is paused because facility service is offline or out of fuel"
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::IndustryJobPaused,
+                        )));
                     }
                     if !matches!(job.status.as_str(), "Active" | "Ready") {
-                        return Err(BridgeRpcError {
-                            code: "InvalidJobState".into(),
-                            message: format!(
+                        if matches!(job.status.as_str(), "Delivered" | "Completed") {
+                            return Err(RpcFault::client(ClientError::user(
+                                UserErrorKey::IndustryJobAlreadyCompleted,
+                            )));
+                        }
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::InvalidState,
+                            format!(
                                 "Industry job {job_id} is in state '{}', not Active or Ready",
                                 job.status
                             ),
-                            client_error: None,
-                        });
+                        ));
                     }
                     let ready_at = job.start_unix.saturating_add(job.duration_seconds);
                     if now_unix < ready_at {
-                        return Err(BridgeRpcError {
-                            code: "JobNotYetComplete".into(),
-                            message: format!(
-                                "Industry job {job_id} completes at {ready_at} (now {now_unix})"
-                            ),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::IndustryJobNotReady,
+                        )));
                     }
 
                     let out_owner_id = if meta.use_corp && meta.owner_id > 0 {
@@ -421,14 +396,18 @@ pub(crate) fn handle_cancel_or_complete_industry_job(
                         })
                         .unwrap_or(false);
                     if !bp_valid {
-                        return Err(BridgeRpcError {
-                            code: "BlueprintMissingOrUnlocked".into(),
-                            message: format!(
+                        if !snap.items.contains_key(&job.blueprint_item_id) {
+                            return Err(RpcFault::client(ClientError::user(
+                                UserErrorKey::IndustryBlueprintNotFound,
+                            )));
+                        }
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::InvalidState,
+                            format!(
                                 "Blueprint {} for job {job_id} is missing or unlocked",
                                 job.blueprint_item_id
                             ),
-                            client_error: None,
-                        });
+                        ));
                     }
 
                     if job.activity_id == 8 {
@@ -631,13 +610,14 @@ pub(crate) fn handle_cancel_or_complete_industry_job(
                             .checked_mul(prod_qty_per_run)
                             .and_then(|v| i64::try_from(v).ok())
                             .filter(|&v| v > 0)
-                            .ok_or_else(|| BridgeRpcError {
-                                code: "InvalidIndustryJobParameters".into(),
-                                message: format!(
-                                    "Completed job {job_id} output quantity overflow for blueprint {}",
-                                    job.blueprint_type_id
-                                ),
-                                client_error: None,
+                            .ok_or_else(|| {
+                                RpcFault::internal(
+                                    InternalFaultKind::InvalidArgument,
+                                    format!(
+                                        "Completed job {job_id} output quantity overflow for blueprint {}",
+                                        job.blueprint_type_id
+                                    ),
+                                )
                             })?;
                         let delivered = add_non_singleton_stacks(
                             snap,
@@ -711,7 +691,7 @@ pub(crate) fn handle_cancel_or_complete_industry_job(
             };
             let mut completed_kvs = Vec::with_capacity(commits.len());
             for commit in commits {
-                match finalize_completed_industry_job_response(
+                match finalize_completed_industry_job_response_fault(
                     ctx,
                     char_id,
                     method,

@@ -265,16 +265,16 @@ fn reactions_lowsec_composite_reactor_ancient_relic_and_decryptor_invention() {
         snap.items.insert(70_014, make_item(70_014, 34, char_id, lowsec_athanor, InventoryFlag::Hangar, 5_000, false));
     });
 
-    // 1. Reaction at NPC station -> FacilityDoesNotSupportReactions
+    // 1. Reaction at NPC station -> InvalidState
     assert_eq!(
         handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(46_166), PyRep::Integer(9), PyRep::Integer(1)], &kw)
             .unwrap()
             .unwrap_err()
             .code,
-        "FacilityDoesNotSupportReactions"
+        "InvalidState"
     );
 
-    // 2. Reaction at High-sec Athanor -> ReactionsForbiddenInHighSec
+    // 2. Reaction at High-sec Athanor -> PermissionDenied
     sess.station_id = None;
     sess.structure_id = Some(highsec_athanor);
     assert_eq!(
@@ -282,10 +282,10 @@ fn reactions_lowsec_composite_reactor_ancient_relic_and_decryptor_invention() {
             .unwrap()
             .unwrap_err()
             .code,
-        "ReactionsForbiddenInHighSec"
+        "PermissionDenied"
     );
 
-    // 3. Unrefined mineral reaction (90274) at Low-sec Athanor without 45537 -> CompositeReactorRequired
+    // 3. Unrefined mineral reaction (90274) at Low-sec Athanor without 45537 -> CantAddStructureLimitedToReactionGroup
     sess.structure_id = Some(lowsec_athanor);
     sess.solar_system_id = Some(lowsec_sys);
     assert_eq!(
@@ -293,7 +293,7 @@ fn reactions_lowsec_composite_reactor_ancient_relic_and_decryptor_invention() {
             .unwrap()
             .unwrap_err()
             .code,
-        "CompositeReactorRequired"
+        "CantAddStructureLimitedToReactionGroup"
     );
 
     // 4. Normal reaction (46166) at Low-sec Athanor succeeds and completes!
@@ -385,7 +385,7 @@ fn corp_industry_jobs_remote_range_bpc_restrictions_te_research_and_cancel_error
         .unwrap()
         .unwrap_err()
         .code,
-        "FacilityNotFound"
+        "IndustryFacilityNotFound"
     );
 
     let remote_station_id = ctx
@@ -412,10 +412,10 @@ fn corp_industry_jobs_remote_range_bpc_restrictions_te_research_and_cancel_error
         .unwrap()
         .unwrap_err()
         .code,
-        "FacilityOutOfRemoteRange"
+        "RamRangeLimitationJumpsNoSkill"
     );
 
-    // 2. BPC restrictions: CannotResearchOrCopyBPC, InventionRequiresBPC, InsufficientBlueprintRuns
+    // 2. BPC restrictions: RamCannotResearchABlueprintCopy, RamCannotInventABlueprintOriginal, RamTooManyProductionRuns
     ctx.db.with_mut_snapshot(|snap| {
         let mut bpc = make_item(80_001, 688, char_id, station_id, InventoryFlag::Hangar, 1, true);
         bpc.is_blueprint_copy = true;
@@ -427,14 +427,14 @@ fn corp_industry_jobs_remote_range_bpc_restrictions_te_research_and_cancel_error
             .unwrap()
             .unwrap_err()
             .code,
-        "CannotResearchOrCopyBPC"
+        "RamCannotResearchABlueprintCopy"
     );
     assert_eq!(
         handle_industry_jobs(&ctx, &mut sess, "industryManager", "InstallJob", &[PyRep::Integer(688), PyRep::Integer(1), PyRep::Integer(5)], &kw)
             .unwrap()
             .unwrap_err()
             .code,
-        "InsufficientBlueprintRuns"
+        "RamTooManyProductionRuns"
     );
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -446,7 +446,7 @@ fn corp_industry_jobs_remote_range_bpc_restrictions_te_research_and_cancel_error
             .unwrap()
             .unwrap_err()
             .code,
-        "InventionRequiresBPC"
+        "RamCannotInventABlueprintOriginal"
     );
 
     // 3. Activity 3 (TE research) install & complete -> increases ATTR_BLUEPRINT_TE by 2.0 * runs
@@ -523,7 +523,7 @@ fn corp_industry_jobs_remote_range_bpc_restrictions_te_research_and_cancel_error
             .unwrap()
             .unwrap_err()
             .code,
-        "JobNotFound"
+        "IndustryJobNotFound"
     );
     handle_industry_jobs(&ctx, &mut sess, "industryManager", "CancelJob", &[PyRep::Integer(corp_jid)], &kw)
         .unwrap()
@@ -536,6 +536,6 @@ fn corp_industry_jobs_remote_range_bpc_restrictions_te_research_and_cancel_error
             .unwrap()
             .unwrap_err()
             .code,
-        "InvalidJobState"
+        "InvalidState"
     );
 }

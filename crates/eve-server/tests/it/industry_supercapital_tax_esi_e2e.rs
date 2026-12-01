@@ -426,14 +426,18 @@ async fn test_shard1_live_supercapital_and_me_research_scaling() {
     let err_no_upg = install(&ctx, &mut s1, null_titan_bpo, sotiyo_id, 1, 1, &[])
         .await
         .expect_err("Titan construction must require online Supercapital Construction Facilities upgrade");
-    assert_eq!(err_no_upg.code, "SupercapitalRequiresSovereignNullSec");
+    assert_eq!(err_no_upg.code, "PermissionDenied");
+    assert!(
+        err_no_upg.message.contains("sovereign") || err_no_upg.message.contains("sovereignty"),
+        "unexpected error: {err_no_upg:?}"
+    );
 
     // Place Supercapital Construction Facilities upgrade (81623) into null-sec structure -> Titan construction gate now passes!
     move_item(&ctx, &mut s1, upg_item, sotiyo_id, 4).await;
     let titan_gate = install(&ctx, &mut s1, null_titan_bpo, sotiyo_id, 1, 1, &[])
         .await
         .expect_err("Supercapital Construction Facilities active: gate passes to material check");
-    assert_eq!(titan_gate.code, "InsufficientManufacturingMaterials");
+    assert_eq!(titan_gate.code, "RamNeedMoreForJob");
 }
 
 #[tokio::test]

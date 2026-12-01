@@ -659,7 +659,7 @@ async fn test_b33_phased_asteroid_field_mobile_anchor_and_prismaticite() {
     p.ctx.db.with_mut_snapshot(|s| { s.module_online_states.insert(9_300_204, true); });
 
     let react_err = rpc(&mut p, "industryManager", None, "InstallJob", &[PyRep::Integer(i64::from(UNREFINED_TRIT_FORMULA)), PyRep::Integer(9), PyRep::Integer(5)]).await.unwrap_err();
-    assert!(react_err.contains("CompositeReactorRequired"), "Unexpected error: {react_err}");
+    assert!(react_err.contains("CantAddStructureLimitedToReactionGroup"), "Unexpected error: {react_err}");
 
     insert_item(&p.ctx, 9_300_201, STANDUP_COMPOSITE_REACTOR, 9_800_099, athanor_id, InventoryFlag::ServiceSlot0, 1);
     p.ctx.db.with_mut_snapshot(|s| { s.module_online_states.insert(9_300_201, true); });

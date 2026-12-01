@@ -315,7 +315,7 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     )
     .await
     .expect_err("industry tax > 10% must fail");
-    assert_eq!(bad_rate_err.code, "InvalidFacilityTaxRate");
+    assert_eq!(bad_rate_err.code, "InvalidArgument");
 
     let neg_rate_err = rpc(
         &ctx,
@@ -326,7 +326,7 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     )
     .await
     .expect_err("negative industry tax must fail");
-    assert_eq!(neg_rate_err.code, "InvalidFacilityTaxRate");
+    assert_eq!(neg_rate_err.code, "InvalidArgument");
 
     let missing_fac_err = rpc(
         &ctx,
@@ -337,7 +337,7 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     )
     .await
     .expect_err("nonexistent facility tax update must fail");
-    assert_eq!(missing_fac_err.code, "FacilityNotFound");
+    assert_eq!(missing_fac_err.code, "IndustryFacilityNotFound");
 
     // 2. InstallJob parameter and permission validation errors
     let bad_params_err = rpc(
@@ -349,7 +349,7 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     )
     .await
     .expect_err("zero runs must fail");
-    assert_eq!(bad_params_err.code, "InvalidIndustryJobParameters");
+    assert_eq!(bad_params_err.code, "InvalidArgument");
 
     let unknown_bp_err = rpc(
         &ctx,
@@ -367,7 +367,7 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     assert!(
         matches!(
             unknown_bp_err.code.as_str(),
-            "UnknownBlueprint" | "InvalidIndustryJobParameters" | "BlueprintNotAvailable"
+            "IndustryBlueprintNotFound" | "InvalidArgument"
         ),
         "unexpected unknown_bp_err: {unknown_bp_err:?}"
     );
@@ -376,7 +376,7 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     common::slash_cmd(&ctx, &mut gm, "/giveisk 500000000").await;
     let bpo_item_id = gm_create_item(&ctx, &mut gm, RIFTER_BP_TYPE_ID, 1).await;
 
-    // Non-owner trying to install job on GM's blueprint item -> BlueprintNotAvailable
+    // Non-owner trying to install job on GM's blueprint item -> IndustryBlueprintNotFound
     let non_owner_bp_err = rpc(
         &ctx,
         &mut non_owner,
@@ -392,9 +392,9 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     )
     .await
     .expect_err("non-owner blueprint use must fail");
-    assert_eq!(non_owner_bp_err.code, "BlueprintNotAvailable");
+    assert_eq!(non_owner_bp_err.code, "IndustryBlueprintNotFound");
 
-    // Explicit ownerID mismatch -> OwnerAccessDenied
+    // Explicit ownerID mismatch -> PermissionDenied
     let owner_mismatch_err = rpc(
         &ctx,
         &mut gm,
@@ -411,9 +411,9 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     )
     .await
     .expect_err("explicit ownerID mismatch must fail");
-    assert_eq!(owner_mismatch_err.code, "OwnerAccessDenied");
+    assert_eq!(owner_mismatch_err.code, "PermissionDenied");
 
-    // Invention on BPO -> InventionRequiresBPC
+    // Invention on BPO -> RamCannotInventABlueprintOriginal
     let inv_bpo_err = rpc(
         &ctx,
         &mut gm,
@@ -429,9 +429,9 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     )
     .await
     .expect_err("invention on BPO must fail");
-    assert_eq!(inv_bpo_err.code, "InventionRequiresBPC");
+    assert_eq!(inv_bpo_err.code, "RamCannotInventABlueprintOriginal");
 
-    // Manufacturing without Industry skill -> MissingIndustrySkills, then grant Industry/Science and hit InsufficientManufacturingMaterials
+    // Manufacturing without Industry skill -> RamNeedSkillForJob, then grant Industry/Science and hit RamNeedMoreForJob
     let no_skill_err = rpc(
         &ctx,
         &mut gm,
@@ -447,7 +447,7 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     )
     .await
     .expect_err("manufacturing without Industry skill must fail");
-    assert_eq!(no_skill_err.code, "MissingIndustrySkills");
+    assert_eq!(no_skill_err.code, "RamNeedSkillForJob");
 
     common::slash_cmd(&ctx, &mut gm, "/giveskill 3380 5").await;
     common::slash_cmd(&ctx, &mut gm, "/giveskill 3402 5").await;
@@ -467,9 +467,9 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     )
     .await
     .expect_err("missing manufacturing mats must fail");
-    assert_eq!(no_mats_err.code, "InsufficientManufacturingMaterials");
+    assert_eq!(no_mats_err.code, "RamNeedMoreForJob");
 
-    // Try reaction formula at NPC station in highsec -> FacilityDoesNotSupportReactions / ReactionsForbiddenInHighSec
+    // Try reaction formula at NPC station in highsec -> InvalidState / PermissionDenied
     let reaction_bp_tid = ctx
         .sde
         .blueprints
@@ -499,7 +499,7 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     assert!(
         matches!(
             react_highsec_err.code.as_str(),
-            "FacilityDoesNotSupportReactions" | "ReactionsForbiddenInHighSec"
+            "InvalidState" | "PermissionDenied"
         ),
         "unexpected react_highsec_err: {react_highsec_err:?}"
     );
@@ -546,9 +546,9 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     )
     .await
     .expect_err("exceeding manufacturing slots must fail");
-    assert_eq!(slot_full_err.code, "IndustrySlotsFull");
+    assert_eq!(slot_full_err.code, "MaxFactorySlotUsageReached");
 
-    // Grant Mass Production (3387) so slot check passes, then re-using locked blueprint -> BlueprintNotAvailable
+    // Grant Mass Production (3387) so slot check passes, then re-using locked blueprint -> IndustryBlueprintNotFound
     common::slash_cmd(&ctx, &mut gm, "/giveskill 3387 2").await;
     let locked_err = rpc(
         &ctx,
@@ -565,7 +565,7 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     )
     .await
     .expect_err("locked blueprint reuse must fail");
-    assert_eq!(locked_err.code, "BlueprintNotAvailable");
+    assert_eq!(locked_err.code, "IndustryBlueprintNotFound");
 
     // 3. CancelJob / CompleteJob lifecycle error paths
     let not_found_err = rpc(
@@ -577,7 +577,7 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     )
     .await
     .expect_err("CancelJob nonexistent must fail");
-    assert_eq!(not_found_err.code, "JobNotFound");
+    assert_eq!(not_found_err.code, "IndustryJobNotFound");
 
     let non_owner_cancel = rpc(
         &ctx,
@@ -588,7 +588,7 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     )
     .await
     .expect_err("non-owner CancelJob must fail");
-    assert_eq!(non_owner_cancel.code, "JobOwnershipViolation");
+    assert_eq!(non_owner_cancel.code, "IndustryJobAccessDenied");
 
     let not_ready_err = rpc(
         &ctx,
@@ -599,7 +599,7 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     )
     .await
     .expect_err("CompleteJob before finish must fail");
-    assert_eq!(not_ready_err.code, "JobNotYetComplete");
+    assert_eq!(not_ready_err.code, "IndustryJobNotReady");
 
     // Advance job timer cleanly with GM /completeindustry and complete
     common::slash_cmd(&ctx, &mut gm, &format!("/completeindustry {job_id}")).await;
@@ -614,7 +614,7 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     .expect("CompleteJob after ready");
     assert!(matches!(completed, PyRep::KeyVal(_) | PyRep::Dict(_) | PyRep::None | PyRep::Integer(_)));
 
-    // Completing or cancelling again -> InvalidJobState
+    // Completing again -> IndustryJobAlreadyCompleted; cancelling again -> InvalidState
     let recomplete_err = rpc(
         &ctx,
         &mut gm,
@@ -624,7 +624,7 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     )
     .await
     .expect_err("re-completing delivered job must fail");
-    assert_eq!(recomplete_err.code, "InvalidJobState");
+    assert_eq!(recomplete_err.code, "IndustryJobAlreadyCompleted");
 
     let recancel_err = rpc(
         &ctx,
@@ -635,10 +635,9 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     )
     .await
     .expect_err("cancelling delivered job must fail");
-    assert_eq!(recancel_err.code, "InvalidJobState");
+    assert_eq!(recancel_err.code, "InvalidState");
 
-    // Non-BPO (BPC) cannot be researched for ME/TE -> CannotResearchOrCopyBPC
-    // Also test NotDocked when undocked without remote skill
+    // Also test MustBeDocked when undocked without remote skill
     common::slash_cmd(&ctx, &mut gm, &format!("/tr {PERIMETER_SYSTEM_ID}")).await;
     let not_docked_err = rpc(
         &ctx,
@@ -656,7 +655,10 @@ async fn test_industry_bp_facility_and_job_validation_errors() {
     assert!(
         matches!(
             not_docked_err.code.as_str(),
-            "NotDocked" | "FacilityOutOfRemoteRange" | "FacilityNotFound"
+            "MustBeDocked"
+                | "RamRangeLimitationJumpsNoSkill"
+                | "RamRangeLimitationJumps"
+                | "IndustryFacilityNotFound"
         ),
         "unexpected not_docked_err: {not_docked_err:?}"
     );
@@ -1741,7 +1743,7 @@ async fn test_set_facility_taxes_npc_station_denied_and_upwell_rbac_persists_acr
     )
     .await
     .expect_err("non-GM player cannot overwrite NPC station facility taxes");
-    assert_eq!(npc_deny_err.code, "FacilityPermissionDenied");
+    assert_eq!(npc_deny_err.code, "IndustryFacilityAccessDenied");
     demo.corp_role = 0;
 
     // Grant demo Corp Management + Industry/Science skills plus a Rifter BPO & materials at Jita 4-4.
@@ -1828,7 +1830,7 @@ async fn test_set_facility_taxes_npc_station_denied_and_upwell_rbac_persists_acr
     )
     .await
     .expect_err("player corp CEO/Director cannot overwrite NPC station facility taxes");
-    assert_eq!(corp_dir_npc_err.code, "FacilityPermissionDenied");
+    assert_eq!(corp_dir_npc_err.code, "IndustryFacilityAccessDenied");
 
     // Seed a player-owned Raitaru (35825) for corp_id and add pilot 90_000_002 as an unroled member.
     let raitaru_id = 1_091_182_000_001_i64;
@@ -1947,7 +1949,7 @@ async fn test_set_facility_taxes_npc_station_denied_and_upwell_rbac_persists_acr
     )
     .await
     .expect_err("non-member cannot set Upwell facility taxes");
-    assert_eq!(outsider_err.code, "FacilityPermissionDenied");
+    assert_eq!(outsider_err.code, "IndustryFacilityAccessDenied");
 
     let mut member_re = SessionState::new(118_204);
     common::login_pilot(&reloaded, &mut member_re, "other", "other-secret").await;
@@ -1972,7 +1974,7 @@ async fn test_set_facility_taxes_npc_station_denied_and_upwell_rbac_persists_acr
     )
     .await
     .expect_err("unroled corp member cannot set Upwell facility taxes");
-    assert_eq!(unroled_err.code, "InsufficientCorpRoles");
+    assert_eq!(unroled_err.code, "InsufficientRoles");
 
     reloaded.db.with_mut_snapshot(|snap| {
         if let Some(corp) = snap.corporations.get_mut(&corp_id) {

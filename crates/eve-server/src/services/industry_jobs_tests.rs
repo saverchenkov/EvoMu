@@ -167,7 +167,7 @@ fn install_job_validation_errors_are_enforced() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_undocked.code, "NotDocked");
+    assert_eq!(err_undocked.code, "MustBeDocked");
 
     session.station_id = Some(station_id);
     session.solar_system_id = Some(30_000_142);
@@ -182,7 +182,7 @@ fn install_job_validation_errors_are_enforced() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_runs.code, "InvalidIndustryJobParameters");
+    assert_eq!(err_runs.code, "InvalidArgument");
 
     let err_act = handle_industry_jobs(
         &ctx,
@@ -194,7 +194,7 @@ fn install_job_validation_errors_are_enforced() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_act.code, "InvalidIndustryJobParameters");
+    assert_eq!(err_act.code, "InvalidArgument");
 
     let err_unknown = handle_industry_jobs(
         &ctx,
@@ -206,7 +206,7 @@ fn install_job_validation_errors_are_enforced() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_unknown.code, "UnknownBlueprint");
+    assert_eq!(err_unknown.code, "IndustryBlueprintNotFound");
 
     let err_no_bp = handle_industry_jobs(
         &ctx,
@@ -218,7 +218,7 @@ fn install_job_validation_errors_are_enforced() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_no_bp.code, "BlueprintNotAvailable");
+    assert_eq!(err_no_bp.code, "IndustryBlueprintNotFound");
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(
@@ -249,7 +249,7 @@ fn install_job_validation_errors_are_enforced() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_no_skill.code, "MissingIndustrySkills");
+    assert_eq!(err_no_skill.code, "RamNeedSkillForJob");
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.entry(char_id).or_default().insert(
@@ -273,7 +273,7 @@ fn install_job_validation_errors_are_enforced() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_no_mat.code, "InsufficientManufacturingMaterials");
+    assert_eq!(err_no_mat.code, "RamNeedMoreForJob");
 }
 
 #[test]
@@ -439,7 +439,11 @@ fn test_copy_licensed_runs_validation_scaling_and_multi_bpc_mint() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_over_limit.code, "MaxRunsPerCopyExceeded");
+    assert_eq!(err_over_limit.code, "InvalidArgument");
+    assert!(
+        err_over_limit.message.contains("copy runs"),
+        "unexpected error: {err_over_limit:?}"
+    );
 
     // 3. Zero / non-positive / i64::MAX licensedRuns rejected
     let err_zero = handle_industry_jobs(
@@ -457,7 +461,7 @@ fn test_copy_licensed_runs_validation_scaling_and_multi_bpc_mint() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_zero.code, "InvalidIndustryJobParameters");
+    assert_eq!(err_zero.code, "InvalidArgument");
 
     let err_huge = handle_industry_jobs(
         &ctx,
@@ -474,7 +478,11 @@ fn test_copy_licensed_runs_validation_scaling_and_multi_bpc_mint() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_huge.code, "MaxRunsPerCopyExceeded");
+    assert_eq!(err_huge.code, "InvalidArgument");
+    assert!(
+        err_huge.message.contains("copy runs"),
+        "unexpected error: {err_huge:?}"
+    );
 
     // 4. Positive regression: runs=1, licensedRuns=1 baseline vs runs=3, licensedRuns=5
     let base_rep = handle_industry_jobs(
@@ -738,7 +746,7 @@ fn install_job_v24_ignores_corporation_id_and_enforces_account_rbac() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_foreign_owner.code, "OwnerAccessDenied");
+    assert_eq!(err_foreign_owner.code, "PermissionDenied");
 
     let err_foreign_wallet = handle_industry_jobs(
         &ctx,
@@ -759,7 +767,7 @@ fn install_job_v24_ignores_corporation_id_and_enforces_account_rbac() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_foreign_wallet.code, "OwnerAccessDenied");
+    assert_eq!(err_foreign_wallet.code, "PermissionDenied");
 
     let err_bad_div = handle_industry_jobs(
         &ctx,
@@ -780,7 +788,7 @@ fn install_job_v24_ignores_corporation_id_and_enforces_account_rbac() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_bad_div.code, "InvalidIndustryJobParameters");
+    assert_eq!(err_bad_div.code, "InvalidArgument");
 
     // 3. Corp wallet account=(corp_id, 1001) requires Division 2 Account Take role; once granted, debits Division 2.
     let err_corp_wallet_no_role = handle_industry_jobs(
@@ -1071,7 +1079,7 @@ fn test_p0_1176_u64_material_overflow_and_multistack_refund_delivery() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_27.code, "InsufficientManufacturingMaterials");
+    assert_eq!(err_27.code, "RamNeedMoreForJob");
 
     // 2. 135 runs on 37030 (9,720,000s > 30 days) fails cleanly on run/duration limit before mutation.
     let err_135 = handle_industry_jobs(
@@ -1090,7 +1098,7 @@ fn test_p0_1176_u64_material_overflow_and_multistack_refund_delivery() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_135.code, "InvalidIndustryJobParameters");
+    assert_eq!(err_135.code, "RamProductionTimeExceedsLimits");
     ctx.db.with_snapshot(|s| {
         assert_eq!(s.industry_jobs.len(), jobs_before);
         assert_eq!(s.items.len(), items_before);
@@ -1204,7 +1212,7 @@ fn test_p0_1176_u64_material_overflow_and_multistack_refund_delivery() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(err_u64.code, "InvalidIndustryJobParameters");
+    assert_eq!(err_u64.code, "InvalidArgument");
 
     let ok_1run_long = handle_industry_jobs(
         &ctx,
@@ -1354,7 +1362,7 @@ fn test_p0_1176_u64_material_overflow_and_multistack_refund_delivery() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(react_err.code, "InsufficientReactionMaterials");
+    assert_eq!(react_err.code, "RamNeedMoreForJob");
 }
 
 fn change_dict_contains(dict: &PyRep, key: i64, expected_val: i64) -> bool {

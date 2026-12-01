@@ -4259,7 +4259,22 @@ async fn test_bf02_per_service_acl_bindings_preserve_docking_and_enforce_group_t
     assert_eq!(rpc(&ctx, &mut sess_dock_only, "marketProxy", "PlaceBuyOrder", &buy_args).await.unwrap_err().code, "StructureServiceUnavailable");
     assert_eq!(rpc(&ctx, &mut sess_dock_only, "reprocessingSvc", "Reprocess", &[PyRep::Integer(890_002_400)]).await.unwrap_err().code, "AccessDenied");
     assert_eq!(rpc(&ctx, &mut sess_dock_only, "jumpCloneSvc", "InstallCloneInStructure", &[PyRep::Integer(hub_id)]).await.unwrap_err().code, "StructureAccessDenied");
-    assert_eq!(rpc(&ctx, &mut sess_dock_only, "industryManager", "InstallJob", &mfg_args).await.unwrap_err().code, "StructureServiceAccessDenied");
+    let mfg_denied = rpc(&ctx, &mut sess_dock_only, "industryManager", "InstallJob", &mfg_args)
+        .await
+        .unwrap_err();
+    assert_eq!(mfg_denied.code, "StructureServiceUnavailable");
+    assert!(
+        matches!(
+            mfg_denied.client_error.as_deref(),
+            Some(eve_proto::ClientError::Rejected {
+                key: eve_proto::UserErrorKey::StructureServiceUnavailable,
+                facts: eve_proto::RejectionFacts::StructureServiceAccessDenied { .. },
+                ..
+            })
+        ),
+        "expected typed StructureServiceAccessDenied rejection facts, got {:?}",
+        mfg_denied.client_error
+    );
     assert_eq!(rpc(&ctx, &mut sess_dock_only, "repairSvc", "GetRepairQuotes", &[PyRep::List(vec![PyRep::Integer(890_002_301)])]).await.unwrap_err().code, "StructureRepairAccessDenied");
 
     // 2. Market per-ACL-group broker fees (+0.5% SCC floor): VIP = 1.0% + 0.5% = 15k ISK, STD = 5.0% + 0.5% = 55k ISK, BOTH = min = 15k ISK on 1,000,000 ISK buy escrow!

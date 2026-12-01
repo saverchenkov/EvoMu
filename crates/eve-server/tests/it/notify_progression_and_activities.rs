@@ -2388,7 +2388,7 @@ async fn batch10_destiny_clock_esi_map_industry_energy_and_discovery() {
         .await
         .unwrap_err()
         .code,
-        "NotDocked"
+        "MustBeDocked"
     );
     assert!(!has_notif(
         &drain_all(&ctx, &mut sess, PILOT_A),

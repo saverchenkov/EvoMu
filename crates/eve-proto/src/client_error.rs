@@ -694,6 +694,25 @@ pub enum UserErrorKey {
     IndustryJobNotFound,
     IndustryJobAccessDenied,
     IndustryFacilityNotFound,
+    IndustryBlueprintAccessDenied,
+    IndustryBlueprintNotFound,
+    IndustryFacilityAccessDenied,
+    IndustryJobAlreadyCompleted,
+    IndustryJobNotReady,
+    IndustryJobPaused,
+    CantAddStructureLimitedToReactionGroup,
+    MaxFactorySlotUsageReached,
+    MaxResearchFacilitySlotUsageReached,
+    RamBadEndProductForActivity,
+    RamCannotCopyABlueprintCopy,
+    RamCannotInventABlueprintOriginal,
+    RamCannotResearchABlueprintCopy,
+    RamNeedMoreForJob,
+    RamNeedSkillForJob,
+    RamProductionTimeExceedsLimits,
+    RamRangeLimitationJumps,
+    RamRangeLimitationJumpsNoSkill,
+    RamTooManyProductionRuns,
 
     // --- Protocol & Devtools ---
     SlashError,
@@ -728,7 +747,7 @@ pub enum UserErrorKey {
 }
 
 impl UserErrorKey {
-    /// Exhaustive slice of all 179 typed [`UserErrorKey`] variants.
+    /// Exhaustive slice of all 198 typed [`UserErrorKey`] variants.
     pub const ALL: &[Self] = &[
         Self::InsureShipFailedSingleContract,
         Self::InsureShipFailedMultipleContracts,
@@ -882,6 +901,25 @@ impl UserErrorKey {
         Self::IndustryJobNotFound,
         Self::IndustryJobAccessDenied,
         Self::IndustryFacilityNotFound,
+        Self::IndustryBlueprintAccessDenied,
+        Self::IndustryBlueprintNotFound,
+        Self::IndustryFacilityAccessDenied,
+        Self::IndustryJobAlreadyCompleted,
+        Self::IndustryJobNotReady,
+        Self::IndustryJobPaused,
+        Self::CantAddStructureLimitedToReactionGroup,
+        Self::MaxFactorySlotUsageReached,
+        Self::MaxResearchFacilitySlotUsageReached,
+        Self::RamBadEndProductForActivity,
+        Self::RamCannotCopyABlueprintCopy,
+        Self::RamCannotInventABlueprintOriginal,
+        Self::RamCannotResearchABlueprintCopy,
+        Self::RamNeedMoreForJob,
+        Self::RamNeedSkillForJob,
+        Self::RamProductionTimeExceedsLimits,
+        Self::RamRangeLimitationJumps,
+        Self::RamRangeLimitationJumpsNoSkill,
+        Self::RamTooManyProductionRuns,
         Self::SlashError,
         Self::UnMachoDestination,
         Self::CannotUseFittingInStructureWithoutDeed,
@@ -1088,6 +1126,27 @@ impl UserErrorKey {
             Self::IndustryJobNotFound => "IndustryJobNotFound",
             Self::IndustryJobAccessDenied => "IndustryJobAccessDenied",
             Self::IndustryFacilityNotFound => "IndustryFacilityNotFound",
+            Self::IndustryBlueprintAccessDenied => "IndustryBlueprintAccessDenied",
+            Self::IndustryBlueprintNotFound => "IndustryBlueprintNotFound",
+            Self::IndustryFacilityAccessDenied => "IndustryFacilityAccessDenied",
+            Self::IndustryJobAlreadyCompleted => "IndustryJobAlreadyCompleted",
+            Self::IndustryJobNotReady => "IndustryJobNotReady",
+            Self::IndustryJobPaused => "IndustryJobPaused",
+            Self::CantAddStructureLimitedToReactionGroup => {
+                "CantAddStructureLimitedToReactionGroup"
+            }
+            Self::MaxFactorySlotUsageReached => "MaxFactorySlotUsageReached",
+            Self::MaxResearchFacilitySlotUsageReached => "MaxResearchFacilitySlotUsageReached",
+            Self::RamBadEndProductForActivity => "RamBadEndProductForActivity",
+            Self::RamCannotCopyABlueprintCopy => "RamCannotCopyABlueprintCopy",
+            Self::RamCannotInventABlueprintOriginal => "RamCannotInventABlueprintOriginal",
+            Self::RamCannotResearchABlueprintCopy => "RamCannotResearchABlueprintCopy",
+            Self::RamNeedMoreForJob => "RamNeedMoreForJob",
+            Self::RamNeedSkillForJob => "RamNeedSkillForJob",
+            Self::RamProductionTimeExceedsLimits => "RamProductionTimeExceedsLimits",
+            Self::RamRangeLimitationJumps => "RamRangeLimitationJumps",
+            Self::RamRangeLimitationJumpsNoSkill => "RamRangeLimitationJumpsNoSkill",
+            Self::RamTooManyProductionRuns => "RamTooManyProductionRuns",
             Self::SlashError => "SlashError",
             Self::UnMachoDestination => "UnMachoDestination",
             Self::CannotUseFittingInStructureWithoutDeed => {
@@ -1283,6 +1342,25 @@ impl UserErrorKey {
             Self::IndustryJobNotFound => Some(4614),
             Self::IndustryJobAccessDenied => Some(4613),
             Self::IndustryFacilityNotFound => Some(4629),
+            Self::IndustryBlueprintAccessDenied => Some(4611),
+            Self::IndustryBlueprintNotFound => Some(4627),
+            Self::IndustryFacilityAccessDenied => Some(4612),
+            Self::IndustryJobAlreadyCompleted => Some(4618),
+            Self::IndustryJobNotReady => Some(4617),
+            Self::IndustryJobPaused => Some(4628),
+            Self::CantAddStructureLimitedToReactionGroup => Some(332),
+            Self::MaxFactorySlotUsageReached => Some(1152),
+            Self::MaxResearchFacilitySlotUsageReached => Some(1155),
+            Self::RamBadEndProductForActivity => Some(1456),
+            Self::RamCannotCopyABlueprintCopy => Some(1457),
+            Self::RamCannotInventABlueprintOriginal => Some(2054),
+            Self::RamCannotResearchABlueprintCopy => Some(1462),
+            Self::RamNeedMoreForJob => Some(1473),
+            Self::RamNeedSkillForJob => Some(1474),
+            Self::RamProductionTimeExceedsLimits => Some(1816),
+            Self::RamRangeLimitationJumps => Some(1985),
+            Self::RamRangeLimitationJumpsNoSkill => Some(1986),
+            Self::RamTooManyProductionRuns => Some(1478),
             Self::SlashError => Some(1591),
             Self::UnMachoDestination => Some(1668),
             Self::CannotUseFittingInStructureWithoutDeed => Some(7470),
@@ -1385,7 +1463,24 @@ impl UserErrorKey {
             | Self::NeedMoreItems
             | Self::RamInventionWrongDecryptor
             | Self::RamInventionJobFailed
-            | Self::IndustryJobAccessDenied => Some(2),
+            | Self::IndustryJobAccessDenied
+            | Self::IndustryBlueprintAccessDenied
+            | Self::IndustryFacilityAccessDenied
+            | Self::IndustryJobAlreadyCompleted
+            | Self::IndustryJobNotReady
+            | Self::IndustryJobPaused
+            | Self::MaxFactorySlotUsageReached
+            | Self::MaxResearchFacilitySlotUsageReached
+            | Self::RamBadEndProductForActivity
+            | Self::RamCannotCopyABlueprintCopy
+            | Self::RamCannotInventABlueprintOriginal
+            | Self::RamCannotResearchABlueprintCopy
+            | Self::RamNeedMoreForJob
+            | Self::RamNeedSkillForJob
+            | Self::RamProductionTimeExceedsLimits
+            | Self::RamRangeLimitationJumps
+            | Self::RamRangeLimitationJumpsNoSkill
+            | Self::RamTooManyProductionRuns => Some(2),
             Self::CustomNotify
             | Self::NotEnoughDroneBaySpace
             | Self::NotEnoughFighterBaySpace
@@ -1476,6 +1571,8 @@ impl UserErrorKey {
             | Self::PISkillLevelToLowForRemoteSensingDistance
             | Self::IndustryJobNotFound
             | Self::IndustryFacilityNotFound
+            | Self::IndustryBlueprintNotFound
+            | Self::CantAddStructureLimitedToReactionGroup
             | Self::SlashError
             | Self::CannotRepairInStructureWithoutDeed
             | Self::CannotUseFittingInStructureWithoutDeed
@@ -1669,6 +1766,24 @@ impl UserErrorKey {
             ],
             Self::RamInventionWrongDecryptor => vec![("groupName".into(), PyRep::ascii_bytes(""))],
             Self::RamInventionJobFailed => vec![("info".into(), PyRep::ascii_bytes(""))],
+            Self::RamNeedMoreForJob => vec![("item".into(), PyRep::Integer(34))],
+            Self::RamNeedSkillForJob => vec![
+                ("skillLevel".into(), PyRep::Integer(1)),
+                ("skillID".into(), PyRep::Integer(3380)),
+            ],
+            Self::RamProductionTimeExceedsLimits => vec![
+                ("productionTime".into(), PyRep::ascii_bytes("0s")),
+                ("limit".into(), PyRep::ascii_bytes("30d")),
+            ],
+            Self::RamRangeLimitationJumps => vec![
+                ("num".into(), PyRep::Integer(1)),
+                ("maxjumps".into(), PyRep::Integer(0)),
+            ],
+            Self::RamRangeLimitationJumpsNoSkill => vec![("jumps".into(), PyRep::Integer(1))],
+            Self::MaxFactorySlotUsageReached | Self::MaxResearchFacilitySlotUsageReached => vec![
+                ("current".into(), PyRep::Integer(1)),
+                ("max".into(), PyRep::Integer(1)),
+            ],
             _ => Vec::new(),
         }
     }

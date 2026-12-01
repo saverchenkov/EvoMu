@@ -270,7 +270,7 @@ async fn test_blocking_findings_b01_to_b15_regressions() {
             None,
         )
         .await;
-    assert_eq!(bpo_inv_err.unwrap_err().code, "InventionRequiresBPC");
+    assert_eq!(bpo_inv_err.unwrap_err().code, "RamCannotInventABlueprintOriginal");
 
     // Copy Rifter BPO (691) twice (producing 2 BPCs with is_blueprint_copy=true), then test deterministic invention failure and success via server-side override
     let copy1 = ctx

@@ -93,7 +93,7 @@ async fn test_live_blueprint_me_te_research_and_increments() {
     let err_bpc = install(&ctx, &mut s1, bpc_id, JITA_STATION, 4, 1, &[])
         .await
         .expect_err("Research on BPC must fail");
-    assert_eq!(err_bpc.code, "CannotResearchOrCopyBPC");
+    assert_eq!(err_bpc.code, "RamCannotResearchABlueprintCopy");
 
     // 5. Verify 1%-per-level material and time reduction formulas
     let qty_0 = compute_manufacturing_material_qty(1, 30_000, 0, 0.0, 0.0);
@@ -153,13 +153,15 @@ async fn test_live_capital_construction_restrictions() {
     let err_hs_dread = install(&ctx, &mut s1, dread_bpo, JITA_STATION, 1, 1, &[])
         .await
         .expect_err("Dreadnought in High-Sec must fail");
-    assert_eq!(err_hs_dread.code, "CapitalConstructionForbiddenInHighSec");
+    assert_eq!(err_hs_dread.code, "PermissionDenied");
+    assert!(err_hs_dread.message.contains("High-Sec"), "unexpected error: {err_hs_dread:?}");
 
     // 2. High-Sec: Supercapital requires Sovereign Null-Sec
     let err_hs_titan = install(&ctx, &mut s1, titan_bpo, JITA_STATION, 1, 1, &[])
         .await
         .expect_err("Titan in High-Sec must fail");
-    assert_eq!(err_hs_titan.code, "SupercapitalRequiresSovereignNullSec");
+    assert_eq!(err_hs_titan.code, "PermissionDenied");
+    assert!(err_hs_titan.message.contains("sovereign"), "unexpected error: {err_hs_titan:?}");
 
     // 3. Jump Freighters (group 902) are exempt from High-Sec capital ban
     let charon_bpo = buy(&ctx, &mut s1, charon_bp, 1).await[0];
@@ -183,7 +185,7 @@ async fn test_live_capital_construction_restrictions() {
         .await
         .expect_err("JF installation without materials");
     assert_eq!(
-        jf_res.code, "InsufficientManufacturingMaterials",
+        jf_res.code, "RamNeedMoreForJob",
         "Jump Freighter must pass the high-sec capital restriction gate"
     );
 
@@ -368,7 +370,7 @@ async fn test_live_facility_tax_npc_and_upwell_profile() {
     )
     .await
     .expect_err("Tax > 10% must be rejected");
-    assert_eq!(err_tax_cap.code, "InvalidFacilityTaxRate");
+    assert_eq!(err_tax_cap.code, "InvalidArgument");
 
     // Configure 6.5% owner profile tax via facilityManager.SetFacilityTaxes
     rpc(

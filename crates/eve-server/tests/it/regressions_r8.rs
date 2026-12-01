@@ -141,8 +141,9 @@ async fn test_review_r8_regressions() {
             bp.flag = InventoryFlag::Hangar;
         }
     });
-    let comp_unlocked_err = ctx.dispatch_rpc(&mut s1, "industryManager", None, "CompleteJob", &[PyRep::Integer(jid)], &kw, None).await;
-    assert_eq!(comp_unlocked_err.unwrap_err().code, "BlueprintMissingOrUnlocked");
+    let comp_unlocked_err = ctx.dispatch_rpc(&mut s1, "industryManager", None, "CompleteJob", &[PyRep::Integer(jid)], &kw, None).await.unwrap_err();
+    assert_eq!(comp_unlocked_err.code, "InvalidState");
+    assert!(comp_unlocked_err.message.contains("unlocked"), "unexpected error: {comp_unlocked_err:?}");
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(bp) = snap.items.get_mut(&100_000_007) {
             bp.flag = InventoryFlag::Locked;
