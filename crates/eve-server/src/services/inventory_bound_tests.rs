@@ -5958,3 +5958,278 @@ async fn issue_1631_upwell_docked_stub_survives_fleet_and_corp_changes() {
             .expect("GetSelfInvItem succeeds after Upwell-docked fleet removal");
     assert_eq!(self_after_leave.dbrow_get("typeID"), Some(&PyRep::Integer(35_832)));
 }
+
+#[tokio::test]
+async fn simulated_stub_and_bound_object_agree_across_all_transition_reasons() {
+    use crate::router::binding_transition_policy::{
+        classify_invbroker_transition, InvbrokerTransitionDecision,
+    };
+
+    const KEEP_ALWAYS_REASONS: &[&str] =
+        &["set_account_key", "login", "corp_change", "fleet_change"];
+    const DROP_ALWAYS_REASONS: &[&str] = &[
+        "stargate_jump",
+        "wormhole_jump",
+        "jump_drive",
+        "cyno_jump",
+        "filamentJump",
+        "filament_jump",
+        "abyssal_entry",
+        "abyssal_exit",
+        "void_entry",
+        "void_exit",
+        "pvp_arena_entry",
+        "pvp_arena_exit",
+        "jump_bridge",
+        "shipcaster",
+        "tourney_teleport",
+        "logout",
+        "clone_jump",
+        "podding",
+        "self_destruct_clone",
+        "ship_loss",
+        "clone_swap",
+        "teleport",
+        "slash_teleport",
+        "death_respawn",
+        "respawn",
+        "moveme",
+    ];
+    const LOCATION_MATCHED_REASONS: &[&str] = &[
+        "dock",
+        "undock",
+        "board_or_eject",
+        "turbo_dock",
+        "session_location_change",
+        "board",
+        "eject",
+        "structure_stargate_jump",
+    ];
+
+    let char_id = 95_631_601_i64;
+    let corp_id = 98_631_601_i64;
+    let sys_id = 30_000_142_u32;
+    let other_sys_id = 30_000_144_u32;
+    let station_id = 60_003_760_i64;
+    let other_station_id = 60_004_423_i64;
+    let struct_id = 1_030_631_000_601_i64;
+    let other_struct_id = 1_030_631_000_602_i64;
+    let ship_id = 1_000_631_601_i64;
+
+    #[derive(Clone, Copy)]
+    enum StubResidency {
+        StationDocked,
+        StructureDocked,
+        InSpace,
+    }
+
+    for mode in [
+        StubResidency::StationDocked,
+        StubResidency::StructureDocked,
+        StubResidency::InSpace,
+    ] {
+        let ctx = test_ctx();
+        let (sess_station, sess_struct, bind_target, stub_is_docked, stub_loc, mismatches): (
+            Option<i64>,
+            Option<i64>,
+            i64,
+            bool,
+            i64,
+            &[(u32, Option<i64>)],
+        ) = match mode {
+            StubResidency::StationDocked => (
+                Some(station_id),
+                None,
+                station_id,
+                true,
+                station_id,
+                &[
+                    (other_sys_id, None),
+                    (sys_id, Some(other_station_id)),
+                    (sys_id, Some(struct_id)),
+                ],
+            ),
+            StubResidency::StructureDocked => (
+                None,
+                Some(struct_id),
+                struct_id,
+                true,
+                struct_id,
+                &[
+                    (sys_id, None),
+                    (sys_id, Some(station_id)),
+                    (sys_id, Some(other_struct_id)),
+                ],
+            ),
+            StubResidency::InSpace => (
+                None,
+                None,
+                i64::from(sys_id),
+                false,
+                i64::from(sys_id),
+                &[
+                    (other_sys_id, None),
+                    (sys_id, Some(station_id)),
+                    (sys_id, Some(struct_id)),
+                ],
+            ),
+        };
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.structures.insert(
+                struct_id,
+                UpwellStructureRecord {
+                    structure_id: struct_id,
+                    type_id: 35_832,
+                    owner_corp_id: corp_id,
+                    solar_system_id: sys_id,
+                    name: "Matrix Primary Structure".into(),
+                    ..Default::default()
+                },
+            );
+            snap.structures.insert(
+                other_struct_id,
+                UpwellStructureRecord {
+                    structure_id: other_struct_id,
+                    type_id: 35_832,
+                    owner_corp_id: corp_id,
+                    solar_system_id: sys_id,
+                    name: "Matrix Secondary Structure".into(),
+                    ..Default::default()
+                },
+            );
+            snap.characters.insert(
+                char_id,
+                eve_db::CharacterRecord {
+                    character_id: char_id,
+                    user_id: 1,
+                    name: "Transition Matrix Pilot".into(),
+                    corporation_id: corp_id,
+                    solar_system_id: sys_id,
+                    station_id: sess_station,
+                    structure_id: sess_struct,
+                    active_ship_id: ship_id,
+                    ..Default::default()
+                },
+            );
+            snap.items.insert(
+                ship_id,
+                InventoryItemRecord {
+                    item_id: ship_id,
+                    type_id: 587,
+                    owner_id: char_id,
+                    location_id: bind_target,
+                    flag: if stub_is_docked {
+                        InventoryFlag::Hangar
+                    } else {
+                        InventoryFlag::None
+                    },
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+        });
+
+        let matching_target = (sys_id, if stub_is_docked { Some(stub_loc) } else { None });
+        let mut cases: Vec<(&str, u32, Option<i64>, bool)> = Vec::new();
+        for &r in KEEP_ALWAYS_REASONS {
+            assert_eq!(classify_invbroker_transition(r), InvbrokerTransitionDecision::KeepAlways);
+            cases.push((r, matching_target.0, matching_target.1, true));
+            for &(m_sys, m_dock) in mismatches {
+                cases.push((r, m_sys, m_dock, true));
+            }
+        }
+        for &r in DROP_ALWAYS_REASONS {
+            assert_eq!(classify_invbroker_transition(r), InvbrokerTransitionDecision::DropAlways);
+            cases.push((r, matching_target.0, matching_target.1, false));
+            for &(m_sys, m_dock) in mismatches {
+                cases.push((r, m_sys, m_dock, false));
+            }
+        }
+        for &r in LOCATION_MATCHED_REASONS {
+            assert_eq!(
+                classify_invbroker_transition(r),
+                InvbrokerTransitionDecision::KeepIfLocationMatches
+            );
+            cases.push((r, matching_target.0, matching_target.1, true));
+            for &(m_sys, m_dock) in mismatches {
+                cases.push((r, m_sys, m_dock, false));
+            }
+        }
+
+        let mut next_sid = match mode {
+            StubResidency::StationDocked => 16_600_u64,
+            StubResidency::StructureDocked => 16_800_u64,
+            StubResidency::InSpace => 17_000_u64,
+        };
+        for (reason, target_sys, target_dock, expected_keep) in cases {
+            next_sid += 1;
+            let mut sess = SessionState {
+                session_id: next_sid,
+                user_id: Some(1),
+                character_id: Some(char_id),
+                corporation_id: Some(corp_id),
+                solar_system_id: Some(sys_id),
+                station_id: sess_station,
+                structure_id: sess_struct,
+                ship_id: Some(ship_id),
+                ..Default::default()
+            };
+            let mgr_rep = rpc_invbroker_1631(
+                &ctx,
+                &mut sess,
+                None,
+                "MachoBindObject",
+                &[PyRep::Integer(bind_target), PyRep::None],
+            )
+            .await
+            .expect("bind invbroker for transition matrix row");
+            let mgr_bid = extract_macho_bound_id(&mgr_rep);
+            let stub_rep = rpc_invbroker_1631(
+                &ctx,
+                &mut sess,
+                Some(mgr_bid),
+                "GetInventoryFromId",
+                &[PyRep::String("0_11567_5_None".into()), PyRep::Integer(0)],
+            )
+            .await
+            .expect("bind simulated stub for transition matrix row");
+            let stub_bid = extract_macho_bound_id(&stub_rep);
+            let stub_id = ctx.verify_bound_object(&sess, stub_bid).unwrap().object_id;
+            assert_eq!(
+                simulated_ship_stub_residency(&ctx, sess.session_id, char_id, stub_id),
+                Some((stub_is_docked, stub_loc))
+            );
+
+            ctx.invalidate_bound_objects_for_session_transition(
+                char_id,
+                target_sys,
+                target_dock,
+                reason,
+            );
+            let bound_kept = ctx.bound_objects.read().unwrap().contains_key(&stub_bid);
+            let registry_kept = resolve_simulated_ship_stub_type_id_for_session_location(
+                &ctx,
+                sess.session_id,
+                char_id,
+                stub_id,
+                stub_is_docked,
+                stub_loc,
+            )
+            .is_some();
+            assert_eq!(
+                bound_kept, expected_keep,
+                "bound_objects mismatch for reason={reason}, target=({target_sys}, {target_dock:?}), mode={stub_loc}"
+            );
+            assert_eq!(
+                registry_kept, expected_keep,
+                "SimulatedShipStubRegistry mismatch for reason={reason}, target=({target_sys}, {target_dock:?}), mode={stub_loc}"
+            );
+            assert_eq!(
+                bound_kept, registry_kept,
+                "bound_objects and SimulatedShipStubRegistry diverged for reason={reason}"
+            );
+            ctx.release_session_bindings(sess.session_id);
+        }
+    }
+}
