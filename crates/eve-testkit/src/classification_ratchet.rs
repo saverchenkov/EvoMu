@@ -266,7 +266,7 @@ pub fn scan_server_src_dir(server_src_dir: &Path) -> Result<ClassificationScanRe
     Ok(report)
 }
 
-fn is_excluded_rel_path(rel_unix: &str, cfg_test_targets: &BTreeSet<String>) -> bool {
+pub(crate) fn is_excluded_rel_path(rel_unix: &str, cfg_test_targets: &BTreeSet<String>) -> bool {
     is_test_only_rel_path(rel_unix) || cfg_test_targets.contains(rel_unix)
 }
 
@@ -1001,7 +1001,7 @@ fn scan_threshold_rules(
     }
 }
 
-fn collect_cfg_test_module_targets(
+pub(crate) fn collect_cfg_test_module_targets(
     rel_unix: &str,
     raw: &str,
     targets: &mut BTreeSet<String>,
