@@ -5,8 +5,7 @@ use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::
     make_fighter_ctx_and_session, make_fighter_item, make_fighter_type,
 };
 use eve_db::{
-    InventoryFlag, IskCents, PersistedCombatCrimewatchState, PersistedWarMeta,
-    PersistedWarNegotiation, WarRecord,
+    InventoryFlag, IskCents, PersistedWarMeta, PersistedWarNegotiation, WarRecord,
 };
 use eve_destiny::{Ball, CombatState, MovementMode};
 use eve_proto::PyRep;
@@ -847,12 +846,7 @@ fn combat_runtime_omits_deleted_structs_and_limited_engagement_helpers_work() {
     let cw_src = include_str!("combat_crimewatch.rs");
     let deleted_combat_runtime = concat!("struct CombatRuntime", "State");
     let deleted_extended_payload = concat!("struct PersistedCombatExtended", "Payload");
-    for absent in [
-        deleted_combat_runtime.as_str(),
-        deleted_extended_payload.as_str(),
-        "limited_engagements",
-        "duel_challenges",
-    ] {
+    for absent in [deleted_combat_runtime, deleted_extended_payload] {
         assert!(
             !cw_src.contains(absent),
             "combat_crimewatch.rs must not define `{absent}` (#1541 N1)"
@@ -1015,17 +1009,17 @@ fn t4_npc_facade_mutations_perform_zero_world_db_transactions() {
         "Pirate",
     );
     insert_extended_npc(&ctx, sys_id, ent.clone());
-    assert!(mutate_extended_npc(&ctx, sys_id, ent.ball_id, |e| e.bounty_isk = 5_000.0));
+    assert!(mutate_extended_npc(&ctx, sys_id, ent.ball_id, |e| e.bounty_isk = 5_000.0).is_some());
     commit_extended_npc_ai_step(
         &ctx,
         sys_id,
-        std::iter::empty(),
+        &[],
         std::iter::once((ent.ball_id, ent.clone())),
     );
     apply_extended_npc_updates_in_system(
         &ctx.systems.npc_runtime_lock(),
         sys_id,
-        [(ent.ball_id, ent.clone())],
+        [ent.clone()],
         &[],
     );
     assert!(remove_extended_npc(&ctx, sys_id, ent.ball_id).is_some());

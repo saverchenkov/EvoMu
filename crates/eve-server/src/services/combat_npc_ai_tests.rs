@@ -17,7 +17,7 @@ use std::collections::HashMap;
 #[path = "combat_npc_ai_edges_tests.rs"]
 mod combat_npc_ai_edges_tests;
 
-pub(in crate::services) fn make_test_npc_entity(
+pub(crate) fn make_test_npc_entity(
     ball_id: i64,
     type_id: u32,
     solar_system_id: u32,

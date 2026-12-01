@@ -1249,14 +1249,12 @@ pub async fn on_special_site_npc_destroyed_core(
 
     match seasonal_tx {
         Ok(Some(SeasonalKillOutcome::ExpiredCleanup { balls_to_remove })) => {
-            let to_remove: Vec<i64> = balls_to_remove
-                .iter()
-                .copied()
-                .filter(|&bid| bid != npc_ball_id)
-                .collect();
-            if !to_remove.is_empty() {
+            if !balls_to_remove.is_empty() {
                 npc_runtime_store::mutate(&_systems.npc_runtime_lock(), |rt| {
-                    let _ = rt.remove_npc_entities_in_system(solar_system_id, to_remove);
+                    let _ = rt.remove_npc_entities_in_system(
+                        solar_system_id,
+                        balls_to_remove.iter().copied(),
+                    );
                 });
             }
             if let Some(sys_handle) = _systems.get_handle(solar_system_id) {

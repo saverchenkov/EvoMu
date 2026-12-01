@@ -8,8 +8,8 @@ use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::
 };
 use crate::services::combat_crimewatch::*;
 use eve_db::{
-    AllianceRecord, InventoryFlag, IskCents, PersistedCombatCrimewatchState, PersistedNegKind,
-    PersistedWarMeta, PersistedWarNegotiation, WarRecord,
+    AllianceRecord, InventoryFlag, IskCents, PersistedNegKind, PersistedWarMeta,
+    PersistedWarNegotiation, WarRecord,
 };
 use eve_destiny::{Ball, CombatState, MovementMode};
 use eve_machonet::service_roles;

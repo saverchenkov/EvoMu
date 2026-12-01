@@ -13,11 +13,11 @@ use crate::router::ServerContext;
 use super::npc_ai::spawn_npc_wreck_and_loot_in_snap;
 use super::npc_ai_weapons_loot::{
     build_npc_ball_from_sde, clear_extended_npc_weapon_runtime,
-    execute_extended_npc_attack_with_sde_and_rng, fallback_log_registry, inspect_npc_sde_profile,
-    is_edencom_arc_combatant_type, resolve_npc_combat_profile, resolve_npc_weapon_ammo_loot,
-    resolve_npc_wreck_type_id, store_extended_npc_weapon_runtime,
-    take_or_init_extended_npc_weapon_runtime, with_extended_npc_weapon_runtime,
-    EdencomHostilityMeta, NpcSizeClass, NpcWeaponKind,
+    execute_extended_npc_attack_with_sde_and_rng, fallback_log_registry,
+    finalize_system_weapon_runtime_step, inspect_npc_sde_profile, is_edencom_arc_combatant_type,
+    resolve_npc_combat_profile, resolve_npc_weapon_ammo_loot, resolve_npc_wreck_type_id,
+    store_extended_npc_weapon_runtime, take_or_init_extended_npc_weapon_runtime,
+    with_extended_npc_weapon_runtime, EdencomHostilityMeta, NpcSizeClass, NpcWeaponKind,
 };
 
 static SHARED_SDE: OnceLock<Arc<SdeRegistry>> = OnceLock::new();
@@ -330,7 +330,7 @@ fn weapon_runtime_is_pruned_synchronously_across_all_npc_removal_and_reload_path
     // 3. retain_extended_npcs_in_system
     let _ = seed_npc_with_wrt(9_920_003, sys_a);
     let _ = seed_npc_with_wrt(9_920_004, sys_a);
-    crate::services::combat_crimewatch::retain_extended_npcs_in_system(&ctx, sys_a, |bid, _| bid == 9_920_004);
+    crate::services::combat_crimewatch::retain_extended_npcs_in_system(&ctx, sys_a, |bid, _| *bid == 9_920_004);
     assert!(!has_wrt(sys_a, 9_920_003));
     assert!(has_wrt(sys_a, 9_920_004));
     assert!(has_wrt(sys_b, b_keep));
@@ -339,7 +339,7 @@ fn weapon_runtime_is_pruned_synchronously_across_all_npc_removal_and_reload_path
     crate::services::combat_crimewatch::commit_extended_npc_ai_step(
         &ctx,
         sys_a,
-        [9_920_004],
+        &[9_920_004],
         std::iter::empty(),
     );
     assert!(!has_wrt(sys_a, 9_920_004));
@@ -381,7 +381,13 @@ fn weapon_runtime_is_pruned_synchronously_across_all_npc_removal_and_reload_path
     );
     let orphan_wrt = take_or_init_extended_npc_weapon_runtime(&ctx, sys_a, &orphan_ent);
     store_extended_npc_weapon_runtime(&ctx, sys_a, 9_920_008, orphan_wrt);
-    finalize_system_weapon_runtime_step(&ctx, sys_a, &[9_920_008], &std::collections::HashSet::new());
+    finalize_system_weapon_runtime_step(
+        &ctx,
+        sys_a,
+        &[],
+        &std::collections::HashSet::new(),
+        &std::collections::HashSet::new(),
+    );
     assert!(!has_wrt(sys_a, 9_920_008));
     assert!(has_wrt(sys_b, b_keep));
 

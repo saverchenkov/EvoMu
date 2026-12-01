@@ -2790,14 +2790,14 @@ fn t3_empty_checkpoint_clears_store_and_corrupt_row_skips_with_warning() {
             1_700_000_000,
         )?;
         c.execute(
-            "INSERT INTO system_checkpoints (system_id, kind, entity_key, payload_json, updated_unix) VALUES (?1, ?2, ?3, ?4, ?5)",
-            eve_db::rusqlite::params![sys_id as i64, KIND_EXTENDED_NPCS, "corrupt_npc", "{not_json", 1_700_000_001i64],
+            "INSERT INTO system_checkpoint (system_id, kind, key, value, updated_unix) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![sys_id as i64, KIND_EXTENDED_NPCS, "corrupt_npc", "{not_json", 1_700_000_001i64],
         ).map_err(|e| e.to_string())?;
         c.execute(
-            "INSERT INTO system_checkpoints (system_id, kind, entity_key, payload_json, updated_unix) VALUES (?1, ?2, ?3, ?4, ?5)",
-            eve_db::rusqlite::params![sys_id as i64, KIND_ENCOUNTER_WAVES, "corrupt_enc", "{not_json", 1_700_000_001i64],
+            "INSERT INTO system_checkpoint (system_id, kind, key, value, updated_unix) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![sys_id as i64, KIND_ENCOUNTER_WAVES, "corrupt_enc", "{not_json", 1_700_000_001i64],
         ).map_err(|e| e.to_string())?;
-        Ok(())
+        Ok::<(), String>(())
     }).expect("seed valid + corrupt checkpoint rows");
 
     ctx.rehydrate_runtime_from_db();

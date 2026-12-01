@@ -1086,18 +1086,23 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].0, 30_000_144);
 
-        assert!(kind_spec(KIND_EXTENDED_NPCS).is_some_and(|s| {
-            s.durability == CheckpointDurability::Checkpointed && s.system_scoped
+        assert!(RUNTIME_KIND_CATALOG.iter().any(|s| {
+            s.kind == KIND_EXTENDED_NPCS
+                && s.policy == RuntimePersistencePolicy::Checkpointed
+                && s.system_scoped
         }));
-        assert!(kind_spec(KIND_ENCOUNTER_WAVES).is_some_and(|s| {
-            s.durability == CheckpointDurability::Checkpointed && s.system_scoped
+        assert!(RUNTIME_KIND_CATALOG.iter().any(|s| {
+            s.kind == KIND_ENCOUNTER_WAVES
+                && s.policy == RuntimePersistencePolicy::Checkpointed
+                && s.system_scoped
         }));
-        assert!(kind_spec(KIND_NPCS).is_some_and(|s| {
-            s.durability == CheckpointDurability::CrashLost
+        assert!(RUNTIME_KIND_CATALOG.iter().any(|s| {
+            s.kind == KIND_NPCS
+                && s.policy == RuntimePersistencePolicy::CrashLost
                 && !s.description.contains("extended")
         }));
         replace_system_checkpoints_for_kind(
-            &conn,
+            &mut conn,
             30_000_142,
             KIND_EXTENDED_NPCS,
             &[(String::from("99001"), 42i64), (String::from("99002"), 43i64)],
@@ -1105,7 +1110,7 @@ mod tests {
         )
         .expect("replace extended npcs");
         replace_system_checkpoints_for_kind(
-            &conn,
+            &mut conn,
             30_000_144,
             KIND_ENCOUNTER_WAVES,
             &[(String::from("7001"), String::from("wave_1"))],
@@ -1113,7 +1118,7 @@ mod tests {
         )
         .expect("replace encounter waves");
         conn.execute(
-            "INSERT INTO system_checkpoints (system_id, kind, entity_key, payload_json, updated_unix) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO system_checkpoint (system_id, kind, key, value, updated_unix) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![30_000_144i64, KIND_EXTENDED_NPCS, "corrupt", "{bad_json", 1_700_000_032i64],
         )
         .expect("insert corrupt raw row");

@@ -3,6 +3,8 @@
 //! Lock rule: while the store lock is held, a closure must not start a world write transaction,
 //! call a `SystemHandle`, or call another store helper.
 
+#![forbid(unsafe_code)]
+
 use crate::combat::npc_ai_weapons_loot::ExtendedNpcWeaponRuntime;
 use crate::services::combat_crimewatch::{EncounterWaveDirector, ExtendedNpcEntity};
 use eve_db::lock_rank::{RankedRwLock, RANK_LEAF};

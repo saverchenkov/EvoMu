@@ -12,6 +12,7 @@ use crate::system_actor::{
     AsteroidState, SystemActivationError, SystemContentMaintenanceContext, SystemContentProvider,
     SystemContentProviderMetadata, SystemContentSeedContext, SystemHandle, SystemRegistry,
 };
+use eve_db::lock_rank::AnyRwLock;
 use eve_db::WorldRepository;
 use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};
 use eve_sde::{SdeRegistry, SolarSystemId};
