@@ -2460,7 +2460,7 @@ async fn indexed_ships_mastery_corvette_eject_board_and_trash_zero_item_walks() 
     .await
     .expect("handled")
     .expect("trashing last item in jetcan succeeds");
-    assert_eq!(trash_ok, PyRep::None);
+    assert_eq!(trash_ok, PyRep::List(vec![]));
 
     let (item_walks, _) = ctx.db.with_snapshot(|snap| snap.full_table_walk_counts());
     assert_eq!(
