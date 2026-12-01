@@ -1008,7 +1008,7 @@ pub async fn handle_wrecks_killmails(
                 },
             }
             let decision: Result<SelfDestructRpcAction, BridgeRpcError> =
-                ctx.db.with_mut_snapshot(|snap| {
+                ctx.db.try_with_mut_snapshot(|snap| {
                     let ship_type_id = validate_self_destruct_snap_preconditions(
                         snap, char_id, sys_id, ship_id,
                     )?;
@@ -1282,7 +1282,7 @@ pub async fn handle_wrecks_killmails(
                 return Some(Err(e));
             }
             let now_unix = ctx.now_unix();
-            let (ship_id, aborted, remaining_secs) = match ctx.db.with_mut_snapshot(|snap| {
+            let (ship_id, aborted, remaining_secs) = match ctx.db.try_with_mut_snapshot(|snap| {
                 if snap
                     .characters
                     .get(&char_id)
