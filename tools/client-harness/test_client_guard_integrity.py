@@ -11897,6 +11897,165 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                 )
             )
 
+        # BF-1539-T3D-R12-01: Concrete RPCs never inherit action item_id/module_id, structure_id/target_id, or deploy type/group/category/rig_size hints
+        ctrl_uncored_both_mods = {
+            **mod_shield_uncored,
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": shield_uncored_id, "shipid": shield_uncored_id},
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "80002": {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag": 164, "location_id": shield_uncored_id},
+                    "80003": {"type_id": 35921, "group_id": 1327, "category_id": 66, "flag": 27, "location_id": shield_uncored_id},
+                }
+            },
+        }
+        for err_k in ("QuantumCoreRequired", "StructureServiceUnavailable"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(80003, 'online')", "error": f"UserError('{err_k}', {{}})"},
+                    "",
+                    ui_state=ctrl_uncored_both_mods,
+                    action={"type": "click_widget", "item_id": 80002, "module_id": 80002},
+                )
+            )
+        docked_healthy_fx = {
+            **mod_state,
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": healthy_id, "shipid": 2002},
+            "structures_state": {
+                **mod_state["structures_state"],
+                "current_structure_id": healthy_id,
+            },
+        }
+        for err_k in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureSettings", "method": "CharacterCheckService", "args": "(2,)", "error": f"UserError('{err_k}', {{}})"},
+                    "",
+                    ui_state=docked_healthy_fx,
+                    action={"type": "click_widget", "structure_id": acl_online_id, "target_id": shield_uncored_id},
+                )
+            )
+        upwell_hint_leak_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30004759,
+                "deployment_min_distances": {"station_center_m": 2000000.0, "gate_center_m": 2000000.0, "structure_center_m": 2000000.0},
+                "deployment_entity": {"is_deploying": True, "type_id": 35834, "anchor_min_distances": {"station_center_m": 100000.0}},
+            },
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "structures_by_id": {"1001000001031": {"structure_id": 1001000001031, "type_id": 35834, "group_id": 1657, "rig_size": 4, "solar_system_id": 30004759, "state": "ShieldVulnerable"}},
+            },
+        }
+        mobile_hint_leak_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30004759,
+                "deployment_min_distances": {
+                    "gate_center_m": 65000.0,
+                    "structure_center_m": 30000.0,
+                    "celestial_center_m": 4000.0,
+                    "group_min_center_m": {"1246": 4000.0},
+                },
+            },
+        }
+        for dep_call, dep_fx, dep_act in (
+            (
+                {"service": "structureDeployment", "method": "Anchor", "args": "(1000000999,)", "error": "UserError('KeepstarPerSystemLimit', {})"},
+                upwell_hint_leak_state,
+                {"type": "click_widget", "type_id": 35834, "group_id": 1657, "category_id": 65, "rig_size": 4},
+            ),
+            (
+                {"service": "structureDeployment", "method": "Anchor", "args": "(1000000999,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                upwell_hint_leak_state,
+                {"type": "click_widget", "type_id": 35834, "group_id": 1657, "category_id": 65, "rig_size": 4},
+            ),
+            (
+                {"service": "stationSvc", "method": "DeployItem", "args": "(7000099,)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+                mobile_hint_leak_state,
+                {"type": "click_widget", "group_id": 1275, "category_id": 22},
+            ),
+            (
+                {"service": "stationSvc", "method": "DeployItem", "args": "(7000099,)", "error": "UserError('DeploymentTooCloseToStructure', {})"},
+                mobile_hint_leak_state,
+                {"type": "click_widget", "group_id": 1275, "category_id": 22},
+            ),
+            (
+                {"service": "stationSvc", "method": "DeployItem", "args": "(7000099,)", "error": "UserError('DeploymentTooCloseToCelestial', {})"},
+                mobile_hint_leak_state,
+                {"type": "click_widget", "group_id": 1246, "category_id": 22},
+            ),
+            (
+                {"service": "stationSvc", "method": "DeployItem", "args": "(7000099,)", "error": "UserError('DeploymentTooCloseToSameType', {})"},
+                mobile_hint_leak_state,
+                {"type": "click_widget", "group_id": 1246, "category_id": 22},
+            ),
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(dep_call, "", ui_state=dep_fx, action=dep_act)
+            )
+
+        # BF-1539-T3D-R12-02: Sparse service-module metadata fails closed, and 2-arg SetModuleOnline(mod_id, 'online') piloting FLEX in space resolves session.shipid
+        for sparse_rec in (
+            {"flag": 164},
+            {"category_id": 66, "flag": 164},
+            {"flag": 164, "location_id": shield_uncored_id},
+        ):
+            sparse_fx = {
+                **mod_shield_uncored,
+                "inventory_state": {"item_metadata_by_id": {"80010": sparse_rec}},
+            }
+            for err_k in ("QuantumCoreRequired", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "dogmaIM", "method": "SetModuleOnline", "args": f"({shield_uncored_id}, 80010)", "error": f"UserError('{err_k}', {{}})"},
+                        "",
+                        ui_state=sparse_fx,
+                    )
+                )
+        flex_uncored_sid = 1001000001998
+        big_svc_mod_id = 1001000080002
+        flex_pilot_space_fx = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": flex_uncored_sid},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "structures_by_id": {
+                    str(flex_uncored_sid): {
+                        "structure_id": flex_uncored_sid,
+                        "type_id": 35841,
+                        "group_id": 2017,
+                        "solar_system_id": 30004759,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "quantum_core_installed": False,
+                        "online_services": [],
+                    }
+                },
+            },
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "80002": {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag": 164, "location_id": flex_uncored_sid},
+                    str(big_svc_mod_id): {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag": 164, "location_id": flex_uncored_sid},
+                    "80003": {"type_id": 35921, "group_id": 1327, "category_id": 66, "flag": 27, "location_id": flex_uncored_sid},
+                }
+            },
+        }
+        for svc_mid in (80002, big_svc_mod_id):
+            self._assert_verified(
+                {"service": "dogmaIM", "method": "SetModuleOnline", "args": f"({svc_mid}, 'online')", "error": "UserError('QuantumCoreRequired', {})"},
+                flex_pilot_space_fx,
+                expected_key="QuantumCoreRequired",
+            )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(80003, 'online')", "error": "UserError('QuantumCoreRequired', {})"},
+                "",
+                ui_state=flex_pilot_space_fx,
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

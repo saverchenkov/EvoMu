@@ -7818,7 +7818,13 @@ class PlaytesterBugOracle:
                     raw_mod_arg = args_tuple[1] if len(args_tuple) >= 2 else args_tuple[0]
                     if isinstance(raw_mod_arg, (list, tuple)) and len(raw_mod_arg) == 1:
                         raw_mod_arg = raw_mod_arg[0]
-                    module_id = module_id or cls._coerce_positive_int(raw_mod_arg)
+                    parsed_mod = cls._coerce_positive_int(raw_mod_arg)
+                    if parsed_mod is None and len(args_tuple) >= 2 and meth_low != "loadammo":
+                        alt_mod_arg = args_tuple[0]
+                        if isinstance(alt_mod_arg, (list, tuple)) and len(alt_mod_arg) == 1:
+                            alt_mod_arg = alt_mod_arg[0]
+                        parsed_mod = cls._coerce_positive_int(alt_mod_arg)
+                    module_id = module_id or parsed_mod
                     if meth_low == "loadammo" and len(args_tuple) >= 3:
                         charge_type_id = charge_type_id or cls._coerce_positive_int(args_tuple[2])
                 elif meth_low in (
@@ -7901,7 +7907,7 @@ class PlaytesterBugOracle:
         ):
             target_id = cls._coerce_positive_int(flight_recorder.get("warp_target_id"))
         if act:
-            if item_id is None:
+            if (not meth_low) and item_id is None:
                 item_id = cls._coerce_positive_int(act.get("item_id"))
             if (not meth_low) and container_id is None:
                 container_id = cls._coerce_positive_int(act.get("container_id"))
@@ -7914,11 +7920,11 @@ class PlaytesterBugOracle:
                 skill_type_id = cls._coerce_positive_int(act.get("skill_type_id"))
             if charge_type_id is None:
                 charge_type_id = cls._coerce_positive_int(act.get("charge_type_id"))
-            if deploy_type_id is None:
+            if (not meth_low) and deploy_type_id is None:
                 deploy_type_id = cls._coerce_positive_int(
                     act.get("deploy_type_id") or act.get("structure_type_id") or act.get("type_id")
                 )
-            if deploy_group_id is None:
+            if (not meth_low) and deploy_group_id is None:
                 deploy_group_id = cls._coerce_positive_int(act.get("deploy_group_id") or act.get("group_id"))
             if launch_count is None:
                 act_lcnt = cls._coerce_positive_int(act.get("launch_count"))
@@ -7933,7 +7939,7 @@ class PlaytesterBugOracle:
                     target_id = cls._coerce_positive_int(
                         act.get("warp_target_id") or act.get("item_id") or act.get("target_id")
                     )
-                elif act_type in (
+                elif (not meth_low) and act_type in (
                     "warp_to",
                     "warp_to_bookmark",
                     "space_command",
@@ -7948,7 +7954,7 @@ class PlaytesterBugOracle:
                     "stargate_jump",
                 ):
                     target_id = cls._coerce_positive_int(act.get("item_id") or act.get("target_id"))
-                elif act.get("structure_id") is not None or act.get("target_id") is not None:
+                elif (not meth_low) and (act.get("structure_id") is not None or act.get("target_id") is not None):
                     target_id = cls._coerce_positive_int(act.get("structure_id") or act.get("target_id"))
             act_target = str(act.get("target") or act.get("target_name") or "").strip()
             if canonical_key in ("WarpTooShort", "WarpDistanceTooClose", "WarpDestinationGone") and act_type in ("warp_to", "warp_to_bookmark", "space_command", "click_widget", ""):
@@ -11871,7 +11877,7 @@ class PlaytesterBugOracle:
             arg_mod_id = cls._coerce_positive_int(args_tuple[0])
         mod_id = (
             cls._coerce_positive_int(ctx.get("module_id"))
-            or cls._coerce_positive_int(ctx.get("item_id"))
+            or (cls._coerce_positive_int(ctx.get("item_id")) if not meth_low else None)
             or (cls._coerce_positive_int(act.get("module_id")) if not meth_low else None)
             or (cls._coerce_positive_int(act.get("item_id")) if not meth_low else None)
             or arg_mod_id
@@ -11900,13 +11906,12 @@ class PlaytesterBugOracle:
         if mod_flag is None or not (164 <= mod_flag <= 171):
             return False
         cat_id = cls._coerce_positive_int(rec.get("category_id"))
-        if cat_id is not None and cat_id != 66:
-            return False
         grp_id = cls._coerce_positive_int(rec.get("group_id"))
         tid = cls._coerce_positive_int(rec.get("type_id"))
-        if grp_id is not None and grp_id not in cls._STRUCTURE_SERVICE_MODULE_GROUPS and tid not in cls._STRUCTURE_SERVICE_MODULE_TYPES:
-            return False
-        if tid is not None and tid not in cls._STRUCTURE_SERVICE_MODULE_TYPES and grp_id not in cls._STRUCTURE_SERVICE_MODULE_GROUPS:
+        if cat_id != 66 or not (
+            grp_id in cls._STRUCTURE_SERVICE_MODULE_GROUPS
+            or tid in cls._STRUCTURE_SERVICE_MODULE_TYPES
+        ):
             return False
         return True
 
@@ -12021,6 +12026,7 @@ class PlaytesterBugOracle:
         space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
         dep_entity = space.get("deployment_entity") if isinstance(space.get("deployment_entity"), dict) else {}
         act = ctx.get("action") or {}
+        meth_low = str(ctx.get("method") or "").strip().lower()
 
         item_id = cls._coerce_positive_int(ctx.get("item_id"))
         if item_id is None:
@@ -12038,15 +12044,15 @@ class PlaytesterBugOracle:
         meta_rec = raw_meta
         explicit_type_id = cls._coerce_positive_int(
             (meta_rec.get("type_id") if meta_rec else None)
-            or ctx.get("deploy_type_id")
-            or act.get("type_id")
+            or (ctx.get("deploy_type_id") if not meth_low else None)
+            or (act.get("type_id") if not meth_low else None)
         )
         if explicit_type_id is None and meta_rec is None and item_id is not None and item_id < 1_000_000:
             explicit_type_id = item_id
         explicit_group_id = cls._coerce_positive_int(
             (meta_rec.get("group_id") if meta_rec else None)
-            or ctx.get("deploy_group_id")
-            or act.get("group_id")
+            or (ctx.get("deploy_group_id") if not meth_low else None)
+            or (act.get("group_id") if not meth_low else None)
         )
         has_explicit_identity = bool(
             (item_id is not None)
@@ -12055,10 +12061,15 @@ class PlaytesterBugOracle:
         )
 
         dep_tid = cls._coerce_positive_int(dep_entity.get("type_id"))
-        allow_dep_fallback = (not has_explicit_identity) or (
-            explicit_type_id is not None and dep_tid is not None and explicit_type_id == dep_tid
+        allow_dep_fallback = (
+            (explicit_type_id is not None and dep_tid is not None and explicit_type_id == dep_tid)
+            or ((not meth_low) and (not has_explicit_identity))
         )
-        type_id = explicit_type_id if explicit_type_id is not None else (dep_tid if not has_explicit_identity else None)
+        type_id = (
+            explicit_type_id
+            if explicit_type_id is not None
+            else (dep_tid if ((not meth_low) and (not has_explicit_identity)) else None)
+        )
 
         cand_meta: Optional[Dict[str, Any]] = None
         if meta_rec is None and type_id is not None:
@@ -12070,18 +12081,18 @@ class PlaytesterBugOracle:
         ref_meta = meta_rec or cand_meta or {}
         group_id = cls._coerce_positive_int(
             ref_meta.get("group_id")
-            or ctx.get("deploy_group_id")
-            or act.get("group_id")
+            or (ctx.get("deploy_group_id") if not meth_low else None)
+            or (act.get("group_id") if not meth_low else None)
             or (dep_entity.get("group_id") if allow_dep_fallback else None)
         )
         category_id = cls._coerce_positive_int(
             ref_meta.get("category_id")
-            or act.get("category_id")
+            or (act.get("category_id") if not meth_low else None)
             or (dep_entity.get("category_id") if allow_dep_fallback else None)
         )
         rig_size = cls._coerce_positive_int(
             ref_meta.get("rig_size")
-            or act.get("rig_size")
+            or (act.get("rig_size") if not meth_low else None)
             or (dep_entity.get("rig_size") if allow_dep_fallback else None)
         )
         if type_id in cls._XLARGE_CITADEL_TYPES:
@@ -12138,9 +12149,14 @@ class PlaytesterBugOracle:
                 return None, None, st_state
         else:
             args_tuple = ctx.get("args_tuple") or ()
+            has_2arg_mod_int = (
+                meth_low in ("setmoduleonline", "onlinemodule")
+                and len(args_tuple) >= 2
+                and cls._coerce_positive_int(args_tuple[1]) is not None
+            )
             arg0_sid = (
                 cls._coerce_positive_int(args_tuple[0])
-                if meth_low in ("setmoduleonline", "onlinemodule") and len(args_tuple) >= 2
+                if has_2arg_mod_int
                 else None
             )
             if arg0_sid is not None and arg0_sid < 1_000_000_000_000:
@@ -12149,7 +12165,7 @@ class PlaytesterBugOracle:
                 cls._coerce_positive_int(sess.get("shipid"))
                 if meth_low in ("setmoduleonline", "onlinemodule")
                 and arg0_sid is None
-                and len(args_tuple) < 2
+                and not has_2arg_mod_int
                 else None
             )
             if ctrl_ship_sid is not None and ctrl_ship_sid < 1_000_000_000_000:
@@ -12157,11 +12173,12 @@ class PlaytesterBugOracle:
             cid_sid = cls._coerce_positive_int(ctx.get("container_id"))
             if cid_sid is not None and cid_sid < 1_000_000_000_000:
                 cid_sid = None
+            act_sid = cls._coerce_positive_int(act.get("structure_id")) if not meth_low else None
             sid = (
                 cls._coerce_positive_int(ctx.get("target_id"))
                 or cid_sid
                 or arg0_sid
-                or cls._coerce_positive_int(act.get("structure_id"))
+                or act_sid
                 or cls._coerce_positive_int(sess.get("structureid"))
                 or ctrl_ship_sid
                 or cls._coerce_positive_int(st_state.get("current_structure_id"))
