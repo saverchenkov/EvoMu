@@ -4329,7 +4329,7 @@ async fn issue_1631_compound_inventory_id_security_location_and_negative_guards(
     ctx.db.with_mut_snapshot(|snap| {
         let ch = eve_db::CharacterRecord {
             character_id: char_id,
-            user_id: char_id as u64,
+            user_id: 1_u64,
             name: "Guard Pilot".into(),
             corporation_id: corp_id,
             solar_system_id: sys_id,
@@ -4366,7 +4366,7 @@ async fn issue_1631_compound_inventory_id_security_location_and_negative_guards(
 
     let mut docked_sess = SessionState {
         session_id: 16_320,
-        user_id: Some(char_id as u64),
+        user_id: Some(1),
         character_id: Some(char_id),
         corporation_id: Some(corp_id),
         solar_system_id: Some(sys_id),
@@ -4374,6 +4374,9 @@ async fn issue_1631_compound_inventory_id_security_location_and_negative_guards(
         ship_id: Some(ship_id),
         ..Default::default()
     };
+    ctx.db
+        .acquire_online_lock(1, docked_sess.session_id, Some(char_id), true, ctx.now_unix())
+        .expect("acquire online lock for guard pilot");
     let same_char_other_sess = SessionState {
         session_id: 16_321,
         ..docked_sess.clone()
@@ -4672,7 +4675,7 @@ async fn issue_1631_compound_inventory_id_security_location_and_negative_guards(
     });
     let mut space_sess = SessionState {
         session_id: 16_324,
-        user_id: Some(char_id as u64),
+        user_id: Some(1),
         character_id: Some(char_id),
         corporation_id: Some(corp_id),
         solar_system_id: Some(sys_id),
@@ -4681,6 +4684,9 @@ async fn issue_1631_compound_inventory_id_security_location_and_negative_guards(
         ship_id: Some(ship_id),
         ..Default::default()
     };
+    ctx.db
+        .acquire_online_lock(1, space_sess.session_id, Some(char_id), true, ctx.now_unix())
+        .expect("acquire online lock for space guard session");
     let sys_bind_rep = rpc_invbroker_1631(
         &ctx,
         &mut space_sess,
