@@ -7549,11 +7549,13 @@ class PlaytesterBugOracle:
         raw_kw = ctx_err.get("kwargs") if isinstance(ctx_err, dict) else None
         kw_dict = raw_kw if isinstance(raw_kw, dict) else picked_kwargs
         explicit_online: Optional[bool] = None
-        for _on_src in (
+        online_sources = [
             kw_dict.get("online"),
             ctx_err.get("online") if isinstance(ctx_err, dict) else None,
-            action.get("online") if isinstance(action, dict) else None,
-        ):
+        ]
+        if (not meth_low) and isinstance(action, dict):
+            online_sources.append(action.get("online"))
+        for _on_src in online_sources:
             if isinstance(_on_src, bool):
                 explicit_online = _on_src
                 break
@@ -7901,11 +7903,11 @@ class PlaytesterBugOracle:
         if act:
             if item_id is None:
                 item_id = cls._coerce_positive_int(act.get("item_id"))
-            if container_id is None:
+            if (not meth_low) and container_id is None:
                 container_id = cls._coerce_positive_int(act.get("container_id"))
             if move_quantity is None:
                 move_quantity = cls._coerce_positive_int(act.get("quantity") or act.get("qty"))
-            if bay_flag is None:
+            if (not meth_low) and bay_flag is None:
                 act_flag_val = act.get("flag_id") if act.get("flag_id") is not None else act.get("flag")
                 bay_flag = cls._coerce_nonneg_int(act_flag_val)
             if skill_type_id is None:
@@ -11635,7 +11637,12 @@ class PlaytesterBugOracle:
                 rec = meta_map.get(str(iid)) or meta_map.get(iid)
                 if not isinstance(rec, dict):
                     return False
-                if cls._coerce_positive_int(rec.get("category_id")) not in (7, 32):
+                rcat = cls._coerce_positive_int(rec.get("category_id"))
+                rgrp = cls._coerce_positive_int(rec.get("group_id"))
+                rtid = cls._coerce_positive_int(rec.get("type_id"))
+                if rcat not in (7, 32):
+                    return False
+                if rgrp in cls._STRUCTURE_SERVICE_MODULE_GROUPS or rtid in cls._STRUCTURE_SERVICE_MODULE_TYPES:
                     return False
             return True
 
@@ -11650,29 +11657,7 @@ class PlaytesterBugOracle:
                 return False
             if not _dest_is_owned_ship_or_unspecified():
                 return False
-            if bf == 0:
-                return _all_fittable_modules()
-            if (
-                isinstance(bf, int)
-                and ((11 <= bf <= 34) or (92 <= bf <= 94) or (125 <= bf <= 132))
-                and item_ids
-                and meta_map
-            ):
-                for iid in item_ids:
-                    rec = meta_map.get(str(iid)) or meta_map.get(iid)
-                    if isinstance(rec, dict):
-                        rcat = cls._coerce_positive_int(rec.get("category_id"))
-                        rgrp = cls._coerce_positive_int(rec.get("group_id"))
-                        rtid = cls._coerce_positive_int(rec.get("type_id"))
-                        if (
-                            rcat == 66
-                            or (11 <= bf <= 34 and rcat == 8)
-                            or (rcat is not None and rcat not in (7, 32))
-                            or rgrp in cls._STRUCTURE_SERVICE_MODULE_GROUPS
-                            or rtid in cls._STRUCTURE_SERVICE_MODULE_TYPES
-                        ):
-                            return False
-            return True
+            return _all_fittable_modules()
         return False
 
     @classmethod
@@ -11757,27 +11742,69 @@ class PlaytesterBugOracle:
             return False
         if meth_low in ("setmoduleonline", "onlinemodule"):
             args_tuple = ctx.get("args_tuple") or ()
-            arg0 = cls._coerce_positive_int(args_tuple[0]) if len(args_tuple) >= 2 else None
+            has_2arg_mod_int = len(args_tuple) >= 2 and cls._coerce_positive_int(args_tuple[1]) is not None
+            arg0 = cls._coerce_positive_int(args_tuple[0]) if has_2arg_mod_int else None
             if arg0 is not None and arg0 != sid:
                 return False
             sess_ship = cls._coerce_positive_int(sess.get("shipid"))
-            is_struct_mod_call = cls._is_verified_structure_service_module_online(ui_state, ctx) and bool(
+            is_struct_mod_call = cls._is_verified_structure_service_module_online(ui_state, ctx, sid=sid) and bool(
                 sid >= 1_000_000_000_000
                 and (
                     (arg0 is not None and arg0 == sid)
-                    or (sess_ship == sid and len(args_tuple) < 2)
-                    or cls._coerce_positive_int(ctx.get("container_id")) == sid
+                    or ((not has_2arg_mod_int) and sess_ship == sid)
                 )
             )
             if is_struct_mod_call:
                 return docked_struct_id == sid or sess_ship == sid
             return False
+        act_type = str((ctx.get("action") or {}).get("type") or "").strip().lower()
+        if (
+            meth_low in ("takecontrol", "boardstructure")
+            or ((not meth_low) and act_type in ("take_control", "board_structure"))
+        ):
+            st_state = ui_state.get("structures_state") if isinstance(ui_state.get("structures_state"), dict) else {}
+            st_map = st_state.get("structures_by_id") if isinstance(st_state.get("structures_by_id"), dict) else {}
+            st_rec = st_map.get(str(sid)) if isinstance(st_map.get(str(sid)), dict) else (st_map.get(sid) if isinstance(st_map.get(sid), dict) else None)
+            if not isinstance(st_rec, dict):
+                return False
+            return cls._passes_structure_control_location_precondition(ui_state, st_state, st_rec, sid)
         if cls._is_space_only_structure_op(ctx):
             space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
             return bool((not docked_any_id) and space.get("in_space") is True)
         if cls._is_docked_only_structure_op(ctx):
             return docked_struct_id == sid
         return True
+
+    @classmethod
+    def _passes_structure_control_location_precondition(
+        cls,
+        ui_state: Dict[str, Any],
+        st_state: Dict[str, Any],
+        st: Dict[str, Any],
+        sid: int,
+    ) -> bool:
+        """Verify dock vs FLEX space/system/ship preconditions for TakeControl/BoardStructure."""
+        s_tid = cls._coerce_positive_int(st.get("type_id"))
+        s_grp = cls._coerce_positive_int(st.get("group_id"))
+        is_flex = (s_tid in cls._FLEX_STRUCTURE_TYPES) or (s_grp in cls._FLEX_STRUCTURE_GROUPS)
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        docked_struct_id = cls._coerce_positive_int(sess.get("structureid"))
+        docked_station_id = cls._coerce_positive_int(sess.get("stationid"))
+        docked_any_id = docked_struct_id or docked_station_id
+        sess_ship = cls._coerce_positive_int(sess.get("shipid"))
+        if is_flex:
+            return bool(
+                (not docked_any_id)
+                and space.get("in_space") is True
+                and sess_ship is not None
+                and sess_ship < 1_000_000_000_000
+                and sess_ship != sid
+                and cls._is_structure_in_same_system(ui_state, st_state, st, sid)
+            )
+        if cls._is_structure_dockable_kind(st):
+            return docked_struct_id == sid
+        return False
 
     @classmethod
     def _is_space_only_structure_op(cls, ctx: Dict[str, Any]) -> bool:
@@ -11819,6 +11846,8 @@ class PlaytesterBugOracle:
         cls,
         ui_state: Optional[Dict[str, Any]],
         ctx: Dict[str, Any],
+        *,
+        sid: Optional[int] = None,
     ) -> bool:
         """Return True iff SetModuleOnline/OnlineModule targets a confirmed structure service slot (164..=171)."""
         meth_low = str(ctx.get("method") or "").strip().lower()
@@ -11830,15 +11859,22 @@ class PlaytesterBugOracle:
         elif act_type != "online_module":
             return False
         bf = ctx.get("bay_flag")
-        if isinstance(bf, int):
+        if (not meth_low) and isinstance(bf, int):
             return 164 <= bf <= 171
         args_tuple = ctx.get("args_tuple") or ()
+        arg_mod_id = None
+        if len(args_tuple) >= 2:
+            arg_mod_id = cls._coerce_positive_int(args_tuple[1])
+            if arg_mod_id is None:
+                arg_mod_id = cls._coerce_positive_int(args_tuple[0])
+        elif len(args_tuple) == 1:
+            arg_mod_id = cls._coerce_positive_int(args_tuple[0])
         mod_id = (
             cls._coerce_positive_int(ctx.get("module_id"))
             or cls._coerce_positive_int(ctx.get("item_id"))
-            or cls._coerce_positive_int(act.get("module_id"))
-            or cls._coerce_positive_int(act.get("item_id"))
-            or (cls._coerce_positive_int(args_tuple[1]) if len(args_tuple) >= 2 else (cls._coerce_positive_int(args_tuple[0]) if len(args_tuple) == 1 else None))
+            or (cls._coerce_positive_int(act.get("module_id")) if not meth_low else None)
+            or (cls._coerce_positive_int(act.get("item_id")) if not meth_low else None)
+            or arg_mod_id
         )
         if mod_id is None or not isinstance(ui_state, dict):
             return False
@@ -11851,20 +11887,28 @@ class PlaytesterBugOracle:
         rec = meta_map.get(str(mod_id)) if isinstance(meta_map.get(str(mod_id)), dict) else (meta_map.get(mod_id) if isinstance(meta_map.get(mod_id), dict) else None)
         if not isinstance(rec, dict):
             return False
+        raw_loc = rec.get("location_id") if rec.get("location_id") is not None else rec.get("locationID")
+        rec_loc = cls._coerce_positive_int(raw_loc)
+        if sid is not None and rec_loc is not None and rec_loc != sid:
+            return False
         raw_flag = rec.get("flag")
         if raw_flag is None:
             raw_flag = rec.get("flag_id")
         if raw_flag is None:
             raw_flag = rec.get("bay_flag")
         mod_flag = cls._coerce_nonneg_int(raw_flag)
-        if mod_flag is not None:
-            return 164 <= mod_flag <= 171
+        if mod_flag is None or not (164 <= mod_flag <= 171):
+            return False
         cat_id = cls._coerce_positive_int(rec.get("category_id"))
         if cat_id is not None and cat_id != 66:
             return False
         grp_id = cls._coerce_positive_int(rec.get("group_id"))
         tid = cls._coerce_positive_int(rec.get("type_id"))
-        return bool(grp_id in cls._STRUCTURE_SERVICE_MODULE_GROUPS or tid in cls._STRUCTURE_SERVICE_MODULE_TYPES)
+        if grp_id is not None and grp_id not in cls._STRUCTURE_SERVICE_MODULE_GROUPS and tid not in cls._STRUCTURE_SERVICE_MODULE_TYPES:
+            return False
+        if tid is not None and tid not in cls._STRUCTURE_SERVICE_MODULE_TYPES and grp_id not in cls._STRUCTURE_SERVICE_MODULE_GROUPS:
+            return False
+        return True
 
     @classmethod
     def _is_structure_op_context(
@@ -12971,16 +13015,23 @@ class PlaytesterBugOracle:
             return False, None
         sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
         args_tuple = ctx.get("args_tuple") or ()
-        arg0_sid = cls._coerce_positive_int(args_tuple[0]) if len(args_tuple) >= 2 else None
+        has_2arg_mod_int = len(args_tuple) >= 2 and cls._coerce_positive_int(args_tuple[1]) is not None
+        arg0_sid = cls._coerce_positive_int(args_tuple[0]) if has_2arg_mod_int else None
+        sess_ship = cls._coerce_positive_int(sess.get("shipid"))
         is_ctrl_svc_online = bool(
             is_struct_svc_mod_online
-            and cls._is_verified_structure_service_module_online(ui_state, ctx)
+            and cls._is_verified_structure_service_module_online(ui_state, ctx, sid=sid)
             and sid >= 1_000_000_000_000
             and (
-                cls._coerce_positive_int(sess.get("shipid")) == sid
-                or cls._coerce_positive_int(ctx.get("container_id")) == sid
-                or arg0_sid == sid
-                or cls._coerce_positive_int(sess.get("structureid")) == sid
+                (arg0_sid == sid)
+                or ((not has_2arg_mod_int) and sess_ship == sid)
+                or (
+                    (not meth_low)
+                    and (
+                        cls._coerce_positive_int(sess.get("structureid")) == sid
+                        or cls._coerce_positive_int((ctx.get("action") or {}).get("structure_id")) == sid
+                    )
+                )
             )
         )
         if is_struct_svc_mod_online and not is_ctrl_svc_online:
@@ -13183,6 +13234,8 @@ class PlaytesterBugOracle:
             meth_low in ("takecontrol", "boardstructure")
             or ((not meth_low) and act_type in ("take_control", "board_structure"))
         )
+        if is_control_ctx and not cls._passes_structure_control_location_precondition(ui_state, st_state, st, sid):
+            return False, None
 
         state_missing_or_unknown = (not st_low) and (st_id is None)
         if st_low == "destroyed" or st_id == 0:

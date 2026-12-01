@@ -9138,10 +9138,18 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             "space": {"in_space": True, "solar_system_id": 30004759},
             "structures_state": {"structures_by_id": {"1001000001012": {"structure_id": 1001000001012, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "DeployVulnerable", "state_id": 116, "quantum_core_installed": True}}},
         }
-        # BF-1539-T3D-03 / structure_control_ops.rs: DeployVulnerable (116) rejects TakeControl & CargoDropoff/DropOffItems, while remaining dockable for Dock
+        deploy_vuln_docked = {
+            **deploy_vuln_space,
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000001012, "shipid": 2002},
+            "space": {"in_space": False, "solar_system_id": 30004759},
+        }
+        # BF-1539-T3D-03 / BF-1539-T3D-R11-04 / structure_control_ops.rs: DeployVulnerable (116) rejects TakeControl only when docked in Astrahus (undocked emits NotDockedInStructure) and CargoDropoff/DropOffItems in space, while remaining dockable for Dock
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "structureControl", "method": "TakeControl", "args": "(1001000001012,)", "error": "UserError('StructureNotOperational', {})"}, "", ui_state=deploy_vuln_space)
+        )
         self._assert_verified(
             {"service": "structureControl", "method": "TakeControl", "args": "(1001000001012,)", "error": "UserError('StructureNotOperational', {})"},
-            deploy_vuln_space,
+            deploy_vuln_docked,
             expected_key="StructureNotOperational",
         )
         self.assertFalse(
@@ -9152,12 +9160,12 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             deploy_vuln_space,
             expected_key="StructureNotOperational",
         )
-        # Live wire power_state == 'NotOperational' exempts StructureNotOperational only when state is absent; explicit ShieldVulnerable+cored fails closed
+        # Live wire power_state == 'NotOperational' exempts StructureNotOperational only when docked & state is absent; explicit ShieldVulnerable+cored fails closed
         self._assert_verified(
             {"service": "structureControl", "method": "TakeControl", "args": "(1001000001020,)", "error": "UserError('StructureNotOperational', {})"},
             {
-                "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
-                "space": {"in_space": True},
+                "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000001020, "shipid": 2002},
+                "space": {"in_space": False},
                 "structures_state": {"structures_by_id": {"1001000001020": {"structure_id": 1001000001020, "type_id": 35832, "group_id": 1657, "power_state": "NotOperational", "quantum_core_installed": True}}},
             },
             expected_key="StructureNotOperational",
@@ -9167,8 +9175,8 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                 {"service": "structureControl", "method": "TakeControl", "args": "(1001000001020,)", "error": "UserError('StructureNotOperational', {})"},
                 "",
                 ui_state={
-                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
-                    "space": {"in_space": True},
+                    "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000001020, "shipid": 2002},
+                    "space": {"in_space": False},
                     "structures_state": {"structures_by_id": {"1001000001020": {"structure_id": 1001000001020, "type_id": 35832, "group_id": 1657, "state": "ShieldVulnerable", "state_id": 110, "power_state": "NotOperational", "quantum_core_installed": True}}},
                 },
             )
@@ -10362,14 +10370,21 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             expected_key="StructureServiceAccessDenied",
         )
 
-        # Preserve action flag=0 and int-keyed item_metadata_by_id
+        # Preserve action flag=0 on action-only context while concrete RPC ignores action flag hints; int-keyed item_metadata_by_id
         ctx_flag0 = self.oracle._extract_rpc_and_action_context(
-            {"service": "invbroker", "method": "MultiAdd", "args": "([70002], 2002)"},
+            {"service": "", "method": ""},
             "QuantumCoreRequired",
             "UserError('QuantumCoreRequired', {})",
             action={"flag": 0},
         )
         self.assertEqual(ctx_flag0.get("bay_flag"), 0)
+        ctx_rpc_no_act_flag = self.oracle._extract_rpc_and_action_context(
+            {"service": "invbroker", "method": "MultiAdd", "args": "([70002], 2002)"},
+            "QuantumCoreRequired",
+            "UserError('QuantumCoreRequired', {})",
+            action={"flag": 27},
+        )
+        self.assertIsNone(ctx_rpc_no_act_flag.get("bay_flag"))
         self._assert_verified(
             {"service": "structureDeployment", "method": "Anchor", "args": "(70031,)", "error": "UserError('DeploymentTooCloseToGate', {})"},
             ui_state={
@@ -10405,9 +10420,17 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
         for ctrl_act in ("take_control", "board_structure"):
             self._assert_verified(
                 {"service": "", "method": "", "error": "UserError('StructureNotOperational', {})"},
-                dict(space_state, structures_state=deploy_vuln_state["structures_state"]),
+                deploy_vuln_state,
                 action={"type": ctrl_act, "structure_id": 1001000005001},
                 expected_key="StructureNotOperational",
+            )
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "", "method": "", "error": "UserError('StructureNotOperational', {})"},
+                    "",
+                    ui_state=dict(space_state, structures_state=deploy_vuln_state["structures_state"]),
+                    action={"type": ctrl_act, "structure_id": 1001000005001},
+                )
             )
 
         # QuantumCoreRequired rejects pre-operational (Unanchored/Anchoring/AnchorVulnerable) fitting/repair/ActivateStructureService and NoCore/Onlining repair
@@ -10975,7 +10998,7 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
         )
         self._assert_verified(
             {"service": "invbroker", "method": "Add", "args": "(777001, 2002, 27)", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"},
-            docked_nocore,
+            {**docked_nocore, "inventory_state": {"item_metadata_by_id": {"777001": {"category_id": 7}}}},
             expected_key="QuantumCoreRequired",
         )
 
@@ -11767,6 +11790,112 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
             ),
         ):
             self._assert_verified(ship_cid_call, ship_cid_fx, expected_key=exp_k)
+
+        # BF-1539-T3D-R11-01: Concrete RPCs ignore action online/flag/container_id hints, and 1-arg SetModuleOnline never routes docked ship calls to structureid
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "kwargs": {}, "error": "UserError('QuantumCoreRequired', {})"},
+                "",
+                ui_state=mod_shield_uncored,
+                action={"online": True},
+            )
+        )
+        for bad_2arg_call, bad_2arg_act in (
+            ({"service": "invbroker", "method": "Add", "args": "(777001, 2002)", "error": "UserError('QuantumCoreRequired', {})"}, {"flag": 27}),
+            ({"service": "invbroker", "method": "Add", "args": "(777004, 2002)", "error": "UserError('QuantumCoreRequired', {})"}, {"flag": 164, "online": True}),
+            ({"service": "invbroker", "method": "Add", "args": "(777004, 2002)", "error": "UserError('StructureServiceUnavailable', {})"}, {"flag": 164, "online": True}),
+        ):
+            self.assertFalse(self.oracle.is_expected_user_error(bad_2arg_call, "", ui_state=mod_shield_uncored, action=bad_2arg_act))
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(1001000005001, 80003)", "error": "UserError('QuantumCoreRequired', {})"},
+                "",
+                ui_state={**mod_shield_uncored, "inventory_state": {"item_metadata_by_id": {"80003": {"type_id": 35921, "group_id": 1327, "category_id": 66, "flag": 27}}}},
+                action={"flag": 164},
+            )
+        )
+        docked_svc_mod_fx = {
+            **mod_shield_uncored,
+            "inventory_state": {"item_metadata_by_id": {"80002": {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag": 164, "location_id": shield_uncored_id}}},
+        }
+        for args_1arg in ("(80002,)", "(80002, 'online')"):
+            for err_k in ("QuantumCoreRequired", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "dogmaIM", "method": "SetModuleOnline", "args": args_1arg, "container_id": shield_uncored_id, "error": f"UserError('{err_k}', {{}})"},
+                        "",
+                        ui_state=docked_svc_mod_fx,
+                        action={"container_id": shield_uncored_id},
+                    )
+                )
+
+        # BF-1539-T3D-R11-02: SetModuleOnline requires confirmed flag 164..=171 and matching location_id when present
+        bad_svc_mod_meta = {
+            **mod_shield_uncored,
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "80004": {"type_id": 35894, "group_id": 1321, "category_id": 66},
+                    "80005": {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag_id": None},
+                    "80006": {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag": 164, "location_id": healthy_id},
+                }
+            },
+        }
+        for bad_mid in (80004, 80005, 80006):
+            for err_k in ("QuantumCoreRequired", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "dogmaIM", "method": "SetModuleOnline", "args": f"({shield_uncored_id}, {bad_mid})", "error": f"UserError('{err_k}', {{}})"},
+                        "",
+                        ui_state=bad_svc_mod_meta,
+                    )
+                )
+
+        # BF-1539-T3D-R11-03: Explicit ship fitting slots (11..=34, 92..=94, 125..=132) fail closed when item_metadata_by_id omits the item
+        for bad_slot in (27, 92, 125):
+            for err_k in ("QuantumCoreRequired", "CannotUseFittingInStructureWithoutDeed", "StructureNotOperational", "StructureServiceAccessDenied", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "invbroker", "method": "Add", "args": f"(777099, 2002, {bad_slot})", "error": f"UserError('{err_k}', {{}})"},
+                        "",
+                        ui_state=mod_state,
+                    )
+                )
+
+        # BF-1539-T3D-R11-04: TakeControl/BoardStructure enforce dock (non-FLEX) and undocked same-system active-ship (FLEX) preconditions
+        for non_docked_citadel in (in_space_selected_nocore, docked_jita):
+            for ctrl_m in ("TakeControl", "BoardStructure"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "structureControl", "method": ctrl_m, "args": f"({nocore_id},)", "error": "UserError('StructureNotOperational', {})"},
+                        "",
+                        ui_state=non_docked_citadel,
+                    )
+                )
+        flex_deploy_vuln_sid = 1001000001999
+        flex_st = {"structure_id": flex_deploy_vuln_sid, "type_id": 35841, "group_id": 2017, "solar_system_id": 30004759, "state": "DeployVulnerable", "state_id": 116}
+        flex_ctrl_ok_fx = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {"solar_system_id": 30004759, "structures_by_id": {str(flex_deploy_vuln_sid): flex_st}},
+        }
+        self._assert_verified(
+            {"service": "structureControl", "method": "TakeControl", "args": f"({flex_deploy_vuln_sid},)", "error": "UserError('StructureNotOperational', {})"},
+            flex_ctrl_ok_fx,
+            expected_key="StructureNotOperational",
+        )
+        for bad_flex_ctrl_fx in (
+            {**flex_ctrl_ok_fx, "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002}, "space": {"in_space": True, "solar_system_id": 30000142}},
+            {**flex_ctrl_ok_fx, "session": {"charid": 42, "solarsystemid": 30004759, "structureid": nocore_id, "shipid": 2002}, "space": {"in_space": False, "solar_system_id": 30004759}},
+            {**flex_ctrl_ok_fx, "session": {"charid": 42, "solarsystemid": 30004759}},
+            {**flex_ctrl_ok_fx, "session": {"charid": 42, "solarsystemid": 30004759, "shipid": flex_deploy_vuln_sid}},
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureControl", "method": "TakeControl", "args": f"({flex_deploy_vuln_sid},)", "error": "UserError('StructureNotOperational', {})"},
+                    "",
+                    ui_state=bad_flex_ctrl_fx,
+                )
+            )
 
 
 if __name__ == "__main__":

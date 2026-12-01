@@ -2860,11 +2860,13 @@ class TestSpeedupOptimizations(unittest.TestCase):
             playtester.PlaytesterBugOracle.is_expected_user_error(
                 not_op_msg,
                 ui_state={
-                    "session": {"charid": 90000001, "solarsystemid": 30000144, "shipid": 2002},
+                    "session": {"charid": 90000001, "solarsystemid": 30000144, "structureid": 1001897205354, "shipid": 2002},
                     "structures_state": {
                         "structures_by_id": {
                             "1001897205354": {
                                 "structure_id": 1001897205354,
+                                "type_id": 35832,
+                                "group_id": 1657,
                                 "state": "ShieldVulnerable",
                                 "quantum_core_installed": False,
                             }
