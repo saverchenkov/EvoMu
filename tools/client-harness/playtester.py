@@ -8089,7 +8089,7 @@ class PlaytesterBugOracle:
             elif (
                 meth_low in ("tryfit", "fit", "fitdrone", "stripfitting", "fitmodules")
                 or (meth_low == "add" and cls._is_ship_fitting_bay_flag(bay_flag))
-                or (meth_low == "multiadd" and bay_flag == 0)
+                or (meth_low == "multiadd" and bay_flag in (None, 0))
                 or (svc_low in ("fitting", "shipfitting") and meth_low == "")
             ):
                 structure_service = "fitting"
@@ -8103,7 +8103,7 @@ class PlaytesterBugOracle:
                 structure_service = "offices"
             elif meth_low in ("cmdjumpthroughstructurestargate", "cmdjumpthroughbridge", "cmdjumpbridge") or (svc_low == "structurejumpbridgemgr" and meth_low == ""):
                 structure_service = "jump_bridge"
-        if not structure_service and isinstance(act, dict):
+        if not structure_service and (not meth_low) and isinstance(act, dict):
             structure_service = cls._normalize_structure_service_token(
                 act.get("service") if act.get("service") is not None else act.get("structure_service")
             )
@@ -12110,9 +12110,12 @@ class PlaytesterBugOracle:
             )
             if ctrl_ship_sid is not None and ctrl_ship_sid < 1_000_000_000_000:
                 ctrl_ship_sid = None
+            cid_sid = cls._coerce_positive_int(ctx.get("container_id"))
+            if cid_sid is not None and cid_sid < 1_000_000_000_000:
+                cid_sid = None
             sid = (
                 cls._coerce_positive_int(ctx.get("target_id"))
-                or cls._coerce_positive_int(ctx.get("container_id"))
+                or cid_sid
                 or arg0_sid
                 or cls._coerce_positive_int(act.get("structure_id"))
                 or cls._coerce_positive_int(sess.get("structureid"))
@@ -12951,16 +12954,14 @@ class PlaytesterBugOracle:
                 return False, None
         if raw_ue_key == "cannotusefittinginstructurewithoutdeed":
             if not (
-                req_svc == "fitting"
-                or cls._is_verified_fitting_rpc(ui_state, ctx)
-                or ((not meth_low) and act_type == "fit_module")
+                cls._is_verified_fitting_rpc(ui_state, ctx)
+                or ((not meth_low) and (req_svc == "fitting" or act_type == "fit_module"))
             ):
                 return False, None
         elif raw_ue_key == "cannotrepairinstructurewithoutdeed":
             if not (
-                req_svc == "repair"
-                or meth_low in cls._QUANTUM_CORE_REPAIR_METHODS
-                or ((not meth_low) and act_type == "repair")
+                meth_low in cls._QUANTUM_CORE_REPAIR_METHODS
+                or ((not meth_low) and (req_svc == "repair" or act_type == "repair"))
             ):
                 return False, None
         sid, st, _ = cls._resolve_target_structure_record(ui_state, ctx)
@@ -13288,7 +13289,7 @@ class PlaytesterBugOracle:
             return False, None
         raw_ue_key = str(ctx.get("raw_ue_key") or "").strip().lower()
         req_svc = cls._normalize_structure_service_token(ctx.get("structure_service"))
-        if not req_svc and meth_low == "multiadd" and cls._is_verified_fitting_rpc(ui_state, ctx):
+        if meth_low == "multiadd" and cls._is_verified_fitting_rpc(ui_state, ctx):
             req_svc = "fitting"
         if (
             not req_svc

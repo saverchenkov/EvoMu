@@ -11714,6 +11714,60 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
         ):
             self.assertFalse(self.oracle.is_expected_user_error(bad_fit_acl_call, "", ui_state=per_char_acl_only_state))
 
+        # BF-1539-T3D-R10-01: Poisoned action['service']/['structure_service'] NEVER overrides concrete RPCs
+        for p_act in ({"service": "offices"}, {"structure_service": "docking"}, {"service": "reprocessing"}, {"service": "repair"}, {"service": "fitting"}):
+            for bad_concrete_call in (
+                {"service": "structureSettings", "method": "CharacterCheckService", "args": f"({shield_uncored_id},)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "structureSettings", "method": "CharacterCheckService", "args": f"({shield_uncored_id},)", "error": "UserError('StructureDockingDenied', {})"},
+                {"service": "structureSettings", "method": "CharacterCheckService", "args": f"({shield_uncored_id}, 9999)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002)", "error": "UserError('CannotRepairInStructureWithoutDeed', {})"},
+                {"service": "structureServices", "method": "ActivateStructureService", "args": f"({shield_uncored_id}, 9999)", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"},
+                {"service": "structureServices", "method": "ActivateStructureService", "args": f"({shield_uncored_id}, 9999)", "error": "UserError('CannotRepairInStructureWithoutDeed', {})"},
+            ):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(bad_concrete_call, "", ui_state=mod_shield_uncored, action=p_act)
+                )
+            for bad_multiadd_acl in (
+                {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            ):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(bad_multiadd_acl, "", ui_state=per_char_acl_only_state, action=p_act)
+                )
+
+        # BF-1539-T3D-R10-02: Ship-bound container_id == 2002 resolves docked session structureid across QuantumCoreRequired, StructureNotOperational, and StructureServiceAccessDenied
+        for ship_cid_call, ship_cid_fx, exp_k in (
+            ({"service": "invbroker", "method": "Add", "args": "(777001, 2002, 0)", "container_id": 2002, "error": "UserError('QuantumCoreRequired', {})"}, mod_state, "QuantumCoreRequired"),
+            ({"service": "invbroker", "method": "Add", "args": "(777001, 2002, 27)", "container_id": 2002, "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"}, mod_state, "QuantumCoreRequired"),
+            ({"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002)", "container_id": 2002, "error": "UserError('QuantumCoreRequired', {})"}, mod_state, "QuantumCoreRequired"),
+            ({"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002, 0)", "container_id": 2002, "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"}, mod_state, "QuantumCoreRequired"),
+            (
+                {"service": "invbroker", "method": "Add", "args": "(777001, 2002, 27)", "container_id": 2002, "error": "UserError('StructureNotOperational', {})"},
+                {**mod_state, "session": {"charid": 42, "solarsystemid": 30004759, "structureid": unanchored_id, "shipid": 2002}},
+                "StructureNotOperational",
+            ),
+            (
+                {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002, 0)", "container_id": 2002, "error": "UserError('StructureServiceAccessDenied', {})"},
+                {
+                    **mod_state,
+                    "session": {"charid": 42, "solarsystemid": 30004759, "structureid": acl_online_id, "shipid": 2002},
+                    "structures_state": {
+                        **mod_state["structures_state"],
+                        "current_structure_id": acl_online_id,
+                        "structures_by_id": {
+                            **structures,
+                            str(acl_online_id): {
+                                **structures[str(acl_online_id)],
+                                "denied_services": ["fitting"],
+                            },
+                        },
+                    },
+                },
+                "StructureServiceAccessDenied",
+            ),
+        ):
+            self._assert_verified(ship_cid_call, ship_cid_fx, expected_key=exp_k)
+
 
 if __name__ == "__main__":
     unittest.main()
