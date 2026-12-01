@@ -263,22 +263,37 @@ impl ServerContext {
             self.prune_notification_bound_ids_locked(&notif_slot, &map);
         }
         self.purge_transition_grace_for_session(session_id);
+        crate::services::inventory_bound::prune_simulated_ship_stubs_for_session(self, session_id);
     }
 
     /// Releases all bound objects and Quasar notice subscriptions associated with `user_id`
     /// (called on ban, suspension, kick, or session displacement).
     pub fn release_user_bindings(&self, user_id: u64) {
         let notif_slot = self.notification_bound_ids_slot();
+        let mut removed_sim_stubs = Vec::new();
         {
             let mut map = self
                 .bound_objects
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            map.retain(|_, v| v.user_id != user_id);
+            map.retain(|_, v| {
+                let keep = v.user_id != user_id;
+                if !keep
+                    && v.service == "invbroker"
+                    && crate::services::inventory_bound::is_simulated_ship_stub_id(v.object_id)
+                {
+                    removed_sim_stubs.push((v.session_id, v.object_id));
+                }
+                keep
+            });
             self.prune_notification_bound_ids_locked(&notif_slot, &map);
         }
         self.purge_transition_grace_for_user(user_id);
         self.quasar_gateway.unsubscribe_user(user_id);
+        crate::services::inventory_bound::prune_simulated_ship_stubs_for_entries(
+            self,
+            &removed_sim_stubs,
+        );
     }
 
     /// Unified character logoff/disconnect teardown shared across socket disconnects,
@@ -1075,11 +1090,65 @@ impl ServerContext {
             active_dock_id,
             reason,
         );
+        let invalidated_sim_stubs: Vec<(u64, i64)> = removed
+            .iter()
+            .filter(|entry| {
+                entry.service == "invbroker"
+                    && crate::services::inventory_bound::is_simulated_ship_stub_id(entry.object_id)
+            })
+            .map(|entry| (entry.session_id, entry.object_id))
+            .collect();
+        if !invalidated_sim_stubs.is_empty() {
+            crate::services::inventory_bound::prune_simulated_ship_stubs_for_entries(
+                self,
+                &invalidated_sim_stubs,
+            );
+        }
         if reason != "logout" {
-            self.record_transition_grace_bindings(&removed, Some(system_id), active_dock_id);
+            let grace_entries: Vec<BoundObjectEntry> = removed
+                .iter()
+                .filter(|entry| {
+                    !(entry.service == "invbroker"
+                        && crate::services::inventory_bound::is_simulated_ship_stub_id(
+                            entry.object_id,
+                        ))
+                })
+                .cloned()
+                .collect();
+            self.record_transition_grace_bindings(&grace_entries, Some(system_id), active_dock_id);
         }
         for entry in &removed {
             self.emit_macho_object_disconnect(entry);
+        }
+    }
+
+    /// Removes active `invbroker` bound entries matching `(session_id, object_id)` pairs
+    /// (e.g., when a per-session simulated fitting stub bucket evicts an oldest entry, `GH #1631`).
+    pub(crate) fn release_invbroker_bindings_by_session_and_object(&self, targets: &[(u64, i64)]) {
+        if targets.is_empty() {
+            return;
+        }
+        let notif_slot = self.notification_bound_ids_slot();
+        let mut removed_ids = Vec::new();
+        {
+            let mut map = self
+                .bound_objects
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            map.retain(|&bid, entry| {
+                let drop_entry = entry.service == "invbroker"
+                    && targets.contains(&(entry.session_id, entry.object_id));
+                if drop_entry {
+                    removed_ids.push((entry.session_id, bid));
+                }
+                !drop_entry
+            });
+            if !removed_ids.is_empty() {
+                self.prune_notification_bound_ids_locked(&notif_slot, &map);
+            }
+        }
+        for (session_id, bound_id) in removed_ids {
+            self.purge_transition_grace_entry(session_id, bound_id);
         }
     }
 

@@ -322,17 +322,58 @@ pub(super) fn should_invalidate_bound_object(
             )
         });
     let _ = dock_is_structure;
+    let is_space_jump = matches!(
+        reason,
+        "stargate_jump"
+            | "wormhole_jump"
+            | "jump_drive"
+            | "cyno_jump"
+            | "filamentJump"
+            | "filament_jump"
+            | "abyssal_entry"
+            | "abyssal_exit"
+            | "void_entry"
+            | "void_exit"
+            | "pvp_arena_entry"
+            | "pvp_arena_exit"
+            | "jump_bridge"
+            | "shipcaster"
+            | "tourney_teleport"
+    );
     let inv_in_ctx = inv_in_ctx
         || (entry.service == "invbroker"
-            && crate::services::inventory_bound::resolve_missing_ship_stub_type_id(
-                ctx,
-                char_id,
-                oid,
-                true,
-                active_dock_id.is_some(),
-                ship_id,
-            )
-            .is_some());
+            && if crate::services::inventory_bound::is_simulated_ship_stub_id(oid) {
+                let sim_stub_location = active_dock_id.unwrap_or_else(|| i64::from(system_id));
+                !is_space_jump
+                    && !matches!(
+                        reason,
+                        "logout"
+                            | "clone_jump"
+                            | "podding"
+                            | "self_destruct_clone"
+                            | "ship_loss"
+                            | "clone_swap"
+                    )
+                    && crate::services::inventory_bound::resolve_simulated_ship_stub_type_id_for_session_location(
+                        ctx,
+                        entry.session_id,
+                        char_id,
+                        oid,
+                        active_dock_id.is_some(),
+                        sim_stub_location,
+                    )
+                    .is_some()
+            } else {
+                crate::services::inventory_bound::resolve_missing_ship_stub_type_id(
+                    ctx,
+                    char_id,
+                    oid,
+                    true,
+                    active_dock_id.is_some(),
+                    ship_id,
+                )
+                .is_some()
+            });
 
     if reason == "corp_change" {
         return match entry.service.as_str() {
@@ -380,24 +421,6 @@ pub(super) fn should_invalidate_bound_object(
             reason,
             "dock" | "podding" | "clone_jump" | "turbo_dock" | "self_destruct_clone"
         );
-    let is_space_jump = matches!(
-        reason,
-        "stargate_jump"
-            | "wormhole_jump"
-            | "jump_drive"
-            | "cyno_jump"
-            | "filamentJump"
-            | "filament_jump"
-            | "abyssal_entry"
-            | "abyssal_exit"
-            | "void_entry"
-            | "void_exit"
-            | "pvp_arena_entry"
-            | "pvp_arena_exit"
-            | "jump_bridge"
-            | "shipcaster"
-            | "tourney_teleport"
-    );
 
     match entry.service.as_str() {
         "beyonce" | "scanMgr" | "entity" => is_docked || is_space_jump || oid != i64::from(system_id),

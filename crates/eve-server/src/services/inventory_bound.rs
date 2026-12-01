@@ -26,7 +26,7 @@ use eve_sde::classification::{
     cat_ids, is_player_corporation, is_solar_system_id, is_solar_system_id_range, is_station_id,
     is_structure_id,
 };
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -51,7 +51,8 @@ const SIMULATED_SHIP_STUBS_SLOT_KEY: &str = "invbroker_simulated_ship_stubs";
 /// dynamic ships (`200_000_000..1_000_000_000_000`), and Upwell structures (`>= 1_000_000_000_000`).
 const SIMULATED_STUB_ID_MIN: i64 = 85_000_000;
 const SIMULATED_STUB_ID_SPAN: u64 = 5_000_000;
-const MAX_SIMULATED_STUB_ENTRIES: usize = 4_096;
+const MAX_SIMULATED_STUBS_PER_SESSION: usize = 128;
+const MAX_SIMULATED_STUB_SESSIONS: usize = 4_096;
 
 pub(crate) fn is_locked_space_container_item(it: &eve_db::InventoryItemRecord) -> bool {
     it.flag == InventoryFlag::Locked && is_solar_system_id_range(it.location_id)
@@ -73,6 +74,41 @@ fn fake_item_not_found_err(message: impl Into<String>) -> BridgeRpcError {
         "FakeItemNotFound",
         message,
         eve_proto::ClientError::Internal("FakeItemNotFound".to_owned()),
+    )
+}
+
+/// Returns `true` when `method` is a strictly read-only inspection RPC allowed on a bound
+/// simulated fitting inventory stub (`GH #1631`).
+pub(crate) fn is_read_only_simulated_stub_method(method: &str) -> bool {
+    matches!(
+        method,
+        "GetSelfInvItem"
+            | "List"
+            | "ListByFlags"
+            | "GetAvailableTurretSlots"
+            | "GetCapacity"
+            | "GetItem"
+            | "ListIncludingContainers"
+            | "GetContainerContents"
+            | "GetAssetWorth"
+            | "GetPriceForItems"
+            | "ListStations"
+            | "ListStationItems"
+            | "GetInventoryFromId"
+            | "GetInventory"
+            | "HasExistingPasswordSet"
+            | "RetrievePassword"
+            | "ALSCConfigGet"
+    )
+}
+
+/// Typed rejection returned when a mutating or un-allowlisted RPC targets a read-only
+/// simulated fitting inventory stub (`GH #1631`).
+pub(crate) fn simulated_stub_read_only_err(stub_id: i64, method: &str) -> BridgeRpcError {
+    BridgeRpcError::with_client_error(
+        "ReadOnlyInventory",
+        format!("Simulated inventory {stub_id} is read-only ({method} is not permitted)"),
+        eve_proto::ClientError::user(eve_proto::UserErrorKey::AccessDenied),
     )
 }
 
@@ -940,11 +976,58 @@ struct SimulatedShipStubEntry {
     canonical_key: String,
 }
 
-/// Bounded repository-scoped registry of synthetic simulated inventory stubs (`GH #1631`).
+#[derive(Default)]
+struct SimulatedShipStubState {
+    sessions: HashMap<u64, VecDeque<SimulatedShipStubEntry>>,
+    active_ids: HashSet<i64>,
+    last_touch_seq: HashMap<u64, u64>,
+    touch_counter: u64,
+}
+
+impl SimulatedShipStubState {
+    fn touch_session(&mut self, session_id: u64) {
+        self.touch_counter = self.touch_counter.saturating_add(1);
+        let seq = self.touch_counter;
+        self.last_touch_seq.insert(session_id, seq);
+    }
+
+    fn remove_session_bucket(&mut self, session_id: u64) -> Vec<(u64, i64)> {
+        self.last_touch_seq.remove(&session_id);
+        let Some(bucket) = self.sessions.remove(&session_id) else {
+            return Vec::new();
+        };
+        let mut removed = Vec::with_capacity(bucket.len());
+        for entry in bucket {
+            self.active_ids.remove(&entry.stub_id);
+            removed.push((session_id, entry.stub_id));
+        }
+        removed
+    }
+
+    fn remove_entries(&mut self, targets: &[(u64, i64)]) {
+        for &(session_id, stub_id) in targets {
+            let mut drop_empty = false;
+            if let Some(bucket) = self.sessions.get_mut(&session_id) {
+                let before = bucket.len();
+                bucket.retain(|e| e.stub_id != stub_id);
+                if bucket.len() != before {
+                    self.active_ids.remove(&stub_id);
+                }
+                drop_empty = bucket.is_empty();
+            }
+            if drop_empty {
+                self.sessions.remove(&session_id);
+                self.last_touch_seq.remove(&session_id);
+            }
+        }
+    }
+}
+
+/// Bounded per-session registry of synthetic simulated inventory stubs (`GH #1631`).
 #[derive(Default)]
 struct SimulatedShipStubRegistry {
     next_offset: AtomicU64,
-    entries: RwLock<VecDeque<SimulatedShipStubEntry>>,
+    state: RwLock<SimulatedShipStubState>,
 }
 
 fn simulated_ship_stub_registry(ctx: &ServerContext) -> Arc<SimulatedShipStubRegistry> {
@@ -954,7 +1037,9 @@ fn simulated_ship_stub_registry(ctx: &ServerContext) -> Arc<SimulatedShipStubReg
     )
 }
 
-fn is_simulated_stub_id(item_id: i64) -> bool {
+/// Returns `true` when `item_id` falls within the synthetic simulated ship/structure stub range
+/// `[85_000_000, 90_000_000)` (`GH #1631`).
+pub(crate) fn is_simulated_ship_stub_id(item_id: i64) -> bool {
     const SIMULATED_STUB_ID_MAX_EXCLUSIVE: i64 =
         SIMULATED_STUB_ID_MIN + (SIMULATED_STUB_ID_SPAN as i64);
     (SIMULATED_STUB_ID_MIN..SIMULATED_STUB_ID_MAX_EXCLUSIVE).contains(&item_id)
@@ -978,6 +1063,11 @@ fn is_session_at_invbroker_location(session: &SessionState, location_id: i64) ->
     docked == Some(location_id) || in_bound_system
 }
 
+fn is_stub_id_free_in_world_snap(snap: &eve_db::WorldStateSnapshot, item_id: i64) -> bool {
+    !snapshot_contains_entity_id(snap, item_id)
+        && snap.items.ids_in_location(item_id).next().is_none()
+}
+
 fn is_stub_candidate_free_in_snap(ctx: &ServerContext, cand: i64) -> bool {
     let in_sde = ctx.sde.stations.contains_key(&cand)
         || u32::try_from(cand)
@@ -986,10 +1076,8 @@ fn is_stub_candidate_free_in_snap(ctx: &ServerContext, cand: i64) -> bool {
     if in_sde {
         return false;
     }
-    ctx.db.with_snapshot(|snap| {
-        !snapshot_contains_entity_id(snap, cand)
-            && snap.items.ids_in_location(cand).next().is_none()
-    })
+    ctx.db
+        .with_snapshot(|snap| is_stub_id_free_in_world_snap(snap, cand))
 }
 
 fn register_or_reuse_simulated_ship_stub(
@@ -1003,18 +1091,19 @@ fn register_or_reuse_simulated_ship_stub(
     let is_docked = session.station_id.or(session.structure_id).is_some();
     let reg = simulated_ship_stub_registry(ctx);
     let existing_opt = {
-        let guard = reg.entries.read().unwrap_or_else(|e| e.into_inner());
-        guard
-            .iter()
-            .rev()
-            .find(|e| {
-                e.session_id == session.session_id
-                    && e.char_id == char_id
-                    && e.bound_location_id == bound_location_id
-                    && e.is_docked == is_docked
-                    && e.canonical_key == canonical_key
-            })
-            .map(|e| e.stub_id)
+        let guard = reg.state.read().unwrap_or_else(|e| e.into_inner());
+        guard.sessions.get(&session.session_id).and_then(|bucket| {
+            bucket
+                .iter()
+                .rev()
+                .find(|e| {
+                    e.char_id == char_id
+                        && e.bound_location_id == bound_location_id
+                        && e.is_docked == is_docked
+                        && e.canonical_key == canonical_key
+                })
+                .map(|e| e.stub_id)
+        })
     };
     let mut collided_id: Option<i64> = None;
     if let Some(existing_id) = existing_opt {
@@ -1030,16 +1119,21 @@ fn register_or_reuse_simulated_ship_stub(
         if !is_stub_candidate_free_in_snap(ctx, cand) {
             continue;
         }
-        let mut guard = reg.entries.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.iter().rev().find(|e| {
-            e.session_id == session.session_id
-                && e.char_id == char_id
-                && e.bound_location_id == bound_location_id
-                && e.is_docked == is_docked
-                && e.canonical_key == canonical_key
-        }) {
-            if Some(existing.stub_id) != collided_id {
-                let existing_id = existing.stub_id;
+        let mut guard = reg.state.write().unwrap_or_else(|e| e.into_inner());
+        let race_existing_opt = guard.sessions.get(&session.session_id).and_then(|bucket| {
+            bucket
+                .iter()
+                .rev()
+                .find(|e| {
+                    e.char_id == char_id
+                        && e.bound_location_id == bound_location_id
+                        && e.is_docked == is_docked
+                        && e.canonical_key == canonical_key
+                })
+                .map(|e| e.stub_id)
+        });
+        if let Some(existing_id) = race_existing_opt {
+            if Some(existing_id) != collided_id {
                 drop(guard);
                 if is_stub_candidate_free_in_snap(ctx, existing_id) {
                     return Ok(existing_id);
@@ -1048,30 +1142,103 @@ fn register_or_reuse_simulated_ship_stub(
                 continue;
             }
         }
-        if guard.iter().any(|e| e.stub_id == cand) {
+        if guard.active_ids.contains(&cand) {
             continue;
         }
+        let mut evicted_bindings: Vec<(u64, i64)> = Vec::new();
         if let Some(bad_id) = collided_id {
-            guard.retain(|e| e.stub_id != bad_id);
+            guard.remove_entries(&[(session.session_id, bad_id)]);
+            evicted_bindings.push((session.session_id, bad_id));
         }
-        while guard.len() >= MAX_SIMULATED_STUB_ENTRIES {
-            guard.pop_front();
+        if !guard.sessions.contains_key(&session.session_id)
+            && guard.sessions.len() >= MAX_SIMULATED_STUB_SESSIONS
+        {
+            if let Some(oldest_sid) = guard
+                .sessions
+                .keys()
+                .copied()
+                .filter(|&sid| sid != session.session_id)
+                .min_by_key(|sid| guard.last_touch_seq.get(sid).copied().unwrap_or(0))
+            {
+                evicted_bindings.extend(guard.remove_session_bucket(oldest_sid));
+            }
         }
-        guard.push_back(SimulatedShipStubEntry {
-            stub_id: cand,
-            session_id: session.session_id,
-            char_id,
-            bound_location_id,
-            is_docked,
-            type_id,
-            canonical_key: canonical_key.to_owned(),
-        });
+        guard.touch_session(session.session_id);
+        let mut bucket_evicted = Vec::new();
+        {
+            let bucket = guard.sessions.entry(session.session_id).or_default();
+            while bucket.len() >= MAX_SIMULATED_STUBS_PER_SESSION {
+                if let Some(evicted) = bucket.pop_front() {
+                    bucket_evicted.push(evicted.stub_id);
+                }
+            }
+            bucket.push_back(SimulatedShipStubEntry {
+                stub_id: cand,
+                session_id: session.session_id,
+                char_id,
+                bound_location_id,
+                is_docked,
+                type_id,
+                canonical_key: canonical_key.to_owned(),
+            });
+        }
+        for old_id in bucket_evicted {
+            guard.active_ids.remove(&old_id);
+            evicted_bindings.push((session.session_id, old_id));
+        }
+        guard.active_ids.insert(cand);
+        // Drop registry lock before purging evicted bindings from `ctx.bound_objects`.
+        drop(guard);
+        if !evicted_bindings.is_empty() {
+            ctx.release_invbroker_bindings_by_session_and_object(&evicted_bindings);
+        }
         return Ok(cand);
     }
 
     Err(fake_item_not_found_err(format!(
         "No synthetic stub inventory slot available for `{canonical_key}`"
     )))
+}
+
+/// Removes all simulated fitting inventory stubs owned by `session_id` (called on disconnect /
+/// session teardown, `GH #1631`).
+pub(crate) fn prune_simulated_ship_stubs_for_session(ctx: &ServerContext, session_id: u64) {
+    let reg = simulated_ship_stub_registry(ctx);
+    let mut guard = reg.state.write().unwrap_or_else(|e| e.into_inner());
+    let _ = guard.remove_session_bucket(session_id);
+}
+
+/// Removes specific `(session_id, stub_id)` simulated fitting inventory stubs (called after
+/// session transition invalidation or user binding teardown, `GH #1631`).
+pub(crate) fn prune_simulated_ship_stubs_for_entries(
+    ctx: &ServerContext,
+    entries: &[(u64, i64)],
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let reg = simulated_ship_stub_registry(ctx);
+    let mut guard = reg.state.write().unwrap_or_else(|e| e.into_inner());
+    guard.remove_entries(entries);
+}
+
+/// Resolves a simulated stub hull `type_id` pinned to `(session_id, char_id, is_docked, bound_location_id)`
+/// for transition-invalidation checks (`GH #1631`).
+pub(crate) fn resolve_simulated_ship_stub_type_id_for_session_location(
+    ctx: &ServerContext,
+    session_id: u64,
+    char_id: i64,
+    item_id: i64,
+    is_docked: bool,
+    bound_location_id: i64,
+) -> Option<u32> {
+    lookup_simulated_ship_stub_type_id(
+        ctx,
+        char_id,
+        item_id,
+        is_docked,
+        Some((session_id, bound_location_id)),
+    )
 }
 
 /// Handles V24 ghost-fitting compound ship/structure inventory requests (`GH #1631`)
@@ -1140,28 +1307,35 @@ fn lookup_simulated_ship_stub_type_id(
     is_docked: bool,
     session_loc_filter: Option<(u64, i64)>,
 ) -> Option<u32> {
-    if !is_simulated_stub_id(item_id) {
+    if !is_simulated_ship_stub_id(item_id) {
         return None;
     }
     let stub_type_opt = {
         let reg = simulated_ship_stub_registry(ctx);
-        let guard = reg.entries.read().unwrap_or_else(|e| e.into_inner());
-        guard
-            .iter()
-            .rev()
-            .find(|e| {
-                e.stub_id == item_id
-                    && e.char_id == char_id
-                    && e.is_docked == is_docked
-                    && session_loc_filter
-                        .is_none_or(|(sid, loc)| e.session_id == sid && e.bound_location_id == loc)
-            })
-            .map(|e| e.type_id)
+        let guard = reg.state.read().unwrap_or_else(|e| e.into_inner());
+        let matches_entry = |e: &SimulatedShipStubEntry| {
+            e.stub_id == item_id && e.char_id == char_id && e.is_docked == is_docked
+        };
+        match session_loc_filter {
+            Some((sid, loc)) => guard.sessions.get(&sid).and_then(|bucket| {
+                bucket
+                    .iter()
+                    .rev()
+                    .find(|e| matches_entry(e) && e.bound_location_id == loc)
+                    .map(|e| e.type_id)
+            }),
+            None => guard
+                .sessions
+                .values()
+                .flat_map(|bucket| bucket.iter().rev())
+                .find(|e| matches_entry(e))
+                .map(|e| e.type_id),
+        }
     };
-    // Snapshot guard runs only after dropping `reg.entries` to avoid nested lock orders.
+    // Snapshot guard runs only after dropping `reg.state` to avoid nested lock orders.
     stub_type_opt.filter(|_| {
         ctx.db
-            .with_snapshot(|snap| !snapshot_contains_entity_id(snap, item_id))
+            .with_snapshot(|snap| is_stub_id_free_in_world_snap(snap, item_id))
     })
 }
 
@@ -2598,7 +2772,7 @@ pub(crate) fn resolve_inv_target_location(
                     snap.structures.contains_key(&bid_val),
                 )
             });
-            if bound_is_item {
+            if bound_is_item || is_simulated_ship_stub_id(bid_val) {
                 Some(bid_val)
             } else if bound_is_struct {
                 if a1_opt == Some(bid_val)
