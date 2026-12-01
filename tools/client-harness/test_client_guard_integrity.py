@@ -12141,7 +12141,7 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             )
         )
 
-        # Courier mission completion via agentMgr.DoAction(6, agentID, missionID)
+        # Courier mission completion via agentMgr.DoAction(6, agentID, missionID) requires agent co-location
         m_err = {
             "service": "agentMgr",
             "method": "DoAction",
@@ -12149,23 +12149,76 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             "error": "UserError('CustomInfo', {'info': 'CourierNotAtDestinationStation: destination station 60008494'})",
         }
         m_fx = {
-            "session": {"charid": 42, "stationid": 60003760},
+            "session": {"charid": 42, "solarsystemid2": 30000142, "stationid": 60003760},
             "agents_state": {
+                "agents_by_id": {
+                    "3020034": {"agent_id": 3020034, "solar_system_id": 30000142, "station_id": 60003760}
+                },
                 "missions_by_id": {
                     "7701": {"mission_id": 7701, "agent_id": 3020034, "is_courier": True, "dest_station_id": 60008494}
-                }
+                },
             },
         }
         self._assert_verified(m_err, m_fx, expected_key="CourierNotAtDestinationStation")
-        m_at_dest = {"session": {"charid": 42, "stationid": 60008494}, "agents_state": m_fx["agents_state"]}
+        m_at_dest = {"session": {"charid": 42, "solarsystemid2": 30000142, "stationid": 60008494}, "agents_state": m_fx["agents_state"]}
         self.assertFalse(self.oracle.is_expected_user_error(m_err, "", ui_state=m_at_dest))
+        # Missing agents_by_id, undocked, unrelated third station, or different system must FAIL CLOSED (Rust emits AgentNotCoLocated)
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                m_err,
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid2": 30000142, "stationid": 60003760}, "agents_state": {"missions_by_id": m_fx["agents_state"]["missions_by_id"]}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                m_err,
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30000142}, "agents_state": m_fx["agents_state"]},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                m_err,
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid2": 30000142, "stationid": 60004000}, "agents_state": m_fx["agents_state"]},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                m_err,
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid2": 30000144, "stationid": 60003760}, "agents_state": m_fx["agents_state"]},
+            )
+        )
+        # In-space courier agent within 2500 m center distance passes; > 2500 m fails closed
+        m_space_near = {
+            "session": {"charid": 42, "solarsystemid": 30000142},
+            "agents_state": {
+                "agents_by_id": {"3020034": {"agent_id": 3020034, "solar_system_id": 30000142, "station_id": None}},
+                "missions_by_id": m_fx["agents_state"]["missions_by_id"],
+            },
+            "space": {"in_space": True, "ego": {"radius_m": 100.0}, "nearby_balls": [{"item_id": 3020034, "distance_m": 1500.0, "radius_m": 50.0}]},
+        }
+        self._assert_verified(m_err, m_space_near, expected_key="CourierNotAtDestinationStation")
+        m_space_far = {
+            **m_space_near,
+            "space": {"in_space": True, "ego": {"radius_m": 100.0}, "nearby_balls": [{"item_id": 3020034, "distance_m": 3000.0, "radius_m": 50.0}]},
+        }
+        self.assertFalse(self.oracle.is_expected_user_error(m_err, "", ui_state=m_space_far))
         # Non-DoAction(6) and omitted is_courier fail closed
         self.assertFalse(self.oracle.is_expected_user_error({**m_err, "args": "(2, 3020034, 7701)"}, "", ui_state=m_fx))
         self.assertFalse(
             self.oracle.is_expected_user_error(
                 m_err,
                 "",
-                ui_state={"session": {"charid": 42, "stationid": 60003760}, "agents_state": {"missions_by_id": {"7701": {"mission_id": 7701, "agent_id": 3020034, "dest_station_id": 60008494}}}},
+                ui_state={
+                    "session": m_fx["session"],
+                    "agents_state": {
+                        "agents_by_id": m_fx["agents_state"]["agents_by_id"],
+                        "missions_by_id": {"7701": {"mission_id": 7701, "agent_id": 3020034, "dest_station_id": 60008494}},
+                    },
+                },
             )
         )
 
@@ -12235,6 +12288,35 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
                 "",
                 ui_state={"inventory_state": {"item_metadata_by_id": {"91002": {"type_id": 587, "location_id": 60003760}}}},
             )
+        )
+        # Courier contracts (type 3 / 'Courier') check CannotContractNonEmptyContainer BEFORE ItemCannotBeContracted
+        courier_non_empty_wrap_err = {
+            "service": "contractProxy",
+            "method": "CreateContract",
+            "args": "(3, 0, 0, 1440, 1, 60003760, 60008494, 1000.0, 0.0, 0.0, 't', 'd', [91000], [], [], False)",
+            "error": "UserError('ItemCannotBeContracted', {})",
+        }
+        self.assertFalse(self.oracle.is_expected_user_error(courier_non_empty_wrap_err, "", ui_state=wrap_fx))
+        courier_container_with_cargo_fx = {
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "91005": {"type_id": 23, "group_id": 12, "location_id": 60003760},
+                    "91001": {"type_id": 34, "location_id": 91005, "custom_name": "courier_cargo:42:7701"},
+                }
+            }
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {**courier_non_empty_wrap_err, "args": "({'contractType': 'Courier', 'itemList': [91005]},)"},
+                "",
+                ui_state=courier_container_with_cargo_fx,
+            )
+        )
+        # ItemExchange inside container CAN reach ItemCannotBeContracted, and empty courier item on Courier still verifies
+        self._assert_verified(
+            {**err_courier, "args": "(3, 0, 0, 1440, 1, 60003760, 60008494, 1000.0, 0.0, 0.0, 't', 'd', [(91001, 1)], [], [], False)"},
+            courier_fx,
+            expected_key="ItemCannotBeContracted",
         )
 
     def test_industry_slots_full_bucket_and_skill_consistency(self):
@@ -12636,6 +12718,33 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
                 ui_state=player_fx,
             )
         )
+        # Pre-character slash.SlashCmd('/') requires userid (require_auth); publicQaToolsServer requires charid
+        self._assert_verified(
+            {"service": "slash", "method": "SlashCmd", "args": "('/',)", "error": "UserError('SlashError', {'reason': 'Commands: []'})"},
+            {"session": {"userid": 1001, "role": 0x6000000000000000}},
+            expected_key="SlashCommandList",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "slash", "method": "SlashCmd", "args": "('/',)", "error": "UserError('SlashError', {'reason': 'Commands: []'})"},
+                "",
+                ui_state={"session": {"role": 0x6000000000000000}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "slash", "method": "SlashCmd", "args": "('/',)", "error": "UserError('SlashError', {'reason': 'Commands: []'})"},
+                "",
+                ui_state={"session": {"userid": None, "charid": 42, "role": 0x6000000000000000}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "publicQaToolsServer", "method": "SlashCmd", "args": "('/',)", "error": "UserError('SlashError', {'reason': \"Commands: ['heal']\"})"},
+                "",
+                ui_state={"session": {"userid": 1001, "role": 0x6162004000000000}},
+            )
+        )
         self._assert_verified(
             {"service": "slash", "method": "SlashCmd", "args": "('/',)", "error": "UserError('SlashError', {'reason': \"Commands: ['heal']\"})"},
             gm_fx,
@@ -12784,12 +12893,32 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
                 ),
                 f"Expected fail-closed for bare no-whitespace {bare_cmd}",
             )
-        # BF-03 positive check: u32 overflow in 2-arg /spawn second token is always InvalidSlashArgument even for valid target char IDs
+        # BF-03 positive check: u32 overflow in 2-arg /spawn second token and i32 overflow in 2-arg /giveitem
         self._assert_verified(
             {"service": "slash", "method": "SlashCmd", "args": "('/spawn 42 4294967296',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: Usage'})"},
             gm_fx,
             expected_key="InvalidSlashArgument",
         )
+        self._assert_verified(
+            {"service": "slash", "method": "SlashCmd", "args": "('/giveitem 42 3000000000',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: Quantity for /giveitem must be positive'})"},
+            gm_fx,
+            expected_key="InvalidSlashArgument",
+        )
+        # BF-01: uppercase/mixed-case invocations of case-sensitive commands emit UnknownSlashCommand, NEVER InvalidSlashArgument
+        for bad_case_cmd in (
+            "/GIVEISK me nope",
+            "/GETATTR myship bad",
+            "/Spawn me bad",
+            "/SetAttr me badattr 1.0",
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "slash", "method": "SlashCmd", "args": f"({bad_case_cmd!r},)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: Usage'})"},
+                    "",
+                    ui_state=gm_fx,
+                ),
+                f"Expected fail-closed for uppercase/mixed-case {bad_case_cmd}",
+            )
         self.assertFalse(
             self.oracle.is_expected_user_error(
                 {"service": "slash", "method": "SlashCmd", "args": "('/giveisk me nope',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: bad'})"},

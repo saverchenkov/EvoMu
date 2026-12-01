@@ -7604,6 +7604,17 @@ class PlaytesterBugOracle:
         contract_id: Optional[int] = cls._coerce_positive_int(
             (ctx_err.get("contract_id") or ctx_err.get("contractID")) if ctx_err else None
         )
+        contract_type: Optional[str] = None
+        if ctx_err:
+            raw_ct_err = (
+                ctx_err.get("contract_type")
+                if ctx_err.get("contract_type") is not None
+                else (ctx_err.get("contractType") if ctx_err.get("contractType") is not None else ctx_err.get("type"))
+            )
+            if isinstance(raw_ct_err, int) and not isinstance(raw_ct_err, bool):
+                contract_type = {1: "itemexchange", 2: "auction", 3: "courier"}.get(raw_ct_err)
+            elif isinstance(raw_ct_err, str) and raw_ct_err in ("Courier", "ItemExchange", "Auction"):
+                contract_type = raw_ct_err.lower()
         agent_id: Optional[int] = cls._coerce_positive_int(
             (ctx_err.get("agent_id") or ctx_err.get("agentID")) if ctx_err else None
         )
@@ -7816,17 +7827,36 @@ class PlaytesterBugOracle:
                     target_id = exp_fac
                     has_explicit_target_loc = True
             elif meth_low == "createcontract":
+                def _norm_ct(val: Any) -> Optional[str]:
+                    if isinstance(val, int) and not isinstance(val, bool):
+                        return {1: "itemexchange", 2: "auction", 3: "courier"}.get(val)
+                    if isinstance(val, str) and val in ("Courier", "ItemExchange", "Auction"):
+                        return val.lower()
+                    return None
+
                 raw_c_items = None
+                raw_ct = None
                 if isinstance(args_tuple[0], dict):
                     raw_c_items = args_tuple[0].get("itemList")
                     if raw_c_items is None:
                         raw_c_items = args_tuple[0].get("items")
-                elif len(args_tuple) >= 13:
+                    raw_ct = args_tuple[0].get("contractType")
+                    if raw_ct is None:
+                        raw_ct = args_tuple[0].get("type")
+                elif len(args_tuple) >= 1:
+                    raw_ct = args_tuple[0]
+                if not isinstance(args_tuple[0], dict) and len(args_tuple) >= 13:
                     raw_c_items = args_tuple[12]
                 if raw_c_items is None:
                     raw_c_items = kw_dict.get("itemList")
                     if raw_c_items is None:
                         raw_c_items = kw_dict.get("items")
+                if raw_ct is None:
+                    raw_ct = kw_dict.get("contractType")
+                    if raw_ct is None:
+                        raw_ct = kw_dict.get("type")
+                if contract_type is None:
+                    contract_type = _norm_ct(raw_ct)
                 if raw_c_items is not None:
                     c_iids = _collect_id_list(raw_c_items)
                     if c_iids:
@@ -8390,6 +8420,7 @@ class PlaytesterBugOracle:
             "deploy_group_id": deploy_group_id,
             "activity_id": activity_id,
             "contract_id": contract_id,
+            "contract_type": contract_type,
             "agent_id": agent_id,
             "mission_id": mission_id,
             "agent_action_id": agent_action_id,
@@ -14133,6 +14164,58 @@ class PlaytesterBugOracle:
         return out
 
     @classmethod
+    def _agent_space_ball_center_distance_m(
+        cls,
+        ui_state: Dict[str, Any],
+        agent_id: int,
+    ) -> Optional[float]:
+        """Return center-to-center distance in meters for a space agent present in `ui_state.space`."""
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        if space.get("in_space") is not True:
+            return None
+        ego = space.get("ego") if isinstance(space.get("ego"), dict) else {}
+        ego_r = cls._coerce_finite_float(ego.get("radius_m")) or 0.0
+        for bucket in (space.get("nearby_balls"), space.get("overview_entries")):
+            if not isinstance(bucket, list):
+                continue
+            for b in bucket:
+                if isinstance(b, dict) and cls._coerce_positive_int(b.get("item_id")) == agent_id:
+                    cd = cls._ball_center_distance_m(b, ego_radius_m=ego_r)
+                    if cd is not None:
+                        return cd
+        return None
+
+    @classmethod
+    def _is_agent_confirmed_colocated(
+        cls,
+        ui_state: Dict[str, Any],
+        agent_id: int,
+        cur_sys: Optional[int],
+        cur_station: Optional[int],
+        cur_struct: Optional[int],
+    ) -> bool:
+        """Confirm pilot satisfies `agents_missions::is_agent_colocated` from cached telemetry."""
+        if cur_sys is None:
+            return False
+        a_state = ui_state.get("agents_state") if isinstance(ui_state.get("agents_state"), dict) else {}
+        ag_map = a_state.get("agents_by_id") if isinstance(a_state.get("agents_by_id"), dict) else {}
+        ag_rec = ag_map.get(str(agent_id))
+        if not isinstance(ag_rec, dict):
+            return False
+        ag_sys = cls._coerce_positive_int(ag_rec.get("solar_system_id"))
+        if ag_sys is None or cur_sys != ag_sys:
+            return False
+        ag_station = cls._coerce_positive_int(ag_rec.get("station_id"))
+        if ag_station is not None:
+            return cur_station == ag_station
+        if "station_id" not in ag_rec or ag_rec.get("station_id") is not None:
+            return False
+        if cur_station is not None or cur_struct is not None:
+            return False
+        cd = cls._agent_space_ball_center_distance_m(ui_state, agent_id)
+        return cd is not None and cd <= cls._MAX_PERIMETER_DISTANCE_M
+
+    @classmethod
     def _verify_courier_not_at_destination_station(
         cls,
         raw_err: str,
@@ -14146,6 +14229,9 @@ class PlaytesterBugOracle:
         char_id = cls._coerce_positive_int(sess.get("charid"))
         if char_id is None:
             return False, None
+        cur_sys = cls._coerce_positive_int(sess.get("solarsystemid")) or cls._coerce_positive_int(
+            sess.get("solarsystemid2")
+        )
         cur_station = cls._coerce_positive_int(sess.get("stationid"))
         cur_struct = cls._coerce_positive_int(sess.get("structureid"))
         cur_dock = cur_station or cur_struct
@@ -14238,6 +14324,13 @@ class PlaytesterBugOracle:
             return False, None
         if cur_station == dest_station:
             return False, None
+        eff_agent_id = cls._coerce_positive_int(m_rec.get("agent_id")) or agent_id
+        if agent_id is not None and m_rec.get("agent_id") is not None and agent_id != eff_agent_id:
+            return False, None
+        if eff_agent_id is None or not cls._is_agent_confirmed_colocated(
+            ui_state, eff_agent_id, cur_sys, cur_station, cur_struct
+        ):
+            return False, None
         return True, {
             "key": "CourierNotAtDestinationStation",
             "mechanism": "precondition_verified",
@@ -14303,6 +14396,7 @@ class PlaytesterBugOracle:
                 return False
             return _is_wrap_or_container_meta(imeta.get(str(pid)))
 
+        ctype_norm = ctx.get("contract_type")
         children_by_parent: Dict[int, List[int]] = {}
         for k_str, meta_val in imeta.items():
             c_k = cls._coerce_positive_int(k_str)
@@ -14310,35 +14404,41 @@ class PlaytesterBugOracle:
             if c_k is not None and p_k is not None:
                 children_by_parent.setdefault(p_k, []).append(c_k)
 
-        expanded_ids: List[int] = []
-        queue: List[int] = list(candidate_ids)
-        seen_q: set = set()
-        while queue:
-            cur_id = queue.pop(0)
-            if cur_id in seen_q:
-                continue
-            seen_q.add(cur_id)
-            expanded_ids.append(cur_id)
-            queue.extend(children_by_parent.get(cur_id, ()))
-
         courier_match_id: Optional[int] = None
         safety_match_id: Optional[int] = None
-        for chk_id in expanded_ids:
-            meta = imeta.get(str(chk_id))
-            if not isinstance(meta, dict):
-                continue
-            cname = str(meta.get("custom_name") or meta.get("name") or "").strip().lower()
-            if meta.get("is_courier_cargo") is True or cname.startswith("courier_cargo:"):
-                courier_match_id = courier_match_id or chk_id
-            is_direct_cand = chk_id in candidate_ids
-            if is_direct_cand and _direct_parent_is_wrap_or_container(chk_id):
-                # `contracts_service.rs:977-979` emits `ItemInsideContainer` before `is_item_in_asset_safety_wrap`
-                # when a directly contracted item's parent is a wrap (`60`) or container.
-                continue
-            if cls._coerce_positive_int(meta.get("type_id")) == 60 or meta.get("is_asset_safety_wrap") is True:
-                safety_match_id = safety_match_id or chk_id
-            elif meta.get("in_asset_safety_wrap") is True and not _direct_parent_is_wrap_or_container(chk_id):
-                safety_match_id = safety_match_id or chk_id
+        for cand_id in candidate_ids:
+            # `contracts_service.rs:952-960` emits `CannotContractNonEmptyContainer` on Courier contracts
+            # BEFORE checking `courier_cargo:`, `ItemInsideContainer`, or `is_item_in_asset_safety_wrap`.
+            if ctype_norm in (None, "courier"):
+                if children_by_parent.get(cand_id):
+                    return False, None
+                if _is_wrap_or_container_meta(imeta.get(str(cand_id))) and (
+                    inv_state.get("station_inventory_complete") is False
+                    or inv_state.get("item_metadata_truncated") is True
+                ):
+                    return False, None
+
+            queue: List[int] = [cand_id]
+            seen_q: set = set()
+            while queue:
+                cur_id = queue.pop(0)
+                if cur_id in seen_q:
+                    continue
+                seen_q.add(cur_id)
+                meta = imeta.get(str(cur_id))
+                if isinstance(meta, dict):
+                    cname = str(meta.get("custom_name") or meta.get("name") or "").strip().lower()
+                    if meta.get("is_courier_cargo") is True or cname.startswith("courier_cargo:"):
+                        courier_match_id = courier_match_id or cur_id
+                    is_direct_cand = cur_id in candidate_ids
+                    if not (is_direct_cand and _direct_parent_is_wrap_or_container(cur_id)):
+                        if cls._coerce_positive_int(meta.get("type_id")) == 60 or meta.get("is_asset_safety_wrap") is True:
+                            safety_match_id = safety_match_id or cur_id
+                        elif meta.get("in_asset_safety_wrap") is True and not _direct_parent_is_wrap_or_container(cur_id):
+                            safety_match_id = safety_match_id or cur_id
+                queue.extend(children_by_parent.get(cur_id, ()))
+            if courier_match_id is not None or safety_match_id is not None:
+                break
 
         err_low = str(raw_err or "").lower()
         wants_courier = "courier mission items" in err_low or "courier_cargo:" in err_low
@@ -14559,23 +14659,7 @@ class PlaytesterBugOracle:
             elif cur_station is not None or cur_struct is not None:
                 precond = "space_agent_while_docked"
             else:
-                space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
-                if space.get("in_space") is not True:
-                    return False, None
-                ego = space.get("ego") if isinstance(space.get("ego"), dict) else {}
-                ego_r = cls._coerce_finite_float(ego.get("radius_m")) or 0.0
-                center_dist_m: Optional[float] = None
-                for bucket in (space.get("nearby_balls"), space.get("overview_entries")):
-                    if not isinstance(bucket, list):
-                        continue
-                    for b in bucket:
-                        if isinstance(b, dict) and cls._coerce_positive_int(b.get("item_id")) == agent_id:
-                            cd = cls._ball_center_distance_m(b, ego_radius_m=ego_r)
-                            if cd is not None:
-                                center_dist_m = cd
-                                break
-                    if center_dist_m is not None:
-                        break
+                center_dist_m = cls._agent_space_ball_center_distance_m(ui_state, agent_id)
                 if center_dist_m is None or center_dist_m <= cls._MAX_PERIMETER_DISTANCE_M:
                     return False, None
                 precond = "space_agent_out_of_range"
@@ -14959,6 +15043,15 @@ class PlaytesterBugOracle:
         meth_low = str(ctx.get("method") or "").strip().lower()
         if svc_low not in ("slash", "publicqatoolsserver") or meth_low != "slashcmd":
             return False, None
+        char_id = cls._coerce_positive_int(sess.get("charid"))
+        user_id = cls._coerce_positive_int(sess.get("userid"))
+        if "userid" in sess and user_id is None:
+            return False, None
+        if svc_low == "publicqatoolsserver":
+            if char_id is None:
+                return False, None
+        elif user_id is None and char_id is None:
+            return False, None
 
         slash_cmd = str(ctx.get("slash_command") or "").strip()
         if slash_cmd != "/":
@@ -15182,7 +15275,7 @@ class PlaytesterBugOracle:
             if len(tokens) == 1:
                 return not _is_pos_u32(tokens[0])
             if len(tokens) == 2:
-                if _is_me_or_self(tokens[0]):
+                if tokens[0].lower() in ("me", "self"):
                     return not _is_pos_u32(tokens[1])
                 return not (_is_pos_i64(tokens[0]) and _is_pos_i32(tokens[1]))
             if len(tokens) == 3:
@@ -15296,6 +15389,8 @@ class PlaytesterBugOracle:
             return False, None
         raw_head, had_ws, arg_tokens = inv
         cmd_head_low = raw_head.lower()
+        if raw_head != cmd_head_low and cmd_head_low not in cls._SLASH_CASE_INSENSITIVE_CMDS:
+            return False, None
 
         role_val = cls._coerce_nonneg_int(sess.get("role"))
         req_role = cls._required_slash_role(slash_cmd)
