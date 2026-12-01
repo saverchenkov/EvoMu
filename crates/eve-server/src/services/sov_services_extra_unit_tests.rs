@@ -281,7 +281,7 @@ async fn sov_rpcs_dev_indices_map_beyonce_and_hub_hacks_kill_mutations() {
         claim_system_sovereignty(&ctx, 39_999_999, ally_id, corp_id, hub_id)
             .unwrap_err()
             .code,
-        "SystemNotFound"
+        "NotFound"
     );
     assert!(claim_system_sovereignty(&ctx, sys_id, ally_id, corp_id, hub_id).is_ok());
     emit_dev_index_changed(&ctx, sys_id);
@@ -293,7 +293,7 @@ async fn sov_rpcs_dev_indices_map_beyonce_and_hub_hacks_kill_mutations() {
             .unwrap()
             .unwrap_err()
             .code,
-        "InvalidArguments"
+        "InvalidArgument"
     );
     assert_eq!(
         call_sov_rpc(&ctx, &mut sess_no_sys, "sovMgr", "GetSovHubFuelAccessGroup", &[])
@@ -301,7 +301,7 @@ async fn sov_rpcs_dev_indices_map_beyonce_and_hub_hacks_kill_mutations() {
             .unwrap()
             .unwrap_err()
             .code,
-        "InvalidArguments"
+        "InvalidArgument"
     );
     assert_eq!(
         call_sov_rpc(&ctx, &mut sess_no_sys, "sovMgr", "DestroySkyhooks", &[])
@@ -309,7 +309,7 @@ async fn sov_rpcs_dev_indices_map_beyonce_and_hub_hacks_kill_mutations() {
             .unwrap()
             .unwrap_err()
             .code,
-        "InvalidArguments"
+        "InvalidArgument"
     );
     assert_eq!(
         call_sov_rpc(
@@ -323,7 +323,7 @@ async fn sov_rpcs_dev_indices_map_beyonce_and_hub_hacks_kill_mutations() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidArguments"
+        "InvalidArgument"
     );
     assert_eq!(
         call_sov_rpc(&ctx, &mut sess_no_sys, "sovMgr", "IsOnLocalSovHubFuelAccessGroup", &[])
@@ -340,7 +340,7 @@ async fn sov_rpcs_dev_indices_map_beyonce_and_hub_hacks_kill_mutations() {
             .unwrap()
             .unwrap_err()
             .code,
-        "CorpRoleDenied"
+        "CantConfigureCorpStationMgrRoleLacking"
     );
     assert_eq!(
         call_sov_rpc(
@@ -354,7 +354,7 @@ async fn sov_rpcs_dev_indices_map_beyonce_and_hub_hacks_kill_mutations() {
         .unwrap()
         .unwrap_err()
         .code,
-        "CorpRoleDenied"
+        "CantConfigureCorpStationMgrRoleLacking"
     );
 
     // Session-only ROLE_DIRECTOR without DB corp role must remain denied across sovMgr & colonyResourcesMgr.
@@ -365,7 +365,7 @@ async fn sov_rpcs_dev_indices_map_beyonce_and_hub_hacks_kill_mutations() {
             .unwrap()
             .unwrap_err()
             .code,
-        "CorpRoleDenied"
+        "CantConfigureCorpStationMgrRoleLacking"
     );
     assert_eq!(
         call_sov_rpc(
@@ -379,7 +379,7 @@ async fn sov_rpcs_dev_indices_map_beyonce_and_hub_hacks_kill_mutations() {
         .unwrap()
         .unwrap_err()
         .code,
-        "CorpRoleDenied"
+        "CantConfigureCorpStationMgrRoleLacking"
     );
     assert_eq!(
         call_sov_rpc(&ctx, &mut sess, "colonyResourcesMgr", "GetMyCorporationSkyhooks", &[])
@@ -387,7 +387,7 @@ async fn sov_rpcs_dev_indices_map_beyonce_and_hub_hacks_kill_mutations() {
             .unwrap()
             .unwrap_err()
             .code,
-        "CorpRoleDenied"
+        "CannotAccessCorpStructureListLackingRoles"
     );
     assert_eq!(
         call_sov_rpc(&ctx, &mut sess, "sovMgr", "IsOnLocalSovHubFuelAccessGroup", &[])
@@ -458,7 +458,7 @@ async fn sov_rpcs_dev_indices_map_beyonce_and_hub_hacks_kill_mutations() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidSolarSystem"
+        "NotFound"
     );
     let sys_idx = call_sov_rpc(&ctx, &mut sess, "devIndexManager", "GetDevelopmentIndicesForSystem", &[])
         .await
@@ -498,7 +498,7 @@ async fn sov_rpcs_dev_indices_map_beyonce_and_hub_hacks_kill_mutations() {
             .unwrap()
             .unwrap_err()
             .code,
-        "NoSolarSystem"
+        "UnMachoDestination"
     );
     let now = ctx.now_unix();
     ctx.db.with_mut_snapshot(|snap| {

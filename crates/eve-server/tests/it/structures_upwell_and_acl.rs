@@ -959,7 +959,7 @@ async fn test_upwell_anchoring_restrictions_end_to_end() {
     });
     assert_eq!(
         try_anchor(&ctx, &mut sess, 35841, None, "Ansiblex No Upgrade").await.expect_err("no upgrade").code,
-        "RequiredSovUpgradeOffline"
+        "CantAnchorMissingUpgrade"
     );
 
     ctx.db.with_mut_snapshot(|snap| {

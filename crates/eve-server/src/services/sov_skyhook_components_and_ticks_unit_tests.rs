@@ -115,7 +115,7 @@ async fn skyhook_component_calls_error_branches_and_tick_link_break_restores_vel
         .await
         .unwrap_err()
         .code,
-        "CannotLinkWhileCloaked"
+        "ShipCloaked"
     );
     let _ = sys_handle
         .set_combat_state(ship_id, CombatState::default())
@@ -137,7 +137,7 @@ async fn skyhook_component_calls_error_branches_and_tick_link_break_restores_vel
         .await
         .unwrap_err()
         .code,
-        "SkyhookNotFound"
+        "NotFound"
     );
     assert_eq!(
         handle_skyhook_component_call(
@@ -154,7 +154,7 @@ async fn skyhook_component_calls_error_branches_and_tick_link_break_restores_vel
         .await
         .unwrap_err()
         .code,
-        "OutOfSkyhookLinkRange"
+        "TargetNotWithinRangeGeneric"
     );
 
     // 4. Move within 15km, Frigate hull 587 -> IneligibleShipForSkyhookLink
@@ -176,7 +176,7 @@ async fn skyhook_component_calls_error_branches_and_tick_link_break_restores_vel
         .await
         .unwrap_err()
         .code,
-        "IneligibleShipForSkyhookLink"
+        "InvalidArgument"
     );
 
     // 5. Respawn as Cruiser 620: test SkyhookNotVulnerableToTheft, InsecureReagentBayEmpty, SkyhookAlreadyLinked
@@ -209,7 +209,7 @@ async fn skyhook_component_calls_error_branches_and_tick_link_break_restores_vel
         .await
         .unwrap_err()
         .code,
-        "SkyhookNotVulnerableToTheft"
+        "InvalidState"
     );
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -235,7 +235,7 @@ async fn skyhook_component_calls_error_branches_and_tick_link_break_restores_vel
         .await
         .unwrap_err()
         .code,
-        "InsecureReagentBayEmpty"
+        "InvalidState"
     );
 
     // Add insecure reagents, initiate link (caps velocity to 1000 m/s), verify duplicate link rejected
@@ -272,7 +272,7 @@ async fn skyhook_component_calls_error_branches_and_tick_link_break_restores_vel
         .await
         .unwrap_err()
         .code,
-        "SkyhookAlreadyLinked"
+        "InvalidState"
     );
     assert_eq!(
         handle_skyhook_component_call(
@@ -289,7 +289,7 @@ async fn skyhook_component_calls_error_branches_and_tick_link_break_restores_vel
         .await
         .unwrap_err()
         .code,
-        "UnsupportedComponentCall"
+        "NotSupported"
     );
 
     // Break active link by moving ship > 15km and calling tick_skyhooks -> link removed and max_velocity restored to 2500.0

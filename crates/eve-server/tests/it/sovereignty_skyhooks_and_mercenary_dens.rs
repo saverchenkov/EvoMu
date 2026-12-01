@@ -63,14 +63,14 @@ async fn test_mercenary_den_anchoring_skill_cap_distance_and_sov_tax() {
     });
     let _ = ctx.systems.get_or_spawn(null_sys).spawn_ball(make_ball(skyhook_id, TYPE_ORBITAL_SKYHOOK, sh_pos)).await;
 
-    // 1. Without Mercenary Den Management skill, anchoring fails with MercenaryDenCapExceeded
+    // 1. Without Mercenary Den Management skill, anchoring fails with MercenaryDen_DeploymentFailed_SkillLimits
     assert_eq!(
         rpc_call(&ctx, &mut s_owner, "structureDeployment", "Anchor", &[
             PyRep::Integer(TYPE_MERCENARY_DEN as i64),
             PyRep::Integer(skyhook_id),
             PyRep::Integer(temp_planet),
         ]).await.unwrap_err().code,
-        "MercenaryDenCapExceeded"
+        "MercenaryDen_DeploymentFailed_SkillLimits"
     );
 
     // Train Mercenary Den Management level 1 (allows 1 den max)
@@ -81,7 +81,7 @@ async fn test_mercenary_den_anchoring_skill_cap_distance_and_sov_tax() {
         );
     });
 
-    // 2. Distance check: ship > 10 km from Skyhook fails MercenaryDenTooFarFromSkyhook and emits OnMercenaryDenRegistrationInvalid
+    // 2. Distance check: ship > 10 km from Skyhook fails MercenaryDen_DeploymentFailed_RequiresNearbySkyhook and emits OnMercenaryDenRegistrationInvalid
     let _ = ctx.systems.get_or_spawn(null_sys).spawn_ball(make_ball(PILOT_SHIP, 639, sh_pos + DVec3::new(50_000.0, 0.0, 0.0))).await;
     let _ = drain_notif_events(&ctx, PILOT);
     assert_eq!(
@@ -90,7 +90,7 @@ async fn test_mercenary_den_anchoring_skill_cap_distance_and_sov_tax() {
             PyRep::Integer(skyhook_id),
             PyRep::Integer(temp_planet),
         ]).await.unwrap_err().code,
-        "MercenaryDenTooFarFromSkyhook"
+        "MercenaryDen_DeploymentFailed_RequiresNearbySkyhook"
     );
     let notifs_inv = ctx.drain_notifications_for_char(PILOT);
     let inv_ev = notifs_inv.iter().find(|n| n.event == "OnMercenaryDenRegistrationInvalid").expect("OnMercenaryDenRegistrationInvalid");
@@ -99,17 +99,17 @@ async fn test_mercenary_den_anchoring_skill_cap_distance_and_sov_tax() {
     // Move ship within 3 km of Skyhook
     let _ = ctx.systems.get_or_spawn(null_sys).spawn_ball(make_ball(PILOT_SHIP, 639, sh_pos + DVec3::new(3_000.0, 0.0, 0.0))).await;
 
-    // 3. Planet check: explicit planet mismatch fails with DenPlanetMismatch
+    // 3. Planet check: explicit planet mismatch fails with InvalidArgument
     assert_eq!(
         rpc_call(&ctx, &mut s_owner, "structureDeployment", "Anchor", &[
             PyRep::Integer(TYPE_MERCENARY_DEN as i64),
             PyRep::Integer(skyhook_id),
             PyRep::Integer(non_temp_planet),
         ]).await.unwrap_err().code,
-        "DenPlanetMismatch"
+        "InvalidArgument"
     );
 
-    // Bound non-temperate planet fails with PlanetNotTemperate
+    // Bound non-temperate planet fails with MercenaryDen_DeploymentFailed_MustBeTemperatePlanet
     ctx.db.with_mut_snapshot(|snap| {
         snap.sov_runtime.skyhook_planets.insert(skyhook_id, non_temp_planet);
     });
@@ -119,7 +119,7 @@ async fn test_mercenary_den_anchoring_skill_cap_distance_and_sov_tax() {
             PyRep::Integer(skyhook_id),
             PyRep::Integer(non_temp_planet),
         ]).await.unwrap_err().code,
-        "PlanetNotTemperate"
+        "MercenaryDen_DeploymentFailed_MustBeTemperatePlanet"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.sov_runtime.skyhook_planets.insert(skyhook_id, temp_planet);
@@ -144,14 +144,14 @@ async fn test_mercenary_den_anchoring_skill_cap_distance_and_sov_tax() {
     let notifs_succ = ctx.drain_notifications_for_char(PILOT);
     assert!(notifs_succ.iter().any(|n| n.event == "OnMercenaryDenRegistrationSuccess"));
 
-    // 5. Attempting to anchor a second den when skill level is 1 fails with MercenaryDenCapExceeded
+    // 5. Attempting to anchor a second den when skill level is 1 fails with MercenaryDen_DeploymentFailed_SkillLimits
     assert_eq!(
         rpc_call(&ctx, &mut s_owner, "structureDeployment", "Anchor", &[
             PyRep::Integer(TYPE_MERCENARY_DEN as i64),
             PyRep::Integer(skyhook_id),
             PyRep::Integer(temp_planet),
         ]).await.unwrap_err().code,
-        "MercenaryDenCapExceeded"
+        "MercenaryDen_DeploymentFailed_SkillLimits"
     );
 
     // 6. Sov owner charges tax on Skyhook Mercenary Den
@@ -590,7 +590,7 @@ async fn test_skyhook_reagent_maturity_split_and_theft() {
             PyRep::String("linkWithShip".into()),
             PyRep::String("InitiateLink".into()),
         ]).await.unwrap_err().code,
-        "SkyhookSiloShieldTooHigh"
+        "InvalidState"
     );
 
     // Damage skyhook shield to <= 10%

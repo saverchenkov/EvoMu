@@ -271,7 +271,7 @@ async fn record_hub_hack_claim_system_sovereignty_and_sov_mgr_rpcs() {
         .unwrap();
     // Claiming by another alliance fails
     let conflict = claim_system_sovereignty(&ctx, null_sys, ally_id + 1, corp_id, hub_id).unwrap_err();
-    assert_eq!(conflict.code, "SovereigntyHeldByAnotherAlliance");
+    assert_eq!(conflict.code, "CantAnchorStructureRequiresSovereignty");
 
     // Set & get fuel access group via sovMgr RPC
     ctx.db.with_mut_snapshot(|s| {
@@ -659,18 +659,18 @@ async fn sov_services_cyno_warp_clone_skyhook_guards_and_corp_contracts() {
     let now_ticks = ctx.now_blueos_filetime_ticks();
     assert!(matches!(cyno, PyRep::Integer(ts) if ts > 0 && ts <= now_ticks), "expected active jammer ticks <= {now_ticks}, got {cyno:?}");
 
-    // handle_reset_last_clone_jump_time error without GM role, CharacterNotFound, then success with GM role
+    // handle_reset_last_clone_jump_time error without GM role, NotFound, then success with GM role
     assert_eq!(handle_reset_last_clone_jump_time(&ctx, &sess).unwrap_err().code, "GMRoleRequired");
     let mut gm_sess = sov_session(999_888_777, corp_id, sys_id, None);
     gm_sess.role = u64::MAX;
-    assert_eq!(handle_reset_last_clone_jump_time(&ctx, &gm_sess).unwrap_err().code, "CharacterNotFound");
+    assert_eq!(handle_reset_last_clone_jump_time(&ctx, &gm_sess).unwrap_err().code, "NotFound");
     sess.role = u64::MAX;
     assert_eq!(handle_reset_last_clone_jump_time(&ctx, &sess).unwrap(), PyRep::Integer(0));
 
     // handle_use_warp_vector in space (no structure control) delegates cleanly
     let _ = handle_use_warp_vector(&ctx, &mut sess, &[PyRep::Integer(1)]).await;
 
-    // DestroySkyhooks guards: CorpRoleDenied -> ActiveReagentHeist -> StructureReinforcedOrDamaged -> success
+    // DestroySkyhooks guards: CantConfigureCorpStationMgrRoleLacking -> InvalidState (active heist) -> SovStructureReinforcedCantPerformOperation -> success
     let mut unauth = sov_session(other_char, corp_id, sys_id, None);
     let skyhook_list = [PyRep::List(vec![PyRep::Integer(skyhook_id)])];
     assert_eq!(
@@ -679,7 +679,7 @@ async fn sov_services_cyno_warp_clone_skyhook_guards_and_corp_contracts() {
             .unwrap()
             .unwrap_err()
             .code,
-        "CorpRoleDenied"
+        "CantConfigureCorpStationMgrRoleLacking"
     );
     assert_eq!(
         handle(&ctx, &mut sess, "sovMgr", "DestroySkyhooks", &skyhook_list, &kw)
@@ -687,7 +687,7 @@ async fn sov_services_cyno_warp_clone_skyhook_guards_and_corp_contracts() {
             .unwrap()
             .unwrap_err()
             .code,
-        "ActiveReagentHeist"
+        "InvalidState"
     );
     ctx.db.with_mut_snapshot(|s| {
         s.sov_runtime.skyhook_silo_links.remove(&skyhook_id);
@@ -699,7 +699,7 @@ async fn sov_services_cyno_warp_clone_skyhook_guards_and_corp_contracts() {
             .unwrap()
             .unwrap_err()
             .code,
-        "StructureReinforcedOrDamaged"
+        "SovStructureReinforcedCantPerformOperation"
     );
     ctx.db.with_mut_snapshot(|s| {
         s.structures.get_mut(&skyhook_id).unwrap().state = "Online".into();
@@ -1001,7 +1001,7 @@ async fn destroy_skyhooks_rejects_zero_or_damaged_hp_prunes_mto_and_reconciles_w
         .await
         .unwrap()
         .unwrap_err();
-        assert_eq!(err.code, "StructureReinforcedOrDamaged", "failed case: {label}");
+        assert_eq!(err.code, "SovStructureReinforcedCantPerformOperation", "failed case: {label}");
     }
 
     // 2. Restore full HP -> DestroySkyhooks succeeds, cleans up Skyhook + Den + MTO + balls + tax,
@@ -1317,7 +1317,7 @@ async fn destroy_skyhooks_and_sov_lookups_ignore_destroyed_tombstones() {
     .await
     .unwrap()
     .unwrap_err();
-    assert_eq!(old_hub_err.code, "InvalidArguments");
+    assert_eq!(old_hub_err.code, "InvalidArgument");
 
     let skyhook_set_err = handle(
         &ctx,
@@ -1330,7 +1330,7 @@ async fn destroy_skyhooks_and_sov_lookups_ignore_destroyed_tombstones() {
     .await
     .unwrap()
     .unwrap_err();
-    assert_eq!(skyhook_set_err.code, "InvalidArguments");
+    assert_eq!(skyhook_set_err.code, "InvalidArgument");
 
     let set_live_res = handle(
         &ctx,
@@ -1350,7 +1350,7 @@ async fn destroy_skyhooks_and_sov_lookups_ignore_destroyed_tombstones() {
         assert!(!snap.sov_runtime.fuel_access_groups.contains_key(&live_skyhook_id));
     });
 
-    // Authorized owner director can read fuel ACL; non-hub / tombstone IDs fail InvalidArguments.
+    // Authorized owner director can read fuel ACL; non-hub / tombstone IDs fail InvalidArgument.
     let get_live = handle(
         &ctx,
         &mut sess,
@@ -1374,7 +1374,7 @@ async fn destroy_skyhooks_and_sov_lookups_ignore_destroyed_tombstones() {
     .await
     .unwrap()
     .unwrap_err();
-    assert_eq!(get_old_err.code, "InvalidArguments");
+    assert_eq!(get_old_err.code, "InvalidArgument");
     let get_skyhook_err = handle(
         &ctx,
         &mut sess,
@@ -1386,7 +1386,7 @@ async fn destroy_skyhooks_and_sov_lookups_ignore_destroyed_tombstones() {
     .await
     .unwrap()
     .unwrap_err();
-    assert_eq!(get_skyhook_err.code, "InvalidArguments");
+    assert_eq!(get_skyhook_err.code, "InvalidArgument");
 
     // Unauthorized caller is denied GetSovHubFuelAccessGroup unless present in the configured fuel ACL.
     let mut outsider_sess = sov_session(outsider_id, outsider_corp_id, sys_id, None);
@@ -1401,7 +1401,7 @@ async fn destroy_skyhooks_and_sov_lookups_ignore_destroyed_tombstones() {
     .await
     .unwrap()
     .unwrap_err();
-    assert_eq!(get_denied.code, "CorpRoleDenied");
+    assert_eq!(get_denied.code, "AccessDenied");
 
     let mut acl_sess = sov_session(acl_member_id, outsider_corp_id, sys_id, None);
     let get_acl_ok = handle(
@@ -1570,14 +1570,14 @@ async fn get_my_corporation_skyhooks_enforces_station_manager_or_director_and_re
         .await
         .unwrap()
         .unwrap_err();
-    assert_eq!(plain_err.code, "CorpRoleDenied");
+    assert_eq!(plain_err.code, "CannotAccessCorpStructureListLackingRoles");
 
     let mut npc_sess = sov_session(npc_char_id, npc_corp_id, sys_id, None);
     let npc_err = handle(&ctx, &mut npc_sess, "colonyResourcesMgr", "GetMyCorporationSkyhooks", &[], &kw)
         .await
         .unwrap()
         .unwrap_err();
-    assert_eq!(npc_err.code, "CorpRoleDenied");
+    assert_eq!(npc_err.code, "NotAvailableForNpcCorp");
 
     // Non-member spoofing corp_id / session.corp_role is denied when corp.members is populated.
     let outsider_id = 90_000_846;
@@ -1600,7 +1600,7 @@ async fn get_my_corporation_skyhooks_enforces_station_manager_or_director_and_re
             .unwrap()
             .unwrap_err()
             .code,
-        "CorpRoleDenied"
+        "CrpAccessDenied"
     );
 
     // Zero-role DB member with stale session.corp_role = ROLE_DIRECTOR is rejected fail-closed.
@@ -1611,7 +1611,7 @@ async fn get_my_corporation_skyhooks_enforces_station_manager_or_director_and_re
             .unwrap()
             .unwrap_err()
             .code,
-        "CorpRoleDenied"
+        "CannotAccessCorpStructureListLackingRoles"
     );
 
     // Uninserted player corp >= 98M fails closed even with session.corp_role = ROLE_DIRECTOR | ROLE_STATION_MANAGER;
@@ -1636,7 +1636,7 @@ async fn get_my_corporation_skyhooks_enforces_station_manager_or_director_and_re
             .unwrap()
             .unwrap_err()
             .code,
-        "CorpRoleDenied"
+        "CannotAccessCorpStructureListLackingRoles"
     );
     let mut uninserted_mgr = sov_session(uninserted_char, uninserted_corp, sys_id, None);
     uninserted_mgr.corp_role =
@@ -1647,7 +1647,7 @@ async fn get_my_corporation_skyhooks_enforces_station_manager_or_director_and_re
             .unwrap()
             .unwrap_err()
             .code,
-        "CorpRoleDenied"
+        "CannotAccessCorpStructureListLackingRoles"
     );
     ctx.db.with_mut_snapshot(|snap| {
         let mut uc = CorporationRecord::default();
@@ -1832,7 +1832,7 @@ async fn fuel_acl_authorizes_other_owner_directors_and_validates_set_group_id() 
         .unwrap()
         .unwrap_err()
         .code,
-        "InvalidArguments"
+        "InvalidArgument"
     );
     assert_eq!(
         handle(
@@ -1847,7 +1847,7 @@ async fn fuel_acl_authorizes_other_owner_directors_and_validates_set_group_id() 
         .unwrap()
         .unwrap_err()
         .code,
-        "AccessGroupNotFound"
+        "GroupNotFound"
     );
     for foreign_gid in [999_i64, 998_i64] {
         assert_eq!(
@@ -1863,7 +1863,7 @@ async fn fuel_acl_authorizes_other_owner_directors_and_validates_set_group_id() 
             .unwrap()
             .unwrap_err()
             .code,
-            "AccessGroupAccessDenied"
+            "AccessDenied"
         );
     }
 
@@ -1912,7 +1912,7 @@ async fn fuel_acl_authorizes_other_owner_directors_and_validates_set_group_id() 
         .unwrap()
         .unwrap_err()
         .code,
-        "CorpRoleDenied"
+        "AccessDenied"
     );
 
     // Clearing via None -> 0 succeeds cleanly.
@@ -2056,7 +2056,7 @@ async fn destroy_skyhooks_v24_list_selective_cross_system_and_map_sov_filtering(
                 .unwrap()
                 .unwrap_err()
                 .code,
-            "InvalidArguments"
+            "InvalidArgument"
         );
     }
     assert_eq!(
@@ -2072,7 +2072,7 @@ async fn destroy_skyhooks_v24_list_selective_cross_system_and_map_sov_filtering(
         .unwrap()
         .unwrap_err()
         .code,
-        "CorpRoleDenied"
+        "CantConfigureCorpStationMgrRoleLacking"
     );
     ctx.db.with_snapshot(|snap| {
         assert!(snap.structures.contains_key(&sky_a1));
@@ -2165,4 +2165,200 @@ async fn destroy_skyhooks_v24_list_selective_cross_system_and_map_sov_filtering(
     assert!(all_rows
         .iter()
         .any(|r| r.get(all_sys_idx) == Some(&PyRep::Integer(i64::from(sys_b)))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sov_services_rejections_populate_v24_typed_client_errors() {
+    use eve_proto::{BridgeRpcError, ClientError, UserErrorKey, V24ClientErrorCatalogue};
+
+    let ctx = test_ctx();
+    let kw = HashMap::new();
+    let catalogue =
+        V24ClientErrorCatalogue::load_embedded().expect("load embedded V24 catalogue");
+    let assert_typed_v24 =
+        |err: BridgeRpcError, svc: &str, method: &str, expected: UserErrorKey| {
+            assert!(
+                err.client_error.is_some(),
+                "{svc}.{method} must populate client_error: {err:?}"
+            );
+            let mapped = err.to_client_error_mapped(svc, method);
+            assert!(
+                !mapped.used_unmapped_custom_info_fallback,
+                "{svc}.{method} hit unmapped CustomInfo fallback: {mapped:?}"
+            );
+            assert_eq!(
+                mapped.client_error.as_user_error().map(|(k, _)| k),
+                Some(expected),
+                "{svc}.{method} unexpected UserErrorKey: {mapped:?}"
+            );
+            catalogue
+                .validate_client_error(&mapped.client_error)
+                .unwrap_or_else(|v| panic!("{svc}.{method} failed V24 validation: {v:?}"));
+        };
+
+    let npc_char = 91_820_001_i64;
+    let ceo_char = 91_820_002_i64;
+    let line_char = 91_820_003_i64;
+    let corp_id = 98_820_001_i64;
+    let sys_id = 30_000_142_u32;
+    let skyhook_id = 1_098_820_010_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for (cid, co) in [
+            (npc_char, 1_000_045_i64),
+            (ceo_char, corp_id),
+            (line_char, corp_id),
+        ] {
+            snap.characters.insert(
+                cid,
+                eve_db::CharacterRecord {
+                    character_id: cid,
+                    user_id: cid as u64,
+                    name: format!("Sov Svc {cid}"),
+                    corporation_id: co,
+                    solar_system_id: sys_id,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut corp = CorporationRecord::new(corp_id, "Sov Svc Corp", "SSC", ceo_char);
+        corp.members.insert(line_char);
+        snap.corporations.insert(corp_id, corp);
+        snap.structures.insert(
+            skyhook_id,
+            UpwellStructureRecord {
+                structure_id: skyhook_id,
+                type_id: TYPE_ORBITAL_SKYHOOK,
+                owner_corp_id: corp_id,
+                solar_system_id: sys_id,
+                name: "Reinforced Skyhook".into(),
+                state: "ArmorReinforced".into(),
+                ..Default::default()
+            },
+        );
+    });
+
+    let mut no_char_sess = SessionState::new(98_301);
+    no_char_sess.user_id = Some(1);
+    let sess_err = handle(
+        &ctx,
+        &mut no_char_sess,
+        "sovMgr",
+        "GetSovHubFuelAccessGroup",
+        &[PyRep::Integer(1)],
+        &kw,
+    )
+    .await
+    .expect("sovMgr handled")
+    .unwrap_err();
+    assert_eq!(sess_err.code, "UnMachoDestination");
+    let sess_mapped = sess_err.to_client_error_mapped("sovMgr", "GetSovHubFuelAccessGroup");
+    assert!(!sess_mapped.used_unmapped_custom_info_fallback);
+    assert!(matches!(sess_mapped.client_error, ClientError::SessionMismatch(_)));
+
+    let mut npc_sess = sov_session(npc_char, 1_000_045, sys_id, None);
+    let npc_err = handle(
+        &ctx,
+        &mut npc_sess,
+        "colonyResourcesMgr",
+        "GetMyCorporationSkyhooks",
+        &[],
+        &kw,
+    )
+    .await
+    .expect("colonyResourcesMgr handled")
+    .unwrap_err();
+    assert_typed_v24(
+        npc_err,
+        "colonyResourcesMgr",
+        "GetMyCorporationSkyhooks",
+        UserErrorKey::NotAvailableForNpcCorp,
+    );
+
+    let mut line_sess = sov_session(line_char, corp_id, sys_id, None);
+    let list_role_err = handle(
+        &ctx,
+        &mut line_sess,
+        "colonyResourcesMgr",
+        "GetMyCorporationSkyhooks",
+        &[],
+        &kw,
+    )
+    .await
+    .expect("colonyResourcesMgr handled")
+    .unwrap_err();
+    assert_typed_v24(
+        list_role_err,
+        "colonyResourcesMgr",
+        "GetMyCorporationSkyhooks",
+        UserErrorKey::CannotAccessCorpStructureListLackingRoles,
+    );
+
+    let destroy_role_err = handle(
+        &ctx,
+        &mut line_sess,
+        "sovMgr",
+        "DestroySkyhooks",
+        &[PyRep::List(vec![PyRep::Integer(skyhook_id)])],
+        &kw,
+    )
+    .await
+    .expect("sovMgr handled")
+    .unwrap_err();
+    assert_typed_v24(
+        destroy_role_err,
+        "sovMgr",
+        "DestroySkyhooks",
+        UserErrorKey::CantConfigureCorpStationMgrRoleLacking,
+    );
+
+    let mut ceo_sess = sov_session(ceo_char, corp_id, sys_id, None);
+    ceo_sess.corp_role = eve_db::corp_roles::ROLE_DIRECTOR;
+    let reinf_err = handle(
+        &ctx,
+        &mut ceo_sess,
+        "sovMgr",
+        "DestroySkyhooks",
+        &[PyRep::List(vec![PyRep::Integer(skyhook_id)])],
+        &kw,
+    )
+    .await
+    .expect("sovMgr handled")
+    .unwrap_err();
+    assert_typed_v24(
+        reinf_err,
+        "sovMgr",
+        "DestroySkyhooks",
+        UserErrorKey::SovStructureReinforcedCantPerformOperation,
+    );
+
+    let contract_err = handle_contract_delete_notif(
+        &ctx,
+        &ceo_sess,
+        "DeleteContractNotification",
+        &[PyRep::Integer(999_999_999)],
+    )
+    .unwrap_err();
+    assert_typed_v24(
+        contract_err,
+        "contractProxy",
+        "DeleteContractNotification",
+        UserErrorKey::ConContractNotFound,
+    );
+
+    let gm_err = handle_reset_last_clone_jump_time(&ctx, &ceo_sess).unwrap_err();
+    assert_eq!(gm_err.code, "GMRoleRequired");
+    assert!(matches!(
+        gm_err
+            .client_error
+            .as_ref()
+            .and_then(|c| c.rejection_facts()),
+        Some(eve_proto::RejectionFacts::InsufficientRole { .. })
+    ));
+    assert_typed_v24(
+        gm_err,
+        "charMgr",
+        "ResetLastCloneJumpTime",
+        UserErrorKey::InsufficientRoles,
+    );
 }

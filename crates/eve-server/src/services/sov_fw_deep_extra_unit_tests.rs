@@ -152,7 +152,7 @@ async fn sov_adm_vulnerability_windows_entosis_and_mercden_reinforcement_kill_mu
             .await
             .unwrap_err()
             .code,
-        "MustBeInAlliance"
+        "DeniedActivateEntosisRequiresAllianceMembership"
     );
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -163,7 +163,7 @@ async fn sov_adm_vulnerability_windows_entosis_and_mercden_reinforcement_kill_mu
             .await
             .unwrap_err()
             .code,
-        "CannotEntosisFriendlyStructure"
+        "PermissionDenied"
     );
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -189,7 +189,7 @@ async fn sov_adm_vulnerability_windows_entosis_and_mercden_reinforcement_kill_mu
             .await
             .unwrap_err()
             .code,
-        "TargetOutOfEntosisRange"
+        "TargetNotWithinRangeGeneric"
     );
 
     let _ = sys_handle
@@ -242,7 +242,7 @@ async fn sov_adm_vulnerability_windows_entosis_and_mercden_reinforcement_kill_mu
             .await
             .unwrap_err()
             .code,
-        "MercenaryDenReinforced"
+        "SovStructureReinforcedCantPerformOperation"
     );
 
     let now = ctx.now_unix();
@@ -262,7 +262,7 @@ async fn sov_adm_vulnerability_windows_entosis_and_mercden_reinforcement_kill_mu
     assert!(is_hub_hacked(&ctx, hub_id));
     assert_eq!(
         claim_system_sovereignty(&ctx, null_sys, atk_ally, atk_corp, hub_id).unwrap_err().code,
-        "SovereigntyHeldByAnotherAlliance"
+        "CantAnchorStructureRequiresSovereignty"
     );
     ctx.db.with_mut_snapshot(|s| {
         s.system_states.get_mut(&null_sys).unwrap().sov_alliance_id = None;
