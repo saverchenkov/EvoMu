@@ -955,7 +955,18 @@ async fn test_r4_196_get_blueprint_data_rejects_unowned_foreign_blueprint_item()
         )
         .await
         .unwrap_err();
-    assert_eq!(err.code, "CrpAccessDenied");
+    assert_eq!(err.code, "IndustryBlueprintAccessDenied");
+    assert!(
+        matches!(
+            err.client_error.as_deref(),
+            Some(eve_proto::ClientError::User {
+                key: eve_proto::UserErrorKey::IndustryBlueprintAccessDenied,
+                ..
+            })
+        ),
+        "expected typed IndustryBlueprintAccessDenied client_error, got {:?}",
+        err.client_error
+    );
 }
 
 #[tokio::test]
