@@ -6563,7 +6563,22 @@ def _collect_cached_agents_state(sm, sess_dict, has_world_session):
         if aid is None or aid <= 0:
             return
         sys_v = _coerce_optional_int(_extract_structure_field(raw_a, "solarSystemID", "solar_system_id", "solarsystemID"))
-        st_v = _coerce_optional_int(_extract_structure_field(raw_a, "stationID", "station_id"))
+        ag_own = raw_a if isinstance(raw_a, dict) else (_safe_own_dict(raw_a) or {})
+        _st_missing = object()
+        raw_st_v = _st_missing
+        for _st_k in ("stationID", "station_id"):
+            if _st_k in ag_own:
+                raw_st_v = ag_own[_st_k]
+                break
+        if raw_st_v is _st_missing and not isinstance(raw_a, dict):
+            for _st_k in ("stationID", "station_id"):
+                _slot_st = _safe_own_slot_attr(raw_a, _st_k, _st_missing)
+                if _slot_st is not _st_missing:
+                    raw_st_v = _slot_st
+                    break
+        has_explicit_null_st = (raw_st_v is None)
+        has_bad_st = (raw_st_v is not _st_missing and raw_st_v is not None)
+        st_v = None if (raw_st_v is _st_missing or raw_st_v is None) else _coerce_optional_int(raw_st_v)
         ag_type_v = _coerce_optional_int(_extract_structure_field(raw_a, "agentTypeID", "agent_type_id"))
         raw_loc_v = _extract_structure_field(raw_a, "isLocator", "is_locator")
         rec = {"agent_id": aid}
@@ -6571,10 +6586,10 @@ def _collect_cached_agents_state(sm, sess_dict, has_world_session):
             rec["solar_system_id"] = sys_v
         if st_v is not None and st_v > 0:
             rec["station_id"] = st_v
-        else:
-            ag_own = raw_a if isinstance(raw_a, dict) else (_safe_own_dict(raw_a) or {})
-            if "stationID" in ag_own or "station_id" in ag_own:
-                rec["station_id"] = None
+            has_bad_st = False
+        elif has_explicit_null_st:
+            rec["station_id"] = None
+            has_bad_st = False
         if ag_type_v is not None and ag_type_v > 0:
             rec["agent_type_id"] = ag_type_v
         if isinstance(raw_loc_v, bool):
@@ -6593,8 +6608,15 @@ def _collect_cached_agents_state(sm, sess_dict, has_world_session):
                 agents_by_id[str(aid)] = rec
             else:
                 for rk, rv in rec.items():
-                    if rv is not None or rk == "station_id":
+                    if rk == "station_id":
+                        if rv is not None:
+                            cur[rk] = rv
+                        elif "station_id" not in cur:
+                            cur[rk] = None
+                    elif rv is not None:
                         cur[rk] = rv
+                if has_bad_st and "station_id" in cur and cur.get("station_id") is None:
+                    cur.pop("station_id", None)
 
     def _add_mission(raw_m, fallback_mid=None, fallback_aid=None):
         if raw_m is None or isinstance(raw_m, (bool,) + _PY_INT_TYPES + _TEXT_TYPES):

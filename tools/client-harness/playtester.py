@@ -7242,6 +7242,8 @@ class PlaytesterBugOracle:
         "keepstarpersystemlimit": "KeepstarPerSystemLimit",
         "couriernotatdestinationstation": "CourierNotAtDestinationStation",
         "industryslotsfull": "IndustrySlotsFull",
+        "maxfactoryslotusagereached": "IndustrySlotsFull",
+        "maxresearchfacilityslotusagereached": "IndustrySlotsFull",
         "agentnotcolocated": "AgentNotCoLocated",
         "insufficientfuel": "InsufficientFuel",
         "shipoutofboardingrange": "ShipOutOfBoardingRange",
@@ -7605,7 +7607,18 @@ class PlaytesterBugOracle:
             (ctx_err.get("contract_id") or ctx_err.get("contractID")) if ctx_err else None
         )
         contract_type: Optional[str] = None
+        contract_start_station_id: Optional[int] = cls._coerce_positive_int(
+            (ctx_err.get("start_station_id") or ctx_err.get("startStationID")) if ctx_err else None
+        )
+        contract_for_corp: Optional[bool] = None
+        contract_for_corp_invalid: bool = False
         if ctx_err:
+            raw_fc_err = ctx_err.get("for_corp") if "for_corp" in ctx_err else ctx_err.get("forCorp")
+            if raw_fc_err is not None:
+                if isinstance(raw_fc_err, (bool, int)):
+                    contract_for_corp = bool(raw_fc_err)
+                else:
+                    contract_for_corp_invalid = True
             raw_ct_err = (
                 ctx_err.get("contract_type")
                 if ctx_err.get("contract_type") is not None
@@ -7837,27 +7850,56 @@ class PlaytesterBugOracle:
 
                 raw_c_items = None
                 raw_ct = None
+                raw_start_st = None
+                raw_for_corp = None
+                has_raw_for_corp = False
                 if isinstance(args_tuple[0], dict):
-                    raw_c_items = args_tuple[0].get("itemList")
+                    p0 = args_tuple[0]
+                    raw_c_items = p0.get("itemList")
                     if raw_c_items is None:
-                        raw_c_items = args_tuple[0].get("items")
-                    raw_ct = args_tuple[0].get("contractType")
+                        raw_c_items = p0.get("items")
+                    raw_ct = p0.get("contractType")
                     if raw_ct is None:
-                        raw_ct = args_tuple[0].get("type")
-                elif len(args_tuple) >= 1:
-                    raw_ct = args_tuple[0]
-                if not isinstance(args_tuple[0], dict) and len(args_tuple) >= 13:
-                    raw_c_items = args_tuple[12]
+                        raw_ct = p0.get("type")
+                    raw_start_st = p0.get("startStationID")
+                    if "forCorp" in p0:
+                        raw_for_corp = p0.get("forCorp")
+                        has_raw_for_corp = True
+                else:
+                    if len(args_tuple) >= 1:
+                        raw_ct = args_tuple[0]
+                    if len(args_tuple) >= 6:
+                        raw_start_st = args_tuple[5]
+                    if len(args_tuple) >= 13:
+                        raw_c_items = args_tuple[12]
+                    if len(args_tuple) >= 16:
+                        raw_for_corp = args_tuple[15]
+                        has_raw_for_corp = True
+                    if raw_ct is None and not args_tuple:
+                        raw_ct = kw_dict.get("contractType")
+                        if raw_ct is None:
+                            raw_ct = kw_dict.get("type")
                 if raw_c_items is None:
                     raw_c_items = kw_dict.get("itemList")
                     if raw_c_items is None:
                         raw_c_items = kw_dict.get("items")
-                if raw_ct is None:
-                    raw_ct = kw_dict.get("contractType")
-                    if raw_ct is None:
-                        raw_ct = kw_dict.get("type")
+                if raw_start_st is None:
+                    raw_start_st = kw_dict.get("startStationID")
+                if not has_raw_for_corp and "forCorp" in kw_dict:
+                    raw_for_corp = kw_dict.get("forCorp")
+                    has_raw_for_corp = True
                 if contract_type is None:
                     contract_type = _norm_ct(raw_ct)
+                cand_start_st = cls._coerce_positive_int(raw_start_st)
+                if cand_start_st is not None and contract_start_station_id is None:
+                    contract_start_station_id = cand_start_st
+                if has_raw_for_corp and contract_for_corp is None and not contract_for_corp_invalid:
+                    if raw_for_corp is None:
+                        contract_for_corp = False
+                    elif isinstance(raw_for_corp, (bool, int)):
+                        contract_for_corp = bool(raw_for_corp)
+                    else:
+                        contract_for_corp_invalid = True
                 if raw_c_items is not None:
                     c_iids = _collect_id_list(raw_c_items)
                     if c_iids:
@@ -8422,6 +8464,9 @@ class PlaytesterBugOracle:
             "activity_id": activity_id,
             "contract_id": contract_id,
             "contract_type": contract_type,
+            "contract_start_station_id": contract_start_station_id,
+            "contract_for_corp": contract_for_corp,
+            "contract_for_corp_invalid": contract_for_corp_invalid,
             "agent_id": agent_id,
             "mission_id": mission_id,
             "agent_action_id": agent_action_id,
@@ -14445,7 +14490,7 @@ class PlaytesterBugOracle:
         ui_state: Optional[Dict[str, Any]],
         ctx: Dict[str, Any],
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
-        """Exempt `ItemCannotBeContracted` ONLY when offered items/descendants are courier cargo or Asset Safety wraps."""
+        """Exempt `ItemCannotBeContracted` ONLY when CreateContract preconditions & item precedence match Rust."""
         if not isinstance(ui_state, dict):
             return False, None
         sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
@@ -14455,6 +14500,36 @@ class PlaytesterBugOracle:
         meth_low = str(ctx.get("method") or "").strip().lower()
         if svc_low not in ("contractproxy", "contracts") or meth_low != "createcontract":
             return False, None
+
+        # `contracts_service.rs:617-632, 681-692, 758-767` validate contractType, startStationID,
+        # and forCorp BEFORE inspecting any offered items.
+        ctype_norm = ctx.get("contract_type")
+        if ctype_norm not in ("itemexchange", "auction", "courier"):
+            return False, None
+        if ctx.get("contract_for_corp_invalid") is True:
+            return False, None
+        eff_start_station_id = (
+            cls._coerce_positive_int(ctx.get("contract_start_station_id"))
+            or cls._coerce_positive_int(sess.get("stationid"))
+            or cls._coerce_positive_int(sess.get("structureid"))
+        )
+        if eff_start_station_id is None:
+            return False, None
+
+        ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else {}
+        active_ships = {
+            x
+            for x in (
+                cls._coerce_positive_int(sess.get("shipid")),
+                cls._coerce_positive_int(ship_state.get("ship_id")),
+            )
+            if x is not None
+        }
+        valid_cand_flags = (
+            {62, 116, 117, 118, 119, 120, 121, 122}
+            if ctx.get("contract_for_corp") is True
+            else {4}
+        )
 
         inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
         imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else None
@@ -14495,7 +14570,6 @@ class PlaytesterBugOracle:
                 return False
             return _is_wrap_or_container_meta(imeta.get(str(pid)))
 
-        ctype_norm = ctx.get("contract_type")
         children_by_parent: Dict[int, List[int]] = {}
         for k_str, meta_val in imeta.items():
             c_k = cls._coerce_positive_int(k_str)
@@ -14506,9 +14580,14 @@ class PlaytesterBugOracle:
         courier_match_id: Optional[int] = None
         safety_match_id: Optional[int] = None
         for cand_id in candidate_ids:
+            # `contracts_service.rs:946-951` emits `CannotContractActiveShip` BEFORE container,
+            # `courier_cargo:`, `ItemInsideContainer`, and Asset Safety wrap checks.
+            if cand_id in active_ships:
+                return False, None
+
             # `contracts_service.rs:952-960` emits `CannotContractNonEmptyContainer` on Courier contracts
             # BEFORE checking `courier_cargo:`, `ItemInsideContainer`, or `is_item_in_asset_safety_wrap`.
-            if ctype_norm in (None, "courier"):
+            if ctype_norm == "courier":
                 if children_by_parent.get(cand_id):
                     return False, None
                 if _is_wrap_or_container_meta(imeta.get(str(cand_id))) and (
@@ -14517,9 +14596,8 @@ class PlaytesterBugOracle:
                 ):
                     return False, None
 
-            # `contracts_service.rs:968-979`: `courier_cargo:` on the direct candidate triggers first;
-            # otherwise `_direct_parent_is_wrap_or_container` emits `ItemInsideContainer` immediately
-            # before wrap checks, descendant traversal, or subsequent `item_ids_req` entries.
+            # `contracts_service.rs:968-985`: `courier_cargo:` on the direct candidate triggers first;
+            # then `_direct_parent_is_wrap_or_container` (`ItemInsideContainer`), then direct wrap check.
             cand_meta = imeta.get(str(cand_id))
             if isinstance(cand_meta, dict):
                 cand_cname = str(cand_meta.get("custom_name") or cand_meta.get("name") or "").strip().lower()
@@ -14528,24 +14606,65 @@ class PlaytesterBugOracle:
                     break
             if _direct_parent_is_wrap_or_container(cand_id):
                 return False, None
+            if not isinstance(cand_meta, dict):
+                return False, None
+            if (
+                cls._coerce_positive_int(cand_meta.get("type_id")) == 60
+                or cand_meta.get("is_asset_safety_wrap") is True
+                or cand_meta.get("in_asset_safety_wrap") is True
+            ):
+                safety_match_id = cand_id
+                break
 
-            queue: List[int] = [cand_id]
-            seen_q: set = set()
+            # `contracts_service.rs:991-1034`: verify candidate location (`start_station_id`) and
+            # hangar flag BEFORE descending into `cand_id` children or advancing to later candidates.
+            cand_loc = cls._coerce_positive_int(cand_meta.get("location_id"))
+            if cand_loc is None or cand_loc != eff_start_station_id:
+                return False, None
+            cand_flag = cls._coerce_nonneg_int(cand_meta.get("flag_id"))
+            if cand_flag is None or cand_flag not in valid_cand_flags:
+                return False, None
+
+            descendants: List[int] = []
+            queue: List[int] = sorted(children_by_parent.get(cand_id, ()))
+            seen_q: set = {cand_id}
             while queue:
                 cur_id = queue.pop(0)
                 if cur_id in seen_q:
                     continue
                 seen_q.add(cur_id)
-                meta = imeta.get(str(cur_id))
+                descendants.append(cur_id)
+                for nxt_id in sorted(children_by_parent.get(cur_id, ())):
+                    if nxt_id not in seen_q:
+                        queue.append(nxt_id)
+
+            if _is_wrap_or_container_meta(cand_meta) and (
+                inv_state.get("station_inventory_complete") is not True
+                or inv_state.get("item_metadata_truncated") is True
+            ):
+                return False, None
+            if any(d_id in active_ships for d_id in descendants):
+                return False, None
+
+            for d_id in descendants:
+                meta = imeta.get(str(d_id))
                 if isinstance(meta, dict):
                     cname = str(meta.get("custom_name") or meta.get("name") or "").strip().lower()
                     if meta.get("is_courier_cargo") is True or cname.startswith("courier_cargo:"):
-                        courier_match_id = courier_match_id or cur_id
-                    if cls._coerce_positive_int(meta.get("type_id")) == 60 or meta.get("is_asset_safety_wrap") is True:
-                        safety_match_id = safety_match_id or cur_id
-                    elif meta.get("in_asset_safety_wrap") is True and not _direct_parent_is_wrap_or_container(cur_id):
-                        safety_match_id = safety_match_id or cur_id
-                queue.extend(children_by_parent.get(cur_id, ()))
+                        courier_match_id = d_id
+                        break
+                else:
+                    return False, None
+                if (
+                    cls._coerce_positive_int(meta.get("type_id")) == 60
+                    or meta.get("is_asset_safety_wrap") is True
+                    or meta.get("in_asset_safety_wrap") is True
+                ):
+                    safety_match_id = d_id
+                    break
+                d_flag = cls._coerce_nonneg_int(meta.get("flag_id"))
+                if d_flag in (63, 72):
+                    return False, None
             if courier_match_id is not None or safety_match_id is not None:
                 break
 
@@ -14610,6 +14729,12 @@ class PlaytesterBugOracle:
         if eff_act is None:
             return False, None
 
+        raw_ue_low = str(ctx.get("raw_ue_key") or "").strip().lower()
+        if raw_ue_low == "maxfactoryslotusagereached" and eff_act != 1:
+            return False, None
+        if raw_ue_low == "maxresearchfacilityslotusagereached" and eff_act not in (3, 4, 5, 8):
+            return False, None
+
         if eff_act == 1:
             bucket = "manufacturing"
             sk_pair = ("3387", "24625")
@@ -14643,6 +14768,16 @@ class PlaytesterBugOracle:
         max_slots = ind_max if ind_max is not None else skill_max
         if max_slots is None or max_slots < 1:
             return False, None
+
+        dvals = ctx["dict_vals"]
+        if "current" in dvals:
+            rep_cur_d = cls._coerce_nonneg_int(dvals.get("current"))
+            if rep_cur_d is None or rep_cur_d != used_slots:
+                return False, None
+        if "max" in dvals:
+            rep_max_d = cls._coerce_positive_int(dvals.get("max"))
+            if rep_max_d is None or rep_max_d != max_slots:
+                return False, None
 
         m_counts = re.search(r"\b(\d+)\s*/\s*(\d+)\s*slots\b", str(raw_err or ""), re.IGNORECASE)
         if m_counts:
@@ -14707,7 +14842,15 @@ class PlaytesterBugOracle:
         m_rec: Optional[Dict[str, Any]] = None
         if mission_id is not None and isinstance(m_map.get(str(mission_id)), dict):
             m_rec = m_map[str(mission_id)]
-        if agent_id is None and isinstance(m_rec, dict):
+        if eff_action_id == 6 and mission_id is not None and not isinstance(m_rec, dict):
+            return False, None
+        if isinstance(m_rec, dict) and eff_action_id in (3, 4, 6):
+            m_ag = cls._coerce_positive_int(m_rec.get("agent_id"))
+            if m_ag is not None:
+                if agent_id is not None and agent_id != m_ag:
+                    return False, None
+                agent_id = m_ag
+        elif agent_id is None and isinstance(m_rec, dict):
             agent_id = cls._coerce_positive_int(m_rec.get("agent_id"))
         if agent_id is None:
             m_ag = re.search(r"\bAgent\s+(\d+)\b", str(raw_err or ""))
@@ -14810,6 +14953,8 @@ class PlaytesterBugOracle:
         if not isinstance(ui_state, dict):
             return False, None
         sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        if cls._coerce_positive_int(sess.get("charid")) is None:
+            return False, None
         space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
         ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else {}
         inv_state = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
@@ -15030,8 +15175,6 @@ class PlaytesterBugOracle:
                 "detail": raw_err[:240],
             }
 
-        if cls._coerce_positive_int(sess.get("charid")) is None:
-            return False, None
         mod_cur_dock = cls._coerce_positive_int(sess.get("stationid")) or cls._coerce_positive_int(sess.get("structureid"))
         if mod_cur_dock is not None or space.get("in_space") is not True:
             return False, None
@@ -15047,7 +15190,7 @@ class PlaytesterBugOracle:
         elif not ctx.get("is_module_context"):
             return False, None
 
-        mods, is_specific = cls._find_matching_ship_modules(
+        mods, _is_specific = cls._find_matching_ship_modules(
             ui_state,
             module_id=ctx.get("module_id"),
             target_hint=ctx.get("module_hint") or "",
@@ -15056,10 +15199,7 @@ class PlaytesterBugOracle:
             m for m in mods
             if isinstance(m, dict) and cls._coerce_positive_int(m.get("fuel_type_id")) is not None
         ]
-        if is_specific:
-            if not mods or len(fuel_mods) != len(mods):
-                return False, None
-        elif not fuel_mods:
+        if not mods or len(fuel_mods) != len(mods):
             return False, None
 
         def _is_cyno_or_portal_mod(m: Dict[str, Any]) -> bool:
@@ -15081,6 +15221,8 @@ class PlaytesterBugOracle:
             m_type = cls._coerce_positive_int(m.get("type_id"))
             m_grp = cls._coerce_positive_int(m.get("group_id"))
             eff_grp = m_grp if m_grp is not None else cls._sde_type_group_id(m_type)
+            if svc_low == "superweaponmgr":
+                return eff_grp == 588
             if eff_grp is not None and eff_grp in cls._INSUFFICIENT_FUEL_MODULE_GROUPS:
                 return True
             return m_type is not None and m_type in cls._INSUFFICIENT_FUEL_MODULE_TYPES
@@ -15100,14 +15242,15 @@ class PlaytesterBugOracle:
         def _is_non_strict_tactical_mod(m: Dict[str, Any]) -> bool:
             m_type = cls._coerce_positive_int(m.get("type_id"))
             m_grp = cls._coerce_positive_int(m.get("group_id"))
+            eff_grp = m_grp if m_grp is not None else cls._sde_type_group_id(m_type)
             m_name_low = str(m.get("name") or "").lower()
             is_siege = m_type in (20280, 4292) or "siege" in m_name_low
             is_triage = m_type in (27951, 4294) or "triage" in m_name_low
-            is_phenom = m_grp == 1815 or "phenomena generator" in m_name_low
+            is_phenom = eff_grp == 1815 or "phenomena generator" in m_name_low
             if is_siege or is_triage or is_phenom:
                 return False
             return (
-                m_grp == 515
+                eff_grp == 515
                 or m_type in (33400, 28583, 58945)
                 or "bastion" in m_name_low
                 or "industrial core" in m_name_low
@@ -15115,8 +15258,10 @@ class PlaytesterBugOracle:
 
         def _is_entosis_mod(m: Dict[str, Any]) -> bool:
             m_type = cls._coerce_positive_int(m.get("type_id"))
+            m_grp = cls._coerce_positive_int(m.get("group_id"))
+            eff_grp = m_grp if m_grp is not None else cls._sde_type_group_id(m_type)
             m_name_low = str(m.get("name") or "").lower()
-            return m_type in (34593, 34595) or "entosis" in m_name_low
+            return eff_grp == 1313 or m_type in (34593, 34595) or "entosis" in m_name_low
 
         def _effective_mod_fuel_need(m: Dict[str, Any]) -> Optional[int]:
             base_q = cls._coerce_positive_int(m.get("fuel_quantity"))
@@ -15187,17 +15332,17 @@ class PlaytesterBugOracle:
 
         svc_low = str(ctx.get("service") or "").strip().lower()
         meth_low = str(ctx.get("method") or "").strip().lower()
-        if svc_low not in ("ship", "dogmaim", "bound_object", "moniker"):
+        if svc_low not in ("ship", "bound_object", "moniker"):
             return False, None
-        if meth_low not in ("board", "boardstoredship", "launchshipfrombay"):
+        if meth_low not in ("board", "boardstoredship"):
             return False, None
 
         err_low = str(raw_err or "").lower()
-        bay_mode = bool("bay host" in err_low or meth_low in ("boardstoredship", "launchshipfrombay"))
+        bay_mode = bool("bay host" in err_low or meth_low == "boardstoredship")
 
         host_id = ctx.get("host_id")
         target_id = host_id if host_id is not None else ctx.get("target_id")
-        if target_id is None and meth_low in ("boardstoredship", "launchshipfrombay"):
+        if target_id is None and meth_low == "boardstoredship":
             target_id = ctx.get("container_id")
         if target_id is None:
             return False, None
@@ -15685,9 +15830,11 @@ class PlaytesterBugOracle:
         ui_sub = ui_state.get("ui") if isinstance(ui_state.get("ui"), dict) else {}
         sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
 
-        raw_wname = ctx["dict_vals"].get("window_name")
-        if not raw_wname and isinstance(ctx.get("action"), dict) and not meth_low:
-            raw_wname = ctx["action"].get("target") or ctx["action"].get("window_name")
+        dict_wname = ctx["dict_vals"].get("window_name")
+        action_wname = None
+        if not dict_wname and isinstance(ctx.get("action"), dict) and not meth_low:
+            action_wname = ctx["action"].get("target") or ctx["action"].get("window_name")
+        raw_wname = dict_wname or action_wname
         win_low = str(raw_wname or "").strip().lower()
 
         raw_blocked = ui_sub.get("blocked_window_names")
@@ -15706,9 +15853,7 @@ class PlaytesterBugOracle:
         )
 
         precond: Optional[str] = None
-        if ui_sub.get("window_open_blocked") is True or ui_state.get("window_open_blocked") is True:
-            precond = "window_open_explicitly_blocked"
-        elif win_low and win_low in blocked_set:
+        if win_low and win_low in blocked_set and (bool(dict_wname) or has_open_frame):
             precond = "window_in_blocked_registry"
         elif has_open_frame:
             if ui_state.get("is_loading") is True:

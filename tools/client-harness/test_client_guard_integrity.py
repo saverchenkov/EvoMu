@@ -2939,6 +2939,8 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
         t3e_state_aliases = {
             "couriernotatdestinationstation": "CourierNotAtDestinationStation",
             "industryslotsfull": "IndustrySlotsFull",
+            "maxfactoryslotusagereached": "IndustrySlotsFull",
+            "maxresearchfacilityslotusagereached": "IndustrySlotsFull",
             "agentnotcolocated": "AgentNotCoLocated",
             "insufficientfuel": "InsufficientFuel",
             "shipoutofboardingrange": "ShipOutOfBoardingRange",
@@ -12417,12 +12419,95 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
                 "inventory_state": {
                     "station_inventory_complete": True,
                     "item_metadata_by_id": {
-                        "91005": {"type_id": 23, "group_id": 12, "location_id": 60003760},
+                        "91005": {"type_id": 23, "group_id": 12, "location_id": 60003760, "flag_id": 4},
                         "91001": {"type_id": 34, "location_id": 91005, "custom_name": "courier_cargo:42:7701"},
                     },
                 },
             },
             expected_key="ItemCannotBeContracted",
+        )
+        # T3E-03: Rust CreateContract validates contractType, active ship, and direct-item location/flag BEFORE ItemCannotBeContracted
+        for bad_ct_args in (
+            "(99, 0, 0, 1440, 1, 60003760, 60003760, 1000.0, 0.0, 0.0, 't', 'd', [(91001, 1)], [], [], False)",
+            "({'contractType': 'Loan', 'itemList': [91001]},)",
+            "({'contractType': 'courier', 'itemList': [91001]},)",
+            "({'itemList': [91001]},)",
+        ):
+            self.assertFalse(self.oracle.is_expected_user_error({**err_courier, "args": bad_ct_args}, "", ui_state=courier_fx))
+        hangar_cont_courier_fx = {
+            "session": {"charid": 42, "stationid": 60003760, "shipid": 99001},
+            "inventory_state": {
+                "station_inventory_complete": True,
+                "item_metadata_by_id": {
+                    "91005": {"type_id": 23, "group_id": 12, "location_id": 60003760, "flag_id": 4},
+                    "91001": {"type_id": 34, "location_id": 91005, "flag_id": 4, "custom_name": "courier_cargo:42:7701"},
+                },
+            },
+        }
+        cont_courier_err = {**err_courier, "args": "(1, 0, 0, 1440, 1, 60003760, 60003760, 1000.0, 0.0, 0.0, 't', 'd', [91005], [], [], False)"}
+        self._assert_verified(cont_courier_err, hangar_cont_courier_fx, expected_key="ItemCannotBeContracted")
+        # Active ship as candidate OR descendant emits CannotContractActiveShip BEFORE ItemCannotBeContracted
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                cont_courier_err,
+                "",
+                ui_state={**hangar_cont_courier_fx, "session": {"charid": 42, "stationid": 60003760, "shipid": 91005}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                cont_courier_err,
+                "",
+                ui_state={
+                    **hangar_cont_courier_fx,
+                    "inventory_state": {
+                        "station_inventory_complete": True,
+                        "item_metadata_by_id": {
+                            "91005": {"type_id": 23, "group_id": 12, "location_id": 60003760, "flag_id": 4},
+                            "99001": {"type_id": 587, "location_id": 91005, "flag_id": 4},
+                            "91001": {"type_id": 34, "location_id": 91005, "flag_id": 4, "custom_name": "courier_cargo:42:7701"},
+                        },
+                    },
+                },
+            )
+        )
+        # Non-hangar flag or wrong station on direct candidate fails closed BEFORE descendants or later candidates
+        for bad_cand_meta in (
+            {"type_id": 23, "group_id": 12, "location_id": 60003760, "flag_id": 5},
+            {"type_id": 23, "group_id": 12, "location_id": 60003760, "flag_id": 116},
+            {"type_id": 23, "group_id": 12, "location_id": 60008494, "flag_id": 4},
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    cont_courier_err,
+                    "",
+                    ui_state={
+                        "session": {"charid": 42, "stationid": 60003760},
+                        "inventory_state": {
+                            "station_inventory_complete": True,
+                            "item_metadata_by_id": {
+                                "91005": bad_cand_meta,
+                                "91001": {"type_id": 34, "location_id": 91005, "flag_id": 4, "custom_name": "courier_cargo:42:7701"},
+                            },
+                        },
+                    },
+                )
+            )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {**err_wrap, "args": "(1, 0, 0, 1440, 1, 60003760, 60003760, 1000.0, 0.0, 0.0, 't', 'd', [91005, 91000], [], [], False)"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "stationid": 60003760},
+                    "inventory_state": {
+                        "station_inventory_complete": True,
+                        "item_metadata_by_id": {
+                            "91005": {"type_id": 34, "location_id": 60003760, "flag_id": 5},
+                            "91000": {"type_id": 60, "location_id": 60003760, "is_asset_safety_wrap": True},
+                        },
+                    },
+                },
+            )
         )
 
     def test_industry_slots_full_bucket_and_skill_consistency(self):
@@ -12510,6 +12595,46 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
                 bad_act_err,
                 "",
                 ui_state={**full_fx, "industry_state": {**full_fx["industry_state"], "research_used": 1}},
+            )
+        )
+        # Current origin/main V24 industry slot UserErrors: MaxFactorySlotUsageReached (activity 1) & MaxResearchFacilitySlotUsageReached (3,4,5,8)
+        v24_mfg_full_err = {
+            "service": "industryManager",
+            "method": "InstallJob",
+            "args": "({'blueprintID': 8801, 'activityID': 1, 'runs': 1},)",
+            "error": "UserError('MaxFactorySlotUsageReached', {'current': 2, 'max': 2})",
+        }
+        self._assert_verified(v24_mfg_full_err, full_fx, expected_key="IndustrySlotsFull")
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {**v24_mfg_full_err, "error": "UserError('MaxFactorySlotUsageReached', {'current': 9, 'max': 2})"},
+                "",
+                ui_state=full_fx,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {**v24_mfg_full_err, "args": "({'blueprintID': 8801, 'activityID': 4, 'runs': 1},)"},
+                "",
+                ui_state={**full_fx, "industry_state": {**full_fx["industry_state"], "research_used": 1}},
+            )
+        )
+        v24_sci_full_err = {
+            "service": "industryManager",
+            "method": "InstallJob",
+            "args": "({'blueprintID': 8801, 'activityID': 4, 'runs': 1},)",
+            "error": "UserError('MaxResearchFacilitySlotUsageReached', {'current': 1, 'max': 1})",
+        }
+        self._assert_verified(
+            v24_sci_full_err,
+            {**full_fx, "industry_state": {**full_fx["industry_state"], "research_used": 1}},
+            expected_key="IndustrySlotsFull",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {**v24_sci_full_err, "args": "({'blueprintID': 8801, 'activityID': 1, 'runs': 1},)"},
+                "",
+                ui_state=full_fx,
             )
         )
 
@@ -12648,6 +12773,27 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
                 ui_state=diff_station_fx,
             )
         )
+        # T3E-04: DoAction(3|4|6) checks authoritative m_rec["agent_id"] (mismatched args[1] fails closed even when caller supplies a far agent)
+        colocated_mission_fx = {
+            "session": {"charid": 42, "solarsystemid2": 30000142, "stationid": 60003760},
+            "agents_state": {
+                "agents_by_id": {
+                    "3020034": {"agent_id": 3020034, "solar_system_id": 30000142, "station_id": 60003754},
+                    "3020035": {"agent_id": 3020035, "solar_system_id": 30000142, "station_id": 60003760},
+                },
+                "missions_by_id": {
+                    "7702": {"mission_id": 7702, "agent_id": 3020035, "is_courier": False},
+                },
+            },
+        }
+        for act_m in (3, 4, 6):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "agentMgr", "method": "DoAction", "args": f"({act_m}, 3020034, 7702)", "error": "UserError('AgentNotCoLocated', {})"},
+                    "",
+                    ui_state=colocated_mission_fx,
+                )
+            )
 
     def test_insufficient_fuel_module_and_jump_and_unscanned_fuel_bay_fail_closed(self):
         dd_err = {
@@ -12980,6 +13126,62 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             triage_fx,
             expected_key="InsufficientFuel",
         )
+        # T3E-02: mixed non-fuel/fuel loadout when is_specific=False, non-588 superWeaponMgr, missing charid on jump, and unnamed group-1313 Entosis all fail closed
+        mixed_mod_fx = {
+            **triage_fx,
+            "ship_state": {
+                "special_fuel_bay_capacity_m3": 0.0,
+                "modules": [
+                    {"item_id": 9209, "type_id": 440, "group_id": 46, "name": "1MN Afterburner I"},
+                    *triage_fx["ship_state"]["modules"],
+                ],
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {
+                    "error": "UserError('CustomInfo', {'info': 'InsufficientFuel: need 75, have 50'})",
+                    "trace": '  File "eve/client/script/ui/inflight/shipModuleButton.py", line 88, in OnStateChange\n',
+                },
+                "",
+                ui_state=mixed_mod_fx,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {
+                    "service": "superWeaponMgr",
+                    "method": "ActivateSinglePointTargetedModule",
+                    "args": "(9201, 2003)",
+                    "error": "UserError('CustomInfo', {'info': 'InsufficientFuel: need 75, have 50'})",
+                },
+                "",
+                ui_state=triage_fx,
+            )
+        )
+        self.assertFalse(self.oracle.is_expected_user_error(jmp_err, "", ui_state={**jmp_fx, "session": {"solarsystemid": 30000142}}))
+        unnamed_1313_fx = {
+            **entosis_fx,
+            "ship_state": {
+                "special_fuel_bay_capacity_m3": 0.0,
+                "modules": [{"item_id": 9203, "type_id": 9934593, "group_id": 1313, "name": "Auxiliary Module", "fuel_type_id": 16275, "fuel_quantity": 1}],
+            },
+        }
+        self._assert_verified(entosis_err, unnamed_1313_fx, expected_key="InsufficientFuel")
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                entosis_err,
+                "",
+                ui_state={**unnamed_1313_fx, "inventory_state": {**unnamed_1313_fx["inventory_state"], "active_ship_inventory_complete": False}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                entosis_err,
+                "",
+                ui_state={**unnamed_1313_fx, "inventory_state": {**unnamed_1313_fx["inventory_state"], "special_bays": {"155": {"flag_id": 155, "item_quantities": {"16275": 3}}}}},
+            )
+        )
 
     def test_ship_out_of_boarding_range_and_docked_bay_host(self):
         b_err = {"service": "ship", "method": "Board", "args": "(7001,)", "error": "UserError('ShipOutOfBoardingRange', {})"}
@@ -12990,8 +13192,10 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         self._assert_verified(b_err, far_fx, expected_key="ShipOutOfBoardingRange")
         near_fx = {**far_fx, "space": {"in_space": True, "ego": {"in_warp": False, "mode": 0}, "nearby_balls": [{"item_id": 7001, "distance_m": 2499.0}]}}
         self.assertFalse(self.oracle.is_expected_user_error(b_err, "", ui_state=near_fx))
-        # Unrelated service/method fails closed
+        # Unrelated service/method (including dogmaIM / LaunchShipFromBay which emit OutOfRange) fails closed
         self.assertFalse(self.oracle.is_expected_user_error({**b_err, "service": "beyonce", "method": "WarpTo"}, "", ui_state=far_fx))
+        self.assertFalse(self.oracle.is_expected_user_error({**b_err, "service": "dogmaIM", "method": "Board"}, "", ui_state=far_fx))
+        self.assertFalse(self.oracle.is_expected_user_error({**b_err, "method": "LaunchShipFromBay", "args": "(8001, 8002)"}, "", ui_state=far_fx))
 
         # Bay host center distance > 2500m in space, and docked wrong-station host (missing or same-station host fails closed!)
         bay_err = {"service": "ship", "method": "BoardStoredShip", "args": "(8001, 8002)", "error": "UserError('ShipOutOfBoardingRange', {})"}
@@ -13339,6 +13543,40 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
                 ui_state={"is_loading": True},
             )
         )
+        # T3E-05: empty-traceback window_open_blocked=True and action.target-only blocked_window_names without Window.Open frame fail closed
+        for bad_ui in (
+            {"ui": {"window_open_blocked": True}},
+            {"window_open_blocked": True},
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"error": "UserError('WindowBlockedFromOpening', {})"},
+                    "",
+                    ui_state=bad_ui,
+                )
+            )
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {**w_err, "trace": w_tb},
+                    "",
+                    ui_state=bad_ui,
+                )
+            )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"error": "UserError('WindowBlockedFromOpening', {})"},
+                "",
+                ui_state={"ui": {"blocked_window_names": ["Inventory"]}},
+                action={"type": "click_widget", "target": "Inventory"},
+            )
+        )
+        ok_act_w, det_act_w = self.oracle.classify_expected_user_error(
+            {"error": "UserError('WindowBlockedFromOpening', {})", "trace": w_tb},
+            "",
+            ui_state={"ui": {"blocked_window_names": ["Inventory"]}},
+            action={"type": "click_widget", "target": "Inventory"},
+        )
+        self.assertTrue(ok_act_w and det_act_w.get("precondition") == "window_in_blocked_registry")
 
         # All 10 new keys reject stale non-contemporaneous replay in analyze_flight_recorder_anomalies
         stale_anoms = self.oracle.analyze_flight_recorder_anomalies(
@@ -13502,6 +13740,53 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
              mock.patch.object(hook, "_install_warp_telemetry"):
             unhydrated_snap = hook._get_state_snapshot(unhydrated_sm)
         self.assertNotIn("special_fuel_bay_capacity_m3", unhydrated_snap["ship_state"])
+
+        # T3E-01: _collect_cached_agents_state must NOT coerce unparseable/zero/bool stationID to None or overwrite positive station_id on merge
+        bad_agent_sm = _Obj(
+            services={
+                "agents": _Obj(
+                    agentsByID={
+                        3020501: _Obj(agentID=3020501, solarSystemID=30000142, stationID="unknown"),
+                        3020502: _Obj(agentID=3020502, solarSystemID=30000142, stationID=0),
+                        3020503: _Obj(agentID=3020503, solarSystemID=30000142, stationID=False),
+                        3020504: _Obj(agentID=3020504, solarSystemID=30000142, stationID=60003754),
+                        3020505: _Obj(agentID=3020505, solarSystemID=30000142, stationID=None),
+                    }
+                )
+            }
+        )
+        partial_win_uc = _Obj(
+            registry=_Obj(
+                GetWindows=lambda: [
+                    _Obj(destroyed=False, agentID=3020504, agent=_Obj(agentID=3020504, solarSystemID=30000142, stationID=None)),
+                    _Obj(destroyed=False, agentID=3020505, agent=_Obj(agentID=3020505, solarSystemID=30000142, stationID="unknown")),
+                ]
+            )
+        )
+        with mock.patch.object(hook, "_get_uicore", return_value=partial_win_uc):
+            collected_ag = hook._collect_cached_agents_state(bad_agent_sm, {"charid": 42, "solarsystemid2": 30000142}, True)
+        ag_by_id = collected_ag["agents_by_id"]
+        self.assertNotIn("station_id", ag_by_id["3020501"])
+        self.assertNotIn("station_id", ag_by_id["3020502"])
+        self.assertNotIn("station_id", ag_by_id["3020503"])
+        self.assertEqual(ag_by_id["3020504"]["station_id"], 60003754)
+        self.assertNotIn("station_id", ag_by_id["3020505"])
+        # End-to-end into _verify_agent_not_colocated while docked: unparseable/zero/bool FAIL CLOSED while preserved positive Diff-station verifies
+        docked_sess = {"charid": 42, "solarsystemid2": 30000142, "stationid": 60003760}
+        for bad_aid in (3020501, 3020502, 3020503, 3020505):
+            for act_k in (3, 14):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "agentMgr", "method": "DoAction", "args": f"({act_k}, {bad_aid})", "error": "UserError('AgentNotCoLocated', {})"},
+                        "",
+                        ui_state={"session": docked_sess, "agents_state": collected_ag},
+                    )
+                )
+        self._assert_verified(
+            {"service": "agentMgr", "method": "DoAction", "args": "(3, 3020504)", "error": "UserError('AgentNotCoLocated', {})"},
+            {"session": docked_sess, "agents_state": collected_ag},
+            expected_key="AgentNotCoLocated",
+        )
 
 
 if __name__ == "__main__":
