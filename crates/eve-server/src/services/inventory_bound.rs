@@ -23,10 +23,12 @@ use eve_db::InventoryFlag;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, DBRowDescriptor, PyRep};
 use eve_sde::classification::{
-    is_player_corporation, is_solar_system_id, is_solar_system_id_range, is_station_id,
+    cat_ids, is_player_corporation, is_solar_system_id, is_solar_system_id_range, is_station_id,
     is_structure_id,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 /// `inventorycommon/const.pyj: containerGlobal` — global / asset-safety station container.
 const CONTAINER_GLOBAL: i64 = 10_002;
@@ -41,6 +43,15 @@ const CONTAINER_CAPSULEER_DELIVERIES: i64 = 10_015;
 
 /// Error code for calls that arrive without the location-bound moniker.
 const ERR_NOT_BOUND: &str = "InvalidBoundObject";
+/// Transient runtime slot key for bound simulated fitting inventory stubs (`GH #1631`).
+const SIMULATED_SHIP_STUBS_SLOT_KEY: &str = "invbroker_simulated_ship_stubs";
+/// Synthetic `object_id` range `[85_000_000, 90_000_000)` reserved for read-only simulated
+/// fitting inventory stubs (`GH #1631`): strictly outside solar systems (`30_000_000..40_000_000`),
+/// NPC stations (`60_000_000..70_000_000`), characters/starter ships (`>= 90_000_000`),
+/// dynamic ships (`200_000_000..1_000_000_000_000`), and Upwell structures (`>= 1_000_000_000_000`).
+const SIMULATED_STUB_ID_MIN: i64 = 85_000_000;
+const SIMULATED_STUB_ID_SPAN: u64 = 5_000_000;
+const MAX_SIMULATED_STUB_ENTRIES: usize = 4_096;
 
 pub(crate) fn is_locked_space_container_item(it: &eve_db::InventoryItemRecord) -> bool {
     it.flag == InventoryFlag::Locked && is_solar_system_id_range(it.location_id)
@@ -57,23 +68,103 @@ pub(crate) fn locked_space_container_err(item_id: i64) -> BridgeRpcError {
     )
 }
 
+fn fake_item_not_found_err(message: impl Into<String>) -> BridgeRpcError {
+    BridgeRpcError::with_client_error(
+        "FakeItemNotFound",
+        message,
+        eve_proto::ClientError::Internal("FakeItemNotFound".to_owned()),
+    )
+}
+
 fn err(code: &str, message: String) -> Option<Result<PyRep, BridgeRpcError>> {
     Some(Err(BridgeRpcError { code: code.into(), message, client_error: None }))
+}
+
+/// Parsed target argument accepted by `invbroker.GetInventoryFromId`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InventoryTargetArg {
+    ItemId(i64),
+    CompoundSimulated(ParsedCompoundInventoryKey),
+}
+
+/// Parsed V24 ghost-fitting compound inventory key `<flagID>_<typeID>_<counter>_<originalItemID>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedCompoundInventoryKey {
+    flag_id: i64,
+    type_id_raw: Option<u32>,
+    orig_item_id: Option<i64>,
+    canonical_key: String,
+}
+
+fn is_canonical_ascii_digits(s: &str) -> bool {
+    s == "0" || (!s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Parses an EVE V24 ghost-fitting compound inventory key `<flagID>_<typeID>_<counter>_<originalItemID>`
+/// (`ghostFittingUtil.pyj::GetItemKey`).
+///
+/// Malformed or non-compound strings return `None` (`InvalidArguments`); syntactically valid
+/// keys that violate simulated ship/structure domain rules return `Some(...)` so
+/// `GetInventoryFromId` rejects them fail-closed with `FakeItemNotFound`.
+fn parse_compound_inventory_key(raw: &str) -> Option<ParsedCompoundInventoryKey> {
+    let mut parts = raw.split('_');
+    let flag_part = parts.next()?;
+    let type_part = parts.next()?;
+    let counter_part = parts.next()?;
+    let orig_part = parts.next()?;
+    if parts.next().is_some()
+        || !is_canonical_ascii_digits(flag_part)
+        || !is_canonical_ascii_digits(type_part)
+        || !is_canonical_ascii_digits(counter_part)
+    {
+        return None;
+    }
+    let flag_id = flag_part.parse::<i64>().ok()?;
+    let type_id_raw = type_part.parse::<u32>().ok();
+    let _counter = counter_part.parse::<u64>().ok()?;
+    let orig_item_id = if orig_part == "None" {
+        None
+    } else if is_canonical_ascii_digits(orig_part) {
+        Some(orig_part.parse::<i64>().ok()?)
+    } else {
+        return None;
+    };
+    Some(ParsedCompoundInventoryKey {
+        flag_id,
+        type_id_raw,
+        orig_item_id,
+        canonical_key: raw.to_owned(),
+    })
+}
+
+fn extract_inventory_target_scalar(rep: &PyRep) -> Option<InventoryTargetArg> {
+    match rep {
+        PyRep::Integer(id) => Some(InventoryTargetArg::ItemId(*id)),
+        _ => rep
+            .as_str()
+            .and_then(parse_compound_inventory_key)
+            .map(InventoryTargetArg::CompoundSimulated),
+    }
+}
+
+fn extract_inventory_target_arg(rep: &PyRep) -> Option<InventoryTargetArg> {
+    match rep {
+        PyRep::KeyVal(_)
+        | PyRep::Dict(_)
+        | PyRep::DBRow { .. }
+        | PyRep::Object { .. }
+        | PyRep::ObjectEx { .. } => rep
+            .dict_get("itemID")
+            .and_then(extract_inventory_target_scalar),
+        _ => extract_inventory_target_scalar(rep),
+    }
 }
 
 /// Extracts an inventory target `itemID` from a bare integer or an EVE item descriptor
 /// (`KeyVal`, `Dict`, `DBRow`, `Object`, or `ObjectEx` carrying an integer `"itemID"` field).
 pub(crate) fn extract_inventory_item_id(rep: &PyRep) -> Option<i64> {
-    match rep {
-        PyRep::Integer(id) => Some(*id),
-        PyRep::KeyVal(_)
-        | PyRep::Dict(_)
-        | PyRep::DBRow { .. }
-        | PyRep::Object { .. }
-        | PyRep::ObjectEx { .. } => match rep.dict_get("itemID") {
-            Some(PyRep::Integer(id)) => Some(*id),
-            _ => None,
-        },
+    match extract_inventory_target_arg(rep) {
+        Some(InventoryTargetArg::ItemId(id)) => Some(id),
         _ => None,
     }
 }
@@ -188,10 +279,22 @@ pub fn handle(
         }
         "GetInventoryFromId" => {
             // `passive` (args[1]) only controls client-side lazy priming; the server hands out the
-            // same inventory either way. V24.01 callers (such as post-AssembleShip flows) may pass
-            // either a bare integer itemID or an item descriptor KeyVal/Dict/Row containing itemID.
-            let Some(item_id) = args.first().and_then(extract_inventory_item_id) else {
+            // same inventory either way. V24.01 callers may pass a bare integer itemID, an item
+            // descriptor carrying `"itemID"`, or a simulated fitting string key (`<flag>_<type>_<n>_<orig>`).
+            let Some(target) = args.first().and_then(extract_inventory_target_arg) else {
                 return err("InvalidArguments", "invbroker.GetInventoryFromId expects (itemID, passive)".into());
+            };
+            let item_id = match target {
+                InventoryTargetArg::ItemId(id) => id,
+                InventoryTargetArg::CompoundSimulated(ref key) => {
+                    return Some(handle_simulated_compound_inventory_from_id(
+                        ctx,
+                        session,
+                        char_id,
+                        location_id,
+                        key,
+                    ));
+                }
             };
             let docked = session.station_id.or(session.structure_id);
             let in_bound_system = session.station_id.is_none()
@@ -825,14 +928,244 @@ pub(crate) fn snapshot_contains_entity_id(snap: &eve_db::WorldStateSnapshot, id:
         || snap.fleets.contains_key(&id)
 }
 
-/// Resolves a stub ship `type_id` for a missing ship inventory handle (`GH #803` dynamic ships
-/// and stale removed demo starter Rifter `100_000_001` / `100_000_002`, `GH #1371`).
-///
-/// For the legacy demo starter ships, only returns a Rifter (`587`) stub when `seed_demo` is
-/// enabled, `item_id` does not collide with any live world entity table, and the authenticated
-/// owner is either docked or piloting a different non-capsule hull so non-demo servers and
-/// in-space post-ship-loss capsule checks continue raising `FakeItemNotFound`.
-pub(crate) fn resolve_missing_ship_stub_type_id(
+/// Registered read-only synthetic ship/structure inventory handle (`GH #1631`).
+#[derive(Debug, Clone)]
+struct SimulatedShipStubEntry {
+    stub_id: i64,
+    session_id: u64,
+    char_id: i64,
+    bound_location_id: i64,
+    is_docked: bool,
+    type_id: u32,
+    canonical_key: String,
+}
+
+/// Bounded repository-scoped registry of synthetic simulated inventory stubs (`GH #1631`).
+#[derive(Default)]
+struct SimulatedShipStubRegistry {
+    next_offset: AtomicU64,
+    entries: RwLock<VecDeque<SimulatedShipStubEntry>>,
+}
+
+fn simulated_ship_stub_registry(ctx: &ServerContext) -> Arc<SimulatedShipStubRegistry> {
+    ctx.db.get_or_init_transient_runtime_slot(
+        SIMULATED_SHIP_STUBS_SLOT_KEY,
+        SimulatedShipStubRegistry::default,
+    )
+}
+
+fn is_simulated_stub_id(item_id: i64) -> bool {
+    const SIMULATED_STUB_ID_MAX_EXCLUSIVE: i64 =
+        SIMULATED_STUB_ID_MIN + (SIMULATED_STUB_ID_SPAN as i64);
+    (SIMULATED_STUB_ID_MIN..SIMULATED_STUB_ID_MAX_EXCLUSIVE).contains(&item_id)
+}
+
+fn current_effective_inventory_location(session: &SessionState) -> Option<i64> {
+    session
+        .station_id
+        .or(session.structure_id)
+        .or_else(|| session.solar_system_id.map(i64::from))
+        .filter(|&id| id > 0)
+}
+
+fn is_session_at_invbroker_location(session: &SessionState, location_id: i64) -> bool {
+    if location_id <= 0 || current_effective_inventory_location(session).is_none() {
+        return false;
+    }
+    let docked = session.station_id.or(session.structure_id);
+    let in_bound_system = session.station_id.is_none()
+        && session.solar_system_id.map(i64::from) == Some(location_id);
+    docked == Some(location_id) || in_bound_system
+}
+
+fn is_stub_candidate_free_in_snap(ctx: &ServerContext, cand: i64) -> bool {
+    let in_sde = ctx.sde.stations.contains_key(&cand)
+        || u32::try_from(cand)
+            .ok()
+            .is_some_and(|sid| ctx.sde.solar_systems.contains_key(&sid));
+    if in_sde {
+        return false;
+    }
+    ctx.db.with_snapshot(|snap| {
+        !snapshot_contains_entity_id(snap, cand)
+            && !snap.items.values().any(|it| it.location_id == cand)
+    })
+}
+
+fn register_or_reuse_simulated_ship_stub(
+    ctx: &ServerContext,
+    session: &SessionState,
+    char_id: i64,
+    bound_location_id: i64,
+    type_id: u32,
+    canonical_key: &str,
+) -> Result<i64, BridgeRpcError> {
+    let is_docked = session.station_id.or(session.structure_id).is_some();
+    let reg = simulated_ship_stub_registry(ctx);
+    let existing_opt = {
+        let guard = reg.entries.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .rev()
+            .find(|e| {
+                e.session_id == session.session_id
+                    && e.char_id == char_id
+                    && e.bound_location_id == bound_location_id
+                    && e.is_docked == is_docked
+                    && e.canonical_key == canonical_key
+            })
+            .map(|e| e.stub_id)
+    };
+    let mut collided_id: Option<i64> = None;
+    if let Some(existing_id) = existing_opt {
+        if is_stub_candidate_free_in_snap(ctx, existing_id) {
+            return Ok(existing_id);
+        }
+        collided_id = Some(existing_id);
+    }
+
+    for _ in 0..8_192 {
+        let offset = reg.next_offset.fetch_add(1, Ordering::Relaxed) % SIMULATED_STUB_ID_SPAN;
+        let cand = SIMULATED_STUB_ID_MIN + (offset as i64);
+        if !is_stub_candidate_free_in_snap(ctx, cand) {
+            continue;
+        }
+        let mut guard = reg.entries.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.iter().rev().find(|e| {
+            e.session_id == session.session_id
+                && e.char_id == char_id
+                && e.bound_location_id == bound_location_id
+                && e.is_docked == is_docked
+                && e.canonical_key == canonical_key
+        }) {
+            if Some(existing.stub_id) != collided_id {
+                let existing_id = existing.stub_id;
+                drop(guard);
+                if is_stub_candidate_free_in_snap(ctx, existing_id) {
+                    return Ok(existing_id);
+                }
+                collided_id = Some(existing_id);
+                continue;
+            }
+        }
+        if guard.iter().any(|e| e.stub_id == cand) {
+            continue;
+        }
+        if let Some(bad_id) = collided_id {
+            guard.retain(|e| e.stub_id != bad_id);
+        }
+        while guard.len() >= MAX_SIMULATED_STUB_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back(SimulatedShipStubEntry {
+            stub_id: cand,
+            session_id: session.session_id,
+            char_id,
+            bound_location_id,
+            is_docked,
+            type_id,
+            canonical_key: canonical_key.to_owned(),
+        });
+        return Ok(cand);
+    }
+
+    Err(fake_item_not_found_err(format!(
+        "No synthetic stub inventory slot available for `{canonical_key}`"
+    )))
+}
+
+/// Handles V24 ghost-fitting compound ship/structure inventory requests (`GH #1631`)
+/// by validating type/flag/location constraints fail-closed and returning a read-only
+/// session- and location-scoped synthetic inventory stub.
+fn handle_simulated_compound_inventory_from_id(
+    ctx: &ServerContext,
+    session: &SessionState,
+    char_id: i64,
+    location_id: i64,
+    key: &ParsedCompoundInventoryKey,
+) -> Result<PyRep, BridgeRpcError> {
+    // Simulated root keys (`ghostFittingUtil.pyj::GetItemKey`) encode `flagID == 0` for a
+    // ship (`cat_ids::SHIP`) or Upwell structure (`cat_ids::STRUCTURE`); never query or expose
+    // `key.orig_item_id`'s live inventory even when it names an existing entity.
+    let valid_type_id = (key.flag_id == 0 && key.orig_item_id != Some(0))
+        .then_some(key.type_id_raw)
+        .flatten()
+        .filter(|&tid| {
+            tid > 0
+                && ctx.sde.types.get(&tid).is_some_and(|t| {
+                    matches!(t.category_id, cat_ids::SHIP | cat_ids::STRUCTURE)
+                })
+        });
+    let Some(type_id) = valid_type_id else {
+        return Err(fake_item_not_found_err(format!(
+            "Simulated inventory key `{}` is not a valid ship or structure fitting target",
+            key.canonical_key
+        )));
+    };
+    if !is_session_at_invbroker_location(session, location_id) {
+        return Err(BridgeRpcError::inventory_not_accessible(
+            None,
+            Some(char_id),
+            Some(location_id),
+            format!(
+                "simulated inventory for `{}` is not reachable by character {char_id} at {location_id}",
+                key.canonical_key
+            ),
+        ));
+    }
+    let Some(effective_loc_id) = current_effective_inventory_location(session) else {
+        return Err(BridgeRpcError::inventory_not_accessible(
+            None,
+            Some(char_id),
+            Some(location_id),
+            format!("character {char_id} has no active inventory location for simulated fitting"),
+        ));
+    };
+    let stub_id = register_or_reuse_simulated_ship_stub(
+        ctx,
+        session,
+        char_id,
+        effective_loc_id,
+        type_id,
+        &key.canonical_key,
+    )?;
+    ctx.bind_verified_sub_object(session, "invbroker", stub_id)
+        .map(|bid| ctx.bound_object_wire_rep(bid))
+}
+
+fn lookup_simulated_ship_stub_type_id(
+    ctx: &ServerContext,
+    char_id: i64,
+    item_id: i64,
+    is_docked: bool,
+    session_loc_filter: Option<(u64, i64)>,
+) -> Option<u32> {
+    if !is_simulated_stub_id(item_id) {
+        return None;
+    }
+    let stub_type_opt = {
+        let reg = simulated_ship_stub_registry(ctx);
+        let guard = reg.entries.read().unwrap_or_else(|e| e.into_inner());
+        guard
+            .iter()
+            .rev()
+            .find(|e| {
+                e.stub_id == item_id
+                    && e.char_id == char_id
+                    && e.is_docked == is_docked
+                    && session_loc_filter
+                        .is_none_or(|(sid, loc)| e.session_id == sid && e.bound_location_id == loc)
+            })
+            .map(|e| e.type_id)
+    };
+    // Snapshot guard runs only after dropping `reg.entries` to avoid nested lock orders.
+    stub_type_opt.filter(|_| {
+        ctx.db
+            .with_snapshot(|snap| !snapshot_contains_entity_id(snap, item_id))
+    })
+}
+
+fn resolve_legacy_or_dynamic_ship_stub_type_id(
     ctx: &ServerContext,
     char_id: i64,
     item_id: i64,
@@ -870,6 +1203,38 @@ pub(crate) fn resolve_missing_ship_stub_type_id(
     })
 }
 
+/// Resolves a stub ship `type_id` for a missing ship inventory handle (`GH #803` dynamic ships,
+/// stale removed demo starter Rifter `100_000_001` / `100_000_002` `GH #1371`, and V24 simulated
+/// fitting stubs `GH #1631`).
+///
+/// For the legacy demo starter ships, only returns a Rifter (`587`) stub when `seed_demo` is
+/// enabled, `item_id` does not collide with any live world entity table, and the authenticated
+/// owner is either docked or piloting a different non-capsule hull so non-demo servers and
+/// in-space post-ship-loss capsule checks continue raising `FakeItemNotFound`.
+pub(crate) fn resolve_missing_ship_stub_type_id(
+    ctx: &ServerContext,
+    char_id: i64,
+    item_id: i64,
+    authenticated: bool,
+    is_docked: bool,
+    active_ship_id: Option<i64>,
+) -> Option<u32> {
+    if let Some(tid) = resolve_legacy_or_dynamic_ship_stub_type_id(
+        ctx,
+        char_id,
+        item_id,
+        authenticated,
+        is_docked,
+        active_ship_id,
+    ) {
+        return Some(tid);
+    }
+    if !authenticated {
+        return None;
+    }
+    lookup_simulated_ship_stub_type_id(ctx, char_id, item_id, is_docked, None)
+}
+
 /// Session-aware wrapper around [`resolve_missing_ship_stub_type_id`] for bound inventory RPCs
 /// and `invbroker` binding verification.
 pub(crate) fn resolve_missing_ship_stub_type_id_for_session(
@@ -878,13 +1243,28 @@ pub(crate) fn resolve_missing_ship_stub_type_id_for_session(
     char_id: i64,
     item_id: i64,
 ) -> Option<u32> {
-    resolve_missing_ship_stub_type_id(
+    let authenticated = session.user_id.is_some() && Some(char_id) == session.character_id;
+    let is_docked = session.station_id.or(session.structure_id).is_some();
+    if let Some(tid) = resolve_legacy_or_dynamic_ship_stub_type_id(
         ctx,
         char_id,
         item_id,
-        session.user_id.is_some() && Some(char_id) == session.character_id,
-        session.station_id.or(session.structure_id).is_some(),
+        authenticated,
+        is_docked,
         session.ship_id,
+    ) {
+        return Some(tid);
+    }
+    if !authenticated {
+        return None;
+    }
+    let effective_loc = current_effective_inventory_location(session)?;
+    lookup_simulated_ship_stub_type_id(
+        ctx,
+        char_id,
+        item_id,
+        is_docked,
+        Some((session.session_id, effective_loc)),
     )
 }
 
