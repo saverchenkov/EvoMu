@@ -45,6 +45,8 @@ pub use cluster_tick::{
 pub(crate) use cluster_tick::{
     populate_persisted_space_objects_with_warps, sweep_expired_cosmic_anomalies_and_signatures,
 };
+#[cfg(test)]
+pub(crate) use cluster_tick::build_bonused_ship_state_from_snap;
 pub use cluster_tick_downtime::{
     cleanup_npc_wrecks_and_reset_missions_on_downtime, clear_safe_logoff,
     disconnect_safe_logoff_sessions, recover_scanner_probes_on_downtime,

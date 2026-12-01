@@ -213,10 +213,21 @@ async fn try_start_or_resolve_cycle<'a>(
     if method == "Activate" && effect_name == "online" {
         let is_currently_offline = ctx.db.with_snapshot(|s| s.module_online_states.get(&raw_module_id).copied()) == Some(false)
             || ctx.fit(char_id, ship_id).ok().and_then(|f| f.modules.get(&raw_module_id).map(|m| m.state == eve_dogma::ModuleState::Offline)).unwrap_or(false);
-        // When docked or when the module is currently offline in space, `Activate(id, "online")`
-        // brings the fitted module online (`const.effectOnline = 16`). When the module is already
-        // online in space, allow cycle activation to proceed through `handle_module_cycles`.
-        if is_docked || is_currently_offline {
+        let is_rig_or_subsystem = ctx.db.with_snapshot(|s| {
+            s.items.get(&raw_module_id).is_some_and(|it| {
+                it.location_id == ship_id
+                    && matches!(
+                        eve_sde::classification::classify_slot_flag(it.flag as u16),
+                        eve_sde::classification::SlotKind::Rig
+                            | eve_sde::classification::SlotKind::Subsystem
+                    )
+            })
+        });
+        // When docked, when the module is currently offline in space, or when targeting a fitted
+        // rig/subsystem (which must reject via `SetModuleOnline`), `Activate(id, "online")` routes
+        // through `handle_dogma_set_module_online`. When a rack module is already online in space,
+        // allow cycle activation to proceed through `handle_module_cycles`.
+        if is_docked || is_currently_offline || is_rig_or_subsystem {
             if let Some(sys_id) = session.solar_system_id {
                 // Only live loaded solar systems can have an active nanite repair on the ship.
                 if ctx

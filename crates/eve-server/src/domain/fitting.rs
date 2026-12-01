@@ -326,12 +326,8 @@ pub fn fit_and_try_online_in_engine(
     if !engine.modules.contains_key(&module_item_id) {
         return Ok(false);
     }
-    let online_res = match policy {
-        FitOnlinePolicy::CheckSkillsAndResources => engine.set_module_online(module_item_id, sde),
-        FitOnlinePolicy::SkipSkillsCheckResources => {
-            engine.set_module_online_skip_skills(module_item_id, sde)
-        }
-    };
+    let check_skills = matches!(policy, FitOnlinePolicy::CheckSkillsAndResources);
+    let online_res = engine.online_fitted_slot_for_fit_or_rebuild(module_item_id, check_skills, sde);
     Ok(online_res.is_ok())
 }
 

@@ -707,3 +707,165 @@ fn set_module_online_skip_skills_bypasses_skills_but_enforces_burnout_max_group_
     let err_missing = eng.set_module_online_skip_skills(9999, &sde).unwrap_err();
     assert!(err_missing.contains("is not fitted"), "got: {err_missing}");
 }
+
+#[test]
+fn rig_and_subsystem_online_offline_toggling_rejected_and_rack_slots_allowed() {
+    for flag in 11_u16..=34 {
+        assert!(
+            is_toggleable_module_slot_flag(flag),
+            "rack flag {flag} must be toggleable"
+        );
+    }
+    for flag in (92_u16..=99).chain(125_u16..=132).chain(164_u16..=171) {
+        assert!(
+            !is_toggleable_module_slot_flag(flag),
+            "non-rack flag {flag} must not be toggleable"
+        );
+    }
+
+    let mut sde = SdeRegistry::default();
+    sde.types.insert(
+        29984,
+        make_type(
+            29984,
+            963,
+            6,
+            &[
+                (attr_ids::RIG_SLOTS, 3.0),
+                (attr_ids::RIG_SIZE, 2.0),
+                (attr_ids::UPGRADE_CAPACITY, 400.0),
+                (attr_ids::CPU_OUTPUT, 400.0),
+                (attr_ids::POWER_OUTPUT, 400.0),
+            ],
+            &[],
+        ),
+    );
+    sde.types.insert(
+        30001,
+        make_type(
+            30001,
+            954,
+            32,
+            &[(1366, 125.0), (1374, 2.0), (1375, 2.0), (1376, 2.0)],
+            &[3772],
+        ),
+    );
+    sde.types.insert(
+        31001,
+        make_type(
+            31001,
+            773,
+            7,
+            &[
+                (attr_ids::RIG_SIZE, 2.0),
+                (attr_ids::UPGRADE_COST, 50.0),
+                (attr_ids::CPU, 15.0),
+            ],
+            &[2663],
+        ),
+    );
+    sde.types.insert(
+        2001,
+        make_type(2001, 60, 7, &[(attr_ids::CPU, 10.0), (attr_ids::POWER, 5.0)], &[11, 16]),
+    );
+    sde.types.insert(
+        2002,
+        make_type(2002, 61, 7, &[(attr_ids::CPU, 10.0), (attr_ids::POWER, 5.0)], &[13, 16]),
+    );
+    sde.types.insert(
+        2003,
+        make_type(2003, 62, 7, &[(attr_ids::CPU, 10.0), (attr_ids::POWER, 5.0)], &[12, 16]),
+    );
+
+    let mut eng = ShipFittingEngine::from_sde(1, 29984, &sde);
+    eng.fit_module_with_state(100, 30001, 125, true, &sde)
+        .expect("fit subsystem");
+    eng.fit_module_with_state(101, 31001, 92, true, &sde)
+        .expect("fit rig");
+    eng.fit_module_with_state(201, 2001, 11, true, &sde)
+        .expect("fit low mod");
+    eng.fit_module_with_state(202, 2002, 19, true, &sde)
+        .expect("fit med mod");
+    eng.fit_module_with_state(203, 2003, 27, true, &sde)
+        .expect("fit hi mod");
+
+    // Positive toggling for low (11), med (19), and high (27) rack slots
+    for id in [201_i64, 202, 203] {
+        eng.take_module_offline(id, &sde).expect("offline rack module");
+        assert_eq!(eng.modules[&id].state, ModuleState::Offline);
+        eng.set_module_online(id, &sde).expect("online rack module");
+        assert_eq!(eng.modules[&id].state, ModuleState::Online);
+        eng.take_module_offline(id, &sde).expect("offline again");
+        eng.set_module_online_skip_skills(id, &sde)
+            .expect("online skip skills");
+        assert_eq!(eng.modules[&id].state, ModuleState::Online);
+    }
+
+    // Fitted subsystem (125) and rig (92) reject take_module_offline and remain Online
+    for non_rack_id in [100_i64, 101] {
+        let off_err = eng
+            .take_module_offline(non_rack_id, &sde)
+            .expect_err("rig/subsystem must reject take_module_offline");
+        assert!(off_err.contains("rigs and subsystems"), "got: {off_err}");
+        assert_eq!(eng.modules[&non_rack_id].state, ModuleState::Online);
+    }
+
+    // All rig slots (92..=99) and subsystem slots (125..=132) reject offline/online toggling,
+    // and enforce_post_unfit_or_offline_constraints never offlines any of them.
+    for (idx, flag_id) in (92_u16..=99).chain(125_u16..=132).enumerate() {
+        let item_id = 5_000 + idx as i64;
+        let tid = if flag_id >= 125 { 30001 } else { 31001 };
+        eng.modules.insert(
+            item_id,
+            FittedModule {
+                item_id,
+                type_id: tid,
+                flag_id,
+                state: ModuleState::Offline,
+                damage_hp: 0.0,
+                max_hp: 40.0,
+                charge_type_id: None,
+                charge_quantity: 0,
+                dynamic_attribute_overrides: HashMap::new(),
+            },
+        );
+        let on_err = eng
+            .set_module_online(item_id, &sde)
+            .expect_err("rig/subsystem must reject set_module_online");
+        assert!(on_err.contains("rigs and subsystems"), "got: {on_err}");
+        assert_eq!(eng.modules[&item_id].state, ModuleState::Offline);
+
+        let skip_err = eng
+            .set_module_online_skip_skills(item_id, &sde)
+            .expect_err("rig/subsystem must reject set_module_online_skip_skills");
+        assert!(skip_err.contains("rigs and subsystems"), "got: {skip_err}");
+        assert_eq!(eng.modules[&item_id].state, ModuleState::Offline);
+
+        eng.online_fitted_slot_for_fit_or_rebuild(item_id, true, &sde)
+            .expect("rebuild/fit online helper allows passive rig/subsystem");
+        assert_eq!(eng.modules[&item_id].state, ModuleState::Online);
+
+        let off_err = eng
+            .take_module_offline(item_id, &sde)
+            .expect_err("rig/subsystem must reject take_module_offline");
+        assert!(off_err.contains("rigs and subsystems"), "got: {off_err}");
+        assert_eq!(eng.modules[&item_id].state, ModuleState::Online);
+    }
+
+    // CPU overload must offline rack modules (201..=203) without ever offlining 92..=99 or 125..=132.
+    eng.ship.base_attributes.insert(attr_ids::CPU_OUTPUT, 5.0);
+    sde.types
+        .get_mut(&29984)
+        .unwrap()
+        .default_attributes
+        .insert(attr_ids::CPU_OUTPUT, 5.0);
+    eng.recalculate_stats(&sde);
+    let forced = eng.enforce_post_unfit_or_offline_constraints(&sde);
+    assert_eq!(forced, vec![203, 202, 201]);
+    for id in [100_i64, 101] {
+        assert_eq!(eng.modules[&id].state, ModuleState::Online);
+    }
+    for idx in 0..16_i64 {
+        assert_eq!(eng.modules[&(5_000 + idx)].state, ModuleState::Online);
+    }
+}

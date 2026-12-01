@@ -2938,12 +2938,13 @@ impl ServerContext {
         let mut auto_offlined = Vec::new();
         let mut fitted_items = Vec::with_capacity(fittable_items.len());
         for item in fittable_items {
-            let want_online = online_states.get(&item.item_id).copied().unwrap_or(true);
+            let flag_u16 = item.flag as u16;
+            let is_toggleable = eve_dogma::is_toggleable_module_slot_flag(flag_u16);
             if fit
                 .fit_module_with_state(
                     item.item_id,
                     item.type_id,
-                    item.flag as u16,
+                    flag_u16,
                     false,
                     &self.sde,
                 )
@@ -2969,7 +2970,22 @@ impl ServerContext {
                     m.charge_quantity = m.charge_quantity.max(1);
                 }
             }
-            fitted_items.push((item.item_id, item.type_id, want_online));
+            let want_online = online_states.get(&item.item_id).copied().unwrap_or(true);
+            if !is_toggleable {
+                if want_online {
+                    let check_skills = matches!(
+                        eve_sde::classification::classify_slot_flag(flag_u16),
+                        eve_sde::classification::SlotKind::Subsystem
+                    );
+                    let _ = fit.online_fitted_slot_for_fit_or_rebuild(
+                        item.item_id,
+                        check_skills,
+                        &self.sde,
+                    );
+                }
+            } else {
+                fitted_items.push((item.item_id, item.type_id, want_online));
+            }
         }
         fit.recalculate_stats(&self.sde);
         // Pass 1: Online fitted modules whose skill prerequisites are met so skilled modules
@@ -2983,7 +2999,7 @@ impl ServerContext {
                 unskilled_want_online.push(item_id);
                 continue;
             }
-            match fit.set_module_online(item_id, &self.sde) {
+            match fit.online_fitted_slot_for_fit_or_rebuild(item_id, true, &self.sde) {
                 Ok(()) => {
                     if active_states.contains(&item_id) {
                         let _ = fit.activate_module(item_id, false, &self.sde);
@@ -3005,7 +3021,7 @@ impl ServerContext {
             // mutating `snap.module_online_states` (matching pre-fit skill rejection for seeded items
             // while keeping explicitly offline `want_online == false` modules in `fit.modules` for `GetAllInfo`).
             for item_id in unskilled_want_online {
-                match fit.set_module_online_skip_skills(item_id, &self.sde) {
+                match fit.online_fitted_slot_for_fit_or_rebuild(item_id, false, &self.sde) {
                     Ok(()) => {
                         if active_states.contains(&item_id) {
                             let _ = fit.activate_module(item_id, false, &self.sde);

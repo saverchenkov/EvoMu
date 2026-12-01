@@ -543,7 +543,6 @@ pub(crate) async fn handle_invbroker_add(
                 PyRep::Bool(b) => Some(*b),
                 _ => None,
             });
-            let online = explicit_online.unwrap_or(true);
 
             let is_structure_fit_move = ctx.db.with_snapshot(|snap| {
                 (snap.structures.contains_key(&new_loc) && matches!(flag_u16, 11..=34 | 92..=94 | 164..=171))
@@ -561,6 +560,11 @@ pub(crate) async fn handle_invbroker_add(
             }
 
             let is_fitting_slot = crate::domain::fitting::is_ship_fitting_slot_flag(flag);
+            let online = if is_fitting_slot && !eve_dogma::is_toggleable_module_slot_flag(flag_u16) {
+                true
+            } else {
+                explicit_online.unwrap_or(true)
+            };
             let src_is_fitted_module = source_item_opt.as_ref().is_some_and(|src_item| {
                 crate::domain::fitting::is_ship_fitting_slot_flag(src_item.flag)
                     && ctx

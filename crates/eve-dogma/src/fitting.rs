@@ -3,6 +3,19 @@ use eve_sde::{AttributeId, SdeRegistry, TypeId};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Returns `true` iff `flag_id` is a low/med/high rack module slot (`11..=34`) that
+/// supports online/offline toggling (`#1675`). Rigs (`92..=99`), T3C subsystems
+/// (`125..=132`), and structure service slots (`164..=171`) cannot be toggled via
+/// ship online/offline APIs.
+pub const fn is_toggleable_module_slot_flag(flag_id: u16) -> bool {
+    matches!(
+        eve_sde::classification::classify_slot_flag(flag_id),
+        eve_sde::classification::SlotKind::Low
+            | eve_sde::classification::SlotKind::Med
+            | eve_sde::classification::SlotKind::High
+    )
+}
+
 impl ShipFittingEngine {
     /// Fits a module into a slot with the specified online state (`online == true` checks CPU & PG,
     /// `online == false` fits into `ModuleState::Offline` without CPU/PG checks).
@@ -566,7 +579,7 @@ impl ShipFittingEngine {
             }
 
             if online {
-                self.set_module_online(module_item_id, sde)?;
+                self.online_fitted_slot_for_fit_or_rebuild(module_item_id, true, sde)?;
             }
             Ok(())
         })();
@@ -629,22 +642,36 @@ impl ShipFittingEngine {
             .is_ok()
     }
 
+    /// Brings a fitted low/med/high rack module (`11..=34`) online, checking skills, burnout,
+    /// `maxGroupOnline`, and ship CPU/PG load (`#1675`). Rejects rigs and T3C subsystems.
     pub fn set_module_online(
         &mut self,
         module_item_id: i64,
         sde: &SdeRegistry,
     ) -> Result<(), String> {
-        self.set_module_online_inner(module_item_id, sde, true)
+        self.set_module_online_inner(module_item_id, sde, true, false)
     }
 
-    /// Brings an already-fitted module online during snapshot rebuild without re-checking skills
-    /// (preserves DB-seeded or undock-onlined state while still enforcing CPU/PG/burnout/maxGroupOnline).
+    /// Brings a fitted low/med/high rack module (`11..=34`) online without re-checking skills
+    /// while still enforcing burnout, `maxGroupOnline`, and CPU/PG (`#1675`). Rejects rigs
+    /// and T3C subsystems.
     pub fn set_module_online_skip_skills(
         &mut self,
         module_item_id: i64,
         sde: &SdeRegistry,
     ) -> Result<(), String> {
-        self.set_module_online_inner(module_item_id, sde, false)
+        self.set_module_online_inner(module_item_id, sde, false, false)
+    }
+
+    /// Brings an already-fitted ship slot online during snapshot rebuild or item fitting,
+    /// including passive rigs and T3C subsystems whose online state cannot be toggled by players.
+    pub fn online_fitted_slot_for_fit_or_rebuild(
+        &mut self,
+        module_item_id: i64,
+        check_skills: bool,
+        sde: &SdeRegistry,
+    ) -> Result<(), String> {
+        self.set_module_online_inner(module_item_id, sde, check_skills, true)
     }
 
     fn set_module_online_inner(
@@ -652,18 +679,25 @@ impl ShipFittingEngine {
         module_item_id: i64,
         sde: &SdeRegistry,
         check_skills: bool,
+        allow_passive_slots: bool,
     ) -> Result<(), String> {
-        let (mod_type_id, _flag_id) = {
+        let mod_type_id = {
             let m = self
                 .modules
                 .get(&module_item_id)
                 .ok_or_else(|| format!("Module {module_item_id} is not fitted"))?;
+            if !allow_passive_slots && !is_toggleable_module_slot_flag(m.flag_id) {
+                return Err(format!(
+                    "Cannot toggle online state for module {module_item_id} in non-rack slot {}: rigs and subsystems cannot be toggled online or offline",
+                    m.flag_id
+                ));
+            }
             if m.max_hp > 0.0 && m.damage_hp >= m.max_hp - 1e-6 {
                 return Err(format!(
                     "ModuleBurnedOut: module {module_item_id} is burned out (100% heat damage) and must be repaired before onlining"
                 ));
             }
-            (m.type_id, m.flag_id)
+            m.type_id
         };
         let mod_type = sde
             .types
@@ -760,13 +794,12 @@ impl ShipFittingEngine {
                 > self.ship.get_attribute(attr_ids::POWER_OUTPUT, sde) + 1e-4
         {
             // Prefer offlining high/med slot modules (19..=34) with the highest CPU+PG load first,
-            // then low slot modules (11..=18). Never offline rigs (92..=94) or subsystems (125..=129).
+            // then low slot modules (11..=18). Never offline rigs (92..=99) or subsystems (125..=132).
             let mut candidates: Vec<(i64, u8, f64)> = self
                 .modules
                 .values()
                 .filter(|m| {
-                    m.state != ModuleState::Offline
-                        && matches!(m.flag_id, 11..=34 | 130..=132)
+                    m.state != ModuleState::Offline && is_toggleable_module_slot_flag(m.flag_id)
                 })
                 .map(|m| {
                     let priority = if (27..=34).contains(&m.flag_id) {
@@ -807,12 +840,23 @@ impl ShipFittingEngine {
         forced_offline
     }
 
-    /// Takes an online fitted module offline, removing its CPU/PG and online effects.
+    /// Takes an online fitted low/med/high rack module (`11..=34`) offline, removing its CPU/PG
+    /// and online effects. Rejects rigs and T3C subsystems (`#1675`).
     pub fn take_module_offline(
         &mut self,
         module_item_id: i64,
         sde: &SdeRegistry,
     ) -> Result<(), String> {
+        let flag_id = self
+            .modules
+            .get(&module_item_id)
+            .ok_or_else(|| format!("Module {module_item_id} is not fitted"))?
+            .flag_id;
+        if !is_toggleable_module_slot_flag(flag_id) {
+            return Err(format!(
+                "Cannot take module {module_item_id} in non-rack slot {flag_id} offline: rigs and subsystems cannot be toggled online or offline"
+            ));
+        }
         let m = self
             .modules
             .get_mut(&module_item_id)

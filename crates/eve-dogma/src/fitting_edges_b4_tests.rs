@@ -225,10 +225,12 @@ fn group_type_rig_online_limits_ship_type_fit_and_skill_tiers_2_to_6() {
         .unwrap_err()
         .contains("MaxGroupOnlineExceeded"));
 
-    // Fit rig 306 OFFLINE -> still blocks; online rig 306 -> allows 2nd group 1770 online
+    // Fit rig 306 OFFLINE -> still blocks; player online toggle on rig slot 92 is rejected (#1675),
+    // while passive fit/rebuild onlining brings rig 306 online and allows 2nd group 1770 online
     assert!(eng.fit_module_with_state(14, 306, 92, false, &sde).is_ok());
     assert!(eng.set_module_online(13, &sde).is_err());
-    assert!(eng.set_module_online(14, &sde).is_ok());
+    assert!(eng.set_module_online(14, &sde).is_err());
+    assert!(eng.online_fitted_slot_for_fit_or_rebuild(14, true, &sde).is_ok());
     assert!(eng.set_module_online(13, &sde).is_ok());
 
     // canFitShipType1 (1302) overrides non-matching group restriction (1298)
