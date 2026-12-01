@@ -7478,11 +7478,17 @@ class PlaytesterBugOracle:
                 for c in candidates
                 if (c.get("service") or c.get("method") or (not has_dict_vals and cls._extract_user_error_dict(str(c.get("error") or ""))))
             ]
+            def _freeze_kw(raw_kw_obj: Any) -> Tuple[Tuple[str, str], ...]:
+                if not isinstance(raw_kw_obj, dict) or not raw_kw_obj:
+                    return ()
+                return tuple(sorted((str(k), repr(v)) for k, v in raw_kw_obj.items()))
+
             uniq_sigs = {
                 (
                     str(c.get("service") or "").strip(),
                     str(c.get("method") or "").strip(),
                     str(c.get("args") if c.get("args") is not None else (c.get("args_summary") or "")),
+                    _freeze_kw(c.get("kwargs")),
                     str(c.get("error") or ""),
                 )
                 for c in populated_cands
@@ -11615,8 +11621,10 @@ class PlaytesterBugOracle:
                 meta_map.update(ui_state["item_metadata_by_id"])
 
         def _dest_is_owned_ship_or_unspecified() -> bool:
+            if sess_ship is None or sess_ship >= 1_000_000_000_000:
+                return False
             cid = cls._coerce_positive_int(ctx.get("container_id"))
-            if cid is not None and (cid != sess_ship or cid >= 1_000_000_000_000):
+            if cid is not None and cid != sess_ship:
                 return False
             return True
 
@@ -11644,11 +11652,26 @@ class PlaytesterBugOracle:
                 return False
             if bf == 0:
                 return _all_fittable_modules()
-            if isinstance(bf, int) and 11 <= bf <= 34 and item_ids and meta_map:
+            if (
+                isinstance(bf, int)
+                and ((11 <= bf <= 34) or (92 <= bf <= 94) or (125 <= bf <= 132))
+                and item_ids
+                and meta_map
+            ):
                 for iid in item_ids:
                     rec = meta_map.get(str(iid)) or meta_map.get(iid)
-                    if isinstance(rec, dict) and cls._coerce_positive_int(rec.get("category_id")) == 8:
-                        return False
+                    if isinstance(rec, dict):
+                        rcat = cls._coerce_positive_int(rec.get("category_id"))
+                        rgrp = cls._coerce_positive_int(rec.get("group_id"))
+                        rtid = cls._coerce_positive_int(rec.get("type_id"))
+                        if (
+                            rcat == 66
+                            or (11 <= bf <= 34 and rcat == 8)
+                            or (rcat is not None and rcat not in (7, 32))
+                            or rgrp in cls._STRUCTURE_SERVICE_MODULE_GROUPS
+                            or rtid in cls._STRUCTURE_SERVICE_MODULE_TYPES
+                        ):
+                            return False
             return True
         return False
 
@@ -11704,6 +11727,17 @@ class PlaytesterBugOracle:
             if ctx.get("has_explicit_target_loc") and ctx.get("target_id") != sid:
                 return False
             return True
+        if meth_low == "multiadd":
+            bf = ctx.get("bay_flag")
+            cid = cls._coerce_positive_int(ctx.get("container_id"))
+            sess_ship = cls._coerce_positive_int(sess.get("shipid"))
+            if bf is not None and bf != 0:
+                return False
+            if sess_ship is None or sess_ship >= 1_000_000_000_000 or sess_ship == sid:
+                return False
+            if cid is not None and cid != sess_ship:
+                return False
+            return docked_struct_id == sid
         if meth_low == "add":
             bf = ctx.get("bay_flag")
             cid = cls._coerce_positive_int(ctx.get("container_id"))
@@ -11715,9 +11749,11 @@ class PlaytesterBugOracle:
                     return True
                 return sess_ship == sid and sid >= 1_000_000_000_000
             if cls._is_ship_fitting_bay_flag(bf):
-                if cid is not None and (cid != sess_ship or cid >= 1_000_000_000_000):
+                if sess_ship is None or sess_ship >= 1_000_000_000_000 or sess_ship == sid:
                     return False
-                return docked_struct_id == sid and (sess_ship is None or sess_ship != sid)
+                if cid is not None and cid != sess_ship:
+                    return False
+                return docked_struct_id == sid
             return False
         if meth_low in ("setmoduleonline", "onlinemodule"):
             args_tuple = ctx.get("args_tuple") or ()
@@ -13309,12 +13345,13 @@ class PlaytesterBugOracle:
                 for sa in (("cloning", "medical") if req_svc in ("cloning", "medical") else (req_svc,))
             )
         )
+        state_missing_or_unknown = (not st_low) and (st_id is None)
         is_state_or_power_non_op = bool(
             st_low in cls._NON_OPERATIONAL_STRUCTURE_STATES
             or st_id in cls._NON_OPERATIONAL_STRUCTURE_STATE_CODES
             or st_low == "destroyed"
             or st_id == 0
-            or pwr_low in ("notoperational", "not_operational")
+            or (state_missing_or_unknown and pwr_low in ("notoperational", "not_operational"))
         )
         is_non_operational_st = bool(
             is_state_or_power_non_op
@@ -13405,7 +13442,15 @@ class PlaytesterBugOracle:
         ):
             return False, None
 
-        if st.get("acl_denied") is True:
+        is_fitting_acl_ctx = bool(
+            meth_low != "charactercheckservice"
+            and (
+                req_svc == "fitting"
+                or meth_low in cls._QUANTUM_CORE_FITTING_METHODS
+                or ((not meth_low) and act_type == "fit_module")
+            )
+        )
+        if st.get("acl_denied") is True and not is_fitting_acl_ctx:
             precond = "structure_acl_denied"
         elif meth_low == "charactercheckservice" and (
             is_state_or_power_non_op

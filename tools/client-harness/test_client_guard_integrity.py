@@ -9047,7 +9047,7 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
 
         # 2. V24 wire keys verify cleanly when live structure state confirms the blocker
         nocore_state = {
-            "session": {"charid": 42, "structureid": 1001000001002},
+            "session": {"charid": 42, "structureid": 1001000001002, "shipid": 2002},
             "inventory_state": {"item_metadata_by_id": {"777001": {"category_id": 7}}},
             "structures_state": {
                 "current_structure_id": 1001000001002,
@@ -11608,6 +11608,111 @@ class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
                         action={},
                     )
                 )
+
+        # BF-1539-T3D-01: CharacterCheckService rejects stale power_state=='not_operational' when state is explicitly ShieldVulnerable+cored
+        shield_not_op_check_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000001020, "shipid": 2002},
+            "space": {"in_space": False, "solar_system_id": 30004759},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "structures_by_id": {
+                    "1001000001020": {
+                        "structure_id": 1001000001020,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "quantum_core_installed": True,
+                        "power_state": "not_operational",
+                        "online_services": ["market", "medical"],
+                        "docking_allowed": True,
+                    }
+                },
+            },
+        }
+        for svc_id, chk_err in (
+            (1, "StructureDockingDenied"),
+            (1, "StructureServiceAccessDenied"),
+            (2, "StructureServiceAccessDenied"),
+            (2, "StructureServiceUnavailable"),
+            (3, "StructureServiceUnavailable"),
+            (5, "StructureServiceAccessDenied"),
+            (6, "StructureServiceAccessDenied"),
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureSettings", "method": "CharacterCheckService", "args": f"(1001000001020, {svc_id})", "error": f"UserError('{chk_err}', {{}})"},
+                    "",
+                    ui_state=shield_not_op_check_state,
+                )
+            )
+
+        # BF-1539-T3D-02: Conflicting same-step flight_recorder kwargs (online=True vs online=False) fail closed
+        conflicting_fr = {
+            "macho_exceptions": [
+                {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "kwargs": {"online": True}, "error": "UserError('QuantumCoreRequired', {})"},
+                {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "kwargs": {"online": False}, "error": "UserError('QuantumCoreRequired', {})"},
+            ],
+            "macho_calls": [],
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('QuantumCoreRequired', {})",
+                "",
+                ui_state=mod_shield_uncored,
+                flight_recorder=conflicting_fr,
+            )
+        )
+
+        # BF-1539-T3D-03: Flight-recorder cat-66 structure modules without container_id and MultiAdd/Add without non-structure shipid fail closed
+        for slot_f in (27, 92, 125):
+            for fit_err in ("QuantumCoreRequired", "CannotUseFittingInStructureWithoutDeed", "StructureNotOperational", "StructureServiceAccessDenied", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "invbroker", "method": "Add", "args": f"(777004, 2002, {slot_f})", "error": f"UserError('{fit_err}', {{}})"},
+                        "",
+                        ui_state=mod_state,
+                    )
+                )
+        for bad_sess in (
+            {"charid": 42, "solarsystemid": 30004759, "structureid": nocore_id, "shipid": nocore_id},
+            {"charid": 42, "solarsystemid": 30004759, "structureid": nocore_id},
+        ):
+            bad_ship_fx = {**mod_state, "session": bad_sess}
+            for bad_fit_call in (
+                {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002, 0)", "error": "UserError('QuantumCoreRequired', {})"},
+                {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002, 0)", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"},
+                {"service": "invbroker", "method": "Add", "args": "(777001, 2002, 27)", "error": "UserError('QuantumCoreRequired', {})"},
+            ):
+                self.assertFalse(self.oracle.is_expected_user_error(bad_fit_call, "", ui_state=bad_ship_fx))
+
+        # BF-1539-T3D-04: Docked ship fitting ignores per-character acl_denied=True when denied_services does not disable fitting
+        per_char_acl_only_state = {
+            **mod_state,
+            "structures_state": {
+                **mod_state["structures_state"],
+                "current_structure_id": acl_online_id,
+                "structures_by_id": {
+                    **structures,
+                    str(acl_online_id): {
+                        **structures[str(acl_online_id)],
+                        "acl_denied": True,
+                        "docking_allowed": False,
+                        "denied_services": ["offices"],
+                    },
+                },
+            },
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": acl_online_id, "shipid": 2002},
+        }
+        for bad_fit_acl_call in (
+            {"service": "invbroker", "method": "Add", "args": "(777001, 2002, 27)", "error": "UserError('StructureServiceUnavailable', {})"},
+            {"service": "invbroker", "method": "Add", "args": "(777001, 2002, 27)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002, 0)", "error": "UserError('StructureServiceUnavailable', {})"},
+            {"service": "fittingMgr", "method": "TryFit", "args": "()", "error": "UserError('StructureServiceAccessDenied', {})"},
+        ):
+            self.assertFalse(self.oracle.is_expected_user_error(bad_fit_acl_call, "", ui_state=per_char_acl_only_state))
 
 
 if __name__ == "__main__":

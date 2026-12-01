@@ -2963,7 +2963,7 @@ class TestSpeedupOptimizations(unittest.TestCase):
                 "Miner I fits into high power slot",
                 "([777001], 2002, 0)",
                 {
-                    "session": {"charid": 90000001, "structureid": 1001897528498},
+                    "session": {"charid": 90000001, "structureid": 1001897528498, "shipid": 2002},
                     "inventory_state": {"item_metadata_by_id": {"777001": {"category_id": 7}}},
                     "structures_state": {
                         "current_structure_id": 1001897528498,
