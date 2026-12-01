@@ -1175,6 +1175,112 @@ class TestHookDockAndFlightRecorderAndEncoding(unittest.TestCase):
             )
             self.assertEqual(len(gpcs.calls), 4)
 
+    def test_flight_recorder_captures_macho_kwargs_across_all_wrappers(self):
+        import types
+
+        hook = _load_hook_with_py2_stubs()
+        carbon_mod = types.ModuleType("carbon")
+        carbon_common = types.ModuleType("carbon.common")
+        carbon_script = types.ModuleType("carbon.common.script")
+        carbon_net = types.ModuleType("carbon.common.script.net")
+        sc_gpcs_mod = types.ModuleType("carbon.common.script.net.ServiceCallGPCS")
+        mon_mod = types.ModuleType("carbon.common.script.net.moniker")
+        oc_mod = types.ModuleType("carbon.common.script.net.ObjectCallGPCS")
+
+        class FakeCoreServiceCall(object):
+            def RemoteServiceCallWithoutTheStars(self, sess, nodeID, service, method, args=(), keywords=None):
+                if method == "Add" and (keywords or {}).get("online") is True:
+                    raise RuntimeError("UserError('QuantumCoreRequired', {})")
+                return "core:" + str(method)
+
+        class FakeBoundObjectCallWrapper(object):
+            def __init__(self, oid, pid, method, fail=False):
+                self.objectID = oid
+                self.persistantObjectID = pid
+                self.method = method
+                self._fail = fail
+
+            def __call__(self, *args, **kwargs):
+                if self._fail:
+                    raise RuntimeError("UserError('StructureServiceUnavailable', {})")
+                return "bound:" + str(self.method)
+
+        class FakeMoniker(object):
+            def __init__(self, svc_name):
+                self._Moniker__serviceName = svc_name
+
+            def Bind(self):
+                return object()
+
+            def MonikeredCall(self, call, *args, **kwargs):
+                meth = call[0]
+                if len(call) > 2 and isinstance(call[2], dict) and call[2].get("online") is True:
+                    raise RuntimeError("UserError('QuantumCoreRequired', {})")
+                return "mon:" + str(meth)
+
+        class FakeRemoteSvcInner(object):
+            def Add(self, *args, **kwargs):
+                if kwargs.get("online") is True:
+                    raise RuntimeError("UserError('StructureServiceUnavailable', {})")
+                return "remote:ok"
+
+        def raw_remote(name):
+            return FakeRemoteSvcInner()
+
+        sc_gpcs_mod.CoreServiceCall = FakeCoreServiceCall
+        mon_mod.Moniker = FakeMoniker
+        oc_mod.MachoObjectCallWrapper = FakeBoundObjectCallWrapper
+        carbon_net.ServiceCallGPCS = sc_gpcs_mod
+        carbon_net.moniker = mon_mod
+        carbon_net.ObjectCallGPCS = oc_mod
+        fake_mods = {
+            "carbon": carbon_mod,
+            "carbon.common": carbon_common,
+            "carbon.common.script": carbon_script,
+            "carbon.common.script.net": carbon_net,
+            "carbon.common.script.net.ServiceCallGPCS": sc_gpcs_mod,
+            "carbon.common.script.net.moniker": mon_mod,
+            "carbon.common.script.net.ObjectCallGPCS": oc_mod,
+        }
+        fake_sm = types.SimpleNamespace(RemoteSvc=raw_remote, ProxySvc=raw_remote)
+
+        with mock.patch.dict(sys.modules, fake_mods), \
+             mock.patch.object(hook, "_HOOKED_REMOTESVC", False), \
+             mock.patch.object(hook, "_HOOK_RELOAD_GEN", 1), \
+             mock.patch.object(hook, "_FLIGHT_RECORDER", []), \
+             mock.patch.object(hook, "_BOUND_OID_SERVICE_MAP", {"N=888444:10030": "invbroker"}), \
+             mock.patch.object(hook, "_MACHO_CALL_TASKLET_DEPTH", {}):
+            hook._install_flight_recorder_hooks(fake_sm)
+
+            r_svc = fake_sm.RemoteSvc("invbroker")
+            self.assertEqual(r_svc.Add(70003, 1001, 164, online=False), "remote:ok")
+            with self.assertRaises(RuntimeError):
+                r_svc.Add(70003, 1001, 164, online=True)
+
+            mon = FakeMoniker("invbroker")
+            self.assertEqual(mon.MonikeredCall(("Add", (70003, 1001, 164), {"online": False})), "mon:Add")
+            with self.assertRaises(RuntimeError):
+                mon.MonikeredCall(("Add", (70003, 1001, 164), {"online": True}))
+
+            bound_ok = FakeBoundObjectCallWrapper("N=888444:10030", None, "Add", fail=False)
+            bound_err = FakeBoundObjectCallWrapper("N=888444:10030", None, "Add", fail=True)
+            self.assertEqual(bound_ok(70003, 1001, 164, online=False), "bound:Add")
+            with self.assertRaises(RuntimeError):
+                bound_err(70003, 1001, 164, online=True)
+
+            core = FakeCoreServiceCall()
+            self.assertEqual(core.RemoteServiceCallWithoutTheStars(None, None, "invbroker", "Add", (70003, 1001, 164), {"online": False}), "core:Add")
+            with self.assertRaises(RuntimeError):
+                core.RemoteServiceCallWithoutTheStars(None, None, "invbroker", "Add", (70003, 1001, 164), {"online": True})
+
+            recs = list(hook._FLIGHT_RECORDER)
+            self.assertEqual(len(recs), 8)
+            for idx, rec in enumerate(recs):
+                self.assertEqual(rec["service"], "invbroker")
+                self.assertEqual(rec["method"], "Add")
+                self.assertEqual(rec.get("kwargs"), {"online": bool(idx % 2)})
+                self.assertEqual(rec["status"], "ERR" if (idx % 2) else "OK")
+
     def test_bound_object_calls_resolve_canonical_service_names_safely(self):
         import types
 
@@ -10113,6 +10219,344 @@ class TestDisconnectAndDowntimeModalGuards(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "boom_down"):
                 hook._invoke_widget_click(fail_md_w)
             self.assertEqual(exc_pair_log, [("down", 0), ("up", (0,))])
+
+
+class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
+    def test_get_state_snapshot_emits_deploy_distances_structures_corp_and_item_meta(self):
+        hook = _load_hook_with_py2_stubs()
+        fake_sess = types.SimpleNamespace(
+            userid=1,
+            charid=90000001,
+            corpid=98000555,
+            solarsystemid=30000144,
+            solarsystemid2=30000144,
+            regionid=10000002,
+            shipid=2002,
+            stationid=None,
+            structureid=None,
+            mutating=0,
+        )
+        ox, oy, oz = 1.0e11, 2.0e10, -3.0e11
+        ego_ball = types.SimpleNamespace(x=ox, y=oy, z=oz, radius=100.0)
+        balls = {
+            2002: ego_ball,
+            50001: types.SimpleNamespace(x=ox + 40000.0, y=oy, z=oz, radius=5000.0),      # gate
+            60003760: types.SimpleNamespace(x=ox + 120000.0, y=oy, z=oz, radius=15000.0), # station
+            1001001: types.SimpleNamespace(x=ox + 200000.0, y=oy, z=oz, radius=2000.0),   # FLEX structure
+            1001002: types.SimpleNamespace(x=ox + 4000.0, y=oy, z=oz, radius=1000.0),     # Refinery structure
+            400001: types.SimpleNamespace(x=ox + 600000.0, y=oy, z=oz, radius=500000.0),  # planet
+            700099: types.SimpleNamespace(x=ox + 3000.0, y=oy, z=oz, radius=50.0),        # MTU
+        }
+        slims = {
+            2002: types.SimpleNamespace(itemID=2002, typeID=587, groupID=25, categoryID=6),
+            50001: types.SimpleNamespace(itemID=50001, typeID=16, groupID=10, categoryID=2, name="Jita Gate"),
+            60003760: types.SimpleNamespace(itemID=60003760, typeID=1529, groupID=15, categoryID=3, name="Station"),
+            1001001: types.SimpleNamespace(itemID=1001001, typeID=35841, groupID=2017, categoryID=65, name="Ansiblex", state=110, quantumCoreInstalled=True),
+            1001002: types.SimpleNamespace(itemID=1001002, typeID=35835, groupID=1406, categoryID=65, name="Athanor", state=101, quantumCoreInstalled=False),
+            400001: types.SimpleNamespace(itemID=400001, typeID=11, groupID=7, categoryID=2, name="Planet I"),
+            700099: types.SimpleNamespace(itemID=700099, typeID=33700, groupID=1250, categoryID=22, name="Mobile Tractor Unit"),
+        }
+
+        class _FakeBallpark:
+            def __init__(self):
+                self.balls = balls
+                self.slimItems = slims
+                self.solarsystemID = 30000144
+
+            def GetBall(self, bid):
+                return self.balls.get(bid)
+
+        class _FakeMichelle:
+            def GetBallpark(self):
+                return _FakeBallpark()
+
+        fake_deploy_ent = types.SimpleNamespace(
+            typeID=35834,
+            model_valid=types.SimpleNamespace(translationCurve=types.SimpleNamespace(value=(1000.0, 0.0, 0.0))),
+            FindDeploymentConflict=lambda: None,
+        )
+        fake_sd_deploy = types.SimpleNamespace(entity=fake_deploy_ent)
+        fake_struct_dir = types.SimpleNamespace(
+            structures={
+                1001003: {
+                    "structureID": 1001003,
+                    "typeID": 35834,
+                    "groupID": 1657,
+                    "rigSize": 4,
+                    "solarSystemID": 30000144,
+                    "state": "ShieldVulnerable",
+                    "quantumCoreInstalled": True,
+                    "services": {5: 1},
+                },
+                1001004: {
+                    "structureID": 1001004,
+                    "typeID": 47512,
+                    "groupID": 1657,
+                    "rigSize": 3,
+                    "solarSystemID": 30000144,
+                    "state": "ShieldVulnerable",
+                    "quantumCoreInstalled": True,
+                    "services": {},
+                },
+            },
+            dockableStructures={30000144: [1001003, 1001004]},
+        )
+        # 2 days ago in Windows FILETIME ticks (100ns since 1601-01-01)
+        import time as _t
+        created_unix = int(_t.time()) - 172800
+        created_ft = (created_unix + 11644473600) * 10000000
+        fake_corp_svc = types.SimpleNamespace(corporation={"corporationID": 98000555, "createDate": created_ft})
+
+        cargo_inv = types.SimpleNamespace(
+            items={
+                80001: {"itemID": 80001, "typeID": 35841, "groupID": 2017, "categoryID": 65, "flagID": 5, "stacksize": 1},
+            }
+        )
+        fake_inv_cache = types.SimpleNamespace(inventories={(2002, 5): cargo_inv})
+
+        class _FakeGodmaMgr:
+            def GetType(self, tid):
+                if tid == 35841:
+                    return types.SimpleNamespace(disallowInHighSec=1.0, requiresDeedTypeID=56208, rigSize=2.0, effects={})
+                return None
+
+        fake_godma = types.SimpleNamespace(stateManager=_FakeGodmaMgr())
+        fake_cfg = types.SimpleNamespace(mapSystemCache={30000144: {"securityStatus": 0.902, "regionID": 10000002}})
+
+        fake_sm = types.SimpleNamespace(
+            services={
+                "michelle": _FakeMichelle(),
+                "structureDeployment": fake_sd_deploy,
+                "structureDirectory": fake_struct_dir,
+                "corp": fake_corp_svc,
+                "invCache": fake_inv_cache,
+                "godma": fake_godma,
+            }
+        )
+        fake_blue = types.SimpleNamespace(os=types.SimpleNamespace(GetSimTime=lambda: 1000))
+
+        with mock.patch.dict(builtins.__dict__, {"session": fake_sess, "sm": fake_sm, "cfg": fake_cfg}), \
+             mock.patch.dict(sys.modules, {"blue": fake_blue}), \
+             mock.patch.object(hook, "_ensure_windowed_mode"), \
+             mock.patch.object(hook, "_install_flight_recorder_hooks"), \
+             mock.patch.object(hook, "_install_warp_telemetry"), \
+             mock.patch.object(hook, "_inspect_uicore_tree", return_value={"open_windows": [], "modals": []}):
+            snap = hook._get_state_snapshot(fake_sm)
+
+        sp = snap["space"]
+        self.assertEqual(sp["solar_system_id"], 30000144)
+        self.assertAlmostEqual(sp["security_status"], 0.902, places=3)
+        self.assertEqual(sp["region_id"], 10000002)
+        self.assertEqual(sp["ego"]["radius_m"], 100.0)
+        dmin = sp["deployment_min_distances"]
+        self.assertEqual(dmin["gate_center_m"], 40000.0)
+        self.assertEqual(dmin["gate_surface_m"], 35000.0)
+        self.assertEqual(dmin["station_center_m"], 120000.0)
+        self.assertEqual(dmin["refinery_center_m"], 4000.0)
+        self.assertEqual(dmin["flex_structure_center_m"], 200000.0)
+        self.assertEqual(dmin["structure_center_m"], 4000.0)
+        self.assertEqual(dmin["celestial_center_m"], 600000.0)
+        self.assertEqual(dmin["celestial_surface_m"], 100000.0)
+        self.assertEqual(dmin["deployable_center_m"], 3000.0)
+        self.assertEqual(dmin["group_min_center_m"]["1250"], 3000.0)
+
+        dent = sp["deployment_entity"]
+        self.assertTrue(dent["is_deploying"])
+        self.assertFalse(dent["has_conflict"])
+        self.assertEqual(dent["type_id"], 35834)
+        self.assertEqual(dent["anchor_min_distances"]["gate_center_m"], 39000.0)
+
+        st = snap["structures_state"]
+        self.assertTrue(st["dockable_structures_loaded"])
+        self.assertEqual(st["dockable_structure_ids"], [1001003, 1001004])
+        self.assertEqual(st["xlarge_citadel_ids_in_system"], [1001003])
+        self.assertEqual(st["structures_by_id"]["1001003"]["online_services"], ["market"])
+        self.assertEqual(st["structures_by_id"]["1001004"]["online_services"], [])
+        self.assertEqual(st["structures_by_id"]["1001002"]["state"], "NoCore")
+        self.assertFalse(st["structures_by_id"]["1001002"]["quantum_core_installed"])
+
+        # End-to-end hook -> oracle integration on real V24 {5: 1} & {} services dicts
+        import playtester as _playtester
+        docked_snap = dict(snap)
+        docked_snap["session"] = {"charid": 90000001, "structureid": 1001003, "solarsystemid": 30000144}
+        docked_snap["structures_state"] = dict(st, current_structure_id=1001003)
+        self.assertFalse(
+            _playtester.PlaytesterBugOracle.is_expected_user_error(
+                {"service": "dogmaIM", "method": "MultiAdd", "error": "UserError('StructureServiceUnavailable', {})"},
+                "",
+                ui_state=docked_snap,
+            )
+        )
+        self.assertTrue(
+            _playtester.PlaytesterBugOracle.is_expected_user_error(
+                {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001003, 4)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                "",
+                ui_state=docked_snap,
+            )
+        )
+
+        corp = snap["corp_state"]
+        self.assertEqual(corp["corp_id"], 98000555)
+        self.assertTrue(corp["is_player_corp"])
+        self.assertLess(abs(corp["corp_age_s"] - 172800.0), 30.0)
+
+        meta = snap["inventory_state"]["item_metadata_by_id"]["80001"]
+        self.assertTrue(meta["disallow_in_highsec"])
+        self.assertTrue(meta["requires_quantum_core"])
+        self.assertEqual(meta["rig_size"], 2)
+
+        # BF-1539-T3D-R2-03 & P2: empty {} or uncached per-system dockableStructures stays unloaded; SERVICE_STATE_OFFLINE=2 omitted; cur_sid survives >64 cap
+        many_structs = dict((2000000 + idx, {"structureID": 2000000 + idx, "typeID": 35832, "solarSystemID": 30000144, "state": "ShieldVulnerable"}) for idx in range(70))
+        cur_struct_id = 1001000009999
+        fake_sm_edge = types.SimpleNamespace(
+            services={
+                "structureDirectory": types.SimpleNamespace(structures=many_structs, dockableStructures={}),
+                "structureServices": types.SimpleNamespace(currentStructure={cur_struct_id: {"structureID": cur_struct_id, "typeID": 35832, "state": "ShieldVulnerable", "services": {5: 1, 4: 2}}}),
+            }
+        )
+        sess_edge = types.SimpleNamespace(charid=90000001, corpid=98000555, solarsystemid=30004759, structureid=cur_struct_id, shipid=2002, stationid=None, mutating=0)
+        with mock.patch.dict(builtins.__dict__, {"session": sess_edge, "sm": fake_sm_edge, "cfg": fake_cfg}), \
+             mock.patch.dict(sys.modules, {"blue": fake_blue}), \
+             mock.patch.object(hook, "_ensure_windowed_mode"), \
+             mock.patch.object(hook, "_install_flight_recorder_hooks"), \
+             mock.patch.object(hook, "_install_warp_telemetry"), \
+             mock.patch.object(hook, "_inspect_uicore_tree", return_value={"open_windows": [], "modals": []}):
+            snap_empty = hook._get_state_snapshot(fake_sm_edge)
+            fake_sm_edge.services["structureDirectory"].dockableStructures = {30000144: [1001003]}
+            snap_other_sys = hook._get_state_snapshot(fake_sm_edge)
+        for s_edge in (snap_empty["structures_state"], snap_other_sys["structures_state"]):
+            self.assertFalse(s_edge["dockable_structures_loaded"])
+            self.assertEqual(s_edge["dockable_structure_ids"], [])
+            cur_rec = s_edge["structures_by_id"].get(str(cur_struct_id))
+            self.assertIsNotNone(cur_rec)
+            self.assertNotIn("docking_allowed", cur_rec)
+            self.assertEqual(cur_rec["online_services"], ["market"])
+
+        # BF-1539-T3D-R3-01..R5-02 + P2: KeyVal dockableStructures/currentStructure never stamps FLEX/off-system/None/Equinox, inSpace=True without solarSystemID stays out of xlarge_citadel_ids_in_system, service 10/35894 emits medical+cloning end-to-end, _read_godma_attr handles None attr_name, and non-ASCII/raising services never crash
+        flex_sid = 1001000007777
+        other_sys_sid = 1001000008888
+        ok_sys_sid = 1001000006666
+        none_dock_sid = 1001000009998
+        nosys_ks_sid = 1001000009999
+        equinox_skyhook_sid = 1001000009997
+        starbase_pos_sid = 1001000009996
+        kv_cur = types.SimpleNamespace(structureID=ok_sys_sid, typeID=35832, groupID=1657, solarSystemID=30004759, powerState="NotOperational\u00e9", state="ShieldVulnerable", quantumCoreInstalled=True, services={10: 1}, onlineServiceTypeIDs=[35894])
+        class _RaisingPropSvc(object):
+            @property
+            def corporation(self):
+                raise RuntimeError("boom_corp_proxy")
+        fake_sm_r3 = types.SimpleNamespace(
+            services={
+                "structureDirectory": types.SimpleNamespace(
+                    structures={
+                        flex_sid: {"structureID": flex_sid, "typeID": 35841, "groupID": 2017, "solarSystemID": 30004759, "state": "ShieldVulnerable"},
+                        other_sys_sid: {"structureID": other_sys_sid, "typeID": 35832, "groupID": 1657, "solarSystemID": 30000144, "state": "ShieldVulnerable"},
+                        ok_sys_sid: {"structureID": ok_sys_sid, "typeID": 35832, "groupID": 1657, "solarSystemID": 30004759, "state": "ShieldVulnerable"},
+                        nosys_ks_sid: {"structureID": nosys_ks_sid, "typeID": 35834, "groupID": 1657, "rigSize": 4, "inSpace": True, "state": "ShieldVulnerable"},
+                        equinox_skyhook_sid: {"structureID": equinox_skyhook_sid, "typeID": 81080, "solarSystemID": 30004759, "inSpace": True, "state": "ShieldVulnerable"},
+                        starbase_pos_sid: {"structureID": starbase_pos_sid, "typeID": 20060, "groupID": 365, "categoryID": 23, "solarSystemID": 30004759, "state": "ShieldVulnerable"},
+                    },
+                    dockableStructures={30004759: {ok_sys_sid: types.SimpleNamespace(structureID=ok_sys_sid), none_dock_sid: None}},
+                ),
+                "structureServices": types.SimpleNamespace(currentStructure={ok_sys_sid: kv_cur}),
+                "corp": _RaisingPropSvc(),
+            }
+        )
+        sess_r3 = types.SimpleNamespace(charid=90000001, corpid=2500001, solarsystemid=30004759, structureid=ok_sys_sid, shipid=2002, stationid=None, mutating=0)
+        with mock.patch.dict(builtins.__dict__, {"session": sess_r3, "sm": fake_sm_r3, "cfg": fake_cfg}), \
+             mock.patch.dict(sys.modules, {"blue": fake_blue}), \
+             mock.patch.object(hook, "_ensure_windowed_mode"), \
+             mock.patch.object(hook, "_install_flight_recorder_hooks"), \
+             mock.patch.object(hook, "_install_warp_telemetry"), \
+             mock.patch.object(hook, "_inspect_uicore_tree", return_value={"open_windows": [], "modals": []}):
+            snap_r3 = hook._get_state_snapshot(fake_sm_r3)
+        self.assertTrue(snap_r3["corp_state"]["is_player_corp"])
+        st_r3 = snap_r3["structures_state"]
+        self.assertTrue(st_r3["dockable_structures_loaded"])
+        self.assertEqual(st_r3["dockable_structure_ids"], [ok_sys_sid])
+        self.assertTrue(st_r3["structures_by_id"][str(ok_sys_sid)]["docking_allowed"])
+        self.assertEqual(st_r3["structures_by_id"][str(ok_sys_sid)]["online_services"], ["cloning", "medical"])
+        self.assertNotIn("docking_allowed", st_r3["structures_by_id"][str(flex_sid)])
+        self.assertNotIn("docking_allowed", st_r3["structures_by_id"][str(other_sys_sid)])
+        self.assertNotIn("docking_allowed", st_r3["structures_by_id"][str(equinox_skyhook_sid)])
+        self.assertNotIn("docking_allowed", st_r3["structures_by_id"][str(starbase_pos_sid)])
+        self.assertNotIn(nosys_ks_sid, st_r3["xlarge_citadel_ids_in_system"])
+        self.assertEqual(st_r3["structures_by_id"][str(ok_sys_sid)]["power_state"], "NotOperational\u00e9")
+        # End-to-end hook -> oracle verification for R5-01 (service 6 medical on 35894) & R5-02 (Equinox Skyhook 81080) & P2 #1 (_read_godma_attr)
+        import playtester as _playtester
+        for med_err in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+            self.assertFalse(
+                _playtester.PlaytesterBugOracle.is_expected_user_error(
+                    {"service": "structureSettings", "method": "CharacterCheckService", "args": f"({ok_sys_sid}, 6)", "error": f"UserError('{med_err}', {{}})"},
+                    "",
+                    ui_state=snap_r3,
+                )
+            )
+        self.assertFalse(
+            _playtester.PlaytesterBugOracle.is_expected_user_error(
+                {"service": "structureDocking", "method": "Dock", "args": f"({equinox_skyhook_sid},)", "error": "UserError('NotDockable', {})"},
+                "",
+                ui_state=snap_r3,
+            )
+        )
+        snap_r3_space = {
+            **snap_r3,
+            "session": {**snap_r3["session"], "structureid": None},
+            "space": {**snap_r3["space"], "in_space": True},
+        }
+        self.assertFalse(
+            _playtester.PlaytesterBugOracle.is_expected_user_error(
+                {"service": "structureDocking", "method": "Dock", "args": f"({equinox_skyhook_sid},)", "error": "UserError('StructureDockingDenied', {})"},
+                "",
+                ui_state=snap_r3_space,
+            )
+        )
+        self.assertFalse(
+            _playtester.PlaytesterBugOracle.is_expected_user_error(
+                {"service": "structureDocking", "method": "Dock", "args": f"({equinox_skyhook_sid},)", "error": "UserError('NotDockable', {})"},
+                "",
+                ui_state=snap_r3_space,
+            )
+        )
+        class _FakeDLoc(object):
+            def GetAttributeValue(self, iid, aid):
+                return 1 if aid == 5701 else None
+        self.assertEqual(hook._read_godma_attr(object(), object(), _FakeDLoc(), 99, None, 5701), 1.0)
+        # BF-1539-T3D-R7-04 hook check: untyped/InterBus/unknown records are non-dockable; if ego_ball is None, anchor_min_distances is omitted
+        self.assertFalse(hook._is_dockable_structure_kind({"type_id": 4318}))
+        self.assertFalse(hook._is_dockable_structure_kind({}))
+        self.assertTrue(hook._is_dockable_structure_kind({"type_id": 79172}))
+        balls_no_ego = dict(balls)
+        balls_no_ego.pop(2002, None)
+        fake_michelle_no_ego = types.SimpleNamespace(GetBallpark=lambda: types.SimpleNamespace(balls=balls_no_ego, slimItems=slims, solarsystemID=30000144, GetBall=lambda bid: balls_no_ego.get(bid)))
+        fake_sm_no_ego = types.SimpleNamespace(services={"michelle": fake_michelle_no_ego, "structureDeployment": fake_sd_deploy, "structureDirectory": fake_struct_dir, "corp": fake_corp_svc, "invCache": fake_inv_cache, "godma": fake_godma})
+        with mock.patch.dict(builtins.__dict__, {"session": fake_sess, "sm": fake_sm_no_ego, "cfg": fake_cfg}), \
+             mock.patch.dict(sys.modules, {"blue": fake_blue}), \
+             mock.patch.object(hook, "_ensure_windowed_mode"), \
+             mock.patch.object(hook, "_install_flight_recorder_hooks"), \
+             mock.patch.object(hook, "_install_warp_telemetry"), \
+             mock.patch.object(hook, "_inspect_uicore_tree", return_value={"open_windows": [], "modals": []}):
+            snap_no_ego = hook._get_state_snapshot(fake_sm_no_ego)
+        self.assertNotIn("anchor_min_distances", snap_no_ego["space"]["deployment_entity"])
+
+        # Mismatched corp.corporation row ID does not leak stale corp_age_s onto new corp_id
+        stale_corp_row = types.SimpleNamespace(corporationID=98000111, createDate=2000000 - 120)
+        matching_corp_row = types.SimpleNamespace(corporationID=2500001, createDate=2000000 - 900000)
+        fake_corp_mismatch = types.SimpleNamespace(
+            corporation=stale_corp_row,
+            corporationsByID={2500001: matching_corp_row},
+        )
+        _, cs_mismatch = hook._collect_cached_structures_and_corp_state(
+            types.SimpleNamespace(services={"corp": fake_corp_mismatch}), {"corpid": 2500001}, {}
+        )
+        self.assertEqual(cs_mismatch["corp_id"], 2500001)
+        self.assertEqual(cs_mismatch.get("created_unix"), 2000000 - 900000)
+        fake_corp_only_stale = types.SimpleNamespace(corporation=stale_corp_row)
+        _, cs_only_stale = hook._collect_cached_structures_and_corp_state(
+            types.SimpleNamespace(services={"corp": fake_corp_only_stale}), {"corpid": 2500001}, {}
+        )
+        self.assertNotIn("created_unix", cs_only_stale)
+        self.assertNotIn("corp_age_s", cs_only_stale)
 
 
 if __name__ == "__main__":

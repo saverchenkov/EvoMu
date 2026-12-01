@@ -2853,8 +2853,8 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
             "noammoloaded",
         )
         oracle = playtester.PlaytesterBugOracle
-        self.assertEqual(guard_registry.MAX_BENIGN_USER_ERROR_MARKERS, 23)
-        self.assertEqual(len(oracle.BENIGN_USER_ERROR_MARKERS), 23)
+        self.assertEqual(guard_registry.MAX_BENIGN_USER_ERROR_MARKERS, 10)
+        self.assertEqual(len(oracle.BENIGN_USER_ERROR_MARKERS), 10)
         retired_t3b = (
             "notenoughcpu",
             "notenoughpower",
@@ -2901,12 +2901,37 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
             "queuecannotplaceskillbeforerequirements",
             "skillalreadyknown",
         )
-        for marker in retired + retired_t3b + retired_t3c:
+        retired_t3d = (
+            "cantdeployblocked",
+            "corporationtooyoungtoanchor",
+            "tooclosetostructureorstation",
+            "deploymenttooclosetogate",
+            "deploymenttooclosetostation",
+            "deploymenttooclosetostructure",
+            "deploymenttooclosetosametype",
+            "deploymenttooclosetocelestial",
+            "structurenotoperational",
+            "structurenotdockable",
+            "structureserviceaccessdenied",
+            "quantumcorerequired",
+            "keepstarpersystemlimit",
+        )
+        v24_wire_aliases_t3d = {
+            "notdockable": "StructureNotDockable",
+            "cannotusefittinginstructurewithoutdeed": "QuantumCoreRequired",
+            "cannotrepairinstructurewithoutdeed": "QuantumCoreRequired",
+            "structuredockingdenied": "StructureServiceAccessDenied",
+            "structureserviceunavailable": "StructureServiceUnavailable",
+        }
+        for marker in retired + retired_t3b + retired_t3c + retired_t3d:
             self.assertNotIn(marker, oracle.BENIGN_USER_ERROR_MARKERS)
             self.assertNotIn(marker, oracle.BENIGN_FLIGHT_FLOW_MARKERS)
-        for marker in retired_t3c:
+        for marker in retired_t3c + retired_t3d:
             self.assertIn(marker, oracle._STATE_CHECKED_USER_ERROR_ALIASES)
             self.assertIn(oracle._STATE_CHECKED_USER_ERROR_ALIASES[marker], oracle._TRANSIENT_STATE_CHECKED_KEYS)
+        for wire_k, canon_k in v24_wire_aliases_t3d.items():
+            self.assertEqual(oracle._STATE_CHECKED_USER_ERROR_ALIASES.get(wire_k), canon_k)
+            self.assertIn(canon_k, oracle._TRANSIENT_STATE_CHECKED_KEYS)
         self.assertNotIn("cantdockwhile", oracle.BENIGN_FLIGHT_FLOW_MARKERS)
         # Retired markers fail closed when ui_state is absent or empty.
         self.assertFalse(
@@ -2914,6 +2939,13 @@ class TestTrack3StateCheckedUserErrorRejections(unittest.TestCase):
         )
         self.assertFalse(
             oracle.is_expected_user_error("UserError('NotEnoughCapacitorToOnline', {})", "", ui_state={})
+        )
+        self.assertFalse(
+            oracle.is_expected_user_error(
+                "UserError('CustomInfo', {'info': \"StructureNotOperational: Structure 1001 is in state 'NoCore' and cannot be controlled\"})",
+                "",
+                ui_state=None,
+            )
         )
 
     def test_gh1208_warp_too_short_fails_closed_at_293316km_and_exempts_under_150km(self):
@@ -8441,6 +8473,3586 @@ class TestTrack3cStateCheckedUserErrorVerifiers(unittest.TestCase):
                     }
                 },
                 action={"type": "queue_skill", "skill_type_id": 3301, "queue_position": 1},
+            )
+        )
+
+
+class TestTrack3dStructureAndDeployVerifiers(unittest.TestCase):
+    def setUp(self) -> None:
+        self.oracle = playtester.PlaytesterBugOracle
+
+    def _assert_verified(self, err_obj, ui_state, *, action=None, expected_key=None) -> dict:
+        ok, det = self.oracle.classify_expected_user_error(err_obj, "", ui_state=ui_state, action=action)
+        self.assertTrue(ok, f"Expected exemption for {err_obj} with ui_state={ui_state}")
+        self.assertIsInstance(det, dict)
+        self.assertEqual(det.get("mechanism"), "precondition_verified")
+        self.assertTrue(det.get("verified"))
+        if expected_key is not None:
+            self.assertEqual(det.get("key"), expected_key)
+        return det
+
+    def test_cant_deploy_blocked_trade_hub_highsec_and_conflict(self):
+        client_err = {"error": "UserError('CantDeployBlocked', {'typeID': 35832})"}
+        anchor_action = {"type": "anchor_structure", "item_id": 70001}
+        # Positive 1: Client-local CantDeployBlocked in Jita trade hub with deploy action
+        self._assert_verified(
+            client_err,
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+                "space": {"in_space": True, "solar_system_id": 30000142, "security_status": 0.9},
+                "inventory_state": {"item_metadata_by_id": {"70001": {"type_id": 35832, "group_id": 1657, "category_id": 65, "disallow_in_highsec": False}}},
+            },
+            action=anchor_action,
+            expected_key="CantDeployBlocked",
+        )
+        # Positive 2: Client-local CantDeployBlocked for highsec-disallowed FLEX structure in Perimeter (0.9)
+        self._assert_verified(
+            client_err,
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30000144, "shipid": 2002},
+                "space": {"in_space": True, "solar_system_id": 30000144, "security_status": 0.9},
+                "inventory_state": {"item_metadata_by_id": {"70001": {"type_id": 35841, "group_id": 2017, "category_id": 65, "disallow_in_highsec": True}}},
+            },
+            action=anchor_action,
+            expected_key="CantDeployBlocked",
+        )
+        # Positive 3: Client-local CantDeployBlocked in Amarr trade hub and client deployment_entity.blocked
+        self._assert_verified(
+            client_err,
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30002187, "shipid": 2002},
+                "space": {"in_space": True, "solar_system_id": 30002187, "security_status": 1.0},
+                "inventory_state": {"item_metadata_by_id": {"70001": {"type_id": 35832, "group_id": 1657, "category_id": 65, "disallow_in_highsec": False}}},
+            },
+            action=anchor_action,
+            expected_key="CantDeployBlocked",
+        )
+        self._assert_verified(
+            "UserError('CantDeployBlocked', {})",
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30000140, "shipid": 2002},
+                "space": {
+                    "in_space": True,
+                    "solar_system_id": 30000140,
+                    "security_status": 0.65,
+                    "deployment_entity": {"is_deploying": True, "type_id": 35832, "blocked": True},
+                },
+                "inventory_state": {"item_metadata_by_id": {"70001": {"type_id": 35832, "group_id": 1657, "category_id": 65, "disallow_in_highsec": False}}},
+            },
+            action=anchor_action,
+            expected_key="CantDeployBlocked",
+        )
+        # Negative 1: Regular Astrahus in Maurasi (0.65) fails closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                client_err,
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30000140, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30000140, "security_status": 0.65},
+                    "inventory_state": {"item_metadata_by_id": {"70001": {"type_id": 35832, "group_id": 1657, "category_id": 65, "disallow_in_highsec": False}}},
+                },
+                action=anchor_action,
+            )
+        )
+        # Negative 2: FLEX in lowsec/nullsec (-0.2) fails closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                client_err,
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30004759, "security_status": -0.2},
+                    "inventory_state": {"item_metadata_by_id": {"70001": {"type_id": 35841, "group_id": 2017, "category_id": 65, "disallow_in_highsec": True}}},
+                },
+                action=anchor_action,
+            )
+        )
+        # Negative 3: Docked or missing state fails closed
+        self.assertFalse(self.oracle.is_expected_user_error(client_err, "", ui_state={}, action=anchor_action))
+        # BF-1539-T3D-R2-04: Non-deploy item & category 22 mobile deployables in Jita (30000142) MUST fail closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "beyonce", "method": "LockTarget", "args": "(9001,)", "error": "UserError('CantDeployBlocked', {'typeID': 34})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30000142, "security_status": 0.9},
+                    "inventory_state": {"item_metadata_by_id": {"9001": {"type_id": 34, "group_id": 18, "category_id": 4}}},
+                },
+                action={"type": "lock_target", "type_id": 34, "item_id": 9001},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('CantDeployBlocked', {'typeID': 33474})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30000142, "security_status": 0.9},
+                    "inventory_state": {"item_metadata_by_id": {"70031": {"type_id": 33474, "group_id": 1246, "category_id": 22, "disallow_in_highsec": False}}},
+                },
+            )
+        )
+        # BF-1539-T3D-R9-03: Server Anchor/Deploy RPCs returning CantDeployBlocked MUST fail closed (server emits CannotAnchorInHighSec/AnchoringDisallowedInTradeHub/etc.)
+        for srv_svc, srv_meth, sys_id, sys_sec, tid, gid, dis_hs in (
+            ("structureDeployment", "Anchor", 30000142, 0.9, 35832, 1657, False),
+            ("structureDeployment", "Anchor", 30000144, 0.9, 35841, 2017, True),
+            ("structureDeployment", "Anchor", 30002187, 1.0, 35832, 1657, False),
+            ("posMgr", "AnchorStructure", 30000142, 0.9, 35832, 1657, False),
+            ("stationSvc", "LaunchForCorporation", 30000142, 0.9, 35832, 1657, False),
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": srv_svc, "method": srv_meth, "args": "(70001,)", "error": f"UserError('CantDeployBlocked', {{'typeID': {tid}}})"},
+                    "",
+                    ui_state={
+                        "session": {"charid": 42, "solarsystemid": sys_id, "shipid": 2002},
+                        "space": {"in_space": True, "solar_system_id": sys_id, "security_status": sys_sec},
+                        "inventory_state": {"item_metadata_by_id": {"70001": {"type_id": tid, "group_id": gid, "category_id": 65, "disallow_in_highsec": dis_hs}}},
+                    },
+                    action=anchor_action,
+                )
+            )
+
+    def test_corporation_too_young_to_anchor(self):
+        err = {"service": "structureDeployment", "method": "Anchor", "args": "(70001,)", "error": "UserError('CorporationTooYoungToAnchor', {'days': 7})"}
+        # Positive: player corp 2 days old
+        self._assert_verified(
+            err,
+            ui_state={
+                "ts": 2000000.0,
+                "session": {"charid": 42, "corpid": 98000123, "solarsystemid": 30000144, "shipid": 2002},
+                "space": {"in_space": True},
+                "corp_state": {"corp_id": 98000123, "is_player_corp": True, "created_unix": 2000000 - 172800},
+            },
+            expected_key="CorporationTooYoungToAnchor",
+        )
+        # Negative 1: player corp >= 7 days (604800s) fails closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                err,
+                "",
+                ui_state={
+                    "ts": 2000000.0,
+                    "session": {"charid": 42, "corpid": 98000123, "solarsystemid": 30000144, "shipid": 2002},
+                    "space": {"in_space": True},
+                    "corp_state": {"corp_id": 98000123, "is_player_corp": True, "corp_age_s": 604800.0},
+                },
+            )
+        )
+        # Negative 2: NPC corp fails closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                err,
+                "",
+                ui_state={
+                    "session": {"charid": 42, "corpid": 1000125, "solarsystemid": 30000144, "shipid": 2002},
+                    "space": {"in_space": True},
+                    "corp_state": {"corp_id": 1000125, "is_player_corp": False, "corp_age_s": 10.0},
+                },
+            )
+        )
+
+    def test_keepstar_per_system_limit(self):
+        err = "UserError('KeepstarPerSystemLimit', {})"
+        # Positive: deploying Keepstar (35834) when non-destroyed Keepstar exists in same system
+        self._assert_verified(
+            err,
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                "space": {"in_space": True, "solar_system_id": 30004759},
+                "structures_state": {
+                    "solar_system_id": 30004759,
+                    "xlarge_citadel_ids_in_system": [1001000000001],
+                    "structures_by_id": {
+                        "1001000000001": {"structure_id": 1001000000001, "type_id": 35834, "group_id": 1657, "solar_system_id": 30004759, "state": "ShieldVulnerable"}
+                    },
+                },
+            },
+            action={"type": "anchor_structure", "type_id": 35834},
+            expected_key="KeepstarPerSystemLimit",
+        )
+        # Negative 1: Deploying Astrahus (35832), Fortizar (35833), or Faction Fortizar (47512..47516) with real SDE group_id 1657 fails closed
+        for non_xl_tid, r_sz in ((35832, 2), (35833, 3), (47512, 3), (47513, 3), (47514, 3), (47515, 3), (47516, 3)):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    err,
+                    "",
+                    ui_state={
+                        "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                        "space": {"in_space": True, "solar_system_id": 30004759},
+                        "inventory_state": {"item_metadata_by_id": {"70002": {"type_id": non_xl_tid, "group_id": 1657, "category_id": 65, "rig_size": r_sz}}},
+                        "structures_state": {
+                            "solar_system_id": 30004759,
+                            "xlarge_citadel_ids_in_system": [1001000000001],
+                            "structures_by_id": {
+                                "1001000000001": {"structure_id": 1001000000001, "type_id": 35834, "group_id": 1657, "rig_size": 4, "solar_system_id": 30004759, "state": "ShieldVulnerable"}
+                            },
+                        },
+                    },
+                    action={"type": "anchor_structure", "item_id": 70002, "type_id": non_xl_tid},
+                )
+            )
+        # Negative 2: Existing citadel is Faction Fortizar (47512) or Astrahus (35832) (group 1657, rigSize != 4) -> Keepstar anchor fails closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                err,
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30004759},
+                    "structures_state": {
+                        "solar_system_id": 30004759,
+                        "xlarge_citadel_ids_in_system": [1001000000009],
+                        "structures_by_id": {
+                            "1001000000009": {"structure_id": 1001000000009, "type_id": 47512, "group_id": 1657, "rig_size": 3, "solar_system_id": 30004759, "state": "ShieldVulnerable"}
+                        },
+                    },
+                },
+                action={"type": "anchor_structure", "type_id": 35834},
+            )
+        )
+        # Positive 2: Existing Keepstar in DeployVulnerable (state_id=116) IS active -> blocks second Keepstar
+        self._assert_verified(
+            err,
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                "space": {"in_space": True, "solar_system_id": 30004759},
+                "structures_state": {
+                    "solar_system_id": 30004759,
+                    "structures_by_id": {
+                        "1001000000001": {"structure_id": 1001000000001, "type_id": 35834, "group_id": 1657, "rig_size": 4, "solar_system_id": 30004759, "state": "DeployVulnerable", "state_id": 116}
+                    },
+                },
+            },
+            action={"type": "anchor_structure", "type_id": 35834},
+            expected_key="KeepstarPerSystemLimit",
+        )
+        # Negative 3: Existing Keepstar is Destroyed (state_id=0) -> fails closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                err,
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30004759},
+                    "structures_state": {
+                        "solar_system_id": 30004759,
+                        "structures_by_id": {
+                            "1001000000001": {"structure_id": 1001000000001, "type_id": 35834, "group_id": 1657, "rig_size": 4, "solar_system_id": 30004759, "state": "Destroyed", "state_id": 0}
+                        },
+                    },
+                },
+                action={"type": "anchor_structure", "type_id": 35834},
+            )
+        )
+
+    def test_too_close_to_structure_or_station_all_variants(self):
+        # 1. Ansiblex (35841) near gate (< 100,000 km) via anchor_min_distances
+        self._assert_verified(
+            {"service": "structureDeployment", "method": "Anchor", "args": "(70010,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                "inventory_state": {"item_metadata_by_id": {"70010": {"type_id": 35841, "group_id": 2017, "category_id": 65}}},
+                "space": {
+                    "in_space": True,
+                    "deployment_entity": {"is_deploying": True, "type_id": 35841, "anchor_min_distances": {"gate_surface_m": 25000000.0}},
+                },
+            },
+            expected_key="TooCloseToStructureOrStation",
+        )
+        # 2. FLEX-to-FLEX (35840 near 35841): 700 km >= 500 km fails closed; 300 km < 500 km exempts
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {
+                        "in_space": True,
+                        "deployment_entity": {"is_deploying": True, "type_id": 35840, "anchor_min_distances": {"structure_center_m": 700000.0, "flex_structure_center_m": 700000.0}},
+                    },
+                },
+            )
+        )
+        self._assert_verified(
+            {"service": "structureDeployment", "method": "Anchor", "error": "UserError('TooCloseToStructureOrStation', {})"},
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                "space": {
+                    "in_space": True,
+                    "deployment_entity": {"is_deploying": True, "type_id": 35840, "anchor_min_distances": {"structure_center_m": 300000.0, "flex_structure_center_m": 300000.0}},
+                },
+            },
+            expected_key="TooCloseToStructureOrStation",
+        )
+        # 3. Filament (group 4087 / ActivateRandomJumpFilament): exact ship center < 1000 km
+        self._assert_verified(
+            {"service": "invbroker", "method": "ActivateRandomJumpFilament", "args": "(70020,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                "space": {"in_space": True, "deployment_min_distances": {"gate_center_m": 990000.0}},
+                "inventory_state": {"item_metadata_by_id": {"70020": {"type_id": 54442, "group_id": 4087, "category_id": 91}}},
+            },
+            expected_key="TooCloseToStructureOrStation",
+        )
+        # 4. Ship-only fallback without anchor_min_distances fails closed in ambiguous [850..1000] km offset band
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {"in_space": True, "deployment_min_distances": {"station_center_m": 920000.0}},
+                },
+                action={"type": "anchor_structure", "type_id": 35832},
+            )
+        )
+        # 5. BF-1539-T3D-06: Sun-only celestial_center_m (without groups 7|8|9 celestial_surface_m) fails closed on TooCloseToStructureOrStation
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {
+                        "in_space": True,
+                        "deployment_min_distances": {"celestial_center_m": 200000.0},
+                        "nearby_balls": [{"item_id": 40000001, "group_id": 6, "category_id": 2, "distance_m": 50000.0, "radius_m": 150000.0}],
+                    },
+                },
+                action={"type": "anchor_structure", "type_id": 35832},
+            )
+        )
+        # 6. BF-1539-T3D-06: Mismatched or wrong-kind deployment_entity.anchor_min_distances is never used for filament or mismatched structure type
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "ActivateRandomJumpFilament", "args": "(70020,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {
+                        "in_space": True,
+                        "deployment_min_distances": {"station_center_m": 2000000.0},
+                        "deployment_entity": {"is_deploying": True, "type_id": 35832, "anchor_min_distances": {"station_center_m": 100000.0}},
+                    },
+                    "inventory_state": {"item_metadata_by_id": {"70020": {"type_id": 54442, "group_id": 4087, "category_id": 91}}},
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(70021,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {
+                        "in_space": True,
+                        "deployment_min_distances": {"station_center_m": 2000000.0},
+                        "deployment_entity": {"is_deploying": True, "type_id": 35832, "anchor_min_distances": {"station_center_m": 100000.0}},
+                    },
+                    "inventory_state": {"item_metadata_by_id": {"70021": {"type_id": 35833, "group_id": 1657, "category_id": 65}}},
+                },
+            )
+        )
+
+    def test_deployment_too_close_all_five_deployable_verifiers(self):
+        # Scan Inhibitor (group 1275) 75 km gate/station/structure & 100 km same-type
+        scan_meta = {"70030": {"type_id": 33477, "group_id": 1275, "category_id": 22}}
+        depot_meta = {"70031": {"type_id": 33474, "group_id": 1246, "category_id": 22}}
+        siphon_meta = {"70032": {"type_id": 33475, "group_id": 1247, "category_id": 22}}
+        mmju_meta = {"70033": {"type_id": 33478, "group_id": 1276, "category_id": 22}}
+        non_mmju_meta = {"70034": {"type_id": 43691, "group_id": 1274, "category_id": 22}}
+
+        base_sess = {"charid": 42, "solarsystemid": 30000144, "shipid": 2002}
+        # Gate: 65 km exempts for Scan Inhib (75 km) but fails closed for Depot (50 km)
+        self._assert_verified(
+            {"service": "stationSvc", "method": "DeployItem", "args": "(70030,)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+            ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"gate_center_m": 65000.0}}, "inventory_state": {"item_metadata_by_id": scan_meta}},
+            expected_key="DeploymentTooCloseToGate",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+                "",
+                ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"gate_center_m": 65000.0}}, "inventory_state": {"item_metadata_by_id": depot_meta}},
+            )
+        )
+        # Station: nearby_balls surface-only without radius fails closed (could be huge station center >= 50km); explicit radius passes
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('DeploymentTooCloseToStation', {})"},
+                "",
+                ui_state={"session": base_sess, "space": {"in_space": True, "nearby_balls": [{"item_id": 60003760, "category_id": 3, "distance_m": 1000.0}]}, "inventory_state": {"item_metadata_by_id": depot_meta}},
+            )
+        )
+        self._assert_verified(
+            {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('DeploymentTooCloseToStation', {})"},
+            ui_state={"session": base_sess, "space": {"in_space": True, "nearby_balls": [{"item_id": 60003760, "category_id": 3, "distance_m": 1000.0, "radius_m": 12000.0}]}, "inventory_state": {"item_metadata_by_id": depot_meta}},
+            expected_key="DeploymentTooCloseToStation",
+        )
+        # Structure: Siphon (1247) allows 5 km to refinery (35835) -> 20 km near refinery FAILS CLOSED; 3 km EXEMPTS
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70032,)", "error": "UserError('DeploymentTooCloseToStructure', {})"},
+                "",
+                ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"structure_center_m": 20000.0, "refinery_center_m": 20000.0}}, "inventory_state": {"item_metadata_by_id": siphon_meta}},
+            )
+        )
+        self._assert_verified(
+            {"service": "stationSvc", "method": "DeployItem", "args": "(70032,)", "error": "UserError('DeploymentTooCloseToStructure', {})"},
+            ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"structure_center_m": 3000.0, "refinery_center_m": 3000.0}}, "inventory_state": {"item_metadata_by_id": siphon_meta}},
+            expected_key="DeploymentTooCloseToStructure",
+        )
+        # BF-1539-T3D-06: Depot (1246) near another Depot (1246) FAILS CLOSED on DeploymentTooCloseToStructure; near non-depot MTU (1250) EXEMPTS
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('DeploymentTooCloseToStructure', {})"},
+                "",
+                ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"deployable_center_m": 1200.0}, "nearby_balls": [{"item_id": 70999, "group_id": 1246, "category_id": 22, "center_distance_m": 1200.0}]}, "inventory_state": {"item_metadata_by_id": depot_meta}},
+            )
+        )
+        self._assert_verified(
+            {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('DeploymentTooCloseToStructure', {})"},
+            ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"deployable_center_m": 1200.0, "non_depot_deployable_center_m": 1200.0}}, "inventory_state": {"item_metadata_by_id": depot_meta}},
+            expected_key="DeploymentTooCloseToStructure",
+        )
+        # SameType: MMJU (1276) 6 km threshold exempts; non-MMJU group 1274 fails closed
+        self._assert_verified(
+            {"service": "stationSvc", "method": "DeployItem", "args": "(70033,)", "error": "UserError('DeploymentTooCloseToSameType', {})"},
+            ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"group_min_center_m": {"1276": 4500.0}}}, "inventory_state": {"item_metadata_by_id": mmju_meta}},
+            expected_key="DeploymentTooCloseToSameType",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70034,)", "error": "UserError('DeploymentTooCloseToSameType', {})"},
+                "",
+                ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"group_min_center_m": {"1274": 4500.0, "1276": 4500.0}}}, "inventory_state": {"item_metadata_by_id": non_mmju_meta}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('DeploymentTooCloseToSameType', {})"},
+                "",
+                ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"group_min_center_m": {"1250": 1000.0}}}, "inventory_state": {"item_metadata_by_id": depot_meta}},
+            )
+        )
+        # Celestial: Mobile Depot (1246) < 5 km center; MTU (1276) fails closed
+        self._assert_verified(
+            {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('DeploymentTooCloseToCelestial', {})"},
+            ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"celestial_center_m": 3200.0}}, "inventory_state": {"item_metadata_by_id": depot_meta}},
+            expected_key="DeploymentTooCloseToCelestial",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70033,)", "error": "UserError('DeploymentTooCloseToCelestial', {})"},
+                "",
+                ui_state={"session": base_sess, "space": {"in_space": True, "deployment_min_distances": {"celestial_center_m": 3200.0}}, "inventory_state": {"item_metadata_by_id": mmju_meta}},
+            )
+        )
+
+    def test_structure_operational_dockable_core_and_service_access_with_v24_and_poisoned_dvals(self):
+        # 1. Poisoned server dvals MUST be ignored (client RPC targets healthy cored operational structure 1001)
+        healthy_state = {
+            "session": {"charid": 42, "structureid": 1001000001001},
+            "structures_state": {
+                "current_structure_id": 1001000001001,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [1001000001001],
+                "structures_by_id": {
+                    "1001000001001": {
+                        "structure_id": 1001000001001,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "quantum_core_installed": True,
+                        "online_services": ["fitting", "repair", "market"],
+                        "docking_allowed": True,
+                    }
+                },
+            },
+        }
+        poisoned_errors = (
+            "UserError('StructureNotOperational', {'structure_id': 9999999999999, 'state': 'NoCore'})",
+            "UserError('CustomInfo', {'info': \"StructureNotOperational: Structure 9999999999999 is in state 'NoCore' and cannot be controlled\"})",
+            "UserError('QuantumCoreRequired', {'structure_id': 9999999999999})",
+            "UserError('CannotUseFittingInStructureWithoutDeed', {'structureName': 'Fake'})",
+            "UserError('CannotRepairInStructureWithoutDeed', {'structureName': 'Fake'})",
+            "UserError('StructureNotDockable', {'structure_id': 9999999999999})",
+            "UserError('NotDockable', {})",
+            "UserError('StructureServiceAccessDenied', {'structure_id': 9999999999999})",
+            "UserError('StructureDockingDenied', {'structureName': 'Fake'})",
+            "UserError('StructureServiceUnavailable', {'serviceName': 'Fitting', 'structureName': 'Fake'})",
+        )
+        for p_err in poisoned_errors:
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureDocking", "method": "Dock", "args": "(1001000001001,)", "error": p_err},
+                    "",
+                    ui_state=healthy_state,
+                ),
+                f"Poisoned server error falsely exempted against healthy state: {p_err}",
+            )
+
+        # 1b. BF-1539-T3D-01: Healthy cored structure with V24 market module ONLY (online_services=["market"] or [])
+        # MUST fail closed on inherent services (fitting/repair/CharacterCheckService) & installed market; only absent module-backed services (reprocessing) exempt.
+        market_only_state = {
+            "session": {"charid": 42, "structureid": 1001000001010},
+            "structures_state": {
+                "current_structure_id": 1001000001010,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [1001000001010],
+                "structures_by_id": {
+                    "1001000001010": {
+                        "structure_id": 1001000001010,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "quantum_core_installed": True,
+                        "online_services": ["market"],
+                        "docking_allowed": True,
+                    }
+                },
+            },
+            "inventory_state": {"item_metadata_by_id": {"777001": {"category_id": 7}}},
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002, 0)", "error": "UserError('StructureServiceUnavailable', {})"},
+                "",
+                ui_state=market_only_state,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "repairSvc", "method": "RepairItemsInStructure", "error": "UserError('StructureServiceAccessDenied', {})"}, "", ui_state=market_only_state)
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000001010, 2)", "error": "UserError('StructureServiceAccessDenied', {})"}, "", ui_state=market_only_state)
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "marketProxy", "method": "PlaceBuyOrder", "args": "(1001000001010, 34, 10.0, 1)", "error": "UserError('StructureServiceUnavailable', {})"},
+                "",
+                ui_state=market_only_state,
+            )
+        )
+        self._assert_verified(
+            {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000001010, 4)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            market_only_state,
+            expected_key="StructureServiceAccessDenied",
+        )
+
+        # 2. V24 wire keys verify cleanly when live structure state confirms the blocker
+        nocore_state = {
+            "session": {"charid": 42, "structureid": 1001000001002, "shipid": 2002},
+            "inventory_state": {"item_metadata_by_id": {"777001": {"category_id": 7}}},
+            "structures_state": {
+                "current_structure_id": 1001000001002,
+                "structures_by_id": {
+                    "1001000001002": {
+                        "structure_id": 1001000001002,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "state": "NoCore",
+                        "state_id": 101,
+                        "quantum_core_installed": False,
+                    }
+                },
+            },
+        }
+        self._assert_verified(
+            {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002, 0)", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {'structureName': 'Hub'})"},
+            nocore_state,
+            expected_key="QuantumCoreRequired",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "repairSvc", "method": "RepairItemsInStructure", "error": "UserError('CannotRepairInStructureWithoutDeed', {'structureName': 'Hub'})"},
+                "",
+                ui_state=nocore_state,
+            )
+        )
+        shield_uncored_repair_state = {
+            "session": {"charid": 42, "structureid": 1001000001002},
+            "structures_state": {
+                "current_structure_id": 1001000001002,
+                "structures_by_id": {
+                    "1001000001002": {
+                        "structure_id": 1001000001002,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "quantum_core_installed": False,
+                    }
+                },
+            },
+        }
+        self._assert_verified(
+            {"service": "repairSvc", "method": "RepairItemsInStructure", "error": "UserError('CannotRepairInStructureWithoutDeed', {'structureName': 'Hub'})"},
+            shield_uncored_repair_state,
+            expected_key="QuantumCoreRequired",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "marketProxy", "method": "PlaceBuyOrder", "args": "(1001000001002, 34, 10.0, 1)", "error": "UserError('StructureServiceUnavailable', {'serviceName': 'Market'})"},
+                "",
+                ui_state=nocore_state,
+            )
+        )
+        self._assert_verified(
+            {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000001002, 4)", "error": "UserError('StructureServiceUnavailable', {'serviceName': 'Market'})"},
+            nocore_state,
+            expected_key="StructureServiceUnavailable",
+        )
+        self._assert_verified(
+            {"service": "structureControl", "method": "TakeControl", "args": "(1001000001002,)", "error": "UserError('CustomInfo', {'info': \"StructureNotOperational: Structure 1001000001002 is in state 'NoCore' and cannot be controlled\"})"},
+            nocore_state,
+            expected_key="StructureNotOperational",
+        )
+        # BF-1539-T3D-04: DropOffItems/CargoDropoff V24 2/3-arg calls: allowed in NoCore & AnchorVulnerable (115), rejected in HullReinforced (113) & DeployVulnerable (116)
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureCargoDelivery", "method": "DropOffItems", "args": "([777001], 2002, 1001000001002)", "error": "UserError('StructureNotOperational', {})"},
+                "",
+                ui_state=nocore_state,
+            )
+        )
+        anchor_vuln_space = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True},
+            "structures_state": {"structures_by_id": {"1001000001011": {"structure_id": 1001000001011, "type_id": 35832, "group_id": 1657, "state": "AnchorVulnerable", "state_id": 115}}},
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureCargoDelivery", "method": "DropOffItems", "args": "([777001], 2002, 1001000001011)", "error": "UserError('StructureNotOperational', {})"},
+                "",
+                ui_state=anchor_vuln_space,
+            )
+        )
+        deploy_vuln_space = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {"structures_by_id": {"1001000001012": {"structure_id": 1001000001012, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "DeployVulnerable", "state_id": 116, "quantum_core_installed": True}}},
+        }
+        deploy_vuln_docked = {
+            **deploy_vuln_space,
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000001012, "shipid": 2002},
+            "space": {"in_space": False, "solar_system_id": 30004759},
+        }
+        # BF-1539-T3D-03 / BF-1539-T3D-R11-04 / structure_control_ops.rs: DeployVulnerable (116) rejects TakeControl only when docked in Astrahus (undocked emits NotDockedInStructure) and CargoDropoff/DropOffItems in space, while remaining dockable for Dock
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "structureControl", "method": "TakeControl", "args": "(1001000001012,)", "error": "UserError('StructureNotOperational', {})"}, "", ui_state=deploy_vuln_space)
+        )
+        self._assert_verified(
+            {"service": "structureControl", "method": "TakeControl", "args": "(1001000001012,)", "error": "UserError('StructureNotOperational', {})"},
+            deploy_vuln_docked,
+            expected_key="StructureNotOperational",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "structureDocking", "method": "Dock", "args": "(1001000001012,)", "error": "UserError('NotDockable', {})"}, "", ui_state=deploy_vuln_space)
+        )
+        self._assert_verified(
+            {"service": "structureCargoDelivery", "method": "DropOffItems", "args": "([777001], 2002, 1001000001012)", "error": "UserError('StructureNotOperational', {})"},
+            deploy_vuln_space,
+            expected_key="StructureNotOperational",
+        )
+        # Live wire power_state == 'NotOperational' exempts StructureNotOperational only when docked & state is absent; explicit ShieldVulnerable+cored fails closed
+        self._assert_verified(
+            {"service": "structureControl", "method": "TakeControl", "args": "(1001000001020,)", "error": "UserError('StructureNotOperational', {})"},
+            {
+                "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000001020, "shipid": 2002},
+                "space": {"in_space": False},
+                "structures_state": {"structures_by_id": {"1001000001020": {"structure_id": 1001000001020, "type_id": 35832, "group_id": 1657, "power_state": "NotOperational", "quantum_core_installed": True}}},
+            },
+            expected_key="StructureNotOperational",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureControl", "method": "TakeControl", "args": "(1001000001020,)", "error": "UserError('StructureNotOperational', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000001020, "shipid": 2002},
+                    "space": {"in_space": False},
+                    "structures_state": {"structures_by_id": {"1001000001020": {"structure_id": 1001000001020, "type_id": 35832, "group_id": 1657, "state": "ShieldVulnerable", "state_id": 110, "power_state": "NotOperational", "quantum_core_installed": True}}},
+                },
+            )
+        )
+        # BF-1539-T3D-R2-01: Numeric-only state_id: 0 (omitting "state") MUST preserve 0 (Destroyed) across Keepstar, Dockable, Operational/CargoDropoff, and ServiceAccessDenied
+        destroyed_num_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [],
+                "structures_by_id": {"1001000001030": {"structure_id": 1001000001030, "type_id": 35834, "group_id": 1657, "rig_size": 4, "solar_system_id": 30004759, "state_id": 0, "docking_allowed": False}},
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "error": "UserError('KeepstarPerSystemLimit', {})"},
+                "",
+                ui_state=destroyed_num_state,
+                action={"type": "anchor_structure", "type_id": 35834},
+            )
+        )
+        for bad_call in (
+            {"service": "structureDocking", "method": "Dock", "args": "(1001000001030,)", "error": "UserError('NotDockable', {})"},
+            {"service": "structureCargo", "method": "CargoDropoff", "args": "(1001000001030, [777001])", "error": "UserError('StructureNotOperational', {})"},
+            {"service": "structureDocking", "method": "Dock", "args": "(1001000001030,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(bad_call, "", ui_state=destroyed_num_state),
+                f"Destroyed structure should fail closed for {bad_call['method']} {bad_call['error']}",
+            )
+        # BF-1539-T3D-R2-02: Stale deployment_entity NEVER overrides explicit Anchor(typeID), action.type_id, or unindexed item_id >= 1_000_000
+        stale_keepstar_ent = {"is_deploying": True, "type_id": 35834, "anchor_min_distances": {"station_center_m": 100000.0}}
+        keepstar_present_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759, "deployment_min_distances": {"station_center_m": 2000000.0}, "deployment_entity": stale_keepstar_ent},
+            "structures_state": {"solar_system_id": 30004759, "structures_by_id": {"1001000001031": {"structure_id": 1001000001031, "type_id": 35834, "group_id": 1657, "rig_size": 4, "solar_system_id": 30004759, "state": "ShieldVulnerable"}}},
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(35832,)", "error": "UserError('KeepstarPerSystemLimit', {})"},
+                "",
+                ui_state=keepstar_present_state,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(1000000999,)", "error": "UserError('KeepstarPerSystemLimit', {})"},
+                "",
+                ui_state=keepstar_present_state,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(1000000999,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state=keepstar_present_state,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "error": "UserError('KeepstarPerSystemLimit', {})"},
+                "",
+                ui_state=keepstar_present_state,
+                action={"type": "anchor_structure", "type_id": 35832},
+            )
+        )
+        hull_reinf_space = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {"structures_by_id": {"1001000001013": {"structure_id": 1001000001013, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "HullReinforced", "state_id": 113}}},
+        }
+        self._assert_verified(
+            {"service": "structureCargo", "method": "CargoDropoff", "args": "(1001000001013, [777001])", "error": "UserError('StructureNotOperational', {})"},
+            hull_reinf_space,
+            expected_key="StructureNotOperational",
+        )
+        # BF-1539-T3D-05: Abandoned (upkeep_state=3) fails closed on TakeControl/Dock/Market, and exempts ONLY for repair service
+        abandoned_state = {
+            "session": {"charid": 42, "structureid": 1001000001014},
+            "structures_state": {
+                "current_structure_id": 1001000001014,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [1001000001014],
+                "structures_by_id": {
+                    "1001000001014": {
+                        "structure_id": 1001000001014,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "upkeep_state": 3,
+                        "power_state": "Abandoned",
+                        "quantum_core_installed": True,
+                        "online_services": ["market"],
+                        "docking_allowed": True,
+                    }
+                },
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "structureControl", "method": "TakeControl", "args": "(1001000001014,)", "error": "UserError('StructureNotOperational', {})"}, "", ui_state=abandoned_state)
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "structureDocking", "method": "Dock", "args": "(1001000001014,)", "error": "UserError('StructureDockingDenied', {})"}, "", ui_state=abandoned_state)
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "marketProxy", "method": "PlaceBuyOrder", "args": "(1001000001014, 34, 10.0, 1)", "error": "UserError('StructureServiceUnavailable', {})"}, "", ui_state=abandoned_state)
+        )
+        self._assert_verified(
+            {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000001014, 8)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            abandoned_state,
+            expected_key="StructureServiceAccessDenied",
+        )
+        # V24 NotDockable fails closed on Dock/CmdDock for FLEX (returns StructureDoesNotAllowDocking) even when Anchoring,
+        # while verifying DropOffItems on FLEX and Dock on Anchoring dockable Citadels; StructureDockingDenied via dockable_structure_ids miss
+        flex_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "structures_by_id": {"1001000001003": {"structure_id": 1001000001003, "type_id": 35841, "group_id": 2017, "solar_system_id": 30004759, "state": "ShieldVulnerable"}}
+            },
+        }
+        flex_anchoring_state = {
+            **flex_state,
+            "structures_state": {
+                "structures_by_id": {"1001000001003": {"structure_id": 1001000001003, "type_id": 35841, "group_id": 2017, "solar_system_id": 30004759, "state": "Anchoring", "state_id": 2}}
+            },
+        }
+        for bad_flex_fx in (flex_state, flex_anchoring_state):
+            self.assertFalse(
+                self.oracle.is_expected_user_error({"service": "structureDocking", "method": "Dock", "args": "(1001000001003,)", "error": "UserError('NotDockable', {})"}, "", ui_state=bad_flex_fx)
+            )
+        self._assert_verified({"service": "structureCargoDelivery", "method": "DropOffItems", "args": "([777001], 2002, 1001000001003)", "error": "UserError('NotDockable', {})"}, flex_state, expected_key="StructureNotDockable")
+        astrahus_anchoring_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "structures_by_id": {"1001000001005": {"structure_id": 1001000001005, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "Anchoring", "state_id": 2}}
+            },
+        }
+        self._assert_verified({"service": "structureDocking", "method": "Dock", "args": "(1001000001005,)", "error": "UserError('NotDockable', {})"}, astrahus_anchoring_state, expected_key="StructureNotDockable")
+        acl_dock_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [],
+                "structures_by_id": {"1001000001004": {"structure_id": 1001000001004, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "ShieldVulnerable"}},
+            },
+        }
+        self._assert_verified({"service": "structureDocking", "method": "Dock", "args": "(1001000001004,)", "error": "UserError('StructureDockingDenied', {'structureName': 'Priv'})"}, acl_dock_state, expected_key="StructureServiceAccessDenied")
+        # NotDockable does NOT exempt merely because ACL docking_allowed is False
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "structureDocking", "method": "Dock", "args": "(1001000001004,)", "error": "UserError('NotDockable', {})"}, "", ui_state=acl_dock_state)
+        )
+        # Missing solar_system_id without on-grid/in-space evidence fails closed rather than synthesizing docking_allowed=False
+        unknown_sys_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True},
+            "structures_state": {
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [],
+                "structures_by_id": {"1001000001004": {"structure_id": 1001000001004, "type_id": 35832, "group_id": 1657, "state": "ShieldVulnerable"}},
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "structureDocking", "method": "Dock", "args": "(1001000001004,)", "error": "UserError('StructureDockingDenied', {'structureName': 'Priv'})"}, "", ui_state=unknown_sys_state)
+        )
+
+    def test_merge_ui_state_preserves_pre_confirm_deployment_entity_and_corp_age(self):
+        pre = {
+            "session": {"charid": 42, "corpid": 98000123, "solarsystemid": 30000144, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30000144, "deployment_entity": {"is_deploying": True, "type_id": 35832, "anchor_min_distances": {"station_center_m": 200000.0}}},
+            "corp_state": {"corp_id": 98000123, "is_player_corp": True, "created_unix": 1990000, "corp_age_s": 10000.0},
+        }
+        post = {
+            "session": {"charid": 42, "corpid": 98000123, "solarsystemid": 30000144, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30000144, "deployment_min_distances": {"station_center_m": 910000.0}},
+            "corp_state": {"corp_id": 98000123, "is_player_corp": True},
+        }
+        merged = playtester._merge_ui_state_snapshots(post, pre)
+        self.assertIn("deployment_entity", merged["space"])
+        self.assertEqual(merged["corp_state"]["corp_age_s"], 10000.0)
+        self._assert_verified(
+            {"service": "structureDeployment", "method": "Anchor", "error": "UserError('TooCloseToStructureOrStation', {})"},
+            merged,
+            expected_key="TooCloseToStructureOrStation",
+        )
+
+    def test_flex_offsystem_world_coords_and_player_corp_anchor_bounds(self):
+        # BF-1539-T3D-R3-01: FLEX & off-system structures fail closed on StructureServiceAccessDenied / Dock even when omitted from dockable_structure_ids
+        r3_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [1001000001050],
+                "structures_by_id": {
+                    "1001000001051": {"structure_id": 1001000001051, "type_id": 35841, "group_id": 2017, "solar_system_id": 30004759, "state": "ShieldVulnerable"},
+                    "1001000001052": {"structure_id": 1001000001052, "type_id": 35832, "group_id": 1657, "solar_system_id": 30000144, "state": "ShieldVulnerable", "docking_allowed": False},
+                },
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "structureJumpBridgeMgr", "method": "CmdJumpThroughStructureStargate", "args": "(1001000001051,)", "error": "UserError('StructureServiceAccessDenied', {})"}, "", ui_state=r3_state)
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "structureDocking", "method": "Dock", "args": "(1001000001051,)", "error": "UserError('StructureDockingDenied', {})"}, "", ui_state=r3_state)
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error({"service": "structureDocking", "method": "Dock", "args": "(1001000001052,)", "error": "UserError('StructureDockingDenied', {})"}, "", ui_state=r3_state)
+        )
+
+        # BF-1539-T3D-R3-02: Untyped stale deployment_entity (omitting type_id) NEVER satisfies dep_matches_type for explicit item/type
+        untyped_ent = {"is_deploying": True, "has_conflict": True, "anchor_min_distances": {"station_center_m": 100000.0}}
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(35832,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002}, "space": {"in_space": True, "deployment_min_distances": {"station_center_m": 2000000.0}, "deployment_entity": untyped_ent}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('CantDeployBlocked', {'typeID': 33474})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002}, "space": {"in_space": True, "solar_system_id": 30000142, "deployment_entity": untyped_ent}, "inventory_state": {"item_metadata_by_id": {"70031": {"type_id": 33474, "group_id": 1246, "category_id": 22}}}},
+            )
+        )
+
+        # BF-1539-T3D-R3-03: Non-deploy RPCs, Mobile Warp Disruptor (361), cat-22 on TooCloseToStructureOrStation, and Keepstar 840km fallback fail closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "beyonce", "method": "LockTarget", "args": "(50001,)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30000144, "shipid": 2002}, "space": {"in_space": True, "deployment_min_distances": {"gate_center_m": 5000.0}}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70035,)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30000144, "shipid": 2002}, "space": {"in_space": True, "deployment_min_distances": {"gate_center_m": 5000.0}}, "inventory_state": {"item_metadata_by_id": {"70035": {"type_id": 26888, "group_id": 361, "category_id": 22}}}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "DeployItem", "args": "(70031,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002}, "space": {"in_space": True, "deployment_min_distances": {"station_center_m": 5000.0}}, "inventory_state": {"item_metadata_by_id": {"70031": {"type_id": 33474, "group_id": 1246, "category_id": 22}}}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(35834,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002}, "space": {"in_space": True, "deployment_min_distances": {"station_center_m": 840000.0}}},
+            )
+        )
+
+        # BF-1539-T3D-R3-05: SetStructureProfile(struct_id, 4) NEVER interprets profileID=4 as reprocessing service
+        mkt_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "structures_state": {"structures_by_id": {"1001000001060": {"structure_id": 1001000001060, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "ShieldVulnerable", "online_services": ["market"], "quantum_core_installed": True}}},
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureSettings", "method": "SetStructureProfile", "args": "(1001000001060, 4)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                "",
+                ui_state=mkt_state,
+            )
+        )
+
+        # P2 checks: player corp range 2_000_000..=2_999_999 vs 99_000_000, and ts - created_unix beats stale corp_age_s
+        self._assert_verified(
+            {"service": "structureDeployment", "method": "Anchor", "error": "UserError('CorporationTooYoungToAnchor', {})"},
+            {"ts": 2000000.0, "session": {"charid": 42, "corpid": 2500001, "solarsystemid": 30000144, "shipid": 2002}, "space": {"in_space": True}, "corp_state": {"corp_id": 2500001, "created_unix": 2000000 - 3600}},
+            expected_key="CorporationTooYoungToAnchor",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "error": "UserError('CorporationTooYoungToAnchor', {})"},
+                "",
+                ui_state={"ts": 2000000.0, "session": {"charid": 42, "corpid": 99000001, "solarsystemid": 30000144, "shipid": 2002}, "space": {"in_space": True}, "corp_state": {"corp_id": 99000001, "corp_age_s": 100.0}},
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "error": "UserError('CorporationTooYoungToAnchor', {})"},
+                "",
+                ui_state={"ts": 2000000.0, "session": {"charid": 42, "corpid": 98000123, "solarsystemid": 30000144, "shipid": 2002}, "space": {"in_space": True}, "corp_state": {"corp_id": 98000123, "created_unix": 2000000 - 700000, "corp_age_s": 100.0}},
+            )
+        )
+
+    def test_ansiblex_posmgr_system_scoping_and_deploy_proximity_bounds(self):
+        # BF-1539-T3D-R4-01: CmdJumpThroughStructureStargate resolves target_id from args[0] and structure_service="jump_bridge" (no selected_item needed)
+        jb_acl_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [],
+                "structures_by_id": {
+                    "1001000001051": {"structure_id": 1001000001051, "type_id": 35841, "group_id": 2017, "solar_system_id": 30004759, "state": "ShieldVulnerable", "acl_denied": True},
+                    "1001000001053": {"structure_id": 1001000001053, "type_id": 35841, "group_id": 2017, "solar_system_id": 30004759, "state": "NoCore", "state_id": 101, "quantum_core_installed": False},
+                },
+            },
+        }
+        for jb_acl_err in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureJumpBridgeMgr", "method": "CmdJumpThroughStructureStargate", "args": "(1001000001051,)", "error": f"UserError('{jb_acl_err}', {{}})"},
+                    "",
+                    ui_state=jb_acl_state,
+                )
+            )
+        self._assert_verified(
+            {"service": "structureJumpBridgeMgr", "method": "CmdJumpThroughStructureStargate", "args": "(1001000001053,)", "error": "UserError('StructureNotOperational', {})"},
+            jb_acl_state,
+            expected_key="StructureNotOperational",
+        )
+
+        # BF-1539-T3D-R4-02: posMgr.AnchorStructure with unindexed item_id (category_id=None) in Jita fails closed on CantDeployBlocked / TooCloseToStructureOrStation, verifies DeploymentTooCloseToGate
+        jita_posmgr_state = {
+            "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30000142,
+                "deployment_min_distances": {"station_center_m": 50000.0, "gate_center_m": 45000.0},
+                "deployment_entity": {"is_deploying": True, "blocked": True},
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "posMgr", "method": "AnchorStructure", "args": "(79999,)", "error": "UserError('CantDeployBlocked', {})"},
+                "",
+                ui_state=jita_posmgr_state,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "posMgr", "method": "AnchorStructure", "args": "(79999,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state=jita_posmgr_state,
+            )
+        )
+        self._assert_verified(
+            {"service": "posMgr", "method": "AnchorStructure", "args": "(79999,)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+            jita_posmgr_state,
+            expected_key="DeploymentTooCloseToGate",
+        )
+
+        # BF-1539-T3D-R4-03: Missing solar_system_id without in_space/ball_rec fails closed on KeepstarPerSystemLimit and docking_allowed=False
+        missing_sys_ks_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "xlarge_citadel_ids_in_system": [1001000001070],
+                "structures_by_id": {"1001000001070": {"structure_id": 1001000001070, "type_id": 35834, "group_id": 1657, "rig_size": 4, "state": "ShieldVulnerable"}},
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(35834,)", "error": "UserError('KeepstarPerSystemLimit', {})"},
+                "",
+                ui_state=missing_sys_ks_state,
+            )
+        )
+        in_ball_ks_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759, "nearby_balls": [{"item_id": 1001000001070, "type_id": 35834, "group_id": 1657, "rig_size": 4, "category_id": 65}]},
+        }
+        self._assert_verified(
+            {"service": "structureDeployment", "method": "Anchor", "args": "(35834,)", "error": "UserError('KeepstarPerSystemLimit', {})"},
+            in_ball_ks_state,
+            expected_key="KeepstarPerSystemLimit",
+        )
+        missing_sys_dock_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [],
+                "structures_by_id": {"1001000001071": {"structure_id": 1001000001071, "type_id": 35832, "group_id": 1657, "state": "ShieldVulnerable", "docking_allowed": False}},
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDocking", "method": "Dock", "args": "(1001000001071,)", "error": "UserError('StructureDockingDenied', {})"},
+                "",
+                ui_state=missing_sys_dock_state,
+            )
+        )
+        in_ball_dock_state = dict(missing_sys_dock_state)
+        in_ball_dock_state["space"] = {"in_space": True, "solar_system_id": 30004759, "nearby_balls": [{"item_id": 1001000001071, "type_id": 35832, "group_id": 1657, "category_id": 65}]}
+        self._assert_verified(
+            {"service": "structureDocking", "method": "Dock", "args": "(1001000001071,)", "error": "UserError('StructureDockingDenied', {})"},
+            in_ball_dock_state,
+            expected_key="StructureServiceAccessDenied",
+        )
+
+        # P2 #1, #2, #4: _ball_surface_distance_m prefers center_distance_m - radius_m; non-cored types fail closed; medical module-backed service works
+        self.assertEqual(self.oracle._ball_surface_distance_m({"center_distance_m": 400000.0, "radius_m": 250000.0, "distance_m": 5000.0}), 150000.0)
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureControl", "method": "TakeControl", "args": "(1001000001080,)", "error": "UserError('QuantumCoreRequired', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30004759}, "structures_state": {"structures_by_id": {"1001000001080": {"structure_id": 1001000001080, "type_id": 32458, "solar_system_id": 30004759, "state": "ShieldVulnerable", "quantum_core_installed": False}}}},
+            )
+        )
+        self._assert_verified(
+            {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000001081, 6)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"session": {"charid": 42, "solarsystemid": 30004759}, "structures_state": {"structures_by_id": {"1001000001081": {"structure_id": 1001000001081, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "ShieldVulnerable", "online_services": ["market"], "quantum_core_installed": True}}}},
+            expected_key="StructureServiceAccessDenied",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000001081, 6)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30004759}, "structures_state": {"structures_by_id": {"1001000001081": {"structure_id": 1001000001081, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "ShieldVulnerable", "online_services": ["medical"], "quantum_core_installed": True}}}},
+            )
+        )
+
+    def test_medical_service_equinox_exclusion_and_non_deploy_rpc_guards(self):
+        # BF-1539-T3D-R5-01: Wire Standup Cloning Center I (services={10:1} -> online_services=['cloning']) ALSO satisfies SERVICE_MEDICAL (6)
+        cloning_wire_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759},
+            "structures_state": {
+                "structures_by_id": {
+                    "1001000001090": {
+                        "structure_id": 1001000001090,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "ShieldVulnerable",
+                        "online_services": ["cloning"],
+                        "quantum_core_installed": True,
+                    }
+                }
+            },
+        }
+        for err_key in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000001090, 6)", "error": f"UserError('{err_key}', {{}})"},
+                    "",
+                    ui_state=cloning_wire_state,
+                )
+            )
+
+        # BF-1539-T3D-R5-02: Non-dockable Equinox types (32458/81080/85230) omitting group_id never synthesize docking_allowed=False; verify NotDockable & skip core requirement
+        for idx, tid in enumerate((32458, 81080, 85230)):
+            sid = 1001000002000 + idx
+            eq_state = {
+                "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                "space": {"in_space": True, "solar_system_id": 30004759},
+                "structures_state": {
+                    "solar_system_id": 30004759,
+                    "dockable_structures_loaded": True,
+                    "dockable_structure_ids": [],
+                    "structures_by_id": {
+                        str(sid): {"structure_id": sid, "type_id": tid, "solar_system_id": 30004759, "state": "ShieldVulnerable", "quantum_core_installed": False}
+                    },
+                },
+            }
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureDocking", "method": "Dock", "args": f"({sid},)", "error": "UserError('StructureDockingDenied', {})"},
+                    "",
+                    ui_state=eq_state,
+                )
+            )
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureControl", "method": "TakeControl", "args": f"({sid},)", "error": "UserError('QuantumCoreRequired', {})"},
+                    "",
+                    ui_state=eq_state,
+                )
+            )
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureDocking", "method": "Dock", "args": f"({sid},)", "error": "UserError('NotDockable', {})"},
+                    "",
+                    ui_state=eq_state,
+                )
+            )
+
+        # BF-1539-T3D-R5-03: LockTarget (without action.item_id), CmdStop, and invbroker.Add/MultiAdd fail closed even when deployment_entity/category_id look deployable
+        non_deploy_state = {
+            "ts": 2000000.0,
+            "session": {"charid": 42, "corpid": 98000123, "solarsystemid": 30000142, "shipid": 2002},
+            "corp_state": {"corp_id": 98000123, "is_player_corp": True, "created_unix": 2000000 - 3600},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30000142,
+                "security_status": 0.9,
+                "deployment_min_distances": {"station_center_m": 10000.0, "gate_center_m": 10000.0},
+                "deployment_entity": {"is_deploying": True, "blocked": True, "type_id": 35834, "anchor_min_distances": {"station_center_m": 100000.0}},
+            },
+            "structures_state": {
+                "solar_system_id": 30000142,
+                "structures_by_id": {"1001000001001": {"structure_id": 1001000001001, "type_id": 35834, "group_id": 1657, "rig_size": 4, "solar_system_id": 30000142, "state": "ShieldVulnerable"}},
+            },
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "70001": {"type_id": 35834, "group_id": 1657, "category_id": 65, "rig_size": 4, "disallow_in_highsec": True},
+                    "70031": {"type_id": 33474, "group_id": 1246, "category_id": 22},
+                }
+            },
+        }
+        non_deploy_calls = (
+            ("beyonce", "LockTarget", "(50001,)", ("CantDeployBlocked", "TooCloseToStructureOrStation", "CorporationTooYoungToAnchor", "KeepstarPerSystemLimit")),
+            ("beyonce", "CmdStop", "()", ("CantDeployBlocked", "TooCloseToStructureOrStation", "CorporationTooYoungToAnchor", "KeepstarPerSystemLimit")),
+            ("invbroker", "Add", "(70001, 2002, 5)", ("CantDeployBlocked", "TooCloseToStructureOrStation", "CorporationTooYoungToAnchor", "KeepstarPerSystemLimit")),
+            ("invbroker", "MultiAdd", "([70031], 2002, 5)", ("CantDeployBlocked", "DeploymentTooCloseToGate")),
+        )
+        for svc, meth, args_s, errs in non_deploy_calls:
+            for e_key in errs:
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=non_deploy_state,
+                    ),
+                    f"{svc}.{meth} falsely exempted {e_key}",
+                )
+
+        # P2 #2: Wire inSpace=True without solar_system_id or on_grid_ball/nearby_balls never acts as same-system proof
+        wire_in_space_nosys = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [],
+                "structures_by_id": {
+                    "1001000003001": {"structure_id": 1001000003001, "type_id": 35834, "group_id": 1657, "rig_size": 4, "in_space": True, "docking_allowed": False, "state": "ShieldVulnerable"}
+                },
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDocking", "method": "Dock", "args": "(1001000003001,)", "error": "UserError('StructureDockingDenied', {})"},
+                "",
+                ui_state=wire_in_space_nosys,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(35834,)", "error": "UserError('KeepstarPerSystemLimit', {})"},
+                "",
+                ui_state=wire_in_space_nosys,
+            )
+        )
+
+    def test_dockable_category_service_gates_and_launch_for_corp_exclusions(self):
+        # BF-1539-T3D-R6-01: Non-cat-65 nearby_balls (NPC station / Stargate) fail closed when dockable_structures_loaded=True
+        non_struct_ball_state = {
+            "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30000142,
+                "nearby_balls": [
+                    {"item_id": 60003760, "type_id": 57, "group_id": 15, "category_id": 3, "solar_system_id": 30000142},
+                    {"item_id": 50001, "type_id": 16, "group_id": 10, "category_id": 2, "solar_system_id": 30000142},
+                ],
+            },
+            "structures_state": {"solar_system_id": 30000142, "dockable_structures_loaded": True, "dockable_structure_ids": []},
+        }
+        for svc, meth, obj_id in (("stationSvc", "Dock", 60003760), ("beyonce", "CmdStargateJump", 50001)):
+            for e_key in ("StructureDockingDenied", "StructureServiceAccessDenied", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": f"({obj_id},)", "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=non_struct_ball_state,
+                    ),
+                    f"{svc}.{meth}({obj_id}) falsely exempted {e_key}",
+                )
+
+        # BF-1539-T3D-R6-02: Non-docking RPCs on undockable-ACL Citadel fail closed even with dockable_structures_loaded=True & selected_item
+        acl_citadel_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30004759,
+                "selected_item": {"item_id": 1001000001095, "type_id": 35832, "group_id": 1657, "category_id": 65},
+            },
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [],
+                "structures_by_id": {
+                    "1001000001095": {
+                        "structure_id": 1001000001095,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "ShieldVulnerable",
+                        "online_services": ["market"],
+                        "quantum_core_installed": True,
+                    }
+                },
+            },
+        }
+        self._assert_verified(
+            {"service": "structureDocking", "method": "Dock", "args": "(1001000001095,)", "error": "UserError('StructureDockingDenied', {})"},
+            acl_citadel_state,
+            expected_key="StructureServiceAccessDenied",
+        )
+        for svc, meth, args_s in (
+            ("structureSettings", "SetStructureProfile", "(1001000001095, 4)"),
+            ("structureControl", "TakeControl", "(1001000001095,)"),
+            ("structureCargoDelivery", "DropOffItems", "([777001], 2002, 1001000001095)"),
+            ("beyonce", "LockTarget", "(1001000001095,)"),
+            ("beyonce", "CmdStop", "()"),
+        ):
+            for e_key in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=acl_citadel_state,
+                    ),
+                    f"{svc}.{meth} falsely exempted {e_key} on undockable-ACL citadel",
+                )
+
+        # BF-1539-T3D-R6-03: Dock/AddCore/LockTarget on NoCore Citadel and Jump/TakeControl/LockTarget/CmdStop on FLEX fail closed
+        r6_core_and_flex_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30004759,
+                "selected_item": {"item_id": 1001000001097, "type_id": 35841, "group_id": 2017, "category_id": 65},
+            },
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "structures_by_id": {
+                    "1001000001096": {"structure_id": 1001000001096, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "NoCore", "state_id": 101, "quantum_core_installed": False},
+                    "1001000001097": {"structure_id": 1001000001097, "type_id": 35841, "group_id": 2017, "solar_system_id": 30004759, "state": "ShieldVulnerable", "quantum_core_installed": True},
+                },
+            },
+        }
+        for svc, meth in (("structureDocking", "Dock"), ("structureDeployment", "AddStructureQuantumCore"), ("beyonce", "LockTarget")):
+            for e_key in ("QuantumCoreRequired", "StructureNotOperational", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": "(1001000001096,)", "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=r6_core_and_flex_state,
+                    )
+                )
+        for svc, meth, args_s in (
+            ("structureJumpBridgeMgr", "CmdJumpThroughStructureStargate", "(1001000001097,)"),
+            ("structureControl", "TakeControl", "(1001000001097,)"),
+            ("beyonce", "LockTarget", "(1001000001097,)"),
+            ("beyonce", "CmdStop", "()"),
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": svc, "method": meth, "args": args_s, "error": "UserError('NotDockable', {})"},
+                    "",
+                    ui_state=r6_core_and_flex_state,
+                )
+            )
+
+        # BF-1539-T3D-R6-04: LaunchForCorporation extracts item_id properly & respects group_id=361 / cat-22 Jita / mobile proximity
+        launch_state = {
+            "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30000142,
+                "deployment_min_distances": {"gate_center_m": 30000.0},
+                "deployment_entity": {"is_deploying": True, "blocked": True},
+            },
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "70031": {"type_id": 33474, "group_id": 1246, "category_id": 22},
+                    "70035": {"type_id": 26888, "group_id": 361, "category_id": 22},
+                }
+            },
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "LaunchForCorporation", "args": "(70035,)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+                "",
+                ui_state=launch_state,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "LaunchForCorporation", "args": "(70031,)", "error": "UserError('CantDeployBlocked', {})"},
+                "",
+                ui_state=launch_state,
+            )
+        )
+        self._assert_verified(
+            {"service": "stationSvc", "method": "LaunchForCorporation", "args": "([70031],)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+            launch_state,
+            expected_key="DeploymentTooCloseToGate",
+        )
+
+        # R6 P2 checks: ego_radius_m fallback in _ball_center_distance_m + action-only anchor requirement on corp-age/Keepstar
+        self.assertEqual(self.oracle._ball_center_distance_m({"distance_m": 49500.0, "radius_m": 1000.0}, ego_radius_m=800.0), 51300.0)
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('CorporationTooYoungToAnchor', {})",
+                "",
+                ui_state={"ts": 2000000.0, "session": {"charid": 42, "corpid": 98000123, "solarsystemid": 30000144, "shipid": 2002}, "space": {"in_space": True}, "corp_state": {"corp_id": 98000123, "created_unix": 2000000 - 3600}},
+                action={"type": "lock_target"},
+            )
+        )
+
+    def test_structure_op_allowlists_undock_exclusion_and_untyped_dockable(self):
+        # BF-1539-T3D-R7-01: StructureDockingDenied on non-docking RPCs & structureDocking.Undock/stationSvc.Undock when docking ACL revoked
+        docked_acl_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000001095, "shipid": 2002},
+            "structures_state": {
+                "current_structure_id": 1001000001095,
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [],
+                "structures_by_id": {
+                    "1001000001095": {
+                        "structure_id": 1001000001095,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "ShieldVulnerable",
+                        "acl_denied": True,
+                        "docking_allowed": False,
+                        "quantum_core_installed": True,
+                    }
+                },
+            },
+        }
+        for svc, meth, args_s in (
+            ("structureSettings", "SetStructureProfile", "(1001000001095, 4)"),
+            ("structureCargoDelivery", "DropOffItems", "([777001], 2002, 1001000001095)"),
+            ("stationSvc", "Undock", "()"),
+            ("structureDocking", "Undock", "()"),
+        ):
+            for e_key in ("StructureDockingDenied", "StructureServiceAccessDenied", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=docked_acl_state,
+                    ),
+                    f"{svc}.{meth} falsely exempted {e_key}",
+                )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureControl", "method": "TakeControl", "args": "(1001000001095,)", "error": "UserError('StructureDockingDenied', {})"},
+                "",
+                ui_state=docked_acl_state,
+            )
+        )
+        dock_only_acl_state = dict(docked_acl_state)
+        dock_only_acl_state["structures_state"] = {
+            "current_structure_id": 1001000001095,
+            "solar_system_id": 30004759,
+            "dockable_structures_loaded": True,
+            "dockable_structure_ids": [],
+            "structures_by_id": {
+                "1001000001095": {
+                    "structure_id": 1001000001095,
+                    "type_id": 35832,
+                    "group_id": 1657,
+                    "solar_system_id": 30004759,
+                    "state": "ShieldVulnerable",
+                    "docking_allowed": False,
+                    "quantum_core_installed": True,
+                }
+            },
+        }
+        for e_key in ("StructureDockingDenied", "StructureServiceAccessDenied", "StructureServiceUnavailable"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureControl", "method": "TakeControl", "args": "(1001000001095,)", "error": f"UserError('{e_key}', {{}})"},
+                    "",
+                    ui_state=dock_only_acl_state,
+                )
+            )
+
+        # BF-1539-T3D-R7-02: DropOffItems on NoCore, unrelated docked/space RPCs on NoCore+acl_denied, and Fitting/Repair deed cross-check
+        docked_nocore_acl_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000001002, "shipid": 2002},
+            "space": {"in_space": False},
+            "structures_state": {
+                "current_structure_id": 1001000001002,
+                "solar_system_id": 30004759,
+                "structures_by_id": {
+                    "1001000001002": {
+                        "structure_id": 1001000001002,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "NoCore",
+                        "state_id": 101,
+                        "quantum_core_installed": False,
+                        "acl_denied": True,
+                    }
+                },
+            },
+        }
+        for e_key in ("QuantumCoreRequired", "StructureServiceUnavailable", "StructureNotOperational"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureCargoDelivery", "method": "DropOffItems", "args": "([777001], 2002, 1001000001002)", "error": f"UserError('{e_key}', {{}})"},
+                    "",
+                    ui_state=docked_nocore_acl_state,
+                )
+            )
+        unrelated_docked_calls = (
+            ("account", "GetCashBalance", "()"),
+            ("skillMgr2", "SaveSkillQueue", "([])"),
+            ("mailMgr", "SendMail", "([42], 'hi', 'body')"),
+            ("invbroker", "List", "()"),
+            ("structureDeployment", "Unanchor", "(1001000001002,)"),
+            ("structureDeployment", "RenameStructure", "(1001000001002, 'New')"),
+            ("structureSettings", "SetStructureProfile", "(1001000001002, 1)"),
+            ("structureAssetSafety", "MoveAllAssets", "(1001000001002,)"),
+            ("beyonce", "CmdApproach", "(50001,)"),
+            ("beyonce", "CmdKeepAtRange", "(50001, 5000)"),
+        )
+        for svc, meth, args_s in unrelated_docked_calls:
+            for e_key in (
+                "QuantumCoreRequired",
+                "CannotUseFittingInStructureWithoutDeed",
+                "CannotRepairInStructureWithoutDeed",
+                "StructureNotOperational",
+                "StructureServiceUnavailable",
+                "StructureServiceAccessDenied",
+            ):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=docked_nocore_acl_state,
+                    ),
+                    f"{svc}.{meth} falsely exempted {e_key} in NoCore+acl_denied state",
+                )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "repairSvc", "method": "RepairItemsInStructure", "args": "([777001],)", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"},
+                "",
+                ui_state=docked_nocore_acl_state,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "MultiAdd", "args": "([777002], 2002, 0)", "error": "UserError('CannotRepairInStructureWithoutDeed', {})"},
+                "",
+                ui_state={**docked_nocore_acl_state, "inventory_state": {"item_metadata_by_id": {"777002": {"category_id": 7}}}},
+            )
+        )
+
+        # BF-1539-T3D-R7-04: Untyped NPC station nearby_ball & InterBus 4318 / unknown-type structure fail closed; real dockable wire types without group_id verify ACL denial
+        untyped_and_unknown_state = {
+            "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30000142,
+                "nearby_balls": [{"item_id": 60003760, "distance_m": 1000.0}],
+            },
+            "structures_state": {
+                "solar_system_id": 30000142,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [],
+                "structures_by_id": {
+                    "1001000004001": {"structure_id": 1001000004001, "type_id": 4318, "solar_system_id": 30000142, "state": "ShieldVulnerable"},
+                    "1001000004002": {"structure_id": 1001000004002, "type_id": 999999, "solar_system_id": 30000142, "state": "ShieldVulnerable"},
+                    "1001000004003": {"structure_id": 1001000004003, "solar_system_id": 30000142, "state": "ShieldVulnerable"},
+                    "1001000004004": {"structure_id": 1001000004004, "type_id": 79172, "solar_system_id": 30000142, "state": "ShieldVulnerable"},
+                },
+            },
+        }
+        for bad_svc, bad_id in (("stationSvc", 60003760), ("structureDocking", 1001000004001), ("structureDocking", 1001000004002), ("structureDocking", 1001000004003)):
+            for e_key in ("StructureDockingDenied", "StructureServiceAccessDenied", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": bad_svc, "method": "Dock", "args": f"({bad_id},)", "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=untyped_and_unknown_state,
+                    ),
+                    f"Fail-open on untyped/non-dockable {bad_id}",
+                )
+        self._assert_verified(
+            {"service": "structureDocking", "method": "Dock", "args": "(1001000004004,)", "error": "UserError('StructureDockingDenied', {})"},
+            untyped_and_unknown_state,
+            expected_key="StructureServiceAccessDenied",
+        )
+
+        # R7 P2 checks: filament scan_balls respects ego_radius_m, non-Upwell ship Anchor in Jita fails closed on CantDeployBlocked, and cat-22 Anchor verifies DeploymentTooCloseToGate
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "ActivateRandomJumpFilament", "args": "(70020,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {
+                        "in_space": True,
+                        "ego": {"radius_m": 5000.0},
+                        "nearby_balls": [{"item_id": 60003760, "category_id": 3, "distance_m": 996000.0, "radius_m": 1000.0}],
+                    },
+                    "inventory_state": {"item_metadata_by_id": {"70020": {"type_id": 54442, "group_id": 4087, "category_id": 91}}},
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(70050,)", "error": "UserError('CantDeployBlocked', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30000142, "security_status": 0.9},
+                    "inventory_state": {"item_metadata_by_id": {"70050": {"type_id": 587, "group_id": 25, "category_id": 6}}},
+                },
+            )
+        )
+        self._assert_verified(
+            {"service": "structureDeployment", "method": "Anchor", "args": "(70031,)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30000144, "shipid": 2002},
+                "space": {"in_space": True, "deployment_min_distances": {"gate_center_m": 30000.0}},
+                "inventory_state": {"item_metadata_by_id": {"70031": {"type_id": 33474, "group_id": 1246, "category_id": 22}}},
+            },
+            expected_key="DeploymentTooCloseToGate",
+        )
+
+    def test_service_unavailable_destroyed_fitting_repair_and_unrent_office_guards(self):
+        def _docked_state(
+            state_name,
+            state_id,
+            *,
+            type_id=35832,
+            group_id=1657,
+            quantum_core_installed=False,
+            power_state="low_power",
+            acl_denied=False,
+            online_services=None,
+        ):
+            st_rec = {
+                "structure_id": 1001000005001,
+                "type_id": type_id,
+                "group_id": group_id,
+                "solar_system_id": 30004759,
+                "state": state_name,
+                "state_id": state_id,
+                "quantum_core_installed": quantum_core_installed,
+                "power_state": power_state,
+                "acl_denied": acl_denied,
+                "docking_allowed": not acl_denied,
+                "denied_services": ["offices", "docking", "fitting", "repair"] if acl_denied else [],
+            }
+            if online_services is not None:
+                st_rec["online_services"] = list(online_services)
+            return {
+                "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000005001, "shipid": 2002},
+                "space": {"in_space": False, "solar_system_id": 30004759},
+                "inventory_state": {
+                    "item_metadata_by_id": {
+                        "70002": {"type_id": 2488, "category_id": 7},
+                        "70003": {"type_id": 35894, "group_id": 1321, "category_id": 66},
+                    }
+                },
+                "structures_state": {
+                    "solar_system_id": 30004759,
+                    "dockable_structures_loaded": True,
+                    "structures_by_id": {"1001000005001": st_rec},
+                },
+            }
+
+        shield_uncored = _docked_state("ShieldVulnerable", 110, quantum_core_installed=False)
+        shield_cored_acl_denied = _docked_state("ShieldVulnerable", 110, quantum_core_installed=True, acl_denied=True)
+        fortizar_cored_acl_denied = _docked_state(
+            "ShieldVulnerable",
+            110,
+            type_id=35833,
+            quantum_core_installed=True,
+            acl_denied=True,
+            online_services=["market", "industry"],
+        )
+        nocore_state = _docked_state("NoCore", 101, quantum_core_installed=False, acl_denied=True)
+        onlining_state = _docked_state("Onlining", 102, quantum_core_installed=False)
+        anchoring_state = _docked_state("Anchoring", 2, quantum_core_installed=False, acl_denied=True)
+        unanchored_state = _docked_state("Unanchored", 1, quantum_core_installed=False)
+        anchor_vuln_state = _docked_state("AnchorVulnerable", 115, quantum_core_installed=False)
+        destroyed_state = _docked_state("Destroyed", 0, quantum_core_installed=False, acl_denied=True)
+        shield_not_op_power = _docked_state("ShieldVulnerable", 110, quantum_core_installed=True, power_state="not_operational")
+
+        # StructureServiceUnavailable rejects ship fitting, repair, control, offices, clone-bay, and jump-bridge across states
+        for state_fx in (shield_uncored, shield_cored_acl_denied, nocore_state, anchoring_state):
+            for call in (
+                {"service": "repairSvc", "method": "RepairItemsInStructure", "args": "([70001],)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "invbroker", "method": "Add", "args": "(70002, 2002, 27)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "invbroker", "method": "MultiAdd", "args": "([70002], 2002, 27)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(2002, 80001)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "structureControl", "method": "TakeControl", "args": "(1001000005001,)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "structureControl", "method": "BoardStructure", "args": "(1001000005001,)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "officeManager", "method": "RentOffice", "args": "(1001000005001,)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "structureJumpBridgeMgr", "method": "CmdJumpThroughStructureStargate", "args": "(1001000005001,)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "jumpCloneSvc", "method": "InstallCloneInStructure", "args": "()", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "jumpCloneSvc", "method": "CloneJump", "args": "(1,)", "error": "UserError('StructureServiceUnavailable', {})"},
+            ):
+                if state_fx is shield_cored_acl_denied and call["method"] in ("Add", "RentOffice"):
+                    continue
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(call, "", ui_state=state_fx),
+                    f"StructureServiceUnavailable should fail closed for {call['method']} in state {state_fx['structures_state']['structures_by_id']['1001000005001']['state']}",
+                )
+
+        # Positive StructureServiceUnavailable / ACL paths vs non-ACL server CustomInfo RPCs
+        for svc_call, acl_fx in (
+            ({"service": "officeManager", "method": "RentOffice", "args": "(1001000005001,)", "error": "UserError('StructureServiceUnavailable', {})"}, shield_cored_acl_denied),
+            ({"service": "officeManager", "method": "RentOffice", "args": "(1001000005001,)", "error": "UserError('StructureServiceAccessDenied', {})"}, shield_cored_acl_denied),
+            ({"service": "invbroker", "method": "Add", "args": "(70002, 2002, 27)", "error": "UserError('StructureServiceUnavailable', {})"}, shield_cored_acl_denied),
+            ({"service": "invbroker", "method": "Add", "args": "(70002, 2002, 27)", "error": "UserError('StructureServiceAccessDenied', {})"}, shield_cored_acl_denied),
+            ({"service": "marketProxy", "method": "PlaceBuyOrder", "args": "(1001000005001, 34, 10.0, 1)", "error": "UserError('StructureServiceUnavailable', {})"}, fortizar_cored_acl_denied),
+            ({"service": "industryProxy", "method": "InstallJob", "args": "(1001000005001,)", "error": "UserError('StructureServiceUnavailable', {})"}, fortizar_cored_acl_denied),
+        ):
+            self._assert_verified(svc_call, acl_fx)
+        for non_acl_call in (
+            {"service": "structureControl", "method": "TakeControl", "args": "(1001000005001,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "structureControl", "method": "BoardStructure", "args": "(1001000005001,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "structureJumpBridgeMgr", "method": "CmdJumpThroughStructureStargate", "args": "(1001000005001,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "jumpCloneSvc", "method": "InstallCloneInStructure", "args": "()", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "jumpCloneSvc", "method": "InstallClone", "args": "()", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "jumpCloneSvc", "method": "CloneJump", "args": "(1,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+        ):
+            self.assertFalse(self.oracle.is_expected_user_error(non_acl_call, "", ui_state=shield_cored_acl_denied))
+
+        self._assert_verified(
+            {"service": "invbroker", "method": "Add", "args": "(70003, 1001000005001, 164)", "container_id": 1001000005001, "kwargs": {"online": True}, "error": "UserError('StructureServiceUnavailable', {})"},
+            shield_uncored,
+            expected_key="StructureServiceUnavailable",
+        )
+        for bad_kw in ({}, {"online": False}):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "invbroker", "method": "Add", "args": "(70003, 1001000005001, 164)", "container_id": 1001000005001, "kwargs": bad_kw, "error": "UserError('StructureServiceUnavailable', {})"},
+                    "",
+                    ui_state=shield_uncored,
+                )
+            )
+        for st_fx in (shield_uncored, nocore_state):
+            self._assert_verified(
+                {"service": "structureServices", "method": "ActivateStructureService", "args": "(1001000005001, 1)", "error": "UserError('StructureServiceUnavailable', {})"},
+                st_fx,
+                expected_key="StructureServiceUnavailable",
+            )
+        controlled_uncored = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 1001000005001},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "80002": {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag": 164},
+                    "80003": {"type_id": 35921, "group_id": 1327, "category_id": 66, "flag": 27},
+                }
+            },
+            "structures_state": shield_uncored["structures_state"],
+        }
+        self._assert_verified(
+            {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(1001000005001, 80002)", "error": "UserError('StructureServiceUnavailable', {})"},
+            controlled_uncored,
+            expected_key="StructureServiceUnavailable",
+        )
+        # Weapon-slot / unindexed structure SetModuleOnline, docked-ship SetModuleOnline, TakeModuleOffline, and LoadAmmo fail closed
+        for bad_mod_call in (
+            {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(1001000005001, 80003)", "error": "UserError('StructureServiceUnavailable', {})"},
+            {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(1001000005001, 80003)", "error": "UserError('QuantumCoreRequired', {})"},
+            {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(1001000005001, 89999)", "error": "UserError('StructureServiceUnavailable', {})"},
+            {"service": "dogmaIM", "method": "TakeModuleOffline", "args": "(1001000005001, 80002)", "error": "UserError('QuantumCoreRequired', {})"},
+            {"service": "dogmaIM", "method": "TakeModuleOffline", "args": "(1001000005001, 80002)", "error": "UserError('StructureServiceUnavailable', {})"},
+        ):
+            self.assertFalse(self.oracle.is_expected_user_error(bad_mod_call, "", ui_state=controlled_uncored))
+        for bad_ship_mod_err in (
+            "QuantumCoreRequired",
+            "CannotUseFittingInStructureWithoutDeed",
+            "StructureNotOperational",
+            "StructureServiceAccessDenied",
+            "StructureServiceUnavailable",
+        ):
+            for bad_ship_fx in (nocore_state, anchoring_state, shield_cored_acl_denied):
+                for bad_meth, bad_args in (
+                    ("SetModuleOnline", "(2002, 80001)"),
+                    ("TakeModuleOffline", "(2002, 80001)"),
+                    ("LoadAmmo", "(2002, [80001], [90001])"),
+                ):
+                    self.assertFalse(
+                        self.oracle.is_expected_user_error(
+                            {"service": "dogmaIM", "method": bad_meth, "args": bad_args, "error": f"UserError('{bad_ship_mod_err}', {{}})"},
+                            "",
+                            ui_state=bad_ship_fx,
+                        )
+                    )
+        # DropOffItems / CargoDropoff NotDockable fails closed on Unanchored, Anchoring, AnchorVulnerable Citadels and Customs Offices (2233)
+        customs_office_fx = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "structures_by_id": {"1001000005099": {"structure_id": 1001000005099, "type_id": 2233, "solar_system_id": 30004759, "state": "ShieldVulnerable", "state_id": 110}},
+            },
+        }
+        for bad_dropoff_fx, sid_d in (
+            (unanchored_state, 1001000005001),
+            (anchoring_state, 1001000005001),
+            (anchor_vuln_state, 1001000005001),
+            (customs_office_fx, 1001000005099),
+        ):
+            for dm, da in (
+                ("DropOffItems", f"([777001], 2002, {sid_d})"),
+                ("CargoDropoff", f"({sid_d}, [777001])"),
+            ):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "structureCargoDelivery", "method": dm, "args": da, "error": "UserError('NotDockable', {})"},
+                        "",
+                        ui_state=bad_dropoff_fx,
+                    )
+                )
+        for st_fx in (nocore_state, anchoring_state, destroyed_state):
+            self._assert_verified(
+                {"service": "structureServices", "method": "CharacterCheckService", "args": "(1001000005001, 'cloning')", "error": "UserError('StructureServiceUnavailable', {})"},
+                st_fx,
+                expected_key="StructureServiceUnavailable",
+            )
+
+        # officeManager.UnrentOffice never enters structure ACL, operational, or service-unavailable exemptions
+        for err_key in ("StructureNotOperational", "StructureServiceAccessDenied", "StructureServiceUnavailable"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "officeManager", "method": "UnrentOffice", "args": "(1001000005001,)", "error": f"UserError('{err_key}', {{}})"},
+                    "",
+                    ui_state=nocore_state,
+                )
+            )
+
+        # Ship fitting StructureNotOperational is gated strictly to Unanchored / AnchorVulnerable / Anchoring
+        for fit_call in (
+            {"service": "invbroker", "method": "Add", "args": "(70002, 2002, 27)", "error": "UserError('StructureNotOperational', {})"},
+            {"service": "invbroker", "method": "MultiAdd", "args": "([70002], 2002, 0)", "error": "UserError('StructureNotOperational', {})"},
+        ):
+            for bad_fit_state in (nocore_state, onlining_state, destroyed_state, shield_uncored, shield_not_op_power):
+                self.assertFalse(self.oracle.is_expected_user_error(fit_call, "", ui_state=bad_fit_state))
+            for ok_fit_state in (unanchored_state, anchoring_state, anchor_vuln_state):
+                self._assert_verified(fit_call, ok_fit_state, expected_key="StructureNotOperational")
+
+        # Repair StructureNotOperational requires non-operational state (or missing state with not_operational power) and rejects ShieldVulnerable
+        unknown_state_not_op_power = _docked_state("", None, quantum_core_installed=True, power_state="not_operational")
+        repair_not_op_call = {"service": "repairSvc", "method": "RepairItemsInStructure", "args": "([70001],)", "error": "UserError('StructureNotOperational', {})"}
+        for bad_rep_state in (shield_uncored, shield_not_op_power):
+            self.assertFalse(self.oracle.is_expected_user_error(repair_not_op_call, "", ui_state=bad_rep_state))
+        for ok_rep_state in (nocore_state, anchoring_state, destroyed_state, unknown_state_not_op_power):
+            self._assert_verified(repair_not_op_call, ok_rep_state, expected_key="StructureNotOperational")
+
+        # Destroyed structures allow Repair* / JumpBridge (StructureNotOperational) & CharacterCheckService, and fail closed otherwise
+        destroyed_space = {
+            **destroyed_state,
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+        }
+        for destroyed_bad in (
+            {"service": "structureDocking", "method": "Dock", "args": "(1001000005001,)", "error": "UserError('NotDockable', {})"},
+            {"service": "structureDocking", "method": "Dock", "args": "(1001000005001,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "structureCargo", "method": "CargoDropoff", "args": "(1001000005001, [777001])", "error": "UserError('StructureNotOperational', {})"},
+            {"service": "structureControl", "method": "TakeControl", "args": "(1001000005001,)", "error": "UserError('StructureNotOperational', {})"},
+            {"service": "structureControl", "method": "TakeControl", "args": "(1001000005001,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "officeManager", "method": "RentOffice", "args": "(1001000005001,)", "error": "UserError('StructureNotOperational', {})"},
+            {"service": "officeManager", "method": "RentOffice", "args": "(1001000005001,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "invbroker", "method": "Add", "args": "(70002, 2002, 27)", "error": "UserError('QuantumCoreRequired', {})"},
+            {"service": "invbroker", "method": "Add", "args": "(70002, 2002, 27)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "structureJumpBridge", "method": "CmdJumpThroughStructureStargate", "args": "(1001000005001,)", "error": "UserError('StructureNotOperational', {})"},
+        ):
+            self.assertFalse(self.oracle.is_expected_user_error(destroyed_bad, "", ui_state=destroyed_state))
+
+        self._assert_verified(
+            {"service": "structureJumpBridge", "method": "CmdJumpThroughStructureStargate", "args": "(1001000005001,)", "error": "UserError('StructureNotOperational', {})"},
+            destroyed_space,
+            expected_key="StructureNotOperational",
+        )
+        self._assert_verified(
+            {"service": "structureServices", "method": "CharacterCheckService", "args": "(1001000005001, 'cloning')", "error": "UserError('StructureServiceAccessDenied', {})"},
+            destroyed_state,
+            expected_key="StructureServiceAccessDenied",
+        )
+
+        # Preserve action flag=0 on action-only context while concrete RPC ignores action flag hints; int-keyed item_metadata_by_id
+        ctx_flag0 = self.oracle._extract_rpc_and_action_context(
+            {"service": "", "method": ""},
+            "QuantumCoreRequired",
+            "UserError('QuantumCoreRequired', {})",
+            action={"flag": 0},
+        )
+        self.assertEqual(ctx_flag0.get("bay_flag"), 0)
+        ctx_rpc_no_act_flag = self.oracle._extract_rpc_and_action_context(
+            {"service": "invbroker", "method": "MultiAdd", "args": "([70002], 2002)"},
+            "QuantumCoreRequired",
+            "UserError('QuantumCoreRequired', {})",
+            action={"flag": 27},
+        )
+        self.assertIsNone(ctx_rpc_no_act_flag.get("bay_flag"))
+        self._assert_verified(
+            {"service": "structureDeployment", "method": "Anchor", "args": "(70031,)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+            ui_state={
+                "session": {"charid": 42, "solarsystemid": 30000144, "shipid": 2002},
+                "space": {"in_space": True, "deployment_min_distances": {"gate_center_m": 30000.0}},
+                "inventory_state": {"item_metadata_by_id": {70031: {"type_id": 33474, "group_id": 1246, "category_id": 22}}},
+            },
+            expected_key="DeploymentTooCloseToGate",
+        )
+
+        # Action-only cargo_dropoff & take_control/board_structure match server operational state boundaries
+        hull_reinf_state = _docked_state("HullReinforced", 113, quantum_core_installed=True)
+        deploy_vuln_state = _docked_state("DeployVulnerable", 116, quantum_core_installed=True)
+        space_state = {"session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002}, "space": {"in_space": True, "solar_system_id": 30004759}}
+        for bad_cd_fx in (nocore_state, onlining_state, anchor_vuln_state, shield_not_op_power, shield_uncored):
+            fx_cd = dict(space_state, structures_state=bad_cd_fx["structures_state"])
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "", "method": "", "error": "UserError('StructureNotOperational', {})"},
+                    "",
+                    ui_state=fx_cd,
+                    action={"type": "cargo_dropoff", "structure_id": 1001000005001},
+                )
+            )
+        for ok_cd_fx in (unanchored_state, anchoring_state, hull_reinf_state, deploy_vuln_state):
+            fx_cd = dict(space_state, structures_state=ok_cd_fx["structures_state"])
+            self._assert_verified(
+                {"service": "", "method": "", "error": "UserError('StructureNotOperational', {})"},
+                fx_cd,
+                action={"type": "cargo_dropoff", "structure_id": 1001000005001},
+                expected_key="StructureNotOperational",
+            )
+        for ctrl_act in ("take_control", "board_structure"):
+            self._assert_verified(
+                {"service": "", "method": "", "error": "UserError('StructureNotOperational', {})"},
+                deploy_vuln_state,
+                action={"type": ctrl_act, "structure_id": 1001000005001},
+                expected_key="StructureNotOperational",
+            )
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "", "method": "", "error": "UserError('StructureNotOperational', {})"},
+                    "",
+                    ui_state=dict(space_state, structures_state=deploy_vuln_state["structures_state"]),
+                    action={"type": ctrl_act, "structure_id": 1001000005001},
+                )
+            )
+
+        # QuantumCoreRequired rejects pre-operational (Unanchored/Anchoring/AnchorVulnerable) fitting/repair/ActivateStructureService and NoCore/Onlining repair
+        for pre_op_fx in (unanchored_state, anchoring_state, anchor_vuln_state):
+            for bad_qcr_call, bad_qcr_act in (
+                ({"service": "invbroker", "method": "Add", "args": "(70002, 2002, 27)", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"}, None),
+                ({"service": "invbroker", "method": "MultiAdd", "args": "([70002], 2002, 0)", "error": "UserError('QuantumCoreRequired', {})"}, None),
+                ({"service": "", "method": "", "error": "UserError('QuantumCoreRequired', {})"}, {"type": "fit_module", "structure_id": 1001000005001}),
+                ({"service": "repairSvc", "method": "RepairItemsInStructure", "args": "([70001],)", "error": "UserError('CannotRepairInStructureWithoutDeed', {})"}, None),
+                ({"service": "", "method": "", "error": "UserError('QuantumCoreRequired', {})"}, {"type": "repair", "structure_id": 1001000005001}),
+                ({"service": "structureServices", "method": "ActivateStructureService", "args": "(1001000005001, 1)", "error": "UserError('StructureServiceUnavailable', {})"}, None),
+                ({"service": "", "method": "", "error": "UserError('QuantumCoreRequired', {})"}, {"type": "activate_structure_service", "structure_id": 1001000005001}),
+            ):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(bad_qcr_call, "", ui_state=pre_op_fx, action=bad_qcr_act)
+                )
+        for non_op_rep_fx in (nocore_state, onlining_state, shield_not_op_power):
+            for rep_err in ("QuantumCoreRequired", "CannotRepairInStructureWithoutDeed"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "repairSvc", "method": "RepairItemsInStructure", "args": "([70001],)", "error": f"UserError('{rep_err}', {{}})"},
+                        "",
+                        ui_state=non_op_rep_fx,
+                    )
+                )
+        self._assert_verified(
+            {"service": "repairSvc", "method": "RepairItemsInStructure", "args": "([70001],)", "error": "UserError('CannotRepairInStructureWithoutDeed', {})"},
+            shield_uncored,
+            expected_key="QuantumCoreRequired",
+        )
+
+        # Dock/CmdDock ACL checks must respect system match, dockable structure kind, and dockable state before acl_denied/denied_services
+        def _dock_acl_fx(type_id, group_id, state_name, state_id, solar_system_id):
+            return {
+                "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                "space": {"in_space": True, "solar_system_id": 30004759},
+                "structures_state": {
+                    "solar_system_id": 30004759,
+                    "dockable_structures_loaded": True,
+                    "structures_by_id": {
+                        "1001000005200": {
+                            "structure_id": 1001000005200,
+                            "type_id": type_id,
+                            "group_id": group_id,
+                            "solar_system_id": solar_system_id,
+                            "state": state_name,
+                            "state_id": state_id,
+                            "acl_denied": True,
+                            "denied_services": ["docking"],
+                        }
+                    },
+                },
+            }
+
+        for bad_dock_fx in (
+            _dock_acl_fx(35832, 1657, "Unanchored", 1, 30004759),
+            _dock_acl_fx(35832, 1657, "Anchoring", 2, 30004759),
+            _dock_acl_fx(35832, 1657, "AnchorVulnerable", 115, 30004759),
+            _dock_acl_fx(35841, 2017, "ShieldVulnerable", 110, 30004759),
+            _dock_acl_fx(81080, 4736, "ShieldVulnerable", 110, 30004759),
+            _dock_acl_fx(2233, 1025, "ShieldVulnerable", 110, 30004759),
+            _dock_acl_fx(35832, 1657, "ShieldVulnerable", 110, 30000142),
+        ):
+            for dm in ("Dock", "CmdDock"):
+                for de in ("StructureDockingDenied", "StructureServiceAccessDenied"):
+                    self.assertFalse(
+                        self.oracle.is_expected_user_error(
+                            {"service": "structureDocking", "method": dm, "args": "(1001000005200,)", "error": f"UserError('{de}', {{}})"},
+                            "",
+                            ui_state=bad_dock_fx,
+                        )
+                    )
+        for ok_st, ok_id in (("ShieldVulnerable", 110), ("HullReinforced", 113)):
+            self._assert_verified(
+                {"service": "structureDocking", "method": "Dock", "args": "(1001000005200,)", "error": "UserError('StructureDockingDenied', {})"},
+                _dock_acl_fx(35832, 1657, ok_st, ok_id, 30004759),
+                expected_key="StructureServiceAccessDenied",
+            )
+
+        # Non-cored structures (78260, 79172, 32458, or requires_quantum_core=False) & Onlining SetModuleOnline fail closed for QuantumCoreRequired
+        for nc_tid, nc_grp in ((79172, 4644), (32458, 4736), (35832, 1657)):
+            for nc_state, nc_id in (("NoCore", 101), ("Onlining", 102), ("ShieldVulnerable", 110)):
+                nc_entry = {
+                    "structure_id": 1001000005300,
+                    "type_id": nc_tid,
+                    "group_id": nc_grp,
+                    "solar_system_id": 30004759,
+                    "state": nc_state,
+                    "state_id": nc_id,
+                }
+                if nc_tid == 35832:
+                    nc_entry["requires_quantum_core"] = False
+                if nc_state == "ShieldVulnerable":
+                    nc_entry["quantum_core_installed"] = False
+                nc_docked = {
+                    "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000005300, "shipid": 2002},
+                    "inventory_state": {
+                        "item_metadata_by_id": {
+                            "70002": {"type_id": 2488, "category_id": 7},
+                            "80002": {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag": 164},
+                        }
+                    },
+                    "structures_state": {"current_structure_id": 1001000005300, "structures_by_id": {"1001000005300": nc_entry}},
+                }
+                for nc_call in (
+                    {"service": "invbroker", "method": "MultiAdd", "args": "([70002], 2002, 0)", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"},
+                    {"service": "structureServices", "method": "ActivateStructureService", "args": "(1001000005300, 1)", "error": "UserError('StructureServiceUnavailable', {})"},
+                    {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(1001000005300, 80002)", "error": "UserError('StructureServiceUnavailable', {})"},
+                ):
+                    self.assertFalse(self.oracle.is_expected_user_error(nc_call, "", ui_state=nc_docked))
+        onlining_wire_fx = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 1001000005001},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "inventory_state": {"item_metadata_by_id": {"80002": {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag": 164}}},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "structures_by_id": {
+                    "1001000005001": {
+                        "structure_id": 1001000005001,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "Onlining",
+                        "state_id": 102,
+                    }
+                },
+            },
+        }
+        for online_err in ("StructureServiceUnavailable", "QuantumCoreRequired"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(1001000005001, 80002)", "error": f"UserError('{online_err}', {{}})"},
+                    "",
+                    ui_state=onlining_wire_fx,
+                )
+            )
+        onlining_wire_fx["structures_state"]["structures_by_id"]["1001000005001"]["state"] = "NoCore"
+        onlining_wire_fx["structures_state"]["structures_by_id"]["1001000005001"]["state_id"] = 101
+        self._assert_verified(
+            {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(1001000005001, 80002)", "error": "UserError('StructureServiceUnavailable', {})"},
+            onlining_wire_fx,
+            expected_key="StructureServiceUnavailable",
+        )
+
+        # Concrete RPCs ignore action['service'], CharacterCheckService(sid, 1) ignores core on ShieldVulnerable, and Market HullReinforced / Offices DeployVulnerable+FLEX fail closed
+        abandoned_citadel_fx = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000005400, "shipid": 2002},
+            "inventory_state": {"item_metadata_by_id": {"70002": {"type_id": 2488, "category_id": 7}}},
+            "structures_state": {
+                "current_structure_id": 1001000005400,
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [1001000005400],
+                "structures_by_id": {
+                    "1001000005400": {
+                        "structure_id": 1001000005400,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "quantum_core_installed": True,
+                        "upkeep_state": 3,
+                        "power_state": "abandoned",
+                        "acl_denied": False,
+                        "docking_allowed": True,
+                    }
+                },
+            },
+        }
+        for poisoned_act in ({"service": "repair"}, {"structure_service": "repair"}, {"service": "docking"}):
+            for concrete_call in (
+                {"service": "officeManager", "method": "RentOffice", "args": "(1001000005400,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                {"service": "officeManager", "method": "RentOffice", "args": "(1001000005400,)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "invbroker", "method": "Add", "args": "(70002, 2002, 27)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                {"service": "marketProxy", "method": "PlaceBuyOrder", "args": "(1001000005400, 34, 10.0, 1)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                {"service": "industryProxy", "method": "InstallJob", "args": "(1001000005400,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            ):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(concrete_call, "", ui_state=abandoned_citadel_fx, action=poisoned_act)
+                )
+        self._assert_verified(
+            {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000005400, 8)", "error": "UserError('StructureServiceUnavailable', {})"},
+            abandoned_citadel_fx,
+            expected_key="StructureServiceUnavailable",
+        )
+        for dock_chk_err in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000005001, 1)", "error": f"UserError('{dock_chk_err}', {{}})"},
+                    "",
+                    ui_state=shield_uncored,
+                )
+            )
+        self._assert_verified(
+            {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000005001, 4)", "error": "UserError('StructureServiceUnavailable', {})"},
+            shield_uncored,
+            expected_key="StructureServiceUnavailable",
+        )
+        self._assert_verified(
+            {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000005001, 1)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            nocore_state,
+            expected_key="StructureServiceAccessDenied",
+        )
+        hull_reinf_acl = _docked_state("HullReinforced", 113, quantum_core_installed=True, acl_denied=True)
+        deploy_vuln_acl = _docked_state("DeployVulnerable", 116, quantum_core_installed=True, acl_denied=True)
+        for bad_mkt_err in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "marketProxy", "method": "PlaceBuyOrder", "args": "(1001000005001, 34, 10.0, 1)", "error": f"UserError('{bad_mkt_err}', {{}})"},
+                    "",
+                    ui_state=hull_reinf_acl,
+                )
+            )
+        flex_acl_fx = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000005500, "shipid": 2002},
+            "structures_state": {
+                "current_structure_id": 1001000005500,
+                "structures_by_id": {
+                    "1001000005500": {
+                        "structure_id": 1001000005500,
+                        "type_id": 35841,
+                        "group_id": 2017,
+                        "solar_system_id": 30004759,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "quantum_core_installed": True,
+                        "acl_denied": True,
+                        "denied_services": ["offices"],
+                    }
+                },
+            },
+        }
+        for bad_off_fx, off_sid in ((deploy_vuln_acl, 1001000005001), (flex_acl_fx, 1001000005500)):
+            for bad_off_meth in ("RentOffice", "RentFactionOffice"):
+                for bad_off_err in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+                    self.assertFalse(
+                        self.oracle.is_expected_user_error(
+                            {"service": "officeManager", "method": bad_off_meth, "args": f"({off_sid},)", "error": f"UserError('{bad_off_err}', {{}})"},
+                            "",
+                            ui_state=bad_off_fx,
+                        )
+                    )
+
+        # Space-only RPCs fail closed when docked, off-system, or when cargo_dropoff hits FLEX StructureNotOperational
+        docked_anchoring_citadel = _docked_state("Anchoring", 2, quantum_core_installed=False, acl_denied=True)
+        for space_only_call in (
+            {"service": "structureDocking", "method": "Dock", "args": "(1001000005001,)", "error": "UserError('NotDockable', {})"},
+            {"service": "structureDocking", "method": "CmdDock", "args": "(1001000005001,)", "error": "UserError('StructureDockingDenied', {})"},
+            {"service": "structureCargoDelivery", "method": "DropOffItems", "args": "([777001], 2002, 1001000005001)", "error": "UserError('StructureNotOperational', {})"},
+            {"service": "structureCargo", "method": "CargoDropoff", "args": "(1001000005001, [777001])", "error": "UserError('StructureNotOperational', {})"},
+            {"service": "structureJumpBridgeMgr", "method": "CmdJumpThroughStructureStargate", "args": "(1001000005001,)", "error": "UserError('StructureNotOperational', {})"},
+        ):
+            self.assertFalse(self.oracle.is_expected_user_error(space_only_call, "", ui_state=docked_anchoring_citadel))
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDocking", "method": "Dock", "args": "(1001000005001,)", "error": "UserError('StructureDockingDenied', {})"},
+                "",
+                ui_state=_docked_state("ShieldVulnerable", 110, type_id=35833, quantum_core_installed=True, acl_denied=True),
+            )
+        )
+        off_sys_space_anchoring = {
+            "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30000142},
+            "structures_state": docked_anchoring_citadel["structures_state"],
+        }
+        flex_space_fx = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": flex_acl_fx["structures_state"],
+        }
+        for bad_off_sys_call in (
+            {"service": "structureDocking", "method": "Dock", "args": "(1001000005001,)", "error": "UserError('NotDockable', {})"},
+            {"service": "structureCargoDelivery", "method": "DropOffItems", "args": "([777001], 2002, 1001000005001)", "error": "UserError('StructureNotOperational', {})"},
+        ):
+            self.assertFalse(self.oracle.is_expected_user_error(bad_off_sys_call, "", ui_state=off_sys_space_anchoring))
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureCargoDelivery", "method": "DropOffItems", "args": "([777001], 2002, 1001000005500)", "error": "UserError('StructureNotOperational', {})"},
+                "",
+                ui_state=flex_space_fx,
+            )
+        )
+        self._assert_verified(
+            {"service": "structureCargoDelivery", "method": "DropOffItems", "args": "([777001], 2002, 1001000005500)", "error": "UserError('NotDockable', {})"},
+            flex_space_fx,
+            expected_key="StructureNotDockable",
+        )
+
+        # Market/Industry ACL rejects Medium Astrahus (35832), omitted online_services, and FLEX hulls
+        astrahus_with_market_list = _docked_state(
+            "ShieldVulnerable", 110, type_id=35832, quantum_core_installed=True, acl_denied=True, online_services=["market", "industry"]
+        )
+        fortizar_missing_svcs = _docked_state(
+            "ShieldVulnerable", 110, type_id=35833, quantum_core_installed=True, acl_denied=True, online_services=None
+        )
+        flex_with_svcs = {
+            **flex_acl_fx,
+            "structures_state": {
+                "current_structure_id": 1001000005500,
+                "solar_system_id": 30004759,
+                "structures_by_id": {
+                    "1001000005500": {
+                        **flex_acl_fx["structures_state"]["structures_by_id"]["1001000005500"],
+                        "online_services": ["market", "industry"],
+                    }
+                },
+            },
+        }
+        for bad_mkt_fx, mkt_sid in ((astrahus_with_market_list, 1001000005001), (fortizar_missing_svcs, 1001000005001), (flex_with_svcs, 1001000005500)):
+            for mkt_err in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "marketProxy", "method": "PlaceBuyOrder", "args": f"({mkt_sid}, 34, 10.0, 1)", "error": f"UserError('{mkt_err}', {{}})"},
+                        "",
+                        ui_state=bad_mkt_fx,
+                    )
+                )
+        for bad_ind_fx, ind_sid in ((fortizar_missing_svcs, 1001000005001), (flex_with_svcs, 1001000005500)):
+            for ind_err in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "industryProxy", "method": "InstallJob", "args": f"({ind_sid},)", "error": f"UserError('{ind_err}', {{}})"},
+                        "",
+                        ui_state=bad_ind_fx,
+                    )
+                )
+
+        # CharacterCheckService fails closed with empty/missing req_svc and rejects StructureServiceUnavailable for docking (service_id=1)
+        for chk_fx in (shield_uncored, nocore_state, anchoring_state):
+            for chk_err in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000005001,)", "error": f"UserError('{chk_err}', {{}})"},
+                        "",
+                        ui_state=chk_fx,
+                    )
+                )
+        for chk_dock_fx in (shield_cored_acl_denied, nocore_state, anchoring_state):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000005001, 1)", "error": "UserError('StructureServiceUnavailable', {})"},
+                    "",
+                    ui_state=chk_dock_fx,
+                )
+            )
+        self._assert_verified(
+            {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000005001, 1)", "error": "UserError('StructureDockingDenied', {})"},
+            shield_cored_acl_denied,
+            expected_key="StructureServiceAccessDenied",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000005001, 2)", "error": "UserError('StructureDockingDenied', {})"},
+                "",
+                ui_state=shield_cored_acl_denied,
+            )
+        )
+
+        # Conflicting corp_state.corp_id vs session.corpid fails closed for CorporationTooYoungToAnchor
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(35832,)", "error": "UserError('CorporationTooYoungToAnchor', {})"},
+                "",
+                ui_state={
+                    "ts": 2000000.0,
+                    "session": {"charid": 42, "corpid": 98000123, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30004759},
+                    "corp_state": {"corp_id": 98000999, "is_player_corp": True, "created_unix": 1999000.0},
+                },
+            )
+        )
+
+    def test_exact_method_allowlists_bay_flag_and_docked_session_guards(self):
+        # (a) In-space dogmaIM.Activate/Deactivate/Overload firing at or selecting a NoCore/acl_denied Citadel fails closed
+        in_space_nocore_citadel = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30004759,
+                "selected_item": {"item_id": 1001000001002, "type_id": 35832, "group_id": 1657, "category_id": 65},
+            },
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "structures_by_id": {
+                    "1001000001002": {
+                        "structure_id": 1001000001002,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "NoCore",
+                        "state_id": 101,
+                        "quantum_core_installed": False,
+                        "acl_denied": True,
+                    }
+                },
+            },
+        }
+        for meth, args_s in (
+            ("Activate", "(88001, 'targetAttack', 1001000001002)"),
+            ("Deactivate", "(88001,)"),
+            ("Overload", "(88001,)"),
+        ):
+            for e_key in ("QuantumCoreRequired", "CannotUseFittingInStructureWithoutDeed", "StructureNotOperational", "StructureServiceUnavailable", "StructureServiceAccessDenied"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "dogmaIM", "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=in_space_nocore_citadel,
+                    ),
+                    f"dogmaIM.{meth} falsely exempted {e_key}",
+                )
+
+        # (b) Docked read-only marketProxy / jumpCloneSvc queries with online_services=[] fail closed, while mutating order/clone RPCs verify
+        docked_no_modules = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000001010, "shipid": 2002},
+            "structures_state": {
+                "current_structure_id": 1001000001010,
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [1001000001010],
+                "structures_by_id": {
+                    "1001000001010": {
+                        "structure_id": 1001000001010,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "quantum_core_installed": True,
+                        "online_services": [],
+                        "docking_allowed": True,
+                    }
+                },
+            },
+        }
+        for svc, meth, args_s in (
+            ("marketProxy", "GetOrders", "(34,)"),
+            ("marketProxy", "GetRegionBest", "()"),
+            ("marketProxy", "GetCharOrders", "()"),
+            ("marketProxy", "GetMarketGroups", "()"),
+            ("marketProxy", "GetNewPriceHistory", "(34,)"),
+            ("jumpCloneSvc", "GetCloneState", "()"),
+        ):
+            for e_key in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=docked_no_modules,
+                    ),
+                    f"{svc}.{meth} falsely exempted {e_key}",
+                )
+        # Offline market/clone-bay modules emit service-specific errors rather than StructureServiceAccessDenied;
+        # CharacterCheckService verifies offline module, online+ACL-denied PlaceBuyOrder verifies ACL denial, and InstallCloneInStructure fails closed
+        for svc, meth, args_s in (
+            ("marketProxy", "PlaceBuyOrder", "(1001000001010, 34, 10.0, 1)"),
+            ("jumpCloneSvc", "InstallCloneInStation", "()"),
+            ("jumpCloneSvc", "InstallCloneInStructure", "()"),
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": svc, "method": meth, "args": args_s, "error": "UserError('StructureServiceAccessDenied', {})"},
+                    "",
+                    ui_state=docked_no_modules,
+                )
+            )
+        self._assert_verified(
+            {"service": "structureSettings", "method": "CharacterCheckService", "args": "(1001000001010, 4)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            docked_no_modules,
+            expected_key="StructureServiceAccessDenied",
+        )
+        docked_online_acl_denied = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000001010, "shipid": 2002},
+            "structures_state": {
+                "current_structure_id": 1001000001010,
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [1001000001010],
+                "structures_by_id": {
+                    "1001000001010": {
+                        "structure_id": 1001000001010,
+                        "type_id": 35833,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "quantum_core_installed": True,
+                        "online_services": ["market", "cloning"],
+                        "acl_denied": True,
+                        "docking_allowed": True,
+                    }
+                },
+            },
+        }
+        self._assert_verified(
+            {"service": "marketProxy", "method": "PlaceBuyOrder", "args": "(1001000001010, 34, 10.0, 1)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            docked_online_acl_denied,
+            expected_key="StructureServiceAccessDenied",
+        )
+        for clone_acl_err in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "jumpCloneSvc", "method": "InstallCloneInStructure", "args": "()", "error": f"UserError('{clone_acl_err}', {{}})"},
+                    "",
+                    ui_state=docked_online_acl_denied,
+                )
+            )
+
+        # (c) CharacterHasService / CharacterGetService / RelinquishControl / GetJumpBridgesWithMyAccess / GetNearbyJumpBridges fail closed
+        docked_nocore = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000001002, "shipid": 2002},
+            "structures_state": {
+                "current_structure_id": 1001000001002,
+                "solar_system_id": 30004759,
+                "structures_by_id": {
+                    "1001000001002": {
+                        "structure_id": 1001000001002,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "NoCore",
+                        "state_id": 101,
+                        "quantum_core_installed": False,
+                        "acl_denied": True,
+                    }
+                },
+            },
+        }
+        for svc, meth, args_s in (
+            ("structureSettings", "CharacterHasService", "(1001000001002, 4)"),
+            ("structureSettings", "CharacterGetService", "(1001000001002, 4)"),
+            ("structureControl", "RelinquishControl", "(1001000001002,)"),
+            ("structureControl", "ReleaseControl", "(1001000001002,)"),
+            ("structureControl", "EjectFromStructure", "(1001000001002,)"),
+            ("structureJumpBridgeMgr", "GetJumpBridgesWithMyAccess", "()"),
+            ("structureJumpBridgeMgr", "GetNearbyJumpBridges", "()"),
+        ):
+            for e_key in ("QuantumCoreRequired", "StructureNotOperational", "StructureServiceUnavailable", "StructureServiceAccessDenied"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=docked_nocore,
+                    ),
+                    f"{svc}.{meth} falsely exempted {e_key}",
+                )
+
+        # (d) Non-fitting invbroker.MultiAdd (Cargo=5, Hangar=4, invalid slot=27) fails closed in NoCore;
+        # auto-fit MultiAdd(0) with confirmed module metadata & Add(..., 27) verify QuantumCoreRequired
+        for non_fit_flag in (4, 5, 27, 92, 164):
+            for e_key in ("QuantumCoreRequired", "CannotUseFittingInStructureWithoutDeed", "StructureNotOperational", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "invbroker", "method": "MultiAdd", "args": f"([777001], 2002, {non_fit_flag})", "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state={**docked_nocore, "inventory_state": {"item_metadata_by_id": {"777001": {"category_id": 7}}}},
+                    ),
+                    f"MultiAdd flag={non_fit_flag} falsely exempted {e_key}",
+                )
+        self._assert_verified(
+            {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002, 0)", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"},
+            {**docked_nocore, "inventory_state": {"item_metadata_by_id": {"777001": {"category_id": 7}}}},
+            expected_key="QuantumCoreRequired",
+        )
+        self._assert_verified(
+            {"service": "invbroker", "method": "Add", "args": "(777001, 2002, 27)", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"},
+            {**docked_nocore, "inventory_state": {"item_metadata_by_id": {"777001": {"category_id": 7}}}},
+            expected_key="QuantumCoreRequired",
+        )
+
+        # (e) Docked-only ops in space against selected_item NoCore Citadel fail closed
+        for svc, meth, args_s, e_key in (
+            ("dogmaIM", "TryFit", "([777001],)", "CannotUseFittingInStructureWithoutDeed"),
+            ("repairSvc", "RepairItemsInStructure", "([777001],)", "CannotRepairInStructureWithoutDeed"),
+            ("marketProxy", "PlaceBuyOrder", "()", "QuantumCoreRequired"),
+            ("jumpCloneSvc", "CloneJump", "(1,)", "QuantumCoreRequired"),
+            ("corpStationMgr", "RentOffice", "(10,)", "StructureNotOperational"),
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                    "",
+                    ui_state=in_space_nocore_citadel,
+                ),
+                f"In-space {svc}.{meth} falsely exempted {e_key}",
+            )
+
+        # R8 P2 #2 & #3 checks: StructureServiceUnavailable does not exempt Dock/DropOffItems, and empty-args Drop/LaunchForCorporation fails closed on stale deployment_entity in Jita
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDocking", "method": "Dock", "args": "(1001000001004,)", "error": "UserError('StructureServiceUnavailable', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {"in_space": True},
+                    "structures_state": {"dockable_structures_loaded": True, "dockable_structure_ids": [], "structures_by_id": {"1001000001004": {"structure_id": 1001000001004, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "ShieldVulnerable"}}},
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureCargoDelivery", "method": "DropOffItems", "args": "([777001], 2002, 1001000001012)", "error": "UserError('StructureServiceUnavailable', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {"in_space": True},
+                    "structures_state": {"structures_by_id": {"1001000001012": {"structure_id": 1001000001012, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "DeployVulnerable", "state_id": 116, "quantum_core_installed": True}}},
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "stationSvc", "method": "LaunchForCorporation", "args": "()", "error": "UserError('CantDeployBlocked', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30000142, "security_status": 0.9, "deployment_entity": {"is_deploying": True, "blocked": True}},
+                },
+            )
+        )
+
+    def test_industry_invbroker_market_fuel_bay_weapons_and_state_code_guards(self):
+        """Regression tests covering industry, invbroker slot/auto-fit, market, fuel bay, weapons, and state-code guards."""
+        nocore_id = 1001000001002
+        healthy_id = 1001000001001
+        unanchored_id = 1001000001099
+        jita_id = 60003760
+        acl_online_id = 1001000001055
+        shield_uncored_id = 1001000001066
+        structures = {
+            str(nocore_id): {
+                "structure_id": nocore_id,
+                "type_id": 35832,
+                "group_id": 1657,
+                "solar_system_id": 30004759,
+                "state": "NoCore",
+                "state_id": 101,
+                "quantum_core_installed": False,
+                "online_services": [],
+                "docking_allowed": True,
+            },
+            str(healthy_id): {
+                "structure_id": healthy_id,
+                "type_id": 35832,
+                "group_id": 1657,
+                "solar_system_id": 30004759,
+                "state": "ShieldVulnerable",
+                "state_id": 110,
+                "quantum_core_installed": True,
+                "online_services": ["market", "fitting", "industry", "cloning"],
+                "docking_allowed": True,
+            },
+            str(acl_online_id): {
+                "structure_id": acl_online_id,
+                "type_id": 35833,
+                "group_id": 1657,
+                "solar_system_id": 30004759,
+                "state": "ShieldVulnerable",
+                "state_id": 110,
+                "quantum_core_installed": True,
+                "online_services": ["market", "industry", "cloning"],
+                "acl_denied": True,
+                "docking_allowed": True,
+            },
+            str(shield_uncored_id): {
+                "structure_id": shield_uncored_id,
+                "type_id": 35832,
+                "group_id": 1657,
+                "solar_system_id": 30004759,
+                "state": "ShieldVulnerable",
+                "state_id": 110,
+                "quantum_core_installed": False,
+                "online_services": [],
+                "docking_allowed": True,
+            },
+            str(unanchored_id): {
+                "structure_id": unanchored_id,
+                "type_id": 35832,
+                "group_id": 1657,
+                "solar_system_id": 30004759,
+                "state": "Unanchored",
+                "state_id": 1,
+                "quantum_core_installed": False,
+            },
+        }
+        docked_nocore = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": nocore_id, "shipid": 2002},
+            "structures_state": {"current_structure_id": nocore_id, "solar_system_id": 30004759, "structures_by_id": structures},
+        }
+        docked_acl_online = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": acl_online_id, "shipid": 2002},
+            "structures_state": {"current_structure_id": acl_online_id, "solar_system_id": 30004759, "structures_by_id": structures},
+        }
+        docked_shield_uncored = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": shield_uncored_id, "shipid": 2002},
+            "structures_state": {"current_structure_id": shield_uncored_id, "solar_system_id": 30004759, "structures_by_id": structures},
+        }
+        docked_jita = {
+            "session": {"charid": 42, "solarsystemid": 30000142, "stationid": jita_id, "shipid": 2002},
+            "structures_state": {"solar_system_id": 30004759, "structures_by_id": structures},
+        }
+        in_space_selected_nocore = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30004759,
+                "selected_item": {"item_id": nocore_id, "type_id": 35832, "category_id": 65},
+                "active_target_id": nocore_id,
+                "nearby_balls": [{"item_id": nocore_id, "type_id": 35832, "category_id": 65, "distance_m": 15000.0}],
+            },
+            "structures_state": {"solar_system_id": 30004759, "structures_by_id": structures},
+        }
+
+        # industryManager CompleteJob/CompleteManyJobs/CancelJob fail closed everywhere;
+        # InstallJob in NoCore/offline/space/NPC fails closed; online+ACL-denied InstallJob verifies cleanly
+        for svc, meth, args_s in (
+            ("industryManager", "CompleteJob", "(9001,)"),
+            ("industryManager", "CompleteManyJobs", "([9001],)"),
+            ("industryManager", "CancelJob", "(9001,)"),
+            ("industryManager", "InstallJob", "({'blueprintTypeID': 687},)"),
+            ("industryManager", "InstallJob", f"({{'facilityID': {jita_id}, 'blueprintTypeID': 687}},)"),
+            ("industryManager", "InstallJob", f"(KeyVal(facilityID={jita_id}, blueprintTypeID=687),)"),
+            ("industryManager", "InstallJob", f"(77701, 687, 1, 1, {jita_id})"),
+            ("industryManager", "InstallJob", f"({{'facilityID': {healthy_id}, 'blueprintTypeID': 687}},)"),
+        ):
+            for state_label, st_obj in (("docked_nocore", docked_nocore), ("in_space", in_space_selected_nocore)):
+                for e_key in ("QuantumCoreRequired", "StructureNotOperational", "StructureServiceUnavailable", "StructureServiceAccessDenied"):
+                    self.assertFalse(
+                        self.oracle.is_expected_user_error(
+                            {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                            "",
+                            ui_state=st_obj,
+                        ),
+                        f"{svc}.{meth} {args_s} in {state_label} falsely exempted {e_key}",
+                    )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "industryManager", "method": "InstallJob", "args": f"({{'facilityID': {acl_online_id}}},)", "error": "UserError('StructureServiceUnavailable', {})"},
+                "",
+                ui_state=in_space_selected_nocore,
+            )
+        )
+        self._assert_verified(
+            {"service": "industryManager", "method": "InstallJob", "args": "({'blueprintTypeID': 687},)", "error": "UserError('StructureServiceUnavailable', {})"},
+            docked_acl_online,
+            expected_key="StructureServiceUnavailable",
+        )
+        self._assert_verified(
+            {"service": "industryManager", "method": "InstallJob", "args": f"(77701, 687, 1, 1, {acl_online_id})", "error": "UserError('StructureServiceAccessDenied', {})"},
+            docked_jita,
+            expected_key="StructureServiceAccessDenied",
+        )
+
+        # SaveFitting, DestroyInstalledClone, InstallCloneInStation, and Reprocess fail closed under structure verifiers
+        for svc, meth, args_s in (
+            ("charFittingMgr", "SaveFitting", "({'name': 'fit'},)"),
+            ("corpFittingMgr", "SaveFitting", "({'name': 'fit'},)"),
+            ("jumpCloneSvc", "DestroyInstalledClone", "(1,)"),
+            ("jumpCloneSvc", "InstallCloneInStation", "()"),
+            ("reprocessingSvc", "Reprocess", "([777001],)"),
+        ):
+            for st_obj in (docked_nocore, docked_acl_online):
+                for e_key in ("QuantumCoreRequired", "CannotUseFittingInStructureWithoutDeed", "StructureNotOperational", "StructureServiceUnavailable", "StructureServiceAccessDenied"):
+                    self.assertFalse(
+                        self.oracle.is_expected_user_error(
+                            {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                            "",
+                            ui_state=st_obj,
+                        ),
+                        f"{svc}.{meth} falsely exempted {e_key}",
+                    )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "repairSvc", "method": "RepairItemsInStructure", "args": "([777001],)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                "",
+                ui_state=docked_acl_online,
+            )
+        )
+
+        # invbroker: 2-arg Add, invalid flags 1..3, MergeItemsIntoContainers, MultiAdd with explicit fitting flags,
+        # MultiAdd/Add flag=0 on non-modules or non-ship containers, Add(0) while controlling structure, and Add(164) in NoCore fail closed;
+        # Add(164) verifies QuantumCoreRequired ONLY in ShieldVulnerable+quantum_core_installed=False (excluding FittingDeed/NotOperational)
+        mod_state = dict(docked_nocore)
+        mod_state["inventory_state"] = {
+            "item_metadata_by_id": {
+                "777001": {"category_id": 7},
+                "777002": {"category_id": 32},
+                "777003": {"category_id": 8},
+                "777004": {"type_id": 35894, "group_id": 1321, "category_id": 66},
+            }
+        }
+        mod_shield_uncored = {**docked_shield_uncored, "inventory_state": mod_state["inventory_state"]}
+        bad_inv_calls = (
+            ("invbroker", "Add", "(777001, 2002)"),
+            ("invbroker", "Add", "(777001, 2002, 0)"),  # missing item metadata in docked_nocore
+            ("invbroker", "Add", "(777001, 2002, 1)"),
+            ("invbroker", "Add", "(777001, 2002, 2)"),
+            ("invbroker", "Add", "(777001, 2002, 3)"),
+            ("invbroker", "Add", "(777001, 2002, 164)"),  # NoCore rejects with StructureFittingLockedInState, not QuantumCoreRequired
+            ("invbroker", "MergeItemsIntoContainers", "(777001, 2002)"),
+            ("invbroker", "MergeItemsIntoContainers", "(777001, 2002, 27)"),
+            ("invbroker", "MergeItemsIntoContainers", "(777001, 2002, 0)"),
+            ("invbroker", "MultiAdd", "([777001], 2002)"),
+            ("invbroker", "MultiAdd", "([777001], 2002, 0)"),
+            ("invbroker", "MultiAdd", "([777001], 2002, 27)"),
+        )
+        for svc, meth, args_s in bad_inv_calls:
+            for e_key in ("QuantumCoreRequired", "CannotUseFittingInStructureWithoutDeed", "StructureNotOperational", "StructureServiceUnavailable", "StructureServiceAccessDenied"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=docked_nocore,
+                    ),
+                    f"{svc}.{meth} {args_s} falsely exempted {e_key} without fitting confirmation",
+                )
+        for explicit_slot in (27, 92, 125, 164):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "invbroker", "method": "MultiAdd", "args": f"([777001], 2002, {explicit_slot})", "error": "UserError('QuantumCoreRequired', {})"},
+                    "",
+                    ui_state=mod_state,
+                ),
+                f"MultiAdd explicit slot flag={explicit_slot} falsely exempted QuantumCoreRequired",
+            )
+        for non_mod_cat in (4, 6, 8, 18):
+            non_mod_state = dict(docked_nocore)
+            non_mod_state["inventory_state"] = {"item_metadata_by_id": {"777001": {"category_id": non_mod_cat}}}
+            for meth, args_s in (
+                ("MultiAdd", "([777001], 2002)"),
+                ("MultiAdd", "([777001], 2002, 0)"),
+                ("Add", "(777001, 2002, 0)"),
+            ):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "invbroker", "method": meth, "args": args_s, "error": "UserError('QuantumCoreRequired', {})"},
+                        "",
+                        ui_state=non_mod_state,
+                    ),
+                    f"invbroker.{meth} {args_s} with non-module cat={non_mod_cat} falsely exempted QuantumCoreRequired",
+                )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(777003, 2002, 27)", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"},
+                "",
+                ui_state=mod_state,
+            )
+        )
+        # Structure-controlled flag=0 and non-ship container_id MultiAdd/Add(0) fail closed
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(777001, 2002, 0)", "error": "UserError('QuantumCoreRequired', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30004759, "shipid": nocore_id}, "inventory_state": mod_state["inventory_state"], "structures_state": {"structures_by_id": structures}},
+            )
+        )
+        for meth, args_s in (("MultiAdd", "([777001], 2002)"), ("MultiAdd", "([777001], 2002, 0)"), ("Add", "(777001, 2002, 0)")):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "invbroker", "method": meth, "args": args_s, "container_id": nocore_id, "error": "UserError('QuantumCoreRequired', {})"},
+                    "",
+                    ui_state=mod_state,
+                )
+            )
+        for meth, args_s in (
+            ("MultiAdd", "([777001], 2002)"),
+            ("MultiAdd", "([777001, 777002], 2002, 0)"),
+            ("Add", "(777001, 2002, 0)"),
+        ):
+            self._assert_verified(
+                {"service": "invbroker", "method": meth, "args": args_s, "error": "UserError('QuantumCoreRequired', {})"},
+                mod_state,
+                expected_key="QuantumCoreRequired",
+            )
+        for fit_flag in (0, 27, 92, 125):
+            for bad_cid in (nocore_id, 99999):
+                for bad_fit_err in (
+                    "QuantumCoreRequired",
+                    "CannotUseFittingInStructureWithoutDeed",
+                    "StructureNotOperational",
+                    "StructureServiceAccessDenied",
+                    "StructureServiceUnavailable",
+                ):
+                    self.assertFalse(
+                        self.oracle.is_expected_user_error(
+                            {"service": "invbroker", "method": "Add", "args": f"(777001, 2002, {fit_flag})", "container_id": bad_cid, "error": f"UserError('{bad_fit_err}', {{}})"},
+                            "",
+                            ui_state=mod_state,
+                        )
+                    )
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "invbroker", "method": "Add", "args": f"(777001, 2002, {fit_flag})", "container_id": acl_online_id, "error": "UserError('StructureServiceAccessDenied', {})"},
+                    "",
+                    ui_state={**docked_acl_online, "inventory_state": mod_state["inventory_state"]},
+                )
+            )
+        for fit_flag in (0, 92):
+            self._assert_verified(
+                {"service": "invbroker", "method": "Add", "args": f"(777001, 2002, {fit_flag})", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"},
+                mod_state,
+                expected_key="QuantumCoreRequired",
+            )
+        self._assert_verified(
+            {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "container_id": shield_uncored_id, "kwargs": {"online": True}, "error": "UserError('QuantumCoreRequired', {})"},
+            mod_shield_uncored,
+            expected_key="QuantumCoreRequired",
+        )
+        self._assert_verified(
+            {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "container_id": shield_uncored_id, "kwargs": {"online": True}, "error": "UserError('StructureServiceUnavailable', {})"},
+            mod_shield_uncored,
+            expected_key="StructureServiceUnavailable",
+        )
+        # Ship-bound container_id=2002, unindexed/non-service metadata, omitted online, and explicit online=False fail closed on Add(..., 164)
+        mod_shield_uncored_bad_meta = {
+            **mod_shield_uncored,
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    **mod_state["inventory_state"]["item_metadata_by_id"],
+                    "777005": {},
+                    "777006": {"category_id": 66, "group_id": 99999, "type_id": 99999},
+                }
+            },
+        }
+        for bad_164_call in (
+            {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "container_id": 2002, "kwargs": {"online": True}},
+            {"service": "invbroker", "method": "Add", "args": "(777099, 2002, 164)", "container_id": shield_uncored_id, "kwargs": {"online": True}},
+            {"service": "invbroker", "method": "Add", "args": "(777005, 2002, 164)", "container_id": shield_uncored_id, "kwargs": {"online": True}},
+            {"service": "invbroker", "method": "Add", "args": "(777006, 2002, 164)", "container_id": shield_uncored_id, "kwargs": {"online": True}},
+            {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "container_id": shield_uncored_id},
+            {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "container_id": shield_uncored_id, "kwargs": {}},
+            {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "container_id": shield_uncored_id, "kwargs": {"online": False}},
+        ):
+            for bad_164_err in ("QuantumCoreRequired", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {**bad_164_call, "error": f"UserError('{bad_164_err}', {{}})"},
+                        "",
+                        ui_state=mod_shield_uncored_bad_meta,
+                    )
+                )
+        for bad_164_err in ("QuantumCoreRequired", "StructureServiceUnavailable", "CannotUseFittingInStructureWithoutDeed", "StructureNotOperational"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "invbroker", "method": "Add", "args": "(777001, 2002, 164)", "error": f"UserError('{bad_164_err}', {{}})"},
+                    "",
+                    ui_state=mod_shield_uncored,
+                )
+            )
+        for bad_164_err in ("CannotUseFittingInStructureWithoutDeed", "StructureNotOperational"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "error": f"UserError('{bad_164_err}', {{}})"},
+                    "",
+                    ui_state=mod_shield_uncored,
+                )
+            )
+
+        # Market order RPCs respect explicit stationID, fail closed in NoCore/offline/ModifyOrder, and verify ACL denial when online
+        for svc, meth, args_s in (
+            ("marketProxy", "PlaceBuyOrder", f"({nocore_id}, 34, 5.0, 10)"),
+            ("marketProxy", "PlaceBuyOrder", f"({jita_id}, 34, 5.0, 10)"),
+            ("marketProxy", "PlaceBuyOrder", f"({healthy_id}, 34, 5.0, 10)"),
+            ("marketProxy", "BuyMultipleItems", f"({nocore_id}, [(34, 1)])"),
+            ("marketProxy", "BuyMultipleItems", f"({jita_id}, [(34, 1)])"),
+            ("marketProxy", "BuyMultipleItems", f"({healthy_id}, [(34, 1)])"),
+            ("marketProxy", "PlaceMultiSellOrder", f"([{{'stationID': {jita_id}, 'typeID': 34, 'itemID': 777001, 'price': 5.0, 'quantity': 1}}], False, 14)"),
+            ("marketProxy", "ModifyOrder", "(9001, 10.0)"),
+        ):
+            for e_key in ("QuantumCoreRequired", "StructureNotOperational", "StructureServiceUnavailable", "StructureServiceAccessDenied"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": svc, "method": meth, "args": args_s, "error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=docked_nocore,
+                    ),
+                    f"Docked remote/nocore market {svc}.{meth} {args_s} falsely exempted {e_key}",
+                )
+        for st_obj in (docked_nocore, in_space_selected_nocore):
+            for meth, args_s in (
+                ("PlaceBuyOrder", f"({nocore_id}, 34, 5.0, 10)"),
+                ("BuyMultipleItems", f"({nocore_id}, [(34, 1)])"),
+            ):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "marketProxy", "method": meth, "args": args_s, "error": "UserError('StructureServiceUnavailable', {})"},
+                        "",
+                        ui_state=st_obj,
+                    )
+                )
+        self._assert_verified(
+            {"service": "marketProxy", "method": "PlaceBuyOrder", "args": f"({acl_online_id}, 34, 5.0, 10)", "error": "UserError('StructureServiceUnavailable', {})"},
+            in_space_selected_nocore,
+            expected_key="StructureServiceUnavailable",
+        )
+        self._assert_verified(
+            {"service": "marketProxy", "method": "BuyMultipleItems", "args": f"({acl_online_id}, [(34, 1)])", "error": "UserError('StructureServiceAccessDenied', {})"},
+            in_space_selected_nocore,
+            expected_key="StructureServiceAccessDenied",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "marketProxy", "method": "PlaceBuyOrder", "args": f"({jita_id}, 34, 5.0, 10)", "error": "UserError('StructureServiceUnavailable', {})"},
+                "",
+                ui_state=in_space_selected_nocore,
+            )
+        )
+
+        # ship.Drop never enters CantDeployBlocked or DeploymentTooCloseTo*
+        drop_space_state = {
+            "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30000142,
+                "security_status": 0.9,
+                "deploy_blocked": True,
+                "deployment_min_distances": {"station_center_m": 100.0, "gate_center_m": 100.0, "structure_center_m": 100.0, "celestial_center_m": 100.0},
+            },
+            "inventory_state": {"item_metadata_by_id": {"70031": {"type_id": 33474, "group_id": 1246, "category_id": 22}}},
+        }
+        for e_key in ("CantDeployBlocked", "TooCloseToStructureOrStation", "DeploymentTooCloseToGate", "DeploymentTooCloseToStation", "DeploymentTooCloseToStructure", "DeploymentTooCloseToSameType", "DeploymentTooCloseToCelestial"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "ship", "method": "Drop", "args": "(70031,)", "error": f"UserError('{e_key}', {{}})"},
+                    "",
+                    ui_state=drop_space_state,
+                ),
+                f"ship.Drop falsely exempted {e_key}",
+            )
+
+        # Cross-corp _merge_ui_state_snapshots never leaks prior young corp_state onto a new corp
+        old_corp_snap = {
+            "ts": 2000000.0,
+            "session": {"charid": 42, "corpid": 98000111, "solarsystemid": 30000144, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30000144},
+            "corp_state": {"corp_id": 98000111, "is_player_corp": True, "created_unix": 2000000 - 120, "corp_age_s": 120.0},
+        }
+        for new_corp_snap in (
+            {"ts": 2000005.0, "session": {"charid": 42, "corpid": 98000222, "solarsystemid": 30000144, "shipid": 2002}, "space": {"in_space": True, "solar_system_id": 30000144}},
+            {"ts": 2000005.0, "session": {"charid": 42, "corpid": 98000222, "solarsystemid": 30000144, "shipid": 2002}, "space": {"in_space": True, "solar_system_id": 30000144}, "corp_state": {"corp_id": None}},
+        ):
+            merged_switch = playtester._merge_ui_state_snapshots(new_corp_snap, old_corp_snap)
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureDeployment", "method": "Anchor", "error": "UserError('CorporationTooYoungToAnchor', {})"},
+                    "",
+                    ui_state=merged_switch,
+                )
+            )
+
+        # AddToFuelBay: ONLY Unanchored (state_id=1) exempts StructureNotOperational; numeric state_id=100 (OnlineDeprecated) fails closed;
+        # structureWeapons.* never uses victim args[0] OR non-structure docked shipid fallback
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structure", "method": "AddToFuelBay", "args": f"({nocore_id}, 4247, 100)", "error": "UserError('StructureNotOperational', {})"},
+                "",
+                ui_state=docked_nocore,
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structure", "method": "AddToFuelBay", "args": f"({unanchored_id}, 4247, 100)", "error": "UserError('StructureServiceUnavailable', {})"},
+                "",
+                ui_state=in_space_selected_nocore,
+            )
+        )
+        self._assert_verified(
+            {"service": "structure", "method": "AddToFuelBay", "args": f"({unanchored_id}, 4247, 100)", "error": "UserError('StructureNotOperational', {})"},
+            in_space_selected_nocore,
+            expected_key="StructureNotOperational",
+        )
+        self._assert_verified(
+            {"service": "structure", "method": "AddToFuelBay", "args": "(1001000001077, 4247, 100)", "error": "UserError('StructureNotOperational', {})"},
+            {
+                "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                "space": {"in_space": True, "solar_system_id": 30004759},
+                "structures_state": {"structures_by_id": {"1001000001077": {"structure_id": 1001000001077, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state_id": 1}}},
+            },
+            expected_key="StructureNotOperational",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structure", "method": "AddToFuelBay", "args": "(1001000001078, 4247, 100)", "error": "UserError('StructureNotOperational', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30004759},
+                    "structures_state": {"structures_by_id": {"1001000001078": {"structure_id": 1001000001078, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state_id": 100}}},
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureWeapons", "method": "LockTarget", "args": f"({nocore_id},)", "error": "UserError('StructureNotOperational', {})"},
+                "",
+                ui_state={"session": {"charid": 42, "solarsystemid": 30004759, "shipid": healthy_id}, "space": {"in_space": True, "solar_system_id": 30004759}, "structures_state": {"structures_by_id": structures}},
+            )
+        )
+        for meth, args_s in (("CmdAttack", "(99001,)"), ("LockTarget", "(99001,)")):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureWeapons", "method": meth, "args": args_s, "error": "UserError('StructureNotOperational', {})"},
+                    "",
+                    ui_state=docked_nocore,
+                ),
+                f"structureWeapons.{meth} while docked in regular shipid=2002 falsely exempted StructureNotOperational",
+            )
+        pilot_nocore_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": nocore_id},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {"structures_by_id": structures},
+        }
+        self._assert_verified(
+            {"service": "structureWeapons", "method": "CmdAttack", "args": "(99001,)", "error": "UserError('StructureNotOperational', {})"},
+            pilot_nocore_state,
+            expected_key="StructureNotOperational",
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureWeapons", "method": "CmdAttack", "args": "(99001,)", "error": "UserError('StructureServiceUnavailable', {})"},
+                "",
+                ui_state=pilot_nocore_state,
+            )
+        )
+
+        # Keepstar unindexed ID, CloneJump missing clone bay, Destroyed ACL breadth, and empty method/action guards
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "structureDeployment", "method": "Anchor", "args": "(35834,)", "error": "UserError('KeepstarPerSystemLimit', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+                    "space": {"in_space": True, "solar_system_id": 30004759},
+                    "structures_state": {"solar_system_id": 30004759, "xlarge_citadel_ids_in_system": [1009999999999], "structures_by_id": {}},
+                },
+            )
+        )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "jumpCloneSvc", "method": "CloneJump", "args": "(1,)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                "",
+                ui_state={
+                    "session": {"charid": 42, "solarsystemid": 30004759, "structureid": healthy_id},
+                    "structures_state": {"solar_system_id": 30004759, "structures_by_id": {str(healthy_id): {**structures[str(healthy_id)], "online_services": []}}},
+                },
+            )
+        )
+        destroyed_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000001088, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "structures_by_id": {
+                    "1001000001088": {"structure_id": 1001000001088, "type_id": 35832, "group_id": 1657, "solar_system_id": 30004759, "state": "Destroyed", "state_id": 0}
+                },
+            },
+        }
+        for svc, meth, args_s in (
+            ("marketProxy", "PlaceBuyOrder", "(1001000001088, 34, 5.0, 1)"),
+            ("industryManager", "InstallJob", "({'blueprintTypeID': 687},)"),
+            ("reprocessingSvc", "Reprocess", "([777001],)"),
+            ("repairSvc", "RepairItemsInStructure", "([777001],)"),
+            ("jumpCloneSvc", "InstallCloneInStation", "()"),
+            ("jumpCloneSvc", "InstallCloneInStructure", "()"),
+            ("structureControl", "TakeControl", "(1001000001088,)"),
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": svc, "method": meth, "args": args_s, "error": "UserError('StructureServiceAccessDenied', {})"},
+                    "",
+                    ui_state=destroyed_state,
+                ),
+                f"Destroyed {svc}.{meth} falsely exempted StructureServiceAccessDenied",
+            )
+        in_space_selected_flex = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759, "selected_item": {"item_id": 1001000001003, "type_id": 35841, "category_id": 65}},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "structures_by_id": {"1001000001003": {"structure_id": 1001000001003, "type_id": 35841, "group_id": 2017, "solar_system_id": 30004759, "state": "ShieldVulnerable"}},
+            },
+        }
+        for state_obj in (docked_nocore, in_space_selected_nocore, in_space_selected_flex):
+            for e_key in (
+                "StructureNotDockable",
+                "NotDockable",
+                "QuantumCoreRequired",
+                "StructureNotOperational",
+                "StructureServiceAccessDenied",
+                "StructureServiceUnavailable",
+            ):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"error": f"UserError('{e_key}', {{}})"},
+                        "",
+                        ui_state=state_obj,
+                        action={},
+                    )
+                )
+
+        # BF-1539-T3D-01: CharacterCheckService rejects stale power_state=='not_operational' when state is explicitly ShieldVulnerable+cored
+        shield_not_op_check_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": 1001000001020, "shipid": 2002},
+            "space": {"in_space": False, "solar_system_id": 30004759},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "dockable_structures_loaded": True,
+                "structures_by_id": {
+                    "1001000001020": {
+                        "structure_id": 1001000001020,
+                        "type_id": 35832,
+                        "group_id": 1657,
+                        "solar_system_id": 30004759,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "quantum_core_installed": True,
+                        "power_state": "not_operational",
+                        "online_services": ["market", "medical"],
+                        "docking_allowed": True,
+                    }
+                },
+            },
+        }
+        for svc_id, chk_err in (
+            (1, "StructureDockingDenied"),
+            (1, "StructureServiceAccessDenied"),
+            (2, "StructureServiceAccessDenied"),
+            (2, "StructureServiceUnavailable"),
+            (3, "StructureServiceUnavailable"),
+            (5, "StructureServiceAccessDenied"),
+            (6, "StructureServiceAccessDenied"),
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureSettings", "method": "CharacterCheckService", "args": f"(1001000001020, {svc_id})", "error": f"UserError('{chk_err}', {{}})"},
+                    "",
+                    ui_state=shield_not_op_check_state,
+                )
+            )
+
+        # BF-1539-T3D-02: Conflicting same-step flight_recorder kwargs (online=True vs online=False) fail closed
+        conflicting_fr = {
+            "macho_exceptions": [
+                {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "kwargs": {"online": True}, "error": "UserError('QuantumCoreRequired', {})"},
+                {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "kwargs": {"online": False}, "error": "UserError('QuantumCoreRequired', {})"},
+            ],
+            "macho_calls": [],
+        }
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                "UserError('QuantumCoreRequired', {})",
+                "",
+                ui_state=mod_shield_uncored,
+                flight_recorder=conflicting_fr,
+            )
+        )
+
+        # BF-1539-T3D-03: Flight-recorder cat-66 structure modules without container_id and MultiAdd/Add without non-structure shipid fail closed
+        for slot_f in (27, 92, 125):
+            for fit_err in ("QuantumCoreRequired", "CannotUseFittingInStructureWithoutDeed", "StructureNotOperational", "StructureServiceAccessDenied", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "invbroker", "method": "Add", "args": f"(777004, 2002, {slot_f})", "error": f"UserError('{fit_err}', {{}})"},
+                        "",
+                        ui_state=mod_state,
+                    )
+                )
+        for bad_sess in (
+            {"charid": 42, "solarsystemid": 30004759, "structureid": nocore_id, "shipid": nocore_id},
+            {"charid": 42, "solarsystemid": 30004759, "structureid": nocore_id},
+        ):
+            bad_ship_fx = {**mod_state, "session": bad_sess}
+            for bad_fit_call in (
+                {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002, 0)", "error": "UserError('QuantumCoreRequired', {})"},
+                {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002, 0)", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"},
+                {"service": "invbroker", "method": "Add", "args": "(777001, 2002, 27)", "error": "UserError('QuantumCoreRequired', {})"},
+            ):
+                self.assertFalse(self.oracle.is_expected_user_error(bad_fit_call, "", ui_state=bad_ship_fx))
+
+        # BF-1539-T3D-04: Docked ship fitting ignores per-character acl_denied=True when denied_services does not disable fitting
+        per_char_acl_only_state = {
+            **mod_state,
+            "structures_state": {
+                **mod_state["structures_state"],
+                "current_structure_id": acl_online_id,
+                "structures_by_id": {
+                    **structures,
+                    str(acl_online_id): {
+                        **structures[str(acl_online_id)],
+                        "acl_denied": True,
+                        "docking_allowed": False,
+                        "denied_services": ["offices"],
+                    },
+                },
+            },
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": acl_online_id, "shipid": 2002},
+        }
+        for bad_fit_acl_call in (
+            {"service": "invbroker", "method": "Add", "args": "(777001, 2002, 27)", "error": "UserError('StructureServiceUnavailable', {})"},
+            {"service": "invbroker", "method": "Add", "args": "(777001, 2002, 27)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002, 0)", "error": "UserError('StructureServiceUnavailable', {})"},
+            {"service": "fittingMgr", "method": "TryFit", "args": "()", "error": "UserError('StructureServiceAccessDenied', {})"},
+        ):
+            self.assertFalse(self.oracle.is_expected_user_error(bad_fit_acl_call, "", ui_state=per_char_acl_only_state))
+
+        # BF-1539-T3D-R10-01: Poisoned action['service']/['structure_service'] NEVER overrides concrete RPCs
+        for p_act in ({"service": "offices"}, {"structure_service": "docking"}, {"service": "reprocessing"}, {"service": "repair"}, {"service": "fitting"}):
+            for bad_concrete_call in (
+                {"service": "structureSettings", "method": "CharacterCheckService", "args": f"({shield_uncored_id},)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "structureSettings", "method": "CharacterCheckService", "args": f"({shield_uncored_id},)", "error": "UserError('StructureDockingDenied', {})"},
+                {"service": "structureSettings", "method": "CharacterCheckService", "args": f"({shield_uncored_id}, 9999)", "error": "UserError('StructureServiceAccessDenied', {})"},
+                {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002)", "error": "UserError('CannotRepairInStructureWithoutDeed', {})"},
+                {"service": "structureServices", "method": "ActivateStructureService", "args": f"({shield_uncored_id}, 9999)", "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"},
+                {"service": "structureServices", "method": "ActivateStructureService", "args": f"({shield_uncored_id}, 9999)", "error": "UserError('CannotRepairInStructureWithoutDeed', {})"},
+            ):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(bad_concrete_call, "", ui_state=mod_shield_uncored, action=p_act)
+                )
+            for bad_multiadd_acl in (
+                {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002)", "error": "UserError('StructureServiceUnavailable', {})"},
+                {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002)", "error": "UserError('StructureServiceAccessDenied', {})"},
+            ):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(bad_multiadd_acl, "", ui_state=per_char_acl_only_state, action=p_act)
+                )
+
+        # BF-1539-T3D-R10-02: Ship-bound container_id == 2002 resolves docked session structureid across QuantumCoreRequired, StructureNotOperational, and StructureServiceAccessDenied
+        for ship_cid_call, ship_cid_fx, exp_k in (
+            ({"service": "invbroker", "method": "Add", "args": "(777001, 2002, 0)", "container_id": 2002, "error": "UserError('QuantumCoreRequired', {})"}, mod_state, "QuantumCoreRequired"),
+            ({"service": "invbroker", "method": "Add", "args": "(777001, 2002, 27)", "container_id": 2002, "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"}, mod_state, "QuantumCoreRequired"),
+            ({"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002)", "container_id": 2002, "error": "UserError('QuantumCoreRequired', {})"}, mod_state, "QuantumCoreRequired"),
+            ({"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002, 0)", "container_id": 2002, "error": "UserError('CannotUseFittingInStructureWithoutDeed', {})"}, mod_state, "QuantumCoreRequired"),
+            (
+                {"service": "invbroker", "method": "Add", "args": "(777001, 2002, 27)", "container_id": 2002, "error": "UserError('StructureNotOperational', {})"},
+                {**mod_state, "session": {"charid": 42, "solarsystemid": 30004759, "structureid": unanchored_id, "shipid": 2002}},
+                "StructureNotOperational",
+            ),
+            (
+                {"service": "invbroker", "method": "MultiAdd", "args": "([777001], 2002, 0)", "container_id": 2002, "error": "UserError('StructureServiceAccessDenied', {})"},
+                {
+                    **mod_state,
+                    "session": {"charid": 42, "solarsystemid": 30004759, "structureid": acl_online_id, "shipid": 2002},
+                    "structures_state": {
+                        **mod_state["structures_state"],
+                        "current_structure_id": acl_online_id,
+                        "structures_by_id": {
+                            **structures,
+                            str(acl_online_id): {
+                                **structures[str(acl_online_id)],
+                                "denied_services": ["fitting"],
+                            },
+                        },
+                    },
+                },
+                "StructureServiceAccessDenied",
+            ),
+        ):
+            self._assert_verified(ship_cid_call, ship_cid_fx, expected_key=exp_k)
+
+        # BF-1539-T3D-R11-01: Concrete RPCs ignore action online/flag/container_id hints, and 1-arg SetModuleOnline never routes docked ship calls to structureid
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "invbroker", "method": "Add", "args": "(777004, 2002, 164)", "kwargs": {}, "error": "UserError('QuantumCoreRequired', {})"},
+                "",
+                ui_state=mod_shield_uncored,
+                action={"online": True},
+            )
+        )
+        for bad_2arg_call, bad_2arg_act in (
+            ({"service": "invbroker", "method": "Add", "args": "(777001, 2002)", "error": "UserError('QuantumCoreRequired', {})"}, {"flag": 27}),
+            ({"service": "invbroker", "method": "Add", "args": "(777004, 2002)", "error": "UserError('QuantumCoreRequired', {})"}, {"flag": 164, "online": True}),
+            ({"service": "invbroker", "method": "Add", "args": "(777004, 2002)", "error": "UserError('StructureServiceUnavailable', {})"}, {"flag": 164, "online": True}),
+        ):
+            self.assertFalse(self.oracle.is_expected_user_error(bad_2arg_call, "", ui_state=mod_shield_uncored, action=bad_2arg_act))
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(1001000005001, 80003)", "error": "UserError('QuantumCoreRequired', {})"},
+                "",
+                ui_state={**mod_shield_uncored, "inventory_state": {"item_metadata_by_id": {"80003": {"type_id": 35921, "group_id": 1327, "category_id": 66, "flag": 27}}}},
+                action={"flag": 164},
+            )
+        )
+        docked_svc_mod_fx = {
+            **mod_shield_uncored,
+            "inventory_state": {"item_metadata_by_id": {"80002": {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag": 164, "location_id": shield_uncored_id}}},
+        }
+        for args_1arg in ("(80002,)", "(80002, 'online')"):
+            for err_k in ("QuantumCoreRequired", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "dogmaIM", "method": "SetModuleOnline", "args": args_1arg, "container_id": shield_uncored_id, "error": f"UserError('{err_k}', {{}})"},
+                        "",
+                        ui_state=docked_svc_mod_fx,
+                        action={"container_id": shield_uncored_id},
+                    )
+                )
+
+        # BF-1539-T3D-R11-02: SetModuleOnline requires confirmed flag 164..=171 and matching location_id when present
+        bad_svc_mod_meta = {
+            **mod_shield_uncored,
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "80004": {"type_id": 35894, "group_id": 1321, "category_id": 66},
+                    "80005": {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag_id": None},
+                    "80006": {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag": 164, "location_id": healthy_id},
+                }
+            },
+        }
+        for bad_mid in (80004, 80005, 80006):
+            for err_k in ("QuantumCoreRequired", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "dogmaIM", "method": "SetModuleOnline", "args": f"({shield_uncored_id}, {bad_mid})", "error": f"UserError('{err_k}', {{}})"},
+                        "",
+                        ui_state=bad_svc_mod_meta,
+                    )
+                )
+
+        # BF-1539-T3D-R11-03: Explicit ship fitting slots (11..=34, 92..=94, 125..=132) fail closed when item_metadata_by_id omits the item
+        for bad_slot in (27, 92, 125):
+            for err_k in ("QuantumCoreRequired", "CannotUseFittingInStructureWithoutDeed", "StructureNotOperational", "StructureServiceAccessDenied", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "invbroker", "method": "Add", "args": f"(777099, 2002, {bad_slot})", "error": f"UserError('{err_k}', {{}})"},
+                        "",
+                        ui_state=mod_state,
+                    )
+                )
+
+        # BF-1539-T3D-R11-04: TakeControl/BoardStructure enforce dock (non-FLEX) and undocked same-system active-ship (FLEX) preconditions
+        for non_docked_citadel in (in_space_selected_nocore, docked_jita):
+            for ctrl_m in ("TakeControl", "BoardStructure"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "structureControl", "method": ctrl_m, "args": f"({nocore_id},)", "error": "UserError('StructureNotOperational', {})"},
+                        "",
+                        ui_state=non_docked_citadel,
+                    )
+                )
+        flex_deploy_vuln_sid = 1001000001999
+        flex_st = {"structure_id": flex_deploy_vuln_sid, "type_id": 35841, "group_id": 2017, "solar_system_id": 30004759, "state": "DeployVulnerable", "state_id": 116}
+        flex_ctrl_ok_fx = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {"solar_system_id": 30004759, "structures_by_id": {str(flex_deploy_vuln_sid): flex_st}},
+        }
+        self._assert_verified(
+            {"service": "structureControl", "method": "TakeControl", "args": f"({flex_deploy_vuln_sid},)", "error": "UserError('StructureNotOperational', {})"},
+            flex_ctrl_ok_fx,
+            expected_key="StructureNotOperational",
+        )
+        for bad_flex_ctrl_fx in (
+            {**flex_ctrl_ok_fx, "session": {"charid": 42, "solarsystemid": 30000142, "shipid": 2002}, "space": {"in_space": True, "solar_system_id": 30000142}},
+            {**flex_ctrl_ok_fx, "session": {"charid": 42, "solarsystemid": 30004759, "structureid": nocore_id, "shipid": 2002}, "space": {"in_space": False, "solar_system_id": 30004759}},
+            {**flex_ctrl_ok_fx, "session": {"charid": 42, "solarsystemid": 30004759}},
+            {**flex_ctrl_ok_fx, "session": {"charid": 42, "solarsystemid": 30004759, "shipid": flex_deploy_vuln_sid}},
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureControl", "method": "TakeControl", "args": f"({flex_deploy_vuln_sid},)", "error": "UserError('StructureNotOperational', {})"},
+                    "",
+                    ui_state=bad_flex_ctrl_fx,
+                )
+            )
+
+        # BF-1539-T3D-R12-01: Concrete RPCs never inherit action item_id/module_id, structure_id/target_id, or deploy type/group/category/rig_size hints
+        ctrl_uncored_both_mods = {
+            **mod_shield_uncored,
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": shield_uncored_id, "shipid": shield_uncored_id},
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "80002": {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag": 164, "location_id": shield_uncored_id},
+                    "80003": {"type_id": 35921, "group_id": 1327, "category_id": 66, "flag": 27, "location_id": shield_uncored_id},
+                }
+            },
+        }
+        for err_k in ("QuantumCoreRequired", "StructureServiceUnavailable"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(80003, 'online')", "error": f"UserError('{err_k}', {{}})"},
+                    "",
+                    ui_state=ctrl_uncored_both_mods,
+                    action={"type": "click_widget", "item_id": 80002, "module_id": 80002},
+                )
+            )
+        docked_healthy_fx = {
+            **mod_state,
+            "session": {"charid": 42, "solarsystemid": 30004759, "structureid": healthy_id, "shipid": 2002},
+            "structures_state": {
+                **mod_state["structures_state"],
+                "current_structure_id": healthy_id,
+            },
+        }
+        for err_k in ("StructureServiceAccessDenied", "StructureServiceUnavailable"):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "structureSettings", "method": "CharacterCheckService", "args": "(2,)", "error": f"UserError('{err_k}', {{}})"},
+                    "",
+                    ui_state=docked_healthy_fx,
+                    action={"type": "click_widget", "structure_id": acl_online_id, "target_id": shield_uncored_id},
+                )
+            )
+        upwell_hint_leak_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30004759,
+                "deployment_min_distances": {"station_center_m": 2000000.0, "gate_center_m": 2000000.0, "structure_center_m": 2000000.0},
+                "deployment_entity": {"is_deploying": True, "type_id": 35834, "anchor_min_distances": {"station_center_m": 100000.0}},
+            },
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "structures_by_id": {"1001000001031": {"structure_id": 1001000001031, "type_id": 35834, "group_id": 1657, "rig_size": 4, "solar_system_id": 30004759, "state": "ShieldVulnerable"}},
+            },
+        }
+        mobile_hint_leak_state = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": 2002},
+            "space": {
+                "in_space": True,
+                "solar_system_id": 30004759,
+                "deployment_min_distances": {
+                    "gate_center_m": 65000.0,
+                    "structure_center_m": 30000.0,
+                    "celestial_center_m": 4000.0,
+                    "group_min_center_m": {"1246": 4000.0},
+                },
+            },
+        }
+        for dep_call, dep_fx, dep_act in (
+            (
+                {"service": "structureDeployment", "method": "Anchor", "args": "(1000000999,)", "error": "UserError('KeepstarPerSystemLimit', {})"},
+                upwell_hint_leak_state,
+                {"type": "click_widget", "type_id": 35834, "group_id": 1657, "category_id": 65, "rig_size": 4},
+            ),
+            (
+                {"service": "structureDeployment", "method": "Anchor", "args": "(1000000999,)", "error": "UserError('TooCloseToStructureOrStation', {})"},
+                upwell_hint_leak_state,
+                {"type": "click_widget", "type_id": 35834, "group_id": 1657, "category_id": 65, "rig_size": 4},
+            ),
+            (
+                {"service": "stationSvc", "method": "DeployItem", "args": "(7000099,)", "error": "UserError('DeploymentTooCloseToGate', {})"},
+                mobile_hint_leak_state,
+                {"type": "click_widget", "group_id": 1275, "category_id": 22},
+            ),
+            (
+                {"service": "stationSvc", "method": "DeployItem", "args": "(7000099,)", "error": "UserError('DeploymentTooCloseToStructure', {})"},
+                mobile_hint_leak_state,
+                {"type": "click_widget", "group_id": 1275, "category_id": 22},
+            ),
+            (
+                {"service": "stationSvc", "method": "DeployItem", "args": "(7000099,)", "error": "UserError('DeploymentTooCloseToCelestial', {})"},
+                mobile_hint_leak_state,
+                {"type": "click_widget", "group_id": 1246, "category_id": 22},
+            ),
+            (
+                {"service": "stationSvc", "method": "DeployItem", "args": "(7000099,)", "error": "UserError('DeploymentTooCloseToSameType', {})"},
+                mobile_hint_leak_state,
+                {"type": "click_widget", "group_id": 1246, "category_id": 22},
+            ),
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(dep_call, "", ui_state=dep_fx, action=dep_act)
+            )
+
+        # BF-1539-T3D-R12-02: Sparse service-module metadata fails closed, and 2-arg SetModuleOnline(mod_id, 'online') piloting FLEX in space resolves session.shipid
+        for sparse_rec in (
+            {"flag": 164},
+            {"category_id": 66, "flag": 164},
+            {"flag": 164, "location_id": shield_uncored_id},
+        ):
+            sparse_fx = {
+                **mod_shield_uncored,
+                "inventory_state": {"item_metadata_by_id": {"80010": sparse_rec}},
+            }
+            for err_k in ("QuantumCoreRequired", "StructureServiceUnavailable"):
+                self.assertFalse(
+                    self.oracle.is_expected_user_error(
+                        {"service": "dogmaIM", "method": "SetModuleOnline", "args": f"({shield_uncored_id}, 80010)", "error": f"UserError('{err_k}', {{}})"},
+                        "",
+                        ui_state=sparse_fx,
+                    )
+                )
+        flex_uncored_sid = 1001000001998
+        big_svc_mod_id = 1001000080002
+        flex_pilot_space_fx = {
+            "session": {"charid": 42, "solarsystemid": 30004759, "shipid": flex_uncored_sid},
+            "space": {"in_space": True, "solar_system_id": 30004759},
+            "structures_state": {
+                "solar_system_id": 30004759,
+                "structures_by_id": {
+                    str(flex_uncored_sid): {
+                        "structure_id": flex_uncored_sid,
+                        "type_id": 35841,
+                        "group_id": 2017,
+                        "solar_system_id": 30004759,
+                        "state": "ShieldVulnerable",
+                        "state_id": 110,
+                        "quantum_core_installed": False,
+                        "online_services": [],
+                    }
+                },
+            },
+            "inventory_state": {
+                "item_metadata_by_id": {
+                    "80002": {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag": 164, "location_id": flex_uncored_sid},
+                    str(big_svc_mod_id): {"type_id": 35894, "group_id": 1321, "category_id": 66, "flag": 164, "location_id": flex_uncored_sid},
+                    "80003": {"type_id": 35921, "group_id": 1327, "category_id": 66, "flag": 27, "location_id": flex_uncored_sid},
+                }
+            },
+        }
+        for svc_mid in (80002, big_svc_mod_id):
+            self._assert_verified(
+                {"service": "dogmaIM", "method": "SetModuleOnline", "args": f"({svc_mid}, 'online')", "error": "UserError('QuantumCoreRequired', {})"},
+                flex_pilot_space_fx,
+                expected_key="QuantumCoreRequired",
+            )
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"service": "dogmaIM", "method": "SetModuleOnline", "args": "(80003, 'online')", "error": "UserError('QuantumCoreRequired', {})"},
+                "",
+                ui_state=flex_pilot_space_fx,
             )
         )
 
