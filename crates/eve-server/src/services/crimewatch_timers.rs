@@ -636,6 +636,27 @@ pub async fn step_sentry_gun_grid_aggression(
     sentry_origin: DVec3,
     new_sec_loss_act: bool,
 ) -> (bool, f64) {
+    step_sentry_gun_grid_aggression_with_hook(
+        ctx,
+        solar_system_id,
+        offender_char_id,
+        offender_ship_id,
+        sentry_origin,
+        new_sec_loss_act,
+        || {},
+    )
+    .await
+}
+
+pub(super) async fn step_sentry_gun_grid_aggression_with_hook(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    offender_char_id: i64,
+    offender_ship_id: i64,
+    sentry_origin: DVec3,
+    new_sec_loss_act: bool,
+    before_write_hook: impl FnOnce() + Send,
+) -> (bool, f64) {
     let sys_sec = ctx
         .sde
         .solar_systems
@@ -651,57 +672,20 @@ pub async fn step_sentry_gun_grid_aggression(
     let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) else {
         return (false, 0.0);
     };
-    let Some((_, ship_ball)) = sys_handle
-        .get_ball_snapshot(offender_ship_id)
+
+    before_write_hook();
+    sys_handle
+        .apply_sentry_gun_aggression_step(
+            solar_system_id,
+            offender_char_id,
+            offender_ship_id,
+            sentry_origin,
+            500_000.0,
+            new_sec_loss_act,
+            DamageVector::new(88.0, 88.0, 88.0, 88.0),
+        )
         .await
-        .ok()
-        .flatten()
-    else {
-        return (false, 0.0);
-    };
-
-    let dist = ship_ball.position.distance(sentry_origin);
-    let on_grid = dist <= 500_000.0; // 500 km sentry optimal range
-
-    let mut engaged = with_combat_runtime(ctx, |rt| {
-        rt.sentry_gun_aggression
-            .get(&(solar_system_id, offender_ship_id))
-            .map(|s| s.active_on_grid)
-            .unwrap_or(false)
-    });
-
-    if new_sec_loss_act && on_grid {
-        engaged = true;
-    } else if !on_grid {
-        engaged = false;
-    }
-
-    let mut applied = 0.0;
-    if engaged && on_grid {
-        let sentry_dmg = DamageVector::new(88.0, 88.0, 88.0, 88.0);
-        if let Ok(Some((dmg, _, _))) = sys_handle.apply_damage(offender_ship_id, sentry_dmg).await {
-            applied = dmg;
-        }
-    }
-
-    with_mut_combat_runtime(ctx, |rt| {
-        let entry = rt
-            .sentry_gun_aggression
-            .entry((solar_system_id, offender_ship_id))
-            .or_insert(SentryAggressionState {
-                solar_system_id,
-                offender_char_id,
-                offender_ship_id,
-                sentry_origin,
-                active_on_grid: engaged,
-                total_sentry_damage_dealt: 0.0,
-            });
-        entry.active_on_grid = engaged;
-        entry.sentry_origin = sentry_origin;
-        entry.total_sentry_damage_dealt += applied;
-    });
-
-    (engaged, applied)
+        .unwrap_or((false, 0.0))
 }
 
 /// Client `logConst` security-status transaction event type IDs (`appLogConst.pyj`).

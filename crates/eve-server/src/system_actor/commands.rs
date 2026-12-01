@@ -610,15 +610,16 @@ pub enum SystemCommand {
         active_parity: u8,
         reply: oneshot::Sender<Result<(), String>>,
     },
-    /// Transitions due `/deadwarp` ships into return warps and updates actor warp tracking (`#1342`).
-    LaunchDeadwarpReturns {
-        returns: Vec<(BallId, CharacterId, DVec3, DVec3, f64)>,
-        reply: oneshot::Sender<Result<(Vec<BallId>, Vec<BallId>), String>>,
+    /// Transitions and removes `/deadwarp` entries atomically in actor state (`G3s-2b`, `#1541`).
+    StepDeadwarps {
+        input: Box<super::StepDeadwarpsActorInput>,
+        reply: oneshot::Sender<Result<super::StepDeadwarpsActorOutput, String>>,
     },
-    /// Applies one `/soak logi` repair, combat FX, and dbuff update cycle in actor state (`#1342`).
+    /// Applies one `/soak logi` repair, combat FX, dbuff update, and `GmLogiSoakState` step
+    /// atomically inside the actor when `expected_soak_id` matches (`#1342`, `G3s-2b`).
     StepLogiSoakCycle {
         input: Box<LogiSoakCycleActorInput>,
-        reply: oneshot::Sender<Result<(f64, f64), String>>,
+        reply: oneshot::Sender<Result<Option<(f64, f64)>, String>>,
     },
     UpsertDroneMiner {
         state: super::DroneMiningState,
@@ -1257,6 +1258,50 @@ pub enum SystemCommand {
         entity_ids: Vec<i64>,
         reply: oneshot::Sender<()>,
     },
+    /// Atomically evaluates range, damage, and sentry-gun grid aggression transition for `offender_ship_id` (`G3s-2b`, `#1541`).
+    ApplySentryGunAggressionStep {
+        solar_system_id: u32,
+        offender_char_id: i64,
+        offender_ship_id: i64,
+        sentry_origin: DVec3,
+        max_range_m: f64,
+        new_sec_loss_act: bool,
+        volley_damage: DamageVector,
+        reply: oneshot::Sender<(bool, f64, bool)>,
+    },
+    /// Clears `active_on_grid` on sentry-gun aggression entries for `ship_ids` (or all ships if `None`) (`G3s-2b`, `#1541`).
+    DeactivateSentryGunAggression {
+        ship_ids: Option<Vec<i64>>,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Sets or replaces the `/soak logi` state for this solar system, returning the actor-assigned `soak_id` (`G3s-2b`, `#1541`).
+    SetGmLogiSoak {
+        state: Box<crate::services::gm_soak_commands::GmLogiSoakState>,
+        reply: oneshot::Sender<u64>,
+    },
+    /// Removes and returns the `/soak logi` state for this solar system when `expected_soak_id` matches (`G3s-2b`, `#1541`).
+    TakeGmLogiSoak {
+        expected_soak_id: Option<u64>,
+        reply: oneshot::Sender<Option<crate::services::gm_soak_commands::GmLogiSoakState>>,
+    },
+    /// Updates live `npc_ids` on an existing `/soak logi` entry matching `expected_soak_id` (`G3s-2b`, `#1541`).
+    UpdateGmLogiSoakNpcIds {
+        expected_soak_id: u64,
+        npc_ids: Vec<i64>,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Inserts or replaces a `/deadwarp` state for `ship_id`, returning the actor-assigned `deadwarp_id` (`G3s-2b`, `#1541`).
+    InsertGmDeadwarp {
+        ship_id: i64,
+        state: Box<crate::services::gm_soak_commands::GmDeadwarpState>,
+        reply: oneshot::Sender<u64>,
+    },
+    /// Removes a `/deadwarp` entry matching `ship_id` first or `char_id` if provided (`G3s-2b`, `#1541`).
+    RemoveGmDeadwarp {
+        ship_id: i64,
+        char_id: Option<i64>,
+        reply: oneshot::Sender<Option<crate::services::gm_soak_commands::GmDeadwarpState>>,
+    },
     /// Test-only exclusive access to actor `Ballpark` and `SystemActorState` through the mailbox (`#1342`).
     #[cfg(any(test, feature = "testkit"))]
     TestAccess {
@@ -1582,7 +1627,7 @@ impl SystemCommand {
             HandoffInSpacePilotObserver,
             UpdateBallDbuffs,
             EmitLogiSoakStopFx,
-            LaunchDeadwarpReturns,
+            StepDeadwarps,
             StepLogiSoakCycle,
             UpsertDroneMiner,
             RescheduleDroneMiner,
@@ -1702,6 +1747,13 @@ impl SystemCommand {
             NpcSpawnsRemoveAndCooldown,
             NpcSpawnsRemoveWithGroupRespawn,
             NpcSpawnsRemoveEntities,
+            ApplySentryGunAggressionStep,
+            DeactivateSentryGunAggression,
+            SetGmLogiSoak,
+            TakeGmLogiSoak,
+            UpdateGmLogiSoakNpcIds,
+            InsertGmDeadwarp,
+            RemoveGmDeadwarp,
         )
     }
 }

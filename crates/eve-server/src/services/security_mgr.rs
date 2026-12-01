@@ -21,9 +21,7 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-#[cfg(test)]
-use crate::services::combat_crimewatch::with_combat_runtime;
-use crate::services::combat_crimewatch::{extended_npcs_in_system, with_mut_combat_runtime};
+use crate::services::combat_crimewatch::extended_npcs_in_system;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use glam::DVec3;
@@ -161,13 +159,9 @@ pub fn sync_corruption_security_status_change(
         return;
     }
     if is_lawless {
-        with_mut_combat_runtime(ctx, |rt| {
-            for ((sid, _), st) in &mut rt.sentry_gun_aggression {
-                if *sid == sys_id {
-                    st.active_on_grid = false;
-                }
-            }
-        });
+        if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+            let _ = sys_handle.deactivate_sentry_gun_aggression_sync(None);
+        }
     }
     let has_override = ctx.db.with_snapshot(|snap| {
         snap.combat_crimewatch_state
