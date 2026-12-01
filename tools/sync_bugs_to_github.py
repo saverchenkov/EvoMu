@@ -23,11 +23,13 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
+import getpass
 import glob
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1378,11 +1380,20 @@ def classify_environment_fault(bundle: Dict[str, Any]) -> Optional[Tuple[str, st
     return None
 
 
-def build_issue_title_and_labels(bundle: Dict[str, Any]) -> Tuple[str, List[str]]:
+def build_issue_title_and_labels(
+    bundle: Dict[str, Any],
+    *,
+    sanitize: bool = True,
+) -> Tuple[str, List[str]]:
+    def _s(val: str) -> str:
+        return sanitize_github_text(val) if sanitize else val
+
     env_fault = classify_environment_fault(bundle)
     if env_fault is not None:
         _, _, summary = env_fault
-        title = f"[Environment] {summary}"
+        title = f"[Environment] {_s(summary)}"
+        if sanitize:
+            title = sanitize_github_text(title)
         labels = ["bug", "environment"]
         if len(title) > 100:
             title = title[:97] + "..."
@@ -1390,21 +1401,26 @@ def build_issue_title_and_labels(bundle: Dict[str, Any]) -> Tuple[str, List[str]
 
     if is_manual_report(bundle):
         manual = bundle.get("manual_report") or {}
-        cat = (manual.get("category_id") or "Gameplay").strip()
-        summary = (manual.get("title") or "Untitled Bug Report").strip()
+        cat = _s((manual.get("category_id") or "Gameplay").strip())
+        summary = _s((manual.get("title") or "Untitled Bug Report").strip())
         title = f"[Bug Report][{cat}] {summary}"
         labels = ["bug", "player-reported"]
     else:
         trace = _get_bundle_trace(bundle)
         stack_key = bundle.get("stack_key", "")
         exc_class, msg, location = parse_traceback_summary(trace, stack_key)
+        s_exc = _s(exc_class)
+        s_msg = _s(msg)
+        s_loc = _s(location)
         title = (
-            f"[Client Crash] {exc_class}: {msg[:60]}"
-            if msg
-            else f"[Client Crash] {exc_class} in {location}"
+            f"[Client Crash] {s_exc}: {s_msg[:60]}"
+            if s_msg
+            else f"[Client Crash] {s_exc} in {s_loc}"
         )
         labels = ["bug", "client-crash", "auto-reported"]
 
+    if sanitize:
+        title = sanitize_github_text(title)
     if len(title) > 100:
         title = title[:97] + "..."
     return title, labels
@@ -1449,25 +1465,30 @@ def _render_markdown_issue(
     occurrences: int,
     compact_raw_json: bool = False,
     trim_sections: bool = False,
+    *,
+    sanitize: bool = True,
 ) -> str:
-    trace = _get_bundle_trace(bundle).strip()
+    def _s(val: str) -> str:
+        return sanitize_github_text(val) if sanitize else val
+
+    trace = _s(_get_bundle_trace(bundle).strip())
     if trim_sections and len(trace) > 14_000:
         trace = (
             trace[:4_000]
             + "\n# ... [middle of traceback truncated to fit GitHub body limit] ...\n"
             + trace[-9_500:]
         )
-    stack_key = bundle.get("stack_key", "")
+    stack_key = _s(str(bundle.get("stack_key", "")))
     stack_hash = _effective_bundle_hash(bundle)
     legacy_hashes = _legacy_client_stack_hashes(bundle, effective_hash=stack_hash)
     unsigned_hash = stack_hash & 0xFFFFFFFFFFFFFFFF
-    timestamp = bundle.get("timestamp", datetime.now(timezone.utc).isoformat())
+    timestamp = _s(str(bundle.get("timestamp", datetime.now(timezone.utc).isoformat())))
     session = bundle.get("session", {})
-    char_name = session.get("character_name") or f"Char #{session.get('character_id', 'unknown')}"
-    system_name = session.get("solar_system_name") or f"System #{session.get('solar_system_id', 'unknown')}"
+    char_name = _s(str(session.get("character_name") or f"Char #{session.get('character_id', 'unknown')}"))
+    system_name = _s(str(session.get("solar_system_name") or f"System #{session.get('solar_system_id', 'unknown')}"))
     sec_status = session.get("security_status")
     sec_str = f" ({sec_status:+.1f})" if isinstance(sec_status, (int, float)) else ""
-    ship_name = session.get("ship_type_name") or f"Ship #{session.get('ship_type_id', 'unknown')}"
+    ship_name = _s(str(session.get("ship_type_name") or f"Ship #{session.get('ship_type_id', 'unknown')}"))
 
     station_id = session.get("station_id")
     structure_id = session.get("structure_id")
@@ -1484,8 +1505,8 @@ def _render_markdown_issue(
         location_desc = "Unknown location"
 
     flight_recorder = list(bundle.get("flight_recorder", []))
-    logs_before = list(bundle.get("server_logs_before", []))
-    logs_after = list(bundle.get("server_logs_after", []))
+    logs_before = [_s(str(ln)) for ln in bundle.get("server_logs_before", [])]
+    logs_after = [_s(str(ln)) for ln in bundle.get("server_logs_after", [])]
     if trim_sections:
         if len(flight_recorder) > 40:
             flight_recorder = flight_recorder[-40:]
@@ -1522,13 +1543,13 @@ def _render_markdown_issue(
     if env_fault:
         fault_kind, fault_fp, fault_summary = env_fault
         body_lines.append(
-            f"**Environment Fault:** `{fault_kind}` (`{fault_fp}`) — {fault_summary}"
+            f"**Environment Fault:** `{_s(str(fault_kind))}` (`{_s(str(fault_fp))}`) — {_s(str(fault_summary))}"
         )
 
     if manual:
-        report_key = manual.get("report_key") or "unknown"
-        cat_name = manual.get("category_name") or manual.get("category_id") or "Gameplay"
-        cat_id = manual.get("category_id") or "Gameplay"
+        report_key = _s(str(manual.get("report_key") or "unknown"))
+        cat_name = _s(str(manual.get("category_name") or manual.get("category_id") or "Gameplay"))
+        cat_id = _s(str(manual.get("category_id") or "Gameplay"))
         build_num = manual.get("client_build")
         build_str = f" | **Client Build:** `{build_num}`" if build_num is not None else ""
         body_lines.append(
@@ -1544,8 +1565,8 @@ def _render_markdown_issue(
     ])
 
     if manual:
-        desc = (manual.get("description") or "").strip() or "_No description provided._"
-        repro = (manual.get("reproduction_steps") or "").strip()
+        desc = _s((manual.get("description") or "").strip()) or "_No description provided._"
+        repro = _s((manual.get("reproduction_steps") or "").strip())
         if trim_sections and len(desc) > 6_000:
             desc = desc[:6_000] + "\n\n_[Description truncated]_"
         if trim_sections and len(repro) > 4_000:
@@ -1564,7 +1585,7 @@ def _render_markdown_issue(
                 "",
             ])
 
-        eft_fit = (manual.get("ship_fitting_eft") or "").strip()
+        eft_fit = _s((manual.get("ship_fitting_eft") or "").strip())
         if trim_sections and len(eft_fit) > 3_000:
             eft_fit = eft_fit[:3_000] + "\n# [truncated]"
         if eft_fit:
@@ -1580,7 +1601,7 @@ def _render_markdown_issue(
                 "",
             ])
 
-        client_logs = list(manual.get("client_logs_tail") or [])
+        client_logs = [_s(str(ln)) for ln in (manual.get("client_logs_tail") or [])]
         if trim_sections and len(client_logs) > 60:
             client_logs = [f"... [{len(client_logs) - 60} earlier client log lines omitted] ..."] + client_logs[-60:]
         if client_logs:
@@ -1589,7 +1610,7 @@ def _render_markdown_issue(
                 f"<summary><b>🖥️ Client Log Tail ({len(client_logs)} lines from igbr.zip)</b></summary>",
                 "",
                 "```log",
-                "\n".join(str(ln) for ln in client_logs),
+                "\n".join(client_logs),
                 "```",
                 "",
                 "</details>",
@@ -1601,10 +1622,10 @@ def _render_markdown_issue(
             body_lines.append("#### 📎 Staged Local Attachments")
             body_lines.append("")
             for rel_att in attachments:
-                body_lines.append(f"- `{rel_att}`")
+                body_lines.append(f"- `{_s(str(rel_att))}`")
             body_lines.append("")
 
-        comp_info = (manual.get("computer_info") or "").strip()
+        comp_info = _s((manual.get("computer_info") or "").strip())
         if trim_sections and len(comp_info) > 4_000:
             comp_info = comp_info[:4_000] + "\n... [truncated]"
         if comp_info:
@@ -1640,12 +1661,12 @@ def _render_markdown_issue(
         ])
         for call in flight_recorder:
             offset_str = f"{call.get('offset_ms', 0):+d}ms" if "offset_ms" in call else "-"
-            svc = call.get("service", "-")
-            method = call.get("method", "-")
-            args = str(call.get("args_summary", "()")).replace("|", "\\|")
+            svc = _s(str(call.get("service", "-")))
+            method = _s(str(call.get("method", "-")))
+            args = _s(str(call.get("args_summary", "()"))).replace("|", "\\|")
             if trim_sections and len(args) > 120:
                 args = args[:117] + "..."
-            status = str(call.get("status", "-")).replace("|", "\\|")
+            status = _s(str(call.get("status", "-"))).replace("|", "\\|")
             duration_us = call.get("duration_micros", 0)
             dur_str = f"{duration_us / 1000.0:.2f}ms" if duration_us else "-"
             body_lines.append(f"| `{offset_str}` | `{svc}` | `{method}` | `{args}` | `{status}` | `{dur_str}` |")
@@ -1654,10 +1675,10 @@ def _render_markdown_issue(
     all_logs = []
     if logs_before:
         all_logs.append("# --- Server logs prior to report ---")
-        all_logs.extend(str(ln) for ln in logs_before)
+        all_logs.extend(logs_before)
     if logs_after:
         all_logs.append("# --- Trailing server logs (+1.5s window) ---")
-        all_logs.extend(str(ln) for ln in logs_after)
+        all_logs.extend(logs_after)
 
     if all_logs:
         body_lines.extend([
@@ -1673,12 +1694,13 @@ def _render_markdown_issue(
         ])
 
     raw_payload = _compact_bundle_for_raw_json(bundle) if compact_raw_json else bundle
+    safe_raw_payload = _sanitize_json_value(raw_payload) if sanitize else raw_payload
     body_lines.extend([
         "<details>",
         "<summary><b>🔍 Raw Session & Diagnostics Metadata</b></summary>",
         "",
         "```json",
-        json.dumps(raw_payload, indent=2),
+        _s(json.dumps(safe_raw_payload, indent=2)),
         "```",
         "",
         "</details>",
@@ -1687,31 +1709,53 @@ def _render_markdown_issue(
         "*Automated report generated by EvoMu In-Band Telemetry & `sync_bugs_to_github.py`.*",
     ])
 
-    return "\n".join(body_lines)
+    return _s("\n".join(body_lines))
 
 
-def format_markdown_issue(bundle: Dict[str, Any], occurrences: int = 1) -> str:
+def format_markdown_issue(
+    bundle: Dict[str, Any],
+    occurrences: int = 1,
+    *,
+    sanitize: bool = True,
+) -> str:
     """Formats an incident bundle into GitHub Markdown bounded below GitHub's 65,536-char limit."""
-    body = _render_markdown_issue(bundle, occurrences, compact_raw_json=False, trim_sections=False)
+    body = _render_markdown_issue(
+        bundle, occurrences, compact_raw_json=False, trim_sections=False, sanitize=sanitize
+    )
     if len(body) <= MAX_GITHUB_BODY_CHARS:
         return body
-    body = _render_markdown_issue(bundle, occurrences, compact_raw_json=True, trim_sections=False)
+    body = _render_markdown_issue(
+        bundle, occurrences, compact_raw_json=True, trim_sections=False, sanitize=sanitize
+    )
     if len(body) <= MAX_GITHUB_BODY_CHARS:
         return body
-    body = _render_markdown_issue(bundle, occurrences, compact_raw_json=True, trim_sections=True)
+    body = _render_markdown_issue(
+        bundle, occurrences, compact_raw_json=True, trim_sections=True, sanitize=sanitize
+    )
     return _cap_markdown_body(body, MAX_GITHUB_BODY_CHARS)
 
 
-def format_occurrence_comment(bundle: Dict[str, Any], total_occurrences: int) -> str:
+def format_occurrence_comment(
+    bundle: Dict[str, Any],
+    total_occurrences: int,
+    *,
+    sanitize: bool = True,
+) -> str:
     """Formats an additional occurrence comment for an existing issue."""
-    timestamp = bundle.get("timestamp", datetime.now(timezone.utc).isoformat())
+    def _s(val: str) -> str:
+        return sanitize_github_text(val) if sanitize else val
+
+    timestamp = _s(str(bundle.get("timestamp", datetime.now(timezone.utc).isoformat())))
     session = bundle.get("session", {})
-    char_name = session.get("character_name") or f"Char #{session.get('character_id', 'unknown')}"
-    system_name = session.get("solar_system_name") or f"System #{session.get('solar_system_id', 'unknown')}"
+    char_name = _s(str(session.get("character_name") or f"Char #{session.get('character_id', 'unknown')}"))
+    system_name = _s(str(session.get("solar_system_name") or f"System #{session.get('solar_system_id', 'unknown')}"))
+    ship_name = _s(str(session.get("ship_type_name", "Unknown")))
     flight_recorder = bundle.get("flight_recorder", [])
     manual = bundle.get("manual_report") if is_manual_report(bundle) else None
-    trace = _get_bundle_trace(bundle).strip()
-    stack_key = str(bundle.get("stack_key") or "")
+    raw_trace = _get_bundle_trace(bundle).strip()
+    raw_stack_key = str(bundle.get("stack_key") or "")
+    trace = _s(raw_trace)
+    stack_key = _s(raw_stack_key)
     req_counts = _extract_session_request_counts(bundle)
     build_info = _extract_build_info(bundle)
 
@@ -1719,7 +1763,7 @@ def format_occurrence_comment(bundle: Dict[str, Any], total_occurrences: int) ->
         f"### 🔁 New Incident Occurrence (#{total_occurrences})",
         f"- **Timestamp:** `{timestamp}`",
         f"- **Pilot:** `{char_name}` in `{system_name}`",
-        f"- **Ship:** `{session.get('ship_type_name', 'Unknown')}`",
+        f"- **Ship:** `{ship_name}`",
         (
             f"- **Session Telemetry:** server_requests=`{req_counts['server_requests']}`, "
             f"gateway_requests=`{req_counts['gateway_requests']}`"
@@ -1730,18 +1774,21 @@ def format_occurrence_comment(bundle: Dict[str, Any], total_occurrences: int) ->
             f"- **Handshake Build:** client=`{build_info['client_build'] or 'unknown'}`, "
             f"server=`{build_info['server_build'] or 'unknown'}`"
         )
-    if trace:
-        exc_class, msg, location = parse_traceback_summary(trace, stack_key)
-        headline = f"{exc_class}: {msg[:100]}" if msg else f"{exc_class} in {location}"
-        lines.append(f"- **Exception / Location:** `{headline}` (`{location}`)")
+    if raw_trace:
+        exc_class, msg, location = parse_traceback_summary(raw_trace, raw_stack_key)
+        s_exc = _s(exc_class)
+        s_msg = _s(msg)
+        s_loc = _s(location)
+        headline = f"{s_exc}: {s_msg[:100]}" if s_msg else f"{s_exc} in {s_loc}"
+        lines.append(f"- **Exception / Location:** `{headline}` (`{s_loc}`)")
     elif stack_key:
         lines.append(f"- **Stack Key:** `{stack_key}`")
 
     if manual:
         if manual.get("report_key"):
-            lines.append(f"- **Report Key:** `{manual['report_key']}`")
+            lines.append(f"- **Report Key:** `{_s(str(manual['report_key']))}`")
         if manual.get("description"):
-            lines.extend(["", manual["description"].strip()])
+            lines.extend(["", _s(manual["description"].strip())])
 
     if trace:
         capped_trace = trace if len(trace) <= 12_000 else trace[:12_000] + "\n# ... [traceback truncated] ..."
@@ -1763,23 +1810,319 @@ def format_occurrence_comment(bundle: Dict[str, Any], total_occurrences: int) ->
         ])
         for call in flight_recorder[-10:]:
             offset_str = f"{call.get('offset_ms', 0):+d}ms" if "offset_ms" in call else "-"
-            svc = call.get("service", "-")
-            method = call.get("method", "-")
-            status = call.get("status", "-").replace("|", "\\|")
+            svc = _s(str(call.get("service", "-")))
+            method = _s(str(call.get("method", "-")))
+            status = _s(str(call.get("status", "-"))).replace("|", "\\|")
             duration_us = call.get("duration_micros", 0)
             dur_str = f"{duration_us / 1000.0:.2f}ms" if duration_us else "-"
             lines.append(f"| `{offset_str}` | `{svc}` | `{method}` | `{status}` | `{dur_str}` |")
         lines.extend(["", "</details>"])
 
-    return _cap_markdown_body("\n".join(lines), MAX_GITHUB_BODY_CHARS)
+    return _cap_markdown_body(_s("\n".join(lines)), MAX_GITHUB_BODY_CHARS)
+
+
+_SAFE_LOGIN_NAMES = frozenset({
+    "root",
+    "user",
+    "test",
+    "admin",
+    "runner",
+    "nobody",
+    "guest",
+    "evomu",
+    "pilot",
+    "capsuleer",
+    "unknown",
+    "none",
+    "system",
+    "local",
+    "build",
+    "shared",
+    "default",
+    "owner",
+    "home",
+    "repo",
+    "users",
+    "server",
+    "client",
+    "worker",
+    "host",
+    "localhost",
+    "ubuntu",
+    "debian",
+    "macos",
+    "darwin",
+    "linux",
+    "windows",
+    "python",
+    "cargo",
+})
+_HOME_SEG_RE = r"[^/\\\s'\"`:,;)\]>}|.]+(?:\.[^/\\\s'\"`:,;)\]>}|.]+)*"
+_POSIX_HOME_RE = re.compile(rf"(?<![A-Za-z0-9_~])/(?:[Uu]sers|home)/{_HOME_SEG_RE}")
+_WIN_HOME_RE = re.compile(
+    rf"(?<![A-Za-z0-9_~])[A-Za-z]:[\\/]+Users[\\/]+{_HOME_SEG_RE}",
+    re.IGNORECASE,
+)
+_SSH_KEY_ALGO_RE = (
+    r"(?:(?:sk-)?ssh-(?:rsa|ed25519|dss)|(?:sk-)?ecdsa-sha2-nistp(?:256|384|521)|ssh-ecdsa)"
+    r"(?:@openssh\.com|-cert-v\d+@openssh\.com)?"
+)
+_SSH_KEY_RE = re.compile(
+    rf"\b{_SSH_KEY_ALGO_RE}\s+[A-Za-z0-9+/=]{{16,}}(?:[ \t]+(?!{_SSH_KEY_ALGO_RE}\b)[^\s`'\"\\]+)?"
+)
+_PATH_END_RE = r"(?=$|[/\\\s'\"`:,;)\]>}|]|\.(?=$|[\s'\"`:,;)\]>}|]))"
+_PATH_SEP_RE = r"[\\/]+"
+_ABS_DRIVE_RE = re.compile(r"^([A-Za-z]:)[\\/]+(.*)$")
+_ABS_UNC_RE = re.compile(r"^(?:\\\\|//)([^\\/]+)[\\/]+(.*)$")
+
+
+def _is_foreign_explicit_path(raw_s: str) -> bool:
+    """Returns True when `raw_s` is an explicit Windows drive/UNC path on a non-Windows host."""
+    return (os.name != "nt") and bool(_ABS_DRIVE_RE.match(raw_s) or _ABS_UNC_RE.match(raw_s))
+
+
+def _sanitize_json_value(obj: Any) -> Any:
+    """Recursively sanitizes string keys/values on a deep copy without mutating the source bundle."""
+    if isinstance(obj, str):
+        return sanitize_github_text(obj)
+    if isinstance(obj, dict):
+        return {
+            (sanitize_github_text(k) if isinstance(k, str) else k): _sanitize_json_value(v)
+            for k, v in obj.items()
+        }
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_value(item) for item in obj]
+    return obj
+
+
+def _split_abs_path_components(
+    raw_path: Union[str, os.PathLike[str]],
+) -> Optional[Tuple[str, Tuple[str, ...], bool]]:
+    """Splits a non-root path into `(root_kind, components, case_insensitive)`, resolving relative paths."""
+    raw_s = str(raw_path).strip()
+    if not raw_s:
+        return None
+    is_explicit_win_drive = bool(_ABS_DRIVE_RE.match(raw_s))
+    is_explicit_unc = bool(_ABS_UNC_RE.match(raw_s))
+    is_explicit_root = raw_s.startswith(("/", "\\"))
+    if not (is_explicit_win_drive or is_explicit_unc or is_explicit_root):
+        try:
+            raw_s = os.path.abspath(raw_s)
+        except OSError:
+            return None
+
+    m_drive = _ABS_DRIVE_RE.match(raw_s)
+    if m_drive:
+        parts = tuple(p for p in re.split(r"[\\/]+", m_drive.group(2)) if p and p != ".")
+        if not parts:
+            return None
+        return f"drive:{m_drive.group(1).lower()}", parts, True
+
+    m_unc = _ABS_UNC_RE.match(raw_s)
+    if m_unc:
+        rest_parts = [p for p in re.split(r"[\\/]+", m_unc.group(2)) if p and p != "."]
+        parts = (m_unc.group(1),) + tuple(rest_parts)
+        if len(parts) < 2:
+            return None
+        return "unc", parts, True
+
+    if raw_s.startswith(("/", "\\")):
+        parts = tuple(p for p in re.split(r"[\\/]+", raw_s.lstrip("/\\")) if p and p != ".")
+        if not parts:
+            return None
+        if len(parts) == 1 and parts[0].lower() in ("tmp", "var", "etc", "usr", "home", "users", "root"):
+            return None
+        icase = raw_s.startswith("\\") or sys.platform in ("win32", "darwin")
+        return "root", parts, icase
+
+    return None
+
+
+def _compile_path_prefix_re(
+    root_kind: str,
+    parts: Tuple[str, ...],
+    icase: bool,
+    extra_tail: str = "",
+) -> Optional[re.Pattern[str]]:
+    """Compiles a separator-agnostic path prefix regex matching `/`, `\\`, and JSON-escaped `\\\\`."""
+    if not parts:
+        return None
+    if root_kind.startswith("drive:"):
+        prefix = r"(?<![A-Za-z0-9_~])" + re.escape(root_kind[6:]) + _PATH_SEP_RE
+    elif root_kind == "unc":
+        prefix = r"(?<![A-Za-z0-9_~])(?:\\\\|//)+"
+    else:
+        prefix = r"(?<![A-Za-z0-9_~])(?:\\\\|\\|/)"
+    body = prefix + _PATH_SEP_RE.join(re.escape(seg) for seg in parts) + extra_tail + _PATH_END_RE
+    return re.compile(body, re.IGNORECASE if icase else 0)
+
+
+def sanitize_github_text(
+    text: str,
+    *,
+    home_dir: Optional[Union[str, os.PathLike[str]]] = None,
+    repo_root: Optional[Union[str, os.PathLike[str]]] = None,
+) -> str:
+    """Redacts local repo/worktree/home paths, local login names, hostnames, and SSH keys before GitHub sync.
+
+    Applied strictly to rendered GitHub issue/comment titles and bodies — never to bundle signature hashes.
+    """
+    if not text:
+        return text
+
+    out = str(text)
+
+    raw_repo_inputs: List[Union[str, os.PathLike[str]]] = []
+    if repo_root is not None:
+        raw_repo_inputs.append(repo_root)
+        if not _is_foreign_explicit_path(str(repo_root).strip()):
+            try:
+                raw_repo_inputs.append(Path(repo_root).resolve())
+            except OSError:
+                pass
+    else:
+        raw_repo_inputs.append(Path(__file__).resolve().parents[1])
+        raw_repo_inputs.append(Path(__file__).parents[1])
+
+    parsed_repos: Dict[Tuple[str, Tuple[str, ...]], bool] = {}
+    for rp_in in raw_repo_inputs:
+        sp = _split_abs_path_components(rp_in)
+        if sp is None:
+            continue
+        rk, parts, icase = sp
+        parsed_repos[(rk, parts)] = parsed_repos.get((rk, parts), False) or icase
+        if len(parts) >= 3 and parts[-2].lower() == ".worktrees":
+            parent_key = (rk, parts[:-2])
+            parsed_repos[parent_key] = parsed_repos.get(parent_key, False) or icase
+
+    # 1. Redact `.worktrees/<name>` checkouts and sibling `EvoMu*` workspace roots before exact repo roots.
+    seen_wt_roots: Set[Tuple[str, Tuple[str, ...]]] = set()
+    for (rk, parts), icase in sorted(parsed_repos.items(), key=lambda item: len(item[0][1]), reverse=True):
+        if (rk, parts) in seen_wt_roots:
+            continue
+        seen_wt_roots.add((rk, parts))
+        wt_pat = _compile_path_prefix_re(
+            rk,
+            parts,
+            icase,
+            extra_tail=_PATH_SEP_RE + r"\.worktrees" + _PATH_SEP_RE + _HOME_SEG_RE,
+        )
+        if wt_pat is not None:
+            out = wt_pat.sub("<repo>", out)
+
+    seen_sib_parents: Set[Tuple[str, Tuple[str, ...]]] = set()
+    for (rk, parts), icase in sorted(parsed_repos.items(), key=lambda item: len(item[0][1]), reverse=True):
+        if len(parts) >= 2 and parts[-1].lower().startswith("evomu"):
+            parent_parts = parts[:-1]
+            if (rk, parent_parts) in seen_sib_parents:
+                continue
+            seen_sib_parents.add((rk, parent_parts))
+            sib_pat = _compile_path_prefix_re(
+                rk,
+                parent_parts,
+                icase,
+                extra_tail=(
+                    _PATH_SEP_RE
+                    + r"(?i:EvoMu)(?:-[A-Za-z0-9._-]+)?(?:"
+                    + _PATH_SEP_RE
+                    + r"\.worktrees"
+                    + _PATH_SEP_RE
+                    + _HOME_SEG_RE
+                    + ")?"
+                ),
+            )
+            if sib_pat is not None:
+                out = sib_pat.sub("<repo>", out)
+
+    for (rk, parts), icase in sorted(parsed_repos.items(), key=lambda item: len(item[0][1]), reverse=True):
+        exact_repo_pat = _compile_path_prefix_re(rk, parts, icase)
+        if exact_repo_pat is not None:
+            out = exact_repo_pat.sub("<repo>", out)
+
+    # 2. Replace `Path.home()` (evaluated dynamically) and resolved targets -> `<home>`.
+    raw_home_inputs: List[Union[str, os.PathLike[str]]] = []
+    eff_home_raw: Optional[Union[str, os.PathLike[str]]]
+    if home_dir is not None:
+        eff_home_raw = home_dir
+    else:
+        try:
+            eff_home_raw = Path.home()
+        except (RuntimeError, OSError):
+            eff_home_raw = None
+    if eff_home_raw is not None:
+        raw_home_inputs.append(eff_home_raw)
+        if not _is_foreign_explicit_path(str(eff_home_raw).strip()):
+            try:
+                raw_home_inputs.append(Path(eff_home_raw).resolve())
+            except (RuntimeError, OSError):
+                pass
+
+    parsed_homes: Dict[Tuple[str, Tuple[str, ...]], bool] = {}
+    home_leaf_names: Set[str] = set()
+    for hp_in in raw_home_inputs:
+        sp = _split_abs_path_components(hp_in)
+        if sp is None:
+            continue
+        rk, parts, icase = sp
+        parsed_homes[(rk, parts)] = parsed_homes.get((rk, parts), False) or icase
+        home_leaf_names.add(parts[-1])
+
+    for (rk, parts), icase in sorted(parsed_homes.items(), key=lambda item: len(item[0][1]), reverse=True):
+        home_pat = _compile_path_prefix_re(rk, parts, icase)
+        if home_pat is not None:
+            out = home_pat.sub("<home>", out)
+
+    # 3. Catch generic macOS/Linux/Windows home directory paths regardless of host/user.
+    out = _POSIX_HOME_RE.sub("<home>", out)
+    out = _WIN_HOME_RE.sub("<home>", out)
+
+    # 4. Redact SSH keys/certificates and runtime workstation hostnames / login usernames.
+    out = _SSH_KEY_RE.sub("<ssh-key-redacted>", out)
+
+    host_candidates: Set[str] = set()
+    _IGNORED_HOSTS = {"localhost", "localhost.localdomain", "127.0.0.1", "0.0.0.0", "::1", "unknown", "none"}
+    for host_fn in (socket.gethostname, socket.getfqdn):
+        try:
+            hv = str(host_fn() or "").strip()
+        except Exception:
+            hv = ""
+        if not hv or hv.lower() in _IGNORED_HOSTS:
+            continue
+        if "." in hv:
+            host_candidates.add(hv)
+        short_hv = hv.split(".", 1)[0]
+        if short_hv and len(short_hv) >= 5 and short_hv.lower() not in _SAFE_LOGIN_NAMES:
+            host_candidates.add(short_hv)
+    for hv in sorted(host_candidates, key=len, reverse=True):
+        h_pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(hv)}(?![A-Za-z0-9_-])", re.IGNORECASE)
+        out = h_pat.sub("<host>", out)
+
+    user_candidates: Set[str] = set(home_leaf_names)
+    for env_k in ("USER", "USERNAME", "LOGNAME"):
+        ev = str(os.environ.get(env_k) or "").strip()
+        if ev:
+            user_candidates.add(ev)
+    try:
+        gu = str(getpass.getuser() or "").strip()
+        if gu:
+            user_candidates.add(gu)
+    except Exception:
+        pass
+    for uv in sorted(user_candidates, key=len, reverse=True):
+        if len(uv) >= 4 and uv.lower() not in _SAFE_LOGIN_NAMES:
+            u_pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(uv)}(?![A-Za-z0-9_-])", re.IGNORECASE)
+            out = u_pat.sub("<user>", out)
+
+    return out
 
 
 def _run_gh_with_body_file(base_cmd: List[str], body: str) -> subprocess.CompletedProcess[str]:
     """Passes Markdown body via a closed UTF-8 temp file (`--body-file`) to avoid Windows
     `CreateProcessW` 32,767-char command-line limits (`WinError 206`) and console codepage issues.
     """
+    safe_body = _cap_markdown_body(sanitize_github_text(body), MAX_GITHUB_BODY_CHARS)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".md", delete=False) as tf:
-        tf.write(body)
+        tf.write(safe_body)
         body_path = tf.name
     try:
         return subprocess.run(
@@ -2327,10 +2670,11 @@ def _post_issue_comment_with_state(
     dry_run: bool = False,
 ) -> Tuple[bool, str]:
     """Posts an occurrence comment to an existing issue (reopening if closed). Returns `(ok, resultant_state)`."""
+    safe_comment_body = _cap_markdown_body(sanitize_github_text(comment_body), MAX_GITHUB_BODY_CHARS)
     if dry_run:
         if existing_state == "CLOSED":
             print(f"[dry-run] Would reopen closed issue #{issue_number}")
-        preview = comment_body if len(comment_body) <= 2000 else comment_body[:2000] + "..."
+        preview = safe_comment_body if len(safe_comment_body) <= 2000 else safe_comment_body[:2000] + "..."
         print(f"[dry-run] Would post comment to #{issue_number}:\n{preview}\n")
         return True, "OPEN" if existing_state == "CLOSED" else str(existing_state or "OPEN").upper()
 
@@ -2357,7 +2701,7 @@ def _post_issue_comment_with_state(
         "--repo", repo,
     ]
     try:
-        _run_gh_with_body_file(cmd, comment_body)
+        _run_gh_with_body_file(cmd, safe_comment_body)
         print(f"[+] Added incident occurrence comment to issue #{issue_number}")
         return True, result_state
     except Exception as e:
@@ -2449,30 +2793,34 @@ def create_or_update_issue(
             return existing_number
         return None
     else:
-        issue_body = format_markdown_issue(bundle, occurrences)
+        raw_issue_body = format_markdown_issue(bundle, occurrences)
+        safe_title = sanitize_github_text(title)
+        if len(safe_title) > 100:
+            safe_title = safe_title[:97] + "..."
+        safe_issue_body = _cap_markdown_body(sanitize_github_text(raw_issue_body), MAX_GITHUB_BODY_CHARS)
         if dry_run:
-            print(f"[dry-run] Would create issue with title: {title} (labels: {','.join(labels)})")
-            print(f"[dry-run] Body preview:\n{issue_body[:500]}...\n")
+            print(f"[dry-run] Would create issue with title: {safe_title} (labels: {','.join(labels)})")
+            print(f"[dry-run] Body preview:\n{safe_issue_body[:500]}...\n")
             return 999999
 
         ensure_github_labels(repo, labels, ensured_labels)
         cmd = [
             "gh", "issue", "create",
             "--repo", repo,
-            "--title", title,
+            "--title", safe_title,
             "--label", ",".join(labels),
         ]
         try:
-            res = _run_gh_with_body_file(cmd, issue_body)
+            res = _run_gh_with_body_file(cmd, safe_issue_body)
         except subprocess.CalledProcessError:
             # Fallback without custom labels if the user lacks label-creation permission
             fallback_cmd = [
                 "gh", "issue", "create",
                 "--repo", repo,
-                "--title", title,
+                "--title", safe_title,
             ]
             try:
-                res = _run_gh_with_body_file(fallback_cmd, issue_body)
+                res = _run_gh_with_body_file(fallback_cmd, safe_issue_body)
             except subprocess.CalledProcessError as e:
                 print(f"[error] Failed to create issue: {e.stderr}", file=sys.stderr)
                 return None
