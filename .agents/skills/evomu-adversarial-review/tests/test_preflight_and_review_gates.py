@@ -297,19 +297,20 @@ fn t() {
                 ),
             )
             prot = ratchet_checks.protected_umbrella_issues(tmp)
-            for u in (898, 899, 900, 901, 916, 921, 922, 923, 931, 932, 933, 1191):
+            for u in (898, 899, 900, 901, 916, 921, 922, 923, 931, 932, 1191):
                 self.assertIn(u, prot)
-            # #1194 counter is 0, so closing #1194 is permitted!
+            # Closed #933 is no longer in DEFAULT_UMBRELLA_ISSUES, and #1194 counter is 0, so closing either is permitted.
+            self.assertNotIn(933, prot)
             self.assertNotIn(1194, prot)
 
-            # Refs #916 / Part of #933 + Fixes #1194 passes cleanly
+            # Refs #916 / Part of #932 + Fixes #1194 passes cleanly
             ok_commits = [
-                ("111111111", "Migrate wallet slice (Refs #916, Part of #933, Fixes #1194)"),
+                ("111111111", "Migrate wallet slice (Refs #916, Part of #932, Fixes #1194)"),
                 ("222222222", "Fixes #201, #202, #203, #204, #205: five defect fixes"),
             ]
             self.assertEqual(ratchet_checks.lint_commit_messages_for_issue_closures(ok_commits, prot), [])
 
-            # Closing #916, #933, or non-zero #1191 fails with UMBRELLA_ISSUE_AUTOCLOSE
+            # Closing #916 or non-zero #1191 fails with UMBRELLA_ISSUE_AUTOCLOSE
             bad_umbrella = [
                 ("333333333", "closes #916 and Resolves saverchenkov/EvoMu#1191"),
             ]
@@ -341,7 +342,7 @@ fn t() {
             subprocess.run(["git", "checkout", "-q", "-b", "feat/slice"], cwd=tmp, check=True)
             _write(os.path.join(tmp, "note.txt"), "slice\n")
             subprocess.run(["git", "add", "note.txt"], cwd=tmp, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", "Fixes #933 premature close"], cwd=tmp, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "Fixes #932 premature close"], cwd=tmp, check=True)
             branch_v = ratchet_checks.lint_branch_commit_issue_closures(tmp)
             self.assertEqual([v[0] for v in branch_v], ["UMBRELLA_ISSUE_AUTOCLOSE"])
 
@@ -1437,12 +1438,22 @@ fn t() {
         self.assertNotIn("without removing from", rc_src)
 
         with tempfile.TemporaryDirectory() as tmp:
-            # Build minimal synthetic repo with v2 arch_debt, v2 client_compat, v2 untyped_user_error, v2 stringly_bypass
+            # Verify sequencer_set_state_rewrites scanner counts (1 restamp_ fn + 1 copy_from_slice = 2)
             _write(os.path.join(tmp, "crates/eve-server/src/router/client_compat.rs"), _minimal_client_compat_rs())
             _write(
                 os.path.join(tmp, "crates/eve-server/src/outbound_sequencer.rs"),
                 "pub fn restamp_frame() { let mut a = [0u8; 4]; a.copy_from_slice(&[1,2,3,4]); }\n",
             )
+            dirty_cc = ratchet_checks.scan_client_compat_per_file(tmp)
+            self.assertEqual(
+                dirty_cc["counters"]["sequencer_set_state_rewrites"],
+                {"crates/eve-server/src/outbound_sequencer.rs": 2},
+            )
+            # Clean client_compat debt so zero_required=True on all 10 client_compat counters (#933) passes migrate_v2
+            os.remove(os.path.join(tmp, "crates/eve-server/src/router/client_compat.rs"))
+            _write(os.path.join(tmp, "crates/eve-server/src/outbound_sequencer.rs"), "pub fn send_frame() {}\n")
+
+            # Build minimal synthetic repo with v2 arch_debt, v2 client_compat (zero-locked), v2 untyped_user_error, v2 stringly_bypass
             _write(
                 os.path.join(tmp, "crates/eve-server/src/services/alpha.rs"),
                 "pub fn a(x: &mut Map) {\n"
@@ -1482,13 +1493,9 @@ fn t() {
             self.assertEqual(len(written), 4)
             self.assertEqual(ratchet_checks.check_all_ratchets(tmp, cache_path=os.path.join(tmp, "c.json")), [])
 
-            # Verify sequencer_set_state_rewrites was counted (1 restamp_ fn + 1 copy_from_slice = 2)
             cc_v2 = ratchet_checks._read_json(os.path.join(tmp, "crates/eve-testkit/ratchets/client_compat_ratchet.json"))
             self.assertEqual(cc_v2["version"], 2)
-            self.assertEqual(
-                cc_v2["counters"]["sequencer_set_state_rewrites"],
-                {"crates/eve-server/src/outbound_sequencer.rs": 2},
-            )
+            self.assertEqual(cc_v2["counters"], {k: {} for k in ratchet_checks.CLIENT_COMPAT_COUNTER_KEYS})
             self.assertEqual(cc_v2["max_transport_differing_replies"], 7)
 
             # 2. Two branches each removing different sites (alpha removes items.insert & user_error; beta lowers items.insert 2->1)
@@ -3251,8 +3258,12 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
                 "allowed_it_dispatch_rpc_files": [],
             }
             _write(os.path.join(tmp, "crates/eve-testkit/ratchets/client_compat_ratchet.json"), json.dumps(v2_json, indent=2))
-            self.assertEqual(ratchet_checks.check_all_ratchets(tmp, cache_path=os.path.join(tmp, "c.json")), [])
-            self.assertEqual(tighten_ratchets.tighten_ratchets(tmp, write=False, targets=("client_compat",)), ([], 0, []))
+            # All 10/10 client_compat counters are zero_required=True (#933), so non-zero compat baselines are rejected.
+            viols_nz = ratchet_checks.check_all_ratchets(tmp, cache_path=os.path.join(tmp, "c.json"))
+            self.assertTrue(
+                any(v[0] == "RATCHET_CLIENT_COMPAT" and "zero_required=true with non-empty baseline files" in v[1] for v in viols_nz),
+                viols_nz,
+            )
 
             # 2. Trivial `normalize_destiny_payload_arg` without `.filter(...)` or `PyRep::Tuple(...) => {` -> 0 rewrites (no error)
             trivial_rs = zero_rs + "\npub fn normalize_destiny_payload_arg(name: &str) -> &str { name }\n"
@@ -3272,30 +3283,85 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
     def test_933_deleted_client_compat_rs_allowed_and_reintroduction_rejected(self):
         import tighten_ratchets  # noqa: E402
 
+        self.assertEqual(len(ratchet_checks.CLIENT_COMPAT_COUNTER_KEYS), 10)
         with tempfile.TemporaryDirectory() as tmp:
             compat_path = os.path.join(tmp, "crates/eve-server/src/router/client_compat.rs")
-            v2_json = {
+            ratchet_path = os.path.join(tmp, "crates/eve-testkit/ratchets/client_compat_ratchet.json")
+            base_v2 = {
                 "version": 2,
                 "counters": {k: {} for k in ratchet_checks.CLIENT_COMPAT_COUNTER_KEYS},
                 "known_rules": [],
                 "allowed_service_caller_trace_files": [],
                 "allowed_it_dispatch_rpc_files": [],
             }
-            _write(
-                os.path.join(tmp, "crates/eve-testkit/ratchets/client_compat_ratchet.json"),
-                json.dumps(v2_json, indent=2),
-            )
+            _write(ratchet_path, json.dumps(base_v2, indent=2))
             # 1. Absent `client_compat.rs` with `{}` counters passes cleanly with 0 violations and 0 slack.
             self.assertFalse(os.path.exists(compat_path))
             self.assertEqual(ratchet_checks.check_all_ratchets(tmp, cache_path=os.path.join(tmp, "c.json")), [])
             self.assertEqual(tighten_ratchets.tighten_ratchets(tmp, write=False, targets=("client_compat",)), ([], 0, []))
 
-            # 2. Re-introducing a non-empty `client_compat.rs` against `{}` counters triggers `RATCHET_CLIENT_COMPAT`.
+            # 2. Every single one of the 10/10 counters enforces `zero_required=True` (non-empty baseline rejected).
+            for cname in ratchet_checks.CLIENT_COMPAT_COUNTER_KEYS:
+                dirty_doc = json.loads(json.dumps(base_v2))
+                dirty_doc["counters"][cname] = {"crates/eve-server/src/dummy.rs": 1}
+                _write(ratchet_path, json.dumps(dirty_doc, indent=2))
+                viols_c = ratchet_checks.check_all_ratchets(tmp, cache_path=os.path.join(tmp, "c.json"))
+                self.assertTrue(
+                    any(
+                        v[0] == "RATCHET_CLIENT_COMPAT"
+                        and ("client_compat counter '%s'" % cname) in v[1]
+                        and "zero_required=true with non-empty baseline files" in v[1]
+                        for v in viols_c
+                    ),
+                    "Counter %s did not enforce zero_required=True: %r" % (cname, viols_c),
+                )
+                # tighten_ratchets also reports slack on non-empty zero_required baselines and zeroes them cleanly.
+                _, sl_c, regs_c = tighten_ratchets.tighten_ratchets(tmp, write=False, targets=("client_compat",))
+                self.assertEqual(regs_c, [])
+                self.assertGreaterEqual(sl_c, 1)
+
+            # 3. Restore all-{} baseline and re-introduce debt across compat/sequencer/caller_trace/direct-layer -> all rejected.
+            _write(ratchet_path, json.dumps(base_v2, indent=2))
             _write(compat_path, _minimal_client_compat_rs())
+            _write(
+                os.path.join(tmp, "crates/eve-server/src/outbound_sequencer.rs"),
+                "pub fn restamp_frame() { let mut a = [0u8; 4]; a.copy_from_slice(&[1,2,3,4]); }\n",
+            )
+            _write(
+                os.path.join(tmp, "crates/eve-server/src/services/leak.rs"),
+                "pub fn f(caller_trace: &str) -> bool { caller_trace == \"macho\" }\n",
+            )
             viols = ratchet_checks.check_all_ratchets(tmp, cache_path=os.path.join(tmp, "c.json"))
-            compat_viols = [v for v in viols if v[0] == "RATCHET_CLIENT_COMPAT"]
-            self.assertTrue(compat_viols, viols)
-            self.assertTrue(any("regressed in crates/eve-server/src/router/client_compat.rs" in v[1] for v in compat_viols), compat_viols)
+            compat_msgs = [v[1] for v in viols if v[0] == "RATCHET_CLIENT_COMPAT"]
+            for expected_counter in (
+                "rpc_rules",
+                "suppress_rules",
+                "notify_arms",
+                "destiny_rewrites",
+                "production_lines",
+                "sequencer_set_state_rewrites",
+                "transport_conditionals",
+                "direct_layer_test_calls",
+                "service_caller_trace_comparisons",
+                "service_caller_trace_params",
+            ):
+                self.assertTrue(
+                    any(("client_compat counter '%s'" % expected_counter) in m and "regressed" in m for m in compat_msgs),
+                    "Expected zero_required regression for %s in %r" % (expected_counter, compat_msgs),
+                )
+            _, _, regs_all = tighten_ratchets.tighten_ratchets(tmp, write=True, targets=("client_compat",))
+            for expected_counter in ratchet_checks.CLIENT_COMPAT_COUNTER_KEYS:
+                self.assertTrue(
+                    any(("client_compat.%s: zero_required rule regressed" % expected_counter) in r for r in regs_all),
+                    "Expected tighten_ratchets zero_required regression for %s in %r" % (expected_counter, regs_all),
+                )
+            # Baselines must stay {} even after write=True.
+            still_zero = ratchet_checks._read_json(ratchet_path)
+            self.assertEqual(still_zero["counters"], {k: {} for k in ratchet_checks.CLIENT_COMPAT_COUNTER_KEYS})
+
+        # 4. Live REPO_ROOT has 0 across all 10/10 client_compat counters.
+        live_cc = ratchet_checks.scan_client_compat_per_file(REPO_ROOT)
+        self.assertEqual(live_cc["counters"], {k: {} for k in ratchet_checks.CLIENT_COMPAT_COUNTER_KEYS})
 
 
 if __name__ == "__main__":

@@ -138,8 +138,8 @@ CLIENT_COMPAT_COUNTER_KEYS = (
     "service_caller_trace_params",
 )
 
-# Protected open RFC/architecture umbrella trackers (plus #933 until all C-9 ratchets reach 0).
-DEFAULT_UMBRELLA_ISSUES = frozenset({898, 899, 900, 901, 916, 921, 922, 923, 931, 932, 933})
+# Protected open RFC/architecture umbrella trackers (#933 closed after all 10/10 client_compat counters reached 0).
+DEFAULT_UMBRELLA_ISSUES = frozenset({898, 899, 900, 901, 916, 921, 922, 923, 931, 932})
 MAX_FIXES_PER_COMMIT = 5
 BATCH_FIXES_ALLOW_RE = re.compile(r"^\s*batch-fixes:\s*allow\b(?:\s+\S.*)?$", re.I | re.M)
 
@@ -3801,7 +3801,7 @@ def check_all_ratchets(root, cache_path=None):
                                 compat_ratchet_rel,
                                 base_counters[cname],
                                 obs_counters[cname],
-                                zero_required=(cname == "service_caller_trace_comparisons"),
+                                zero_required=True,
                             )
                         )
             else:
