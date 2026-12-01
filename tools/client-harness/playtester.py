@@ -14748,6 +14748,8 @@ class PlaytesterBugOracle:
                 return False, None
             if meth_low not in ("activate", "activateeffect", "cmdactivate"):
                 return False, None
+        elif not ctx.get("is_module_context"):
+            return False, None
 
         mods, is_specific = cls._find_matching_ship_modules(
             ui_state,
@@ -15076,43 +15078,63 @@ class PlaytesterBugOracle:
         caller_cid: Optional[int] = None,
     ) -> Optional[bool]:
         """Return `True` if args violate command grammar, `False` if valid syntax, `None` if unknown."""
-        def _is_pos_int(tok: str) -> bool:
-            v = cls._coerce_positive_int(tok)
-            return v is not None and str(v) == tok.lstrip("+")
+        def _is_ascii_digits(s: str) -> bool:
+            return bool(s) and all("0" <= ch <= "9" for ch in s)
 
-        def _is_nonneg_int(tok: str) -> bool:
-            v = cls._coerce_nonneg_int(tok)
-            return v is not None and str(v) == tok.lstrip("+")
+        def _parse_rust_uint(tok: str, max_val: int) -> Optional[int]:
+            t = tok
+            if not t:
+                return None
+            if t[0] == "+":
+                digits = t[1:]
+            else:
+                digits = t
+            if not _is_ascii_digits(digits):
+                return None
+            val = int(digits)
+            return val if 0 <= val <= max_val else None
+
+        def _parse_rust_sint(tok: str, min_val: int, max_val: int) -> Optional[int]:
+            t = tok
+            if not t:
+                return None
+            digits = t[1:] if t[0] in ("+", "-") else t
+            if not _is_ascii_digits(digits):
+                return None
+            val = int(t)
+            return val if min_val <= val <= max_val else None
 
         def _is_i64_any(tok: str) -> bool:
-            t = tok.strip()
-            if not t:
-                return False
-            try:
-                if t[0] in ("+", "-"):
-                    if len(t) <= 1 or not t[1:].isdigit():
-                        return False
-                elif not t.isdigit():
-                    return False
-                val = int(t)
-            except ValueError:
-                return False
-            return -(1 << 63) <= val <= (1 << 63) - 1
+            return _parse_rust_sint(tok, -(1 << 63), (1 << 63) - 1) is not None
+
+        def _is_pos_i64(tok: str) -> bool:
+            v = _parse_rust_sint(tok, -(1 << 63), (1 << 63) - 1)
+            return v is not None and v > 0
 
         def _is_i64_nonneg(tok: str) -> bool:
-            return _is_i64_any(tok) and int(tok) >= 0
+            v = _parse_rust_sint(tok, -(1 << 63), (1 << 63) - 1)
+            return v is not None and v >= 0
+
+        def _is_pos_i32(tok: str) -> bool:
+            v = _parse_rust_sint(tok, -(1 << 31), (1 << 31) - 1)
+            return v is not None and v > 0
 
         def _is_u32_int(tok: str) -> bool:
-            return _is_nonneg_int(tok) and int(tok) <= 0xFFFFFFFF
+            return _parse_rust_uint(tok, 0xFFFFFFFF) is not None
+
+        def _is_pos_u32(tok: str) -> bool:
+            v = _parse_rust_uint(tok, 0xFFFFFFFF)
+            return v is not None and v > 0
 
         def _is_u16_int(tok: str) -> bool:
-            if not _is_nonneg_int(tok):
-                return False
-            v = cls._coerce_nonneg_int(tok)
-            return v is not None and 0 <= v <= 65535
+            return _parse_rust_uint(tok, 0xFFFF) is not None
+
+        def _is_pos_u16(tok: str) -> bool:
+            v = _parse_rust_uint(tok, 0xFFFF)
+            return v is not None and v > 0
 
         def _is_me_or_self(tok: str) -> bool:
-            return tok.lower() in ("me", "self") or _is_pos_int(tok)
+            return tok.lower() in ("me", "self") or _is_pos_i64(tok)
 
         def _is_me_or_myship(tok: str) -> bool:
             return tok.lower() in ("me", "myship")
@@ -15120,59 +15142,82 @@ class PlaytesterBugOracle:
         def _is_self_ship_alias(tok: str) -> bool:
             return tok.lower() in ("me", "self", "myship")
 
+        if cmd_head_low in (
+            "getattr",
+            "giveitem",
+            "createitem",
+            "spawn",
+            "unspawn",
+            "despawn",
+            "setattr",
+            "fit",
+            "kill",
+        ) and not had_ws:
+            return False
+
         if cmd_head_low == "giveisk":
             if len(tokens) == 1:
-                return not _is_pos_int(tokens[0])
+                v_amt = _parse_rust_sint(tokens[0], -(1 << 63), (1 << 63) - 1)
+                if v_amt is not None and v_amt > 0 and v_amt * 100 > (1 << 63) - 1:
+                    return False
+                return not _is_pos_i64(tokens[0])
             if len(tokens) == 2:
-                return not (_is_me_or_self(tokens[0]) and _is_pos_int(tokens[1]))
+                v_amt = _parse_rust_sint(tokens[1], -(1 << 63), (1 << 63) - 1)
+                if _is_me_or_self(tokens[0]) and v_amt is not None and v_amt > 0 and v_amt * 100 > (1 << 63) - 1:
+                    return False
+                return not (_is_me_or_self(tokens[0]) and _is_pos_i64(tokens[1]))
             return True
         if cmd_head_low in ("giveskill", "setskill"):
             if len(tokens) == 2:
-                s_ok = _is_pos_int(tokens[0])
-                l_v = cls._coerce_nonneg_int(tokens[1]) if _is_nonneg_int(tokens[1]) else None
+                s_ok = _is_pos_u32(tokens[0])
+                l_v = _parse_rust_uint(tokens[1], 0xFF)
                 return not (s_ok and l_v is not None and 0 <= l_v <= 5)
             if len(tokens) == 3:
                 t_ok = _is_me_or_self(tokens[0])
-                s_ok = _is_pos_int(tokens[1])
-                l_v = cls._coerce_nonneg_int(tokens[2]) if _is_nonneg_int(tokens[2]) else None
+                s_ok = _is_pos_u32(tokens[1])
+                l_v = _parse_rust_uint(tokens[2], 0xFF)
                 return not (t_ok and s_ok and l_v is not None and 0 <= l_v <= 5)
             return True
         if cmd_head_low in ("giveitem", "createitem"):
             if len(tokens) == 1:
-                return not _is_pos_int(tokens[0])
+                return not _is_pos_u32(tokens[0])
             if len(tokens) == 2:
-                return not ((_is_me_or_self(tokens[0]) and _is_pos_int(tokens[1])) or (_is_pos_int(tokens[0]) and _is_pos_int(tokens[1])))
+                if _is_me_or_self(tokens[0]):
+                    return not _is_pos_u32(tokens[1])
+                return not (_is_pos_i64(tokens[0]) and _is_pos_i32(tokens[1]))
             if len(tokens) == 3:
-                return not (_is_me_or_self(tokens[0]) and _is_pos_int(tokens[1]) and _is_pos_int(tokens[2]))
+                return not (_is_me_or_self(tokens[0]) and _is_pos_u32(tokens[1]) and _is_pos_i32(tokens[2]))
             return True
         if cmd_head_low == "load":
             if len(tokens) == 1:
-                return not _is_pos_int(tokens[0])
+                return not _is_pos_u32(tokens[0])
             if len(tokens) == 2:
-                return not ((_is_me_or_myship(tokens[0]) or _is_pos_int(tokens[0])) and _is_pos_int(tokens[1]))
+                if _is_me_or_myship(tokens[0]):
+                    return not _is_pos_u32(tokens[1])
+                return not (_is_pos_i64(tokens[0]) and _is_pos_i32(tokens[1]))
             if len(tokens) == 3:
-                return not ((_is_me_or_myship(tokens[0]) or _is_pos_int(tokens[0])) and _is_pos_int(tokens[1]) and _is_pos_int(tokens[2]))
+                return not ((_is_me_or_myship(tokens[0]) or _is_pos_i64(tokens[0])) and _is_pos_u32(tokens[1]) and _is_pos_i32(tokens[2]))
             return True
         if cmd_head_low in ("tr", "moveme", "teleport", "translocate"):
             positional = [tok for tok in tokens if tok.lower() != "noblock"]
             if len(positional) == 1:
-                return not _is_pos_int(positional[0])
+                return not _is_pos_i64(positional[0])
             if len(positional) == 2:
                 p0, p1 = positional[0], positional[1]
                 valid_pair = (
-                    (_is_me_or_myship(p0) and _is_pos_int(p1))
-                    or (_is_pos_int(p0) and _is_me_or_myship(p1))
-                    or (_is_pos_int(p0) and _is_pos_int(p1))
+                    (_is_me_or_myship(p0) and _is_pos_i64(p1))
+                    or (_is_pos_i64(p0) and _is_me_or_myship(p1))
+                    or (_is_pos_i64(p0) and _is_pos_i64(p1))
                 )
                 return not valid_pair
             return True
         if cmd_head_low == "fit":
             if len(tokens) == 1:
-                return not _is_pos_int(tokens[0])
+                return not _is_pos_u32(tokens[0])
             if len(tokens) == 2:
-                return not ((_is_me_or_myship(tokens[0]) or _is_pos_int(tokens[0])) and _is_pos_int(tokens[1]))
+                return not ((_is_me_or_myship(tokens[0]) or _is_pos_i64(tokens[0])) and _is_pos_u32(tokens[1]))
             if len(tokens) == 3:
-                return not ((_is_me_or_myship(tokens[0]) or _is_pos_int(tokens[0])) and _is_pos_int(tokens[1]) and _is_pos_int(tokens[2]))
+                return not ((_is_me_or_myship(tokens[0]) or _is_pos_i64(tokens[0])) and _is_pos_u32(tokens[1]) and _is_pos_u16(tokens[2]))
             return True
         if cmd_head_low == "spawn":
             if len(tokens) == 1:
@@ -15187,30 +15232,32 @@ class PlaytesterBugOracle:
                 if v1 < 0:
                     return True
                 if v1 == 0:
+                    if caller_cid is not None and v0 == caller_cid:
+                        return False
                     return True if v0 == 0 else None
                 if 1 <= v1 <= 100:
+                    if v0 > 0xFFFFFFFF and (caller_cid is None or v0 != caller_cid):
+                        return None
                     return False
                 if caller_cid is not None and v0 == caller_cid:
                     return v1 > 0xFFFFFFFF
-                if v0 == 0 or (0 < v0 < 90_000_000):
+                if v0 == 0 or v1 > 0xFFFFFFFF:
                     return True
                 return None
             if len(tokens) == 3:
-                q_val = cls._coerce_positive_int(tokens[2]) if _is_pos_int(tokens[2]) else None
-                tgt_ok = _is_self_ship_alias(tokens[0]) or _is_pos_int(tokens[0])
+                q_val = _parse_rust_sint(tokens[2], -(1 << 31), (1 << 31) - 1)
+                tgt_ok = _is_self_ship_alias(tokens[0]) or _is_pos_i64(tokens[0])
                 return not (tgt_ok and _is_u32_int(tokens[1]) and q_val is not None and 1 <= q_val <= 100)
             return True
         if cmd_head_low == "kill":
-            return not (len(tokens) == 1 and (_is_self_ship_alias(tokens[0]) or _is_pos_int(tokens[0])))
+            return not (len(tokens) == 1 and (_is_self_ship_alias(tokens[0]) or _is_pos_i64(tokens[0])))
         if cmd_head_low in ("despawn", "unspawn"):
-            return not (len(tokens) == 1 and _is_pos_int(tokens[0]))
+            return not (len(tokens) == 1 and _is_pos_i64(tokens[0]))
         if cmd_head_low == "heal":
             if not tokens:
                 return False
-            return not (len(tokens) == 1 and (_is_self_ship_alias(tokens[0]) or _is_pos_int(tokens[0])))
+            return not (len(tokens) == 1 and (_is_self_ship_alias(tokens[0]) or _is_pos_i64(tokens[0])))
         if cmd_head_low == "getattr":
-            if not had_ws:
-                return False
             return len(tokens) < 2 or (not _is_u16_int(tokens[1]))
         if cmd_head_low == "setattr":
             if len(tokens) != 3:

@@ -12533,6 +12533,24 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         )
         self.assertFalse(self.oracle.is_expected_user_error(jmp_err, "", ui_state={**jmp_fx, "skills_state": {"trained_skill_levels": {}}}))
 
+        # BF-04: bare InsufficientFuel without RPC or module context fails closed even when ship has a fueled module,
+        # whereas a traceless module traceback frame (ModuleButton/ActivateEffect) verifies.
+        self.assertFalse(
+            self.oracle.is_expected_user_error(
+                {"error": "UserError('InsufficientFuel', {})"},
+                "",
+                ui_state=triage_fx,
+            )
+        )
+        self._assert_verified(
+            {
+                "error": "UserError('CustomInfo', {'info': 'InsufficientFuel: need 75, have 50'})",
+                "trace": '  File "eve/client/script/ui/inflight/shipModuleButton.py", line 88, in OnStateChange\n',
+            },
+            triage_fx,
+            expected_key="InsufficientFuel",
+        )
+
     def test_ship_out_of_boarding_range_and_docked_bay_host(self):
         b_err = {"service": "ship", "method": "Board", "args": "(7001,)", "error": "UserError('ShipOutOfBoardingRange', {})"}
         far_fx = {
@@ -12693,7 +12711,12 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
             expected_key="InvalidSlashArgument",
         )
         self._assert_verified(
-            {"service": "slash", "method": "SlashCmd", "args": "('/spawn 587 500',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: Quantity for /spawn must be between 1 and 100'})"},
+            {"service": "slash", "method": "SlashCmd", "args": "('/spawn me 587 500',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: Quantity for /spawn must be between 1 and 100'})"},
+            gm_fx,
+            expected_key="InvalidSlashArgument",
+        )
+        self._assert_verified(
+            {"service": "slash", "method": "SlashCmd", "args": "('/spawn 0 500',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: Quantity for /spawn must be between 1 and 100'})"},
             gm_fx,
             expected_key="InvalidSlashArgument",
         )
@@ -12707,17 +12730,29 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
         )
         for valid_cmd in (
             "/giveisk me 1000",
+            "/giveisk 0100",
+            "/setskill 03402 05",
             "/kill me",
             "/kill myship",
+            "/kill +042",
             "/heal myship",
             "/tr 30000142 myship",
             "/tr noblock 30000142 me",
             "/load myship 34 10",
+            "/load 034 010",
+            "/fit 0587",
             "/setattr myship 48 100.0",
             "/setattr \"me\" 48 100.0",
+            "/setattr me 048 1.0",
             "/getattr shipname 48",
             "/getattr \"my ship\" 48",
+            "/getattr me 048",
+            "/spawn 0587",
+            "/spawn 42 587",
+            "/spawn 587 500",
+            "/spawn 12345 587",
             "/spawn 90000002 0",
+            "/spawn 90000001 0",
             "/whoami",
             "/soak logi 5",
         ):
@@ -12729,6 +12764,32 @@ class TestTrack3eZeroUserErrorMarkers(unittest.TestCase):
                 ),
                 f"Expected fail-closed for valid/unmodeled {valid_cmd}",
             )
+        # BF-02: bare no-whitespace invocations return UnknownSlashCommand in Rust, NEVER InvalidSlashArgument
+        for bare_cmd in (
+            "/giveitem",
+            "/createitem",
+            "/spawn",
+            "/unspawn",
+            "/despawn",
+            "/setattr",
+            "/fit",
+            "/kill",
+            "/getattr",
+        ):
+            self.assertFalse(
+                self.oracle.is_expected_user_error(
+                    {"service": "slash", "method": "SlashCmd", "args": f"({bare_cmd!r},)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: Usage'})"},
+                    "",
+                    ui_state=gm_fx,
+                ),
+                f"Expected fail-closed for bare no-whitespace {bare_cmd}",
+            )
+        # BF-03 positive check: u32 overflow in 2-arg /spawn second token is always InvalidSlashArgument even for valid target char IDs
+        self._assert_verified(
+            {"service": "slash", "method": "SlashCmd", "args": "('/spawn 42 4294967296',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: Usage'})"},
+            gm_fx,
+            expected_key="InvalidSlashArgument",
+        )
         self.assertFalse(
             self.oracle.is_expected_user_error(
                 {"service": "slash", "method": "SlashCmd", "args": "('/giveisk me nope',)", "error": "UserError('SlashError', {'reason': 'InvalidSlashArgument: bad'})"},
