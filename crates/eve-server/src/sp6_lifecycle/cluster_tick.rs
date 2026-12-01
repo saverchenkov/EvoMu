@@ -103,15 +103,16 @@ pub(crate) fn build_bonused_ship_state_from_snap(
             if let Some(imp) = snap.active_implants.get(&cid) {
                 implants = imp.clone();
             }
-            for it in snap.items.values() {
-                if it.location_id == cid && it.flag == InventoryFlag::Booster {
-                    let not_expired = it
-                        .dynamic_attributes
-                        .get(&crate::services::implant_plugging::DYN_ATTR_BOOSTER_EXPIRY_UNIX)
-                        .is_none_or(|&exp| exp > 0.0 && (exp as u64) > now_unix);
-                    if not_expired {
-                        boosters.push(it.type_id);
-                    }
+            for it in snap
+                .items
+                .items_in_location_with_flag(cid, InventoryFlag::Booster)
+            {
+                let not_expired = it
+                    .dynamic_attributes
+                    .get(&crate::services::implant_plugging::DYN_ATTR_BOOSTER_EXPIRY_UNIX)
+                    .is_none_or(|&exp| exp > 0.0 && (exp as u64) > now_unix);
+                if not_expired {
+                    boosters.push(it.type_id);
                 }
             }
         }
@@ -123,10 +124,7 @@ pub(crate) fn build_bonused_ship_state_from_snap(
 
         let mut slot_charges: HashMap<u16, (u32, u32)> = HashMap::new();
         let mut fittable_items: Vec<&InventoryItemRecord> = Vec::new();
-        for item in snap.items.values() {
-            if item.location_id != ship_id {
-                continue;
-            }
+        for item in snap.items.items_in_location(ship_id) {
             let flag_u16 = item.flag as u16;
             if !matches!(flag_u16, 11..=34 | 92..=94 | 125..=129) {
                 continue;
@@ -631,20 +629,10 @@ pub(crate) fn populate_persisted_space_objects_with_warps(
             }
         }
 
-        // Collect active player ship IDs so we don't spawn docked/offline ships as generic items
-        let player_ship_ids: std::collections::HashSet<i64> = snap
-            .characters
-            .values()
-            .map(|c| c.active_ship_id)
-            .collect();
-
         // 2. Persisted space items: wrecks, jetcans, corpses, anchored deployables, Mobile Warp Disruptors, abandoned drones
         let deployable_state = crate::services::mobile_deployables::read_deployable_state_snap(snap);
-        for item in snap.items.values() {
-            if item.location_id != solar_system_id as i64 {
-                continue;
-            }
-            if player_ship_ids.contains(&item.item_id) {
+        for item in snap.items.items_in_location(solar_system_id as i64) {
+            if snap.characters.character_by_active_ship(item.item_id).is_some() {
                 continue;
             }
             let (group_id, category_id, mass, radius, max_vel, type_name) = sde
@@ -973,10 +961,9 @@ pub(crate) fn populate_persisted_space_objects_with_warps(
         }
 
         // 3b. Abandoned / unpiloted ships in space (`#918`, `#835`)
-        for item in snap.items.values() {
-            if item.location_id != solar_system_id as i64
-                || !snap.characters.contains_key(&item.owner_id)
-                || player_ship_ids.contains(&item.item_id)
+        for item in snap.items.items_in_location(solar_system_id as i64) {
+            if !snap.characters.contains_key(&item.owner_id)
+                || snap.characters.character_by_active_ship(item.item_id).is_some()
                 || ballpark.balls.contains_key(&item.item_id)
                 || sp6
                     .disconnected_ships
@@ -1147,31 +1134,45 @@ pub(crate) fn populate_persisted_space_objects_with_warps(
     });
 
     if !expired_item_ids.is_empty() || !expired_disconnected_chars.is_empty() {
-        let expired_set: std::collections::HashSet<i64> =
-            expired_item_ids.iter().copied().collect();
         db.with_mut_snapshot(|snap| {
-            let st = snap.sp6_lifecycle.as_inner_mut();
-            for iid in &expired_item_ids {
-                snap.items.remove(iid);
-                snap.item_positions.remove(iid);
-                st.space_object_meta.remove(iid);
-                st.ship_combat_hp.remove(iid);
-            }
-            if !expired_set.is_empty() {
-                snap.items
-                    .retain(|_, child| !expired_set.contains(&child.location_id));
-            }
-            for (cid, sid, final_pos) in expired_disconnected_chars {
-                snap.item_positions.insert(sid, final_pos);
-                if let Some(d) = st.disconnected_ships.get_mut(&cid) {
-                    d.last_position = final_pos;
-                    d.removed_from_space = true;
+            {
+                let st = snap.sp6_lifecycle.as_inner_mut();
+                for iid in &expired_item_ids {
+                    snap.items.remove(iid);
+                    snap.item_positions.remove(iid);
+                    st.space_object_meta.remove(iid);
+                    st.ship_combat_hp.remove(iid);
                 }
+                for (cid, sid, final_pos) in expired_disconnected_chars {
+                    snap.item_positions.insert(sid, final_pos);
+                    if let Some(d) = st.disconnected_ships.get_mut(&cid) {
+                        d.last_position = final_pos;
+                        d.removed_from_space = true;
+                    }
+                }
+            }
+            if !expired_item_ids.is_empty() {
+                remove_direct_children_of_expired_items(snap, expired_item_ids.iter().copied());
             }
         });
     }
 
     pending_disruptors
+}
+
+/// Removes all direct child inventory items located directly inside `parent_ids`
+/// using the snapshot location index rather than scanning `snap.items`.
+fn remove_direct_children_of_expired_items(
+    snap: &mut eve_db::WorldStateSnapshot,
+    parent_ids: impl IntoIterator<Item = i64>,
+) {
+    let mut child_ids = Vec::new();
+    for parent_id in parent_ids {
+        child_ids.extend(snap.items.ids_in_location(parent_id));
+    }
+    for child_id in child_ids {
+        snap.remove_system_cleanup_item(child_id);
+    }
 }
 
 #[cfg(test)]
@@ -1939,8 +1940,17 @@ pub fn on_advance_secs_internal(
         let mut newly_anchored_ids: Vec<i64> = Vec::new();
         let mut bubbles_to_activate: Vec<(u32, i64, DVec3, f64)> = Vec::new();
         let deployable_state = crate::services::mobile_deployables::read_deployable_state_snap(snap);
+        let candidate_ids: std::collections::BTreeSet<i64> = st
+            .space_object_meta
+            .keys()
+            .chain(deployable_state.deployables.keys())
+            .copied()
+            .collect();
 
-        for item in snap.items.values() {
+        for item_id in candidate_ids {
+            let Some(item) = snap.items.get(&item_id) else {
+                continue;
+            };
             if !(30_000_000..=34_000_000).contains(&item.location_id) {
                 continue;
             }
@@ -2046,7 +2056,6 @@ pub fn on_advance_secs_internal(
             }
 
             if !expired_ids.is_empty() {
-                let mut expired_set = std::collections::HashSet::with_capacity(expired_ids.len());
                 for (iid, sys_id, is_bubble) in &expired_ids {
                     snap.items.remove(iid);
                     snap.item_positions.remove(iid);
@@ -2056,11 +2065,12 @@ pub fn on_advance_secs_internal(
                         .as_inner_mut()
                         .container_lifetimes
                         .remove(iid);
-                    expired_set.insert(*iid);
                     balls_to_remove.push((*sys_id, *iid, *is_bubble));
                 }
-                snap.items
-                    .retain(|_, child| !expired_set.contains(&child.location_id));
+                remove_direct_children_of_expired_items(
+                    snap,
+                    expired_ids.iter().map(|(iid, _, _)| *iid),
+                );
                 crate::services::mobile_deployables::write_deployable_state_snap(snap, |dst| {
                     for (iid, _, _) in &expired_ids {
                         dst.deployables.remove(iid);
@@ -2904,24 +2914,37 @@ fn reconcile_physics_overrun_sim_clock(
         .map(|(sys_id, handle)| (*sys_id, handle.tidi_factor().clamp(0.10, 1.0)))
         .collect();
 
+    let online_char_pairs: Vec<(i64, u64)> = ctx
+        .db
+        .online_sessions_snapshot()
+        .into_iter()
+        .filter_map(|(user_id, _)| {
+            ctx.db
+                .get_online_session(user_id)
+                .and_then(|os| os.character_id.map(|char_id| (char_id, user_id)))
+        })
+        .collect();
+    if online_char_pairs.is_empty() {
+        return;
+    }
     let mut online_chars_by_sys: std::collections::HashMap<SolarSystemId, Vec<i64>> =
         std::collections::HashMap::new();
-    let candidates: Vec<(SolarSystemId, i64, u64)> = ctx.db.with_snapshot(|snap| {
-        snap.characters
-            .values()
-            .filter(|c| {
-                system_tidi.contains_key(&c.solar_system_id)
+    ctx.db.with_snapshot(|snap| {
+        for (char_id, user_id) in online_char_pairs {
+            if let Some(c) = snap.characters.get(&char_id) {
+                if c.user_id == user_id
+                    && system_tidi.contains_key(&c.solar_system_id)
                     && c.station_id.is_none()
                     && c.structure_id.is_none()
-            })
-            .map(|c| (c.solar_system_id, c.character_id, c.user_id))
-            .collect()
-    });
-    for (sys_id, char_id, user_id) in candidates {
-        if ctx.is_character_online(char_id, user_id) {
-            online_chars_by_sys.entry(sys_id).or_default().push(char_id);
+                {
+                    online_chars_by_sys
+                        .entry(c.solar_system_id)
+                        .or_default()
+                        .push(c.character_id);
+                }
+            }
         }
-    }
+    });
     if online_chars_by_sys.is_empty() {
         return;
     }

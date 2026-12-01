@@ -511,46 +511,73 @@ fn handle_move_assets_to_safety(ctx: &ServerContext, session: &mut SessionState,
                 );
             if !has_dir { return Err(err("InsufficientCorpRoles", "Moving corporate assets to safety requires Director or CEO role")); }
         }
-        let ext_active = load_ext_state(snap); let all_active_ships: HashSet<i64> = snap.characters.values().map(|c| c.active_ship_id).filter(|&id| id > 0).chain(session.ship_id.into_iter().filter(|&id| id > 0)).chain(ext_active.previous_ship_by_structure.iter().filter(|(sid, _)| ext_active.active_pilot_by_structure.contains_key(sid)).map(|(_, &sh)| sh).filter(|&id| id > 0)).collect();
+        let ext_active = load_ext_state(snap);
+        let ext_active_ships: HashSet<i64> = session
+            .ship_id
+            .into_iter()
+            .filter(|&id| id > 0)
+            .chain(
+                ext_active
+                    .previous_ship_by_structure
+                    .iter()
+                    .filter(|(sid, _)| ext_active.active_pilot_by_structure.contains_key(sid))
+                    .map(|(_, &sh)| sh)
+                    .filter(|&id| id > 0),
+            )
+            .collect();
         let has_locked_descendant = |root_id: i64| -> bool {
-            let mut visited = vec![root_id];
+            let mut visited = HashSet::from([root_id]);
             let mut front = vec![root_id];
             while !front.is_empty() {
                 let mut next = Vec::new();
-                for ch in snap.items.values() {
-                    if !front.contains(&ch.location_id) || visited.contains(&ch.item_id) {
-                        continue;
+                for parent_id in front {
+                    for ch in snap.items.items_in_location(parent_id) {
+                        if !visited.insert(ch.item_id) {
+                            continue;
+                        }
+                        if ch.flag == InventoryFlag::Locked
+                            || snap.is_item_locked_in_contract_or_job(ch.item_id)
+                        {
+                            return true;
+                        }
+                        next.push(ch.item_id);
                     }
-                    if ch.flag == InventoryFlag::Locked
-                        || snap.is_item_locked_in_contract_or_job(ch.item_id)
-                    {
-                        return true;
-                    }
-                    visited.push(ch.item_id);
-                    next.push(ch.item_id);
                 }
                 front = next;
             }
             false
         };
-        let mut item_ids: Vec<i64> = snap.items.values().filter(|i| {
-            i.owner_id == owner_id && i.location_id == structure_id && !all_active_ships.contains(&i.item_id)
-                && !matches!(i.flag as u16, 11..=34 | 87 | 92..=94 | 125..=132 | 163..=172 | 180)
-                && i.flag != InventoryFlag::SpecializedFuelBay && i.flag != InventoryFlag::StructureFuel && i.flag != InventoryFlag::StructureDeedBay && i.flag != InventoryFlag::Locked
-                && !snap.is_item_locked_in_contract_or_job(i.item_id)
-                && !has_locked_descendant(i.item_id)
-        }).map(|i| i.item_id).collect();
+        let mut item_ids: Vec<i64> = snap
+            .items
+            .items_in_location(structure_id)
+            .filter(|i| {
+                i.owner_id == owner_id
+                    && !ext_active_ships.contains(&i.item_id)
+                    && snap.characters.character_by_active_ship(i.item_id).is_none()
+                    && !matches!(i.flag as u16, 11..=34 | 87 | 92..=94 | 125..=132 | 163..=172 | 180)
+                    && i.flag != InventoryFlag::SpecializedFuelBay
+                    && i.flag != InventoryFlag::StructureFuel
+                    && i.flag != InventoryFlag::StructureDeedBay
+                    && i.flag != InventoryFlag::Locked
+                    && !snap.is_item_locked_in_contract_or_job(i.item_id)
+                    && !has_locked_descendant(i.item_id)
+            })
+            .map(|i| i.item_id)
+            .collect();
         item_ids.sort_unstable();
         if item_ids.is_empty() { return Err(err("NoAssetsToMoveToSafety", format!("Owner {owner_id} has no eligible items in structure {structure_id}"))); }
         let mut all_ids_for_val = item_ids.clone();
+        let mut seen_for_val: HashSet<i64> = item_ids.iter().copied().collect();
         let mut frontier = item_ids.clone();
         while !frontier.is_empty() {
-            let children: Vec<i64> = snap
-                .items
-                .values()
-                .filter(|i| frontier.contains(&i.location_id) && !all_ids_for_val.contains(&i.item_id))
-                .map(|i| i.item_id)
-                .collect();
+            let mut children = Vec::new();
+            for parent_id in frontier {
+                for child_id in snap.items.ids_in_location(parent_id) {
+                    if seen_for_val.insert(child_id) {
+                        children.push(child_id);
+                    }
+                }
+            }
             all_ids_for_val.extend(children.iter().copied());
             frontier = children;
         }
@@ -1486,7 +1513,7 @@ pub fn structure_allows_market_orders(ctx: &ServerContext, snap: &WorldStateSnap
     if !life::is_operational(&st.state) || st.state == "HullReinforced" || !st.quantum_core_installed || st.fuel_blocks == 0 { return false; }
     let Some(profile) = life::structure_profile(ctx, st.type_id) else { return false; };
     !matches!(profile.hull_class, life::HullClass::Medium | life::HullClass::Flex)
-        && snap.items.values().any(|i| i.location_id == structure_id && i.type_id == 35_892 && (164..=171).contains(&(i.flag as u16)) && snap.module_online_states.get(&i.item_id).copied().unwrap_or(true) && i.dynamic_attributes.get(&2).copied().unwrap_or(1.0) > 0.0)
+        && snap.items.items_in_location(structure_id).any(|i| i.type_id == 35_892 && (164..=171).contains(&(i.flag as u16)) && snap.module_online_states.get(&i.item_id).copied().unwrap_or(true) && i.dynamic_attributes.get(&2).copied().unwrap_or(1.0) > 0.0)
 }
 
 pub fn evaluate_character_structure_access(ctx: &ServerContext, snap: &WorldStateSnapshot, structure_id: i64, char_id: i64) -> bool {
@@ -1773,61 +1800,30 @@ pub(crate) fn transfer_structure_corp_ownership_in_snap(
     if let Some(st_mut) = snap.structures.get_mut(&structure_id) {
         st_mut.owner_corp_id = target_corp_id;
     }
-    let mod_ids: std::collections::HashSet<i64> = snap
+    let mod_ids: Vec<i64> = snap
         .items
-        .values()
-        .filter(|it| it.location_id == structure_id && (11..=34).contains(&(it.flag as u16)))
+        .items_in_location(structure_id)
+        .filter(|it| (11..=34).contains(&(it.flag as u16)))
         .map(|it| it.item_id)
         .collect();
-    for it in snap.items.values_mut() {
-        let in_structure_bay_or_slot = it.location_id == structure_id
-            && (matches!(
-                it.flag,
-                eve_db::InventoryFlag::LoSlot0
-                    | eve_db::InventoryFlag::LoSlot1
-                    | eve_db::InventoryFlag::LoSlot2
-                    | eve_db::InventoryFlag::LoSlot3
-                    | eve_db::InventoryFlag::LoSlot4
-                    | eve_db::InventoryFlag::LoSlot5
-                    | eve_db::InventoryFlag::LoSlot6
-                    | eve_db::InventoryFlag::LoSlot7
-                    | eve_db::InventoryFlag::MedSlot0
-                    | eve_db::InventoryFlag::MedSlot1
-                    | eve_db::InventoryFlag::MedSlot2
-                    | eve_db::InventoryFlag::MedSlot3
-                    | eve_db::InventoryFlag::MedSlot4
-                    | eve_db::InventoryFlag::MedSlot5
-                    | eve_db::InventoryFlag::MedSlot6
-                    | eve_db::InventoryFlag::MedSlot7
-                    | eve_db::InventoryFlag::HiSlot0
-                    | eve_db::InventoryFlag::HiSlot1
-                    | eve_db::InventoryFlag::HiSlot2
-                    | eve_db::InventoryFlag::HiSlot3
-                    | eve_db::InventoryFlag::HiSlot4
-                    | eve_db::InventoryFlag::HiSlot5
-                    | eve_db::InventoryFlag::HiSlot6
-                    | eve_db::InventoryFlag::HiSlot7
-                    | eve_db::InventoryFlag::RigSlot0
-                    | eve_db::InventoryFlag::RigSlot1
-                    | eve_db::InventoryFlag::RigSlot2
-                    | eve_db::InventoryFlag::ServiceSlot0
-                    | eve_db::InventoryFlag::ServiceSlot1
-                    | eve_db::InventoryFlag::ServiceSlot2
-                    | eve_db::InventoryFlag::ServiceSlot3
-                    | eve_db::InventoryFlag::ServiceSlot4
-                    | eve_db::InventoryFlag::ServiceSlot5
-                    | eve_db::InventoryFlag::ServiceSlot6
-                    | eve_db::InventoryFlag::ServiceSlot7
-                    | eve_db::InventoryFlag::FighterBay
-                    | eve_db::InventoryFlag::StructureFuel
-                    | eve_db::InventoryFlag::SpecializedFuelBay
-                    | eve_db::InventoryFlag::SpecializedAmmoHold
-                    | eve_db::InventoryFlag::StructureDeedBay
-            ) || (159..=163).contains(&(it.flag as u16))
-                || it.flag == eve_db::InventoryFlag::QuantumCoreRoom);
-        if it.owner_id == caller_corp
-            && (in_structure_bay_or_slot || mod_ids.contains(&it.location_id))
-        {
+    let mut ids_to_transfer: Vec<i64> = snap
+        .items
+        .items_in_location(structure_id)
+        .filter(|it| it.owner_id == caller_corp && is_structure_bay_or_slot_flag(it.flag))
+        .map(|it| it.item_id)
+        .collect();
+    for &mod_id in &mod_ids {
+        ids_to_transfer.extend(
+            snap.items
+                .items_in_location(mod_id)
+                .filter(|it| it.owner_id == caller_corp)
+                .map(|it| it.item_id),
+        );
+    }
+    ids_to_transfer.sort_unstable();
+    ids_to_transfer.dedup();
+    for item_id in ids_to_transfer {
+        if let Some(it) = snap.get_any_item_mut(item_id) {
             it.owner_id = target_corp_id;
             it.version = it.version.saturating_add(1);
         }
@@ -1937,6 +1933,54 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("structureDirectory", "GetJumpBridgesWithMyAccess", RpcDispatchHandler::Async(dispatch_rpc)),
     rpc_entry("structureDirectory", "GetNearbyJumpBridges", RpcDispatchHandler::Async(dispatch_rpc)),
 ];
+
+/// Returns `true` if `flag` belongs to a fitted structure slot or bay transferred with structure ownership.
+fn is_structure_bay_or_slot_flag(flag: eve_db::InventoryFlag) -> bool {
+    matches!(
+        flag,
+        eve_db::InventoryFlag::LoSlot0
+            | eve_db::InventoryFlag::LoSlot1
+            | eve_db::InventoryFlag::LoSlot2
+            | eve_db::InventoryFlag::LoSlot3
+            | eve_db::InventoryFlag::LoSlot4
+            | eve_db::InventoryFlag::LoSlot5
+            | eve_db::InventoryFlag::LoSlot6
+            | eve_db::InventoryFlag::LoSlot7
+            | eve_db::InventoryFlag::MedSlot0
+            | eve_db::InventoryFlag::MedSlot1
+            | eve_db::InventoryFlag::MedSlot2
+            | eve_db::InventoryFlag::MedSlot3
+            | eve_db::InventoryFlag::MedSlot4
+            | eve_db::InventoryFlag::MedSlot5
+            | eve_db::InventoryFlag::MedSlot6
+            | eve_db::InventoryFlag::MedSlot7
+            | eve_db::InventoryFlag::HiSlot0
+            | eve_db::InventoryFlag::HiSlot1
+            | eve_db::InventoryFlag::HiSlot2
+            | eve_db::InventoryFlag::HiSlot3
+            | eve_db::InventoryFlag::HiSlot4
+            | eve_db::InventoryFlag::HiSlot5
+            | eve_db::InventoryFlag::HiSlot6
+            | eve_db::InventoryFlag::HiSlot7
+            | eve_db::InventoryFlag::RigSlot0
+            | eve_db::InventoryFlag::RigSlot1
+            | eve_db::InventoryFlag::RigSlot2
+            | eve_db::InventoryFlag::ServiceSlot0
+            | eve_db::InventoryFlag::ServiceSlot1
+            | eve_db::InventoryFlag::ServiceSlot2
+            | eve_db::InventoryFlag::ServiceSlot3
+            | eve_db::InventoryFlag::ServiceSlot4
+            | eve_db::InventoryFlag::ServiceSlot5
+            | eve_db::InventoryFlag::ServiceSlot6
+            | eve_db::InventoryFlag::ServiceSlot7
+            | eve_db::InventoryFlag::FighterBay
+            | eve_db::InventoryFlag::StructureFuel
+            | eve_db::InventoryFlag::SpecializedFuelBay
+            | eve_db::InventoryFlag::SpecializedAmmoHold
+            | eve_db::InventoryFlag::StructureDeedBay
+            | eve_db::InventoryFlag::QuantumCoreRoom
+    ) || (159..=163).contains(&(flag as u16))
+}
 
 #[cfg(test)]
 #[path = "structure_upwell_ops_tests.rs"]

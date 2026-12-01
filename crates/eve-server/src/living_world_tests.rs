@@ -639,3 +639,100 @@ async fn cold_system_materialize_lod2_and_step_npc_mining_op_stay_cold() {
     assert!(systems.get_ball_position_sync(cold_sys, mining_cid).is_some());
     assert!(systems.get_ball_position_sync(cold_sys, hauler_cid).is_some());
 }
+
+#[test]
+fn living_world_npc_hauler_cargo_helpers_use_indexed_lookups_with_zero_table_walks() {
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let director = LivingWorldDirector::new();
+    let convoy_id = 800_999_601_i64;
+    let hauler_ball_id = convoy_id + 1_000_000;
+    let dest_station_id = 60_003_760_i64;
+    let non_cargo_id = 800_999_602_i64;
+    let singleton_hangar_id = 800_999_603_i64;
+
+    db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            non_cargo_id,
+            eve_db::InventoryItemRecord {
+                item_id: non_cargo_id,
+                type_id: 2454,
+                owner_id: 1_000_125,
+                location_id: hauler_ball_id,
+                flag: eve_db::InventoryFlag::DroneBay,
+                quantity: 3,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            singleton_hangar_id,
+            eve_db::InventoryItemRecord {
+                item_id: singleton_hangar_id,
+                type_id: 1230,
+                owner_id: 1,
+                location_id: dest_station_id,
+                flag: eve_db::InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+
+    db.with_snapshot(|s| s.reset_full_table_walk_counts());
+
+    db.with_mut_snapshot(|snap| {
+        stack_or_insert_npc_ore_in_snap(
+            snap,
+            1_000_125,
+            hauler_ball_id,
+            eve_db::InventoryFlag::Cargo,
+            1230,
+            120,
+        );
+        stack_or_insert_npc_ore_in_snap(
+            snap,
+            1_000_125,
+            hauler_ball_id,
+            eve_db::InventoryFlag::Cargo,
+            1230,
+            80,
+        );
+    });
+    assert_eq!(director.hauler_cargo_units(&db, convoy_id), 200);
+
+    db.with_mut_snapshot(|snap| {
+        clear_hauler_cargo_in_snap(snap, hauler_ball_id);
+        stack_or_insert_npc_ore_in_snap(
+            snap,
+            1,
+            dest_station_id,
+            eve_db::InventoryFlag::Hangar,
+            1230,
+            150,
+        );
+        stack_or_insert_npc_ore_in_snap(
+            snap,
+            1,
+            dest_station_id,
+            eve_db::InventoryFlag::Hangar,
+            1230,
+            50,
+        );
+    });
+    assert_eq!(director.hauler_cargo_units(&db, convoy_id), 0);
+    db.with_snapshot(|snap| {
+        assert!(snap.items.contains_key(&non_cargo_id));
+        assert_eq!(snap.items[&singleton_hangar_id].quantity, 1);
+        let stacked_qty: i32 = snap
+            .items
+            .items_in_location_with_flag(dest_station_id, eve_db::InventoryFlag::Hangar)
+            .filter(|it| it.owner_id == 1 && it.type_id == 1230 && !it.singleton)
+            .map(|it| it.quantity)
+            .sum();
+        assert_eq!(stacked_qty, 200);
+        assert_eq!(snap.full_table_walk_counts(), (0, 0));
+    });
+}

@@ -1792,3 +1792,96 @@ fn require_structure_control_role_at_rejects_npc_zero_unregistered_and_non_membe
         assert_eq!(err.code, "CorpRoleDenied");
     });
 }
+
+#[test]
+fn indexed_upwell_market_safety_and_ownership_transfer_avoid_full_table_walks() {
+    let ctx = test_ctx();
+    let char_id = 75_901_i64;
+    let corp_a = 98_901_i64;
+    let corp_b = 98_902_i64;
+    let sid = 10_000_990_001_i64;
+    let active_ship_id = 75_910_i64;
+    let eligible_item_id = 75_911_i64;
+    let eligible_box_id = 75_912_i64;
+    let eligible_child_id = 75_913_i64;
+    let locked_box_id = 75_914_i64;
+    let locked_child_id = 75_915_i64;
+    let mkt_service_id = 75_916_i64;
+    let hi_mod_id = 75_917_i64;
+    let mod_charge_id = 75_918_i64;
+    let fuel_id = 75_919_i64;
+    let corp_hangar_id = 75_920_i64;
+
+    seed_upwell_fixture(&ctx, char_id, corp_a, sid);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(st) = snap.structures.get_mut(&sid) {
+            st.type_id = 35_833;
+        }
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.active_ship_id = active_ship_id;
+        }
+        let mut target_corp = CorporationRecord::new(corp_b, "Buyer Corp", "BYR", char_id);
+        target_corp.members.insert(char_id);
+        snap.corporations.insert(corp_b, target_corp);
+
+        for &(item_id, type_id, owner_id, location_id, flag) in &[
+            (active_ship_id, 587_u32, char_id, sid, InventoryFlag::Hangar),
+            (eligible_item_id, 34_u32, char_id, sid, InventoryFlag::Hangar),
+            (eligible_box_id, 23_u32, char_id, sid, InventoryFlag::Hangar),
+            (eligible_child_id, 34_u32, char_id, eligible_box_id, InventoryFlag::Cargo),
+            (locked_box_id, 23_u32, char_id, sid, InventoryFlag::Hangar),
+            (locked_child_id, 34_u32, char_id, locked_box_id, InventoryFlag::Locked),
+            (mkt_service_id, 35_892_u32, corp_a, sid, InventoryFlag::ServiceSlot0),
+            (hi_mod_id, 440_u32, corp_a, sid, InventoryFlag::HiSlot0),
+            (mod_charge_id, 178_u32, corp_a, hi_mod_id, InventoryFlag::HiSlot0),
+            (fuel_id, 4247_u32, corp_a, sid, InventoryFlag::StructureFuel),
+            (corp_hangar_id, 34_u32, corp_a, sid, InventoryFlag::Hangar),
+        ] {
+            snap.items.insert(
+                item_id,
+                InventoryItemRecord {
+                    item_id,
+                    type_id,
+                    owner_id,
+                    location_id,
+                    flag,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let mut sess = make_session(char_id, corp_a, None, 1);
+    ctx.db.with_snapshot(|s| s.reset_full_table_walk_counts());
+
+    ctx.db.with_snapshot(|snap| {
+        assert!(structure_allows_market_orders(&ctx, snap, sid));
+    });
+    handle_move_assets_to_safety(
+        &ctx,
+        &mut sess,
+        &[PyRep::Integer(30_000_142), PyRep::Integer(sid)],
+        false,
+    )
+    .expect("personal asset safety must succeed");
+    ctx.db
+        .try_with_mut_snapshot(|snap| {
+            transfer_structure_corp_ownership_in_snap(snap, sid, corp_a, corp_b, 30_000_142)
+        })
+        .expect("structure ownership transfer must succeed");
+
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&active_ship_id].location_id, sid);
+        assert_eq!(snap.items[&locked_box_id].location_id, sid);
+        assert_ne!(snap.items[&eligible_item_id].location_id, sid);
+        assert_ne!(snap.items[&eligible_box_id].location_id, sid);
+        assert_eq!(snap.items[&hi_mod_id].owner_id, corp_b);
+        assert_eq!(snap.items[&mod_charge_id].owner_id, corp_b);
+        assert_eq!(snap.items[&fuel_id].owner_id, corp_b);
+        assert_eq!(snap.items[&corp_hangar_id].owner_id, corp_a);
+        assert_eq!(snap.full_table_walk_counts(), (0, 0));
+    });
+}

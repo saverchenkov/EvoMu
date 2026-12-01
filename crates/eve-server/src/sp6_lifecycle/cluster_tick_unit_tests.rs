@@ -4683,3 +4683,98 @@ async fn disconnected_emergency_warp_cluster_tick_wakes_with_disconnected_ship_r
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sp6_indexed_ship_fit_cleanup_and_overrun_rebase_avoid_full_table_walks() {
+    let ctx = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()));
+    ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(
+        1_800_000_000,
+    )));
+    let sys_id = 30_000_142_u32;
+    let char_id = 90_000_001_i64;
+    let expired_wreck_id = 99_800_001_i64;
+    let expired_child_id = 99_800_002_i64;
+    let kept_wreck_id = 99_800_003_i64;
+    let kept_child_id = 99_800_004_i64;
+    let booster_id = 99_800_005_i64;
+    let fitted_mod_id = 99_800_006_i64;
+    let loaded_charge_id = 99_800_007_i64;
+    let now = ctx.now_unix();
+
+    let ship_id = ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.solar_system_id = sys_id;
+        ch.station_id = None;
+        ch.structure_id = None;
+        let sh_id = ch.active_ship_id;
+        if let Some(sh) = snap.items.get_mut(&sh_id) {
+            sh.location_id = i64::from(sys_id);
+            sh.flag = InventoryFlag::None;
+        }
+        for &(item_id, type_id, owner_id, location_id, flag, quantity, singleton) in &[
+            (expired_wreck_id, 26557_u32, char_id, i64::from(sys_id), InventoryFlag::None, 1, true),
+            (expired_child_id, 34_u32, char_id, expired_wreck_id, InventoryFlag::Cargo, 100, false),
+            (kept_wreck_id, 26557_u32, char_id, i64::from(sys_id), InventoryFlag::None, 1, true),
+            (kept_child_id, 34_u32, char_id, kept_wreck_id, InventoryFlag::Cargo, 50, false),
+            (booster_id, 28674_u32, char_id, char_id, InventoryFlag::Booster, 1, true),
+            (fitted_mod_id, 440_u32, char_id, sh_id, InventoryFlag::LoSlot0, 1, true),
+            (loaded_charge_id, 178_u32, char_id, sh_id, InventoryFlag::HiSlot0, 10, false),
+        ] {
+            snap.items.insert(
+                item_id,
+                InventoryItemRecord {
+                    item_id,
+                    type_id,
+                    owner_id,
+                    location_id,
+                    flag,
+                    quantity,
+                    singleton,
+                    ..Default::default()
+                },
+            );
+        }
+        sh_id
+    });
+    let _ = ctx
+        .db
+        .acquire_online_lock(char_id as u64, char_id as u64, Some(char_id), true, now);
+    let handle = ctx.systems.get_or_spawn(sys_id);
+
+    ctx.db.with_snapshot(|s| s.reset_full_table_walk_counts());
+
+    ctx.db.with_snapshot(|snap| {
+        let (_cs, _mass, _max_vel, _inertia, _warp) = build_bonused_ship_state_from_snap(
+            snap,
+            snap.sp6_lifecycle.as_inner(),
+            &ctx.sde,
+            now,
+            Some(char_id),
+            ship_id,
+            587,
+            1_000_000.0,
+            400.0,
+            3.0,
+            5.0,
+        );
+        assert_eq!(
+            snap.characters
+                .character_by_active_ship(ship_id)
+                .map(|c| c.character_id),
+            Some(char_id)
+        );
+    });
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.remove_system_cleanup_item(expired_wreck_id);
+        remove_direct_children_of_expired_items(snap, [expired_wreck_id]);
+        assert!(!snap.items.contains_key(&expired_child_id));
+        assert!(snap.items.contains_key(&kept_child_id));
+    });
+    reconcile_physics_overrun_sim_clock(&ctx, &[(sys_id, handle)], 5);
+
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.full_table_walk_counts()),
+        (0, 0),
+        "converted cluster_tick paths must perform zero full-table walks"
+    );
+}
+
