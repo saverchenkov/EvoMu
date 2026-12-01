@@ -17,6 +17,8 @@ use serde::ser::{Serialize, Serializer};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::ops::{Index, RangeBounds};
+#[cfg(any(test, feature = "testkit"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 trait SecondaryIndexState<V>: Default + Clone {
@@ -207,6 +209,8 @@ macro_rules! define_indexed_table {
             rows: CowMap<i64, $record>,
             indexes: OnceLock<$indexes>,
             pending: Option<(i64, <$indexes as SecondaryIndexState<$record>>::Key)>,
+            #[cfg(any(test, feature = "testkit"))]
+            walk_count: Arc<AtomicU64>,
         }
 
         impl $table {
@@ -217,6 +221,8 @@ macro_rules! define_indexed_table {
                     rows: CowMap::new(),
                     indexes: OnceLock::from($indexes::default()),
                     pending: None,
+                    #[cfg(any(test, feature = "testkit"))]
+                    walk_count: Arc::new(AtomicU64::new(0)),
                 }
             }
 
@@ -224,6 +230,35 @@ macro_rules! define_indexed_table {
             #[inline]
             pub fn with_capacity(_capacity: usize) -> Self {
                 Self::new()
+            }
+
+            /// Returns the cumulative number of full-table walks recorded on this table instance
+            /// and any `Clone` descendants sharing its counter (`#1543`).
+            #[cfg(any(test, feature = "testkit"))]
+            #[inline]
+            pub fn full_table_walk_count(&self) -> u64 {
+                self.walk_count.load(Ordering::Relaxed)
+            }
+
+            /// Resets the shared per-instance full-table-walk counter to `0` (`#1543`).
+            #[cfg(any(test, feature = "testkit"))]
+            #[inline]
+            pub fn reset_full_table_walk_count(&self) {
+                self.walk_count.store(0, Ordering::Relaxed);
+            }
+
+            /// Detaches this table instance onto a fresh zeroed `Arc<AtomicU64>` walk counter so
+            /// subsequent operations and clones accumulate walks independently (`#1543`).
+            #[cfg(any(test, feature = "testkit"))]
+            #[inline]
+            pub fn detach_full_table_walk_counter(&mut self) {
+                self.walk_count = Arc::new(AtomicU64::new(0));
+            }
+
+            #[cfg(any(test, feature = "testkit"))]
+            #[inline]
+            fn record_full_table_walk(&self) {
+                self.walk_count.fetch_add(1, Ordering::Relaxed);
             }
 
             #[inline]
@@ -352,18 +387,24 @@ macro_rules! define_indexed_table {
             /// Returns an iterator over `(&i64, &Record)` pairs in ascending key order.
             #[inline]
             pub fn iter(&self) -> Iter<'_, i64, $record> {
+                #[cfg(any(test, feature = "testkit"))]
+                self.record_full_table_walk();
                 self.rows.iter()
             }
 
             /// Returns an iterator over `&i64` keys in ascending key order.
             #[inline]
             pub fn keys(&self) -> Keys<'_, i64, $record> {
+                #[cfg(any(test, feature = "testkit"))]
+                self.record_full_table_walk();
                 self.rows.keys()
             }
 
             /// Returns an iterator over `&Record` values in ascending key order.
             #[inline]
             pub fn values(&self) -> Values<'_, i64, $record> {
+                #[cfg(any(test, feature = "testkit"))]
+                self.record_full_table_walk();
                 self.rows.values()
             }
 
@@ -486,6 +527,8 @@ macro_rules! define_indexed_table {
             /// `cow_full_touch_total` (`#[track_caller]`).
             #[track_caller]
             pub fn iter_mut(&mut self) -> IterMut<'_, i64, $record> {
+                #[cfg(any(test, feature = "testkit"))]
+                self.record_full_table_walk();
                 self.settle();
                 self.pending = None;
                 self.indexes.take();
@@ -498,6 +541,8 @@ macro_rules! define_indexed_table {
             /// `cow_full_touch_total` (`#[track_caller]`).
             #[track_caller]
             pub fn values_mut(&mut self) -> ValuesMut<'_, i64, $record> {
+                #[cfg(any(test, feature = "testkit"))]
+                self.record_full_table_walk();
                 self.settle();
                 self.pending = None;
                 self.indexes.take();
@@ -510,6 +555,8 @@ macro_rules! define_indexed_table {
             where
                 F: FnMut(&i64, &mut $record) -> bool,
             {
+                #[cfg(any(test, feature = "testkit"))]
+                self.record_full_table_walk();
                 self.settle();
                 // Take indexes out before iterating so any panic inside `f` leaves `self.indexes`
                 // and `self.pending` empty for clean lazy rebuild instead of partial corruption.
@@ -553,6 +600,8 @@ macro_rules! define_indexed_table {
                     rows: self.rows.clone(),
                     indexes: OnceLock::from(indexes),
                     pending: self.pending,
+                    #[cfg(any(test, feature = "testkit"))]
+                    walk_count: Arc::clone(&self.walk_count),
                 }
             }
         }
@@ -566,7 +615,7 @@ macro_rules! define_indexed_table {
 
         impl fmt::Debug for $table {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.debug_map().entries(self.iter()).finish()
+                f.debug_map().entries(self.rows.iter()).finish()
             }
         }
 
@@ -608,6 +657,8 @@ macro_rules! define_indexed_table {
                     rows,
                     indexes: OnceLock::from(indexes),
                     pending: None,
+                    #[cfg(any(test, feature = "testkit"))]
+                    walk_count: Arc::new(AtomicU64::new(0)),
                 }
             }
         }
@@ -627,6 +678,8 @@ macro_rules! define_indexed_table {
 
             #[inline]
             fn into_iter(self) -> Self::IntoIter {
+                #[cfg(any(test, feature = "testkit"))]
+                self.record_full_table_walk();
                 self.rows.into_iter()
             }
         }
@@ -671,6 +724,8 @@ macro_rules! define_indexed_table {
                     rows,
                     indexes: OnceLock::from(indexes),
                     pending: None,
+                    #[cfg(any(test, feature = "testkit"))]
+                    walk_count: Arc::new(AtomicU64::new(0)),
                 }
             }
         }
