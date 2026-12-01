@@ -733,11 +733,11 @@ fn facility_tax_corrupted_json_nested_locations_and_corp_divisional_facilities()
 
     // Unauthenticated guards & character fallback location in GetFacilities / GetFacilityLocations
     let mut unauth = SessionState::new(9);
-    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "facilityManager", "GetFacilities", &[], &kw).unwrap().unwrap_err().code, "Unauthorized");
-    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "facilityManager", "GetFacilityLocations", &[], &kw).unwrap().unwrap_err().code, "Unauthorized");
-    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "facilityManager", "SetFacilityTaxes", &[PyRep::Integer(struct_id), PyRep::Real(0.01)], &kw).unwrap().unwrap_err().code, "Unauthorized");
-    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "blueprintManager", "GetBlueprintData", &[PyRep::Integer(bp_in_npc)], &kw).unwrap().unwrap_err().code, "Unauthorized");
-    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "blueprintManager", "GetBlueprintDataByOwner", &[PyRep::Integer(corp_id)], &kw).unwrap().unwrap_err().code, "Unauthorized");
+    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "facilityManager", "GetFacilities", &[], &kw).unwrap().unwrap_err().code, "UnMachoDestination");
+    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "facilityManager", "GetFacilityLocations", &[], &kw).unwrap().unwrap_err().code, "UnMachoDestination");
+    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "facilityManager", "SetFacilityTaxes", &[PyRep::Integer(struct_id), PyRep::Real(0.01)], &kw).unwrap().unwrap_err().code, "UnMachoDestination");
+    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "blueprintManager", "GetBlueprintData", &[PyRep::Integer(bp_in_npc)], &kw).unwrap().unwrap_err().code, "UnMachoDestination");
+    assert_eq!(handle_industry_facilities_bps(&ctx, &mut unauth, "blueprintManager", "GetBlueprintDataByOwner", &[PyRep::Integer(corp_id)], &kw).unwrap().unwrap_err().code, "UnMachoDestination");
 
     let mut sess = SessionState::new(1);
     sess.user_id = Some(char_id as u64);

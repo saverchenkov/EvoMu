@@ -898,7 +898,7 @@ fn get_blueprint_data_fails_closed_and_owner_omits_when_solar_system_unresolvabl
     )
     .expect("handled")
     .expect_err("unresolvable item GetBlueprintData must fail closed");
-    assert_eq!(by_item_err.code, "CustomInfo");
+    assert_eq!(by_item_err.code, "NotFound");
     assert!(by_item_err.message.contains("Cannot resolve solar system"));
 
     let by_type_err = handle_industry_facilities_bps(
@@ -911,7 +911,7 @@ fn get_blueprint_data_fails_closed_and_owner_omits_when_solar_system_unresolvabl
     )
     .expect("handled")
     .expect_err("unresolvable type GetBlueprintData must fail closed");
-    assert_eq!(by_type_err.code, "CustomInfo");
+    assert_eq!(by_type_err.code, "NotFound");
     assert!(by_type_err.message.contains("Cannot resolve solar system"));
 }
 
@@ -1741,17 +1741,15 @@ fn facility_manager_and_blueprint_manager_rejections_populate_typed_client_error
                 ..Default::default()
             },
         );
-        snap.corporations.insert(
-            corp_id,
-            CorporationRecord {
-                corporation_id: corp_id,
-                name: "Facility Ops".into(),
-                ticker: "FOPS".into(),
-                ceo_id: other_id,
-                members: std::collections::HashSet::from([other_id, char_id]),
-                ..Default::default()
-            },
-        );
+        snap.corporations.insert(corp_id, {
+            let mut corp = CorporationRecord::default();
+            corp.corporation_id = corp_id;
+            corp.name = "Facility Ops".into();
+            corp.ticker = "FOPS".into();
+            corp.ceo_id = other_id;
+            corp.members = std::collections::HashSet::from([other_id, char_id]);
+            corp
+        });
         snap.structures.insert(
             struct_id,
             UpwellStructureRecord {

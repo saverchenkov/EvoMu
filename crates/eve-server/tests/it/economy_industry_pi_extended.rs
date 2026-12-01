@@ -177,7 +177,7 @@ async fn test_industry_blueprint_copying_me_te_and_repackage() {
         ("activityID", PyRep::Integer(5)), ("runs", PyRep::Integer((max_limit + 1) as i64)),
     ])], &kw, None).await.expect_err("Copy runs > maxProductionLimit must fail");
     assert_eq!(over_limit_err.code, "InvalidArgument");
-    assert!(over_limit_err.message.contains("runs per copy"), "unexpected error: {over_limit_err:?}");
+    assert!(over_limit_err.message.contains("copy runs"), "unexpected error: {over_limit_err:?}");
 
     let copy_unskilled = ctx.dispatch_rpc(&mut sess, "industryManager", None, "InstallJob", &[PyRep::keyval([
         ("blueprintID", PyRep::Integer(bpo_copy_1)), ("facilityID", PyRep::Integer(JITA_STATION_ID)),

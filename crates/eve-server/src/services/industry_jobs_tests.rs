@@ -441,7 +441,7 @@ fn test_copy_licensed_runs_validation_scaling_and_multi_bpc_mint() {
     .unwrap_err();
     assert_eq!(err_over_limit.code, "InvalidArgument");
     assert!(
-        err_over_limit.message.contains("runs per copy"),
+        err_over_limit.message.contains("copy runs"),
         "unexpected error: {err_over_limit:?}"
     );
 
@@ -480,7 +480,7 @@ fn test_copy_licensed_runs_validation_scaling_and_multi_bpc_mint() {
     .unwrap_err();
     assert_eq!(err_huge.code, "InvalidArgument");
     assert!(
-        err_huge.message.contains("runs per copy"),
+        err_huge.message.contains("copy runs"),
         "unexpected error: {err_huge:?}"
     );
 

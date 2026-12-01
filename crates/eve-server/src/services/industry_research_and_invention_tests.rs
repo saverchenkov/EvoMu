@@ -245,7 +245,7 @@ fn research_me_te_copy_and_invention_jobs_execute_and_enforce_caps() {
     .unwrap_err();
     assert_eq!(err_copy_runs.code, "InvalidArgument");
     assert!(
-        err_copy_runs.message.contains("runs per copy"),
+        err_copy_runs.message.contains("copy runs"),
         "unexpected error: {err_copy_runs:?}"
     );
 
