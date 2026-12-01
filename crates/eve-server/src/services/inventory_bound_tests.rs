@@ -5767,3 +5767,194 @@ async fn issue_1631_oid_release_and_authenticated_disconnect_prune_stubs() {
         None
     );
 }
+
+#[tokio::test]
+async fn issue_1631_upwell_docked_stub_survives_fleet_and_corp_changes() {
+    let ctx = test_ctx();
+    let char_id = 95_631_501_i64;
+    let other_char_id = 95_631_502_i64;
+    let corp_id = 98_631_501_i64;
+    let new_corp_id = 98_631_502_i64;
+    let sys_id = 30_000_142_u32;
+    let struct_id = 1_030_631_000_501_i64;
+    let ship_id = 1_000_631_501_i64;
+    let fleet_id = 777_631_501_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.structures.insert(
+            struct_id,
+            UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35_832, // Astrahus
+                owner_corp_id: corp_id,
+                solar_system_id: sys_id,
+                name: "Upwell Stub Citadel".into(),
+                ..Default::default()
+            },
+        );
+        let base_ch = eve_db::CharacterRecord {
+            character_id: char_id,
+            user_id: 1,
+            name: "Upwell Stub Pilot".into(),
+            corporation_id: corp_id,
+            solar_system_id: sys_id,
+            station_id: None,
+            structure_id: Some(struct_id),
+            active_ship_id: ship_id,
+            fleet_id: Some(fleet_id),
+            ..Default::default()
+        };
+        snap.characters.insert(char_id, base_ch.clone());
+        snap.characters.insert(
+            other_char_id,
+            eve_db::CharacterRecord {
+                character_id: other_char_id,
+                user_id: other_char_id as u64,
+                name: "Fleet Boss".into(),
+                active_ship_id: 0,
+                ..base_ch
+            },
+        );
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: struct_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.fleets.insert(
+            fleet_id,
+            eve_db::FleetRecord {
+                fleet_id,
+                boss_id: other_char_id,
+                members: vec![other_char_id, char_id],
+                ..Default::default()
+            },
+        );
+    });
+
+    let mut struct_sess = SessionState {
+        session_id: 16_350,
+        user_id: Some(1),
+        character_id: Some(char_id),
+        corporation_id: Some(corp_id),
+        solar_system_id: Some(sys_id),
+        station_id: None,
+        structure_id: Some(struct_id),
+        ship_id: Some(ship_id),
+        fleet_id: Some(fleet_id),
+        ..Default::default()
+    };
+    ctx.db
+        .acquire_online_lock(1, struct_sess.session_id, Some(char_id), true, ctx.now_unix())
+        .expect("acquire online lock for Upwell-docked session");
+
+    let struct_bind_rep = rpc_invbroker_1631(
+        &ctx,
+        &mut struct_sess,
+        None,
+        "MachoBindObject",
+        &[PyRep::Integer(struct_id), PyRep::None],
+    )
+    .await
+    .expect("bind structure invbroker");
+    let struct_bid = extract_macho_bound_id(&struct_bind_rep);
+    let stub_rep = rpc_invbroker_1631(
+        &ctx,
+        &mut struct_sess,
+        Some(struct_bid),
+        "GetInventoryFromId",
+        &[PyRep::String("0_35832_5_None".into()), PyRep::Integer(0)],
+    )
+    .await
+    .expect("create simulated Astrahus stub while docked in structure");
+    let stub_bid = extract_macho_bound_id(&stub_rep);
+    let stub_id = ctx.verify_bound_object(&struct_sess, stub_bid).unwrap().object_id;
+    let corp_bid = ctx
+        .bind_object(&struct_sess, "corpRegistry", corp_id)
+        .expect("bind corpRegistry");
+    let fleet_bid = ctx
+        .bind_object(&struct_sess, "fleetObjectHandler", fleet_id)
+        .expect("bind fleetObjectHandler");
+
+    // 1. Direct `"fleet_change"` (even with `active_dock_id = None`) preserves simulated stub and registry.
+    ctx.invalidate_bound_objects_for_session_transition(char_id, sys_id, None, "fleet_change");
+    assert!(ctx.verify_bound_object(&struct_sess, stub_bid).is_ok());
+    assert!(ctx.verify_bound_object(&struct_sess, struct_bid).is_ok());
+    assert_eq!(
+        resolve_simulated_ship_stub_type_id_for_session_location(
+            &ctx,
+            struct_sess.session_id,
+            char_id,
+            stub_id,
+            true,
+            struct_id,
+        ),
+        Some(35_832)
+    );
+    let self_item = rpc_invbroker_1631(&ctx, &mut struct_sess, Some(stub_bid), "GetSelfInvItem", &[])
+        .await
+        .expect("GetSelfInvItem succeeds after fleet_change");
+    assert_eq!(self_item.dbrow_get("typeID"), Some(&PyRep::Integer(35_832)));
+
+    // 2. `"corp_change"` invalidates old `corpRegistry`, while keeping the simulated stub and registry intact.
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = new_corp_id;
+        }
+    });
+    struct_sess.corporation_id = Some(new_corp_id);
+    ctx.invalidate_bound_objects_for_session_transition(char_id, sys_id, None, "corp_change");
+    assert!(!ctx.bound_objects.read().unwrap().contains_key(&corp_bid));
+    assert!(ctx.verify_bound_object(&struct_sess, stub_bid).is_ok());
+    assert_eq!(
+        resolve_simulated_ship_stub_type_id_for_session_location(
+            &ctx,
+            struct_sess.session_id,
+            char_id,
+            stub_id,
+            true,
+            struct_id,
+        ),
+        Some(35_832)
+    );
+    let self_after_corp =
+        rpc_invbroker_1631(&ctx, &mut struct_sess, Some(stub_bid), "GetSelfInvItem", &[])
+            .await
+            .expect("GetSelfInvItem succeeds after corp_change");
+    assert_eq!(self_after_corp.dbrow_get("typeID"), Some(&PyRep::Integer(35_832)));
+
+    // 3. `remove_character_from_fleet` -> `emit_fleet_member_removed` passes `station_id.or(structure_id)`
+    //    and invalidates `fleetObjectHandler` without disturbing the Upwell-docked simulated stub or `invbroker`.
+    let (disbanded, _) =
+        crate::services::fleet_social::fleet_social_notify::remove_character_from_fleet(
+            &ctx, fleet_id, char_id,
+        );
+    assert!(!disbanded);
+    struct_sess.fleet_id = None;
+    assert!(!ctx.bound_objects.read().unwrap().contains_key(&fleet_bid));
+    assert!(ctx.verify_bound_object(&struct_sess, struct_bid).is_ok());
+    assert!(ctx.verify_bound_object(&struct_sess, stub_bid).is_ok());
+    assert_eq!(
+        resolve_simulated_ship_stub_type_id_for_session_location(
+            &ctx,
+            struct_sess.session_id,
+            char_id,
+            stub_id,
+            true,
+            struct_id,
+        ),
+        Some(35_832)
+    );
+    let self_after_leave =
+        rpc_invbroker_1631(&ctx, &mut struct_sess, Some(stub_bid), "GetSelfInvItem", &[])
+            .await
+            .expect("GetSelfInvItem succeeds after Upwell-docked fleet removal");
+    assert_eq!(self_after_leave.dbrow_get("typeID"), Some(&PyRep::Integer(35_832)));
+}
