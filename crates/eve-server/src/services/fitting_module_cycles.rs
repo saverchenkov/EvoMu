@@ -265,7 +265,7 @@ async fn try_start_or_resolve_cycle<'a>(
     } else {
         fit.modules.values().find(|m| ctx.sde.types.get(&m.type_id).is_some_and(|t| t.group_id == 481)).map(|m| m.item_id)
             .or_else(|| ctx.db.with_snapshot(|s| {
-                s.items.values().find(|i| i.location_id == ship_id && (11..=34).contains(&(i.flag as u16)) && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.group_id == 481)).map(|i| i.item_id)
+                s.items.items_in_location(ship_id).find(|i| (11..=34).contains(&(i.flag as u16)) && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.group_id == 481)).map(|i| i.item_id)
             })).unwrap_or(0)
     };
     let Some(mut m) = fit.modules.get(&module_id).cloned().or_else(|| resolve_snapshot_fitted_module(ctx, ship_id, module_id)) else {
@@ -359,7 +359,7 @@ async fn check_cycle_safety_and_weapon_routing(
             || ctx.db.with_snapshot(|s| {
                 s.structures.contains_key(&tid) || s.sov_runtime.mercenary_dens.contains_key(&tid) || s.sov_runtime.mto_site_balls.contains_key(&tid)
                     || (s.system_states.get(&sys_id).is_some_and(|st| st.sov_alliance_id.is_some())
-                        && !s.characters.contains_key(&tid) && !s.characters.values().any(|c| c.active_ship_id == tid))
+                        && !s.characters.contains_key(&tid) && s.characters.character_by_active_ship(tid).is_none())
             })
     }) && is_weapon)
         || (matches!(mod_type.group_id, 72 | 862) && ctx.db.with_snapshot(|s| s.structures.values().any(|st| st.solar_system_id == sys_id && st.state != "Destroyed")));
@@ -368,7 +368,7 @@ async fn check_cycle_safety_and_weapon_routing(
             s.fw_system_occupations.contains_key(&sys_id) && {
                 let kf = s.characters.get(&char_id).and_then(|c| c.war_faction_id);
                 let vf = s.characters.get(&tid).map(|c| c.character_id)
-                    .or_else(|| s.characters.values().find(|c| c.active_ship_id == tid).map(|c| c.character_id))
+                    .or_else(|| s.characters.character_by_active_ship(tid).map(|c| c.character_id))
                     .or_else(|| s.items.get(&tid).and_then(|i| s.characters.get(&i.owner_id).map(|c| c.character_id)))
                     .and_then(|vc| s.characters.get(&vc).and_then(|c| c.war_faction_id));
                 matches!((kf, vf), (Some(k), Some(v)) if k != v)
@@ -762,9 +762,9 @@ pub(crate) async fn activate_survey_probe_launcher(
             let mut touched_pre: HashMap<i64, Option<eve_db::InventoryItemRecord>> = HashMap::new();
             let mut in_slot_id = snap
                 .items
-                .values()
+                .items_in_location_with_flag(ship_id, InventoryFlag::from_u16(flag_id))
                 .filter(|i| {
-                    i.location_id == ship_id && (i.flag as u16) == flag_id && i.item_id != module_id && i.quantity > 0
+                    (i.flag as u16) == flag_id && i.item_id != module_id && i.quantity > 0
                         && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.group_id == 492)
                         && crate::services::fitting_cycles_overheat::is_valid_loaded_assembled_charge(snap, Some(char_id), Some(ship_id), i)
                 })
@@ -783,9 +783,10 @@ pub(crate) async fn activate_survey_probe_launcher(
                 };
                 let (src_id, p_tid, avail) = snap
                     .items
-                    .values()
+                    .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
+                    .chain(snap.items.items_in_location_with_flag(ship_id, InventoryFlag::SpecializedAmmoHold))
                     .filter(|i| {
-                        i.location_id == ship_id && matches!(i.flag, InventoryFlag::Cargo | InventoryFlag::SpecializedAmmoHold) && i.quantity > 0
+                        i.quantity > 0
                             && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.group_id == 492)
                             && snap.validate_item_for_consumption(i, &reload_opts).is_ok()
                     })
@@ -1712,10 +1713,9 @@ fn prepare_cycle_params_sync(
     if mod_type.group_id == 76 {
         let Some((cid, charge_tid)) = ctx.db.with_snapshot(|snap| {
             snap.items
-                .values()
+                .items_in_location_with_flag(ship_id, InventoryFlag::from_u16(m.flag_id))
                 .filter(|i| {
-                    i.location_id == ship_id
-                        && (i.flag as u16) == m.flag_id
+                    (i.flag as u16) == m.flag_id
                         && i.item_id != module_id
                         && i.quantity > 0
                         && crate::services::fitting_cycles_overheat::is_valid_loaded_assembled_charge(
@@ -1777,22 +1777,12 @@ fn prepare_cycle_params_sync(
     let (mut active_burst_charge_tid, mut crystal_volatility_chance, mut crystal_volatility_damage) = (m.charge_type_id, 0.0, -1.0);
     if !linked_turrets.is_empty() && mod_type.group_id != 899 {
         let first_charge_tid = ctx.db.with_snapshot(|snap| {
-            linked_turrets.iter().find_map(|&tid| {
-                let tf = snap.items.get(&tid).map(|i| i.flag)?;
-                snap.items
-                    .values()
-                    .filter(|i| {
-                        is_slot_loaded_charge_item(ctx, mod_type, i, ship_id, tf as u16, tid)
-                            && crate::services::fitting_cycles_overheat::is_valid_loaded_assembled_charge(
-                                snap,
-                                Some(char_id),
-                                Some(ship_id),
-                                i,
-                            )
-                    })
-                    .min_by_key(|i| i.item_id)
-                    .map(|i| i.type_id)
-            })
+            linked_turrets
+                .iter()
+                .find_map(|&tid| {
+                    find_valid_slot_loaded_charge(ctx, snap, mod_type, ship_id, char_id, tid)
+                        .map(|i| i.type_id)
+                })
         });
         let is_non_volatile_crystal = first_charge_tid.and_then(|ctid| ctx.sde.types.get(&ctid))
             .is_some_and(|t| matches!(t.group_id, 86 | 374 | 375 | 482 | 663) && t.default_attributes.get(&784).copied().unwrap_or(0.0) <= 0.0);
@@ -1809,20 +1799,9 @@ fn prepare_cycle_params_sync(
         if !is_non_volatile_crystal && prep.deferred_post_cycle.weapon_autoload.is_none() && (first_charge_tid.is_some() || active_burst_charge_tid.is_some()) {
             ctx.db.with_snapshot(|snap| {
                 for &tid in &linked_turrets {
-                    if let Some(tf) = snap.items.get(&tid).map(|i| i.flag) {
-                        if let Some(ci) = snap
-                            .items
-                            .values()
-                            .filter(|i| {
-                                is_slot_loaded_charge_item(ctx, mod_type, i, ship_id, tf as u16, tid)
-                                    && crate::services::fitting_cycles_overheat::is_valid_loaded_assembled_charge(
-                                        snap,
-                                        Some(char_id),
-                                        Some(ship_id),
-                                        i,
-                                    )
-                            })
-                            .min_by_key(|i| i.item_id)
+                    if snap.items.contains_key(&tid) {
+                        if let Some(ci) =
+                            find_valid_slot_loaded_charge(ctx, snap, mod_type, ship_id, char_id, tid)
                         {
                             active_burst_charge_tid = Some(ci.type_id);
                             let ch_state_opt = fit.charge_state(tid, &ctx.sde).filter(|cs| cs.type_id == ci.type_id);
@@ -1852,7 +1831,7 @@ fn prepare_cycle_params_sync(
         if !linked_turrets.is_empty() && mod_type.group_id != 899 {
             for &tid in &linked_turrets {
                 if let Some(tf) = snap.items.get(&tid).map(|i| i.flag) {
-                    for i in snap.items.values().filter(|i| is_slot_loaded_charge_item(ctx, mod_type, i, ship_id, tf as u16, tid)) { check_cid(i.type_id)?; }
+                    for i in snap.items.items_in_location_with_flag(ship_id, tf).filter(|i| is_slot_loaded_charge_item(ctx, mod_type, i, ship_id, tf as u16, tid)) { check_cid(i.type_id)?; }
                 }
                 if let Some(&ctid) = snap.module_active_charges.get(&tid) { check_cid(ctid)?; }
             }
@@ -1864,7 +1843,7 @@ fn prepare_cycle_params_sync(
     let (cap_drain_target, cap_transfer_target, neut_optimal, neut_falloff) =
         if let Some(tid) = target_id_opt.filter(|_| raw_cap_drain > 0.0 || raw_cap_transfer > 0.0) {
             let ewar_resist = ctx.db.with_snapshot(|snap| {
-                snap.characters.values().find(|c| c.active_ship_id == tid).map(|c| c.character_id)
+                snap.characters.character_by_active_ship(tid).map(|c| c.character_id)
                     .or_else(|| snap.items.get(&tid).map(|i| i.owner_id).filter(|oid| snap.characters.contains_key(oid)))
             }).and_then(|cid| ctx.fit(cid, tid).ok()).map(|tf| tf.ship.get_attribute(2045, &ctx.sde).clamp(0.0, 1.0)).unwrap_or(1.0);
             (raw_cap_drain * ewar_resist, raw_cap_transfer * ewar_resist, mod_state.get_attribute(attr_ids::MAX_RANGE, &ctx.sde), eve_dogma::get_module_falloff(mod_state, &ctx.sde))
@@ -2211,10 +2190,12 @@ fn activate_post_cycle_snapshot_and_fit_sync(
     }
     let mut slot_still_has_charge = true;
     ctx.db.with_mut_snapshot(|snap| {
-        if snap.items.contains_key(&module_id) {
+        if let Some(tf) = snap.items.get(&module_id).map(|i| i.flag) {
             snap.module_active_states.insert(module_id);
-            let tf = snap.items.get(&module_id).map(|i| i.flag as u16).unwrap_or(m.flag_id);
-            let has_item = snap.items.values().any(|i| is_slot_loaded_charge_item(ctx, mod_type, i, ship_id, tf, module_id));
+            let has_item = snap
+                .items
+                .items_in_location_with_flag(ship_id, tf)
+                .any(|i| is_slot_loaded_charge_item(ctx, mod_type, i, ship_id, tf as u16, module_id));
             if !has_item && params.crystal_volatility_chance < 0.0 {
                 slot_still_has_charge = false;
                 snap.module_active_charges.remove(&module_id);
@@ -2474,23 +2455,49 @@ fn activation_requires_explicit_target(
                         .get(&cid)
                         .is_some_and(|ct| matches!(ct.group_id, 394..=396))
                 })
-                || snap.items.values().any(|i| {
-                    i.location_id == ship_id
-                        && (i.flag as u16) == m.flag_id
-                        && i.item_id != m.item_id
-                        && i.quantity > 0
-                        && ctx
-                            .sde
-                            .types
-                            .get(&i.type_id)
-                            .is_some_and(|ct| matches!(ct.group_id, 394..=396))
-                })
+                || snap
+                    .items
+                    .items_in_location_with_flag(ship_id, InventoryFlag::from_u16(m.flag_id))
+                    .any(|i| {
+                        (i.flag as u16) == m.flag_id
+                            && i.item_id != m.item_id
+                            && i.quantity > 0
+                            && ctx
+                                .sde
+                                .types
+                                .get(&i.type_id)
+                                .is_some_and(|ct| matches!(ct.group_id, 394..=396))
+                    })
         });
         if fof_loaded {
             return false;
         }
     }
     true
+}
+
+/// Finds the lowest-`item_id` valid loaded assembled charge in `turret_id`'s slot on `ship_id`.
+fn find_valid_slot_loaded_charge<'a>(
+    ctx: &ServerContext,
+    snap: &'a eve_db::WorldStateSnapshot,
+    mod_type: &eve_sde::InvType,
+    ship_id: i64,
+    char_id: i64,
+    turret_id: i64,
+) -> Option<&'a eve_db::InventoryItemRecord> {
+    let tf = snap.items.get(&turret_id).map(|i| i.flag)?;
+    snap.items
+        .items_in_location_with_flag(ship_id, tf)
+        .filter(|i| {
+            is_slot_loaded_charge_item(ctx, mod_type, i, ship_id, tf as u16, turret_id)
+                && crate::services::fitting_cycles_overheat::is_valid_loaded_assembled_charge(
+                    snap,
+                    Some(char_id),
+                    Some(ship_id),
+                    i,
+                )
+        })
+        .min_by_key(|i| i.item_id)
 }
 
 #[cfg(test)]

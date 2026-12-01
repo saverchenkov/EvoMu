@@ -179,7 +179,6 @@ fn deduct_superweapon_fuel_with_diffs(
     fuel_qty: i32,
     kind: &str,
 ) -> Result<SuperweaponFuelReserve, BridgeRpcError> {
-    let db_key = db_key_of(ctx);
     if fuel_qty <= 0 {
         return Ok((
             0,
@@ -187,7 +186,7 @@ fn deduct_superweapon_fuel_with_diffs(
             Vec::new(),
             Vec::new(),
             ctx.active_fuel_reserves
-                .begin_reserve(db_key, std::iter::empty()),
+                .begin_reserve(std::iter::empty()),
         ));
     }
     ctx.db
@@ -246,7 +245,7 @@ fn deduct_superweapon_fuel_with_diffs(
             }
             let guard = ctx
                 .active_fuel_reserves
-                .begin_reserve(db_key, reserved_stacks.iter().map(|(pre, _)| pre.item_id));
+                .begin_reserve(reserved_stacks.iter().map(|(pre, _)| pre.item_id));
             Ok((
                 fuel_qty,
                 consumed_by_flag,

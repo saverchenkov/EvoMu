@@ -74,6 +74,9 @@ pub(crate) fn is_valid_loaded_assembled_charge(
     let expected_owner = actor_char_id.unwrap_or(item.owner_id);
     let opts = eve_db::ConsumeExactOptions {
         reject_fitted: false,
+        // Check container emptiness via indexed `items_in_location` below instead of
+        // `eve-db::is_container_non_empty`'s full `.items` scan.
+        reject_non_empty_container: false,
         active_ship_id,
         ..eve_db::ConsumeExactOptions::for_owner_exact(
             actor_char_id,
@@ -82,6 +85,10 @@ pub(crate) fn is_valid_loaded_assembled_charge(
         )
     };
     snap.validate_item_for_consumption(item, &opts).is_ok()
+        && !snap
+            .items
+            .items_in_location(item.item_id)
+            .any(|other| other.item_id != item.item_id && other.quantity > 0)
 }
 
 pub struct AncillaryRepairPrep {

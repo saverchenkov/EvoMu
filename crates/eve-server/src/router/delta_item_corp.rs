@@ -327,7 +327,6 @@ pub(crate) fn build_switched_item_commit_notifications(
     now_unix: u64,
     now_ft: i64,
     active_fuel_reserves: &crate::services::tactical_modules::ActiveFuelReserveTracker,
-    db_key: usize,
     mut seq_alloc: impl FnMut() -> u64,
 ) -> SwitchedCommitNotifications {
     let SwitchedCommitBatch {
@@ -423,7 +422,7 @@ pub(crate) fn build_switched_item_commit_notifications(
         } else {
             None
         };
-        active_fuel_reserves.observe_pre_emit_event(db_key, "OnItemChange", &spec.args);
+        active_fuel_reserves.observe_pre_emit_event("OnItemChange", &spec.args);
         #[cfg(any(test, feature = "testkit"))]
         crate::router::notify_registry::assert_registered_event_shape_if_registered(
             "OnItemChange",
@@ -460,7 +459,7 @@ pub(crate) fn build_switched_item_commit_notifications(
             }
         }
         if let Some(multi_args) = multi_args {
-            active_fuel_reserves.observe_pre_emit_event(db_key, "OnMultipleItemChange", &multi_args);
+            active_fuel_reserves.observe_pre_emit_event("OnMultipleItemChange", &multi_args);
             #[cfg(any(test, feature = "testkit"))]
             crate::router::notify_registry::assert_registered_event_shape_if_registered(
                 "OnMultipleItemChange",
