@@ -748,10 +748,16 @@ pub(crate) fn apply_abyssal_pylons_in_snap(
                 }
             }
             if let Some((corpse_id, cid)) = spawned_corpse {
-                let (c_grp, c_cat) = sde_opt
+                let (c_grp, c_cat, c_name) = sde_opt
                     .and_then(|sde| sde.types.get(&25))
-                    .map(|t| (t.group_id, t.category_id))
-                    .unwrap_or((14, 2));
+                    .map(|t| {
+                        (
+                            t.group_id,
+                            t.category_id,
+                            (!t.name.is_empty()).then(|| t.name.clone()),
+                        )
+                    })
+                    .unwrap_or((14, 2, None));
                 effects.push(PostCommitBallparkOp::AddBallWithCombatAndMeta {
                     ball: eve_destiny::Ball {
                         id: corpse_id,
@@ -775,6 +781,7 @@ pub(crate) fn apply_abyssal_pylons_in_snap(
                         alliance_id: -1,
                         security_status: 0.0,
                         is_cloaked: false,
+                        name: c_name,
                         ..Default::default()
                     },
                 });
@@ -882,6 +889,10 @@ pub(crate) fn apply_abyssal_pylons_in_snap(
                 );
             }
             snap.abyssal_state.boundary_ticks.insert(cap_id, *t_count);
+            let cap_name = sde_opt
+                .and_then(|sde| sde.types.get(&670))
+                .map(|t| t.name.clone())
+                .filter(|n| !n.is_empty());
             effects.push(PostCommitBallparkOp::AddBallWithCombatAndMeta {
                 ball: eve_destiny::Ball {
                     id: cap_id,
@@ -913,6 +924,7 @@ pub(crate) fn apply_abyssal_pylons_in_snap(
                     alliance_id: -1,
                     security_status: 0.0,
                     is_cloaked: false,
+                    name: cap_name,
                     ..Default::default()
                 },
             });

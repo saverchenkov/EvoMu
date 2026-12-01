@@ -980,16 +980,19 @@ async fn light_cyno(
         snap.next_entity_id += 1;
         snap.next_entity_id
     });
-    let radius = ctx.sde.types.get(&beacon_type_id).map(|t| t.radius).unwrap_or(0.0);
+    let beacon_sde = ctx.sde.types.get(&beacon_type_id);
+    let radius = beacon_sde.map(|t| t.radius).unwrap_or(0.0);
     let beacon_meta = eve_destiny::SlimItemMeta {
-        group_id: ctx.sde.types.get(&beacon_type_id).map(|t| t.group_id).unwrap_or(684),
-        category_id: ctx.sde.types.get(&beacon_type_id).map(|t| t.category_id).unwrap_or(2),
+        group_id: beacon_sde.map(|t| t.group_id).unwrap_or(684),
+        category_id: beacon_sde.map(|t| t.category_id).unwrap_or(2),
         owner_id: char_id,
         char_id: Some(char_id),
         corp_id: ctx.db.with_snapshot(|s| s.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0)),
         alliance_id: ctx.db.with_snapshot(|s| s.characters.get(&char_id).and_then(|c| c.alliance_id).unwrap_or(0)),
         security_status: 0.0,
-        is_cloaked: false, ..Default::default()
+        is_cloaked: false,
+        name: beacon_sde.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
+        ..Default::default()
     };
     let _ = sys
         .spawn_ball_with_meta(

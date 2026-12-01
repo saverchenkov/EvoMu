@@ -2174,3 +2174,305 @@ async fn destroy_probe_mid_scan_prunes_probe_from_pending_scan_notifications_gh1
         .collect();
     assert_eq!(idle_pids, vec![pid_kept]);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launched_scanner_probes_populate_slim_item_meta_and_wire_name() {
+    let char_id = 90_000_001_i64;
+    let sys_id = 30_000_142_u32;
+    let ship_id = 100_000_001_i64;
+    let launcher_id = 96_820_100_i64;
+    let charge_id = 96_820_101_i64;
+
+    // 1. Core Scanner Probe I (30013) via Core Probe Launcher I (17938)
+    let (ctx, sess) = make_ctx_and_session(char_id, sys_id);
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    let expected_core_name = ctx
+        .sde
+        .types
+        .get(&30_013)
+        .expect("Core Scanner Probe I in SDE")
+        .name
+        .clone();
+    assert_eq!(expected_core_name, "Core Scanner Probe I");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items
+            .retain(|_, i| !(i.location_id == ship_id && i.flag == InventoryFlag::HiSlot0));
+        snap.items.insert(
+            launcher_id,
+            InventoryItemRecord {
+                item_id: launcher_id,
+                type_id: 17_938,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            charge_id,
+            InventoryItemRecord {
+                item_id: charge_id,
+                type_id: 30_013,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 8,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(launcher_id, true);
+    });
+
+    let kw = HashMap::new();
+    let launch_core = activate_scan_probe_launcher(
+        &ctx,
+        &sess,
+        &sys,
+        char_id,
+        ship_id,
+        sys_id,
+        launcher_id,
+        17_938,
+        InventoryFlag::HiSlot0 as u16,
+        "launchForSelf",
+        None,
+        &kw,
+    )
+    .await
+    .expect("launch Core Scanner Probe I");
+    let PyRep::List(core_ids) = launch_core
+        .dict_get("probeIDs")
+        .expect("probeIDs in launch response")
+    else {
+        panic!("expected PyRep::List for probeIDs");
+    };
+    assert_eq!(core_ids.len(), 8);
+    for pid_rep in core_ids {
+        let pid = pid_rep.as_i64().expect("probe id");
+        let meta = sys
+            .test_with_ballpark_async(move |bp| bp.ball_slim_meta.get(&pid).cloned())
+            .await
+            .expect("launched core probe SlimItemMeta");
+        assert_eq!(meta.name.as_deref(), Some(expected_core_name.as_str()));
+        let slim = sys
+            .get_ball_slim_item(pid)
+            .await
+            .unwrap()
+            .expect("launched core probe SlimItem");
+        assert_eq!(
+            slim.dict_get("name"),
+            Some(&PyRep::String(expected_core_name.clone()))
+        );
+        assert_ne!(
+            slim.dict_get("name"),
+            Some(&PyRep::String(format!("Item {pid}")))
+        );
+    }
+
+    // 2. Combat Scanner Probe I (30028) via Expanded Probe Launcher I (17901)
+    let (ctx_combat, sess_combat) = make_ctx_and_session(char_id, sys_id);
+    let sys_combat = ctx_combat.systems.get_or_spawn(sys_id);
+    let expected_combat_name = ctx_combat
+        .sde
+        .types
+        .get(&30_028)
+        .expect("Combat Scanner Probe I in SDE")
+        .name
+        .clone();
+    assert_eq!(expected_combat_name, "Combat Scanner Probe I");
+
+    ctx_combat.db.with_mut_snapshot(|snap| {
+        snap.items
+            .retain(|_, i| !(i.location_id == ship_id && i.flag == InventoryFlag::HiSlot0));
+        snap.items.insert(
+            launcher_id,
+            InventoryItemRecord {
+                item_id: launcher_id,
+                type_id: 17_901,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            charge_id,
+            InventoryItemRecord {
+                item_id: charge_id,
+                type_id: 30_028,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 8,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(launcher_id, true);
+    });
+
+    let kw_two = HashMap::from([("probeCount".to_string(), PyRep::Integer(2))]);
+    let launch_combat = activate_scan_probe_launcher(
+        &ctx_combat,
+        &sess_combat,
+        &sys_combat,
+        char_id,
+        ship_id,
+        sys_id,
+        launcher_id,
+        17_901,
+        InventoryFlag::HiSlot0 as u16,
+        "launchForSelf",
+        None,
+        &kw_two,
+    )
+    .await
+    .expect("launch Combat Scanner Probe I");
+    let PyRep::List(combat_ids) = launch_combat
+        .dict_get("probeIDs")
+        .expect("probeIDs in combat launch response")
+    else {
+        panic!("expected PyRep::List for probeIDs");
+    };
+    assert_eq!(combat_ids.len(), 2);
+    for pid_rep in combat_ids {
+        let pid = pid_rep.as_i64().expect("combat probe id");
+        let meta = sys_combat
+            .test_with_ballpark_async(move |bp| bp.ball_slim_meta.get(&pid).cloned())
+            .await
+            .expect("launched combat probe SlimItemMeta");
+        assert_eq!(meta.name.as_deref(), Some(expected_combat_name.as_str()));
+        let slim = sys_combat
+            .get_ball_slim_item(pid)
+            .await
+            .unwrap()
+            .expect("launched combat probe SlimItem");
+        assert_eq!(
+            slim.dict_get("name"),
+            Some(&PyRep::String(expected_combat_name.clone()))
+        );
+    }
+
+    // 3. Empty SDE probe name edge case leaves SlimItemMeta.name = None and falls back to "Item <id>"
+    let empty_probe_tid = 999_479_u32;
+    let mut sde_empty = (*shared_sde()).clone();
+    let mut empty_probe = sde_empty.types.get(&30_013).expect("30013").clone();
+    empty_probe.type_id = empty_probe_tid;
+    empty_probe.name = String::new();
+    sde_empty.types.insert(empty_probe_tid, empty_probe);
+
+    let ctx_empty = Arc::new(
+        ServerContext::with_sde_and_repository(
+            Arc::new(sde_empty),
+            Arc::new(eve_db::WorldRepository::with_demo_seed()),
+        )
+        .with_seeded_rng(crate::rng::TEST_MODE_DEFAULT_SEED),
+    );
+    let mut sess_empty = SessionState::new(9831);
+    sess_empty.user_id = Some(1);
+    sess_empty.character_id = Some(char_id);
+    sess_empty.corporation_id = Some(98_000_001);
+    sess_empty.station_id = None;
+    sess_empty.solar_system_id = Some(sys_id);
+    sess_empty.ship_id = Some(ship_id);
+    ctx_empty.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.solar_system_id = sys_id;
+            ch.active_ship_id = ship_id;
+        }
+        snap.items
+            .retain(|_, i| !(i.location_id == ship_id && i.flag == InventoryFlag::HiSlot0));
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 605,
+                owner_id: char_id,
+                location_id: sys_id as i64,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            launcher_id,
+            InventoryItemRecord {
+                item_id: launcher_id,
+                type_id: 17_938,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            charge_id,
+            InventoryItemRecord {
+                item_id: charge_id,
+                type_id: empty_probe_tid,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(launcher_id, true);
+    });
+    let sys_empty = ctx_empty.systems.get_or_spawn(sys_id);
+    let launch_empty = activate_scan_probe_launcher(
+        &ctx_empty,
+        &sess_empty,
+        &sys_empty,
+        char_id,
+        ship_id,
+        sys_id,
+        launcher_id,
+        17_938,
+        InventoryFlag::HiSlot0 as u16,
+        "launchForSelf",
+        None,
+        &kw,
+    )
+    .await
+    .expect("launch empty-name probe");
+    let PyRep::List(empty_ids) = launch_empty
+        .dict_get("probeIDs")
+        .expect("probeIDs in empty launch response")
+    else {
+        panic!("expected PyRep::List for probeIDs");
+    };
+    let empty_pid = empty_ids[0].as_i64().expect("empty-name probe id");
+    let empty_meta = sys_empty
+        .test_with_ballpark_async(move |bp| bp.ball_slim_meta.get(&empty_pid).cloned())
+        .await
+        .expect("empty-name probe SlimItemMeta");
+    assert_eq!(empty_meta.name, None);
+    let empty_slim = sys_empty
+        .get_ball_slim_item(empty_pid)
+        .await
+        .unwrap()
+        .expect("empty-name probe SlimItem");
+    assert_eq!(
+        empty_slim.dict_get("name"),
+        Some(&PyRep::String(format!("Item {empty_pid}")))
+    );
+}

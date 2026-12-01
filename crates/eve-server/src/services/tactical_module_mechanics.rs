@@ -537,6 +537,7 @@ pub async fn activate_interdiction_sphere_launcher(
                 skin_id: None,
                 skin_material_set_id: None,
                 jump_target: None,
+                name: probe_sde.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
                 ..eve_destiny::SlimItemMeta::default()
             },
         )

@@ -1036,7 +1036,11 @@ pub async fn ensure_structure_ball_in_space(ctx: &ServerContext, sys_id: u32, st
         group_id: st_type.map(|t| t.group_id).unwrap_or(1657),
         category_id: life::CATEGORY_STRUCTURE,
         security_status: 0.0,
-        is_cloaked: false, ..Default::default()
+        is_cloaked: false,
+        name: (!st.name.is_empty())
+            .then(|| st.name.clone())
+            .or_else(|| st_type.map(|t| t.name.clone()).filter(|n| !n.is_empty())),
+        ..Default::default()
     };
     let _ = sys.spawn_ball_with_meta(ball, cs, meta).await;
 }

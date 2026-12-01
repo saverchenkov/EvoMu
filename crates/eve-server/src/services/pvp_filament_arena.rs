@@ -542,6 +542,10 @@ pub(crate) fn apply_proving_arena_tick_in_snap(
                         )
                     })
                     .unwrap_or((12_000.0, 18.0, 0.5, 250.0, 250.0, 250.0, 250.0, 25.0));
+                let cap_name = sde_opt
+                    .and_then(|sde| sde.types.get(&670))
+                    .map(|t| t.name.clone())
+                    .filter(|n| !n.is_empty());
                 ballpark_effects.push(PostCommitBallparkOp::AddBallWithCombatAndMeta {
                     ball: Ball {
                         id: cap_id,
@@ -571,6 +575,7 @@ pub(crate) fn apply_proving_arena_tick_in_snap(
                         category_id: 6,
                         owner_id: cid,
                         char_id: Some(cid),
+                        name: cap_name,
                         ..Default::default()
                     },
                 });

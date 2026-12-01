@@ -1354,10 +1354,8 @@ pub(crate) fn handle_pi_orbitals_fault(
                             crate::router::notify_registry::OnPILaunchesChange,
                         );
                         if let Some(sys_handle) = ctx.systems.get_handle(col_sys_id) {
-                            let (group_id, category_id, radius, mass) = ctx
-                                .sde
-                                .types
-                                .get(&container_type_id)
+                            let container_sde = ctx.sde.types.get(&container_type_id);
+                            let (group_id, category_id, radius, mass) = container_sde
                                 .map(|t| (t.group_id, t.category_id, t.radius.max(20.0), t.mass.max(1_000.0)))
                                 .unwrap_or((12, 2, 25.0, 1_000.0));
                             sys_handle.try_spawn_ball_with_meta(
@@ -1383,6 +1381,9 @@ pub(crate) fn handle_pi_orbitals_fault(
                                     alliance_id: -1,
                                     security_status: 0.0,
                                     is_cloaked: false,
+                                    name: container_sde
+                                        .map(|t| t.name.clone())
+                                        .filter(|n| !n.is_empty()),
                                     ..Default::default()
                                 },
                             );
