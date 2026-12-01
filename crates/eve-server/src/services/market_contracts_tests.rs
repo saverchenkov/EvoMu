@@ -2547,7 +2547,7 @@ fn indexed_plex_hangar_and_contract_container_queries_avoid_full_table_walks() {
         );
     });
 
-    ctx.db.read_state().reset_full_table_walk_counts();
+    ctx.db.with_snapshot(|s| s.reset_full_table_walk_counts());
     ctx.db.with_snapshot(|snap| {
         let stack = find_sellable_plex_hangar_stack(snap, char_id, JITA_STATION_ID, 10);
         assert_eq!(stack, Some(big_plex_id));
@@ -2568,7 +2568,7 @@ fn indexed_plex_hangar_and_contract_container_queries_avoid_full_table_walks() {
         assert_eq!(items[0].item_id, cont_child_id);
     });
     assert_eq!(
-        ctx.db.read_state().full_table_walk_counts(),
+        ctx.db.with_snapshot(|s| s.full_table_walk_counts()),
         (0, 0),
         "find_sellable_plex_hangar_stack and inspect_contract_container_items must make zero full-table walks"
     );

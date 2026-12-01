@@ -928,7 +928,7 @@ async fn indexed_tactical_wormhole_and_rtc_queries_avoid_full_table_walks() {
         mode: MovementMode::Stop,
     };
 
-    ctx.db.read_state().reset_full_table_walk_counts();
+    ctx.db.with_snapshot(|s| s.reset_full_table_walk_counts());
     let wh_err = prepare_ship_for_wormhole_jump(&ctx, &sys, char_id, ship_id, &mut ball)
         .await
         .unwrap_err();
@@ -938,7 +938,7 @@ async fn indexed_tactical_wormhole_and_rtc_queries_avoid_full_table_walks() {
     apply_projected_rtc_to_module_attrs(&ctx, ship_id, &mut mod_attrs);
     assert!(*mod_attrs.get(&54).unwrap() > 10_050.0);
     assert_eq!(
-        ctx.db.read_state().full_table_walk_counts(),
+        ctx.db.with_snapshot(|s| s.full_table_walk_counts()),
         (0, 0),
         "prepare_ship_for_wormhole_jump and apply_projected_rtc_to_module_attrs must make zero full-table walks"
     );

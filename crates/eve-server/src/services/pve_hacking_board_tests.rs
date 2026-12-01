@@ -615,7 +615,7 @@ async fn indexed_hacking_analyzer_and_failure_explosion_avoid_full_table_walks()
     session.character_id = Some(char_id);
     session.solar_system_id = Some(sys_id);
 
-    ctx.db.read_state().reset_full_table_walk_counts();
+    ctx.db.with_snapshot(|s| s.reset_full_table_walk_counts());
     let (coh, _, _, _) =
         resolve_fitted_analyzer_virus_stats(&ctx, &session, char_id, false).expect("analyzer stats");
     assert!(coh >= 35);
@@ -624,7 +624,7 @@ async fn indexed_hacking_analyzer_and_failure_explosion_avoid_full_table_walks()
     assert!(exploded);
     assert_eq!(destroyed, 2);
     assert_eq!(
-        ctx.db.read_state().full_table_walk_counts(),
+        ctx.db.with_snapshot(|s| s.full_table_walk_counts()),
         (0, 0),
         "resolve_fitted_analyzer_virus_stats and handle_second_hack_failure_explosion must make zero full-table walks"
     );

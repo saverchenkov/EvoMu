@@ -6023,7 +6023,7 @@ async fn indexed_unit_list_and_jetcan_despawn_avoid_full_table_walks() {
         }
     });
 
-    ctx.db.read_state().reset_full_table_walk_counts();
+    ctx.db.with_snapshot(|s| s.reset_full_table_walk_counts());
     let rows = ctx.db.with_snapshot(|snap| {
         collect_unit_list_rows(&ctx, snap, loc_id, Some(&[InventoryFlag::Hangar as i64]))
     });
@@ -6031,7 +6031,7 @@ async fn indexed_unit_list_and_jetcan_despawn_avoid_full_table_walks() {
     assert!(!despawn_empty_jetcan_if_needed(&ctx, Some(sys_id), full_jetcan).await);
     assert!(despawn_empty_jetcan_if_needed(&ctx, Some(sys_id), empty_jetcan).await);
     assert_eq!(
-        ctx.db.read_state().full_table_walk_counts(),
+        ctx.db.with_snapshot(|s| s.full_table_walk_counts()),
         (0, 0),
         "collect_unit_list_rows and despawn_empty_jetcan_if_needed must make zero full-table walks"
     );
