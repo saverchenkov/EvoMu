@@ -546,6 +546,7 @@ class Interp(object):
         co = self.co
         st = []
         snaps = {}
+        or_snaps = {}  # target_off -> list of LHS stack snapshots from JUMP_IF_TRUE_OR_POP
         dead = False
         names, varnames = co.names, co.varnames
         cf = tuple(co.cellvars or ()) + tuple(co.freevars or ())
@@ -560,6 +561,22 @@ class Interp(object):
                 dead = False
             elif off in snaps and not st and snaps[off]:
                 st = list(snaps[off])
+            elif off in or_snaps and st:
+                # Merge the fallthrough RHS of `lhs or rhs` with incoming LHS jump(s) from
+                # JUMP_IF_TRUE_OR_POP (#1684). When an incoming LHS is an unseeded caller
+                # parameter (e.g. `dna = dna or sm.RemoteSvc(...).GetPaperDollData(charID)`),
+                # the joined value can hold a caller-supplied representation of a different
+                # shape (such as a YAML list), so downstream reads must not be attributed
+                # unconditionally to the fallback RPC reply.
+                rhs = st[-1]
+                if rhs is not None and rhs[0] in ('T', 'T_MULTI'):
+                    for lhs_st in or_snaps[off]:
+                        if len(lhs_st) == len(st):
+                            lhs = lhs_st[-1]
+                            if lhs is not None and lhs[0] == 'VAR' and lhs[1] in self.argnames:
+                                rhs = None
+                                break
+                    st[-1] = rhs
             if op == 1:      # POP_TOP
                 self.ob(pop(), 'discard')
             elif op == 2:
@@ -859,6 +876,8 @@ class Interp(object):
                 v = st[-1] if st else None
                 self.ob(v, 'truthy')
                 snaps.setdefault(arg, list(st))
+                if op == 112 and arg > off:
+                    or_snaps.setdefault(arg, []).append(list(st))
                 pop()
             elif op in (114, 115):
                 v = pop()

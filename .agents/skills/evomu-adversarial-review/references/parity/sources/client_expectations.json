@@ -114745,14 +114745,7 @@
      "module": "avatardisplay/avatardisplay.pyj",
      "star": false,
      "starstar": false,
-     "uses": [
-      "$ compare==",
-      "$ compareisnull",
-      "$ passed_to:Character.AddCharacterToScene(dna=)",
-      "$ stored_attr:dna",
-      "$ subscript[0]",
-      "[0] compare==\"male\""
-     ],
+     "uses": [],
      "via": "RemoteSvc"
     },
     {
@@ -114849,13 +114842,7 @@
      "module": "eve/client/script/ui/shared/preview.pyj",
      "star": false,
      "starstar": false,
-     "uses": [
-      "$ arith",
-      "$ compare==",
-      "$ passed_to:?.BuildFromDNA#0",
-      "$ passed_to:Character.AddCharacterToScene(dna=)",
-      "$ stored_attr:dna"
-     ],
+     "uses": [],
      "via": "RemoteSvc"
     },
     {
@@ -114925,29 +114912,19 @@
    ],
    "reply_shape": {
     "$": [
-     "arith",
-     "compare==",
      "compareis_notnull",
      "compareisnull",
      "packed",
-     "passed_to:?.BuildFromDNA#0",
      "passed_to:?.PreviewCharacter(dna=)",
      "passed_to:Character.AddCharacterToScene(dna=)",
      "passed_to:GetSkinTypeOrToneColorVariation#0",
      "passed_to:PreviewCharacterWnd.Open(dna=)",
-     "passed_to:uthread.new(dna=)",
-     "stored_attr:dna",
-     "subscript[0]"
-    ],
-    "[0]": [
-     "compare==\"male\""
+     "passed_to:uthread.new(dna=)"
     ]
    },
    "summary": {
     "usage": [
-     "numeric",
      "compared",
-     "stored_on_object",
      "passed_on"
     ]
    },
