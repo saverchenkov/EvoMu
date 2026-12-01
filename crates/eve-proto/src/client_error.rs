@@ -744,10 +744,39 @@ pub enum UserErrorKey {
     DeniedTargetingTargetCloaked,
     UnableToTarget,
     DeniedActivateInWarp,
+
+    // --- Sovereignty, Skyhooks, Mercenary Dens, Entosis & Corp/Contract Sov Helpers ---
+    CantAnchor,
+    CantAnchorGantryInsufficientRoles,
+    CantAnchorStructureRequiresSovereignty,
+    CantAnchorInfrastructureHubAnotherHubPresent,
+    CantAnchorNoInfrastructureHub,
+    CantAnchorMissingUpgrade,
+    CantAnchorItemNotNearPlanet,
+    CannotLaunchRequiresAlliance,
+    MercenaryDenDeploymentFailedRequiresNearbySkyhook,
+    MercenaryDenDeploymentFailedMustBeTemperatePlanet,
+    MercenaryDenDeploymentFailedMaximumDensReached,
+    MercenaryDenDeploymentFailedSkillLimits,
+    MercenaryDenDeploymentFailedSkyhookAlreadyOccupied,
+    MercenaryDenMustBeInShipInSolarsystem,
+    MercenaryDenUnknown,
+    MercenaryDenExtractionDeniedReinforced,
+    MercenaryDenExtractionWithoutShieldHp,
+    CannotExtractPermissionDenied,
+    CannotAccessCorpStructureListLackingRoles,
+    CantConfigureCorpStationMgrRoleLacking,
+    NotAvailableForNpcCorp,
+    GroupNotFound,
+    ConContractNotFound,
+    SovStructureReinforcedCantPerformOperation,
+    DeniedActivateEntosisRequiresAllianceMembership,
+    DeniedActivateTargetCurrentlyInvulnerableToEntosis,
+    TargetNotWithinRangeGeneric,
 }
 
 impl UserErrorKey {
-    /// Exhaustive slice of all 198 typed [`UserErrorKey`] variants.
+    /// Exhaustive slice of all 225 typed [`UserErrorKey`] variants.
     pub const ALL: &[Self] = &[
         Self::InsureShipFailedSingleContract,
         Self::InsureShipFailedMultipleContracts,
@@ -947,6 +976,33 @@ impl UserErrorKey {
         Self::DeniedTargetingTargetCloaked,
         Self::UnableToTarget,
         Self::DeniedActivateInWarp,
+        Self::CantAnchor,
+        Self::CantAnchorGantryInsufficientRoles,
+        Self::CantAnchorStructureRequiresSovereignty,
+        Self::CantAnchorInfrastructureHubAnotherHubPresent,
+        Self::CantAnchorNoInfrastructureHub,
+        Self::CantAnchorMissingUpgrade,
+        Self::CantAnchorItemNotNearPlanet,
+        Self::CannotLaunchRequiresAlliance,
+        Self::MercenaryDenDeploymentFailedRequiresNearbySkyhook,
+        Self::MercenaryDenDeploymentFailedMustBeTemperatePlanet,
+        Self::MercenaryDenDeploymentFailedMaximumDensReached,
+        Self::MercenaryDenDeploymentFailedSkillLimits,
+        Self::MercenaryDenDeploymentFailedSkyhookAlreadyOccupied,
+        Self::MercenaryDenMustBeInShipInSolarsystem,
+        Self::MercenaryDenUnknown,
+        Self::MercenaryDenExtractionDeniedReinforced,
+        Self::MercenaryDenExtractionWithoutShieldHp,
+        Self::CannotExtractPermissionDenied,
+        Self::CannotAccessCorpStructureListLackingRoles,
+        Self::CantConfigureCorpStationMgrRoleLacking,
+        Self::NotAvailableForNpcCorp,
+        Self::GroupNotFound,
+        Self::ConContractNotFound,
+        Self::SovStructureReinforcedCantPerformOperation,
+        Self::DeniedActivateEntosisRequiresAllianceMembership,
+        Self::DeniedActivateTargetCurrentlyInvulnerableToEntosis,
+        Self::TargetNotWithinRangeGeneric,
     ];
 
     /// Exact V24 `eveexceptions.UserError` message key string sent on the wire.
@@ -1178,6 +1234,59 @@ impl UserErrorKey {
             Self::DeniedTargetingTargetCloaked => "DeniedTargetingTargetCloaked",
             Self::UnableToTarget => "UnableToTarget",
             Self::DeniedActivateInWarp => "DeniedActivateInWarp",
+            Self::CantAnchor => "CantAnchor",
+            Self::CantAnchorGantryInsufficientRoles => "CantAnchorGantryInsufficientRoles",
+            Self::CantAnchorStructureRequiresSovereignty => "CantAnchorStructureRequiresSovereignty",
+            Self::CantAnchorInfrastructureHubAnotherHubPresent => {
+                "CantAnchorInfrastructureHubAnotherHubPresent"
+            }
+            Self::CantAnchorNoInfrastructureHub => "CantAnchorNoInfrastructureHub",
+            Self::CantAnchorMissingUpgrade => "CantAnchorMissingUpgrade",
+            Self::CantAnchorItemNotNearPlanet => "CantAnchorItemNotNearPlanet",
+            Self::CannotLaunchRequiresAlliance => "CannotLaunchRequiresAlliance",
+            Self::MercenaryDenDeploymentFailedRequiresNearbySkyhook => {
+                "MercenaryDen_DeploymentFailed_RequiresNearbySkyhook"
+            }
+            Self::MercenaryDenDeploymentFailedMustBeTemperatePlanet => {
+                "MercenaryDen_DeploymentFailed_MustBeTemperatePlanet"
+            }
+            Self::MercenaryDenDeploymentFailedMaximumDensReached => {
+                "MercenaryDen_DeploymentFailed_MaximumDensReached"
+            }
+            Self::MercenaryDenDeploymentFailedSkillLimits => {
+                "MercenaryDen_DeploymentFailed_SkillLimits"
+            }
+            Self::MercenaryDenDeploymentFailedSkyhookAlreadyOccupied => {
+                "MercenaryDen_DeploymentFailed_SkyhookAlreadyOccupied"
+            }
+            Self::MercenaryDenMustBeInShipInSolarsystem => {
+                "MercenaryDen_MustBeInShipInSolarsystem"
+            }
+            Self::MercenaryDenUnknown => "MercenaryDenUnknown",
+            Self::MercenaryDenExtractionDeniedReinforced => {
+                "MercenaryDenExtractionDenied_Reinforced"
+            }
+            Self::MercenaryDenExtractionWithoutShieldHp => "MercenaryDenExtractionWithoutShieldHp",
+            Self::CannotExtractPermissionDenied => "CannotExtractPermissionDenied",
+            Self::CannotAccessCorpStructureListLackingRoles => {
+                "CannotAccessCorpStructureListLackingRoles"
+            }
+            Self::CantConfigureCorpStationMgrRoleLacking => {
+                "CantConfigureCorpStationMgrRoleLacking"
+            }
+            Self::NotAvailableForNpcCorp => "NotAvailableForNpcCorp",
+            Self::GroupNotFound => "GroupNotFound",
+            Self::ConContractNotFound => "ConContractNotFound",
+            Self::SovStructureReinforcedCantPerformOperation => {
+                "SovStructureReinforcedCantPerformOperation"
+            }
+            Self::DeniedActivateEntosisRequiresAllianceMembership => {
+                "DeniedActivateEntosisRequiresAllianceMembership"
+            }
+            Self::DeniedActivateTargetCurrentlyInvulnerableToEntosis => {
+                "DeniedActivateTargetCurrentlyInvulnerableToEntosis"
+            }
+            Self::TargetNotWithinRangeGeneric => "TargetNotWithinRangeGeneric",
         }
     }
 
@@ -1388,6 +1497,33 @@ impl UserErrorKey {
             Self::DeniedTargetingTargetCloaked => Some(794),
             Self::UnableToTarget => Some(1669),
             Self::DeniedActivateInWarp => Some(774),
+            Self::CantAnchor => Some(8291),
+            Self::CantAnchorGantryInsufficientRoles => Some(3730),
+            Self::CantAnchorStructureRequiresSovereignty => Some(345),
+            Self::CantAnchorInfrastructureHubAnotherHubPresent => Some(3043),
+            Self::CantAnchorNoInfrastructureHub => Some(3028),
+            Self::CantAnchorMissingUpgrade => Some(3079),
+            Self::CantAnchorItemNotNearPlanet => Some(3727),
+            Self::CannotLaunchRequiresAlliance => Some(4746),
+            Self::MercenaryDenDeploymentFailedRequiresNearbySkyhook => Some(8053),
+            Self::MercenaryDenDeploymentFailedMustBeTemperatePlanet => Some(8054),
+            Self::MercenaryDenDeploymentFailedMaximumDensReached => Some(8055),
+            Self::MercenaryDenDeploymentFailedSkillLimits => Some(8050),
+            Self::MercenaryDenDeploymentFailedSkyhookAlreadyOccupied => Some(8051),
+            Self::MercenaryDenMustBeInShipInSolarsystem => Some(8076),
+            Self::MercenaryDenUnknown => Some(8060),
+            Self::MercenaryDenExtractionDeniedReinforced => Some(8085),
+            Self::MercenaryDenExtractionWithoutShieldHp => Some(8072),
+            Self::CannotExtractPermissionDenied => Some(7953),
+            Self::CannotAccessCorpStructureListLackingRoles => Some(7851),
+            Self::CantConfigureCorpStationMgrRoleLacking => Some(3123),
+            Self::NotAvailableForNpcCorp => Some(4725),
+            Self::GroupNotFound => Some(7332),
+            Self::ConContractNotFound => Some(2014),
+            Self::SovStructureReinforcedCantPerformOperation => Some(3139),
+            Self::DeniedActivateEntosisRequiresAllianceMembership => Some(4748),
+            Self::DeniedActivateTargetCurrentlyInvulnerableToEntosis => Some(4721),
+            Self::TargetNotWithinRangeGeneric => Some(3744),
         }
     }
 
@@ -1408,7 +1544,13 @@ impl UserErrorKey {
             | Self::KillRightNotForSale
             | Self::LinkAlreadyExists
             | Self::CantUpgradeCommandCenterSkillRequired
-            | Self::CannotExportNotEnoughSpace => Some(1),
+            | Self::CannotExportNotEnoughSpace
+            | Self::CantAnchorItemNotNearPlanet
+            | Self::MercenaryDenMustBeInShipInSolarsystem
+            | Self::MercenaryDenUnknown
+            | Self::MercenaryDenExtractionDeniedReinforced
+            | Self::MercenaryDenExtractionWithoutShieldHp
+            | Self::GroupNotFound => Some(1),
             Self::InsureShipFailedSingleContract
             | Self::InsureShipFailedMultipleContracts
             | Self::CustomInfo
@@ -1480,7 +1622,10 @@ impl UserErrorKey {
             | Self::RamProductionTimeExceedsLimits
             | Self::RamRangeLimitationJumps
             | Self::RamRangeLimitationJumpsNoSkill
-            | Self::RamTooManyProductionRuns => Some(2),
+            | Self::RamTooManyProductionRuns
+            | Self::CannotExtractPermissionDenied
+            | Self::NotAvailableForNpcCorp
+            | Self::ConContractNotFound => Some(2),
             Self::CustomNotify
             | Self::NotEnoughDroneBaySpace
             | Self::NotEnoughFighterBaySpace
@@ -1591,7 +1736,25 @@ impl UserErrorKey {
             | Self::DeniedTargetAfterCloak
             | Self::DeniedTargetingTargetCloaked
             | Self::UnableToTarget
-            | Self::DeniedActivateInWarp => Some(3),
+            | Self::DeniedActivateInWarp
+            | Self::CantAnchor
+            | Self::CantAnchorGantryInsufficientRoles
+            | Self::CantAnchorStructureRequiresSovereignty
+            | Self::CantAnchorInfrastructureHubAnotherHubPresent
+            | Self::CantAnchorNoInfrastructureHub
+            | Self::CantAnchorMissingUpgrade
+            | Self::CannotLaunchRequiresAlliance
+            | Self::MercenaryDenDeploymentFailedRequiresNearbySkyhook
+            | Self::MercenaryDenDeploymentFailedMustBeTemperatePlanet
+            | Self::MercenaryDenDeploymentFailedMaximumDensReached
+            | Self::MercenaryDenDeploymentFailedSkillLimits
+            | Self::MercenaryDenDeploymentFailedSkyhookAlreadyOccupied
+            | Self::CannotAccessCorpStructureListLackingRoles
+            | Self::CantConfigureCorpStationMgrRoleLacking
+            | Self::SovStructureReinforcedCantPerformOperation
+            | Self::DeniedActivateEntosisRequiresAllianceMembership
+            | Self::DeniedActivateTargetCurrentlyInvulnerableToEntosis
+            | Self::TargetNotWithinRangeGeneric => Some(3),
             Self::InsureShipAlreadyInsured | Self::CustomQuestion => Some(4),
             Self::CustomError => Some(7),
         }
@@ -1783,6 +1946,51 @@ impl UserErrorKey {
             Self::MaxFactorySlotUsageReached | Self::MaxResearchFacilitySlotUsageReached => vec![
                 ("current".into(), PyRep::Integer(1)),
                 ("max".into(), PyRep::Integer(1)),
+            ],
+            Self::CantAnchor => vec![("type".into(), PyRep::Integer(32_458))],
+            Self::CantAnchorGantryInsufficientRoles => {
+                vec![("typeName".into(), PyRep::ascii_bytes(""))]
+            }
+            Self::CantAnchorStructureRequiresSovereignty => {
+                vec![("typeID".into(), PyRep::Integer(32_458))]
+            }
+            Self::CantAnchorMissingUpgrade => vec![("needs".into(), PyRep::ascii_bytes(""))],
+            Self::CantAnchorItemNotNearPlanet => vec![
+                ("typeName".into(), PyRep::ascii_bytes("Orbital Skyhook")),
+                ("anchorDistance".into(), PyRep::Integer(500)),
+            ],
+            Self::CannotLaunchRequiresAlliance => {
+                vec![("deployTypeID".into(), PyRep::Integer(32_458))]
+            }
+            Self::MercenaryDenDeploymentFailedRequiresNearbySkyhook => vec![
+                ("minDistance".into(), PyRep::Real(10_000.0)),
+                ("typeID".into(), PyRep::Integer(85_230)),
+            ],
+            Self::MercenaryDenDeploymentFailedMustBeTemperatePlanet
+            | Self::MercenaryDenDeploymentFailedMaximumDensReached
+            | Self::MercenaryDenDeploymentFailedSkyhookAlreadyOccupied => {
+                vec![("typeID".into(), PyRep::Integer(85_230))]
+            }
+            Self::MercenaryDenDeploymentFailedSkillLimits => vec![
+                ("typeID".into(), PyRep::Integer(85_230)),
+                ("skillTypeID".into(), PyRep::Integer(85_233)),
+                ("level".into(), PyRep::Integer(1)),
+            ],
+            Self::MercenaryDenExtractionWithoutShieldHp => vec![
+                ("minShieldHpPercent".into(), PyRep::Integer(50)),
+                ("currentShieldHpPercent".into(), PyRep::Integer(0)),
+            ],
+            Self::SovStructureReinforcedCantPerformOperation => {
+                vec![("structure".into(), PyRep::ascii_bytes("Structure"))]
+            }
+            Self::DeniedActivateEntosisRequiresAllianceMembership
+            | Self::DeniedActivateTargetCurrentlyInvulnerableToEntosis => vec![
+                ("moduleTypeID".into(), PyRep::Integer(34_593)),
+                ("targetTypeID".into(), PyRep::Integer(32_458)),
+            ],
+            Self::TargetNotWithinRangeGeneric => vec![
+                ("targetName".into(), PyRep::ascii_bytes("Target")),
+                ("desiredRange".into(), PyRep::Real(0.0)),
             ],
             _ => Vec::new(),
         }
