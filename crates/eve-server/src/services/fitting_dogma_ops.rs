@@ -679,7 +679,7 @@ pub(crate) async fn handle_dogma_ops(
             let mod_ids: Vec<i64> = ctx.db.with_snapshot(|snap| {
                 snap.items
                     .values()
-                    .filter(|i| i.location_id == ship_id && (11..=34).contains(&(i.flag as u16)))
+                    .filter(|i| i.location_id == ship_id && eve_dogma::is_toggleable_module_slot_flag(i.flag as u16))
                     .map(|i| i.item_id)
                     .collect()
             });
@@ -728,7 +728,7 @@ pub(crate) async fn handle_dogma_ops(
                 let mut valid = Vec::with_capacity(newly_onlined.len());
                 for &mid in &newly_onlined {
                     let still_fitted = snap.items.get(&mid).is_some_and(|it| {
-                        it.location_id == ship_id && (11..=34).contains(&(it.flag as u16))
+                        it.location_id == ship_id && eve_dogma::is_toggleable_module_slot_flag(it.flag as u16)
                     });
                     if still_fitted {
                         snap.module_online_states.insert(mid, true);
@@ -844,10 +844,7 @@ pub(crate) async fn handle_dogma_ops(
                         snap.items.get(mid).is_some_and(|it| {
                             it.owner_id == char_id
                                 && it.location_id == ship_id
-                                && matches!(
-                                    it.flag as u16,
-                                    11..=34 | 92..=94 | 125..=132 | 164..=171
-                                )
+                                && crate::domain::fitting::is_fitting_slot_flag(it.flag)
                                 && it.dynamic_attributes
                                     .get(&attr_ids::DAMAGE)
                                     .copied()
@@ -879,7 +876,7 @@ pub(crate) async fn handle_dogma_ops(
                                     .is_some_and(|t| t.effect_ids.contains(&6484));
                             it.owner_id == char_id
                                 && it.location_id == ship_id
-                                && matches!(it.flag as u16, 11..=34 | 92..=94 | 125..=132 | 164..=171)
+                                && crate::domain::fitting::is_fitting_slot_flag(it.flag)
                                 && !is_ehe
                         });
                         let dmg = m_opt

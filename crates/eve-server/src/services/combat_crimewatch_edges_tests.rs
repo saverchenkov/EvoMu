@@ -546,8 +546,27 @@ fn combat_runtime_rehydrate_epochs_hash_safety_levels_and_extended_state() {
     let h_empty = CombatRuntimeState::ext_runtime_hash(&p);
     assert_ne!(h_empty, 0);
     p.extended_runtime_json = serde_json::json!({
-        "self_destruct_generations": {
-            "101": 500u64
+        "self_destruct_countdowns": {
+            "101": {
+                "ship_id": 101,
+                "char_id": 202,
+                "solar_system_id": 30000142,
+                "started_unix": 10,
+                "detonate_at_unix": 130
+            }
+        },
+        "self_destruct_generations": {"101": 500u64},
+        "self_destruct_sim_remaining_secs": {"101": 80.5}
+    })
+    .to_string();
+    let mut legacy_rt = CombatRuntimeState::default();
+    legacy_rt.sync_from_persisted(&p);
+    assert!(!legacy_rt.has_extended_runtime_state());
+    assert!(legacy_rt.to_persisted().extended_runtime_json.is_empty());
+
+    p.extended_runtime_json = serde_json::json!({
+        "npc_scrambled_ships": {
+            "101": [500i64]
         }
     })
     .to_string();
@@ -592,14 +611,15 @@ fn combat_runtime_rehydrate_epochs_hash_safety_levels_and_extended_state() {
     assert_eq!(preserved.disapproval_flags, p.disapproval_flags);
     assert_eq!(preserved.sec_status_transactions, p.sec_status_transactions);
     assert_eq!(
-        rt.self_destruct_generations.get(&101).copied(),
-        Some(500)
+        rt.npc_scrambled_ships.get(&101),
+        Some(&std::collections::HashSet::from([500]))
     );
     assert!(rt.has_extended_runtime_state());
     assert!(!rt.to_persisted().extended_runtime_json.is_empty());
 
     // 2. When synced_db_epoch != 0 and ext_hash matches, only core is synced
-    rt.self_destruct_generations.insert(202, 999);
+    rt.npc_scrambled_ships
+        .insert(202, std::collections::HashSet::from([999]));
     p.disapproval_flags.insert(90_000_001, 1_700_000_200);
     rt.rehydrate_from_persisted_epochs(&p, 11, false);
     assert_eq!(rt.synced_db_epoch, 11);
@@ -608,20 +628,20 @@ fn combat_runtime_rehydrate_epochs_hash_safety_levels_and_extended_state() {
         Some(1_700_000_200)
     );
     assert_eq!(
-        rt.self_destruct_generations.get(&202).copied(),
-        Some(999),
+        rt.npc_scrambled_ships.get(&202),
+        Some(&std::collections::HashSet::from([999])),
         "core-only sync must keep in-memory extended state when ext_hash matches"
     );
 
     // 3. Passing force_full=true triggers full sync_from_persisted (overwriting transient 202)
     rt.rehydrate_from_persisted_epochs(&p, 12, true);
     assert_eq!(rt.synced_db_epoch, 12);
-    assert!(!rt.self_destruct_generations.contains_key(&202));
+    assert!(!rt.npc_scrambled_ships.contains_key(&202));
 
     // 4. Changing extended_runtime_json to empty clears extended state via full sync
     p.extended_runtime_json.clear();
     rt.rehydrate_from_persisted_epochs(&p, 13, false);
-    assert!(rt.self_destruct_generations.is_empty());
+    assert!(rt.npc_scrambled_ships.is_empty());
     assert!(!rt.has_extended_runtime_state());
 }
 
@@ -1427,13 +1447,13 @@ fn combat_runtime_flush_and_preserving_do_not_clobber_db_owned_sys_security_or_e
     // Runtime mutations via `with_mut_combat_runtime`, `with_mut_combat_runtime_in_snap`,
     // and `flush_combat_runtime_to_db` must preserve all 4 DB-owned B2 fields and keep them out of `extended_runtime_json`.
     with_mut_combat_runtime(&ctx, |rt| {
-        rt.self_destruct_generations
-            .insert(i64::from(sys_id), 1_700_003_000);
+        rt.npc_scrambled_ships
+            .insert(sys_id, std::collections::HashSet::from([1_700_003_000]));
     });
     ctx.db.with_mut_snapshot(|snap| {
         with_mut_combat_runtime_in_snap(snap, |rt| {
-            rt.self_destruct_generations
-                .insert(i64::from(other_sys), 1_700_004_000);
+            rt.npc_scrambled_ships
+                .insert(other_sys, std::collections::HashSet::from([1_700_004_000]));
         });
     });
     flush_combat_runtime_to_db(&ctx);

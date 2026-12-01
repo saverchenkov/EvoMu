@@ -15,7 +15,6 @@ use super::{
 
 pub const PLANETARY_LAUNCH_DECAY_SECS: u64 = 5 * 86_400; // 5d (432,000s)
 use crate::router::{NotificationTarget, ServerContext};
-use crate::services::combat_crimewatch::with_combat_runtime;
 use crate::system_actor::PendingAnchoringDisruptor;
 use eve_db::{InventoryFlag, InventoryItemRecord, WorldRepository, WorldStateSnapshot};
 use eve_destiny::{Ball, Ballpark, CombatState, MovementMode, SlimItemMeta, WarpPhase, AU_METERS};
@@ -1472,8 +1471,8 @@ pub fn on_advance_secs_internal(
                 || npc_until > now_unix
                 || pvp_until > now_unix
                 || crim_until > now_unix;
-            let sd_active = with_combat_runtime(ctx, |rt| {
-                rt.self_destruct_countdowns
+            let sd_active = super::with_sp6_state(&ctx.db, |st| {
+                st.self_destructs
                     .get(&entry.ship_id)
                     .is_some_and(|cd| now_unix < cd.detonate_at_unix)
             });
@@ -1493,14 +1492,12 @@ pub fn on_advance_secs_internal(
         .map(|entry| entry.char_id)
         .collect();
 
-    let needs_sp6_lifecycle_sync =
-        with_combat_runtime(ctx, |rt| !rt.self_destruct_countdowns.is_empty())
-            || super::with_sp6_state(&ctx.db, |st| {
-                !st.disconnected_ships.is_empty()
-                    || !st.safe_logoffs.is_empty()
-                    || !st.self_destructs.is_empty()
-                    || !st.abyssal_sessions.is_empty()
-            });
+    let needs_sp6_lifecycle_sync = super::with_sp6_state(&ctx.db, |st| {
+        !st.disconnected_ships.is_empty()
+            || !st.safe_logoffs.is_empty()
+            || !st.self_destructs.is_empty()
+            || !st.abyssal_sessions.is_empty()
+    });
 
     if needs_sp6_lifecycle_sync {
         // Pre-evaluate system-actor tackle & committed-warp predicates outside `with_mut_sp6_state`
@@ -1549,16 +1546,9 @@ pub fn on_advance_secs_internal(
             });
         });
 
-        // Sync runtime self-destruct countdowns and collect due entries atomically under
-        // `WorldRepository` (rank 40) -> `combat_ephemeral` (rank 60) (`#1174`).
-        crate::services::combat_crimewatch::with_mut_combat_runtime_tx_locks(
-            &ctx.db,
-            &*ctx.combat_ephemeral,
-            |snap, rt| {
-                let rt_self_destructs = super::snapshot_rt_self_destructs_in_rt(rt, None);
-                super::persist_rt_self_destructs_in_tx(snap, rt, &rt_self_destructs);
-
-                {
+        // Sync SP6 lifecycle state and collect due self-destruct entries atomically (`#1174`, `#1541`).
+        ctx.db.with_mut_snapshot(|snap| {
+            {
                     let st = snap.sp6_lifecycle.as_inner_mut();
 
                     // Re-validate inside the TX so concurrent jumps, docks, ship switches, or
@@ -1626,12 +1616,11 @@ pub fn on_advance_secs_internal(
                     }
                 }
 
-                // Collect due self-destructs without removing them from `st.self_destructs` or
-                // `rt` yet; the death commit transaction atomically validates & consumes them (`#1174`).
+                // Collect due self-destructs without removing them from `st.self_destructs` yet;
+                // the death commit transaction atomically validates & consumes them (`#1174`).
                 due_self_destructs =
-                    super::collect_due_self_destructs_in_tx(snap, rt, None, now_unix);
-            },
-        );
+                    super::collect_due_self_destructs_in_tx(snap, None, now_unix);
+        });
         for cid in pruned_hold_chars {
             if let Some(pair) = prelogoff_holds.get(&cid).copied() {
                 ctx.clear_prelogoff_hold_session_if_matches(cid, pair);

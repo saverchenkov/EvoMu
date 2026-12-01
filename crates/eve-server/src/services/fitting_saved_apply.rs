@@ -7,7 +7,7 @@ use crate::router::{BoundObjectEntry, ServerContext};
 use eve_db::{InventoryFlag, SavedFittingRecord, TypeId};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, ClientError, PyRep, UserErrorKey};
-use eve_sde::classification::{cat_ids, is_station_id, is_structure_id};
+use eve_sde::classification::{cat_ids, classify_slot_flag, is_station_id, is_structure_id, SlotKind};
 
 const MAX_BULK_FIT_SHIPS: usize = 30;
 const CORP_OFFICE_TYPE_ID: TypeId = 27;
@@ -414,7 +414,7 @@ pub async fn handle_fit_ships(
     }
 
     if !parsed_kw.fit_rigs {
-        desired_items.retain(|&(_, flag, _)| !(92..=99).contains(&(flag as u16)));
+        desired_items.retain(|&(_, flag, _)| classify_slot_flag(flag as u16) != SlotKind::Rig);
     }
     if !merged_v24_cargo && !parsed_kw.extra_cargo_totals.is_empty() {
         if let Err(e) =
@@ -783,12 +783,12 @@ fn parse_v24_fit_keyval(
                     ClientError::CustomInfo(msg),
                 ));
             };
-            if !fit_rigs && (92..=99).contains(&flag_u16) {
+            if !fit_rigs && classify_slot_flag(flag_u16) == SlotKind::Rig {
                 continue;
             }
             let inv_flag = InventoryFlag::from_u16(flag_u16);
             if (inv_flag as u16) != flag_u16
-                || !matches!(flag_u16, 11..=34 | 92..=94 | 125..=129)
+                || !crate::domain::fitting::is_ship_fitting_slot_flag(inv_flag)
             {
                 let msg = format!("Flag {flag_u16} is not a valid fitting destination");
                 return Err(BridgeRpcError::with_client_error(
@@ -962,7 +962,7 @@ fn decode_legacy_fit_data_for_target(
             if resolved_ship_id > 0 {
                 for it in snap.items.values() {
                     if it.location_id == resolved_ship_id
-                        && matches!(it.flag as u16, 11..=34 | 92..=94 | 125..=132)
+                        && crate::domain::fitting::is_ship_fitting_slot_flag(it.flag)
                         && ctx.sde.types.get(&it.type_id).map(|t| t.category_id) != Some(8)
                     {
                         occ.insert(it.flag as u16);
@@ -973,7 +973,9 @@ fn decode_legacy_fit_data_for_target(
                 eve_dogma::ShipFittingEngine::from_sde(resolved_ship_id, ship_type_id, &ctx.sde);
             if resolved_ship_id > 0 {
                 for it in snap.items.values() {
-                    if it.location_id == resolved_ship_id && matches!(it.flag as u16, 125..=132) {
+                    if it.location_id == resolved_ship_id
+                        && classify_slot_flag(it.flag as u16) == SlotKind::Subsystem
+                    {
                         let _ = engine.fit_module_with_state(
                             it.item_id,
                             it.type_id,
@@ -1039,20 +1041,12 @@ fn decode_legacy_fit_data_for_target(
                         ClientError::CustomInfo(msg),
                     ));
                 };
-                let is_allowed_flag = matches!(
-                    u16_flg,
-                    5 | 87
-                        | 11..=34
-                        | 92..=94
-                        | 125..=132
-                        | 158
-                        | 133..=151
-                        | 177
-                        | 179
-                        | 181
-                        | 182
-                        | 185
-                );
+                let parsed_flag = InventoryFlag::from_u16(u16_flg);
+                let is_allowed_flag = crate::domain::fitting::is_ship_fitting_slot_flag(parsed_flag)
+                    || matches!(
+                        u16_flg,
+                        5 | 87 | 158 | 133..=151 | 177 | 179 | 181 | 182 | 185
+                    );
                 if !is_allowed_flag {
                     let msg = format!("Flag {flg} is not a valid fitting destination");
                     return Err(BridgeRpcError::with_client_error(
@@ -1070,12 +1064,12 @@ fn decode_legacy_fit_data_for_target(
                         ClientError::CustomInfo(msg),
                     ));
                 };
-                if matches!(u16_flg, 11..=34 | 92..=94 | 125..=132)
+                if crate::domain::fitting::is_ship_fitting_slot_flag(parsed_flag)
                     && ctx.sde.types.get(&tid_u32).map(|t| t.category_id) != Some(8)
                 {
                     occupied_slots.insert(u16_flg);
                 }
-                desired_items.push((tid_u32, InventoryFlag::from_u16(u16_flg), qty));
+                desired_items.push((tid_u32, parsed_flag, qty));
                 continue;
             }
         }
@@ -1875,13 +1869,13 @@ fn validate_single_ship_target_in_snap(
     let ship_type = ctx.sde.types.get(&sh.type_id);
     let mut slot_preview_engine = eve_dogma::ShipFittingEngine::from_sde(ship_id, sh.type_id, &ctx.sde);
     for it in snap.items.values() {
-        if it.location_id == ship_id && matches!(it.flag as u16, 125..=132) {
+        if it.location_id == ship_id && classify_slot_flag(it.flag as u16) == SlotKind::Subsystem {
             let _ = slot_preview_engine.fit_module_with_state(it.item_id, it.type_id, it.flag as u16, true, &ctx.sde);
         }
     }
     for (idx, &(tid, flag, _)) in desired_items.iter().enumerate() {
         let flag_u16 = flag as u16;
-        if matches!(flag_u16, 125..=132) {
+        if classify_slot_flag(flag_u16) == SlotKind::Subsystem {
             let _ = slot_preview_engine.fit_module_with_state(
                 900_000_000 + idx as i64,
                 tid,
@@ -1913,7 +1907,7 @@ fn validate_single_ship_target_in_snap(
         .values()
         .filter(|i| {
             i.location_id == ship_id
-                && matches!(i.flag as u16, 11..=34 | 92..=94 | 125..=132)
+                && crate::domain::fitting::is_ship_fitting_slot_flag(i.flag)
                 && ctx.sde.types.get(&i.type_id).map(|t| t.category_id) != Some(8)
         })
         .map(|i| i.flag)
@@ -1923,7 +1917,7 @@ fn validate_single_ship_target_in_snap(
         .values()
         .filter(|i| {
             i.location_id == ship_id
-                && matches!(i.flag as u16, 11..=34)
+                && eve_dogma::is_toggleable_module_slot_flag(i.flag as u16)
                 && ctx.sde.types.get(&i.type_id).map(|t| t.category_id) == Some(8)
         })
         .map(|i| i.flag)
@@ -1933,7 +1927,7 @@ fn validate_single_ship_target_in_snap(
     let mut planned_charge_slots = HashSet::new();
     for &(tid, flag, _) in desired_items {
         let flag_u16 = flag as u16;
-        if matches!(flag_u16, 11..=34 | 92..=94 | 125..=132) {
+        if crate::domain::fitting::is_ship_fitting_slot_flag(flag) {
             let is_charge = ctx.sde.types.get(&tid).map(|t| t.category_id) == Some(8);
             let dup = if is_charge {
                 occupied_charge_slots.contains(&flag) || !planned_charge_slots.insert(flag)
@@ -1947,28 +1941,14 @@ fn validate_single_ship_target_in_snap(
                     client_error: None,
                 });
             }
-            if (11..=18).contains(&flag_u16) && flag_u16 - 11 >= low_slots {
-                return Err(BridgeRpcError {
-                    code: "UserError".into(),
-                    message: "SlotIndexExceedsHullSlots".into(),
-                    client_error: None,
-                });
-            }
-            if (19..=26).contains(&flag_u16) && flag_u16 - 19 >= med_slots {
-                return Err(BridgeRpcError {
-                    code: "UserError".into(),
-                    message: "SlotIndexExceedsHullSlots".into(),
-                    client_error: None,
-                });
-            }
-            if (27..=34).contains(&flag_u16) && flag_u16 - 27 >= hi_slots {
-                return Err(BridgeRpcError {
-                    code: "UserError".into(),
-                    message: "SlotIndexExceedsHullSlots".into(),
-                    client_error: None,
-                });
-            }
-            if (92..=94).contains(&flag_u16) && flag_u16 - 92 >= rig_slots {
+            let exceeds_hull_slots = match classify_slot_flag(flag_u16) {
+                SlotKind::Low => flag_u16 - (InventoryFlag::LoSlot0 as u16) >= low_slots,
+                SlotKind::Med => flag_u16 - (InventoryFlag::MedSlot0 as u16) >= med_slots,
+                SlotKind::High => flag_u16 - (InventoryFlag::HiSlot0 as u16) >= hi_slots,
+                SlotKind::Rig => flag_u16 - (InventoryFlag::RigSlot0 as u16) >= rig_slots,
+                _ => false,
+            };
+            if exceeds_hull_slots {
                 return Err(BridgeRpcError {
                     code: "UserError".into(),
                     message: "SlotIndexExceedsHullSlots".into(),
@@ -1987,7 +1967,7 @@ fn validate_single_ship_target_in_snap(
             });
         }
         let flag_u16 = flag as u16;
-        if matches!(flag_u16, 11..=34 | 92..=94 | 125..=132) {
+        if crate::domain::fitting::is_ship_fitting_slot_flag(flag) {
             let Some(m_type) = ctx.sde.types.get(&tid) else {
                 return Err(BridgeRpcError {
                     code: "ItemNotFound".into(),
@@ -2003,7 +1983,7 @@ fn validate_single_ship_target_in_snap(
                 });
             }
             let req_eff = if m_type.category_id == 8 {
-                if !matches!(flag_u16, 11..=34) {
+                if !eve_dogma::is_toggleable_module_slot_flag(flag_u16) {
                     return Err(BridgeRpcError {
                         code: "UserError".into(),
                         message: format!(
@@ -2094,12 +2074,12 @@ fn validate_single_ship_target_in_snap(
                 }
                 0
             } else {
-                match flag_u16 {
-                    11..=18 => 11_u16, // loPower
-                    19..=26 => 13_u16, // medPower
-                    27..=34 => 12_u16, // hiPower
-                    92..=94 => 2663_u16, // rigSlot
-                    125..=132 => 3772_u16, // subSystem
+                match classify_slot_flag(flag_u16) {
+                    SlotKind::Low => 11_u16,       // loPower
+                    SlotKind::Med => 13_u16,       // medPower
+                    SlotKind::High => 12_u16,      // hiPower
+                    SlotKind::Rig => 2663_u16,     // rigSlot
+                    SlotKind::Subsystem => 3772_u16, // subSystem
                     _ => 0,
                 }
             };
@@ -2110,7 +2090,7 @@ fn validate_single_ship_target_in_snap(
                     client_error: None,
                 });
             }
-            if (matches!(flag_u16, 92..=94) || m_type.effect_ids.contains(&2663)) && m_type.default_attributes.contains_key(&eve_sde::attr_ids::RIG_SIZE) {
+            if (classify_slot_flag(flag_u16) == SlotKind::Rig || m_type.effect_ids.contains(&2663)) && m_type.default_attributes.contains_key(&eve_sde::attr_ids::RIG_SIZE) {
                 let hull_rig_size = ship_type
                     .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::RIG_SIZE))
                     .copied()
@@ -2137,12 +2117,12 @@ fn validate_single_ship_target_in_snap(
         .copied()
         .unwrap_or(400.0);
     let existing_cal: f64 = snap.items.values()
-        .filter(|i| i.location_id == ship_id && matches!(i.flag as u16, 92..=94))
+        .filter(|i| i.location_id == ship_id && classify_slot_flag(i.flag as u16) == SlotKind::Rig)
         .filter_map(|i| ctx.sde.types.get(&i.type_id))
         .filter_map(|t| t.default_attributes.get(&eve_sde::attr_ids::UPGRADE_COST).copied())
         .sum();
     let new_cal: f64 = desired_items.iter()
-        .filter(|(_, flag, _)| matches!(*flag as u16, 92..=94))
+        .filter(|(_, flag, _)| classify_slot_flag(*flag as u16) == SlotKind::Rig)
         .filter_map(|(tid, _, q)| {
             ctx.sde.types.get(tid)
                 .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::UPGRADE_COST).copied())
@@ -2163,11 +2143,11 @@ fn validate_single_ship_target_in_snap(
         .get_attribute(eve_sde::attr_ids::TURRET_SLOTS_LEFT, &ctx.sde)
         .max(0.0) as usize;
     let existing_turrets = snap.items.values()
-        .filter(|i| i.location_id == ship_id && matches!(i.flag as u16, 27..=34))
+        .filter(|i| i.location_id == ship_id && classify_slot_flag(i.flag as u16) == SlotKind::High)
         .filter(|i| ctx.sde.types.get(&i.type_id).is_some_and(|t| t.effect_ids.contains(&42)))
         .count();
     let new_turrets = desired_items.iter()
-        .filter(|(_, flag, _)| matches!(*flag as u16, 27..=34))
+        .filter(|(_, flag, _)| classify_slot_flag(*flag as u16) == SlotKind::High)
         .filter(|(tid, _, _)| ctx.sde.types.get(tid).is_some_and(|t| t.effect_ids.contains(&42)))
         .count();
     if existing_turrets + new_turrets > max_turrets {
@@ -2183,11 +2163,11 @@ fn validate_single_ship_target_in_snap(
         .get_attribute(eve_sde::attr_ids::LAUNCHER_SLOTS_LEFT, &ctx.sde)
         .max(0.0) as usize;
     let existing_launchers = snap.items.values()
-        .filter(|i| i.location_id == ship_id && matches!(i.flag as u16, 27..=34))
+        .filter(|i| i.location_id == ship_id && classify_slot_flag(i.flag as u16) == SlotKind::High)
         .filter(|i| ctx.sde.types.get(&i.type_id).is_some_and(|t| t.effect_ids.contains(&40)))
         .count();
     let new_launchers = desired_items.iter()
-        .filter(|(_, flag, _)| matches!(*flag as u16, 27..=34))
+        .filter(|(_, flag, _)| classify_slot_flag(*flag as u16) == SlotKind::High)
         .filter(|(tid, _, _)| ctx.sde.types.get(tid).is_some_and(|t| t.effect_ids.contains(&40)))
         .count();
     if existing_launchers + new_launchers > max_launchers {
@@ -2200,8 +2180,7 @@ fn validate_single_ship_target_in_snap(
 
     // maxGroupFitted (1544 / 1548) and maxTypeFitted (2431 or 1548->1544)
     for &(tid, flag, _) in desired_items {
-        let flag_u16 = flag as u16;
-        if matches!(flag_u16, 11..=34 | 92..=94 | 125..=132) {
+        if crate::domain::fitting::is_ship_fitting_slot_flag(flag) {
             let Some(m_type) = ctx.sde.types.get(&tid) else { continue; };
             let group_limit = m_type
                 .default_attributes
@@ -2211,11 +2190,11 @@ fn validate_single_ship_target_in_snap(
             if let Some(limit_f) = group_limit {
                 let limit = limit_f as usize;
                 let existing = snap.items.values()
-                    .filter(|i| i.location_id == ship_id && matches!(i.flag as u16, 11..=34 | 92..=94 | 125..=132))
+                    .filter(|i| i.location_id == ship_id && crate::domain::fitting::is_ship_fitting_slot_flag(i.flag))
                     .filter(|i| ctx.sde.types.get(&i.type_id).is_some_and(|t| t.group_id == m_type.group_id))
                     .count();
                 let planned = desired_items.iter()
-                    .filter(|(_t, f, _)| matches!(*f as u16, 11..=34 | 92..=94 | 125..=132))
+                    .filter(|(_t, f, _)| crate::domain::fitting::is_ship_fitting_slot_flag(*f))
                     .filter(|(t, _, _)| ctx.sde.types.get(t).is_some_and(|ty| ty.group_id == m_type.group_id))
                     .count();
                 if existing + planned > limit {
@@ -2240,10 +2219,10 @@ fn validate_single_ship_target_in_snap(
             if let Some(limit_f) = type_limit {
                 let limit = limit_f as usize;
                 let existing = snap.items.values()
-                    .filter(|i| i.location_id == ship_id && matches!(i.flag as u16, 11..=34 | 92..=94 | 125..=132) && i.type_id == tid)
+                    .filter(|i| i.location_id == ship_id && crate::domain::fitting::is_ship_fitting_slot_flag(i.flag) && i.type_id == tid)
                     .count();
                 let planned = desired_items.iter()
-                    .filter(|(t, f, _)| matches!(*f as u16, 11..=34 | 92..=94 | 125..=132) && *t == tid)
+                    .filter(|(t, f, _)| crate::domain::fitting::is_ship_fitting_slot_flag(*f) && *t == tid)
                     .count();
                 if existing + planned > limit {
                     return Err(BridgeRpcError {
@@ -2445,10 +2424,11 @@ fn validate_single_ship_target_in_snap(
             });
         }
         let flag_u16 = flag as u16;
-        let is_allowed_flag = matches!(
-            flag_u16,
-            5 | 87 | 11..=34 | 92..=94 | 125..=132 | 158 | 133..=151 | 177 | 179 | 181 | 182 | 185
-        );
+        let is_allowed_flag = crate::domain::fitting::is_ship_fitting_slot_flag(flag)
+            || matches!(
+                flag_u16,
+                5 | 87 | 158 | 133..=151 | 177 | 179 | 181 | 182 | 185
+            );
         if !is_allowed_flag {
             return Err(BridgeRpcError {
                 code: "InvalidFittingFlag".into(),
@@ -2456,7 +2436,7 @@ fn validate_single_ship_target_in_snap(
                 client_error: None,
             });
         }
-        if matches!(flag_u16, 11..=34 | 92..=94 | 125..=132) {
+        if crate::domain::fitting::is_ship_fitting_slot_flag(flag) {
             let cat = ctx.sde.types.get(&tid).map(|t| t.category_id).unwrap_or(0);
             if !matches!(cat, 7 | 8 | 32) || (cat != 8 && req_qty != 1) {
                 return Err(BridgeRpcError {
@@ -2567,13 +2547,13 @@ fn validate_and_apply_fitting_with_options(
         if cat == 8 {
             return (5u8, flag as u16);
         }
-        match flag as u16 {
-            125..=132 => (0u8, flag as u16),
-            92..=94 => (1u8, flag as u16),
-            11..=18 => (2u8, flag as u16),
-            19..=26 => (3u8, flag as u16),
-            27..=34 => (4u8, flag as u16),
-            f => (6u8, f),
+        match classify_slot_flag(flag as u16) {
+            SlotKind::Subsystem => (0u8, flag as u16),
+            SlotKind::Rig => (1u8, flag as u16),
+            SlotKind::Low => (2u8, flag as u16),
+            SlotKind::Med => (3u8, flag as u16),
+            SlotKind::High => (4u8, flag as u16),
+            _ => (6u8, flag as u16),
         }
     });
 
@@ -2738,7 +2718,7 @@ fn validate_and_apply_fitting_with_options(
                     .with_character_skills(char_skills.clone());
             for it in snap.items.values() {
                 if it.location_id == ship_id
-                    && matches!(it.flag as u16, 11..=34 | 92..=94 | 125..=132)
+                    && crate::domain::fitting::is_ship_fitting_slot_flag(it.flag)
                     && ctx.sde.types.get(&it.type_id).map(|t| t.category_id) != Some(8)
                 {
                     let is_on = snap
@@ -2761,7 +2741,7 @@ fn validate_and_apply_fitting_with_options(
             for &(tid, flag, req_qty) in &sorted_desired {
                 let flag_u16 = flag as u16;
                 let cat = ctx.sde.types.get(&tid).map(|t| t.category_id).unwrap_or(0);
-                let is_mod = matches!(flag_u16, 11..=34 | 92..=94 | 125..=132) && cat != 8;
+                let is_mod = crate::domain::fitting::is_ship_fitting_slot_flag(flag) && cat != 8;
                 if is_mod
                     && snap.items.values().any(|i| {
                         i.location_id == ship_id

@@ -1004,3 +1004,156 @@ async fn reprocess_multi_item_batch_skips_insufficient_portion_stacks() {
     .unwrap_err();
     assert_eq!(all_small_err.code, "InsufficientBatchPortion");
 }
+
+#[tokio::test]
+async fn indexed_mining_and_reprocess_lookups_zero_item_walks() {
+    let mut ctx = test_ctx();
+    upsert_type(&mut ctx.sde, 17470, 462, 25, "Veldspar II-Grade", 0.1, 0.0, 100, &[]);
+    {
+        let reg = Arc::make_mut(&mut ctx.sde);
+        reg.type_materials.insert(
+            17470,
+            vec![TypeMaterialEntry {
+                material_type_id: 34,
+                quantity: 440,
+            }],
+        );
+        reg.type_materials.insert(
+            23,
+            vec![TypeMaterialEntry {
+                material_type_id: 34,
+                quantity: 10,
+            }],
+        );
+    }
+
+    let station_id = 60_003_760_i64;
+    let char_id = 90_000_001_i64;
+    let corp_id = 98_950_001_i64;
+    let office_id = 99_310_001_i64;
+    let ship_id = 99_310_002_i64;
+    let mod_id = 99_310_003_i64;
+    let cargo_ore_id = 99_310_004_i64;
+    let cont_id = 99_310_005_i64;
+    let cont_child_id = 99_310_006_i64;
+    let hangar_ore_id = 99_310_007_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = Some(station_id);
+        }
+        snap.items.insert(
+            office_id,
+            make_item(office_id, 27, corp_id, station_id, InventoryFlag::CorpSAG1, 1),
+        );
+        snap.items.insert(
+            ship_id,
+            make_item(ship_id, 587, char_id, station_id, InventoryFlag::Hangar, 1),
+        );
+        snap.items.insert(
+            mod_id,
+            make_item(mod_id, 2873, char_id, ship_id, InventoryFlag::HiSlot0, 1),
+        );
+        snap.items.insert(
+            cargo_ore_id,
+            make_item(cargo_ore_id, 17470, char_id, ship_id, InventoryFlag::Cargo, 10),
+        );
+        let mut cont_rec = make_item(cont_id, 23, char_id, station_id, InventoryFlag::Hangar, 1);
+        cont_rec.singleton = false;
+        snap.items.insert(cont_id, cont_rec);
+        snap.items.insert(
+            cont_child_id,
+            make_item(cont_child_id, 34, char_id, cont_id, InventoryFlag::Hangar, 5),
+        );
+        snap.items.insert(
+            hangar_ore_id,
+            make_item(hangar_ore_id, 17470, char_id, station_id, InventoryFlag::Hangar, 200),
+        );
+        for offset in 0..32_i64 {
+            let uid = 99_311_000_i64 + offset;
+            snap.items.insert(
+                uid,
+                make_item(uid, 34, 90_000_999, 60_003_761, InventoryFlag::Hangar, 50),
+            );
+        }
+    });
+
+    ctx.db.with_snapshot(|snap| snap.reset_full_table_walk_counts());
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(find_corp_office_at_station(snap, corp_id, station_id), Some(office_id));
+        let cargo_vol = sum_items_volume_m3(
+            &ctx.sde,
+            snap.items.items_in_location_with_flag(ship_id, InventoryFlag::Cargo),
+        );
+        assert!(cargo_vol > 0.0);
+        let cont_vol = sum_items_volume_m3(&ctx.sde, snap.items.items_in_location(cont_id));
+        assert!(cont_vol > 0.0);
+
+        let ship_item = snap.items.get(&ship_id).expect("ship");
+        let ship_type = ctx.sde.types.get(&ship_item.type_id).expect("ship type");
+        let parsed = ParsedReprocessArgs {
+            item_ids: vec![hangar_ore_id],
+            is_multi_arg: false,
+            from_loc: None,
+            explicit_out_owner: None,
+            explicit_out_loc: Some(ship_id),
+            explicit_out_flag: Some(InventoryFlag::Cargo),
+        };
+        let resolved = resolve_ship_hold_dest(
+            &ctx.sde,
+            snap,
+            &std::collections::HashMap::new(),
+            &parsed,
+            ship_item,
+            ship_type,
+            station_id,
+            char_id,
+            corp_id,
+        )
+        .expect("resolve_ship_hold_dest ok");
+        assert_eq!(resolved.location_id, ship_id);
+        assert_eq!(snap.full_table_walk_counts(), (0, 0));
+    });
+
+    let mut sess = make_session(char_id, corp_id, Some(30_000_142), None);
+    sess.station_id = Some(station_id);
+    ctx.db.with_snapshot(|snap| snap.reset_full_table_walk_counts());
+
+    // Non-empty container is rejected without full walk (`ids_in_location`)
+    let non_empty_err = handle(
+        &ctx,
+        &mut sess,
+        "reprocessingSvc",
+        "Reprocess",
+        &[PyRep::List(vec![PyRep::Integer(cont_id)])],
+        None,
+    )
+    .await
+    .expect("handled")
+    .expect_err("non-empty container rejected");
+    assert_eq!(non_empty_err.code, "ItemMustBeRepackaged");
+
+    // Reprocess into ship cargo validates ship cargo volume without full walk
+    let ok_rep = handle(
+        &ctx,
+        &mut sess,
+        "reprocessingSvc",
+        "Reprocess",
+        &[
+            PyRep::List(vec![PyRep::Integer(hangar_ore_id)]),
+            PyRep::Integer(station_id),
+            PyRep::Integer(char_id),
+            PyRep::Integer(ship_id),
+            PyRep::Integer(InventoryFlag::Cargo as i64),
+        ],
+        None,
+    )
+    .await
+    .expect("handled")
+    .expect("Reprocess into ship cargo ok");
+    assert!(matches!(ok_rep, PyRep::Tuple(_)));
+
+    let (item_walks, _) = ctx.db.with_snapshot(|snap| snap.full_table_walk_counts());
+    assert_eq!(item_walks, 0, "Reprocess path must incur zero full item-table walks");
+}
+

@@ -3449,3 +3449,135 @@ fn price_history_rpcs_stay_client_aligned_across_advancetime_and_filter_zero_row
     assert_eq!(old_34_rebased.len(), 1);
     assert!(new_34_rebased.is_empty());
 }
+
+#[test]
+fn indexed_multi_sell_and_cancel_order_isolate_owner_and_contents() {
+    let ctx = test_ctx();
+    let seller_id = 90_000_001_i64;
+    let other_id = 90_000_002_i64;
+    let corp_id = ctx.db.with_snapshot(|s| s.characters[&seller_id].corporation_id);
+    let mut sess = jita_session(seller_id, corp_id);
+    let kw = HashMap::new();
+
+    let bad_ship_id = 995_800_001_i64;
+    let cargo_in_ship_id = 995_800_002_i64;
+    let sell_stack_id = 995_800_003_i64;
+
+    ctx.db.with_mut_snapshot(|s| {
+        s.market_orders.clear();
+        if let Some(ch) = s.characters.get_mut(&seller_id) {
+            ch.balance = IskCents::from_isk(50_000_000);
+        }
+        let seeded_ids: Vec<i64> = s
+            .items
+            .ids_owned_by(seller_id)
+            .filter(|id| s.items.get(id).is_some_and(|i| i.type_id == 34 || i.type_id == 587))
+            .collect();
+        for id in seeded_ids {
+            s.items.remove(&id);
+        }
+        // Background items owned by another character in Jita must never leak into resolution.
+        for idx in 0..400_i64 {
+            s.items.insert(
+                995_850_000 + idx,
+                InventoryItemRecord {
+                    item_id: 995_850_000 + idx,
+                    type_id: if idx % 2 == 0 { 34 } else { 587 },
+                    owner_id: other_id,
+                    location_id: JITA_STATION_ID,
+                    flag: InventoryFlag::Hangar,
+                    quantity: if idx % 2 == 0 { 100 } else { 1 },
+                    singleton: idx % 2 != 0,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+
+        s.items.insert(
+            bad_ship_id,
+            InventoryItemRecord {
+                item_id: bad_ship_id,
+                type_id: 587,
+                owner_id: seller_id,
+                location_id: JITA_STATION_ID,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        s.items.insert(
+            cargo_in_ship_id,
+            InventoryItemRecord {
+                item_id: cargo_in_ship_id,
+                type_id: 34,
+                owner_id: seller_id,
+                location_id: bad_ship_id,
+                flag: InventoryFlag::Cargo,
+                quantity: 5,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        s.items.insert(
+            sell_stack_id,
+            InventoryItemRecord {
+                item_id: sell_stack_id,
+                type_id: 34,
+                owner_id: seller_id,
+                location_id: JITA_STATION_ID,
+                flag: InventoryFlag::Hangar,
+                quantity: 20,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+
+    // Non-empty ship is rejected via `has_positive_contents` on both `itemID=0` and explicit `itemID`.
+    for raw_id in [0_i64, bad_ship_id] {
+        let entry = PyRep::keyval([
+            ("stationID", PyRep::Integer(JITA_STATION_ID)),
+            ("typeID", PyRep::Integer(587)),
+            ("itemID", PyRep::Integer(raw_id)),
+            ("price", PyRep::Real(250_000.0)),
+            ("quantity", PyRep::Integer(1)),
+        ]);
+        let err = call_escrow_kw(&ctx, &mut sess, "PlaceMultiSellOrder", &[PyRep::List(vec![entry])], &kw)
+            .expect_err("selling non-empty ship must fail");
+        assert_eq!(err.code, "InvalidState");
+    }
+
+    // Empty Tritanium stack sells 10 via `itemID=0`, then `CancelCharOrder` merges back to 20.
+    let sell_entry = PyRep::keyval([
+        ("stationID", PyRep::Integer(JITA_STATION_ID)),
+        ("typeID", PyRep::Integer(34)),
+        ("itemID", PyRep::Integer(0)),
+        ("price", PyRep::Real(12.0)),
+        ("quantity", PyRep::Integer(10)),
+    ]);
+    call_escrow_kw(&ctx, &mut sess, "PlaceMultiSellOrder", &[PyRep::List(vec![sell_entry])], &kw)
+        .expect("PlaceMultiSellOrder succeeds on empty hangar stack");
+
+    let order_id = ctx.db.with_snapshot(|s| {
+        assert_eq!(s.items.get(&sell_stack_id).map(|i| i.quantity), Some(10));
+        s.market_orders
+            .values()
+            .find(|o| o.owner_id == seller_id && o.type_id == 34 && !o.is_bid && o.vol_remaining == 10)
+            .map(|o| o.order_id)
+            .expect("sell order created")
+    });
+
+    call_escrow_kw(&ctx, &mut sess, "CancelCharOrder", &[PyRep::Integer(order_id)], &kw)
+        .expect("CancelCharOrder succeeds");
+
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.items.get(&sell_stack_id).map(|i| i.quantity), Some(20));
+        assert_eq!(s.items.get(&cargo_in_ship_id).map(|i| i.quantity), Some(5));
+        s.items.assert_indexes_consistent();
+    });
+}

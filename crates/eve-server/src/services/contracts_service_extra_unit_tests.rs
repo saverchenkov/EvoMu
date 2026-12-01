@@ -1042,6 +1042,7 @@ fn contract_fitted_ship_and_non_empty_container_lifecycle_and_validation() {
                 solar_system_id: 30_000_142,
                 started_unix: 10,
                 detonate_at_unix: 130,
+                sim_remaining_secs: None,
             },
         );
     });
@@ -1555,6 +1556,7 @@ fn contract_fitted_ship_and_non_empty_container_lifecycle_and_validation() {
                     solar_system_id: 30_000_142,
                     started_unix: 100,
                     detonate_at_unix: 999_999_999,
+                    sim_remaining_secs: None,
                 },
             );
         }

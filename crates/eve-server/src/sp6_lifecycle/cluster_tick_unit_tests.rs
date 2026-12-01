@@ -353,6 +353,7 @@ async fn on_advance_secs_collapse_abyssal_and_tick_background_cluster() {
                 solar_system_id: sys_id,
                 started_unix: now_unix.saturating_sub(120),
                 detonate_at_unix: now_unix,
+                sim_remaining_secs: None,
             },
         );
     });
@@ -3634,44 +3635,41 @@ async fn self_destruct_abort_before_tick_persist_not_resurrected_by_cluster_tick
         .await
         .unwrap();
 
-    // 1. Start countdown, snapshot `rt_self_destructs` as the tick does, abort, then run persistence step.
+    // 1. Start countdown, capture generation token, abort, then verify stale token cannot detonate.
     let detonate_1 = base_now + 120;
     crate::sp6_lifecycle::register_self_destruct_countdown(
         &ctx, ship_id, char_id, sys_id, base_now, detonate_1,
     );
-    let rt_snapshot = crate::sp6_lifecycle::snapshot_rt_self_destructs(&ctx, None);
-    assert_eq!(rt_snapshot.len(), 1);
-    assert_eq!(rt_snapshot[0].entry.ship_id, ship_id);
+    let stale_gen_1 = ctx.db.with_snapshot(|snap| {
+        crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, ship_id)
+    });
     assert!(crate::sp6_lifecycle::abort_self_destruct_for_ship(
         &ctx, ship_id
     ));
-
-    // Persistence step with stale snapshot must NOT resurrect the aborted countdown.
-    crate::sp6_lifecycle::persist_rt_self_destructs_snapshot(&ctx, &rt_snapshot);
     assert_eq!(
         crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.self_destructs.len()),
         0
     );
-    assert_eq!(
-        crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-            rt.self_destruct_countdowns.len()
-        }),
-        0
-    );
 
-    // 2. Advance clock past `detonate_at_unix` and run cluster lifecycle ticks: ship survives intact.
+    // 2. Advance clock past `detonate_at_unix`, test stale token guard and run cluster lifecycle ticks: ship survives intact.
     ctx.advance_secs(125);
+    let stale_res_1 = crate::combat::death_pipeline::execute_guarded_self_destruct_sync(
+        &ctx,
+        sys_id,
+        char_id,
+        ship_id,
+        glam::DVec3::ZERO,
+        ctx.now_unix(),
+        Some(stale_gen_1),
+        true,
+    )
+    .expect("stale completion guard returns Ok");
+    assert!(stale_res_1.is_none());
     on_advance_secs(&ctx, ctx.now_unix(), 5);
     tick_background_cluster(&ctx).await;
 
     assert_eq!(
         crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.self_destructs.len()),
-        0
-    );
-    assert_eq!(
-        crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-            rt.self_destruct_countdowns.len()
-        }),
         0
     );
     ctx.db.with_snapshot(|snap| {
@@ -3691,13 +3689,15 @@ async fn self_destruct_abort_before_tick_persist_not_resurrected_by_cluster_tick
         .unwrap()
         .is_some());
 
-    // 3. Abort-then-restart race: stale snapshot from old countdown must not overwrite new `detonate_at_unix`.
+    // 3. Abort-then-immediate-restart race: completion with old token must destroy nothing, and new countdown runs full length.
     let t2 = ctx.now_unix();
     let det2 = t2 + 120;
     crate::sp6_lifecycle::register_self_destruct_countdown(
         &ctx, ship_id, char_id, sys_id, t2, det2,
     );
-    let stale_snap2 = crate::sp6_lifecycle::snapshot_rt_self_destructs(&ctx, None);
+    let stale_gen_2 = ctx.db.with_snapshot(|snap| {
+        crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, ship_id)
+    });
     assert!(crate::sp6_lifecycle::abort_self_destruct_for_ship(
         &ctx, ship_id
     ));
@@ -3706,7 +3706,6 @@ async fn self_destruct_abort_before_tick_persist_not_resurrected_by_cluster_tick
     crate::sp6_lifecycle::register_self_destruct_countdown(
         &ctx, ship_id, char_id, sys_id, t3, det3,
     );
-    crate::sp6_lifecycle::persist_rt_self_destructs_snapshot(&ctx, &stale_snap2);
 
     assert_eq!(
         crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| {
@@ -3716,6 +3715,18 @@ async fn self_destruct_abort_before_tick_persist_not_resurrected_by_cluster_tick
     );
     ctx.advance_secs(121);
     assert_eq!(ctx.now_unix(), det2 + 1);
+    let stale_res_2 = crate::combat::death_pipeline::execute_guarded_self_destruct_sync(
+        &ctx,
+        sys_id,
+        char_id,
+        ship_id,
+        glam::DVec3::ZERO,
+        ctx.now_unix(),
+        Some(stale_gen_2),
+        true,
+    )
+    .expect("stale completion guard returns Ok");
+    assert!(stale_res_2.is_none());
     on_advance_secs(&ctx, ctx.now_unix(), 1);
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.characters[&char_id].active_ship_id, ship_id);
@@ -3727,6 +3738,16 @@ async fn self_destruct_abort_before_tick_persist_not_resurrected_by_cluster_tick
                 .map(|e| e.detonate_at_unix),
             Some(det3)
         );
+    });
+
+    // Advance through the remainder of the restarted countdown; it runs its full length and detonates.
+    ctx.advance_secs(14);
+    assert_eq!(ctx.now_unix(), det3);
+    on_advance_secs(&ctx, ctx.now_unix(), 1);
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&ship_id));
+        assert_eq!(snap.killmails.len(), km_before + 1);
+        assert_eq!(snap.sp6_lifecycle.self_destructs.len(), 0);
     });
 }
 
@@ -3811,12 +3832,6 @@ async fn self_destruct_due_countdown_aborts_cleanly_if_docked_or_unowned_gh_1174
         assert_eq!(snap.killmails.len(), km_before);
         assert_eq!(snap.sp6_lifecycle.self_destructs.len(), 0);
     });
-    assert_eq!(
-        crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-            rt.self_destruct_countdowns.len()
-        }),
-        0
-    );
 }
 
 #[tokio::test]
@@ -4681,6 +4696,249 @@ async fn disconnected_emergency_warp_cluster_tick_wakes_with_disconnected_ship_r
             crate::system_actor::ClusterTickWakeReason::DisconnectedShip,
         ))
     );
+}
+
+#[tokio::test]
+async fn self_destruct_clears_on_ship_delete_trade_and_char_delete_and_due_scan_destroys_nothing() {
+    let ctx = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()));
+    let base_now = 1_780_000_000_u64;
+    ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(base_now)));
+    let sys_id = 30_000_142_u32;
+    let station_id = 60_003_760_i64;
+    let char_a = 90_000_001_i64;
+    let char_b = 90_000_002_i64;
+    let char_del = 90_991_003_i64;
+
+    let ship_deleted = 840_101_i64;
+    let ship_traded = 840_102_i64;
+    let ship_escrowed = 840_103_i64;
+    let ship_char_del = 840_104_i64;
+
+    let km_before = ctx.db.with_mut_snapshot(|snap| {
+        let mut tmpl = snap.characters[&char_a].clone();
+        tmpl.character_id = char_del;
+        tmpl.user_id = 1;
+        tmpl.corporation_id = 1_000_009;
+        tmpl.solar_system_id = sys_id;
+        tmpl.station_id = None;
+        tmpl.structure_id = None;
+        tmpl.active_ship_id = ship_char_del;
+        snap.characters.insert(char_del, tmpl);
+
+        for (iid, owner_id, loc_id, flag) in [
+            (ship_deleted, char_a, i64::from(sys_id), InventoryFlag::None),
+            (ship_traded, char_a, station_id, InventoryFlag::Hangar),
+            (ship_escrowed, char_a, station_id, InventoryFlag::Hangar),
+            (ship_char_del, char_del, i64::from(sys_id), InventoryFlag::None),
+        ] {
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: 587,
+                    owner_id,
+                    location_id: loc_id,
+                    flag,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        if let Some(ca) = snap.characters.get_mut(&char_a) {
+            ca.solar_system_id = sys_id;
+            ca.station_id = Some(station_id);
+            ca.structure_id = None;
+        }
+        if let Some(cb) = snap.characters.get_mut(&char_b) {
+            cb.solar_system_id = sys_id;
+            cb.station_id = Some(station_id);
+            cb.structure_id = None;
+        }
+        snap.killmails.len()
+    });
+
+    // Seed active self-destruct countdowns for all four ships.
+    for (sid, cid) in [
+        (ship_deleted, char_a),
+        (ship_traded, char_a),
+        (ship_escrowed, char_a),
+        (ship_char_del, char_del),
+    ] {
+        crate::sp6_lifecycle::register_self_destruct_countdown(
+            &ctx,
+            sid,
+            cid,
+            sys_id,
+            base_now,
+            base_now + 120,
+        );
+    }
+    assert_eq!(
+        crate::services::gm_soak_commands::combat_ephemeral_test_helpers::self_destruct_count(&ctx),
+        4
+    );
+
+    // 1. Ship traded away via direct trade (`trademgr`): countdown row clears immediately.
+    let mut sess_a = eve_machonet::SessionState {
+        user_id: Some(1),
+        character_id: Some(char_a),
+        station_id: Some(station_id),
+        solar_system_id: Some(sys_id),
+        ..Default::default()
+    };
+    let mut sess_b = eve_machonet::SessionState {
+        user_id: Some(2),
+        character_id: Some(char_b),
+        station_id: Some(station_id),
+        solar_system_id: Some(sys_id),
+        ..Default::default()
+    };
+    ctx.db
+        .acquire_online_lock(1, 501, Some(char_a), false, base_now)
+        .unwrap();
+    ctx.db
+        .acquire_online_lock(2, 502, Some(char_b), false, base_now)
+        .unwrap();
+    let init = crate::services::wallet_services_ext::handle(
+        &ctx,
+        &mut sess_a,
+        "trademgr",
+        "InitiateTrade",
+        &[eve_proto::PyRep::Integer(char_b)],
+        &HashMap::new(),
+    )
+    .unwrap()
+    .unwrap();
+    let bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&init)
+        .expect("InitiateTrade bound id");
+    let trade_id = crate::services::wallet_services_ext::handle_trademgr_rpc(
+        &ctx,
+        &mut sess_a,
+        None,
+        "List",
+        &[eve_proto::PyRep::Integer(bid as i64)],
+        &HashMap::new(),
+    )
+    .unwrap()
+    .unwrap()
+    .dict_get("tradeContainerID")
+    .unwrap()
+    .as_i64()
+    .unwrap();
+    crate::services::wallet_services_ext::handle_trademgr_rpc(
+        &ctx,
+        &mut sess_a,
+        None,
+        "AddItem",
+        &[
+            eve_proto::PyRep::Integer(trade_id),
+            eve_proto::PyRep::Integer(ship_traded),
+            eve_proto::PyRep::Integer(1),
+        ],
+        &HashMap::new(),
+    )
+    .unwrap()
+    .unwrap();
+    crate::services::wallet_services_ext::handle_trademgr_rpc(
+        &ctx,
+        &mut sess_a,
+        None,
+        "MakeOffer",
+        &[eve_proto::PyRep::Integer(trade_id), eve_proto::PyRep::Bool(true)],
+        &HashMap::new(),
+    )
+    .unwrap()
+    .unwrap();
+    let trade_res = crate::services::wallet_services_ext::handle_trademgr_rpc(
+        &ctx,
+        &mut sess_b,
+        None,
+        "MakeOffer",
+        &[eve_proto::PyRep::Integer(trade_id), eve_proto::PyRep::Bool(true)],
+        &HashMap::new(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        trade_res
+            .dict_get("completed")
+            .and_then(eve_proto::PyRep::as_bool),
+        Some(true)
+    );
+    assert!(
+        !crate::services::gm_soak_commands::combat_ephemeral_test_helpers::contains_self_destruct(
+            &ctx,
+            ship_traded
+        )
+    );
+
+    // 2. Ship transferred via contract escrow (`settle_contract_escrow_items`): clears immediately.
+    ctx.db.with_mut_snapshot(|snap| {
+        let transferred = snap.settle_contract_escrow_items(
+            990_001,
+            &[ship_escrowed],
+            char_b,
+            station_id,
+            Some(InventoryFlag::Hangar),
+            false,
+        );
+        assert_eq!(transferred, vec![ship_escrowed]);
+    });
+    assert!(
+        !crate::services::gm_soak_commands::combat_ephemeral_test_helpers::contains_self_destruct(
+            &ctx,
+            ship_escrowed
+        )
+    );
+
+    // 3. Character deleted while countdown runs (`DeleteCharacter`): clears immediately.
+    let mut gm_sess = eve_machonet::SessionState {
+        user_id: Some(1),
+        character_id: Some(char_a),
+        role: eve_machonet::service_roles::ROLE_GML,
+        ..Default::default()
+    };
+    let del_res = crate::services::character_lifecycle::handle(
+        &ctx,
+        &mut gm_sess,
+        "charUnboundMgr",
+        "DeleteCharacter",
+        &[eve_proto::PyRep::Integer(char_del)],
+        &HashMap::new(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        del_res.dict_get("deleted"),
+        Some(&eve_proto::PyRep::Bool(true))
+    );
+    assert!(
+        !crate::services::gm_soak_commands::combat_ephemeral_test_helpers::contains_self_destruct(
+            &ctx,
+            ship_char_del
+        )
+    );
+
+    // 4. Ship deleted directly from world items while countdown runs: next due scan prunes row
+    //    and destroys nothing across the entire cluster.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.remove(&ship_deleted);
+    });
+    ctx.advance_secs(125);
+    on_advance_secs(&ctx, ctx.now_unix(), 1);
+
+    assert_eq!(
+        crate::services::gm_soak_commands::combat_ephemeral_test_helpers::self_destruct_count(&ctx),
+        0
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.sp6_lifecycle.self_destructs.is_empty());
+        assert_eq!(snap.killmails.len(), km_before);
+        assert_eq!(snap.items.get(&ship_traded).map(|i| i.owner_id), Some(char_b));
+        assert_eq!(snap.items.get(&ship_escrowed).map(|i| i.owner_id), Some(char_b));
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

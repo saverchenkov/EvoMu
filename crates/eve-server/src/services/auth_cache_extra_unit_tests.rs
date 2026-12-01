@@ -1360,13 +1360,6 @@ async fn slash_tr_live_origin_abandons_drones_fighters_probes_and_aborts_self_de
         assert_eq!(snap.items[&fighter_id].location_id, i64::from(live_sys));
         assert!(!snap.sp6_lifecycle.self_destructs.contains_key(&ship_id));
     });
-    assert!(
-        !ctx.combat_ephemeral
-            .read()
-            .unwrap()
-            .self_destruct_countdowns
-            .contains_key(&ship_id)
-    );
     // Post-`/tr` arrival combat state carries taken live HP, and destination checkpoints + positions commit (`T2E-R3-01`).
     let dest_h = ctx.systems.get_handle(dest_sys).expect("dest system woken");
     let tr_cs = dest_h.get_combat_state(ship_id).await.unwrap().expect("dest combat state");
@@ -1454,12 +1447,5 @@ async fn slash_tr_live_origin_abandons_drones_fighters_probes_and_aborts_self_de
     ctx.db.with_snapshot(|snap| {
         assert!(!snap.sp6_lifecycle.self_destructs.contains_key(&remote_ship));
     });
-    assert!(
-        !ctx.combat_ephemeral
-            .read()
-            .unwrap()
-            .self_destruct_countdowns
-            .contains_key(&remote_ship)
-    );
 }
 

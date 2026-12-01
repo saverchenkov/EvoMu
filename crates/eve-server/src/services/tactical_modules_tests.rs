@@ -853,3 +853,95 @@ async fn wire_module_deactivation_hook_flushes_remote_assistance_on_current_thre
         "cold/missing system handle must leave DB limited_engagements unmutated"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn indexed_tactical_wormhole_and_rtc_queries_avoid_full_table_walks() {
+    let ctx = test_ctx_with_custom_types(|sde| {
+        sde.types.insert(
+            999_191,
+            custom_inv_type(
+                sde,
+                999_191,
+                209,
+                7,
+                "Remote Tracking Computer",
+                &[(54, 40_000.0), (2044, 15_000.0), (351, 20.0)],
+            ),
+        );
+    });
+    let char_id = 94_543_001_i64;
+    let logi_char_id = 94_543_002_i64;
+    let sys_id = 30_002_543_u32;
+    let ship_id = 1_000_543_001_i64;
+    let logi_ship_id = 1_000_543_002_i64;
+    let bastion_mod_id = 1_000_543_003_i64;
+    let rtc_mod_id = 1_000_543_004_i64;
+
+    ensure_char(&ctx, char_id, 98_543_001, sys_id, ship_id, 1);
+    ensure_char(&ctx, logi_char_id, 98_543_002, sys_id, logi_ship_id, 1);
+    insert_item(&ctx, ship_id, 587, char_id, i64::from(sys_id), InventoryFlag::None, 1, true);
+    insert_item(&ctx, logi_ship_id, 587, logi_char_id, i64::from(sys_id), InventoryFlag::None, 1, true);
+    insert_item(&ctx, bastion_mod_id, 33400, char_id, ship_id, InventoryFlag::HiSlot0, 1, true);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.module_active_states.insert(bastion_mod_id);
+        for offset in 0..250_i64 {
+            let iid = 1_000_600_000 + offset;
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: 34,
+                    owner_id: char_id,
+                    location_id: 60_600_000 + offset,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    let rtc_type = ctx.sde.types.get(&999_191).expect("custom RTC").clone();
+    let rtc_state = DogmaItemState::from_sde(logi_char_id, 999_191, &ctx.sde);
+    apply_projected_remote_assistance(
+        &ctx,
+        logi_char_id,
+        logi_ship_id,
+        rtc_mod_id,
+        &rtc_type,
+        &rtc_state,
+        Some(ship_id),
+        10_000.0,
+    )
+    .expect("project RTC");
+    let mut ball = Ball {
+        id: ship_id,
+        type_id: 587,
+        position: DVec3::ZERO,
+        velocity: DVec3::ZERO,
+        max_velocity: 500.0,
+        inertia: 1.0,
+        mass: 1_000_000.0,
+        radius: 200.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+
+    ctx.db.with_snapshot(|s| s.reset_full_table_walk_counts());
+    let wh_err = prepare_ship_for_wormhole_jump(&ctx, &sys, char_id, ship_id, &mut ball)
+        .await
+        .unwrap_err();
+    assert_eq!(wh_err.code, "CannotJumpWormholeWhileImmobilized");
+
+    let mut mod_attrs = HashMap::from([(54u16, 10_000.0), (158, 5_000.0), (160, 0.05)]);
+    apply_projected_rtc_to_module_attrs(&ctx, ship_id, &mut mod_attrs);
+    assert!(*mod_attrs.get(&54).unwrap() > 10_050.0);
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.full_table_walk_counts()),
+        (0, 0),
+        "prepare_ship_for_wormhole_jump and apply_projected_rtc_to_module_attrs must make zero full-table walks"
+    );
+
+    remove_projected_remote_assistance(&ctx, logi_ship_id, rtc_mod_id);
+}

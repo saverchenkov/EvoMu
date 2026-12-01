@@ -1008,93 +1008,56 @@ pub async fn handle_wrecks_killmails(
                 },
             }
             let decision: Result<SelfDestructRpcAction, BridgeRpcError> =
-                crate::services::combat_crimewatch::with_mut_combat_runtime_tx_locks(
-                    &ctx.db,
-                    &*ctx.combat_ephemeral,
-                    |snap, rt| {
-                        let ship_type_id = validate_self_destruct_snap_preconditions(
-                            snap, char_id, sys_id, ship_id,
-                        )?;
+                ctx.db.with_mut_snapshot(|snap| {
+                    let ship_type_id = validate_self_destruct_snap_preconditions(
+                        snap, char_id, sys_id, ship_id,
+                    )?;
 
-                        let rt_existing = rt.self_destruct_countdowns.get(&ship_id).cloned();
-                        let sp6_existing = snap.sp6_lifecycle.self_destructs.get(&ship_id).cloned();
-                        let existing = rt_existing.clone().or_else(|| {
-                            sp6_existing.as_ref().map(|e| SelfDestructCountdown {
-                                ship_id: e.ship_id,
-                                char_id: e.char_id,
-                                solar_system_id: e.solar_system_id,
-                                started_unix: e.started_unix,
-                                detonate_at_unix: e.detonate_at_unix,
-                            })
-                        });
-
-                        if let Some(cd) = existing {
-                            if sp6_existing.is_none() {
-                                snap.sp6_lifecycle.as_inner_mut().self_destructs.insert(
-                                    ship_id,
-                                    eve_db::SelfDestructPersistedEntry {
-                                        ship_id: cd.ship_id,
-                                        char_id: cd.char_id,
-                                        solar_system_id: cd.solar_system_id,
-                                        started_unix: cd.started_unix,
-                                        detonate_at_unix: cd.detonate_at_unix,
-                                    },
-                                );
-                            }
-                            if rt_existing.is_none() {
-                                rt.self_destruct_countdowns.insert(ship_id, cd.clone());
-                            }
-                            if now_unix < cd.detonate_at_unix {
-                                let remaining = cd.detonate_at_unix.saturating_sub(now_unix);
-                                return Ok(SelfDestructRpcAction::Active {
-                                    remaining,
-                                    detonate_at: cd.detonate_at_unix,
-                                    started_fresh: false,
-                                    ship_type_id,
-                                });
-                            }
-                            return Ok(SelfDestructRpcAction::Detonate {
-                                expected_generation: rt.self_destruct_generation(ship_id),
+                    if let Some(cd) = snap.sp6_lifecycle.self_destructs.get(&ship_id) {
+                        if now_unix < cd.detonate_at_unix {
+                            let remaining = cd.detonate_at_unix.saturating_sub(now_unix);
+                            return Ok(SelfDestructRpcAction::Active {
+                                remaining,
+                                detonate_at: cd.detonate_at_unix,
+                                started_fresh: false,
+                                ship_type_id,
                             });
                         }
+                        return Ok(SelfDestructRpcAction::Detonate {
+                            expected_generation:
+                                crate::services::combat_crimewatch::self_destruct_generation_in_snap(
+                                    snap, ship_id,
+                                ),
+                        });
+                    }
 
-                        let scaled_secs = if tidi < 0.995 {
-                            ((SELF_DESTRUCT_COUNTDOWN_SECS as f64) / tidi).ceil().max(1.0) as u64
-                        } else {
-                            SELF_DESTRUCT_COUNTDOWN_SECS
-                        };
-                        let detonate_at = now_unix.saturating_add(scaled_secs);
-                        rt.bump_self_destruct_generation(ship_id);
-                        rt.self_destruct_sim_remaining_secs
-                            .insert(ship_id, SELF_DESTRUCT_COUNTDOWN_SECS as f64);
-                        rt.self_destruct_countdowns.insert(
+                    let scaled_secs = if tidi < 0.995 {
+                        ((SELF_DESTRUCT_COUNTDOWN_SECS as f64) / tidi).ceil().max(1.0) as u64
+                    } else {
+                        SELF_DESTRUCT_COUNTDOWN_SECS
+                    };
+                    let detonate_at = now_unix.saturating_add(scaled_secs);
+                    crate::services::combat_crimewatch::bump_self_destruct_generation_in_snap(
+                        snap, ship_id,
+                    );
+                    snap.sp6_lifecycle.as_inner_mut().self_destructs.insert(
+                        ship_id,
+                        eve_db::SelfDestructPersistedEntry {
                             ship_id,
-                            SelfDestructCountdown {
-                                ship_id,
-                                char_id,
-                                solar_system_id: sys_id,
-                                started_unix: now_unix,
-                                detonate_at_unix: detonate_at,
-                            },
-                        );
-                        snap.sp6_lifecycle.as_inner_mut().self_destructs.insert(
-                            ship_id,
-                            eve_db::SelfDestructPersistedEntry {
-                                ship_id,
-                                char_id,
-                                solar_system_id: sys_id,
-                                started_unix: now_unix,
-                                detonate_at_unix: detonate_at,
-                            },
-                        );
-                        Ok(SelfDestructRpcAction::Active {
-                            remaining: scaled_secs,
-                            detonate_at,
-                            started_fresh: true,
-                            ship_type_id,
-                        })
-                    },
-                );
+                            char_id,
+                            solar_system_id: sys_id,
+                            started_unix: now_unix,
+                            detonate_at_unix: detonate_at,
+                            sim_remaining_secs: Some(SELF_DESTRUCT_COUNTDOWN_SECS as f64),
+                        },
+                    );
+                    Ok(SelfDestructRpcAction::Active {
+                        remaining: scaled_secs,
+                        detonate_at,
+                        started_fresh: true,
+                        ship_type_id,
+                    })
+                });
 
             let expected_generation = match decision {
                 Ok(SelfDestructRpcAction::Active {
@@ -1319,52 +1282,41 @@ pub async fn handle_wrecks_killmails(
                 return Some(Err(e));
             }
             let now_unix = ctx.now_unix();
-            let (ship_id, aborted, remaining_secs) =
-                match crate::services::combat_crimewatch::with_mut_combat_runtime_tx_locks(
-                    &ctx.db,
-                    &*ctx.combat_ephemeral,
-                    |snap, rt| {
-                        if snap
-                            .characters
-                            .get(&char_id)
-                            .is_some_and(|c| c.station_id.is_some() || c.structure_id.is_some())
-                        {
-                            return Err(cannot_self_destruct_docked_err());
-                        }
-                        let sid = session.ship_id.unwrap_or_else(|| {
-                            snap.characters
-                                .get(&char_id)
-                                .map(|c| c.active_ship_id)
-                                .unwrap_or(0)
-                        });
-                        validate_optional_self_destruct_pickid(args, kwargs, sid)?;
-                        let sp6_entry = snap
-                            .sp6_lifecycle
-                            .as_inner_mut()
-                            .self_destructs
-                            .remove(&sid);
-                        let sim_rem = rt.self_destruct_sim_remaining_secs.remove(&sid);
-                        let rt_entry = rt.self_destruct_countdowns.remove(&sid);
-                        let was_active = sp6_entry.is_some() || rt_entry.is_some();
-                        if was_active {
-                            rt.bump_self_destruct_generation(sid);
-                        }
-                        let rem = rt_entry
-                            .as_ref()
-                            .map(|e| e.detonate_at_unix.saturating_sub(now_unix))
-                            .or_else(|| {
-                                sp6_entry
-                                    .as_ref()
-                                    .map(|e| e.detonate_at_unix.saturating_sub(now_unix))
-                            })
-                            .or_else(|| sim_rem.map(|r| r.ceil().max(0.0) as u64))
-                            .unwrap_or(0);
-                        Ok((sid, was_active, rem))
-                    },
-                ) {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                };
+            let (ship_id, aborted, remaining_secs) = match ctx.db.with_mut_snapshot(|snap| {
+                if snap
+                    .characters
+                    .get(&char_id)
+                    .is_some_and(|c| c.station_id.is_some() || c.structure_id.is_some())
+                {
+                    return Err(cannot_self_destruct_docked_err());
+                }
+                let sid = session.ship_id.unwrap_or_else(|| {
+                    snap.characters
+                        .get(&char_id)
+                        .map(|c| c.active_ship_id)
+                        .unwrap_or(0)
+                });
+                validate_optional_self_destruct_pickid(args, kwargs, sid)?;
+                let sp6_entry = snap
+                    .sp6_lifecycle
+                    .as_inner_mut()
+                    .self_destructs
+                    .remove(&sid);
+                let was_active = sp6_entry.is_some();
+                if was_active {
+                    crate::services::combat_crimewatch::bump_self_destruct_generation_in_snap(
+                        snap, sid,
+                    );
+                }
+                let rem = sp6_entry
+                    .as_ref()
+                    .map(|e| e.detonate_at_unix.saturating_sub(now_unix))
+                    .unwrap_or(0);
+                Ok((sid, was_active, rem))
+            }) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             if aborted {
                 emit_self_destruct_aborted_notices(ctx, char_id, ship_id, remaining_secs);
             }
