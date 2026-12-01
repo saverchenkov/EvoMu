@@ -11,6 +11,9 @@
 use crate::router::cache_notifications::{
     is_corp_hangar_flag, NotificationTarget, PendingMachoNotification,
 };
+use crate::router::delta_item_switch::{
+    index_changed_characters, is_character_scene_or_ship_transition,
+};
 use crate::router::notify_registry::{
     build_pending_registered_notification, OnAccountChange, OnBlueprintsUpdated,
     OnFreeSkillPointsChanged, OnItemChange, OnModuleAttributeChanges, OnNewSkillQueueSaved,
@@ -18,8 +21,8 @@ use crate::router::notify_registry::{
     TypedNotification,
 };
 use eve_db::{
-    ChangeSet, InventoryFlag, InventoryItemRecord, IskCents, MarketOrderRecord, RowChange,
-    SkillQueueEntry, TrainedSkillRecord, TypeId, WorldRepository, WorldStateSnapshot,
+    ChangeSet, CharacterRecord, InventoryFlag, InventoryItemRecord, IskCents, MarketOrderRecord,
+    RowChange, SkillQueueEntry, TrainedSkillRecord, TypeId, WorldRepository, WorldStateSnapshot,
 };
 use eve_dogma::ShipFittingEngine;
 use eve_proto::{DBRowDescriptor, PyRep};
@@ -446,7 +449,21 @@ impl DefaultDeltaProjection {
         online: &impl OnlineCharacterLookup,
     ) -> Vec<ResolvedNotification> {
         let projected = self.project_to_vec(input);
-        resolve_all_notifications(projected, input.after, input.before, online)
+        let mut resolved = resolve_all_notifications(projected, input.after, input.before, online);
+        if !input.changes.characters.is_empty() {
+            let changed_chars = index_changed_characters(input.changes);
+            // Suppress `OnItemChange` and `OnBlueprintsUpdated` for characters undergoing a scene
+            // or in-space ship transition (including corp-target member expansion), matching
+            // `delta_item_corp::resolve_online_non_transitioned_corp_recipients` (#931, #1619).
+            resolved.retain(|notif| {
+                !matches!(notif.event, "OnItemChange" | "OnBlueprintsUpdated")
+                    || !is_character_scene_or_ship_transition(
+                        notif.recipient_char_id,
+                        &changed_chars,
+                    )
+            });
+        }
+        resolved
     }
 }
 
@@ -877,14 +894,36 @@ fn resolve_blueprint_target(
     }
 }
 
+/// Suppresses character-scoped item/blueprint deltas when that character underwent a scene or
+/// in-space ship transition in the same `ChangeSet` (`#931`, `#1619`).
+///
+/// V24 `invCache`, `godma`, and `clientDogmaIM` invalidate/re-prime from `ProcessSessionChange`
+/// + `dogmaLM.GetAllInfo` across `CmdStargateJump` (`JumpSystem`), `Dock`, `Undock`, and in-space
+/// ship switches, matching live `delta_item_switch` emission.
+fn filter_non_transition_item_target(
+    target: Option<ProjectedTarget>,
+    changed_chars: &HashMap<i64, (Option<&CharacterRecord>, Option<&CharacterRecord>)>,
+) -> Option<ProjectedTarget> {
+    target.filter(|t| {
+        !matches!(
+            *t,
+            ProjectedTarget::Character(cid)
+                if is_character_scene_or_ship_transition(cid, changed_chars)
+        )
+    })
+}
+
 fn push_blueprint_update_dedup(
     owner_id: i64,
     after: &WorldStateSnapshot,
     before: Option<&WorldStateSnapshot>,
+    changed_chars: &HashMap<i64, (Option<&CharacterRecord>, Option<&CharacterRecord>)>,
     emitted_bp: &mut BTreeSet<(ProjectedTarget, i64)>,
     sink: &mut dyn DeltaSink,
 ) {
-    let Some(target) = resolve_blueprint_target(owner_id, after, before) else {
+    let Some(target) =
+        filter_non_transition_item_target(resolve_blueprint_target(owner_id, after, before), changed_chars)
+    else {
         return;
     };
     if emitted_bp.insert((target, owner_id)) {
@@ -899,6 +938,7 @@ fn project_item_changes(input: &DeltaProjectionInput<'_>, sink: &mut dyn DeltaSi
     if input.changes.items.is_empty() {
         return;
     }
+    let changed_chars = index_changed_characters(input.changes);
     let mut emitted_bp = BTreeSet::new();
 
     for change in &input.changes.items {
@@ -911,7 +951,10 @@ fn project_item_changes(input: &DeltaProjectionInput<'_>, sink: &mut dyn DeltaSi
                     .get(key)
                     .map(String::as_str)
                     .unwrap_or("");
-                if let Some(target) = resolve_item_target(item, input.after, input.before) {
+                if let Some(target) = filter_non_transition_item_target(
+                    resolve_item_target(item, input.after, input.before),
+                    &changed_chars,
+                ) {
                     // Signal prior locationID = 0 (`ixLocationID` = 3) so V24 `invCache` / open `InvCont`
                     // windows insert newly created items immediately instead of only updating capacity (#1026).
                     sink.push(projected_item_change(
@@ -929,6 +972,7 @@ fn project_item_changes(input: &DeltaProjectionInput<'_>, sink: &mut dyn DeltaSi
                         item.owner_id,
                         input.after,
                         input.before,
+                        &changed_chars,
                         &mut emitted_bp,
                         sink,
                     );
@@ -941,7 +985,10 @@ fn project_item_changes(input: &DeltaProjectionInput<'_>, sink: &mut dyn DeltaSi
                     .map(String::as_str)
                     .unwrap_or("");
                 let (tomb, tomb_changes) = build_item_tombstone(old);
-                if let Some(target) = resolve_item_target(old, input.after, input.before) {
+                if let Some(target) = filter_non_transition_item_target(
+                    resolve_item_target(old, input.after, input.before),
+                    &changed_chars,
+                ) {
                     sink.push(projected_item_change(
                         target,
                         build_on_item_change(&tomb, tomb_changes, input.sde, custom_name),
@@ -952,6 +999,7 @@ fn project_item_changes(input: &DeltaProjectionInput<'_>, sink: &mut dyn DeltaSi
                         old.owner_id,
                         input.after,
                         input.before,
+                        &changed_chars,
                         &mut emitted_bp,
                         sink,
                     );
@@ -979,8 +1027,14 @@ fn project_item_changes(input: &DeltaProjectionInput<'_>, sink: &mut dyn DeltaSi
                         .map(String::as_str)
                         .unwrap_or("");
                     let notif = build_on_item_change(new, item_changes, input.sde, custom_name);
-                    let new_target = resolve_item_target(new, input.after, input.before);
-                    let old_target = resolve_item_target(old, input.after, input.before);
+                    let new_target = filter_non_transition_item_target(
+                        resolve_item_target(new, input.after, input.before),
+                        &changed_chars,
+                    );
+                    let old_target = filter_non_transition_item_target(
+                        resolve_item_target(old, input.after, input.before),
+                        &changed_chars,
+                    );
 
                     if let Some(nt) = new_target {
                         let ot_differs = old_target.is_some_and(|ot| ot != nt);
@@ -1009,6 +1063,7 @@ fn project_item_changes(input: &DeltaProjectionInput<'_>, sink: &mut dyn DeltaSi
                         new.owner_id,
                         input.after,
                         input.before,
+                        &changed_chars,
                         &mut emitted_bp,
                         sink,
                     );
@@ -1017,6 +1072,7 @@ fn project_item_changes(input: &DeltaProjectionInput<'_>, sink: &mut dyn DeltaSi
                             old.owner_id,
                             input.after,
                             input.before,
+                            &changed_chars,
                             &mut emitted_bp,
                             sink,
                         );
