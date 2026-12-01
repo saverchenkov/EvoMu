@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use eve_sde::classification::{classify_slot_flag, SlotKind};
 
 pub(crate) async fn handle_mining_and_deactivate(
     ctx: &ServerContext,
@@ -788,7 +789,7 @@ pub(crate) async fn handle_mining_and_deactivate(
                 };
                 if m_item.owner_id != char_id
                     || m_item.location_id != ship_id
-                    || !matches!(m_item.flag as u16, 11..=34 | 92..=94 | 125..=132)
+                    || !crate::domain::fitting::is_ship_fitting_slot_flag(m_item.flag)
                 {
                     return Err(BridgeRpcError {
                         code: "ModuleOwnershipViolation".into(),
@@ -884,7 +885,7 @@ pub(crate) async fn handle_mining_and_deactivate(
                 };
                 if m_item.owner_id != char_id
                     || m_item.location_id != ship_id
-                    || !matches!(m_item.flag as u16, 11..=34 | 92..=94 | 125..=132)
+                    || !crate::domain::fitting::is_ship_fitting_slot_flag(m_item.flag)
                 {
                     return Err(BridgeRpcError {
                         code: "ModuleOwnershipViolation".into(),
@@ -1113,7 +1114,7 @@ async fn handle_mining_survey_scan(
         .modules
         .values()
         .filter(|m| {
-            (11..=34).contains(&m.flag_id)
+            eve_dogma::is_toggleable_module_slot_flag(m.flag_id)
                 && explicit_mod_id.map_or(true, |mid| m.item_id == mid)
                 && is_survey_scanner(m.type_id)
         })
@@ -1131,7 +1132,7 @@ async fn handle_mining_survey_scan(
             ctx.db.get_items_for_character(char_id).into_iter().find_map(|i| {
                 let flag = i.flag as u16;
                 (i.location_id == ship_id
-                    && (11..=34).contains(&flag)
+                    && eve_dogma::is_toggleable_module_slot_flag(flag)
                     && explicit_mod_id.map_or(true, |mid| i.item_id == mid)
                     && is_survey_scanner(i.type_id))
                 .then_some(i.item_id)
@@ -1275,7 +1276,15 @@ fn validate_ship_and_fitted_module(
             ));
         };
         let flag_u16 = mod_item.flag as u16;
-        let is_fitted_slot = matches!(flag_u16, 11..=34 | 125..=129 | 158 | 159..=163);
+        let is_fitted_slot = (matches!(
+            classify_slot_flag(flag_u16),
+            SlotKind::Low
+                | SlotKind::Med
+                | SlotKind::High
+                | SlotKind::Subsystem
+                | SlotKind::Special
+        ) && flag_u16 != InventoryFlag::StructureDeedBay as u16)
+            || mod_item.flag == InventoryFlag::FighterBay;
         if mod_item.owner_id != char_id || mod_item.location_id != ship_id || !is_fitted_slot {
             return Err(BridgeRpcError {
                 code: "ModuleNotOwnedByShip".into(),

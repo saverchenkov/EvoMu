@@ -529,7 +529,7 @@ pub(crate) async fn ship_jettison(
             if it.owner_id != char_id || it.location_id != ship_id {
                 return Err(err("ItemNotOnShip", format!("Item {iid} is not in active ship {ship_id}")));
             }
-            if matches!(it.flag as u16, 11..=34 | 92..=99 | 125..=132 | 164..=171) {
+            if crate::domain::fitting::is_fitting_slot_flag(it.flag) {
                 return Err(err(
                     "CannotJettisonFittedModule",
                     format!("Item {iid} is fitted and cannot be jettisoned"),
@@ -768,7 +768,7 @@ pub(crate) async fn ship_drop(
             if it.owner_id != char_id || it.location_id != ship_id {
                 return Err(err("ItemNotOnShip", format!("Item {iid} is not in active ship {ship_id}")));
             }
-            if matches!(it.flag as u16, 11..=34 | 92..=99 | 125..=132 | 164..=171) {
+            if crate::domain::fitting::is_fitting_slot_flag(it.flag) {
                 return Err(err("CannotDropFittedModule", format!("Item {iid} is fitted in a module slot")));
             }
             if it.flag == InventoryFlag::ShipHangar {
@@ -1065,8 +1065,12 @@ pub(crate) async fn ship_scoop_and_store(
                     if child.location_id != item_id || child.quantity <= 0 {
                         return false;
                     }
-                    let cf = child.flag as u16;
-                    if matches!(cf, 11..=34 | 87 | 92..=94 | 125..=132 | 158) {
+                    if crate::domain::fitting::is_ship_fitting_slot_flag(child.flag)
+                        || matches!(
+                            child.flag,
+                            InventoryFlag::DroneBay | InventoryFlag::FighterBay
+                        )
+                    {
                         return false;
                     }
                     let c_cat = ctx.sde.types.get(&child.type_id).map(|t| t.category_id).unwrap_or(0);

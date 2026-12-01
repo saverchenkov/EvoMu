@@ -31,7 +31,7 @@ pub(crate) fn resolve_snapshot_fitted_module(
         let item = snap.items.get(&module_id)?;
         let flag_u16 = item.flag as u16;
         if item.location_id != ship_id
-            || !matches!(flag_u16, 11..=34 | 92..=94 | 125..=132 | 164..=171)
+            || !crate::domain::fitting::is_fitting_slot_flag(item.flag)
         {
             return None;
         }
@@ -579,7 +579,7 @@ pub(crate) fn handle_unload_ammo(
 
         for &mod_id in &all_target_modules {
             let Some(mod_item) = snap.items.get(&mod_id).cloned() else { continue };
-            if mod_item.location_id != ship_id || !matches!(mod_item.flag as u16, 11..=34 | 125..=132) { continue; }
+            if mod_item.location_id != ship_id || !crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(mod_item.flag) { continue; }
             let slot_flag = mod_item.flag;
             let charges: Vec<(i64, u32, f64)> = snap.items.values()
                 .filter(|i| i.location_id == ship_id && i.flag == slot_flag && i.item_id != mod_id && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 8))
@@ -639,7 +639,7 @@ pub(crate) fn handle_unload_ammo(
         .filter_map(|(pre_opt, _)| {
             pre_opt.as_ref().filter(|pre| {
                 pre.location_id == ship_id
-                    && matches!(pre.flag as u16, 11..=34 | 125..=132)
+                    && crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(pre.flag)
                     && pre.quantity > 0
                     && ctx.sde.types.get(&pre.type_id).is_some_and(|t| t.category_id == 8)
             })
@@ -941,7 +941,7 @@ pub(crate) fn evaluate_ship_dogma_attributes(
             .values()
             .filter(|i| {
                 i.location_id == ship_id
-                    && matches!(i.flag as u16, 11..=34 | 125..=132)
+                    && crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(i.flag)
                     && i.quantity > 0
                     && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 8)
             })
@@ -1257,7 +1257,7 @@ fn emit_godma_prime_location_and_ship_state(
             .values()
             .filter(|i| {
                 i.location_id == ship_id
-                    && matches!(i.flag as u16, 11..=34 | 125..=132)
+                    && crate::domain::fitting::is_ship_module_or_subsystem_slot_flag(i.flag)
                     && i.quantity > 0
                     && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 8)
             })
