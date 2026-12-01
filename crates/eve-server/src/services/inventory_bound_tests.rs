@@ -3970,7 +3970,7 @@ async fn issue_1631_compound_simulated_ship_and_structure_inventory_round_trip()
         .verify_bound_object(&docked_sess, avatar_bid)
         .expect("simulated Avatar sub-object verifies");
     assert_eq!(avatar_entry.service, "invbroker");
-    assert!(is_simulated_stub_id(avatar_entry.object_id));
+    assert!(is_simulated_ship_stub_id(avatar_entry.object_id));
     assert_ne!(avatar_entry.object_id, collided_stub_candidate);
 
     // Repeating via bare Token, UTF-8 Bytes, KeyVal, or Dict descriptors reuses the same stub ID.
@@ -4045,52 +4045,77 @@ async fn issue_1631_compound_simulated_ship_and_structure_inventory_round_trip()
     .expect("GetAvailableTurretSlots on simulated Avatar");
     assert_eq!(free_turrets, PyRep::Integer(0));
 
-    // Stub is strictly read-only: Add / fitting Add / MultiAdd targeting it must fail closed.
-    assert!(
-        rpc_invbroker_1631(
+    // Stub is strictly read-only: resolve_inv_target_location pins to the stub, and any
+    // mutating RPC (even passing a real owned `ship_id` as args[1]) fails with `ReadOnlyInventory`.
+    assert_eq!(
+        resolve_inv_target_location(
             &ctx,
-            &mut docked_sess,
-            Some(avatar_bid),
-            "Add",
+            &docked_sess,
+            Some(&avatar_entry),
             &[
+                PyRep::List(vec![PyRep::Integer(cargo_item_id)]),
+                PyRep::Integer(ship_id),
+                PyRep::Integer(5),
+            ],
+            Some(station_id),
+            Some(5),
+            false,
+        ),
+        Some(avatar_entry.object_id)
+    );
+    for (method, args) in [
+        (
+            "Add",
+            vec![
                 PyRep::Integer(cargo_item_id),
                 PyRep::Integer(station_id),
                 PyRep::Integer(5),
             ],
-        )
-        .await
-        .is_err()
-    );
-    assert!(
-        rpc_invbroker_1631(
-            &ctx,
-            &mut docked_sess,
-            Some(avatar_bid),
+        ),
+        (
             "Add",
-            &[
+            vec![
+                PyRep::Integer(cargo_item_id),
+                PyRep::Integer(ship_id),
+                PyRep::Integer(5),
+            ],
+        ),
+        (
+            "Add",
+            vec![
                 PyRep::Integer(module_item_id),
                 PyRep::Integer(avatar_entry.object_id),
                 PyRep::Integer(11),
             ],
-        )
-        .await
-        .is_err()
-    );
-    assert!(
-        rpc_invbroker_1631(
-            &ctx,
-            &mut docked_sess,
-            Some(avatar_bid),
+        ),
+        (
             "MultiAdd",
-            &[
+            vec![
                 PyRep::List(vec![PyRep::Integer(cargo_item_id)]),
                 PyRep::Integer(avatar_entry.object_id),
                 PyRep::Integer(5),
             ],
-        )
-        .await
-        .is_err()
-    );
+        ),
+        (
+            "MultiAdd",
+            vec![
+                PyRep::List(vec![PyRep::Integer(cargo_item_id)]),
+                PyRep::Integer(ship_id),
+                PyRep::Integer(5),
+            ],
+        ),
+        (
+            "SplitStack",
+            vec![PyRep::Integer(cargo_item_id), PyRep::Integer(1)],
+        ),
+        ("StackAll", vec![]),
+        ("FitFitting", vec![PyRep::None]),
+    ] {
+        let mut_err = rpc_invbroker_1631(&ctx, &mut docked_sess, Some(avatar_bid), method, &args)
+            .await
+            .expect_err("mutating call on simulated stub must fail");
+        assert_eq!(mut_err.code, "ReadOnlyInventory", "method={method}");
+    }
     assert_eq!(
         ctx.db.get_item(cargo_item_id).expect("cargo remains").location_id,
         station_id
@@ -4533,7 +4558,8 @@ async fn issue_1631_compound_inventory_id_security_location_and_negative_guards(
     .await
     .expect("create docked stub");
     let stub_bid = extract_macho_bound_id(&stub_rep);
-    let stub_id = ctx.verify_bound_object(&docked_sess, stub_bid).unwrap().object_id;
+    let stub_entry = ctx.verify_bound_object(&docked_sess, stub_bid).unwrap();
+    let stub_id = stub_entry.object_id;
 
     // Cross-character RPC / verify / bind fail closed.
     let foreign_rpc_err = rpc_invbroker_1631(&ctx, &mut foreign_sess, Some(stub_bid), "GetSelfInvItem", &[])
@@ -4551,14 +4577,92 @@ async fn issue_1631_compound_inventory_id_security_location_and_negative_guards(
     };
     assert!(ctx.verify_bound_object(&moved_station_sess, stub_bid).is_err());
 
-    // Undocking invalidates docked simulated stub cleanly.
-    ctx.invalidate_bound_objects_for_session_transition(char_id, sys_id, None, "undock");
+    // Boarding/ejecting inside the same station hangar keeps the active simulated stub bound.
+    let _ = ctx.drain_notifications_for_char(char_id);
+    ctx.invalidate_bound_objects_for_session_transition(
+        char_id,
+        sys_id,
+        Some(station_id),
+        "board_or_eject",
+    );
+    assert!(ctx.verify_bound_object(&docked_sess, stub_bid).is_ok());
+
+    // `clone_jump` invalidates docked simulated stub cleanly and emits `OnMachoObjectDisconnect`.
+    let _ = ctx.drain_notifications_for_char(char_id);
+    ctx.invalidate_bound_objects_for_session_transition(
+        char_id,
+        sys_id,
+        Some(station_id),
+        "clone_jump",
+    );
     assert_eq!(
         ctx.verify_bound_object(&docked_sess, stub_bid).unwrap_err().code,
         "InvalidBoundObject"
     );
+    let clone_notifs = ctx.drain_notifications_for_char(char_id);
+    assert!(clone_notifs.iter().any(|n| {
+        n.event == "OnMachoObjectDisconnect"
+            && n.args.first() == Some(&PyRep::ascii_bytes(stub_entry.oid_str.clone()))
+    }));
+    assert_eq!(
+        resolve_simulated_ship_stub_type_id_for_session_location(
+            &ctx,
+            docked_sess.session_id,
+            char_id,
+            stub_id,
+            true,
+            station_id,
+        ),
+        None
+    );
 
-    // Space-to-dock transition invalidates undocked simulated stub, and system jump invalidates verify.
+    // Re-bind docked stub and verify `logout` invalidates and emits `OnMachoObjectDisconnect`.
+    let logout_stub_rep = rpc_invbroker_1631(
+        &ctx,
+        &mut docked_sess,
+        Some(st_bid),
+        "GetInventoryFromId",
+        &[PyRep::String("0_11567_5_None".into()), PyRep::Integer(0)],
+    )
+    .await
+    .expect("re-create docked stub before logout");
+    let logout_stub_bid = extract_macho_bound_id(&logout_stub_rep);
+    let logout_stub_entry = ctx.verify_bound_object(&docked_sess, logout_stub_bid).unwrap();
+    let _ = ctx.drain_notifications_for_char(char_id);
+    ctx.invalidate_bound_objects_for_session_transition(
+        char_id,
+        sys_id,
+        Some(station_id),
+        "logout",
+    );
+    assert_eq!(
+        ctx.verify_bound_object(&docked_sess, logout_stub_bid).unwrap_err().code,
+        "InvalidBoundObject"
+    );
+    let logout_notifs = ctx.drain_notifications_for_char(char_id);
+    assert!(logout_notifs.iter().any(|n| {
+        n.event == "OnMachoObjectDisconnect"
+            && n.args.first() == Some(&PyRep::ascii_bytes(logout_stub_entry.oid_str.clone()))
+    }));
+
+    // Re-bind docked stub and verify `undock` invalidates cleanly.
+    let undock_stub_rep = rpc_invbroker_1631(
+        &ctx,
+        &mut docked_sess,
+        Some(st_bid),
+        "GetInventoryFromId",
+        &[PyRep::String("0_11567_7_None".into()), PyRep::Integer(0)],
+    )
+    .await
+    .expect("create docked stub before undock");
+    let undock_stub_bid = extract_macho_bound_id(&undock_stub_rep);
+    ctx.invalidate_bound_objects_for_session_transition(char_id, sys_id, None, "undock");
+    assert_eq!(
+        ctx.verify_bound_object(&docked_sess, undock_stub_bid).unwrap_err().code,
+        "InvalidBoundObject"
+    );
+
+    // Space-to-space `stargate_jump`, system jump verify, and `dock` transitions invalidate space stubs.
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.station_id = None;
@@ -4597,12 +4701,58 @@ async fn issue_1631_compound_inventory_id_security_location_and_negative_guards(
     .await
     .expect("create space stub");
     let space_stub_bid = extract_macho_bound_id(&space_stub_rep);
+    let space_stub_entry = ctx.verify_bound_object(&space_sess, space_stub_bid).unwrap();
     let jumped_sys_sess = SessionState {
         solar_system_id: Some(other_sys_id),
         ..space_sess.clone()
     };
     assert!(ctx.verify_bound_object(&jumped_sys_sess, space_stub_bid).is_err());
 
+    let _ = ctx.drain_notifications_for_char(char_id);
+    ctx.invalidate_bound_objects_for_session_transition(
+        char_id,
+        other_sys_id,
+        None,
+        "stargate_jump",
+    );
+    assert_eq!(
+        ctx.verify_bound_object(&space_sess, space_stub_bid).unwrap_err().code,
+        "InvalidBoundObject"
+    );
+    let jump_notifs = ctx.drain_notifications_for_char(char_id);
+    assert!(jump_notifs.iter().any(|n| {
+        n.event == "OnMachoObjectDisconnect"
+            && n.args.first() == Some(&PyRep::ascii_bytes(space_stub_entry.oid_str.clone()))
+    }));
+    assert_eq!(
+        rpc_invbroker_1631(&ctx, &mut space_sess, Some(space_stub_bid), "GetSelfInvItem", &[])
+            .await
+            .unwrap_err()
+            .code,
+        "InvalidBoundObject"
+    );
+
+    // Re-create space stub via re-bound system invbroker and verify `dock` transition invalidates.
+    let sys_bind_rep_2 = rpc_invbroker_1631(
+        &ctx,
+        &mut space_sess,
+        None,
+        "MachoBindObject",
+        &[PyRep::Integer(i64::from(sys_id)), PyRep::None],
+    )
+    .await
+    .expect("re-bind space invbroker");
+    let sys_bid_2 = extract_macho_bound_id(&sys_bind_rep_2);
+    let space_stub_rep_2 = rpc_invbroker_1631(
+        &ctx,
+        &mut space_sess,
+        Some(sys_bid_2),
+        "GetInventoryFromId",
+        &[PyRep::String("0_11567_8_None".into()), PyRep::Integer(0)],
+    )
+    .await
+    .expect("create second space stub");
+    let space_stub_bid_2 = extract_macho_bound_id(&space_stub_rep_2);
     ctx.invalidate_bound_objects_for_session_transition(
         char_id,
         sys_id,
@@ -4610,7 +4760,179 @@ async fn issue_1631_compound_inventory_id_security_location_and_negative_guards(
         "dock",
     );
     assert_eq!(
-        ctx.verify_bound_object(&space_sess, space_stub_bid).unwrap_err().code,
+        ctx.verify_bound_object(&space_sess, space_stub_bid_2).unwrap_err().code,
         "InvalidBoundObject"
+    );
+}
+
+#[tokio::test]
+async fn issue_1631_per_session_stub_isolation_cap_and_disconnect_cleanup() {
+    let ctx = test_ctx();
+    let char_a = 95_631_201_i64;
+    let char_b = 95_631_202_i64;
+    let corp_id = 98_631_201_i64;
+    let station_id = 60_004_423_i64;
+    let sys_id = 30_000_142_u32;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for (cid, name) in [(char_a, "Flood Pilot"), (char_b, "Quiet Pilot")] {
+            snap.characters.insert(
+                cid,
+                eve_db::CharacterRecord {
+                    character_id: cid,
+                    user_id: cid as u64,
+                    name: name.into(),
+                    corporation_id: corp_id,
+                    solar_system_id: sys_id,
+                    station_id: Some(station_id),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let mut sess_a = SessionState {
+        session_id: 16_350,
+        user_id: Some(char_a as u64),
+        character_id: Some(char_a),
+        corporation_id: Some(corp_id),
+        solar_system_id: Some(sys_id),
+        station_id: Some(station_id),
+        ..Default::default()
+    };
+    let mut sess_b = SessionState {
+        session_id: 16_351,
+        user_id: Some(char_b as u64),
+        character_id: Some(char_b),
+        corporation_id: Some(corp_id),
+        solar_system_id: Some(sys_id),
+        station_id: Some(station_id),
+        ..Default::default()
+    };
+
+    let st_bid_b = extract_macho_bound_id(
+        &rpc_invbroker_1631(
+            &ctx,
+            &mut sess_b,
+            None,
+            "MachoBindObject",
+            &[PyRep::Integer(station_id), PyRep::None],
+        )
+        .await
+        .expect("bind station for session B"),
+    );
+    let stub_b_bid = extract_macho_bound_id(
+        &rpc_invbroker_1631(
+            &ctx,
+            &mut sess_b,
+            Some(st_bid_b),
+            "GetInventoryFromId",
+            &[PyRep::String("0_11567_1_None".into()), PyRep::Integer(0)],
+        )
+        .await
+        .expect("register stub for session B"),
+    );
+    let stub_b_id = ctx.verify_bound_object(&sess_b, stub_b_bid).unwrap().object_id;
+
+    let st_bid_a = extract_macho_bound_id(
+        &rpc_invbroker_1631(
+            &ctx,
+            &mut sess_a,
+            None,
+            "MachoBindObject",
+            &[PyRep::Integer(station_id), PyRep::None],
+        )
+        .await
+        .expect("bind station for session A"),
+    );
+    let stub_a0_bid = extract_macho_bound_id(
+        &rpc_invbroker_1631(
+            &ctx,
+            &mut sess_a,
+            Some(st_bid_a),
+            "GetInventoryFromId",
+            &[PyRep::String("0_11567_0_None".into()), PyRep::Integer(0)],
+        )
+        .await
+        .expect("register counter 0 for session A"),
+    );
+    let stub_a0_id = ctx.verify_bound_object(&sess_a, stub_a0_bid).unwrap().object_id;
+
+    let mut latest_a_bid = stub_a0_bid;
+    let mut latest_a_id = stub_a0_id;
+    for counter in 1..=(MAX_SIMULATED_STUBS_PER_SESSION + 12) {
+        let key = format!("0_11567_{counter}_None");
+        latest_a_bid = extract_macho_bound_id(
+            &rpc_invbroker_1631(
+                &ctx,
+                &mut sess_a,
+                Some(st_bid_a),
+                "GetInventoryFromId",
+                &[PyRep::String(key.into()), PyRep::Integer(0)],
+            )
+            .await
+            .expect("register additional stub in session A"),
+        );
+        latest_a_id = ctx.verify_bound_object(&sess_a, latest_a_bid).unwrap().object_id;
+    }
+
+    // Eviction hits Session A's oldest entry (both registry and active binding) without affecting Session B.
+    assert_eq!(
+        ctx.verify_bound_object(&sess_a, stub_a0_bid).unwrap_err().code,
+        "InvalidBoundObject"
+    );
+    assert_eq!(
+        resolve_simulated_ship_stub_type_id_for_session_location(
+            &ctx,
+            sess_a.session_id,
+            char_a,
+            stub_a0_id,
+            true,
+            station_id,
+        ),
+        None
+    );
+    assert!(ctx.verify_bound_object(&sess_a, latest_a_bid).is_ok());
+    assert!(ctx.verify_bound_object(&sess_b, stub_b_bid).is_ok());
+    let b_self = rpc_invbroker_1631(&ctx, &mut sess_b, Some(stub_b_bid), "GetSelfInvItem", &[])
+        .await
+        .expect("Session B stub remains completely unaffected");
+    assert_eq!(b_self.dbrow_get("typeID"), Some(&PyRep::Integer(11_567)));
+
+    // Session disconnect (`release_session_bindings`) cleans Session A's bucket only.
+    ctx.release_session_bindings(sess_a.session_id);
+    assert_eq!(
+        ctx.verify_bound_object(&sess_a, latest_a_bid).unwrap_err().code,
+        "InvalidBoundObject"
+    );
+    assert_eq!(
+        resolve_simulated_ship_stub_type_id_for_session_location(
+            &ctx,
+            sess_a.session_id,
+            char_a,
+            latest_a_id,
+            true,
+            station_id,
+        ),
+        None
+    );
+    assert!(ctx.verify_bound_object(&sess_b, stub_b_bid).is_ok());
+
+    // User disconnect (`release_user_bindings`) cleans Session B's bucket too.
+    ctx.release_user_bindings(char_b as u64);
+    assert_eq!(
+        ctx.verify_bound_object(&sess_b, stub_b_bid).unwrap_err().code,
+        "InvalidBoundObject"
+    );
+    assert_eq!(
+        resolve_simulated_ship_stub_type_id_for_session_location(
+            &ctx,
+            sess_b.session_id,
+            char_b,
+            stub_b_id,
+            true,
+            station_id,
+        ),
+        None
     );
 }
