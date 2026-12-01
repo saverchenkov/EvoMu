@@ -939,4 +939,233 @@ async fn step_system_ai_and_combat_bounded_enforces_deadline_when_sync_npc_ai_st
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn downtime_mission_wave_and_unrecovered_probes_preserve_sde_slim_item_names() {
+    use eve_machonet::SessionState;
+    use eve_proto::PyRep;
 
+    let ctx = seeded_downtime_ctx();
+    let sys_id = 30_000_142_u32;
+    let char_id = 90_000_001_i64;
+    let agent_id = 3_030_001_u32;
+
+    let valid_npc_tid = ctx
+        .sde
+        .types
+        .values()
+        .filter(|t| {
+            t.category_id == 11
+                && t.faction_id.is_some()
+                && !t.name.is_empty()
+                && t.default_attributes
+                    .get(&416)
+                    .is_some_and(|&v| (2_500.0..=15_000.0).contains(&v))
+        })
+        .min_by_key(|t| t.type_id)
+        .map(|t| t.type_id)
+        .unwrap_or(10_019);
+    let expected_npc_name = ctx
+        .sde
+        .types
+        .get(&valid_npc_tid)
+        .expect("valid NPC type in SDE")
+        .name
+        .clone();
+    assert!(!expected_npc_name.is_empty());
+    let fallback_npc_tid = 999_888_777_u32;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_all(snap);
+        mission_fixture::insert(
+            snap,
+            MissionFixture::accepted(char_id, 881, agent_id as i64, sys_id)
+                .current_room_id(2)
+                .npcs_remaining(2)
+                .initial_wave_count(Some(2))
+                .initial_wave_types(Some(vec![valid_npc_tid, fallback_npc_tid])),
+        );
+    });
+
+    let (_, missions_reset) = cleanup_npc_wrecks_and_reset_missions_on_downtime(&ctx);
+    assert_eq!(missions_reset, 1);
+
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let spawned = spawn_mission_wave_on_pocket_entry_if_needed(
+        &ctx,
+        char_id,
+        sys_id,
+        DVec3::new(15_000.0, 0.0, 0.0),
+    );
+    assert_eq!(spawned, 2);
+
+    let bids = ctx.db.with_snapshot(|snap| {
+        mission_fixture::get(snap, char_id, 881)
+            .expect("accepted mission")
+            .spawned_npc_ball_ids
+    });
+    assert_eq!(bids.len(), 2);
+
+    let bid0 = bids[0];
+    let npc_meta0 = sys_handle
+        .test_with_ballpark_async(move |bp| bp.ball_slim_meta.get(&bid0).cloned())
+        .await
+        .expect("downtime mission NPC SlimItemMeta");
+    assert_eq!(npc_meta0.name.as_deref(), Some(expected_npc_name.as_str()));
+    let npc_slim0 = sys_handle
+        .get_ball_slim_item(bid0)
+        .await
+        .unwrap()
+        .expect("downtime mission NPC SlimItem");
+    assert_eq!(
+        npc_slim0.dict_get("name"),
+        Some(&PyRep::String(expected_npc_name))
+    );
+    assert_ne!(
+        npc_slim0.dict_get("name"),
+        Some(&PyRep::String(format!("Item {bid0}")))
+    );
+
+    let bid1 = bids[1];
+    let npc_meta1 = sys_handle
+        .test_with_ballpark_async(move |bp| bp.ball_slim_meta.get(&bid1).cloned())
+        .await
+        .expect("fallback downtime mission NPC SlimItemMeta");
+    assert_eq!(npc_meta1.name, None);
+    let npc_slim1 = sys_handle
+        .get_ball_slim_item(bid1)
+        .await
+        .unwrap()
+        .expect("fallback downtime mission NPC SlimItem");
+    assert_eq!(
+        npc_slim1.dict_get("name"),
+        Some(&PyRep::String(format!("Item {bid1}")))
+    );
+
+    // Launched probe that cannot be recalled on downtime (full launcher + zero-capacity cargo)
+    // remains in space with its SDE SlimItemMeta.name and wire SlimItem name intact.
+    let ship_id = 928_000_001_i64;
+    let launcher_id = 928_000_002_i64;
+    let charge_id = 928_000_003_i64;
+    let mut sess = SessionState::new(9_821);
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.corporation_id = Some(98_000_001);
+    sess.station_id = None;
+    sess.solar_system_id = Some(sys_id);
+    sess.ship_id = Some(ship_id);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.solar_system_id = sys_id;
+            ch.active_ship_id = ship_id;
+        }
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 605,
+                owner_id: char_id,
+                location_id: sys_id as i64,
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                dynamic_attributes: HashMap::from([(eve_sde::attr_ids::CAPACITY, 0.0)]),
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            launcher_id,
+            InventoryItemRecord {
+                item_id: launcher_id,
+                type_id: 17_938,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            charge_id,
+            InventoryItemRecord {
+                item_id: charge_id,
+                type_id: 30_013,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(launcher_id, true);
+    });
+
+    let kw_one = HashMap::from([("probeCount".to_string(), PyRep::Integer(1))]);
+    let launch_rep = crate::services::space_probe_scanning::activate_scan_probe_launcher(
+        &ctx,
+        &sess,
+        &sys_handle,
+        char_id,
+        ship_id,
+        sys_id,
+        launcher_id,
+        17_938,
+        InventoryFlag::HiSlot0 as u16,
+        "launchForSelf",
+        None,
+        &kw_one,
+    )
+    .await
+    .expect("launch 1 Core Scanner Probe I");
+    let PyRep::List(launched_ids) = launch_rep
+        .dict_get("probeIDs")
+        .expect("probeIDs in launch_rep")
+    else {
+        panic!("expected PyRep::List for probeIDs");
+    };
+    let probe_id = launched_ids[0].as_i64().expect("probe_id");
+
+    // Fill the launcher slot with a full clip of mismatched probes so downtime recovery cannot
+    // place the active probe into either the launcher clip or zero-capacity cargo.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            928_000_004_i64,
+            InventoryItemRecord {
+                item_id: 928_000_004_i64,
+                type_id: 30_028,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 8,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+
+    let (returned_cnt, expired_cnt) = super::recover_scanner_probes_on_downtime(&ctx);
+    assert_eq!((returned_cnt, expired_cnt), (0, 0));
+
+    let surviving_meta = sys_handle
+        .test_with_ballpark_async(move |bp| bp.ball_slim_meta.get(&probe_id).cloned())
+        .await
+        .expect("unrecovered probe SlimItemMeta");
+    assert_eq!(surviving_meta.name.as_deref(), Some("Core Scanner Probe I"));
+    let surviving_slim = sys_handle
+        .get_ball_slim_item(probe_id)
+        .await
+        .unwrap()
+        .expect("unrecovered probe SlimItem");
+    assert_eq!(
+        surviving_slim.dict_get("name"),
+        Some(&PyRep::String("Core Scanner Probe I".into()))
+    );
+}

@@ -384,6 +384,21 @@ async fn activate_interdiction_sphere_launcher_guards_excess_return_auto_reload_
     assert_eq!(launch1.dict_get("isWubble"), Some(&PyRep::Bool(false)));
     assert_eq!(launch1.dict_get("reloading"), Some(&PyRep::Bool(true)));
     assert_eq!(launch1.dict_get("remainingInLauncher"), Some(&PyRep::Integer(3)));
+    let disrupt_pid = launch1.dict_get("probeID").unwrap().as_i64().unwrap();
+    let disrupt_meta = sys_null
+        .test_with_ballpark_async(move |bp| bp.ball_slim_meta.get(&disrupt_pid).cloned())
+        .await
+        .expect("disrupt probe SlimItemMeta");
+    assert_eq!(disrupt_meta.name.as_deref(), Some("Type_22778"));
+    let disrupt_slim = sys_null
+        .get_ball_slim_item(disrupt_pid)
+        .await
+        .unwrap()
+        .expect("disrupt probe SlimItem");
+    assert_eq!(
+        disrupt_slim.dict_get("name"),
+        Some(&PyRep::String("Type_22778".into()))
+    );
 
     // 8. Immediate second fire (< 5s cadence) -> ModuleReactivationDelay; after 6s fires auto-reloaded wubble probe
     assert_eq!(activate_interdiction_sphere_launcher(
@@ -396,6 +411,20 @@ async fn activate_interdiction_sphere_launcher_guards_excess_return_auto_reload_
     assert_eq!(launch2.dict_get("isWubble"), Some(&PyRep::Bool(true)));
     assert_eq!(launch2.dict_get("lifetimeSeconds"), Some(&PyRep::Real(30.0)));
     let wubble_pid = launch2.dict_get("probeID").unwrap().as_i64().unwrap();
+    let wubble_meta = sys_null
+        .test_with_ballpark_async(move |bp| bp.ball_slim_meta.get(&wubble_pid).cloned())
+        .await
+        .expect("wubble probe SlimItemMeta");
+    assert_eq!(wubble_meta.name.as_deref(), Some("Type_56748"));
+    let wubble_slim = sys_null
+        .get_ball_slim_item(wubble_pid)
+        .await
+        .unwrap()
+        .expect("wubble probe SlimItem");
+    assert_eq!(
+        wubble_slim.dict_get("name"),
+        Some(&PyRep::String("Type_56748".into()))
+    );
 
     assert!(!is_untargetable_interdiction_probe(&ctx, &sys_null, ship_id).await);
     assert!(is_untargetable_interdiction_probe(&ctx, &sys_null, wubble_pid).await);
