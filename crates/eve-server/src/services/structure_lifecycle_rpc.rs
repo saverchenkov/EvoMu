@@ -12,7 +12,7 @@ use crate::router::ServerContext;
 use eve_db::{InventoryFlag, UpwellStructureRecord};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_sde::classification::{is_player_corporation, is_structure_id};
+use eve_sde::classification::{classify_slot_flag, is_player_corporation, is_structure_id, SlotKind};
 use glam::DVec3;
 
 fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
@@ -1064,11 +1064,11 @@ fn check_module_fits_structure(mod_type: &eve_sde::InvType, st_type_id: u32, st_
     {
         return Err(err("ModuleCannotFitStructureType", format!("Module type {} cannot be fitted to structure type {st_type_id} (group {st_group_id})", mod_type.type_id)));
     }
-    let ok_slot = match flag_u16 {
-        11..=18 => u32::from(flag_u16 - 11) < profile.low_slots,
-        19..=26 => u32::from(flag_u16 - 19) < profile.mid_slots,
-        27..=34 => u32::from(flag_u16 - 27) < profile.high_slots,
-        92..=94 => {
+    let ok_slot = match classify_slot_flag(flag_u16) {
+        SlotKind::Low => u32::from(flag_u16 - (InventoryFlag::LoSlot0 as u16)) < profile.low_slots,
+        SlotKind::Med => u32::from(flag_u16 - (InventoryFlag::MedSlot0 as u16)) < profile.mid_slots,
+        SlotKind::High => u32::from(flag_u16 - (InventoryFlag::HiSlot0 as u16)) < profile.high_slots,
+        SlotKind::Rig => {
             if let Some(&rig_size) = mod_type.default_attributes.get(&life::ATTR_RIG_SIZE) {
                 let want = match profile.hull_class {
                     life::HullClass::Medium => 2,
@@ -1080,9 +1080,11 @@ fn check_module_fits_structure(mod_type: &eve_sde::InvType, st_type_id: u32, st_
                     return Err(err("RigSizeMismatch", format!("Rig type {} has rigSize {} but structure requires {want}", mod_type.type_id, rig_size as i64)));
                 }
             }
-            u32::from(flag_u16 - 92) < profile.rig_slots
+            u32::from(flag_u16 - (InventoryFlag::RigSlot0 as u16)) < profile.rig_slots
         }
-        164..=171 => u32::from(flag_u16 - 164) < profile.service_slots,
+        SlotKind::Service => {
+            u32::from(flag_u16 - (InventoryFlag::ServiceSlot0 as u16)) < profile.service_slots
+        }
         _ => false,
     };
     if !ok_slot {
@@ -1116,13 +1118,15 @@ pub fn handle_structure_fit_move(ctx: &ServerContext, session: &mut SessionState
     life::sync_all_structures(ctx);
     let now = ctx.now_unix();
     let flag_u16 = flag as u16;
-    let is_target_fit_slot = matches!(flag_u16, 11..=34 | 92..=94 | 164..=171);
+    let is_target_fit_slot = crate::domain::fitting::is_structure_fitting_slot_flag(flag);
     let res = ctx.db.tx("structure_fit_move", |tx| -> Result<_, BridgeRpcError> {
         let snap = &mut *tx.snap;
         let src = snap.items.get(&item_id).cloned().ok_or_else(|| err("ItemNotFound", format!("Item {item_id} not found")))?;
         let structure_id = if snap.structures.contains_key(&new_loc) && is_target_fit_slot {
             new_loc
-        } else if snap.structures.contains_key(&src.location_id) && matches!(src.flag as u16, 11..=34 | 92..=94 | 164..=171) {
+        } else if snap.structures.contains_key(&src.location_id)
+            && crate::domain::fitting::is_structure_fitting_slot_flag(src.flag)
+        {
             src.location_id
         } else {
             return Err(err("StructureNotFound", "Target or source is not a structure fitting slot"));
@@ -1156,7 +1160,7 @@ pub fn handle_structure_fit_move(ctx: &ServerContext, session: &mut SessionState
             if new_loc != structure_id && allowed_ship_loc != Some(new_loc) {
                 return Err(err("InvalidItemLocation", format!("Cannot unfit module into location {new_loc}")));
             }
-            if matches!(src.flag as u16, 92..=94) {
+            if classify_slot_flag(src.flag as u16) == SlotKind::Rig {
                 snap.remove_system_cleanup_item(item_id);
                 // Rigs are destroyed on removal; explicit in-tx `loc=10, flag=147` (`#931` G4).
                 ServerContext::push_tx_fitted_item_trashed(
@@ -1171,7 +1175,7 @@ pub fn handle_structure_fit_move(ctx: &ServerContext, session: &mut SessionState
                 );
                 return Ok((structure_id, item_id, src.type_id, src.flag as i64, true, false, false, released));
             }
-            let was_service = (164..=171).contains(&(src.flag as u16));
+            let was_service = src.flag.is_service_slot();
             let unfit_actor = if src.owner_id == char_id { Some(char_id) } else { None };
             let mut unfit_spec = eve_db::TransferItemSpec::move_whole(
                 unfit_actor,
@@ -1201,7 +1205,7 @@ pub fn handle_structure_fit_move(ctx: &ServerContext, session: &mut SessionState
             }
             return Ok((structure_id, item_id, src.type_id, src.flag as i64, false, false, was_service, released));
         }
-        if matches!(src.flag as u16, 92..=94) && src.location_id == structure_id && flag != src.flag {
+        if classify_slot_flag(src.flag as u16) == SlotKind::Rig && src.location_id == structure_id && flag != src.flag {
             return Err(err("CannotMoveFittedRig", "Fitted structure rigs cannot be moved between slots without being destroyed"));
         }
         // Fitting into structure slot
@@ -1225,7 +1229,7 @@ pub fn handle_structure_fit_move(ctx: &ServerContext, session: &mut SessionState
             return Err(err("ItemLocked", format!("Module {item_id} is locked and cannot be fitted")));
         }
         let mod_type = ctx.sde.types.get(&src.type_id).ok_or_else(|| err("UnknownType", format!("Type {} not in SDE", src.type_id)))?;
-        if mod_type.category_id == 8 && (11..=34).contains(&flag_u16) {
+        if mod_type.category_id == 8 && eve_dogma::is_toggleable_module_slot_flag(flag_u16) {
             let has_weapon = snap.items.values().any(|i| {
                 i.item_id != item_id
                     && i.location_id == structure_id
@@ -1260,7 +1264,7 @@ pub fn handle_structure_fit_move(ctx: &ServerContext, session: &mut SessionState
         if snap.items.values().any(|i| i.item_id != item_id && i.location_id == structure_id && i.flag == flag) {
             return Err(err("SlotAlreadyOccupied", format!("Structure {structure_id} slot {flag_u16} is already occupied")));
         }
-        let is_service = (164..=171).contains(&flag_u16);
+        let is_service = flag.is_service_slot();
         use crate::services::structure_acl_defense_rules as rules;
         if is_service {
             rules::sync_seeded_structure_fuel_bay(ctx, snap, structure_id);
@@ -1283,7 +1287,7 @@ pub fn handle_structure_fit_move(ctx: &ServerContext, session: &mut SessionState
         let mut will_online = if online && is_service {
             (profile.core_type_id.is_none() || st.quantum_core_installed) && avail_fuel >= online_fuel
         } else {
-            online && !matches!(flag_u16, 92..=94)
+            online && classify_slot_flag(flag_u16) != SlotKind::Rig
         };
         let fit_actor = if src.owner_id == char_id { Some(char_id) } else { None };
         let fitted_id = if src.quantity > 1 {
@@ -1396,7 +1400,7 @@ pub fn handle_structure_module_online(ctx: &ServerContext, session: &mut Session
     let (_type_id, is_service, released) = ctx.db.try_with_mut_snapshot(|snap| {
         if set_online {
             if let Some(st0) = snap.structures.get(&structure_id) {
-                let is_svc0 = snap.items.get(&module_id).is_some_and(|i| i.location_id == structure_id && (164..=171).contains(&(i.flag as u16)));
+                let is_svc0 = snap.items.get(&module_id).is_some_and(|i| i.location_id == structure_id && i.flag.is_service_slot());
                 if is_svc0 && !st0.quantum_core_installed && life::structure_profile(ctx, st0.type_id).is_some_and(|p| p.core_type_id.is_some()) {
                     return Err(BridgeRpcError::quantum_core_required_service(
                         structure_id,
@@ -1431,7 +1435,7 @@ pub fn handle_structure_module_online(ctx: &ServerContext, session: &mut Session
                 format!("Module {module_id} not fitted to structure {structure_id}"),
             )
         })?;
-        let is_service = (164..=171).contains(&(item.flag as u16));
+        let is_service = item.flag.is_service_slot();
         use crate::services::structure_acl_defense_rules as rules;
         let was_online = snap.module_online_states.get(&module_id).copied().unwrap_or(false)
             && ext.lifecycle.get(&structure_id).is_some_and(|l| l.online_modules.contains(&module_id));
