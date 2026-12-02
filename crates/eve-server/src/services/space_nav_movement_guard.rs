@@ -880,9 +880,10 @@ impl ServerContext {
                         });
                     }
                 } else if matches!(kind, AccelerationGateKind::AnomicBurner) {
-                    if matches!(ship_group_id, 27 | 30 | 419 | 485 | 547 | 659 | 898 | 900)
-                        || effective_mass >= 50_000_000.0
-                    {
+                    if eve_sde::classification::is_anomic_burner_restricted_ship(
+                        ship_group_id,
+                        effective_mass,
+                    ) {
                         return Err(BridgeRpcError {
                             code: "ShipRestrictedByGate".into(),
                             message: format!(

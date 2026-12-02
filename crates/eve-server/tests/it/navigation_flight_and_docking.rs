@@ -3818,7 +3818,14 @@ async fn test_pve_mission_complete_escalations_and_expeditions() {
     let mut sess = setup_pilot(&ctx, 10_201, char_id, JITA_SYS, Some(JITA_STATION)).await;
 
     // 1. Career Agent mission completion -> ISK, time bonus, LP, standings, AND item reward in hangar
-    let career_agent = ctx.sde.agents.values().find(|a| a.agent_type_id == 12 && a.station_id.is_some()).expect("Career agent").clone();
+    let career_agent = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| a.agent_type_id == 12 && a.station_id.is_some())
+        .min_by_key(|a| a.agent_id)
+        .expect("Career agent")
+        .clone();
     let agent_station = career_agent.station_id.unwrap();
     let agent_sys = career_agent.solar_system_id.unwrap_or(JITA_SYS);
     ctx.db.with_mut_snapshot(|snap| {
@@ -3833,21 +3840,55 @@ async fn test_pve_mission_complete_escalations_and_expeditions() {
     sess.station_id = Some(agent_station);
 
     let offer = rpc(&ctx, &mut sess, "agentMgr", "DoAction", &[PyRep::Integer(1), PyRep::Integer(career_agent.agent_id)]).await.expect("Offer");
-    let mission_id = eve_server::services::agents_missions::agent_action_info(&offer).dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let offer_info = eve_server::services::agents_missions::agent_action_info(&offer);
+    let mission_id = offer_info.dict_get("missionID").and_then(|v| v.as_i64()).unwrap() as u32;
+    let courier_dest_station = offer_info.dict_get("destinationStationID").and_then(|v| v.as_i64());
     rpc(&ctx, &mut sess, "agentMgr", "DoAction", &[PyRep::Integer(3), PyRep::Integer(mission_id as i64)]).await.expect("Accept");
 
     ctx.db.with_mut_snapshot(|snap| {
         let delivery = eve_server::services::mission_fixture::edit(snap, char_id, mission_id, |m| {
             m.npcs_remaining = 0;
-            m.required_delivery_type_id.map(|tid| (tid, m.required_delivery_qty))
+            if courier_dest_station.is_none() {
+                m.required_delivery_type_id.map(|tid| (tid, m.required_delivery_qty))
+            } else {
+                None
+            }
         })
         .flatten();
         if let Some((tid, qty)) = delivery {
             snap.next_entity_id += 1;
             let iid = snap.next_entity_id;
             snap.items.insert(iid, InventoryItemRecord { item_id: iid, type_id: tid, owner_id: char_id, location_id: agent_station, flag: InventoryFlag::Hangar, quantity: qty, ..Default::default() });
+        } else if let Some(dest_st) = courier_dest_station {
+            let courier_tag = format!("courier_cargo:{char_id}:{mission_id}");
+            let courier_ids: Vec<i64> = snap
+                .items
+                .items_owned_by(char_id)
+                .filter(|it| {
+                    snap.item_custom_names
+                        .get(&it.item_id)
+                        .is_some_and(|n| n == &courier_tag)
+                })
+                .map(|it| it.item_id)
+                .collect();
+            for iid in courier_ids {
+                if let Some(it) = snap.items.get_mut(&iid) {
+                    it.location_id = dest_st;
+                    it.flag = InventoryFlag::Hangar;
+                }
+            }
+            if let Some(ch) = snap.characters.get_mut(&char_id) {
+                let dest_sys = ctx.sde.stations.get(&dest_st).map_or(agent_sys, |s| s.solar_system_id);
+                ch.solar_system_id = dest_sys;
+                ch.station_id = Some(dest_st);
+            }
         }
     });
+    if let Some(dest_st) = courier_dest_station {
+        let dest_sys = ctx.sde.stations.get(&dest_st).map_or(agent_sys, |s| s.solar_system_id);
+        sess.solar_system_id = Some(dest_sys);
+        sess.station_id = Some(dest_st);
+    }
 
     let bal_before = ctx.db.with_snapshot(|s| s.characters[&char_id].balance.0);
     let lp_before = ctx.db.with_snapshot(|s| s.characters[&char_id].loyalty_points.get(&career_agent.corporation_id).copied().unwrap_or(0));

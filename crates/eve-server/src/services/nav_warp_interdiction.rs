@@ -174,7 +174,7 @@ pub(crate) async fn commit_warp_with_capacitor(
 
     if let Some(target_id_opt) = asteroid_belt_target_id {
         let has_belt = ctx.sde.celestials_in_system(sys_id).into_iter().any(|c| {
-            c.group_id == 9
+            c.group_id == eve_sde::classification::group_ids::ASTEROID_BELT
                 && (target_id_opt.is_some_and(|tid| c.celestial_id == tid)
                     || c.position.distance(dest_pos) <= 200_000.0)
         });
@@ -646,11 +646,13 @@ pub fn resolve_warp_landing_point(
         .into_iter()
         .find(|c| c.celestial_id == target_id)
     {
-        if cel.group_id == 7 || cel.group_id == 8 {
+        if cel.group_id == eve_sde::classification::group_ids::PLANET
+            || cel.group_id == eve_sde::classification::group_ids::MOON
+        {
             let standoff = cel.radius.max(0.0) + 2_500.0;
             return anchor_pos - dir * standoff;
         }
-        if cel.group_id == 6 {
+        if cel.group_id == eve_sde::classification::group_ids::SUN {
             let standoff = cel.radius.max(0.0) + 100_000.0;
             return anchor_pos - dir * standoff;
         }
@@ -1092,7 +1094,7 @@ pub async fn handle_use_warp_vector(
         .sde
         .celestials_in_system(sys_id)
         .into_iter()
-        .find(|c| c.group_id == 6);
+        .find(|c| c.group_id == eve_sde::classification::group_ids::SUN);
     let star_pos = star_opt.as_ref().map(|c| c.position).unwrap_or(DVec3::ZERO);
     let has_star = star_opt.is_some();
     let sys_radius_opt = ctx
@@ -1129,7 +1131,7 @@ pub async fn handle_use_warp_vector(
             message: format!("Unknown vector item type {}", vec_item.type_id),
             client_error: None,
         })?;
-        if mod_t.group_id != 4599 {
+        if mod_t.group_id != eve_sde::classification::group_ids::WARP_VECTOR_DATA {
             return Err(BridgeRpcError {
                 code: "InvalidVectorItem".into(),
                 message: format!(

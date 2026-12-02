@@ -1924,8 +1924,13 @@ pub(crate) async fn handle_invbroker_add(
                                     .sde
                                     .types
                                     .get(&active_src_record.type_id)
-                                    .is_some_and(|t| t.category_id == 8)
-                                    && (11..=34).contains(&(orig_item.flag as u16))
+                                    .is_some_and(|t| {
+                                        t.category_id == eve_sde::classification::cat_ids::CHARGE
+                                    })
+                                    && eve_sde::classification::classify_slot_flag(
+                                        orig_item.flag as u16,
+                                    )
+                                    .is_module_slot()
                                     && (orig_item.location_id != new_loc || orig_item.flag != flag);
                                 let direct_unloaded_charge = orig_is_slot_charge.then(|| {
                                     // Preserve remaining slot stack count when only a partial quantity was split out.

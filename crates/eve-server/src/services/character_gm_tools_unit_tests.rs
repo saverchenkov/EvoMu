@@ -3177,23 +3177,26 @@ async fn select_character_id_reconnect_wake_failure_keeps_hold_guard_across_writ
                 .send(())
                 .expect("signal writer mutex acquired");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while ctx_writer
-                .db
-                .get_online_session(user_id)
-                .and_then(|os| os.character_id)
-                .is_some()
-            {
+            while ctx_writer.db.writer_waiter_count_for_test() == 0 {
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "SelectCharacterID must enter OnlineSession rollback and clear runtime character_id while writer is held"
+                    "SelectCharacterID must enter OnlineSession rollback and contend on WorldRepository::writer while writer is held"
                 );
                 std::thread::yield_now();
             }
 
-            // Rollback is now blocked on WorldRepository::writer while snap.sessions still shows
-            // char_a online; reconnect_hold_session MUST remain active so cluster_tick preserves disc.
+            // Rollback is now blocked on WorldRepository::writer while snap.sessions and
+            // auth_runtime.online_sessions atomically still show char_a online;
+            // reconnect_hold_session MUST remain active so cluster_tick preserves disc.
             assert_eq!(
                 snap.sessions.get(&user_id).and_then(|s| s.character_id),
+                Some(char_a)
+            );
+            assert_eq!(
+                ctx_writer
+                    .db
+                    .get_online_session(user_id)
+                    .and_then(|os| os.character_id),
                 Some(char_a)
             );
             assert_eq!(ctx_writer.reconnect_hold_session(char_a), Some(sess_id));

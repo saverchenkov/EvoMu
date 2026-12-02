@@ -503,7 +503,7 @@ pub fn resolve_mission_npc_type(ctx: &ServerContext) -> u32 {
     ctx.sde
         .types
         .values()
-        .filter(|t| t.category_id == 11 && is_l1_frigate_rat(t))
+        .filter(|t| t.category_id == eve_sde::classification::cat_ids::ENTITY && is_l1_frigate_rat(t))
         .map(|t| t.type_id)
         .min()
         .unwrap_or(0)
@@ -2621,14 +2621,14 @@ pub fn resolve_datacore_for_research_skill(
     if !sde
         .types
         .get(&research_type_id)
-        .is_some_and(|t| t.group_id == 270)
+        .is_some_and(|t| t.group_id == eve_sde::classification::group_ids::SCIENCE)
     {
         return None;
     }
     sde.types
         .values()
         .filter(|t| {
-            t.group_id == 333
+            t.group_id == eve_sde::classification::group_ids::DATACORES
                 && t.published
                 && t.default_attributes
                     .get(&182)

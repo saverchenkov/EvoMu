@@ -1175,10 +1175,9 @@ fn handle_get_dungeon_ship_restrictions(
             .types
             .values()
             .filter(|t| {
-                t.category_id == 6
+                t.category_id == eve_sde::classification::cat_ids::SHIP
                     && t.published
-                    && (matches!(t.group_id, 27 | 30 | 419 | 485 | 547 | 659 | 898 | 900)
-                        || t.mass >= 50_000_000.0)
+                    && eve_sde::classification::is_anomic_burner_restricted_ship(t.group_id, t.mass)
             })
             .map(|t| t.type_id)
             .collect();

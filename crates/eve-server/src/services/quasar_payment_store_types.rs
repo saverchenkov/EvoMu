@@ -11,6 +11,9 @@ use eve_proto::quasar::{
 };
 use std::sync::{Arc, RwLock};
 
+/// Virtual store products (e.g., Omega license or weekly SP) carry `type_id == 0` instead of an SDE item type.
+pub const VIRTUAL_PRODUCT_TYPE_ID: u32 = 0;
+
 fn try_encode_plex_balance_changed_notice(
     tx_id: u64,
     amount: i64,
@@ -450,7 +453,7 @@ pub(crate) fn offer_matches_catalog(offer: &StoreOffer, catalog: u32) -> bool {
 /// Explicit Omega license duration (in seconds per unit) carried on a `StoreProduct`,
 /// returning `None` for non-Omega, unconfigured, or physical inventory products (`type_id > 0`).
 pub fn omega_license_duration_secs_for_product(product: &StoreProduct) -> Option<u64> {
-    if product.type_id != 0 {
+    if product.type_id != VIRTUAL_PRODUCT_TYPE_ID {
         return None;
     }
     match product.entitlement {
@@ -467,7 +470,7 @@ pub fn is_omega_license_product(product: &StoreProduct) -> bool {
 
 /// Explicit weekly free SP grant configured on a virtual `StoreProduct` (`type_id == 0`).
 pub fn weekly_free_sp_amount_for_product(product: &StoreProduct) -> Option<u32> {
-    if product.type_id != 0 {
+    if product.type_id != VIRTUAL_PRODUCT_TYPE_ID {
         return None;
     }
     match product.entitlement {
@@ -833,7 +836,7 @@ fn ensure_default_store_offer_metadata(
     {
         // Legacy DB upgrade: migrate pre-entitlement default seed product 105 using its own quantity.
         if let Some(prod_105) = cat.products.iter_mut().find(|p| p.id == 105) {
-            if prod_105.type_id == 0
+            if prod_105.type_id == VIRTUAL_PRODUCT_TYPE_ID
                 && prod_105.quantity > 0
                 && matches!(prod_105.entitlement, StoreProductEntitlement::None)
             {
@@ -879,7 +882,7 @@ fn ensure_default_store_offer_metadata(
         }
         if omega_offer.product_ids.contains(&101) {
             if let Some(prod_101) = cat.products.iter_mut().find(|p| p.id == 101) {
-                if prod_101.type_id == 0
+                if prod_101.type_id == VIRTUAL_PRODUCT_TYPE_ID
                     && prod_101.quantity > 0
                     && matches!(prod_101.entitlement, StoreProductEntitlement::None)
                 {
@@ -1428,7 +1431,7 @@ pub fn register_plex_vault_extra_handlers(
                     _ => None,
                 }
             };
-            let entitlement = if type_id == 0 {
+            let entitlement = if type_id == VIRTUAL_PRODUCT_TYPE_ID {
                 match attrs.get(6) {
                     Some(DynamicValue::Message(lic)) => {
                         let dur_secs = match lic.get(1) {
@@ -1670,7 +1673,7 @@ pub fn register_plex_vault_extra_handlers(
                     if is_weekly_sp_tagged {
                         for &pid in &product_ids {
                             if let Some(prod) = catalog.products.iter().find(|p| p.id == pid) {
-                                if prod.type_id == 0
+                                if prod.type_id == VIRTUAL_PRODUCT_TYPE_ID
                                     && matches!(prod.entitlement, StoreProductEntitlement::None)
                                     && catalog.offers.iter().any(|o| o.product_ids.contains(&pid))
                                 {
@@ -1680,7 +1683,7 @@ pub fn register_plex_vault_extra_handlers(
                         }
                         for prod in &mut catalog.products {
                             if product_ids.contains(&prod.id)
-                                && prod.type_id == 0
+                                && prod.type_id == VIRTUAL_PRODUCT_TYPE_ID
                                 && matches!(prod.entitlement, StoreProductEntitlement::None)
                             {
                                 prod.entitlement =
