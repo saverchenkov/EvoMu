@@ -921,3 +921,203 @@ async fn t6_converted_r5_combined_sections_on_live_actor() {
     drop(handle);
     assert!(ctx.systems.stop_system(SYS_A).await);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f01_remove_behavior_debugging_across_shutdown_view_clear_cleans_cold() {
+    let reg = new_test_registry();
+    let entity_a: i64 = 960_001;
+    let entity_b: i64 = 960_002;
+
+    // Part A: Single-system shutdown paused right after `view.npc_runtime` clear and before
+    // `probes_flushed_gate` resolves (mirrors T5 Part C, zero sleeps, zero new production hooks).
+    let h_a = reg
+        .wake_for_session_arrival_async(SYS_A, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake SYS_A for F-01 Part A");
+    reg.mutate_npc_runtime_for_system_sync(SYS_A, move |part| {
+        part.behavior_debugging_active.insert(entity_a);
+    });
+    assert!(
+        h_a.view()
+            .npc_runtime
+            .behavior_debugging_active
+            .contains(&entity_a)
+    );
+
+    let flush_gate_a = TestGate::new();
+    let flush_rel_a = GateRelease(Arc::clone(&flush_gate_a));
+    let flush_hook_a = Arc::clone(&flush_gate_a);
+    reg.set_after_shutdown_view_clear_hook_for_test(Some(Arc::new(move |sid| {
+        if sid == SYS_A {
+            flush_hook_a.enter_and_wait();
+        }
+    })));
+    let (shut_tx_a, shut_rx_a) = tokio::sync::oneshot::channel();
+    h_a.cmd_tx
+        .send(SystemCommand::ShutdownActor { reply: shut_tx_a })
+        .await
+        .unwrap();
+    let flush_wait_a = Arc::clone(&flush_gate_a);
+    tokio::task::spawn_blocking(move || flush_wait_a.wait_until_entered())
+        .await
+        .unwrap();
+
+    // `view.npc_runtime` is cleared while `probes_flushed_gate` is still pending and `is_actor_closed()` is true.
+    assert!(
+        !h_a.view()
+            .npc_runtime
+            .behavior_debugging_active
+            .contains(&entity_a)
+    );
+    assert!(h_a.probes_flushed_gate.is_pending());
+    assert!(h_a.is_actor_closed());
+    assert!(
+        matches!(
+            SystemRegistry::remove_behavior_debugging_on_live_handle(&h_a, entity_a),
+            handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(())
+        ),
+        "live fast-path must fail closed with ClosedBeforeEnqueue when view is cleared during shutdown"
+    );
+
+    let (started_tx_a, started_rx_a) = tokio::sync::oneshot::channel();
+    let worker_a_done = Arc::new(AtomicBool::new(false));
+    let worker_a_done_bg = Arc::clone(&worker_a_done);
+    let reg_a = Arc::clone(&reg);
+    let worker_a = tokio::task::spawn_blocking(move || {
+        let _ = started_tx_a.send(());
+        let res = reg_a.remove_behavior_debugging_any_system_sync(entity_a, Some(SYS_A));
+        worker_a_done_bg.store(true, Ordering::Release);
+        res
+    });
+    started_rx_a.await.unwrap();
+    assert!(
+        !worker_a_done.load(Ordering::Acquire),
+        "remove_behavior_debugging_any_system_sync must wait on probes_flushed_gate until flush finishes"
+    );
+
+    drop(flush_rel_a);
+    let _ = shut_rx_a.await;
+    let still_active_a = worker_a.await.unwrap();
+    drop(h_a);
+    let _ = reg.stop_system(SYS_A).await;
+
+    assert!(
+        !still_active_a,
+        "remove_behavior_debugging_any_system_sync must return false after cleaning SYS_A"
+    );
+    reg.read_npc_runtime_for_system_with(SYS_A, |part| {
+        assert!(!part.behavior_debugging_active.contains(&entity_a));
+    });
+    assert!(
+        !reg.has_npc_runtime_partition(SYS_A),
+        "empty Cold partition for SYS_A must be pruned after behavior_debugging removal"
+    );
+
+    // Part B: End-to-end two-system (`SYS_A < SYS_B`) race where `SYS_B` is collected into
+    // `targets` while Live, then parks `entity_b` into Cold and clears `view.npc_runtime` before
+    // `run_across_live_and_cold_probe_systems` invokes `live_op` on `h_b` in the same pass.
+    assert!(SYS_A < SYS_B);
+    let h_a2 = reg
+        .wake_for_session_arrival_async(SYS_A, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake SYS_A for F-01 Part B");
+    let h_b2 = reg
+        .wake_for_session_arrival_async(SYS_B, SessionArrivalWakeReason::Undock)
+        .await
+        .expect("wake SYS_B for F-01 Part B");
+    reg.mutate_npc_runtime_for_system_sync(SYS_A, move |part| {
+        part.behavior_debugging_active.insert(entity_b);
+    });
+    reg.mutate_npc_runtime_for_system_sync(SYS_B, move |part| {
+        part.behavior_debugging_active.insert(entity_b);
+    });
+
+    // Pause SYS_A's actor inside a MutateNpcRuntime gate so `remove_behavior_debugging_any_system_sync`
+    // collects `targets = [SYS_A, SYS_B]` while both are Live and then waits on SYS_A.
+    let sys_a_gate = TestGate::new();
+    let sys_a_rel = GateRelease(Arc::clone(&sys_a_gate));
+    let sys_a_block = Arc::clone(&sys_a_gate);
+    let (block_reply_tx, block_reply_rx) = tokio::sync::oneshot::channel();
+    h_a2.cmd_tx
+        .send(SystemCommand::MutateNpcRuntime {
+            op: NpcRuntimeMutOp::new(move |_| {
+                sys_a_block.enter_and_wait();
+            }),
+            reply: block_reply_tx,
+        })
+        .await
+        .unwrap();
+    let sys_a_wait = Arc::clone(&sys_a_gate);
+    tokio::task::spawn_blocking(move || sys_a_wait.wait_until_entered())
+        .await
+        .unwrap();
+
+    let cap_before = h_a2.cmd_tx.capacity();
+    let reg_b = Arc::clone(&reg);
+    let worker_b = tokio::task::spawn_blocking(move || {
+        reg_b.remove_behavior_debugging_any_system_sync(entity_b, Some(SYS_B))
+    });
+    // Wait without sleeping until `worker_b` has collected `[SYS_A, SYS_B]` and enqueued SYS_A's MutateNpcRuntime.
+    let cmd_tx_check = h_a2.cmd_tx.clone();
+    tokio::task::spawn_blocking(move || {
+        while cmd_tx_check.capacity() == cap_before {
+            std::thread::yield_now();
+        }
+    })
+    .await
+    .unwrap();
+
+    // Now shut down SYS_B across `after_shutdown_view_clear_hook` so `h_b2.view().npc_runtime` is
+    // cleared and `entity_b` is parked in Cold before `worker_b` visits `h_b2` from `targets`.
+    let flush_gate_b = TestGate::new();
+    let flush_rel_b = GateRelease(Arc::clone(&flush_gate_b));
+    let flush_hook_b = Arc::clone(&flush_gate_b);
+    reg.set_after_shutdown_view_clear_hook_for_test(Some(Arc::new(move |sid| {
+        if sid == SYS_B {
+            flush_hook_b.enter_and_wait();
+        }
+    })));
+    let (shut_tx_b, shut_rx_b) = tokio::sync::oneshot::channel();
+    h_b2.cmd_tx
+        .send(SystemCommand::ShutdownActor { reply: shut_tx_b })
+        .await
+        .unwrap();
+    let flush_wait_b = Arc::clone(&flush_gate_b);
+    tokio::task::spawn_blocking(move || flush_wait_b.wait_until_entered())
+        .await
+        .unwrap();
+    assert!(
+        !h_b2
+            .view()
+            .npc_runtime
+            .behavior_debugging_active
+            .contains(&entity_b)
+    );
+    assert!(h_b2.probes_flushed_gate.is_pending());
+    assert!(h_b2.is_actor_closed());
+
+    // Let SYS_B finish parking into Cold, then release SYS_A so `worker_b` advances in the same
+    // target loop onto the already-captured closed `h_b2` handle with cleared view.
+    drop(flush_rel_b);
+    let _ = shut_rx_b.await;
+    drop(sys_a_rel);
+    let _ = block_reply_rx.await;
+
+    let still_active_b = worker_b.await.unwrap();
+    drop(h_a2);
+    drop(h_b2);
+    let _ = reg.stop_system(SYS_A).await;
+    let _ = reg.stop_system(SYS_B).await;
+
+    assert!(
+        !still_active_b,
+        "end-to-end remove_behavior_debugging_any_system_sync must retry Cold for SYS_B and return false"
+    );
+    reg.read_npc_runtime_for_system_with(SYS_B, |part| {
+        assert!(!part.behavior_debugging_active.contains(&entity_b));
+    });
+    assert!(
+        !reg.has_npc_runtime_partition(SYS_B),
+        "empty Cold partition for SYS_B must be pruned after fallback retry"
+    );
+}

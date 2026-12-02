@@ -1732,9 +1732,13 @@ pub fn on_ball_destroyed_sync(
         }
     }
 
-    // 2. Extended NPC entity
+    // 2. Extended NPC entity (lock-free view fast-path avoids actor mutation on non-NPC deaths)
     let removed_ext_npc =
-        crate::services::combat_crimewatch::remove_extended_npc(ctx, sys_id, ball_id);
+        if crate::services::combat_crimewatch::has_extended_npc(ctx, sys_id, ball_id) {
+            crate::services::combat_crimewatch::remove_extended_npc(ctx, sys_id, ball_id)
+        } else {
+            None
+        };
     if let Some(ext_npc) = removed_ext_npc {
         ctx.db.with_mut_snapshot(|snap| {
             snap.combat_crimewatch_state.record_destroyed_item_id(ball_id);

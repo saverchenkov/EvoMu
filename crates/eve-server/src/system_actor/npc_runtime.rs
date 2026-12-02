@@ -266,6 +266,43 @@ impl SystemRegistry {
         self.replace_all_npc_runtime_sync(std::iter::empty());
     }
 
+    fn remove_behavior_debugging_on_live_handle(
+        handle: &SystemHandle,
+        entity_id: i64,
+    ) -> handle_cmds::ActorProbeDispatch<std::ops::ControlFlow<()>, ()> {
+        if !handle
+            .view()
+            .npc_runtime
+            .behavior_debugging_active
+            .contains(&entity_id)
+        {
+            // `actor_shutting_down.store(true, SeqCst)` happens-before `flush_shutdown_probes`
+            // clears `view.npc_runtime`, so observing a cleared view while closing or after flush
+            // must force a Cold retry rather than marking this system visited-live.
+            if handle.is_actor_closed()
+                || handle.is_actor_closed_for_current_thread()
+                || !handle.probes_flushed_gate.is_pending()
+            {
+                return handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(());
+            }
+            return handle_cmds::ActorProbeDispatch::Done(std::ops::ControlFlow::Continue(()));
+        }
+        let op = NpcRuntimeMutOp::new(move |part| {
+            part.behavior_debugging_active.remove(&entity_id);
+        });
+        match handle.try_mutate_npc_runtime_op_sync(op) {
+            handle_cmds::ActorProbeDispatch::Done(()) => {
+                handle_cmds::ActorProbeDispatch::Done(std::ops::ControlFlow::Continue(()))
+            }
+            handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e) => {
+                handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e)
+            }
+            handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(_) => {
+                handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(())
+            }
+        }
+    }
+
     /// Cross-system R4 helper: removes `entity_id` from `behavior_debugging_active` across live
     /// actors (sending a command only when present in the live view) and non-live Cold partitions
     /// (pruning empty partitions), then returns whether `caller_system_id` still has active
@@ -277,34 +314,7 @@ impl SystemRegistry {
     ) -> bool {
         self.run_across_live_and_cold_probe_systems(
             &mut (),
-            |(), _, handle| {
-                if !handle
-                    .view()
-                    .npc_runtime
-                    .behavior_debugging_active
-                    .contains(&entity_id)
-                {
-                    return handle_cmds::ActorProbeDispatch::Done(
-                        std::ops::ControlFlow::Continue(()),
-                    );
-                }
-                let op = NpcRuntimeMutOp::new(move |part| {
-                    part.behavior_debugging_active.remove(&entity_id);
-                });
-                match handle.try_mutate_npc_runtime_op_sync(op) {
-                    handle_cmds::ActorProbeDispatch::Done(()) => {
-                        handle_cmds::ActorProbeDispatch::Done(
-                            std::ops::ControlFlow::Continue(()),
-                        )
-                    }
-                    handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e) => {
-                        handle_cmds::ActorProbeDispatch::FailedOrTimedOut(e)
-                    }
-                    handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(_) => {
-                        handle_cmds::ActorProbeDispatch::ClosedBeforeEnqueue(())
-                    }
-                }
-            },
+            |(), _, handle| Self::remove_behavior_debugging_on_live_handle(handle, entity_id),
             |(), sys_guard, visited_live| {
                 let mut cold = self
                     .cold_npc_runtime

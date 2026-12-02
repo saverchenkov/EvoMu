@@ -567,9 +567,18 @@ fn expire_and_prepare_seasonal_sites_in_locks(
         .copied()
         .chain(defeated_balls)
         .collect();
-    let ai_present: BTreeSet<i64> = if balls_to_remove.is_empty() && expected_alive_balls.is_empty()
-    {
-        BTreeSet::new()
+    let ai_present: BTreeSet<i64> = if balls_to_remove.is_empty() {
+        if expected_alive_balls.is_empty() {
+            BTreeSet::new()
+        } else {
+            systems.read_npc_runtime_for_system_with(sys_id, |part| {
+                expected_alive_balls
+                    .iter()
+                    .copied()
+                    .filter(|bid| part.npc_entities.contains_key(bid))
+                    .collect()
+            })
+        }
     } else {
         systems.mutate_npc_runtime_for_system_sync(sys_id, move |part| {
             for bid in balls_to_remove {
