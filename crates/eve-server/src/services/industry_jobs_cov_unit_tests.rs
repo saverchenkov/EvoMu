@@ -1079,12 +1079,99 @@ fn lifecycle_cancel_paused_ceo_refund_stacking_and_complete_edge_paths() {
             "1-run manufactured item must be delivered repackaged (singleton == false) (#982)"
         );
     });
+    let assert_complete_job_item_deltas =
+        |notifs: &[crate::router::PendingMachoNotification],
+         delivered_id: i64,
+         unlocked_bp_id: i64,
+         label: &str| {
+            let expected_created_dict = PyRep::Dict(vec![(PyRep::Integer(3), PyRep::Integer(0))]);
+            let delivered_change = notifs
+                .iter()
+                .find(|n| {
+                    n.event == "OnItemChange"
+                        && n.args
+                            .first()
+                            .and_then(|r| r.dbrow_get("itemID"))
+                            .and_then(|v| v.as_i64())
+                            == Some(delivered_id)
+                })
+                .unwrap_or_else(|| {
+                    panic!("{label}: must emit OnItemChange for delivered item {delivered_id}")
+                });
+            assert_eq!(delivered_change.args.len(), 3, "{label}: OnItemChange arg count");
+            assert_eq!(delivered_change.args[2], PyRep::None, "{label}: OnItemChange arg[2]");
+            assert_eq!(
+                delivered_change.args[0].dbrow_get("locationID"),
+                Some(&PyRep::Integer(station_id)),
+                "{label}: delivered item locationID"
+            );
+            assert_eq!(
+                delivered_change.args[0].dbrow_get("flagID"),
+                Some(&PyRep::Integer(InventoryFlag::Hangar as i64)),
+                "{label}: delivered item flagID"
+            );
+            assert_eq!(
+                delivered_change.args[1], expected_created_dict,
+                "{label}: created item OnItemChange change dict must be canonical {{3: 0}}, never {{3: 6, 4: 0}} (#1607)"
+            );
+            let delivered_multi = notifs
+                .iter()
+                .find(|n| {
+                    n.event == "OnMultipleItemChange"
+                        && matches!(
+                            n.args.first(),
+                            Some(PyRep::List(rows))
+                                if rows.iter().any(|r| r.dbrow_get("itemID").and_then(|v| v.as_i64()) == Some(delivered_id))
+                        )
+                })
+                .unwrap_or_else(|| {
+                    panic!("{label}: must emit OnMultipleItemChange for delivered item {delivered_id}")
+                });
+            assert_eq!(
+                delivered_multi.args.get(1),
+                Some(&expected_created_dict),
+                "{label}: OnMultipleItemChange change dict must be canonical {{3: 0}} (#1607)"
+            );
+
+            let bp_change = notifs
+                .iter()
+                .find(|n| {
+                    n.event == "OnItemChange"
+                        && n.args
+                            .first()
+                            .and_then(|r| r.dbrow_get("itemID"))
+                            .and_then(|v| v.as_i64())
+                            == Some(unlocked_bp_id)
+                })
+                .unwrap_or_else(|| {
+                    panic!("{label}: must emit OnItemChange for unlocked blueprint {unlocked_bp_id}")
+                });
+            assert_eq!(
+                bp_change.args[0].dbrow_get("flagID"),
+                Some(&PyRep::Integer(InventoryFlag::Hangar as i64)),
+                "{label}: unlocked blueprint flagID"
+            );
+            assert!(
+                matches!(
+                    &bp_change.args[1],
+                    PyRep::Dict(entries)
+                        if entries.contains(&(
+                            PyRep::Integer(4),
+                            PyRep::Integer(InventoryFlag::Locked as i64)
+                        ))
+                ),
+                "{label}: unlocked blueprint OnItemChange must include ixFlag -> Locked, got {:?}",
+                bp_change.args[1]
+            );
+        };
+
     let comp_notifs = ctx.drain_notifications(char_id);
     let item_change_count = comp_notifs.iter().filter(|n| n.event == "OnItemChange").count();
     assert!(
         item_change_count >= 2,
         "CompleteJob must emit OnItemChange for unlocked blueprint and delivered item (#982), got {item_change_count}"
     );
+    assert_complete_job_item_deltas(&comp_notifs, delivered_1run_id, 74_030, "CompleteJob");
 
     // CompleteManyJobs with V24.01 (jobID, solarSystemID) 2-tuples (#993) and negative check on invalid tuple
     ctx.db.with_mut_snapshot(|snap| {
@@ -1124,7 +1211,17 @@ fn lifecycle_cancel_paused_ceo_refund_stacking_and_complete_edge_paths() {
     )
     .unwrap()
     .expect("CompleteManyJobs with (jobID, solarSystemID) tuple must succeed (#993)");
-    assert!(comp_tuple_res.dict_get("deliveredItemID").is_some());
+    let delivered_993_id = comp_tuple_res
+        .dict_get("deliveredItemID")
+        .and_then(|v| v.as_i64())
+        .expect("CompleteManyJobs deliveredItemID");
+    let comp_many_notifs = ctx.drain_notifications(char_id);
+    assert_complete_job_item_deltas(
+        &comp_many_notifs,
+        delivered_993_id,
+        74_031,
+        "CompleteManyJobs",
+    );
 
     let neg_empty = handle_industry_jobs(
         &ctx,
