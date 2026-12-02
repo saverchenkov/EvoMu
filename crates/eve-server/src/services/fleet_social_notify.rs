@@ -237,7 +237,7 @@ pub(crate) fn emit_fleet_member_removed(
         let (c_sys, c_dock) = ctx.db.with_snapshot(|snap| {
             snap.characters
                 .get(&outcome.removed_char_id)
-                .map(|ch| (ch.solar_system_id, ch.station_id))
+                .map(|ch| (ch.solar_system_id, ch.station_id.or(ch.structure_id)))
                 .unwrap_or((30_000_142, None))
         });
         ctx.invalidate_bound_objects_for_session_transition(
