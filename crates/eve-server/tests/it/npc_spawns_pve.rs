@@ -637,7 +637,11 @@ async fn test_npc_mining_ops_and_hauler_convoy_lifecycle() {
 
     let tanoo_handle = ctx.systems.get_or_spawn(sys_id);
     let init_asts = tanoo_handle.populate_asteroid_belt_entities().await.unwrap();
-    let init_total_units: u64 = init_asts.iter().map(|a| a.remaining_units).sum();
+    let init_total_units: u64 = init_asts
+        .iter()
+        .filter(|a| a.belt_id > 0)
+        .map(|a| a.remaining_units)
+        .sum();
 
     let init_orders = rpc(
         &ctx,
@@ -704,7 +708,12 @@ async fn test_npc_mining_ops_and_hauler_convoy_lifecycle() {
         tick_background_cluster(&ctx).await;
         if tick % 10 == 9 || tick >= 63 {
             let cur_asts = tanoo_handle.populate_asteroid_belt_entities().await.unwrap();
-            let cur_units: u64 = cur_asts.iter().map(|a| a.remaining_units).sum();
+            // Exclude ore-anomaly rocks (`belt_id == 0`) that ResourceSitesContentProvider spawns asynchronously.
+            let cur_units: u64 = cur_asts
+                .iter()
+                .filter(|a| a.belt_id > 0)
+                .map(|a| a.remaining_units)
+                .sum();
             if init_total_units - cur_units >= 50_000 {
                 let cur_orders = rpc(
                     &ctx,
@@ -722,7 +731,11 @@ async fn test_npc_mining_ops_and_hauler_convoy_lifecycle() {
         }
     }
     let post_asts = tanoo_handle.populate_asteroid_belt_entities().await.unwrap();
-    let post_total_units: u64 = post_asts.iter().map(|a| a.remaining_units).sum();
+    let post_total_units: u64 = post_asts
+        .iter()
+        .filter(|a| a.belt_id > 0)
+        .map(|a| a.remaining_units)
+        .sum();
     assert!(
         init_total_units - post_total_units >= 50_000,
         "Belt asteroids must deplete over ticks by >= 50,000 units"

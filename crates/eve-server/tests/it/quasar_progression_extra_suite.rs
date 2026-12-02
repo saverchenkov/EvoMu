@@ -590,8 +590,12 @@ async fn test_quasar_state_blobs_persistence_reload_sqlite() {
     session.corp_role = 0x01; // Director role
     session.role = eve_machonet::service_roles::ROLE_GM_DEFAULT;
 
-    // Fund corporation master wallet with 100M ISK for freelance escrow
+    // Fund corporation master wallet with 100M ISK and ensure director 90_000_110 exists in DB before CreateRequest
     ctx.db.with_mut_snapshot(|s| {
+        let mut ch = s.characters[&90_000_001].clone();
+        ch.character_id = 90_000_110;
+        ch.corporation_id = 98_000_001;
+        s.characters.insert(90_000_110, ch);
         let corp = s.corporations.entry(98_000_001).or_insert_with(|| {
             let mut c = eve_db::CorporationRecord::default();
             c.corporation_id = 98_000_001;
@@ -617,10 +621,6 @@ async fn test_quasar_state_blobs_persistence_reload_sqlite() {
 
     // 2. Mutate Corp Goal via CreateRequest (with reward_pools) + server-observed mining + RedeemMyRewardsRequest
     ctx.db.with_mut_snapshot(|s| {
-        let mut c = s.characters[&90_000_001].clone();
-        c.character_id = 90_000_110;
-        c.corporation_id = 98_000_001;
-        s.characters.insert(90_000_110, c);
         s.skills.entry(90_000_110).or_default().insert(
             81_370,
             eve_db::TrainedSkillRecord {
