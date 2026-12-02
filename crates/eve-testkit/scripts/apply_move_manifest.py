@@ -38,6 +38,10 @@ _SERVER_SRC_REL_RATCHETS = frozenset(
 _SERVER_SERVICES_REL_RATCHETS = frozenset({"quantity_cast_ratchet.json"})
 _CLIENT_COMPAT_RATCHETS = frozenset({"client_compat_ratchet.json"})
 _PROCESS_GLOBAL_RATCHETS = frozenset({"process_global_ratchet.json"})
+_SERVER_IT_PREFIXES = (
+    "crates/eve-server/tests/it/",
+    "crates/eve-server-it/tests/it/",
+)
 
 
 @dataclass
@@ -225,12 +229,16 @@ def _resolve_ratchet_key(
                 return full_new[len("crates/eve-server/src/services/") :], True
             return full_new, True
     elif mode == "it_rel" and not key.startswith("crates/"):
-        full_old = f"crates/eve-server/tests/it/{key}"
-        if full_old in mapping:
-            full_new = mapping[full_old]
-            if not force_repo_relative and full_new.startswith("crates/eve-server/tests/it/"):
-                return full_new[len("crates/eve-server/tests/it/") :], True
-            return full_new, True
+        for old_prefix in _SERVER_IT_PREFIXES:
+            full_old = f"{old_prefix}{key}"
+            if full_old in mapping:
+                full_new = mapping[full_old]
+                if not force_repo_relative:
+                    for new_prefix in _SERVER_IT_PREFIXES:
+                        if full_new.startswith(new_prefix):
+                            stripped = full_new[len(new_prefix) :]
+                            return stripped, stripped != key
+                return full_new, full_new != key
 
     return key, False
 

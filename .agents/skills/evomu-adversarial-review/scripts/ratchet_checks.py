@@ -25,6 +25,10 @@ import re
 import subprocess
 import sys
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
 import review_lib as rl
 
 RATCHET_CACHE_FILENAME = "ratchet_scan_cache_v10.json"
@@ -1664,18 +1668,20 @@ def count_discarded_rpc_results(src):
     return count_discarded_rpc_results_clean(strip_rust_comments_and_literals(src))
 
 
-def scan_test_fixture_per_file(root, it_cache=None, stat_it=None):
+def scan_test_fixture_per_file(root, it_cache=None, stat_it=None, allow_missing_it_dir=False):
     """Exact per-file mirror of `test_fixture_ratchet.rs::scan_it_fixture_counts` (#1540)."""
-    it_dir = os.path.join(root, "crates", "eve-server", "tests", "it")
+    it_layout = rl.resolve_server_it_layout(root, require_exists=not allow_missing_it_dir)
+    it_dir = it_layout["it_dir"]
+    it_prefix = it_layout["it_prefix"]
     sessions = {}
     discards = {}
-    if not os.path.isdir(it_dir):
+    if not it_layout["exists"]:
         return {"hand_built_sessions": sessions, "discarded_rpc_results": discards}
     cache = {} if it_cache is None else it_cache
     for p in sorted(glob.glob(os.path.join(it_dir, "**", "*.rs"), recursive=True)):
         rel_in_it = os.path.relpath(p, it_dir).replace("\\", "/")
         rec, _, _ = _scan_it_file(p, rel_in_it, cache, stat_it=stat_it)
-        key = "crates/eve-server/tests/it/" + rel_in_it
+        key = it_prefix + rel_in_it
         if rec.get("hbs", 0) > 0:
             sessions[key] = int(rec["hbs"])
         if rec.get("drpc", 0) > 0:
@@ -3010,7 +3016,9 @@ def scan_client_compat_per_file(root, src_cache=None, it_cache=None, stat_src=No
     src_cache = {} if src_cache is None else src_cache
     it_cache = {} if it_cache is None else it_cache
     src_dir = os.path.join(root, "crates", "eve-server", "src")
-    it_dir = os.path.join(root, "crates", "eve-server", "tests", "it")
+    it_layout = rl.resolve_server_it_layout(root, require_exists=False, require_if_workspace=True)
+    it_dir = it_layout["it_dir"]
+    it_prefix = it_layout["it_prefix"]
     compat_rel = "crates/eve-server/src/router/client_compat.rs"
     seq_rel = "crates/eve-server/src/outbound_sequencer.rs"
     compat_rs = os.path.join(root, compat_rel)
@@ -3052,7 +3060,7 @@ def scan_client_compat_per_file(root, src_cache=None, it_cache=None, stat_src=No
                 if rec["ct_params"] > 0:
                     counters["service_caller_trace_params"][repo_rel] = rec["ct_params"]
 
-    if os.path.isdir(it_dir):
+    if it_layout["exists"]:
         for p in sorted(glob.glob(os.path.join(it_dir, "**", "*.rs"), recursive=True)):
             rel_in_it = os.path.relpath(p, it_dir).replace("\\", "/")
             rec, chg, st_chg = _scan_it_file(p, rel_in_it, it_cache, stat_it=stat_it)
@@ -3061,23 +3069,27 @@ def scan_client_compat_per_file(root, src_cache=None, it_cache=None, stat_src=No
             if rec["has_disp"]:
                 it_dispatch_files.add(rel_in_it)
             if rec["dl_test"] > 0:
-                counters["direct_layer_test_calls"]["crates/eve-server/tests/it/" + rel_in_it] = rec["dl_test"]
+                counters["direct_layer_test_calls"][it_prefix + rel_in_it] = rec["dl_test"]
 
-    server_dir = os.path.join(root, "crates", "eve-server")
-    if os.path.isdir(server_dir):
-        for p in sorted(glob.glob(os.path.join(server_dir, "**", "*.rs"), recursive=True)):
-            rel_in_srv = os.path.relpath(p, server_dir).replace("\\", "/")
-            if rel_in_srv.startswith(("src/", "tests/it/")):
-                continue
-            raw = _read_text(p)
-            if "normalize_macho_" in raw or "should_suppress_macho_notification" in raw:
-                clean = strip_rust_comments_and_literals(raw)
-                if is_test_only_rel_path(rel_in_srv):
-                    dl = count_direct_layer_calls(clean)
-                else:
-                    dl = max(0, count_direct_layer_calls(clean) - count_direct_layer_calls(strip_cfg_test_items(clean)))
-                if dl > 0:
-                    counters["direct_layer_test_calls"]["crates/eve-server/" + rel_in_srv] = dl
+    extra_crates = [("crates/eve-server", ("src/", "tests/it/"))]
+    if it_layout["extracted"]:
+        extra_crates.append(("crates/eve-server-it", ("tests/it/",)))
+    for crate_rel, skip_prefixes in extra_crates:
+        crate_dir = os.path.join(root, *crate_rel.split("/"))
+        if os.path.isdir(crate_dir):
+            for p in sorted(glob.glob(os.path.join(crate_dir, "**", "*.rs"), recursive=True)):
+                rel_in_crate = os.path.relpath(p, crate_dir).replace("\\", "/")
+                if rel_in_crate.startswith(skip_prefixes):
+                    continue
+                raw = _read_text(p)
+                if "normalize_macho_" in raw or "should_suppress_macho_notification" in raw:
+                    clean = strip_rust_comments_and_literals(raw)
+                    if is_test_only_rel_path(rel_in_crate):
+                        dl = count_direct_layer_calls(clean)
+                    else:
+                        dl = max(0, count_direct_layer_calls(clean) - count_direct_layer_calls(strip_cfg_test_items(clean)))
+                    if dl > 0:
+                        counters["direct_layer_test_calls"][crate_rel + "/" + rel_in_crate] = dl
 
     sorted_counters = {k: dict(sorted(v.items())) for k, v in counters.items()}
     return {
@@ -3569,7 +3581,13 @@ def check_all_ratchets(root, cache_path=None):
     has_sys_lifecycle = os.path.isfile(os.path.join(root, sys_lifecycle_rel))
 
     src_dir = os.path.join(root, "crates", "eve-server", "src")
-    it_dir = os.path.join(root, "crates", "eve-server", "tests", "it")
+    it_layout = rl.resolve_server_it_layout(
+        root,
+        require_exists=(has_dispatch or has_test_fixture),
+        require_if_workspace=True,
+    )
+    it_dir = it_layout["it_dir"]
+    it_prefix = it_layout["it_prefix"]
 
     enc_calls = enc_files = 0
     notify_calls = notify_files = 0
@@ -3619,13 +3637,13 @@ def check_all_ratchets(root, cache_path=None):
     it_dispatch_files = set()
     test_fixture_hbs_pf = {}
     test_fixture_drpc_pf = {}
-    if (has_dispatch or has_compat or has_test_fixture) and os.path.isdir(it_dir):
+    if (has_dispatch or has_compat or has_test_fixture) and it_layout["exists"]:
         for p in sorted(glob.glob(os.path.join(it_dir, "**", "*.rs"), recursive=True)):
             rel_in_it = os.path.relpath(p, it_dir).replace("\\", "/")
             rec, chg, st_chg = _scan_it_file(p, rel_in_it, it_cache, stat_it=stat_it)
             dirty = dirty or chg
             stat_dirty = stat_dirty or st_chg
-            repo_rel_it = "crates/eve-server/tests/it/" + rel_in_it
+            repo_rel_it = it_prefix + rel_in_it
             if rec["raw_none"] > 0:
                 disp_none_calls += rec["raw_none"]
                 disp_none_files += 1
@@ -3638,24 +3656,28 @@ def check_all_ratchets(root, cache_path=None):
             if rec.get("drpc", 0) > 0:
                 test_fixture_drpc_pf[repo_rel_it] = int(rec["drpc"])
 
-    # Also check top-level `crates/eve-server/*.rs` and `crates/eve-server/tests/*.rs` for `client_compat`
+    # Also check top-level `*.rs` and `tests/*.rs` under server / extracted-IT crates for `client_compat`
     if has_compat:
-        server_dir = os.path.join(root, "crates", "eve-server")
-        extra_paths = sorted(
-            glob.glob(os.path.join(server_dir, "*.rs"))
-            + glob.glob(os.path.join(server_dir, "tests", "*.rs"))
-        )
-        for p in extra_paths:
-            rel_in_srv = os.path.relpath(p, server_dir).replace("\\", "/")
-            raw = _read_text(p)
-            if "normalize_macho_" in raw or "should_suppress_macho_notification" in raw:
-                clean = strip_rust_comments_and_literals(raw)
-                if is_test_only_rel_path(rel_in_srv):
-                    dl = count_direct_layer_calls(clean)
-                else:
-                    dl = max(0, count_direct_layer_calls(clean) - count_direct_layer_calls(strip_cfg_test_items(clean)))
-                if dl > 0:
-                    direct_layer_test_calls_pf["crates/eve-server/" + rel_in_srv] = dl
+        compat_crate_rels = ["crates/eve-server"]
+        if it_layout["extracted"]:
+            compat_crate_rels.append("crates/eve-server-it")
+        for crate_rel in compat_crate_rels:
+            crate_dir = os.path.join(root, *crate_rel.split("/"))
+            extra_paths = sorted(
+                glob.glob(os.path.join(crate_dir, "*.rs"))
+                + glob.glob(os.path.join(crate_dir, "tests", "*.rs"))
+            )
+            for p in extra_paths:
+                rel_in_crate = os.path.relpath(p, crate_dir).replace("\\", "/")
+                raw = _read_text(p)
+                if "normalize_macho_" in raw or "should_suppress_macho_notification" in raw:
+                    clean = strip_rust_comments_and_literals(raw)
+                    if is_test_only_rel_path(rel_in_crate):
+                        dl = count_direct_layer_calls(clean)
+                    else:
+                        dl = max(0, count_direct_layer_calls(clean) - count_direct_layer_calls(strip_cfg_test_items(clean)))
+                    if dl > 0:
+                        direct_layer_test_calls_pf[crate_rel + "/" + rel_in_crate] = dl
 
     if has_enc:
         try:
