@@ -94,8 +94,23 @@ fn cmd_up_link(a: i64, b: i64, lvl: i64) -> PyRep {
 fn cmd_route(id: i64, a: i64, b: i64, tid: TypeId, qty: i64) -> PyRep {
     PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(id), PyRep::List(vec![PyRep::Integer(a), PyRep::Integer(b)]), PyRep::Integer(tid as i64), PyRep::Integer(qty)])
 }
-fn cmd_prog(pin: i64, tid: TypeId, radius: f64, heads: i64) -> PyRep {
-    PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(pin), PyRep::Integer(tid as i64), PyRep::Real(radius), PyRep::Integer(heads)])
+fn cmd_prog(pin: i64, tid: TypeId, radius: f64, heads: i64, lat: f64, lon: f64) -> PyRep {
+    let heads_list: Vec<PyRep> = (1..=heads)
+        .map(|hid| {
+            PyRep::Tuple(vec![
+                PyRep::Integer(hid),
+                PyRep::Real(lat + 0.005 * (hid as f64)),
+                PyRep::Real(lon),
+            ])
+        })
+        .collect();
+    PyRep::keyval([
+        ("commandID", PyRep::Integer(10)),
+        ("pinID", PyRep::Integer(pin)),
+        ("resourceTypeID", PyRep::Integer(tid as i64)),
+        ("headRadius", PyRep::Real(radius)),
+        ("heads", PyRep::List(heads_list)),
+    ])
 }
 
 #[tokio::test]
@@ -156,10 +171,20 @@ async fn test_pi_planet_info_command_center_and_colony_limit() {
         let q = entry.dict_get("quality").unwrap().as_f64().unwrap();
         let expected_q = ctx.db.with_snapshot(|snap| {
             eve_server::services::industry_pi::compute_planet_resource_quality(&ctx, snap, JITA_PLANET_ID, tid)
+                .expect("valid planet quality")
         });
         assert!((q - expected_q).abs() < 1e-12, "GetPlanetInfo resource quality must match compute_planet_resource_quality");
     }
 
+    let pri_err = rpc(&ctx, &mut sess, "planetMgr", "GetPlanetResourceInfo", &[PyRep::Integer(JITA_PLANET_ID)]).await.unwrap_err();
+    assert_eq!(pri_err.code, "PISkillRequiredToSurveyPlanetResources");
+
+    // Survey fails without Remote Sensing
+    let s_err = rpc(&ctx, &mut sess, "planetMgr", "GetResourceData", &[PyRep::keyval([("planetID", PyRep::Integer(JITA_PLANET_ID)), ("resourceTypeID", PyRep::Integer(i64::from(AQUEOUS_LIQUIDS_P0_TYPE)))])]).await.unwrap_err();
+    assert_eq!(s_err.code, "PISkillRequiredToSurveyPlanetResources");
+
+    // In-system proximity=3 minBand floor (Remote Sensing=1, Planetology=0, Adv=0 -> min_b=10)
+    ctx.db.with_mut_snapshot(|snap| grant_skills(snap, char_id, &[(REMOTE_SENSING_SKILL, 1)]));
     let res_info = rpc(&ctx, &mut sess, "planetMgr", "GetPlanetResourceInfo", &[PyRep::Integer(JITA_PLANET_ID)]).await.expect("GetPlanetResourceInfo");
     let PyRep::Dict(res_entries) = res_info else { panic!("Expected Dict"); };
     assert!(!res_entries.is_empty(), "Planet must have P0 resources");
@@ -171,13 +196,6 @@ async fn test_pi_planet_info_command_center_and_colony_limit() {
         );
     }
     let first_p0_tid = res_entries[0].0.as_i64().unwrap();
-
-    // Survey fails without Remote Sensing
-    let s_err = rpc(&ctx, &mut sess, "planetMgr", "GetResourceData", &[PyRep::keyval([("planetID", PyRep::Integer(JITA_PLANET_ID)), ("resourceTypeID", PyRep::Integer(first_p0_tid))])]).await.unwrap_err();
-    assert_eq!(s_err.code, "PISkillRequiredToSurveyPlanetResources");
-
-    // In-system proximity=3 minBand floor (Remote Sensing=1, Planetology=0, Adv=0 -> min_b=10)
-    ctx.db.with_mut_snapshot(|snap| grant_skills(snap, char_id, &[(REMOTE_SENSING_SKILL, 1)]));
     let min_band_res = rpc(&ctx, &mut sess, "planetMgr", "GetResourceData", &[PyRep::keyval([
         ("planetID", PyRep::Integer(JITA_PLANET_ID)), ("resourceTypeID", PyRep::Integer(first_p0_tid)),
         ("newBand", PyRep::Integer(25)),
@@ -426,7 +444,7 @@ async fn test_pi_pins_links_routes_and_extractor_program() {
 
     // 4. feat:pi.extractor-program: Install ECU program, inspect yield curve, CancelInstallProgram
     let prog_install = rpc(&ctx, &mut sess, "planetMgr", "UserUpdateNetwork", &[PyRep::Integer(JITA_PLANET_ID), PyRep::List(vec![
-        cmd_prog(ecu_pin_id, AQUEOUS_LIQUIDS_P0_TYPE, 0.02, 3),
+        cmd_prog(ecu_pin_id, AQUEOUS_LIQUIDS_P0_TYPE, 0.02, 3, 0.36, -1.10),
     ])]).await.expect("Install ECU program");
     let PyRep::KeyVal(pi_kv) = prog_install else { panic!("Expected KeyVal"); };
     assert_eq!(pi_kv.get("pinsCount"), Some(&PyRep::Integer(7)));
@@ -477,7 +495,7 @@ async fn test_pi_depletion_factory_cycles_and_storage_overflow() {
         cmd_up_cc_tup(0, 1, 3),
         cmd_pin_tup(1, 102, EXTRACTOR_CONTROL_UNIT_TYPE, 0.11, 0.11),
         cmd_link(1, 102),
-        cmd_prog(102, AQUEOUS_LIQUIDS_P0_TYPE, 0.02, 3),
+        cmd_prog(102, AQUEOUS_LIQUIDS_P0_TYPE, 0.02, 3, 0.11, 0.11),
     ])]).await.expect("Deploy network");
     let PyRep::KeyVal(deploy_kv) = deploy_res else { panic!("Expected KeyVal"); };
     let Some(PyRep::List(deploy_pins)) = deploy_kv.get("pins") else { panic!("Expected pins"); };
@@ -690,19 +708,18 @@ async fn test_pi_idle_colony_depletion_recovers_across_get_colony_without_corrup
         PyRep::Integer(JITA_PLANET_ID),
         PyRep::List(vec![
             cmd_route(701, ecu_pin_id, storage_pin_id, AQUEOUS_LIQUIDS_P0_TYPE, 5_000),
-            PyRep::Tuple(vec![
-                PyRep::Integer(10),
-                PyRep::Integer(ecu_pin_id),
-                PyRep::Integer(AQUEOUS_LIQUIDS_P0_TYPE as i64),
-                PyRep::Integer(900),
-                PyRep::Integer(4),
-                PyRep::List(vec![
-                    PyRep::Tuple(vec![PyRep::Real(head_lat), PyRep::Real(head_lon)]),
-                    PyRep::Tuple(vec![PyRep::Real(head_lat + 0.02), PyRep::Real(head_lon)]),
-                    PyRep::Tuple(vec![PyRep::Real(head_lat), PyRep::Real(head_lon + 0.02)]),
-                    PyRep::Tuple(vec![PyRep::Real(head_lat + 0.02), PyRep::Real(head_lon + 0.02)]),
-                ]),
-                PyRep::Integer(21_600),
+            PyRep::keyval([
+                ("commandID", PyRep::Integer(10)),
+                ("pinID", PyRep::Integer(ecu_pin_id)),
+                ("resourceTypeID", PyRep::Integer(AQUEOUS_LIQUIDS_P0_TYPE as i64)),
+                ("cycleTimeSeconds", PyRep::Integer(900)),
+                ("heads", PyRep::List(vec![
+                    PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(head_lat), PyRep::Real(head_lon)]),
+                    PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Real(head_lat + 0.02), PyRep::Real(head_lon)]),
+                    PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Real(head_lat), PyRep::Real(head_lon + 0.02)]),
+                    PyRep::Tuple(vec![PyRep::Integer(4), PyRep::Real(head_lat + 0.02), PyRep::Real(head_lon + 0.02)]),
+                ])),
+                ("durationSeconds", PyRep::Integer(21_600)),
             ]),
         ]),
     ]).await.expect("Route + install 6h extractor program");
@@ -731,7 +748,8 @@ async fn test_pi_idle_colony_depletion_recovers_across_get_colony_without_corrup
             AQUEOUS_LIQUIDS_P0_TYPE,
             head_lat,
             head_lon,
-        );
+        )
+        .expect("valid planet density");
         let depl = eve_server::services::industry_pi::load_planet_depletion(snap, JITA_PLANET_ID);
         let pressure = depl
             .colony_extraction_pressure
@@ -784,7 +802,8 @@ async fn test_pi_idle_colony_depletion_recovers_across_get_colony_without_corrup
             AQUEOUS_LIQUIDS_P0_TYPE,
             head_lat,
             head_lon,
-        );
+        )
+        .expect("valid planet density");
         let depl = eve_server::services::industry_pi::load_planet_depletion(snap, JITA_PLANET_ID);
         let pressure = depl
             .colony_extraction_pressure
@@ -866,19 +885,18 @@ async fn test_pi_full_storage_elapsed_cycles_not_retroactively_minted_after_empt
         PyRep::Integer(JITA_PLANET_ID),
         PyRep::List(vec![
             cmd_route(801, ecu_pin_id, storage_pin_id, AQUEOUS_LIQUIDS_P0_TYPE, 5_000),
-            PyRep::Tuple(vec![
-                PyRep::Integer(10),
-                PyRep::Integer(ecu_pin_id),
-                PyRep::Integer(AQUEOUS_LIQUIDS_P0_TYPE as i64),
-                PyRep::Integer(900),
-                PyRep::Integer(4),
-                PyRep::List(vec![
-                    PyRep::Tuple(vec![PyRep::Real(0.36), PyRep::Real(-1.09)]),
-                    PyRep::Tuple(vec![PyRep::Real(0.38), PyRep::Real(-1.09)]),
-                    PyRep::Tuple(vec![PyRep::Real(0.36), PyRep::Real(-1.07)]),
-                    PyRep::Tuple(vec![PyRep::Real(0.38), PyRep::Real(-1.07)]),
-                ]),
-                PyRep::Integer(43_200),
+            PyRep::keyval([
+                ("commandID", PyRep::Integer(10)),
+                ("pinID", PyRep::Integer(ecu_pin_id)),
+                ("resourceTypeID", PyRep::Integer(AQUEOUS_LIQUIDS_P0_TYPE as i64)),
+                ("cycleTimeSeconds", PyRep::Integer(900)),
+                ("heads", PyRep::List(vec![
+                    PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.36), PyRep::Real(-1.09)]),
+                    PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Real(0.38), PyRep::Real(-1.09)]),
+                    PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Real(0.36), PyRep::Real(-1.07)]),
+                    PyRep::Tuple(vec![PyRep::Integer(4), PyRep::Real(0.38), PyRep::Real(-1.07)]),
+                ])),
+                ("durationSeconds", PyRep::Integer(43_200)),
             ]),
         ]),
     ]).await.expect("Install 12h ECU program");
@@ -1190,7 +1208,8 @@ async fn test_pi_unified_depletion_yield_overlay_and_restart_consistency() {
                 AQUEOUS_LIQUIDS_P0_TYPE,
                 head_lat,
                 head_lon,
-            );
+            )
+            .expect("valid planet density");
             let p = load_planet_depletion(snap, JITA_PLANET_ID)
                 .colony_extraction_pressure
                 .get(&AQUEOUS_LIQUIDS_P0_TYPE)
@@ -1235,14 +1254,13 @@ async fn test_pi_unified_depletion_yield_overlay_and_restart_consistency() {
             PyRep::Integer(JITA_PLANET_ID),
             PyRep::List(vec![
                 cmd_route(801, ecu_pin_id, storage_pin_id, AQUEOUS_LIQUIDS_P0_TYPE, 10_000),
-                PyRep::Tuple(vec![
-                    PyRep::Integer(10),
-                    PyRep::Integer(ecu_pin_id),
-                    PyRep::Integer(i64::from(AQUEOUS_LIQUIDS_P0_TYPE)),
-                    PyRep::Integer(900),
-                    PyRep::Integer(2),
-                    preview_two_heads.clone(),
-                    PyRep::Integer(14_400),
+                PyRep::keyval([
+                    ("commandID", PyRep::Integer(10)),
+                    ("pinID", PyRep::Integer(ecu_pin_id)),
+                    ("resourceTypeID", PyRep::Integer(i64::from(AQUEOUS_LIQUIDS_P0_TYPE))),
+                    ("cycleTimeSeconds", PyRep::Integer(900)),
+                    ("heads", preview_two_heads.clone()),
+                    ("durationSeconds", PyRep::Integer(14_400)),
                 ]),
             ]),
         ],
@@ -1280,14 +1298,13 @@ async fn test_pi_unified_depletion_yield_overlay_and_restart_consistency() {
         "UserUpdateNetwork",
         &[
             PyRep::Integer(JITA_PLANET_ID),
-            PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Integer(10),
-                PyRep::Integer(ecu_pin_id),
-                PyRep::Integer(i64::from(AQUEOUS_LIQUIDS_P0_TYPE)),
-                PyRep::Integer(1_800),
-                PyRep::Integer(2),
-                preview_two_heads.clone(),
-                PyRep::Integer(1_800),
+            PyRep::List(vec![PyRep::keyval([
+                ("commandID", PyRep::Integer(10)),
+                ("pinID", PyRep::Integer(ecu_pin_id)),
+                ("resourceTypeID", PyRep::Integer(i64::from(AQUEOUS_LIQUIDS_P0_TYPE))),
+                ("cycleTimeSeconds", PyRep::Integer(1_800)),
+                ("heads", preview_two_heads.clone()),
+                ("durationSeconds", PyRep::Integer(1_800)),
             ])]),
         ],
     )
@@ -1432,14 +1449,13 @@ async fn test_pi_unified_depletion_yield_overlay_and_restart_consistency() {
         "UserUpdateNetwork",
         &[
             PyRep::Integer(JITA_PLANET_ID),
-            PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Integer(10),
-                PyRep::Integer(ecu_pin_id),
-                PyRep::Integer(i64::from(AQUEOUS_LIQUIDS_P0_TYPE)),
-                PyRep::Integer(1_800),
-                PyRep::Integer(2),
-                preview_two_heads.clone(),
-                PyRep::Integer(1_800),
+            PyRep::List(vec![PyRep::keyval([
+                ("commandID", PyRep::Integer(10)),
+                ("pinID", PyRep::Integer(ecu_pin_id)),
+                ("resourceTypeID", PyRep::Integer(i64::from(AQUEOUS_LIQUIDS_P0_TYPE))),
+                ("cycleTimeSeconds", PyRep::Integer(1_800)),
+                ("heads", preview_two_heads.clone()),
+                ("durationSeconds", PyRep::Integer(1_800)),
             ])]),
         ],
     )
@@ -1590,14 +1606,13 @@ async fn test_pi_flush_scaled_yield_no_midcycle_decay_and_multi_colony_isolation
             PyRep::Integer(JITA_PLANET_ID),
             PyRep::List(vec![
                 cmd_route(801, ecu_a_id, stor_a_id, AQUEOUS_LIQUIDS_P0_TYPE, 10_000),
-                PyRep::Tuple(vec![
-                    PyRep::Integer(10),
-                    PyRep::Integer(ecu_a_id),
-                    PyRep::Integer(i64::from(AQUEOUS_LIQUIDS_P0_TYPE)),
-                    PyRep::Integer(1_800),
-                    PyRep::Integer(2),
-                    preview_heads.clone(),
-                    PyRep::Integer(14_400),
+                PyRep::keyval([
+                    ("commandID", PyRep::Integer(10)),
+                    ("pinID", PyRep::Integer(ecu_a_id)),
+                    ("resourceTypeID", PyRep::Integer(i64::from(AQUEOUS_LIQUIDS_P0_TYPE))),
+                    ("cycleTimeSeconds", PyRep::Integer(1_800)),
+                    ("heads", preview_heads.clone()),
+                    ("durationSeconds", PyRep::Integer(14_400)),
                 ]),
             ]),
         ],
@@ -1658,14 +1673,13 @@ async fn test_pi_flush_scaled_yield_no_midcycle_decay_and_multi_colony_isolation
         "UserUpdateNetwork",
         &[
             PyRep::Integer(JITA_PLANET_ID),
-            PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Integer(10),
-                PyRep::Integer(ecu_a_id),
-                PyRep::Integer(i64::from(AQUEOUS_LIQUIDS_P0_TYPE)),
-                PyRep::Integer(1_800),
-                PyRep::Integer(2),
-                preview_heads.clone(),
-                PyRep::Integer(14_400),
+            PyRep::List(vec![PyRep::keyval([
+                ("commandID", PyRep::Integer(10)),
+                ("pinID", PyRep::Integer(ecu_a_id)),
+                ("resourceTypeID", PyRep::Integer(i64::from(AQUEOUS_LIQUIDS_P0_TYPE))),
+                ("cycleTimeSeconds", PyRep::Integer(1_800)),
+                ("heads", preview_heads.clone()),
+                ("durationSeconds", PyRep::Integer(14_400)),
             ])]),
         ],
     )

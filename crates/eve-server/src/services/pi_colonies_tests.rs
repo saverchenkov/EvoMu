@@ -130,10 +130,9 @@ fn test_pi_colonies_user_update_network_queries_and_abandon() {
             PyRep::Integer(10),
             PyRep::Integer(2),
             PyRep::Integer(2268),
-            PyRep::Integer(300),
-            PyRep::Integer(2),
+            PyRep::Real(0.02),
         ]),
-        // Move head on ECU (2)
+        // Add head on ECU (2)
         PyRep::Tuple(vec![
             PyRep::Integer(14),
             PyRep::Integer(2),
@@ -348,18 +347,17 @@ fn install_program_depletes_prior_program_heads_instead_of_new_heads() {
     });
 
     let install_cmd = |hlat: f64, hlon: f64| {
-        PyRep::Tuple(vec![
-            PyRep::Integer(10),
-            PyRep::Integer(ecu_pin_id),
-            PyRep::Integer(2268),
-            PyRep::Integer(900),
-            PyRep::Integer(1),
-            PyRep::List(vec![PyRep::Tuple(vec![
+        PyRep::keyval([
+            ("commandID", PyRep::Integer(10)),
+            ("pinID", PyRep::Integer(ecu_pin_id)),
+            ("resourceTypeID", PyRep::Integer(2268)),
+            ("cycleTimeSeconds", PyRep::Integer(900)),
+            ("heads", PyRep::List(vec![PyRep::Tuple(vec![
                 PyRep::Integer(1),
                 PyRep::Real(hlat),
                 PyRep::Real(hlon),
-            ])]),
-            PyRep::Integer(86_400),
+            ])])),
+            ("durationSeconds", PyRep::Integer(86_400)),
         ])
     };
 
@@ -503,18 +501,17 @@ fn rejects_non_finite_and_out_of_bounds_extractor_head_coords_without_corrupting
         "UserUpdateNetwork",
         &[
             PyRep::Integer(planet_id),
-            PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Integer(10),
-                PyRep::Integer(ecu_pin_id),
-                PyRep::Integer(2268),
-                PyRep::Integer(900),
-                PyRep::Integer(1),
-                PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::List(vec![PyRep::keyval([
+                ("commandID", PyRep::Integer(10)),
+                ("pinID", PyRep::Integer(ecu_pin_id)),
+                ("resourceTypeID", PyRep::Integer(2268)),
+                ("cycleTimeSeconds", PyRep::Integer(900)),
+                ("heads", PyRep::List(vec![PyRep::Tuple(vec![
                     PyRep::Integer(1),
                     PyRep::Real(0.13),
                     PyRep::Real(0.13),
-                ])]),
-                PyRep::Integer(86_400),
+                ])])),
+                ("durationSeconds", PyRep::Integer(86_400)),
             ])]),
         ],
         &kw,
@@ -590,41 +587,22 @@ fn rejects_non_finite_and_out_of_bounds_extractor_head_coords_without_corrupting
     ];
 
     for &(label, hlat, hlon) in &bad_coords {
-        // cmd 10 with 3-tuple (head_id, lat, lon)
+        // KeyVal cmd 10 with 3-tuple (head_id, lat, lon)
         assert_rejected(
             &mut sess,
-            vec![PyRep::Tuple(vec![
-                PyRep::Integer(10),
-                PyRep::Integer(ecu_pin_id),
-                PyRep::Integer(2268),
-                PyRep::Integer(900),
-                PyRep::Integer(1),
-                PyRep::List(vec![PyRep::Tuple(vec![
+            vec![PyRep::keyval([
+                ("commandID", PyRep::Integer(10)),
+                ("pinID", PyRep::Integer(ecu_pin_id)),
+                ("resourceTypeID", PyRep::Integer(2268)),
+                ("cycleTimeSeconds", PyRep::Integer(900)),
+                ("heads", PyRep::List(vec![PyRep::Tuple(vec![
                     PyRep::Integer(1),
                     PyRep::Real(hlat),
                     PyRep::Real(hlon),
-                ])]),
-                PyRep::Integer(86_400),
+                ])])),
+                ("durationSeconds", PyRep::Integer(86_400)),
             ])],
             &format!("cmd10_3tuple_{label}"),
-        );
-
-        // cmd 10 with 2-tuple (lat, lon)
-        assert_rejected(
-            &mut sess,
-            vec![PyRep::Tuple(vec![
-                PyRep::Integer(10),
-                PyRep::Integer(ecu_pin_id),
-                PyRep::Integer(2268),
-                PyRep::Integer(900),
-                PyRep::Integer(1),
-                PyRep::List(vec![PyRep::Tuple(vec![
-                    PyRep::Real(hlat),
-                    PyRep::Real(hlon),
-                ])]),
-                PyRep::Integer(86_400),
-            ])],
-            &format!("cmd10_2tuple_{label}"),
         );
 
         // cmd 14 (AddExtractorHead) and cmd 15 (MoveExtractorHead)
@@ -647,18 +625,17 @@ fn rejects_non_finite_and_out_of_bounds_extractor_head_coords_without_corrupting
     // Non-numeric coordinate entries in cmd 10 and cmd 14 must also fail cleanly.
     assert_rejected(
         &mut sess,
-        vec![PyRep::Tuple(vec![
-            PyRep::Integer(10),
-            PyRep::Integer(ecu_pin_id),
-            PyRep::Integer(2268),
-            PyRep::Integer(900),
-            PyRep::Integer(1),
-            PyRep::List(vec![PyRep::Tuple(vec![
+        vec![PyRep::keyval([
+            ("commandID", PyRep::Integer(10)),
+            ("pinID", PyRep::Integer(ecu_pin_id)),
+            ("resourceTypeID", PyRep::Integer(2268)),
+            ("cycleTimeSeconds", PyRep::Integer(900)),
+            ("heads", PyRep::List(vec![PyRep::Tuple(vec![
                 PyRep::Integer(1),
                 PyRep::None,
                 PyRep::Real(0.12),
-            ])]),
-            PyRep::Integer(86_400),
+            ])])),
+            ("durationSeconds", PyRep::Integer(86_400)),
         ])],
         "cmd10_none_lat",
     );
@@ -695,6 +672,165 @@ fn rejects_non_finite_and_out_of_bounds_extractor_head_coords_without_corrupting
         ],
         "batch_rollback_cmd14_then_nan",
     );
+}
+
+#[test]
+fn user_update_network_rejects_ambiguous_cmd10_duplicate_heads_and_enforces_geodesic_range() {
+    let ctx = make_ctx();
+    let (char_id, planet_id, sys_id) = (90_000_001_i64, 40_009_080_i64, 30_000_142_u32);
+    let mut sess = SessionState {
+        user_id: Some(1),
+        character_id: Some(char_id),
+        solar_system_id: Some(sys_id),
+        ..Default::default()
+    };
+    let kw = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.balance = IskCents::from_isk(50_000_000);
+        }
+        snap.planetary_colonies.insert(
+            (char_id, planet_id),
+            PlanetaryColonyRecord {
+                planet_id,
+                owner_id: char_id,
+                solar_system_id: sys_id,
+                command_center_level: 2,
+                pins_count: 2,
+                extracted_commodities: HashMap::new(),
+                last_extracted_unix: ctx.now_unix(),
+            },
+        );
+        save_pi_network(
+            snap,
+            char_id,
+            planet_id,
+            &PiColonyNetworkState {
+                pins: vec![
+                    PiPinState {
+                        pin_id: 1,
+                        type_id: 2469,
+                        latitude: 0.0,
+                        longitude: 0.0,
+                        ..Default::default()
+                    },
+                    // ECU placed near antimeridian (+3.10 rad longitude)
+                    PiPinState {
+                        pin_id: 20,
+                        type_id: 2848,
+                        latitude: 0.0,
+                        longitude: 3.10,
+                        ..Default::default()
+                    },
+                    // ECU placed near north pole (1.55 rad latitude)
+                    PiPinState {
+                        pin_id: 21,
+                        type_id: 2848,
+                        latitude: 1.55,
+                        longitude: -3.0,
+                        ..Default::default()
+                    },
+                ],
+                cpu_max: 20_000.0,
+                pg_max: 20_000.0,
+                ..Default::default()
+            },
+        );
+    });
+
+    let run = |s: &mut SessionState, cmds: Vec<PyRep>| {
+        handle_pi_colonies(
+            &ctx,
+            s,
+            "planetMgr",
+            "UserUpdateNetwork",
+            &[PyRep::Integer(planet_id), PyRep::List(cmds)],
+            &kw,
+            None,
+        )
+        .unwrap()
+    };
+
+    // 1. Ambiguous positional cmd 10 shapes are strictly rejected:
+    //    - integer at els[3] (former cycle-time/radius overload)
+    //    - out-of-range float head_radius (0.0, 1.0, NaN)
+    //    - wrong tuple arity (5-tuple, 7-tuple)
+    //    - missing/zero resourceTypeID (no silent fallback to 2268)
+    for bad_cmd in [
+        PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(20), PyRep::Integer(2268), PyRep::Integer(300)]),
+        PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(20), PyRep::Integer(2268), PyRep::Real(0.0)]),
+        PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(20), PyRep::Integer(2268), PyRep::Real(1.0)]),
+        PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(20), PyRep::Integer(2268), PyRep::Real(f64::NAN)]),
+        PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(20), PyRep::Integer(2268), PyRep::Real(0.02), PyRep::Integer(2)]),
+        PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(20), PyRep::Integer(0), PyRep::Real(0.02)]),
+        // Duplicate head IDs in KeyVal heads
+        PyRep::keyval([
+            ("commandID", PyRep::Integer(10)),
+            ("pinID", PyRep::Integer(20)),
+            ("resourceTypeID", PyRep::Integer(2268)),
+            ("heads", PyRep::List(vec![
+                PyRep::Tuple(vec![PyRep::Integer(7), PyRep::Real(0.0), PyRep::Real(3.11)]),
+                PyRep::Tuple(vec![PyRep::Integer(7), PyRep::Real(0.0), PyRep::Real(3.12)]),
+            ])),
+        ]),
+        // Count-only headCount in KeyVal is rejected
+        PyRep::keyval([
+            ("commandID", PyRep::Integer(10)),
+            ("pinID", PyRep::Integer(20)),
+            ("resourceTypeID", PyRep::Integer(2268)),
+            ("headCount", PyRep::Integer(3)),
+        ]),
+        // Mutually exclusive durationSeconds + expiryTime
+        PyRep::keyval([
+            ("commandID", PyRep::Integer(10)),
+            ("pinID", PyRep::Integer(20)),
+            ("resourceTypeID", PyRep::Integer(2268)),
+            ("durationSeconds", PyRep::Integer(1_800)),
+            ("expiryTime", PyRep::Integer((ctx.now_unix() + 1_800) as i64)),
+        ]),
+    ] {
+        assert_eq!(run(&mut sess, vec![bad_cmd]).unwrap_err().code, "InvalidArgument");
+    }
+
+    // 2. Great-circle range check handles antimeridian ±pi wrap and polar convergence accurately.
+    run(
+        &mut sess,
+        vec![
+            PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(20), PyRep::Integer(1), PyRep::Real(0.0), PyRep::Real(-3.10)]),
+            PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(21), PyRep::Integer(1), PyRep::Real(1.55), PyRep::Real(3.0)]),
+            PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(20), PyRep::Integer(2268), PyRep::Real(0.03)]),
+        ],
+    )
+    .expect("antimeridian wrap & polar head placement must succeed under geodesic range check");
+
+    // Adding a duplicate head ID via cmd 14 fails cleanly; Move (15) and Kill (13) operate cleanly; head_count stays synced.
+    assert_eq!(
+        run(
+            &mut sess,
+            vec![PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(20), PyRep::Integer(1), PyRep::Real(0.0), PyRep::Real(3.11)])],
+        )
+        .unwrap_err()
+        .code,
+        "InvalidArgument"
+    );
+    run(
+        &mut sess,
+        vec![
+            PyRep::Tuple(vec![PyRep::Integer(15), PyRep::Integer(20), PyRep::Integer(1), PyRep::Real(0.0), PyRep::Real(-3.08)]),
+            PyRep::Tuple(vec![PyRep::Integer(13), PyRep::Integer(20), PyRep::Integer(1)]),
+        ],
+    )
+    .expect("Move (15) and Kill (13) must succeed");
+
+    ctx.db.with_snapshot(|snap| {
+        let net = load_pi_network(snap, char_id, planet_id, 2);
+        let ecu20 = net.pins.iter().find(|p| p.pin_id == 20).unwrap();
+        assert_eq!(ecu20.extractor_heads.len(), 0);
+        assert_eq!(ecu20.extractor_head_count, 0);
+        assert!((ecu20.extractor_head_radius - 0.03).abs() < 1e-12);
+    });
 }
 
 #[cfg(test)]

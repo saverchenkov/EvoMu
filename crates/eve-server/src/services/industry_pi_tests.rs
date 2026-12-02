@@ -267,9 +267,24 @@ fn planet_mgr_resource_rpcs_and_p0_extraction_resolve_correctly() {
         let q = entry.dict_get("quality").unwrap().as_f64().unwrap();
         let expected_q = ctx
             .db
-            .with_snapshot(|snap| compute_planet_resource_quality(&ctx, snap, planet_id, tid));
+            .with_snapshot(|snap| {
+                compute_planet_resource_quality(&ctx, snap, planet_id, tid)
+                    .expect("valid planet resource quality")
+            });
         assert!((q - expected_q).abs() < 1e-12);
     }
+
+    // Seed Remote Sensing I so GetPlanetResourceInfo succeeds within the caller's system before testing removal.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.skills.entry(char_id).or_default().insert(
+            13279,
+            TrainedSkillRecord {
+                type_id: 13279,
+                level: 1,
+                skill_points: 250.0,
+            },
+        );
+    });
 
     let res_info = handle(
         &ctx,
@@ -301,6 +316,22 @@ fn planet_mgr_resource_rpcs_and_p0_extraction_resolve_correctly() {
         snap.skills.remove(&char_id);
     });
 
+    let err_res_info_no_rs = handle(
+        &ctx,
+        &mut session,
+        "planetMgr",
+        "GetPlanetResourceInfo",
+        &[PyRep::Integer(planet_id)],
+        &HashMap::new(),
+        None,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(
+        err_res_info_no_rs.code,
+        "PISkillRequiredToSurveyPlanetResources"
+    );
+
     let err_no_rs = handle(
         &ctx,
         &mut session,
@@ -313,6 +344,49 @@ fn planet_mgr_resource_rpcs_and_p0_extraction_resolve_correctly() {
     .unwrap()
     .unwrap_err();
     assert_eq!(err_no_rs.code, "PISkillRequiredToSurveyPlanetResources");
+
+    // Seed Remote Sensing I (max range 1 ly) and pick a planet outside 1 ly without a colony -> range failure.
+    let far_planet_id = ctx
+        .sde
+        .celestials_by_system
+        .iter()
+        .find_map(|(&sid, cels)| {
+            let p_sys = ctx.sde.solar_systems.get(&sid)?;
+            let c_sys = ctx.sde.solar_systems.get(&sys_id)?;
+            let dx = p_sys.galactic_pos_ly[0] - c_sys.galactic_pos_ly[0];
+            let dy = p_sys.galactic_pos_ly[1] - c_sys.galactic_pos_ly[1];
+            let dz = p_sys.galactic_pos_ly[2] - c_sys.galactic_pos_ly[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            (dist > 1.5)
+                .then(|| cels.iter().find(|c| c.group_id == 7).map(|c| c.celestial_id))
+                .flatten()
+        })
+        .expect("distant planet in SDE > 1.5 ly from Jita");
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.skills.entry(char_id).or_default().insert(
+            13279,
+            TrainedSkillRecord {
+                type_id: 13279,
+                level: 1,
+                skill_points: 250.0,
+            },
+        );
+    });
+    let err_range = handle(
+        &ctx,
+        &mut session,
+        "planetMgr",
+        "GetPlanetResourceInfo",
+        &[PyRep::Integer(far_planet_id)],
+        &HashMap::new(),
+        None,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(
+        err_range.code,
+        "PISkillLevelToLowForRemoteSensingDistance"
+    );
 
     ctx.db.with_mut_snapshot(|snap| {
         for (sid, lvl) in [(13279, 3), (2406, 4), (2403, 2)] {
@@ -773,7 +847,7 @@ fn industry_job_queries_resolve_real_solar_system_and_fail_closed_when_unresolva
         );
     }
 
-    let err = handle_industry_job_queries(
+    let unres_rep = handle_industry_job_queries(
         &ctx,
         &mut session,
         "industryManager",
@@ -782,8 +856,13 @@ fn industry_job_queries_resolve_real_solar_system_and_fail_closed_when_unresolva
         &HashMap::new(),
     )
     .unwrap()
-    .expect_err("unresolvable facility must fail closed instead of falling back to Jita");
-    assert_eq!(err.code, "IndustryFacilityNotFound");
+    .expect("unresolvable facility job must still be returned with solarSystemID = None");
+    assert_eq!(unres_rep.dict_get("jobID"), Some(&PyRep::Integer(9104)));
+    assert_eq!(
+        unres_rep.dict_get("solarSystemID"),
+        Some(&PyRep::None),
+        "unresolvable facility must report None instead of falling back to Jita"
+    );
 
     let list_rep = handle_industry_job_queries(
         &ctx,
@@ -800,19 +879,19 @@ fn industry_job_queries_resolve_real_solar_system_and_fail_closed_when_unresolva
     };
     assert_eq!(
         jobs.len(),
-        3,
-        "unresolvable-facility job 9104 must be omitted instead of synthesizing Jita"
+        4,
+        "GetJobsByOwner must keep all jobs (matching GetJob) rather than dropping unresolvable job 9104"
     );
-    let mut by_id = HashMap::new();
+    let mut by_id: HashMap<i64, Option<i64>> = HashMap::new();
     for job in jobs {
         let jid = job.dict_get("jobID").and_then(PyRep::as_i64).unwrap();
-        let sys = job.dict_get("solarSystemID").and_then(PyRep::as_i64).unwrap();
+        let sys = job.dict_get("solarSystemID").and_then(PyRep::as_i64);
         by_id.insert(jid, sys);
     }
-    assert_eq!(by_id.get(&9101), Some(&i64::from(station_sys)));
-    assert_eq!(by_id.get(&9102), Some(&i64::from(perimeter_sys)));
-    assert_eq!(by_id.get(&9103), Some(&i64::from(perimeter_sys)));
-    assert!(!by_id.contains_key(&9104));
+    assert_eq!(by_id.get(&9101), Some(&Some(i64::from(station_sys))));
+    assert_eq!(by_id.get(&9102), Some(&Some(i64::from(perimeter_sys))));
+    assert_eq!(by_id.get(&9103), Some(&Some(i64::from(perimeter_sys))));
+    assert_eq!(by_id.get(&9104), Some(&None));
 }
 
 #[test]
@@ -945,18 +1024,19 @@ fn industry_job_solar_system_resolution_handles_four_hop_limit_and_cycles() {
         Some(&PyRep::Integer(i64::from(perimeter_sys)))
     );
 
-    for failing_job_id in [9202_i64, 9203_i64, 9204_i64] {
-        let err = handle_industry_job_queries(
+    for unresolvable_job_id in [9202_i64, 9203_i64, 9204_i64] {
+        let rep = handle_industry_job_queries(
             &ctx,
             &mut session,
             "industryManager",
             "GetJob",
-            &[PyRep::Integer(failing_job_id)],
+            &[PyRep::Integer(unresolvable_job_id)],
             &HashMap::new(),
         )
         .unwrap()
-        .expect_err("5-hop / cyclic facility must fail closed");
-        assert_eq!(err.code, "IndustryFacilityNotFound");
+        .expect("5-hop / cyclic facility preserves job with solarSystemID = None");
+        assert_eq!(rep.dict_get("jobID"), Some(&PyRep::Integer(unresolvable_job_id)));
+        assert_eq!(rep.dict_get("solarSystemID"), Some(&PyRep::None));
     }
 }
 
@@ -1669,6 +1749,145 @@ fn cancel_and_complete_job_enforce_db_authoritative_corp_roles_and_membership() 
         .expect("DB-authorized corp role holder must succeed on CompleteJob with session.corp_role=0");
         assert_eq!(complete_rep.dict_get("jobID").and_then(PyRep::as_i64), Some(complete_jid));
     }
+}
+
+#[test]
+fn planet_info_fails_without_celestial_metadata_and_pause_view_matches_sync() {
+    // 1. Missing planet celestial metadata (`celestial_index: None` or `radius <= 0`) must fail
+    // rather than synthesizing type 11 / index 1 / radius 5_000_000.0.
+    let mut ctx = make_test_context();
+    let planet_id = 40_009_080_i64;
+    let sys_id = 30_000_142_u32;
+    let char_id = 90_000_001_i64;
+    let mut sess = char_session(char_id, 98_000_001);
+
+    let mut broken_sde = (*ctx.sde).clone();
+    if let Some(cels) = Arc::make_mut(&mut broken_sde.celestials_by_system).get_mut(&sys_id) {
+        if let Some(p) = cels.iter_mut().find(|c| c.celestial_id == planet_id) {
+            p.radius = 0.0;
+            p.celestial_index = None;
+        }
+    }
+    ctx.sde = Arc::new(broken_sde);
+    let err = handle(
+        &ctx,
+        &mut sess,
+        "planetMgr",
+        "GetPlanetInfo",
+        &[PyRep::Integer(planet_id)],
+        &HashMap::new(),
+        None,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err.code, "NotFound");
+
+    // 2. Read-only `GetJob` projection uses the exact same transition logic as `sync_industry_job_pause_states`:
+    // when an offline facility has paused an active job and later comes online, read view matches synced state.
+    let ctx2 = make_test_context();
+    let struct_id = 1_000_009_111_001_i64;
+    let svc_mod_id = 1_000_009_111_002_i64;
+    let job_id = 99_881_i64;
+    let start = ctx2.now_unix();
+    ctx2.db.with_mut_snapshot(|snap| {
+        snap.structures.insert(
+            struct_id,
+            eve_db::UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35825,
+                owner_corp_id: 98_000_001,
+                solar_system_id: sys_id,
+                name: "Test Raitaru".into(),
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 100,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            svc_mod_id,
+            InventoryItemRecord {
+                item_id: svc_mod_id,
+                type_id: 35878,
+                owner_id: 98_000_001,
+                location_id: struct_id,
+                flag: InventoryFlag::ServiceSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(svc_mod_id, false);
+        snap.industry_jobs.insert(
+            job_id,
+            eve_db::IndustryJobRecord {
+                job_id,
+                installer_id: char_id,
+                facility_id: struct_id,
+                activity_id: 1,
+                blueprint_item_id: 99_882,
+                blueprint_type_id: 683,
+                product_type_id: 587,
+                runs: 1,
+                start_unix: start,
+                duration_seconds: 1_000,
+                status: "Active".into(),
+                ..Default::default()
+            },
+        );
+    });
+    let mut sess2 = char_session(char_id, 98_000_001);
+    let view_paused = handle_industry_job_queries(
+        &ctx2,
+        &mut sess2,
+        "industryManager",
+        "GetJob",
+        &[PyRep::Integer(job_id)],
+        &HashMap::new(),
+    )
+    .unwrap()
+    .unwrap();
+    // Status 2 == Paused
+    assert_eq!(view_paused.dict_get("status"), Some(&PyRep::Integer(2)));
+    assert_eq!(
+        view_paused.dict_get("pauseUnix"),
+        Some(&PyRep::Integer(start as i64))
+    );
+
+    ctx2.db.with_mut_snapshot(|snap| {
+        sync_industry_job_pause_states(snap, start);
+        let synced = snap.industry_jobs.get(&job_id).unwrap();
+        assert_eq!(synced.status, "Paused");
+        let meta = load_job_cost_meta(snap, job_id).unwrap();
+        assert_eq!(meta.paused_at_unix, Some(start));
+    });
+
+    // Bring service online after 250s -> both read view and synced state add +250s duration and become Active (status 1).
+    ctx2.advance_secs(250);
+    ctx2.db.with_mut_snapshot(|snap| {
+        snap.module_online_states.insert(svc_mod_id, true);
+    });
+    let view_resumed = handle_industry_job_queries(
+        &ctx2,
+        &mut sess2,
+        "industryManager",
+        "GetJob",
+        &[PyRep::Integer(job_id)],
+        &HashMap::new(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(view_resumed.dict_get("status"), Some(&PyRep::Integer(1)));
+    assert_eq!(
+        view_resumed.dict_get("durationSeconds"),
+        Some(&PyRep::Integer(1_250))
+    );
+    ctx2.db.with_mut_snapshot(|snap| {
+        sync_industry_job_pause_states(snap, ctx2.now_unix());
+        let synced = snap.industry_jobs.get(&job_id).unwrap();
+        assert_eq!(synced.status, "Active");
+        assert_eq!(synced.duration_seconds, 1_250);
+    });
 }
 
 #[cfg(test)]

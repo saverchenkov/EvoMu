@@ -970,7 +970,7 @@ pub(crate) fn advance_colony_simulation_detailed(
             )
             .max(ev.min_batch)
         } else {
-            let decay = (-0.015 * ev.cycle_pos).exp();
+            let decay = (-super::pi_resource_helpers::PI_FALLBACK_CYCLE_DECAY_PER_CYCLE * ev.cycle_pos).exp();
             bounded_f64_to_u64(
                 (1_000.0 * f64::from(ev.heads) * ev.overlap * ev.cycle_scale * decay).round(),
             )

@@ -613,7 +613,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         PyRep::Tuple(vec![PyRep::Integer(5), PyRep::Integer(1), PyRep::Integer(2), PyRep::Integer(1)]),
         PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(1), PyRep::List(vec![PyRep::Integer(1), PyRep::Integer(2)]), PyRep::Integer(i64::from(p0_res)), PyRep::Integer(1)]),
         PyRep::Tuple(vec![PyRep::Integer(9), PyRep::Integer(1)]),
-        PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(1), PyRep::Integer(0), PyRep::Integer(300), PyRep::Integer(1)]),
+        PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(1), PyRep::Integer(2268), PyRep::Real(0.02)]),
         PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(1), PyRep::Integer(0), PyRep::Real(0.0), PyRep::Real(0.0)]),
     ] {
         assert_eq!(
@@ -664,15 +664,14 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
             // Command 7 with 3 args sets schematic; Command 8 overrides it
             PyRep::Tuple(vec![PyRep::Integer(7), PyRep::Integer(103), PyRep::Integer(i64::from(schem_id))]),
             PyRep::Tuple(vec![PyRep::Integer(8), PyRep::Integer(103), PyRep::Integer(i64::from(schem_id))]),
-            // Command 10 with 2-tuple head + absolute expiry (> now_unix)
-            PyRep::Tuple(vec![
-                PyRep::Integer(10),
-                PyRep::Integer(102),
-                PyRep::Integer(i64::from(p0_res)),
-                PyRep::Integer(300),
-                PyRep::Integer(1),
-                PyRep::List(vec![PyRep::Tuple(vec![PyRep::Real(0.06), PyRep::Real(0.06)])]),
-                PyRep::Integer(1_776_003_600),
+            // Command 10 with explicit 3-tuple head + explicit expiryTime
+            PyRep::keyval([
+                ("commandID", PyRep::Integer(10)),
+                ("pinID", PyRep::Integer(102)),
+                ("resourceTypeID", PyRep::Integer(i64::from(p0_res))),
+                ("cycleTimeSeconds", PyRep::Integer(300)),
+                ("heads", PyRep::List(vec![PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.06), PyRep::Real(0.06)])])),
+                ("expiryTime", PyRep::Integer(1_776_003_600)),
             ]),
         ])],
         &kw,
@@ -811,10 +810,12 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         .code,
         "CannotPlaceHeadTooFarAway"
     );
-    let mut head_cmds: Vec<PyRep> = (0..10)
+    let head_cmds: Vec<PyRep> = (0..10)
         .map(|hid| {
+            // Head ID 1 was installed with the program above; move it with 15 and add 0, 2..=9 with 14.
+            let cmd = if hid == 1 { 15 } else { 14 };
             PyRep::Tuple(vec![
-                PyRep::Integer(14),
+                PyRep::Integer(cmd),
                 PyRep::Integer(ecu_id),
                 PyRep::Integer(hid),
                 PyRep::Real(0.05 + 0.005 * (hid as f64)),
@@ -827,26 +828,26 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         &mut sess,
         "planetMgr",
         "UserUpdateNetwork",
-        &[PyRep::Integer(planet_id), PyRep::List(head_cmds.clone())],
+        &[PyRep::Integer(planet_id), PyRep::List(head_cmds)],
         &kw,
         None,
     )
     .unwrap()
     .unwrap();
-    head_cmds.push(PyRep::Tuple(vec![
-        PyRep::Integer(15),
+    let extra_head_cmd = vec![PyRep::Tuple(vec![
+        PyRep::Integer(14),
         PyRep::Integer(ecu_id),
         PyRep::Integer(10),
         PyRep::Real(0.05),
         PyRep::Real(0.05),
-    ]));
+    ])];
     assert_eq!(
         handle_pi_colonies(
             &ctx,
             &mut sess,
             "planetMgr",
             "UserUpdateNetwork",
-            &[PyRep::Integer(planet_id), PyRep::List(head_cmds)],
+            &[PyRep::Integer(planet_id), PyRep::List(extra_head_cmd)],
             &kw,
             None,
         )
@@ -1069,14 +1070,13 @@ fn test_pi_extractor_reinstall_preserves_planetary_depletion_state() {
                     PyRep::Integer(i64::from(p0_res)),
                     PyRep::Integer(10),
                 ]),
-                PyRep::Tuple(vec![
-                    PyRep::Integer(10),
-                    PyRep::Integer(102),
-                    PyRep::Integer(i64::from(p0_res)),
-                    PyRep::Integer(900),
-                    PyRep::Integer(1),
-                    PyRep::List(vec![PyRep::Tuple(vec![PyRep::Real(0.06), PyRep::Real(0.06)])]),
-                    PyRep::Integer(86_400),
+                PyRep::keyval([
+                    ("commandID", PyRep::Integer(10)),
+                    ("pinID", PyRep::Integer(102)),
+                    ("resourceTypeID", PyRep::Integer(i64::from(p0_res))),
+                    ("cycleTimeSeconds", PyRep::Integer(900)),
+                    ("heads", PyRep::List(vec![PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.06), PyRep::Real(0.06)])])),
+                    ("durationSeconds", PyRep::Integer(86_400)),
                 ]),
             ]),
         ],
@@ -1135,14 +1135,13 @@ fn test_pi_extractor_reinstall_preserves_planetary_depletion_state() {
         "UserUpdateNetwork",
         &[
             PyRep::Integer(planet_id),
-            PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Integer(10),
-                PyRep::Integer(ecu_id),
-                PyRep::Integer(i64::from(p0_res)),
-                PyRep::Integer(900),
-                PyRep::Integer(1),
-                PyRep::List(vec![PyRep::Tuple(vec![PyRep::Real(0.06), PyRep::Real(0.06)])]),
-                PyRep::Integer(86_400),
+            PyRep::List(vec![PyRep::keyval([
+                ("commandID", PyRep::Integer(10)),
+                ("pinID", PyRep::Integer(ecu_id)),
+                ("resourceTypeID", PyRep::Integer(i64::from(p0_res))),
+                ("cycleTimeSeconds", PyRep::Integer(900)),
+                ("heads", PyRep::List(vec![PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.06), PyRep::Real(0.06)])])),
+                ("durationSeconds", PyRep::Integer(86_400)),
             ])]),
         ],
         &kw,
@@ -1304,17 +1303,16 @@ fn test_pi_reinstall_no_double_depletion_cap_bypass_or_lost_recovery() {
                     PyRep::Integer(i64::from(p0_res)),
                     PyRep::Integer(10),
                 ]),
-                PyRep::Tuple(vec![
-                    PyRep::Integer(10),
-                    PyRep::Integer(102),
-                    PyRep::Integer(i64::from(p0_res)),
-                    PyRep::Integer(1_800),
-                    PyRep::Integer(2),
-                    PyRep::List(vec![
-                        PyRep::Tuple(vec![PyRep::Real(0.06), PyRep::Real(0.06)]),
-                        PyRep::Tuple(vec![PyRep::Real(0.10), PyRep::Real(0.10)]),
-                    ]),
-                    PyRep::Integer(86_400),
+                PyRep::keyval([
+                    ("commandID", PyRep::Integer(10)),
+                    ("pinID", PyRep::Integer(102)),
+                    ("resourceTypeID", PyRep::Integer(i64::from(p0_res))),
+                    ("cycleTimeSeconds", PyRep::Integer(1_800)),
+                    ("heads", PyRep::List(vec![
+                        PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.06), PyRep::Real(0.06)]),
+                        PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Real(0.10), PyRep::Real(0.10)]),
+                    ])),
+                    ("durationSeconds", PyRep::Integer(86_400)),
                 ]),
             ]),
         ],
@@ -1350,17 +1348,16 @@ fn test_pi_reinstall_no_double_depletion_cap_bypass_or_lost_recovery() {
         "UserUpdateNetwork",
         &[
             PyRep::Integer(planet_id),
-            PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Integer(10),
-                PyRep::Integer(ecu_id),
-                PyRep::Integer(i64::from(p0_res)),
-                PyRep::Integer(1_800),
-                PyRep::Integer(10),
-                PyRep::List(vec![
-                    PyRep::Tuple(vec![PyRep::Real(0.16), PyRep::Real(0.16)]),
-                    PyRep::Tuple(vec![PyRep::Real(0.20), PyRep::Real(0.20)]),
-                ]),
-                PyRep::Integer(86_400),
+            PyRep::List(vec![PyRep::keyval([
+                ("commandID", PyRep::Integer(10)),
+                ("pinID", PyRep::Integer(ecu_id)),
+                ("resourceTypeID", PyRep::Integer(i64::from(p0_res))),
+                ("cycleTimeSeconds", PyRep::Integer(1_800)),
+                ("heads", PyRep::List(vec![
+                    PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.16), PyRep::Real(0.16)]),
+                    PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Real(0.20), PyRep::Real(0.20)]),
+                ])),
+                ("durationSeconds", PyRep::Integer(86_400)),
             ])]),
         ],
         &kw,
@@ -1434,14 +1431,13 @@ fn test_pi_reinstall_no_double_depletion_cap_bypass_or_lost_recovery() {
         "UserUpdateNetwork",
         &[
             PyRep::Integer(planet_id),
-            PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Integer(10),
-                PyRep::Integer(ecu_id),
-                PyRep::Integer(i64::from(p0_res)),
-                PyRep::Integer(1_800),
-                PyRep::Integer(1),
-                PyRep::List(vec![PyRep::Tuple(vec![PyRep::Real(0.25), PyRep::Real(0.25)])]),
-                PyRep::Integer(86_400),
+            PyRep::List(vec![PyRep::keyval([
+                ("commandID", PyRep::Integer(10)),
+                ("pinID", PyRep::Integer(ecu_id)),
+                ("resourceTypeID", PyRep::Integer(i64::from(p0_res))),
+                ("cycleTimeSeconds", PyRep::Integer(1_800)),
+                ("heads", PyRep::List(vec![PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.25), PyRep::Real(0.25)])])),
+                ("durationSeconds", PyRep::Integer(86_400)),
             ])]),
         ],
         &kw,

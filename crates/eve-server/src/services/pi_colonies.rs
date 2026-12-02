@@ -11,15 +11,110 @@
 use crate::formulas::compute_pi_link_cost;
 use crate::router::ServerContext;
 use crate::services::industry_pi::{ATTR_PLANET_RESTRICTION, resolve_sde_planet_p0_extraction_fault};
-use eve_db::{InventoryFlag, InventoryItemRecord, IskCents, PlanetaryColonyRecord};
+use eve_db::{InventoryFlag, IskCents, PlanetaryColonyRecord};
 use eve_machonet::SessionState;
 use eve_proto::{
     BridgeRpcError, ClientError, InternalFaultKind, PyRep, RpcFault, UserErrorArg, UserErrorKey,
 };
 use eve_sde::TypeId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub use crate::services::industry_pi::pi_helpers::*;
+
+const COMMAND_CREATEPIN: i64 = 1;
+const COMMAND_REMOVEPIN: i64 = 2;
+const COMMAND_CREATELINK: i64 = 3;
+const COMMAND_REMOVELINK: i64 = 4;
+const COMMAND_SETLINKLEVEL: i64 = 5;
+const COMMAND_CREATEROUTE: i64 = 6;
+const COMMAND_REMOVEROUTE: i64 = 7;
+const COMMAND_SETSCHEMATIC: i64 = 8;
+const COMMAND_UPGRADECOMMANDCENTER: i64 = 9;
+const COMMAND_INSTALLPROGRAM: i64 = 10;
+const COMMAND_KILLEXTRACTORHEAD: i64 = 13;
+const COMMAND_ADDEXTRACTORHEAD: i64 = 14;
+const COMMAND_MOVEEXTRACTORHEAD: i64 = 15;
+
+const DEFAULT_EXTRACTOR_HEAD_RADIUS: f64 = 0.02;
+const DEFAULT_EXTRACTOR_CYCLE_SECS: u64 = 300;
+const DEFAULT_EXTRACTOR_PROGRAM_SECS: u64 = 86_400;
+const MAX_EXTRACTOR_PROGRAM_SECS: u64 = 14 * 86_400;
+const MAX_EXTRACTOR_HEAD_RANGE_RAD: f64 = 0.50;
+const PLANET_SURFACE_SCALE_KM: f64 = 5_000.0;
+
+#[derive(Debug, Clone)]
+enum ProgramDurationSpec {
+    Default,
+    RelativeSeconds(u64),
+    AbsoluteExpiryUnix(u64),
+}
+
+#[derive(Debug, Clone)]
+enum PiNetworkCommand {
+    CreatePin {
+        pin_id_raw: i64,
+        type_id_raw: i64,
+        lat: f64,
+        lon: f64,
+    },
+    RemovePin {
+        pin_id_raw: i64,
+    },
+    CreateLink {
+        src_raw: i64,
+        dst_raw: i64,
+        level_raw: i64,
+    },
+    RemoveLink {
+        src_raw: i64,
+        dst_raw: i64,
+    },
+    SetLinkLevel {
+        src_raw: i64,
+        dst_raw: i64,
+        level_raw: i64,
+    },
+    CreateRoute {
+        route_id: i64,
+        path_raw: Vec<i64>,
+        commodity_type_raw: i64,
+        qty_raw: i64,
+    },
+    RemoveRoute {
+        route_id: i64,
+    },
+    SetSchematic {
+        pin_id_raw: i64,
+        schematic_raw: i64,
+    },
+    UpgradeCommandCenter {
+        target_level_raw: i64,
+    },
+    InstallProgram {
+        pin_id_raw: i64,
+        resource_type_raw: i64,
+        head_radius: f64,
+        cycle_seconds: u64,
+        duration: ProgramDurationSpec,
+        heads: Option<Vec<(i64, f64, f64)>>,
+    },
+    KillExtractorHead {
+        pin_id_raw: i64,
+        head_id: i64,
+    },
+    AddExtractorHead {
+        pin_id_raw: i64,
+        head_id: i64,
+        lat: f64,
+        lon: f64,
+    },
+    MoveExtractorHead {
+        pin_id_raw: i64,
+        head_id: i64,
+        lat: f64,
+        lon: f64,
+    },
+}
 
 /// Ensures PI spherical coordinates are finite radians (`[-pi/2, pi/2]` lat, `[-pi, pi]` lon).
 fn validate_pi_radians(lat: f64, lon: f64) -> Result<(), RpcFault> {
@@ -38,16 +133,16 @@ fn validate_pi_radians(lat: f64, lon: f64) -> Result<(), RpcFault> {
     Ok(())
 }
 
-/// Validates extractor head coordinates are finite radians within the ECU's `0.50` rad radius.
+/// Validates extractor head coordinates are finite radians within the ECU's great-circle
+/// `0.50` rad radius using spherical central-angle distance across poles and the `±pi` wrap.
 fn validate_extractor_head_coords(
     pin: &PiPinState,
     hlat: f64,
     hlon: f64,
 ) -> Result<(), RpcFault> {
     validate_pi_radians(hlat, hlon)?;
-    // Reject non-finite distances as well so `NaN > 0.50 == false` cannot persist JSON `null` (#1387).
-    let dist = (hlat - pin.latitude).hypot(hlon - pin.longitude);
-    if !dist.is_finite() || dist > 0.50 {
+    let dist = spherical_central_angle_rad(pin.latitude, pin.longitude, hlat, hlon);
+    if !dist.is_finite() || dist > MAX_EXTRACTOR_HEAD_RANGE_RAD {
         return Err(RpcFault::client(ClientError::user_with_args(
             UserErrorKey::CannotPlaceHeadTooFarAway,
             [("maxDist", UserErrorArg::Str("0.5000".to_owned()))],
@@ -445,9 +540,10 @@ pub(crate) fn handle_pi_colonies_fault(
                 (Some(PyRep::Integer(pid)), Some(PyRep::List(cmds) | PyRep::Tuple(cmds))) => {
                     (Some(*pid), Some(cmds.as_slice()))
                 }
-                (Some(PyRep::List(cmds) | PyRep::Tuple(cmds)), maybe_pid) => {
-                    (bound_planet.or_else(|| maybe_pid.and_then(|v| v.as_i64())), Some(cmds.as_slice()))
-                }
+                (Some(PyRep::List(cmds) | PyRep::Tuple(cmds)), maybe_pid) => (
+                    bound_planet.or_else(|| maybe_pid.and_then(|v| v.as_i64())),
+                    Some(cmds.as_slice()),
+                ),
                 (Some(PyRep::Integer(pid)), None) => (Some(*pid), None),
                 _ => (bound_planet, None),
             };
@@ -469,13 +565,11 @@ pub(crate) fn handle_pi_colonies_fault(
                     "Session has no active solar system",
                 )));
             };
-            let planet_in_current_sys = ctx
+            let Some(planet_cel) = ctx
                 .sde
-                .solar_systems
-                .get(&sys_id)
-                .map(|s| s.planet_ids.contains(&planet_id))
-                .unwrap_or(false);
-            if !planet_in_current_sys {
+                .celestial(planet_id)
+                .filter(|c| c.group_id == 7 && c.solar_system_id == sys_id)
+            else {
                 let planet_name = ctx
                     .sde
                     .celestial(planet_id)
@@ -485,24 +579,16 @@ pub(crate) fn handle_pi_colonies_fault(
                     UserErrorKey::CannotDeployCommandCenterFromAfar,
                     [("planetName", UserErrorArg::Str(planet_name))],
                 ))));
-            }
-            let _ = match resolve_sde_planet_p0_extraction_fault(ctx, sys_id, planet_id, None) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
             };
+            if let Err(e) = resolve_sde_planet_p0_extraction_fault(ctx, sys_id, planet_id, None) {
+                return Some(Err(e));
+            }
             let planet_restriction_type_id = ctx
                 .sde
-                .celestials_in_system(sys_id)
-                .into_iter()
-                .find(|c| c.celestial_id == planet_id && c.group_id == 7)
-                .and_then(|cel| {
-                    ctx.sde
-                        .types
-                        .get(&cel.type_id)
-                        .map(|pt| pt.variation_parent_type_id.unwrap_or(pt.type_id))
-                        .or(Some(cel.type_id))
-                })
-                .unwrap_or(0);
+                .types
+                .get(&planet_cel.type_id)
+                .map(|pt| pt.variation_parent_type_id.unwrap_or(pt.type_id))
+                .unwrap_or(planet_cel.type_id);
             let Some(commands) = cmd_list_opt.filter(|c| !c.is_empty()) else {
                 return Some(Err(RpcFault::internal(
                     InternalFaultKind::InvalidArgument,
@@ -510,967 +596,44 @@ pub(crate) fn handle_pi_colonies_fault(
                 )));
             };
 
+            let mut parsed_commands = Vec::with_capacity(commands.len());
+            for cmd_rep in commands {
+                match parse_pi_network_command(cmd_rep) {
+                    Ok(cmd) => parsed_commands.push(cmd),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+
             let active_ship_id = session.ship_id;
             let is_docked = session.station_id.is_some() || session.structure_id.is_some();
             let now_unix = ctx.now_unix();
 
+            // `try_pi_mut_snapshot` wraps `WorldRepository::try_with_mut_snapshot`, which atomically
+            // restores the entire working snapshot and never rewinds monotonic entity IDs on `Err`.
             let res = try_pi_mut_snapshot(&ctx.db, |snap| {
-                let prev_colony = snap.planetary_colonies.get(&(char_id, planet_id)).cloned();
-                let prev_layout = snap.planetary_colony_layouts.get(&(char_id, planet_id)).cloned();
-                let net_nid = pi_network_note_id(char_id, planet_id);
-                let prev_note = snap.owner_notes.get(&net_nid).cloned();
-                let depl_nid = pi_depletion_note_id(planet_id);
-                let prev_depl_note = snap.owner_notes.get(&depl_nid).cloned();
-                let prev_balance = snap.characters.get(&char_id).map(|c| c.balance);
-                let prev_journal_len = snap.wallet_journal.len();
-                let mut consumed_cc_items: Vec<InventoryItemRecord> = Vec::new();
-                let prev_next_entity_id = snap.next_entity_id;
-
-                let mut apply_cmds = || -> Result<f64, RpcFault> {
-                    let mut total_isk_spent = 0.0_f64;
-                    let mut client_to_server_pin_id: HashMap<i64, i64> = HashMap::new();
-
-                    for cmd_rep in commands {
-                        let els: Vec<PyRep> = match cmd_rep {
-                            PyRep::Tuple(v) | PyRep::List(v) => v.clone(),
-                            PyRep::KeyVal(kv) => {
-                                let cid = kv.get("commandID").or_else(|| kv.get("cmd")).and_then(|v| v.as_i64()).unwrap_or(0);
-                                match cid {
-                                    1 => vec![PyRep::Integer(1), kv.get("pinID").cloned().unwrap_or(PyRep::Integer(0)), kv.get("typeID").cloned().unwrap_or(PyRep::Integer(0)), kv.get("latitude").cloned().unwrap_or(PyRep::Real(0.0)), kv.get("longitude").cloned().unwrap_or(PyRep::Real(0.0))],
-                                    3 | 5 => vec![PyRep::Integer(cid), kv.get("endpoint1").or_else(|| kv.get("sourcePinID")).cloned().unwrap_or(PyRep::Integer(0)), kv.get("endpoint2").or_else(|| kv.get("destPinID")).cloned().unwrap_or(PyRep::Integer(0)), kv.get("level").cloned().unwrap_or(PyRep::Integer(0))],
-                                    9 => vec![PyRep::Integer(9), kv.get("pinID").cloned().unwrap_or(PyRep::Integer(1)), kv.get("level").or_else(|| kv.get("targetLevel")).cloned().unwrap_or(PyRep::Integer(1))],
-                                    10 => vec![
-                                        PyRep::Integer(10),
-                                        kv.get("pinID").cloned().unwrap_or(PyRep::Integer(0)),
-                                        kv.get("resourceTypeID").cloned().unwrap_or(PyRep::Integer(0)),
-                                        kv.get("cycleTimeSeconds").or_else(|| kv.get("cycleTime")).cloned().unwrap_or(PyRep::Integer(300)),
-                                        kv.get("headCount").cloned().unwrap_or(PyRep::Integer(1)),
-                                    ],
-                                    _ => vec![PyRep::Integer(cid)],
-                                }
-                            }
-                            _ => {
-                                return Err(RpcFault::internal(
-                                    InternalFaultKind::InvalidArgument,
-                                    "Each command must be a tuple, list, or KeyVal",
-                                ));
-                            }
-                        };
-                        let cmd_id = els.first().and_then(|v| v.as_i64()).unwrap_or(0);
-
-                        match cmd_id {
-                            1 => {
-                                let (pin_id_raw, type_id_raw, lat, lon) = if els.len() >= 5 {
-                                    (
-                                        extract_pi_pin_id(els.get(1)),
-                                        els.get(2).and_then(|v| v.as_i64()).unwrap_or(0),
-                                        els.get(3).and_then(|v| v.as_f64()).unwrap_or(f64::NAN),
-                                        els.get(4).and_then(|v| v.as_f64()).unwrap_or(f64::NAN),
-                                    )
-                                } else {
-                                    (
-                                        0,
-                                        els.get(1).and_then(|v| v.as_i64()).unwrap_or(0),
-                                        els.get(2).and_then(|v| v.as_f64()).unwrap_or(f64::NAN),
-                                        els.get(3).and_then(|v| v.as_f64()).unwrap_or(f64::NAN),
-                                    )
-                                };
-                                let Ok(pin_type_id) = TypeId::try_from(type_id_raw) else {
-                                    return Err(RpcFault::client(ClientError::user(
-                                        UserErrorKey::InvalidPinType,
-                                    )));
-                                };
-                                validate_pi_radians(lat, lon)?;
-
-                                if is_command_center_type(ctx, pin_type_id) {
-                                    if is_docked {
-                                        return Err(RpcFault::client(ClientError::user(
-                                            UserErrorKey::CannotBuildCommandPinWithoutShip,
-                                        )));
-                                    }
-                                    let Some(ship_id) = active_ship_id else {
-                                        return Err(RpcFault::client(ClientError::user(
-                                            UserErrorKey::CannotBuildCommandPinWithoutShip,
-                                        )));
-                                    };
-                                    if snap.planetary_colonies.contains_key(&(char_id, planet_id)) {
-                                        return Err(RpcFault::client(ClientError::user(
-                                            UserErrorKey::CannotBuildMultipleCommandPins,
-                                        )));
-                                    }
-                                    let char_colony_count = snap.planetary_colonies.keys().filter(|(cid, _)| *cid == char_id).count();
-                                    let ipc_level = snap.skills.get(&char_id).and_then(|m| m.get(&2495)).map(|s| s.level.clamp(0, 5)).unwrap_or(0);
-                                    if char_colony_count >= 1 + (ipc_level as usize) {
-                                        return Err(RpcFault::client(ClientError::user_with_args(
-                                            UserErrorKey::CannotPlaceCommandCenterNotEnoughSkill,
-                                            [("maxPlanets", UserErrorArg::Int((1 + ipc_level) as i64))],
-                                        )));
-                                    }
-                                    if let Some(cc_sde_type) = ctx.sde.types.get(&pin_type_id) {
-                                        if let Some(&req_pt) = cc_sde_type.default_attributes.get(&ATTR_PLANET_RESTRICTION) {
-                                            let req_id = req_pt as u32;
-                                            if req_id > 0 && planet_restriction_type_id > 0 && req_id != planet_restriction_type_id {
-                                                return Err(RpcFault::client(ClientError::user(
-                                                    UserErrorKey::CannotCreatePinWrongPlanetType,
-                                                )));
-                                            }
-                                        }
-                                    }
-                                    if pin_id_raw > 0 && client_to_server_pin_id.contains_key(&pin_id_raw) {
-                                        return Err(RpcFault::internal(
-                                            InternalFaultKind::InvalidArgument,
-                                            format!("Duplicate pin ID {pin_id_raw}"),
-                                        ));
-                                    }
-                                    let matching_cc_item_id = snap
-                                        .items
-                                        .values()
-                                        .filter(|it| {
-                                            it.type_id == pin_type_id
-                                                && it.quantity >= 1
-                                                && it.location_id == ship_id
-                                                && matches!(it.flag, InventoryFlag::Cargo | InventoryFlag::SpecializedCommandCenterHold)
-                                                && snap
-                                                    .validate_item_for_consumption(
-                                                        it,
-                                                        &eve_db::ConsumeExactOptions::for_owner_exact(
-                                                            Some(char_id),
-                                                            char_id,
-                                                            eve_db::ItemClassPolicy::ExactAssembledItem,
-                                                        ),
-                                                    )
-                                                    .is_ok()
-                                        })
-                                        .map(|it| it.item_id)
-                                        .min();
-                                    let Some(cc_item_id) = matching_cc_item_id else {
-                                        return Err(RpcFault::client(ClientError::user(
-                                            UserErrorKey::CannotBuildCommandPin,
-                                        )));
-                                    };
-                                    if let Some(cc_item) = snap.items.get(&cc_item_id).cloned() {
-                                        consumed_cc_items.push(cc_item.clone());
-                                        snap.consume_exact_item_quantity(
-                                            cc_item_id,
-                                            1,
-                                            eve_db::ConsumeExactOptions::for_owner_exact(
-                                                Some(char_id),
-                                                cc_item.owner_id,
-                                                eve_db::ItemClassPolicy::ExactAssembledItem,
-                                            ),
-                                        )
-                                        .map_err(|_| {
-                                            RpcFault::client(ClientError::user_with_args(
-                                                UserErrorKey::ItemLocked,
-                                                [("item", UserErrorArg::TypeId(i64::from(pin_type_id)))],
-                                            ))
-                                        })?;
-                                    }
-                                    snap.next_entity_id += 1;
-                                    let server_pin_id = snap.next_entity_id;
-                                    if pin_id_raw > 0 {
-                                        client_to_server_pin_id.insert(pin_id_raw, server_pin_id);
-                                    }
-                                    let (cpu_max, pg_max) = cc_level_cpu_pg(0);
-                                    let net = PiColonyNetworkState {
-                                        pins: vec![PiPinState {
-                                            pin_id: server_pin_id,
-                                            type_id: pin_type_id,
-                                            latitude: lat,
-                                            longitude: lon,
-                                            ..Default::default()
-                                        }],
-                                        cpu_max,
-                                        pg_max,
-                                        last_simulated_unix: now_unix,
-                                        ..Default::default()
-                                    };
-                                    snap.planetary_colonies.insert(
-                                        (char_id, planet_id),
-                                        PlanetaryColonyRecord {
-                                            planet_id,
-                                            owner_id: char_id,
-                                            solar_system_id: sys_id,
-                                            command_center_level: 0,
-                                            pins_count: 1,
-                                            extracted_commodities: HashMap::new(),
-                                            last_extracted_unix: 0,
-                                        },
-                                    );
-                                    save_pi_network(snap, char_id, planet_id, &net);
-                                } else {
-                                    let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                        return Err(RpcFault::client(ClientError::user(
-                                            UserErrorKey::CannotManagePlanetWithoutCommandCenter,
-                                        )));
-                                    };
-                                    let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
-                                    if pin_id_raw > 0 && (client_to_server_pin_id.contains_key(&pin_id_raw) || net.pins.iter().any(|p| p.pin_id == pin_id_raw)) {
-                                        return Err(RpcFault::internal(
-                                            InternalFaultKind::InvalidArgument,
-                                            format!("Pin ID {pin_id_raw} already exists"),
-                                        ));
-                                    }
-                                    let (pin_cpu, pin_pg, pin_cost_isk) = resolve_pi_pin_stats(ctx, pin_type_id);
-                                    if net.cpu_used + pin_cpu > net.cpu_max + 1e-6 || net.pg_used + pin_pg > net.pg_max + 1e-6 {
-                                        let key = if net.cpu_used + pin_cpu > net.cpu_max + 1e-6 {
-                                            UserErrorKey::CannotAddToColonyCPUUsageExceeded
-                                        } else {
-                                            UserErrorKey::CannotAddToColonyPowerUsageExceeded
-                                        };
-                                        return Err(RpcFault::client(ClientError::user_with_args(
-                                            key,
-                                            [("typeName", UserErrorArg::TypeId(i64::from(pin_type_id)))],
-                                        )));
-                                    }
-                                    let cost_cents = IskCents::from_f64_isk(pin_cost_isk);
-                                    if let Some(ch) = snap.characters.get_mut(&char_id) {
-                                        if ch.balance < cost_cents {
-                                            return Err(RpcFault::client(ClientError::user_with_args(
-                                                UserErrorKey::CannotBuildNotEnoughCash,
-                                                [("cost", UserErrorArg::IskCents(cost_cents))],
-                                            )));
-                                        }
-                                        ch.balance = ch.balance.checked_sub(cost_cents).unwrap_or(IskCents(0));
-                                        let bal_after = ch.balance;
-                                        snap.append_journal(
-                                            char_id,
-                                            "PlanetPinConstruction",
-                                            cost_cents,
-                                            bal_after,
-                                            format!("Constructed planetary pin type {pin_type_id}"),
-                                        );
-                                    }
-                                    total_isk_spent += pin_cost_isk;
-                                    snap.next_entity_id += 1;
-                                    let mut server_pin_id = snap.next_entity_id;
-                                    while net.pins.iter().any(|p| p.pin_id == server_pin_id) {
-                                        snap.next_entity_id += 1;
-                                        server_pin_id = snap.next_entity_id;
-                                    }
-                                    if pin_id_raw > 0 {
-                                        client_to_server_pin_id.insert(pin_id_raw, server_pin_id);
-                                    }
-                                    net.cpu_used += pin_cpu;
-                                    net.pg_used += pin_pg;
-                                    net.pins.push(PiPinState {
-                                        pin_id: server_pin_id,
-                                        type_id: pin_type_id,
-                                        latitude: lat,
-                                        longitude: lon,
-                                        cpu_usage: pin_cpu,
-                                        pg_usage: pin_pg,
-                                        ..Default::default()
-                                    });
-                                    if let Some(col_mut) = snap.planetary_colonies.get_mut(&(char_id, planet_id)) {
-                                        col_mut.pins_count = net.pins.len() as u32;
-                                    }
-                                    save_pi_network(snap, char_id, planet_id, &net);
-                                }
-                            }
-
-                            2 => {
-                                let pin_id_raw = extract_pi_pin_id(els.get(1));
-                                let pin_id = client_to_server_pin_id.get(&pin_id_raw).copied().unwrap_or(pin_id_raw);
-                                let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                    return Err(RpcFault::client(ClientError::user(
-                                        UserErrorKey::CannotManagePlanetWithoutCommandCenter,
-                                    )));
-                                };
-                                let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
-                                let Some(idx) = net.pins.iter().position(|p| p.pin_id == pin_id) else {
-                                    return Err(RpcFault::client(ClientError::user(
-                                        UserErrorKey::PinDoesNotExist,
-                                    )));
-                                };
-                                let removed = net.pins.remove(idx);
-                                net.cpu_used = (net.cpu_used - removed.cpu_usage).max(0.0);
-                                net.pg_used = (net.pg_used - removed.pg_usage).max(0.0);
-                                net.links.retain(|l| {
-                                    if l.source_pin_id == pin_id || l.dest_pin_id == pin_id {
-                                        net.cpu_used = (net.cpu_used - l.cpu_usage).max(0.0);
-                                        net.pg_used = (net.pg_used - l.pg_usage).max(0.0);
-                                        false
-                                    } else {
-                                        true
-                                    }
-                                });
-                                if let Some(col_mut) = snap.planetary_colonies.get_mut(&(char_id, planet_id)) {
-                                    col_mut.pins_count = net.pins.len().max(1) as u32;
-                                }
-                                save_pi_network(snap, char_id, planet_id, &net);
-                            }
-
-                            3 => {
-                                let src_raw = extract_pi_pin_id(els.get(1));
-                                let dst_raw = extract_pi_pin_id(els.get(2));
-                                let src_id = client_to_server_pin_id.get(&src_raw).copied().unwrap_or(src_raw);
-                                let dst_id = client_to_server_pin_id.get(&dst_raw).copied().unwrap_or(dst_raw);
-                                let level_raw = els.get(3).and_then(|v| v.as_i64()).unwrap_or(0);
-                                if src_id <= 0 || dst_id <= 0 || src_id == dst_id || !(0..=10).contains(&level_raw) {
-                                    if src_id == dst_id && src_id > 0 && (0..=10).contains(&level_raw) {
-                                        return Err(RpcFault::client(ClientError::user(
-                                            UserErrorKey::CannotLinkPinsToThemselves,
-                                        )));
-                                    }
-                                    return Err(RpcFault::internal(
-                                        InternalFaultKind::InvalidArgument,
-                                        "CreateLink requires distinct positive pinIDs and level 0..=10",
-                                    ));
-                                }
-                                let level = level_raw as u8;
-                                let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                    return Err(RpcFault::client(ClientError::user(
-                                        UserErrorKey::CannotManagePlanetWithoutCommandCenter,
-                                    )));
-                                };
-                                let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
-                                let Some(p1) = net.pins.iter().find(|p| p.pin_id == src_id).cloned() else {
-                                    return Err(RpcFault::client(ClientError::user(
-                                        UserErrorKey::PinDoesNotExist,
-                                    )));
-                                };
-                                let Some(p2) = net.pins.iter().find(|p| p.pin_id == dst_id).cloned() else {
-                                    return Err(RpcFault::client(ClientError::user(
-                                        UserErrorKey::PinDoesNotExist,
-                                    )));
-                                };
-                                if net.links.iter().any(|l| {
-                                    (l.source_pin_id == src_id && l.dest_pin_id == dst_id)
-                                        || (l.source_pin_id == dst_id && l.dest_pin_id == src_id)
-                                }) {
-                                    return Err(RpcFault::client(ClientError::user(
-                                        UserErrorKey::LinkAlreadyExists,
-                                    )));
-                                }
-                                let cos_dsigma = (p1.latitude.sin() * p2.latitude.sin()
-                                    + p1.latitude.cos() * p2.latitude.cos() * (p1.longitude - p2.longitude).cos())
-                                .clamp(-1.0, 1.0);
-                                let length_km = (5_000.0 * cos_dsigma.acos()).max(1.0);
-                                let (link_pg, link_cpu) = compute_pi_link_cost(length_km, level);
-                                if net.cpu_used + link_cpu > net.cpu_max + 1e-6 || net.pg_used + link_pg > net.pg_max + 1e-6 {
-                                    let key = if net.cpu_used + link_cpu > net.cpu_max + 1e-6 {
-                                        UserErrorKey::CannotAddToColonyCPUUsageExceeded
-                                    } else {
-                                        UserErrorKey::CannotAddToColonyPowerUsageExceeded
-                                    };
-                                    return Err(RpcFault::client(ClientError::user_with_args(
-                                        key,
-                                        [("typeName", UserErrorArg::Str("Planetary Link".to_owned()))],
-                                    )));
-                                }
-                                let link_cost_isk = (2_500.0 + 10.0 * length_km) * 2.0_f64.powi(level as i32);
-                                let link_cost_cents = IskCents::from_f64_isk(link_cost_isk);
-                                if let Some(ch) = snap.characters.get_mut(&char_id) {
-                                    if ch.balance < link_cost_cents {
-                                        return Err(RpcFault::client(ClientError::user_with_args(
-                                            UserErrorKey::CannotBuildNotEnoughCash,
-                                            [("cost", UserErrorArg::IskCents(link_cost_cents))],
-                                        )));
-                                    }
-                                    ch.balance = ch.balance.checked_sub(link_cost_cents).unwrap_or(IskCents(0));
-                                }
-                                total_isk_spent += link_cost_isk;
-                                net.cpu_used += link_cpu;
-                                net.pg_used += link_pg;
-                                net.links.push(PiLinkState {
-                                    source_pin_id: src_id,
-                                    dest_pin_id: dst_id,
-                                    level,
-                                    length_km,
-                                    cpu_usage: link_cpu,
-                                    pg_usage: link_pg,
-                                    bandwidth: 1_250.0 * 2.0_f64.powi(level as i32),
-                                });
-                                save_pi_network(snap, char_id, planet_id, &net);
-                            }
-
-                            4 => {
-                                let src_raw = extract_pi_pin_id(els.get(1));
-                                let dst_raw = extract_pi_pin_id(els.get(2));
-                                let src_id = client_to_server_pin_id.get(&src_raw).copied().unwrap_or(src_raw);
-                                let dst_id = client_to_server_pin_id.get(&dst_raw).copied().unwrap_or(dst_raw);
-                                let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                    return Err(RpcFault::client(ClientError::user(
-                                        UserErrorKey::CannotManagePlanetWithoutCommandCenter,
-                                    )));
-                                };
-                                let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
-                                let Some(idx) = net.links.iter().position(|l| {
-                                    (l.source_pin_id == src_id && l.dest_pin_id == dst_id)
-                                        || (l.source_pin_id == dst_id && l.dest_pin_id == src_id)
-                                }) else {
-                                    return Err(RpcFault::internal(
-                                        InternalFaultKind::NotFound,
-                                        "Link not found",
-                                    ));
-                                };
-                                let removed = net.links.remove(idx);
-                                net.cpu_used = (net.cpu_used - removed.cpu_usage).max(0.0);
-                                net.pg_used = (net.pg_used - removed.pg_usage).max(0.0);
-                                net.routes.retain(|r| {
-                                    let used_removed = r.path.windows(2).any(|w| {
-                                        (w[0] == src_id && w[1] == dst_id) || (w[0] == dst_id && w[1] == src_id)
-                                    });
-                                    !used_removed && has_pi_link_path_fault(&net.links, &r.path, 0.0).is_ok()
-                                });
-                                save_pi_network(snap, char_id, planet_id, &net);
-                            }
-
-                            5 => {
-                                let src_raw = extract_pi_pin_id(els.get(1));
-                                let dst_raw = extract_pi_pin_id(els.get(2));
-                                let src_id = client_to_server_pin_id.get(&src_raw).copied().unwrap_or(src_raw);
-                                let dst_id = client_to_server_pin_id.get(&dst_raw).copied().unwrap_or(dst_raw);
-                                let new_lvl_raw = els.get(3).and_then(|v| v.as_i64()).unwrap_or(0);
-                                if !(1..=10).contains(&new_lvl_raw) {
-                                    return Err(RpcFault::internal(
-                                        InternalFaultKind::InvalidArgument,
-                                        "Link upgrade level must be in 1..=10",
-                                    ));
-                                }
-                                let new_level = new_lvl_raw as u8;
-                                let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                    return Err(RpcFault::client(ClientError::user(
-                                        UserErrorKey::CannotManagePlanetWithoutCommandCenter,
-                                    )));
-                                };
-                                let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
-                                let Some(idx) = net.links.iter().position(|l| {
-                                    (l.source_pin_id == src_id && l.dest_pin_id == dst_id)
-                                        || (l.source_pin_id == dst_id && l.dest_pin_id == src_id)
-                                }) else {
-                                    return Err(RpcFault::internal(
-                                        InternalFaultKind::NotFound,
-                                        "Link not found",
-                                    ));
-                                };
-                                let old_link = net.links[idx].clone();
-                                if new_level <= old_link.level {
-                                    if old_link.level >= 10 {
-                                        return Err(RpcFault::client(ClientError::user_with_args(
-                                            UserErrorKey::CannotUpgradeLinkAlreadyMaxed,
-                                            [("typeName", UserErrorArg::Str("Planetary Link".to_owned()))],
-                                        )));
-                                    }
-                                    return Err(RpcFault::internal(
-                                        InternalFaultKind::InvalidArgument,
-                                        "New link level must exceed current level",
-                                    ));
-                                }
-                                let (new_pg, new_cpu) = compute_pi_link_cost(old_link.length_km, new_level);
-                                let delta_cpu = (new_cpu - old_link.cpu_usage).max(0.0);
-                                let delta_pg = (new_pg - old_link.pg_usage).max(0.0);
-                                if net.cpu_used + delta_cpu > net.cpu_max + 1e-6 || net.pg_used + delta_pg > net.pg_max + 1e-6 {
-                                    let key = if net.cpu_used + delta_cpu > net.cpu_max + 1e-6 {
-                                        UserErrorKey::CannotAddToColonyCPUUsageExceeded
-                                    } else {
-                                        UserErrorKey::CannotAddToColonyPowerUsageExceeded
-                                    };
-                                    return Err(RpcFault::client(ClientError::user_with_args(
-                                        key,
-                                        [("typeName", UserErrorArg::Str("Planetary Link".to_owned()))],
-                                    )));
-                                }
-                                let upgrade_cost_isk = (2_500.0 + 10.0 * old_link.length_km) * 2.0_f64.powi(new_level as i32);
-                                let upgrade_cents = IskCents::from_f64_isk(upgrade_cost_isk);
-                                if let Some(ch) = snap.characters.get_mut(&char_id) {
-                                    if ch.balance < upgrade_cents {
-                                        return Err(RpcFault::client(ClientError::user_with_args(
-                                            UserErrorKey::CannotBuildNotEnoughCash,
-                                            [("cost", UserErrorArg::IskCents(upgrade_cents))],
-                                        )));
-                                    }
-                                    ch.balance = ch.balance.checked_sub(upgrade_cents).unwrap_or(IskCents(0));
-                                }
-                                total_isk_spent += upgrade_cost_isk;
-                                net.cpu_used += delta_cpu;
-                                net.pg_used += delta_pg;
-                                net.links[idx].level = new_level;
-                                net.links[idx].cpu_usage = new_cpu;
-                                net.links[idx].pg_usage = new_pg;
-                                net.links[idx].bandwidth = 1_250.0 * 2.0_f64.powi(new_level as i32);
-                                save_pi_network(snap, char_id, planet_id, &net);
-                            }
-
-                            6 => {
-                                let route_id = els.get(1).and_then(|v| v.as_i64()).unwrap_or(1);
-                                let path_ids: Vec<i64> = match els.get(2) {
-                                    Some(PyRep::List(p) | PyRep::Tuple(p)) => p
-                                        .iter()
-                                        .filter_map(|v| v.as_i64())
-                                        .map(|pid| client_to_server_pin_id.get(&pid).copied().unwrap_or(pid))
-                                        .collect(),
-                                    _ => Vec::new(),
-                                };
-                                let ctype_raw = els.get(3).and_then(|v| v.as_i64()).unwrap_or(0);
-                                let ctype = TypeId::try_from(ctype_raw).map_err(|_| {
-                                    RpcFault::internal(
-                                        InternalFaultKind::InvalidArgument,
-                                        format!("Invalid commodity type ID {ctype_raw}"),
-                                    )
-                                })?;
-                                let qty_raw = els.get(4).and_then(|v| v.as_i64()).unwrap_or(1).max(1);
-                                let qty = u32::try_from(qty_raw).map_err(|_| {
-                                    RpcFault::internal(
-                                        InternalFaultKind::InvalidArgument,
-                                        format!("Route commodity quantity {qty_raw} exceeds maximum u32"),
-                                    )
-                                })?;
-                                let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                    return Err(RpcFault::client(ClientError::user(
-                                        UserErrorKey::CannotManagePlanetWithoutCommandCenter,
-                                    )));
-                                };
-                                ensure_valid_pi_commodity_type_fault(&ctx.sde, ctype)?;
-                                let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
-                                if path_ids.len() < 2 {
-                                    return Err(RpcFault::client(ClientError::user(
-                                        UserErrorKey::CreateRouteTooShort,
-                                    )));
-                                }
-                                let unit_vol = ctx.sde.types.get(&ctype).map(|t| t.volume.max(0.01)).unwrap_or(0.38);
-                                let route_bw = (qty as f64) * unit_vol;
-                                for win in path_ids.windows(2) {
-                                    let (u, v) = (win[0], win[1]);
-                                    let Some(link) = net.links.iter().find(|l| {
-                                        (l.source_pin_id == u && l.dest_pin_id == v)
-                                            || (l.source_pin_id == v && l.dest_pin_id == u)
-                                    }) else {
-                                        return Err(RpcFault::client(ClientError::user(
-                                            UserErrorKey::RouteFailedValidationLinkDoesNotExist,
-                                        )));
-                                    };
-                                    let existing_bw: f64 = net
-                                        .routes
-                                        .iter()
-                                        .filter(|r| {
-                                            r.route_id != route_id
-                                                && r.path.windows(2).any(|w| {
-                                                    (w[0] == u && w[1] == v) || (w[0] == v && w[1] == u)
-                                                })
-                                        })
-                                        .map(|r| {
-                                            let r_vol = ctx
-                                                .sde
-                                                .types
-                                                .get(&r.commodity_type_id)
-                                                .map(|t| t.volume.max(0.01))
-                                                .unwrap_or(0.38);
-                                            (r.quantity as f64) * r_vol
-                                        })
-                                        .sum();
-                                    if existing_bw + route_bw > link.bandwidth + 1e-6 {
-                                        return Err(RpcFault::client(ClientError::user(
-                                            UserErrorKey::RouteFailedValidationNoBandwidthAvailable,
-                                        )));
-                                    }
-                                }
-                                net.routes.retain(|r| r.route_id != route_id);
-                                net.routes.push(PiRouteState {
-                                    route_id,
-                                    path: path_ids,
-                                    commodity_type_id: ctype,
-                                    quantity: qty,
-                                });
-                                save_pi_network(snap, char_id, planet_id, &net);
-                            }
-
-                            7 if els.len() == 2 => {
-                                let route_id = els.get(1).and_then(|v| v.as_i64()).unwrap_or(0);
-                                if let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() {
-                                    let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
-                                    net.routes.retain(|r| r.route_id != route_id);
-                                    save_pi_network(snap, char_id, planet_id, &net);
-                                }
-                            }
-
-                            7 | 8 => {
-                                let pin_id_raw = extract_pi_pin_id(els.get(1));
-                                let pin_id = client_to_server_pin_id.get(&pin_id_raw).copied().unwrap_or(pin_id_raw);
-                                let schem_raw = els.get(2).and_then(|v| v.as_i64()).unwrap_or(0);
-                                let Some(schem_info) = u32::try_from(schem_raw)
-                                    .ok()
-                                    .and_then(|sid| ctx.sde.planet_schematics.get(&sid))
-                                else {
-                                    return Err(RpcFault::client(ClientError::user(
-                                        UserErrorKey::InvalidSchematic,
-                                    )));
-                                };
-                                if let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() {
-                                    let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
-                                    if let Some(p) = net.pins.iter_mut().find(|p| p.pin_id == pin_id) {
-                                        let is_factory = ctx.sde.types.get(&p.type_id).is_some_and(|t| t.group_id == 1028);
-                                        if !is_factory || (!schem_info.pins.is_empty() && !schem_info.pins.contains(&p.type_id)) {
-                                            return Err(RpcFault::client(ClientError::user(
-                                                UserErrorKey::CannotAssignSchematicToPinType,
-                                            )));
-                                        }
-                                        p.schematic_id = Some(schem_info.schematic_id);
-                                        p.last_cycle_unix = Some(ctx.now_unix());
-                                    }
-                                    save_pi_network(snap, char_id, planet_id, &net);
-                                }
-                            }
-
-                            9 => {
-                                let target_lvl_raw = if els.len() >= 3 {
-                                    els.get(2).and_then(|v| v.as_i64()).unwrap_or(0)
-                                } else {
-                                    els.get(1).and_then(|v| v.as_i64()).unwrap_or(0)
-                                };
-                                if !(1..=5).contains(&target_lvl_raw) {
-                                    return Err(RpcFault::internal(
-                                        InternalFaultKind::InvalidArgument,
-                                        "Target Command Center level must be in 1..=5",
-                                    ));
-                                }
-                                let target_level = target_lvl_raw as u8;
-                                let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                    return Err(RpcFault::client(ClientError::user(
-                                        UserErrorKey::CannotManagePlanetWithoutCommandCenter,
-                                    )));
-                                };
-                                if target_level <= col.command_center_level {
-                                    return Err(RpcFault::internal(
-                                        InternalFaultKind::InvalidArgument,
-                                        "Target level must exceed current level",
-                                    ));
-                                }
-                                let cc_skill_lvl = snap.skills.get(&char_id).and_then(|m| m.get(&2505)).map(|s| s.level).unwrap_or(0);
-                                if cc_skill_lvl < target_level {
-                                    return Err(RpcFault::client(ClientError::user_with_args(
-                                        UserErrorKey::CantUpgradeCommandCenterSkillRequired,
-                                        [
-                                            ("skillName", UserErrorArg::Str("Command Center Upgrades".to_owned())),
-                                            ("requestedLevel", UserErrorArg::Str(target_level.to_string())),
-                                            ("currentLevel", UserErrorArg::Str(cc_skill_lvl.to_string())),
-                                        ],
-                                    )));
-                                }
-                                let upgrade_cost_isk = cc_upgrade_cost_isk(col.command_center_level, target_level);
-                                let upgrade_cost_cents = IskCents::from_f64_isk(upgrade_cost_isk);
-                                if let Some(ch) = snap.characters.get_mut(&char_id) {
-                                    if ch.balance < upgrade_cost_cents {
-                                        return Err(RpcFault::client(ClientError::user_with_args(
-                                            UserErrorKey::CannotBuildNotEnoughCash,
-                                            [("cost", UserErrorArg::IskCents(upgrade_cost_cents))],
-                                        )));
-                                    }
-                                    ch.balance = ch.balance.checked_sub(upgrade_cost_cents).unwrap_or(IskCents(0));
-                                    let bal_after = ch.balance;
-                                    snap.append_journal(
-                                        char_id,
-                                        "PlanetCommandCenterUpgrade",
-                                        upgrade_cost_cents,
-                                        bal_after,
-                                        format!("Upgraded Command Center on planet {planet_id} to level {target_level}"),
-                                    );
-                                }
-                                total_isk_spent += upgrade_cost_isk;
-                                let mut net = load_pi_network(snap, char_id, planet_id, target_level);
-                                let (new_cpu_max, new_pg_max) = cc_level_cpu_pg(target_level);
-                                net.cpu_max = new_cpu_max;
-                                net.pg_max = new_pg_max;
-                                if let Some(col_mut) = snap.planetary_colonies.get_mut(&(char_id, planet_id)) {
-                                    col_mut.command_center_level = target_level;
-                                    col_mut.pins_count = net.pins.len().max((target_level as usize) + 1) as u32;
-                                }
-                                save_pi_network(snap, char_id, planet_id, &net);
-                            }
-
-                            10 => {
-                                let pin_id_raw = extract_pi_pin_id(els.get(1));
-                                let pin_id = client_to_server_pin_id.get(&pin_id_raw).copied().unwrap_or(pin_id_raw);
-                                let res_tid = els.get(2).and_then(|v| v.as_i64()).unwrap_or(0) as TypeId;
-                                if res_tid > 0 {
-                                    let _ = resolve_sde_planet_p0_extraction_fault(ctx, sys_id, planet_id, Some(res_tid))?;
-                                }
-                                const MAX_EXTRACTOR_PROGRAM_SECS: u64 = 14 * 86_400;
-                                let head_radius = els.get(3).and_then(|v| v.as_f64()).filter(|&r| r > 0.0 && r < 1.0).unwrap_or(0.02);
-                                let cyc_secs = els
-                                    .get(3)
-                                    .and_then(|v| v.as_i64())
-                                    .unwrap_or(300)
-                                    .clamp(60, MAX_EXTRACTOR_PROGRAM_SECS as i64) as u64;
-                                let parsed_heads: Option<Vec<(i64, f64, f64)>> = els.get(5).or_else(|| els.get(4)).and_then(|rep| match rep {
-                                    PyRep::List(list) | PyRep::Tuple(list) => Some(
-                                        list.iter()
-                                            .enumerate()
-                                            .filter_map(|(idx, h)| match h {
-                                                PyRep::Tuple(t) | PyRep::List(t) if t.len() >= 3 => Some((
-                                                    t[0].as_i64().unwrap_or(idx as i64),
-                                                    t[1].as_f64().unwrap_or(f64::NAN),
-                                                    t[2].as_f64().unwrap_or(f64::NAN),
-                                                )),
-                                                PyRep::Tuple(t) | PyRep::List(t) if t.len() == 2 => Some((
-                                                    idx as i64,
-                                                    t[0].as_f64().unwrap_or(f64::NAN),
-                                                    t[1].as_f64().unwrap_or(f64::NAN),
-                                                )),
-                                                _ => None,
-                                            })
-                                            .collect(),
-                                    ),
-                                    _ => None,
-                                });
-                                let head_cnt_raw = parsed_heads
-                                    .as_ref()
-                                    .map(|h| h.len() as i64)
-                                    .or_else(|| els.get(4).and_then(|v| v.as_i64()))
-                                    .unwrap_or(1);
-                                if !(1..=10).contains(&head_cnt_raw) {
-                                    if head_cnt_raw > 10 {
-                                        return Err(RpcFault::client(ClientError::user(
-                                            UserErrorKey::CannotPlaceHeadLimitReached,
-                                        )));
-                                    }
-                                    return Err(RpcFault::internal(
-                                        InternalFaultKind::InvalidArgument,
-                                        "Extractor head count must be in 1..=10",
-                                    ));
-                                }
-                                let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                    return Err(RpcFault::client(ClientError::user(
-                                        UserErrorKey::CannotManagePlanetWithoutCommandCenter,
-                                    )));
-                                };
-                                let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
-                                let Some(pin_idx) = net.pins.iter().position(|p| p.pin_id == pin_id) else {
-                                    return Err(RpcFault::client(ClientError::user(
-                                        UserErrorKey::PinDoesNotExist,
-                                    )));
-                                };
-                                if let Some(ref heads) = parsed_heads {
-                                    for &(_, hlat, hlon) in heads {
-                                        validate_extractor_head_coords(&net.pins[pin_idx], hlat, hlon)?;
-                                    }
-                                }
-                                let actual_res_tid = if res_tid > 0 { res_tid } else { 2268 };
-                                let (
-                                    prev_res_tid,
-                                    prev_elapsed,
-                                    prev_expiry_unix,
-                                    prev_lat,
-                                    prev_lon,
-                                    prev_heads,
-                                    prev_rad,
-                                ) = {
-                                    let prev_pin = &net.pins[pin_idx];
-                                    (
-                                        prev_pin.extractor_resource_type_id.unwrap_or(actual_res_tid),
-                                        extractor_elapsed_canonical_cycles(prev_pin, now_unix),
-                                        prev_pin.expiry_time_unix,
-                                        prev_pin.latitude,
-                                        prev_pin.longitude,
-                                        prev_pin.extractor_heads.clone(),
-                                        prev_pin.extractor_head_radius.max(0.02),
-                                    )
-                                };
-                                let mut col_mut = col;
-                                let baseline = crate::services::industry_pi::pi_helpers::colony_sim_baseline(
-                                    &col_mut,
-                                    &net,
-                                );
-                                let sim_elapsed = if baseline > 0 && now_unix > baseline {
-                                    now_unix.saturating_sub(baseline)
-                                } else {
-                                    0
-                                };
-                                let (settled_ext, settled_proc) =
-                                    crate::services::industry_pi::pi_helpers::advance_colony_and_update_depletion(
-                                        ctx,
-                                        snap,
-                                        planet_id,
-                                        &mut col_mut,
-                                        &mut net,
-                                        baseline,
-                                        sim_elapsed,
-                                        now_unix,
-                                        false,
-                                    );
-                                net.pending_login_extracted =
-                                    net.pending_login_extracted.saturating_add(settled_ext);
-                                net.pending_login_processed =
-                                    net.pending_login_processed.saturating_add(settled_proc);
-                                let remaining_prev_elapsed =
-                                    extractor_elapsed_canonical_cycles(&net.pins[pin_idx], now_unix);
-                                if remaining_prev_elapsed > 0.0 {
-                                    net.pins[pin_idx].extractor_depletion_cycles +=
-                                        remaining_prev_elapsed;
-                                    let entry = net
-                                        .resource_depletion_cycles
-                                        .entry(prev_res_tid)
-                                        .or_insert(0.0);
-                                    *entry = (*entry)
-                                        .max(net.pins[pin_idx].extractor_depletion_cycles);
-                                }
-                                let prior_res_cycles = net
-                                    .resource_depletion_cycles
-                                    .get(&actual_res_tid)
-                                    .copied()
-                                    .unwrap_or(0.0);
-                                let requested_dur = els
-                                    .get(6)
-                                    .and_then(|v| v.as_i64())
-                                    .or_else(|| els.get(5).and_then(|v| v.as_i64()))
-                                    .filter(|&v| v > 0)
-                                    .map(|v| {
-                                        let u = v as u64;
-                                        if u > now_unix {
-                                            u.saturating_sub(now_unix)
-                                        } else {
-                                            u
-                                        }
-                                    })
-                                    .unwrap_or(86_400);
-                                let prog_dur = requested_dur.clamp(cyc_secs, MAX_EXTRACTOR_PROGRAM_SECS);
-                                {
-                                    let pin = &mut net.pins[pin_idx];
-                                    if let Some(heads) = parsed_heads {
-                                        pin.extractor_heads = heads;
-                                    }
-                                    pin.extractor_depletion_cycles = if actual_res_tid == prev_res_tid {
-                                        pin.extractor_depletion_cycles.max(prior_res_cycles)
-                                    } else {
-                                        prior_res_cycles
-                                    };
-                                    pin.extractor_head_radius = head_radius;
-                                    pin.extractor_resource_type_id = Some(actual_res_tid);
-                                    pin.extractor_cycle_seconds = cyc_secs;
-                                    pin.extractor_head_count = head_cnt_raw as u8;
-                                    pin.program_install_unix = now_unix;
-                                    pin.expiry_time_unix = Some(now_unix.saturating_add(prog_dur));
-                                }
-                                if prev_elapsed > 0.0 {
-                                    let mut depl_state = load_planet_depletion(snap, planet_id);
-                                    depl_state.planet_id = planet_id;
-                                    if now_unix > 0 {
-                                        depl_state.last_updated_unix =
-                                            depl_state.last_updated_unix.max(now_unix);
-                                    }
-                                    let raw_spot_amt = (0.01 * prev_elapsed).min(0.25);
-                                    let spot_amt = if let Some(idle_start) =
-                                        prev_expiry_unix.filter(|&exp| exp > 0 && now_unix > exp)
-                                    {
-                                        raw_spot_amt
-                                            * crate::services::industry_pi::pi_resource_helpers::depletion_recovery_factor(
-                                                idle_start, now_unix,
-                                            )
-                                    } else {
-                                        raw_spot_amt
-                                    };
-                                    if spot_amt >= 1e-4 {
-                                        if !prev_heads.is_empty() {
-                                            for &(_, hlat, hlon) in &prev_heads {
-                                                depl_state.local_depletion.push(PiDepletionSpot {
-                                                    latitude: hlat,
-                                                    longitude: hlon,
-                                                    radius: prev_rad,
-                                                    resource_type_id: prev_res_tid,
-                                                    amount_depleted: spot_amt,
-                                                });
-                                            }
-                                        } else {
-                                            depl_state.local_depletion.push(PiDepletionSpot {
-                                                latitude: prev_lat,
-                                                longitude: prev_lon,
-                                                radius: prev_rad,
-                                                resource_type_id: prev_res_tid,
-                                                amount_depleted: spot_amt,
-                                            });
-                                        }
-                                        if depl_state.local_depletion.len() > 64 {
-                                            let excess = depl_state.local_depletion.len() - 64;
-                                            depl_state.local_depletion.drain(0..excess);
-                                        }
-                                    }
-                                    save_planet_depletion(snap, &depl_state);
-                                }
-                                if col_mut.last_extracted_unix == 0 {
-                                    col_mut.last_extracted_unix = now_unix;
-                                }
-                                if net.last_simulated_unix == 0 {
-                                    net.last_simulated_unix = now_unix;
-                                }
-                                snap.planetary_colonies.insert((char_id, planet_id), col_mut);
-                                save_pi_network(snap, char_id, planet_id, &net);
-                            }
-
-                            14 | 15 => {
-                                let pin_id_raw = extract_pi_pin_id(els.get(1));
-                                let pin_id = client_to_server_pin_id.get(&pin_id_raw).copied().unwrap_or(pin_id_raw);
-                                let head_id = els.get(2).and_then(|v| v.as_i64()).unwrap_or(0);
-                                let hlat = els.get(3).and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
-                                let hlon = els.get(4).and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
-                                let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
-                                    return Err(RpcFault::client(ClientError::user(
-                                        UserErrorKey::CannotManagePlanetWithoutCommandCenter,
-                                    )));
-                                };
-                                let mut net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
-                                let Some(pin) = net.pins.iter_mut().find(|p| p.pin_id == pin_id) else {
-                                    return Err(RpcFault::client(ClientError::user(
-                                        UserErrorKey::PinDoesNotExist,
-                                    )));
-                                };
-                                validate_extractor_head_coords(pin, hlat, hlon)?;
-                                if let Some(existing) = pin.extractor_heads.iter_mut().find(|h| h.0 == head_id) {
-                                    existing.1 = hlat;
-                                    existing.2 = hlon;
-                                } else {
-                                    if pin.extractor_heads.len() >= 10 {
-                                        return Err(RpcFault::client(ClientError::user(
-                                            UserErrorKey::CannotPlaceHeadLimitReached,
-                                        )));
-                                    }
-                                    pin.extractor_heads.push((head_id, hlat, hlon));
-                                }
-                                pin.extractor_head_count = pin.extractor_heads.len() as u8;
-                                save_pi_network(snap, char_id, planet_id, &net);
-                            }
-
-                            other => {
-                                return Err(RpcFault::internal(
-                                    InternalFaultKind::NotSupported,
-                                    format!("Unsupported UserUpdateNetwork command code {other}"),
-                                ));
-                            }
-                        }
-                    }
-                    Ok(total_isk_spent)
+                let had_colony_before = snap.planetary_colonies.contains_key(&(char_id, planet_id));
+                let mut total_isk_spent = 0.0_f64;
+                let mut client_to_server_pin_id: HashMap<i64, i64> = HashMap::new();
+                let uctx = PiUpdateContext {
+                    ctx,
+                    char_id,
+                    planet_id,
+                    sys_id,
+                    planet_restriction_type_id,
+                    active_ship_id,
+                    is_docked,
+                    now_unix,
                 };
 
-                let total_isk_spent = match apply_cmds() {
-                    Ok(spent) => spent,
-                    Err(e) => {
-                        match prev_colony {
-                            Some(col) => { snap.planetary_colonies.insert((char_id, planet_id), col); }
-                            None => { snap.planetary_colonies.remove(&(char_id, planet_id)); }
-                        }
-                        match prev_layout {
-                            Some(layout) => { snap.planetary_colony_layouts.insert((char_id, planet_id), layout); }
-                            None => { snap.planetary_colony_layouts.remove(&(char_id, planet_id)); }
-                        }
-                        match prev_note {
-                            Some(n) => { snap.owner_notes.insert(net_nid, n); }
-                            None => { snap.owner_notes.remove(&net_nid); }
-                        }
-                        match prev_depl_note {
-                            Some(n) => { snap.owner_notes.insert(depl_nid, n); }
-                            None => { snap.owner_notes.remove(&depl_nid); }
-                        }
-                        if let (Some(bal), Some(ch)) = (prev_balance, snap.characters.get_mut(&char_id)) {
-                            ch.balance = bal;
-                        }
-                        snap.wallet_journal.truncate(prev_journal_len);
-                        for restored_item in consumed_cc_items {
-                            snap.items.insert(restored_item.item_id, restored_item);
-                        }
-                        snap.next_entity_id = prev_next_entity_id;
-                        return Err(e);
-                    }
-                };
+                for cmd in parsed_commands {
+                    apply_pi_network_command(
+                        &uctx,
+                        snap,
+                        &mut client_to_server_pin_id,
+                        &mut total_isk_spent,
+                        cmd,
+                    )?;
+                }
 
                 let col = snap
                     .planetary_colonies
@@ -1484,17 +647,25 @@ pub(crate) fn handle_pi_colonies_fault(
                     })?;
                 let net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
                 let (pins_rep, links_rep, _) = format_pi_pins_links(&net);
-                let cc_changed = prev_colony.is_none();
+                let cc_changed = !had_colony_before;
                 Ok((
                     cc_changed,
                     PyRep::keyval([
-                        ("planetID", PyRep::Integer(planet_id)), ("currentLevel", PyRep::Integer(col.command_center_level as i64)),
-                        ("commandCenterLevel", PyRep::Integer(col.command_center_level as i64)), ("pinsCount", PyRep::Integer(net.pins.len() as i64)),
-                        ("linksCount", PyRep::Integer(net.links.len() as i64)), ("cpuUsed", PyRep::Real(net.cpu_used)),
-                        ("cpuMax", PyRep::Real(net.cpu_max)), ("cpuCapacity", PyRep::Integer(net.cpu_max.round() as i64)),
-                        ("powerUsed", PyRep::Real(net.pg_used)), ("powergridUsed", PyRep::Real(net.pg_used)),
-                        ("powergridMax", PyRep::Real(net.pg_max)), ("powerCapacity", PyRep::Integer(net.pg_max.round() as i64)),
-                        ("totalCostISK", PyRep::Real(total_isk_spent)), ("pins", PyRep::List(pins_rep)), ("links", PyRep::List(links_rep)),
+                        ("planetID", PyRep::Integer(planet_id)),
+                        ("currentLevel", PyRep::Integer(col.command_center_level as i64)),
+                        ("commandCenterLevel", PyRep::Integer(col.command_center_level as i64)),
+                        ("pinsCount", PyRep::Integer(net.pins.len() as i64)),
+                        ("linksCount", PyRep::Integer(net.links.len() as i64)),
+                        ("cpuUsed", PyRep::Real(net.cpu_used)),
+                        ("cpuMax", PyRep::Real(net.cpu_max)),
+                        ("cpuCapacity", PyRep::Integer(net.cpu_max.round() as i64)),
+                        ("powerUsed", PyRep::Real(net.pg_used)),
+                        ("powergridUsed", PyRep::Real(net.pg_used)),
+                        ("powergridMax", PyRep::Real(net.pg_max)),
+                        ("powerCapacity", PyRep::Integer(net.pg_max.round() as i64)),
+                        ("totalCostISK", PyRep::Real(total_isk_spent)),
+                        ("pins", PyRep::List(pins_rep)),
+                        ("links", PyRep::List(links_rep)),
                     ]),
                 ))
             });
@@ -1519,6 +690,1496 @@ pub(crate) fn handle_pi_colonies_fault(
 
         _ => None,
     }
+}
+
+struct PiUpdateContext<'a> {
+    ctx: &'a ServerContext,
+    char_id: i64,
+    planet_id: i64,
+    sys_id: u32,
+    planet_restriction_type_id: TypeId,
+    active_ship_id: Option<i64>,
+    is_docked: bool,
+    now_unix: u64,
+}
+
+fn require_f64_arg(rep: Option<&PyRep>, field: &str) -> Result<f64, RpcFault> {
+    rep.and_then(PyRep::as_f64)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                format!("Missing or non-finite numeric argument `{field}`"),
+            )
+        })
+}
+
+fn require_i64_arg(rep: Option<&PyRep>, field: &str) -> Result<i64, RpcFault> {
+    match rep {
+        Some(PyRep::Integer(v)) => Ok(*v),
+        _ => Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            format!("Missing or non-integer argument `{field}`"),
+        )),
+    }
+}
+
+fn parse_valid_head_radius(rep: &PyRep) -> Result<f64, RpcFault> {
+    let PyRep::Real(r) = rep else {
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "COMMAND_INSTALLPROGRAM headRadius must be a finite float in (0, 1)",
+        ));
+    };
+    if !r.is_finite() || *r <= 0.0 || *r >= 1.0 {
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            format!("COMMAND_INSTALLPROGRAM headRadius {r} out of valid range (0, 1)"),
+        ));
+    }
+    Ok(*r)
+}
+
+fn parse_install_program_heads(rep: &PyRep) -> Result<Vec<(i64, f64, f64)>, RpcFault> {
+    let (PyRep::List(list) | PyRep::Tuple(list)) = rep else {
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "InstallProgram `heads` must be a list of (headID, latitude, longitude) tuples",
+        ));
+    };
+    if list.is_empty() {
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "Extractor head count must be in 1..=10",
+        ));
+    }
+    if list.len() > 10 {
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::CannotPlaceHeadLimitReached,
+        )));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    let mut seen_ids = HashSet::with_capacity(list.len());
+    for entry in list {
+        let (PyRep::Tuple(t) | PyRep::List(t)) = entry else {
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                "Each extractor head entry must be a (headID, latitude, longitude) tuple",
+            ));
+        };
+        if t.len() != 3 {
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                "Each extractor head entry must have exact arity 3: (headID, latitude, longitude)",
+            ));
+        }
+        let hid = require_i64_arg(t.first(), "headID")?;
+        if !seen_ids.insert(hid) {
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                format!("Duplicate extractor head ID {hid}"),
+            ));
+        }
+        let hlat = require_f64_arg(t.get(1), "latitude")?;
+        let hlon = require_f64_arg(t.get(2), "longitude")?;
+        out.push((hid, hlat, hlon));
+    }
+    Ok(out)
+}
+
+fn parse_pi_network_command(cmd_rep: &PyRep) -> Result<PiNetworkCommand, RpcFault> {
+    match cmd_rep {
+        PyRep::Tuple(els) | PyRep::List(els) => parse_pi_tuple_command(els),
+        PyRep::KeyVal(kv) => parse_pi_dict_command(kv),
+        PyRep::Dict(entries) => {
+            let mut kv = HashMap::with_capacity(entries.len());
+            for (k, v) in entries {
+                if let Some(ks) = k.as_str() {
+                    kv.insert(ks.to_string(), v.clone());
+                }
+            }
+            parse_pi_dict_command(&kv)
+        }
+        _ => Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "Each command must be a tuple, list, KeyVal, or Dict",
+        )),
+    }
+}
+
+fn parse_pi_tuple_command(els: &[PyRep]) -> Result<PiNetworkCommand, RpcFault> {
+    let cmd_id = require_i64_arg(els.first(), "commandID")?;
+    match cmd_id {
+        COMMAND_CREATEPIN => match els.len() {
+            5 => Ok(PiNetworkCommand::CreatePin {
+                pin_id_raw: extract_pi_pin_id(els.get(1)),
+                type_id_raw: require_i64_arg(els.get(2), "typeID")?,
+                lat: require_f64_arg(els.get(3), "latitude")?,
+                lon: require_f64_arg(els.get(4), "longitude")?,
+            }),
+            4 => Ok(PiNetworkCommand::CreatePin {
+                pin_id_raw: 0,
+                type_id_raw: require_i64_arg(els.get(1), "typeID")?,
+                lat: require_f64_arg(els.get(2), "latitude")?,
+                lon: require_f64_arg(els.get(3), "longitude")?,
+            }),
+            _ => Err(RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                "COMMAND_CREATEPIN expects (1, pinID, typeID, lat, lon) or (1, typeID, lat, lon)",
+            )),
+        },
+        COMMAND_REMOVEPIN => {
+            if els.len() != 2 {
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "COMMAND_REMOVEPIN expects (2, pinID)",
+                ));
+            }
+            Ok(PiNetworkCommand::RemovePin {
+                pin_id_raw: extract_pi_pin_id(els.get(1)),
+            })
+        }
+        COMMAND_CREATELINK => {
+            if els.len() != 4 {
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "COMMAND_CREATELINK expects (3, endpoint1, endpoint2, level)",
+                ));
+            }
+            Ok(PiNetworkCommand::CreateLink {
+                src_raw: extract_pi_pin_id(els.get(1)),
+                dst_raw: extract_pi_pin_id(els.get(2)),
+                level_raw: require_i64_arg(els.get(3), "level")?,
+            })
+        }
+        COMMAND_REMOVELINK => {
+            if els.len() != 3 {
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "COMMAND_REMOVELINK expects (4, endpoint1, endpoint2)",
+                ));
+            }
+            Ok(PiNetworkCommand::RemoveLink {
+                src_raw: extract_pi_pin_id(els.get(1)),
+                dst_raw: extract_pi_pin_id(els.get(2)),
+            })
+        }
+        COMMAND_SETLINKLEVEL => {
+            if els.len() != 4 {
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "COMMAND_SETLINKLEVEL expects (5, endpoint1, endpoint2, level)",
+                ));
+            }
+            Ok(PiNetworkCommand::SetLinkLevel {
+                src_raw: extract_pi_pin_id(els.get(1)),
+                dst_raw: extract_pi_pin_id(els.get(2)),
+                level_raw: require_i64_arg(els.get(3), "level")?,
+            })
+        }
+        COMMAND_CREATEROUTE => {
+            if els.len() != 5 {
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "COMMAND_CREATEROUTE expects (6, routeID, path, commodityTypeID, quantity)",
+                ));
+            }
+            let (PyRep::List(p) | PyRep::Tuple(p)) = &els[2] else {
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "COMMAND_CREATEROUTE path must be a list or tuple of pinIDs",
+                ));
+            };
+            let path_raw = p.iter().map(|v| extract_pi_pin_id(Some(v))).collect();
+            Ok(PiNetworkCommand::CreateRoute {
+                route_id: require_i64_arg(els.get(1), "routeID")?,
+                path_raw,
+                commodity_type_raw: require_i64_arg(els.get(3), "commodityTypeID")?,
+                qty_raw: require_i64_arg(els.get(4), "quantity")?,
+            })
+        }
+        COMMAND_REMOVEROUTE if els.len() == 2 => Ok(PiNetworkCommand::RemoveRoute {
+            route_id: require_i64_arg(els.get(1), "routeID")?,
+        }),
+        COMMAND_REMOVEROUTE | COMMAND_SETSCHEMATIC => {
+            if els.len() != 3 {
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "COMMAND_SETSCHEMATIC expects (8, pinID, schematicID)",
+                ));
+            }
+            Ok(PiNetworkCommand::SetSchematic {
+                pin_id_raw: extract_pi_pin_id(els.get(1)),
+                schematic_raw: require_i64_arg(els.get(2), "schematicID")?,
+            })
+        }
+        COMMAND_UPGRADECOMMANDCENTER => match els.len() {
+            3 => Ok(PiNetworkCommand::UpgradeCommandCenter {
+                target_level_raw: require_i64_arg(els.get(2), "level")?,
+            }),
+            2 => Ok(PiNetworkCommand::UpgradeCommandCenter {
+                target_level_raw: require_i64_arg(els.get(1), "level")?,
+            }),
+            _ => Err(RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                "COMMAND_UPGRADECOMMANDCENTER expects (9, pinID, targetLevel) or (9, targetLevel)",
+            )),
+        },
+        COMMAND_INSTALLPROGRAM => {
+            // Canonical V24 wire tuple carries fixed non-overloaded arity:
+            // `(COMMAND_INSTALLPROGRAM, pinID, resourceTypeID, headRadius)`.
+            if els.len() != 4 {
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "COMMAND_INSTALLPROGRAM tuple must have exact arity 4: (10, pinID, resourceTypeID, headRadius)",
+                ));
+            }
+            let pin_id_raw = extract_pi_pin_id(els.get(1));
+            let resource_type_raw = require_i64_arg(els.get(2), "resourceTypeID")?;
+            let head_radius = parse_valid_head_radius(&els[3])?;
+            Ok(PiNetworkCommand::InstallProgram {
+                pin_id_raw,
+                resource_type_raw,
+                head_radius,
+                cycle_seconds: DEFAULT_EXTRACTOR_CYCLE_SECS,
+                duration: ProgramDurationSpec::Default,
+                heads: None,
+            })
+        }
+        COMMAND_KILLEXTRACTORHEAD => {
+            if els.len() != 3 {
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "COMMAND_KILLEXTRACTORHEAD expects (13, pinID, headID)",
+                ));
+            }
+            Ok(PiNetworkCommand::KillExtractorHead {
+                pin_id_raw: extract_pi_pin_id(els.get(1)),
+                head_id: require_i64_arg(els.get(2), "headID")?,
+            })
+        }
+        COMMAND_ADDEXTRACTORHEAD => {
+            if els.len() != 5 {
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "COMMAND_ADDEXTRACTORHEAD expects (14, pinID, headID, latitude, longitude)",
+                ));
+            }
+            Ok(PiNetworkCommand::AddExtractorHead {
+                pin_id_raw: extract_pi_pin_id(els.get(1)),
+                head_id: require_i64_arg(els.get(2), "headID")?,
+                lat: require_f64_arg(els.get(3), "latitude")?,
+                lon: require_f64_arg(els.get(4), "longitude")?,
+            })
+        }
+        COMMAND_MOVEEXTRACTORHEAD => {
+            if els.len() != 5 {
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "COMMAND_MOVEEXTRACTORHEAD expects (15, pinID, headID, latitude, longitude)",
+                ));
+            }
+            Ok(PiNetworkCommand::MoveExtractorHead {
+                pin_id_raw: extract_pi_pin_id(els.get(1)),
+                head_id: require_i64_arg(els.get(2), "headID")?,
+                lat: require_f64_arg(els.get(3), "latitude")?,
+                lon: require_f64_arg(els.get(4), "longitude")?,
+            })
+        }
+        other => Err(RpcFault::internal(
+            InternalFaultKind::NotSupported,
+            format!("Unsupported UserUpdateNetwork command code {other}"),
+        )),
+    }
+}
+
+fn parse_pi_dict_command(kv: &HashMap<String, PyRep>) -> Result<PiNetworkCommand, RpcFault> {
+    let cmd_id = require_i64_arg(kv.get("commandID").or_else(|| kv.get("cmd")), "commandID")?;
+    match cmd_id {
+        COMMAND_CREATEPIN => Ok(PiNetworkCommand::CreatePin {
+            pin_id_raw: extract_pi_pin_id(kv.get("pinID")),
+            type_id_raw: require_i64_arg(kv.get("typeID"), "typeID")?,
+            lat: require_f64_arg(kv.get("latitude"), "latitude")?,
+            lon: require_f64_arg(kv.get("longitude"), "longitude")?,
+        }),
+        COMMAND_REMOVEPIN => Ok(PiNetworkCommand::RemovePin {
+            pin_id_raw: extract_pi_pin_id(kv.get("pinID")),
+        }),
+        COMMAND_CREATELINK => Ok(PiNetworkCommand::CreateLink {
+            src_raw: extract_pi_pin_id(kv.get("endpoint1").or_else(|| kv.get("sourcePinID"))),
+            dst_raw: extract_pi_pin_id(kv.get("endpoint2").or_else(|| kv.get("destPinID"))),
+            level_raw: require_i64_arg(kv.get("level"), "level")?,
+        }),
+        COMMAND_REMOVELINK => Ok(PiNetworkCommand::RemoveLink {
+            src_raw: extract_pi_pin_id(kv.get("endpoint1").or_else(|| kv.get("sourcePinID"))),
+            dst_raw: extract_pi_pin_id(kv.get("endpoint2").or_else(|| kv.get("destPinID"))),
+        }),
+        COMMAND_SETLINKLEVEL => Ok(PiNetworkCommand::SetLinkLevel {
+            src_raw: extract_pi_pin_id(kv.get("endpoint1").or_else(|| kv.get("sourcePinID"))),
+            dst_raw: extract_pi_pin_id(kv.get("endpoint2").or_else(|| kv.get("destPinID"))),
+            level_raw: require_i64_arg(kv.get("level"), "level")?,
+        }),
+        COMMAND_CREATEROUTE => {
+            let route_id = require_i64_arg(kv.get("routeID"), "routeID")?;
+            let path_rep = kv.get("path").ok_or_else(|| {
+                RpcFault::internal(InternalFaultKind::InvalidArgument, "Missing `path` in CreateRoute")
+            })?;
+            let (PyRep::List(p) | PyRep::Tuple(p)) = path_rep else {
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "CreateRoute `path` must be a list or tuple",
+                ));
+            };
+            Ok(PiNetworkCommand::CreateRoute {
+                route_id,
+                path_raw: p.iter().map(|v| extract_pi_pin_id(Some(v))).collect(),
+                commodity_type_raw: require_i64_arg(
+                    kv.get("commodityTypeID").or_else(|| kv.get("typeID")),
+                    "commodityTypeID",
+                )?,
+                qty_raw: require_i64_arg(kv.get("quantity"), "quantity")?,
+            })
+        }
+        COMMAND_REMOVEROUTE => Ok(PiNetworkCommand::RemoveRoute {
+            route_id: require_i64_arg(kv.get("routeID"), "routeID")?,
+        }),
+        COMMAND_SETSCHEMATIC => Ok(PiNetworkCommand::SetSchematic {
+            pin_id_raw: extract_pi_pin_id(kv.get("pinID")),
+            schematic_raw: require_i64_arg(kv.get("schematicID"), "schematicID")?,
+        }),
+        COMMAND_UPGRADECOMMANDCENTER => Ok(PiNetworkCommand::UpgradeCommandCenter {
+            target_level_raw: require_i64_arg(
+                kv.get("level").or_else(|| kv.get("targetLevel")),
+                "level",
+            )?,
+        }),
+        COMMAND_INSTALLPROGRAM => {
+            if kv.contains_key("headCount") {
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "InstallProgram KeyVal must supply explicit `heads` instead of count-only `headCount`",
+                ));
+            }
+            let pin_id_raw = extract_pi_pin_id(kv.get("pinID"));
+            let resource_type_raw = require_i64_arg(kv.get("resourceTypeID"), "resourceTypeID")?;
+            let head_radius = match kv.get("headRadius") {
+                Some(rep) => parse_valid_head_radius(rep)?,
+                None => DEFAULT_EXTRACTOR_HEAD_RADIUS,
+            };
+            let cycle_seconds = match kv.get("cycleTimeSeconds") {
+                Some(rep) => {
+                    let cyc = require_i64_arg(Some(rep), "cycleTimeSeconds")?;
+                    if cyc <= 0 {
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::InvalidArgument,
+                            "cycleTimeSeconds must be positive",
+                        ));
+                    }
+                    (cyc as u64).clamp(60, MAX_EXTRACTOR_PROGRAM_SECS)
+                }
+                None => DEFAULT_EXTRACTOR_CYCLE_SECS,
+            };
+            let duration = match (kv.get("durationSeconds"), kv.get("expiryTime")) {
+                (Some(_), Some(_)) => {
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        "InstallProgram cannot specify both `durationSeconds` and `expiryTime`",
+                    ));
+                }
+                (Some(d_rep), None) => {
+                    let d = require_i64_arg(Some(d_rep), "durationSeconds")?;
+                    if d <= 0 {
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::InvalidArgument,
+                            "durationSeconds must be positive",
+                        ));
+                    }
+                    ProgramDurationSpec::RelativeSeconds(d as u64)
+                }
+                (None, Some(e_rep)) => {
+                    let exp = require_i64_arg(Some(e_rep), "expiryTime")?;
+                    if exp <= 0 {
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::InvalidArgument,
+                            "expiryTime must be a positive unix timestamp",
+                        ));
+                    }
+                    ProgramDurationSpec::AbsoluteExpiryUnix(exp as u64)
+                }
+                (None, None) => ProgramDurationSpec::Default,
+            };
+            let heads = match kv.get("heads") {
+                Some(h_rep) => Some(parse_install_program_heads(h_rep)?),
+                None => None,
+            };
+            Ok(PiNetworkCommand::InstallProgram {
+                pin_id_raw,
+                resource_type_raw,
+                head_radius,
+                cycle_seconds,
+                duration,
+                heads,
+            })
+        }
+        COMMAND_KILLEXTRACTORHEAD => Ok(PiNetworkCommand::KillExtractorHead {
+            pin_id_raw: extract_pi_pin_id(kv.get("pinID")),
+            head_id: require_i64_arg(kv.get("headID"), "headID")?,
+        }),
+        COMMAND_ADDEXTRACTORHEAD => Ok(PiNetworkCommand::AddExtractorHead {
+            pin_id_raw: extract_pi_pin_id(kv.get("pinID")),
+            head_id: require_i64_arg(kv.get("headID"), "headID")?,
+            lat: require_f64_arg(kv.get("latitude"), "latitude")?,
+            lon: require_f64_arg(kv.get("longitude"), "longitude")?,
+        }),
+        COMMAND_MOVEEXTRACTORHEAD => Ok(PiNetworkCommand::MoveExtractorHead {
+            pin_id_raw: extract_pi_pin_id(kv.get("pinID")),
+            head_id: require_i64_arg(kv.get("headID"), "headID")?,
+            lat: require_f64_arg(kv.get("latitude"), "latitude")?,
+            lon: require_f64_arg(kv.get("longitude"), "longitude")?,
+        }),
+        other => Err(RpcFault::internal(
+            InternalFaultKind::NotSupported,
+            format!("Unsupported UserUpdateNetwork command code {other}"),
+        )),
+    }
+}
+
+fn debit_colony_wallet_fault(
+    snap: &mut eve_db::WorldStateSnapshot,
+    char_id: i64,
+    cost_isk: f64,
+    ref_type: &str,
+    reason: String,
+) -> Result<(), RpcFault> {
+    let cost_cents = IskCents::from_f64_isk(cost_isk);
+    if let Some(ch) = snap.characters.get_mut(&char_id) {
+        if ch.balance < cost_cents {
+            return Err(RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::CannotBuildNotEnoughCash,
+                [("cost", UserErrorArg::IskCents(cost_cents))],
+            )));
+        }
+        ch.balance = ch.balance.checked_sub(cost_cents).unwrap_or(IskCents(0));
+        let bal_after = ch.balance;
+        snap.append_journal(char_id, ref_type, cost_cents, bal_after, reason);
+    }
+    Ok(())
+}
+
+fn require_colony_and_network(
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    planet_id: i64,
+) -> Result<(PlanetaryColonyRecord, PiColonyNetworkState), RpcFault> {
+    let Some(col) = snap.planetary_colonies.get(&(char_id, planet_id)).cloned() else {
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::CannotManagePlanetWithoutCommandCenter,
+        )));
+    };
+    let net = load_pi_network(snap, char_id, planet_id, col.command_center_level);
+    Ok((col, net))
+}
+
+fn resolve_mapped_pin_id(map: &HashMap<i64, i64>, raw: i64) -> i64 {
+    map.get(&raw).copied().unwrap_or(raw)
+}
+
+fn apply_pi_network_command(
+    uctx: &PiUpdateContext<'_>,
+    snap: &mut eve_db::WorldStateSnapshot,
+    pin_map: &mut HashMap<i64, i64>,
+    total_isk_spent: &mut f64,
+    cmd: PiNetworkCommand,
+) -> Result<(), RpcFault> {
+    match cmd {
+        PiNetworkCommand::CreatePin {
+            pin_id_raw,
+            type_id_raw,
+            lat,
+            lon,
+        } => apply_create_pin(uctx, snap, pin_map, total_isk_spent, pin_id_raw, type_id_raw, lat, lon),
+        PiNetworkCommand::RemovePin { pin_id_raw } => {
+            apply_remove_pin(uctx, snap, pin_map, pin_id_raw)
+        }
+        PiNetworkCommand::CreateLink {
+            src_raw,
+            dst_raw,
+            level_raw,
+        } => apply_create_link(uctx, snap, pin_map, total_isk_spent, src_raw, dst_raw, level_raw),
+        PiNetworkCommand::RemoveLink { src_raw, dst_raw } => {
+            apply_remove_link(uctx, snap, pin_map, src_raw, dst_raw)
+        }
+        PiNetworkCommand::SetLinkLevel {
+            src_raw,
+            dst_raw,
+            level_raw,
+        } => apply_set_link_level(uctx, snap, pin_map, total_isk_spent, src_raw, dst_raw, level_raw),
+        PiNetworkCommand::CreateRoute {
+            route_id,
+            path_raw,
+            commodity_type_raw,
+            qty_raw,
+        } => apply_create_route(uctx, snap, pin_map, route_id, path_raw, commodity_type_raw, qty_raw),
+        PiNetworkCommand::RemoveRoute { route_id } => apply_remove_route(uctx, snap, route_id),
+        PiNetworkCommand::SetSchematic {
+            pin_id_raw,
+            schematic_raw,
+        } => apply_set_schematic(uctx, snap, pin_map, pin_id_raw, schematic_raw),
+        PiNetworkCommand::UpgradeCommandCenter { target_level_raw } => {
+            apply_upgrade_command_center(uctx, snap, total_isk_spent, target_level_raw)
+        }
+        PiNetworkCommand::InstallProgram {
+            pin_id_raw,
+            resource_type_raw,
+            head_radius,
+            cycle_seconds,
+            duration,
+            heads,
+        } => apply_install_program(
+            uctx,
+            snap,
+            pin_map,
+            pin_id_raw,
+            resource_type_raw,
+            head_radius,
+            cycle_seconds,
+            duration,
+            heads,
+        ),
+        PiNetworkCommand::KillExtractorHead { pin_id_raw, head_id } => {
+            apply_kill_extractor_head(uctx, snap, pin_map, pin_id_raw, head_id)
+        }
+        PiNetworkCommand::AddExtractorHead {
+            pin_id_raw,
+            head_id,
+            lat,
+            lon,
+        } => apply_add_extractor_head(uctx, snap, pin_map, pin_id_raw, head_id, lat, lon),
+        PiNetworkCommand::MoveExtractorHead {
+            pin_id_raw,
+            head_id,
+            lat,
+            lon,
+        } => apply_move_extractor_head(uctx, snap, pin_map, pin_id_raw, head_id, lat, lon),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_create_pin(
+    uctx: &PiUpdateContext<'_>,
+    snap: &mut eve_db::WorldStateSnapshot,
+    pin_map: &mut HashMap<i64, i64>,
+    total_isk_spent: &mut f64,
+    pin_id_raw: i64,
+    type_id_raw: i64,
+    lat: f64,
+    lon: f64,
+) -> Result<(), RpcFault> {
+    let Ok(pin_type_id) = TypeId::try_from(type_id_raw) else {
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::InvalidPinType,
+        )));
+    };
+    validate_pi_radians(lat, lon)?;
+
+    if is_command_center_type(uctx.ctx, pin_type_id) {
+        if uctx.is_docked {
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::CannotBuildCommandPinWithoutShip,
+            )));
+        }
+        let Some(ship_id) = uctx.active_ship_id else {
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::CannotBuildCommandPinWithoutShip,
+            )));
+        };
+        if snap.planetary_colonies.contains_key(&(uctx.char_id, uctx.planet_id)) {
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::CannotBuildMultipleCommandPins,
+            )));
+        }
+        let char_colony_count = snap
+            .planetary_colonies
+            .keys()
+            .filter(|(cid, _)| *cid == uctx.char_id)
+            .count();
+        let ipc_level = snap
+            .skills
+            .get(&uctx.char_id)
+            .and_then(|m| m.get(&2495))
+            .map(|s| s.level.clamp(0, 5))
+            .unwrap_or(0);
+        if char_colony_count >= 1 + (ipc_level as usize) {
+            return Err(RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::CannotPlaceCommandCenterNotEnoughSkill,
+                [("maxPlanets", UserErrorArg::Int((1 + ipc_level) as i64))],
+            )));
+        }
+        if let Some(cc_sde_type) = uctx.ctx.sde.types.get(&pin_type_id) {
+            if let Some(&req_pt) = cc_sde_type.default_attributes.get(&ATTR_PLANET_RESTRICTION) {
+                let req_id = req_pt as u32;
+                if req_id > 0
+                    && uctx.planet_restriction_type_id > 0
+                    && req_id != uctx.planet_restriction_type_id
+                {
+                    return Err(RpcFault::client(ClientError::user(
+                        UserErrorKey::CannotCreatePinWrongPlanetType,
+                    )));
+                }
+            }
+        }
+        if pin_id_raw > 0 && pin_map.contains_key(&pin_id_raw) {
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                format!("Duplicate pin ID {pin_id_raw}"),
+            ));
+        }
+        let matching_cc_item_id = snap
+            .items
+            .values()
+            .filter(|it| {
+                it.type_id == pin_type_id
+                    && it.quantity >= 1
+                    && it.location_id == ship_id
+                    && matches!(
+                        it.flag,
+                        InventoryFlag::Cargo | InventoryFlag::SpecializedCommandCenterHold
+                    )
+                    && snap
+                        .validate_item_for_consumption(
+                            it,
+                            &eve_db::ConsumeExactOptions::for_owner_exact(
+                                Some(uctx.char_id),
+                                uctx.char_id,
+                                eve_db::ItemClassPolicy::ExactAssembledItem,
+                            ),
+                        )
+                        .is_ok()
+            })
+            .map(|it| it.item_id)
+            .min();
+        let Some(cc_item_id) = matching_cc_item_id else {
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::CannotBuildCommandPin,
+            )));
+        };
+        if let Some(cc_item) = snap.items.get(&cc_item_id).cloned() {
+            snap.consume_exact_item_quantity(
+                cc_item_id,
+                1,
+                eve_db::ConsumeExactOptions::for_owner_exact(
+                    Some(uctx.char_id),
+                    cc_item.owner_id,
+                    eve_db::ItemClassPolicy::ExactAssembledItem,
+                ),
+            )
+            .map_err(|_| {
+                RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::ItemLocked,
+                    [("item", UserErrorArg::TypeId(i64::from(pin_type_id)))],
+                ))
+            })?;
+        }
+        snap.next_entity_id += 1;
+        let server_pin_id = snap.next_entity_id;
+        if pin_id_raw > 0 {
+            pin_map.insert(pin_id_raw, server_pin_id);
+        }
+        let (cpu_max, pg_max) = cc_level_cpu_pg(0);
+        let net = PiColonyNetworkState {
+            pins: vec![PiPinState {
+                pin_id: server_pin_id,
+                type_id: pin_type_id,
+                latitude: lat,
+                longitude: lon,
+                ..Default::default()
+            }],
+            cpu_max,
+            pg_max,
+            last_simulated_unix: uctx.now_unix,
+            ..Default::default()
+        };
+        snap.planetary_colonies.insert(
+            (uctx.char_id, uctx.planet_id),
+            PlanetaryColonyRecord {
+                planet_id: uctx.planet_id,
+                owner_id: uctx.char_id,
+                solar_system_id: uctx.sys_id,
+                command_center_level: 0,
+                pins_count: 1,
+                extracted_commodities: HashMap::new(),
+                last_extracted_unix: 0,
+            },
+        );
+        save_pi_network(snap, uctx.char_id, uctx.planet_id, &net);
+        return Ok(());
+    }
+
+    let (_, mut net) = require_colony_and_network(snap, uctx.char_id, uctx.planet_id)?;
+    if pin_id_raw > 0
+        && (pin_map.contains_key(&pin_id_raw) || net.pins.iter().any(|p| p.pin_id == pin_id_raw))
+    {
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            format!("Pin ID {pin_id_raw} already exists"),
+        ));
+    }
+    let (pin_cpu, pin_pg, pin_cost_isk) = resolve_pi_pin_stats(uctx.ctx, pin_type_id);
+    if net.cpu_used + pin_cpu > net.cpu_max + 1e-6 || net.pg_used + pin_pg > net.pg_max + 1e-6 {
+        let key = if net.cpu_used + pin_cpu > net.cpu_max + 1e-6 {
+            UserErrorKey::CannotAddToColonyCPUUsageExceeded
+        } else {
+            UserErrorKey::CannotAddToColonyPowerUsageExceeded
+        };
+        return Err(RpcFault::client(ClientError::user_with_args(
+            key,
+            [("typeName", UserErrorArg::TypeId(i64::from(pin_type_id)))],
+        )));
+    }
+    debit_colony_wallet_fault(
+        snap,
+        uctx.char_id,
+        pin_cost_isk,
+        "PlanetPinConstruction",
+        format!("Constructed planetary pin type {pin_type_id}"),
+    )?;
+    *total_isk_spent += pin_cost_isk;
+    snap.next_entity_id += 1;
+    let mut server_pin_id = snap.next_entity_id;
+    while net.pins.iter().any(|p| p.pin_id == server_pin_id) {
+        snap.next_entity_id += 1;
+        server_pin_id = snap.next_entity_id;
+    }
+    if pin_id_raw > 0 {
+        pin_map.insert(pin_id_raw, server_pin_id);
+    }
+    net.cpu_used += pin_cpu;
+    net.pg_used += pin_pg;
+    net.pins.push(PiPinState {
+        pin_id: server_pin_id,
+        type_id: pin_type_id,
+        latitude: lat,
+        longitude: lon,
+        cpu_usage: pin_cpu,
+        pg_usage: pin_pg,
+        ..Default::default()
+    });
+    if let Some(col_mut) = snap.planetary_colonies.get_mut(&(uctx.char_id, uctx.planet_id)) {
+        col_mut.pins_count = net.pins.len() as u32;
+    }
+    save_pi_network(snap, uctx.char_id, uctx.planet_id, &net);
+    Ok(())
+}
+
+fn apply_remove_pin(
+    uctx: &PiUpdateContext<'_>,
+    snap: &mut eve_db::WorldStateSnapshot,
+    pin_map: &HashMap<i64, i64>,
+    pin_id_raw: i64,
+) -> Result<(), RpcFault> {
+    let pin_id = resolve_mapped_pin_id(pin_map, pin_id_raw);
+    let (_, mut net) = require_colony_and_network(snap, uctx.char_id, uctx.planet_id)?;
+    let Some(idx) = net.pins.iter().position(|p| p.pin_id == pin_id) else {
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::PinDoesNotExist,
+        )));
+    };
+    let removed = net.pins.remove(idx);
+    net.cpu_used = (net.cpu_used - removed.cpu_usage).max(0.0);
+    net.pg_used = (net.pg_used - removed.pg_usage).max(0.0);
+    net.links.retain(|l| {
+        if l.source_pin_id == pin_id || l.dest_pin_id == pin_id {
+            net.cpu_used = (net.cpu_used - l.cpu_usage).max(0.0);
+            net.pg_used = (net.pg_used - l.pg_usage).max(0.0);
+            false
+        } else {
+            true
+        }
+    });
+    if let Some(col_mut) = snap.planetary_colonies.get_mut(&(uctx.char_id, uctx.planet_id)) {
+        col_mut.pins_count = net.pins.len().max(1) as u32;
+    }
+    save_pi_network(snap, uctx.char_id, uctx.planet_id, &net);
+    Ok(())
+}
+
+fn apply_create_link(
+    uctx: &PiUpdateContext<'_>,
+    snap: &mut eve_db::WorldStateSnapshot,
+    pin_map: &HashMap<i64, i64>,
+    total_isk_spent: &mut f64,
+    src_raw: i64,
+    dst_raw: i64,
+    level_raw: i64,
+) -> Result<(), RpcFault> {
+    let src_id = resolve_mapped_pin_id(pin_map, src_raw);
+    let dst_id = resolve_mapped_pin_id(pin_map, dst_raw);
+    if src_id <= 0 || dst_id <= 0 || src_id == dst_id || !(0..=10).contains(&level_raw) {
+        if src_id == dst_id && src_id > 0 && (0..=10).contains(&level_raw) {
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::CannotLinkPinsToThemselves,
+            )));
+        }
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "CreateLink requires distinct positive pinIDs and level 0..=10",
+        ));
+    }
+    let level = level_raw as u8;
+    let (_, mut net) = require_colony_and_network(snap, uctx.char_id, uctx.planet_id)?;
+    let Some(p1) = net.pins.iter().find(|p| p.pin_id == src_id).cloned() else {
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::PinDoesNotExist,
+        )));
+    };
+    let Some(p2) = net.pins.iter().find(|p| p.pin_id == dst_id).cloned() else {
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::PinDoesNotExist,
+        )));
+    };
+    if net.links.iter().any(|l| {
+        (l.source_pin_id == src_id && l.dest_pin_id == dst_id)
+            || (l.source_pin_id == dst_id && l.dest_pin_id == src_id)
+    }) {
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::LinkAlreadyExists,
+        )));
+    }
+    let length_km = (PLANET_SURFACE_SCALE_KM
+        * spherical_central_angle_rad(p1.latitude, p1.longitude, p2.latitude, p2.longitude))
+    .max(1.0);
+    let (link_pg, link_cpu) = compute_pi_link_cost(length_km, level);
+    if net.cpu_used + link_cpu > net.cpu_max + 1e-6 || net.pg_used + link_pg > net.pg_max + 1e-6 {
+        let key = if net.cpu_used + link_cpu > net.cpu_max + 1e-6 {
+            UserErrorKey::CannotAddToColonyCPUUsageExceeded
+        } else {
+            UserErrorKey::CannotAddToColonyPowerUsageExceeded
+        };
+        return Err(RpcFault::client(ClientError::user_with_args(
+            key,
+            [("typeName", UserErrorArg::Str("Planetary Link".to_owned()))],
+        )));
+    }
+    let link_cost_isk = (2_500.0 + 10.0 * length_km) * 2.0_f64.powi(level as i32);
+    debit_colony_wallet_fault(
+        snap,
+        uctx.char_id,
+        link_cost_isk,
+        "PlanetLinkConstruction",
+        format!("Constructed planetary link ({src_id} <-> {dst_id}) level {level}"),
+    )?;
+    *total_isk_spent += link_cost_isk;
+    net.cpu_used += link_cpu;
+    net.pg_used += link_pg;
+    net.links.push(PiLinkState {
+        source_pin_id: src_id,
+        dest_pin_id: dst_id,
+        level,
+        length_km,
+        cpu_usage: link_cpu,
+        pg_usage: link_pg,
+        bandwidth: 1_250.0 * 2.0_f64.powi(level as i32),
+    });
+    save_pi_network(snap, uctx.char_id, uctx.planet_id, &net);
+    Ok(())
+}
+
+fn apply_remove_link(
+    uctx: &PiUpdateContext<'_>,
+    snap: &mut eve_db::WorldStateSnapshot,
+    pin_map: &HashMap<i64, i64>,
+    src_raw: i64,
+    dst_raw: i64,
+) -> Result<(), RpcFault> {
+    let src_id = resolve_mapped_pin_id(pin_map, src_raw);
+    let dst_id = resolve_mapped_pin_id(pin_map, dst_raw);
+    let (_, mut net) = require_colony_and_network(snap, uctx.char_id, uctx.planet_id)?;
+    let Some(idx) = net.links.iter().position(|l| {
+        (l.source_pin_id == src_id && l.dest_pin_id == dst_id)
+            || (l.source_pin_id == dst_id && l.dest_pin_id == src_id)
+    }) else {
+        return Err(RpcFault::internal(
+            InternalFaultKind::NotFound,
+            "Link not found",
+        ));
+    };
+    let removed = net.links.remove(idx);
+    net.cpu_used = (net.cpu_used - removed.cpu_usage).max(0.0);
+    net.pg_used = (net.pg_used - removed.pg_usage).max(0.0);
+    net.routes.retain(|r| {
+        let used_removed = r.path.windows(2).any(|w| {
+            (w[0] == src_id && w[1] == dst_id) || (w[0] == dst_id && w[1] == src_id)
+        });
+        !used_removed && has_pi_link_path_fault(&net.links, &r.path, 0.0).is_ok()
+    });
+    save_pi_network(snap, uctx.char_id, uctx.planet_id, &net);
+    Ok(())
+}
+
+fn apply_set_link_level(
+    uctx: &PiUpdateContext<'_>,
+    snap: &mut eve_db::WorldStateSnapshot,
+    pin_map: &HashMap<i64, i64>,
+    total_isk_spent: &mut f64,
+    src_raw: i64,
+    dst_raw: i64,
+    new_lvl_raw: i64,
+) -> Result<(), RpcFault> {
+    let src_id = resolve_mapped_pin_id(pin_map, src_raw);
+    let dst_id = resolve_mapped_pin_id(pin_map, dst_raw);
+    if !(1..=10).contains(&new_lvl_raw) {
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "Link upgrade level must be in 1..=10",
+        ));
+    }
+    let new_level = new_lvl_raw as u8;
+    let (_, mut net) = require_colony_and_network(snap, uctx.char_id, uctx.planet_id)?;
+    let Some(idx) = net.links.iter().position(|l| {
+        (l.source_pin_id == src_id && l.dest_pin_id == dst_id)
+            || (l.source_pin_id == dst_id && l.dest_pin_id == src_id)
+    }) else {
+        return Err(RpcFault::internal(
+            InternalFaultKind::NotFound,
+            "Link not found",
+        ));
+    };
+    let old_link = net.links[idx].clone();
+    if new_level <= old_link.level {
+        if old_link.level >= 10 {
+            return Err(RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::CannotUpgradeLinkAlreadyMaxed,
+                [("typeName", UserErrorArg::Str("Planetary Link".to_owned()))],
+            )));
+        }
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "New link level must exceed current level",
+        ));
+    }
+    let (new_pg, new_cpu) = compute_pi_link_cost(old_link.length_km, new_level);
+    let delta_cpu = (new_cpu - old_link.cpu_usage).max(0.0);
+    let delta_pg = (new_pg - old_link.pg_usage).max(0.0);
+    if net.cpu_used + delta_cpu > net.cpu_max + 1e-6 || net.pg_used + delta_pg > net.pg_max + 1e-6 {
+        let key = if net.cpu_used + delta_cpu > net.cpu_max + 1e-6 {
+            UserErrorKey::CannotAddToColonyCPUUsageExceeded
+        } else {
+            UserErrorKey::CannotAddToColonyPowerUsageExceeded
+        };
+        return Err(RpcFault::client(ClientError::user_with_args(
+            key,
+            [("typeName", UserErrorArg::Str("Planetary Link".to_owned()))],
+        )));
+    }
+    let upgrade_cost_isk = (2_500.0 + 10.0 * old_link.length_km) * 2.0_f64.powi(new_level as i32);
+    debit_colony_wallet_fault(
+        snap,
+        uctx.char_id,
+        upgrade_cost_isk,
+        "PlanetLinkUpgrade",
+        format!("Upgraded planetary link ({src_id} <-> {dst_id}) to level {new_level}"),
+    )?;
+    *total_isk_spent += upgrade_cost_isk;
+    net.cpu_used += delta_cpu;
+    net.pg_used += delta_pg;
+    net.links[idx].level = new_level;
+    net.links[idx].cpu_usage = new_cpu;
+    net.links[idx].pg_usage = new_pg;
+    net.links[idx].bandwidth = 1_250.0 * 2.0_f64.powi(new_level as i32);
+    save_pi_network(snap, uctx.char_id, uctx.planet_id, &net);
+    Ok(())
+}
+
+fn apply_create_route(
+    uctx: &PiUpdateContext<'_>,
+    snap: &mut eve_db::WorldStateSnapshot,
+    pin_map: &HashMap<i64, i64>,
+    route_id: i64,
+    path_raw: Vec<i64>,
+    commodity_type_raw: i64,
+    qty_raw: i64,
+) -> Result<(), RpcFault> {
+    let path_ids: Vec<i64> = path_raw
+        .into_iter()
+        .map(|pid| resolve_mapped_pin_id(pin_map, pid))
+        .collect();
+    let ctype = TypeId::try_from(commodity_type_raw).map_err(|_| {
+        RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            format!("Invalid commodity type ID {commodity_type_raw}"),
+        )
+    })?;
+    if qty_raw <= 0 {
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "Route quantity must be positive",
+        ));
+    }
+    let qty = u32::try_from(qty_raw).map_err(|_| {
+        RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            format!("Route commodity quantity {qty_raw} exceeds maximum u32"),
+        )
+    })?;
+    let (_, mut net) = require_colony_and_network(snap, uctx.char_id, uctx.planet_id)?;
+    ensure_valid_pi_commodity_type_fault(&uctx.ctx.sde, ctype)?;
+    if path_ids.len() < 2 {
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::CreateRouteTooShort,
+        )));
+    }
+    let unit_vol = uctx
+        .ctx
+        .sde
+        .types
+        .get(&ctype)
+        .map(|t| t.volume.max(0.01))
+        .unwrap_or(0.38);
+    let route_bw = (qty as f64) * unit_vol;
+    for win in path_ids.windows(2) {
+        let (u, v) = (win[0], win[1]);
+        let Some(link) = net.links.iter().find(|l| {
+            (l.source_pin_id == u && l.dest_pin_id == v)
+                || (l.source_pin_id == v && l.dest_pin_id == u)
+        }) else {
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::RouteFailedValidationLinkDoesNotExist,
+            )));
+        };
+        let existing_bw: f64 = net
+            .routes
+            .iter()
+            .filter(|r| {
+                r.route_id != route_id
+                    && r.path.windows(2).any(|w| {
+                        (w[0] == u && w[1] == v) || (w[0] == v && w[1] == u)
+                    })
+            })
+            .map(|r| {
+                let r_vol = uctx
+                    .ctx
+                    .sde
+                    .types
+                    .get(&r.commodity_type_id)
+                    .map(|t| t.volume.max(0.01))
+                    .unwrap_or(0.38);
+                (r.quantity as f64) * r_vol
+            })
+            .sum();
+        if existing_bw + route_bw > link.bandwidth + 1e-6 {
+            return Err(RpcFault::client(ClientError::user(
+                UserErrorKey::RouteFailedValidationNoBandwidthAvailable,
+            )));
+        }
+    }
+    net.routes.retain(|r| r.route_id != route_id);
+    net.routes.push(PiRouteState {
+        route_id,
+        path: path_ids,
+        commodity_type_id: ctype,
+        quantity: qty,
+    });
+    save_pi_network(snap, uctx.char_id, uctx.planet_id, &net);
+    Ok(())
+}
+
+fn apply_remove_route(
+    uctx: &PiUpdateContext<'_>,
+    snap: &mut eve_db::WorldStateSnapshot,
+    route_id: i64,
+) -> Result<(), RpcFault> {
+    if let Some(col) = snap
+        .planetary_colonies
+        .get(&(uctx.char_id, uctx.planet_id))
+        .cloned()
+    {
+        let mut net = load_pi_network(snap, uctx.char_id, uctx.planet_id, col.command_center_level);
+        net.routes.retain(|r| r.route_id != route_id);
+        save_pi_network(snap, uctx.char_id, uctx.planet_id, &net);
+    }
+    Ok(())
+}
+
+fn apply_set_schematic(
+    uctx: &PiUpdateContext<'_>,
+    snap: &mut eve_db::WorldStateSnapshot,
+    pin_map: &HashMap<i64, i64>,
+    pin_id_raw: i64,
+    schematic_raw: i64,
+) -> Result<(), RpcFault> {
+    let pin_id = resolve_mapped_pin_id(pin_map, pin_id_raw);
+    let Some(schem_info) = u32::try_from(schematic_raw)
+        .ok()
+        .and_then(|sid| uctx.ctx.sde.planet_schematics.get(&sid))
+    else {
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::InvalidSchematic,
+        )));
+    };
+    if let Some(col) = snap
+        .planetary_colonies
+        .get(&(uctx.char_id, uctx.planet_id))
+        .cloned()
+    {
+        let mut net = load_pi_network(snap, uctx.char_id, uctx.planet_id, col.command_center_level);
+        if let Some(p) = net.pins.iter_mut().find(|p| p.pin_id == pin_id) {
+            let is_factory = uctx
+                .ctx
+                .sde
+                .types
+                .get(&p.type_id)
+                .is_some_and(|t| t.group_id == 1028);
+            if !is_factory
+                || (!schem_info.pins.is_empty() && !schem_info.pins.contains(&p.type_id))
+            {
+                return Err(RpcFault::client(ClientError::user(
+                    UserErrorKey::CannotAssignSchematicToPinType,
+                )));
+            }
+            p.schematic_id = Some(schem_info.schematic_id);
+            p.last_cycle_unix = Some(uctx.now_unix);
+        }
+        save_pi_network(snap, uctx.char_id, uctx.planet_id, &net);
+    }
+    Ok(())
+}
+
+fn apply_upgrade_command_center(
+    uctx: &PiUpdateContext<'_>,
+    snap: &mut eve_db::WorldStateSnapshot,
+    total_isk_spent: &mut f64,
+    target_lvl_raw: i64,
+) -> Result<(), RpcFault> {
+    if !(1..=5).contains(&target_lvl_raw) {
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "Target Command Center level must be in 1..=5",
+        ));
+    }
+    let target_level = target_lvl_raw as u8;
+    let (col, _) = require_colony_and_network(snap, uctx.char_id, uctx.planet_id)?;
+    if target_level <= col.command_center_level {
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "Target level must exceed current level",
+        ));
+    }
+    let cc_skill_lvl = snap
+        .skills
+        .get(&uctx.char_id)
+        .and_then(|m| m.get(&2505))
+        .map(|s| s.level)
+        .unwrap_or(0);
+    if cc_skill_lvl < target_level {
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::CantUpgradeCommandCenterSkillRequired,
+            [
+                ("skillName", UserErrorArg::Str("Command Center Upgrades".to_owned())),
+                ("requestedLevel", UserErrorArg::Str(target_level.to_string())),
+                ("currentLevel", UserErrorArg::Str(cc_skill_lvl.to_string())),
+            ],
+        )));
+    }
+    let upgrade_cost_isk = cc_upgrade_cost_isk(col.command_center_level, target_level);
+    debit_colony_wallet_fault(
+        snap,
+        uctx.char_id,
+        upgrade_cost_isk,
+        "PlanetCommandCenterUpgrade",
+        format!(
+            "Upgraded Command Center on planet {} to level {target_level}",
+            uctx.planet_id
+        ),
+    )?;
+    *total_isk_spent += upgrade_cost_isk;
+    let mut net = load_pi_network(snap, uctx.char_id, uctx.planet_id, target_level);
+    let (new_cpu_max, new_pg_max) = cc_level_cpu_pg(target_level);
+    net.cpu_max = new_cpu_max;
+    net.pg_max = new_pg_max;
+    if let Some(col_mut) = snap
+        .planetary_colonies
+        .get_mut(&(uctx.char_id, uctx.planet_id))
+    {
+        col_mut.command_center_level = target_level;
+        col_mut.pins_count = net.pins.len().max((target_level as usize) + 1) as u32;
+    }
+    save_pi_network(snap, uctx.char_id, uctx.planet_id, &net);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_install_program(
+    uctx: &PiUpdateContext<'_>,
+    snap: &mut eve_db::WorldStateSnapshot,
+    pin_map: &HashMap<i64, i64>,
+    pin_id_raw: i64,
+    resource_type_raw: i64,
+    head_radius: f64,
+    cyc_secs: u64,
+    duration: ProgramDurationSpec,
+    parsed_heads: Option<Vec<(i64, f64, f64)>>,
+) -> Result<(), RpcFault> {
+    let pin_id = resolve_mapped_pin_id(pin_map, pin_id_raw);
+    let (mut col_mut, mut net) = require_colony_and_network(snap, uctx.char_id, uctx.planet_id)?;
+    let Some(res_tid) = TypeId::try_from(resource_type_raw).ok().filter(|&id| id > 0) else {
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            format!("InstallProgram requires a positive resourceTypeID, got {resource_type_raw}"),
+        ));
+    };
+    let _ = resolve_sde_planet_p0_extraction_fault(
+        uctx.ctx,
+        uctx.sys_id,
+        uctx.planet_id,
+        Some(res_tid),
+    )?;
+    let Some(pin_idx) = net.pins.iter().position(|p| p.pin_id == pin_id) else {
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::PinDoesNotExist,
+        )));
+    };
+    if let Some(ref heads) = parsed_heads {
+        for &(_, hlat, hlon) in heads {
+            validate_extractor_head_coords(&net.pins[pin_idx], hlat, hlon)?;
+        }
+    }
+    let requested_dur = match duration {
+        ProgramDurationSpec::Default => DEFAULT_EXTRACTOR_PROGRAM_SECS,
+        ProgramDurationSpec::RelativeSeconds(secs) => secs,
+        ProgramDurationSpec::AbsoluteExpiryUnix(exp) => {
+            if exp <= uctx.now_unix {
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "InstallProgram expiryTime must be in the future",
+                ));
+            }
+            exp.saturating_sub(uctx.now_unix)
+        }
+    };
+    let prog_dur = requested_dur.clamp(cyc_secs, MAX_EXTRACTOR_PROGRAM_SECS);
+    let (
+        prev_res_tid,
+        prev_elapsed,
+        prev_expiry_unix,
+        prev_lat,
+        prev_lon,
+        prev_heads,
+        prev_rad,
+    ) = {
+        let prev_pin = &net.pins[pin_idx];
+        (
+            prev_pin.extractor_resource_type_id.unwrap_or(res_tid),
+            extractor_elapsed_canonical_cycles(prev_pin, uctx.now_unix),
+            prev_pin.expiry_time_unix,
+            prev_pin.latitude,
+            prev_pin.longitude,
+            prev_pin.extractor_heads.clone(),
+            prev_pin.extractor_head_radius.max(DEFAULT_EXTRACTOR_HEAD_RADIUS),
+        )
+    };
+
+    let baseline = crate::services::industry_pi::pi_helpers::colony_sim_baseline(&col_mut, &net);
+    let sim_elapsed = if baseline > 0 && uctx.now_unix > baseline {
+        uctx.now_unix.saturating_sub(baseline)
+    } else {
+        0
+    };
+    let (settled_ext, settled_proc) =
+        crate::services::industry_pi::pi_helpers::advance_colony_and_update_depletion(
+            uctx.ctx,
+            snap,
+            uctx.planet_id,
+            &mut col_mut,
+            &mut net,
+            baseline,
+            sim_elapsed,
+            uctx.now_unix,
+            false,
+        );
+    net.pending_login_extracted = net.pending_login_extracted.saturating_add(settled_ext);
+    net.pending_login_processed = net.pending_login_processed.saturating_add(settled_proc);
+
+    let remaining_prev_elapsed =
+        extractor_elapsed_canonical_cycles(&net.pins[pin_idx], uctx.now_unix);
+    if remaining_prev_elapsed > 0.0 {
+        net.pins[pin_idx].extractor_depletion_cycles += remaining_prev_elapsed;
+        let entry = net
+            .resource_depletion_cycles
+            .entry(prev_res_tid)
+            .or_insert(0.0);
+        *entry = (*entry).max(net.pins[pin_idx].extractor_depletion_cycles);
+    }
+    let prior_res_cycles = net
+        .resource_depletion_cycles
+        .get(&res_tid)
+        .copied()
+        .unwrap_or(0.0);
+    {
+        let pin = &mut net.pins[pin_idx];
+        if let Some(heads) = parsed_heads {
+            pin.extractor_heads = heads;
+        }
+        // Keep `extractor_head_count` strictly equal to `extractor_heads.len()` whenever heads are
+        // present (or sync from heads list so count and stored head coordinates never diverge).
+        pin.extractor_head_count = pin.extractor_heads.len() as u8;
+        pin.extractor_depletion_cycles = if res_tid == prev_res_tid {
+            pin.extractor_depletion_cycles.max(prior_res_cycles)
+        } else {
+            prior_res_cycles
+        };
+        pin.extractor_head_radius = head_radius;
+        pin.extractor_resource_type_id = Some(res_tid);
+        pin.extractor_cycle_seconds = cyc_secs;
+        pin.program_install_unix = uctx.now_unix;
+        pin.expiry_time_unix = Some(uctx.now_unix.saturating_add(prog_dur));
+    }
+
+    if prev_elapsed > 0.0 {
+        let mut depl_state = load_planet_depletion(snap, uctx.planet_id);
+        depl_state.planet_id = uctx.planet_id;
+        if uctx.now_unix > 0 {
+            depl_state.last_updated_unix = depl_state.last_updated_unix.max(uctx.now_unix);
+        }
+        let raw_spot_amt = (PI_SPOT_DEPLETION_PER_CYCLE * prev_elapsed).min(PI_SPOT_DEPLETION_CAP);
+        let spot_amt = if let Some(idle_start) =
+            prev_expiry_unix.filter(|&exp| exp > 0 && uctx.now_unix > exp)
+        {
+            raw_spot_amt
+                * crate::services::industry_pi::pi_resource_helpers::depletion_recovery_factor(
+                    idle_start,
+                    uctx.now_unix,
+                )
+        } else {
+            raw_spot_amt
+        };
+        if spot_amt >= 1e-4 {
+            if !prev_heads.is_empty() {
+                for &(_, hlat, hlon) in &prev_heads {
+                    depl_state.local_depletion.push(PiDepletionSpot {
+                        latitude: hlat,
+                        longitude: hlon,
+                        radius: prev_rad,
+                        resource_type_id: prev_res_tid,
+                        amount_depleted: spot_amt,
+                    });
+                }
+            } else {
+                depl_state.local_depletion.push(PiDepletionSpot {
+                    latitude: prev_lat,
+                    longitude: prev_lon,
+                    radius: prev_rad,
+                    resource_type_id: prev_res_tid,
+                    amount_depleted: spot_amt,
+                });
+            }
+            if depl_state.local_depletion.len() > 64 {
+                let excess = depl_state.local_depletion.len() - 64;
+                depl_state.local_depletion.drain(0..excess);
+            }
+        }
+        save_planet_depletion(snap, &depl_state);
+    }
+
+    if col_mut.last_extracted_unix == 0 {
+        col_mut.last_extracted_unix = uctx.now_unix;
+    }
+    if net.last_simulated_unix == 0 {
+        net.last_simulated_unix = uctx.now_unix;
+    }
+    snap.planetary_colonies
+        .insert((uctx.char_id, uctx.planet_id), col_mut);
+    save_pi_network(snap, uctx.char_id, uctx.planet_id, &net);
+    Ok(())
+}
+
+fn apply_kill_extractor_head(
+    uctx: &PiUpdateContext<'_>,
+    snap: &mut eve_db::WorldStateSnapshot,
+    pin_map: &HashMap<i64, i64>,
+    pin_id_raw: i64,
+    head_id: i64,
+) -> Result<(), RpcFault> {
+    let pin_id = resolve_mapped_pin_id(pin_map, pin_id_raw);
+    let (_, mut net) = require_colony_and_network(snap, uctx.char_id, uctx.planet_id)?;
+    let Some(pin) = net.pins.iter_mut().find(|p| p.pin_id == pin_id) else {
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::PinDoesNotExist,
+        )));
+    };
+    let Some(idx) = pin.extractor_heads.iter().position(|h| h.0 == head_id) else {
+        return Err(RpcFault::internal(
+            InternalFaultKind::NotFound,
+            format!("Extractor head {head_id} not found on pin {pin_id}"),
+        ));
+    };
+    pin.extractor_heads.remove(idx);
+    pin.extractor_head_count = pin.extractor_heads.len() as u8;
+    save_pi_network(snap, uctx.char_id, uctx.planet_id, &net);
+    Ok(())
+}
+
+fn apply_add_extractor_head(
+    uctx: &PiUpdateContext<'_>,
+    snap: &mut eve_db::WorldStateSnapshot,
+    pin_map: &HashMap<i64, i64>,
+    pin_id_raw: i64,
+    head_id: i64,
+    hlat: f64,
+    hlon: f64,
+) -> Result<(), RpcFault> {
+    let pin_id = resolve_mapped_pin_id(pin_map, pin_id_raw);
+    let (_, mut net) = require_colony_and_network(snap, uctx.char_id, uctx.planet_id)?;
+    let Some(pin) = net.pins.iter_mut().find(|p| p.pin_id == pin_id) else {
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::PinDoesNotExist,
+        )));
+    };
+    validate_extractor_head_coords(pin, hlat, hlon)?;
+    if pin.extractor_heads.iter().any(|h| h.0 == head_id) {
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            format!("Duplicate extractor head ID {head_id}"),
+        ));
+    }
+    if pin.extractor_heads.len() >= 10 {
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::CannotPlaceHeadLimitReached,
+        )));
+    }
+    pin.extractor_heads.push((head_id, hlat, hlon));
+    pin.extractor_head_count = pin.extractor_heads.len() as u8;
+    save_pi_network(snap, uctx.char_id, uctx.planet_id, &net);
+    Ok(())
+}
+
+fn apply_move_extractor_head(
+    uctx: &PiUpdateContext<'_>,
+    snap: &mut eve_db::WorldStateSnapshot,
+    pin_map: &HashMap<i64, i64>,
+    pin_id_raw: i64,
+    head_id: i64,
+    hlat: f64,
+    hlon: f64,
+) -> Result<(), RpcFault> {
+    let pin_id = resolve_mapped_pin_id(pin_map, pin_id_raw);
+    let (_, mut net) = require_colony_and_network(snap, uctx.char_id, uctx.planet_id)?;
+    let Some(pin) = net.pins.iter_mut().find(|p| p.pin_id == pin_id) else {
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::PinDoesNotExist,
+        )));
+    };
+    validate_extractor_head_coords(pin, hlat, hlon)?;
+    let Some(existing) = pin.extractor_heads.iter_mut().find(|h| h.0 == head_id) else {
+        return Err(RpcFault::internal(
+            InternalFaultKind::NotFound,
+            format!("Extractor head {head_id} not found on pin {pin_id}"),
+        ));
+    };
+    existing.1 = hlat;
+    existing.2 = hlon;
+    pin.extractor_head_count = pin.extractor_heads.len() as u8;
+    save_pi_network(snap, uctx.char_id, uctx.planet_id, &net);
+    Ok(())
 }
 
 #[cfg(test)]

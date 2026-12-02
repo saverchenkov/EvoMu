@@ -228,6 +228,7 @@ fn resolve_sde_planet_p0_extraction_and_planet_mgr_edge_cases() {
     assert_eq!(resolve_sde_planet_p0_extraction(&ctx, sys_id, -999, None).unwrap_err().code, "InvalidArgument");
     assert!(list_sde_planet_p0_resources(&ctx, sys_id, -999).is_empty());
 
+    let original_sde = ctx.sde.clone();
     let mut sde = (*ctx.sde).clone();
     sde.types.retain(|_, t| t.group_id != 1026);
     ctx.sde = Arc::new(sde.clone());
@@ -297,6 +298,7 @@ fn resolve_sde_planet_p0_extraction_and_planet_mgr_edge_cases() {
         "InvalidArgument"
     );
 
+    ctx.sde = original_sde;
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.entry(90_000_001).or_default().insert(
             13279,
@@ -311,7 +313,7 @@ fn resolve_sde_planet_p0_extraction_and_planet_mgr_edge_cases() {
                 command_center_level: 3,
                 pins_count: 5,
                 last_extracted_unix: 1000,
-                extracted_commodities: HashMap::from([(960_099, 50_000)]),
+                extracted_commodities: HashMap::from([(2268, 50_000)]),
             },
         );
     });
@@ -326,7 +328,7 @@ fn resolve_sde_planet_p0_extraction_and_planet_mgr_edge_cases() {
         "planetMgr",
         "GetResourceData",
         &[PyRep::Dict(vec![
-            (PyRep::String("resourceTypeID".into()), PyRep::Integer(960_099)),
+            (PyRep::String("resourceTypeID".into()), PyRep::Integer(2268)),
             (PyRep::String("newBand".into()), PyRep::Integer(2)),
         ])],
         &HashMap::new(),

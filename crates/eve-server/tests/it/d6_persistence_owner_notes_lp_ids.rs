@@ -134,7 +134,22 @@ fn cmd_route(id: i64, path: &[i64], tid: TypeId, qty: i64) -> PyRep {
     ])
 }
 fn cmd_extractor_program(id: i64, tid: TypeId, radius: f64, heads: i64) -> PyRep {
-    PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(id), PyRep::Integer(tid as i64), PyRep::Real(radius), PyRep::Integer(heads)])
+    let head_list = (1..=heads)
+        .map(|hid| {
+            PyRep::Tuple(vec![
+                PyRep::Integer(hid),
+                PyRep::Real(0.11 + 0.001 * (hid as f64)),
+                PyRep::Real(0.11),
+            ])
+        })
+        .collect();
+    PyRep::keyval([
+        ("commandID", PyRep::Integer(10)),
+        ("pinID", PyRep::Integer(id)),
+        ("resourceTypeID", PyRep::Integer(tid as i64)),
+        ("headRadius", PyRep::Real(radius)),
+        ("heads", PyRep::List(head_list)),
+    ])
 }
 
 #[tokio::test]

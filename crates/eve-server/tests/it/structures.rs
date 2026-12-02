@@ -84,10 +84,20 @@ async fn test_phase_0_s7_no_hardcoded_fallbacks_and_in_space_range_checks() {
         .await
         .expect("GetPlanetsForChar");
     assert!(matches!(my_colonies, PyRep::List(_)));
-    ctx.db.with_snapshot(|snap| {
+    ctx.db.with_mut_snapshot(|snap| {
         assert!(
             snap.planetary_colonies.is_empty(),
             "S-7: GetPlanetInfo and GetPlanetsForChar must be read-only and never auto-create a colony"
+        );
+    });
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.skills.entry(90_000_001).or_default().insert(
+            13279,
+            eve_db::TrainedSkillRecord {
+                type_id: 13279,
+                level: 1,
+                skill_points: 250.0,
+            },
         );
     });
     let res_info_ok = ctx

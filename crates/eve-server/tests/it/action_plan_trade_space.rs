@@ -335,13 +335,22 @@ async fn test_action_plan_s_space_structures_clones_mutations() {
             },
         );
 
-        // Infomorph Psychology (24242) Level 5 for Jump Clones (S-4)
-        snap.skills.entry(90_000_001).or_default().insert(
+        // Infomorph Psychology (24242) Level 5 for Jump Clones (S-4) & Remote Sensing (13279) Level 1 for PI survey
+        let sk = snap.skills.entry(90_000_001).or_default();
+        sk.insert(
             24242,
             eve_db::TrainedSkillRecord {
                 type_id: 24242,
                 level: 5,
                 skill_points: 256_000.0,
+            },
+        );
+        sk.insert(
+            13279,
+            eve_db::TrainedSkillRecord {
+                type_id: 13279,
+                level: 1,
+                skill_points: 250.0,
             },
         );
 

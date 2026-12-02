@@ -3325,6 +3325,9 @@ fn seed_extractor_colony(
                 longitude: 0.1,
                 extractor_resource_type_id: Some(2268), // Aqueous Liquids (0.01 m3/unit)
                 extractor_head_count: 4,
+                extractor_heads: (1..=4)
+                    .map(|hid| (hid, 0.1 + 0.002 * (hid as f64), 0.1))
+                    .collect(),
                 extractor_head_radius: 0.03,
                 extractor_cycle_seconds: 900,
                 program_install_unix: now_u,
@@ -3532,14 +3535,13 @@ async fn test_e6_pi_extractor_expiry_and_launch_canister() {
         "UserUpdateNetwork",
         &[
             PyRep::Integer(planet_single),
-            PyRep::List(vec![PyRep::Tuple(vec![
-                PyRep::Integer(10),
-                PyRep::Integer(ecu_pin_id),
-                PyRep::Integer(2268),
-                PyRep::Real(0.03),
-                PyRep::Integer(4),
-                PyRep::Integer(900),
-                PyRep::Integer((install_now + 99_999_999) as i64),
+            PyRep::List(vec![PyRep::keyval([
+                ("commandID", PyRep::Integer(10)),
+                ("pinID", PyRep::Integer(ecu_pin_id)),
+                ("resourceTypeID", PyRep::Integer(2268)),
+                ("headRadius", PyRep::Real(0.03)),
+                ("cycleTimeSeconds", PyRep::Integer(900)),
+                ("expiryTime", PyRep::Integer((install_now + 99_999_999) as i64)),
             ])]),
         ],
     )

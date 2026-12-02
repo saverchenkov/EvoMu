@@ -185,7 +185,10 @@ fn test_pi_orbitals_gm_rpcs_and_access_checks() {
 
     let before_density = ctx
         .db
-        .with_snapshot(|snap| compute_planet_resource_density(&ctx, snap, planet_id, 2268, 0.25, 0.5));
+        .with_snapshot(|snap| {
+            compute_planet_resource_density(&ctx, snap, planet_id, 2268, 0.25, 0.5)
+                .expect("known planet/resource")
+        });
     assert_eq!(
         handle_pi_orbitals_gm(
             &ctx,
@@ -209,7 +212,10 @@ fn test_pi_orbitals_gm_rpcs_and_access_checks() {
     );
     let after_density = ctx
         .db
-        .with_snapshot(|snap| compute_planet_resource_density(&ctx, snap, planet_id, 2268, 0.25, 0.5));
+        .with_snapshot(|snap| {
+            compute_planet_resource_density(&ctx, snap, planet_id, 2268, 0.25, 0.5)
+                .expect("known planet/resource")
+        });
     assert!(
         after_density > before_density,
         "GMCreateNuggetLayer must boost density: before={before_density}, after={after_density}"
@@ -217,7 +223,22 @@ fn test_pi_orbitals_gm_rpcs_and_access_checks() {
     assert_eq!(
         handle_pi_orbitals_gm(&ctx, &mut gm, "planetMgr", "GMCreateNuggetLayer", &[], &HashMap::new(), None)
             .unwrap()
-            .unwrap(),
+            .unwrap_err()
+            .code,
+        "InvalidArgument"
+    );
+    assert_eq!(
+        handle_pi_orbitals_gm(
+            &ctx,
+            &mut gm,
+            "planetMgr",
+            "GMCreateNuggetLayer",
+            &[PyRep::Integer(planet_id)],
+            &HashMap::new(),
+            None,
+        )
+        .unwrap()
+        .unwrap(),
         PyRep::None
     );
     let comp = handle_pi_orbitals_gm(
@@ -638,8 +659,8 @@ fn resolve_gm_planet_picks_min_system_deterministically_and_fails_closed_without
     .expect_err("empty solar systems must fail closed");
     assert_eq!(empty_err.code, "InvalidArgument");
 
-    // 2. Multiple SDE solar systems (inserted in descending and ascending orders) always resolve
-    //    to minimum solar_system_id and its minimum planet_id; absent P0 resources fail closed.
+    // 2. Omitting planetID and bound moniker fails cleanly even when SDE solar systems and
+    //    player colonies exist, while explicit planetID or bound moniker resolves strictly.
     for insert_descending in [true, false] {
         let mut sde = SdeRegistry::with_canonical_seed();
         sde.solar_systems.clear();
@@ -660,22 +681,49 @@ fn resolve_gm_planet_picks_min_system_deterministically_and_fails_closed_without
             sde.solar_systems.insert(low_sys.solar_system_id, low_sys);
             sde.solar_systems.insert(high_sys.solar_system_id, high_sys);
         }
+        Arc::make_mut(&mut sde.celestials_by_system).insert(
+            30_000_100,
+            vec![eve_sde::CelestialInfo {
+                celestial_id: 40_050_001,
+                solar_system_id: 30_000_100,
+                type_id: 11,
+                group_id: 7,
+                name: "Test Planet".into(),
+                radius: 5_000_000.0,
+                position: eve_destiny::DVec3::ZERO,
+                orbit_id: None,
+                orbit_index: None,
+                celestial_index: Some(1),
+            }],
+        );
+        Arc::make_mut(&mut sde.celestial_system_by_id).insert(40_050_001, 30_000_100);
 
         let ctx = ServerContext::with_sde_and_repository(
             Arc::new(sde),
             Arc::new(WorldRepository::with_demo_seed()),
         );
         ctx.db.with_mut_snapshot(|snap| {
-            if let Some(ch) = snap.characters.get_mut(&char_id) {
-                ch.solar_system_id = 0;
-            }
-            snap.planetary_colonies.clear();
+            snap.planetary_colonies.insert(
+                (char_id, 40_050_001),
+                PlanetaryColonyRecord {
+                    planet_id: 40_050_001,
+                    owner_id: char_id,
+                    solar_system_id: 30_000_100,
+                    command_center_level: 1,
+                    pins_count: 1,
+                    extracted_commodities: HashMap::new(),
+                    last_extracted_unix: 0,
+                },
+            );
         });
 
-        let resolved = ctx
-            .db
-            .with_snapshot(|snap| resolve_gm_planet_and_resource_fault(&ctx, snap, &gm, char_id, None, Some(2268)))
-            .expect("deterministic min system + explicit resource");
+        let omitted_err = resolve_gm_planet_and_resource_fault(&ctx, None, Some(2268))
+            .expect_err("GM commands must not fall back to colony/system/universe planets")
+            .into_bridge_rpc_error();
+        assert_eq!(omitted_err.code, "InvalidArgument");
+
+        let resolved = resolve_gm_planet_and_resource_fault(&ctx, Some(40_050_001), Some(2268))
+            .expect("explicit planetID + explicit resource");
         assert_eq!(resolved, (40_050_001, 30_000_100, 2268));
 
         let no_p0_err = handle_pi_orbitals_gm(

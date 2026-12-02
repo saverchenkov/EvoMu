@@ -50,6 +50,7 @@ fn test_depletion_persistence_density_distribution_and_simulation() {
         assert_eq!(def.planet_id, planet_id);
         assert!(def.resource_depletion.is_empty());
         compute_planet_resource_density(&ctx, snap, planet_id, 2268, 0.2, 0.4)
+            .expect("valid planet/resource")
     });
     assert!(initial_density >= 0.15 && initial_density <= 0.95);
 
@@ -93,7 +94,8 @@ fn test_depletion_persistence_density_distribution_and_simulation() {
         let loaded = load_planet_depletion(snap, planet_id);
         assert_eq!(loaded.local_depletion.len(), 2);
         let depleted_density =
-            compute_planet_resource_density(&ctx, snap, planet_id, 2268, 0.2, 0.4);
+            compute_planet_resource_density(&ctx, snap, planet_id, 2268, 0.2, 0.4)
+                .expect("valid planet/resource");
         assert!(depleted_density < initial_density);
         assert!(depleted_density >= 0.02);
 
@@ -199,6 +201,7 @@ fn test_pi_resource_edge_branches_caps_fallbacks_and_truncation() {
 
     let capped_density = ctx.db.with_snapshot(|snap| {
         compute_planet_resource_density(&ctx, snap, planet_id, 2268, 0.2, 0.4)
+            .expect("valid planet/resource")
     });
     // colony_depl(0.40) + gm_depl(0.35) + local_depl(0.50) -> clamped to 0.85 total_depletion -> 0.15 * base
     assert!(capped_density >= 0.02 && capped_density <= 0.95 * 0.15 + 1e-6);
@@ -251,11 +254,27 @@ fn test_pi_resource_edge_branches_caps_fallbacks_and_truncation() {
     assert!((empty_rate - 0.015).abs() < 1e-9);
     assert_eq!(min_curve.len(), 1);
 
+    // Extractor pin with resource_type_id: None does not synthesize depletion for type 2268.
+    let no_res_net = PiColonyNetworkState {
+        pins: vec![empty_head_pin.clone()],
+        ..Default::default()
+    };
+    ctx.db.with_mut_snapshot(|snap| {
+        simulate_planet_depletion(snap, custom_planet_id, 90_000_001, &no_res_net, 10);
+        let st = load_planet_depletion(snap, custom_planet_id);
+        assert!(
+            !st.resource_depletion.contains_key(&2268),
+            "unconfigured extractor pin must not deplete default resource 2268"
+        );
+    });
+
     // Type 3060 with empty extractor_heads + >64 local depletion spots truncation + resource_depletion 0.90 cap
+    let mut active_empty_head_pin = empty_head_pin.clone();
+    active_empty_head_pin.extractor_resource_type_id = Some(2268);
     let many_heads: Vec<(i64, f64, f64)> = (0..70).map(|i| (i + 1, 0.01 * (i as f64), 0.1)).collect();
     let big_net = PiColonyNetworkState {
         pins: vec![
-            empty_head_pin.clone(),
+            active_empty_head_pin,
             PiPinState {
                 pin_id: 2002,
                 type_id: 2848,
@@ -304,20 +323,29 @@ fn test_pi_resource_edge_branches_caps_fallbacks_and_truncation() {
         PLANET_RESOURCE_PROXIMITY_LIMITS,
         [(2, 6), (4, 10), (6, 15), (10, 20), (15, 30)]
     );
-    let (sh_before, sh_after_depl) = ctx.db.with_snapshot(|snap| {
-        let b = compute_planet_resource_sh_coefficients(&ctx, snap, planet_id, 2268, 6);
-        let q = compute_planet_resource_quality(&ctx, snap, planet_id, 2268);
+    let (sh_before, sh_other) = ctx.db.with_snapshot(|snap| {
+        let b = compute_planet_resource_sh_coefficients(&ctx, snap, planet_id, 2268, 6)
+            .expect("known planet SH coefficients");
+        let q = compute_planet_resource_quality(&ctx, snap, planet_id, 2268)
+            .expect("known planet quality");
         assert_eq!(b.len(), 36);
         assert!(b.iter().all(|v| v.is_finite()));
         assert!(b[0] > 0.0 && (q - f64::from(b[0])).abs() < 1e-6);
         assert!(b[1..9].iter().any(|c| c.abs() > 1e-5));
-        (b, compute_planet_complete_resource_sh_bytes(&ctx, snap, custom_planet_id, 2268))
+        assert_eq!(
+            compute_planet_complete_resource_sh_bytes(&ctx, snap, custom_planet_id, 2268)
+                .unwrap_err(),
+            PlanetResourceWeightError::UnknownPlanet(custom_planet_id)
+        );
+        let alt_planet_bytes = compute_planet_complete_resource_sh_bytes(&ctx, snap, 40_009_080, 2268)
+            .expect("known Jita III SH bytes");
+        (b, alt_planet_bytes)
     });
-    assert_eq!(sh_after_depl.len(), 36);
+    assert_eq!(sh_other.len(), 36);
     assert_ne!(
-        sh_after_depl[0..4],
+        sh_other[0..4],
         sh_before[0].to_le_bytes(),
-        "depleted custom planet SH monopole must differ from fresh planet"
+        "distinct planet 40_009_080 SH monopole must differ from planet 40_009_082"
     );
 
     // Time-based depletion regeneration (`last_updated_unix` + colony extraction decay)
@@ -581,19 +609,29 @@ fn test_pve118_no_client_globaltypes_fallback_in_production_and_test_fixture_hel
             );
             assert!(!dist.is_empty());
             let runtime_weight =
-                resolve_planet_resource_distribution_weight(&real_sde, 40_009_082, 2305);
+                resolve_planet_resource_distribution_weight(&real_sde, 40_009_082, 2268)
+                    .expect("known planet and P0 resource weight");
             assert!(runtime_weight >= 0.05 && runtime_weight <= 1.0);
         }
     }
 
     assert!(load_globaltypes_resource_distributions(&no_cfsd_sde).is_none());
-    // Without runtime CFSD data, production returns uniform 0.75 across all resources (no client fallback table).
-    let w_2305 = resolve_planet_resource_distribution_weight(&no_cfsd_sde, 40_009_082, 2305);
-    let w_2268 = resolve_planet_resource_distribution_weight(&no_cfsd_sde, 40_009_082, 2268);
-    let w_unknown = resolve_planet_resource_distribution_weight(&no_cfsd_sde, 40_009_082, 999_999);
-    assert!((w_2305 - 0.75).abs() < 1e-9);
-    assert!((w_2268 - 0.75).abs() < 1e-9);
-    assert!((w_unknown - 0.75).abs() < 1e-9);
+    // Without runtime CFSD data, production fails closed rather than returning fabricated 0.78 / 0.75 weights.
+    assert_eq!(
+        resolve_planet_resource_distribution_weight(&no_cfsd_sde, 40_009_082, 2268),
+        Err(PlanetResourceWeightError::MissingGlobaltypes)
+    );
+    assert_eq!(
+        resolve_planet_resource_distribution_weight(&no_cfsd_sde, 40_009_082, 999_999),
+        Err(PlanetResourceWeightError::UnknownResource {
+            planet_id: 40_009_082,
+            resource_tid: 999_999,
+        })
+    );
+    assert_eq!(
+        resolve_planet_resource_distribution_weight(&no_cfsd_sde, 40_999_888, 2268),
+        Err(PlanetResourceWeightError::UnknownPlanet(40_999_888))
+    );
 }
 
 #[test]
@@ -676,6 +714,7 @@ fn test_pve120_unified_colony_pressure_drives_yield_preview_and_overlay_with_rec
         let qty_preview = parts[0].as_i64().unwrap();
         let dens = ctx.db.with_snapshot(|snap| {
             compute_planet_resource_density(&ctx, snap, planet_id, res_tid, 0.20, 0.40)
+                .expect("known planet/resource density")
         });
         let yield_scale = ctx.db.with_snapshot(|snap| {
             planet_resource_yield_scale(&ctx.sde, snap, planet_id, res_tid, ctx.now_unix())
@@ -1519,5 +1558,92 @@ fn test_bf02_active_resource_b_does_not_suppress_resource_a_idle_recovery() {
     assert!(
         (scale_24h - 0.925).abs() < 1e-6,
         "read-only yield_scale for p0_a after 24h must be 0.925 despite continuous p0_b activity, got {scale_24h}"
+    );
+}
+
+#[test]
+fn test_pi_per_sde_cache_isolation_precomputed_base_sh_and_spherical_distance() {
+    // 1. Per-SdeRegistry cache isolation: two independent SdeRegistry instances do not share a process-global cache.
+    let sde_a = SdeRegistry::with_canonical_seed();
+    let mut sde_b = SdeRegistry::with_canonical_seed();
+    let dist_a1 = load_globaltypes_resource_distributions(&sde_a)
+        .expect("sde_a globaltypes distributions");
+    let dist_a2 = load_globaltypes_resource_distributions(&sde_a)
+        .expect("sde_a cached hit");
+    assert!(std::sync::Arc::ptr_eq(&dist_a1, &dist_a2));
+
+    let dist_b = load_globaltypes_resource_distributions(&sde_b)
+        .expect("sde_b independent globaltypes distributions");
+    assert!(!std::sync::Arc::ptr_eq(&dist_a1, &dist_b));
+
+    sde_b.resources.clear();
+    assert!(load_globaltypes_resource_distributions(&sde_b).is_none());
+    // sde_a retains its own cached map untouched.
+    assert!(load_globaltypes_resource_distributions(&sde_a).is_some());
+
+    // 2. Precomputing base SH bands outside snapshot matches end-to-end helpers and fails closed on unknown planet/resource.
+    let ctx = make_ctx();
+    let base_coeffs = prepare_planet_sh_bands_base(&ctx.sde, 40_009_080, 2268, 3)
+        .expect("Jita III Aqueous Liquids base SH");
+    let err_planet = prepare_planet_sh_bands_base(&ctx.sde, 40_999_888, 2268, 3).unwrap_err();
+    assert_eq!(err_planet, PlanetResourceWeightError::UnknownPlanet(40_999_888));
+    let err_res = prepare_planet_sh_bands_base(&ctx.sde, 40_009_080, 999_999, 3).unwrap_err();
+    assert_eq!(
+        err_res,
+        PlanetResourceWeightError::UnknownResource {
+            planet_id: 40_009_080,
+            resource_tid: 999_999,
+        }
+    );
+
+    let (sh_with_base, sh_direct, q_with_base, q_direct, d_with_base, d_direct) =
+        ctx.db.with_snapshot(|snap| {
+            let now = ctx.now_unix();
+            (
+                compute_planet_resource_sh_coefficients_with_base(
+                    &ctx.sde,
+                    snap,
+                    40_009_080,
+                    2268,
+                    base_coeffs.clone(),
+                    now,
+                ),
+                compute_planet_resource_sh_coefficients(&ctx, snap, 40_009_080, 2268, 3).unwrap(),
+                compute_planet_resource_quality_with_base(
+                    &ctx.sde,
+                    snap,
+                    40_009_080,
+                    2268,
+                    base_coeffs.clone(),
+                    now,
+                ),
+                compute_planet_resource_quality(&ctx, snap, 40_009_080, 2268).unwrap(),
+                compute_planet_resource_density_with_base(
+                    &ctx.sde,
+                    snap,
+                    40_009_080,
+                    2268,
+                    0.2,
+                    0.4,
+                    &base_coeffs,
+                    now,
+                ),
+                compute_planet_resource_density(&ctx, snap, 40_009_080, 2268, 0.2, 0.4).unwrap(),
+            )
+        });
+    assert_eq!(sh_with_base, sh_direct);
+    assert!((q_with_base - q_direct).abs() < 1e-12);
+    assert!((d_with_base - d_direct).abs() < 1e-12);
+
+    // 3. Great-circle central angle handles antimeridian ±pi wrap and polar convergence properly.
+    let wrap_dist = spherical_central_angle_rad(0.0, 3.10, 0.0, -3.10);
+    assert!(
+        (wrap_dist - (2.0 * std::f64::consts::PI - 6.20)).abs() < 1e-9,
+        "antimeridian wrap distance should be ~0.0832 rad, got {wrap_dist}"
+    );
+    let pole_dist = spherical_central_angle_rad(1.56, -3.0, 1.56, 3.0);
+    assert!(
+        pole_dist < 0.03,
+        "points near north pole should have small geodesic distance despite wide longitude gap, got {pole_dist}"
     );
 }

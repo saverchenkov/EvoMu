@@ -14,6 +14,7 @@ use std::collections::HashMap;
 const JITA_SOLAR_SYSTEM_ID: u32 = 30_000_142;
 const JITA_PLANET_ID: i64 = 40_009_082;
 
+const REMOTE_SENSING_SKILL: TypeId = 13279;
 const COMMAND_CENTER_UPGRADES_SKILL: TypeId = 2505;
 const INTERPLANETARY_CONSOLIDATION_SKILL: TypeId = 2495;
 
@@ -53,6 +54,7 @@ fn grant_pi_skills(snap: &mut eve_db::WorldStateSnapshot, char_id: i64) {
         ch.solar_system_id = JITA_SOLAR_SYSTEM_ID;
     }
     let sk = snap.skills.entry(char_id).or_default();
+    sk.insert(REMOTE_SENSING_SKILL, TrainedSkillRecord { type_id: REMOTE_SENSING_SKILL, level: 4, skill_points: 256_000.0 });
     sk.insert(COMMAND_CENTER_UPGRADES_SKILL, TrainedSkillRecord { type_id: COMMAND_CENTER_UPGRADES_SKILL, level: 5, skill_points: 256_000.0 });
     sk.insert(INTERPLANETARY_CONSOLIDATION_SKILL, TrainedSkillRecord { type_id: INTERPLANETARY_CONSOLIDATION_SKILL, level: 4, skill_points: 256_000.0 });
 }
