@@ -529,7 +529,14 @@ fn check_delete_preconditions(
             format!("Character {char_id} not found"),
         ));
     };
-    Ok((ch_rec.solar_system_id, ch_rec.active_ship_id))
+    // When a character is controlling an Upwell structure (`active_ship_id == structure_id`),
+    // never treat the structure ID as the pilot's removable ship ball.
+    let ship_id = if snap.structures.contains_key(&ch_rec.active_ship_id) {
+        0
+    } else {
+        ch_rec.active_ship_id
+    };
+    Ok((ch_rec.solar_system_id, ship_id))
 }
 
 /// Returns `true` if `item_id` or an ancestor container up to 8 hops is in `direct_escrow`.
@@ -701,11 +708,12 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
         }
     }
 
-    // All durable biomass state transitions execute in ONE atomic transaction (`ECO-73`): timer/
-    // lifecycle clearing, market order & contract cancellations/refunds (`ECO-74`), job/colony
-    // teardown, corp asset inheritance/destruction, and Doomheim reassignment commit or roll back
-    // together. Non-DB ballpark/session/chat side effects run only after commit.
-    let (ch_sys_id, ch_ship_id, cancelled_order_ids) = ctx.db.try_with_mut_snapshot(|snap| {
+    // Durable character, order, contract, open-trade, structure-control, asset, and Doomheim
+    // state transitions execute in ONE atomic transaction (`ECO-73`, `ECO-74`). Post-commit
+    // cleanup handles space-ball removal, order/trade notifications, and `on_character_logout`
+    // fleet/chat/login-stat teardown.
+    let (ch_sys_id, ch_ship_id, cancelled_order_ids, cancelled_trades, released_structure_ids) =
+        ctx.db.try_with_mut_snapshot(|snap| {
         let (ch_sys_id, ch_ship_id) =
             check_delete_preconditions(ctx, session, snap, char_id, now, has_combat_timer, is_forced)?;
         let Some(ch_snap) = snap.characters.get(&char_id).cloned() else {
@@ -861,6 +869,13 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
             snap.items.remove(&iid);
         }
 
+        // Cancel active `-73` station trades inside the transaction before computing
+        // `direct_escrow_locked_item_ids`, so offered items are inherited or destroyed cleanly
+        // rather than skipped and left orphaned on a deleted Doomheim character.
+        let cancelled_trades =
+            crate::services::wallet_services_ext::cancel_open_trades_for_character_in_snap(
+                snap, char_id,
+            );
         let direct_escrow = snap.direct_escrow_locked_item_ids(None);
         let mut locked_contract_items: std::collections::HashSet<i64> = snap
             .items
@@ -871,6 +886,19 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
 
         let mut struct_ext =
             crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
+        // Release active Upwell structure control inside the transaction before asset teardown so
+        // post-commit `on_character_logout` does not mint a phantom capsule or spawn a live space
+        // ball owned by the deleted Doomheim character.
+        let released_structure_ids: Vec<i64> = struct_ext
+            .active_pilot_by_structure
+            .iter()
+            .filter_map(|(&sid, &pid)| (pid == char_id).then_some(sid))
+            .collect();
+        let struct_ext_dirty = !released_structure_ids.is_empty();
+        for sid in &released_structure_ids {
+            struct_ext.active_pilot_by_structure.remove(sid);
+            struct_ext.previous_ship_by_structure.remove(sid);
+        }
         let char_wrap_ids: std::collections::HashSet<i64> = struct_ext
             .asset_safety_wraps
             .values()
@@ -954,7 +982,7 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
                 }
                 snap.strip_ship_cosmetics(&transferred_ids);
             }
-            if !char_wrap_ids.is_empty() {
+            if !char_wrap_ids.is_empty() || struct_ext_dirty {
                 crate::services::station_structure::structure_upwell_ops::save_ext_state(
                     snap,
                     &struct_ext,
@@ -1026,7 +1054,7 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
             }
         } else {
             // NPC corporation member: all assets, asset-safety wraps, and wallet ISK are destroyed.
-            if !char_wrap_ids.is_empty() {
+            if !char_wrap_ids.is_empty() || struct_ext_dirty {
                 for wid in &char_wrap_ids {
                     struct_ext.asset_safety_wraps.remove(wid);
                 }
@@ -1052,9 +1080,20 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
             ch.alliance_id = None;
             ch.war_faction_id = None;
             ch.balance = eve_db::IskCents(0);
+            if snap.structures.contains_key(&ch.active_ship_id)
+                || released_structure_ids.contains(&ch.active_ship_id)
+            {
+                ch.active_ship_id = 0;
+            }
             ch.version += 1;
         }
-        Ok((ch_sys_id, ch_ship_id, order_ids))
+        Ok((
+            ch_sys_id,
+            ch_ship_id,
+            order_ids,
+            cancelled_trades,
+            released_structure_ids,
+        ))
     })?;
 
     if ch_ship_id > 0 && ctx.systems.active_systems_count() > 0 {
@@ -1082,14 +1121,21 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
     }
 
     // Remove character from all fleets and chat channels (`feat:lifecycle.character-biomass-cleanup`),
-    // then clear the active session handle after the commit succeeds.
+    // emit post-commit order/trade cancellations, then clear active session fields.
     for oid in cancelled_order_ids {
         crate::services::market_trading::notify_own_order_changed(ctx, char_id, char_id, oid, "Expiry");
     }
+    crate::services::wallet_services_ext::notify_cancelled_trades(ctx, &cancelled_trades);
     crate::services::fleet_social::fleet_social_notify::on_character_logout(ctx, char_id);
     if session.character_id == Some(char_id) {
         session.character_id = None;
         session.fleet_id = None;
+        if session
+            .ship_id
+            .is_some_and(|sid| released_structure_ids.contains(&sid))
+        {
+            session.ship_id = None;
+        }
     }
     Ok(PyRep::keyval([
         ("deleted", PyRep::Bool(true)),
