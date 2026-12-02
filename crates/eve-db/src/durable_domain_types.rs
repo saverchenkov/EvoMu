@@ -1062,8 +1062,6 @@ pub struct PersistedCombatCrimewatchState {
     pub authorized_shipping_storage: HashSet<(i64, i64)>,
     #[serde(default)]
     pub recently_destroyed_item_ids: VecDeque<i64>,
-    #[serde(default)]
-    pub extended_runtime_json: String,
 }
 
 impl PersistedCombatCrimewatchState {
