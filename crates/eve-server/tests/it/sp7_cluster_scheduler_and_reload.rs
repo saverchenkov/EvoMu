@@ -202,8 +202,20 @@ async fn test_sp7_unobserved_system_simulation_and_background_cluster_tick() {
     let target_cs = sys_handle.get_combat_state(ship_id).await.unwrap().expect("disconnected ship combat state");
     assert!(target_cs.shield_hp < 50_000.0, "Disconnected ship being shot by NPCs in unobserved system must lose HP (shield_hp = {})", target_cs.shield_hp);
     ctx.db.with_snapshot(|snap| {
-        assert!(snap.cosmic_anomalies[&sys_id].is_empty());
-        assert!(snap.cosmic_signatures[&sys_id].is_empty());
+        assert!(
+            !snap
+                .cosmic_anomalies
+                .get(&sys_id)
+                .is_some_and(|list| list.iter().any(|a| a.anomaly_id == "SP7-ANOM-1")),
+            "expired SP7-ANOM-1 must be swept during background cluster tick"
+        );
+        assert!(
+            !snap
+                .cosmic_signatures
+                .get(&sys_id)
+                .is_some_and(|list| list.iter().any(|s| s.signature_id == "SP7-SIG-1")),
+            "expired SP7-SIG-1 must be swept during background cluster tick"
+        );
         assert_eq!(snap.skills[&90_000_001][&3_300].level, 1);
         assert!(!snap.skill_queues.contains_key(&90_000_001));
         assert!(snap.kill_rights.values().any(|kr| kr.owner_id == 90_000_001 && kr.target_id == 90_000_002));

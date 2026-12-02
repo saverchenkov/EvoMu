@@ -586,6 +586,8 @@ async fn test_milestones_and_community_tracks() {
     // Non-admin pilot undocks in 30_000_142 and destroys live PvE anomaly waves via dogmaIM.Activate -> advances track (1, 0) -> (1, 1)
     assert_eq!(sess.role & eve_machonet::service_roles::ROLE_ADMIN, 0, "player session must not hold ROLE_ADMIN");
     rpc(&ctx, &mut sess, "stationSvc", "Undock", &[]).await.expect("Undock non-admin pilot");
+    // `scanSvc.GetCombatAnomalyInstances` is strictly read-pure (`#1542`); seed Jita exploration sites before querying.
+    eve_server::services::pve_exploration_seeding::ensure_system_pve_sites_seeded(&ctx, 30_000_142).await;
     let ship_id = sess.ship_id.expect("active ship after undock");
     let sb_id = 910_003_001_i64;
     ctx.db.with_mut_snapshot(|s| {
