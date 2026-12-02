@@ -819,8 +819,12 @@ async fn notify_batch7_cosmetics_petitions_mail_pi_and_escalations() {
         &[PyRep::Integer(jita_planet_id), PyRep::Bool(true)]
     );
 
-    // 12. OnEscalatingPathMessage (1-arg instanceID) via combat anomaly escalation
-    let _ = rpc(&ctx, &mut sess_a, "scanSvc", "GetCombatAnomalyInstances", &[PyRep::Integer(SYS_JITA as i64)])
+    // 12. OnEscalatingPathMessage (1-arg instanceID) via combat anomaly escalation.
+    // Isolate from Step 1-2's multi-day timed SKIN expiry jump so Jita's 24h anomalies are fresh.
+    let ctx_esc = new_ctx();
+    let ship_esc = 730_000_101_i64;
+    let mut sess_esc_a = login_in_space(&ctx_esc, 7_310, "demo", "demo-secret", PILOT_A, ship_esc, 587, SYS_JITA, DVec3::ZERO).await;
+    let _ = rpc(&ctx_esc, &mut sess_esc_a, "scanSvc", "GetCombatAnomalyInstances", &[PyRep::Integer(SYS_JITA as i64)])
         .await
         .expect("GetCombatAnomalyInstances");
     let site_id = "PVE-ANOM-30000142-1";
@@ -839,32 +843,32 @@ async fn notify_batch7_cosmetics_petitions_mail_pi_and_escalations() {
                 .await;
         }
     }
-    clear_wave(&ctx, site_id).await;
-    let gate_pos = with_pve_exploration_reg(&ctx, |reg| {
+    clear_wave(&ctx_esc, site_id).await;
+    let gate_pos = with_pve_exploration_reg(&ctx_esc, |reg| {
         reg.sites_by_system
             .get(&SYS_JITA)
             .and_then(|l| l.iter().find(|s| s.site_id == site_id))
             .map(|s| DVec3::from_array(s.position))
             .unwrap()
     });
-    assert!(ctx.systems.get_or_spawn(SYS_JITA).set_ball_position(ship_a, gate_pos).await);
-    rpc(&ctx, &mut sess_a, "scanSvc", "EnterCombatAnomaly", &[PyRep::String(site_id.into()), PyRep::Bool(true)])
+    assert!(ctx_esc.systems.get_or_spawn(SYS_JITA).set_ball_position(ship_esc, gate_pos).await);
+    rpc(&ctx_esc, &mut sess_esc_a, "scanSvc", "EnterCombatAnomaly", &[PyRep::String(site_id.into()), PyRep::Bool(true)])
         .await
         .expect("EnterCombatAnomaly wave 2");
-    clear_wave(&ctx, site_id).await;
+    clear_wave(&ctx_esc, site_id).await;
     // Seed 3 gives SplitMix64 first draw 0.1135 < 0.20 (natural 20% escalation roll)
-    ctx.set_mechanic_rng_seed(Some(3));
-    let _ = drain_all(&ctx, &mut sess_a, PILOT_A);
-    assert!(ctx.systems.get_or_spawn(SYS_JITA).set_ball_position(ship_a, gate_pos).await);
-    rpc(&ctx, &mut sess_a, "scanSvc", "EnterCombatAnomaly", &[PyRep::String(site_id.into()), PyRep::Bool(true)])
+    ctx_esc.set_mechanic_rng_seed(Some(3));
+    let _ = drain_all(&ctx_esc, &mut sess_esc_a, PILOT_A);
+    assert!(ctx_esc.systems.get_or_spawn(SYS_JITA).set_ball_position(ship_esc, gate_pos).await);
+    rpc(&ctx_esc, &mut sess_esc_a, "scanSvc", "EnterCombatAnomaly", &[PyRep::String(site_id.into()), PyRep::Bool(true)])
         .await
         .expect("Complete anomaly with escalation");
-    let pending_esc: Vec<_> = ctx
+    let pending_esc: Vec<_> = ctx_esc
         .drain_notifications_for_char(PILOT_A)
         .into_iter()
         .filter(|n| n.event == "OnEscalatingPathMessage")
         .collect();
-    let sess_esc: Vec<_> = sess_a
+    let sess_esc: Vec<_> = sess_esc_a
         .drain_notifications()
         .into_iter()
         .filter(|(e, _)| e == "OnEscalatingPathMessage")
