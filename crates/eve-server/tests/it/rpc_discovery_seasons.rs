@@ -274,6 +274,7 @@ async fn test_season_manager_rpc_suite() {
     ]);
 
     let ctx = ServerContext::new();
+    common::pin_clock(&ctx);
     let mut p1 = select(&ctx, 61_003, "demo", "demo-secret", P1).await;
 
     // Negative tests: non-client RPCs are not exposed
@@ -501,6 +502,7 @@ async fn test_season_manager_rpc_suite() {
     let _ = std::fs::remove_file(&tmp_db);
     ctx.db.save_to_sqlite(&tmp_db).expect("save_to_sqlite");
     let ctx_reloaded = ServerContext::from_sqlite(&tmp_db).expect("from_sqlite");
+    common::pin_clock(&ctx_reloaded);
     let _ = std::fs::remove_file(&tmp_db);
 
     let mut p1_reloaded = select(&ctx_reloaded, 61_091, "demo", "demo-secret", P1).await;

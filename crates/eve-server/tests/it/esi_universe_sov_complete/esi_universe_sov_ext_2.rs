@@ -419,6 +419,7 @@ async fn test_esi_incursions_wars_and_single_killmail_reflect_live_state() {
                 solar_system_id: 30_000_142,
                 ship_type_id: 587,
                 total_value_isk: 2_500_000.0,
+                killed_unix: km_time_unix,
                 ..Default::default()
             },
         );
@@ -634,6 +635,7 @@ async fn test_esi_incursions_wars_and_single_killmail_reflect_live_state() {
                 solar_system_id: 30_000_142,
                 ship_type_id: 587,
                 total_value_isk: 1_750_000.0,
+                killed_unix: war_started_unix + 1_800,
                 ..Default::default()
             },
         );
