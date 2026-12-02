@@ -4987,4 +4987,197 @@ async fn epic_arc_dual_legacy_and_canonical_coalescing_across_completion_restart
         Some("LegacyBranchChoice")
     );
     assert_eq!(status_missions[0].1.dict_get("chapter"), Some(&PyRep::Integer(2)));
+
+    // E. Active legacy row + expired completed canonical row drops the stale completed canonical
+    //    row so offer filtering & status reflect the active legacy progress, and post-cooldown
+    //    branching clears prior expired completion metadata before saving 1 canonical row.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 1,
+                    completed_missions: vec![14_603],
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: arc_id,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_603, 14_616],
+                    chosen_branch: Some("OldBranch".into()),
+                    completed_at_unix: Some(now - 8_000_000),
+                    cooldown_until_unix: Some(now - 100),
+                },
+            ],
+        );
+    });
+    let active_legacy_offer = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(1), PyRep::Integer(arc_ag.agent_id)],
+        &kw,
+    )
+    .await
+    .expect("active legacy row keeps 14_603 excluded and offers 14_616 despite expired canonical row");
+    assert_eq!(
+        agent_action_info(&active_legacy_offer).dict_get("missionID"),
+        Some(&PyRep::Integer(14_616))
+    );
+    let active_legacy_status = handle_extended(
+        &ctx,
+        &mut sess,
+        "agentMgr",
+        "GetMyEpicArcStatus",
+        &[],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let PyRep::Dict(al_arcs) = active_legacy_status else {
+        panic!("expected Dict from GetMyEpicArcStatus");
+    };
+    let (_, PyRep::Dict(al_missions)) = al_arcs
+        .iter()
+        .find(|(k, _)| k.as_i64() == Some(i64::from(arc_id)))
+        .expect("arc_id present in GetMyEpicArcStatus")
+    else {
+        panic!("expected mission Dict");
+    };
+    assert!(al_missions.iter().any(|(k, v)| {
+        k.as_i64() == Some(14_603) && v.dict_get("state").and_then(PyRep::as_str) == Some("Active")
+    }));
+
+    // Post-cooldown branching clears stale expired completion state across dual entries, and
+    // GetReplayTimestamp reads active cooldowns from coalesced Epic Arc entries.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_603],
+                    chosen_branch: None,
+                    completed_at_unix: Some(now - 8_000_000),
+                    cooldown_until_unix: Some(now - 100),
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: arc_id,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_616],
+                    chosen_branch: None,
+                    completed_at_unix: Some(now - 7_900_000),
+                    cooldown_until_unix: Some(now - 50),
+                },
+            ],
+        );
+    });
+    let _ = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[
+            PyRep::Integer(19),
+            PyRep::Integer(arc_ag.agent_id),
+            PyRep::String("RestartedBranch".into()),
+        ],
+        &kw,
+    )
+    .await
+    .expect("post-cooldown branching succeeds");
+    ctx.db.with_snapshot(|snap| {
+        let states = load_epic_arc_states(snap, char_id);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].epic_arc_id, arc_id);
+        assert_eq!(states[0].chapter, 2);
+        assert_eq!(states[0].chosen_branch.as_deref(), Some("RestartedBranch"));
+        assert!(states[0].completed_missions.is_empty());
+        assert_eq!(states[0].completed_at_unix, None);
+        assert_eq!(states[0].cooldown_until_unix, None);
+    });
+
+    // Coalesced GetReplayTimestamp returns active cooldown even across split agent IDs in same arc.
+    let other_caldari_arc_ag = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| {
+            a.agent_type_id == AGENT_TYPE_EPIC_ARC
+                && a.agent_id != arc_ag.agent_id
+                && resolve_epic_arc_id_for_agent(&ctx, a.agent_id).0 == arc_id
+        })
+        .min_by_key(|a| a.agent_id)
+        .map(|a| a.agent_id)
+        .unwrap_or(arc_ag.agent_id);
+    let cd_until = now + 5_000;
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_603],
+                    chosen_branch: None,
+                    completed_at_unix: Some(now - 10),
+                    cooldown_until_unix: Some(cd_until),
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: arc_id,
+                    agent_id: other_caldari_arc_ag,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_616],
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+            ],
+        );
+    });
+    let bound_first = crate::router::BoundObjectEntry {
+        bound_id: 901,
+        session_id: sess.session_id,
+        user_id: sess.user_id.unwrap_or(1),
+        character_id: char_id,
+        service: "agentMgr".into(),
+        object_id: arc_ag.agent_id,
+        oid_str: format!("N=1:{}", arc_ag.agent_id),
+        ref_id: 901,
+    };
+    let replay_ts = crate::services::agents_missions::agents_standings_arcs::handle_extended_with_bound(
+        &ctx,
+        &mut sess,
+        Some(&bound_first),
+        "agentMgr",
+        "GetReplayTimestamp",
+        &[PyRep::Integer(char_id)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let expected_ft = (cd_until as i64) * 10_000_000 + 116_444_736_000_000_000;
+    assert_eq!(replay_ts, PyRep::Integer(expected_ft));
 }

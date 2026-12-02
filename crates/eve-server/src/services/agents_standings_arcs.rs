@@ -454,16 +454,13 @@ fn merge_epic_arc_group(
     mut group: Vec<EpicArcStateEntry>,
     now_unix: u64,
 ) -> EpicArcStateEntry {
-    // When an in-progress canonical run coexists with a superseded legacy run whose cooldown has
-    // already elapsed, drop the stale legacy row so its old completions/timestamps cannot pollute
-    // the restarted arc.
-    let has_active_canonical = group
-        .iter()
-        .any(|e| e.epic_arc_id == canonical_arc_id && e.completed_at_unix.is_none());
-    if has_active_canonical {
+    // When an in-progress run coexists with a superseded completed run whose cooldown has already
+    // elapsed, drop the stale completed row(s) so old completions/timestamps cannot pollute the
+    // restarted arc regardless of whether the active or completed row holds the canonical ID.
+    let has_active_run = group.iter().any(|e| e.completed_at_unix.is_none());
+    if has_active_run {
         group.retain(|e| {
-            !(e.epic_arc_id != canonical_arc_id
-                && e.completed_at_unix.is_some()
+            !(e.completed_at_unix.is_some()
                 && e.cooldown_until_unix.is_none_or(|cd| cd <= now_unix))
         });
     }
@@ -2452,6 +2449,14 @@ pub fn handle_special_dialogue_action(
                 let mut arcs = load_coalesced_epic_arc_states(ctx, snap, char_id, now_unix);
                 if let Some(arc) = arcs.iter_mut().find(|a| a.epic_arc_id == arc_id) {
                     arc.epic_arc_id = arc_id;
+                    if arc.completed_at_unix.is_some()
+                        && arc.cooldown_until_unix.is_none_or(|cd| cd <= now_unix)
+                    {
+                        arc.completed_missions.clear();
+                        arc.completed_at_unix = None;
+                        arc.cooldown_until_unix = None;
+                        arc.chapter = 1;
+                    }
                     arc.chosen_branch = Some(branch_name.clone());
                     arc.chapter = arc.chapter.max(2);
                 } else {
@@ -3317,9 +3322,15 @@ pub(crate) fn handle_get_replay_timestamp(
                 return Some(ts);
             }
         }
-        load_epic_arc_states(snap, target_char_id)
+        load_coalesced_epic_arc_states(ctx, snap, target_char_id, now_unix)
             .into_iter()
-            .filter(|a| bound_agent_id.is_none_or(|aid| a.agent_id == aid))
+            .filter(|a| {
+                bound_agent_id.is_none_or(|aid| {
+                    a.agent_id == aid
+                        || (is_epic_agent(ctx, aid)
+                            && a.epic_arc_id == resolve_epic_arc_id_for_agent(ctx, aid).0)
+                })
+            })
             .filter_map(|a| a.cooldown_until_unix)
             .filter(|&until| until > now_unix)
             .max()
