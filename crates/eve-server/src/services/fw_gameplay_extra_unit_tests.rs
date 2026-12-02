@@ -104,11 +104,15 @@ fn militia_lp_corp_frontline_rules_and_pocket_pos_cover_all_branches() {
     assert_eq!(militia_lp_corp_id(&empty_factions_sde, 500_999), 500_999);
     assert_eq!(militia_lp_corp_id(&empty_factions_sde, -77), -77);
 
-    // Pocket pos slot arithmetic: 250_000.0 + (gate_id.unsigned_abs() % 11) * 4_000.0
-    assert_eq!(pocket_pos_for_complex(0), DVec3::new(250_000.0, 0.0, 0.0));
-    assert_eq!(pocket_pos_for_complex(11), DVec3::new(250_000.0, 0.0, 0.0));
-    assert_eq!(pocket_pos_for_complex(3), DVec3::new(262_000.0, 0.0, 0.0));
-    assert_eq!(pocket_pos_for_complex(-5), DVec3::new(270_000.0, 0.0, 0.0));
+    // Pocket pos 100x100x100 lattice arithmetic derived from eve_destiny AU & grid constants
+    let base = eve_destiny::AU_METERS;
+    let step = 3.0 * eve_destiny::MAX_GRID_EXTENT_METERS;
+    assert_eq!(pocket_pos_for_complex(0), DVec3::new(0.0, base, 0.0));
+    assert_eq!(pocket_pos_for_complex(1_000_000), DVec3::new(0.0, base, 0.0));
+    assert_eq!(pocket_pos_for_complex(3), DVec3::new(3.0 * step, base, 0.0));
+    assert_eq!(pocket_pos_for_complex(-5), DVec3::new(5.0 * step, base, 0.0));
+    assert_eq!(pocket_pos_for_complex(999_999), DVec3::new(99.0 * step, base + 99.0 * step, 99.0 * step));
+    assert!(pocket_pos_for_complex(999_999).length() < 14.3 * eve_destiny::AU_METERS);
 
     // Setup Rearguard -> Command -> Frontline topology: sys_a -- sys_b -- sys_c
     let sys_a = 30002505_u32;

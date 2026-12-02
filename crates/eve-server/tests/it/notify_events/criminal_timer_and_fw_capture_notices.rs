@@ -232,10 +232,11 @@ async fn test_parity_notify_criminal_timer_and_fw_capture_changed() {
         .with_snapshot(|s| {
             s.fw_system_occupations
                 .iter()
-                .find(|(&sys_id, occ)| {
+                .filter(|(&sys_id, occ)| {
                     get_system_frontline_rules(&ctx, sys_id).0 == 1
                         && occ.occupier_faction_id != 500_001
                 })
+                .min_by_key(|(&sys_id, _)| sys_id)
                 .map(|(&sys_id, occ)| (sys_id, occ.occupier_faction_id))
         })
         .expect("frontline FW system");
@@ -252,7 +253,8 @@ async fn test_parity_notify_criminal_timer_and_fw_capture_changed() {
                 .fw_runtime
                 .fw_complexes
                 .iter()
-                .find(|(_, (csys, _, _, _, done))| *csys == fw_sys && !*done)
+                .filter(|(_, (csys, _, _, _, done))| *csys == fw_sys && !*done)
+                .min_by_key(|(&gid, _)| gid)
                 .expect("spawned FW complex");
             let pos = s.item_positions.get(&gid).copied().unwrap_or([0.0, 0.0, 0.0]);
             (gid, DVec3::from_array(pos))

@@ -139,9 +139,33 @@ pub fn get_system_frontline_rules(
     }
 }
 
+/// Off-ecliptic base offset (`1.0 * AU_METERS`) for FW complex deadspace pockets,
+/// clearing solid star radii (`max ~2.3e9` m) and `(250_000.0, 0.0, 0.0)` Deathless
+/// Shipcasters while keeping every pocket well inside `14.3 * AU_METERS` D-scan range.
+pub const FW_COMPLEX_POCKET_BASE_OFFSET_METERS: f64 = eve_destiny::AU_METERS;
+
+/// Grid-isolated spacing per lattice step (`3.0 * MAX_GRID_EXTENT_METERS` = `60_000_000.0` m),
+/// exceeding `2.0 * BUBBLE_RADIUS_METERS`, `2.0 * BUBBLE_TRANSITION_THRESHOLD_METERS`, and
+/// `2.0 * MAX_GRID_EXTENT_METERS` so adjacent slots never share or abut expanded `GridBubble`s.
+pub const FW_COMPLEX_POCKET_SPACING_METERS: f64 = 3.0 * eve_destiny::MAX_GRID_EXTENT_METERS;
+
+/// Lattice side length (`100 x 100 x 100 = 1_000_000` distinct pockets within `~0.04 AU` per axis).
+pub const FW_COMPLEX_POCKET_AXIS_SLOTS: u64 = 100;
+
+/// Returns the deadspace pocket origin for an FW complex acceleration gate inside a
+/// compact `100 x 100 x 100` off-ecliptic lattice starting at `(0.0, AU_METERS, 0.0)`.
 pub fn pocket_pos_for_complex(gate_id: i64) -> DVec3 {
-    let slot = (gate_id.unsigned_abs() % 11) as f64;
-    DVec3::new(250_000.0 + slot * 4_000.0, 0.0, 0.0)
+    let total_slots =
+        FW_COMPLEX_POCKET_AXIS_SLOTS * FW_COMPLEX_POCKET_AXIS_SLOTS * FW_COMPLEX_POCKET_AXIS_SLOTS;
+    let slot = gate_id.unsigned_abs() % total_slots;
+    let ix = (slot % FW_COMPLEX_POCKET_AXIS_SLOTS) as f64;
+    let iy = ((slot / FW_COMPLEX_POCKET_AXIS_SLOTS) % FW_COMPLEX_POCKET_AXIS_SLOTS) as f64;
+    let iz = (slot / (FW_COMPLEX_POCKET_AXIS_SLOTS * FW_COMPLEX_POCKET_AXIS_SLOTS)) as f64;
+    DVec3::new(
+        ix * FW_COMPLEX_POCKET_SPACING_METERS,
+        FW_COMPLEX_POCKET_BASE_OFFSET_METERS + iy * FW_COMPLEX_POCKET_SPACING_METERS,
+        iz * FW_COMPLEX_POCKET_SPACING_METERS,
+    )
 }
 
 /// Ensures warzone complexes (allowed tiers per Frontline/Command/Rearguard status), Frontline Battlefield
