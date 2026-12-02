@@ -718,7 +718,6 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
         snap.combat_crimewatch_state
             .pending_bounty_ticks
             .insert((sys_id, cid), 999_999.0);
-        snap.combat_crimewatch_state.extended_runtime_json.clear();
         Err("forced_tx_abort".into())
     });
     assert!(res.is_err());
@@ -2020,8 +2019,6 @@ async fn system_actor_fighters_persist_per_system_and_migrate_legacy_one_way() {
         ctx.sync_runtime_to_db();
         let cp_systems: Vec<u32> = db.with_sqlite_conn(|c| Ok::<Vec<u32>, String>(load_all_checkpoints_for_kind::<serde_json::Value>(c, KIND_FIGHTERS)?.into_iter().map(|(sid, _, _)| sid).collect())).unwrap();
         assert!(!cp_systems.is_empty() && cp_systems.iter().all(|&sid| sid == sys_jita));
-        let ext_json = db.with_snapshot(|s| s.combat_crimewatch_state.extended_runtime_json.clone());
-        assert!(!ext_json.contains("fighter_unit_damage_accum") && !ext_json.contains("fighter_tube_rearm_until"));
     }
     {
         let db2 = Arc::new(WorldRepository::open_sqlite(&dir.path().join("actor_roundtrip.sqlite")).expect("reopen sqlite"));
@@ -2034,17 +2031,19 @@ async fn system_actor_fighters_persist_per_system_and_migrate_legacy_one_way() {
     {
         let (db, ctx) = f2_open_ctx(&sde, &dir, "legacy_fallback.sqlite", |s| {
             seed_fighter_system_snapshot(s, sys_jita, ship_id, &[(fid, ship_id, eve_db::InventoryFlag::FighterBay, true)]);
-            s.combat_crimewatch_state.extended_runtime_json = format!(r#"{{"fighter_unit_damage_accum":{{"{fid}":27.25}},"fighter_tube_rearm_until":[[[{ship_id},0],55555]]}}"#);
         });
-        f2_seed_cp(&db, CLUSTER_SYSTEM_ID, &[(format!("sq|{fid}"), serde_json::json!({ "Squadron": f2_sq(fid, fid, ship_id, 0, 8, false, false) })), (format!("tl|{ship_id}|0"), serde_json::json!({ "TubeLoad": [[ship_id, 0], fid] }))], 100);
+        f2_seed_cp(&db, CLUSTER_SYSTEM_ID, &[
+            (format!("sq|{fid}"), serde_json::json!({ "Squadron": f2_sq(fid, fid, ship_id, 0, 8, false, false) })),
+            (format!("tl|{ship_id}|0"), serde_json::json!({ "TubeLoad": [[ship_id, 0], fid] })),
+            (format!("da|{fid}"), serde_json::json!({ "UnitDamageAccum": [fid, 27.25] })),
+            (format!("tr|{ship_id}|0"), serde_json::json!({ "TubeRearmUntil": [[ship_id, 0], 55555] })),
+        ], 100);
         let sys_h = ctx.systems.get_or_spawn(sys_jita);
         let _ = sys_h.wait_for_post_unlock_barrier().await;
         let fg = &sys_h.view().fighters;
         assert_eq!((fg.active_fighters.get(&fid).map(|s| s.squadron_size), fg.tube_loads.get(&(ship_id, 0)).map(|&(id, _)| id), fg.unit_damage_accum.get(&fid), fg.tube_rearm_until.get(&(ship_id, 0))), (Some(8), Some(fid), Some(&27.25), Some(&55_555)));
         assert_eq!(f2_cluster_count(&db), 0);
         ctx.sync_runtime_to_db();
-        let new_ext = db.with_snapshot(|s| s.combat_crimewatch_state.extended_runtime_json.clone());
-        assert!(!new_ext.contains("fighter_unit_damage_accum") && !new_ext.contains("fighter_tube_rearm_until"));
     }
 }
 
@@ -2057,26 +2056,26 @@ fn seed_fighter_system_snapshot(s: &mut eve_db::WorldStateSnapshot, sys_id: u32,
 }
 
 #[tokio::test]
-async fn r2_f04_cluster_migration_ball_id_ne_item_id_and_ext_json_pruning() {
+async fn r2_f04_cluster_migration_ball_id_ne_item_id() {
     use eve_db::sqlite_store::system_checkpoint::CLUSTER_SYSTEM_ID;
     let (sde, dir, (sys_jita, ship_id, item_id, ball_id)) = (shared_sde(), TempTestDir::new("f04_cluster_mig"), (30_000_142_u32, 880_002_001_i64, 880_002_101_i64, 990_002_101_i64));
     {
         let (db, ctx) = f2_open_ctx(&sde, &dir, "legacy_f04.sqlite", |s| {
             seed_fighter_system_snapshot(s, sys_jita, ship_id, &[(item_id, sys_jita as i64, eve_db::InventoryFlag::None, true)]);
-            s.combat_crimewatch_state.extended_runtime_json = format!(r#"{{"fighter_unit_damage_accum":{{"{ball_id}":19.25}},"fighter_tube_rearm_until":[[[{ship_id},1],77777]]}}"#);
         });
         f2_seed_cp(&db, CLUSTER_SYSTEM_ID, &[
             (format!("cd|{ball_id}|0"), serde_json::json!({ "Cooldown": [[ball_id, 0], 5_555] })),
             (format!("ch|{ball_id}|2"), serde_json::json!({ "Charge": [[ball_id, 2], 4] })),
+            (format!("da|{ball_id}"), serde_json::json!({ "UnitDamageAccum": [ball_id, 19.25] })),
             (format!("sq|{ball_id}"), serde_json::json!({ "Squadron": f2_sq(ball_id, item_id, ship_id, 0, 7, false, true) })),
             (format!("tl|{ship_id}|0"), serde_json::json!({ "TubeLoad": [[ship_id, 0], item_id] })),
+            (format!("tr|{ship_id}|1"), serde_json::json!({ "TubeRearmUntil": [[ship_id, 1], 77_777] })),
         ], 100);
         let sys_h = ctx.systems.get_or_spawn(sys_jita);
         let _ = sys_h.wait_for_post_unlock_barrier().await;
         let fg = &sys_h.view().fighters;
         assert_eq!((fg.active_fighters.get(&ball_id).map(|s| s.item_id), fg.cooldown_state.get(&(ball_id, 0)), fg.charge_state.get(&(ball_id, 2)), fg.tube_loads.get(&(ship_id, 0)), fg.unit_damage_accum.get(&ball_id), fg.tube_rearm_until.get(&(ship_id, 1))), (Some(item_id), Some(&5_555), Some(&4), Some(&(item_id, 23_057)), Some(&19.25), Some(&77_777)));
         assert_eq!(f2_cluster_count(&db), 0);
-        assert!(db.with_snapshot(|s| s.combat_crimewatch_state.extended_runtime_json.is_empty()));
         fighter_test_helpers::clear_all_fighter_state(&ctx);
     }
     let db2 = Arc::new(WorldRepository::open_sqlite(&dir.path().join("legacy_f04.sqlite")).expect("reopen f04 sqlite"));
@@ -2178,15 +2177,14 @@ async fn r3_f2_02_cold_unload_and_transfer_delete_migrated_cluster_rows() {
     assert!(f2_cluster_count(&db) == 0 && (amarr_fg.tube_loads.get(&(ship_id, 0)), amarr_fg.tube_loads.get(&(ship_id, 1))) == (Some(&(f1_id, 23_057)), Some(&(f2_id, 23_057))));
 
     ctx.systems.load_or_unload_fighter_tube(sys_jita, f2_commit(ship_id, 0, f1_id, &sde)).await.unwrap();
-    db.with_mut_snapshot(|s| s.combat_crimewatch_state.extended_runtime_json = format!(r#"{{"fighter_tube_rearm_until":[[[{ship_id},0],9876]]}}"#));
     f2_seed_cp(&db, CLUSTER_SYSTEM_ID, &[(format!("tl|{ship_id}|1"), serde_json::json!({ "TubeLoad": [[ship_id, 1], f2_id] }))], 102);
     db.with_sqlite_conn(|c| c.execute_batch("CREATE TRIGGER fail_cluster_del BEFORE DELETE ON system_checkpoint WHEN OLD.system_id = 0 BEGIN SELECT RAISE(ABORT, 'injected_cluster_del_fail'); END;").map_err(|e| e.to_string())).unwrap();
     assert!(ctx.systems.load_or_unload_fighter_tube(sys_jita, FighterTubeOp::Unload { ship_id, tube_index: 0 }).await.is_err());
     let jita_rb = ctx.systems.snapshot_fighters_for_system(sys_jita);
-    assert!((jita_rb.tube_loads.get(&(ship_id, 0)), jita_rb.tube_loads.get(&(ship_id, 1))) == (Some(&(f1_id, 23_057)), Some(&(f2_id, 23_057))) && !db.with_snapshot(|s| s.combat_crimewatch_state.extended_runtime_json.is_empty()));
+    assert!((jita_rb.tube_loads.get(&(ship_id, 0)), jita_rb.tube_loads.get(&(ship_id, 1))) == (Some(&(f1_id, 23_057)), Some(&(f2_id, 23_057))));
     db.with_sqlite_conn(|c| c.execute_batch("DROP TRIGGER fail_cluster_del;").map_err(|e| e.to_string())).unwrap();
     assert_eq!(ctx.systems.load_or_unload_fighter_tube(sys_jita, FighterTubeOp::Unload { ship_id, tube_index: 0 }).await.unwrap(), Some(f1_id));
-    assert!(f2_cluster_count(&db) == 0 && db.with_snapshot(|s| s.combat_crimewatch_state.extended_runtime_json.is_empty()));
+    assert_eq!(f2_cluster_count(&db), 0);
     assert_eq!(ctx.systems.get_or_spawn(sys_jita).view().fighters.tube_loads.iter().map(|(&k, &v)| (k, v)).collect::<Vec<_>>(), vec![((ship_id, 1), (f2_id, 23_057))]);
 }
 
@@ -2209,9 +2207,9 @@ async fn r4_f2_02_serialized_rev_and_retired_gen_rejects_stale_and_post_stop_flu
     let snap2 = h_a
         .test_with_actor_state_async(|st| st.take_fighter_checkpoint_snapshot().unwrap())
         .await;
-    assert!(persist_live_fighter_snapshot_sync(&db, sys_a, &coord, &snap2, &h_a.fighter_ctx.dirty_stamp, Some(&sde), false).unwrap() >= 2);
+    assert!(persist_live_fighter_snapshot_sync(&db, sys_a, &coord, &snap2, &h_a.fighter_ctx.dirty_stamp, false).unwrap() >= 2);
     assert!(!h_a.test_with_actor_state_async(|st| st.is_fighters_dirty()).await);
-    assert_eq!(persist_live_fighter_snapshot_sync(&db, sys_a, &coord, &snap1, &h_a.fighter_ctx.dirty_stamp, Some(&sde), false).unwrap(), 0);
+    assert_eq!(persist_live_fighter_snapshot_sync(&db, sys_a, &coord, &snap1, &h_a.fighter_ctx.dirty_stamp, false).unwrap(), 0);
     assert_eq!(crate::system_actor::load_cold_fighters_for_system(&db, Some(&sde), sys_a).unwrap().tube_loads.len(), 2);
 
     fighter_test_helpers::set_fighter_unit_damage_accum_in_system(&ctx, sys_a, f1_id, 55.0);
@@ -2222,25 +2220,8 @@ async fn r4_f2_02_serialized_rev_and_retired_gen_rejects_stale_and_post_stop_flu
     assert!(ctx.systems.stop_system(sys_a).await);
     assert_eq!(ctx.systems.load_or_unload_fighter_tube(sys_a, FighterTubeOp::Unload { ship_id, tube_index: 1 }).await.unwrap(), Some(f2_id));
     let detached = std::sync::atomic::AtomicU64::new(0);
-    assert_eq!(persist_live_fighter_snapshot_sync(&db, sys_a, &coord, &stale_after_stop, &detached, Some(&sde), false).unwrap(), 0);
+    assert_eq!(persist_live_fighter_snapshot_sync(&db, sys_a, &coord, &stale_after_stop, &detached, false).unwrap(), 0);
     assert!(ctx.systems.snapshot_fighters_for_system(sys_a).tube_loads.get(&(ship_id, 1)).is_none());
-}
-
-#[tokio::test]
-async fn r4_f2_03_legacy_monolith_launched_fighter_ball_ne_item_preserves_ext_damage() {
-    let (sde, dir, (sys_jita, ship_id)) = (shared_sde(), TempTestDir::new("r4_f2_03"), (30_000_142_u32, 880_007_001_i64));
-    let (item_a, ball_a, item_b, ball_b, item_c, ball_c) = (880_007_101_i64, 990_007_101_i64, 880_007_102_i64, 990_007_102_i64, 880_007_103_i64, 990_007_103_i64);
-    let (db, ctx) = f2_open_ctx(&sde, &dir, "r4_f2_03.sqlite", |s| {
-        seed_fighter_system_snapshot(s, sys_jita, ship_id, &[(item_a, sys_jita as i64, eve_db::InventoryFlag::None, true), (item_b, sys_jita as i64, eve_db::InventoryFlag::None, true), (item_c, sys_jita as i64, eve_db::InventoryFlag::None, true)]);
-        for (iid, bid) in [(item_a, ball_a), (item_b, ball_b)] { s.sp6_lifecycle.space_object_meta.insert(iid, eve_db::PersistedSpaceObjectMeta { drone_ball_id: Some(bid), ..Default::default() }); }
-        s.combat_crimewatch_state.extended_runtime_json = format!(r#"{{"fighter_unit_damage_accum":{{"{ball_a}":42.5,"{ball_b}":13.75,"{ball_c}":9.5}},"fighter_tube_rearm_until":[[[{ship_id},0],77777]]}}"#);
-    });
-    let mut legacy = std::collections::HashMap::new();
-    for (bid, iid) in [(ball_a, item_a), (ball_c, item_c)] { legacy.insert(bid, f2_sq(bid, iid, ship_id, 0, 7, false, false)); }
-    crate::system_actor::migrate_legacy_monolith_fighters_one_way(&db, Some(&sde), &ctx.systems, legacy, vec![], vec![], vec![]);
-    assert!(db.with_snapshot(|s| s.combat_crimewatch_state.extended_runtime_json.is_empty()));
-    let fg = &ctx.systems.get_or_spawn(sys_jita).view().fighters;
-    assert_eq!((fg.unit_damage_accum.get(&ball_a), fg.unit_damage_accum.get(&ball_b), fg.unit_damage_accum.get(&ball_c), fg.tube_rearm_until.get(&(ship_id, 0))), (Some(&42.5), Some(&13.75), Some(&9.5), Some(&77_777)));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2320,7 +2301,7 @@ async fn r5_f2_03_live_legacy_migration_preserves_live_mutations_and_rejects_sta
     crate::system_actor::migrate_legacy_monolith_fighters_one_way(&db, Some(&sde), &ctx.systems, legacy, vec![], vec![], vec![((ship_id, 0), f1_id)]);
     let fg = &h.view().fighters;
     assert_eq!((fg.tube_loads.get(&(ship_id, 0)), fg.tube_loads.get(&(ship_id, 1)), fg.unit_damage_accum.get(&f2_id), fg.active_fighters.get(&f1_id).map(|s| s.squadron_size)), (Some(&(f1_id, 23_057)), Some(&(f2_id, 23_057)), Some(&99.0), Some(6)));
-    assert_eq!(persist_live_fighter_snapshot_sync(&db, sys_jita, &coord, &stale_snap, &h.fighter_ctx.dirty_stamp, Some(&sde), false).unwrap(), 0);
+    assert_eq!(persist_live_fighter_snapshot_sync(&db, sys_jita, &coord, &stale_snap, &h.fighter_ctx.dirty_stamp, false).unwrap(), 0);
     let persisted = crate::system_actor::load_cold_fighters_for_system(&db, Some(&sde), sys_jita).unwrap();
     assert_eq!((persisted.tube_loads.get(&(ship_id, 0)), persisted.unit_damage_accum.get(&f2_id)), (Some(&(f1_id, 23_057)), Some(&99.0)));
 }
@@ -2641,11 +2622,12 @@ fn t1_npc_runtime_restart_roundtrip_preserves_npcs_and_encounters_and_clears_tra
     });
 }
 
-#[test]
-fn t2_legacy_extended_runtime_json_npc_entries_ignored_and_byte_identical() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1_retired_extended_runtime_json_nov25_24_key_and_invalid_json_matches_fresh_and_deletes_on_save() {
+    use eve_db::sqlite_store::domain_rows::DOMAIN_CRIMEWATCH;
+
     let sde = shared_sde();
-    let dir = TempTestDir::new("n1_t2_legacy");
-    let db_path = dir.path().join("world.sqlite");
+    let dir = TempTestDir::new("n3_t1_retired");
     let sys_id = 30_000_142_u32;
 
     let legacy_npc = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
@@ -2667,53 +2649,128 @@ fn t2_legacy_extended_runtime_json_npc_entries_ignored_and_byte_identical() {
         origin_position: glam::DVec3::ZERO,
         next_wave_pending: false,
     };
-    let legacy_json = serde_json::json!({
-        "npc_entities": { "982001": legacy_npc },
+    let nov25_payload = serde_json::json!({
+        "active_breacher_dots": { "200001": { "target_ball_id": 200_001, "solar_system_id": sys_id } },
+        "active_drones_in_space": { "300001": { "ball_id": 300_001, "solar_system_id": sys_id } },
+        "aggression_assist_log": {
+            "80004": [{
+                "attacker_char_id": 90_000_002,
+                "corporation_id": 98_000_002,
+                "alliance_id": 99_000_002,
+                "ship_type_id": 587,
+                "weapon_type_id": 486,
+                "damage_done": 412.5,
+                "is_ewar": true,
+                "last_action_unix": 1_700_009_800u64
+            }]
+        },
+        "authorized_shipping_storage": [[900_002i64, 90_000_001i64]],
+        "behavior_debugging_active": false,
+        "bounty_credited_balls": [700_001i64],
+        "ci_sentry_deployed_systems": [sys_id],
+        "clone_soldier_cooldown_until": { "30000142": 1_700_009_900u64 },
+        "container_lifetimes": { "900001": { "item_id": 900_001, "solar_system_id": sys_id, "type_id": 23, "owner_id": 90_000_001, "created_unix": 1_700_010_000u64, "lifetime_secs": 3_600u64, "is_abandoned": false } },
+        "crimewatch_timer_states": { "90000001": { "character_id": 90_000_001, "combat_until_unix": 1_700_005_100u64 } },
+        "crimewatch_timer_triggered_at": { "90000001": [1_700_005_000u64] },
+        "destroyed_npc_cache": [400_001i64],
         "encounter_waves": { "77002": legacy_enc },
-        "behavior_debugging_active": [90_000_001],
-        "npc_scrambled_ships": { "30000142": [100_000_001] }
+        "entropic_spools": [[[100_001i64, 100_003i64], { "target_id": 200_001 }]],
+        "fighter_tube_rearm_until": [[[100_001i64, 0usize], 1_700_006_000u64]],
+        "fighter_unit_damage_accum": { "600001": 42.5 },
+        "in_flight_missiles": { "700001": { "missile_ball_id": 700_001, "solar_system_id": sys_id } },
+        "npc_entities": { "982001": legacy_npc },
+        "npc_scrambled_ships": { "30000142": [100_000_001] },
+        "npc_sec_gain_intervals": { "90000001": 1_700_004_000u64 },
+        "self_destruct_countdowns": { "100001": 1_700_007_000u64 },
+        "self_destruct_generations": { "100001": 1u64 },
+        "self_destruct_sim_remaining_secs": { "100001": 120.0 },
+        "sentry_gun_aggression": { "910001": 1_700_008_000u64 }
     })
     .to_string();
 
-    let db = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite legacy"));
-    db.with_mut_snapshot(|snap| {
-        snap.combat_crimewatch_state
-            .as_inner_mut()
-            .extended_runtime_json = legacy_json.clone();
-    });
+    let fresh_path = dir.path().join("fresh.sqlite");
+    let fresh_db = Arc::new(WorldRepository::open_sqlite(&fresh_path).expect("open fresh sqlite"));
+    let fresh_ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&fresh_db));
+    let (expected_cw, expected_cw_timers) =
+        fresh_db.with_snapshot(|s| (s.combat_crimewatch_state.clone(), s.crimewatch_states.clone()));
 
-    let ctx = ServerContext::with_sde_and_repository(sde, Arc::clone(&db));
-    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        assert!(rt.npc_entities.is_empty());
-        assert!(rt.encounter_waves.is_empty());
-        assert!(rt.behavior_debugging_active.is_empty());
-        assert!(rt.destroyed_npc_cache.is_empty());
-        assert!(rt.npc_scrambled_ships.is_empty());
-        assert!(rt.extended_npc_weapon_runtime.is_empty());
-    });
-    assert_eq!(
-        db.with_snapshot(|s| s.combat_crimewatch_state.extended_runtime_json.clone()),
-        legacy_json,
-        "legacy extended_runtime_json must remain byte-identical after load"
-    );
+    for (tag, raw_value) in [
+        ("nov25_24_key", serde_json::to_string(&nov25_payload).unwrap()),
+        (
+            "invalid_json_extra",
+            serde_json::to_string("{not-valid-json\"extra_unknown_key\":999}").unwrap(),
+        ),
+    ] {
+        let db_path = dir.path().join(format!("{tag}.sqlite"));
+        {
+            let seed_db = WorldRepository::open_sqlite(&db_path).expect("seed sqlite");
+            seed_db
+                .with_sqlite_conn(|c| {
+                    c.execute(
+                        "INSERT OR REPLACE INTO domain_rows (domain, key, value) VALUES (?1, 'combat_crimewatch_state.extended_runtime_json', ?2)",
+                        [DOMAIN_CRIMEWATCH, raw_value.as_str()],
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+                })
+                .unwrap();
+        }
 
-    let mut fresh_npc = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
-        982_099,
-        17_641,
-        sys_id,
-        "Pirate",
-    );
-    crate::services::combat_crimewatch::insert_extended_npc(&ctx, sys_id, fresh_npc.clone());
-    crate::services::combat_crimewatch::mutate_extended_npc(&ctx, sys_id, fresh_npc.ball_id, |e| {
-        e.bounty_isk = 99_999.0;
-        fresh_npc.bounty_isk = 99_999.0;
-    });
-    ctx.sync_runtime_to_db();
-    assert_eq!(
-        db.with_snapshot(|s| s.combat_crimewatch_state.extended_runtime_json.clone()),
-        legacy_json,
-        "legacy extended_runtime_json must remain byte-identical after NPC mutations and checkpoint sync"
-    );
+        let db = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite with retired key"));
+        let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db));
+
+        db.with_snapshot(|s| {
+            assert_eq!(s.combat_crimewatch_state, expected_cw, "{tag} combat_crimewatch_state must match fresh");
+            assert_eq!(s.crimewatch_states, expected_cw_timers, "{tag} crimewatch_states must match fresh");
+        });
+        crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+            assert!(rt.npc_entities.is_empty());
+            assert!(rt.encounter_waves.is_empty());
+            assert!(rt.behavior_debugging_active.is_empty());
+            assert!(rt.destroyed_npc_cache.is_empty());
+            assert!(rt.npc_scrambled_ships.is_empty());
+            assert!(rt.extended_npc_weapon_runtime.is_empty());
+        });
+
+        let sys_h = ctx.systems.get_or_spawn(sys_id);
+        let fresh_sys_h = fresh_ctx.systems.get_or_spawn(sys_id);
+        assert!(sys_h.active_drone(300_001).is_none());
+        assert!(!crate::services::drone_test_helpers::has_active_drone(&ctx, 300_001));
+        let (fg, fresh_fg) = (&sys_h.view().fighters, &fresh_sys_h.view().fighters);
+        assert!(fg.active_fighters.is_empty() && fresh_fg.active_fighters.is_empty());
+        assert_eq!(fg.cooldown_state, fresh_fg.cooldown_state);
+        assert_eq!(fg.charge_state, fresh_fg.charge_state);
+        assert_eq!(fg.tube_loads, fresh_fg.tube_loads);
+        assert_eq!(fg.unit_damage_accum, fresh_fg.unit_damage_accum);
+        assert_eq!(fg.tube_rearm_until, fresh_fg.tube_rearm_until);
+        assert_eq!(sys_h.view().weapon_effects, fresh_sys_h.view().weapon_effects);
+
+        // Save (with an unrelated mutation) + reload and verify retired row is gone from SQLite.
+        ctx.sync_runtime_to_db();
+        db.with_mut_snapshot(|s| {
+            s.combat_crimewatch_state.as_inner_mut().safety_levels.insert(90_000_077, 1);
+        });
+        assert!(ctx.systems.stop_system(sys_id).await);
+        drop(ctx);
+        drop(db);
+
+        let reopened = Arc::new(WorldRepository::open_sqlite(&db_path).expect("reopen after save"));
+        let retired_count: i64 = reopened
+            .with_sqlite_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM domain_rows WHERE domain = ?1 AND key = 'combat_crimewatch_state.extended_runtime_json'",
+                    [DOMAIN_CRIMEWATCH],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert_eq!(retired_count, 0, "{tag} retired row must be deleted from SQLite");
+        reopened.with_snapshot(|s| {
+            assert_eq!(s.combat_crimewatch_state.safety_levels.get(&90_000_077), Some(&1));
+        });
+    }
+    assert!(fresh_ctx.systems.stop_system(sys_id).await);
 }
 
 #[test]

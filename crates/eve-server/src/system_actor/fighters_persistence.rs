@@ -34,7 +34,6 @@ pub(crate) struct FighterHandleCtx {
     pub(crate) dirty_stamp: Arc<AtomicU64>,
     pub(crate) persist: Arc<FighterPersistCoord>,
     pub(crate) db_opt: Option<Arc<WorldRepository>>,
-    pub(crate) sde_opt: Option<Arc<SdeRegistry>>,
 }
 
 const DEFAULT_FALLBACK_SYSTEM_ID: SolarSystemId = 30_000_142;
@@ -48,13 +47,6 @@ pub(crate) enum FighterCheckpointEntry {
     TubeLoadTyped((i64, usize), i64, u32),
     UnitDamageAccum(i64, f64),
     TubeRearmUntil((i64, usize), u64),
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct LegacyCombatFighterExtended {
-    fighter_unit_damage_accum: HashMap<i64, f64>,
-    fighter_tube_rearm_until: Vec<((i64, usize), u64)>,
 }
 
 /// Resolves an entity, ship, or station-contained item's solar system ID without holding
@@ -382,7 +374,6 @@ pub(crate) fn persist_live_fighter_snapshot_sync(
     coord: &FighterPersistCoord,
     snap: &FighterCheckpointSnapshot,
     dirty_stamp: &AtomicU64,
-    sde_opt: Option<&SdeRegistry>,
     allow_during_stopping: bool,
 ) -> Result<usize, String> {
     if solar_system_id == CLUSTER_SYSTEM_ID {
@@ -420,17 +411,10 @@ pub(crate) fn persist_live_fighter_snapshot_sync(
     wm.last_persisted = Some((snap.lifecycle_gen, snap.rev));
     drop(wm);
     let _ = dirty_stamp.compare_exchange(snap.dirty_stamp, 0, Ordering::AcqRel, Ordering::Acquire);
-    if let Some((df, tr)) =
-        collect_legacy_ext_prune_targets(db, sde_opt, solar_system_id, &snap.state)
-    {
-        prune_migrated_ext_json(db, &df, &tr);
-    }
     Ok(written)
 }
 
 struct PreloadedLegacyHints {
-    ext_damage: Vec<(i64, f64, u32)>,
-    ext_tube_rearms: Vec<((i64, usize), u64, u32)>,
     abandoned_cat87: Vec<ActiveFighterSquadron>,
     fighter_item_types: HashMap<i64, u32>,
     cluster_rows_resolved: Option<Vec<(String, FighterCheckpointEntry, u32)>>,
@@ -440,8 +424,6 @@ struct MergeFighterOutcome {
     state: SystemFighterState,
     saw_legacy_fallback: bool,
     migrated_cluster_keys: Vec<String>,
-    migrated_ext_damage_fids: Vec<i64>,
-    migrated_ext_tube_rearms: Vec<(i64, usize)>,
 }
 
 fn collect_preloaded_hints(
@@ -449,18 +431,6 @@ fn collect_preloaded_hints(
     cluster_rows: Option<&[(String, FighterCheckpointEntry)]>,
 ) -> PreloadedLegacyHints {
     db.with_snapshot(|snap| {
-        let (mut ext_damage, mut ext_tube_rearms) = (Vec::new(), Vec::new());
-        let ext_json = &snap.combat_crimewatch_state.extended_runtime_json;
-        if !ext_json.is_empty() {
-            if let Ok(legacy_ext) = serde_json::from_str::<LegacyCombatFighterExtended>(ext_json) {
-                for (fid, dmg) in legacy_ext.fighter_unit_damage_accum {
-                    if dmg > 0.0 { ext_damage.push((fid, dmg, resolve_entity_solar_system_id_with_sde(snap, sde, fid))); }
-                }
-                for ((ship_id, tube_idx), until) in legacy_ext.fighter_tube_rearm_until {
-                    if until > 0 { ext_tube_rearms.push(((ship_id, tube_idx), until, resolve_entity_solar_system_id_with_sde(snap, sde, ship_id))); }
-                }
-            }
-        }
         let (mut abandoned_cat87, mut fighter_item_types) = (Vec::new(), HashMap::new());
         if let Some(sde_ref) = sde {
             for item in snap.items.values() {
@@ -477,7 +447,7 @@ fn collect_preloaded_hints(
         let cluster_rows_resolved = cluster_rows.map(|rows| {
             rows.iter().map(|(k, e)| (k.clone(), e.clone(), entry_target_solar_system_id(snap, sde, e))).collect()
         });
-        PreloadedLegacyHints { ext_damage, ext_tube_rearms, abandoned_cat87, fighter_item_types, cluster_rows_resolved }
+        PreloadedLegacyHints { abandoned_cat87, fighter_item_types, cluster_rows_resolved }
     })
 }
 
@@ -486,36 +456,19 @@ fn merge_loaded_fighter_state(
     hints: PreloadedLegacyHints, extra_entries: &[FighterCheckpointEntry],
 ) -> MergeFighterOutcome {
     let mut state = SystemFighterState::default();
-    let has_f2_primary_rows = primary_rows.iter().any(|(k, _)| k.contains(':'));
     for (_, entry) in primary_rows {
         apply_checkpoint_entry_if_absent(&mut state, entry, &hints.fighter_item_types);
     }
-    let (mut migrated_cluster_keys, mut migrated_cluster_fighters, mut migrated_cluster_ships) = (Vec::new(), HashSet::new(), HashSet::new());
-    let (mut migrated_ext_damage_fids, mut migrated_ext_tube_rearms, mut saw_legacy_fallback) = (Vec::new(), Vec::new(), false);
+    let (mut migrated_cluster_keys, mut saw_legacy_fallback) = (Vec::new(), false);
 
     // Two-pass merge from legacy `CLUSTER_SYSTEM_ID` rows so `Squadron` and `TubeLoad`
     // populate before auxiliary entries (`cd`/`ch`/`da`/`tr`) whose keys sort before `sq`.
     if let Some(cluster_resolved) = hints.cluster_rows_resolved {
-        let mut record_migrated = |entry: &FighterCheckpointEntry| match entry {
-            FighterCheckpointEntry::Squadron(sq) => {
-                migrated_cluster_fighters.extend([sq.ball_id, sq.item_id]);
-                if sq.parent_ship_id > 0 { migrated_cluster_ships.insert(sq.parent_ship_id); }
-            }
-            FighterCheckpointEntry::TubeLoad((sid, _), fid) | FighterCheckpointEntry::TubeLoadTyped((sid, _), fid, _) => {
-                migrated_cluster_fighters.insert(*fid);
-                migrated_cluster_ships.insert(*sid);
-            }
-            FighterCheckpointEntry::TubeRearmUntil((sid, _), _) => { migrated_cluster_ships.insert(*sid); }
-            FighterCheckpointEntry::Cooldown((id, _), _) | FighterCheckpointEntry::Charge((id, _), _) | FighterCheckpointEntry::UnitDamageAccum(id, _) => {
-                migrated_cluster_fighters.insert(*id);
-            }
-        };
         let mut deferred = Vec::new();
         for (key, entry, resolved_sys) in cluster_resolved {
             match &entry {
                 FighterCheckpointEntry::Squadron(_) | FighterCheckpointEntry::TubeLoad(_, _) | FighterCheckpointEntry::TubeLoadTyped(_, _, _) => {
                     if resolved_sys == solar_system_id {
-                        record_migrated(&entry);
                         apply_checkpoint_entry_if_absent(&mut state, entry, &hints.fighter_item_types);
                         migrated_cluster_keys.push(key);
                         saw_legacy_fallback = true;
@@ -539,7 +492,6 @@ fn merge_loaded_fighter_state(
                 }
             };
             if resolved_sys == solar_system_id || matches_loaded {
-                record_migrated(&entry);
                 apply_checkpoint_entry_if_absent(&mut state, entry, &hints.fighter_item_types);
                 migrated_cluster_keys.push(key);
                 saw_legacy_fallback = true;
@@ -547,8 +499,7 @@ fn merge_loaded_fighter_state(
         }
     }
 
-    // Apply legacy monolith entries & space-abandoned cat-87 hints BEFORE matching
-    // `extended_runtime_json` damage/rearm timers so `ball_id != item_id` resolves (`F2-R4-03`).
+    // Apply legacy monolith entries & space-abandoned cat-87 hints.
     for entry in extra_entries {
         apply_checkpoint_entry_if_absent(&mut state, entry.clone(), &hints.fighter_item_types);
         saw_legacy_fallback = true;
@@ -558,96 +509,7 @@ fn merge_loaded_fighter_state(
             state.active_fighters.insert(sq.ball_id, sq);
         }
     }
-    for (fid, dmg, sys) in hints.ext_damage {
-        let belongs = dmg > 0.0 && (sys == solar_system_id || (sys == CLUSTER_SYSTEM_ID && state.active_fighters.values().any(|f| f.ball_id == fid || f.item_id == fid)));
-        if belongs {
-            migrated_ext_damage_fids.push(fid);
-            if (!has_f2_primary_rows || !extra_entries.is_empty() || migrated_cluster_fighters.contains(&fid)) && !state.unit_damage_accum.contains_key(&fid) {
-                state.unit_damage_accum.insert(fid, dmg);
-                saw_legacy_fallback = true;
-            }
-        }
-    }
-    for ((ship_id, tube_idx), until, sys) in hints.ext_tube_rearms {
-        let belongs = until != 0 && (sys == solar_system_id || (sys == CLUSTER_SYSTEM_ID && (state.tube_loads.keys().any(|&(sid, _)| sid == ship_id) || state.active_fighters.values().any(|f| f.parent_ship_id == ship_id))));
-        if belongs {
-            migrated_ext_tube_rearms.push((ship_id, tube_idx));
-            if (!has_f2_primary_rows || !extra_entries.is_empty() || migrated_cluster_ships.contains(&ship_id)) && !state.tube_rearm_until.contains_key(&(ship_id, tube_idx)) {
-                state.tube_rearm_until.insert((ship_id, tube_idx), until);
-                saw_legacy_fallback = true;
-            }
-        }
-    }
-    MergeFighterOutcome { state, saw_legacy_fallback, migrated_cluster_keys, migrated_ext_damage_fids, migrated_ext_tube_rearms }
-}
-
-pub(in crate::system_actor) fn prune_migrated_ext_json_in_snap(
-    snap: &mut WorldStateSnapshot, migrated_damage_fids: &[i64], migrated_tube_rearms: &[(i64, usize)],
-) {
-    let raw = snap.combat_crimewatch_state.extended_runtime_json.as_str();
-    if (migrated_damage_fids.is_empty() && migrated_tube_rearms.is_empty()) || raw.is_empty() { return; }
-    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw) else { return; };
-    let Some(root) = val.as_object_mut() else { return; };
-    let damage_keys: HashSet<String> = migrated_damage_fids.iter().map(|fid| fid.to_string()).collect();
-    let rearm_set: HashSet<(i64, usize)> = migrated_tube_rearms.iter().copied().collect();
-    let mut changed = false;
-    if !damage_keys.is_empty() {
-        if let Some(serde_json::Value::Object(map)) = root.get_mut("fighter_unit_damage_accum") {
-            let before = map.len();
-            map.retain(|k, _| !damage_keys.contains(k));
-            changed |= map.len() != before;
-            if map.is_empty() { root.remove("fighter_unit_damage_accum"); }
-        }
-    }
-    if !rearm_set.is_empty() {
-        if let Some(serde_json::Value::Array(arr)) = root.get_mut("fighter_tube_rearm_until") {
-            let before = arr.len();
-            arr.retain(|entry| {
-                let key = entry.as_array().and_then(|p| p.first()).and_then(|k| k.as_array()).and_then(|kt| {
-                    Some((kt.first()?.as_i64()?, usize::try_from(kt.get(1)?.as_u64()?).ok()?))
-                });
-                key.is_none_or(|k| !rearm_set.contains(&k))
-            });
-            changed |= arr.len() != before;
-            if arr.is_empty() { root.remove("fighter_tube_rearm_until"); }
-        }
-    }
-    if changed {
-        snap.combat_crimewatch_state.extended_runtime_json = if root.is_empty() { String::new() } else { serde_json::to_string(&val).unwrap_or_default() };
-    }
-}
-
-pub(crate) fn collect_legacy_ext_prune_targets(
-    db: &WorldRepository,
-    sde: Option<&SdeRegistry>,
-    solar_system_id: SolarSystemId,
-    state: &SystemFighterState,
-) -> Option<(Vec<i64>, Vec<(i64, usize)>)> {
-    if solar_system_id == CLUSTER_SYSTEM_ID
-        || db.with_snapshot(|s| s.combat_crimewatch_state.extended_runtime_json.is_empty())
-    {
-        return None;
-    }
-    let hints = collect_preloaded_hints(db, sde, solar_system_id, None);
-    let damage_fids: Vec<i64> = hints.ext_damage.into_iter().filter_map(|(fid, dmg, sys)| {
-        let belongs = dmg > 0.0 && (sys == solar_system_id
-            || (sys == CLUSTER_SYSTEM_ID && state.active_fighters.values().any(|f| f.ball_id == fid || f.item_id == fid)));
-        belongs.then_some(fid)
-    }).collect();
-    let tube_rearms: Vec<(i64, usize)> = hints.ext_tube_rearms.into_iter().filter_map(|((sid, tidx), until, sys)| {
-        let belongs = until != 0 && (sys == solar_system_id
-            || (sys == CLUSTER_SYSTEM_ID && (state.tube_loads.keys().any(|&(s, _)| s == sid)
-                || state.active_fighters.values().any(|f| f.parent_ship_id == sid))));
-        belongs.then_some((sid, tidx))
-    }).collect();
-    (!damage_fids.is_empty() || !tube_rearms.is_empty()).then_some((damage_fids, tube_rearms))
-}
-
-fn prune_migrated_ext_json(db: &WorldRepository, dmg_fids: &[i64], rearms: &[(i64, usize)]) {
-    if dmg_fids.is_empty() && rearms.is_empty() { return; }
-    if let Err(err) = db.try_with_mut_snapshot(|snap| -> Result<(), String> { prune_migrated_ext_json_in_snap(snap, dmg_fids, rearms); Ok(()) }) {
-        tracing::warn!(error = %err, "Failed to prune migrated legacy fighter fields from extended_runtime_json");
-    }
+    MergeFighterOutcome { state, saw_legacy_fallback, migrated_cluster_keys }
 }
 
 fn load_fighter_rows(db: &WorldRepository, solar_system_id: SolarSystemId, nonblocking: bool) -> Result<(Vec<(String, FighterCheckpointEntry)>, Vec<(String, FighterCheckpointEntry)>), String> {
@@ -683,7 +545,6 @@ fn load_system_fighters_internal(
     );
     let out = merge_loaded_fighter_state(solar_system_id, primary_rows, hints, &[]);
 
-    let mut ext_pruned_ok = true;
     if allow_legacy_cleanup && out.saw_legacy_fallback {
         let rows = collect_fighter_checkpoint_rows(&out.state, &HashSet::new());
         let now_unix = current_unix_secs();
@@ -695,7 +556,7 @@ fn load_system_fighters_internal(
         };
         if nonblocking {
             match db.try_with_sqlite_conn_mut(cleanup) {
-                Some(Ok(())) => ext_pruned_ok = true,
+                Some(Ok(())) => {}
                 Some(Err(e)) => return Err(e),
                 None => {
                     return Err(format!(
@@ -705,22 +566,14 @@ fn load_system_fighters_internal(
             }
         } else {
             db.with_sqlite_conn(cleanup)?;
-            ext_pruned_ok = true;
         }
-    }
-    if allow_legacy_cleanup
-        && !nonblocking
-        && ext_pruned_ok
-        && (!out.migrated_ext_damage_fids.is_empty() || !out.migrated_ext_tube_rearms.is_empty())
-    {
-        prune_migrated_ext_json(db, &out.migrated_ext_damage_fids, &out.migrated_ext_tube_rearms);
     }
 
     Ok(out.state)
 }
 
 /// Loads `SystemFighterState` for a solar system activating in `prepare_system_activation`
-/// without blocking on `db.writer` (`prune_migrated_ext_json` runs via post-unlock worker).
+/// without blocking on `db.writer`.
 pub(crate) fn load_system_fighters_on_activation(
     solar_system_id: SolarSystemId,
     _ballpark: &Ballpark,
@@ -739,7 +592,7 @@ pub(crate) fn load_cold_fighters_for_system(
     load_system_fighters_internal(solar_system_id, db, sde, false, false)
 }
 
-struct ColdFighterTxOut<R> { result: R, persisted: bool, ext_damage_fids: Vec<i64>, ext_tube_rearms: Vec<(i64, usize)> }
+struct ColdFighterTxOut<R> { result: R }
 
 fn run_cold_fighter_conn_tx<R>(
     conn: &mut rusqlite::Connection, solar_system_id: SolarSystemId, hints: PreloadedLegacyHints,
@@ -748,18 +601,13 @@ fn run_cold_fighter_conn_tx<R>(
     let primary_rows = load_system_checkpoints::<FighterCheckpointEntry>(conn, solar_system_id, KIND_FIGHTERS).unwrap_or_default();
     let mut merged = merge_loaded_fighter_state(solar_system_id, primary_rows, hints, extra_entries);
     let result = f(&mut merged.state);
-    let persisted = should_persist(&result);
-    if persisted {
+    if should_persist(&result) {
         let rows = collect_fighter_checkpoint_rows(&merged.state, &HashSet::new());
         replace_system_checkpoints_and_delete_legacy(
             conn, solar_system_id, KIND_FIGHTERS, &rows, current_unix_secs(), CLUSTER_SYSTEM_ID, &merged.migrated_cluster_keys,
         )?;
     }
-    Ok(ColdFighterTxOut {
-        result, persisted,
-        ext_damage_fids: if persisted { merged.migrated_ext_damage_fids } else { Vec::new() },
-        ext_tube_rearms: if persisted { merged.migrated_ext_tube_rearms } else { Vec::new() },
-    })
+    Ok(ColdFighterTxOut { result })
 }
 
 /// Atomically loads, merges optional `extra_entries`, mutates, and conditionally persists a `Cold`
@@ -785,9 +633,6 @@ pub(crate) fn with_cold_fighters_with_entries_in_db_result<R>(
             db.with_sqlite_conn(|conn| run_cold_fighter_conn_tx(conn, solar_system_id, hints2, extra_entries, cb, &should_persist))?
         }
     };
-    if tx_out.persisted && (!tx_out.ext_damage_fids.is_empty() || !tx_out.ext_tube_rearms.is_empty()) {
-        prune_migrated_ext_json(db, &tx_out.ext_damage_fids, &tx_out.ext_tube_rearms);
-    }
     Ok(tx_out.result)
 }
 

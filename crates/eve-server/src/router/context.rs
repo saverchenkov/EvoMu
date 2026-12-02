@@ -897,7 +897,6 @@ impl ServerContext {
         crate::services::fleet_social::hydrate_social_state_from_db(&ctx);
         crate::services::fleet_social::fleet_social_notify::prune_offline_fleets_and_channels(&ctx);
         ctx.hydrate_server_runtime_from_db();
-        crate::system_actor::migrate_legacy_active_drones_at_startup(&ctx);
         crate::sp6_lifecycle::seed_persisted_abandoned_drones(&ctx);
         crate::services::quasar_cosmetics_live::install_macho_notify_sink(&ctx);
         {
