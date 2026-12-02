@@ -264,23 +264,46 @@ pub(crate) fn parse_requested_items(
     Ok(out)
 }
 
-pub(crate) fn parse_item_ids(raw: Option<&PyRep>) -> Vec<i64> {
+pub(crate) fn parse_item_ids(raw: Option<&PyRep>) -> Result<Vec<i64>, BridgeRpcError> {
+    let parse_entry = |v: &PyRep| -> Result<i64, BridgeRpcError> {
+        let id = match v {
+            PyRep::Integer(id) => Some(*id),
+            PyRep::Tuple(pair) | PyRep::List(pair) => pair.first().and_then(|x| match x {
+                PyRep::Integer(id) => Some(*id),
+                _ => None,
+            }),
+            PyRep::KeyVal(_) | PyRep::Dict(_) => v.dict_get("itemID").and_then(|x| match x {
+                PyRep::Integer(id) => Some(*id),
+                _ => None,
+            }),
+            _ => None,
+        };
+        match id {
+            Some(id) if id > 0 => Ok(id),
+            _ => Err(rpc_err(
+                "InvalidContractParameters",
+                "Each entry in itemList must be a positive integer itemID",
+            )),
+        }
+    };
     match raw {
-        Some(PyRep::Integer(id)) if *id > 0 => vec![*id],
-        Some(PyRep::List(items) | PyRep::Tuple(items)) => items
-            .iter()
-            .filter_map(|v| match v {
-                PyRep::Integer(id) if *id > 0 => Some(*id),
-                PyRep::Tuple(pair) | PyRep::List(pair) => {
-                    pair.first().and_then(|x| x.as_i64()).filter(|id| *id > 0)
-                }
-                other => other
-                    .dict_get("itemID")
-                    .and_then(|x| x.as_i64())
-                    .filter(|id| *id > 0),
-            })
-            .collect(),
-        _ => Vec::new(),
+        None | Some(PyRep::None) => Ok(Vec::new()),
+        Some(PyRep::Integer(id)) if *id > 0 => Ok(vec![*id]),
+        Some(PyRep::Integer(_)) => Err(rpc_err(
+            "InvalidContractParameters",
+            "itemList itemID must be a positive integer",
+        )),
+        Some(PyRep::List(items) | PyRep::Tuple(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(parse_entry(item)?);
+            }
+            Ok(out)
+        }
+        Some(_) => Err(rpc_err(
+            "InvalidContractParameters",
+            "itemList must be a list, tuple, or itemID",
+        )),
     }
 }
 
@@ -425,6 +448,189 @@ pub(crate) fn active_corp_acct_div(session: &SessionState) -> usize {
     usize::try_from(session.corp_account_key.saturating_sub(1000).clamp(0, 6)).unwrap_or(0)
 }
 
+pub(crate) fn resolve_caller_corp_in_snap(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    session_corp_id: Option<i64>,
+) -> i64 {
+    match snap.characters.get(&char_id) {
+        Some(ch) => ch.corporation_id,
+        None => session_corp_id.unwrap_or(0),
+    }
+}
+
+pub(crate) fn resolve_caller_alliance_in_snap(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    eff_corp: i64,
+    session_alliance_id: Option<i64>,
+) -> Option<i64> {
+    if let Some(corp) = (eff_corp != 0).then(|| snap.corporations.get(&eff_corp)).flatten() {
+        return corp.alliance_id.filter(|&a| a != 0);
+    }
+    match snap.characters.get(&char_id) {
+        Some(ch) => ch.alliance_id.filter(|&a| a != 0),
+        None => session_alliance_id.filter(|&a| a != 0),
+    }
+}
+
+pub(crate) fn resolve_caller_station_in_snap(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    session: &SessionState,
+) -> Option<i64> {
+    match snap.characters.get(&char_id) {
+        Some(ch) => ch.station_id.or(ch.structure_id).filter(|&id| id > 0),
+        None => session.station_id.or(session.structure_id).filter(|&id| id > 0),
+    }
+}
+
+pub(crate) fn resolve_caller_ship_in_snap(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    session: &SessionState,
+) -> Option<i64> {
+    match snap.characters.get(&char_id) {
+        Some(ch) => (ch.active_ship_id > 0).then_some(ch.active_ship_id),
+        None => session.ship_id.filter(|&id| id > 0),
+    }
+}
+
+const MAX_CONTRACT_IDEMPOTENCY_ENTRIES_PER_CHAR: usize = 64;
+
+pub(crate) fn parse_contract_idempotency_key(
+    raw: Option<&PyRep>,
+) -> Result<Option<String>, BridgeRpcError> {
+    match raw {
+        None | Some(PyRep::None) => Ok(None),
+        Some(PyRep::String(s)) => {
+            if s.trim().is_empty() || s.len() > 128 {
+                return Err(rpc_err(
+                    "InvalidContractParameters",
+                    "idempotencyKey must be a non-empty string up to 128 bytes",
+                ));
+            }
+            Ok(Some(format!("s:{s}")))
+        }
+        Some(PyRep::Integer(n)) => Ok(Some(format!("i:{n}"))),
+        Some(_) => Err(rpc_err(
+            "InvalidContractParameters",
+            "idempotencyKey must be a non-empty string or integer",
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn contract_idempotency_fingerprint(
+    contract_type: &str,
+    availability: &str,
+    assignee_id: i64,
+    duration_secs: u64,
+    num_days: u32,
+    start_station_id: i64,
+    end_station_id: i64,
+    primary_cents: i64,
+    secondary_cents: i64,
+    title: &str,
+    item_ids: &[i64],
+    requested_items: &[(u32, i32)],
+    for_corp: bool,
+    issuer_div_num: u8,
+) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let feed_bytes = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3_u64);
+        }
+        *h ^= 0xff;
+        *h = h.wrapping_mul(0x0100_0000_01b3_u64);
+    };
+    feed_bytes(&mut hash, contract_type.as_bytes());
+    feed_bytes(&mut hash, availability.as_bytes());
+    feed_bytes(&mut hash, &assignee_id.to_le_bytes());
+    feed_bytes(&mut hash, &duration_secs.to_le_bytes());
+    feed_bytes(&mut hash, &num_days.to_le_bytes());
+    feed_bytes(&mut hash, &start_station_id.to_le_bytes());
+    feed_bytes(&mut hash, &end_station_id.to_le_bytes());
+    feed_bytes(&mut hash, &primary_cents.to_le_bytes());
+    feed_bytes(&mut hash, &secondary_cents.to_le_bytes());
+    feed_bytes(&mut hash, title.as_bytes());
+    feed_bytes(&mut hash, &(item_ids.len() as u64).to_le_bytes());
+    for &iid in item_ids {
+        feed_bytes(&mut hash, &iid.to_le_bytes());
+    }
+    feed_bytes(&mut hash, &(requested_items.len() as u64).to_le_bytes());
+    for &(tid, qty) in requested_items {
+        feed_bytes(&mut hash, &tid.to_le_bytes());
+        feed_bytes(&mut hash, &qty.to_le_bytes());
+    }
+    feed_bytes(&mut hash, &[u8::from(for_corp), issuer_div_num]);
+    hash
+}
+
+pub(crate) fn lookup_contract_idempotency(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    key: &str,
+    fingerprint: u64,
+) -> Result<Option<(i64, i64)>, BridgeRpcError> {
+    let Some(entity_key) = char_id.checked_neg().filter(|&k| k < 0) else {
+        return Ok(None);
+    };
+    let sub_key = format!("idem:{key}");
+    let Some((existing_cid, stored_fp)) = snap
+        .kv(eve_db::Ns::ContractOrigFlag)
+        .get::<(i64, u64)>(entity_key, &sub_key)
+    else {
+        return Ok(None);
+    };
+    let Some(existing) = snap.contracts.get(&existing_cid) else {
+        return Ok(None);
+    };
+    if stored_fp != fingerprint {
+        return Err(rpc_err(
+            "InvalidContractParameters",
+            "idempotencyKey was already used for a different contract payload",
+        ));
+    }
+    Ok(Some((existing.contract_id, existing.assignee_id)))
+}
+
+pub(crate) fn store_contract_idempotency(
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    key: &str,
+    contract_id: i64,
+    fingerprint: u64,
+    now_unix: u64,
+) -> Result<(), BridgeRpcError> {
+    let Some(entity_key) = char_id.checked_neg().filter(|&k| k < 0) else {
+        return Ok(());
+    };
+    let sub_key = format!("idem:{key}");
+    let mut existing_keys: Vec<(u64, String)> = snap
+        .kv(eve_db::Ns::ContractOrigFlag)
+        .iter_entity(entity_key)
+        .filter(|(k, _)| k.starts_with("idem:") && *k != sub_key.as_str())
+        .map(|(k, row)| (row.updated_unix, k.to_string()))
+        .collect();
+    if existing_keys.len() >= MAX_CONTRACT_IDEMPOTENCY_ENTRIES_PER_CHAR {
+        existing_keys.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let overflow = existing_keys
+            .len()
+            .saturating_add(1)
+            .saturating_sub(MAX_CONTRACT_IDEMPOTENCY_ENTRIES_PER_CHAR);
+        for (_, old_key) in existing_keys.into_iter().take(overflow) {
+            snap.kv_mut(eve_db::Ns::ContractOrigFlag)
+                .remove(entity_key, &old_key);
+        }
+    }
+    snap.kv_mut(eve_db::Ns::ContractOrigFlag)
+        .set_with_unix(entity_key, sub_key, &(contract_id, fingerprint), now_unix)
+        .map_err(|e| rpc_err("ServiceStateLimitExceeded", e))
+}
+
 pub(crate) fn is_corp_contract_flag(flag: InventoryFlag) -> bool {
     matches!(
         flag,
@@ -558,8 +764,8 @@ pub(crate) fn handle_place_bid(
             "Auction bid must be a positive finite ISK amount",
         ));
     }
-    let caller_corp = session.corporation_id.unwrap_or(0);
-    let caller_alliance = session.alliance_id;
+    let session_corp = session.corporation_id;
+    let session_alliance = session.alliance_id;
     let now_unix = ctx.now_unix();
     let acct_div_idx = active_corp_acct_div(session);
 
@@ -589,12 +795,9 @@ pub(crate) fn handle_place_bid(
                     format!("Auction {cid} is no longer Outstanding"),
                 ));
             }
-            let effective_caller_corp = snap
-                .characters
-                .get(&char_id)
-                .map(|ch| ch.corporation_id)
-                .filter(|&id| id != 0)
-                .unwrap_or(caller_corp);
+            let effective_caller_corp = resolve_caller_corp_in_snap(snap, char_id, session_corp);
+            let effective_caller_alliance =
+                resolve_caller_alliance_in_snap(snap, char_id, effective_caller_corp, session_alliance);
             if c.issuer_id == char_id
                 || (bid_for_corp && c.for_corp && c.issuer_corp_id == effective_caller_corp)
             {
@@ -605,7 +808,7 @@ pub(crate) fn handle_place_bid(
                 &c,
                 char_id,
                 effective_caller_corp,
-                caller_alliance,
+                effective_caller_alliance,
             ) {
                 return Err(rpc_err(
                     "ContractAccessDenied",
@@ -912,8 +1115,7 @@ pub(crate) fn handle_break_plastic_wrap_rpc(
         ctx.db.try_with_mut_snapshot(|snap| {
             let wrap_item_ids: Vec<(i64, i64)> = snap
                 .items
-                .values()
-                .filter(|it| it.location_id == wrap_id)
+                .items_in_location(wrap_id)
                 .map(|it| (it.item_id, it.owner_id))
                 .collect();
             let matching_c = snap
@@ -989,7 +1191,7 @@ pub(crate) fn handle_reject_delete_fail(
     let (_, char_id) = ServerContext::require_character(session)?;
     let rpc = RpcArgs::new(args, kwargs);
     let cid = rpc.req_positive_i64(0, "contractID")?;
-    let caller_corp = session.corporation_id.unwrap_or(0);
+    let session_corp = session.corporation_id;
     let now_unix = ctx.now_unix();
 
     if method == "RejectContract" {
@@ -997,12 +1199,7 @@ pub(crate) fn handle_reject_delete_fail(
             let Some(c) = snap.contracts.get(&cid) else {
                 return Ok(false);
             };
-            let effective_corp = snap
-                .characters
-                .get(&char_id)
-                .map(|ch| ch.corporation_id)
-                .filter(|&id| id != 0)
-                .unwrap_or(caller_corp);
+            let effective_corp = resolve_caller_corp_in_snap(snap, char_id, session_corp);
             validate_reject_contract_preconditions(snap, c, cid, char_id, effective_corp, now_unix)?;
             Ok(is_contract_due(c, now_unix))
         })?;
@@ -1023,12 +1220,7 @@ pub(crate) fn handle_reject_delete_fail(
         } else {
             c.issuer_id
         };
-        let effective_corp = snap
-            .characters
-            .get(&char_id)
-            .map(|ch| ch.corporation_id)
-            .filter(|&id| id != 0)
-            .unwrap_or(caller_corp);
+        let effective_corp = resolve_caller_corp_in_snap(snap, char_id, session_corp);
         let party_chars = collect_contract_notify_chars(snap, &c);
         let has_caller_corp_contract_role = has_corp_contract_role(snap, char_id, effective_corp, now_unix);
 
@@ -1057,11 +1249,15 @@ pub(crate) fn handle_reject_delete_fail(
             return Ok(("Rejected", vec![c.issuer_id]));
         }
 
-        let can_manage_as_issuer = c.issuer_id == char_id
-            || (c.for_corp
-                && c.issuer_corp_id != 0
+        // Corporate contracts belong to `issuer_corp_id`, not the individual creator:
+        // departing or losing Contract Manager/Director revokes delete/management authority.
+        let can_manage_as_issuer = if c.for_corp {
+            c.issuer_corp_id != 0
                 && c.issuer_corp_id == effective_corp
-                && has_caller_corp_contract_role);
+                && has_caller_corp_contract_role
+        } else {
+            c.issuer_id == char_id
+        };
         let is_corp_acceptor =
             effective_corp != 0 && c.acceptor_id == Some(effective_corp) && has_caller_corp_contract_role;
         if !can_manage_as_issuer && c.acceptor_id != Some(char_id) && !is_corp_acceptor {
@@ -1149,9 +1345,10 @@ pub(crate) fn handle_get_login_info(
     session: &SessionState,
 ) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
-    let caller_corp = session.corporation_id.unwrap_or(0);
+    let session_corp = session.corporation_id;
     let now_unix = ctx.now_unix();
     Ok(ctx.db.with_snapshot(|snap| {
+        let caller_corp = resolve_caller_corp_in_snap(snap, char_id, session_corp);
         let dismissed: HashSet<String> = snap
             .quasar_state_blobs
             .get("contract_dismissed_notifs")

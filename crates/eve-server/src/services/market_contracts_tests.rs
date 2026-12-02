@@ -451,10 +451,18 @@ fn startup_check_and_contract_container_rbac() {
     let npc_cont_id = 9_100_813;
 
     // 1. Unauthenticated StartupCheck must fail closed without mutating market_orders.
-    // Ensure Sleeper orders start unseeded even when `test_ctx()` returns the first `ServerContext::new()`.
+    let seeded = handle(&ctx, &mut jita_session(q2_id, corp_id), "marketProxy", "StartupCheck", &[], &kw)
+        .unwrap()
+        .unwrap();
+    assert_eq!(seeded.dict_get("status"), Some(&PyRep::String("ok".into())));
+    assert_eq!(seeded.dict_get("sleeperBuyOrdersSeeded"), Some(&PyRep::Bool(true)));
+    assert_eq!(seeded.dict_get("expiredOrdersSwept"), Some(&PyRep::Integer(0)));
+
+    // Ensure StartupCheck stays strictly read-only even when Sleeper orders are removed (ECO-04).
     ctx.db
         .with_mut_snapshot(|s| s.market_orders.retain(|_, o| !is_permanent_npc_sleeper_buy_order(o)));
     let before_orders = ctx.db.with_snapshot(|s| s.market_orders.len());
+    let before_next_eid = ctx.db.with_snapshot(|s| s.next_entity_id);
     let mut unauth_sess = SessionState::new(9199);
     let unauth_err = handle(&ctx, &mut unauth_sess, "marketProxy", "StartupCheck", &[], &kw)
         .unwrap()
@@ -462,22 +470,23 @@ fn startup_check_and_contract_container_rbac() {
     assert!(!unauth_err.code.is_empty());
     assert_eq!(ctx.db.with_snapshot(|s| s.market_orders.len()), before_orders);
 
-    // 2. Authenticated StartupCheck seeds Sleeper orders on first call, then runs read-pure on subsequent calls.
+    // 2. Authenticated StartupCheck never mutates market_orders or sweeps/seeds on read path (ECO-04).
     let mut sess_q2 = jita_session(q2_id, corp_id);
     let first = handle(&ctx, &mut sess_q2, "marketProxy", "StartupCheck", &[], &kw)
         .unwrap()
         .unwrap();
     assert_eq!(first.dict_get("status"), Some(&PyRep::String("ok".into())));
-    let after_first_orders = ctx.db.with_snapshot(|s| s.market_orders.len());
-    let next_eid_after_first = ctx.db.with_snapshot(|s| s.next_entity_id);
-    assert!(after_first_orders > before_orders);
+    assert_eq!(first.dict_get("sleeperBuyOrdersSeeded"), Some(&PyRep::Bool(false)));
+    assert_eq!(first.dict_get("expiredOrdersSwept"), Some(&PyRep::Integer(0)));
+    assert_eq!(ctx.db.with_snapshot(|s| s.market_orders.len()), before_orders);
+    assert_eq!(ctx.db.with_snapshot(|s| s.next_entity_id), before_next_eid);
 
     let second = handle(&ctx, &mut sess_q2, "marketProxy", "StartupCheck", &[], &kw)
         .unwrap()
         .unwrap();
     assert_eq!(second.dict_get("status"), Some(&PyRep::String("ok".into())));
     assert_eq!(second.dict_get("expiredOrdersSwept"), Some(&PyRep::Integer(0)));
-    assert_eq!(ctx.db.with_snapshot(|s| s.next_entity_id), next_eid_after_first);
+    assert_eq!(ctx.db.with_snapshot(|s| s.next_entity_id), before_next_eid);
 
     // 3. contractProxy.{GetItemsInContainer, GetNumItemsInContainers} enforce container ownership & hangar query roles.
     ctx.db.with_mut_snapshot(|s| {
@@ -603,56 +612,102 @@ fn startup_check_and_contract_container_rbac() {
         PyRep::List(vec![])
     );
 
-    // Foreign character / corp / NPC corp IDs passed directly as containerID fail closed.
+    // Foreign character / corp / NPC corp IDs passed directly as containerID return uniform empty responses (no entity-type oracle).
     assert_eq!(
-        handle(&ctx, &mut sess_plain, "contractProxy", "GetItemsInContainer", &[PyRep::Integer(corp_id)], &kw)
-            .unwrap()
-            .unwrap_err()
-            .code,
-        "CorpRoleDenied"
+        handle(
+            &ctx,
+            &mut sess_plain,
+            "contractProxy",
+            "GetItemsInContainer",
+            &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(corp_id)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap(),
+        PyRep::List(vec![])
     );
     assert_eq!(
-        handle(&ctx, &mut sess_plain, "contractProxy", "GetNumItemsInContainers", &[PyRep::Integer(npc_corp_id)], &kw)
-            .unwrap()
-            .unwrap_err()
-            .code,
-        "CorpRoleDenied"
+        handle(
+            &ctx,
+            &mut sess_plain,
+            "contractProxy",
+            "GetNumItemsInContainers",
+            &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(npc_corp_id)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap(),
+        PyRep::Dict(vec![])
     );
     assert_eq!(
-        handle(&ctx, &mut sess_plain, "contractProxy", "GetItemsInContainer", &[PyRep::Integer(q1_id)], &kw)
-            .unwrap()
-            .unwrap_err()
-            .code,
-        "AccessDenied"
+        handle(
+            &ctx,
+            &mut sess_plain,
+            "contractProxy",
+            "GetItemsInContainer",
+            &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(q1_id)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap(),
+        PyRep::List(vec![])
     );
 
     // Roleless member & wrong-division member are denied CorpRoleDenied.
     assert_eq!(
-        handle(&ctx, &mut sess_plain, "contractProxy", "GetItemsInContainer", &[PyRep::Integer(corp_cont_id)], &kw)
-            .unwrap()
-            .unwrap_err()
-            .code,
+        handle(
+            &ctx,
+            &mut sess_plain,
+            "contractProxy",
+            "GetItemsInContainer",
+            &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(corp_cont_id)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
         "CorpRoleDenied"
     );
     assert_eq!(
-        handle(&ctx, &mut sess_q1, "contractProxy", "GetNumItemsInContainers", &[PyRep::List(vec![PyRep::Integer(corp_cont_id)])], &kw)
-            .unwrap()
-            .unwrap_err()
-            .code,
+        handle(
+            &ctx,
+            &mut sess_q1,
+            "contractProxy",
+            "GetNumItemsInContainers",
+            &[PyRep::Integer(JITA_STATION_ID), PyRep::List(vec![PyRep::Integer(corp_cont_id)])],
+            &kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
         "CorpRoleDenied"
     );
     assert_eq!(
-        handle(&ctx, &mut sess_npc, "contractProxy", "GetItemsInContainer", &[PyRep::Integer(npc_cont_id)], &kw)
-            .unwrap()
-            .unwrap_err()
-            .code,
+        handle(
+            &ctx,
+            &mut sess_npc,
+            "contractProxy",
+            "GetItemsInContainer",
+            &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(npc_cont_id)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
         "CorpRoleDenied"
     );
 
     // Matching division hangar query role (CorpSAG2 -> ROLE_HANGAR_CAN_QUERY[1]) succeeds.
-    let items_rep = handle(&ctx, &mut sess_q2, "contractProxy", "GetItemsInContainer", &[PyRep::Integer(corp_cont_id)], &kw)
-        .unwrap()
-        .unwrap();
+    let items_rep = handle(
+        &ctx,
+        &mut sess_q2,
+        "contractProxy",
+        "GetItemsInContainer",
+        &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(corp_cont_id)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
     let PyRep::List(rows) = items_rep else { panic!("expected List from GetItemsInContainer"); };
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].dict_get("itemID"), Some(&PyRep::Integer(corp_item_id)));
@@ -662,7 +717,7 @@ fn startup_check_and_contract_container_rbac() {
         &mut sess_q2,
         "contractProxy",
         "GetNumItemsInContainers",
-        &[PyRep::List(vec![PyRep::Integer(corp_cont_id)])],
+        &[PyRep::Integer(JITA_STATION_ID), PyRep::List(vec![PyRep::Integer(corp_cont_id)])],
         &kw,
     )
     .unwrap()
@@ -859,10 +914,17 @@ fn startup_check_and_contract_container_rbac() {
 
     // Nested box (Cargo) inside CorpSAG2 box inside corp office denies q1 across all ancestor hops.
     assert_eq!(
-        handle(&ctx, &mut sess_q1, "contractProxy", "GetItemsInContainer", &[PyRep::Integer(sag2_nested_box_id)], &kw)
-            .unwrap()
-            .unwrap_err()
-            .code,
+        handle(
+            &ctx,
+            &mut sess_q1,
+            "contractProxy",
+            "GetItemsInContainer",
+            &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(sag2_nested_box_id)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
         "CorpRoleDenied"
     );
     assert_eq!(
@@ -871,7 +933,7 @@ fn startup_check_and_contract_container_rbac() {
             &mut sess_q1,
             "contractProxy",
             "GetNumItemsInContainers",
-            &[PyRep::List(vec![PyRep::Integer(sag2_nested_box_id)])],
+            &[PyRep::Integer(JITA_STATION_ID), PyRep::List(vec![PyRep::Integer(sag2_nested_box_id)])],
             &kw,
         )
         .unwrap()
@@ -881,9 +943,16 @@ fn startup_check_and_contract_container_rbac() {
     );
 
     // q2 sees nested item & count inside CorpSAG2 box, and sees its CorpSAG2 office items when filtered.
-    let q2_nested = handle(&ctx, &mut sess_q2, "contractProxy", "GetItemsInContainer", &[PyRep::Integer(sag2_nested_box_id)], &kw)
-        .unwrap()
-        .unwrap();
+    let q2_nested = handle(
+        &ctx,
+        &mut sess_q2,
+        "contractProxy",
+        "GetItemsInContainer",
+        &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(sag2_nested_box_id)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
     let PyRep::List(q2_nested_rows) = q2_nested else {
         panic!("expected List from nested GetItemsInContainer");
     };
@@ -894,7 +963,7 @@ fn startup_check_and_contract_container_rbac() {
         &mut sess_q2,
         "contractProxy",
         "GetNumItemsInContainers",
-        &[PyRep::List(vec![PyRep::Integer(sag2_nested_box_id)])],
+        &[PyRep::Integer(JITA_STATION_ID), PyRep::List(vec![PyRep::Integer(sag2_nested_box_id)])],
         &kw,
     )
     .unwrap()
@@ -996,7 +1065,7 @@ fn get_num_items_in_containers_rejects_mixed_invalid_ids_and_checks_db_first_and
             &mut valid_sess,
             "contractProxy",
             "GetNumItemsInContainers",
-            &[PyRep::List(vec![PyRep::Integer(corp_box_id)])],
+            &[PyRep::Integer(JITA_STATION_ID), PyRep::List(vec![PyRep::Integer(corp_box_id)])],
             &kw,
         )
         .unwrap()
@@ -1023,7 +1092,7 @@ fn get_num_items_in_containers_rejects_mixed_invalid_ids_and_checks_db_first_and
                 &mut valid_sess,
                 "contractProxy",
                 "GetNumItemsInContainers",
-                &[bad_arg],
+                &[PyRep::Integer(JITA_STATION_ID), bad_arg],
                 &kw,
             )
             .unwrap()
@@ -1042,7 +1111,7 @@ fn get_num_items_in_containers_rejects_mixed_invalid_ids_and_checks_db_first_and
             &mut omitted_sess,
             "contractProxy",
             "GetItemsInContainer",
-            &[PyRep::Integer(corp_box_id)],
+            &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(corp_box_id)],
             &kw,
         )
         .unwrap()
@@ -1059,7 +1128,7 @@ fn get_num_items_in_containers_rejects_mixed_invalid_ids_and_checks_db_first_and
             &mut stale_sess,
             "contractProxy",
             "GetNumItemsInContainers",
-            &[PyRep::List(vec![PyRep::Integer(corp_box_id)])],
+            &[PyRep::Integer(JITA_STATION_ID), PyRep::List(vec![PyRep::Integer(corp_box_id)])],
             &kw,
         )
         .unwrap()
@@ -1166,7 +1235,7 @@ fn contract_container_corp_access_ignores_stale_session_corp_role() {
             &mut plain_sess,
             "contractProxy",
             "GetNumItemsInContainers",
-            &[PyRep::List(vec![PyRep::Integer(corp_box_id)])],
+            &[PyRep::Integer(JITA_STATION_ID), PyRep::List(vec![PyRep::Integer(corp_box_id)])],
             &kw,
         )
         .unwrap()
@@ -1209,7 +1278,7 @@ fn contract_container_corp_access_ignores_stale_session_corp_role() {
             &mut plain_sess,
             "contractProxy",
             "GetNumItemsInContainers",
-            &[PyRep::List(vec![PyRep::Integer(corp_box_id)])],
+            &[PyRep::Integer(JITA_STATION_ID), PyRep::List(vec![PyRep::Integer(corp_box_id)])],
             &kw,
         )
         .unwrap()
@@ -2551,15 +2620,20 @@ fn indexed_plex_hangar_and_contract_container_queries_avoid_full_table_walks() {
     ctx.db.with_snapshot(|snap| {
         let stack = find_sellable_plex_hangar_stack(snap, char_id, JITA_STATION_ID, 10);
         assert_eq!(stack, Some(big_plex_id));
+        let mut access_cache = CorpAccessCache::default();
+        let opts = ContractContainerQueryOpts {
+            location_hint: Some(JITA_STATION_ID),
+            for_corp: false,
+            req_flag_num: None,
+        };
         let items = inspect_contract_container_items(
             &ctx,
             snap,
+            &mut access_cache,
             &sess,
             char_id,
             cont_id,
-            Some(JITA_STATION_ID),
-            false,
-            None,
+            opts,
             1_750_000_000,
         )
         .expect("container query")

@@ -348,7 +348,16 @@ fn plex_orders_history_and_contract_auction_finish_lifecycle() {
     let page_info = handle(&ctx, &mut sess, "contractProxy", "CollectMyPageInfo", &[], &kw).unwrap().unwrap();
     assert_eq!(page_info.dict_get("numOutstandingContractsNonCorp").and_then(PyRep::as_i64), Some(1));
 
-    let cont_counts = handle(&ctx, &mut sess, "contractProxy", "GetNumItemsInContainers", &[PyRep::List(vec![PyRep::Integer(container_id)])], &kw).unwrap().unwrap();
+    let cont_counts = handle(
+        &ctx,
+        &mut sess,
+        "contractProxy",
+        "GetNumItemsInContainers",
+        &[PyRep::Integer(JITA_STATION_ID), PyRep::List(vec![PyRep::Integer(container_id)])],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
     let PyRep::Dict(pairs) = cont_counts else { panic!("expected Dict from GetNumItemsInContainers"); };
     assert_eq!(pairs.len(), 1);
     assert_eq!(pairs[0].0.as_i64(), Some(container_id));

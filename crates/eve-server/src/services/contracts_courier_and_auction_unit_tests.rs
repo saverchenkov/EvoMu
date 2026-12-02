@@ -172,6 +172,12 @@ fn courier_contract_accept_complete_and_break_plastic_wrap_lifecycle() {
 
     // 2. Session at destination, ship still in Jita -> DeliveryShipNotAtDestination
     courier_sess.station_id = Some(DEST_STRUCT_ID);
+    let courier_cid = courier_sess.character_id.unwrap();
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&courier_cid) {
+            ch.station_id = Some(DEST_STRUCT_ID);
+        }
+    });
     let err = handle(&ctx, &mut courier_sess, "contractProxy", "CompleteContract", &[PyRep::Integer(cid)], &kw)
         .unwrap()
         .unwrap_err();
@@ -208,6 +214,9 @@ fn courier_contract_accept_complete_and_break_plastic_wrap_lifecycle() {
     seed_item(&ctx, 912_102, 34, issuer_id, JITA_STATION_ID, InventoryFlag::Hangar, 300, false);
     courier_sess.station_id = Some(JITA_STATION_ID);
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&courier_cid) {
+            ch.station_id = Some(JITA_STATION_ID);
+        }
         snap.items.get_mut(&courier_ship_id).unwrap().location_id = JITA_STATION_ID;
     });
     let created2 = handle(
@@ -505,7 +514,12 @@ fn courier_corp_acceptor_structure_destination_location_metadata_and_expiry() {
     // Move hauler + corp ship + wrap to DEST_STRUCT_ID
     hauler_sess.station_id = None;
     hauler_sess.structure_id = Some(DEST_STRUCT_ID);
+    let hauler_cid = hauler_sess.character_id.unwrap();
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&hauler_cid) {
+            ch.station_id = None;
+            ch.structure_id = Some(DEST_STRUCT_ID);
+        }
         snap.items.get_mut(&wrap_id).unwrap().location_id = DEST_STRUCT_ID;
     });
     assert_eq!(
@@ -545,6 +559,12 @@ fn courier_corp_acceptor_structure_destination_location_metadata_and_expiry() {
     seed_item(&ctx, 914_101, 34, issuer_corp, JITA_STATION_ID, InventoryFlag::CorpDeliveries, 20, false);
     hauler_sess.station_id = Some(JITA_STATION_ID);
     hauler_sess.structure_id = None;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&hauler_cid) {
+            ch.station_id = Some(JITA_STATION_ID);
+            ch.structure_id = None;
+        }
+    });
     let c2 = created_cid(
         &handle(
             &ctx,
@@ -1401,4 +1421,385 @@ fn bf1478_pre_01_finish_auction_no_winner_for_corp_restores_orig_flag_and_delive
             .code,
         "GMRoleRequired"
     );
+}
+
+#[test]
+fn corp_contract_delete_denies_former_member_and_demoted_issuer_while_allowing_current_manager() {
+    let ctx = make_test_context();
+    let corp_id = 98_916_001_i64;
+    let other_corp = 98_916_002_i64;
+    let ceo_id = 916_001_i64;
+    let issuer_id = 916_002_i64;
+    let mgr_id = 916_003_i64;
+    let item_id = 916_101_i64;
+
+    seed_char(&ctx, ceo_id, corp_id, None, Some(JITA_STATION_ID), 916_501, 10_000_000);
+    seed_char(&ctx, issuer_id, corp_id, None, Some(JITA_STATION_ID), 916_502, 10_000_000);
+    seed_char(&ctx, mgr_id, corp_id, None, Some(JITA_STATION_ID), 916_503, 10_000_000);
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = eve_db::CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.name = "ContractAuthCorp".into();
+        corp.ticker = "CAUTH".into();
+        corp.ceo_id = ceo_id;
+        corp.members.extend([ceo_id, issuer_id, mgr_id]);
+        corp.member_roles.insert(
+            issuer_id,
+            eve_db::corp_roles::ROLE_CONTRACT_MANAGER
+                | eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[0]
+                | eve_db::corp_roles::ROLE_ACCOUNT_CAN_TAKE[0],
+        );
+        corp.ensure_wallet_divisions();
+        corp.set_division_balance(1, IskCents::from_isk(20_000_000));
+        snap.corporations.insert(corp_id, corp);
+
+        snap.items.insert(
+            item_id,
+            InventoryItemRecord {
+                item_id,
+                type_id: 34,
+                owner_id: corp_id,
+                location_id: JITA_STATION_ID,
+                flag: InventoryFlag::CorpSAG1,
+                quantity: 50,
+                ..Default::default()
+            },
+        );
+    });
+
+    let mut issuer_sess = make_authed_session(1, issuer_id, corp_id, None, Some(JITA_STATION_ID), Some(916_502));
+    issuer_sess.corp_role = eve_db::corp_roles::ROLE_CONTRACT_MANAGER;
+    let kw = HashMap::new();
+    let created = handle(
+        &ctx,
+        &mut issuer_sess,
+        "contractProxy",
+        "CreateContract",
+        &[PyRep::keyval([
+            ("type", PyRep::String("ItemExchange".into())),
+            ("availability", PyRep::String("Public".into())),
+            ("startStationID", PyRep::Integer(JITA_STATION_ID)),
+            ("price", PyRep::Real(50_000.0)),
+            ("forCorp", PyRep::Bool(true)),
+            ("itemList", PyRep::Integer(item_id)),
+        ])],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    let cid = created_cid(&created).unwrap();
+
+    // Issuer leaves the corporation in DB while retaining stale session.corporation_id -> denied.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&issuer_id).unwrap().corporation_id = other_corp;
+        let corp = snap.corporations.get_mut(&corp_id).unwrap();
+        corp.members.remove(&issuer_id);
+        corp.member_roles.remove(&issuer_id);
+    });
+    assert_eq!(
+        handle(&ctx, &mut issuer_sess, "contractProxy", "DeleteContract", &[PyRep::Integer(cid)], &kw)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "ContractOwnershipViolation"
+    );
+
+    // Rejoins corporation without ROLE_CONTRACT_MANAGER / ROLE_DIRECTOR (despite stale session.corp_role) -> still denied.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&issuer_id).unwrap().corporation_id = corp_id;
+        snap.corporations.get_mut(&corp_id).unwrap().members.insert(issuer_id);
+    });
+    assert_eq!(
+        handle(&ctx, &mut issuer_sess, "contractProxy", "DeleteContract", &[PyRep::Integer(cid)], &kw)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "ContractOwnershipViolation"
+    );
+
+    // Current Contract Manager in corp can cancel and restore the item cleanly.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations
+            .get_mut(&corp_id)
+            .unwrap()
+            .member_roles
+            .insert(mgr_id, eve_db::corp_roles::ROLE_CONTRACT_MANAGER);
+    });
+    let mut mgr_sess = make_authed_session(2, mgr_id, corp_id, None, Some(JITA_STATION_ID), Some(916_503));
+    assert_eq!(
+        handle(&ctx, &mut mgr_sess, "contractProxy", "DeleteContract", &[PyRep::Integer(cid)], &kw)
+            .unwrap()
+            .unwrap()
+            .dict_get("status")
+            .and_then(|v| v.as_str()),
+        Some("Deleted")
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&item_id].location_id, JITA_STATION_ID);
+        assert_eq!(snap.items[&item_id].flag, InventoryFlag::CorpSAG1);
+    });
+}
+
+#[test]
+fn contract_handlers_prefer_db_character_state_and_support_create_idempotency_and_nested_items() {
+    let ctx = make_test_context();
+    let corp_a = 98_917_001_i64;
+    let corp_b = 98_917_002_i64;
+    let issuer_id = 917_001_i64;
+    let hauler_id = 917_002_i64;
+    let dest_station = 60_008_494_i64;
+    let item_ok = 917_101_i64;
+    let container_id = 917_102_i64;
+    let nested_item = 917_103_i64;
+    let wtb_item = 917_104_i64;
+
+    seed_char(&ctx, issuer_id, corp_a, None, Some(DEST_STRUCT_ID), 917_501, 50_000_000);
+    seed_char(&ctx, hauler_id, corp_a, None, Some(JITA_STATION_ID), 917_502, 50_000_000);
+    seed_item(&ctx, 917_502, 587, hauler_id, JITA_STATION_ID, InventoryFlag::Hangar, 1, true);
+    ctx.db.with_mut_snapshot(|snap| {
+        for (cid, name) in [(corp_a, "CorpA"), (corp_b, "CorpB")] {
+            let mut c = eve_db::CorporationRecord::default();
+            c.corporation_id = cid;
+            c.name = name.into();
+            c.ticker = name.into();
+            c.ceo_id = issuer_id + cid;
+            c.ensure_wallet_divisions();
+            c.set_division_balance(1, IskCents::from_isk(10_000_000));
+            snap.corporations.insert(cid, c);
+        }
+        snap.items.insert(
+            item_ok,
+            InventoryItemRecord {
+                item_id: item_ok, type_id: 34, owner_id: issuer_id,
+                location_id: JITA_STATION_ID, flag: InventoryFlag::Hangar, quantity: 100, ..Default::default()
+            },
+        );
+        snap.items.insert(
+            wtb_item,
+            InventoryItemRecord {
+                item_id: wtb_item, type_id: 34, owner_id: issuer_id,
+                location_id: JITA_STATION_ID, flag: InventoryFlag::Hangar, quantity: 25, ..Default::default()
+            },
+        );
+        snap.items.insert(
+            container_id,
+            InventoryItemRecord {
+                item_id: container_id, type_id: 3293, owner_id: issuer_id,
+                location_id: DEST_STRUCT_ID, flag: InventoryFlag::Hangar, quantity: 1, singleton: true, ..Default::default()
+            },
+        );
+        snap.items.insert(
+            nested_item,
+            InventoryItemRecord {
+                item_id: nested_item, type_id: 34, owner_id: issuer_id,
+                location_id: container_id, flag: InventoryFlag::Cargo, quantity: 40, ..Default::default()
+            },
+        );
+        snap.skills.entry(issuer_id).or_default().insert(
+            25235,
+            eve_db::TrainedSkillRecord { type_id: 25235, level: 1, skill_points: 1000.0 },
+        );
+    });
+
+    // Malformed itemList entries are rejected instead of dropped.
+    let mut issuer_sess = make_authed_session(1, issuer_id, corp_a, None, Some(JITA_STATION_ID), Some(917_501));
+    let kw = HashMap::new();
+    for bad_list in [
+        PyRep::List(vec![PyRep::Bool(true)]),
+        PyRep::List(vec![PyRep::Integer(item_ok), PyRep::Integer(0)]),
+        PyRep::List(vec![PyRep::String("bad".into())]),
+    ] {
+        assert_eq!(
+            handle(
+                &ctx,
+                &mut issuer_sess,
+                "contractProxy",
+                "CreateContract",
+                &[PyRep::keyval([
+                    ("type", PyRep::String("ItemExchange".into())),
+                    ("availability", PyRep::String("Public".into())),
+                    ("startStationID", PyRep::Integer(JITA_STATION_ID)),
+                    ("price", PyRep::Real(10_000.0)),
+                    ("itemList", bad_list),
+                ])],
+                &kw,
+            )
+            .unwrap()
+            .unwrap_err()
+            .code,
+            "InvalidContractParameters"
+        );
+    }
+
+    // Stale session.station_id = Jita is ignored when DB character is at DEST_STRUCT_ID.
+    // Omitting startStationID creates contract at DEST_STRUCT_ID, escrowing container + nested item (ECO-119).
+    ctx.db.with_mut_snapshot(|s| {
+        s.characters.get_mut(&issuer_id).unwrap().user_id = 1;
+    });
+    ctx.db
+        .acquire_online_lock(1, 1, Some(issuer_id), true, ctx.now_unix())
+        .unwrap();
+    let bal_before_idem = ctx.db.with_snapshot(|s| s.characters[&issuer_id].balance);
+    let _ = ctx.drain_notifications_for_char(issuer_id);
+    let mut idem_kw = HashMap::new();
+    idem_kw.insert("idempotencyKey".into(), PyRep::String("idem-k1".into()));
+    let payload_idem = PyRep::keyval([
+        ("type", PyRep::String("ItemExchange".into())),
+        ("availability", PyRep::String("Public".into())),
+        ("price", PyRep::Real(200_000.0)),
+        ("title", PyRep::String("Anchored Box".into())),
+        ("itemList", PyRep::Integer(container_id)),
+    ]);
+    let cid1 = created_cid(
+        &handle(&ctx, &mut issuer_sess, "contractProxy", "CreateContract", &[payload_idem.clone()], &idem_kw)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ctx.db.with_snapshot(|s| s.contracts[&cid1].start_station_id), DEST_STRUCT_ID);
+    let bal_after_first = ctx.db.with_snapshot(|s| s.characters[&issuer_id].balance);
+    assert!(bal_after_first < bal_before_idem);
+    assert_eq!(ctx.drain_notifications_for_char(issuer_id).iter().filter(|n| n.event == "OnContractCreated").count(), 1);
+
+    // Retry with identical idempotencyKey returns existing cid1 without double-charging or notifying.
+    let cid1_retry = created_cid(
+        &handle(&ctx, &mut issuer_sess, "contractProxy", "CreateContract", &[payload_idem], &idem_kw)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cid1_retry, cid1);
+    assert_eq!(ctx.db.with_snapshot(|s| s.characters[&issuer_id].balance), bal_after_first);
+    assert_eq!(ctx.drain_notifications_for_char(issuer_id).iter().filter(|n| n.event == "OnContractCreated").count(), 0);
+
+    // Same idempotencyKey with mismatched payload must fail closed.
+    let payload_diff = PyRep::keyval([
+        ("type", PyRep::String("ItemExchange".into())),
+        ("availability", PyRep::String("Public".into())),
+        ("price", PyRep::Real(250_000.0)),
+        ("title", PyRep::String("Anchored Box".into())),
+        ("itemList", PyRep::Integer(container_id)),
+    ]);
+    assert_eq!(
+        handle(&ctx, &mut issuer_sess, "contractProxy", "CreateContract", &[payload_diff], &idem_kw)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "InvalidContractParameters"
+    );
+
+    // WTB ItemExchange idempotency retry succeeds without double-charging broker fee.
+    let wtb_payload = PyRep::keyval([
+        ("type", PyRep::String("ItemExchange".into())),
+        ("availability", PyRep::String("Public".into())),
+        ("startStationID", PyRep::Integer(JITA_STATION_ID)),
+        ("price", PyRep::Real(100_000.0)),
+        ("reward", PyRep::Real(25_000.0)),
+        ("itemList", PyRep::Integer(wtb_item)),
+        (
+            "requestedItems",
+            PyRep::List(vec![PyRep::Tuple(vec![PyRep::Integer(34), PyRep::Integer(5)])]),
+        ),
+    ]);
+    let mut wtb_kw = HashMap::new();
+    wtb_kw.insert("idempotencyKey".into(), PyRep::String("idem-wtb-1".into()));
+    let wtb_cid = created_cid(
+        &handle(&ctx, &mut issuer_sess, "contractProxy", "CreateContract", &[wtb_payload.clone()], &wtb_kw)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    let bal_after_wtb = ctx.db.with_snapshot(|s| s.characters[&issuer_id].balance);
+    assert_eq!(
+        created_cid(
+            &handle(&ctx, &mut issuer_sess, "contractProxy", "CreateContract", &[wtb_payload], &wtb_kw)
+                .unwrap()
+                .unwrap(),
+        ),
+        Some(wtb_cid)
+    );
+    assert_eq!(ctx.db.with_snapshot(|s| s.characters[&issuer_id].balance), bal_after_wtb);
+
+    // Create a Jita -> dest_station courier; test DB-authoritative station & ship on Accept/Complete despite stale session.
+    let cour_cid = created_cid(
+        &handle(
+            &ctx,
+            &mut issuer_sess,
+            "contractProxy",
+            "CreateContract",
+            &[PyRep::keyval([
+                ("type", PyRep::String("Courier".into())),
+                ("availability", PyRep::String("Public".into())),
+                ("startStationID", PyRep::Integer(JITA_STATION_ID)),
+                ("endStationID", PyRep::Integer(dest_station)),
+                ("reward", PyRep::Real(25_000.0)),
+                ("collateral", PyRep::Real(50_000.0)),
+                ("itemList", PyRep::Integer(item_ok)),
+            ])],
+            &kw,
+        )
+        .unwrap()
+        .unwrap(),
+    )
+    .unwrap();
+
+    // Hauler is undocked in DB while stale session claims Jita -> AcceptContract rejects.
+    let mut hauler_sess = make_authed_session(2, hauler_id, corp_a, None, Some(JITA_STATION_ID), Some(917_502));
+    ctx.db.with_mut_snapshot(|s| s.characters.get_mut(&hauler_id).unwrap().station_id = None);
+    assert_eq!(
+        handle(&ctx, &mut hauler_sess, "contractProxy", "AcceptContract", &[PyRep::Integer(cour_cid)], &kw)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "MustBeDockedAtStartStation"
+    );
+
+    // Dock hauler at Jita in DB, accept, move ship+wrap to dest_station in DB while leaving stale session at Jita/no ship -> CompleteContract succeeds.
+    ctx.db.with_mut_snapshot(|s| s.characters.get_mut(&hauler_id).unwrap().station_id = Some(JITA_STATION_ID));
+    let acc_rep = handle(&ctx, &mut hauler_sess, "contractProxy", "AcceptContract", &[PyRep::Integer(cour_cid)], &kw)
+        .unwrap()
+        .unwrap();
+    let wrap_id = acc_rep.dict_get("courierPackageID").and_then(PyRep::as_i64).unwrap();
+    ctx.db.with_mut_snapshot(|s| {
+        s.characters.get_mut(&hauler_id).unwrap().station_id = Some(dest_station);
+        s.items.get_mut(&917_502).unwrap().location_id = dest_station;
+        let w = s.items.get_mut(&wrap_id).unwrap();
+        w.location_id = 917_502;
+        w.flag = InventoryFlag::Cargo;
+    });
+    hauler_sess.station_id = Some(JITA_STATION_ID);
+    hauler_sess.ship_id = None;
+    let comp = handle(&ctx, &mut hauler_sess, "contractProxy", "CompleteContract", &[PyRep::Integer(cour_cid)], &kw)
+        .unwrap()
+        .unwrap();
+    assert_eq!(comp.dict_get("status").and_then(|v| v.as_str()), Some("Completed"));
+
+    // Create a WTB contract for corp_a, then move caller's DB corp to corp_b while keeping stale session corp_a -> list queries see corp_b, not corp_a.
+    ctx.db.with_mut_snapshot(|s| {
+        s.corporations.get_mut(&corp_a).unwrap().members.insert(issuer_id);
+        s.corporations.get_mut(&corp_a).unwrap().member_roles.insert(issuer_id, eve_db::corp_roles::ROLE_CONTRACT_MANAGER);
+        s.contracts.insert(
+            917_900,
+            eve_db::ContractRecord {
+                contract_id: 917_900, issuer_id, issuer_corp_id: corp_a, for_corp: true,
+                contract_type: "ItemExchange".into(), status: "Outstanding".into(),
+                start_station_id: JITA_STATION_ID, end_station_id: JITA_STATION_ID, ..Default::default()
+            },
+        );
+        s.characters.get_mut(&issuer_id).unwrap().corporation_id = corp_b;
+    });
+    let curr_list = handle(
+        &ctx,
+        &mut issuer_sess,
+        "contractProxy",
+        "GetMyCurrentContractList",
+        &[PyRep::None, PyRep::Bool(true)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    let PyRep::List(curr_rows) = curr_list.dict_get("contracts").unwrap() else {
+        panic!("expected contract rows list");
+    };
+    assert!(curr_rows.is_empty(), "stale session corp_a contracts must not appear for corp_b character");
 }

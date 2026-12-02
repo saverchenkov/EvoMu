@@ -44,7 +44,7 @@ pub(crate) struct MarketOrderMeta {
     pub(crate) closed_unix: Option<u64>,
 }
 
-fn market_order_meta_note_id(order_id: i64) -> i64 {
+pub(crate) fn market_order_meta_note_id(order_id: i64) -> i64 {
     -(4_000_000_000_000_i64.saturating_add(order_id.abs()))
 }
 
