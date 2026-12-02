@@ -1445,21 +1445,6 @@ pub async fn complete_special_dungeon_instance(
     )))
 }
 
-fn resolve_session_system_id(
-    ctx: &ServerContext,
-    session: &SessionState,
-) -> Result<SolarSystemId, BridgeRpcError> {
-    session
-        .solar_system_id
-        .or_else(|| {
-            session.character_id.and_then(|cid| {
-                ctx.db
-                    .with_snapshot(|s| s.characters.get(&cid).map(|c| c.solar_system_id))
-            })
-        })
-        .ok_or_else(|| rpc_err("NotInSpace", "Action requires an active solar system session"))
-}
-
 fn resolve_explicit_or_session_system_id(
     ctx: &ServerContext,
     session: &SessionState,
@@ -1484,7 +1469,7 @@ fn resolve_explicit_or_session_system_id(
         };
         Ok(sid)
     } else {
-        resolve_session_system_id(ctx, session)
+        ctx.resolve_session_solar_system_id(session)
     }
 }
 

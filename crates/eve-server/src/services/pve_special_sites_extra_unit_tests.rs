@@ -774,3 +774,163 @@ async fn rpc_handlers_triglavian_signatures_and_drifter_hive_progression() {
         Some(true)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn special_site_queries_delegate_session_and_db_solar_system_resolution_and_fail_closed() {
+    let trig_sys = triglavian_minor_victory_systems()[0];
+    let hive_sys = 31_000_001_u32;
+    let (ctx, mut session, char_id, _) = make_ctx_and_pilot(trig_sys, true);
+    let kw = HashMap::new();
+
+    // Seed Triglavian sites, Drifter hive, and interference without requiring session.solar_system_id.
+    crate::services::pve_special_sites::ensure_special_sites_spawned_for_system(&ctx, trig_sys)
+        .await;
+    crate::services::pve_special_sites::ensure_special_sites_spawned_for_system(&ctx, hive_sys)
+        .await;
+    with_pve_special_reg(&ctx, |reg| {
+        reg.interference_by_system.insert(
+            trig_sys,
+            SystemInterferenceRecord {
+                solar_system_id: trig_sys,
+                interference_level: 0.45,
+                band: 2,
+                last_updated_sec: 1_775_000_000,
+            },
+        );
+    });
+
+    // When session.solar_system_id is None or Some(0), special-site RPCs resolve from DB character row.
+    for unset_sess in [None, Some(0)] {
+        session.solar_system_id = unset_sess;
+        ctx.db.with_mut_snapshot(|snap| {
+            if let Some(ch) = snap.characters.get_mut(&char_id) {
+                ch.solar_system_id = trig_sys;
+            }
+        });
+
+        let trig_rep = handle_pve_special_sites(
+            &ctx,
+            &mut session,
+            "dungeonInstanceCacheMgr",
+            "GetTriglavianSiteInstances",
+            &[],
+            &kw,
+        )
+        .await
+        .expect("handled")
+        .expect("triglavian instances from DB fallback");
+        let PyRep::Dict(ref entries) = trig_rep else {
+            panic!("expected dict, got {trig_rep:?}");
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0.as_i64(), Some(i64::from(trig_sys)));
+        let PyRep::List(ref site_list) = entries[0].1 else {
+            panic!("expected list, got {:?}", entries[0].1);
+        };
+        assert_eq!(site_list.len(), 2);
+
+        let local_int = handle_pve_special_sites(
+            &ctx,
+            &mut session,
+            "solarsystemInterferenceMgr",
+            "GetLocalInterferenceState",
+            &[],
+            &kw,
+        )
+        .await
+        .expect("handled")
+        .expect("local interference from DB fallback");
+        assert_eq!(
+            local_int.dict_get("solarSystemID").and_then(|v| v.as_i64()),
+            Some(i64::from(trig_sys))
+        );
+        assert_eq!(
+            local_int
+                .dict_get("interferenceBand")
+                .and_then(|v| v.as_i64()),
+            Some(2)
+        );
+
+        let band_int = handle_pve_special_sites(
+            &ctx,
+            &mut session,
+            "solarsystemInterferenceMgr",
+            "GetSolarSystemInterferenceBand",
+            &[],
+            &kw,
+        )
+        .await
+        .expect("handled")
+        .expect("interference band from DB fallback");
+        assert_eq!(
+            band_int.dict_get("solarSystemID").and_then(|v| v.as_i64()),
+            Some(i64::from(trig_sys))
+        );
+        assert_eq!(
+            band_int.dict_get("bandLabel").and_then(PyRep::as_str),
+            Some("Medium")
+        );
+
+        ctx.db.with_mut_snapshot(|snap| {
+            if let Some(ch) = snap.characters.get_mut(&char_id) {
+                ch.solar_system_id = hive_sys;
+            }
+        });
+        let sig_rep = handle_pve_special_sites(
+            &ctx,
+            &mut session,
+            "dungeonInstanceCacheMgr",
+            "GetSignatureInstances",
+            &[],
+            &kw,
+        )
+        .await
+        .expect("handled")
+        .expect("drifter signature from DB fallback");
+        assert_eq!(
+            sig_rep,
+            PyRep::Dict(vec![(PyRep::Integer(i64::from(hive_sys)), PyRep::Integer(1))])
+        );
+    }
+
+    // When both session.solar_system_id and DB ch.solar_system_id are unset/0, fail closed with NotInSpace.
+    session.solar_system_id = None;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = 0;
+        }
+    });
+    for (svc, method) in [
+        ("dungeonInstanceCacheMgr", "GetTriglavianSiteInstances"),
+        ("dungeonInstanceCacheMgr", "GetSignatureInstances"),
+        ("solarsystemInterferenceMgr", "GetLocalInterferenceState"),
+        ("solarsystemInterferenceMgr", "GetSolarSystemInterferenceBand"),
+    ] {
+        let err = handle_pve_special_sites(&ctx, &mut session, svc, method, &[], &kw)
+            .await
+            .expect("handled")
+            .expect_err("unset session and DB solar_system_id must fail closed");
+        assert_eq!(err.code, "NotInSpace", "{svc}.{method} error: {err:?}");
+        assert!(matches!(
+            err.client_error.as_deref(),
+            Some(eve_proto::ClientError::CustomInfo(_))
+        ));
+    }
+
+    // Explicit valid solarSystemID argument still succeeds even when session/DB system are unset.
+    let explicit_trig = handle_pve_special_sites(
+        &ctx,
+        &mut session,
+        "dungeonInstanceCacheMgr",
+        "GetTriglavianSiteInstances",
+        &[PyRep::Integer(i64::from(trig_sys))],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("explicit solarSystemID ignores missing session system");
+    let PyRep::Dict(ref explicit_entries) = explicit_trig else {
+        panic!("expected dict, got {explicit_trig:?}");
+    };
+    assert_eq!(explicit_entries[0].0.as_i64(), Some(i64::from(trig_sys)));
+}
