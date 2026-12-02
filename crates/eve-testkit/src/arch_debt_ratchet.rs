@@ -734,7 +734,7 @@ fn matches_rule_path_exclude(
     exc: &str,
 ) -> bool {
     if exc.starts_with("crates/") {
-        return repo_rel.contains(exc);
+        return repo_rel.starts_with(exc);
     }
     if crate_name == crate::workspace_layout::PRIMARY_SERVER_CRATE {
         return rel_in_src.contains(exc);

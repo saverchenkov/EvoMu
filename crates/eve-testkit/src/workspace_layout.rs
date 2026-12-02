@@ -308,14 +308,21 @@ pub fn default_it_tests_dir() -> Result<PathBuf, String> {
 
 /// Extracts the repo-relative `"crates/<crate>/..."` prefix from `dir` when `dir` resides inside
 /// a `crates/<crate>/...` tree, falling back to `fallback` for synthetic temp paths outside `crates/`.
+///
+/// Lexically normalizes `.` and `..` components first so uncanonicalized sibling paths such as
+/// `CARGO_MANIFEST_DIR.join("../eve-server/tests/it")` resolve to `"crates/eve-server/tests/it"`.
 pub fn repo_rel_prefix_for_dir(dir: &Path, fallback: &str) -> String {
-    let comps: Vec<String> = dir
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().to_string()),
-            _ => None,
-        })
-        .collect();
+    let mut comps: Vec<String> = Vec::new();
+    for c in dir.components() {
+        match c {
+            Component::Normal(s) => comps.push(s.to_string_lossy().to_string()),
+            Component::ParentDir => {
+                let _ = comps.pop();
+            }
+            Component::RootDir | Component::Prefix(_) => comps.clear(),
+            Component::CurDir => {}
+        }
+    }
 
     // Only match `"crates/<eve-*>/..."` so synthetic temp dirs located under an unrelated
     // `/.../crates/` ancestor directory safely fall back to `fallback`.
@@ -770,6 +777,22 @@ members = [
         let ancestor_crates = PathBuf::from("/tmp/crates/synth/it");
         assert_eq!(
             repo_rel_prefix_for_dir(&ancestor_crates, "crates/eve-server/tests/it"),
+            "crates/eve-server/tests/it"
+        );
+        let sibling_server = PathBuf::from("/repo/crates/eve-testkit/../eve-server/tests/it");
+        assert_eq!(
+            repo_rel_prefix_for_dir(&sibling_server, "fallback"),
+            "crates/eve-server/tests/it"
+        );
+        let sibling_extracted =
+            PathBuf::from("/repo/crates/eve-testkit/./../eve-server-it/tests/it");
+        assert_eq!(
+            repo_rel_prefix_for_dir(&sibling_extracted, "fallback"),
+            "crates/eve-server-it/tests/it"
+        );
+        let escaped_crate = PathBuf::from("/repo/crates/eve-testkit/../../target/tmp/it");
+        assert_eq!(
+            repo_rel_prefix_for_dir(&escaped_crate, "crates/eve-server/tests/it"),
             "crates/eve-server/tests/it"
         );
     }

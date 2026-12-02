@@ -275,9 +275,12 @@ fn is_http_route_module(crate_name: &str, rel_unix: &str) -> bool {
             | "eve-server-sso"
             | "eve-bug-reporting"
             | "eve-server-bug-reporting"
-    ) || rel_unix == "sso.rs"
-        || rel_unix == "bug_reporting.rs"
-        || rel_unix.starts_with("esi/")
+    ) || (crate_name == crate::workspace_layout::PRIMARY_SERVER_CRATE
+        && (rel_unix == "sso.rs"
+            || rel_unix == "bug_reporting.rs"
+            || rel_unix.starts_with("esi/")))
+        || (crate::workspace_layout::is_router_runtime_crate(crate_name)
+            && matches!(rel_unix, "sso.rs" | "bug_reporting.rs"))
 }
 
 fn contains_domain_module_reference(code_only: &str, module_name: &str) -> bool {

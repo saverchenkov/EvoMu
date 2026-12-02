@@ -932,6 +932,53 @@ impl SlashRouter {
             && err_non_router.contains("crates/eve-server-economy/src/slash_registry.rs"),
         "expected Rule 2 violation for non-router slash_registry.rs, got:\n{err_non_router}"
     );
+
+    // 5. Legacy HTTP route paths (`sso.rs`, `bug_reporting.rs`, `esi/*.rs`) are exempt in
+    //    `eve-server` (and `sso.rs`/`bug_reporting.rs` in runtime crates, plus dedicated HTTP
+    //    crates `eve-sso`/`eve-bug-reporting`/`eve-esi`), but NOT in non-HTTP sibling crates.
+    let _ = std::fs::remove_file(ws.path().join("crates/eve-server-economy/src/slash_registry.rs"));
+    write_rel(
+        ws.path(),
+        "crates/eve-server/src/sso.rs",
+        "pub fn ok(p: &str) -> bool { p.starts_with(\"/oauth\") }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server/src/bug_reporting.rs",
+        "pub fn ok(p: &str) -> bool { p.starts_with(\"/bugs\") }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server/src/esi/routes.rs",
+        "pub fn ok(p: &str) -> bool { p.starts_with(\"/v1\") }\n",
+    );
+    crate::slash_domain_guard::verify_workspace_slash_domain_closure(ws.path())
+        .expect("legacy HTTP paths inside eve-server must remain exempt");
+
+    write_rel(
+        ws.path(),
+        "crates/eve-server-economy/src/sso.rs",
+        "pub fn bad(p: &str) -> bool { p.starts_with(\"/gm\") }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-economy/src/bug_reporting.rs",
+        "pub fn bad(p: &str) -> bool { p.strip_prefix(\"/gm\").is_some() }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-economy/src/esi/cmd.rs",
+        "pub fn bad(p: &str) -> bool { p.starts_with(\"/gm\") }\n",
+    );
+    let err_http_leak =
+        crate::slash_domain_guard::verify_workspace_slash_domain_closure(ws.path())
+            .expect_err("non-HTTP sibling crate must not inherit legacy HTTP route exemptions");
+    assert!(
+        err_http_leak.contains("crates/eve-server-economy/src/sso.rs")
+            && err_http_leak.contains("crates/eve-server-economy/src/bug_reporting.rs")
+            && err_http_leak.contains("crates/eve-server-economy/src/esi/cmd.rs"),
+        "expected Rule 2 violations for all three non-HTTP sibling paths, got:\n{err_http_leak}"
+    );
 }
 
 #[test]
