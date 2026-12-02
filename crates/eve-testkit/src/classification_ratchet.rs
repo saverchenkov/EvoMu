@@ -214,14 +214,23 @@ impl ClassificationRatchet {
     }
 }
 
+/// Loads `classification_ratchet.json`, verifies live `crates/eve-server/src` against its
+/// shrink-only baseline, and returns the scan report (panicking with diagnostics on failure).
+pub fn verify_repo_ratchet() -> ClassificationScanReport {
+    let ratchet =
+        ClassificationRatchet::load_default().expect("load classification_ratchet.json");
+    assert_eq!(ratchet.version, 2);
+    let report = ratchet
+        .verify_default()
+        .expect("live crates/eve-server/src must match classification_ratchet.json");
+    assert!(report.files_scanned > 50);
+    report
+}
+
 /// Loads `classification_ratchet.json` and panics with diagnostics if any rule regresses above
 /// its shrink-only baseline.
 pub fn assert_ratchet() {
-    let ratchet =
-        ClassificationRatchet::load_default().expect("load classification_ratchet.json");
-    if let Err(err) = ratchet.verify_default() {
-        panic!("Classification literal-ID ratchet failed (#1544):\n{err}");
-    }
+    let _ = verify_repo_ratchet();
 }
 
 /// Scans all non-test production `.rs` files under `server_src_dir` for all 9 classification rules.
@@ -1230,13 +1239,7 @@ mod tests {
 
     #[test]
     fn repo_classification_ratchet_matches_live_eve_server_src() {
-        let ratchet =
-            ClassificationRatchet::load_default().expect("load classification_ratchet.json");
-        assert_eq!(ratchet.version, 2);
-        let report = ratchet
-            .verify_default()
-            .expect("live crates/eve-server/src must match classification_ratchet.json");
-        assert!(report.files_scanned > 50);
+        let _report = verify_repo_ratchet();
     }
 
     #[test]
