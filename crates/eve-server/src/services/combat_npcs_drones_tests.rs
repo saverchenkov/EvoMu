@@ -2822,6 +2822,9 @@ async fn drone_mixed_filter_hull_boarding_ownership_and_fleet_assist_guards() {
 async fn scoop_to_drone_bay_cache_cold_over_cpu_ship_and_dogma_zero_capacity() {
     let (mut ctx, mut sess, char_id, ship_id, sys_id) = make_drone_test_ctx();
     let over_cpu_mod_type = 99_101_u32;
+    let zero_cap_implant_type = 99_102_u32;
+    let zero_cap_effect_id = 59_901_u16;
+    let zero_cap_modifier_attr = 59_902_u16;
     {
         let mut sde = (*ctx.sde).clone();
         // Constraining hull CPU output (attr 48) and adding an over-CPU module (attr 50 = 500)
@@ -2840,6 +2843,34 @@ async fn scoop_to_drone_bay_cache_cold_over_cpu_ship_and_dogma_zero_capacity() {
         );
         over_cpu_t.effect_ids = vec![12];
         sde.types.insert(over_cpu_mod_type, over_cpu_t);
+        sde.effects.insert(
+            zero_cap_effect_id,
+            eve_sde::DogmaEffectType {
+                effect_id: zero_cap_effect_id,
+                name: "syntheticDroneCapZero".to_string(),
+                effect_category: 0,
+                modifiers: vec![eve_sde::EffectModifierSpec {
+                    domain: "shipID".to_string(),
+                    func: "ItemModifier".to_string(),
+                    modified_attribute_id: eve_sde::attr_ids::DRONE_CAPACITY,
+                    modifying_attribute_id: zero_cap_modifier_attr,
+                    operator: 6,
+                    group_id: None,
+                    skill_type_id: None,
+                    effect_id: Some(zero_cap_effect_id),
+                }],
+                ..Default::default()
+            },
+        );
+        let mut zero_cap_imp_t = make_fighter_type(
+            zero_cap_implant_type,
+            300,
+            20,
+            1.0,
+            vec![(zero_cap_modifier_attr, -100.0)],
+        );
+        zero_cap_imp_t.effect_ids = vec![zero_cap_effect_id];
+        sde.types.insert(zero_cap_implant_type, zero_cap_imp_t);
         ctx.sde = Arc::new(sde);
     }
 
@@ -2922,8 +2953,15 @@ async fn scoop_to_drone_bay_cache_cold_over_cpu_ship_and_dogma_zero_capacity() {
         );
     }
 
-    // 1. Cold fitting cache + over-CPU module must NOT panic/deadlock via re-entrant WorldRepository writer lock (`REV-02`).
-    ctx.invalidate_ship_fitting(ship_id);
+    // 1. Cold fitting cache + over-CPU module must NOT panic/deadlock via re-entrant WorldRepository writer lock (`REV-02`, `REV-05`).
+    ctx.invalidate_ship_fitting_cache_only(ship_id);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.module_online_states.get(&over_cpu_mod_id),
+            Some(&true),
+            "over-CPU module must still be online before ScoopToDroneBay invokes get_or_rebuild_ship_fitting"
+        );
+    });
     handle_npcs_drones(
         &ctx,
         &mut sess,
@@ -2941,18 +2979,26 @@ async fn scoop_to_drone_bay_cache_cold_over_cpu_ship_and_dogma_zero_capacity() {
         assert_eq!(
             snap.module_online_states.get(&over_cpu_mod_id),
             Some(&false),
-            "cache-cold rebuild must auto-offline the over-CPU module cleanly outside scoop write lock"
+            "cache-cold rebuild must auto-offline the over-CPU module inside ScoopToDroneBay"
         );
     });
 
-    // 2. Explicit Dogma dynamic_attributes DRONE_CAPACITY = 0.0 overrides SDE default (100.0) and rejects scoop (`REV-02`).
+    // 2. Dogma-evaluated DRONE_CAPACITY = 0.0 (via active implant modifier without `dynamic_attributes`)
+    //    must flow through `ship_fit_opt` and reject with `InsufficientDroneBayCapacity` instead of
+    //    falling back to the 100.0 m3 SDE hull default (`REV-02`, `REV-05`).
     ctx.db.with_mut_snapshot(|snap| {
-        snap.items
-            .get_mut(&ship_id)
-            .unwrap()
-            .dynamic_attributes
-            .insert(eve_sde::attr_ids::DRONE_CAPACITY, 0.0);
+        snap.active_implants
+            .entry(char_id)
+            .or_default()
+            .push(zero_cap_implant_type);
+        assert!(
+            !snap.items[&ship_id]
+                .dynamic_attributes
+                .contains_key(&eve_sde::attr_ids::DRONE_CAPACITY),
+            "test precondition: ship dynamic_attributes must omit DRONE_CAPACITY so ship_fit_opt evaluates it"
+        );
     });
+    ctx.invalidate_ship_fitting_cache_only(ship_id);
     let zero_err = handle_npcs_drones(
         &ctx,
         &mut sess,
