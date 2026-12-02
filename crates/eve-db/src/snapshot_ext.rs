@@ -1585,30 +1585,19 @@ impl WorldStateSnapshot {
     }
 
     /// Collects all descendant item IDs nested under any item in `root_ids` (excluding the roots
-    /// themselves), in breadth-first deterministic order with cycle protection.
+    /// themselves), in breadth-first deterministic order with cycle protection using the `by_location` index.
     pub fn collect_item_descendants_many(&self, root_ids: &[i64]) -> Vec<i64> {
         if root_ids.is_empty() {
             return Vec::new();
-        }
-        let mut by_parent: HashMap<i64, Vec<i64>> = HashMap::new();
-        for (&iid, it) in &self.items {
-            if it.location_id != iid {
-                by_parent.entry(it.location_id).or_default().push(iid);
-            }
-        }
-        for children in by_parent.values_mut() {
-            children.sort_unstable();
         }
         let mut result = Vec::new();
         let mut visited: HashSet<i64> = root_ids.iter().copied().collect();
         let mut queue: std::collections::VecDeque<i64> = root_ids.iter().copied().collect();
         while let Some(parent_id) = queue.pop_front() {
-            if let Some(children) = by_parent.get(&parent_id) {
-                for &cid in children {
-                    if visited.insert(cid) {
-                        result.push(cid);
-                        queue.push_back(cid);
-                    }
+            for cid in self.items.ids_in_location(parent_id) {
+                if cid != parent_id && visited.insert(cid) {
+                    result.push(cid);
+                    queue.push_back(cid);
                 }
             }
         }

@@ -17,13 +17,16 @@ pub use contracts_service_ops::notify_contract;
 pub(crate) use contracts_service_ops::check_contract_visibility;
 pub(crate) use contracts_service_ops::{
     active_corp_acct_div, check_contract_visibility_in_snap, contract_availability_code,
-    contract_location_ids, contract_status_code, contract_type_code,
-    handle_break_plastic_wrap_rpc, handle_get_login_info, handle_gm_expire_contract,
-    handle_place_bid, handle_reject_delete_fail, has_corp_contract_role,
-    has_corp_flag_take_role_at_location, has_corp_wallet_take_role, is_corp_contract_flag,
-    is_item_in_asset_safety_wrap, is_valid_contract_location, lazy_resolve_expired_and_notify,
-    parse_contract_availability, parse_item_ids, parse_requested_items, push_contract_party_chars,
-    unix_to_contract_filetime,
+    contract_idempotency_fingerprint, contract_location_ids, contract_status_code,
+    contract_type_code, handle_break_plastic_wrap_rpc, handle_get_login_info,
+    handle_gm_expire_contract, handle_place_bid, handle_reject_delete_fail,
+    has_corp_contract_role, has_corp_flag_take_role_at_location, has_corp_wallet_take_role,
+    is_corp_contract_flag, is_item_in_asset_safety_wrap, is_valid_contract_location,
+    lazy_resolve_expired_and_notify, lookup_contract_idempotency,
+    parse_contract_availability, parse_contract_idempotency_key, parse_item_ids,
+    parse_requested_items, push_contract_party_chars, resolve_caller_alliance_in_snap,
+    resolve_caller_corp_in_snap, resolve_caller_ship_in_snap, resolve_caller_station_in_snap,
+    store_contract_idempotency, unix_to_contract_filetime,
 };
 
 use crate::domain::market_acl::ContractAvailability;
@@ -678,34 +681,16 @@ pub fn handle(
             } else {
                 86_400
             };
-            let Some(start_station_id) = p_field_some("startStationID")
+            let explicit_start_station = p_field_some("startStationID")
                 .or_else(|| args.get(5))
                 .and_then(|a| a.as_i64())
-                .filter(|&id| id > 0)
-                .or(session.station_id)
-                .or(session.structure_id)
-            else {
-                return Some(Err(rpc_err(
-                    "InvalidContractStation",
-                    "Contract requires a valid startStationID when caller is not docked",
-                )));
-            };
-            let end_station_id = match p_field_some("endStationID")
+                .filter(|&id| id > 0);
+            let explicit_end_station = p_field_some("endStationID")
                 .or_else(|| p_field_some("destinationID"))
                 .or_else(|| kwargs.get("destinationID"))
                 .or_else(|| args.get(6))
                 .and_then(|a| a.as_i64())
-                .filter(|&id| id > 0)
-            {
-                Some(eid) => eid,
-                None if matches!(contract_type, "ItemExchange" | "Auction") => start_station_id,
-                None => {
-                    return Some(Err(rpc_err(
-                        "InvalidContractDestination",
-                        "Courier contracts require an explicit destination stationID",
-                    )));
-                }
-            };
+                .filter(|&id| id > 0);
             let parse_opt_isk = |field: &str, idx: usize| -> Result<f64, BridgeRpcError> {
                 if let Some(v) = p_field(field) {
                     return match v {
@@ -745,7 +730,22 @@ pub fn handle(
             };
             let title = raw_title.chars().take(128).collect::<String>();
             let items_source = p_field_some("itemList").or_else(|| p_field_some("items")).or_else(|| args.get(12)).or_else(|| kwargs.get("itemList")).or_else(|| kwargs.get("items"));
-            let item_ids_req = parse_item_ids(items_source);
+            let item_ids_req = match parse_item_ids(items_source) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let idempotency_key = match parse_contract_idempotency_key(
+                kwargs
+                    .get("idempotencyKey")
+                    .or_else(|| kwargs.get("requestID"))
+                    .or_else(|| kwargs.get("clientRequestID"))
+                    .or_else(|| p_field("idempotencyKey"))
+                    .or_else(|| p_field("requestID"))
+                    .or_else(|| p_field("clientRequestID")),
+            ) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             let requested_items = match parse_requested_items(
                 p_field_some("requestedItems")
                     .or_else(|| p_field_some("requestItemTypeList"))
@@ -766,13 +766,42 @@ pub fn handle(
                 match rpc.opt_bool(15, "forCorp") { Ok(v) => v.unwrap_or(false), Err(e) => return Some(Err(e)) }
             };
 
-            if matches!(contract_type, "ItemExchange" | "Auction") {
-                if end_station_id != start_station_id {
-                    return Some(Err(rpc_err(
-                        "InvalidContractDestination",
-                        format!("{contract_type} contracts cannot relocate items ({start_station_id} != {end_station_id})"),
-                    )));
+            let resolve_endpoints = |start_opt: Option<i64>| -> Result<(i64, i64), BridgeRpcError> {
+                let Some(start_id) = start_opt else {
+                    return Err(rpc_err(
+                        "InvalidContractStation",
+                        "Contract requires a valid startStationID when caller is not docked",
+                    ));
+                };
+                let end_id = match explicit_end_station {
+                    Some(eid) if matches!(contract_type, "ItemExchange" | "Auction") && eid != start_id => {
+                        return Err(rpc_err(
+                            "InvalidContractDestination",
+                            format!("{contract_type} contracts cannot relocate items ({start_id} != {eid})"),
+                        ));
+                    }
+                    Some(eid) => eid,
+                    None if matches!(contract_type, "ItemExchange" | "Auction") => start_id,
+                    None => {
+                        return Err(rpc_err(
+                            "InvalidContractDestination",
+                            "Courier contracts require an explicit destination stationID",
+                        ));
+                    }
+                };
+                Ok((start_id, end_id))
+            };
+            if let Some(sid) = explicit_start_station {
+                if let Err(e) = resolve_endpoints(Some(sid)) {
+                    return Some(Err(e));
                 }
+            } else if contract_type == "Courier" && explicit_end_station.is_none() {
+                if let Err(e) = resolve_endpoints(Some(1)) {
+                    return Some(Err(e));
+                }
+            }
+
+            if matches!(contract_type, "ItemExchange" | "Auction") {
                 let allow_want_to_buy = contract_type == "ItemExchange" && !requested_items.is_empty();
                 if item_ids_req.is_empty() && !allow_want_to_buy {
                     return Some(Err(rpc_err(
@@ -813,7 +842,6 @@ pub fn handle(
             }
 
             let now_unix = ctx.now_unix();
-            let active_ship = session.ship_id;
             let acct_div_idx = active_corp_acct_div(session);
 
             let due_issuer_cids: Vec<i64> = ctx.db.with_snapshot(|snap| {
@@ -833,6 +861,10 @@ pub fn handle(
             }
 
             let res = ctx.db.try_with_mut_snapshot(|snap| {
+                let (start_station_id, end_station_id) = resolve_endpoints(
+                    explicit_start_station
+                        .or_else(|| resolve_caller_station_in_snap(snap, char_id, session)),
+                )?;
                 if !is_valid_contract_location(ctx, snap, start_station_id)
                     || !is_valid_contract_location(ctx, snap, end_station_id)
                 {
@@ -840,6 +872,32 @@ pub fn handle(
                         "InvalidContractStation",
                         format!("Invalid start {start_station_id} or destination {end_station_id}"),
                     ));
+                }
+                let primary_cents = IskCents::from_f64_isk(primary_isk);
+                let secondary_cents = IskCents::from_f64_isk(secondary_isk);
+                let issuer_div_num = if for_corp { u8::try_from(acct_div_idx + 1).unwrap_or(1) } else { 1 };
+                let idem_fingerprint = contract_idempotency_fingerprint(
+                    contract_type,
+                    &availability,
+                    assignee_id,
+                    duration_secs,
+                    num_days,
+                    start_station_id,
+                    end_station_id,
+                    primary_cents.0,
+                    secondary_cents.0,
+                    &title,
+                    &item_ids_req,
+                    &requested_items,
+                    for_corp,
+                    issuer_div_num,
+                );
+                if let Some(ref key) = idempotency_key {
+                    if let Some((existing_cid, existing_assignee)) =
+                        lookup_contract_idempotency(snap, char_id, key, idem_fingerprint)?
+                    {
+                        return Ok((existing_cid, existing_assignee, Vec::new(), true));
+                    }
                 }
                 if item_ids_req.is_empty() && !snap.has_structure_acl_access(start_station_id, char_id) {
                     return Err(rpc_err(
@@ -868,8 +926,6 @@ pub fn handle(
                     ));
                 }
 
-                let primary_cents = IskCents::from_f64_isk(primary_isk);
-                let secondary_cents = IskCents::from_f64_isk(secondary_isk);
                 let (price, reward, collateral, buyout) = match contract_type {
                     "Courier" => (IskCents(0), primary_cents, secondary_cents, IskCents(0)),
                     "Auction" => (primary_cents, IskCents(0), IskCents(0), secondary_cents),
@@ -881,14 +937,12 @@ pub fn handle(
                 };
                 let mut resolved_assignee_id = assignee_id;
                 if parsed_avail == ContractAvailability::Alliance && resolved_assignee_id == 0 {
-                    let issuer_alliance = if let Some(corp) = snap.corporations.get(&issuer_corp_id) {
-                        corp.alliance_id.filter(|&a| a != 0)
-                    } else {
-                        snap.characters
-                            .get(&char_id)
-                            .and_then(|ch| ch.alliance_id)
-                            .filter(|&a| a != 0)
-                    };
+                    let issuer_alliance = resolve_caller_alliance_in_snap(
+                        snap,
+                        char_id,
+                        issuer_corp_id,
+                        session.alliance_id,
+                    );
                     resolved_assignee_id = issuer_alliance.ok_or_else(|| {
                         rpc_err(
                             "CrpAccessDenied",
@@ -917,7 +971,6 @@ pub fn handle(
                 let total_upfront = reward
                     .checked_add(fee_cents)
                     .ok_or_else(|| rpc_err("InvalidContractParameters", "Contract reward and fee overflow"))?;
-                let issuer_div_num = if for_corp { u8::try_from(acct_div_idx + 1).unwrap_or(1) } else { 1 };
                 if total_upfront.0 > 0 {
                     if for_corp {
                         if !has_corp_wallet_take_role(snap, char_id, issuer_corp_id, acct_div_idx, now_unix) {
@@ -939,9 +992,12 @@ pub fn handle(
                 }
 
                 let ext = crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
+                let active_ship = resolve_caller_ship_in_snap(snap, char_id, session);
+                let lock_index = (!item_ids_req.is_empty()).then(|| snap.build_inventory_lock_index());
                 snap.next_entity_id += 1;
                 let id = snap.next_entity_id;
-                let mut escrowed_items = Vec::new();
+                let mut escrowed_items = Vec::with_capacity(item_ids_req.len());
+                let mut all_escrowed_ids = Vec::with_capacity(item_ids_req.len());
                 for iid in item_ids_req {
                     if snap.is_character_boarded_or_saved_ship(char_id, active_ship, iid) {
                         return Err(rpc_err(
@@ -950,21 +1006,28 @@ pub fn handle(
                         ));
                     }
                     let descendants = snap.collect_item_descendants(iid);
-                    if contract_type == "Courier"
-                        && (!descendants.is_empty() || snap.is_container_non_empty(iid))
-                    {
+                    let container_non_empty = !descendants.is_empty()
+                        || lock_index
+                            .as_ref()
+                            .is_some_and(|idx| idx.non_empty_containers.contains(&iid));
+                    if contract_type == "Courier" && container_non_empty {
                         return Err(rpc_err(
                             "CannotContractNonEmptyContainer",
                             format!("Cannot escrow item {iid} while it contains items"),
                         ));
                     }
-                    if snap.is_item_in_alsc_lock(iid) {
+                    if lock_index
+                        .as_ref()
+                        .is_some_and(|idx| idx.alsc_locked.contains(&iid))
+                    {
                         return Err(rpc_err(
                             "ContractItemLocked",
                             format!("Item {iid} is locked inside an Audit Log Secure Container"),
                         ));
                     }
-                    let already_locked = snap.is_item_locked_in_contract_or_job(iid);
+                    let already_locked = lock_index
+                        .as_ref()
+                        .is_some_and(|idx| snap.is_item_escrow_locked_with_index(idx, iid));
                     if snap.item_custom_names.get(&iid).is_some_and(|name| name.starts_with("courier_cargo:")) {
                         return Err(rpc_err(
                             "ItemCannotBeContracted",
@@ -995,9 +1058,12 @@ pub fn handle(
                         ));
                     }
                     let item_flag = item_snap.flag;
+                    let ancestor_locked = lock_index.as_ref().is_some_and(|idx| {
+                        snap.is_item_or_ancestor_locked_or_impounded_with_index(idx, iid)
+                    });
                     if item_flag == InventoryFlag::Locked
                         || already_locked
-                        || snap.is_item_or_ancestor_locked_or_impounded(iid)
+                        || ancestor_locked
                         || snap.is_war_hq_structure(iid)
                         || !snap.has_structure_acl_access(start_station_id, char_id)
                     {
@@ -1039,7 +1105,10 @@ pub fn handle(
                                 "Cannot escrow the currently boarded active ship into a contract",
                             ));
                         }
-                        if snap.is_item_in_alsc_lock(child_id) {
+                        if lock_index
+                            .as_ref()
+                            .is_some_and(|idx| idx.alsc_locked.contains(&child_id))
+                        {
                             return Err(rpc_err(
                                 "ContractItemLocked",
                                 format!("Contained item {child_id} is locked inside an Audit Log Secure Container"),
@@ -1078,9 +1147,12 @@ pub fn handle(
                                 format!("Contained item {child_id} must be owned by issuer"),
                             ));
                         }
+                        let child_locked = lock_index.as_ref().is_some_and(|idx| {
+                            snap.is_item_escrow_locked_with_index(idx, child_id)
+                                || snap.is_item_or_ancestor_locked_or_impounded_with_index(idx, child_id)
+                        });
                         if child_snap.flag == InventoryFlag::Locked
-                            || snap.is_item_locked_in_contract_or_job(child_id)
-                            || snap.is_item_or_ancestor_locked_or_impounded(child_id)
+                            || child_locked
                             || snap.is_war_hq_structure(child_id)
                         {
                             return Err(rpc_err(
@@ -1101,6 +1173,8 @@ pub fn handle(
                             .map_err(|e| rpc_err("ServiceStateLimitExceeded", e))?;
                     }
                     escrowed_items.push(iid);
+                    all_escrowed_ids.push(iid);
+                    all_escrowed_ids.extend(descendants);
                 }
 
                 if escrowed_items.is_empty() && contract_type == "Courier" {
@@ -1147,21 +1221,17 @@ pub fn handle(
                     item_ids: escrowed_items, requested_items, expiration_unix: exp_unix,
                     date_issued_unix: now_unix, title, for_corp, num_days,
                 });
-                Ok((id, resolved_assignee_id))
+                if let Some(ref key) = idempotency_key {
+                    store_contract_idempotency(snap, char_id, key, id, idem_fingerprint, now_unix)?;
+                }
+                Ok((id, resolved_assignee_id, all_escrowed_ids, false))
             });
 
             match res {
-                Ok((cid, resolved_assignee_id)) => {
-                    let escrowed_ids = ctx.db.with_snapshot(|s| {
-                        s.contracts
-                            .get(&cid)
-                            .map(|c| {
-                                let mut ids = c.item_ids.clone();
-                                ids.extend(s.collect_item_descendants_many(&c.item_ids));
-                                ids
-                            })
-                            .unwrap_or_default()
-                    });
+                Ok((cid, _resolved_assignee_id, _escrowed_ids, true)) => {
+                    Some(Ok(CreatedContractsReply::single(cid).to_pyrep()))
+                }
+                Ok((cid, resolved_assignee_id, escrowed_ids, false)) => {
                     for iid in escrowed_ids {
                         let _ = crate::services::combat_crimewatch::combat_wrecks_killmails::void_ship_insurance_contract(ctx, iid);
                     }
@@ -1178,10 +1248,6 @@ pub fn handle(
             let rpc = RpcArgs::new(args, kwargs);
             let cid = match rpc.req_positive_i64(0, "contractID") { Ok(v) => v, Err(e) => return Some(Err(e)) };
             let accept_for_corp = match rpc.opt_bool(1, "forCorp") { Ok(v) => v.unwrap_or(false), Err(e) => return Some(Err(e)) };
-            let caller_station = session.station_id.or(session.structure_id);
-            let caller_ship = session.ship_id;
-            let caller_corp = session.corporation_id.unwrap_or(0);
-            let caller_alliance = session.alliance_id;
             let now_unix = ctx.now_unix();
             let acct_div_idx = active_corp_acct_div(session);
 
@@ -1207,12 +1273,16 @@ pub fn handle(
                 if !matches!(c.contract_type.as_str(), "Courier" | "ItemExchange") {
                     return Err(rpc_err("InvalidContractType", format!("Contract type '{}' cannot be directly accepted via AcceptContract", c.contract_type)));
                 }
-                let effective_caller_corp = snap
-                    .characters
-                    .get(&char_id)
-                    .map(|ch| ch.corporation_id)
-                    .filter(|&id| id != 0)
-                    .unwrap_or(caller_corp);
+                let effective_caller_corp =
+                    resolve_caller_corp_in_snap(snap, char_id, session.corporation_id);
+                let caller_alliance = resolve_caller_alliance_in_snap(
+                    snap,
+                    char_id,
+                    effective_caller_corp,
+                    session.alliance_id,
+                );
+                let caller_station = resolve_caller_station_in_snap(snap, char_id, session);
+                let active_ship = resolve_caller_ship_in_snap(snap, char_id, session);
                 let is_corp_avail = ContractAvailability::parse(&c.availability)
                     == Some(ContractAvailability::Corporation);
                 let is_corp_accept = accept_for_corp
@@ -1247,7 +1317,7 @@ pub fn handle(
                         return Err(rpc_err("ContractEscrowItemMissing", format!("Escrowed item {iid} is missing or no longer locked in contract {cid}")));
                     }
                 }
-                if c.contract_type == "Courier" && caller_ship.is_none() {
+                if c.contract_type == "Courier" && active_ship.is_none() {
                     return Err(rpc_err("NoActiveShip", "Accepting a Courier contract requires an active ship to load the courier package"));
                 }
 
@@ -1268,10 +1338,9 @@ pub fn handle(
                             aggregated_reqs.push((req_tid, qty));
                         }
                     }
-                    let active_ship = caller_ship.or_else(|| snap.characters.get(&char_id).map(|ch| ch.active_ship_id).filter(|&id| id > 0));
                     for (req_tid, req_qty) in aggregated_reqs {
                         let mut needed = Some(req_qty);
-                        let mut candidate_ids: Vec<(i64, i32)> = snap.items.values().filter(|it| {
+                        let mut candidate_ids: Vec<(i64, i32)> = snap.items.items_in_location(c.start_station_id).filter(|it| {
                             let owner_flag_ok = if is_corp_accept {
                                 it.owner_id == effective_caller_corp
                                     && is_corp_contract_flag(it.flag)
@@ -1287,7 +1356,6 @@ pub fn handle(
                                 it.owner_id == char_id && it.flag == InventoryFlag::Hangar
                             };
                             owner_flag_ok
-                                && it.location_id == c.start_station_id
                                 && it.type_id == req_tid
                                 && it.quantity > 0
                                 && !it.is_blueprint_copy
@@ -1297,7 +1365,7 @@ pub fn handle(
                                 && !snap.is_item_in_alsc_lock(it.item_id)
                                 && !is_item_in_asset_safety_wrap(&ext, it.item_id, it.location_id, it.type_id)
                                 && !snap.is_item_locked_in_contract_or_job(it.item_id)
-                                && !snap.items.values().any(|child| child.item_id != it.item_id && child.location_id == it.item_id && child.quantity > 0)
+                                && !snap.items.items_in_location(it.item_id).any(|child| child.item_id != it.item_id && child.quantity > 0)
                                 && !snap.item_custom_names.get(&it.item_id).is_some_and(|name| name.starts_with("courier_cargo:"))
                         }).map(|it| (it.item_id, it.quantity)).collect();
                         candidate_ids.sort_by_key(|(id, _)| *id);
@@ -1325,6 +1393,18 @@ pub fn handle(
                 let issuer_entity = if c.for_corp && c.issuer_corp_id != 0 { c.issuer_corp_id } else { c.issuer_id };
                 let required_isk = c.collateral.checked_add(c.price).ok_or_else(|| rpc_err("ContractOverflow", "Collateral + price overflow"))?;
                 let acceptor_div_num = if is_corp_accept { u8::try_from(acct_div_idx + 1).unwrap_or(1) } else { 1 };
+                let apply_acceptor_wallet_delta = |cur: IskCents| -> Result<IskCents, BridgeRpcError> {
+                    let after_cost = cur.checked_sub(required_isk).ok_or_else(|| {
+                        rpc_err("InsufficientFunds", "Not enough ISK to cover contract collateral and price")
+                    })?;
+                    if c.contract_type == "ItemExchange" && c.reward.0 > 0 {
+                        after_cost.checked_add(c.reward).ok_or_else(|| {
+                            rpc_err("ContractOverflow", "Wallet balance overflow accepting contract reward")
+                        })
+                    } else {
+                        Ok(after_cost)
+                    }
+                };
                 if is_corp_accept {
                     if required_isk.0 > 0
                         && !has_corp_wallet_take_role(snap, char_id, effective_caller_corp, acct_div_idx, now_unix)
@@ -1340,11 +1420,7 @@ pub fn handle(
                     let Some(corp) = snap.corporations.get_mut(&effective_caller_corp) else {
                         return Err(rpc_err("CorpNotFound", format!("Corporation {effective_caller_corp} not found")));
                     };
-                    let cur = corp.division_balance(acceptor_div_num);
-                    let mut new_bal = cur.checked_sub(required_isk).ok_or_else(|| rpc_err("InsufficientFunds", "Not enough corporation ISK to cover contract collateral and price"))?;
-                    if c.contract_type == "ItemExchange" && c.reward.0 > 0 {
-                        new_bal = new_bal.checked_add(c.reward).unwrap_or(new_bal);
-                    }
+                    let new_bal = apply_acceptor_wallet_delta(corp.division_balance(acceptor_div_num))?;
                     corp.set_division_balance(acceptor_div_num, new_bal);
                     if c.contract_type == "Courier" && acceptor_div_num > 1 {
                         snap.kv_mut(eve_db::Ns::ContractBidDiv)
@@ -1355,11 +1431,7 @@ pub fn handle(
                     let Some(ch) = snap.characters.get_mut(&char_id) else {
                         return Err(rpc_err("CharacterNotFound", format!("Character {char_id} not found")));
                     };
-                    let new_bal = ch.balance.checked_sub(required_isk).ok_or_else(|| rpc_err("InsufficientFunds", "Not enough ISK to cover contract collateral and price"))?;
-                    ch.balance = new_bal;
-                    if c.contract_type == "ItemExchange" && c.reward.0 > 0 {
-                        ch.balance = ch.balance.checked_add(c.reward).unwrap_or(ch.balance);
-                    }
+                    ch.balance = apply_acceptor_wallet_delta(ch.balance)?;
                 }
                 snap.record_contract_journal(
                     acceptor_entity, acceptor_div_num, "ContractPrice",
@@ -1497,9 +1569,6 @@ pub fn handle(
             };
             let rpc = RpcArgs::new(args, kwargs);
             let cid = match rpc.req_positive_i64(0, "contractID") { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let caller_station = session.station_id.or(session.structure_id);
-            let caller_ship = session.ship_id;
-            let caller_corp = session.corporation_id.unwrap_or(0);
             let now_unix = ctx.now_unix();
             if !lazy_resolve_expired_and_notify(ctx, Some(&[cid]), now_unix).is_empty() {
                 return Some(Err(rpc_err(
@@ -1511,12 +1580,10 @@ pub fn handle(
                 let Some(c) = snap.contracts.get(&cid).cloned() else {
                     return Err(rpc_err("ContractNotFound", format!("Contract {cid} does not exist")));
                 };
-                let effective_corp = snap
-                    .characters
-                    .get(&char_id)
-                    .map(|ch| ch.corporation_id)
-                    .filter(|&id| id != 0)
-                    .unwrap_or(caller_corp);
+                let effective_corp =
+                    resolve_caller_corp_in_snap(snap, char_id, session.corporation_id);
+                let caller_station = resolve_caller_station_in_snap(snap, char_id, session);
+                let caller_ship = resolve_caller_ship_in_snap(snap, char_id, session);
                 let is_corp_acceptor = effective_corp != 0 && c.acceptor_id == Some(effective_corp) && has_corp_contract_role(snap, char_id, effective_corp, now_unix);
                 if (c.acceptor_id == Some(char_id) || is_corp_acceptor)
                     && (c.status == "Expired"
@@ -1650,20 +1717,20 @@ pub fn handle(
             let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
             let rpc = RpcArgs::new(args, kwargs);
             let cid = match rpc.req_positive_i64(0, "contractID") { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let caller_corp = session.corporation_id.unwrap_or(0);
-            let caller_alliance = session.alliance_id;
             let now_unix = ctx.now_unix();
             let _ = lazy_resolve_expired_and_notify(ctx, Some(&[cid]), now_unix);
             let res = ctx.db.with_snapshot(|snap| {
                 let Some(c) = snap.contracts.get(&cid) else {
                     return Err(rpc_err("ContractNotFound", format!("Contract {cid} does not exist")));
                 };
-                let effective_caller_corp = snap
-                    .characters
-                    .get(&char_id)
-                    .map(|ch| ch.corporation_id)
-                    .filter(|&id| id != 0)
-                    .unwrap_or(caller_corp);
+                let effective_caller_corp =
+                    resolve_caller_corp_in_snap(snap, char_id, session.corporation_id);
+                let caller_alliance = resolve_caller_alliance_in_snap(
+                    snap,
+                    char_id,
+                    effective_caller_corp,
+                    session.alliance_id,
+                );
                 if !check_contract_visibility_in_snap(snap, c, char_id, effective_caller_corp, caller_alliance)
                     && c.acceptor_id != Some(char_id)
                 {
@@ -1686,18 +1753,18 @@ pub fn handle(
                 .and_then(|v| v.as_i64());
             let min_price = kwargs.get("minPrice").and_then(|v| v.as_f64()).map(IskCents::from_f64_isk);
             let max_price = kwargs.get("maxPrice").and_then(|v| v.as_f64()).map(IskCents::from_f64_isk);
-            let caller_corp = session.corporation_id.unwrap_or(0);
-            let caller_alliance = session.alliance_id;
             let now_unix = ctx.now_unix();
 
             let _ = lazy_resolve_expired_and_notify(ctx, None, now_unix);
             let reply = ctx.db.with_snapshot(|snap| {
-                    let effective_caller_corp = snap
-                        .characters
-                        .get(&char_id)
-                        .map(|ch| ch.corporation_id)
-                        .filter(|&id| id != 0)
-                        .unwrap_or(caller_corp);
+                    let effective_caller_corp =
+                        resolve_caller_corp_in_snap(snap, char_id, session.corporation_id);
+                    let caller_alliance = resolve_caller_alliance_in_snap(
+                        snap,
+                        char_id,
+                        effective_caller_corp,
+                        session.alliance_id,
+                    );
                     let mut list: Vec<ContractRecord> = snap.contracts.values().filter(|c| {
                             let region_ok = filter_region.map(|reg| {
                                 let Ok(reg_id) = u32::try_from(reg) else {
@@ -1741,21 +1808,13 @@ pub fn handle(
 
         "GetMyCurrentContractList" | "GetContractList" | "GetContractListForOwner" => {
             let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let caller_corp = session.corporation_id.unwrap_or(0);
             let is_corp_query = (method == "GetMyCurrentContractList")
                 .then(|| args.get(1).and_then(|a| match a { PyRep::Bool(b) => Some(*b), _ => None }))
                 .flatten()
                 .or_else(|| args.first().and_then(|a| match a { PyRep::Bool(b) => Some(*b), _ => None }))
                 .or_else(|| kwargs.get("forCorp").and_then(|v| match v { PyRep::Bool(b) => Some(*b), _ => None }))
                 .unwrap_or(false);
-            let owner_id = if is_corp_query && caller_corp != 0 {
-                caller_corp
-            } else {
-                args.first().and_then(|a| a.as_i64()).filter(|&v| v > 1).unwrap_or(char_id)
-            };
-            if owner_id != char_id && owner_id != caller_corp {
-                return Some(Err(rpc_err("ContractAccessDenied", format!("Cannot query contract list for foreign owner {owner_id}"))));
-            }
+            let explicit_owner_id = args.first().and_then(|a| a.as_i64()).filter(|&v| v > 1);
             // Fix #969: respect V24 GetContractListForOwner(ownerID, filtStatus, contractType, issuedBy) filter args.
             let status_filter = (method == "GetContractListForOwner")
                 .then(|| args.get(1).and_then(|v| v.as_i64()))
@@ -1770,9 +1829,31 @@ pub fn handle(
                     _ => None,
                 }))
                 .flatten();
+            let pre_check = ctx.db.with_snapshot(|snap| {
+                let caller_corp =
+                    resolve_caller_corp_in_snap(snap, char_id, session.corporation_id);
+                let owner_id = if is_corp_query && caller_corp != 0 {
+                    caller_corp
+                } else {
+                    explicit_owner_id.unwrap_or(char_id)
+                };
+                if owner_id != char_id && owner_id != caller_corp {
+                    return Err(rpc_err(
+                        "ContractAccessDenied",
+                        format!("Cannot query contract list for foreign owner {owner_id}"),
+                    ));
+                }
+                Ok(owner_id)
+            });
+            let owner_id = match pre_check {
+                Ok(id) => id,
+                Err(e) => return Some(Err(e)),
+            };
             let now_unix = ctx.now_unix();
             let _ = lazy_resolve_expired_and_notify(ctx, None, now_unix);
             let reply = ctx.db.with_snapshot(|snap| {
+                let caller_corp =
+                    resolve_caller_corp_in_snap(snap, char_id, session.corporation_id);
                 let owner_is_corp = (owner_id == caller_corp && caller_corp != 0) || snap.corporations.contains_key(&owner_id);
                 let mut list: Vec<ContractRecord> = snap.contracts.values().filter(|c| {
                     let status_ok = match status_filter {
@@ -1825,13 +1906,14 @@ pub fn handle(
 
         "GetMyExpiredContractList" => {
             let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let caller_corp = session.corporation_id.unwrap_or(0);
             let for_corp = args.first().and_then(|a| match a { PyRep::Bool(b) => Some(*b), _ => None })
                 .or_else(|| kwargs.get("forCorp").and_then(|v| match v { PyRep::Bool(b) => Some(*b), _ => None }))
                 .unwrap_or(false);
             let now_unix = ctx.now_unix();
             let _ = lazy_resolve_expired_and_notify(ctx, None, now_unix);
             let reply = ctx.db.with_snapshot(|snap| {
+                let caller_corp =
+                    resolve_caller_corp_in_snap(snap, char_id, session.corporation_id);
                 let mut list: Vec<ContractRecord> = snap.contracts.values().filter(|c| {
                     // Exclude active (Outstanding / InProgress) and terminal deleted/cancelled/reversed
                     // contracts from Requires Attention (#1328); keep Expired, Failed, Rejected,
@@ -1869,26 +1951,30 @@ pub fn handle(
             let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
             let parse_flag = |r: &PyRep| match r { PyRep::Bool(b) => Some(*b), PyRep::Integer(i) if *i == 0 || *i == 1 => Some(*i != 0), _ => None };
             let is_accepted = args.first().and_then(parse_flag).or_else(|| kwargs.get("isAccepted").and_then(parse_flag));
-            let owner_id = args.get(1).and_then(|a| a.as_i64()).filter(|&v| v > 1)
+            let explicit_owner_id = args.get(1).and_then(|a| a.as_i64()).filter(|&v| v > 1)
                 .or_else(|| args.first().and_then(|a| a.as_i64()).filter(|&v| v > 1))
-                .or_else(|| kwargs.get("ownerID").and_then(|a| a.as_i64()))
-                .or_else(|| kwargs.get("forCorp").and_then(parse_flag).filter(|&b| b).and(session.corporation_id))
-                .unwrap_or(char_id);
+                .or_else(|| kwargs.get("ownerID").and_then(|a| a.as_i64()));
+            let for_corp_bid = kwargs.get("forCorp").and_then(parse_flag).unwrap_or(false);
             let now_unix = ctx.now_unix();
-            if owner_id != char_id {
-                let auth_res = ctx.db.with_snapshot(|snap| {
-                    let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
+            let auth_res = ctx.db.with_snapshot(|snap| {
+                let caller_corp =
+                    resolve_caller_corp_in_snap(snap, char_id, session.corporation_id);
+                let owner_id = explicit_owner_id
+                    .or_else(|| (for_corp_bid && caller_corp != 0).then_some(caller_corp))
+                    .unwrap_or(char_id);
+                if owner_id != char_id {
                     let allowed = owner_id == caller_corp
                         && has_corp_contract_role(snap, char_id, caller_corp, now_unix);
                     if !allowed {
                         return Err(rpc_err("CorpRoleDenied", "Viewing corporation auction bids requires Contract Manager or Director role"));
                     }
-                    Ok(())
-                });
-                if let Err(e) = auth_res {
-                    return Some(Err(e));
                 }
-            }
+                Ok(owner_id)
+            });
+            let owner_id = match auth_res {
+                Ok(id) => id,
+                Err(e) => return Some(Err(e)),
+            };
             let _ = lazy_resolve_expired_and_notify(ctx, None, now_unix);
             let res = ctx.db.with_snapshot(|snap| -> Result<ContractListReply, BridgeRpcError> {
                 let dismissed: std::collections::HashSet<String> = snap.quasar_state_blobs.get("contract_dismissed_notifs")

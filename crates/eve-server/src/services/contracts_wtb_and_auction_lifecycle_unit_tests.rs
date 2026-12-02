@@ -501,6 +501,9 @@ fn accept_corp_item_exchange_role_flags_wallet_and_requested_item_filtering() {
     let mut wrong_loc_sess = acc_sess.clone();
     wrong_loc_sess.station_id = Some(station_id + 999);
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&acc_id) {
+            ch.station_id = Some(station_id + 999);
+        }
         snap.items.insert(920_102, make_fighter_item(920_102, 35, issuer_corp, station_id, InventoryFlag::CorpSAG1, 5));
     });
     let priv_cid = created_cid(

@@ -529,6 +529,13 @@ fn complete_contract_validation_and_auction_bid_buyout_edges() {
     // At destination station, no ship -> NoActiveShip
     acceptor_sess.station_id = Some(dest_station_id);
     let saved_ship = acceptor_sess.ship_id.take();
+    let acc_cid = acceptor_sess.character_id.unwrap();
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&acc_cid) {
+            ch.station_id = Some(dest_station_id);
+            ch.active_ship_id = 0;
+        }
+    });
     assert_eq!(
         call_contract(
             &ctx,
@@ -544,6 +551,11 @@ fn complete_contract_validation_and_auction_bid_buyout_edges() {
 
     // Ship still at start station -> DeliveryShipNotAtDestination
     acceptor_sess.ship_id = saved_ship;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&acc_cid) {
+            ch.active_ship_id = saved_ship.unwrap_or(0);
+        }
+    });
     assert_eq!(
         call_contract(
             &ctx,
@@ -810,6 +822,11 @@ fn gh1195_contract_rejections_preserve_typed_errors_and_facts() {
     assert_eq!(rej_non_assignee.to_client_error("contractProxy", "RejectContract").as_user_error().map(|(k, _)| k), Some(eve_proto::UserErrorKey::AccessDenied));
 
     acceptor_sess.station_id = Some(dest_station_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&acceptor_id) {
+            ch.station_id = Some(dest_station_id);
+        }
+    });
     let dock_err = call_contract(&ctx, &mut acceptor_sess, "AcceptContract", vec![PyRep::Integer(cid), PyRep::Bool(false)], &kw).unwrap_err();
     assert_eq!(dock_err.code, "MustBeDockedAtStartStation");
     assert_eq!(dock_err.rejection_facts(), Some(&eve_proto::RejectionFacts::MustBeDockedAtStartStation {
@@ -818,6 +835,11 @@ fn gh1195_contract_rejections_preserve_typed_errors_and_facts() {
     assert_eq!(dock_err.to_client_error("contractProxy", "AcceptContract").as_user_error().map(|(k, _)| k), Some(eve_proto::UserErrorKey::MustBeDocked));
 
     acceptor_sess.station_id = Some(station_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&acceptor_id) {
+            ch.station_id = Some(station_id);
+        }
+    });
     call_contract(&ctx, &mut acceptor_sess, "RejectContract", vec![PyRep::Integer(cid)], &kw).unwrap();
     for (method, expected_err) in [("AcceptContract", "AcceptContract"), ("RejectContract", "RejectContract")] {
         let args = if method == "AcceptContract" { vec![PyRep::Integer(cid), PyRep::Bool(false)] } else { vec![PyRep::Integer(cid)] };

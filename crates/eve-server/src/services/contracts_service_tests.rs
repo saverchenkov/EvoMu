@@ -977,6 +977,12 @@ fn test_contracts_error_guards_lists_corp_divisions_and_courier_wrap_break() {
     let exp_cid = created_cid(&exp_res).unwrap();
     // Accept from wrong station -> MustBeDockedAtStartStation
     acceptor_sess.station_id = Some(dest_station_id);
+    let acc_cid = acceptor_sess.character_id.unwrap();
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&acc_cid) {
+            ch.station_id = Some(dest_station_id);
+        }
+    });
     assert_eq!(
         handle(&ctx, &mut acceptor_sess, "contractProxy", "AcceptContract", &[PyRep::Integer(exp_cid)], &kwargs)
             .unwrap()
@@ -988,6 +994,12 @@ fn test_contracts_error_guards_lists_corp_divisions_and_courier_wrap_break() {
     acceptor_sess.station_id = Some(station_id);
     let saved_ship = acceptor_sess.ship_id;
     acceptor_sess.ship_id = None;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&acc_cid) {
+            ch.station_id = Some(station_id);
+            ch.active_ship_id = 0;
+        }
+    });
     assert_eq!(
         handle(&ctx, &mut acceptor_sess, "contractProxy", "AcceptContract", &[PyRep::Integer(exp_cid)], &kwargs)
             .unwrap()
@@ -996,6 +1008,11 @@ fn test_contracts_error_guards_lists_corp_divisions_and_courier_wrap_break() {
         "NoActiveShip"
     );
     acceptor_sess.ship_id = saved_ship;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&acc_cid) {
+            ch.active_ship_id = saved_ship.unwrap_or(0);
+        }
+    });
     // Force expiration in snapshot -> AcceptContract returns ContractExpired
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(c) = snap.contracts.get_mut(&exp_cid) {
