@@ -283,7 +283,7 @@ fn npc_extended_weapon_runtime_is_context_scoped_and_pruned() {
 
     clear_extended_npc_weapon_runtime(&ctx_a, sys_id, &[ball_id]);
     let has_entry =
-        with_extended_npc_weapon_runtime(&ctx_a, |wrt| wrt.contains_key(&(sys_id, ball_id)));
+        with_extended_npc_weapon_runtime(&ctx_a, sys_id, |wrt| wrt.contains_key(&ball_id));
     assert!(!has_entry);
     let rt_a_fresh = take_or_init_extended_npc_weapon_runtime(&ctx_a, sys_id, &npc);
     assert_eq!(rt_a_fresh.turret_cooldown_s, 0.0);
@@ -312,7 +312,7 @@ fn weapon_runtime_is_pruned_synchronously_across_all_npc_removal_and_reload_path
     let _ = seed_npc_with_wrt(b_keep, sys_b);
 
     let has_wrt = |sid: u32, bid: i64| {
-        with_extended_npc_weapon_runtime(&ctx, |wrt| wrt.contains_key(&(sid, bid)))
+        with_extended_npc_weapon_runtime(&ctx, sid, |wrt| wrt.contains_key(&bid))
     };
 
     // 1. remove_extended_npc
@@ -400,7 +400,8 @@ fn weapon_runtime_is_pruned_synchronously_across_all_npc_removal_and_reload_path
     let _ = seed_npc_with_wrt(9_920_009, sys_a);
     let _ = seed_npc_with_wrt(9_920_010, sys_b);
     crate::services::combat_crimewatch::clear_all_extended_npcs(&ctx);
-    assert!(with_extended_npc_weapon_runtime(&ctx, |wrt| wrt.is_empty()));
+    assert!(with_extended_npc_weapon_runtime(&ctx, sys_a, |wrt| wrt.is_empty()));
+    assert!(with_extended_npc_weapon_runtime(&ctx, sys_b, |wrt| wrt.is_empty()));
 }
 
 #[tokio::test]

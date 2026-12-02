@@ -237,7 +237,7 @@ impl ExtendedNpcWeaponRuntime {
     }
 }
 
-pub(crate) type ExtendedNpcWeaponRuntimeMap = HashMap<(u32, i64), ExtendedNpcWeaponRuntime>;
+pub(crate) type ExtendedNpcWeaponRuntimeMap = HashMap<i64, ExtendedNpcWeaponRuntime>;
 
 pub(crate) fn is_edencom_arc_combatant_type(sde: &SdeRegistry, type_id: u32) -> bool {
     if type_id == 26_468 {
@@ -1604,19 +1604,21 @@ pub(crate) fn evaluate_npc_missile_or_vorton_hit(
 
 pub(crate) fn with_extended_npc_weapon_runtime<R>(
     ctx: &ServerContext,
+    solar_system_id: u32,
     f: impl FnOnce(&ExtendedNpcWeaponRuntimeMap) -> R,
 ) -> R {
-    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        f(&rt.extended_npc_weapon_runtime)
+    npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), solar_system_id, |part| {
+        f(&part.extended_npc_weapon_runtime)
     })
 }
 
 pub(crate) fn with_mut_extended_npc_weapon_runtime<R>(
     ctx: &ServerContext,
+    solar_system_id: u32,
     f: impl FnOnce(&mut ExtendedNpcWeaponRuntimeMap) -> R,
 ) -> R {
-    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        f(&mut rt.extended_npc_weapon_runtime)
+    npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), solar_system_id, |part| {
+        f(&mut part.extended_npc_weapon_runtime)
     })
 }
 
@@ -1627,23 +1629,19 @@ pub(crate) fn finalize_system_weapon_runtime_step(
     destroyed_in_call: &HashSet<i64>,
     attacked_npc_ids: &HashSet<i64>,
 ) {
-    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+    npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), solar_system_id, |part| {
         for bid in cleared_ids {
-            rt.extended_npc_weapon_runtime
-                .remove(&(solar_system_id, *bid));
+            part.extended_npc_weapon_runtime.remove(bid);
         }
-        let npc_entities = &rt.npc_entities;
-        rt.extended_npc_weapon_runtime.retain(|&(sid, bid), entry| {
-            sid != solar_system_id
-                || (npc_entities
-                    .get(&bid)
-                    .is_some_and(|n| {
-                        n.solar_system_id == solar_system_id && n.type_id == entry.npc_type_id
-                    })
-                    && !destroyed_in_call.contains(&bid))
+        let npc_entities = &part.npc_entities;
+        part.extended_npc_weapon_runtime.retain(|&bid, entry| {
+            npc_entities
+                .get(&bid)
+                .is_some_and(|n| n.type_id == entry.npc_type_id)
+                && !destroyed_in_call.contains(&bid)
         });
-        for (&(sid, bid), entry) in rt.extended_npc_weapon_runtime.iter_mut() {
-            if sid == solar_system_id && !attacked_npc_ids.contains(&bid) {
+        for (&bid, entry) in part.extended_npc_weapon_runtime.iter_mut() {
+            if !attacked_npc_ids.contains(&bid) {
                 entry.decay_cooldowns(1.0);
             }
         }
@@ -1658,10 +1656,9 @@ pub(crate) fn clear_extended_npc_weapon_runtime_with_rt(
     if ball_ids.is_empty() {
         return;
     }
-    npc_runtime_store::mutate(npc_runtime, |rt| {
+    npc_runtime_store::mutate_system(npc_runtime, solar_system_id, |part| {
         for &bid in ball_ids {
-            rt.extended_npc_weapon_runtime
-                .remove(&(solar_system_id, bid));
+            part.extended_npc_weapon_runtime.remove(&bid);
         }
     });
 }
@@ -1683,8 +1680,8 @@ pub(crate) fn take_or_init_extended_npc_weapon_runtime(
     solar_system_id: u32,
     npc: &ExtendedNpcEntity,
 ) -> ExtendedNpcWeaponRuntime {
-    let existing = with_mut_extended_npc_weapon_runtime(ctx, |wrt| {
-        wrt.remove(&(solar_system_id, npc.ball_id))
+    let existing = with_mut_extended_npc_weapon_runtime(ctx, solar_system_id, |wrt| {
+        wrt.remove(&npc.ball_id)
     });
     let mut rt = match existing {
         Some(cached) if cached.npc_type_id == npc.type_id => cached,
@@ -1726,8 +1723,8 @@ pub(crate) fn store_extended_npc_weapon_runtime(
     ball_id: i64,
     runtime: ExtendedNpcWeaponRuntime,
 ) {
-    with_mut_extended_npc_weapon_runtime(ctx, |wrt| {
-        wrt.insert((solar_system_id, ball_id), runtime);
+    with_mut_extended_npc_weapon_runtime(ctx, solar_system_id, |wrt| {
+        wrt.insert(ball_id, runtime);
     });
 }
 

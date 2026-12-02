@@ -37,10 +37,11 @@ async fn multi_wave_encounter_site_spawns_progresses_and_completes_on_trigger_ki
 
     // Killing trigger ball (wave1[0]) spawns wave 2 and advances current_wave to 2
     step_encounter_wave_on_kill(&ctx, sys_id, wave1[0], DVec3::ZERO).await;
-    let remaining_balls = crate::services::npc_runtime_store::read(
+    let remaining_balls = crate::services::npc_runtime_store::read_system(
         &ctx.systems.npc_runtime_lock(),
-        |rt| {
-            let enc = rt.encounter_waves.get(&77).unwrap();
+        sys_id,
+        |part| {
+            let enc = part.encounter_waves.get(&77).unwrap();
             assert_eq!(enc.current_wave, 2);
             assert!(!enc.completed);
             enc.active_wave_ball_ids.clone()
@@ -52,8 +53,8 @@ async fn multi_wave_encounter_site_spawns_progresses_and_completes_on_trigger_ki
     for bid in remaining_balls {
         step_encounter_wave_on_kill(&ctx, sys_id, bid, DVec3::ZERO).await;
     }
-    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        let enc = rt.encounter_waves.get(&77).unwrap();
+    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
+        let enc = part.encounter_waves.get(&77).unwrap();
         assert!(enc.completed);
     });
 
@@ -189,7 +190,7 @@ async fn officer_commander_mordu_sde_drops_and_finalize_cycle_destroyed_npcs() {
     assert!(dropped[0].singleton);
 
     // Queue a destroyed NPC in destroyed_npc_cache and finalize_cycle_destroyed_npcs
-    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+    crate::services::npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
         let mut ent = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
             950_002,
             930_002,
@@ -197,13 +198,13 @@ async fn officer_commander_mordu_sde_drops_and_finalize_cycle_destroyed_npcs() {
             "Sleeper",
         );
         ent.threat_table.insert(ship_id, 500.0);
-        rt.destroyed_npc_cache.insert(950_002, ent);
+        part.destroyed_npc_cache.insert(950_002, ent);
     });
     let _ = ctx.systems.get_or_spawn(sys_id);
     let prev_next_id = ctx.db.with_snapshot(|snap| snap.next_entity_id);
     finalize_cycle_destroyed_npcs(&ctx, sys_id).await;
-    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        assert!(!rt.destroyed_npc_cache.contains_key(&950_002));
+    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
+        assert!(!part.destroyed_npc_cache.contains_key(&950_002));
     });
     let sleeper_wreck_id = ctx
         .db
@@ -518,7 +519,7 @@ async fn finalize_cycle_destroyed_npcs_spawns_owner_slim_meta_and_allows_green_s
     });
     // Killing trigger ball (wave1[0]) completes Wave 1 and queues Wave 2 in encounter_waves;
     // keep verifying the rest of `populate_npc_wreck_and_loot_tests`.
-    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+    crate::services::npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
         let mut pithi =
             crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
                 951_001,
@@ -530,7 +531,7 @@ async fn finalize_cycle_destroyed_npcs_spawns_owner_slim_meta_and_allows_green_s
         pithi.spawn_position = glam::DVec3::new(1_000.0, 0.0, 0.0);
         pithi.threat_table.insert(ship_id, 500.0);
         pithi.aggression_threat.insert(ship_id, 500.0);
-        rt.destroyed_npc_cache.insert(951_001, pithi);
+        part.destroyed_npc_cache.insert(951_001, pithi);
     });
 
     let prev_next_id = ctx.db.with_snapshot(|snap| snap.next_entity_id);
@@ -567,8 +568,8 @@ async fn finalize_cycle_destroyed_npcs_spawns_owner_slim_meta_and_allows_green_s
         Some(&eve_proto::PyRep::String("Guristas Small Wreck".into()))
     );
 
-    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        assert!(!rt.destroyed_npc_cache.contains_key(&951_001));
+    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
+        assert!(!part.destroyed_npc_cache.contains_key(&951_001));
     });
     let lifetime = get_container_lifetime(&ctx, wreck_id)
         .expect("container lifetime registered for cycle-killed NPC wreck");
@@ -652,7 +653,7 @@ async fn finalize_cycle_destroyed_npcs_spawns_owner_slim_meta_and_allows_green_s
     });
 
     // Unknown killer (killer_char_id == 0) keeps DB owner_id == 0, maps wire ownerID -> 1, and marks abandoned.
-    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+    crate::services::npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
         let mut pithi_unknown =
             crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
                 951_002,
@@ -662,7 +663,7 @@ async fn finalize_cycle_destroyed_npcs_spawns_owner_slim_meta_and_allows_green_s
             );
         pithi_unknown.faction_id = 500_010;
         pithi_unknown.spawn_position = glam::DVec3::new(1_200.0, 0.0, 0.0);
-        rt.destroyed_npc_cache.insert(951_002, pithi_unknown);
+        part.destroyed_npc_cache.insert(951_002, pithi_unknown);
     });
     let prev_unknown_id = ctx.db.with_snapshot(|snap| snap.next_entity_id);
     finalize_cycle_destroyed_npcs(&ctx, sys_id).await;

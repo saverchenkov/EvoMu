@@ -147,8 +147,8 @@ async fn downtime_wreck_filter_system_bounds_group186_and_mission_target_counts(
         );
     });
 
-    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.npc_entities.insert(
+    npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), 30_000_000, |part| {
+        part.npc_entities.insert(
             w_low_bound,
             ExtendedNpcEntity {
                 ball_id: w_low_bound,
@@ -196,8 +196,8 @@ async fn downtime_wreck_filter_system_bounds_group186_and_mission_target_counts(
         assert!(st.ship_combat_hp.contains_key(&w_non_wreck_type));
     });
 
-    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        assert!(!rt.npc_entities.contains_key(&w_low_bound));
+    npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), 30_000_000, |part| {
+        assert!(!part.npc_entities.contains_key(&w_low_bound));
     });
 
     ctx.db.with_snapshot(|snap| {
@@ -286,9 +286,9 @@ async fn spawn_mission_wave_handles_custom_types_fallback_stats_and_geometry() {
 
     let expected_pirate_faction =
         crate::combat::npc_ai::regional_pirate_faction_id_for_sde(&ctx.sde, sys_id);
-    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+    npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
         // idx 0 -> valid_npc_tid at angle 0: origin + (4500, 0, 0)
-        let e0 = &rt.npc_entities[&bids[0]];
+        let e0 = &part.npc_entities[&bids[0]];
         assert_eq!(e0.type_id, valid_npc_tid);
         assert!((e0.spawn_position.x - (origin.x + 4_500.0)).abs() <= 1.0);
         assert!((e0.spawn_position.y - origin.y).abs() <= 1.0);
@@ -297,7 +297,7 @@ async fn spawn_mission_wave_handles_custom_types_fallback_stats_and_geometry() {
         assert!(e0.bounty_isk >= 10_000.0);
 
         // idx 1 -> fallback_npc_tid at angle PI: origin + (-4500, 0, 0)
-        let e1 = &rt.npc_entities[&bids[1]];
+        let e1 = &part.npc_entities[&bids[1]];
         assert_eq!(e1.type_id, fallback_npc_tid);
         assert_eq!(e1.faction_id, expected_pirate_faction);
         assert_eq!(e1.bounty_isk, 25_000.0);

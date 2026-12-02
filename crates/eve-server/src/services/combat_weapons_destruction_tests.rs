@@ -48,8 +48,8 @@ async fn handle_destruction_non_ship_npc_bounty_and_battleship_with_escape_bay()
         sys_id,
         "Pirate",
     );
-    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.destroyed_npc_cache.insert(npc_id, cached_npc);
+    crate::services::npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
+        part.destroyed_npc_cache.insert(npc_id, cached_npc);
     });
     let before_sec = ctx.db.with_snapshot(|s| s.characters.get(&attacker_id).map(|c| c.security_status).unwrap());
     let ShipOrNpcDestructionResult {
@@ -84,8 +84,8 @@ async fn handle_destruction_non_ship_npc_bounty_and_battleship_with_escape_bay()
     assert!(after_sec >= before_sec);
     assert!(bounty_credited);
     assert!(pending_bounty.is_some_and(|v| v > 0.0));
-    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        assert!(!rt.destroyed_npc_cache.contains_key(&npc_id));
+    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
+        assert!(!part.destroyed_npc_cache.contains_key(&npc_id));
     });
 
     // 3. Player Battleship (24690) with Frigate Escape Bay (11393), fitted module, gift wrap (3468), and courier contract

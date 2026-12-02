@@ -67,14 +67,20 @@ pub fn cleanup_npc_wrecks_and_reset_missions_on_downtime(ctx: &ServerContext) ->
 
     let wrecks_removed_count = removed_wreck_balls.len();
     if !removed_wreck_balls.is_empty() || !removed_mission_npcs.is_empty() {
-        npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-            for &(_, wid) in &removed_wreck_balls {
-                rt.remove_npc_entity(wid);
-            }
-            for &(_, bid) in &removed_mission_npcs {
-                rt.remove_npc_entity(bid);
-            }
-        });
+        let mut by_sys: std::collections::BTreeMap<u32, Vec<i64>> =
+            std::collections::BTreeMap::new();
+        for &(sys_id, wid) in &removed_wreck_balls {
+            by_sys.entry(sys_id).or_default().push(wid);
+        }
+        for &(sys_id, bid) in &removed_mission_npcs {
+            by_sys.entry(sys_id).or_default().push(bid);
+        }
+        let lock = ctx.systems.npc_runtime_lock();
+        for (sys_id, ids) in by_sys {
+            npc_runtime_store::mutate_system(&lock, sys_id, |part| {
+                let _ = part.remove_npc_entities(ids);
+            });
+        }
     }
     for (sys_id, ball_id) in removed_wreck_balls.into_iter().chain(removed_mission_npcs) {
         if let Some(handle) = ctx.systems.get_handle(sys_id) {

@@ -938,8 +938,8 @@ async fn test_entity_grid_ai_behavior_and_shipping() {
         dict_get(&enable_dbg, "targetEntityID"),
         Some(&PyRep::Integer(char_id))
     );
-    assert!(npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.behavior_debugging_active.contains(&char_id)
+    assert!(npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), SYS_JITA, |part| {
+        part.behavior_debugging_active.contains(&char_id)
     }));
 
     let disable_dbg = rpc_call(&ctx, &mut sess, "entity", "DisableBehaviorDebugging", &[], &kw)
@@ -949,8 +949,8 @@ async fn test_entity_grid_ai_behavior_and_shipping() {
         dict_get(&disable_dbg, "behaviorDebuggingEnabled"),
         Some(&PyRep::Bool(false))
     );
-    assert!(!npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.behavior_debugging_active.contains(&char_id)
+    assert!(!npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), SYS_JITA, |part| {
+        part.behavior_debugging_active.contains(&char_id)
     }));
 
     // 2. Spawn NPC entities in space for AI Behavior Tree & Enemy Cluster queries

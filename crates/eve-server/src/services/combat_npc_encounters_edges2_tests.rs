@@ -205,10 +205,10 @@ async fn bounty_tick_tax_branches_overdue_guard_and_wreck_fallbacks() {
             },
         );
     });
-    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+    npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), 30_000_142, |part| {
         let mut ent = make_ext_npc(cached_ball, 30_000_142, 0.0, "Hauler");
         ent.custom_cargo_loot = Some((34, 25));
-        rt.destroyed_npc_cache.insert(cached_ball, ent);
+        part.destroyed_npc_cache.insert(cached_ball, ent);
     });
     let mut dropped = Vec::new();
     let _ = populate_npc_wreck_on_turret_kill(
@@ -224,10 +224,10 @@ async fn bounty_tick_tax_branches_overdue_guard_and_wreck_fallbacks() {
     .await;
     assert!(dropped.is_empty());
 
-    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+    npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), 30_000_142, |part| {
         let mut ent = make_ext_npc(cached_ball, 30_000_142, 0.0, "Hauler");
         ent.custom_cargo_loot = Some((34, 25));
-        rt.destroyed_npc_cache.insert(cached_ball, ent);
+        part.destroyed_npc_cache.insert(cached_ball, ent);
     });
     let _ = populate_npc_wreck_on_turret_kill(
         &ctx,

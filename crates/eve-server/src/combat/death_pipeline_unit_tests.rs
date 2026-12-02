@@ -2586,6 +2586,7 @@ async fn mto_site_ball_destruction_bypasses_capsuleer_pipeline_and_completes_mto
     assert_eq!(
         crate::services::combat_crimewatch::combat_missiles_aoe::active_ship_victim_char_id(
             &ctx,
+            sys_id,
             mto_ball_sync
         ),
         None
@@ -2593,6 +2594,7 @@ async fn mto_site_ball_destruction_bypasses_capsuleer_pipeline_and_completes_mto
     assert_eq!(
         crate::services::combat_crimewatch::combat_missiles_aoe::active_ship_victim_char_id(
             &ctx,
+            sys_id,
             mto_ball_weapon
         ),
         None
@@ -2600,6 +2602,7 @@ async fn mto_site_ball_destruction_bypasses_capsuleer_pipeline_and_completes_mto
     assert_eq!(
         crate::services::combat_crimewatch::combat_missiles_aoe::active_ship_victim_char_id(
             &ctx,
+            sys_id,
             unpiloted_hull
         ),
         Some(victim)

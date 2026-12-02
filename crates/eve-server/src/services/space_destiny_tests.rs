@@ -4279,8 +4279,8 @@ async fn cold_system_ticks_cleanups_and_tourney_return_do_not_spawn() {
             snap.next_entity_id,
         )
     });
-    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.encounter_waves.insert(
+    crate::services::npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), enc_sys, |part| {
+        part.encounter_waves.insert(
             enc_id,
             crate::services::combat_crimewatch::EncounterWaveDirector {
                 encounter_id: enc_id,
@@ -4344,9 +4344,9 @@ async fn cold_system_ticks_cleanups_and_tourney_return_do_not_spawn() {
         enc_sys,
         drifter_bid
     ));
-    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        assert!(rt.destroyed_npc_cache.contains_key(&enc_trigger_bid));
-        assert!(rt.destroyed_npc_cache.contains_key(&drifter_bid));
+    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), enc_sys, |part| {
+        assert!(part.destroyed_npc_cache.contains_key(&enc_trigger_bid));
+        assert!(part.destroyed_npc_cache.contains_key(&drifter_bid));
     });
 
     crate::services::combat_crimewatch::combat_npc_encounters::finalize_cycle_destroyed_npcs(
@@ -4361,13 +4361,13 @@ async fn cold_system_ticks_cleanups_and_tourney_return_do_not_spawn() {
     )
     .await;
     assert!(ctx.systems.get_handle(enc_sys).is_none());
-    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        let enc = &rt.encounter_waves[&enc_id];
+    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), enc_sys, |part| {
+        let enc = &part.encounter_waves[&enc_id];
         assert_eq!(enc.current_wave, 1, "cold system must not advance current_wave");
         assert!(!enc.completed);
         assert_eq!(enc.active_wave_ball_ids, vec![enc_trigger_bid]);
-        assert!(!rt.destroyed_npc_cache.contains_key(&enc_trigger_bid));
-        assert!(!rt.destroyed_npc_cache.contains_key(&drifter_bid));
+        assert!(!part.destroyed_npc_cache.contains_key(&enc_trigger_bid));
+        assert!(!part.destroyed_npc_cache.contains_key(&drifter_bid));
     });
     ctx.db.with_snapshot(|snap| {
         let enc_items: Vec<_> = snap
