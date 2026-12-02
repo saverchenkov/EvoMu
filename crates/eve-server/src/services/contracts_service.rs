@@ -937,12 +937,8 @@ pub fn handle(
                 };
                 let mut resolved_assignee_id = assignee_id;
                 if parsed_avail == ContractAvailability::Alliance && resolved_assignee_id == 0 {
-                    let issuer_alliance = resolve_caller_alliance_in_snap(
-                        snap,
-                        char_id,
-                        issuer_corp_id,
-                        session.alliance_id,
-                    );
+                    let issuer_alliance =
+                        resolve_caller_alliance_in_snap(snap, &ctx.sde, char_id, issuer_corp_id);
                     resolved_assignee_id = issuer_alliance.ok_or_else(|| {
                         rpc_err(
                             "CrpAccessDenied",
@@ -1273,14 +1269,9 @@ pub fn handle(
                 if !matches!(c.contract_type.as_str(), "Courier" | "ItemExchange") {
                     return Err(rpc_err("InvalidContractType", format!("Contract type '{}' cannot be directly accepted via AcceptContract", c.contract_type)));
                 }
-                let effective_caller_corp =
-                    resolve_caller_corp_in_snap(snap, char_id, session.corporation_id);
-                let caller_alliance = resolve_caller_alliance_in_snap(
-                    snap,
-                    char_id,
-                    effective_caller_corp,
-                    session.alliance_id,
-                );
+                let effective_caller_corp = resolve_caller_corp_in_snap(snap, char_id);
+                let caller_alliance =
+                    resolve_caller_alliance_in_snap(snap, &ctx.sde, char_id, effective_caller_corp);
                 let caller_station = resolve_caller_station_in_snap(snap, char_id, session);
                 let active_ship = resolve_caller_ship_in_snap(snap, char_id, session);
                 let is_corp_avail = ContractAvailability::parse(&c.availability)
@@ -1580,8 +1571,7 @@ pub fn handle(
                 let Some(c) = snap.contracts.get(&cid).cloned() else {
                     return Err(rpc_err("ContractNotFound", format!("Contract {cid} does not exist")));
                 };
-                let effective_corp =
-                    resolve_caller_corp_in_snap(snap, char_id, session.corporation_id);
+                let effective_corp = resolve_caller_corp_in_snap(snap, char_id);
                 let caller_station = resolve_caller_station_in_snap(snap, char_id, session);
                 let caller_ship = resolve_caller_ship_in_snap(snap, char_id, session);
                 let is_corp_acceptor = effective_corp != 0 && c.acceptor_id == Some(effective_corp) && has_corp_contract_role(snap, char_id, effective_corp, now_unix);
@@ -1723,14 +1713,9 @@ pub fn handle(
                 let Some(c) = snap.contracts.get(&cid) else {
                     return Err(rpc_err("ContractNotFound", format!("Contract {cid} does not exist")));
                 };
-                let effective_caller_corp =
-                    resolve_caller_corp_in_snap(snap, char_id, session.corporation_id);
-                let caller_alliance = resolve_caller_alliance_in_snap(
-                    snap,
-                    char_id,
-                    effective_caller_corp,
-                    session.alliance_id,
-                );
+                let effective_caller_corp = resolve_caller_corp_in_snap(snap, char_id);
+                let caller_alliance =
+                    resolve_caller_alliance_in_snap(snap, &ctx.sde, char_id, effective_caller_corp);
                 if !check_contract_visibility_in_snap(snap, c, char_id, effective_caller_corp, caller_alliance)
                     && c.acceptor_id != Some(char_id)
                 {
@@ -1757,13 +1742,12 @@ pub fn handle(
 
             let _ = lazy_resolve_expired_and_notify(ctx, None, now_unix);
             let reply = ctx.db.with_snapshot(|snap| {
-                    let effective_caller_corp =
-                        resolve_caller_corp_in_snap(snap, char_id, session.corporation_id);
+                    let effective_caller_corp = resolve_caller_corp_in_snap(snap, char_id);
                     let caller_alliance = resolve_caller_alliance_in_snap(
                         snap,
+                        &ctx.sde,
                         char_id,
                         effective_caller_corp,
-                        session.alliance_id,
                     );
                     let mut list: Vec<ContractRecord> = snap.contracts.values().filter(|c| {
                             let region_ok = filter_region.map(|reg| {
@@ -1830,8 +1814,7 @@ pub fn handle(
                 }))
                 .flatten();
             let pre_check = ctx.db.with_snapshot(|snap| {
-                let caller_corp =
-                    resolve_caller_corp_in_snap(snap, char_id, session.corporation_id);
+                let caller_corp = resolve_caller_corp_in_snap(snap, char_id);
                 let owner_id = if is_corp_query && caller_corp != 0 {
                     caller_corp
                 } else {
@@ -1852,8 +1835,7 @@ pub fn handle(
             let now_unix = ctx.now_unix();
             let _ = lazy_resolve_expired_and_notify(ctx, None, now_unix);
             let reply = ctx.db.with_snapshot(|snap| {
-                let caller_corp =
-                    resolve_caller_corp_in_snap(snap, char_id, session.corporation_id);
+                let caller_corp = resolve_caller_corp_in_snap(snap, char_id);
                 let owner_is_corp = (owner_id == caller_corp && caller_corp != 0) || snap.corporations.contains_key(&owner_id);
                 let mut list: Vec<ContractRecord> = snap.contracts.values().filter(|c| {
                     let status_ok = match status_filter {
@@ -1899,9 +1881,9 @@ pub fn handle(
                     status_ok && type_ok && owner_ok
                 }).cloned().collect();
                 list.sort_by_key(|c| c.contract_id);
-                ContractListReply::from_records(&list, snap, &ctx.sde)
+                Ok(ContractListReply::from_records(&list, snap, &ctx.sde))
             });
-            Some(Ok(reply.to_pyrep()))
+            Some(reply.map(|r| r.to_pyrep()))
         }
 
         "GetMyExpiredContractList" => {
@@ -1912,8 +1894,7 @@ pub fn handle(
             let now_unix = ctx.now_unix();
             let _ = lazy_resolve_expired_and_notify(ctx, None, now_unix);
             let reply = ctx.db.with_snapshot(|snap| {
-                let caller_corp =
-                    resolve_caller_corp_in_snap(snap, char_id, session.corporation_id);
+                let caller_corp = resolve_caller_corp_in_snap(snap, char_id);
                 let mut list: Vec<ContractRecord> = snap.contracts.values().filter(|c| {
                     // Exclude active (Outstanding / InProgress) and terminal deleted/cancelled/reversed
                     // contracts from Requires Attention (#1328); keep Expired, Failed, Rejected,
@@ -1957,8 +1938,7 @@ pub fn handle(
             let for_corp_bid = kwargs.get("forCorp").and_then(parse_flag).unwrap_or(false);
             let now_unix = ctx.now_unix();
             let auth_res = ctx.db.with_snapshot(|snap| {
-                let caller_corp =
-                    resolve_caller_corp_in_snap(snap, char_id, session.corporation_id);
+                let caller_corp = resolve_caller_corp_in_snap(snap, char_id);
                 let owner_id = explicit_owner_id
                     .or_else(|| (for_corp_bid && caller_corp != 0).then_some(caller_corp))
                     .unwrap_or(char_id);

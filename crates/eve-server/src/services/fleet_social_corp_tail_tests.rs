@@ -375,9 +375,8 @@ fn issue_886_closing_player_corp_liquidates_wallets_orders_and_office_items() {
 
     ceo_sess.station_id = Some(station_id);
     ceo_sess.structure_id = None;
-    super::super::fleet_social_corps::with_corp_gov(&ctx, |g| {
-        let st = g.entry(corp_id).or_default();
-        st.offices.insert(station_id, office_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.upsert_corp_office(corp_id, station_id, office_id);
     });
 
     let initial_ceo_isk = ctx.db.with_mut_snapshot(|snap| {

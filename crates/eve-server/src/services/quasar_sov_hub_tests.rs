@@ -444,6 +444,7 @@ fn process_configuration_rejects_non_commodity_upgrade_without_installing() {
         cid,
         corp: corp_id,
         alliance: None,
+        is_ceo: false,
         roles: corp_roles::ROLE_DIRECTOR,
     };
 

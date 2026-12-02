@@ -321,10 +321,15 @@ fn invbroker_bound_methods_turret_slots_and_corp_roles_at_location() {
         "CharacterNotAtStation"
     );
 
-    // CEO receives full role bitmask via #589 immunity; non-CEO member gets HQ (1|2=3), base (1|4=5), other (1|8=9)
+    // CEO does not synthesize `u64::MAX` in internal role masks (`wire_session_corp_role` applies it only on wire sessions);
+    // non-CEO member gets HQ (1|2=3), base (1|4=5), other (1|8=9)
     assert_eq!(
         get_effective_corp_roles_at_location(&ctx, corp_id, char_id, Some(hq_station)),
-        (true, u64::MAX)
+        (true, 0)
+    );
+    assert_eq!(
+        eve_db::corp_actor::wire_session_corp_role(true, 0),
+        u64::MAX
     );
     let (is_ceo_mem, hq_roles) =
         get_effective_corp_roles_at_location(&ctx, corp_id, member_id, Some(hq_station));

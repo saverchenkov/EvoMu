@@ -108,6 +108,7 @@ pub(crate) struct Caller {
     pub cid: i64,
     pub corp: i64,
     pub alliance: Option<i64>,
+    pub is_ceo: bool,
     pub roles: u64,
 }
 
@@ -135,9 +136,8 @@ pub(crate) fn caller(ctx: &AuthoritativeContext, snap: &WorldStateSnapshot) -> R
         _ => ctx_corp.ok_or((STATUS_FORBIDDEN, format!("Character {cid} has no corporation")))?,
     };
     let alliance = ch.and_then(|c| c.alliance_id).or_else(|| corp_alliance(snap, corp));
-    let (is_ceo, eff) = snap.effective_corp_roles_at_db(corp, cid, None, ctx.now_unix());
-    let roles = if is_ceo { u64::MAX } else { eff };
-    Ok(Caller { cid, corp, alliance, roles })
+    let (is_ceo, roles) = snap.effective_corp_roles_at_db(corp, cid, None, ctx.now_unix());
+    Ok(Caller { cid, corp, alliance, is_ceo, roles })
 }
 
 /// Returns `true` when `corp_id` is the caller's corporation or belongs to the caller's alliance.
@@ -188,7 +188,7 @@ pub(crate) fn corp_owned_structure<'a>(
 
 /// Requires at least one of the corporation `roles` bits in the caller's live DB corporation state.
 pub(crate) fn require_caller_roles(c: &Caller, roles: u64, action: &str) -> Result<(), RpcError> {
-    if c.roles & roles == 0 {
+    if !c.is_ceo && (c.roles & roles) == 0 {
         return Err((STATUS_FORBIDDEN, format!("Missing corporation role required to {action}")));
     }
     Ok(())

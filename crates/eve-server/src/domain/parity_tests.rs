@@ -952,8 +952,6 @@ fn domain_corp_governance_career_goals_mail_cspa_and_fleets_branches() {
             corp_governance::resolve_corp_member_limit(Some(&ctx.sde), snap, corp_id),
             Some((skill_191_per_lvl * 3).max(10))
         );
-        snap.corp_governance.get_mut(&corp_id).unwrap().member_limit = Some(42);
-        assert_eq!(corp_governance::resolve_corp_member_limit(Some(&ctx.sde), snap, corp_id), Some(42));
         snap.corp_member_limits.insert(corp_id, 77);
         assert_eq!(corp_governance::resolve_corp_member_limit(Some(&ctx.sde), snap, corp_id), Some(77));
 
@@ -1583,12 +1581,10 @@ fn fleet_corp_governance_and_mail_cspa_helper_boundaries_kill_mutants() {
         // At maturity (t=2000): Director matures -> can_send_corp_mail becomes true
         assert!(corp_governance::can_send_corp_mail(snap, corp_id, member_id, 2_000));
 
-        // Member limit resolution order: corp_member_limits -> corp_governance.member_limit -> CEO skills -> 10
+        // Member limit resolution order: corp_member_limits -> CEO skills -> 10
         snap.skills.remove(&ceo_id);
         assert_eq!(corp_governance::corp_member_limit_from_skills(&ctx.sde, snap, ceo_id), 10);
         assert_eq!(corp_governance::resolve_corp_member_limit(None, snap, corp_id), Some(10));
-        snap.corp_governance.get_mut(&corp_id).unwrap().member_limit = Some(45);
-        assert_eq!(corp_governance::resolve_corp_member_limit(Some(&ctx.sde), snap, corp_id), Some(45));
         snap.corp_member_limits.insert(corp_id, 80);
         assert_eq!(corp_governance::resolve_corp_member_limit(Some(&ctx.sde), snap, corp_id), Some(80));
     });

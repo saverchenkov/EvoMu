@@ -960,7 +960,6 @@ pub(crate) fn handle_market_transactions_rpc_fault(
                         .characters
                         .get(&char_id)
                         .map(|c| c.corporation_id)
-                        .or(session.corporation_id)
                         .unwrap_or(0);
                     if snap.corporations.contains_key(&corp_id) {
                         let (is_ceo, role) =

@@ -226,6 +226,7 @@ fn build_ctx() -> (ServerContext, SessionState, i64, i64, i64) {
                 __corp.name = "Cov Ind Corp".into();
                 __corp.ticker = "CIND".into();
                 __corp.ceo_id = 90_000_999;
+                __corp.members.insert(char_id);
                 __corp.wallet_divisions = vec![CorpWalletDivisionRecord {
                     division_id: 1,
                     name: "Master".into(),
@@ -480,6 +481,7 @@ fn corp_roles_funds_containers_cancel_refund_and_complete_guards() {
         if let Some(ch2) = snap.characters.get_mut(&other_char) {
             ch2.corporation_id = corp_id;
         }
+        snap.corporations.get_mut(&corp_id).unwrap().members.insert(other_char);
         snap.items.insert(73_001, mk_item(73_001, 688, char_id, station_id, InventoryFlag::Hangar, 1, true));
         snap.items.insert(73_002, mk_item(73_002, 688, corp_id, station_id, InventoryFlag::CorpSAG2, 1, true));
         snap.items.insert(73_003, mk_item(73_003, 34, corp_id, station_id, InventoryFlag::CorpSAG2, 100, false));
@@ -566,11 +568,17 @@ fn corp_roles_funds_containers_cancel_refund_and_complete_guards() {
     s_other.character_id = Some(other_char);
     s_other.corporation_id = Some(98_999_999);
     s_other.corp_role = 0;
-    ctx.db.with_mut_snapshot(|snap| snap.characters.get_mut(&other_char).unwrap().corporation_id = 98_999_999);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&other_char).unwrap().corporation_id = 98_999_999;
+        snap.corporations.get_mut(&corp_id).unwrap().members.remove(&other_char);
+    });
     assert_eq!(handle_industry_jobs(&ctx, &mut s_other, "industryManager", "CancelJob", &[PyRep::Integer(cj_id)], &kw).unwrap().unwrap_err().code, "IndustryJobAccessDenied");
     assert_eq!(handle_industry_jobs(&ctx, &mut s_other, "industryManager", "CompleteJob", &[PyRep::Integer(cj_id)], &kw).unwrap().unwrap_err().code, "IndustryJobAccessDenied");
 
-    ctx.db.with_mut_snapshot(|snap| snap.characters.get_mut(&other_char).unwrap().corporation_id = corp_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&other_char).unwrap().corporation_id = corp_id;
+        snap.corporations.get_mut(&corp_id).unwrap().members.insert(other_char);
+    });
     s_other.corporation_id = Some(corp_id);
     assert_eq!(handle_industry_jobs(&ctx, &mut s_other, "industryManager", "CancelJob", &[PyRep::Integer(cj_id)], &kw).unwrap().unwrap_err().code, "IndustryJobAccessDenied");
     s_other.corp_role = corp_roles::ROLE_DIRECTOR;
@@ -643,6 +651,7 @@ fn lifecycle_cancel_paused_ceo_refund_stacking_and_complete_edge_paths() {
         if let Some(ch2) = snap.characters.get_mut(&other_char) {
             ch2.corporation_id = corp_id;
         }
+        snap.corporations.get_mut(&corp_id).unwrap().members.insert(other_char);
         if let Some(c) = snap.corporations.get_mut(&corp_id) {
             c.ceo_id = other_char;
         }

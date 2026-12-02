@@ -603,7 +603,7 @@ pub fn on_character_select(
             st.last_login_unix = now_unix;
             st.logins_count = st.logins_count.saturating_add(1);
         }
-        let cid = session.corporation_id.or_else(|| snap.characters.get(&char_id).map(|c| c.corporation_id)).unwrap_or(0);
+        let cid = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
         snap.corp_governance.get(&cid).and_then(|g| g.member_account_keys.get(&char_id)).copied()
     });
     if let Some(k) = persisted_acct_key {

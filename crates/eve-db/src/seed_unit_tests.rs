@@ -201,7 +201,7 @@ fn demo_snapshot_starter_items_system_states_corp_roles_and_partial_populate() {
     let corp = &snap.corporations[&98_000_001];
     assert_eq!(corp.master_wallet, IskCents::from_isk(100_000_000));
     assert_eq!(corp.wallet_divisions[0].balance, IskCents::from_isk(100_000_000));
-    assert_eq!(corp.member_roles.get(&90_000_001), Some(&u64::MAX));
+    assert_eq!(corp.member_roles.get(&90_000_001), Some(&0));
     assert_eq!(corp.member_roles.get(&90_000_002), Some(&0));
     assert!(corp.members.contains(&90_000_001));
     assert!(corp.members.contains(&90_000_002));

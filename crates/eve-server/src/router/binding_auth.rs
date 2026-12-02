@@ -591,9 +591,14 @@ fn is_item_chain_in_reach(
         let Some(parent) = snap.items.get(&cur_loc) else {
             return false;
         };
+        let caller_corp = snap
+            .characters
+            .get(&char_id)
+            .map(|c| c.corporation_id)
+            .filter(|&c| c > 0);
         let parent_ok = session.has_gm_role()
             || parent.owner_id == char_id
-            || (session.corporation_id.filter(|&c| c > 0) == Some(parent.owner_id)
+            || (caller_corp == Some(parent.owner_id)
                 && (corp_role_ok || parent.type_id == 27));
         if !parent_ok {
             return false;
@@ -638,7 +643,12 @@ fn authorize_invbroker_item_in_snap(
     ) {
         return true;
     }
-    let corp_role_ok = session.corporation_id.filter(|&cid| cid > 0).is_some_and(|cid| {
+    let caller_corp = snap
+        .characters
+        .get(&char_id)
+        .map(|c| c.corporation_id)
+        .filter(|&cid| cid > 0);
+    let corp_role_ok = caller_corp.is_some_and(|cid| {
         let role_loc = docked.or(Some(it.location_id));
         let (is_ceo, role_mask) =
             snap.effective_corp_roles_at_db(cid, char_id, role_loc, now_unix);
@@ -650,7 +660,7 @@ fn authorize_invbroker_item_in_snap(
     if session.has_gm_role() || it.owner_id == char_id {
         return true;
     }
-    if let Some(corp_id) = session.corporation_id.filter(|&cid| cid > 0) {
+    if let Some(corp_id) = caller_corp {
         if it.owner_id == corp_id && corp_role_ok {
             return true;
         }
@@ -701,18 +711,21 @@ fn authorize_war_stat_binding(
         if session.has_gm_role() {
             return true;
         }
-        let session_alliance = session.alliance_id.filter(|&a| a > 0);
-        let corp_id = session.corporation_id.filter(|&id| id > 0).or_else(|| {
-            snap.characters
-                .get(&char_id)
-                .map(|c| c.corporation_id)
-                .filter(|&id| id > 0)
-        });
-        session_alliance.is_some_and(|aid| {
+        // Resolve the corporation/alliance strictly from DB character/corp state (never stale
+        // session fields) and reject characters excluded from a player corp roster (`F7`).
+        let actor = eve_db::CorpActor::resolve(snap, &ctx.sde, char_id, now_unix);
+        if actor.is_excluded || actor.corp_id <= 0 {
+            return false;
+        }
+        actor.alliance_id.is_some_and(|aid| {
             crate::domain::wars::is_war_participant(snap, object_id, 0, Some(aid), now_unix)
-        }) || corp_id.is_some_and(|my_corp| {
-            crate::domain::wars::is_war_participant(snap, object_id, my_corp, None, now_unix)
-        })
+        }) || crate::domain::wars::is_war_participant(
+            snap,
+            object_id,
+            actor.corp_id,
+            None,
+            now_unix,
+        )
     })
 }
 

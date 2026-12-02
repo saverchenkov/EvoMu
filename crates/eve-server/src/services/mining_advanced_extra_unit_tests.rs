@@ -1012,3 +1012,82 @@ async fn moon_extractions_and_metenox_edge_branches_kill_mutants() {
     });
 }
 
+#[tokio::test]
+async fn get_extractions_for_corp_rejects_empty_members_and_npc_corp_ceo() {
+    let db = Arc::new(WorldRepository::with_demo_seed());
+    let ctx = ServerContext::with_sde_and_repository(
+        Arc::new(SdeRegistry::with_canonical_seed()),
+        db,
+    );
+    let corp_id = 98_444_001_i64;
+    let ceo_id = 90_444_001_i64;
+    let char_id = 90_444_002_i64;
+    let npc_corp_id = 1_000_125_i64;
+    let npc_ceo_id = 90_444_003_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base = snap.characters.values().next().cloned().expect("demo char");
+        for (cid, ccorp) in [(ceo_id, corp_id), (char_id, corp_id), (npc_ceo_id, npc_corp_id)] {
+            let mut ch = base.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.corporation_id = ccorp;
+            snap.characters.insert(cid, ch);
+        }
+        let mut corp = CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.ceo_id = ceo_id;
+        // Empty members list with stale ROLE_STATION_MANAGER + ROLE_DIRECTOR for non-CEO.
+        corp.member_roles.insert(
+            char_id,
+            eve_db::corp_roles::ROLE_STATION_MANAGER | eve_db::corp_roles::ROLE_DIRECTOR,
+        );
+        snap.corporations.insert(corp_id, corp);
+
+        // Even if a test/corrupt snapshot seeds a CorporationRecord under an NPC corp ID,
+        // player-corp membership rules reject NPC corps cleanly.
+        let mut npc = CorporationRecord::default();
+        npc.corporation_id = npc_corp_id;
+        npc.ceo_id = npc_ceo_id;
+        npc.members.insert(npc_ceo_id);
+        snap.corporations.insert(npc_corp_id, npc);
+    });
+
+    let kw = HashMap::new();
+    let mut non_member_sess = SessionState {
+        user_id: Some(char_id as u64),
+        character_id: Some(char_id),
+        corporation_id: Some(corp_id),
+        corp_role: eve_db::corp_roles::ROLE_STATION_MANAGER | eve_db::corp_roles::ROLE_DIRECTOR,
+        ..Default::default()
+    };
+    let err_empty = handle(&ctx, &mut non_member_sess, "moonExtractions", "GetExtractionsForCorp", &[], &kw)
+        .await
+        .expect("handled")
+        .unwrap_err();
+    assert_eq!(err_empty.code, "AccessDenied");
+
+    let mut npc_sess = SessionState {
+        user_id: Some(npc_ceo_id as u64),
+        character_id: Some(npc_ceo_id),
+        corporation_id: Some(npc_corp_id),
+        corp_role: eve_db::corp_roles::ROLE_STATION_MANAGER,
+        ..Default::default()
+    };
+    let err_npc = handle(&ctx, &mut npc_sess, "moonExtractions", "GetExtractionsForCorp", &[], &kw)
+        .await
+        .expect("handled")
+        .unwrap_err();
+    assert_eq!(err_npc.code, "AccessDenied");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations.get_mut(&corp_id).unwrap().members.insert(char_id);
+    });
+    non_member_sess.corp_role = 0;
+    let ok = handle(&ctx, &mut non_member_sess, "moonExtractions", "GetExtractionsForCorp", &[], &kw)
+        .await
+        .expect("handled")
+        .expect("listed member gains access");
+    assert!(matches!(ok, PyRep::List(_) | PyRep::Rowset { .. }));
+}
+

@@ -203,8 +203,8 @@ pub(super) async fn handle_store_vessel(
         ));
     }
     if let Some(dock) = dock_id {
-        let caller_corp = session.corporation_id.unwrap_or(0);
         return ctx.db.try_with_mut_snapshot(|snap| {
+            let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
             if target_ship_id == host_ship_id {
                 return Err(err("UserError", "CannotStoreSelf"));
             }

@@ -370,7 +370,7 @@ fn check_corp_lp_role_and_hangar_flag_authorization_matrix() {
 
     assert_eq!(
         check_corp_lp_role(&snap, &sess, ceo_id, corp_id, 1_000).unwrap(),
-        (true, u64::MAX)
+        (true, 0)
     );
     assert_eq!(
         check_corp_lp_role(&snap, &sess, member_id, corp_id, 1_000)
@@ -575,7 +575,7 @@ fn lp_store_offers_roundtrip_pyrep_and_role_bitmask_kill_mutants() {
 
     assert_eq!(
         check_corp_lp_role(&snap, &sess, ceo_id, corp_id, 1_000).unwrap(),
-        (true, u64::MAX)
+        (true, 0)
     );
     assert_eq!(
         check_corp_lp_role(&snap, &sess, member_id, corp_id, 1_000)

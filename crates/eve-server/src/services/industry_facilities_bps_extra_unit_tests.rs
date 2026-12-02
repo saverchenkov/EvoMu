@@ -662,7 +662,7 @@ fn facility_tax_corrupted_json_nested_locations_and_corp_divisional_facilities()
     ctx.db.with_mut_snapshot(|snap| {
         snap.corporations.insert(
             corp_id,
-            { let mut __corp = CorporationRecord::default(); __corp.corporation_id = corp_id; __corp.ceo_id = char_id + 1; __corp.member_roles = HashMap::from([(char_id, eve_db::corp_roles::ROLE_FACTORY_MANAGER)]); __corp.ensure_wallet_divisions(); __corp },
+            { let mut __corp = CorporationRecord::default(); __corp.corporation_id = corp_id; __corp.ceo_id = char_id + 1; __corp.members.insert(char_id); __corp.member_roles = HashMap::from([(char_id, eve_db::corp_roles::ROLE_FACTORY_MANAGER)]); __corp.ensure_wallet_divisions(); __corp },
         );
         let mut ch = snap.characters.values().next().unwrap().clone();
         ch.character_id = char_id;

@@ -509,7 +509,6 @@ pub(crate) fn handle_industry_jobs_fault(
                     .characters
                     .get(&char_id)
                     .map(|c| c.corporation_id)
-                    .or(session.corporation_id)
                     .unwrap_or(0);
                 if explicit_use_corp.is_none() && explicit_owner_id.is_none() && char_corp_id > 0 {
                     if let Some(eid) = explicit_bp_item_id {

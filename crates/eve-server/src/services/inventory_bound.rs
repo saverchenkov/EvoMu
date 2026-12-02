@@ -494,7 +494,11 @@ pub fn handle(
                         ) {
                             return true;
                         }
-                        let corp_office_authorized = session.corporation_id.is_some_and(|cid| {
+                        let corp_office_authorized = snap
+                            .characters
+                            .get(&char_id)
+                            .map(|c| c.corporation_id)
+                            .is_some_and(|cid| {
                             cid > 0
                                 && it.owner_id == cid
                                 && (it.type_id != 27 || {
@@ -1808,6 +1812,7 @@ pub(crate) fn item_to_packed_cells(ctx: &ServerContext, i: &eve_db::InventoryIte
     ]
 }
 
+#[cfg(test)]
 pub(crate) fn get_effective_corp_roles(
     ctx: &ServerContext,
     corp_id: i64,
@@ -2211,7 +2216,6 @@ pub(crate) fn recheck_invbroker_add_auth_in_snap(
         .characters
         .get(&char_id)
         .map(|c| c.corporation_id)
-        .or(session.corporation_id)
         .unwrap_or(0);
     let is_struct_loc = snap.structures.contains_key(&orig_item.location_id);
     let is_core_item = is_struct_loc

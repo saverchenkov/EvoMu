@@ -601,7 +601,7 @@ pub(super) fn handle_wars(
         }
         _ => {}
     }
-    let my_corp = ctx.db.with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.corporation_id)).or(session.corporation_id).unwrap_or(0);
+    let my_corp = ctx.db.with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.corporation_id)).unwrap_or(0);
     let now = ctx.now_unix();
     sync_wars(ctx);
 
@@ -1182,8 +1182,13 @@ pub(super) fn handle_wars(
                     ])
                 }
             }
-            let my_alliance = session.alliance_id.filter(|&a| a > 0);
             let (outgoing, incoming) = ctx.db.with_snapshot(|snap| {
+                let actor = eve_db::CorpActor::resolve(snap, &ctx.sde, char_id, now);
+                let (my_corp, my_alliance) = if actor.is_excluded {
+                    (0, None)
+                } else {
+                    (actor.corp_id.max(0), actor.alliance_id)
+                };
                 let mut outgoing = Vec::new();
                 let mut incoming = Vec::new();
                 for t in &snap.war_state.peace_treaties {

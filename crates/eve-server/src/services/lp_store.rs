@@ -1436,10 +1436,9 @@ pub fn handle(
                     .characters
                     .get(&char_id)
                     .map(|c| c.corporation_id)
-                    .or(session.corporation_id)
-                    .unwrap_or(1_000_009);
+                    .unwrap_or(0);
                 if let Some(req_corp_id) = target_corp_id {
-                    if req_corp_id != char_corp_id && session.corporation_id != Some(req_corp_id) {
+                    if req_corp_id != char_corp_id {
                         return Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CrpAccessDenied));
                     }
                 }

@@ -22,6 +22,12 @@ async fn bookmark_static_location_and_active_bookmarks_ops() {
     let kw = HashMap::new();
 
     ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().cloned().unwrap();
+        ch.character_id = char_id;
+        ch.user_id = char_id as u64;
+        ch.corporation_id = corp_id;
+        ch.alliance_id = None;
+        snap.characters.insert(char_id, ch);
         snap.bookmark_folders.insert(
             101,
             BookmarkFolderRecord {

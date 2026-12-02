@@ -377,8 +377,8 @@ fn applications_leave_kick_war_blockers_and_wallet_division_take_bits() {
     });
 
     // Member limit == 2 blocks acceptance and InsertInvitation -> CorporationFull
-    with_corp_gov(&ctx, |g| {
-        g.entry(98_000_001).or_default().member_limit = Some(2);
+    ctx.db.with_mut_snapshot(|s| {
+        s.corp_member_limits.insert(98_000_001, 2);
     });
     assert_eq!(
         call_corps(
@@ -969,4 +969,91 @@ fn pending_scoped_corp_grants_appear_in_member_reads_and_queries_without_db_muta
             "read/query RPCs must leave pending_scoped_role_grants unmutated"
         );
     });
+}
+
+#[test]
+fn ceo_member_queries_emit_full_wire_roles_after_founding_and_ceo_transfer() {
+    let now = 1_800_030_000_u64;
+    let ctx = test_ctx_with_clock(now);
+    let (founder_sess, mut transferee_sess) = seed_player_corps(&ctx);
+    let corp_id = 98_000_001_i64;
+    let founder_id = founder_sess.character_id.unwrap();
+    let transferee_id = transferee_sess.character_id.unwrap();
+    let kw = HashMap::new();
+
+    // Transfer CEO to transferee without storing u64::MAX in corp.member_roles
+    ctx.db.with_mut_snapshot(|snap| {
+        eve_db::corp_actor::transfer_ceo_in_snap(snap, corp_id, founder_id, transferee_id, true);
+        if let Some(corp) = snap.corporations.get_mut(&corp_id) {
+            assert_ne!(corp.member_roles.get(&transferee_id).copied(), Some(u64::MAX));
+            corp.member_roles.remove(&transferee_id);
+        }
+    });
+    transferee_sess.corp_role = u64::MAX;
+
+    let member_kv = call_corps(
+        &ctx,
+        &mut transferee_sess,
+        "corpRegistry",
+        "GetMember",
+        &[PyRep::Integer(transferee_id)],
+        &kw,
+    )
+    .unwrap();
+    assert_eq!(member_kv.dict_get("roles"), Some(&PyRep::Integer(-1)));
+    assert_eq!(member_kv.dict_get("role"), Some(&PyRep::Integer(-1)));
+
+    let tracking = call_corps(
+        &ctx,
+        &mut transferee_sess,
+        "corpRegistry",
+        "GetMemberTrackingInfo",
+        &[],
+        &kw,
+    )
+    .unwrap();
+    let PyRep::Rowset { columns, rows } = tracking else {
+        panic!("expected Rowset from GetMemberTrackingInfo");
+    };
+    let cid_col = columns.iter().position(|c| c == "characterID").unwrap();
+    let role_col = columns.iter().position(|c| c == "role").unwrap();
+    let roles_col = columns.iter().position(|c| c == "roles").unwrap();
+    let ceo_track = rows
+        .into_iter()
+        .find(|r| r[cid_col] == PyRep::Integer(transferee_id))
+        .expect("CEO row in GetMemberTrackingInfo");
+    assert_eq!(ceo_track[role_col], PyRep::Integer(-1));
+    assert_eq!(ceo_track[roles_col], PyRep::Integer(-1));
+
+    let dir_query = call_corps(
+        &ctx,
+        &mut transferee_sess,
+        "corpRegistry",
+        "GetMemberIDsByQuery",
+        &[PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::String("roles".into()),
+            PyRep::String("&".into()),
+            PyRep::Integer(corp_roles::ROLE_DIRECTOR as i64),
+        ])])],
+        &kw,
+    )
+    .unwrap();
+    assert_eq!(dir_query, PyRep::List(vec![PyRep::Integer(transferee_id)]));
+
+    let mems = call_corps(&ctx, &mut transferee_sess, "corpRegistry", "GetMembers", &[], &kw)
+        .unwrap();
+    let (m_cols, mems_rows) = match mems {
+        PyRep::Rowset { columns, rows } => (columns, rows),
+        _ => panic!("expected Rowset from GetMembers"),
+    };
+    let m_cid_col = m_cols.iter().position(|c| c == "characterID").unwrap();
+    let m_role_col = m_cols.iter().position(|c| c == "role").unwrap();
+    let m_roles_col = m_cols.iter().position(|c| c == "roles").unwrap();
+    let ceo_m_row = mems_rows
+        .into_iter()
+        .find(|r| r[m_cid_col] == PyRep::Integer(transferee_id))
+        .expect("CEO row in GetMembers");
+    assert_eq!(ceo_m_row[m_role_col], PyRep::Integer(-1));
+    assert_eq!(ceo_m_row[m_roles_col], PyRep::Integer(-1));
+    let _ = founder_sess;
 }

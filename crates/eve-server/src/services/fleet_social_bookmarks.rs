@@ -845,7 +845,7 @@ pub(super) async fn handle_bookmarks(
                 if let Some(cid) = db_corp_id {
                     session.corporation_id = Some(cid);
                 }
-                let corp_id = match session.corporation_id {
+                let corp_id = match db_corp_id {
                     Some(c) => c,
                     None => {
                         return Some(Err(BridgeRpcError {
@@ -1259,15 +1259,6 @@ pub(super) async fn handle_bookmarks(
                 }));
             };
             let active = args.get(1).map(|a| matches!(a, PyRep::Bool(true) | PyRep::Integer(1))).unwrap_or(true);
-            let db_corp_id = ctx.db.with_snapshot(|snap| {
-                snap.characters
-                    .get(&char_id)
-                    .map(|c| c.corporation_id)
-                    .filter(|cid| snap.corporations.contains_key(cid))
-            });
-            if let Some(cid) = db_corp_id {
-                session.corporation_id = Some(cid);
-            }
             let check = ctx.db.with_snapshot(|snap| {
                 if snap.bookmark_subfolder_parents.contains_key(&folder_id) {
                     return Err(BridgeRpcError {

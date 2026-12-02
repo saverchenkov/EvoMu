@@ -721,7 +721,7 @@ pub fn handle_char_unbound(
                 None,
                 Some(&ctx.sde),
             );
-            session.corp_role = actor.effective_roles;
+            session.corp_role = actor.wire_session_corp_role();
             if c.station_id.is_none() && c.structure_id.is_none() {
                 let _ =
                     crate::services::serverops_cluster::emit_sim_clock_rebase_on_entry_if_needed(

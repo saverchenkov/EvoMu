@@ -602,8 +602,8 @@ fn wave2_application_offer_guards_invitations_leave_kick_and_session_transitions
         .code,
         "CharacterNotFound"
     );
-    with_corp_gov(&ctx, |g| {
-        g.entry(98_000_001).or_default().member_limit = Some(2);
+    ctx.db.with_mut_snapshot(|s| {
+        s.corp_member_limits.insert(98_000_001, 2);
     });
     assert_eq!(
         handle_corps(
@@ -619,8 +619,8 @@ fn wave2_application_offer_guards_invitations_leave_kick_and_session_transitions
         .code,
         "CorporationFull"
     );
-    with_corp_gov(&ctx, |g| {
-        g.get_mut(&98_000_001).unwrap().member_limit = Some(10);
+    ctx.db.with_mut_snapshot(|s| {
+        s.corp_member_limits.insert(98_000_001, 10);
     });
 
     // Valid invitation created by CEO; CEO cannot Accept an invitation on target's behalf, but CAN Withdraw it
@@ -807,7 +807,7 @@ fn wave2_application_offer_guards_invitations_leave_kick_and_session_transitions
             .insert(90_000_003, 0);
     });
     with_corp_gov(&ctx, |g| {
-        g.get_mut(&98_000_001).unwrap().welcome_mail = (
+        g.entry(98_000_001).or_default().welcome_mail = (
             true,
             "Invite Welcome".into(),
             "Welcome body".into(),

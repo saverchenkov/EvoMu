@@ -667,7 +667,6 @@ fn handle_office_manager(
                     ..Default::default()
                 };
                 snap.items.insert(office_id, office_item);
-                snap.corp_governance.entry(corp_id).or_default().offices.insert(station_id, office_id);
                 let bill_notify = if fee.0 > 0 {
                     let due_unix = now_unix.saturating_add(30 * 86_400);
                     let (_bill_id, is_corp_debtor, bill_kv) =
@@ -853,12 +852,7 @@ fn handle_office_manager(
             let res = ctx.db.try_with_mut_snapshot(|snap| {
                 let office_to_remove: Vec<i64> = snap
                     .items
-                    .ids_owned_by(corp_id)
-                    .filter(|id| {
-                        snap.items
-                            .get(id)
-                            .is_some_and(|i| i.location_id == station_id && i.type_id == 27)
-                    })
+                    .corp_office_ids_at(corp_id, station_id)
                     .collect();
 
                 if office_to_remove.is_empty() {
@@ -871,9 +865,6 @@ fn handle_office_manager(
 
                 for oid in office_to_remove {
                     snap.items.remove(&oid);
-                }
-                if let Some(gov) = snap.corp_governance.get_mut(&corp_id) {
-                    gov.offices.remove(&station_id);
                 }
 
                 // Impound all corporation division hangars at this station to Deliveries (flag 173)

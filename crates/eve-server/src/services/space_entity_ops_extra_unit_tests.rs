@@ -118,6 +118,9 @@ async fn entity_unanchor_behavior_debug_extra_fleet_members_and_shipping_unit_br
         .spawn_ball(make_ball(dep_id, 33_474, DVec3::new(1_500.0, 0.0, 0.0)))
         .await;
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_id;
+        }
         snap.structures.insert(
             struct_id,
             UpwellStructureRecord {

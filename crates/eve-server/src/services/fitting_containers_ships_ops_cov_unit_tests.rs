@@ -163,6 +163,9 @@ async fn ext_tail_covers_invbroker_item_locking_and_encoded_items() {
     let locked_item_id = 97_200_202i64;
     let encoded_item_id = 97_200_203i64;
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = 1_000_009;
+        }
         snap.items.insert(
             plex_id,
             InventoryItemRecord {
@@ -1123,6 +1126,9 @@ async fn get_asset_worth_plex_list_stations_filters_and_decode_item_variants() {
     let decoded_item_id = 9_630_105i64;
 
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = 1_000_009;
+        }
         snap.items.insert(
             plex_id,
             InventoryItemRecord {
@@ -1202,6 +1208,13 @@ async fn get_asset_worth_plex_list_stations_filters_and_decode_item_variants() {
         let mut corp = eve_db::CorporationRecord::new(corp_id, "OpsCovCorp", "OCCC", char_id);
         corp.members = std::collections::HashSet::from([char_id]);
         snap.corporations.insert(corp_id, corp);
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_id;
+        } else if let Some(mut ch) = snap.characters.values().next().cloned() {
+            ch.character_id = char_id;
+            ch.corporation_id = corp_id;
+            snap.characters.insert(char_id, ch);
+        }
     });
 
     // GetAssetWorth splits PLEX (44992) into second tuple element.
@@ -1351,11 +1364,7 @@ async fn invbroker_list_stations_delegates_type_id_upwell_kwargs_and_corp_rbac()
                 ..Default::default()
             },
         );
-        snap.corp_governance
-            .entry(corp_id)
-            .or_default()
-            .offices
-            .insert(station_hq, office_hq_id);
+        snap.upsert_corp_office(corp_id, station_hq, office_hq_id);
 
         snap.structures.insert(
             struct_upwell,
@@ -1605,9 +1614,13 @@ async fn invbroker_list_stations_delegates_type_id_upwell_kwargs_and_corp_rbac()
     .await
     .unwrap()
     .unwrap_err();
-    assert_eq!(denied_err.code, "CorpRoleDenied");
+    assert_eq!(denied_err.code, "InsufficientRoles");
+    assert!(denied_err.client_error.is_some());
 
-    let mut npc_sess = make_sess(char_id, Some(station_hq), Some(1_000_009));
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().corporation_id = 1_000_009;
+    });
+    let mut npc_sess = make_sess(char_id, Some(station_hq), Some(corp_id));
     let npc_err = handle_ext_tail(
         &ctx,
         &mut npc_sess,
@@ -1620,7 +1633,8 @@ async fn invbroker_list_stations_delegates_type_id_upwell_kwargs_and_corp_rbac()
     .await
     .unwrap()
     .unwrap_err();
-    assert_eq!(npc_err.code, "CorporationNotFound");
+    assert_eq!(npc_err.code, "CrpAccessDenied");
+    assert!(npc_err.client_error.is_some());
 }
 
 #[tokio::test]
@@ -1637,6 +1651,9 @@ async fn indexed_ops_clear_charges_asset_worth_and_item_locking_zero_full_walks(
     let corp_locked_id = 97_290_104_i64;
 
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_id;
+        }
         snap.items.insert(
             mod_id,
             InventoryItemRecord {

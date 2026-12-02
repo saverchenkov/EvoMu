@@ -43,16 +43,32 @@ fn folder_access_level_subfolders_groups_and_legacy_fallbacks() {
     let peer_id = 100_000_002_i64;
     let outsider_id = 100_000_003_i64;
     let dir_id = 100_000_004_i64;
+    let npc_peer_id = 100_000_005_i64;
     let corp_id = 98_200_001_i64;
     let npc_corp_id = 1_000_009_i64;
 
     let peer_grunt = make_session(peer_id, corp_id, 0);
     let peer_stale_dir = make_session(peer_id, corp_id, u64::MAX);
     let dir_sess = make_session(dir_id, corp_id, 0);
-    let npc_stale_dir = make_session(peer_id, npc_corp_id, u64::MAX);
+    let npc_stale_dir = make_session(npc_peer_id, npc_corp_id, u64::MAX);
     let outsider_sess = make_session(outsider_id, 1_000_010, 0);
 
     ctx.db.with_mut_snapshot(|snap| {
+        let template = snap.characters.values().next().cloned().unwrap();
+        for (cid, ccorp) in [
+            (owner_id, corp_id),
+            (peer_id, corp_id),
+            (dir_id, corp_id),
+            (outsider_id, 1_000_010),
+            (npc_peer_id, npc_corp_id),
+        ] {
+            let mut ch = template.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.corporation_id = ccorp;
+            ch.alliance_id = None;
+            snap.characters.insert(cid, ch);
+        }
         let mut corp = eve_db::CorporationRecord::default();
         corp.corporation_id = corp_id;
         corp.ceo_id = owner_id;
@@ -187,7 +203,7 @@ fn folder_access_level_subfolders_groups_and_legacy_fallbacks() {
             ..Default::default()
         };
         assert_eq!(
-            folder_access_level(snap, &npc_stale_dir, peer_id, &npc_legacy_f),
+            folder_access_level(snap, &npc_stale_dir, npc_peer_id, &npc_legacy_f),
             AccessLevel::Use
         );
     });
@@ -423,6 +439,12 @@ async fn subfolder_and_known_folders_edge_cases_and_delegated_ops() {
     let owner_id = 100_000_020_i64;
     let corp_id = 98_200_002_i64;
     ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().cloned().unwrap();
+        ch.character_id = owner_id;
+        ch.user_id = owner_id as u64;
+        ch.corporation_id = corp_id;
+        ch.alliance_id = None;
+        snap.characters.insert(owner_id, ch);
         let mut corp = eve_db::CorporationRecord::default();
         corp.corporation_id = corp_id;
         corp.ceo_id = owner_id + 1;
@@ -625,6 +647,15 @@ async fn shared_bookmark_creator_revoked_or_view_only_cannot_bypass_acl() {
     );
 
     ctx.db.with_mut_snapshot(|snap| {
+        let template = snap.characters.values().next().cloned().unwrap();
+        for (cid, ccorp) in [(owner_id, corp_id), (creator_id, other_corp_id)] {
+            let mut ch = template.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.corporation_id = ccorp;
+            ch.alliance_id = None;
+            snap.characters.insert(cid, ch);
+        }
         let mut corp = eve_db::CorporationRecord::default();
         corp.corporation_id = corp_id;
         corp.ceo_id = owner_id + 10;
@@ -794,11 +825,11 @@ async fn coverage_sweep_effective_corp_folder_subfolder_known_info_and_search() 
         ctx.db.with_snapshot(|s| effective_char_corp_and_alliance(s, &sess_outsider, outsider_id)),
         (Some(1_000_999), None)
     );
-    // CEO in NPC corp -> session player corp overrides when CEO
+    // CEO in NPC corp in DB -> session player corp must NOT override DB NPC corp even for ceo_id
     let mut sess_npc = make_session(ceo_id, corp_id, 1);
     assert_eq!(
         ctx.db.with_snapshot(|s| effective_char_corp_and_alliance(s, &sess_npc, ceo_id)),
-        (Some(corp_id), Some(alliance_id))
+        (Some(1_000_999), None)
     );
     // Player corp on character keeps char's corp regardless of session corp override
     ctx.db.with_mut_snapshot(|snap| {
@@ -810,10 +841,10 @@ async fn coverage_sweep_effective_corp_folder_subfolder_known_info_and_search() 
         ctx.db.with_snapshot(|s| effective_char_corp_and_alliance(s, &sess_npc, ceo_id)),
         (Some(corp_id), Some(alliance_id))
     );
-    // Unknown char falls back to session corporation_id / alliance_id (L48)
+    // Unknown char returns (None, None) (never falls back to session corporation_id / alliance_id)
     assert_eq!(
         ctx.db.with_snapshot(|s| effective_char_corp_and_alliance(s, &sess_npc, 999_999_999)),
-        (Some(other_corp_id), sess_npc.alliance_id)
+        (None, None)
     );
     // Player corp on character + session has NPC/no corp -> keeps char's corp
     sess_npc.corporation_id = Some(1_000_125);

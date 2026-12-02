@@ -736,14 +736,13 @@ pub async fn handle(
         ("facWarMgr", "GetStats_Corp") => Some(handle_fw_stats_corp(ctx, session, args)),
         ("facWarMgr", "GetStats_Alliance") => Some(handle_fw_stats_alliance(ctx, session, args)),
         ("facWarMgr", "GetCorporationWarFactionID") => {
-            let cid = args
-                .first()
-                .and_then(|a| a.as_i64())
-                .or(session.corporation_id)
-                .unwrap_or(0);
-            let fac = ctx
-                .db
-                .with_snapshot(|s| s.fw_runtime.corp_war_factions.get(&cid).copied());
+            let arg_cid = args.first().and_then(|a| a.as_i64());
+            let fac = ctx.db.with_snapshot(|s| {
+                let cid = arg_cid
+                    .or_else(|| session.character_id.and_then(|ch| s.characters.get(&ch).map(|c| c.corporation_id)))
+                    .unwrap_or(0);
+                s.fw_runtime.corp_war_factions.get(&cid).copied()
+            });
             Some(Ok(fac.map(PyRep::Integer).unwrap_or(PyRep::None)))
         }
         ("facWarMgr", "GetFactionMilitiaCorporation") => {
@@ -1182,12 +1181,16 @@ pub async fn handle(
             Some(Ok(PyRep::Integer(rank)))
         }
         ("facWarMgr", "GetAllianceWarFactionID") => {
-            let aid = args
-                .first()
-                .and_then(|a| a.as_i64())
-                .or(session.alliance_id)
-                .unwrap_or(0);
+            let arg_aid = args.first().and_then(|a| a.as_i64());
             let fac = ctx.db.with_snapshot(|s| {
+                let aid = arg_aid
+                    .or_else(|| {
+                        session.character_id.and_then(|ch| {
+                            eve_db::corp_actor::resolve_char_corp_and_alliance(s, Some(&ctx.sde), ch)
+                                .1
+                        })
+                    })
+                    .unwrap_or(0);
                 let exec_corp = s.alliances.get(&aid).map(|a| a.executor_corp_id)?;
                 s.fw_runtime.corp_war_factions.get(&exec_corp).copied()
             });
@@ -1291,13 +1294,12 @@ pub async fn handle(
             Some(Ok(bunker_opt.map(PyRep::Integer).unwrap_or(PyRep::None)))
         }
         ("facWarMgr", "GetCorpFactionalWarStatus") => {
-            let corp_id = args
-                .first()
-                .and_then(|a| a.as_i64())
-                .or(session.corporation_id)
-                .unwrap_or(0);
+            let arg_corp = args.first().and_then(|a| a.as_i64());
             let now_ft = ctx.now_blueos_filetime_ticks();
             let (fac_opt, start_ft) = ctx.db.with_snapshot(|s| {
+                let corp_id = arg_corp
+                    .or_else(|| session.character_id.and_then(|ch| s.characters.get(&ch).map(|c| c.corporation_id)))
+                    .unwrap_or(0);
                 let fac = s
                     .fw_runtime
                     .corp_war_factions
@@ -1385,13 +1387,12 @@ pub async fn handle(
             Some(Ok(PyRep::Integer(lp)))
         }
         ("facWarMgr", "GetStats_CorpPilots") => {
-            let corp_id = args
-                .first()
-                .and_then(|a| a.as_i64())
-                .or(session.corporation_id)
-                .unwrap_or(0);
+            let arg_corp = args.first().and_then(|a| a.as_i64());
             let (chars, _, _, _) = compute_fw_leaderboards(ctx);
             let rows = ctx.db.with_snapshot(|s| {
+                let corp_id = arg_corp
+                    .or_else(|| session.character_id.and_then(|ch| s.characters.get(&ch).map(|c| c.corporation_id)))
+                    .unwrap_or(0);
                 let mut list = Vec::new();
                 for (&cid, st) in &chars {
                     if s.characters.get(&cid).is_none_or(|c| c.corporation_id == corp_id || corp_id == 0) {
@@ -1503,10 +1504,13 @@ fn handle_fw_stats_corp(
     session: &SessionState,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let cid = args
-        .first()
-        .and_then(|a| a.as_i64())
-        .or(session.corporation_id)
+    let arg_cid = args.first().and_then(|a| a.as_i64());
+    let cid = arg_cid
+        .or_else(|| {
+            session.character_id.and_then(|ch| {
+                ctx.db.with_snapshot(|s| s.characters.get(&ch).map(|c| c.corporation_id))
+            })
+        })
         .unwrap_or(0);
     let (_, corps, _, _) = compute_fw_leaderboards(ctx);
     Ok(corps.get(&cid).copied().unwrap_or_default().to_py_dict())
@@ -1517,10 +1521,15 @@ fn handle_fw_stats_alliance(
     session: &SessionState,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let aid = args
-        .first()
-        .and_then(|a| a.as_i64())
-        .or(session.alliance_id)
+    let arg_aid = args.first().and_then(|a| a.as_i64());
+    let aid = arg_aid
+        .or_else(|| {
+            session.character_id.and_then(|ch| {
+                ctx.db.with_snapshot(|s| {
+                    eve_db::corp_actor::resolve_char_corp_and_alliance(s, Some(&ctx.sde), ch).1
+                })
+            })
+        })
         .unwrap_or(0);
     let (_, _, _, allys) = compute_fw_leaderboards(ctx);
     Ok(allys.get(&aid).copied().unwrap_or_default().to_py_dict())

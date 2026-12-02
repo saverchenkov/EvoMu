@@ -323,51 +323,25 @@ pub fn is_contract_visible_to_character(
     }
 }
 
-fn resolve_corp_and_alliance_in_snap(
-    snap: &WorldStateSnapshot,
-    char_id: i64,
-    fallback_corp_id: i64,
-    fallback_alliance_id: Option<i64>,
-) -> (i64, Option<i64>) {
-    if let Some(ch) = snap.characters.get(&char_id) {
-        let eff_corp = if ch.corporation_id != 0 {
-            ch.corporation_id
-        } else {
-            fallback_corp_id
-        };
-        let eff_alliance = if let Some(corp) = (eff_corp != 0)
-            .then(|| snap.corporations.get(&eff_corp))
-            .flatten()
-        {
-            corp.alliance_id.filter(|&a| a != 0)
-        } else {
-            ch.alliance_id.filter(|&a| a != 0)
-        };
-        return (eff_corp, eff_alliance);
-    }
-    let eff_alliance = if let Some(corp) = (fallback_corp_id != 0)
-        .then(|| snap.corporations.get(&fallback_corp_id))
-        .flatten()
-    {
-        corp.alliance_id.filter(|&a| a != 0)
-    } else {
-        fallback_alliance_id.filter(|&a| a != 0)
-    };
-    (fallback_corp_id, eff_alliance)
+fn resolve_corp_and_alliance_in_snap(snap: &WorldStateSnapshot, char_id: i64) -> (i64, Option<i64>) {
+    // Delegate to the canonical DB resolver so excluded corp members and stale
+    // `CharacterRecord.alliance_id` rows cannot satisfy corp/alliance contract ACLs.
+    let (corp_id, alliance_id) =
+        eve_db::corp_actor::resolve_char_corp_and_alliance(snap, None, char_id);
+    (corp_id.unwrap_or(0), alliance_id)
 }
 
 /// Snapshot-aware variant of [`is_contract_visible_to_character`] that resolves corp/alliance
-/// authoritatively from `snap` (falling back to caller parameters only when absent from `snap`),
+/// authoritatively from `snap` via canonical DB membership,
 /// including legacy unassigned (`assignee_id == 0`) `"Alliance"` contracts.
 pub fn is_contract_visible_to_character_in_snap(
     snap: &WorldStateSnapshot,
     c: &ContractRecord,
     char_id: i64,
-    corp_id: i64,
-    alliance_id: Option<i64>,
+    _corp_id: i64,
+    _alliance_id: Option<i64>,
 ) -> bool {
-    let (eff_corp, eff_alliance) =
-        resolve_corp_and_alliance_in_snap(snap, char_id, corp_id, alliance_id);
+    let (eff_corp, eff_alliance) = resolve_corp_and_alliance_in_snap(snap, char_id);
     if is_contract_visible_to_character(c, char_id, eff_corp, eff_alliance) {
         return true;
     }
@@ -395,21 +369,19 @@ pub fn is_character_party_to_contract(
     {
         return true;
     }
-    snap.characters.get(&char_id).is_some_and(|ch| {
-        let (_, ch_alliance) = resolve_corp_and_alliance_in_snap(snap, char_id, 0, None);
-        (ch.corporation_id != 0
-            && (c.assignee_id == ch.corporation_id
+    let (eff_corp, ch_alliance) = resolve_corp_and_alliance_in_snap(snap, char_id);
+    (eff_corp != 0
+        && (c.assignee_id == eff_corp
+            || (ContractAvailability::parse(&c.availability)
+                == Some(ContractAvailability::Corporation)
+                && c.issuer_corp_id == eff_corp)))
+        || ch_alliance.is_some_and(|a| {
+            c.assignee_id == a
                 || (ContractAvailability::parse(&c.availability)
-                    == Some(ContractAvailability::Corporation)
-                    && c.issuer_corp_id == ch.corporation_id)))
-            || ch_alliance.is_some_and(|a| {
-                c.assignee_id == a
-                    || (ContractAvailability::parse(&c.availability)
-                        == Some(ContractAvailability::Alliance)
-                        && c.assignee_id == 0
-                        && contract_issuer_alliance_id(snap, c) == Some(a))
-            })
-    })
+                    == Some(ContractAvailability::Alliance)
+                    && c.assignee_id == 0
+                    && contract_issuer_alliance_id(snap, c) == Some(a))
+        })
 }
 
 /// Resolves whether a contract starting at `start_location_id` belongs to `reg_u32` (across both

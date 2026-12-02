@@ -288,7 +288,7 @@ fn dock_checks_npc_corp_migration_and_corp_allowed_edges() {
     });
     sess.corporation_id = Some(player_corp);
 
-    // GetCorpAllowedEnlistmentFactions with no args uses session.corporation_id; missing both -> CorporationNotFound
+    // GetCorpAllowedEnlistmentFactions with no args uses DB character.corporation_id (ignoring session); missing DB corp -> CorporationNotFound
     assert_eq!(
         handle(
             &ctx,
@@ -301,12 +301,15 @@ fn dock_checks_npc_corp_migration_and_corp_allowed_edges() {
         .unwrap(),
         PyRep::List(Vec::new())
     );
-    let mut sess_no_corp = sess.clone();
-    sess_no_corp.corporation_id = None;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&cid) {
+            ch.corporation_id = 0;
+        }
+    });
     assert_eq!(
         handle(
             &ctx,
-            &mut sess_no_corp,
+            &mut sess,
             "fwCharacterEnlistmentMgr",
             "GetCorpAllowedEnlistmentFactions",
             &[],
@@ -316,6 +319,11 @@ fn dock_checks_npc_corp_migration_and_corp_allowed_edges() {
         .code,
         "CorporationNotFound"
     );
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&cid) {
+            ch.corporation_id = player_corp;
+        }
+    });
 
     // faction_list_arg validation errors
     assert_eq!(

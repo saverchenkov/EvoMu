@@ -100,14 +100,6 @@ fn extract_messages(wire: &WireMessage, field: u32) -> Vec<WireMessage> {
         .collect()
 }
 
-fn extract_varints(wire: &WireMessage, field: u32) -> Vec<u64> {
-    wire.fields
-        .iter()
-        .filter(|f| f.field_number == field)
-        .filter_map(|f| f.value.as_varint())
-        .collect()
-}
-
 #[test]
 fn extract_nested_seq_id_and_logo_entitlement_target_cover_numeric_variants_and_shapes() {
     assert_eq!(extract_nested_seq_id(&DynamicValue::Uint64(42)), Some(42));
@@ -547,7 +539,7 @@ fn membership_roles_and_missing_character_fallback() {
         );
     }
 
-    // Missing character -> (1000170, "Member")
+    // Missing character -> STATUS_NOT_FOUND (`ECO-45`)
     let missing_req = pb::message("eve.membership.corporation.GetCharacterRequest")
         .set("character_id.sequential", 2110_999u32)
         .must_encode();
@@ -558,13 +550,7 @@ fn membership_roles_and_missing_character_fallback() {
         missing_req,
         now,
     );
-    assert_eq!(miss_resp.status_code, STATUS_OK);
-    let w_miss = WireMessage::decode(&miss_resp.payload.unwrap().value).unwrap();
-    let varints: Vec<u64> = (1..=4)
-        .flat_map(|f| extract_messages(&w_miss, f))
-        .flat_map(|m| extract_varints(&m, 1))
-        .collect();
-    assert!(varints.contains(&1_000_170));
+    assert_eq!(miss_resp.status_code, STATUS_NOT_FOUND);
 }
 
 #[test]

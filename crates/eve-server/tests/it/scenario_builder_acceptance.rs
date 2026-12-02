@@ -3,7 +3,7 @@
 
 use std::collections::{hash_map::RandomState, HashMap, HashSet};
 
-use eve_db::{corp_roles, InventoryFlag, InventoryItemRecord};
+use eve_db::{InventoryFlag, InventoryItemRecord};
 use eve_destiny::{Ball, MovementMode};
 use eve_proto::PyRep;
 use eve_sde::{InvType, SdeRegistry, TypeId};
@@ -156,7 +156,9 @@ async fn preset_corporation_director_performs_director_actions() {
     assert!(bul_rep.dict_get("bulletinID").and_then(|v| v.as_i64()).is_some());
     ctx.db.with_snapshot(|snap| {
         let corp = snap.corporations.get(&actor.corporation_id).expect("player corp");
-        assert_ne!(corp.member_roles.get(&actor.character_id).copied().unwrap_or(0) & corp_roles::ROLE_DIRECTOR, 0);
+        let db_actor = eve_db::CorpActor::resolve(snap, &ctx.sde, actor.character_id, 0);
+        assert_eq!(corp.ceo_id, actor.character_id);
+        assert!(db_actor.is_director());
         assert!(snap.corp_governance.get(&actor.corporation_id).is_some_and(|g| g.bulletins.iter().any(|(_, title, ..)| title == "Ops")));
     });
 }
@@ -369,8 +371,8 @@ async fn corp_join_actor_promotes_delayed_division_roles_after_stasis() {
     assert_eq!(view.corp_role & delayed_roles, delayed_roles, "session corp_role must reflect matured delayed division roles");
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.characters.get(&ceo.character_id).expect("ceo").clone_grade, 2, "Omega CEO must not lapse during 24h stasis");
-        let corp = snap.corporations.get(&ceo.corporation_id).expect("player corp");
-        let base_roles = corp.member_base_roles(qm.character_id);
+        assert!(snap.corporations.contains_key(&ceo.corporation_id), "player corp");
+        let base_roles = eve_db::corp_role_breakdown(snap, ceo.corporation_id, qm.character_id, 0).roles;
         assert!(corp_roles::has_role(base_roles, delayed_roles), "delayed roles must be promoted into member_base_roles: {base_roles:#x}");
     });
 }

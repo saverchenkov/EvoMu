@@ -39,7 +39,7 @@ pub async fn handle_anchor(ctx: &ServerContext, session: &mut SessionState, args
     let ship_id = session.ship_id.ok_or_else(|| err("NoActiveShip", "Anchoring requires an active ship in space"))?;
     let first_arg = args.first().and_then(|a| a.as_i64()).ok_or_else(|| err("InvalidStructureType", "Anchor requires a structure itemID or typeID"))?;
     let (cargo_item_id_opt, type_id) = ctx.db.with_snapshot(|snap| {
-        let corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
+        let corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
         if let Some(item) = snap.items.get(&first_arg) {
             if item.owner_id != char_id && item.owner_id != corp_id {
                 return Err(err("ItemOwnershipViolation", format!("Character {char_id} does not own structure item {first_arg}")));
@@ -230,7 +230,7 @@ pub async fn handle_anchor(ctx: &ServerContext, session: &mut SessionState, args
         if type_id == 40340 && snap.structures.values().any(|s| s.type_id == 40340 && s.state != "Destroyed") {
             return Err(err("PalatineKeepstarLimitReached", "Only one Upwell Palatine Keepstar (type 40340) can exist in the universe"));
         }
-        let corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
+        let corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
         if !is_player_corporation(&ctx.sde, corp_id) || !snap.corporations.contains_key(&corp_id) {
             return Err(err("NpcCorpCannotAnchorStructure", format!("Character {char_id} is in NPC corporation {corp_id}; only player corporations may anchor Upwell structures")));
         }
@@ -1139,7 +1139,7 @@ pub fn handle_structure_fit_move(ctx: &ServerContext, session: &mut SessionState
             return Err(err("StructureNotFound", "Target or source is not a structure fitting slot"));
         };
         let st_pre = snap.structures.get(&structure_id).ok_or_else(|| err("StructureNotFound", format!("Structure {structure_id} not found")))?;
-        let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
+        let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
         if st_pre.owner_corp_id != caller_corp {
             return Err(err("StructureOwnershipViolation", format!("Character {char_id} does not belong to owning corp {} of structure {structure_id}", st_pre.owner_corp_id)));
         }
@@ -1421,7 +1421,7 @@ pub fn handle_structure_module_online(ctx: &ServerContext, session: &mut Session
         let mut ext = load_ext_state(snap);
         let mut released = Vec::new();
         let (st, profile) = life::validate_structure_refit(ctx, snap, &ext, structure_id, now)?;
-        let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
+        let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
         if st.owner_corp_id != caller_corp {
             return Err(err("StructureOwnershipViolation", format!("Character {char_id} does not belong to owning corp {} of structure {structure_id}", st.owner_corp_id)));
         }

@@ -2,7 +2,7 @@
 
 use super::quasar_auth_user::{read_identity_store, with_identity_store};
 use crate::quasar_gateway::{
-    require_admin_role, NoticeScope, PublicGatewayRouter, STATUS_INTERNAL_ERROR,
+    require_admin_role, NoticeScope, PublicGatewayRouter, STATUS_INTERNAL_ERROR, STATUS_NOT_FOUND,
     STATUS_UNAUTHORIZED,
 };
 use eve_db::WorldRepository;
@@ -557,6 +557,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, _db: Arc<WorldRepository>
     );
 
     // 5b. eve.membership.corporation.GetCharacterRequest -> eve.membership.corporation.GetCharacterResponse
+    let sde_corp = Arc::clone(&router.sde);
     router.register_db_handler(
         "eve.membership.corporation.GetCharacterRequest",
         Arc::new(move |ctx, db, _any, dyn_msg| {
@@ -581,39 +582,39 @@ pub fn register_handlers(router: &PublicGatewayRouter, _db: Arc<WorldRepository>
             };
 
             let now_unix = ctx.now_unix();
-            let caller_is_target = ctx
-                .effective_character_id()
-                .is_some_and(|caller_cid| i64::from(caller_cid) == cid);
-
-            let (corp_id, title) = db.with_snapshot(|snap| {
-                if let Some(ch) = snap.characters.get(&cid) {
-                    let eff = eve_db::corp_role_breakdown(
-                        snap,
-                        ch.corporation_id,
-                        cid,
-                        now_unix,
-                    );
-                    let caller_director = caller_is_target
-                        && ((ctx.corp_role_mask & !eff.unmatured_mask)
-                            & eve_db::corp_roles::ROLE_DIRECTOR)
-                            != 0;
-                    let eff_director =
-                        (eff.any_active_roles() & eve_db::corp_roles::ROLE_DIRECTOR) != 0;
-                    let corp_title = if eff.is_ceo {
-                        "Chief Executive Officer".to_string()
-                    } else if caller_director || eff_director {
-                        "Director".to_string()
+            let (corp_id_u32, title) =
+                db.with_snapshot(|snap| -> Result<(u32, String), (u32, String)> {
+                    let Some(ch) = snap.characters.get(&cid) else {
+                        return Err((STATUS_NOT_FOUND, format!("Character {cid} not found")));
+                    };
+                    let corp_id_u32 = u32::try_from(ch.corporation_id).map_err(|_| {
+                        (
+                            STATUS_INTERNAL_ERROR,
+                            format!(
+                                "Character {cid} corporation {} exceeds u32 range",
+                                ch.corporation_id
+                            ),
+                        )
+                    })?;
+                    let actor = eve_db::CorpActor::resolve(snap, &sde_corp, cid, now_unix);
+                    let corp_title = if actor.is_player_corp_member() {
+                        let eff = eve_db::corp_role_breakdown(snap, actor.corp_id, cid, now_unix);
+                        if eff.is_ceo {
+                            "Chief Executive Officer".to_string()
+                        } else if (eff.any_active_roles() & eve_db::corp_roles::ROLE_DIRECTOR) != 0
+                        {
+                            "Director".to_string()
+                        } else {
+                            "Member".to_string()
+                        }
                     } else {
                         "Member".to_string()
                     };
-                    (ch.corporation_id, corp_title)
-                } else {
-                    (1000170, "Member".to_string())
-                }
-            });
+                    Ok((corp_id_u32, corp_title))
+                })?;
 
             pb::message("eve.membership.corporation.GetCharacterResponse")
-                .set("corporation_id.sequential", corp_id as u32)
+                .set("corporation_id.sequential", corp_id_u32)
                 .set("attributes.title", title)
                 .to_any()
                 .map_err(|e| (STATUS_INTERNAL_ERROR, e.to_string()))

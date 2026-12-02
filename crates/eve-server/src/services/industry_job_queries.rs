@@ -117,18 +117,17 @@ pub fn format_industry_job_pyrep_at(
     format_industry_job_pyrep_with_system(j, meta, now_unix, unrebased_offset_secs, None)
 }
 
-/// Resolves a character's corporation ID from the authoritative DB snapshot before falling back
-/// to the session state.
+/// Resolves a character's corporation ID from the authoritative DB snapshot without
+/// falling back to session state.
 fn caller_corp_id_db_first(
     snap: &eve_db::WorldStateSnapshot,
-    session: &SessionState,
+    _session: &SessionState,
     char_id: i64,
 ) -> i64 {
     snap.characters
         .get(&char_id)
         .map(|c| c.corporation_id)
         .filter(|&id| id > 0)
-        .or(session.corporation_id)
         .unwrap_or(0)
 }
 
@@ -171,7 +170,7 @@ fn verify_corp_industry_job_read_access_fault(
             UserErrorKey::IndustryJobAccessDenied,
         )));
     };
-    if !corp.members.is_empty() && !corp.members.contains(&char_id) {
+    if eve_db::corp_actor::is_excluded_corp_member(corp, char_id) {
         return Err(RpcFault::client(ClientError::user(
             UserErrorKey::IndustryJobAccessDenied,
         )));
@@ -218,7 +217,7 @@ pub(crate) fn has_corp_monitor_access_in_snap(
     let Some(corp) = snap.corporations.get(&target_corp_id) else {
         return false;
     };
-    if corp.ceo_id != char_id && !corp.members.is_empty() && !corp.members.contains(&char_id) {
+    if eve_db::corp_actor::is_excluded_corp_member(corp, char_id) {
         return false;
     }
     let (is_ceo, caller_roles) =

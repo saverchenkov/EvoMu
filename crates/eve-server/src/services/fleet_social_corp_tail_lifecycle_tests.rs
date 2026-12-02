@@ -111,9 +111,6 @@ fn last_member_resign_closes_corporation_and_handles_active_war_blocker() {
             },
         );
     });
-    with_corp_gov(&ctx, |g| {
-        g.entry(98_000_001).or_default().offices.insert(60_003_760, 777_001);
-    });
 
     // Active war prevents closing corp when last member resigns
     assert_eq!(

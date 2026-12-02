@@ -1218,7 +1218,8 @@ fn list_stations_includes_type_id_filters_and_isolates_non_gm_ownership() {
     )
     .expect("handled")
     .unwrap_err();
-    assert_eq!(denied_err.code, "CorpRoleDenied");
+    assert_eq!(denied_err.code, "InsufficientRoles");
+    assert!(denied_err.client_error.is_some());
     let (_, plain_personal) = call_ls(&mut plain_sess, "charMgr", &[], &empty_kw);
     assert!(plain_personal.is_empty());
 
@@ -1235,24 +1236,20 @@ fn list_stations_includes_type_id_filters_and_isolates_non_gm_ownership() {
     let (_, ceo_rows) = call_ls(&mut ceo_sess, "charUnboundMgr", &[PyRep::Bool(false), PyRep::Bool(true)], &empty_kw);
     assert_eq!(ceo_rows, expected_corp);
 
-    // 6. Missing or NPC session corporation with is_corp=true fails closed (CorporationNotFound).
-    sess.corporation_id = None;
-    let err_missing = handle_clones_and_sheet(
-        &ctx,
-        &mut sess,
-        "charMgr",
-        "ListStations",
-        &[PyRep::Bool(false), PyRep::Bool(true)],
-        &empty_kw,
-    )
-    .expect("handled")
-    .unwrap_err();
-    assert_eq!(err_missing.code, "CorporationNotFound");
-
-    sess.corporation_id = Some(1_000_009);
+    // 6. Missing/NPC DB corporation and stale session.corporation_id fail closed with typed CrpAccessDenied.
+    let stale_cid = 90_000_599_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut stale_ch = snap.characters.get(&char_id).unwrap().clone();
+        stale_ch.character_id = stale_cid;
+        stale_ch.corporation_id = 1_000_009;
+        snap.characters.insert(stale_cid, stale_ch);
+        // Leave stale role entry for old corp to prove DB corp + membership still blocks access.
+        snap.corporations.get_mut(&corp_id).unwrap().member_roles.insert(stale_cid, corp_roles::ROLE_DIRECTOR);
+    });
+    let mut stale_npc_sess = make_session(uid, stale_cid, corp_id, Some(st1.station_id), None);
     let err_npc = handle_clones_and_sheet(
         &ctx,
-        &mut sess,
+        &mut stale_npc_sess,
         "charUnboundMgr",
         "ListStations",
         &[PyRep::Bool(false), PyRep::Bool(true)],
@@ -1260,7 +1257,22 @@ fn list_stations_includes_type_id_filters_and_isolates_non_gm_ownership() {
     )
     .expect("handled")
     .unwrap_err();
-    assert_eq!(err_npc.code, "CorporationNotFound");
+    assert_eq!(err_npc.code, "CrpAccessDenied");
+    assert!(err_npc.client_error.is_some());
+
+    let mut ghost_sess = make_session(uid, 90_000_699, corp_id, Some(st1.station_id), None);
+    let err_missing = handle_clones_and_sheet(
+        &ctx,
+        &mut ghost_sess,
+        "charMgr",
+        "ListStations",
+        &[PyRep::Bool(false), PyRep::Bool(true)],
+        &empty_kw,
+    )
+    .expect("handled")
+    .unwrap_err();
+    assert_eq!(err_missing.code, "CrpAccessDenied");
+    assert!(err_missing.client_error.is_some());
 }
 
 #[test]
@@ -1325,9 +1337,8 @@ fn list_stations_corp_governance_office_and_role_matrix() {
             },
         );
 
-        let gov = snap.corp_governance.entry(corp_id).or_default();
-        gov.offices.insert(st_hq.station_id, gov_office_station_id);
-        gov.offices.insert(gov_office_struct_id, struct_citadel);
+        snap.upsert_corp_office(corp_id, st_hq.station_id, gov_office_station_id);
+        snap.upsert_corp_office(corp_id, struct_citadel, gov_office_struct_id);
 
         put_item(snap, 34, corp_id, gov_office_station_id, InventoryFlag::CorpSAG1, 10, false);
         put_item(snap, 34, corp_id, gov_office_struct_id, InventoryFlag::CorpSAG1, 5, false);
@@ -1664,13 +1675,13 @@ fn list_stations_blocks_docked_scoped_escalation_and_covers_titles_pending_deliv
         call_ls(unmatured_title_only_id, Some(st_hq.station_id), true)
             .unwrap_err()
             .code,
-        "CorpRoleDenied"
+        "InsufficientRoles"
     );
     assert_eq!(
         call_ls(pend_scoped_id, Some(st_hq.station_id), true)
             .unwrap_err()
             .code,
-        "CorpRoleDenied"
+        "InsufficientRoles"
     );
 
     // Advance 3600s: pending_title_role_grants matures; pending_scoped_role_grants still unmatured.
@@ -1693,7 +1704,7 @@ fn list_stations_blocks_docked_scoped_escalation_and_covers_titles_pending_deliv
         call_ls(pend_scoped_id, Some(st_hq.station_id), true)
             .unwrap_err()
             .code,
-        "CorpRoleDenied"
+        "InsufficientRoles"
     );
 
     // Advance remaining 82800s (total 86400s): matured pending_scoped_role_grants unlocks HQ SAG1.

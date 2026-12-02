@@ -647,13 +647,14 @@ fn cooldown_timestamp(ctx: &ServerContext, session: &SessionState) -> Result<PyR
 }
 
 fn get_corp_allowed(ctx: &ServerContext, session: &SessionState, args: &[PyRep]) -> Result<PyRep, BridgeRpcError> {
-    let _ = ServerContext::require_character(session)?;
-    let corp_id = args
-        .first()
-        .and_then(|a| a.as_i64())
-        .or(session.corporation_id)
-        .ok_or_else(|| err("CorporationNotFound", "GetCorpAllowedEnlistmentFactions requires a corporationID"))?;
-    let allowed = ctx.db.with_snapshot(|s| load_store(s).corp_allowed.get(&corp_id).cloned());
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let arg_corp = args.first().and_then(|a| a.as_i64());
+    let allowed = ctx.db.with_snapshot(|s| {
+        let corp_id = arg_corp
+            .or_else(|| s.characters.get(&char_id).map(|c| c.corporation_id).filter(|&id| id > 0))
+            .ok_or_else(|| err("CorporationNotFound", "GetCorpAllowedEnlistmentFactions requires a corporationID"))?;
+        Ok::<_, BridgeRpcError>(load_store(s).corp_allowed.get(&corp_id).cloned())
+    })?;
     Ok(match allowed {
         Some(list) => PyRep::List(list.into_iter().map(PyRep::Integer).collect()),
         None => PyRep::List(Vec::new()),

@@ -2243,6 +2243,16 @@ fn seed_eco_corp(snap: &mut eve_db::WorldStateSnapshot, cid: i64, ceo: i64, ally
     c.members.insert(member);
     c.member_roles.insert(member, roles);
     snap.corporations.insert(cid, c);
+    if let Some(aid) = ally {
+        snap.alliances.entry(aid).or_insert_with(|| eve_db::AllianceRecord {
+            alliance_id: aid,
+            name: format!("Alliance {aid}"),
+            short_name: "ECO".into(),
+            executor_corp_id: cid,
+            member_corp_ids: std::collections::HashSet::new(),
+        });
+        snap.set_corporation_alliance(cid, Some(aid));
+    }
 }
 fn seed_eco_accounts(snap: &mut eve_db::WorldStateSnapshot, uids: &[u64]) {
     for &uid in uids {
@@ -2413,7 +2423,7 @@ fn eco_111_to_120_acl_alliance_corp_deliveries_journals_notifications_and_gm_rol
         ("startStationID", PyRep::Integer(station_id)), ("price", PyRep::Real(100_000.0)), ("itemList", PyRep::Integer(878_101)),
     ])]).unwrap_err().code, "CrpAccessDenied");
     ctx.db.with_mut_snapshot(|s| {
-        s.corporations.get_mut(&issuer_corp).unwrap().alliance_id = Some(alliance_id);
+        s.set_corporation_alliance(issuer_corp, Some(alliance_id));
         s.characters.get_mut(&issuer_id).unwrap().alliance_id = Some(alliance_id);
     });
     issuer_sess.alliance_id = Some(alliance_id);
@@ -2489,5 +2499,58 @@ fn eco_111_to_120_acl_alliance_corp_deliveries_journals_notifications_and_gm_rol
         assert_eq!(s.corporations[&issuer_corp].division_balance(1), d1_sw);
     });
     assert!(ctx.drain_notifications_for_char(issuer_id).iter().any(|n| n.event == "OnAccountChange" && n.args.first() == Some(&PyRep::String("cash3".into())) && n.args.get(1) == Some(&PyRep::Integer(issuer_corp))));
+
+    // Excluded corp member or dissolved corp row with stale `ch.alliance_id` cannot resolve alliance
+    // contracts (`F-04` & `F-06`).
+    let excluded_char = 90_999_001_i64;
+    let missing_corp_char = 90_999_002_i64;
+    ctx.db.with_mut_snapshot(|s| {
+        let mut ex = s.characters[&ally_id].clone();
+        ex.character_id = excluded_char;
+        ex.corporation_id = ally_corp;
+        ex.alliance_id = Some(alliance_id);
+        s.characters.insert(excluded_char, ex);
+
+        let mut ghost = s.characters[&ally_id].clone();
+        ghost.character_id = missing_corp_char;
+        ghost.corporation_id = 98_999_888;
+        ghost.alliance_id = Some(alliance_id);
+        s.characters.insert(missing_corp_char, ghost);
+    });
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(
+            super::contracts_service_ops::resolve_caller_alliance_in_snap(
+                s,
+                &ctx.sde,
+                excluded_char,
+                ally_corp,
+            ),
+            None
+        );
+        assert_eq!(
+            super::contracts_service_ops::resolve_caller_alliance_in_snap(
+                s,
+                &ctx.sde,
+                missing_corp_char,
+                98_999_888,
+            ),
+            None
+        );
+        let contract = &s.contracts[&ally_cid];
+        assert!(!is_contract_visible_to_character_in_snap(
+            s,
+            contract,
+            excluded_char,
+            ally_corp,
+            Some(alliance_id),
+        ));
+        assert!(!is_contract_visible_to_character_in_snap(
+            s,
+            contract,
+            missing_corp_char,
+            98_999_888,
+            Some(alliance_id),
+        ));
+    });
 }
 

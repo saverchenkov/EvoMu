@@ -84,7 +84,6 @@ pub(crate) async fn handle_ships_and_services(
                     .get(&char_id)
                     .map(|c| c.corporation_id)
                     .filter(|&cid| cid > 0)
-                    .or(session.corporation_id)
                     .unwrap_or(0);
                 (corp_id, snap.items.get(&arg_id).map(|i| (i.owner_id, i.type_id)))
             });
@@ -123,7 +122,6 @@ pub(crate) async fn handle_ships_and_services(
                     .get(&char_id)
                     .map(|c| c.corporation_id)
                     .filter(|&cid| cid > 0)
-                    .or(session.corporation_id)
                     .unwrap_or(0);
                 let item = snap
                     .items
@@ -210,7 +208,6 @@ pub(crate) async fn handle_ships_and_services(
                         .get(&char_id)
                         .map(|c| c.corporation_id)
                         .filter(|&cid| cid > 0)
-                        .or(session.corporation_id)
                         .unwrap_or(0);
                     if corp_id <= 0 {
                         return (0, false);
@@ -935,7 +932,6 @@ pub(crate) async fn handle_ships_and_services(
                     .characters
                     .get(&char_id)
                     .map(|c| c.corporation_id)
-                    .or(session.corporation_id)
                     .unwrap_or(0);
                 let is_corp_item = corp_id > 0 && item.owner_id == corp_id;
                 if item.owner_id != char_id && !is_corp_item {

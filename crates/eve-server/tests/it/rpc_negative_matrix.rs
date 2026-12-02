@@ -13,7 +13,7 @@ use eve_db::snapshot_ext::WorldStateSnapshot;
 use eve_db::types::{FleetMemberRecord, FleetRole, KillmailRecord};
 use eve_db::{
     service_roles, AllianceRecord, BookmarkRecord, CharacterRecord, CorpProjectRecord,
-    ContractRecord, CorpGovState, CorporationRecord, FleetRecord, IndustryJobRecord, InventoryFlag,
+    ContractRecord, CorporationRecord, FleetRecord, IndustryJobRecord, InventoryFlag,
     InventoryItemRecord, IskCents, MailRecord, MarketOrderRecord, PlanetaryColonyRecord,
     SavedFittingRecord, TrainedSkillRecord, UpwellStructureRecord, WarRecord, WorldRepository,
     WorldTablesSnapshot,
@@ -2370,9 +2370,6 @@ async fn setup_fixture(sde: Arc<SdeRegistry>) -> MatrixFixture {
                         ..InventoryItemRecord::default()
                     },
                 );
-                let mut gov = CorpGovState::default();
-                gov.offices.insert(office_st_id, office_id);
-                snap.corp_governance.insert(corp_id, gov);
 
                 snap.items.insert(
                     item_id,

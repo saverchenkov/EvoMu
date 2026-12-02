@@ -227,6 +227,9 @@ async fn folder_management_known_folders_and_copy_move_batch_limits() {
 
     // 1. Non-director creating shared corp folder -> BookmarkAccessDenied
     ctx.db.with_mut_snapshot(|s| {
+        if let Some(ch) = s.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_id;
+        }
         if let Some(corp) = s.corporations.get_mut(&corp_id) {
             corp.ceo_id = other_char;
             corp.member_roles.insert(char_id, 0);
@@ -446,6 +449,9 @@ async fn update_delete_shared_bookmarks_sweep_notify_and_scan_result_branches() 
     let shared_fid = 880_001_i64;
     let bm_id = 880_002_i64;
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_id;
+        }
         snap.bookmark_folders.insert(
             shared_fid,
             BookmarkFolderRecord {

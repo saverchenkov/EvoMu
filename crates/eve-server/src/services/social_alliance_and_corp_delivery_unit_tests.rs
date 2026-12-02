@@ -555,3 +555,54 @@ async fn deliver_to_corp_hangar_and_member_error_guards() {
         "CorpRoleDenied"
     );
 }
+
+#[tokio::test]
+async fn excluded_member_denied_unbound_alliance_getters_even_with_stale_character_corp() {
+    let (ctx, mut exec, _memb) = setup_sandbox();
+    let created = call_social(
+        &ctx,
+        &mut exec,
+        "allianceRegistry",
+        "CreateAlliance",
+        vec![PyRep::String("Strict Unbound Ally".into()), PyRep::String("STUA".into())],
+    )
+    .await
+    .unwrap();
+    let aid = created.dict_get("allianceID").unwrap().as_i64().unwrap();
+    let corp_id = 98_100_001_i64;
+    let excluded_char = 91_888_777_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().unwrap().clone();
+        ch.character_id = excluded_char;
+        ch.user_id = 888_777;
+        ch.corporation_id = corp_id;
+        ch.alliance_id = Some(aid);
+        snap.characters.insert(excluded_char, ch);
+        if let Some(corp) = snap.corporations.get_mut(&corp_id) {
+            corp.members.remove(&excluded_char);
+        }
+    });
+
+    let mut excluded_sess = exec.clone();
+    excluded_sess.user_id = Some(888_777);
+    excluded_sess.character_id = Some(excluded_char);
+    excluded_sess.corporation_id = Some(corp_id);
+    excluded_sess.alliance_id = Some(aid);
+
+    let expected_code = "NotInAlliance";
+    for method in [
+        "GetCapitalSystemInfo",
+        "GetPrimeTimeInfo",
+        "GetAllianceSovereigntyStructuresInfo",
+        "GetBillBalance",
+    ] {
+        let err = call_social(&ctx, &mut excluded_sess, "allianceRegistry", method, vec![])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code, expected_code,
+            "excluded member must be denied unbound allianceRegistry call {method}"
+        );
+    }
+}

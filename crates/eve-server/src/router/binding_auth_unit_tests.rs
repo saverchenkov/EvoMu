@@ -922,6 +922,10 @@ fn binding_auth_1350_invbroker_office_war_keeper_agent_tourney_boundaries() {
 
     let now_unix = ctx.now_unix();
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&member_char) {
+            ch.corporation_id = corp_id;
+            ch.alliance_id = Some(alliance_id);
+        }
         if let Some(corp) = snap.corporations.get_mut(&corp_id) {
             corp.alliance_id = Some(alliance_id);
         }
@@ -955,10 +959,27 @@ fn binding_auth_1350_invbroker_office_war_keeper_agent_tourney_boundaries() {
                     c.corporation_id = cid;
                     c.name = format!("Corp {cid}");
                     c.ticker = "CRP".into();
-                    c.ceo_id = outsider_char;
+                    c.ceo_id = match cid {
+                        x if x == accepted_ally_corp => 90_000_778,
+                        x if x == future_ally_corp => 90_000_779,
+                        _ => outsider_char,
+                    };
+                    c.members.insert(c.ceo_id);
                     c
                 },
             );
+        }
+        let template_char = snap.characters.values().next().cloned().unwrap();
+        for (cid_char, corp_for_char) in [
+            (outsider_char, same_ally_corp),
+            (90_000_778, accepted_ally_corp),
+            (90_000_779, future_ally_corp),
+            (90_000_780, 98_999_888),
+        ] {
+            let mut ch = template_char.clone();
+            ch.character_id = cid_char;
+            ch.corporation_id = corp_for_char;
+            snap.characters.insert(cid_char, ch);
         }
         snap.items.insert(
             other_ship_in_station,
@@ -1239,27 +1260,30 @@ fn binding_auth_1350_invbroker_office_war_keeper_agent_tourney_boundaries() {
         "warStatisticMgr",
         war_id
     ));
+    ally_sess.character_id = Some(90_000_778);
     ally_sess.corporation_id = Some(accepted_ally_corp);
     assert!(authorize_service_binding(
         &ctx,
         &ally_sess,
-        outsider_char,
+        90_000_778,
         "warStatisticMgr",
         war_id
     ));
+    ally_sess.character_id = Some(90_000_779);
     ally_sess.corporation_id = Some(future_ally_corp);
     assert!(!authorize_service_binding(
         &ctx,
         &ally_sess,
-        outsider_char,
+        90_000_779,
         "warStatisticMgr",
         war_id
     ));
+    ally_sess.character_id = Some(90_000_780);
     ally_sess.corporation_id = Some(98_999_888);
     assert!(!authorize_service_binding(
         &ctx,
         &ally_sess,
-        outsider_char,
+        90_000_780,
         "warStatisticMgr",
         war_id
     ));
@@ -1267,14 +1291,14 @@ fn binding_auth_1350_invbroker_office_war_keeper_agent_tourney_boundaries() {
     assert!(authorize_service_binding(
         &ctx,
         &ally_sess,
-        outsider_char,
+        90_000_780,
         "warStatisticMgr",
         war_id
     ));
     assert!(!authorize_service_binding(
         &ctx,
         &ally_sess,
-        outsider_char,
+        90_000_780,
         "warStatisticMgr",
         war_id + 999
     )); // nonexistent war rejected even for GM
@@ -1406,6 +1430,7 @@ fn binding_auth_war_stat_resolves_alliance_wars_without_session_alliance_id() {
             c.name = "Ally Member".into();
             c.ticker = "ALM".into();
             c.ceo_id = member_char;
+            c.members.insert(member_char);
             c.alliance_id = Some(alliance_id);
             c
         });
@@ -1415,6 +1440,7 @@ fn binding_auth_war_stat_resolves_alliance_wars_without_session_alliance_id() {
             c.name = "No Alliance".into();
             c.ticker = "NOA".into();
             c.ceo_id = 90_999_777;
+            c.members.insert(90_999_777);
             c.alliance_id = None;
             c
         });
@@ -1438,6 +1464,16 @@ fn binding_auth_war_stat_resolves_alliance_wars_without_session_alliance_id() {
                 member_corp_ids: [98_777_099].into_iter().collect(),
             },
         );
+        if let Some(ch) = snap.characters.get_mut(&member_char) {
+            ch.corporation_id = member_corp;
+            ch.alliance_id = Some(alliance_id);
+        }
+        if let Some(mut bystander) = snap.characters.values().next().cloned() {
+            bystander.character_id = 90_999_777;
+            bystander.corporation_id = bystander_corp;
+            bystander.alliance_id = None;
+            snap.characters.insert(90_999_777, bystander);
+        }
         snap.wars.insert(
             alliance_war_id,
             WarRecord {
@@ -2006,6 +2042,7 @@ fn binding_auth_war_stat_ally_expiry_and_corp_vs_alliance_boundaries() {
             c.ticker = format!("C{}", cid % 100);
             c.ceo_id = 90_000_002;
             c.alliance_id = all;
+            c.members.insert(90_000_002);
             snap.corporations.insert(cid, c);
         }
         snap.alliances.insert(
@@ -2081,6 +2118,22 @@ fn binding_auth_war_stat_ally_expiry_and_corp_vs_alliance_boundaries() {
     });
 
     let char_id = 90_000_002_i64;
+    let char_alliance_only_id = 90_888_777_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_ally;
+        }
+        let mut ch2 = snap.characters.get(&char_id).cloned().expect("base char");
+        ch2.character_id = char_alliance_only_id;
+        ch2.corporation_id = alliance_member_corp;
+        ch2.alliance_id = Some(ally_alliance);
+        snap.characters.insert(char_alliance_only_id, ch2);
+        snap.corporations
+            .get_mut(&alliance_member_corp)
+            .unwrap()
+            .members
+            .insert(char_alliance_only_id);
+    });
     let mut sess = SessionState {
         session_id: 612,
         user_id: Some(4),
@@ -2093,17 +2146,41 @@ fn binding_auth_war_stat_ally_expiry_and_corp_vs_alliance_boundaries() {
     assert!(authorize_service_binding(&ctx, &sess, char_id, "warStatisticMgr", war_corp_ally));
     assert!(verify_service_binding_context(&ctx, &sess, &entry_corp_ally));
 
-    // Sibling corp in the same alliance as a corp-level ally must NOT bind.
+    // Stale session corporation_id/alliance_id alone must NEVER authorize war statistics (`F7`).
+    let mut stale_sess = sess.clone();
+    stale_sess.corporation_id = Some(corp_ally_sibling);
+    assert!(
+        authorize_service_binding(&ctx, &stale_sess, char_id, "warStatisticMgr", war_corp_ally),
+        "DB membership still wins over stale session corp"
+    );
+
+    // Sibling corp in the same alliance as a corp-level ally must NOT bind when DB corp is sibling.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().corporation_id = corp_ally_sibling;
+    });
     sess.corporation_id = Some(corp_ally_sibling);
     assert!(!authorize_service_binding(&ctx, &sess, char_id, "warStatisticMgr", war_corp_ally));
     assert!(!verify_service_binding_context(&ctx, &sess, &entry_corp_ally));
 
-    // Alliance-war aggressor member corp binds without session.alliance_id.
+    // Stale session pointing back at ally corp/alliance while DB is sibling must fail closed (`F7`).
+    let mut forged_sess = sess.clone();
+    forged_sess.corporation_id = Some(corp_ally);
+    forged_sess.alliance_id = Some(ally_alliance);
+    assert!(!authorize_service_binding(&ctx, &forged_sess, char_id, "warStatisticMgr", war_corp_ally));
+    assert!(!authorize_service_binding(&ctx, &forged_sess, char_id, "warStatisticMgr", war_alliance_ally));
+
+    // Alliance-war aggressor member corp binds via DB character corp without session.alliance_id.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().corporation_id = agg_alliance_member;
+    });
     sess.corporation_id = Some(agg_alliance_member);
     assert!(authorize_service_binding(&ctx, &sess, char_id, "warStatisticMgr", war_alliance_party));
 
-    // Alliance-ID ally member corp binds without session.alliance_id, and explicit session.alliance_id without corp also binds.
+    // Alliance-ID ally member corp binds without session.alliance_id, and second DB member binds without corp on session.
     let entry_alliance_ally = make_entry("warStatisticMgr", war_alliance_ally, char_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().corporation_id = alliance_member_corp;
+    });
     sess.corporation_id = Some(alliance_member_corp);
     assert!(authorize_service_binding(&ctx, &sess, char_id, "warStatisticMgr", war_alliance_ally));
     assert!(verify_service_binding_context(&ctx, &sess, &entry_alliance_ally));
@@ -2111,21 +2188,24 @@ fn binding_auth_war_stat_ally_expiry_and_corp_vs_alliance_boundaries() {
     let alliance_only_sess = SessionState {
         session_id: 613,
         user_id: Some(5),
-        character_id: Some(90_888_777),
+        character_id: Some(char_alliance_only_id),
         corporation_id: None,
-        alliance_id: Some(ally_alliance),
+        alliance_id: None,
         ..Default::default()
     };
     assert!(authorize_service_binding(
         &ctx,
         &alliance_only_sess,
-        90_888_777,
+        char_alliance_only_id,
         "warStatisticMgr",
         war_alliance_ally
     ));
 
     // Boundary: t0 + 3599 (exp - 1) keeps corp_ally active; t0 + 3600 (== exp) deactivates it.
     clock.advance_secs_and_read_offset(3_599);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().corporation_id = corp_ally;
+    });
     sess.corporation_id = Some(corp_ally);
     assert!(authorize_service_binding(&ctx, &sess, char_id, "warStatisticMgr", war_corp_ally));
     assert!(verify_service_binding_context(&ctx, &sess, &entry_corp_ally));
@@ -2135,6 +2215,9 @@ fn binding_auth_war_stat_ally_expiry_and_corp_vs_alliance_boundaries() {
     assert!(!verify_service_binding_context(&ctx, &sess, &entry_corp_ally));
 
     // At t0 + 3600, alliance-ID ally (exp = t0 + 7200) is still active; at t0 + 7200 it expires too.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().corporation_id = alliance_member_corp;
+    });
     sess.corporation_id = Some(alliance_member_corp);
     assert!(authorize_service_binding(&ctx, &sess, char_id, "warStatisticMgr", war_alliance_ally));
     clock.advance_secs_and_read_offset(3_600);
@@ -2143,7 +2226,7 @@ fn binding_auth_war_stat_ally_expiry_and_corp_vs_alliance_boundaries() {
     assert!(!authorize_service_binding(
         &ctx,
         &alliance_only_sess,
-        90_888_777,
+        char_alliance_only_id,
         "warStatisticMgr",
         war_alliance_ally
     ));

@@ -2032,9 +2032,11 @@ pub fn f<'a>(cmd: &'a str, corp: &Corp, err_var: &str, v: Option<i64>) {
     let _e_var2 = Err { code: String::from(err_var) };
     let _r1 = corp.member_base_roles(1);
     let _r2 = corp.member_base_roles_opt(2);
+    let _r3 = corp_member_base_roles(snap, 1, 2);
     let _comment = "// master_wallet";
 }
 pub fn member_base_roles() {}
+pub fn corp_member_base_roles() {}
 "#,
         )
         .expect("write variants.rs");
@@ -2050,7 +2052,7 @@ pub fn member_base_roles() {}
         assert_eq!(report.patterns["slash_command_prefix_parse"].occurrences, 1);
         assert_eq!(report.patterns["hardcoded_fallback_entity_ids"].occurrences, 5);
         assert_eq!(report.patterns["stringly_bridge_rpc_error_code"].occurrences, 3);
-        assert_eq!(report.patterns["member_base_roles_calls"].occurrences, 2);
+        assert_eq!(report.patterns["member_base_roles_calls"].occurrences, 3);
         assert_eq!(report.patterns["master_wallet"].occurrences, 0);
 
         let lit_rules = BTreeMap::from([(

@@ -389,13 +389,14 @@ fn membership_titles_alliances_and_quasar_skill_purchase_branches() {
     db.with_mut_snapshot(|snap| {
         if let Some(corp) = snap.corporations.get_mut(&corp_id) {
             corp.ceo_id = 90_000_999;
+            corp.member_roles.insert(cid, corp_roles::ROLE_DIRECTOR);
         }
     });
     let dir_ctx = AuthoritativeContext::for_session(
         Some(1),
         Some(cid as u32),
         Some(corp_id as u32),
-        corp_roles::ROLE_DIRECTOR,
+        0,
         "tranquility",
         vec![1],
     );
@@ -422,14 +423,14 @@ fn membership_titles_alliances_and_quasar_skill_purchase_branches() {
     .unwrap();
     assert!(String::from_utf8_lossy(&mem_resp.value).contains("Member"));
 
-    let ghost_resp = invoke(
+    let ghost_err = invoke(
         &router,
         "eve.membership.corporation.GetCharacterRequest",
         &missing_char_ctx,
         &DynamicQuasarMessage::new("CorpGet"),
     )
-    .unwrap();
-    assert!(String::from_utf8_lossy(&ghost_resp.value).contains("Member"));
+    .unwrap_err();
+    assert_eq!(ghost_err.0, STATUS_NOT_FOUND);
 
     // PurchaseSkillsRequest error branches:
     // 1) Unauthenticated -> STATUS_UNAUTHORIZED
@@ -716,7 +717,7 @@ fn mutant_kill_positive_id_filters_and_corp_director_role_bitmasks() {
     assert!(aud_txt.contains("Member"));
     assert!(!aud_txt.contains("Director"));
 
-    // Session-only Director (DB still Auditor) -> Director
+    // Session-only Director (DB still Auditor) -> Member (session mask never trusted)
     let sess_dir_ctx = AuthoritativeContext::for_session(
         Some(1),
         Some(cid as u32),
@@ -732,7 +733,9 @@ fn mutant_kill_positive_id_filters_and_corp_director_role_bitmasks() {
         &pos_req,
     )
     .unwrap();
-    assert!(String::from_utf8_lossy(&sess_dir_rsp.value).contains("Director"));
+    let sess_dir_txt = String::from_utf8_lossy(&sess_dir_rsp.value);
+    assert!(sess_dir_txt.contains("Member"));
+    assert!(!sess_dir_txt.contains("Director"));
 
     // DB-only Director (session role == 0) -> Director
     db.with_mut_snapshot(|snap| {

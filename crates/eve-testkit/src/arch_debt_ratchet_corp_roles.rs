@@ -15,19 +15,31 @@ pub(crate) fn count_member_base_roles_calls(text: &str) -> usize {
     let b = text.as_bytes();
     let mut count = 0usize;
     for (i, _) in text.match_indices(STEM) {
-        let mut dot = i;
-        while dot > 0 && b[dot - 1].is_ascii_whitespace() {
-            dot -= 1;
-        }
-        if dot == 0 || b[dot - 1] != b'.' {
-            continue;
-        }
         let mut end = i + STEM.len();
         if end + 4 <= b.len() && &b[end..end + 4] == b"_opt" {
             end += 4;
         }
+        if end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
+            continue;
+        }
         let lp = skip_ws(b, end);
-        if lp < b.len() && b[lp] == b'(' {
+        if lp >= b.len() || b[lp] != b'(' {
+            continue;
+        }
+        // Walk backwards across the identifier (catches `.member_base_roles(` and
+        // free-function wrappers like `corp_member_base_roles(`) while ignoring `fn` declarations.
+        let mut start = i;
+        while start > 0 && (b[start - 1].is_ascii_alphanumeric() || b[start - 1] == b'_') {
+            start -= 1;
+        }
+        let mut prev = start;
+        while prev > 0 && b[prev - 1].is_ascii_whitespace() {
+            prev -= 1;
+        }
+        let is_fn_decl = prev >= 2
+            && &b[prev - 2..prev] == b"fn"
+            && (prev == 2 || !(b[prev - 3].is_ascii_alphanumeric() || b[prev - 3] == b'_'));
+        if !is_fn_decl {
             count += 1;
         }
     }

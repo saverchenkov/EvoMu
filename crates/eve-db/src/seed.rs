@@ -439,7 +439,7 @@ impl WorldRepository {
                 master_wallet: IskCents::from_isk(100_000_000),
                 wallet_divisions: CorporationRecord::default_wallet_divisions(IskCents::from_isk(100_000_000)),
                 members: [90_000_001, 90_000_002].into_iter().collect(),
-                member_roles: HashMap::from([(90_000_001, u64::MAX), (90_000_002, 0)]),
+                member_roles: HashMap::from([(90_000_001, 0), (90_000_002, 0)]),
                 ..Default::default()
             },
         );

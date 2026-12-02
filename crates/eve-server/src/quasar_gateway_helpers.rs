@@ -172,7 +172,7 @@ impl PublicGatewayRouter {
             };
             let (is_ceo, eff_roles) =
                 snap.effective_corp_roles_at_db(corp_id, cid, None, now_unix);
-            let mask = if is_ceo { u64::MAX } else { eff_roles };
+            let mask = eve_db::wire_session_corp_role(is_ceo, eff_roles);
             (u32::try_from(corp_id).ok(), mask)
         })
     }

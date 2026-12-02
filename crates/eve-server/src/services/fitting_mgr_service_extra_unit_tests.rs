@@ -448,7 +448,7 @@ async fn alliance_fittings_community_content_role_update_delete_and_max_cap() {
             &[PyRep::Integer(cid)]
         )
         .await,
-        "UserError"
+        "FittingOwnerMismatch"
     );
     let all_fits = fit_ok(&ctx, &mut sess, "allianceFittingMgr", "GetFittings", &[]).await;
     assert_eq!(all_fits.as_dict().unwrap().len(), 1);
@@ -488,15 +488,31 @@ async fn alliance_fittings_community_content_role_update_delete_and_max_cap() {
         "FittingOwnershipViolation"
     );
 
-    // 4-arg UpdateFitting with (ownerID, fittingID, name, desc) order
+    // 4-arg UpdateFitting enforces canonical (fittingID, ownerID, name, desc) order (AUTHZ-76)
+    assert_eq!(
+        fit_err(
+            &ctx,
+            &mut sess,
+            "allianceFittingMgr",
+            "UpdateFitting",
+            &[
+                PyRep::Integer(alliance_id),
+                PyRep::Integer(all_fid),
+                PyRep::String("Renamed Doctrine".into()),
+                PyRep::String("New Desc".into()),
+            ],
+        )
+        .await,
+        "FittingOwnerMismatch"
+    );
     let upd_all = fit_ok(
         &ctx,
         &mut sess,
         "allianceFittingMgr",
         "UpdateFitting",
         &[
-            PyRep::Integer(alliance_id),
             PyRep::Integer(all_fid),
+            PyRep::Integer(alliance_id),
             PyRep::String("Renamed Doctrine".into()),
             PyRep::String("New Desc".into()),
         ],
@@ -507,17 +523,29 @@ async fn alliance_fittings_community_content_role_update_delete_and_max_cap() {
         Some(&PyRep::String("Renamed Doctrine".into()))
     );
 
-    // DeleteFitting on non-existent fitting returns Bool(false); 2-arg reversed (fittingID, ownerID) returns Bool(true)
+    // DeleteFitting on non-existent fitting returns Bool(false) with canonical (ownerID, fittingID);
+    // swapped (fittingID, ownerID) is rejected cleanly as FittingOwnerMismatch (AUTHZ-76).
     assert_eq!(
         fit_ok(
             &ctx,
             &mut sess,
             "allianceFittingMgr",
             "DeleteFitting",
-            &[PyRep::Integer(999_999)]
+            &[PyRep::Integer(alliance_id), PyRep::Integer(999_999)]
         )
         .await,
         PyRep::Bool(false)
+    );
+    assert_eq!(
+        fit_err(
+            &ctx,
+            &mut sess,
+            "allianceFittingMgr",
+            "DeleteFitting",
+            &[PyRep::Integer(all_fid), PyRep::Integer(alliance_id)]
+        )
+        .await,
+        "FittingOwnerMismatch"
     );
     assert_eq!(
         fit_ok(
@@ -525,7 +553,7 @@ async fn alliance_fittings_community_content_role_update_delete_and_max_cap() {
             &mut sess,
             "allianceFittingMgr",
             "DeleteFitting",
-            &[PyRep::Integer(all_fid), PyRep::Integer(alliance_id)]
+            &[PyRep::Integer(alliance_id), PyRep::Integer(all_fid)]
         )
         .await,
         PyRep::Bool(true)

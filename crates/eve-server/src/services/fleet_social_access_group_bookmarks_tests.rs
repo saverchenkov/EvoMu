@@ -16,10 +16,19 @@ fn make_session(char_id: i64, corp_id: i64) -> SessionState {
 #[test]
 fn access_group_and_folder_access_level_logic() {
     let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
-    let session = make_session(100_000_002, 1_000_009);
+    let session = make_session(100_000_002, 98_000_002);
     ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = eve_db::CorporationRecord::new(98_000_002, "AccessGrpCorp", "AGRP", 100_000_002);
+        corp.alliance_id = Some(99_000_001);
+        snap.corporations.insert(98_000_002, corp);
+        let mut ch = snap.characters.values().next().cloned().unwrap();
+        ch.character_id = 100_000_002;
+        ch.user_id = 100_000_002;
+        ch.corporation_id = 98_000_002;
+        ch.alliance_id = Some(99_000_001);
+        snap.characters.insert(100_000_002, ch);
         snap.access_groups.insert(5001, vec![100_000_002]);
-        snap.access_groups.insert(5002, vec![1_000_009]);
+        snap.access_groups.insert(5002, vec![98_000_002]);
         snap.access_groups.insert(5003, vec![99_000_001]);
     });
 
@@ -320,6 +329,111 @@ fn folder_access_level_enforces_owner_groups_exclusions_and_strips_shared_owner_
             AccessLevel::None
         );
     });
+}
+
+#[tokio::test]
+async fn stale_character_alliance_id_denied_when_corp_unallied_or_npc() {
+    let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
+    let old_ally_id = 99_777_111_i64;
+    let left_corp_id = 98_777_111_i64;
+    let left_char_id = 100_777_111_i64;
+    let npc_char_id = 100_777_112_i64;
+    let bookmark_gid = 9_777_101_i64;
+    let owner_gid = 9_777_102_i64;
+    let ally_cal_event_id = 9_777_103_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = eve_db::CorporationRecord::new(left_corp_id, "LeftAlly", "LEFT", left_char_id);
+        corp.alliance_id = None;
+        snap.corporations.insert(left_corp_id, corp);
+
+        let mut left_ch = snap.characters.values().next().cloned().unwrap();
+        left_ch.character_id = left_char_id;
+        left_ch.user_id = 777_111;
+        left_ch.corporation_id = left_corp_id;
+        left_ch.alliance_id = Some(old_ally_id);
+        snap.characters.insert(left_char_id, left_ch.clone());
+
+        let mut npc_ch = left_ch;
+        npc_ch.character_id = npc_char_id;
+        npc_ch.user_id = 777_112;
+        npc_ch.corporation_id = 1_000_009;
+        npc_ch.alliance_id = Some(old_ally_id);
+        snap.characters.insert(npc_char_id, npc_ch);
+
+        let mut ext = crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
+        for gid in [bookmark_gid, owner_gid] {
+            ext.owner_groups.insert(
+                gid,
+                crate::services::station_structure::structure_upwell_ops::AccessGroupRecord {
+                    group_id: gid,
+                    creator_id: 90_000_001,
+                    owner_corp_id: 98_000_001,
+                    name: format!("OldAllyGroup {gid}"),
+                    description: String::new(),
+                    members: HashMap::from([(
+                        old_ally_id,
+                        crate::services::structure_acl_defense_rules::ACL_ROLE_MEMBER,
+                    )]),
+                },
+            );
+        }
+        crate::services::station_structure::structure_upwell_ops::save_ext_state(snap, &ext);
+        snap.calendar_events.insert(
+            ally_cal_event_id,
+            eve_db::CalendarEventRecord {
+                event_id: ally_cal_event_id,
+                owner_id: old_ally_id,
+                creator_id: 90_000_001,
+                title: "Alliance Secret".into(),
+                description: String::new(),
+                event_date_time: 1_700_010_000,
+                duration: 60,
+                importance: 1,
+                scope: "Alliance".into(),
+                responses: HashMap::new(),
+                is_deleted: false,
+            },
+        );
+    });
+
+    for (cid, expected_corp) in [(left_char_id, Some(left_corp_id)), (npc_char_id, Some(1_000_009))] {
+        let mut sess = SessionState::new(cid as u64);
+        sess.user_id = Some(cid as u64);
+        sess.character_id = Some(cid);
+        sess.corporation_id = expected_corp;
+        sess.alliance_id = None;
+
+        ctx.db.with_snapshot(|snap| {
+            assert_eq!(
+                effective_char_corp_and_alliance(snap, &sess, cid),
+                (expected_corp, None),
+                "stale ch.alliance_id must be ignored for left/NPC corp character {cid}"
+            );
+            assert!(!is_in_access_group(snap, &sess, cid, bookmark_gid));
+        });
+
+        let get_grp = crate::services::structure_acl_defense_rules::handle_get_group(
+            &ctx,
+            &sess,
+            &[PyRep::Integer(owner_gid)],
+        );
+        assert_eq!(get_grp.unwrap_err().code, "AccessGroupAccessDenied");
+
+        let cal_res = crate::services::fleet_social::fleet_social_calendar_ops::handle_calendar_get(
+            &ctx,
+            &mut sess,
+            "calendarMgr",
+            "GetEventDetails",
+            &[PyRep::Integer(ally_cal_event_id)],
+        )
+        .unwrap();
+        assert_eq!(
+            cal_res.unwrap_err().code,
+            "CalendarAccessDenied",
+            "stale ch.alliance_id must not leak alliance calendar events for character {cid}"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -77,7 +77,7 @@ pub(super) fn setup_alliance_sandbox() -> (ServerContext, Arc<VirtualServerClock
                     __corp.alliance_id = None;
                     __corp.tax_rate = 0.05;
                     __corp.members = HashSet::from([cid]);
-                    __corp.member_roles = HashMap::from([(cid, u64::MAX)]);
+                    __corp.member_roles = HashMap::new();
                     __corp.applications = HashMap::new();
                     __corp.description = String::new();
                     __corp.url = String::new();
@@ -435,7 +435,7 @@ async fn alliance_getters_rankings_capital_prime_bills_and_gm_errors() {
     let mut bad_sess = exec.clone();
     bad_sess.alliance_id = Some(999_888_777);
     assert_eq!(
-        call_social(&ctx, &mut bad_sess, "allianceRegistry", "GetAlliancePublicInfo", vec![])
+        call_social(&ctx, &mut bad_sess, "allianceRegistry", "GetAlliancePublicInfo", vec![PyRep::Integer(999_888_777)])
             .await
             .unwrap_err()
             .code,
@@ -1478,4 +1478,83 @@ async fn alliance_kick_and_delete_member_db_first_rbac_blocks_stale_session() {
     .unwrap();
     assert_eq!(leave.dict_get("allianceID").and_then(PyRep::as_i64), Some(aid));
     assert_eq!(leave.dict_get("corporationID").and_then(PyRep::as_i64), Some(exec_corp));
+}
+
+#[tokio::test]
+async fn alliance_reads_are_read_only_stale_session_ignored_and_errors_typed() {
+    let (ctx, clock, mut exec_sess, mut memb_sess, _exec_corp) = setup_alliance_sandbox();
+    let created = call_social(
+        &ctx,
+        &mut exec_sess,
+        "allianceRegistry",
+        "CreateAlliance",
+        vec![PyRep::String("ReadOnly Alliance".into()), PyRep::String("ROA".into())],
+    )
+    .await
+    .unwrap();
+    let aid = created.dict_get("allianceID").and_then(PyRep::as_i64).unwrap();
+
+    // Seed a due Accepted timer on member corp 98_100_002; read RPCs must NOT mutate state.
+    assert_eq!(
+        kv(
+            &call_social(&ctx, &mut memb_sess, "corpRegistry", "ApplyToJoinAlliance", vec![PyRep::Integer(aid), PyRep::String("Hi".into())]).await.unwrap(),
+            "status"
+        ),
+        &PyRep::String("Pending".into())
+    );
+    assert_eq!(
+        kv(
+            &call_social(&ctx, &mut exec_sess, "allianceRegistry", "UpdateApplication", vec![PyRep::Integer(98_100_002)]).await.unwrap(),
+            "status"
+        ),
+        &PyRep::String("Accepted".into())
+    );
+    clock.advance_secs(86_405);
+
+    for (svc, method, args) in [
+        ("allianceRegistry", "GetAlliance", vec![PyRep::Integer(aid)]),
+        ("allianceRegistry", "GetAllianceMembers", vec![PyRep::Integer(aid)]),
+        ("allianceRegistry", "GetDaysInAlliance", vec![PyRep::Integer(98_100_001)]),
+        ("allianceRegistry", "GetAllianceApplications", vec![PyRep::Integer(aid)]),
+        ("allianceRegistry", "GetEmploymentRecord", vec![PyRep::Integer(aid)]),
+    ] {
+        let _ = call_social(&ctx, &mut exec_sess, svc, method, args).await.unwrap();
+    }
+    let still_accepted = ctx.db.with_snapshot(|snap| {
+        !snap.alliances[&aid].member_corp_ids.contains(&98_100_002)
+            && snap.alliance_war_state.alliances[&aid]
+                .applications
+                .iter()
+                .any(|a| a.0 == 98_100_002 && a.3 == "Accepted")
+    });
+    assert!(still_accepted, "read RPCs must never mature alliance timers");
+
+    // Cluster tick matures timer atomically, updating DB alliance + corp + char rows.
+    sync_all_alliance_timers(&ctx);
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.alliances[&aid].member_corp_ids.contains(&98_100_002));
+        assert_eq!(snap.corporations[&98_100_002].alliance_id, Some(aid));
+        assert_eq!(snap.characters[&91_000_002].alliance_id, Some(aid));
+    });
+
+    // Stale/cleared session.alliance_id and spoofed session.corporation_id are ignored by DeclareExecutorSupport, GetAllianceBulletins, GetDaysInAlliance.
+    let mut stale_exec = exec_sess.clone();
+    stale_exec.alliance_id = Some(99_999_999);
+    stale_exec.corporation_id = Some(98_100_002);
+    let vote = call_social(&ctx, &mut stale_exec, "allianceRegistry", "DeclareExecutorSupport", vec![PyRep::Integer(98_100_001)]).await.unwrap();
+    assert_eq!(kv(&vote, "allianceID"), &PyRep::Integer(aid));
+    assert_eq!(call_social(&ctx, &mut stale_exec, "allianceRegistry", "GetDaysInAlliance", vec![]).await.unwrap(), PyRep::Integer(1));
+    assert_eq!(rs_rows(&call_social(&ctx, &mut stale_exec, "allianceRegistry", "GetAllianceBulletins", vec![]).await.unwrap()).len(), 0);
+
+    // Typed ClientError on DeleteMember / NotInAlliance / DeliverToCorpHangar errors.
+    let del_err = call_social(&ctx, &mut memb_sess, "allianceRegistry", "DeleteMember", vec![PyRep::Integer(98_100_001)]).await.unwrap_err();
+    assert_eq!(del_err.code, "CorpRoleDenied");
+    assert!(del_err.client_error.is_some());
+
+    let mut undocked = exec_sess.clone();
+    undocked.station_id = None;
+    undocked.structure_id = None;
+    let dock_err = call_social(&ctx, &mut undocked, "invbroker", "DeliverToCorpHangar", vec![PyRep::Integer(1)]).await.unwrap_err();
+    assert_eq!(dock_err.code, "NotDocked");
+    assert!(dock_err.client_error.is_some());
 }

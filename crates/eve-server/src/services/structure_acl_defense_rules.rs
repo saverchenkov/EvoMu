@@ -209,7 +209,6 @@ pub fn handle_set_member_role(
             .characters
             .get(&char_id)
             .map(|c| c.corporation_id)
-            .or(session.corporation_id)
             .unwrap_or(0);
         let is_active_corp_dir = grp.owner_corp_id != 0
             && ops::require_corp_profile_manager(snap, session, char_id, grp.owner_corp_id).is_ok();
@@ -299,7 +298,6 @@ pub fn handle_edit_group(
             .characters
             .get(&char_id)
             .map(|c| c.corporation_id)
-            .or(session.corporation_id)
             .unwrap_or(0);
         let is_admin_or_dir = is_acl_admin(char_id, caller_corp, grp)
             || (grp.owner_corp_id != 0 && ops::require_corp_profile_manager(snap, session, char_id, grp.owner_corp_id).is_ok())
@@ -440,20 +438,14 @@ fn build_public_placeholder_group_keyval() -> PyRep {
     ])
 }
 
-fn caller_corp_and_alliance(snap: &WorldStateSnapshot, session: &SessionState, char_id: i64) -> (i64, i64) {
-    let corp_id = snap
-        .characters
-        .get(&char_id)
-        .map(|c| c.corporation_id)
-        .or(session.corporation_id)
-        .unwrap_or(0);
-    let alliance_id = snap
-        .corporations
-        .get(&corp_id)
-        .and_then(|c| c.alliance_id)
-        .or(session.alliance_id)
-        .unwrap_or(0);
-    (corp_id, alliance_id)
+fn caller_corp_and_alliance(
+    snap: &WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
+    char_id: i64,
+) -> (i64, i64) {
+    let (corp_id, alliance_id) =
+        eve_db::corp_actor::resolve_char_corp_and_alliance(snap, Some(sde), char_id);
+    (corp_id.unwrap_or(0), alliance_id.unwrap_or(0))
 }
 
 pub fn handle_get_group(
@@ -469,7 +461,7 @@ pub fn handle_get_group(
             .owner_groups
             .get(&group_id)
             .ok_or_else(|| err("AccessGroupNotFound", format!("Group {group_id} not found")))?;
-        let (caller_corp, caller_alliance) = caller_corp_and_alliance(snap, session, char_id);
+        let (caller_corp, caller_alliance) = caller_corp_and_alliance(snap, &ctx.sde, char_id);
         let can_view = can_view_owner_group_or_public(
             char_id,
             caller_corp,
@@ -523,7 +515,7 @@ pub fn handle_get_groups_many(
     let is_gm = session.has_gm_role();
     ctx.db.with_snapshot(|snap| {
         let ext = load_ext_state(snap);
-        let (caller_corp, caller_alliance) = caller_corp_and_alliance(snap, session, char_id);
+        let (caller_corp, caller_alliance) = caller_corp_and_alliance(snap, &ctx.sde, char_id);
         let mut out = Vec::with_capacity(group_ids.len());
         for gid in group_ids {
             if let Some(grp) = ext.owner_groups.get(&gid) {
@@ -546,7 +538,7 @@ pub fn handle_get_my_groups(
     let (_, char_id) = ServerContext::require_character(session)?;
     ctx.db.with_snapshot(|snap| {
         let ext = load_ext_state(snap);
-        let (caller_corp, caller_alliance) = caller_corp_and_alliance(snap, session, char_id);
+        let (caller_corp, caller_alliance) = caller_corp_and_alliance(snap, &ctx.sde, char_id);
         let mut groups: Vec<&ops::AccessGroupRecord> = ext
             .owner_groups
             .values()
@@ -576,7 +568,6 @@ pub fn handle_get_members(
             .characters
             .get(&char_id)
             .map(|c| c.corporation_id)
-            .or(session.corporation_id)
             .unwrap_or(0);
         let explicitly_excluded = grp
             .members
@@ -1285,7 +1276,6 @@ pub fn validate_structure_fuel_bay_transfer(
         .characters
         .get(&char_id)
         .map(|c| c.corporation_id)
-        .or(session.corporation_id)
         .unwrap_or(0);
     if is_player_corporation(&ctx.sde, st.owner_corp_id)
         || snap.corporations.contains_key(&st.owner_corp_id)

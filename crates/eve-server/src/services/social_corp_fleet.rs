@@ -13,16 +13,17 @@ use crate::services::corp_gov_delegation::{
     handle_cancel_capital_system_transition, handle_get_alliance_bill_balance,
     handle_get_alliance_bills, handle_get_alliance_sov_structures_info,
     handle_get_capital_system_info, handle_get_prime_time_info, handle_pay_alliance_bill,
-    handle_set_capital_system, handle_set_prime_hour, require_corp_director, require_executor,
-    resolve_alliance_id,
+    handle_set_capital_system, handle_set_prime_hour, require_corp_director_in_snap,
+    require_executor_in_snap, resolve_alliance_id_in_snap,
 };
+#[cfg(test)]
+use eve_db::PersistedAllianceWarState as AllianceWarState;
 use eve_db::{
-    corp_roles, AllianceRecord, FleetMemberRecord, FleetRecord, FleetRole,
-    FleetSquadRecord, FleetWingRecord, InventoryFlag, IskCents,
-    PersistedAllianceMeta as AllianceMeta, PersistedAllianceWarState as AllianceWarState,
+    AllianceRecord, FleetMemberRecord, FleetRecord, FleetRole, FleetSquadRecord, FleetWingRecord,
+    InventoryFlag, IskCents, PersistedAllianceMeta as AllianceMeta,
 };
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, PyRep};
+use eve_proto::{BridgeRpcError, ClientError, PyRep, UserErrorKey};
 use eve_sde::classification::is_npc_corporation;
 use std::collections::{HashMap, HashSet};
 #[path = "social_corp_projects.rs"]
@@ -30,7 +31,8 @@ pub mod social_corp_projects;
 #[path = "social_wars.rs"]
 pub mod social_wars;
 
-fn with_alliance_war_state<R>(
+#[cfg(test)]
+pub(super) fn with_alliance_war_state<R>(
     ctx: &ServerContext,
     f: impl FnOnce(&mut AllianceWarState) -> R,
 ) -> R {
@@ -38,7 +40,11 @@ fn with_alliance_war_state<R>(
         .with_mut_snapshot(|snap| f(&mut snap.alliance_war_state))
 }
 
-fn read_alliance_war_state<R>(ctx: &ServerContext, f: impl FnOnce(&AllianceWarState) -> R) -> R {
+#[cfg(test)]
+pub(super) fn read_alliance_war_state<R>(
+    ctx: &ServerContext,
+    f: impl FnOnce(&AllianceWarState) -> R,
+) -> R {
     ctx.db.with_snapshot(|snap| f(&snap.alliance_war_state))
 }
 
@@ -53,155 +59,380 @@ fn label_mask_from_ids(ids: &[i64]) -> u64 {
     ids.iter().fold(0u64, |acc, &id| acc | (id as u64))
 }
 
-fn alliance_rpc_error(code: &'static str, message: impl Into<String>) -> BridgeRpcError {
-    BridgeRpcError {
-        code: code.to_owned(),
-        message: message.into(),
-        client_error: None,
+enum AllianceRpcError {
+    AlreadyInFleet,
+    InvalidAllianceName,
+    AllianceNameTaken,
+    NpcCorpCannotCreateAlliance,
+    CorporationNotFound(i64),
+    OnlyCeoCanCreateAlliance,
+    AlreadyInAlliance(&'static str),
+    InsufficientAllianceFee,
+    OnlyCeoCanApplyAlliance,
+    AllianceNotFound(i64),
+    NotInAlliance(String),
+    DictatorialAlliance(i64),
+    AllianceMemberNotFound(i64, i64),
+    CannotLeaveDuringWar,
+    OnlyWithdrawOwnCorp,
+    InvalidStanding,
+    NotDocked,
+    EmptyDeliverList,
+    ItemNotFound(String),
+    ItemInsideContainer(i64),
+    CourierItemCannotTransfer,
+    NotInCorporation,
+    TargetNotInCorporation(i64, i64),
+    CannotDeliverActiveShip,
+    ItemLockedOrFitted,
+    ItemNotOwned,
+    ItemNotAtLocation(i64, i64),
+    DeliveryRequiresTraderRole,
+    DeliveryRequiresDivisionTakeRole,
+    ApplicationNotFound(i64),
+    AccessDeniedToApplications(i64),
+    BulletinTitleRequired,
+    BulletinNotFound(i64),
+    InvalidArgument(&'static str),
+    CorpNotFound(i64),
+}
+
+impl AllianceRpcError {
+    fn into_rpc(self) -> BridgeRpcError {
+        let custom = |code: &'static str, msg: String| {
+            BridgeRpcError::with_client_error(code, msg.clone(), ClientError::CustomInfo(msg))
+        };
+        let user = |code: &'static str, msg: String, key: UserErrorKey| {
+            BridgeRpcError::with_client_error(code, msg, ClientError::user(key))
+        };
+        match self {
+            Self::AlreadyInFleet => {
+                custom("AlreadyInFleet", "Character is already in a fleet".into())
+            }
+            Self::InvalidAllianceName => custom(
+                "InvalidAllianceName",
+                "Alliance name and ticker (1..=5 chars) are required".into(),
+            ),
+            Self::AllianceNameTaken => custom(
+                "AllianceNameTaken",
+                "Alliance name or short ticker is already in use".into(),
+            ),
+            Self::NpcCorpCannotCreateAlliance => user(
+                "CorpRoleDenied",
+                "NPC corporations cannot create alliances".into(),
+                UserErrorKey::NotAvailableForNpcCorp,
+            ),
+            Self::CorporationNotFound(cid) => {
+                custom("CorporationNotFound", format!("Corporation {cid} not found"))
+            }
+            Self::OnlyCeoCanCreateAlliance => user(
+                "CorpRoleDenied",
+                "Only the Corporation CEO can create an alliance".into(),
+                UserErrorKey::InsufficientRoles,
+            ),
+            Self::AlreadyInAlliance(msg) => custom("AlreadyInAlliance", msg.into()),
+            Self::InsufficientAllianceFee => user(
+                "InsufficientFunds",
+                "Creating an alliance requires 1,000,000,000 ISK in the corporation master wallet"
+                    .into(),
+                UserErrorKey::NotEnoughMoney,
+            ),
+            Self::OnlyCeoCanApplyAlliance => user(
+                "CorpRoleDenied",
+                "Only the CEO can apply to an alliance".into(),
+                UserErrorKey::InsufficientRoles,
+            ),
+            Self::AllianceNotFound(aid) => user(
+                "AllianceNotFound",
+                format!("Alliance {aid} not found"),
+                UserErrorKey::AllianceNotFound,
+            ),
+            Self::NotInAlliance(msg) => custom("NotInAlliance", msg),
+            Self::DictatorialAlliance(aid) => custom(
+                "AllianceIsDictatorial",
+                format!("Alliance {aid} is dictatorial; executor support votes are disabled"),
+            ),
+            Self::AllianceMemberNotFound(target, aid) => custom(
+                "AllianceMemberNotFound",
+                format!("Corporation {target} is not a member of alliance {aid}"),
+            ),
+            Self::CannotLeaveDuringWar => custom(
+                "CannotLeaveAllianceDuringWar",
+                "Member corporations cannot leave an alliance during an active war".into(),
+            ),
+            Self::OnlyWithdrawOwnCorp => user(
+                "CorpRoleDenied",
+                "A corporation can only withdraw itself from the alliance".into(),
+                UserErrorKey::CrpAccessDenied,
+            ),
+            Self::InvalidStanding => {
+                custom("InvalidStanding", "Standing must be between -10 and +10".into())
+            }
+            Self::NotDocked => custom("NotDocked", "Character is not docked".into()),
+            Self::EmptyDeliverList => user(
+                "ItemNotFound",
+                "Deliver requires at least one valid itemID".into(),
+                UserErrorKey::ItemNotFound,
+            ),
+            Self::ItemNotFound(msg) => user("ItemNotFound", msg, UserErrorKey::ItemNotFound),
+            Self::ItemInsideContainer(iid) => custom(
+                "ItemInsideContainer",
+                format!(
+                    "Item {iid} is inside a container and must be moved to item hangar before delivery"
+                ),
+            ),
+            Self::CourierItemCannotTransfer => custom(
+                "ItemCannotBeTransferred",
+                "Courier mission items cannot be transferred to corporation hangars or members"
+                    .into(),
+            ),
+            Self::NotInCorporation => custom(
+                "NotInCorporation",
+                "Character is not a member of the corporation".into(),
+            ),
+            Self::TargetNotInCorporation(tid, cid) => custom(
+                "TargetNotInCorporation",
+                format!("Recipient {tid} is not in corporation {cid}"),
+            ),
+            Self::CannotDeliverActiveShip => custom(
+                "CannotDeliverActiveShip",
+                "Cannot deliver the currently active ship".into(),
+            ),
+            Self::ItemLockedOrFitted => custom(
+                "ItemCannotBeTransferred",
+                "Fitted or locked items cannot be delivered".into(),
+            ),
+            Self::ItemNotOwned => custom(
+                "ItemNotOwned",
+                "Cannot deliver an item not owned by caller or corporation".into(),
+            ),
+            Self::ItemNotAtLocation(iid, loc) => custom(
+                "ItemNotAtLocation",
+                format!("Item {iid} is not located at docked facility {loc}"),
+            ),
+            Self::DeliveryRequiresTraderRole => user(
+                "CorpRoleDenied",
+                "Delivering corporation-owned items requires Trader, Accountant, or Director role"
+                    .into(),
+                UserErrorKey::InsufficientRoles,
+            ),
+            Self::DeliveryRequiresDivisionTakeRole => user(
+                "CorpRoleDenied",
+                "Delivering items from a corporation hangar division requires division take access, Accountant, or Director role".into(),
+                UserErrorKey::InsufficientRoles,
+            ),
+            Self::ApplicationNotFound(cid) => custom(
+                "ApplicationNotFound",
+                format!("No pending application from corporation {cid}"),
+            ),
+            Self::AccessDeniedToApplications(aid) => user(
+                "CrpAccessDenied",
+                format!("Not authorized to view applications for alliance {aid}"),
+                UserErrorKey::CrpAccessDenied,
+            ),
+            Self::BulletinTitleRequired => {
+                custom("BulletinTitleRequired", "A bulletin needs a title".into())
+            }
+            Self::BulletinNotFound(id) => {
+                custom("BulletinNotFound", format!("Bulletin {id} not found"))
+            }
+            Self::InvalidArgument(msg) => custom("InvalidArgument", msg.into()),
+            Self::CorpNotFound(cid) => {
+                custom("CorpNotFound", format!("Corporation {cid} not found"))
+            }
+        }
     }
 }
 
-pub(crate) fn sync_all_alliance_timers(ctx: &ServerContext) {
-    let now_unix = ctx.now_unix();
-    let aids: Vec<i64> = read_alliance_war_state(ctx, |st| {
-        st.alliances
-            .iter()
-            .filter_map(|(&aid, meta)| {
-                let has_due_app = meta
-                    .applications
-                    .iter()
-                    .any(|app| app.3 == "Accepted" && app.4.is_some_and(|eff| now_unix >= eff));
-                let has_due_leave = meta.pending_leaves.values().any(|&eff| now_unix >= eff);
-                (has_due_app || has_due_leave).then_some(aid)
-            })
-            .collect()
-    });
-    for aid in aids {
-        let _ = sync_alliance_timers(ctx, aid);
-    }
+struct SyncedAllianceMembership {
+    aid: i64,
+    joined: Vec<i64>,
+    left: Vec<i64>,
+    refresh_char_ids: Vec<u32>,
 }
 
-fn sync_alliance_timers(ctx: &ServerContext, aid: i64) -> bool {
-    let now_unix = ctx.now_unix();
-    let has_due = ctx.db.with_snapshot(|snap| {
-        snap.alliance_war_state.alliances.get(&aid).is_some_and(|meta| {
+fn sync_alliance_timers_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    aid: i64,
+    now_unix: u64,
+) -> (bool, Option<SyncedAllianceMembership>) {
+    let due_apps: Vec<(usize, i64)> = snap
+        .alliance_war_state
+        .alliances
+        .get(&aid)
+        .map(|meta| {
             meta.applications
                 .iter()
-                .any(|app| app.3 == "Accepted" && app.4.is_some_and(|eff| now_unix >= eff))
-                || meta.pending_leaves.values().any(|&eff| now_unix >= eff)
-        })
-    });
-    if !has_due {
-        return false;
-    }
-    // Resolve matured applications and due leaves atomically in one snapshot transaction so
-    // disbanded or conflicted applications retire immediately out of "Accepted" and cannot
-    // re-admit kicked GM-accepted or former cross-alliance corps on follow-up reads.
-    let (joined, left, closed) = ctx
-        .db
-        .try_with_mut_snapshot(|snap| {
-            let mut joined = Vec::new();
-            let mut left = Vec::new();
-            let due_apps: Vec<(usize, i64)> = snap
-                .alliance_war_state
-                .alliances
-                .get(&aid)
-                .map(|meta| {
-                    meta.applications
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, app)| {
-                            app.3 == "Accepted" && app.4.is_some_and(|eff| now_unix >= eff)
-                        })
-                        .map(|(idx, app)| (idx, app.0))
-                        .collect()
+                .enumerate()
+                .filter(|(_, app)| {
+                    app.3 == "Accepted" && app.4.is_some_and(|eff| now_unix >= eff)
                 })
-                .unwrap_or_default();
-            for (idx, cid) in due_apps {
-                let alliance_exists = snap.alliances.contains_key(&aid);
-                let current_owner = snap.alliances.alliance_of_corp(cid);
-                if !alliance_exists || matches!(current_owner, Some(other) if other != aid) {
-                    if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
-                        if let Some(app) = meta.applications.get_mut(idx) {
-                            app.3 = "Cancelled".into();
-                        }
-                    }
-                } else if current_owner == Some(aid) {
-                    if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
-                        if let Some(app) = meta.applications.get_mut(idx) {
-                            app.3 = "Joined".into();
-                        }
-                    }
-                } else {
-                    snap.set_corporation_alliance(cid, Some(aid));
-                    if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
-                        if let Some(app) = meta.applications.get_mut(idx) {
-                            app.3 = "Joined".into();
-                        }
-                        if !meta
-                            .employment_history
-                            .iter()
-                            .any(|e| e.0 == cid && e.2.is_none())
-                        {
-                            meta.employment_history.push((cid, now_unix, None));
-                        }
-                    }
-                    joined.push(cid);
-                }
-            }
-            if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
-                let due_leaves: Vec<i64> = meta
-                    .pending_leaves
-                    .iter()
-                    .filter(|(_, &eff)| now_unix >= eff)
-                    .map(|(&cid, _)| cid)
-                    .collect();
-                for cid in due_leaves {
-                    meta.pending_leaves.remove(&cid);
-                    left.push(cid);
-                    if let Some(r) = meta
-                        .employment_history
-                        .iter_mut()
-                        .rev()
-                        .find(|r| r.0 == cid && r.2.is_none())
-                    {
-                        r.2 = Some(now_unix);
-                    }
-                    for app in &mut meta.applications {
-                        if app.0 == cid && app.3 == "Accepted" {
-                            app.3 = "Cancelled".into();
-                        }
-                    }
-                }
-            }
-            let mut closed = false;
-            for cid in &left {
-                if snap.alliances.alliance_of_corp(*cid) == Some(aid) {
-                    snap.set_corporation_alliance(*cid, None);
-                } else if let Some(al) = snap.alliances.get_mut(&aid) {
-                    al.member_corp_ids.remove(cid);
-                }
-                if let Some(al) = snap.alliances.get_mut(&aid) {
-                    if al.member_corp_ids.is_empty() {
-                        closed = true;
-                    } else if al.executor_corp_id == *cid {
-                        al.executor_corp_id = *al.member_corp_ids.iter().next().unwrap();
-                    }
-                }
-            }
-            if closed {
-                snap.alliances.remove(&aid);
-            }
-            Ok::<_, std::convert::Infallible>((joined, left, closed))
+                .map(|(idx, app)| (idx, app.0))
+                .collect()
         })
-        .unwrap_or_else(|_| (Vec::new(), Vec::new(), false));
-    if joined.is_empty() && left.is_empty() {
-        return false;
+        .unwrap_or_default();
+    let has_due_leaves = snap
+        .alliance_war_state
+        .alliances
+        .get(&aid)
+        .is_some_and(|meta| meta.pending_leaves.values().any(|&eff| now_unix >= eff));
+    if due_apps.is_empty() && !has_due_leaves {
+        return (false, None);
     }
+
+    let mut joined = Vec::new();
+    for (idx, cid) in due_apps {
+        let alliance_exists = snap.alliances.contains_key(&aid);
+        let current_owner = snap.alliances.alliance_of_corp(cid);
+        if !alliance_exists || matches!(current_owner, Some(other) if other != aid) {
+            if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
+                if let Some(app) = meta.applications.get_mut(idx) {
+                    app.3 = "Cancelled".into();
+                }
+            }
+        } else if current_owner == Some(aid) {
+            if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
+                if let Some(app) = meta.applications.get_mut(idx) {
+                    app.3 = "Joined".into();
+                }
+            }
+        } else {
+            snap.set_corporation_alliance(cid, Some(aid));
+            if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
+                if let Some(app) = meta.applications.get_mut(idx) {
+                    app.3 = "Joined".into();
+                }
+                if !meta
+                    .employment_history
+                    .iter()
+                    .any(|e| e.0 == cid && e.2.is_none())
+                {
+                    meta.employment_history.push((cid, now_unix, None));
+                }
+            }
+            joined.push(cid);
+        }
+    }
+
+    let mut left = Vec::new();
+    if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
+        let mut ready: Vec<i64> = meta
+            .pending_leaves
+            .iter()
+            .filter(|(_, &eff)| now_unix >= eff)
+            .map(|(&cid, _)| cid)
+            .collect();
+        ready.sort_unstable();
+        for cid in ready {
+            meta.pending_leaves.remove(&cid);
+            left.push(cid);
+            if let Some(r) = meta
+                .employment_history
+                .iter_mut()
+                .rev()
+                .find(|r| r.0 == cid && r.2.is_none())
+            {
+                r.2 = Some(now_unix);
+            }
+            for app in &mut meta.applications {
+                if app.0 == cid && app.3 == "Accepted" {
+                    app.3 = "Cancelled".into();
+                }
+            }
+        }
+    }
+
+    if joined.is_empty() && left.is_empty() {
+        return (false, None);
+    }
+
+    let mut refresh_char_ids = Vec::new();
+    for &cid in &joined {
+        if let Some(c) = snap.corporations.get(&cid) {
+            if c.ceo_id > 0 {
+                if let Some(u) = u32::try_from(c.ceo_id).ok() {
+                    if !refresh_char_ids.contains(&u) {
+                        refresh_char_ids.push(u);
+                    }
+                }
+            }
+            for &m in &c.members {
+                if let Some(u) = u32::try_from(m).ok() {
+                    if !refresh_char_ids.contains(&u) {
+                        refresh_char_ids.push(u);
+                    }
+                }
+            }
+        }
+    }
+    let mut closed = false;
+    for &cid in &left {
+        if snap.alliances.alliance_of_corp(cid) == Some(aid) {
+            snap.set_corporation_alliance(cid, None);
+        } else if let Some(al) = snap.alliances.get_mut(&aid) {
+            al.member_corp_ids.remove(&cid);
+        }
+        if let Some(al) = snap.alliances.get_mut(&aid) {
+            if al.member_corp_ids.is_empty() {
+                closed = true;
+            } else if al.executor_corp_id == cid {
+                if let Some(&next_exec) = al.member_corp_ids.iter().min() {
+                    al.executor_corp_id = next_exec;
+                }
+            }
+        }
+        if let Some(c) = snap.corporations.get(&cid) {
+            if c.ceo_id > 0 {
+                if let Some(u) = u32::try_from(c.ceo_id).ok() {
+                    if !refresh_char_ids.contains(&u) {
+                        refresh_char_ids.push(u);
+                    }
+                }
+            }
+            for &m in &c.members {
+                if let Some(u) = u32::try_from(m).ok() {
+                    if !refresh_char_ids.contains(&u) {
+                        refresh_char_ids.push(u);
+                    }
+                }
+            }
+        }
+    }
+    if closed {
+        snap.alliances.remove(&aid);
+    }
+    (
+        closed,
+        Some(SyncedAllianceMembership {
+            aid,
+            joined,
+            left,
+            refresh_char_ids,
+        }),
+    )
+}
+
+fn emit_synced_alliance_membership(
+    ctx: &ServerContext,
+    event: SyncedAllianceMembership,
+    now_unix: u64,
+) {
+    let SyncedAllianceMembership {
+        aid,
+        joined,
+        left,
+        refresh_char_ids,
+    } = event;
     for cid in &joined {
         let change = PyRep::Dict(vec![
-            (PyRep::String(("allianceID").into()), PyRep::Tuple(vec![PyRep::None, PyRep::Integer(aid)])),
-            (PyRep::String(("corporationID").into()), PyRep::Tuple(vec![PyRep::None, PyRep::Integer(*cid)])),
+            (
+                PyRep::String(("allianceID").into()),
+                PyRep::Tuple(vec![PyRep::None, PyRep::Integer(aid)]),
+            ),
+            (
+                PyRep::String(("corporationID").into()),
+                PyRep::Tuple(vec![PyRep::None, PyRep::Integer(*cid)]),
+            ),
         ]);
         ctx.emit_typed(
             NotificationTarget::Alliance(aid),
@@ -214,8 +445,14 @@ fn sync_alliance_timers(ctx: &ServerContext, aid: i64) -> bool {
     }
     for cid in &left {
         let m_change = PyRep::Dict(vec![
-            (PyRep::String(("allianceID").into()), PyRep::Tuple(vec![PyRep::Integer(aid), PyRep::None])),
-            (PyRep::String(("corporationID").into()), PyRep::Tuple(vec![PyRep::Integer(*cid), PyRep::None])),
+            (
+                PyRep::String(("allianceID").into()),
+                PyRep::Tuple(vec![PyRep::Integer(aid), PyRep::None]),
+            ),
+            (
+                PyRep::String(("corporationID").into()),
+                PyRep::Tuple(vec![PyRep::Integer(*cid), PyRep::None]),
+            ),
         ]);
         ctx.emit_typed(
             NotificationTarget::Alliance(aid),
@@ -235,17 +472,59 @@ fn sync_alliance_timers(ctx: &ServerContext, aid: i64) -> bool {
             },
         );
     }
-    let now = ctx.now_unix();
-    let members_to_refresh: Vec<u32> = ctx.db.with_snapshot(|snap| {
-        joined.iter().chain(left.iter())
-            .filter_map(|cid| snap.corporations.get(cid))
-            .flat_map(|c| c.members.iter().map(|&m| m as u32))
-            .collect()
-    });
-    for mid in members_to_refresh {
+    for mid in refresh_char_ids {
         let _ = crate::services::quasar_social_chat::on_character_local_chat_membership_refreshed(
-            &ctx.quasar_gateway, &ctx.db, mid, now,
+            &ctx.quasar_gateway,
+            &ctx.db,
+            mid,
+            now_unix,
         );
+    }
+}
+
+pub(crate) fn sync_all_alliance_timers(ctx: &ServerContext) {
+    let now_unix = ctx.now_unix();
+    let due_aids: Vec<i64> = ctx.db.with_snapshot(|snap| {
+        let mut ids: Vec<i64> = snap
+            .alliance_war_state
+            .alliances
+            .iter()
+            .filter_map(|(&aid, meta)| {
+                let has_due_app = meta
+                    .applications
+                    .iter()
+                    .any(|app| app.3 == "Accepted" && app.4.is_some_and(|eff| now_unix >= eff));
+                let has_due_leave = meta.pending_leaves.values().any(|&eff| now_unix >= eff);
+                (has_due_app || has_due_leave).then_some(aid)
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    });
+    if due_aids.is_empty() {
+        return;
+    }
+    let events = ctx.db.with_mut_snapshot(|snap| {
+        let mut out = Vec::new();
+        for aid in due_aids {
+            let (_, ev) = sync_alliance_timers_in_snap(snap, aid, now_unix);
+            if let Some(e) = ev {
+                out.push(e);
+            }
+        }
+        out
+    });
+    for ev in events {
+        emit_synced_alliance_membership(ctx, ev, now_unix);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn sync_alliance_timers(ctx: &ServerContext, aid: i64) -> bool {
+    let now_unix = ctx.now_unix();
+    let (closed, ev_opt) = ctx.db.with_mut_snapshot(|snap| sync_alliance_timers_in_snap(snap, aid, now_unix));
+    if let Some(ev) = ev_opt {
+        emit_synced_alliance_membership(ctx, ev, now_unix);
     }
     closed
 }
@@ -263,11 +542,7 @@ pub async fn handle(
         ("fleetSvc", "InitFleet") => {
             let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
             if crate::services::fleet_social::fleet_social_notify::character_active_fleet_id(ctx, char_id).is_some() {
-                return Some(Err(BridgeRpcError {
-                    code: "AlreadyInFleet".into(),
-                    message: "Character is already in a fleet".into(),
-                    client_error: None,
-                }));
+                return Some(Err(AllianceRpcError::AlreadyInFleet.into_rpc()));
             }
             let fid = ctx.db.try_with_mut_snapshot(|snap| {
                 for ch in snap.characters.values_mut() {
@@ -331,7 +606,6 @@ pub async fn handle(
         // =====================================================================
         ("corpRegistry", "CreateAlliance") | ("allianceRegistry", "CreateAlliance") => {
             let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let corp_id = session.corporation_id.unwrap_or(0);
             let rpc = crate::router::RpcArgs::positional(args);
             let name = match rpc.opt_str_max(0, "name", 100, 400) {
                 Ok(v) => v.unwrap_or("New Eden Coalition").trim(),
@@ -350,66 +624,82 @@ pub async fn handle(
                 Err(e) => return Some(Err(e)),
             };
             if name.is_empty() || short_name.is_empty() || short_name.len() > 5 {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidAllianceName".into(),
-                    message: "Alliance name and ticker (1..=5 chars) are required".into(),
-                    client_error: None,
-                }));
+                return Some(Err(AllianceRpcError::InvalidAllianceName.into_rpc()));
             }
             let alliance_fee = IskCents::from_isk(1_000_000_000);
             let now_unix = ctx.now_unix();
             let res = ctx.db.try_with_mut_snapshot(|snap| {
-                if snap.alliances.values().any(|a| a.name.eq_ignore_ascii_case(name) || a.short_name.eq_ignore_ascii_case(short_name)) {
-                    return Err(BridgeRpcError {
-                        code: "AllianceNameTaken".into(),
-                        message: "Alliance name or short ticker is already in use".into(),
-                        client_error: None,
-                    });
+                let actor = eve_db::CorpActor::resolve(snap, &ctx.sde, char_id, now_unix);
+                let corp_id = actor.corp_id;
+                if snap.alliances.values().any(|a| {
+                    a.name.eq_ignore_ascii_case(name)
+                        || a.short_name.eq_ignore_ascii_case(short_name)
+                }) {
+                    return Err(AllianceRpcError::AllianceNameTaken.into_rpc());
                 }
-                if is_npc_corporation(&ctx.sde, corp_id) {
-                    return Err(BridgeRpcError { code: "CorpRoleDenied".into(), message: "NPC corporations cannot create alliances".into(), client_error: None });
+                if corp_id > 0 && is_npc_corporation(&ctx.sde, corp_id) {
+                    return Err(AllianceRpcError::NpcCorpCannotCreateAlliance.into_rpc());
                 }
-                let already_allied = snap.alliances.alliance_of_corp(corp_id).is_some();
-                let Some(corp) = snap.corporations.get_mut(&corp_id) else {
-                    return Err(BridgeRpcError { code: "CorporationNotFound".into(), message: format!("Corporation {corp_id} not found"), client_error: None });
-                };
-                if corp.ceo_id != char_id {
-                    return Err(BridgeRpcError { code: "CorpRoleDenied".into(), message: "Only the Corporation CEO can create an alliance".into(), client_error: None });
+                if !actor.corp_exists {
+                    return Err(AllianceRpcError::CorporationNotFound(corp_id).into_rpc());
                 }
-                if already_allied {
-                    return Err(BridgeRpcError { code: "AlreadyInAlliance".into(), message: "Corporation is already in an alliance".into(), client_error: None });
+                if !actor.is_ceo {
+                    return Err(AllianceRpcError::OnlyCeoCanCreateAlliance.into_rpc());
                 }
-                let new_bal = corp
+                if eve_db::corp_actor::resolve_corp_alliance_id(
+                    snap,
+                    &ctx.sde,
+                    corp_id,
+                    snap.characters.get(&char_id),
+                )
+                .is_some()
+                {
+                    return Err(AllianceRpcError::AlreadyInAlliance(
+                        "Corporation is already in an alliance",
+                    )
+                    .into_rpc());
+                }
+                let new_bal = snap
+                    .corporations
+                    .get_mut(&corp_id)
+                    .ok_or_else(|| AllianceRpcError::CorporationNotFound(corp_id).into_rpc())?
                     .debit_division(1, alliance_fee)
-                    .ok_or_else(|| BridgeRpcError {
-                        code: "InsufficientFunds".into(),
-                        message: "Creating an alliance requires 1,000,000,000 ISK in the corporation master wallet".into(),
-                        client_error: None,
-                    })?
+                    .ok_or_else(|| AllianceRpcError::InsufficientAllianceFee.into_rpc())?
                     .to_f64_isk();
-                let next_jid = snap.corp_wallet_journals.values().flatten().map(|j| j.id).max().unwrap_or(500_000) + 1;
-                snap.corp_wallet_journals.entry((corp_id, 1)).or_default().push(eve_db::snapshot_ext::CorpWalletJournalRecord {
-                    id: next_jid,
-                    date_unix: now_unix,
-                    ref_type: "alliance_creation_fee".into(),
-                    description: format!("Alliance registration fee for {name} [{short_name}]"),
-                    amount: -1_000_000_000.0,
-                    balance: new_bal,
-                    first_party_id: Some(corp_id),
-                    second_party_id: Some(1_000_125),
-                    reason: Some(short_name.to_string()),
-                });
-                let corp = snap.corporations.get_mut(&corp_id).unwrap();
-                let members_snapshot: Vec<i64> = corp.members.iter().copied().collect();
+                let next_jid = snap
+                    .corp_wallet_journals
+                    .values()
+                    .flatten()
+                    .map(|j| j.id)
+                    .max()
+                    .unwrap_or(500_000)
+                    + 1;
+                snap.corp_wallet_journals
+                    .entry((corp_id, 1))
+                    .or_default()
+                    .push(eve_db::snapshot_ext::CorpWalletJournalRecord {
+                        id: next_jid,
+                        date_unix: now_unix,
+                        ref_type: "alliance_creation_fee".into(),
+                        description: format!("Alliance registration fee for {name} [{short_name}]"),
+                        amount: -1_000_000_000.0,
+                        balance: new_bal,
+                        first_party_id: Some(corp_id),
+                        second_party_id: Some(1_000_125),
+                        reason: Some(short_name.to_string()),
+                    });
                 snap.next_entity_id += 1;
                 let aid = snap.allocate_alliance_id();
-                snap.alliances.insert(aid, AllianceRecord {
-                    alliance_id: aid,
-                    name: name.to_string(),
-                    short_name: short_name.to_string(),
-                    executor_corp_id: corp_id,
-                    member_corp_ids: HashSet::from([corp_id]),
-                });
+                snap.alliances.insert(
+                    aid,
+                    AllianceRecord {
+                        alliance_id: aid,
+                        name: name.to_string(),
+                        short_name: short_name.to_string(),
+                        executor_corp_id: corp_id,
+                        member_corp_ids: HashSet::from([corp_id]),
+                    },
+                );
                 snap.set_corporation_alliance(corp_id, Some(aid));
                 snap.alliance_lifecycle_meta.insert(
                     aid,
@@ -420,20 +710,18 @@ pub async fn handle(
                         faction_id: None,
                     },
                 );
-                Ok((aid, members_snapshot))
+                let mut meta = AllianceMeta::default();
+                meta.description = description.to_string();
+                meta.url = url.to_string();
+                meta.emblem_entitlements = true;
+                meta.executor_votes.insert(corp_id, corp_id);
+                meta.employment_history.push((corp_id, now_unix, None));
+                snap.alliance_war_state.alliances.insert(aid, meta);
+                Ok((aid, corp_id))
             });
             match res {
-                Ok((aid, _members_snapshot)) => {
+                Ok((aid, corp_id)) => {
                     session.alliance_id = Some(aid);
-                    with_alliance_war_state(ctx, |st| {
-                        let mut meta = AllianceMeta::default();
-                        meta.description = description.to_string();
-                        meta.url = url.to_string();
-                        meta.emblem_entitlements = true;
-                        meta.executor_votes.insert(corp_id, corp_id);
-                        meta.employment_history.push((corp_id, now_unix, None));
-                        st.alliances.insert(aid, meta);
-                    });
                     let change = PyRep::Dict(vec![
                         (PyRep::String(("allianceID").into()), PyRep::Tuple(vec![PyRep::None, PyRep::Integer(aid)])),
                         (PyRep::String(("allianceName").into()), PyRep::Tuple(vec![PyRep::None, PyRep::String(name.to_string())])),
@@ -461,7 +749,6 @@ pub async fn handle(
 
         ("corpRegistry", "ApplyToJoinAlliance") => {
             let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let corp_id = session.corporation_id.unwrap_or(0);
             let rpc = crate::router::RpcArgs::positional(args);
             let aid = match rpc.req_positive_i64(0, "allianceID") {
                 Ok(v) => v,
@@ -472,22 +759,40 @@ pub async fn handle(
                 Err(e) => return Some(Err(e)),
             };
             let now_unix = ctx.now_unix();
-            let check = ctx.db.with_snapshot(|snap| {
-                let already_allied = snap.alliances.alliance_of_corp(corp_id).is_some();
-                let Some(corp) = snap.corporations.get(&corp_id) else { return Err(("CorporationNotFound", format!("Corporation {corp_id} not found"))) };
-                if corp.ceo_id != char_id { return Err(("CorpRoleDenied", "Only the CEO can apply to an alliance".to_string())) }
-                if already_allied { return Err(("AlreadyInAlliance", "Leave the current alliance first".to_string())) }
-                if !snap.alliances.contains_key(&aid) { return Err(("AllianceNotFound", format!("Alliance {aid} not found"))) }
-                Ok(())
-            });
-            if let Err((code, message)) = check {
-                return Some(Err(BridgeRpcError { code: code.into(), message, client_error: None }));
-            }
-            with_alliance_war_state(ctx, |st| {
-                let meta = st.alliances.entry(aid).or_default();
+            let corp_id = match ctx.db.try_with_mut_snapshot(|snap| -> Result<i64, BridgeRpcError> {
+                let actor = eve_db::CorpActor::resolve(snap, &ctx.sde, char_id, now_unix);
+                let corp_id = actor.corp_id;
+                if !actor.corp_exists {
+                    return Err(AllianceRpcError::CorporationNotFound(corp_id).into_rpc());
+                }
+                if !actor.is_ceo {
+                    return Err(AllianceRpcError::OnlyCeoCanApplyAlliance.into_rpc());
+                }
+                if eve_db::corp_actor::resolve_corp_alliance_id(
+                    snap,
+                    &ctx.sde,
+                    corp_id,
+                    snap.characters.get(&char_id),
+                )
+                .is_some()
+                {
+                    return Err(
+                        AllianceRpcError::AlreadyInAlliance("Leave the current alliance first")
+                            .into_rpc(),
+                    );
+                }
+                if !snap.alliances.contains_key(&aid) {
+                    return Err(AllianceRpcError::AllianceNotFound(aid).into_rpc());
+                }
+                let meta = snap.alliance_war_state.alliances.entry(aid).or_default();
                 meta.applications.retain(|a| a.0 != corp_id);
-                meta.applications.push((corp_id, msg.to_string(), now_unix, "Pending".into(), None));
-            });
+                meta.applications
+                    .push((corp_id, msg.to_string(), now_unix, "Pending".into(), None));
+                Ok(corp_id)
+            }) {
+                Ok(c) => c,
+                Err(e) => return Some(Err(e)),
+            };
             let app_change = PyRep::Dict(vec![
                 (PyRep::String(("allianceID").into()), PyRep::Tuple(vec![PyRep::None, PyRep::Integer(aid)])),
                 (PyRep::String(("corporationID").into()), PyRep::Tuple(vec![PyRep::None, PyRep::Integer(corp_id)])),
@@ -531,17 +836,26 @@ pub async fn handle(
         }
 
         ("allianceRegistry", "allianceID" | "shortName" | "executorCorpID" | "creatorCorpID" | "creatorCharID" | "allowWar") => {
-            let _ = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let aid = args.first().and_then(|a| a.as_i64()).or_else(|| bound_obj_id.filter(|&id| id > 0)).or(session.alliance_id).unwrap_or(0);
-            let info = ctx.db.with_snapshot(|snap| {
-                let a = snap.alliances.get(&aid)?;
+            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let explicit_aid = args
+                .first()
+                .and_then(|a| a.as_i64())
+                .filter(|&id| id > 0)
+                .or_else(|| bound_obj_id.filter(|&id| id > 0));
+            let now_unix = ctx.now_unix();
+            let info: Result<_, i64> = ctx.db.with_snapshot(|snap| {
+                let aid = resolve_alliance_id_in_snap(snap, &ctx.sde, char_id, explicit_aid, now_unix).unwrap_or(0);
+                let a = snap.alliances.get(&aid).ok_or(aid)?;
                 let meta = snap.alliance_lifecycle_meta.get(&aid);
                 let creator_corp = meta.map(|m| m.creator_corporation_id).unwrap_or(a.executor_corp_id);
                 let creator_char = meta.map(|m| m.creator_id).or_else(|| snap.corporations.get(&creator_corp).map(|c| c.ceo_id)).unwrap_or(0);
-                Some((a.alliance_id, a.short_name.clone(), a.executor_corp_id, creator_corp, creator_char))
+                Ok((a.alliance_id, a.short_name.clone(), a.executor_corp_id, creator_corp, creator_char))
             });
-            let Some((aid_val, short_name, exec_id, creator_corp_id, creator_char_id)) = info else {
-                return Some(Err(BridgeRpcError { code: "AllianceNotFound".into(), message: format!("Alliance {aid} not found"), client_error: None }));
+            let (aid_val, short_name, exec_id, creator_corp_id, creator_char_id) = match info {
+                Ok(v) => v,
+                Err(aid) => {
+                    return Some(Err(AllianceRpcError::AllianceNotFound(aid).into_rpc()));
+                }
             };
             let rep = match method {
                 "allianceID" => PyRep::Integer(aid_val),
@@ -556,23 +870,48 @@ pub async fn handle(
         }
 
         ("allianceRegistry", "GetAlliance") | ("allianceRegistry", "GetAlliancePublicInfo") => {
-            let _ = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let aid = args.first().and_then(|a| a.as_i64()).or_else(|| bound_obj_id.filter(|&id| id > 0)).or(session.alliance_id).unwrap_or(0);
-            let _ = sync_alliance_timers(ctx, aid);
-            let info = ctx.db.with_snapshot(|snap| {
-                let a = snap.alliances.get(&aid)?;
+            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let explicit_aid = args
+                .first()
+                .and_then(|a| a.as_i64())
+                .filter(|&id| id > 0)
+                .or_else(|| bound_obj_id.filter(|&id| id > 0));
+            let now_unix = ctx.now_unix();
+            let info: Result<_, i64> = ctx.db.with_snapshot(|snap| {
+                let aid = resolve_alliance_id_in_snap(snap, &ctx.sde, char_id, explicit_aid, now_unix).unwrap_or(0);
+                let a = snap.alliances.get(&aid).ok_or(aid)?;
                 let meta = snap.alliance_lifecycle_meta.get(&aid);
                 let creator_corp = meta.map(|m| m.creator_corporation_id).unwrap_or(a.executor_corp_id);
                 let creator_char = meta.map(|m| m.creator_id).or_else(|| snap.corporations.get(&creator_corp).map(|c| c.ceo_id)).unwrap_or(0);
                 let start_date = meta.map(|m| m.date_founded_unix as i64).unwrap_or(0);
-                Some((a.alliance_id, a.name.clone(), a.short_name.clone(), a.executor_corp_id, a.member_corp_ids.len() as i64, creator_corp, creator_char, start_date))
+                let (desc, url, logo, emblem, dictatorial) = snap
+                    .alliance_war_state
+                    .alliances
+                    .get(&aid)
+                    .map(|m| (m.description.clone(), m.url.clone(), m.logo, m.emblem_entitlements, m.dictatorial))
+                    .unwrap_or_default();
+                Ok((
+                    a.alliance_id,
+                    a.name.clone(),
+                    a.short_name.clone(),
+                    a.executor_corp_id,
+                    a.member_corp_ids.len() as i64,
+                    creator_corp,
+                    creator_char,
+                    start_date,
+                    desc,
+                    url,
+                    logo,
+                    emblem,
+                    dictatorial,
+                ))
             });
-            let Some((id, name, short, exec, cnt, creator_corp, creator_char, start_date)) = info else {
-                return Some(Err(BridgeRpcError { code: "AllianceNotFound".into(), message: format!("Alliance {aid} not found"), client_error: None }));
+            let (id, name, short, exec, cnt, creator_corp, creator_char, start_date, desc, url, logo, emblem, dictatorial) = match info {
+                Ok(v) => v,
+                Err(aid) => {
+                    return Some(Err(AllianceRpcError::AllianceNotFound(aid).into_rpc()));
+                }
             };
-            let (desc, url, logo, emblem, dictatorial) = read_alliance_war_state(ctx, |st| {
-                st.alliances.get(&aid).map(|m| (m.description.clone(), m.url.clone(), m.logo, m.emblem_entitlements, m.dictatorial)).unwrap_or_default()
-            });
             Some(Ok(PyRep::keyval([
                 ("allianceID", PyRep::Integer(id)), ("allianceName", PyRep::String(name)), ("shortName", PyRep::String(short)),
                 ("executorCorpID", PyRep::Integer(exec)), ("creatorCorpID", PyRep::Integer(creator_corp)), ("creatorCharID", PyRep::Integer(creator_char)),
@@ -585,10 +924,15 @@ pub async fn handle(
         }
 
         ("allianceRegistry", "GetAllianceMembers") | ("allianceRegistry", "GetAllianceMembersOlderThan") => {
-            let _ = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let aid = args.first().and_then(|a| a.as_i64()).or(session.alliance_id).unwrap_or(0);
-            let _ = sync_alliance_timers(ctx, aid);
+            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let explicit_aid = args
+                .first()
+                .and_then(|a| a.as_i64())
+                .filter(|&id| id > 0)
+                .or_else(|| bound_obj_id.filter(|&id| id > 0));
+            let now_unix = ctx.now_unix();
             let rows = ctx.db.with_snapshot(|snap| {
+                let aid = resolve_alliance_id_in_snap(snap, &ctx.sde, char_id, explicit_aid, now_unix).unwrap_or(0);
                 snap.alliances.get(&aid).map(|a| {
                     a.member_corp_ids.iter().map(|&cid| vec![PyRep::Integer(cid), PyRep::Integer(aid)]).collect::<Vec<_>>()
                 }).unwrap_or_default()
@@ -597,7 +941,7 @@ pub async fn handle(
         }
 
         ("allianceRegistry", "GetEmploymentRecord") => {
-            Some(handle_get_alliance_employment_record(ctx, session, args))
+            Some(handle_get_alliance_employment_record(ctx, session, args, bound_obj_id))
         }
 
         ("allianceRegistry", "GetRankedAlliances") => {
@@ -638,191 +982,271 @@ pub async fn handle(
         }
 
         ("allianceRegistry", "GetDaysInAlliance") => {
-            let _ = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let corp_id = args.first().and_then(|a| a.as_i64()).or(session.corporation_id).unwrap_or(0);
-            let aid = session.alliance_id.unwrap_or(0);
-            let _ = sync_alliance_timers(ctx, aid);
+            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let explicit_corp = args.first().and_then(|a| a.as_i64()).filter(|&id| id > 0);
             let now_unix = ctx.now_unix();
-            let start = read_alliance_war_state(ctx, |st| {
-                st.alliances.get(&aid).and_then(|m| {
-                    m.employment_history.iter().rev().find(|r| r.0 == corp_id && r.2.is_none()).map(|r| r.1)
+            let res = ctx.db.with_snapshot(|snap| -> Result<i64, BridgeRpcError> {
+                let actor = eve_db::CorpActor::resolve(snap, &ctx.sde, char_id, now_unix);
+                let corp_id = explicit_corp
+                    .or_else(|| (!actor.is_excluded && actor.corp_id > 0).then_some(actor.corp_id))
+                    .unwrap_or(0);
+                let aid = if corp_id > 0 {
+                    eve_db::corp_actor::resolve_corp_alliance_id(snap, &ctx.sde, corp_id, None)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                if aid <= 0 || !snap.alliances.get(&aid).is_some_and(|a| a.member_corp_ids.contains(&corp_id)) {
+                    return Err(AllianceRpcError::NotInAlliance(format!(
+                        "Corporation {corp_id} is not in alliance {aid}"
+                    ))
+                    .into_rpc());
+                }
+                let start = snap.alliance_war_state.alliances.get(&aid).and_then(|m| {
+                    m.employment_history
+                        .iter()
+                        .rev()
+                        .find(|r| r.0 == corp_id && r.2.is_none())
+                        .map(|r| r.1)
+                });
+                Ok(match start {
+                    Some(s) => (now_unix.saturating_sub(s) / 86_400) as i64,
+                    None => 0,
                 })
             });
-            match start {
-                Some(s) => Some(Ok(PyRep::Integer((now_unix.saturating_sub(s) / 86_400) as i64))),
-                None => {
-                    let in_db = ctx.db.with_snapshot(|snap| {
-                        snap.alliances.get(&aid).map(|a| a.member_corp_ids.contains(&corp_id)).unwrap_or(false)
-                    });
-                    if in_db {
-                        Some(Ok(PyRep::Integer(0)))
-                    } else {
-                        Some(Err(BridgeRpcError { code: "NotInAlliance".into(), message: format!("Corporation {corp_id} is not in alliance {aid}"), client_error: None }))
-                    }
-                }
+            match res {
+                Ok(days) => Some(Ok(PyRep::Integer(days))),
+                Err(e) => Some(Err(e)),
             }
         }
 
         ("allianceRegistry", "DeclareExecutorSupport") => {
-            let corp_id = match require_corp_director(ctx, session) { Ok(c) => c, Err(e) => return Some(Err(e)) };
-            let aid = session.alliance_id.unwrap_or(0);
-            let target_corp_id = args.first().and_then(|a| a.as_i64()).unwrap_or(corp_id);
-            let _ = sync_alliance_timers(ctx, aid);
-            let member_corps: HashSet<i64> = ctx.db.with_snapshot(|snap| {
-                snap.alliances.get(&aid).map(|a| a.member_corp_ids.clone()).unwrap_or_default()
-            });
-            if !member_corps.contains(&corp_id) || !member_corps.contains(&target_corp_id) {
-                return Some(Err(BridgeRpcError { code: "NotInAlliance".into(), message: "Both corporations must be members of the alliance".into(), client_error: None }));
-            }
-            if read_alliance_war_state(ctx, |st| st.alliances.get(&aid).is_some_and(|m| m.dictatorial)) {
-                return Some(Err(BridgeRpcError {
-                    code: "AllianceIsDictatorial".into(),
-                    message: format!("Alliance {aid} is dictatorial; executor support votes are disabled"),
-                    client_error: None,
-                }));
-            }
-            let new_exec = with_alliance_war_state(ctx, |st| {
-                let meta = st.alliances.entry(aid).or_default();
-                meta.executor_votes.insert(corp_id, target_corp_id);
-                let mut tally: HashMap<i64, usize> = HashMap::new();
-                for (&voter, &cand) in &meta.executor_votes {
-                    if member_corps.contains(&voter) && member_corps.contains(&cand) {
-                        *tally.entry(cand).or_default() += 1;
+            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let target_arg = args.first().and_then(|a| a.as_i64()).filter(|&id| id > 0);
+            let now_unix = ctx.now_unix();
+            let out = ctx.db.try_with_mut_snapshot(|snap| -> Result<_, BridgeRpcError> {
+                let corp_id = require_corp_director_in_snap(snap, &ctx.sde, char_id, now_unix)?;
+                let target_corp_id = target_arg.unwrap_or(corp_id);
+                let aid = eve_db::corp_actor::resolve_corp_alliance_id(
+                    snap,
+                    &ctx.sde,
+                    corp_id,
+                    snap.characters.get(&char_id),
+                )
+                .unwrap_or(0);
+                let timer_ev = if aid > 0 {
+                    sync_alliance_timers_in_snap(snap, aid, now_unix).1
+                } else {
+                    None
+                };
+                let member_corps = snap
+                    .alliances
+                    .get(&aid)
+                    .map(|a| a.member_corp_ids.clone())
+                    .unwrap_or_default();
+                if aid <= 0 || !member_corps.contains(&corp_id) || !member_corps.contains(&target_corp_id) {
+                    return Err(AllianceRpcError::NotInAlliance(
+                        "Both corporations must be members of the alliance".into(),
+                    )
+                    .into_rpc());
+                }
+                if snap
+                    .alliance_war_state
+                    .alliances
+                    .get(&aid)
+                    .is_some_and(|m| m.dictatorial)
+                {
+                    return Err(AllianceRpcError::DictatorialAlliance(aid).into_rpc());
+                }
+                let new_exec = {
+                    let meta = snap.alliance_war_state.alliances.entry(aid).or_default();
+                    meta.executor_votes.insert(corp_id, target_corp_id);
+                    let mut tally: HashMap<i64, usize> = HashMap::new();
+                    for (&voter, &cand) in &meta.executor_votes {
+                        if member_corps.contains(&voter) && member_corps.contains(&cand) {
+                            *tally.entry(cand).or_default() += 1;
+                        }
+                    }
+                    let majority = (member_corps.len() / 2) + 1;
+                    tally
+                        .into_iter()
+                        .filter(|&(_, cnt)| cnt >= majority)
+                        .map(|(cand, _)| cand)
+                        .min()
+                };
+                let mut exec_changed = None;
+                if let Some(exec_id) = new_exec {
+                    if let Some(al) = snap.alliances.get_mut(&aid) {
+                        let old_exec = al.executor_corp_id;
+                        al.executor_corp_id = exec_id;
+                        exec_changed = Some((old_exec, exec_id));
                     }
                 }
-                let majority = (member_corps.len() / 2) + 1;
-                tally.into_iter().find(|&(_, cnt)| cnt >= majority).map(|(cand, _)| cand)
+                let current_exec = snap
+                    .alliances
+                    .get(&aid)
+                    .map(|a| a.executor_corp_id)
+                    .unwrap_or(0);
+                Ok((aid, target_corp_id, current_exec, exec_changed, timer_ev))
             });
-            if let Some(exec_id) = new_exec {
-                let mut old_exec = 0;
-                let _ = ctx.db.try_with_mut_snapshot(|snap| {
-                    if let Some(al) = snap.alliances.get_mut(&aid) {
-                        old_exec = al.executor_corp_id;
-                        al.executor_corp_id = exec_id;
+            match out {
+                Ok((aid, target_corp_id, current_exec, exec_changed, timer_ev)) => {
+                    if let Some(ev) = timer_ev {
+                        emit_synced_alliance_membership(ctx, ev, now_unix);
                     }
-                    Ok::<_, std::convert::Infallible>(())
-                });
-                let change = PyRep::Dict(vec![(
-                    PyRep::String(("executorCorpID").into()),
-                    PyRep::Tuple(vec![PyRep::Integer(old_exec), PyRep::Integer(exec_id)]),
-                )]);
-                ctx.emit_typed(
-                    NotificationTarget::Alliance(aid),
-                    OnAllianceChanged {
-                        alliance_id: aid,
-                        change,
-                    },
-                );
+                    if let Some((old_exec, exec_id)) = exec_changed {
+                        let change = PyRep::Dict(vec![(
+                            PyRep::String(("executorCorpID").into()),
+                            PyRep::Tuple(vec![PyRep::Integer(old_exec), PyRep::Integer(exec_id)]),
+                        )]);
+                        ctx.emit_typed(
+                            NotificationTarget::Alliance(aid),
+                            OnAllianceChanged {
+                                alliance_id: aid,
+                                change,
+                            },
+                        );
+                    }
+                    Some(Ok(PyRep::keyval([
+                        ("allianceID", PyRep::Integer(aid)),
+                        ("supportedCorpID", PyRep::Integer(target_corp_id)),
+                        ("executorCorpID", PyRep::Integer(current_exec)),
+                    ])))
+                }
+                Err(e) => Some(Err(e)),
             }
-            let current_exec = ctx.db.with_snapshot(|snap| snap.alliances.get(&aid).map(|a| a.executor_corp_id).unwrap_or(0));
-            Some(Ok(PyRep::keyval([
-                ("allianceID", PyRep::Integer(aid)),
-                ("supportedCorpID", PyRep::Integer(target_corp_id)),
-                ("executorCorpID", PyRep::Integer(current_exec)),
-            ])))
         }
 
         ("allianceRegistry", "KickMember") => {
             let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let pre_aid = ctx.db.with_snapshot(|snap| {
-                let ccorp = snap
-                    .characters
-                    .get(&char_id)
-                    .map(|c| c.corporation_id)
-                    .or(session.corporation_id)
-                    .unwrap_or(0);
-                snap.alliances.alliance_of_corp(ccorp).unwrap_or(0)
-            });
-            if pre_aid > 0 {
-                let _ = sync_alliance_timers(ctx, pre_aid);
-            }
-            let aid = match require_executor(ctx, session) { Ok(a) => a, Err(e) => return Some(Err(e)) };
-            let _ = sync_alliance_timers(ctx, aid);
             let target_corp = args.first().and_then(|a| a.as_i64()).unwrap_or(0);
             let now_unix = ctx.now_unix();
-            let (caller_corp, is_member, has_active_war) = ctx.db.with_snapshot(|snap| {
-                let caller_corp = snap
-                    .characters
-                    .get(&char_id)
-                    .map(|c| c.corporation_id)
-                    .or(session.corporation_id)
-                    .unwrap_or(0);
+            let out = ctx.db.try_with_mut_snapshot(|snap| -> Result<_, BridgeRpcError> {
+                let pre_actor = eve_db::CorpActor::resolve(snap, &ctx.sde, char_id, now_unix);
+                let caller_corp = pre_actor.corp_id;
+                let pre_aid = if caller_corp > 0 {
+                    eve_db::corp_actor::resolve_corp_alliance_id(
+                        snap,
+                        &ctx.sde,
+                        caller_corp,
+                        snap.characters.get(&char_id),
+                    )
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                let pre_ev = if pre_aid > 0 {
+                    sync_alliance_timers_in_snap(snap, pre_aid, now_unix).1
+                } else {
+                    None
+                };
+                let aid = require_executor_in_snap(snap, &ctx.sde, char_id, now_unix)?;
+                let post_ev = sync_alliance_timers_in_snap(snap, aid, now_unix).1;
                 let is_member = snap
                     .alliances
                     .get(&aid)
                     .is_some_and(|a| a.member_corp_ids.contains(&target_corp));
-                let in_war =
-                    crate::domain::wars::is_entity_in_ongoing_war(snap, target_corp, Some(aid), now_unix);
-                (caller_corp, is_member, in_war)
+                if !is_member {
+                    return Err(AllianceRpcError::AllianceMemberNotFound(target_corp, aid).into_rpc());
+                }
+                if crate::domain::wars::is_entity_in_ongoing_war(snap, target_corp, Some(aid), now_unix) {
+                    return Err(AllianceRpcError::CannotLeaveDuringWar.into_rpc());
+                }
+                snap.alliance_war_state
+                    .alliances
+                    .entry(aid)
+                    .or_default()
+                    .pending_leaves
+                    .insert(target_corp, now_unix);
+                let (closed, kick_ev) = sync_alliance_timers_in_snap(snap, aid, now_unix);
+                Ok((aid, caller_corp, closed, [pre_ev, post_ev, kick_ev]))
             });
-            if !is_member {
-                return Some(Err(BridgeRpcError { code: "AllianceMemberNotFound".into(), message: format!("Corporation {target_corp} is not a member of alliance {aid}"), client_error: None }));
+            match out {
+                Ok((aid, caller_corp, closed, events)) => {
+                    for ev in events.into_iter().flatten() {
+                        emit_synced_alliance_membership(ctx, ev, now_unix);
+                    }
+                    if target_corp == caller_corp {
+                        session.alliance_id = None;
+                    }
+                    Some(Ok(PyRep::keyval([
+                        ("allianceID", PyRep::Integer(aid)),
+                        ("corporationID", PyRep::Integer(target_corp)),
+                        ("removed", PyRep::Bool(true)),
+                        ("allianceClosed", PyRep::Bool(closed)),
+                    ])))
+                }
+                Err(e) => Some(Err(e)),
             }
-            if has_active_war {
-                return Some(Err(BridgeRpcError { code: "CannotLeaveAllianceDuringWar".into(), message: "Member corporations cannot leave an alliance during an active war".into(), client_error: None }));
-            }
-            with_alliance_war_state(ctx, |st| {
-                st.alliances.entry(aid).or_default().pending_leaves.insert(target_corp, now_unix);
-            });
-            let closed = sync_alliance_timers(ctx, aid);
-            if target_corp == caller_corp {
-                session.alliance_id = None;
-            }
-            Some(Ok(PyRep::keyval([
-                ("allianceID", PyRep::Integer(aid)),
-                ("corporationID", PyRep::Integer(target_corp)),
-                ("removed", PyRep::Bool(true)),
-                ("allianceClosed", PyRep::Bool(closed)),
-            ])))
         }
 
         ("allianceRegistry", "DeleteMember") => {
-            let caller_corp = match require_corp_director(ctx, session) { Ok(c) => c, Err(e) => return Some(Err(e)) };
-            let target_corp = args.first().and_then(|a| a.as_i64()).unwrap_or(caller_corp);
-            if target_corp != caller_corp {
-                return Some(Err(alliance_rpc_error("CorpRoleDenied", "A corporation can only withdraw itself from the alliance")));
-            }
-            let pre_aid = ctx
-                .db
-                .with_snapshot(|snap| snap.alliances.alliance_of_corp(caller_corp).unwrap_or(0));
-            if pre_aid <= 0 {
-                return Some(Err(alliance_rpc_error("NotInAlliance", "Your corporation is not in an alliance")));
-            }
-            let _ = sync_alliance_timers(ctx, pre_aid);
+            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let target_arg = args.first().and_then(|a| a.as_i64());
             let now_unix = ctx.now_unix();
-            let (is_member, has_active_war) = ctx.db.with_snapshot(|snap| {
-                let is_mem = snap
+            let eff = now_unix + 86_400;
+            let out = ctx.db.try_with_mut_snapshot(|snap| -> Result<_, BridgeRpcError> {
+                let caller_corp = require_corp_director_in_snap(snap, &ctx.sde, char_id, now_unix)?;
+                let target_corp = target_arg.unwrap_or(caller_corp);
+                if target_corp != caller_corp {
+                    return Err(AllianceRpcError::OnlyWithdrawOwnCorp.into_rpc());
+                }
+                let pre_aid = eve_db::corp_actor::resolve_corp_alliance_id(
+                    snap,
+                    &ctx.sde,
+                    caller_corp,
+                    snap.characters.get(&char_id),
+                )
+                .unwrap_or(0);
+                if pre_aid <= 0 {
+                    return Err(AllianceRpcError::NotInAlliance(
+                        "Your corporation is not in an alliance".into(),
+                    )
+                    .into_rpc());
+                }
+                let timer_ev = sync_alliance_timers_in_snap(snap, pre_aid, now_unix).1;
+                let is_member = snap
                     .alliances
                     .get(&pre_aid)
                     .is_some_and(|a| a.member_corp_ids.contains(&caller_corp));
-                let in_war =
-                    crate::domain::wars::is_entity_in_ongoing_war(snap, caller_corp, Some(pre_aid), now_unix);
-                (is_mem, in_war)
+                if !is_member {
+                    return Err(AllianceRpcError::NotInAlliance(
+                        "Your corporation is not a member of an alliance".into(),
+                    )
+                    .into_rpc());
+                }
+                if crate::domain::wars::is_entity_in_ongoing_war(snap, caller_corp, Some(pre_aid), now_unix) {
+                    return Err(AllianceRpcError::CannotLeaveDuringWar.into_rpc());
+                }
+                snap.alliance_war_state
+                    .alliances
+                    .entry(pre_aid)
+                    .or_default()
+                    .pending_leaves
+                    .insert(caller_corp, eff);
+                Ok((pre_aid, caller_corp, timer_ev))
             });
-            if !is_member {
-                return Some(Err(alliance_rpc_error("NotInAlliance", "Your corporation is not a member of an alliance")));
+            match out {
+                Ok((pre_aid, caller_corp, timer_ev)) => {
+                    if let Some(ev) = timer_ev {
+                        emit_synced_alliance_membership(ctx, ev, now_unix);
+                    }
+                    Some(Ok(PyRep::keyval([
+                        ("allianceID", PyRep::Integer(pre_aid)),
+                        ("corporationID", PyRep::Integer(caller_corp)),
+                        ("leaveEffectiveTime", PyRep::Integer(eff as i64)),
+                        ("delaySeconds", PyRep::Integer(86_400)),
+                        ("allianceClosed", PyRep::Bool(false)),
+                    ])))
+                }
+                Err(e) => Some(Err(e)),
             }
-            if has_active_war {
-                return Some(Err(alliance_rpc_error("CannotLeaveAllianceDuringWar", "Member corporations cannot leave an alliance during an active war")));
-            }
-            let eff = now_unix + 86_400;
-            with_alliance_war_state(ctx, |st| {
-                st.alliances.entry(pre_aid).or_default().pending_leaves.insert(caller_corp, eff);
-            });
-            Some(Ok(PyRep::keyval([
-                ("allianceID", PyRep::Integer(pre_aid)),
-                ("corporationID", PyRep::Integer(caller_corp)),
-                ("leaveEffectiveTime", PyRep::Integer(eff as i64)),
-                ("delaySeconds", PyRep::Integer(86_400)),
-                ("allianceClosed", PyRep::Bool(false)),
-            ])))
         }
 
         ("allianceRegistry", "AddAllianceContact")
         | ("allianceRegistry", "EditAllianceContact")
         | ("allianceRegistry", "EditContactsRelationshipID") => {
-            let _ = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let aid = match require_executor(ctx, session) { Ok(a) => a, Err(e) => return Some(Err(e)) };
+            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
             let rpc = crate::router::RpcArgs::positional(args);
             let contact_id = match rpc.req_positive_i64(0, "contactID") {
                 Ok(v) => v,
@@ -831,7 +1255,7 @@ pub async fn handle(
             let standing = match rpc.req_finite_f64(1, "standing") {
                 Ok(s) if (-10.0..=10.0).contains(&s) => s,
                 _ => {
-                    return Some(Err(BridgeRpcError { code: "InvalidStanding".into(), message: "Standing must be between -10 and +10".into(), client_error: None }));
+                    return Some(Err(AllianceRpcError::InvalidStanding.into_rpc()));
                 }
             };
             let label_mask = if matches!(args.get(2), Some(PyRep::Bool(_))) {
@@ -845,7 +1269,9 @@ pub async fn handle(
                     Err(e) => return Some(Err(e)),
                 }
             };
-            let prev = ctx.db.with_mut_snapshot(|snap| {
+            let now_unix = ctx.now_unix();
+            let (aid, prev) = match ctx.db.try_with_mut_snapshot(|snap| {
+                let aid = require_executor_in_snap(snap, &ctx.sde, char_id, now_unix)?;
                 let ctype = if snap.alliances.contains_key(&contact_id) {
                     "alliance"
                 } else if snap.corporations.contains_key(&contact_id)
@@ -870,8 +1296,11 @@ pub async fn handle(
                     label_ids: label_ids_from_mask(label_mask),
                 });
                 list.sort_by_key(|c| c.contact_id);
-                prev
-            });
+                Ok((aid, prev))
+            }) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             let (old_st, old_mask) = prev.map_or((PyRep::None, PyRep::None), |(s, m)| (PyRep::Real(s), PyRep::Integer(m as i64)));
             let rel_change = PyRep::Dict(vec![
                 (PyRep::String(("toID").into()), PyRep::Tuple(vec![prev.map_or(PyRep::None, |_| PyRep::Integer(contact_id)), PyRep::Integer(contact_id)])),
@@ -913,14 +1342,15 @@ pub async fn handle(
         }
 
         ("allianceRegistry", "RemoveAllianceContacts") => {
-            let _ = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let aid = match require_executor(ctx, session) { Ok(a) => a, Err(e) => return Some(Err(e)) };
+            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
             let ids: Vec<i64> = match args.first() {
                 Some(PyRep::List(v)) | Some(PyRep::Tuple(v)) => v.iter().filter_map(|x| x.as_i64()).collect(),
                 Some(other) => other.as_i64().into_iter().collect(),
                 None => Vec::new(),
             };
-            let removed_contacts = ctx.db.with_mut_snapshot(|snap| {
+            let now_unix = ctx.now_unix();
+            let (aid, removed_contacts) = match ctx.db.try_with_mut_snapshot(|snap| {
+                let aid = require_executor_in_snap(snap, &ctx.sde, char_id, now_unix)?;
                 let mut out = Vec::new();
                 if let Some(list) = snap.alliance_contacts.get_mut(&aid) {
                     for &cid in &ids {
@@ -932,8 +1362,11 @@ pub async fn handle(
                         out.push((cid, prev));
                     }
                 }
-                out
-            });
+                Ok((aid, out))
+            }) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             for (cid, prev) in removed_contacts {
                 let old_st = prev.map_or(PyRep::None, |(s, _)| PyRep::Real(s));
                 let rel_change = PyRep::Dict(vec![
@@ -953,9 +1386,10 @@ pub async fn handle(
         }
 
         ("allianceRegistry", "GetAllianceContacts") => {
-            let _ = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let aid = session.alliance_id.unwrap_or(0);
+            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let now_unix = ctx.now_unix();
             let mut items: Vec<(PyRep, Vec<PyRep>)> = ctx.db.with_snapshot(|snap| {
+                let aid = resolve_alliance_id_in_snap(snap, &ctx.sde, char_id, bound_obj_id, now_unix).unwrap_or(0);
                 snap.alliance_contacts
                     .get(&aid)
                     .map(|list| {
@@ -983,9 +1417,10 @@ pub async fn handle(
         }
 
         ("allianceRegistry", "CreateLabel") | ("allianceRegistry", "EditLabel") => {
-            let _ = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let aid = match require_executor(ctx, session) { Ok(a) => a, Err(e) => return Some(Err(e)) };
-            let (lid, name, color) = ctx.db.with_mut_snapshot(|snap| {
+            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let now_unix = ctx.now_unix();
+            let (lid, name, color) = match ctx.db.try_with_mut_snapshot(|snap| {
+                let aid = require_executor_in_snap(snap, &ctx.sde, char_id, now_unix)?;
                 let labels = snap.alliance_contact_labels.entry(aid).or_default();
                 let (lid, name, color) = if method == "EditLabel"
                     && args.first().and_then(|a| a.as_i64()).is_some()
@@ -1023,8 +1458,11 @@ pub async fn handle(
                 labels.retain(|(id, _)| *id != lid);
                 labels.push((lid, name.clone()));
                 labels.sort_by_key(|(id, _)| *id);
-                (lid, name, color)
-            });
+                Ok((lid, name, color))
+            }) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             Some(Ok(PyRep::keyval([
                 ("labelID", PyRep::Integer(lid)),
                 ("name", PyRep::String(name)),
@@ -1033,9 +1471,10 @@ pub async fn handle(
         }
 
         ("allianceRegistry", "GetLabels") => {
-            let _ = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let aid = session.alliance_id.unwrap_or(0);
+            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
+            let now_unix = ctx.now_unix();
             let mut rows: Vec<Vec<PyRep>> = ctx.db.with_snapshot(|snap| {
+                let aid = resolve_alliance_id_in_snap(snap, &ctx.sde, char_id, bound_obj_id, now_unix).unwrap_or(0);
                 snap.alliance_contact_labels
                     .get(&aid)
                     .map(|labels| {
@@ -1059,8 +1498,7 @@ pub async fn handle(
         ("allianceRegistry", "DeleteLabel")
         | ("allianceRegistry", "AssignLabels")
         | ("allianceRegistry", "RemoveLabels") => {
-            let _ = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let aid = match require_executor(ctx, session) { Ok(a) => a, Err(e) => return Some(Err(e)) };
+            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
             let (lid, contact_ids): (i64, Vec<i64>) = match (args.first(), args.get(1)) {
                 (Some(PyRep::List(items) | PyRep::Tuple(items)), _) => (
                     args.get(1).and_then(|a| a.as_i64()).unwrap_or(1),
@@ -1080,7 +1518,9 @@ pub async fn handle(
                     }
                 }
             };
-            ctx.db.with_mut_snapshot(|snap| {
+            let now_unix = ctx.now_unix();
+            if let Err(e) = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), BridgeRpcError> {
+                let aid = require_executor_in_snap(snap, &ctx.sde, char_id, now_unix)?;
                 if method == "DeleteLabel" {
                     if let Some(labels) = snap.alliance_contact_labels.get_mut(&aid) {
                         labels.retain(|(id, _)| *id != lid);
@@ -1115,7 +1555,10 @@ pub async fn handle(
                     }
                     contacts.sort_by_key(|c| c.contact_id);
                 }
-            });
+                Ok(())
+            }) {
+                return Some(Err(e));
+            }
             Some(Ok(PyRep::keyval([("labelID", PyRep::Integer(lid))])))
         }
 
@@ -1124,7 +1567,7 @@ pub async fn handle(
         }
 
         ("allianceRegistry", "GetBulletins") | ("allianceRegistry", "GetAllianceBulletins") => {
-            Some(handle_get_alliance_bulletins(ctx, session))
+            Some(handle_get_alliance_bulletins(ctx, session, bound_obj_id))
         }
 
         ("allianceRegistry", "DeleteBulletin") => {
@@ -1141,93 +1584,92 @@ pub async fn handle(
         ("invbroker", "DeliverToCorpHangar") | ("invbroker", "DeliverToCorpMember") => {
             let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
             let Some(docked_id) = session.station_id.or(session.structure_id) else {
-                return Some(Err(BridgeRpcError::user_error("NotDocked")));
+                return Some(Err(AllianceRpcError::NotDocked.into_rpc()));
             };
-            let corp_id = session.corporation_id.unwrap_or(0);
             let item_ids: Vec<i64> = match args.first() {
                 Some(PyRep::Integer(id)) if *id > 0 => vec![*id],
                 Some(PyRep::List(xs) | PyRep::Tuple(xs)) => xs.iter().filter_map(|x| x.as_i64()).filter(|&id| id > 0).collect(),
                 _ => Vec::new(),
             };
             if item_ids.is_empty() {
-                return Some(Err(BridgeRpcError { code: "ItemNotFound".into(), message: "Deliver requires at least one valid itemID".into(), client_error: None }));
+                return Some(Err(AllianceRpcError::EmptyDeliverList.into_rpc()));
             }
             let first_item_id = item_ids[0];
             let target_id_or_div = args.get(1).and_then(|a| a.as_i64()).unwrap_or(1);
+            let now_unix = ctx.now_unix();
             let res = ctx.db.try_with_mut_snapshot(|snap| {
                 for &iid in &item_ids {
                     let Some(item) = snap.items.get(&iid) else {
-                        return Err(BridgeRpcError { code: "ItemNotFound".into(), message: format!("Item {iid} not found"), client_error: None });
+                        return Err(AllianceRpcError::ItemNotFound(format!("Item {iid} not found")).into_rpc());
                     };
                     if snap.items.get(&item.location_id).is_some_and(|p| crate::services::inventory_fitting::fitting_containers_ships::is_container_group(ctx.sde.types.get(&p.type_id).map(|t| t.group_id).unwrap_or(0), p.type_id)) {
-                        return Err(BridgeRpcError { code: "ItemInsideContainer".into(), message: format!("Item {iid} is inside a container and must be moved to item hangar before delivery"), client_error: None });
+                        return Err(AllianceRpcError::ItemInsideContainer(iid).into_rpc());
                     }
                     if snap.item_custom_names.get(&iid).is_some_and(|name| name.starts_with("courier_cargo:")) {
-                        return Err(BridgeRpcError { code: "ItemCannotBeTransferred".into(), message: "Courier mission items cannot be transferred to corporation hangars or members".into(), client_error: None });
+                        return Err(AllianceRpcError::CourierItemCannotTransfer.into_rpc());
                     }
                 }
-                let Some(corp) = snap.corporations.get(&corp_id) else {
-                    return Err(BridgeRpcError { code: "CorporationNotFound".into(), message: format!("Corporation {corp_id} not found"), client_error: None });
-                };
-                if !corp.members.contains(&char_id) {
-                    return Err(BridgeRpcError { code: "NotInCorporation".into(), message: "Character is not a member of the corporation".into(), client_error: None });
+                let actor = eve_db::CorpActor::resolve_at(snap, &ctx.sde, char_id, Some(docked_id), now_unix);
+                let corp_id = actor.corp_id;
+                if !actor.corp_exists {
+                    return Err(AllianceRpcError::CorporationNotFound(corp_id).into_rpc());
                 }
-                if method == "DeliverToCorpMember" && target_id_or_div != char_id && !corp.members.contains(&target_id_or_div) {
-                    return Err(BridgeRpcError { code: "TargetNotInCorporation".into(), message: format!("Recipient {target_id_or_div} is not in corporation {corp_id}"), client_error: None });
+                if !actor.is_member {
+                    return Err(AllianceRpcError::NotInCorporation.into_rpc());
                 }
-                let (is_ceo, caller_roles) = snap.effective_corp_roles_at_db(
-                    corp_id,
-                    char_id,
-                    Some(docked_id),
-                    ctx.now_unix(),
+                let corp = snap.corporations.get(&corp_id).ok_or_else(|| {
+                    AllianceRpcError::CorporationNotFound(corp_id).into_rpc()
+                })?;
+                if method == "DeliverToCorpMember"
+                    && target_id_or_div != char_id
+                    && !corp.is_member_or_ceo(target_id_or_div)
+                {
+                    return Err(AllianceRpcError::TargetNotInCorporation(target_id_or_div, corp_id).into_rpc());
+                }
+                let has_trader = actor.has_any_role(
+                    eve_db::corp_roles::ROLE_DIRECTOR
+                        | eve_db::corp_roles::ROLE_ACCOUNTANT
+                        | eve_db::corp_roles::ROLE_JUNIOR_ACCOUNTANT
+                        | eve_db::corp_roles::ROLE_TRADER,
                 );
-                let has_trader = is_ceo
-                    || corp_roles::has_role(caller_roles, corp_roles::ROLE_DIRECTOR)
-                    || corp_roles::has_role(caller_roles, corp_roles::ROLE_ACCOUNTANT)
-                    || corp_roles::has_role(caller_roles, corp_roles::ROLE_JUNIOR_ACCOUNTANT)
-                    || corp_roles::has_role(caller_roles, corp_roles::ROLE_TRADER);
                 let active_ship_id = session.ship_id.or_else(|| snap.characters.get(&char_id).map(|c| c.active_ship_id));
-                let office_folder_id = snap
-                    .items
-                    .values()
-                    .find(|i| i.type_id == 27 && i.owner_id == corp_id && i.location_id == docked_id)
-                    .map(|i| i.item_id);
+                let office_folder_id = snap.corp_office_id_at(corp_id, docked_id);
 
                 for &iid in &item_ids {
                     let Some(item) = snap.items.get(&iid) else {
-                        return Err(BridgeRpcError { code: "ItemNotFound".into(), message: format!("Item {iid} not found"), client_error: None });
+                        return Err(AllianceRpcError::ItemNotFound(format!("Item {iid} not found")).into_rpc());
                     };
                     if snap.item_custom_names.get(&iid).is_some_and(|name| name.starts_with("courier_cargo:")) {
-                        return Err(BridgeRpcError { code: "ItemCannotBeTransferred".into(), message: "Courier mission items cannot be transferred to corporation hangars or members".into(), client_error: None });
+                        return Err(AllianceRpcError::CourierItemCannotTransfer.into_rpc());
                     }
                     if Some(iid) == session.ship_id || Some(iid) == active_ship_id || snap.is_character_boarded_or_saved_ship(char_id, session.ship_id, iid) {
-                        return Err(BridgeRpcError { code: "CannotDeliverActiveShip".into(), message: "Cannot deliver the currently active ship".into(), client_error: None });
+                        return Err(AllianceRpcError::CannotDeliverActiveShip.into_rpc());
                     }
                     let flag_u16 = item.flag as u16;
                     if matches!(flag_u16, 11..=34 | 92..=94 | 125..=132 | 164..=171)
                         || item.flag == InventoryFlag::Locked
                         || snap.is_item_locked_in_contract_or_job(iid)
                     {
-                        return Err(BridgeRpcError { code: "ItemCannotBeTransferred".into(), message: "Fitted or locked items cannot be delivered".into(), client_error: None });
+                        return Err(AllianceRpcError::ItemLockedOrFitted.into_rpc());
                     }
                     if item.owner_id != char_id && item.owner_id != corp_id {
-                        return Err(BridgeRpcError { code: "ItemNotOwned".into(), message: "Cannot deliver an item not owned by caller or corporation".into(), client_error: None });
+                        return Err(AllianceRpcError::ItemNotOwned.into_rpc());
                     }
                     if item.location_id != docked_id && Some(item.location_id) != office_folder_id {
-                        return Err(BridgeRpcError { code: "ItemNotAtLocation".into(), message: format!("Item {iid} is not located at docked facility {docked_id}"), client_error: None });
+                        return Err(AllianceRpcError::ItemNotAtLocation(iid, docked_id).into_rpc());
                     }
                     if item.owner_id == corp_id {
                         if !has_trader {
-                            return Err(BridgeRpcError { code: "CorpRoleDenied".into(), message: "Delivering corporation-owned items requires Trader, Accountant, or Director role".into(), client_error: None });
+                            return Err(AllianceRpcError::DeliveryRequiresTraderRole.into_rpc());
                         }
                         if let Some(div_idx) = eve_db::corp_division_from_flag(item.flag) {
-                            let req_take_role = corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx];
-                            if !is_ceo
-                                && !corp_roles::has_role(caller_roles, corp_roles::ROLE_DIRECTOR)
-                                && !corp_roles::has_role(caller_roles, corp_roles::ROLE_ACCOUNTANT)
-                                && !corp_roles::has_role(caller_roles, req_take_role)
-                            {
-                                return Err(BridgeRpcError { code: "CorpRoleDenied".into(), message: "Delivering items from a corporation hangar division requires division take access, Accountant, or Director role".into(), client_error: None });
+                            let req_take_role = eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx];
+                            if !actor.has_any_role(
+                                eve_db::corp_roles::ROLE_DIRECTOR
+                                    | eve_db::corp_roles::ROLE_ACCOUNTANT
+                                    | req_take_role,
+                            ) {
+                                return Err(AllianceRpcError::DeliveryRequiresDivisionTakeRole.into_rpc());
                             }
                         }
                     }
@@ -1285,23 +1727,26 @@ pub async fn handle(
         }
 
         ("allianceRegistry", "UpdateLogo") => {
-            let aid = match require_executor(ctx, session) {
-                Ok(a) => a,
-                Err(e) => return Some(Err(e)),
-            };
+            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
             let s1 = args.first().and_then(|a| a.as_i64()).unwrap_or(10);
             let s2 = args.get(1).and_then(|a| a.as_i64()).unwrap_or(20);
             let s3 = args.get(2).and_then(|a| a.as_i64()).unwrap_or(30);
             let c1 = args.get(3).and_then(|a| a.as_i64()).unwrap_or(5);
             let c2 = args.get(4).and_then(|a| a.as_i64()).unwrap_or(0);
             let c3 = args.get(5).and_then(|a| a.as_i64()).unwrap_or(0);
-            let (old_logo, old_extra) = ctx.db.with_mut_snapshot(|snap| {
+            let now_unix = ctx.now_unix();
+            let (aid, old_logo, old_extra) = match ctx.db.try_with_mut_snapshot(|snap| {
+                let aid = require_executor_in_snap(snap, &ctx.sde, char_id, now_unix)?;
                 let st = snap.corp_governance.entry(aid).or_default();
-                (
+                Ok((
+                    aid,
                     std::mem::replace(&mut st.logo, (s1, s2, s3, c1)),
                     std::mem::replace(&mut st.logo_extra_colors, (c2, c3)),
-                )
-            });
+                ))
+            }) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             ctx.emit_typed(
                 NotificationTarget::Alliance(aid),
                 OnAllianceLogoReady {
@@ -1383,8 +1828,7 @@ fn handle_update_alliance_application(
     args: &[PyRep],
     kwargs: &HashMap<String, PyRep>,
 ) -> Result<PyRep, BridgeRpcError> {
-    let _ = ServerContext::require_character(session)?;
-    let aid = require_executor(ctx, session)?;
+    let (_, char_id) = ServerContext::require_character(session)?;
     let applicant_corp_id = args.first().and_then(|a| a.as_i64()).unwrap_or(0);
     let is_rejected = args.get(2).is_some_and(|a| {
         a.as_i64() == Some(3)
@@ -1399,8 +1843,9 @@ fn handle_update_alliance_application(
     });
     let now_unix = ctx.now_unix();
     let eff_unix = now_unix + 86_400;
-    let found = with_alliance_war_state(ctx, |st| {
-        let meta = st.alliances.entry(aid).or_default();
+    let (aid, timer_ev) = ctx.db.try_with_mut_snapshot(|snap| {
+        let aid = require_executor_in_snap(snap, &ctx.sde, char_id, now_unix)?;
+        let meta = snap.alliance_war_state.alliances.entry(aid).or_default();
         if let Some(app) = meta
             .applications
             .iter_mut()
@@ -1413,19 +1858,15 @@ fn handle_update_alliance_application(
                 app.3 = "Accepted".into();
                 app.4 = Some(eff_unix);
             }
-            true
         } else {
-            false
+            return Err(AllianceRpcError::ApplicationNotFound(applicant_corp_id).into_rpc());
         }
-    });
-    if !found {
-        return Err(BridgeRpcError {
-            code: "ApplicationNotFound".into(),
-            message: format!("No pending application from corporation {applicant_corp_id}"),
-            client_error: None,
-        });
+        let (_, timer_ev) = sync_alliance_timers_in_snap(snap, aid, now_unix);
+        Ok((aid, timer_ev))
+    })?;
+    if let Some(ev) = timer_ev {
+        emit_synced_alliance_membership(ctx, ev, now_unix);
     }
-    let _ = sync_alliance_timers(ctx, aid);
     let new_status = if is_rejected { "Rejected" } else { "Accepted" };
     let mut change_entries = vec![(
         PyRep::String("state".into()),
@@ -1482,103 +1923,79 @@ fn handle_get_alliance_applications(
     session: &SessionState,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let caller_corp = require_corp_director(ctx, session)?;
+    let (_, char_id) = ServerContext::require_character(session)?;
     let target_aid = args.first().and_then(|a| a.as_i64()).filter(|&id| id > 0);
-    let (caller_alliance, mut executor_aids, snap_target_exec, snap_target_exists) =
-        ctx.db.with_snapshot(|snap| {
-            let caller_alliance = snap.alliances.alliance_of_corp(caller_corp);
-            let executor_aids: std::collections::HashSet<i64> = snap
-                .alliances
-                .values()
-                .filter(|a| a.executor_corp_id == caller_corp)
-                .map(|a| a.alliance_id)
-                .collect();
-            let target_rec = target_aid.and_then(|aid| snap.alliances.get(&aid));
-            let target_exec = target_rec.is_some_and(|a| a.executor_corp_id == caller_corp);
-            (caller_alliance, executor_aids, target_exec, target_rec.is_some())
-        });
-
-    let sync_ids: Vec<i64> = read_alliance_war_state(ctx, |st| -> Result<Vec<i64>, BridgeRpcError> {
+    let now_unix = ctx.now_unix();
+    let rows: Vec<Vec<PyRep>> = ctx.db.with_snapshot(|snap| -> Result<Vec<Vec<PyRep>>, BridgeRpcError> {
+        let caller_corp = require_corp_director_in_snap(snap, &ctx.sde, char_id, now_unix)?;
+        let caller_alliance = eve_db::corp_actor::resolve_corp_alliance_id(
+            snap,
+            &ctx.sde,
+            caller_corp,
+            snap.characters.get(&char_id),
+        );
+        let mut out = Vec::new();
         match target_aid {
             Some(aid) => {
-                let war_entry = st.alliances.get(&aid);
-                if !snap_target_exists && war_entry.is_none() {
-                    return Err(crate::services::account_services::err(
-                        "AllianceNotFound",
-                        format!("Alliance {aid} not found"),
-                    ));
-                }
+                let Some(alliance_rec) = snap.alliances.get(&aid) else {
+                    return Err(AllianceRpcError::AllianceNotFound(aid).into_rpc());
+                };
+                let is_exec = alliance_rec.executor_corp_id == caller_corp;
                 let is_member = caller_alliance == Some(aid);
+                let war_entry = snap.alliance_war_state.alliances.get(&aid);
                 let has_own_corp_app = war_entry
                     .is_some_and(|m| m.applications.iter().any(|(cid, ..)| *cid == caller_corp));
-                if !snap_target_exec && !is_member && !has_own_corp_app {
-                    return Err(crate::services::account_services::err(
-                        "CrpAccessDenied",
-                        format!("Not authorized to view applications for alliance {aid}"),
-                    ));
+                if !is_exec && !is_member && !has_own_corp_app {
+                    return Err(AllianceRpcError::AccessDeniedToApplications(aid).into_rpc());
                 }
-                Ok(if war_entry.is_some() { vec![aid] } else { Vec::new() })
+                if let Some(m) = war_entry {
+                    for (cid, msg, ts, status, eff) in &m.applications {
+                        if !is_exec && caller_corp != *cid {
+                            continue;
+                        }
+                        out.push(vec![
+                            PyRep::Integer(aid),
+                            PyRep::Integer(*cid),
+                            PyRep::String(msg.clone()),
+                            PyRep::Integer(*ts as i64),
+                            PyRep::String(status.clone()),
+                            eff.map(|e| PyRep::Integer(e as i64)).unwrap_or(PyRep::None),
+                        ]);
+                    }
+                }
             }
             None => {
-                let mut ids: Vec<i64> = st
-                    .alliances
-                    .iter()
-                    .filter(|(&aid, m)| {
-                        executor_aids.contains(&aid)
-                            || caller_alliance == Some(aid)
-                            || m.applications.iter().any(|(cid, ..)| *cid == caller_corp)
-                    })
-                    .map(|(&aid, _)| aid)
-                    .collect();
-                ids.sort_unstable();
-                Ok(ids)
+                let mut aids: Vec<i64> = snap.alliance_war_state.alliances.keys().copied().collect();
+                aids.sort_unstable();
+                for aid in aids {
+                    if !snap.alliances.contains_key(&aid) {
+                        continue;
+                    }
+                    let is_exec = snap
+                        .alliances
+                        .get(&aid)
+                        .is_some_and(|a| a.executor_corp_id == caller_corp);
+                    let Some(m) = snap.alliance_war_state.alliances.get(&aid) else {
+                        continue;
+                    };
+                    for (cid, msg, ts, status, eff) in &m.applications {
+                        if !is_exec && caller_corp != *cid {
+                            continue;
+                        }
+                        out.push(vec![
+                            PyRep::Integer(aid),
+                            PyRep::Integer(*cid),
+                            PyRep::String(msg.clone()),
+                            PyRep::Integer(*ts as i64),
+                            PyRep::String(status.clone()),
+                            eff.map(|e| PyRep::Integer(e as i64)).unwrap_or(PyRep::None),
+                        ]);
+                    }
+                }
             }
         }
+        Ok(out)
     })?;
-
-    for aid in sync_ids {
-        let _ = sync_alliance_timers(ctx, aid);
-    }
-
-    executor_aids = ctx.db.with_snapshot(|snap| {
-        snap.alliances
-            .values()
-            .filter(|a| a.executor_corp_id == caller_corp)
-            .map(|a| a.alliance_id)
-            .collect()
-    });
-
-    let rows: Vec<Vec<PyRep>> = read_alliance_war_state(ctx, |st| {
-        let mut out = Vec::new();
-        let alliance_ids: Vec<i64> = match target_aid {
-            Some(aid) => vec![aid],
-            None => {
-                let mut ids: Vec<i64> = st.alliances.keys().copied().collect();
-                ids.sort_unstable();
-                ids
-            }
-        };
-        for aid in alliance_ids {
-            let Some(m) = st.alliances.get(&aid) else {
-                continue;
-            };
-            let is_executor = executor_aids.contains(&aid);
-            for (cid, msg, ts, status, eff) in &m.applications {
-                if !is_executor && caller_corp != *cid {
-                    continue;
-                }
-                out.push(vec![
-                    PyRep::Integer(aid),
-                    PyRep::Integer(*cid),
-                    PyRep::String(msg.clone()),
-                    PyRep::Integer(*ts as i64),
-                    PyRep::String(status.clone()),
-                    eff.map(|e| PyRep::Integer(e as i64)).unwrap_or(PyRep::None),
-                ]);
-            }
-        }
-        out
-    });
     Ok(PyRep::rowset(
         vec![
             "allianceID",
@@ -1597,17 +2014,26 @@ fn handle_delete_alliance_application(
     session: &SessionState,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let corp_id = require_corp_director(ctx, session)?;
-    let aid = args
-        .first()
-        .and_then(|a| a.as_i64())
-        .or(session.alliance_id)
-        .unwrap_or(0);
-    with_alliance_war_state(ctx, |st| {
-        if let Some(m) = st.alliances.get_mut(&aid) {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let explicit_aid = args.first().and_then(|a| a.as_i64()).filter(|&id| id > 0);
+    let now_unix = ctx.now_unix();
+    ctx.db.try_with_mut_snapshot(|snap| -> Result<(), BridgeRpcError> {
+        let corp_id = require_corp_director_in_snap(snap, &ctx.sde, char_id, now_unix)?;
+        let aid = explicit_aid
+            .or_else(|| {
+                eve_db::corp_actor::resolve_corp_alliance_id(
+                    snap,
+                    &ctx.sde,
+                    corp_id,
+                    snap.characters.get(&char_id),
+                )
+            })
+            .unwrap_or(0);
+        if let Some(m) = snap.alliance_war_state.alliances.get_mut(&aid) {
             m.applications.retain(|a| a.0 != corp_id);
         }
-    });
+        Ok(())
+    })?;
     Ok(PyRep::keyval([("deleted", PyRep::Bool(true))]))
 }
 
@@ -1615,16 +2041,20 @@ fn handle_get_alliance_employment_record(
     ctx: &ServerContext,
     session: &SessionState,
     args: &[PyRep],
+    bound_obj_id: Option<i64>,
 ) -> Result<PyRep, BridgeRpcError> {
-    let _ = ServerContext::require_character(session)?;
-    let aid = args
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let explicit_aid = args
         .first()
         .and_then(|a| a.as_i64())
-        .or(session.alliance_id)
-        .unwrap_or(0);
-    let _ = sync_alliance_timers(ctx, aid);
-    let rows: Vec<Vec<PyRep>> = read_alliance_war_state(ctx, |st| {
-        st.alliances
+        .filter(|&id| id > 0)
+        .or_else(|| bound_obj_id.filter(|&id| id > 0));
+    let now_unix = ctx.now_unix();
+    let rows: Vec<Vec<PyRep>> = ctx.db.with_snapshot(|snap| {
+        let aid = resolve_alliance_id_in_snap(snap, &ctx.sde, char_id, explicit_aid, now_unix)
+            .unwrap_or(0);
+        snap.alliance_war_state
+            .alliances
             .get(&aid)
             .map(|m| {
                 m.employment_history
@@ -1654,7 +2084,6 @@ fn handle_upsert_alliance_bulletin(
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
-    let aid = require_executor(ctx, session)?;
     let off = usize::from(method == "UpdateBulletin");
     let target = if off == 1 {
         args.first().and_then(|a| a.as_i64())
@@ -1671,26 +2100,19 @@ fn handle_upsert_alliance_bulletin(
         .unwrap_or("")
         .to_string();
     if title.is_empty() {
-        return Err(BridgeRpcError {
-            code: "BulletinTitleRequired".into(),
-            message: "A bulletin needs a title".into(),
-            client_error: None,
-        });
+        return Err(AllianceRpcError::BulletinTitleRequired.into_rpc());
     }
     let now_unix = ctx.now_unix();
-    let bid = with_alliance_war_state(ctx, |st| {
-        let meta = st.alliances.entry(aid).or_default();
+    let bid = ctx.db.try_with_mut_snapshot(|snap| {
+        let aid = require_executor_in_snap(snap, &ctx.sde, char_id, now_unix)?;
+        let meta = snap.alliance_war_state.alliances.entry(aid).or_default();
         match target {
             Some(id) => match meta.bulletins.iter_mut().find(|b| b.0 == id) {
                 Some(b) => {
                     *b = (id, title.clone(), body.clone(), char_id, now_unix);
                     Ok(id)
                 }
-                None => Err(BridgeRpcError {
-                    code: "BulletinNotFound".into(),
-                    message: format!("Bulletin {id} not found"),
-                    client_error: None,
-                }),
+                None => Err(AllianceRpcError::BulletinNotFound(id).into_rpc()),
             },
             None => {
                 let id = meta.bulletins.iter().map(|b| b.0).max().unwrap_or(0) + 1;
@@ -1710,11 +2132,15 @@ fn handle_upsert_alliance_bulletin(
 fn handle_get_alliance_bulletins(
     ctx: &ServerContext,
     session: &SessionState,
+    bound_obj_id: Option<i64>,
 ) -> Result<PyRep, BridgeRpcError> {
-    let _ = ServerContext::require_character(session)?;
-    let aid = session.alliance_id.unwrap_or(0);
-    let rows: Vec<Vec<PyRep>> = read_alliance_war_state(ctx, |st| {
-        st.alliances
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let now_unix = ctx.now_unix();
+    let rows: Vec<Vec<PyRep>> = ctx.db.with_snapshot(|snap| {
+        let aid = resolve_alliance_id_in_snap(snap, &ctx.sde, char_id, bound_obj_id, now_unix)
+            .unwrap_or(0);
+        snap.alliance_war_state
+            .alliances
             .get(&aid)
             .map(|m| {
                 m.bulletins
@@ -1749,19 +2175,22 @@ fn handle_delete_alliance_bulletin(
     session: &SessionState,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let _ = ServerContext::require_character(session)?;
-    let aid = require_executor(ctx, session)?;
+    let (_, char_id) = ServerContext::require_character(session)?;
     let bid = args.first().and_then(|a| a.as_i64()).unwrap_or(0);
-    let removed = with_alliance_war_state(ctx, |st| {
-        st.alliances
+    let now_unix = ctx.now_unix();
+    let removed = ctx.db.try_with_mut_snapshot(|snap| -> Result<bool, BridgeRpcError> {
+        let aid = require_executor_in_snap(snap, &ctx.sde, char_id, now_unix)?;
+        Ok(snap
+            .alliance_war_state
+            .alliances
             .get_mut(&aid)
             .map(|m| {
                 let before = m.bulletins.len();
                 m.bulletins.retain(|b| b.0 != bid);
                 before != m.bulletins.len()
             })
-            .unwrap_or(false)
-    });
+            .unwrap_or(false))
+    })?;
     Ok(PyRep::Bool(removed))
 }
 
@@ -1771,8 +2200,7 @@ fn handle_update_alliance(
     args: &[PyRep],
     kwargs: &HashMap<String, PyRep>,
 ) -> Result<PyRep, BridgeRpcError> {
-    let _ = ServerContext::require_character(session)?;
-    let aid = require_executor(ctx, session)?;
+    let (_, char_id) = ServerContext::require_character(session)?;
     let rpc = crate::router::RpcArgs::positional(args);
     let description = rpc
         .opt_str_max(0, "description", 2_000, 8_000)?
@@ -1786,17 +2214,21 @@ fn handle_update_alliance(
         .get(3)
         .and_then(|a| a.as_bool())
         .or_else(|| kwargs.get("dictatorial").and_then(|a| a.as_bool()));
-    let (old_desc, old_url, dictatorial) = with_alliance_war_state(ctx, |st| {
-        let meta = st.alliances.entry(aid).or_default();
-        if let Some(d) = dict_opt {
-            meta.dictatorial = d;
-        }
-        (
-            std::mem::replace(&mut meta.description, description.clone()),
-            std::mem::replace(&mut meta.url, url.clone()),
-            meta.dictatorial,
-        )
-    });
+    let now_unix = ctx.now_unix();
+    let (aid, old_desc, old_url, dictatorial) =
+        ctx.db.try_with_mut_snapshot(|snap| -> Result<_, BridgeRpcError> {
+            let aid = require_executor_in_snap(snap, &ctx.sde, char_id, now_unix)?;
+            let meta = snap.alliance_war_state.alliances.entry(aid).or_default();
+            if let Some(d) = dict_opt {
+                meta.dictatorial = d;
+            }
+            Ok((
+                aid,
+                std::mem::replace(&mut meta.description, description.clone()),
+                std::mem::replace(&mut meta.url, url.clone()),
+                meta.dictatorial,
+            ))
+        })?;
     let change = PyRep::Dict(vec![
         (
             PyRep::String("description".into()),
@@ -1836,7 +2268,7 @@ fn handle_gm_force_accept_application(
     args: &[PyRep],
     bound_obj_id: Option<i64>,
 ) -> Result<PyRep, BridgeRpcError> {
-    let _ = ServerContext::require_character(session)?;
+    let (_, char_id) = ServerContext::require_character(session)?;
     if !session.has_gm_role() {
         return Err(BridgeRpcError::insufficient_role_with_code(
             "GMRoleRequired",
@@ -1846,29 +2278,20 @@ fn handle_gm_force_accept_application(
             "GMForceAcceptApplication requires GM privileges",
         ));
     }
-    let aid = resolve_alliance_id(session, bound_obj_id)?;
     let Some(applicant_corp_id) = args.first().and_then(|a| a.as_i64()).filter(|&id| id > 0) else {
-        return Err(BridgeRpcError {
-            code: "InvalidArgument".into(),
-            message: "GMForceAcceptApplication requires corporationID".into(),
-            client_error: None,
-        });
+        return Err(AllianceRpcError::InvalidArgument(
+            "GMForceAcceptApplication requires corporationID",
+        )
+        .into_rpc());
     };
     let now_unix = ctx.now_unix();
-    ctx.db.try_with_mut_snapshot(|snap| -> Result<(), BridgeRpcError> {
+    let aid = ctx.db.try_with_mut_snapshot(|snap| -> Result<i64, BridgeRpcError> {
+        let aid = resolve_alliance_id_in_snap(snap, &ctx.sde, char_id, bound_obj_id, now_unix)?;
         if !snap.alliances.contains_key(&aid) {
-            return Err(BridgeRpcError {
-                code: "AllianceNotFound".into(),
-                message: format!("Alliance {aid} not found"),
-                client_error: None,
-            });
+            return Err(AllianceRpcError::AllianceNotFound(aid).into_rpc());
         }
         if !snap.corporations.contains_key(&applicant_corp_id) {
-            return Err(BridgeRpcError {
-                code: "CorpNotFound".into(),
-                message: format!("Corporation {applicant_corp_id} not found"),
-                client_error: None,
-            });
+            return Err(AllianceRpcError::CorpNotFound(applicant_corp_id).into_rpc());
         }
         let meta = snap.alliance_war_state.alliances.entry(aid).or_default();
         let Some(app) = meta
@@ -1876,11 +2299,7 @@ fn handle_gm_force_accept_application(
             .iter_mut()
             .find(|a| a.0 == applicant_corp_id && a.3 == "Pending")
         else {
-            return Err(BridgeRpcError {
-                code: "ApplicationNotFound".into(),
-                message: format!("No pending application from corporation {applicant_corp_id}"),
-                client_error: None,
-            });
+            return Err(AllianceRpcError::ApplicationNotFound(applicant_corp_id).into_rpc());
         };
         app.3 = "Accepted".into();
         app.4 = Some(now_unix);
@@ -1892,7 +2311,7 @@ fn handle_gm_force_accept_application(
             meta.employment_history.push((applicant_corp_id, now_unix, None));
         }
         snap.set_corporation_alliance(applicant_corp_id, Some(aid));
-        Ok(())
+        Ok(aid)
     })?;
     let app_change = PyRep::Dict(vec![(
         PyRep::String("state".into()),
@@ -1938,8 +2357,7 @@ fn handle_update_alliance_bulletin_order(
     session: &SessionState,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let _ = ServerContext::require_character(session)?;
-    let aid = require_executor(ctx, session)?;
+    let (_, char_id) = ServerContext::require_character(session)?;
     let order_pairs: Vec<(i64, i64)> = match args.first() {
         Some(PyRep::List(l)) | Some(PyRep::Tuple(l)) => l
             .iter()
@@ -1960,14 +2378,15 @@ fn handle_update_alliance_bulletin_order(
             .collect(),
     };
     if order_pairs.is_empty() {
-        return Err(BridgeRpcError {
-            code: "InvalidArgument".into(),
-            message: "UpdateBulletinOrder requires a non-empty order list".into(),
-            client_error: None,
-        });
+        return Err(AllianceRpcError::InvalidArgument(
+            "UpdateBulletinOrder requires a non-empty order list",
+        )
+        .into_rpc());
     }
-    with_alliance_war_state(ctx, |st| {
-        let meta = st.alliances.entry(aid).or_default();
+    let now_unix = ctx.now_unix();
+    ctx.db.try_with_mut_snapshot(|snap| -> Result<(), BridgeRpcError> {
+        let aid = require_executor_in_snap(snap, &ctx.sde, char_id, now_unix)?;
+        let meta = snap.alliance_war_state.alliances.entry(aid).or_default();
         meta.bulletins.sort_by_key(|b| {
             order_pairs
                 .iter()
@@ -1975,7 +2394,8 @@ fn handle_update_alliance_bulletin_order(
                 .map(|&(_, ord)| ord)
                 .unwrap_or(i64::MAX)
         });
-    });
+        Ok(())
+    })?;
     Ok(PyRep::Bool(true))
 }
 

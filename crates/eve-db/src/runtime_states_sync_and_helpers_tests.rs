@@ -308,10 +308,10 @@ fn repositories_ledger_flags_and_governance_coverage() {
 
         let mut gov = CorpGovState::default();
         gov.pending_friendly_fire = Some((true, 2000));
-        gov.member_limit = Some(100);
         gov.applications_enabled = Some(true);
         gov.action_log.push(("promote".into(), 2001, 1000));
         snap.corp_governance.insert(3001, gov);
+        snap.corp_member_limits.insert(3001, 100);
 
         snap.alliance_war_state
             .alliances

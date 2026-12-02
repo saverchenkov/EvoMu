@@ -506,7 +506,7 @@ mod corp_governance_tests {
         let ceo_breakdown = corp_role_breakdown(&snap, corp_id, ceo_id, now);
         assert!(ceo_breakdown.is_ceo);
         assert_eq!(ceo_breakdown.roles, 0);
-        assert_eq!(snap.effective_corp_roles_at_db(corp_id, ceo_id, None, now), (true, u64::MAX));
+        assert_eq!(snap.effective_corp_roles_at_db(corp_id, ceo_id, None, now), (true, 0));
 
         // Outsider has no roles.
         assert_eq!(corp_role_breakdown(&snap, corp_id, outsider_id, now), CorpRoleBreakdown::default());
@@ -739,16 +739,10 @@ mod corp_governance_tests {
         // Without SDE, falls back to 10.
         assert_eq!(resolve_corp_member_limit(None, &snap, corp_id), Some(10));
 
-        // Governance member_limit overrides skill calculation.
-        let mut gov = CorpGovState::default();
-        gov.member_limit = Some(42);
-        snap.corp_governance.insert(corp_id, gov);
-        assert_eq!(resolve_corp_member_limit(Some(&ctx.sde), &snap, corp_id), Some(42));
-        assert_eq!(resolve_corp_member_limit(None, &snap, corp_id), Some(42));
-
-        // Snapshot corp_member_limits takes highest precedence.
+        // Explicit corp_member_limits overrides skill calculation.
         snap.corp_member_limits.insert(corp_id, 120);
         assert_eq!(resolve_corp_member_limit(Some(&ctx.sde), &snap, corp_id), Some(120));
+        assert_eq!(resolve_corp_member_limit(None, &snap, corp_id), Some(120));
     }
 
     #[test]

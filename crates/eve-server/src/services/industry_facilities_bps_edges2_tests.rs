@@ -315,7 +315,7 @@ fn blueprint_data_by_owner_limits_and_locations_edges() {
     let now = ctx.now_unix();
 
     ctx.db.with_mut_snapshot(|snap| {
-        let mut corp = { let mut __corp = CorporationRecord::default(); __corp.corporation_id = corp_id; __corp.name = "Test Ind Corp".into(); __corp.ceo_id = other_char_id; __corp.ensure_wallet_divisions(); __corp };
+        let mut corp = { let mut __corp = CorporationRecord::default(); __corp.corporation_id = corp_id; __corp.name = "Test Ind Corp".into(); __corp.ceo_id = other_char_id; __corp.members.insert(char_id); __corp.ensure_wallet_divisions(); __corp };
         corp.member_roles
             .insert(char_id, corp_roles::ROLE_FACTORY_MANAGER | corp_roles::ROLE_DIRECTOR);
         snap.corporations.insert(corp_id, corp);
@@ -718,6 +718,7 @@ fn facility_taxes_permissions_formats_and_activity_modifiers_edges() {
         let mut ch = snap.characters.get(&other_char_id).unwrap().clone();
         ch.corporation_id = corp_id;
         snap.characters.insert(other_char_id, ch);
+        snap.corporations.get_mut(&corp_id).unwrap().members.insert(other_char_id);
     });
     let mut no_role_sess = char_session(other_char_id, corp_id, Some(struct_id));
     assert_eq!(

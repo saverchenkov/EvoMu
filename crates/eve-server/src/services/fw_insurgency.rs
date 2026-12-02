@@ -550,11 +550,13 @@ pub async fn handle_hub_and_scan(
             tick_sov_prospecting_deposit_respawn(ctx, sys_id).await;
             let arg_hub_id = args.first().and_then(|a| a.as_i64());
             let (hub_id, lvl, sov_anoms, installed) = ctx.db.with_snapshot(|snap| {
-                let (caller_corp_id, caller_alliance_id) = snap
-                    .characters
-                    .get(&char_id)
-                    .map(|c| (c.corporation_id, c.alliance_id.or(session.alliance_id)))
-                    .unwrap_or((session.corporation_id.unwrap_or(0), session.alliance_id));
+                let (caller_corp_opt, caller_alliance_id) =
+                    eve_db::corp_actor::resolve_char_corp_and_alliance(
+                        snap,
+                        Some(&ctx.sde),
+                        char_id,
+                    );
+                let caller_corp_id = caller_corp_opt.unwrap_or(0);
                 let resolved_hub = arg_hub_id.or_else(|| {
                     snap.structures
                         .values()

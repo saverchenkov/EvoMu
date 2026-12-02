@@ -1170,7 +1170,7 @@ pub(crate) fn handle_industry_facilities_bps_fault(
             let (bp_type_id, bp_item_opt) = match ctx.db.with_snapshot(|snap| -> Result<(TypeId, Option<eve_db::InventoryItemRecord>), RpcFault> {
                 if let Some(it) = snap.items.get(&raw_id) {
                     if ctx.sde.blueprints.contains_key(&it.type_id) {
-                        let caller_corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
+                        let caller_corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
                         let mut root_loc = it.location_id;
                         for _ in 0..8 {
                             if let Some(parent) = snap.items.get(&root_loc) {
@@ -1527,12 +1527,12 @@ pub(crate) fn handle_industry_facilities_bps_fault(
                         .into_client_rep(),
                     );
                 }
-                let corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
+                let corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
                 if !eve_db::is_npc_corporation(&ctx.sde, corp_id)
                     && (owner_filter.is_none() || owner_filter == Some(corp_id))
                 {
                     if let Some(corp) = snap.corporations.get(&corp_id) {
-                        if corp.ceo_id == char_id || corp.members.is_empty() || corp.members.contains(&char_id) {
+                        if !eve_db::corp_actor::is_excluded_corp_member(corp, char_id) {
                             let (is_ceo, roles) = snap.effective_corp_roles_at_db(
                                 corp_id,
                                 char_id,
@@ -1798,7 +1798,6 @@ pub(crate) fn handle_industry_facilities_bps_fault(
                         .characters
                         .get(&char_id)
                         .map(|c| c.corporation_id)
-                        .or(session.corporation_id)
                         .unwrap_or(0);
                     if owner_corp_id != char_corp {
                         return Err(RpcFault::client(ClientError::user(
@@ -1811,10 +1810,7 @@ pub(crate) fn handle_industry_facilities_bps_fault(
                             format!("Corporation {owner_corp_id} is not registered"),
                         ));
                     };
-                    if corp.ceo_id != char_id
-                        && !corp.members.is_empty()
-                        && !corp.members.contains(&char_id)
-                    {
+                    if eve_db::corp_actor::is_excluded_corp_member(corp, char_id) {
                         return Err(RpcFault::client(ClientError::user(
                             UserErrorKey::IndustryFacilityAccessDenied,
                         )));
@@ -1985,31 +1981,17 @@ fn caller_has_corp_blueprint_access(
         | eve_db::corp_roles::ROLE_FACTORY_MANAGER
         | eve_db::corp_roles::ROLE_RENT_FACTORY_FACILITY
         | eve_db::corp_roles::ROLE_RENT_RESEARCH_FACILITY;
-    if session.has_gm_role() {
-        return true;
-    }
-    let caller_corp_id = snap
-        .characters
-        .get(&char_id)
-        .map(|c| c.corporation_id)
-        .or(session.corporation_id)
-        .unwrap_or(0);
-    if corp_id != caller_corp_id || eve_db::is_npc_corporation(&ctx.sde, corp_id) {
-        return false;
-    }
-    let Some(corp) = snap.corporations.get(&corp_id) else {
-        return false;
-    };
-    if corp.ceo_id != char_id && !corp.members.is_empty() && !corp.members.contains(&char_id) {
-        return false;
-    }
-    let (is_ceo, eff_roles) = snap.effective_corp_roles_at_db(
-        corp_id,
-        char_id,
-        facility_filter,
-        ctx.now_unix(),
-    );
-    is_ceo || (eff_roles & CORP_BP_ROLES) != 0
+    session.has_gm_role()
+        || crate::services::industry_pi::has_corp_monitor_access_in_snap(
+            ctx,
+            snap,
+            None,
+            char_id,
+            corp_id,
+            facility_filter,
+            CORP_BP_ROLES,
+            ctx.now_unix(),
+        )
 }
 
 #[cfg(test)] #[path = "industry_facilities_bps_unit_tests.rs"] mod industry_facilities_bps_unit_tests;

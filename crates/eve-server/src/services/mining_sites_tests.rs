@@ -515,6 +515,18 @@ async fn mining_sites_handle_passthrough_locks_existing_sov_guard_and_hub_select
     let locked_item_id = 1_080_000_030i64;
 
     db.with_mut_snapshot(|snap| {
+        let mut ch = eve_db::CharacterRecord::default();
+        ch.character_id = char_id;
+        ch.user_id = 1;
+        ch.corporation_id = corp_id;
+        ch.solar_system_id = nullsec_sys;
+        ch.active_ship_id = ship_id;
+        snap.characters.insert(char_id, ch);
+        let mut corp = eve_db::CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.ceo_id = char_id;
+        corp.members.insert(char_id);
+        snap.corporations.insert(corp_id, corp);
         snap.structures.insert(
             hub_foreign_low,
             UpwellStructureRecord {

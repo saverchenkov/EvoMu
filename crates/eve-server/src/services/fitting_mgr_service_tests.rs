@@ -453,7 +453,11 @@ async fn delete_fitting_rbac_ownership_and_malformed_list_errors() {
         .await
         .unwrap()
         .expect_err("non-list DeleteManyFittings must error");
-        assert!(err.code == "UserError" || err.code == "CorpRoleDenied");
+        assert!(matches!(
+            err.code.as_str(),
+            "FittingOwnerMismatch" | "InvalidFittingList" | "CorpRoleDenied"
+        ));
+        assert!(err.client_error.is_some());
     }
 
     // Negative 3: atomic DeleteManyFittings rejects mixed own+foreign list without partial delete
@@ -525,7 +529,8 @@ async fn delete_fitting_rbac_ownership_and_malformed_list_errors() {
     .await
     .unwrap()
     .expect_err("unaligned caller cannot delete alliance fittings");
-    assert_eq!(e_unaligned.code, "UserError");
+    assert_eq!(e_unaligned.code, "FittingOwnerMismatch");
+    assert!(e_unaligned.client_error.is_some());
 
     // Negative 6: 1-arg corpFittingMgr.DeleteFitting([corp_id]) must error instead of Ok(false)
     let e_corp_id_only = handle_fitting_mgr(
@@ -540,7 +545,8 @@ async fn delete_fitting_rbac_ownership_and_malformed_list_errors() {
     .await
     .unwrap()
     .expect_err("1-arg foreign corp ID must fail");
-    assert_eq!(e_corp_id_only.code, "UserError");
+    assert_eq!(e_corp_id_only.code, "FittingOwnerMismatch");
+    assert!(e_corp_id_only.client_error.is_some());
 
     let e_self_corp_id_only = handle_fitting_mgr(
         &ctx,
@@ -554,7 +560,8 @@ async fn delete_fitting_rbac_ownership_and_malformed_list_errors() {
     .await
     .unwrap()
     .expect_err("1-arg own corp ID without fittingID must fail");
-    assert_eq!(e_self_corp_id_only.code, "UserError");
+    assert_eq!(e_self_corp_id_only.code, "InvalidFittingID");
+    assert!(e_self_corp_id_only.client_error.is_some());
 
     // Positive: ROLE_FITTING_MANAGER (1 << 59) deletes corp & alliance fits; missing id still returns false
     assert_eq!(
@@ -843,8 +850,8 @@ async fn corp_and_alliance_fittings_enforce_npc_rejection_uninserted_rbac_member
         .await
         .unwrap()
         .unwrap_err();
-        assert_eq!(mismatch_err.code, "UserError");
-        assert_eq!(mismatch_err.message, "FittingOwnerMismatch");
+        assert_eq!(mismatch_err.code, "FittingOwnerMismatch");
+        assert!(mismatch_err.client_error.is_some());
     }
 
     for (svc, method, args) in [
@@ -1118,8 +1125,8 @@ async fn corp_and_alliance_fittings_enforce_npc_rejection_uninserted_rbac_member
     .await
     .unwrap()
     .unwrap_err();
-    assert_eq!(unreg_ally_err.code, "UserError");
-    assert_eq!(unreg_ally_err.message, "NotInAlliance");
+    assert_eq!(unreg_ally_err.code, "NotInAlliance");
+    assert!(unreg_ally_err.client_error.is_some());
     let unreg_ally_get_err = handle_fitting_mgr(
         &ctx,
         &mut unreg_ally_sess,
@@ -1132,8 +1139,8 @@ async fn corp_and_alliance_fittings_enforce_npc_rejection_uninserted_rbac_member
     .await
     .unwrap()
     .unwrap_err();
-    assert_eq!(unreg_ally_get_err.code, "UserError");
-    assert_eq!(unreg_ally_get_err.message, "NotInAlliance");
+    assert_eq!(unreg_ally_get_err.code, "NotInAlliance");
+    assert!(unreg_ally_get_err.client_error.is_some());
 
     // 3. Character omitted from non-empty corp.members is denied on corp & alliance FittingMgr even with ROLE_FITTING_MANAGER.
     let mut omitted_sess = SessionState::new(91_804);
@@ -1190,8 +1197,8 @@ async fn corp_and_alliance_fittings_enforce_npc_rejection_uninserted_rbac_member
     .await
     .unwrap()
     .unwrap_err();
-    assert_eq!(stale_corp_err.code, "UserError");
-    assert_eq!(stale_corp_err.message, "FittingOwnerMismatch");
+    assert_eq!(stale_corp_err.code, "FittingOwnerMismatch");
+    assert!(stale_corp_err.client_error.is_some());
     let stale_ally_err = handle_fitting_mgr(
         &ctx,
         &mut stale_sess,
@@ -1204,8 +1211,8 @@ async fn corp_and_alliance_fittings_enforce_npc_rejection_uninserted_rbac_member
     .await
     .unwrap()
     .unwrap_err();
-    assert_eq!(stale_ally_err.code, "UserError");
-    assert_eq!(stale_ally_err.message, "FittingOwnerMismatch");
+    assert_eq!(stale_ally_err.code, "FittingOwnerMismatch");
+    assert!(stale_ally_err.client_error.is_some());
     let mut stale_npc_sess = stale_sess.clone();
     stale_npc_sess.corporation_id = Some(npc_corp_id);
     let stale_npc_err = handle_fitting_mgr(
@@ -1220,8 +1227,8 @@ async fn corp_and_alliance_fittings_enforce_npc_rejection_uninserted_rbac_member
     .await
     .unwrap()
     .unwrap_err();
-    assert_eq!(stale_npc_err.code, "UserError");
-    assert_eq!(stale_npc_err.message, "FittingOwnerMismatch");
+    assert_eq!(stale_npc_err.code, "FittingOwnerMismatch");
+    assert!(stale_npc_err.client_error.is_some());
     assert!(
         handle_fitting_mgr(
             &ctx,
@@ -1291,8 +1298,8 @@ async fn corp_and_alliance_fittings_enforce_npc_rejection_uninserted_rbac_member
     .await
     .unwrap()
     .unwrap_err();
-    assert_eq!(no_ally_err.code, "UserError");
-    assert_eq!(no_ally_err.message, "FittingOwnerMismatch");
+    assert_eq!(no_ally_err.code, "FittingOwnerMismatch");
+    assert!(no_ally_err.client_error.is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1431,8 +1438,8 @@ async fn ordinary_npc_corp_player_fitting_window_startup_sequence_succeeds_witho
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(err.code, "UserError");
-            assert_eq!(err.message, "FittingOwnerMismatch");
+            assert_eq!(err.code, "FittingOwnerMismatch");
+            assert!(err.client_error.is_some());
         }
         let save_err = ctx
             .dispatch_rpc(

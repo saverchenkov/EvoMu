@@ -190,6 +190,9 @@ async fn cmd_unanchor_validates_auth_range_single_use_and_mutates_drone_and_depl
     assert_eq!(handle(&ctx, &mut sess, None, "entity", "CmdUnanchor", &[PyRep::Integer(enemy_id)], &HashMap::new()).await.unwrap().unwrap_err().code, "AccessDenied");
 
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_id;
+        }
         snap.items.insert(single_use_id, make_item(single_use_id, 990_003, char_id, sys_id as i64, InventoryFlag::None, 1));
         snap.items.insert(dep_id, make_item(dep_id, 990_002, corp_id, sys_id as i64, InventoryFlag::None, 1));
         crate::services::mobile_deployables::write_deployable_state_snap(snap, |st| {

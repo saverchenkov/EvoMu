@@ -127,7 +127,14 @@ async fn fleet_init_and_alliance_creation_application_error_branches() {
     );
 
     // 2. CreateAlliance preconditions: CorpRoleDenied, CorporationNotFound, non-CEO, InsufficientFunds, duplicate name/shortName
+    let exec_char = exec.character_id.unwrap();
     let saved_corp = exec.corporation_id;
+    let saved_db_corp = ctx.db.with_mut_snapshot(|s| {
+        let ch = s.characters.get_mut(&exec_char).unwrap();
+        let prev = ch.corporation_id;
+        ch.corporation_id = 1_000_009;
+        prev
+    });
     exec.corporation_id = Some(1_000_009);
     assert_eq!(
         call_social(
@@ -142,6 +149,9 @@ async fn fleet_init_and_alliance_creation_application_error_branches() {
         .code,
         "CorpRoleDenied"
     );
+    ctx.db.with_mut_snapshot(|s| {
+        s.characters.get_mut(&exec_char).unwrap().corporation_id = 99_999_999;
+    });
     exec.corporation_id = Some(99_999_999);
     assert_eq!(
         call_social(
@@ -156,6 +166,9 @@ async fn fleet_init_and_alliance_creation_application_error_branches() {
         .code,
         "CorporationNotFound"
     );
+    ctx.db.with_mut_snapshot(|s| {
+        s.characters.get_mut(&exec_char).unwrap().corporation_id = saved_db_corp;
+    });
     exec.corporation_id = saved_corp;
 
     let mut line_sess = exec.clone();

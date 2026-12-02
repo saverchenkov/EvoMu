@@ -805,9 +805,9 @@ fn esi_caller_in_corp_individual_signals_dispatch_and_cspa_standing_threshold() 
         let tpl = snap.characters[&caller_cid].clone();
         for (cid, c_corp) in [
             (cid_by_char_corp, target_corp_id),
-            (cid_by_ceo, 1_000_009),
-            (cid_by_member, 1_000_009),
-            (cid_by_roles, 1_000_009),
+            (cid_by_ceo, target_corp_id),
+            (cid_by_member, target_corp_id),
+            (cid_by_roles, other_corp_id),
             (cid_outsider, other_corp_id),
             (target_mid_standing, other_corp_id),
             (target_neg10_standing, other_corp_id),
@@ -858,13 +858,13 @@ fn esi_caller_in_corp_individual_signals_dispatch_and_cspa_standing_threshold() 
         snap.bookmark_folders.insert(601, folder);
     });
 
-    // 1. Direct unit checks & route checks for each `esi_caller_in_corp` boolean term independently
+    // 1. Strict DB corp membership: CEO and active members pass, excluded/stale-role callers fail.
     ctx.db.with_snapshot(|snap| {
-        assert!(esi_caller_in_corp(snap, target_corp_id, cid_by_char_corp));
-        assert!(esi_caller_in_corp(snap, target_corp_id, cid_by_ceo));
-        assert!(esi_caller_in_corp(snap, target_corp_id, cid_by_member));
-        assert!(esi_caller_in_corp(snap, target_corp_id, cid_by_roles));
-        assert!(!esi_caller_in_corp(snap, target_corp_id, cid_outsider));
+        assert!(!esi_caller_in_corp(snap, &ctx.sde, target_corp_id, cid_by_char_corp));
+        assert!(esi_caller_in_corp(snap, &ctx.sde, target_corp_id, cid_by_ceo));
+        assert!(esi_caller_in_corp(snap, &ctx.sde, target_corp_id, cid_by_member));
+        assert!(!esi_caller_in_corp(snap, &ctx.sde, target_corp_id, cid_by_roles));
+        assert!(!esi_caller_in_corp(snap, &ctx.sde, target_corp_id, cid_outsider));
     });
 
     let empty = HashMap::new();
@@ -883,7 +883,7 @@ fn esi_caller_in_corp_individual_signals_dispatch_and_cspa_standing_threshold() 
         jti: "jti".into(),
     };
 
-    for allowed_cid in [cid_by_char_corp, cid_by_ceo, cid_by_member, cid_by_roles] {
+    for allowed_cid in [cid_by_ceo, cid_by_member] {
         let res = dispatch_char_social_route_with_claims(
             &ctx,
             "GET",
@@ -897,17 +897,19 @@ fn esi_caller_in_corp_individual_signals_dispatch_and_cspa_standing_threshold() 
         assert_eq!(res.status_code, 200, "member cid {allowed_cid} should get 200");
         assert_eq!(body(&res).as_array().unwrap().len(), 1);
     }
-    let denied = dispatch_char_social_route_with_claims(
-        &ctx,
-        "GET",
-        "/corporations/{corporation_id}/bookmarks/folders",
-        &p_corp,
-        &empty,
-        Some(&mk_claims(cid_outsider)),
-        b"",
-    )
-    .unwrap();
-    assert_eq!(denied.status_code, 403);
+    for denied_cid in [cid_by_char_corp, cid_by_roles, cid_outsider] {
+        let denied = dispatch_char_social_route_with_claims(
+            &ctx,
+            "GET",
+            "/corporations/{corporation_id}/bookmarks/folders",
+            &p_corp,
+            &empty,
+            Some(&mk_claims(denied_cid)),
+            b"",
+        )
+        .unwrap();
+        assert_eq!(denied.status_code, 403, "non-member cid {denied_cid} must get 403");
+    }
 
     // 2. Unmatched route returns None (kills `-> Some(Default::default())`)
     assert!(dispatch_char_social_route_with_claims(

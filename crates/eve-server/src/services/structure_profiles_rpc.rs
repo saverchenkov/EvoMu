@@ -69,7 +69,6 @@ pub(crate) fn handle_get_profiles(ctx: &ServerContext, session: &SessionState) -
             .characters
             .get(&char_id)
             .map(|c| c.corporation_id)
-            .or(session.corporation_id)
             .unwrap_or(0);
         let ext = load_ext_state(snap);
         let mut profiles: Vec<&StructureAccessProfile> = ext
@@ -114,7 +113,6 @@ pub(crate) fn handle_create_profile(
             .characters
             .get(&char_id)
             .map(|c| c.corporation_id)
-            .or(session.corporation_id)
             .unwrap_or(0);
         require_corp_profile_manager(snap, session, char_id, corp_id)?;
         let mut ext = load_ext_state(snap);
@@ -273,7 +271,6 @@ pub(crate) fn handle_get_profile_settings(
             .characters
             .get(&char_id)
             .map(|c| c.corporation_id)
-            .or(session.corporation_id)
             .unwrap_or(0);
         if prof.owner_corp_id != 0 && caller_corp != prof.owner_corp_id && !session.has_gm_role() {
             return Err(err(

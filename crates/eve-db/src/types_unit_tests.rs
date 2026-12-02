@@ -291,7 +291,7 @@ fn account_restriction_neural_attributes_and_record_defaults() {
 fn corp_roles_and_corporation_wallet_divisions() {
     use corp_roles::*;
 
-    assert!(has_role(u64::MAX, ROLE_ACCOUNTANT));
+    assert!(has_role(ROLE_DIRECTOR, ROLE_ACCOUNTANT));
     assert!(has_role(ROLE_DIRECTOR, ROLE_STATION_MANAGER));
     assert!(has_role(
         ROLE_ACCOUNTANT | ROLE_AUDITOR,

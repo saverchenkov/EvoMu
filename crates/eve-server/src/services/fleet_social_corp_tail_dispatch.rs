@@ -6,18 +6,23 @@ use crate::router::{cache_notifications::NotificationTarget, ServerContext};
 use eve_db::corp_roles;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_sde::classification::{is_solar_system_id, is_station_id, is_void_system};
+use eve_sde::classification::{is_solar_system_id, is_void_system};
 
 fn is_non_void_corp_asset_system(sde: &eve_sde::SdeRegistry, location_id: i64) -> bool {
     is_solar_system_id(sde, location_id)
         && !u32::try_from(location_id).is_ok_and(|sid| is_void_system(sde, sid))
 }
 
-fn corp_tail_err(code: &'static str, message: impl Into<String>) -> BridgeRpcError {
-    BridgeRpcError {
-        code: code.to_owned(),
-        message: message.into(),
-        client_error: None,
+fn resolve_actor_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
+    explicit_corp_id: Option<i64>,
+    char_id: i64,
+    now_unix: u64,
+) -> eve_db::CorpActor {
+    match explicit_corp_id {
+        Some(cid) => eve_db::CorpActor::resolve_for_corp(snap, sde, cid, char_id, None, now_unix),
+        None => eve_db::CorpActor::resolve(snap, sde, char_id, now_unix),
     }
 }
 
@@ -32,37 +37,58 @@ pub fn handle_corp_gov_tail(
     char_id: i64,
     now_unix: u64,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    let (has_director, has_personnel, has_comms) = ctx.db.with_snapshot(|snap| {
-        let actor =
-            eve_db::CorpActor::resolve_for_corp(snap, &ctx.sde, corp_id, char_id, None, now_unix);
-        (
-            actor.is_director(),
-            actor.is_director_or(corp_roles::ROLE_PERSONNEL_MANAGER),
-            actor.is_director_or(corp_roles::ROLE_PERSONNEL_MANAGER | corp_roles::ROLE_CHAT_MANAGER),
+    handle_corp_gov_tail_inner(
+        ctx,
+        session,
+        service,
+        method,
+        args,
+        Some(corp_id),
+        char_id,
+        now_unix,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn handle_corp_gov_tail_inner(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    explicit_corp_id: Option<i64>,
+    char_id: i64,
+    now_unix: u64,
+) -> Option<Result<PyRep, BridgeRpcError>> {
+    let deny_role = |msg: &'static str| -> BridgeRpcError {
+        BridgeRpcError::with_client_error(
+            "CorpRoleDenied",
+            msg,
+            eve_proto::ClientError::CustomInfo(msg.into()),
         )
-    });
-    let deny_role = |msg: &'static str| -> Option<Result<PyRep, BridgeRpcError>> {
-        Some(Err(BridgeRpcError {
-            code: "CorpRoleDenied".into(),
-            message: msg.into(),
-            client_error: None,
-        }))
     };
 
     match (service, method) {
         ("corpRegistry", "GetPendingAutoKicks") => {
-            if !has_personnel {
-                return deny_role(
-                    "Viewing pending auto-kicks requires Personnel Manager or Director role",
-                );
-            }
-            let mut pending: Vec<(i64, u64)> = ctx.db.with_snapshot(|snap| {
-                snap.corp_governance
-                    .get(&corp_id)
+            let res = ctx.db.with_snapshot(|snap| -> Result<Vec<(i64, u64)>, BridgeRpcError> {
+                let actor = resolve_actor_in_snap(snap, &ctx.sde, explicit_corp_id, char_id, now_unix);
+                if !actor.is_director_or(corp_roles::ROLE_PERSONNEL_MANAGER) {
+                    return Err(deny_role(
+                        "Viewing pending auto-kicks requires Personnel Manager or Director role",
+                    ));
+                }
+                let mut pending: Vec<(i64, u64)> = snap
+                    .corp_governance
+                    .get(&actor.corp_id)
                     .map(|g| g.pending_auto_kicks.iter().map(|(&k, &v)| (k, v)).collect())
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                pending.sort_by_key(|(cid, _)| *cid);
+                Ok(pending)
             });
-            pending.sort_by_key(|(cid, _)| *cid);
+            let pending = match res {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             let rows: Vec<Vec<PyRep>> = pending
                 .into_iter()
                 .map(|(cid, ts)| vec![PyRep::Integer(cid), PyRep::Integer(ts as i64)])
@@ -71,67 +97,80 @@ pub fn handle_corp_gov_tail(
         }
 
         ("corpRegistry", "SetCorpWelcomeMail") => {
-            if !has_comms {
-                return deny_role("Setting corporation welcome mail requires Communications Officer or Director role");
-            }
-            let corp_name = ctx.db.with_snapshot(|snap| {
-                snap.corporations
-                    .get(&corp_id)
-                    .map(|c| c.name.clone())
-                    .unwrap_or_else(|| "the Corporation".to_string())
-            });
-            let (enabled, subject, body) = if args.len() == 1 {
-                match args.first() {
-                    Some(PyRep::None) | None => (false, String::new(), String::new()),
-                    Some(PyRep::String(text)) => {
-                        if text.trim().is_empty() {
-                            (false, String::new(), String::new())
-                        } else {
-                            (true, format!("Welcome to {corp_name}"), text.clone())
+            let res = ctx.db.try_with_mut_snapshot(
+                |snap| -> Result<(i64, bool, String, String), BridgeRpcError> {
+                    let actor =
+                        resolve_actor_in_snap(snap, &ctx.sde, explicit_corp_id, char_id, now_unix);
+                    if !actor.is_director_or(
+                        corp_roles::ROLE_PERSONNEL_MANAGER | corp_roles::ROLE_CHAT_MANAGER,
+                    ) {
+                        return Err(deny_role(
+                            "Setting corporation welcome mail requires Communications Officer or Director role",
+                        ));
+                    }
+                    let corp_id = actor.corp_id;
+                    let corp_name = snap
+                        .corporations
+                        .get(&corp_id)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "the Corporation".to_string());
+                    let (enabled, subject, body) = if args.len() == 1 {
+                        match args.first() {
+                            Some(PyRep::None) | None => (false, String::new(), String::new()),
+                            Some(PyRep::String(text)) => {
+                                if text.trim().is_empty() {
+                                    (false, String::new(), String::new())
+                                } else {
+                                    (true, format!("Welcome to {corp_name}"), text.clone())
+                                }
+                            }
+                            Some(payload) => {
+                                let subj = payload
+                                    .dict_get("subject")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| format!("Welcome to {corp_name}"));
+                                let txt = payload
+                                    .dict_get("body")
+                                    .or_else(|| payload.dict_get("welcomeMail"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let en = payload
+                                    .dict_get("enabled")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(!txt.trim().is_empty());
+                                (en, subj, txt)
+                            }
                         }
-                    }
-                    Some(payload) => {
-                        let subj = payload
-                            .dict_get("subject")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| format!("Welcome to {corp_name}"));
-                        let txt = payload
-                            .dict_get("body")
-                            .or_else(|| payload.dict_get("welcomeMail"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
+                    } else {
+                        let subj = args
+                            .first()
+                            .and_then(|a| a.as_str())
+                            .unwrap_or("Welcome to the Corp")
                             .to_string();
-                        let en = payload
-                            .dict_get("enabled")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(!txt.trim().is_empty());
+                        let txt = args.get(1).and_then(|a| a.as_str()).unwrap_or("").to_string();
+                        let en = args
+                            .get(2)
+                            .and_then(|a| match a {
+                                PyRep::Bool(b) => Some(*b),
+                                PyRep::Integer(i) => Some(*i != 0),
+                                _ => None,
+                            })
+                            .unwrap_or(true);
                         (en, subj, txt)
-                    }
-                }
-            } else {
-                let subj = args
-                    .first()
-                    .and_then(|a| a.as_str())
-                    .unwrap_or("Welcome to the Corp")
-                    .to_string();
-                let txt = args.get(1).and_then(|a| a.as_str()).unwrap_or("").to_string();
-                let en = args
-                    .get(2)
-                    .and_then(|a| match a {
-                        PyRep::Bool(b) => Some(*b),
-                        PyRep::Integer(i) => Some(*i != 0),
-                        _ => None,
-                    })
-                    .unwrap_or(true);
-                (en, subj, txt)
+                    };
+                    snap.corp_governance
+                        .entry(corp_id)
+                        .or_default()
+                        .welcome_mail = (enabled, subject.clone(), body.clone());
+                    Ok((corp_id, enabled, subject, body))
+                },
+            );
+            let (corp_id, enabled, subject, body) = match res {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
             };
-            ctx.db.with_mut_snapshot(|snap| {
-                snap.corp_governance
-                    .entry(corp_id)
-                    .or_default()
-                    .welcome_mail = (enabled, subject.clone(), body.clone());
-            });
             ctx.emit_typed(
                 NotificationTarget::Corporation(corp_id),
                 crate::router::notify_registry::OnCorporationWelcomeMailChanged {
@@ -147,17 +186,25 @@ pub fn handle_corp_gov_tail(
         }
 
         ("corpRegistry", "GetCorpWelcomeMail") => {
-            if !has_comms {
-                return deny_role(
-                    "Viewing corporation welcome mail requires Personnel Manager, Communications Officer, or Director role",
-                );
-            }
-            let (enabled, subject, body) = ctx.db.with_snapshot(|snap| {
-                snap.corp_governance
-                    .get(&corp_id)
+            let res = ctx.db.with_snapshot(|snap| -> Result<(bool, String, String), BridgeRpcError> {
+                let actor = resolve_actor_in_snap(snap, &ctx.sde, explicit_corp_id, char_id, now_unix);
+                if !actor.is_director_or(
+                    corp_roles::ROLE_PERSONNEL_MANAGER | corp_roles::ROLE_CHAT_MANAGER,
+                ) {
+                    return Err(deny_role(
+                        "Viewing corporation welcome mail requires Personnel Manager, Communications Officer, or Director role",
+                    ));
+                }
+                Ok(snap
+                    .corp_governance
+                    .get(&actor.corp_id)
                     .map(|s| s.welcome_mail.clone())
-                    .unwrap_or((false, String::new(), String::new()))
+                    .unwrap_or((false, String::new(), String::new())))
             });
+            let (enabled, subject, body) = match res {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             if !enabled || (subject.is_empty() && body.is_empty()) {
                 Some(Ok(PyRep::None))
             } else {
@@ -171,14 +218,24 @@ pub fn handle_corp_gov_tail(
         }
 
         ("corpRegistry", "RegisterNewCorpMailRestrictionSettings") => {
-            if !has_comms {
-                return deny_role("Updating corporation mail restriction settings requires Communications Officer or Director role");
-            }
             let restricted = matches!(args.first(), Some(PyRep::Bool(true)) | Some(PyRep::Integer(1)));
-            let prev = ctx.db.with_mut_snapshot(|snap| {
-                let s = snap.corp_governance.entry(corp_id).or_default();
-                std::mem::replace(&mut s.restrict_corp_mails, restricted)
+            let res = ctx.db.try_with_mut_snapshot(|snap| -> Result<(i64, bool), BridgeRpcError> {
+                let actor = resolve_actor_in_snap(snap, &ctx.sde, explicit_corp_id, char_id, now_unix);
+                if !actor.is_director_or(
+                    corp_roles::ROLE_PERSONNEL_MANAGER | corp_roles::ROLE_CHAT_MANAGER,
+                ) {
+                    return Err(deny_role(
+                        "Updating corporation mail restriction settings requires Communications Officer or Director role",
+                    ));
+                }
+                let s = snap.corp_governance.entry(actor.corp_id).or_default();
+                let prev = std::mem::replace(&mut s.restrict_corp_mails, restricted);
+                Ok((actor.corp_id, prev))
             });
+            let (corp_id, prev) = match res {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             let change = PyRep::Dict(vec![(
                 PyRep::String(("restrictCorpMails").into()),
                 PyRep::Tuple(vec![PyRep::Bool(prev), PyRep::Bool(restricted)]),
@@ -192,6 +249,7 @@ pub fn handle_corp_gov_tail(
 
         ("corpRegistry", "DoesCorpRestrictCorpMails") => {
             let restricted = ctx.db.with_snapshot(|snap| {
+                let corp_id = resolve_actor_in_snap(snap, &ctx.sde, explicit_corp_id, char_id, now_unix).corp_id;
                 snap.corp_governance
                     .get(&corp_id)
                     .is_some_and(|s| s.restrict_corp_mails)
@@ -200,17 +258,24 @@ pub fn handle_corp_gov_tail(
         }
 
         ("corpRegistry", "RegisterNewAcceptStructureSettings") => {
-            if !has_director {
-                return deny_role("Updating corporation structure transfer settings requires CEO or Director role");
-            }
             let accept = matches!(args.first(), Some(PyRep::Bool(true)) | Some(PyRep::Integer(1)));
-            let prev = ctx.db.with_mut_snapshot(|snap| {
-                let s = snap.corp_governance.entry(corp_id).or_default();
+            let res = ctx.db.try_with_mut_snapshot(|snap| -> Result<(i64, bool), BridgeRpcError> {
+                let actor = resolve_actor_in_snap(snap, &ctx.sde, explicit_corp_id, char_id, now_unix);
+                if !actor.is_director() {
+                    return Err(deny_role(
+                        "Updating corporation structure transfer settings requires CEO or Director role",
+                    ));
+                }
+                let s = snap.corp_governance.entry(actor.corp_id).or_default();
                 let old = if s.accept_structures_set { s.accept_structures } else { true };
                 s.accept_structures_set = true;
                 s.accept_structures = accept;
-                old
+                Ok((actor.corp_id, old))
             });
+            let (corp_id, prev) = match res {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             let change = PyRep::Dict(vec![(
                 PyRep::String(("acceptStructures").into()),
                 PyRep::Tuple(vec![PyRep::Bool(prev), PyRep::Bool(accept)]),
@@ -224,6 +289,7 @@ pub fn handle_corp_gov_tail(
 
         ("corpRegistry", "DoesMyCorpAcceptStructures") => {
             let accept = ctx.db.with_snapshot(|snap| {
+                let corp_id = resolve_actor_in_snap(snap, &ctx.sde, explicit_corp_id, char_id, now_unix).corp_id;
                 snap.corp_governance
                     .get(&corp_id)
                     .map(|s| if s.accept_structures_set { s.accept_structures } else { true })
@@ -233,16 +299,23 @@ pub fn handle_corp_gov_tail(
         }
 
         ("corpRegistry", "SetStructureReinforceDefault") => {
-            if !has_director {
-                return deny_role("Setting corporation structure reinforcement default requires CEO or Director role");
-            }
             let hour = args.first().and_then(|a| a.as_i64()).unwrap_or(18).clamp(0, 23) as u8;
             let weekday = args.get(1).and_then(|a| a.as_i64()).unwrap_or(5).clamp(0, 6) as u8;
-            ctx.db.with_mut_snapshot(|snap| {
-                let gov = snap.corp_governance.entry(corp_id).or_default();
+            let res = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), BridgeRpcError> {
+                let actor = resolve_actor_in_snap(snap, &ctx.sde, explicit_corp_id, char_id, now_unix);
+                if !actor.is_director() {
+                    return Err(deny_role(
+                        "Setting corporation structure reinforcement default requires CEO or Director role",
+                    ));
+                }
+                let gov = snap.corp_governance.entry(actor.corp_id).or_default();
                 gov.reinforce_hour = hour;
                 gov.reinforce_weekday = weekday;
+                Ok(())
             });
+            if let Err(e) = res {
+                return Some(Err(e));
+            }
             Some(Ok(PyRep::Integer(hour as i64)))
         }
 
@@ -262,6 +335,7 @@ pub fn handle_corp_gov_tail(
             }
             if args.first().and_then(|a| a.as_str()) == Some("weekday") {
                 let weekday = ctx.db.with_snapshot(|snap| {
+                    let corp_id = resolve_actor_in_snap(snap, &ctx.sde, explicit_corp_id, char_id, now_unix).corp_id;
                     snap.corp_governance
                         .get(&corp_id)
                         .map(|s| s.reinforce_weekday)
@@ -274,6 +348,7 @@ pub fn handle_corp_gov_tail(
                 .into_pyrep()))
             } else {
                 let hour = ctx.db.with_snapshot(|snap| {
+                    let corp_id = resolve_actor_in_snap(snap, &ctx.sde, explicit_corp_id, char_id, now_unix).corp_id;
                     snap.corp_governance
                         .get(&corp_id)
                         .map(|s| s.reinforce_hour)
@@ -290,14 +365,8 @@ pub fn handle_corp_gov_tail(
         ("corpRegistry", "GetDivisionNames")
         | ("corpmgr", "GetDivisionNames")
         | ("corporationSvc", "GetDivisionNames") => {
-            let target_cid = args.first().and_then(|a| a.as_i64()).unwrap_or(corp_id);
-            if target_cid != corp_id && !session.has_gm_role() {
-                return Some(Err(BridgeRpcError {
-                    code: "CrpAccessDenied".into(),
-                    message: format!("Cannot inspect division names for corporation {target_cid}"),
-                    client_error: None,
-                }));
-            }
+            let target_arg = args.first().and_then(|a| a.as_i64());
+            let is_gm = session.has_gm_role();
             let default_h = [
                 "1st Division",
                 "2nd Division",
@@ -316,7 +385,17 @@ pub fn handle_corp_gov_tail(
                 "6th Wallet",
                 "7th Wallet",
             ];
-            let entries = ctx.db.with_snapshot(|snap| {
+            let entries = match ctx.db.with_snapshot(|snap| {
+                let caller_corp = resolve_actor_in_snap(snap, &ctx.sde, explicit_corp_id, char_id, now_unix).corp_id;
+                let target_cid = target_arg.unwrap_or(caller_corp);
+                if target_cid != caller_corp && !is_gm {
+                    let msg = format!("Cannot inspect division names for corporation {target_cid}");
+                    return Err(BridgeRpcError::with_client_error(
+                        "CrpAccessDenied",
+                        msg,
+                        eve_proto::ClientError::user(eve_proto::UserErrorKey::CrpAccessDenied),
+                    ));
+                }
                 let h_divs = snap.corp_hangar_divisions.get(&target_cid);
                 let w_divs = snap.corporations.get(&target_cid).map(|c| &c.wallet_divisions);
                 let mut map = Vec::new();
@@ -334,8 +413,11 @@ pub fn handle_corp_gov_tail(
                     map.push((format!("{}", 7 + i), PyRep::String(w_name.clone())));
                     map.push((format!("{}", 999 + u16::from(i)), PyRep::String(w_name)));
                 }
-                map
-            });
+                Ok(map)
+            }) {
+                Ok(m) => m,
+                Err(e) => return Some(Err(e)),
+            };
             Some(Ok(PyRep::KeyVal(entries.into_iter().collect())))
         }
 
@@ -355,38 +437,37 @@ pub fn handle_corp_gov_tail(
             });
             match cost {
                 Some(c) => Some(Ok(PyRep::Real(c))),
-                None => Some(Err(BridgeRpcError {
-                    code: "SdeDataMissing".into(),
-                    message: "No SDE type carries baseDefenderAllyCost".into(),
-                    client_error: None,
-                })),
+                None => Some(Err(BridgeRpcError::with_client_error(
+                    "SdeDataMissing",
+                    "No SDE type carries baseDefenderAllyCost",
+                    eve_proto::ClientError::CustomInfo("No SDE type carries baseDefenderAllyCost".into()),
+                ))),
             }
         }
 
         ("corpRegistry", "UpdateAttributes") | ("corpRegistry", "UpdateCorporationAbilities") => {
-            if eve_db::is_npc_corporation(&ctx.sde, corp_id) {
-                return deny_role(
-                    "Cannot update corporation attributes for an NPC corporation",
-                );
-            }
-            let now_unix = ctx.now_unix();
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
-                let mut skills_owner_id = char_id;
-                let actor = eve_db::CorpActor::resolve_for_corp(
-                    snap, &ctx.sde, corp_id, char_id, None, now_unix,
-                );
+            let res = ctx.db.try_with_mut_snapshot(|snap| -> Result<(i64, i64), BridgeRpcError> {
+                let actor = resolve_actor_in_snap(snap, &ctx.sde, explicit_corp_id, char_id, now_unix);
+                let corp_id = actor.corp_id;
+                if corp_id <= 0 || eve_db::is_npc_corporation(&ctx.sde, corp_id) {
+                    return Err(deny_role(
+                        "Cannot update corporation attributes for an NPC corporation",
+                    ));
+                }
                 let Some(corp) = snap.corporations.get(&corp_id) else {
-                    return Err(crate::services::account_services::err(
+                    let msg = format!("Corporation {corp_id} not found");
+                    return Err(BridgeRpcError::with_client_error(
                         "CorporationNotFound",
-                        format!("Corporation {corp_id} not found"),
+                        msg.clone(),
+                        eve_proto::ClientError::CustomInfo(msg),
                     ));
                 };
                 if !actor.is_director() {
-                    return Err(crate::services::account_services::err(
-                        "CorpRoleDenied",
+                    return Err(deny_role(
                         "Updating corporation attributes requires CEO or Director role",
                     ));
                 }
+                let mut skills_owner_id = char_id;
                 if corp.ceo_id > 0 && snap.skills.contains_key(&corp.ceo_id) {
                     skills_owner_id = corp.ceo_id;
                 }
@@ -395,15 +476,11 @@ pub fn handle_corp_gov_tail(
                     snap,
                     skills_owner_id,
                 );
-                snap.corp_governance
-                    .entry(corp_id)
-                    .or_default()
-                    .member_limit = Some(member_limit as usize);
                 snap.corp_member_limits.insert(corp_id, member_limit);
-                Ok(member_limit)
+                Ok((corp_id, member_limit))
             });
             match res {
-                Ok(member_limit) => Some(Ok(PyRep::keyval([
+                Ok((corp_id, member_limit)) => Some(Ok(PyRep::keyval([
                     ("corporationID", PyRep::Integer(corp_id)),
                     ("memberLimit", PyRep::Integer(member_limit)),
                 ]))),
@@ -418,53 +495,47 @@ pub fn handle_corp_gov_tail(
                 .or(session.station_id)
                 .or(session.structure_id)
                 .unwrap_or(0);
-            let now_unix = ctx.now_unix();
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
-                if eve_db::is_npc_corporation(&ctx.sde, corp_id) {
-                    return Err(corp_tail_err(
-                        "CorpRoleDenied",
+            let res = ctx.db.try_with_mut_snapshot(|snap| -> Result<(i64, Option<i64>), BridgeRpcError> {
+                let actor = resolve_actor_in_snap(snap, &ctx.sde, explicit_corp_id, char_id, now_unix);
+                let corp_id = actor.corp_id;
+                if corp_id <= 0 || eve_db::is_npc_corporation(&ctx.sde, corp_id) {
+                    return Err(deny_role(
                         "NPC corporations cannot change corporation HQ",
                     ));
                 }
-                let actor = eve_db::CorpActor::resolve_for_corp(
-                    snap, &ctx.sde, corp_id, char_id, None, now_unix,
-                );
                 if !actor.corp_exists {
-                    return Err(BridgeRpcError {
-                        code: "CorporationNotFound".into(),
-                        message: format!("Corporation {corp_id} not found"),
-                        client_error: None,
-                    });
+                    let msg = format!("Corporation {corp_id} not found");
+                    return Err(BridgeRpcError::with_client_error(
+                        "CorporationNotFound",
+                        msg.clone(),
+                        eve_proto::ClientError::CustomInfo(msg),
+                    ));
                 }
                 if !actor.is_director() {
-                    return Err(BridgeRpcError {
-                        code: "CorpRoleDenied".into(),
-                        message: "Moving corporation HQ requires CEO or Director role".into(),
-                        client_error: None,
-                    });
+                    return Err(deny_role(
+                        "Moving corporation HQ requires CEO or Director role",
+                    ));
                 }
-                let has_office = snap.items.values().any(|i| {
-                    i.owner_id == corp_id && i.location_id == station_id && i.type_id == 27
-                });
-                if !has_office {
-                    return Err(BridgeRpcError {
-                        code: "NoOfficeAtStation".into(),
-                        message: format!("Corporation {corp_id} has no office at station {station_id}"),
-                        client_error: None,
-                    });
+                if !snap.corp_has_office_at(corp_id, station_id) {
+                    return Err(BridgeRpcError::with_client_error(
+                        "NoOfficeAtStation",
+                        format!("Corporation {corp_id} has no office at station {station_id}"),
+                        eve_proto::ClientError::user(eve_proto::UserErrorKey::NoOfficeAtStation),
+                    ));
                 }
                 let Some(corp) = snap.corporations.get_mut(&corp_id) else {
-                    return Err(BridgeRpcError {
-                        code: "CorporationNotFound".into(),
-                        message: format!("Corporation {corp_id} not found"),
-                        client_error: None,
-                    });
+                    let msg = format!("Corporation {corp_id} not found");
+                    return Err(BridgeRpcError::with_client_error(
+                        "CorporationNotFound",
+                        msg.clone(),
+                        eve_proto::ClientError::CustomInfo(msg),
+                    ));
                 };
                 let old_hq = corp.hq_station_id.replace(station_id);
-                Ok(old_hq)
+                Ok((corp_id, old_hq))
             });
             match res {
-                Ok(old_hq) => {
+                Ok((corp_id, old_hq)) => {
                     let change = PyRep::Dict(vec![(
                         PyRep::String(("stationID").into()),
                         PyRep::Tuple(vec![
@@ -489,9 +560,9 @@ pub fn handle_corp_gov_tail(
         | ("corpmgr", "GetAssetInventoryForLocation")
         | ("corpmgr", "SearchAssets") => {
             crate::services::station_structure::structure_upwell_ops::sync_auto_delivered_asset_safety_wraps(ctx);
-            let (req_corp_id, loc_filter, which_filter, search_offset) = match method {
+            let (explicit_req_corp, loc_filter, which_filter, search_offset) = match method {
                 "GetAssetInventory" => (
-                    args.first().and_then(|a| a.as_i64()).unwrap_or(corp_id),
+                    args.first().and_then(|a| a.as_i64()),
                     None,
                     args.get(1).and_then(|a| a.as_str()),
                     0usize,
@@ -499,14 +570,14 @@ pub fn handle_corp_gov_tail(
                 "GetAssetInventoryForLocation" => {
                     if args.len() >= 2 && args.get(1).and_then(|a| a.as_i64()).is_some() {
                         (
-                            args.first().and_then(|a| a.as_i64()).unwrap_or(corp_id),
+                            args.first().and_then(|a| a.as_i64()),
                             args.get(1).and_then(|a| a.as_i64()),
                             args.get(2).and_then(|a| a.as_str()),
                             0usize,
                         )
                     } else {
                         (
-                            corp_id,
+                            None,
                             args.first().and_then(|a| a.as_i64()),
                             args.get(1).and_then(|a| a.as_str()),
                             0usize,
@@ -519,9 +590,9 @@ pub fn handle_corp_gov_tail(
                         .and_then(|a| a.as_i64())
                         .filter(|_| args.get(1).and_then(|a| a.as_str()).is_some())
                     {
-                        (first_cid, None, args.get(1).and_then(|a| a.as_str()), 1usize)
+                        (Some(first_cid), None, args.get(1).and_then(|a| a.as_str()), 1usize)
                     } else {
-                        (corp_id, None, args.first().and_then(|a| a.as_str()), 0usize)
+                        (None, None, args.first().and_then(|a| a.as_str()), 0usize)
                     }
                 }
             };
@@ -538,28 +609,27 @@ pub fn handle_corp_gov_tail(
                 .then(|| args.get(4 + search_offset).and_then(|a| a.as_i64()).filter(|&v| v > 0))
                 .flatten();
             let is_gm = session.has_gm_role();
-            let now_unix = ctx.now_unix();
             let res = ctx.db.with_snapshot(|snap| {
+                let caller_default_actor =
+                    resolve_actor_in_snap(snap, &ctx.sde, explicit_corp_id, char_id, now_unix);
+                let corp_id = caller_default_actor.corp_id;
+                let req_corp_id = explicit_req_corp.unwrap_or(corp_id);
                 if eve_db::is_npc_corporation(&ctx.sde, req_corp_id) {
-                    return Err(corp_tail_err(
-                        "CorpRoleDenied",
+                    return Err(deny_role(
                         "NPC corporations do not have corporate asset inventory",
                     ));
                 }
                 if !snap.corporations.contains_key(&req_corp_id) {
-                    return Err(BridgeRpcError {
-                        code: "CorporationNotFound".into(),
-                        message: format!("Corporation {req_corp_id} not found"),
-                        client_error: None,
-                    });
+                    let msg = format!("Corporation {req_corp_id} not found");
+                    return Err(BridgeRpcError::with_client_error(
+                        "CorporationNotFound",
+                        msg.clone(),
+                        eve_proto::ClientError::CustomInfo(msg),
+                    ));
                 }
                 if !is_gm {
-                    let caller_actor = eve_db::CorpActor::resolve_for_corp(
-                        snap, &ctx.sde, req_corp_id, char_id, None, now_unix,
-                    );
-                    if !caller_actor.is_player_corp_member() || req_corp_id != corp_id {
-                        return Err(corp_tail_err(
-                            "CorpRoleDenied",
+                    if !caller_default_actor.is_player_corp_member() || req_corp_id != corp_id {
+                        return Err(deny_role(
                             "Cannot view asset inventory of another corporation",
                         ));
                     }
@@ -567,36 +637,26 @@ pub fn handle_corp_gov_tail(
                         | corp_roles::ROLE_ACCOUNTANT
                         | corp_roles::ROLE_JUNIOR_ACCOUNTANT
                         | corp_roles::ROLE_TRADER;
-                    if !caller_actor.is_director_or(allowed_roles) {
-                        return Err(BridgeRpcError {
-                            code: "CorpRoleDenied".into(),
-                            message: "Viewing corporation asset inventory requires Director, Accountant, or Trader role".into(),
-                            client_error: None,
-                        });
+                    if !caller_default_actor.is_director_or(allowed_roles) {
+                        return Err(deny_role(
+                            "Viewing corporation asset inventory requires Director, Accountant, or Trader role",
+                        ));
                     }
                 }
-                let gov_offices = snap.corp_governance.get(&req_corp_id).map(|g| &g.offices);
                 let resolve_station = |raw_loc: i64| -> i64 {
-                    if let Some(parent) = snap.items.get(&raw_loc).filter(|p| p.type_id == 27) {
-                        return parent.location_id;
-                    }
-                    if let Some(offices) = gov_offices {
-                        for (&k, &v) in offices {
-                            if v == raw_loc {
-                                return k;
-                            }
-                            if k == raw_loc && is_station_id(&ctx.sde, v) {
-                                return v;
-                            }
-                        }
-                    }
-                    raw_loc
+                    snap.corp_office_station_id(raw_loc)
+                        .filter(|_| {
+                            snap.items
+                                .get(&raw_loc)
+                                .is_some_and(|p| p.owner_id == req_corp_id)
+                        })
+                        .unwrap_or(raw_loc)
                 };
                 let mut matched_items: Vec<(&eve_db::InventoryItemRecord, i64)> = snap
                     .items
-                    .values()
+                    .items_owned_by(req_corp_id)
                     .filter_map(|i| {
-                        if i.owner_id != req_corp_id || i.type_id == 27 || i.quantity <= 0 {
+                        if i.type_id == 27 || i.quantity <= 0 {
                             return None;
                         }
                         let flag_id = i.flag as i64;
@@ -687,9 +747,23 @@ pub fn handle_corp_gov_tail(
         ("corpmgr", "GetAggressionSettings")
         | ("corpmgr", "GetAggressionSettingsForCorps")
         | ("corpRegistry", "GetAggressionSettings") => {
-            let resolve_corp_agg = |target_corp_id: i64| -> PyRep {
-                let (ff, pending_val, pending_until) = ctx.db.with_snapshot(|snap| {
-                    if let Some(s) = snap.corp_governance.get(&target_corp_id) {
+            let mut agg_corps: Vec<i64> = Vec::new();
+            let resolved_map = ctx.db.with_snapshot(|snap| {
+                let corp_id = resolve_actor_in_snap(snap, &ctx.sde, explicit_corp_id, char_id, now_unix).corp_id;
+                if method == "GetAggressionSettingsForCorps" {
+                    agg_corps = match args.first() {
+                        Some(PyRep::List(items)) | Some(PyRep::Tuple(items)) => {
+                            items.iter().filter_map(|x| x.as_i64()).collect()
+                        }
+                        Some(other) => other.as_i64().into_iter().collect(),
+                        None => vec![corp_id],
+                    };
+                } else {
+                    agg_corps = vec![args.first().and_then(|a| a.as_i64()).unwrap_or(corp_id)];
+                }
+                let mut out = Vec::with_capacity(agg_corps.len());
+                for &cid in &agg_corps {
+                    let (ff, pending_val, pending_until) = if let Some(s) = snap.corp_governance.get(&cid) {
                         if let Some((pending_ff, eff_unix)) = s.pending_friendly_fire {
                             if now_unix >= eff_unix {
                                 (pending_ff, None, None)
@@ -701,74 +775,72 @@ pub fn handle_corp_gov_tail(
                         }
                     } else {
                         (false, None, None)
-                    }
-                });
-                let eff_ft = pending_until
-                    .map(|ts| crate::sp6_lifecycle::unix_to_filetime(ts.max(0) as u64));
-                let enable_after = match (ff, pending_val, eff_ft) {
-                    (_, Some(true), Some(ft)) => PyRep::Integer(ft),
-                    (true, _, _) => PyRep::Integer(0),
-                    _ => PyRep::None,
-                };
-                let disable_after = match (ff, pending_val, eff_ft) {
-                    (_, Some(false), Some(ft)) => PyRep::Integer(ft),
-                    (false, _, _) => PyRep::Integer(0),
-                    _ => PyRep::None,
-                };
-                build_aggression_settings_object(
-                    target_corp_id,
-                    ff,
-                    enable_after,
-                    disable_after,
-                    pending_val,
-                    eff_ft,
-                )
-            };
+                    };
+                    let eff_ft = pending_until
+                        .map(|ts| crate::sp6_lifecycle::unix_to_filetime(ts.max(0) as u64));
+                    let enable_after = match (ff, pending_val, eff_ft) {
+                        (_, Some(true), Some(ft)) => PyRep::Integer(ft),
+                        (true, _, _) => PyRep::Integer(0),
+                        _ => PyRep::None,
+                    };
+                    let disable_after = match (ff, pending_val, eff_ft) {
+                        (_, Some(false), Some(ft)) => PyRep::Integer(ft),
+                        (false, _, _) => PyRep::Integer(0),
+                        _ => PyRep::None,
+                    };
+                    out.push((
+                        cid,
+                        build_aggression_settings_object(
+                            cid,
+                            ff,
+                            enable_after,
+                            disable_after,
+                            pending_val,
+                            eff_ft,
+                        ),
+                    ));
+                }
+                out
+            });
             if method == "GetAggressionSettingsForCorps" {
-                let corp_ids: Vec<i64> = match args.first() {
-                    Some(PyRep::List(items)) | Some(PyRep::Tuple(items)) => {
-                        items.iter().filter_map(|x| x.as_i64()).collect()
-                    }
-                    Some(other) => other.as_i64().into_iter().collect(),
-                    None => vec![corp_id],
-                };
-                let entries = corp_ids
-                    .into_iter()
-                    .map(|cid| (PyRep::Integer(cid), resolve_corp_agg(cid)))
-                    .collect();
-                Some(Ok(PyRep::Dict(entries)))
+                Some(Ok(PyRep::Dict(
+                    resolved_map
+                        .into_iter()
+                        .map(|(cid, obj)| (PyRep::Integer(cid), obj))
+                        .collect(),
+                )))
             } else {
-                let target_corp_id = args.first().and_then(|a| a.as_i64()).unwrap_or(corp_id);
-                Some(Ok(resolve_corp_agg(target_corp_id)))
+                Some(Ok(resolved_map
+                    .into_iter()
+                    .next()
+                    .map(|(_, obj)| obj)
+                    .unwrap_or(PyRep::None)))
             }
         }
 
         ("corpRegistry", "RegisterNewAggressionSettings") => {
-            let is_ceo_or_dir = ctx.db.with_snapshot(|snap| {
-                eve_db::CorpActor::resolve_for_corp(
-                    snap, &ctx.sde, corp_id, char_id, None, now_unix,
-                )
-                .is_director()
-            });
-            if !is_ceo_or_dir {
-                return Some(Err(BridgeRpcError {
-                    code: "CorpRoleDenied".into(),
-                    message: "Only CEO or Director can change friendly fire settings".into(),
-                    client_error: None,
-                }));
-            }
             let ff = matches!(args.first(), Some(PyRep::Bool(true)) | Some(PyRep::Integer(1)));
             let effective_at = now_unix + 86_400;
-            let (current_ff, matured_grants) = ctx.db.with_mut_snapshot(|snap| {
-                let matured_grants =
-                    super::fleet_social_corps::fold_due_pending_corp_grants_in_snap(
-                        snap, corp_id, now_unix,
-                    );
-                let gov = snap.corp_governance.entry(corp_id).or_default();
-                let cur = gov.friendly_fire_legal;
-                gov.pending_friendly_fire = Some((ff, effective_at));
-                (cur, matured_grants)
-            });
+            let (corp_id, current_ff, matured_grants) = match ctx.db.try_with_mut_snapshot(
+                |snap| -> Result<(i64, bool, Vec<super::fleet_social_corps::MaturedCorpGrant>), BridgeRpcError> {
+                    let actor = resolve_actor_in_snap(snap, &ctx.sde, explicit_corp_id, char_id, now_unix);
+                    if !actor.is_director() {
+                        return Err(deny_role("Only CEO or Director can change friendly fire settings"));
+                    }
+                    let corp_id = actor.corp_id;
+                    let matured_grants =
+                        super::fleet_social_corps::fold_due_pending_corp_grants_in_snap(
+                            snap, corp_id, now_unix,
+                        );
+                    let gov = snap.corp_governance.entry(corp_id).or_default();
+                    let cur = gov.friendly_fire_legal;
+                    gov.pending_friendly_fire = Some((ff, effective_at));
+                    Ok((corp_id, cur, matured_grants))
+                },
+            ) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             super::fleet_social_corps::emit_matured_corp_grants(ctx, corp_id, matured_grants);
             let eff_ft = crate::sp6_lifecycle::unix_to_filetime(effective_at);
             let enable_after = if ff {
@@ -961,38 +1033,36 @@ pub(crate) fn handle_get_corp_applications_rpc(
         Err(e) => return Some(Err(e)),
     };
     let is_gm = session.has_gm_role();
-    let (char_in_db, caller_corp_id) = ctx.db.with_snapshot(|snap| {
-        let actor = eve_db::CorpActor::resolve(snap, &ctx.sde, char_id, ctx.now_unix());
-        (actor.char_in_db, actor.corp_id)
-    });
-    let corp_id = args
-        .first()
-        .and_then(|a| a.as_i64())
-        .unwrap_or_else(|| {
-            if char_in_db {
-                caller_corp_id
-            } else {
-                session.corporation_id.unwrap_or(0)
-            }
-        });
+    let explicit_corp_id = args.first().and_then(|a| a.as_i64()).filter(|&id| id > 0);
     let now_unix = ctx.now_unix();
     let res = ctx.db.with_snapshot(|snap| {
+        let caller_actor = resolve_actor_in_snap(snap, &ctx.sde, explicit_corp_id, char_id, now_unix);
+        let corp_id = caller_actor.corp_id;
         if eve_db::is_npc_corporation(&ctx.sde, corp_id) {
-            return Err(corp_tail_err(
+            return Err(BridgeRpcError::with_client_error(
                 "CorpRoleDenied",
                 "NPC corporations do not manage player corporation applications",
+                eve_proto::ClientError::CustomInfo(
+                    "NPC corporations do not manage player corporation applications".into(),
+                ),
             ));
         }
         let Some(corp) = snap.corporations.get(&corp_id) else {
-            return Err(BridgeRpcError { code: "CorporationNotFound".into(), message: format!("Corporation {corp_id} not found"), client_error: None });
+            let msg = format!("Corporation {corp_id} not found");
+            return Err(BridgeRpcError::with_client_error(
+                "CorporationNotFound",
+                msg.clone(),
+                eve_proto::ClientError::CustomInfo(msg),
+            ));
         };
-        if !is_gm {
-            let caller_actor = eve_db::CorpActor::resolve_for_corp(
-                snap, &ctx.sde, corp_id, char_id, None, now_unix,
-            );
-            if !caller_actor.is_director_or(corp_roles::ROLE_PERSONNEL_MANAGER) {
-                return Err(BridgeRpcError { code: "CorpRoleDenied".into(), message: "Viewing applications requires Personnel Manager or Director role".into(), client_error: None });
-            }
+        if !is_gm && !caller_actor.is_director_or(corp_roles::ROLE_PERSONNEL_MANAGER) {
+            return Err(BridgeRpcError::with_client_error(
+                "CorpRoleDenied",
+                "Viewing applications requires Personnel Manager or Director role",
+                eve_proto::ClientError::CustomInfo(
+                    "Viewing applications requires Personnel Manager or Director role".into(),
+                ),
+            ));
         }
         if is_old {
             let rows: Vec<Vec<PyRep>> = corp
@@ -1092,12 +1162,20 @@ fn dispatch_rpc(
     ) {
         crate::services::station_structure::structure_lifecycle::sync_asset_safety_wraps(ctx);
     }
-    let (corp_id, char_id, now_unix) =
-        match super::fleet_social_corp_gov::resolve_char_corp(ctx, session) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-    handle_corp_gov_tail(ctx, session, service, method, args, corp_id, char_id, now_unix)
+    let (_, char_id) = match ServerContext::require_character(session) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    handle_corp_gov_tail_inner(
+        ctx,
+        session,
+        service,
+        method,
+        args,
+        None,
+        char_id,
+        ctx.now_unix(),
+    )
 }
 
 pub(crate) const RPCS: &[RpcEntry] = &[

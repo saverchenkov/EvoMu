@@ -1011,7 +1011,7 @@ async fn upwell_office_acl_domain20_core_zero_fee_and_unlimited_slots_vs_npc_24_
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.corporations[&free_corp_id].division_balance(1), IskCents::from_isk(0));
         assert!(!snap.corp_wallet_journals.contains_key(&(free_corp_id, 1)));
-        assert!(snap.corp_governance[&free_corp_id].offices.contains_key(&struct_id));
+        assert!(snap.corp_has_office_at(free_corp_id, struct_id));
     });
 
     // 4. Setting SETTING_CORP_RENT_OFFICE (20) = false disables office rental and zeroes empty count.

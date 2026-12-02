@@ -597,7 +597,12 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
     let skyhook_id = 1_093_000_003_i64;
     let hub_id = 1_093_000_004_i64;
     let now = ctx.now_unix();
-    let corp_id = ctx.db.with_snapshot(|s| s.characters[&char_id].corporation_id);
+    let corp_id = 98_000_001_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_id;
+        }
+    });
     let ally_id = 99_000_199_i64;
     let other_corp_id = 98_000_999_i64;
     let other_ally_id = 99_000_299_i64;

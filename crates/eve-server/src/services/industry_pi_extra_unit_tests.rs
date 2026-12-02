@@ -1345,3 +1345,117 @@ fn industry_manager_get_job_get_jobs_by_owner_and_counts_are_read_pure() {
     assert_eq!(snap_before, snap_after);
     assert_eq!(serialized_before, serialized_after);
 }
+
+#[test]
+fn corp_industry_read_and_monitor_reject_empty_members_for_non_ceo_but_allow_ceo() {
+    let ctx = make_ctx();
+    let corp_id = 98_555_001_i64;
+    let ceo_id = 90_555_001_i64;
+    let mgr_id = 90_555_002_i64;
+    let job_id = 777_555_001_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base = snap.characters.values().next().cloned().expect("demo char");
+        for (cid, name) in [(ceo_id, "Ceo"), (mgr_id, "Mgr")] {
+            let mut ch = base.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.name = name.into();
+            ch.corporation_id = corp_id;
+            snap.characters.insert(cid, ch);
+        }
+        let mut corp = CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.ceo_id = ceo_id;
+        // Intentionally empty `corp.members` with stale factory manager role on `mgr_id`.
+        corp.member_roles.insert(mgr_id, corp_roles::ROLE_FACTORY_MANAGER);
+        snap.corporations.insert(corp_id, corp);
+        snap.industry_jobs.insert(
+            job_id,
+            IndustryJobRecord {
+                job_id,
+                installer_id: ceo_id,
+                facility_id: 60_003_760,
+                activity_id: 1,
+                blueprint_item_id: 91_555_001,
+                blueprint_type_id: 687,
+                product_type_id: 687,
+                blueprint_location_id: 60_003_760,
+                output_location_id: 60_003_760,
+                status: "Active".into(),
+                runs: 1,
+                duration_seconds: 3_600,
+                start_unix: 1_700_000_000,
+                ..Default::default()
+            },
+        );
+        save_job_cost_meta(
+            snap,
+            job_id,
+            &IndustryJobCostMeta {
+                use_corp: true,
+                owner_id: corp_id,
+                ..Default::default()
+            },
+        );
+    });
+
+    let mut mgr_sess = char_session(mgr_id, corp_id);
+    mgr_sess.corp_role = corp_roles::ROLE_FACTORY_MANAGER | corp_roles::ROLE_DIRECTOR;
+    let mut ceo_sess = char_session(ceo_id, corp_id);
+
+    // CEO succeeds with empty `corp.members`, while non-CEO with stale role fails closed.
+    ctx.db.with_snapshot(|snap| {
+        assert!(has_corp_monitor_access_in_snap(
+            &ctx,
+            snap,
+            Some(&ceo_sess),
+            ceo_id,
+            corp_id,
+            None,
+            0,
+            1_700_000_000,
+        ));
+        assert!(!has_corp_monitor_access_in_snap(
+            &ctx,
+            snap,
+            Some(&mgr_sess),
+            mgr_id,
+            corp_id,
+            None,
+            corp_roles::ROLE_FACTORY_MANAGER,
+            1_700_000_000,
+        ));
+    });
+
+    let err = call_job_err(&ctx, &mut mgr_sess, "industryManager", "GetJob", &[PyRep::Integer(job_id)]);
+    assert_eq!(err.code, "IndustryJobAccessDenied");
+
+    let ceo_rep = handle_industry_job_queries(
+        &ctx,
+        &mut ceo_sess,
+        "industryManager",
+        "GetJob",
+        &[PyRep::Integer(job_id)],
+        &HashMap::new(),
+    )
+    .expect("GetJob handled")
+    .expect("CEO reads corp job even with empty members set");
+    assert_eq!(ceo_rep.dict_get("jobID"), Some(&PyRep::Integer(job_id)));
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations.get_mut(&corp_id).unwrap().members.insert(mgr_id);
+    });
+    mgr_sess.corp_role = 0;
+    let mgr_rep = handle_industry_job_queries(
+        &ctx,
+        &mut mgr_sess,
+        "industryManager",
+        "GetJob",
+        &[PyRep::Integer(job_id)],
+        &HashMap::new(),
+    )
+    .expect("GetJob handled")
+    .expect("listed member gains access");
+    assert_eq!(mgr_rep.dict_get("jobID"), Some(&PyRep::Integer(job_id)));
+}

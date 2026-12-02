@@ -1747,7 +1747,7 @@ pub(crate) fn handle_assemble_cargo_container(
             return Err(BridgeRpcError { code: "ItemNotFound".into(), message: format!("Container {item_id} not found"), client_error: None });
         };
         let caller_loc = session.station_id.or(session.structure_id).or_else(|| session.solar_system_id.map(i64::from));
-        let corp_id = session.corporation_id.unwrap_or(0);
+        let corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
         if item.owner_id != char_id {
             if corp_id == 0 || item.owner_id != corp_id {
                 return Err(BridgeRpcError { code: "OwnershipViolation".into(), message: format!("Container {item_id} is not owned by {char_id}"), client_error: None });
@@ -2310,23 +2310,15 @@ pub(super) fn authorize_container_inspect_in_snap<'a>(
     if is_gm || cont.owner_id == char_id {
         return Ok(cont);
     }
-    let caller_corp = session
-        .corporation_id
-        .or_else(|| snap.characters.get(&char_id).map(|c| c.corporation_id))
-        .unwrap_or(0);
-    if caller_corp > 0 && cont.owner_id == caller_corp {
-        let (is_ceo, eff_role) = snap.effective_corp_roles_at_db(
-            caller_corp,
-            char_id,
-            Some(cont.location_id),
-            ctx.now_unix(),
-        );
-        if is_ceo
-            || (eff_role
-                & (eve_db::corp_roles::ROLE_DIRECTOR
-                    | eve_db::corp_roles::ROLE_EQUIPMENT_CONFIG))
-                != 0
-        {
+    let actor = eve_db::CorpActor::resolve_at(
+        snap,
+        &ctx.sde,
+        char_id,
+        Some(cont.location_id),
+        ctx.now_unix(),
+    );
+    if actor.is_player_corp_member() && cont.owner_id == actor.corp_id {
+        if actor.is_director_or(eve_db::corp_roles::ROLE_EQUIPMENT_CONFIG) {
             return Ok(cont);
         }
         return Err(rpc_err(

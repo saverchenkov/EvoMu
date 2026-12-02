@@ -2755,7 +2755,7 @@ async fn test_parity_lifecycle_industry_and_corp_quit() {
         gov.member_account_keys.insert(pilot_char_id, 1000);
         gov.pending_role_grants.insert(pilot_char_id, (corp_roles::ROLE_DIRECTOR, 9999999999));
         gov.shares.insert(pilot_char_id, 250);
-        gov.offices.insert(sys_id as i64, 92_300_888);
+        s.upsert_corp_office(player_corp_id, sys_id as i64, 92_300_888);
 
         s.chat_channels.insert(
             format!("corpid:{player_corp_id}"),

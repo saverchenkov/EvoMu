@@ -239,7 +239,7 @@ fn can_gunner_access_structure_combat(
 fn authorize_corp_flag_access(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
-    session: &SessionState,
+    _session: &SessionState,
     char_id: i64,
     owner_corp_id: i64,
     root_loc: i64,
@@ -250,7 +250,6 @@ fn authorize_corp_flag_access(
         .characters
         .get(&char_id)
         .map(|c| c.corporation_id)
-        .or(session.corporation_id)
         .unwrap_or(0);
     if caller_corp <= 0
         || owner_corp_id != caller_corp
@@ -258,13 +257,10 @@ fn authorize_corp_flag_access(
     {
         return false;
     }
-    let is_valid_member = snap.corporations.get(&caller_corp).is_some_and(|corp| {
-        corp.ceo_id == char_id
-            || corp.members.contains(&char_id)
-            || (corp.members.is_empty()
-                && (corp.member_roles.contains_key(&char_id)
-                    || snap.corp_role_assignments.contains_key(&(caller_corp, char_id))))
-    });
+    let is_valid_member = snap
+        .corporations
+        .get(&caller_corp)
+        .is_some_and(|corp| !eve_db::corp_actor::is_excluded_corp_member(corp, char_id));
     if !is_valid_member {
         return false;
     }
@@ -387,7 +383,6 @@ fn authorize_item_info_access(
             .characters
             .get(&char_id)
             .map(|c| c.corporation_id)
-            .or(session.corporation_id)
             .unwrap_or(0);
         if caller_corp > 0
             && item.owner_id == caller_corp
@@ -417,10 +412,11 @@ fn authorize_item_info_access(
                 root_loc = parent.location_id;
                 root_flag = parent.flag;
             }
-            if let Some(gov) = snap.corp_governance.get(&caller_corp) {
-                if let Some((&st_id, _)) = gov.offices.iter().find(|(_, &oid)| oid == root_loc) {
-                    root_loc = st_id;
-                }
+            if let Some(st_id) = snap
+                .corp_office_station_id(root_loc)
+                .filter(|_| snap.items.get(&root_loc).is_some_and(|p| p.owner_id == caller_corp))
+            {
+                root_loc = st_id;
             }
             if authorize_corp_flag_access(
                 ctx,
@@ -692,12 +688,11 @@ fn handle_item_get_info(
 
     let (subloc_key_opt, item_opt, raw_id) = if let Some((loc_id, flag_u16, sub_tid)) = subloc_tuple {
         let charge_opt = ctx.db.with_snapshot(|snap| {
-            let db_corp = snap
+            let caller_corp = snap
                 .characters
                 .get(&char_id)
                 .map(|ch| ch.corporation_id)
                 .filter(|&cid| cid > 0);
-            let caller_corp = db_corp.or_else(|| session.corporation_id.filter(|&cid| cid > 0));
             let struct_owner = snap
                 .structures
                 .get(&loc_id)
@@ -1634,7 +1629,7 @@ pub(crate) async fn handle_dogma_im(
                     let is_struct_slot = crate::domain::fitting::is_structure_fitting_slot_flag(item.flag);
                     let struct_opt = snap.structures.get(&loc);
                     if let Some(st) = struct_opt.filter(|st| is_struct_slot && item.owner_id == st.owner_corp_id) {
-                        let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
+                        let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
                         if st.owner_corp_id != caller_corp {
                             return Err(BridgeRpcError { code: "StructureOwnershipViolation".into(), message: "Only the owning corporation can destroy structure fittings".into(), client_error: None });
                         }

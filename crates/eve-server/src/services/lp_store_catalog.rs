@@ -404,7 +404,7 @@ pub(crate) fn check_corp_lp_role(
     };
     let (is_ceo, roles) = snap.effective_corp_roles_at_db(corp_id, char_id, None, now_unix);
     if is_ceo {
-        return Ok((true, u64::MAX));
+        return Ok((true, roles));
     }
     if (roles & eve_db::corp_roles::ROLE_DIRECTOR) == 0 {
         return Err(eve_proto::BridgeRpcError {

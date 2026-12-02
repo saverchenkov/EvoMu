@@ -350,7 +350,7 @@ async fn test_corp_member_limit_and_applications() {
 
     // Cap member limit to 1
     ctx.db.with_mut_snapshot(|snap| {
-        snap.corp_governance.entry(corp_id).or_default().member_limit = Some(1);
+        snap.corp_member_limits.insert(corp_id, 1);
     });
 
     let err_full = rpc(
@@ -366,7 +366,7 @@ async fn test_corp_member_limit_and_applications() {
 
     // Lift member limit and accept
     ctx.db.with_mut_snapshot(|snap| {
-        snap.corp_governance.entry(corp_id).or_default().member_limit = Some(20);
+        snap.corp_member_limits.insert(corp_id, 20);
     });
 
     rpc(

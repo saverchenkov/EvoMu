@@ -982,6 +982,18 @@ fn bf01_and_bf02_stale_session_acl_bypass_finish_auction_div3_and_delete_multipl
             c.set_division_balance(3, IskCents::from_isk(5_000_000));
             snap.corporations.insert(cid, c);
         }
+        snap.alliances.insert(
+            ally_id,
+            eve_db::AllianceRecord {
+                alliance_id: ally_id,
+                name: "Contracts Ally".into(),
+                short_name: "CALY".into(),
+                executor_corp_id: issuer_corp,
+                member_corp_ids: std::collections::HashSet::new(),
+            },
+        );
+        snap.set_corporation_alliance(issuer_corp, Some(ally_id));
+        snap.set_corporation_alliance(kicked_corp, Some(ally_id));
         snap.skills.entry(issuer_id).or_default().insert(
             25235,
             eve_db::TrainedSkillRecord { type_id: 25235, level: 5, skill_points: 256_000.0 },
@@ -1011,7 +1023,7 @@ fn bf01_and_bf02_stale_session_acl_bypass_finish_auction_div3_and_delete_multipl
     ])], &kw).unwrap().unwrap()).unwrap();
     // Seed kicked_id outside issuer_corp in DB while keeping stale issuer_corp & ally_id on kicked_sess.
     ctx.db.with_mut_snapshot(|snap| {
-        snap.corporations.get_mut(&kicked_corp).unwrap().alliance_id = None;
+        snap.set_corporation_alliance(kicked_corp, None);
         let ch = snap.characters.get_mut(&kicked_id).unwrap();
         ch.corporation_id = 1_000_170;
         ch.alliance_id = None;

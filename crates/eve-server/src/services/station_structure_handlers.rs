@@ -82,7 +82,6 @@ pub fn handle_upgrade_gantry(
             .characters
             .get(&char_id)
             .map(|c| c.corporation_id)
-            .or(session.corporation_id)
             .unwrap_or(0);
         if char_corp <= 0 {
             return Err(BridgeRpcError {
@@ -362,7 +361,6 @@ pub fn handle_anchor_orbital(
             .characters
             .get(&char_id)
             .map(|c| c.corporation_id)
-            .or(session.corporation_id)
             .unwrap_or(0);
         if !is_player_corporation(&ctx.sde, corp_id) || !snap.corporations.contains_key(&corp_id) {
             return Err(BridgeRpcError {
@@ -719,7 +717,6 @@ pub fn handle_unanchor_orbital(
                 .characters
                 .get(&char_id)
                 .map(|c| c.corporation_id)
-                .or(session.corporation_id)
                 .unwrap_or(0);
             if let Some(owner_corp) = corp_owner {
                 if char_corp != owner_corp {
@@ -1006,7 +1003,7 @@ pub(crate) fn handle_get_structures(ctx: &ServerContext, session: &mut SessionSt
     structure_upwell_ops::sync_pending_profiles_in_ctx(ctx);
     let now = ctx.now_unix();
     ctx.db.with_snapshot(|snap| {
-        let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
+        let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
         let ext = load_ext_state(snap);
         let mut list: Vec<(&eve_db::UpwellStructureRecord, bool)> = snap
             .structures
@@ -1038,7 +1035,7 @@ pub(crate) fn handle_get_structure_info(ctx: &ServerContext, session: &mut Sessi
     structure_upwell_ops::sync_pending_profiles_in_ctx(ctx);
     let now = ctx.now_unix();
     ctx.db.with_snapshot(|snap| {
-        let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
+        let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
         let Some(st) = snap
             .structures
             .get(&structure_id)

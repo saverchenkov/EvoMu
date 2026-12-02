@@ -1189,7 +1189,7 @@ fn characters_snapshot_persistence_accounts_and_gateway_deep_branches() {
             ..Default::default()
         },
     );
-    assert_eq!(snap.effective_corp_roles_at_db(test_corp, ceo_id, None, 100), (true, u64::MAX));
+    assert_eq!(snap.effective_corp_roles_at_db(test_corp, ceo_id, None, 100), (true, 0));
 
     let mut gov = CorpGovState::default();
     gov.member_bases.insert(mem_id, 60_008_494);

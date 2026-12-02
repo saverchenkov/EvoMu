@@ -870,11 +870,10 @@ fn handle_get_corporation_orders(
     let req_corp_opt = args.first().and_then(|a| a.as_i64()).filter(|&v| v > 0);
     let now_unix = ctx.now_unix();
     let rows = ctx.db.with_snapshot(|snap| -> Result<Vec<Vec<PyRep>>, BridgeRpcError> {
-        let caller_corp_id = super::contracts_service::contracts_service_ops::resolve_caller_corp_in_snap(
-            snap,
-            char_id,
-            session.corporation_id,
-        );
+        let caller_corp_id =
+            super::contracts_service::contracts_service_ops::resolve_caller_corp_in_snap(
+                snap, char_id,
+            );
         if let Some(req_corp_id) = req_corp_opt {
             if req_corp_id != caller_corp_id && !session.has_gm_role() {
                 return Err(rpc_err(
@@ -2035,11 +2034,10 @@ fn handle_account_get_cash_balance(
         };
         let now_unix = ctx.now_unix();
         return ctx.db.with_snapshot(|snap| {
-            let corp_id = super::contracts_service::contracts_service_ops::resolve_caller_corp_in_snap(
-                snap,
-                char_id,
-                session.corporation_id,
-            );
+            let corp_id =
+                super::contracts_service::contracts_service_ops::resolve_caller_corp_in_snap(
+                    snap, char_id,
+                );
             let Some(corp) = snap.corporations.get(&corp_id) else {
                 return Err(rpc_err(
                     "CorporationNotFound",
@@ -2096,11 +2094,10 @@ fn handle_collect_my_page_info(
         num_requires_attention_corp,
         outstanding_contracts,
     ) = ctx.db.with_snapshot(|snap| {
-        let corp_id = super::contracts_service::contracts_service_ops::resolve_caller_corp_in_snap(
-            snap,
-            char_id,
-            session.corporation_id,
-        );
+        let corp_id =
+            super::contracts_service::contracts_service_ops::resolve_caller_corp_in_snap(
+                snap, char_id,
+            );
         let mut nc: i64 = 0;
         let mut fc: i64 = 0;
         let mut bid: i64 = 0;
@@ -2262,11 +2259,10 @@ fn handle_finish_auction(
                 "Auction is already settled or not Outstanding",
             ));
         }
-        let caller_corp = super::contracts_service::contracts_service_ops::resolve_caller_corp_in_snap(
-            snap,
-            char_id,
-            session.corporation_id,
-        );
+        let caller_corp =
+            super::contracts_service::contracts_service_ops::resolve_caller_corp_in_snap(
+                snap, char_id,
+            );
         let is_corp_issuer = c.for_corp && c.issuer_corp_id != 0 && caller_corp == c.issuer_corp_id;
         let is_corp_winner = caller_corp != 0
             && c.current_bidder_id == Some(caller_corp)
@@ -2494,11 +2490,10 @@ fn handle_get_num_items_in_containers(
     let pairs = ctx.db.with_snapshot(|snap| {
         let mut access_cache = CorpAccessCache::default();
         // Validate top-level corp eligibility (NPC / missing corp / explicit div_filter) once for the batch.
-        let caller_corp_raw = super::contracts_service::contracts_service_ops::resolve_caller_corp_in_snap(
-            snap,
-            char_id,
-            session.corporation_id,
-        );
+        let caller_corp_raw =
+            super::contracts_service::contracts_service_ops::resolve_caller_corp_in_snap(
+                snap, char_id,
+            );
         let caller_corp = (caller_corp_raw > 0).then_some(caller_corp_raw);
         validate_for_corp_query(ctx, snap, &mut access_cache, caller_corp, char_id, opts, now_unix)?;
         let multi = cids.len() > 1;
@@ -2750,7 +2745,7 @@ fn check_corp_container_query_access(
     now_unix: u64,
 ) -> Result<(), BridgeRpcError> {
     let corp = require_non_npc_corp(ctx, snap, corp_id)?;
-    if corp.ceo_id != char_id && !corp.members.is_empty() && !corp.members.contains(&char_id) {
+    if eve_db::corp_actor::is_excluded_corp_member(corp, char_id) {
         return Err(rpc_err(
             "CorpRoleDenied",
             "Inspecting corporation containers requires membership in the corporation",
@@ -2888,17 +2883,14 @@ fn inspect_contract_container_items<'a>(
     ctx: &ServerContext,
     snap: &'a eve_db::WorldStateSnapshot,
     access_cache: &mut CorpAccessCache,
-    session: &SessionState,
+    _session: &SessionState,
     char_id: i64,
     container_id: i64,
     opts: ContractContainerQueryOpts,
     now_unix: u64,
 ) -> Result<Option<Vec<&'a InventoryItemRecord>>, BridgeRpcError> {
-    let caller_corp_raw = super::contracts_service::contracts_service_ops::resolve_caller_corp_in_snap(
-        snap,
-        char_id,
-        session.corporation_id,
-    );
+    let caller_corp_raw =
+        super::contracts_service::contracts_service_ops::resolve_caller_corp_in_snap(snap, char_id);
     let caller_corp = (caller_corp_raw > 0).then_some(caller_corp_raw);
     let div_filter = opts.div_filter();
     let authorized_corp_id = validate_for_corp_query(
@@ -2910,7 +2902,6 @@ fn inspect_contract_container_items<'a>(
         opts,
         now_unix,
     )?;
-
     if let Some(cont) = snap.items.get(&container_id) {
         if cont.owner_id == char_id && !opts.for_corp {
             let _ = resolve_corp_container_context(snap, cont.item_id)?;

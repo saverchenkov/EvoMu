@@ -21,161 +21,235 @@ fn can_manage_community_fittings(session: &SessionState) -> bool {
 }
 
 fn community_role_denied(action_label: &str) -> BridgeRpcError {
-    BridgeRpcError {
-        code: "AccessDenied".into(),
-        message: format!("{action_label} community fittings requires GM or Content role"),
-        client_error: None,
-    }
+    let msg = format!("{action_label} community fittings requires GM or Content role");
+    BridgeRpcError::with_client_error(
+        "AccessDenied",
+        msg,
+        eve_proto::ClientError::user(eve_proto::UserErrorKey::AccessDenied),
+    )
 }
 
-fn has_corp_fitting_manager_role(is_ceo: bool, roles: u64) -> bool {
-    // `ROLE_FITTING_MANAGER` (1 << 59) or `ROLE_DIRECTOR` (checked by `has_role`).
-    is_ceo || eve_db::corp_roles::has_role(roles, eve_db::corp_roles::ROLE_FITTING_MANAGER)
+fn has_corp_fitting_manager_role(actor: &eve_db::CorpActor) -> bool {
+    // `ROLE_FITTING_MANAGER` (1 << 59) or `ROLE_DIRECTOR` / CEO.
+    actor.is_director_or(eve_db::corp_roles::ROLE_FITTING_MANAGER)
 }
 
-fn deny_corp_fitting_role(message: impl Into<String>) -> BridgeRpcError {
-    crate::services::account_services::err("CorpRoleDenied", message)
+fn deny_corp_fitting_role(
+    actor: &eve_db::CorpActor,
+    action: &str,
+    message: impl Into<String>,
+) -> BridgeRpcError {
+    BridgeRpcError::insufficient_role_with_code(
+        "CorpRoleDenied",
+        eve_db::corp_roles::ROLE_DIRECTOR | eve_db::corp_roles::ROLE_FITTING_MANAGER,
+        actor.effective_roles,
+        action,
+        message,
+    )
 }
 
-fn authorize_player_corp_fitting_member(
-    ctx: &ServerContext,
-    corp_id: i64,
-    char_id: i64,
-    action_label: &str,
-    scope_noun: &str,
-    expected_alliance_id: Option<i64>,
-) -> Result<(), BridgeRpcError> {
-    if eve_db::is_npc_corporation(&ctx.sde, corp_id) {
-        return Err(deny_corp_fitting_role(format!(
-            "{action_label} {scope_noun} fittings is not permitted for NPC corporations"
-        )));
-    }
-    let excluded_member = ctx.db.with_snapshot(|s| -> Result<bool, BridgeRpcError> {
-        let Some(corp) = s.corporations.get(&corp_id) else {
-            return Err(deny_corp_fitting_role(format!(
-                "{action_label} {scope_noun} fittings requires a registered player corporation"
-            )));
-        };
-        if let Some(alliance_id) = expected_alliance_id {
-            let Some(alliance) = s.alliances.get(&alliance_id) else {
-                return Err(crate::services::account_services::err(
-                    "UserError",
-                    "NotInAlliance",
-                ));
-            };
-            if !alliance.member_corp_ids.contains(&corp_id) {
-                return Err(crate::services::account_services::err(
-                    "UserError",
-                    "FittingOwnerMismatch",
-                ));
-            }
+fn fitting_owner_mismatch() -> BridgeRpcError {
+    BridgeRpcError::with_client_error(
+        "FittingOwnerMismatch",
+        "FittingOwnerMismatch",
+        eve_proto::ClientError::user(eve_proto::UserErrorKey::AccessDenied),
+    )
+}
+
+fn not_in_alliance_error() -> BridgeRpcError {
+    BridgeRpcError::with_client_error(
+        "NotInAlliance",
+        "NotInAlliance",
+        eve_proto::ClientError::user(eve_proto::UserErrorKey::AllianceNotFound),
+    )
+}
+
+fn not_in_corporation_error() -> BridgeRpcError {
+    BridgeRpcError::with_client_error(
+        "NotInCorporation",
+        "NotInCorporation",
+        eve_proto::ClientError::user(eve_proto::UserErrorKey::CrpAccessDenied),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FittingScope {
+    Character,
+    Corporation,
+    Alliance,
+}
+
+impl FittingScope {
+    fn from_service(service: &str) -> Option<Self> {
+        match service {
+            "charFittingMgr" => Some(Self::Character),
+            "corpFittingMgr" => Some(Self::Corporation),
+            "allianceFittingMgr" => Some(Self::Alliance),
+            _ => None,
         }
-        Ok(eve_db::is_excluded_corp_member(corp, char_id))
-    })?;
-    if excluded_member {
-        return Err(deny_corp_fitting_role(format!(
-            "{action_label} {scope_noun} fittings requires membership in the corporation"
-        )));
     }
-    let (is_ceo, roles) = get_effective_corp_roles(ctx, corp_id, char_id);
-    if !has_corp_fitting_manager_role(is_ceo, roles) {
-        return Err(deny_corp_fitting_role(format!(
-            "{action_label} {scope_noun} fittings requires Fitting Manager or Director role"
-        )));
+
+    fn scope_noun(self) -> &'static str {
+        match self {
+            Self::Character => "character",
+            Self::Corporation => "corporation",
+            Self::Alliance => "alliance",
+        }
     }
-    Ok(())
 }
 
-/// Resolves caller `(corporation_id, alliance_id)` using the single authoritative alliance
-/// membership owner (`snap.alliances` indexed by `corporation_id`).
-fn resolve_caller_corp_and_alliance(
+enum AuthorizedFittingTarget {
+    Owner(i64),
+    NpcCorpEmptyRead,
+}
+
+fn authorize_fitting_owner_in_snap(
     snap: &eve_db::WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
     session: &SessionState,
-    char_id: i64,
-) -> (i64, i64) {
-    let caller_corp = snap
-        .characters
-        .get(&char_id)
-        .map(|c| c.corporation_id)
-        .or(session.corporation_id)
-        .unwrap_or(0);
-    let caller_alliance = (caller_corp > 0)
-        .then(|| snap.alliances.alliance_of_corp(caller_corp))
-        .flatten()
-        .unwrap_or(0);
-    (caller_corp, caller_alliance)
-}
-
-fn resolve_and_authorize_fitting_owner(
-    ctx: &ServerContext,
-    session: &SessionState,
-    service: &str,
+    scope: FittingScope,
     char_id: i64,
     owner_filter: Option<i64>,
     action_label: &str,
-) -> Result<i64, BridgeRpcError> {
-    let (caller_corp, caller_alliance) = ctx
-        .db
-        .with_snapshot(|snap| resolve_caller_corp_and_alliance(snap, session, char_id));
-    let expected_owner = if service.starts_with("corp") {
-        caller_corp
-    } else if service.starts_with("alliance") {
-        caller_alliance
-    } else {
-        char_id
-    };
-    let target_owner = owner_filter.filter(|&oid| oid > 0).unwrap_or(expected_owner);
-    if service == "corpFittingMgr" && is_community_fitting_owner(target_owner) {
-        if !can_manage_community_fittings(session) {
+    is_read_only: bool,
+    now_unix: u64,
+) -> Result<AuthorizedFittingTarget, BridgeRpcError> {
+    let explicit_owner = owner_filter.filter(|&oid| oid > 0);
+    if scope == FittingScope::Character {
+        let target_owner = explicit_owner.unwrap_or(char_id);
+        if target_owner != char_id {
+            return Err(fitting_owner_mismatch());
+        }
+        return Ok(AuthorizedFittingTarget::Owner(char_id));
+    }
+
+    if scope == FittingScope::Corporation && explicit_owner.is_some_and(is_community_fitting_owner) {
+        let oid = explicit_owner.expect("checked is_some");
+        if can_manage_community_fittings(session) {
+            return Ok(AuthorizedFittingTarget::Owner(oid));
+        }
+        if !is_read_only {
             return Err(community_role_denied(action_label));
         }
-        return Ok(target_owner);
+        // For GetFittings (`is_read_only`), fall through to the caller-corp check
+        // so non-GM/Content callers receive `FittingOwnerMismatch` on foreign community corp IDs.
     }
-    if service.starts_with("alliance") && caller_corp > 0 {
-        let (corp_exists, excluded_member) = ctx.db.with_snapshot(|snap| {
-            let corp_opt = snap.corporations.get(&caller_corp);
-            (
-                corp_opt.is_some(),
-                corp_opt.is_some_and(|corp| eve_db::is_excluded_corp_member(corp, char_id)),
-            )
-        });
-        if eve_db::is_npc_corporation(&ctx.sde, caller_corp) || !corp_exists || excluded_member {
-            return Err(deny_corp_fitting_role(format!(
-                "{action_label} alliance fittings requires player corporation membership"
-            )));
+
+    // Resolve corp, membership, alliance, and effective roles purely from DB snapshot (`AUTHZ-71`, `AUTHZ-73`).
+    let actor = eve_db::CorpActor::resolve(snap, sde, char_id, now_unix);
+    let noun = scope.scope_noun();
+    match scope {
+        FittingScope::Character => unreachable!(),
+        FittingScope::Corporation => {
+            if actor.corp_id <= 0 {
+                return Err(not_in_corporation_error());
+            }
+            let target_owner = explicit_owner.unwrap_or(actor.corp_id);
+            if target_owner != actor.corp_id {
+                return Err(fitting_owner_mismatch());
+            }
+            // Opening the V24 fitting window queries `corpFittingMgr.GetFittings(session.corpid)`
+            // even for NPC corp pilots; return `{}` cleanly when no player-style DB corp row
+            // exists, while keeping seeded NPC corp member-exclusion tests and mutations fail-closed.
+            if is_read_only
+                && actor.is_npc_corp
+                && !snap.corporations.contains_key(&actor.corp_id)
+            {
+                return Ok(AuthorizedFittingTarget::NpcCorpEmptyRead);
+            }
+            if actor.require_member().is_err() {
+                return Err(deny_corp_fitting_role(
+                    &actor,
+                    action_label,
+                    format!(
+                        "{action_label} {noun} fittings requires player corporation membership"
+                    ),
+                ));
+            }
+            // Any non-excluded player-corp member may view corp fittings (`GetFittings`),
+            // while mutations require `Fitting Manager` or `Director` / CEO.
+            if !is_read_only && !has_corp_fitting_manager_role(&actor) {
+                return Err(deny_corp_fitting_role(
+                    &actor,
+                    action_label,
+                    format!(
+                        "{action_label} {noun} fittings requires Fitting Manager or Director role"
+                    ),
+                ));
+            }
+            Ok(AuthorizedFittingTarget::Owner(target_owner))
+        }
+        FittingScope::Alliance => {
+            if actor.require_member().is_err() {
+                return Err(deny_corp_fitting_role(
+                    &actor,
+                    action_label,
+                    format!(
+                        "{action_label} {noun} fittings requires player corporation membership"
+                    ),
+                ));
+            }
+            let Some(expected_ally) = actor.alliance_id else {
+                let unreg_claim = snap
+                    .corporations
+                    .get(&actor.corp_id)
+                    .and_then(|c| c.alliance_id)
+                    .filter(|&id| id > 0);
+                if explicit_owner.is_some() && explicit_owner != unreg_claim {
+                    return Err(fitting_owner_mismatch());
+                }
+                return Err(not_in_alliance_error());
+            };
+            let target_owner = explicit_owner.unwrap_or(expected_ally);
+            if target_owner != expected_ally {
+                return Err(fitting_owner_mismatch());
+            }
+            let Some(alliance) = snap.alliances.get(&target_owner) else {
+                return Err(not_in_alliance_error());
+            };
+            if !alliance.member_corp_ids.contains(&actor.corp_id) {
+                return Err(not_in_alliance_error());
+            }
+            // Any member of an alliance corporation may view alliance fittings (`GetFittings`),
+            // while mutations require `Fitting Manager` or `Director` / CEO.
+            if !is_read_only && !has_corp_fitting_manager_role(&actor) {
+                return Err(deny_corp_fitting_role(
+                    &actor,
+                    action_label,
+                    format!(
+                        "{action_label} {noun} fittings requires Fitting Manager or Director role"
+                    ),
+                ));
+            }
+            Ok(AuthorizedFittingTarget::Owner(target_owner))
         }
     }
-    if expected_owner <= 0 {
-        return Err(crate::services::account_services::err(
-            "UserError",
-            if service.starts_with("alliance") {
-                "NotInAlliance"
-            } else {
-                "NotInCorporation"
-            },
-        ));
+}
+
+fn require_authorized_owner_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
+    session: &SessionState,
+    scope: FittingScope,
+    char_id: i64,
+    owner_filter: Option<i64>,
+    action_label: &str,
+    now_unix: u64,
+) -> Result<i64, BridgeRpcError> {
+    match authorize_fitting_owner_in_snap(
+        snap,
+        sde,
+        session,
+        scope,
+        char_id,
+        owner_filter,
+        action_label,
+        false,
+        now_unix,
+    )? {
+        AuthorizedFittingTarget::Owner(oid) => Ok(oid),
+        AuthorizedFittingTarget::NpcCorpEmptyRead => unreachable!(),
     }
-    if target_owner != expected_owner {
-        return Err(BridgeRpcError {
-            code: "UserError".into(),
-            message: "FittingOwnerMismatch".into(),
-            client_error: None,
-        });
-    }
-    if service.starts_with("corp") {
-        authorize_player_corp_fitting_member(ctx, target_owner, char_id, action_label, "corporation", None)?;
-    }
-    if service.starts_with("alliance") {
-        authorize_player_corp_fitting_member(
-            ctx,
-            caller_corp,
-            char_id,
-            action_label,
-            "alliance",
-            Some(target_owner),
-        )?;
-    }
-    Ok(target_owner)
 }
 
 use crate::router::rpc_registry::{rpc_entry, RpcBoxFuture, RpcDispatchHandler, RpcEntry};
@@ -226,45 +300,28 @@ pub(crate) async fn handle_fitting_mgr(
     args: &[PyRep],
     _kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    match (service, method) {
-        ("charFittingMgr", "SaveFitting") | ("charFittingMgr", "SaveManyFittings") => {
-            handle_save_fitting(ctx, session, service, method, args).await
-        }
-        ("corpFittingMgr", "SaveFitting") | ("corpFittingMgr", "SaveManyFittings") => {
-            handle_save_fitting(ctx, session, service, method, args).await
-        }
-        ("allianceFittingMgr", "SaveFitting") | ("allianceFittingMgr", "SaveManyFittings") => {
-            handle_save_fitting(ctx, session, service, method, args).await
+    let Some(scope) = FittingScope::from_service(service) else {
+        return None;
+    };
+    match (scope, method) {
+        (_, "SaveFitting" | "SaveManyFittings") => {
+            handle_save_fitting(ctx, session, scope, service, method, args).await
         }
 
         // parity: rpc:charFittingMgr.GetFittings
-        ("charFittingMgr", "GetFittings") => handle_get_fittings(ctx, session, service, method, args),
         // parity: rpc:corpFittingMgr.GetFittings
-        ("corpFittingMgr", "GetFittings") => handle_get_fittings(ctx, session, service, method, args),
         // parity: rpc:allianceFittingMgr.GetFittings
-        ("allianceFittingMgr", "GetFittings") => handle_get_fittings(ctx, session, service, method, args),
         // parity: rpc:corpFittingMgr.GetCommunityFittings
-        ("corpFittingMgr", "GetCommunityFittings") => handle_get_fittings(ctx, session, service, method, args),
-
-
-        ("charFittingMgr", "UpdateNameAndDescription") | ("charFittingMgr", "UpdateFitting") => {
-            handle_update_fitting(ctx, session, service, args).await
-        }
-        ("corpFittingMgr", "UpdateNameAndDescription") | ("corpFittingMgr", "UpdateFitting") => {
-            handle_update_fitting(ctx, session, service, args).await
-        }
-        ("allianceFittingMgr", "UpdateNameAndDescription") | ("allianceFittingMgr", "UpdateFitting") => {
-            handle_update_fitting(ctx, session, service, args).await
+        (_, "GetFittings") | (FittingScope::Corporation, "GetCommunityFittings") => {
+            handle_get_fittings(ctx, session, scope, method, args)
         }
 
-        ("charFittingMgr", "DeleteFitting") | ("charFittingMgr", "DeleteManyFittings") => {
-            handle_delete_fitting(ctx, session, service, method, args).await
+        (_, "UpdateNameAndDescription" | "UpdateFitting") => {
+            handle_update_fitting(ctx, session, scope, args).await
         }
-        ("corpFittingMgr", "DeleteFitting") | ("corpFittingMgr", "DeleteManyFittings") => {
-            handle_delete_fitting(ctx, session, service, method, args).await
-        }
-        ("allianceFittingMgr", "DeleteFitting") | ("allianceFittingMgr", "DeleteManyFittings") => {
-            handle_delete_fitting(ctx, session, service, method, args).await
+
+        (_, "DeleteFitting" | "DeleteManyFittings") => {
+            handle_delete_fitting(ctx, session, scope, method, args).await
         }
 
         _ => None,
@@ -274,7 +331,7 @@ pub(crate) async fn handle_fitting_mgr(
 fn handle_get_fittings(
     ctx: &ServerContext,
     session: &SessionState,
-    service: &str,
+    scope: FittingScope,
     method: &str,
     args: &[PyRep],
 ) -> Option<Result<PyRep, BridgeRpcError>> {
@@ -283,85 +340,27 @@ fn handle_get_fittings(
         Err(e) => return Some(Err(e)),
     };
     let is_community_query = method == "GetCommunityFittings";
-    let owner_id = if is_community_query {
-        COMMUNITY_FITTING_CORP_ID
-    } else {
-        let requested_owner_id = args.first().and_then(|a| a.as_i64()).filter(|&oid| oid > 0);
-        let (
-            caller_corp,
-            caller_alliance,
-            corp_exists,
-            alliance_exists,
-            target_alliance_exists,
-            excluded_member,
-        ) = ctx.db.with_snapshot(|snap| {
-            let (corp_id, ally_id) = resolve_caller_corp_and_alliance(snap, session, char_id);
-            let corp_opt = snap.corporations.get(&corp_id);
-            let excluded =
-                corp_opt.is_some_and(|corp| eve_db::is_excluded_corp_member(corp, char_id));
-            let ally_ok = ally_id > 0 && snap.alliances.contains_key(&ally_id);
-            let target_ally_exists =
-                requested_owner_id.is_some_and(|oid| snap.alliances.contains_key(&oid));
-            (corp_id, ally_id, corp_opt.is_some(), ally_ok, target_ally_exists, excluded)
-        });
-        let expected_owner = match service {
-            "corpFittingMgr" => caller_corp,
-            "allianceFittingMgr" => caller_alliance,
-            _ => char_id,
+    let now_unix = ctx.now_unix();
+    let res = ctx.db.with_snapshot(|snap| -> Result<Vec<(PyRep, PyRep)>, BridgeRpcError> {
+        let owner_id = if is_community_query {
+            COMMUNITY_FITTING_CORP_ID
+        } else {
+            let owner_filter = args.first().and_then(|a| a.as_i64()).filter(|&oid| oid > 0);
+            match authorize_fitting_owner_in_snap(
+                snap,
+                &ctx.sde,
+                session,
+                scope,
+                char_id,
+                owner_filter,
+                "Viewing",
+                true,
+                now_unix,
+            )? {
+                AuthorizedFittingTarget::NpcCorpEmptyRead => return Ok(Vec::new()),
+                AuthorizedFittingTarget::Owner(oid) => oid,
+            }
         };
-        let default_owner = if expected_owner > 0 { expected_owner } else { char_id };
-        let owner_id = requested_owner_id.unwrap_or(default_owner);
-
-        // NPC-corp, uninserted-corp, and excluded-member callers must fail closed on
-        // `allianceFittingMgr` before `NotInAlliance` / `FittingOwnerMismatch` so they receive
-        // `CorpRoleDenied` rather than alliance-membership errors.
-        if service == "allianceFittingMgr"
-            && (eve_db::is_npc_corporation(&ctx.sde, caller_corp) || !corp_exists || excluded_member)
-        {
-            return Some(Err(deny_corp_fitting_role(
-                "Viewing corporation or alliance fittings requires player corporation membership",
-            )));
-        }
-        if service == "allianceFittingMgr" && !alliance_exists && !target_alliance_exists {
-            return Some(Err(crate::services::account_services::err(
-                "UserError",
-                "NotInAlliance",
-            )));
-        }
-        if (!args.is_empty() || method == "GetFittings") && owner_id != expected_owner {
-            return Some(Err(BridgeRpcError { code: "UserError".into(), message: "FittingOwnerMismatch".into(), client_error: None }));
-        }
-        // In V24.02, opening Fitting Management (`fittingSvc.GetAllFittingsForCharacter` / `GetAllFittings`)
-        // calls `corpFittingMgr.GetFittings(session.corpid)` alongside `charFittingMgr.GetFittings` and
-        // `corpFittingMgr.GetCommunityFittings`, including for NPC-corp pilots whose corporation has no
-        // player corporation row. Return `{}` cleanly for the caller's own NPC corporation without
-        // querying `saved_fittings`, while keeping all mutations and non-NPC/alliance paths fail-closed.
-        if service == "corpFittingMgr"
-            && method == "GetFittings"
-            && caller_corp > 0
-            && eve_db::is_npc_corporation(&ctx.sde, caller_corp)
-            && owner_id == caller_corp
-            && !excluded_member
-        {
-            return Some(Ok(PyRep::Dict(Vec::new())));
-        }
-        let is_shared_fitting_service = matches!(service, "corpFittingMgr" | "allianceFittingMgr");
-        if is_shared_fitting_service
-            && (eve_db::is_npc_corporation(&ctx.sde, caller_corp) || !corp_exists || excluded_member)
-        {
-            return Some(Err(deny_corp_fitting_role(
-                "Viewing corporation or alliance fittings requires player corporation membership",
-            )));
-        }
-        if service == "allianceFittingMgr" && !alliance_exists {
-            return Some(Err(crate::services::account_services::err(
-                "UserError",
-                "NotInAlliance",
-            )));
-        }
-        owner_id
-    };
-    let entries: Vec<(PyRep, PyRep)> = ctx.db.with_snapshot(|snap| {
         let mut fittings: Vec<_> = snap
             .saved_fittings
             .values()
@@ -374,7 +373,7 @@ fn handle_get_fittings(
             })
             .collect();
         fittings.sort_by_key(|f| f.fitting_id);
-        fittings
+        Ok(fittings
             .into_iter()
             .map(|f| {
                 let item_tuples: Vec<PyRep> = f
@@ -401,14 +400,18 @@ fn handle_get_fittings(
                     ]),
                 )
             })
-            .collect()
+            .collect())
     });
-    Some(Ok(PyRep::Dict(entries)))
+    match res {
+        Ok(entries) => Some(Ok(PyRep::Dict(entries))),
+        Err(e) => Some(Err(e)),
+    }
 }
 
 async fn handle_save_fitting(
     ctx: &ServerContext,
     session: &SessionState,
+    scope: FittingScope,
     service: &str,
     method: &str,
     args: &[PyRep],
@@ -416,20 +419,6 @@ async fn handle_save_fitting(
     let (_, char_id) = match ServerContext::require_character(session) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
-    };
-    let (caller_corp, caller_alliance) = ctx
-        .db
-        .with_snapshot(|snap| resolve_caller_corp_and_alliance(snap, session, char_id));
-    let default_owner = match service {
-        "corpFittingMgr" => if caller_corp > 0 { caller_corp } else { char_id },
-        "allianceFittingMgr" => if caller_alliance > 0 {
-            caller_alliance
-        } else if caller_corp > 0 {
-            caller_corp
-        } else {
-            char_id
-        },
-        _ => char_id,
     };
 
     let parse_fit_items = |items_arg: Option<&PyRep>,
@@ -669,14 +658,14 @@ async fn handle_save_fitting(
         validate_and_build_fit(name, raw_ship_type, description, items_rep)
     };
 
-    let mut owner_id = default_owner;
+    let mut owner_filter: Option<i64> = None;
     let mut fits_to_save: Vec<(String, TypeId, String, Vec<(TypeId, InventoryFlag, i32)>)> =
         Vec::new();
 
     if method == "SaveManyFittings" {
         let fittings_arg = if let Some(oid) = args.first().and_then(|a| a.as_i64()) {
             if oid > 0 {
-                owner_id = oid;
+                owner_filter = Some(oid);
             }
             args.get(1)
         } else {
@@ -719,7 +708,7 @@ async fn handle_save_fitting(
     } else if let Some(oid) = args.first().and_then(|a| a.as_i64()) {
         // V24 client signature: SaveFitting(ownerID, fitting)
         if oid > 0 {
-            owner_id = oid;
+            owner_filter = Some(oid);
         }
         let Some(fit_rep) = args.get(1) else {
             return Some(Err(BridgeRpcError {
@@ -786,41 +775,38 @@ async fn handle_save_fitting(
         }
     }
 
-    let owner_id = match resolve_and_authorize_fitting_owner(
-        ctx,
-        session,
-        service,
-        char_id,
-        Some(owner_id),
-        "Saving",
-    ) {
-        Ok(oid) => oid,
-        Err(e) => return Some(Err(e)),
+    let max_fittings: usize = match scope {
+        FittingScope::Character => MAX_CHAR_FITTINGS,
+        FittingScope::Corporation | FittingScope::Alliance => MAX_CORP_OR_ALLIANCE_FITTINGS,
     };
-    let is_corp_or_alliance = service == "corpFittingMgr"
-        || service == "allianceFittingMgr"
-        || owner_id != char_id;
-    let max_fittings: usize = if is_corp_or_alliance {
-        MAX_CORP_OR_ALLIANCE_FITTINGS
-    } else {
-        MAX_CHAR_FITTINGS
-    };
+    let now_unix = ctx.now_unix();
 
     let save_res = ctx.db.try_with_mut_snapshot(|snap| {
+        let owner_id = require_authorized_owner_in_snap(
+            snap,
+            &ctx.sde,
+            session,
+            scope,
+            char_id,
+            owner_filter,
+            "Saving",
+            now_unix,
+        )?;
         let current_count = snap
             .saved_fittings
             .values()
             .filter(|f| f.owner_id == owner_id)
             .count();
         if current_count + fits_to_save.len() > max_fittings {
-            return Err(BridgeRpcError {
-                code: "OwnerMaxFittings".into(),
-                message: format!(
-                    "Owner {owner_id} has {current_count} fittings; saving {} more would exceed maximum of {max_fittings}",
-                    fits_to_save.len()
-                ),
-                client_error: None,
-            });
+            let msg = format!(
+                "Owner {owner_id} has {current_count} fittings; saving {} more would exceed maximum of {max_fittings}",
+                fits_to_save.len()
+            );
+            return Err(BridgeRpcError::with_client_error(
+                "OwnerMaxFittings",
+                msg,
+                eve_proto::ClientError::user(eve_proto::UserErrorKey::OwnerMaxFittings),
+            ));
         }
         let mut saved_fits = Vec::with_capacity(fits_to_save.len());
         for (name, ship_type_id, description, parsed_items) in fits_to_save {
@@ -837,11 +823,11 @@ async fn handle_save_fitting(
             saved_fits.push(crate::router::notify_registry::UpdatedFittingKeyVal::from_saved_fitting(&rec));
             snap.saved_fittings.insert(id, rec);
         }
-        Ok(saved_fits)
+        Ok((owner_id, saved_fits))
     });
 
     match save_res {
-        Ok(saved_fits) => {
+        Ok((owner_id, saved_fits)) => {
             if is_community_fitting_owner(owner_id) {
                 crate::services::notify_emitters_character_services::emit_community_fittings_updated(ctx);
             }
@@ -883,7 +869,7 @@ async fn handle_save_fitting(
 async fn handle_update_fitting(
     ctx: &ServerContext,
     session: &SessionState,
-    service: &str,
+    scope: FittingScope,
     args: &[PyRep],
 ) -> Option<Result<PyRep, BridgeRpcError>> {
     let (_, char_id) = match ServerContext::require_character(session) {
@@ -891,30 +877,16 @@ async fn handle_update_fitting(
         Err(e) => return Some(Err(e)),
     };
     let rpc = crate::router::RpcArgs::positional(args);
-    // Supports (fittingID, ownerID, name, description), (ownerID, fittingID, name, description), or (fittingID, name, description)
+    // Canonical V24 wire shapes: (fittingID, ownerID, name, description) or (fittingID, name, description).
     let (fid, owner_filter, new_name, new_desc) = if args.len() >= 4 {
-        let a0 = match rpc.req_positive_i64(0, "fittingOrOwnerID") {
+        let fid = match rpc.req_positive_i64(0, "fittingID") {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
-        let a1 = match rpc.req_positive_i64(1, "ownerOrFittingID") {
+        let oid = match rpc.req_positive_i64(1, "ownerID") {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
-        let (fid, oid) = ctx.db.with_snapshot(|s| {
-            if s.saved_fittings.contains_key(&a0) {
-                (a0, a1)
-            } else if s.saved_fittings.contains_key(&a1)
-                || is_community_fitting_owner(a0)
-                || s.corporations.contains_key(&a0)
-                || s.characters.contains_key(&a0)
-                || s.alliances.contains_key(&a0)
-            {
-                (a1, a0)
-            } else {
-                (a0, a1)
-            }
-        });
         let name = match rpc.opt_str_max(2, "name", 100, 400) {
             Ok(v) => v.unwrap_or("").to_string(),
             Err(e) => return Some(Err(e)),
@@ -929,16 +901,6 @@ async fn handle_update_fitting(
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
-        let inferred_owner = if service == "corpFittingMgr" {
-            ctx.db.with_snapshot(|s| {
-                s.saved_fittings
-                    .get(&fid)
-                    .map(|f| f.owner_id)
-                    .filter(|&oid| is_community_fitting_owner(oid))
-            })
-        } else {
-            None
-        };
         let name = match rpc.opt_str_max(1, "name", 100, 400) {
             Ok(v) => v.unwrap_or("").to_string(),
             Err(e) => return Some(Err(e)),
@@ -947,41 +909,62 @@ async fn handle_update_fitting(
             Ok(v) => v.unwrap_or("").to_string(),
             Err(e) => return Some(Err(e)),
         };
-        (fid, inferred_owner, name, desc)
-    };
-    let target_owner = match resolve_and_authorize_fitting_owner(
-        ctx,
-        session,
-        service,
-        char_id,
-        owner_filter,
-        "Updating",
-    ) {
-        Ok(oid) => oid,
-        Err(e) => return Some(Err(e)),
+        (fid, None, name, desc)
     };
 
     if new_name.trim().is_empty() {
-        return Some(Err(BridgeRpcError {
-            code: "InvalidFittingName".into(),
-            message: "Fitting name cannot be empty".into(),
-            client_error: None,
-        }));
+        return Some(Err(BridgeRpcError::with_client_error(
+            "InvalidFittingName",
+            "Fitting name cannot be empty",
+            eve_proto::ClientError::CustomInfo("Fitting name cannot be empty".into()),
+        )));
     }
+    let now_unix = ctx.now_unix();
     let res = ctx.db.try_with_mut_snapshot(|snap| {
+        let effective_owner_filter = owner_filter.or_else(|| {
+            (scope == FittingScope::Corporation)
+                .then(|| {
+                    snap.saved_fittings
+                        .get(&fid)
+                        .map(|f| f.owner_id)
+                        .filter(|&oid| is_community_fitting_owner(oid))
+                })
+                .flatten()
+        });
+        let target_owner = require_authorized_owner_in_snap(
+            snap,
+            &ctx.sde,
+            session,
+            scope,
+            char_id,
+            effective_owner_filter,
+            "Updating",
+            now_unix,
+        )?;
         let Some(fit) = snap.saved_fittings.get_mut(&fid) else {
-            return Err(BridgeRpcError {
-                code: "FittingNotFound".into(),
-                message: format!("Saved fitting {fid} not found"),
-                client_error: None,
-            });
+            let msg = format!("Saved fitting {fid} not found");
+            return Err(BridgeRpcError::with_client_error(
+                "FittingNotFound",
+                msg,
+                eve_proto::ClientError::rejected(
+                    eve_proto::UserErrorKey::ItemNotFound,
+                    eve_proto::RejectionFacts::ModuleNotFound {
+                        module_id: fid,
+                        owner_entity_id: Some(target_owner),
+                        type_id: None,
+                    },
+                ),
+            ));
         };
         if fit.owner_id != target_owner {
-            return Err(BridgeRpcError {
-                code: "FittingOwnershipViolation".into(),
-                message: format!("Not authorized to update fitting {fid}"),
-                client_error: None,
-            });
+            let msg = format!("Not authorized to update fitting {fid}");
+            return Err(BridgeRpcError::with_client_error(
+                "FittingOwnershipViolation",
+                msg,
+                eve_proto::ClientError::user(
+                    eve_proto::UserErrorKey::CantDoThatWithSomeoneElsesStuff,
+                ),
+            ));
         }
         fit.name = new_name.clone();
         fit.description = new_desc.clone();
@@ -1013,7 +996,7 @@ async fn handle_update_fitting(
 async fn handle_delete_fitting(
     ctx: &ServerContext,
     session: &SessionState,
-    service: &str,
+    scope: FittingScope,
     method: &str,
     args: &[PyRep],
 ) -> Option<Result<PyRep, BridgeRpcError>> {
@@ -1021,6 +1004,7 @@ async fn handle_delete_fitting(
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
+    let now_unix = ctx.now_unix();
 
     if method == "DeleteManyFittings" {
         let (owner_filter, list_arg) = match (args.first(), args.get(1)) {
@@ -1031,40 +1015,41 @@ async fn handle_delete_fitting(
             (Some(list @ (PyRep::List(_) | PyRep::Tuple(_))), _) => (None, Some(list)),
             _ => (None, None),
         };
-        let target_owner = match resolve_and_authorize_fitting_owner(
-            ctx,
-            session,
-            service,
-            char_id,
-            owner_filter,
-            "Deleting",
-        ) {
-            Ok(oid) => oid,
-            Err(e) => return Some(Err(e)),
+        let parsed_ids = match list_arg {
+            Some(PyRep::List(items) | PyRep::Tuple(items)) => items
+                .iter()
+                .map(|item| item.as_i64().filter(|&id| id > 0))
+                .collect::<Option<Vec<i64>>>(),
+            _ => None,
         };
-        let Some(PyRep::List(items) | PyRep::Tuple(items)) = list_arg else {
-            return Some(Err(crate::services::account_services::err(
-                "UserError",
-                "InvalidFittingList",
-            )));
-        };
-        let mut target_ids = Vec::with_capacity(items.len());
-        for item in items {
-            let Some(fid) = item.as_i64().filter(|&id| id > 0) else {
-                return Some(Err(crate::services::account_services::err(
-                    "UserError",
+        let (target_owner, deleted_ids) = match ctx.db.try_with_mut_snapshot(|snap| {
+            let target_owner = require_authorized_owner_in_snap(
+                snap,
+                &ctx.sde,
+                session,
+                scope,
+                char_id,
+                owner_filter,
+                "Deleting",
+                now_unix,
+            )?;
+            let Some(target_ids) = parsed_ids else {
+                return Err(BridgeRpcError::with_client_error(
                     "InvalidFittingList",
-                )));
+                    "InvalidFittingList",
+                    eve_proto::ClientError::CustomInfo("Invalid fitting list".into()),
+                ));
             };
-            target_ids.push(fid);
-        }
-        let deleted_ids = match ctx.db.try_with_mut_snapshot(|snap| {
             for &fid in &target_ids {
                 if let Some(fit) = snap.saved_fittings.get(&fid) {
                     if fit.owner_id != target_owner {
-                        return Err(crate::services::account_services::err(
+                        let msg = format!("Not authorized to delete fitting {fid}");
+                        return Err(BridgeRpcError::with_client_error(
                             "FittingOwnershipViolation",
-                            format!("Not authorized to delete fitting {fid}"),
+                            msg,
+                            eve_proto::ClientError::user(
+                                eve_proto::UserErrorKey::CantDoThatWithSomeoneElsesStuff,
+                            ),
                         ));
                     }
                 }
@@ -1075,9 +1060,9 @@ async fn handle_delete_fitting(
                     removed.push(fid);
                 }
             }
-            Ok(removed)
+            Ok((target_owner, removed))
         }) {
-            Ok(ids) => ids,
+            Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
         ctx.emit_typed(
@@ -1102,78 +1087,96 @@ async fn handle_delete_fitting(
         Some(Ok(PyRep::List(deleted_list)))
     } else {
         let rpc = crate::router::RpcArgs::positional(args);
-        // Supports DeleteFitting(ownerID, fittingID), DeleteFitting(fittingID, ownerID), and DeleteFitting(fittingID)
-        let (owner_filter, fid) = if args.len() >= 2 {
-            let a0 = match rpc.req_positive_i64(0, "ownerOrFittingID") {
+        // Canonical V24 wire shapes (`AUTHZ-76`):
+        // - Character scope: DeleteFitting(fittingID) or DeleteFitting(ownerID, fittingID)
+        // - Corp / Alliance scope: DeleteFitting(ownerID, fittingID)
+        let (owner_filter, fid_opt, single_arg_id) = if args.len() >= 2 {
+            let oid = match rpc.req_positive_i64(0, "ownerID") {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let a1 = match rpc.req_positive_i64(1, "fittingOrOwnerID") {
+            let fid = match rpc.req_positive_i64(1, "fittingID") {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            ctx.db.with_snapshot(|s| {
-                if s.saved_fittings.contains_key(&a0) && !s.saved_fittings.contains_key(&a1) {
-                    (Some(a1), a0)
-                } else {
-                    (Some(a0), a1)
-                }
-            })
+            (Some(oid), Some(fid), None)
         } else {
-            let fid = match rpc.req_positive_i64(0, "fittingID") {
+            let arg0 = match rpc.req_positive_i64(
+                0,
+                if scope == FittingScope::Character {
+                    "fittingID"
+                } else {
+                    "ownerID"
+                },
+            ) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let inferred = if service == "corpFittingMgr" {
-                ctx.db.with_snapshot(|s| {
-                    s.saved_fittings
-                        .get(&fid)
+            if scope == FittingScope::Character {
+                (None, Some(arg0), None)
+            } else {
+                (Some(arg0), None, Some(arg0))
+            }
+        };
+        let (target_owner, deleted, deleted_fid) = match ctx.db.try_with_mut_snapshot(|snap| {
+            let (effective_owner_filter, effective_fid_opt) = if let Some(single_id) = single_arg_id
+            {
+                if scope == FittingScope::Corporation && can_manage_community_fittings(session) {
+                    if let Some(comm_oid) = snap
+                        .saved_fittings
+                        .get(&single_id)
                         .map(|f| f.owner_id)
                         .filter(|&oid| is_community_fitting_owner(oid))
-                })
-            } else {
-                None
-            };
-            (inferred, fid)
-        };
-        let target_owner = match resolve_and_authorize_fitting_owner(
-            ctx,
-            session,
-            service,
-            char_id,
-            owner_filter,
-            "Deleting",
-        ) {
-            Ok(oid) => oid,
-            Err(e) => return Some(Err(e)),
-        };
-        let deleted = match ctx.db.try_with_mut_snapshot(|snap| {
-            let Some(fit) = snap.saved_fittings.get(&fid) else {
-                if args.len() < 2
-                    && service != "charFittingMgr"
-                    && (fid == target_owner
-                        || snap.corporations.contains_key(&fid)
-                        || snap.alliances.contains_key(&fid))
-                {
-                    return Err(crate::services::account_services::err(
-                        "UserError",
-                        if fid != target_owner {
-                            "FittingOwnerMismatch"
-                        } else {
-                            "InvalidFittingID"
-                        },
-                    ));
+                    {
+                        (Some(comm_oid), Some(single_id))
+                    } else {
+                        (owner_filter, fid_opt)
+                    }
+                } else {
+                    (owner_filter, fid_opt)
                 }
-                return Ok(false);
+            } else {
+                (owner_filter, fid_opt)
+            };
+            let target_owner = require_authorized_owner_in_snap(
+                snap,
+                &ctx.sde,
+                session,
+                scope,
+                char_id,
+                effective_owner_filter,
+                "Deleting",
+                now_unix,
+            )?;
+            let Some(fid) = effective_fid_opt else {
+                return Err(BridgeRpcError::with_client_error(
+                    "InvalidFittingID",
+                    "InvalidFittingID",
+                    eve_proto::ClientError::rejected(
+                        eve_proto::UserErrorKey::ItemNotFound,
+                        eve_proto::RejectionFacts::ModuleNotFound {
+                            module_id: 0,
+                            owner_entity_id: Some(target_owner),
+                            type_id: None,
+                        },
+                    ),
+                ));
+            };
+            let Some(fit) = snap.saved_fittings.get(&fid) else {
+                return Ok((target_owner, false, fid));
             };
             if fit.owner_id != target_owner {
-                return Err(crate::services::account_services::err(
+                let msg = format!("Not authorized to delete fitting {fid}");
+                return Err(BridgeRpcError::with_client_error(
                     "FittingOwnershipViolation",
-                    format!("Not authorized to delete fitting {fid}"),
+                    msg,
+                    eve_proto::ClientError::user(
+                        eve_proto::UserErrorKey::CantDoThatWithSomeoneElsesStuff,
+                    ),
                 ));
             }
             snap.saved_fittings.remove(&fid);
-            Ok(true)
+            Ok((target_owner, true, fid))
         }) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
@@ -1192,7 +1195,7 @@ async fn handle_delete_fitting(
                 crate::router::NotificationTarget::Character(char_id),
                 crate::router::notify_registry::OnFittingDeleted {
                     owner_id: target_owner,
-                    fit_id: fid,
+                    fit_id: deleted_fid,
                 },
             );
         }

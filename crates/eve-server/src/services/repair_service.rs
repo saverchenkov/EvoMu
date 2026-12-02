@@ -355,9 +355,7 @@ pub fn handle_repair_get_quotes(
         });
     }
     let active_ship = session.ship_id;
-    let corp_id = session.corporation_id.or_else(|| {
-        ctx.db.with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.corporation_id))
-    });
+    let corp_id = ctx.db.with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.corporation_id));
     let role_loc = dock_loc.or(repair_sid);
     let corp_roles_at_loc = corp_id.map(|cid| {
         crate::services::inventory_fitting::get_effective_corp_roles_at_location(
@@ -537,9 +535,7 @@ pub async fn handle_repair_items_in_location(
             });
         }
     }
-    let corp_id = session.corporation_id.or_else(|| {
-        ctx.db.with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.corporation_id))
-    });
+    let corp_id = ctx.db.with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.corporation_id));
     let corp_roles_at_loc = corp_id.map(|cid| {
         crate::services::inventory_fitting::get_effective_corp_roles_at_location(
             ctx,

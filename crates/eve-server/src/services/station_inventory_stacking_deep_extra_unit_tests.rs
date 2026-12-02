@@ -167,8 +167,20 @@ async fn station_metadata_guests_standing_and_service_check() {
             let mut mc = corp.clone();
             mc.corporation_id = corp_id;
             mc.alliance_id = Some(alliance_id);
+            mc.members.insert(char_id);
             snap.corporations.insert(corp_id, mc);
         }
+        snap.alliances.insert(
+            alliance_id,
+            eve_db::AllianceRecord {
+                alliance_id,
+                name: "Station Ally".into(),
+                short_name: "STAL".into(),
+                executor_corp_id: corp_id,
+                member_corp_ids: std::collections::HashSet::new(),
+            },
+        );
+        snap.set_corporation_alliance(corp_id, Some(alliance_id));
         snap.structures.insert(
             1_000_000_010_001,
             UpwellStructureRecord {

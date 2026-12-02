@@ -10,7 +10,7 @@ use eve_proto::{
     BridgeRpcError, ClientError, InternalFaultKind, PyRep, RejectionFacts, RpcFault, UserErrorArg,
     UserErrorKey,
 };
-use eve_sde::classification::{is_npc_corporation, is_player_corporation};
+use eve_sde::classification::is_player_corporation;
 use std::collections::HashMap;
 
 #[derive(Debug)]
@@ -216,13 +216,9 @@ pub(crate) fn resolve_sov_hub_id(
 }
 
 fn caller_corp_and_alliance(snap: &eve_db::WorldStateSnapshot, char_id: i64) -> (i64, Option<i64>) {
-    let char_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
-    let char_alliance = snap
-        .characters
-        .get(&char_id)
-        .and_then(|c| c.alliance_id)
-        .or_else(|| snap.corporations.get(&char_corp).and_then(|c| c.alliance_id));
-    (char_corp, char_alliance)
+    let (char_corp, char_alliance) =
+        eve_db::corp_actor::resolve_char_corp_and_alliance(snap, None, char_id);
+    (char_corp.unwrap_or(0), char_alliance)
 }
 
 fn session_is_sov_hub_owner_manager(
@@ -968,54 +964,31 @@ pub(crate) async fn handle_fault(
             };
             let now_unix = ctx.now_unix();
             let skyhooks = ctx.db.with_snapshot(|snap| -> Result<Vec<PyRep>, RpcFault> {
-                let corp_id = snap
-                    .characters
-                    .get(&char_id)
-                    .map(|c| c.corporation_id)
-                    .or(session.corporation_id)
-                    .unwrap_or(0);
-                let corp_record = snap.corporations.get(&corp_id);
-                if corp_id <= 0
-                    || (corp_record.is_none() && is_npc_corporation(&ctx.sde, corp_id))
-                {
+                let actor = eve_db::CorpActor::resolve(snap, &ctx.sde, char_id, now_unix);
+                let corp_id = actor.corp_id;
+                if corp_id <= 0 || actor.is_npc_corp {
                     return Err(RpcFault::client(ClientError::user(
                         UserErrorKey::NotAvailableForNpcCorp,
                     )));
                 }
                 if !session.has_gm_role() {
-                    if let Some(corp) = corp_record {
-                        if corp.ceo_id != char_id
-                            && !corp.members.is_empty()
-                            && !corp.members.contains(&char_id)
-                        {
-                            return Err(RpcFault::client(ClientError::user_with_args(
-                                UserErrorKey::CrpAccessDenied,
-                                [(
-                                    "reason",
-                                    UserErrorArg::Str(format!(
-                                        "Character {char_id} is not a member of corporation {corp_id}"
-                                    )),
-                                )],
-                            )));
-                        }
-                        let (is_ceo, eff_roles) = snap.effective_corp_roles_at_db(
-                            corp_id,
-                            char_id,
-                            None,
-                            now_unix,
-                        );
-                        if corp.ceo_id != char_id
-                            && !is_ceo
-                            && !eve_db::corp_roles::has_role(
-                                eff_roles,
-                                eve_db::corp_roles::ROLE_STATION_MANAGER,
-                            )
-                        {
-                            return Err(RpcFault::client(ClientError::user(
-                                UserErrorKey::CannotAccessCorpStructureListLackingRoles,
-                            )));
-                        }
-                    } else {
+                    if !actor.corp_exists {
+                        return Err(RpcFault::client(ClientError::user(
+                            UserErrorKey::CannotAccessCorpStructureListLackingRoles,
+                        )));
+                    }
+                    if actor.is_excluded {
+                        return Err(RpcFault::client(ClientError::user_with_args(
+                            UserErrorKey::CrpAccessDenied,
+                            [(
+                                "reason",
+                                UserErrorArg::Str(format!(
+                                    "Character {char_id} is not a member of corporation {corp_id}"
+                                )),
+                            )],
+                        )));
+                    }
+                    if !actor.is_director_or(eve_db::corp_roles::ROLE_STATION_MANAGER) {
                         return Err(RpcFault::client(ClientError::user(
                             UserErrorKey::CannotAccessCorpStructureListLackingRoles,
                         )));

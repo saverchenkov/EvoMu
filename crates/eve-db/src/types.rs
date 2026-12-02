@@ -1098,7 +1098,7 @@ pub mod corp_roles {
     pub const CORP_DELAYED_DIVISION_ROLE_MASK: u64 = ((1u64 << 21) - 1) << 13;
 
     pub fn has_role(role_mask: u64, required: u64) -> bool {
-        role_mask == u64::MAX || (role_mask & ROLE_DIRECTOR) != 0 || (role_mask & required) == required
+        (role_mask & ROLE_DIRECTOR) != 0 || (role_mask & required) == required
     }
 
     /// Canonical corporation role definitions `(bitmask, client_role_name, esi_role_name)`
@@ -1257,6 +1257,11 @@ impl CorporationRecord {
 
     pub fn master_wallet_balance(&self) -> IskCents {
         self.division_balance(1)
+    }
+
+    /// Returns `true` when `char_id` is the CEO or an explicit member of this corporation.
+    pub fn is_member_or_ceo(&self, char_id: i64) -> bool {
+        self.ceo_id == char_id || self.members.contains(&char_id)
     }
 
     /// Returns the explicitly stored base role mask for `char_id`, if an entry exists.

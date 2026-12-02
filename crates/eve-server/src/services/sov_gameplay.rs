@@ -1804,8 +1804,13 @@ async fn handle_anchor_sov_hub_rpc_fault(
     let first_arg = args.first().and_then(|a| a.as_i64()).unwrap_or(0);
     let now = ctx.now_unix();
     let hub_id = try_sov_mut_snapshot(&ctx.db, |snap| {
-        let corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
-        let ally_id = snap.corporations.get(&corp_id).and_then(|c| c.alliance_id).or(session.alliance_id)
+        let corp_id = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
+        let ally_id = eve_db::corp_actor::resolve_corp_alliance_id(
+            snap,
+            &ctx.sde,
+            corp_id,
+            snap.characters.get(&char_id),
+        )
             .ok_or_else(|| {
                 RpcFault::client(ClientError::user_with_args(
                     UserErrorKey::CannotLaunchRequiresAlliance,

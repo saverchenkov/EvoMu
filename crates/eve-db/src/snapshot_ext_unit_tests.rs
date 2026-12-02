@@ -471,10 +471,10 @@ fn effective_corp_roles_at_enforces_24h_stasis_location_scoping_and_ceo_immunity
     gov.role_drop_timestamps.insert(member_id, now);
     snap.corp_governance.insert(corp_id, gov);
 
-    // 1. CEO always gets (true, u64::MAX) even without an entry in member_roles.
+    // 1. CEO returns is_ceo = true with explicit roles mask (0) without injecting a u64::MAX sentinel.
     assert_eq!(
         snap.effective_corp_roles_at_db(corp_id, ceo_id, Some(other_id), now),
-        (true, u64::MAX)
+        (true, 0)
     );
 
     // 2. Role-drop stasis is active within 24h and clears once 86,400s elapse.

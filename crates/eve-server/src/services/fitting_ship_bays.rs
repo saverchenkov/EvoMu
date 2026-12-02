@@ -102,7 +102,10 @@ pub(crate) async fn board_stored_ship(
             return Err(err("InvalidFrigateGroup", format!("Stored ship {stored_id} in FEB is not a frigate")));
         }
     }
-    let corp_id = session.corporation_id.unwrap_or(0);
+    let corp_id = ctx
+        .db
+        .with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.corporation_id))
+        .unwrap_or(0);
     if let Some(dock) = dock_id {
         if !(host_id == dock || host_loc == Some(dock)) {
             return Err(err("ShipOutOfBoardingRange", format!("Bay host {host_id} is not at your dock {dock}")));
@@ -712,7 +715,10 @@ pub(crate) async fn ship_drop(
         return Err(err("InvalidArgument", "Drop requires at least one itemID"));
     }
     let drop_owner = args.get(1).and_then(|a| a.as_i64()).unwrap_or(char_id);
-    let session_corp = session.corporation_id.unwrap_or(0);
+    let session_corp = ctx
+        .db
+        .with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.corporation_id))
+        .unwrap_or(0);
     if drop_owner != char_id && (session_corp == 0 || drop_owner != session_corp) {
         return Err(err("UserError", "Cannot drop item with foreign owner"));
     }

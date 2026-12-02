@@ -217,11 +217,7 @@ fn esi_corp_bookmark_session(
     corp_id: i64,
     caller_cid: i64,
 ) -> eve_machonet::SessionState {
-    let alliance_id = snap
-        .corporations
-        .get(&corp_id)
-        .and_then(|c| c.alliance_id)
-        .or_else(|| snap.characters.get(&caller_cid).and_then(|ch| ch.alliance_id));
+    let alliance_id = snap.alliances.alliance_of_corp(corp_id);
     eve_machonet::SessionState {
         user_id: u64::try_from(caller_cid).ok(),
         character_id: Some(caller_cid),
@@ -231,15 +227,40 @@ fn esi_corp_bookmark_session(
     }
 }
 
-fn esi_caller_in_corp(snap: &eve_db::WorldStateSnapshot, corp_id: i64, caller_cid: i64) -> bool {
-    snap.characters
-        .get(&caller_cid)
-        .is_some_and(|ch| ch.corporation_id == corp_id)
-        || snap.corporations.get(&corp_id).is_some_and(|corp| {
-            corp.ceo_id == caller_cid
-                || corp.members.contains(&caller_cid)
-                || corp.member_roles.contains_key(&caller_cid)
-        })
+fn esi_corp_folder_visible(
+    snap: &eve_db::WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
+    esi_sess: &eve_machonet::SessionState,
+    corp_id: i64,
+    cid: i64,
+    folder: &eve_db::BookmarkFolderRecord,
+) -> bool {
+    use crate::services::fleet_social::fleet_social_access_group_bookmarks::{
+        folder_access_level, AccessLevel,
+    };
+    if folder_access_level(snap, esi_sess, cid, folder) >= AccessLevel::View {
+        return true;
+    }
+    let has_acl_groups = folder.admin_group_id.is_some()
+        || folder.manage_group_id.is_some()
+        || folder.use_group_id.is_some()
+        || folder.view_group_id.is_some();
+    !has_acl_groups
+        && folder.is_shared
+        && folder.corporation_id == Some(corp_id)
+        && esi_caller_in_corp(snap, sde, corp_id, cid)
+}
+
+fn esi_caller_in_corp(
+    snap: &eve_db::WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
+    corp_id: i64,
+    caller_cid: i64,
+) -> bool {
+    // Enforce canonical DB player-corp membership (`ch.corporation_id == corp_id` and
+    // `!is_excluded_corp_member`) instead of accepting stale `member_roles` entries (`F12`).
+    let actor = eve_db::CorpActor::resolve(snap, sde, caller_cid, 0);
+    actor.is_member && actor.corp_id == corp_id
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -579,7 +600,9 @@ pub fn dispatch_char_social_route_with_claims(
                     char_id,
                     now,
                 );
-                let roles = super::corp_governance_routes::decode_corp_roles(eff.roles);
+                let roles = super::corp_governance_routes::decode_corp_roles(
+                    eve_db::wire_session_corp_role(eff.is_ceo, eff.roles),
+                );
                 let roles_at_hq =
                     super::corp_governance_routes::decode_corp_roles(eff.roles_at_hq);
                 let roles_at_base =
@@ -787,7 +810,7 @@ pub fn dispatch_char_social_route_with_claims(
                 }
                 let esi_sess_opt = match caller_cid_opt {
                     Some(cid) => {
-                        if !esi_caller_in_corp(snap, corp_id, cid) {
+                        if !esi_caller_in_corp(snap, &ctx.sde, corp_id, cid) {
                             return RouteExecutionResult::error(
                                 403,
                                 format!("Character {cid} is not a member of corporation {corp_id}"),
@@ -822,10 +845,8 @@ pub fn dispatch_char_social_route_with_claims(
                             return false;
                         }
                         if let (Some((cid, ref esi_sess)), Some(f)) = (&esi_sess_opt, folder_opt) {
-                            use crate::services::fleet_social::fleet_social_access_group_bookmarks::{
-                                folder_access_level, AccessLevel,
-                            };
-                            if folder_access_level(snap, esi_sess, *cid, f) < AccessLevel::View {
+                            if !esi_corp_folder_visible(snap, &ctx.sde, esi_sess, corp_id, *cid, f)
+                            {
                                 return false;
                             }
                         }
@@ -870,7 +891,7 @@ pub fn dispatch_char_social_route_with_claims(
                 }
                 let esi_sess_opt = match caller_cid_opt {
                     Some(cid) => {
-                        if !esi_caller_in_corp(snap, corp_id, cid) {
+                        if !esi_caller_in_corp(snap, &ctx.sde, corp_id, cid) {
                             return RouteExecutionResult::error(
                                 403,
                                 format!("Character {cid} is not a member of corporation {corp_id}"),
@@ -887,10 +908,7 @@ pub fn dispatch_char_social_route_with_claims(
                         return false;
                     }
                     if let Some((cid, ref esi_sess)) = esi_sess_opt {
-                        use crate::services::fleet_social::fleet_social_access_group_bookmarks::{
-                            folder_access_level, AccessLevel,
-                        };
-                        if folder_access_level(snap, esi_sess, cid, f) < AccessLevel::View {
+                        if !esi_corp_folder_visible(snap, &ctx.sde, esi_sess, corp_id, cid, f) {
                             return false;
                         }
                     }

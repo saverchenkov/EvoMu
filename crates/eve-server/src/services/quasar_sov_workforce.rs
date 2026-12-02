@@ -48,7 +48,7 @@ pub(crate) fn mode(snap: &WorldStateSnapshot, hub_id: i64) -> PersistedWorkforce
 fn linked_owners(snap: &WorldStateSnapshot, a: i64, b: i64) -> bool {
     match (hub_owner(snap, a), hub_owner(snap, b)) {
         (Some(ca), Some(cb)) => {
-            let probe = Caller { cid: 0, corp: ca, alliance: super::quasar_sov_hub::corp_alliance(snap, ca), roles: 0 };
+            let probe = Caller { cid: 0, corp: ca, alliance: super::quasar_sov_hub::corp_alliance(snap, ca), is_ceo: false, roles: 0 };
             same_owner(snap, &probe, cb)
         }
         _ => false,

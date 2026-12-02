@@ -726,15 +726,11 @@ pub(super) fn handle_add_corporation(
             division_id: d, name: if d == 1 { "Master Wallet".into() } else { format!("Division {d}") }, balance: IskCents(0),
         }).collect();
 
-        let mut member_roles = HashMap::new();
-        member_roles.insert(char_id, u64::MAX);
-
         let mut corp_rec = CorporationRecord::new(cid, name, ticker, char_id);
         corp_rec.tax_rate = tax_rate;
         corp_rec.loyalty_point_tax_rate = explicit_lp_tax;
         corp_rec.typeface = typeface.clone();
         corp_rec.members = HashSet::from([char_id]);
-        corp_rec.member_roles = member_roles;
         corp_rec.wallet_divisions = wallet_divisions;
         corp_rec.description = description.to_string();
         corp_rec.url = url.to_string();
@@ -744,7 +740,6 @@ pub(super) fn handle_add_corporation(
         let init_limit = crate::domain::corp_governance::corp_member_limit_from_skills(&ctx.sde, snap, char_id);
         snap.corp_member_limits.insert(cid, init_limit);
         let state = snap.corp_governance.entry(cid).or_default();
-        state.member_limit = Some(init_limit as usize);
         state.shares.insert(cid, 1_000);
         state.company_shares = 1_000;
         state.logo = (shape1, shape2, shape3, color1);
@@ -825,15 +820,16 @@ pub(super) fn handle_add_corporation(
             crate::services::structure_control_ops::notify_released_structure_controllers(ctx, &released);
             let old_corp_role = session.corp_role;
             let old_alliance_id = session.alliance_id;
+            let ceo_wire_role = eve_db::wire_session_corp_role(true, 0);
             session.corporation_id = Some(corp_id);
             session.alliance_id = None;
-            session.corp_role = u64::MAX;
+            session.corp_role = ceo_wire_role;
             super::fleet_social_persistence::queue_forced_corp_sync(
                 ctx,
                 char_id,
                 corp_id,
                 None,
-                u64::MAX,
+                ceo_wire_role,
             );
             let (act_ship, c_sys, c_dock) = ctx.db.with_snapshot(|s| {
                 s.characters
@@ -863,7 +859,7 @@ pub(super) fn handle_add_corporation(
             }
             let mut sess_changes = vec![
                 (PyRep::String("corpid".into()), PyRep::Tuple(vec![PyRep::Integer(old_corp_id), PyRep::Integer(corp_id)])),
-                (PyRep::String("corprole".into()), PyRep::Tuple(vec![PyRep::Integer(old_corp_role as i64), PyRep::Integer(u64::MAX as i64)])),
+                (PyRep::String("corprole".into()), PyRep::Tuple(vec![PyRep::Integer(old_corp_role as i64), PyRep::Integer(ceo_wire_role as i64)])),
             ];
             if let Some(prev_ally) = old_alliance_id {
                 sess_changes.push((PyRep::String("allianceid".into()), PyRep::Tuple(vec![PyRep::Integer(prev_ally), PyRep::None])));
@@ -910,17 +906,27 @@ pub(super) fn handle_add_corporation(
     }
 }
 
-/// Resolves the caller's character and corporation context without mutating role state.
-pub(super) fn resolve_char_corp(
-    ctx: &ServerContext,
-    session: &SessionState,
-) -> Result<(i64, i64, u64), BridgeRpcError> {
-    let (_, char_id) = ServerContext::require_character(session)?;
-    let now_unix = ctx.now_unix();
-    let corp_id = ctx.db.with_snapshot(|s| {
-        eve_db::CorpActor::resolve(s, &ctx.sde, char_id, now_unix).corp_id
-    });
-    Ok((corp_id, char_id, now_unix))
+fn require_corp_gov_role_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
+    corp_id: i64,
+    char_id: i64,
+    required_extra: u64,
+    now_unix: u64,
+    action: &str,
+    message: &str,
+) -> Result<(), BridgeRpcError> {
+    let actor = eve_db::CorpActor::resolve_for_corp(snap, sde, corp_id, char_id, None, now_unix);
+    if actor.is_director_or(required_extra) {
+        return Ok(());
+    }
+    Err(BridgeRpcError::insufficient_role_with_code(
+        "CorpRoleDenied",
+        corp_roles::ROLE_DIRECTOR | required_extra,
+        actor.effective_roles,
+        action,
+        message,
+    ))
 }
 
 pub(super) fn handle_corp_gov(
@@ -931,14 +937,15 @@ pub(super) fn handle_corp_gov(
     args: &[PyRep],
     kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    let (corp_id, char_id, now_unix) = match resolve_char_corp(ctx, session) {
+    let (_, char_id) = match ServerContext::require_character(session) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    let (has_director, has_comms, has_diplomat) = ctx.db.with_snapshot(|snap| {
-        let actor =
-            eve_db::CorpActor::resolve_for_corp(snap, &ctx.sde, corp_id, char_id, None, now_unix);
+    let now_unix = ctx.now_unix();
+    let (corp_id, has_director, has_comms, has_diplomat) = ctx.db.with_snapshot(|snap| {
+        let actor = eve_db::CorpActor::resolve(snap, &ctx.sde, char_id, now_unix);
         (
+            actor.corp_id,
             actor.is_director(),
             actor.is_director_or(corp_roles::ROLE_PERSONNEL_MANAGER | corp_roles::ROLE_CHAT_MANAGER),
             actor.is_director_or(corp_roles::ROLE_DIPLOMAT),
@@ -967,6 +974,16 @@ pub(super) fn handle_corp_gov(
                 }));
             }
             let tx_res = ctx.db.try_with_mut_snapshot(|snap| {
+                require_corp_gov_role_in_snap(
+                    snap,
+                    &ctx.sde,
+                    corp_id,
+                    char_id,
+                    0,
+                    now_unix,
+                    "MoveCompanyShares",
+                    "MoveCompanyShares requires CEO or Director role",
+                )?;
                 if !snap.characters.contains_key(&target_id) && !snap.corporations.contains_key(&target_id) {
                     return Err(BridgeRpcError { code: "TargetNotFound".into(), message: format!("Share transfer recipient {target_id} does not exist"), client_error: None });
                 }
@@ -1328,7 +1345,17 @@ pub(super) fn handle_corp_gov(
         ("corpRegistry", "UpdateTitle") | ("corpRegistry", "UpdateTitles") => {
             if !has_director { return deny_role("Updating corporation titles requires CEO or Director role"); }
             let rows_to_update = parse_title_update_rows(args);
-                let (changes_out, sync_updates, matured_grants) = match ctx.db.try_with_mut_snapshot(|snap| {
+            let (changes_out, sync_updates, matured_grants) = match ctx.db.try_with_mut_snapshot(|snap| {
+                require_corp_gov_role_in_snap(
+                    snap,
+                    &ctx.sde,
+                    corp_id,
+                    char_id,
+                    0,
+                    now_unix,
+                    "UpdateTitles",
+                    "Updating corporation titles requires CEO or Director role",
+                )?;
                 let matured_grants = super::fleet_social_corps::fold_due_pending_corp_grants_in_snap(snap, corp_id, now_unix);
                 if snap.corporations.contains_key(&corp_id) {
                     snap.seed_default_corp_titles(corp_id);
@@ -1429,8 +1456,21 @@ pub(super) fn handle_corp_gov(
 
         ("corpRegistry", "DeleteTitle") => {
             if !has_director { return deny_role("Deleting corporation titles requires CEO or Director role"); }
-            let title_id = args.first().and_then(|a| a.as_i64()).unwrap_or(1);
+            let title_id = match crate::router::RpcArgs::positional(args).req_positive_i64(0, "titleID") {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             let (prev, sync_updates) = match ctx.db.try_with_mut_snapshot(|snap| {
+                require_corp_gov_role_in_snap(
+                    snap,
+                    &ctx.sde,
+                    corp_id,
+                    char_id,
+                    0,
+                    now_unix,
+                    "DeleteTitle",
+                    "Deleting corporation titles requires CEO or Director role",
+                )?;
                 if let Some(titles) = snap.corp_titles.get_mut(&corp_id) {
                     titles.retain(|t| t.title_id != title_id);
                 }
@@ -1510,15 +1550,13 @@ pub(super) fn handle_corp_gov(
                     });
                 }
                 let matured_grants = super::fleet_social_corps::fold_due_pending_corp_grants_in_snap(snap, corp_id, now_unix);
-                let corp = snap.corporations.get_mut(&corp_id).unwrap();
-                corp.ceo_id = next_ceo;
-                if next_ceo != char_id {
-                    corp.member_roles.insert(char_id, 0);
-                }
-                if next_ceo > 0 {
-                    corp.member_roles.insert(next_ceo, u64::MAX);
-                }
-                snap.corp_role_assignments.remove(&(corp_id, char_id));
+                eve_db::corp_actor::transfer_ceo_in_snap(
+                    snap,
+                    corp_id,
+                    char_id,
+                    next_ceo,
+                    next_ceo != char_id,
+                );
                 Ok((next_ceo, corp_ally, matured_grants))
             });
             match res {
@@ -1531,12 +1569,13 @@ pub(super) fn handle_corp_gov(
                         );
                     }
                     if next_ceo > 0 {
+                        let new_ceo_wire = eve_db::wire_session_corp_role(true, 0);
                         super::fleet_social_persistence::queue_forced_corp_sync(
                             ctx,
                             next_ceo,
                             corp_id,
                             corp_ally,
-                            u64::MAX,
+                            new_ceo_wire,
                         );
                     }
                     let change = PyRep::Dict(vec![(
@@ -1572,16 +1611,16 @@ pub(super) fn handle_corp_gov(
         }
 
         ("voteManager", "InsertVote") | ("corpRegistry", "InsertVote") => {
-            let (case_id, option_id) = if args.len() >= 3 {
-                (
-                    args.get(1).and_then(|a| a.as_i64()).unwrap_or(1),
-                    args.get(2).and_then(|a| a.as_i64()).unwrap_or(1),
-                )
+            let rpc = crate::router::RpcArgs::positional(args);
+            let (case_id, option_id) = match if args.len() >= 3 {
+                rpc.req_positive_i64(1, "voteCaseID")
+                    .and_then(|c| rpc.req_i64(2, "optionID").map(|o| (c, o)))
             } else {
-                (
-                    args.first().and_then(|a| a.as_i64()).unwrap_or(1),
-                    args.get(1).and_then(|a| a.as_i64()).unwrap_or(1),
-                )
+                rpc.req_positive_i64(0, "voteCaseID")
+                    .and_then(|c| rpc.req_i64(1, "optionID").map(|o| (c, o)))
+            } {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
             };
             let weight = match ctx.db.try_with_mut_snapshot(|snap| -> Result<i64, BridgeRpcError> {
                 let vc = snap.corp_vote_cases.get(&case_id).ok_or_else(|| BridgeRpcError { code: "VoteCaseNotFound".into(), message: format!("Vote case {case_id} not found"), client_error: None })?;
@@ -1656,22 +1695,36 @@ pub(super) fn handle_corp_gov(
         ("voteManager", "GetCorpSanctionedActions") => handle_vote_queries(ctx, corp_id, now_unix, method, args),
 
         ("voteManager", "ActivateSanctionedAction") => {
-            let case_id = if args.len() >= 2 && args.first().and_then(|a| a.as_i64()) == Some(corp_id) {
-                args.get(1).and_then(|a| a.as_i64()).unwrap_or(1)
-            } else {
-                args.first().and_then(|a| a.as_i64()).unwrap_or(1)
+            let rpc = crate::router::RpcArgs::positional(args);
+            let case_idx = usize::from(
+                args.len() >= 2 && args.first().and_then(|a| a.as_i64()) == Some(corp_id),
+            );
+            let case_id = match rpc.req_positive_i64(case_idx, "voteCaseID") {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
             };
-            let is_ceo_election_case = ctx
-                .db
-                .with_snapshot(|s| s.corp_vote_cases.get(&case_id).is_some_and(|vc| vc.vote_type == 0));
-            if !has_director && !is_ceo_election_case {
-                return deny_role("Activating sanctioned actions requires CEO or Director role");
-            }
             let mut old_ceo_id = char_id;
             let mut new_ceo_id = char_id;
             let mut is_ceo_vote = false;
             let mut share_delta: Option<(i64, i64, i64)> = None;
             let res = ctx.db.try_with_mut_snapshot(|snap| -> Result<Vec<super::fleet_social_corps::MaturedCorpGrant>, BridgeRpcError> {
+                let actor = eve_db::CorpActor::resolve_for_corp(
+                    snap, &ctx.sde, corp_id, char_id, None, now_unix,
+                );
+                if !actor.is_director()
+                    && snap
+                        .corp_vote_cases
+                        .get(&case_id)
+                        .is_none_or(|vc| vc.vote_type != 0)
+                {
+                    return Err(BridgeRpcError::insufficient_role_with_code(
+                        "CorpRoleDenied",
+                        corp_roles::ROLE_DIRECTOR,
+                        actor.effective_roles,
+                        "ActivateSanctionedAction",
+                        "Activating sanctioned actions requires CEO or Director role",
+                    ));
+                }
                 let mut matured_grants = Vec::new();
                 let (passed, win_param, _) = {
                     let vc = snap.corp_vote_cases.get(&case_id).ok_or_else(|| BridgeRpcError { code: "VoteCaseNotFound".into(), message: format!("Vote case {case_id} not found"), client_error: None })?;
@@ -1827,18 +1880,17 @@ pub(super) fn handle_corp_gov(
                         return Err(BridgeRpcError { code: "CandidateNotMember".into(), message: "CEO election candidate is not a member of the corporation".into(), client_error: None });
                     }
                     matured_grants = super::fleet_social_corps::fold_due_pending_corp_grants_in_snap(snap, corp_id, now_unix);
-                    let corp = snap.corporations.get_mut(&corp_id).unwrap();
-                    old_ceo_id = corp.ceo_id;
-                    if old_ceo_id > 0 && old_ceo_id != new_ceo_id {
-                        if corp.member_base_roles_opt(old_ceo_id) == Some(u64::MAX) {
-                            corp.member_roles.insert(old_ceo_id, 0);
-                        }
-                    }
-                    corp.ceo_id = new_ceo_id;
-                    corp.member_roles.insert(new_ceo_id, u64::MAX);
-                    if old_ceo_id > 0 && old_ceo_id != new_ceo_id {
-                        snap.corp_role_assignments.remove(&(corp_id, old_ceo_id));
-                    }
+                    old_ceo_id = snap
+                        .corporations
+                        .get(&corp_id)
+                        .map_or(0, |c| c.ceo_id);
+                    eve_db::corp_actor::transfer_ceo_in_snap(
+                        snap,
+                        corp_id,
+                        old_ceo_id,
+                        new_ceo_id,
+                        false,
+                    );
                 } else if let Some(new_flag) = item_lock_flag_update {
                     if let Some(it) = snap.items.get_mut(&win_param) {
                         it.flag = new_flag;
@@ -1874,17 +1926,18 @@ pub(super) fn handle_corp_gov(
                                 old_ceo_roles,
                             );
                         }
+                        let new_ceo_wire = eve_db::wire_session_corp_role(true, 0);
                         super::fleet_social_persistence::queue_forced_corp_sync(
                             ctx,
                             new_ceo_id,
                             corp_id,
                             corp_ally,
-                            u64::MAX,
+                            new_ceo_wire,
                         );
                         if session.character_id == Some(old_ceo_id) && old_ceo_id != new_ceo_id {
                             session.corp_role = old_ceo_roles;
                         } else if session.character_id == Some(new_ceo_id) {
-                            session.corp_role = u64::MAX;
+                            session.corp_role = new_ceo_wire;
                         }
                     }
                     ctx.emit_typed(
@@ -1959,15 +2012,6 @@ pub(super) fn handle_corp_gov(
         ("corpRegistry", "DeleteBulletin") => handle_corp_bulletins(ctx, session, corp_id, char_id, now_unix, has_comms, method, args),
 
         ("corpRecProxy", "CreateRecruitmentAd") | ("corpRecProxy", "UpdateRecruitmentAd") => {
-            let has_role = ctx.db.with_snapshot(|snap| {
-                eve_db::CorpActor::resolve_for_corp(
-                    snap, &ctx.sde, corp_id, char_id, None, now_unix,
-                )
-                .is_director_or(corp_roles::ROLE_PERSONNEL_MANAGER)
-            });
-            if !has_role {
-                return deny_role("Managing recruitment ads requires Personnel Manager or Director role");
-            }
             let parsed = match parse_recruitment_ad_args(method, args, kwargs) {
                 Ok(p) => p,
                 Err(e) => return Some(Err(e)),
@@ -1977,6 +2021,16 @@ pub(super) fn handle_corp_gov(
             let title_out = parsed.title.clone();
             let type_mask_out = parsed.type_mask;
             let tx_res = ctx.db.try_with_mut_snapshot(|snap| -> Result<i64, BridgeRpcError> {
+                require_corp_gov_role_in_snap(
+                    snap,
+                    &ctx.sde,
+                    corp_id,
+                    char_id,
+                    corp_roles::ROLE_PERSONNEL_MANAGER,
+                    now_unix,
+                    "ManageRecruitmentAd",
+                    "Managing recruitment ads requires Personnel Manager or Director role",
+                )?;
                 if method == "CreateRecruitmentAd" || parsed.added_days > 0 {
                     super::ensure_corp_wallet_take_access(
                         snap,
@@ -1988,7 +2042,15 @@ pub(super) fn handle_corp_gov(
                     )?;
                 }
                 if method == "UpdateRecruitmentAd" {
-                    let id = parsed.ad_id.unwrap_or(1);
+                    let id = parsed.ad_id.ok_or_else(|| {
+                        BridgeRpcError::with_client_error(
+                            "InvalidArgument",
+                            "UpdateRecruitmentAd requires adID",
+                            eve_proto::ClientError::CustomInfo(
+                                "UpdateRecruitmentAd requires adID".into(),
+                            ),
+                        )
+                    })?;
                     let Some(corp_ref) = snap.corporations.get(&corp_id) else {
                         return Err(BridgeRpcError {
                             code: "CorporationNotFound".into(),
@@ -2199,17 +2261,21 @@ pub(super) fn handle_corp_gov(
         ("corpRecProxy", "SearchCorpAds") => handle_corp_rec_queries(ctx, corp_id, now_unix, method, args, kwargs),
 
         ("corpRecProxy", "DeleteRecruitmentAd") => {
-            let has_role = ctx.db.with_snapshot(|snap| {
-                eve_db::CorpActor::resolve_for_corp(
-                    snap, &ctx.sde, corp_id, char_id, None, now_unix,
-                )
-                .is_director_or(corp_roles::ROLE_PERSONNEL_MANAGER)
-            });
-            if !has_role {
-                return deny_role("Deleting recruitment ads requires Personnel Manager or Director role");
-            }
-            let ad_id = args.first().and_then(|a| a.as_i64()).unwrap_or(1);
+            let ad_id = match crate::router::RpcArgs::positional(args).req_positive_i64(0, "adID") {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             let del_res = ctx.db.try_with_mut_snapshot(|snap| {
+                require_corp_gov_role_in_snap(
+                    snap,
+                    &ctx.sde,
+                    corp_id,
+                    char_id,
+                    corp_roles::ROLE_PERSONNEL_MANAGER,
+                    now_unix,
+                    "DeleteRecruitmentAd",
+                    "Deleting recruitment ads requires Personnel Manager or Director role",
+                )?;
                 let before = snap.fleet_and_social_ops.corp_recruitment_ads.len();
                 snap.fleet_and_social_ops
                     .corp_recruitment_ads
@@ -2261,11 +2327,24 @@ pub(super) fn handle_corp_gov(
                 _ => Vec::new(),
             };
             let first_cid = cids.first().copied().unwrap_or(0);
-            ctx.db.with_mut_snapshot(|snap| {
+            if let Err(e) = ctx.db.try_with_mut_snapshot(|snap| {
+                require_corp_gov_role_in_snap(
+                    snap,
+                    &ctx.sde,
+                    corp_id,
+                    char_id,
+                    corp_roles::ROLE_DIPLOMAT,
+                    now_unix,
+                    "RemoveCorporateContacts",
+                    "Removing corporate contacts requires Diplomat or Director role",
+                )?;
                 if let Some(list) = snap.corp_contacts.get_mut(&corp_id) {
                     list.retain(|c| !cids.contains(&c.contact_id));
                 }
-            });
+                Ok(())
+            }) {
+                return Some(Err(e));
+            }
             Some(Ok(PyRep::keyval([
                 ("contactID", PyRep::Integer(first_cid)),
                 ("removed", PyRep::Bool(true)),
@@ -2304,12 +2383,22 @@ pub(super) fn handle_corp_gov(
             if !has_diplomat {
                 return deny_role("Managing corporate labels requires Director role");
             }
-            let (lid, name, color) = ctx.db.with_mut_snapshot(|snap| {
+            let (lid, name, color) = match ctx.db.try_with_mut_snapshot(|snap| {
+                require_corp_gov_role_in_snap(
+                    snap,
+                    &ctx.sde,
+                    corp_id,
+                    char_id,
+                    corp_roles::ROLE_DIPLOMAT,
+                    now_unix,
+                    "ManageCorporateLabels",
+                    "Managing corporate labels requires Director role",
+                )?;
                 let labels = snap.corp_contact_labels.entry(corp_id).or_default();
                 let (lid, name, color) = if method == "EditLabel"
                     && args.first().and_then(|a| a.as_i64()).is_some()
                 {
-                    let id = args.first().and_then(|a| a.as_i64()).unwrap_or(1);
+                    let id = args.first().and_then(|a| a.as_i64()).expect("checked above");
                     let existing = labels
                         .iter()
                         .find(|(lid, _, _)| *lid == id)
@@ -2327,8 +2416,11 @@ pub(super) fn handle_corp_gov(
                 labels.retain(|(id, _, _)| *id != lid);
                 labels.push((lid, name.clone(), color));
                 labels.sort_by_key(|(id, _, _)| *id);
-                (lid, name, color)
-            });
+                Ok((lid, name, color))
+            }) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             Some(Ok(PyRep::keyval([("labelID", PyRep::Integer(lid)), ("name", PyRep::String(name)), ("color", PyRep::Integer(color as i64))])))
         }
 

@@ -15,7 +15,7 @@ use crate::services::industry_pi::industry_rigs::{
 use crate::router::ServerContext;
 use crate::services::industry_pi::IndustryJobCostMeta;
 use eve_db::{
-    CorpGovState, IndustryJobRecord, InventoryFlag, InventoryItemRecord, MarketHistoryDayRecord,
+    IndustryJobRecord, InventoryFlag, InventoryItemRecord, MarketHistoryDayRecord,
     SystemDynamicState, UpwellStructureRecord, WorldRepository,
 };
 use eve_sde::{BlueprintActivity, BlueprintInfo, BlueprintMaterial, InvType, SdeRegistry};
@@ -348,10 +348,7 @@ fn delivery_targets_stale_office_fallback_orca_exemption_and_supercap_structure_
         snap.items.clear();
         snap.corp_governance.clear();
 
-        // Stale office ID (9999) in corp_governance falls back to scanning snap.items for type 27
-        let mut gov = CorpGovState::default();
-        gov.offices.insert(station_id, 9999);
-        snap.corp_governance.insert(corp_id, gov);
+        // Office resolution derives from the indexed type-27 item in snap.items
         snap.items.insert(
             7010,
             make_item(7010, 27, corp_id, station_id, InventoryFlag::Unlocked),

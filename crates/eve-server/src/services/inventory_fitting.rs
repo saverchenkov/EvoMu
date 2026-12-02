@@ -71,7 +71,7 @@ pub(crate) use fitting_ship_forcefield::*;
 pub mod fitting_ship_bays;
 pub(crate) use fitting_ship_bays::*;
 
-pub(crate) use super::inventory_bound::{get_effective_corp_roles, get_effective_corp_roles_at_location, item_to_packed_cells};
+pub(crate) use super::inventory_bound::{get_effective_corp_roles_at_location, item_to_packed_cells};
 
 /// Mechanic roll in `[0, 1)` from the context RNG (seeded test RNG); `0.5` if the OS CSPRNG is unreadable.
 pub(crate) fn csprng_unit_f64(ctx: &ServerContext) -> f64 {
@@ -540,7 +540,7 @@ pub(crate) async fn handle_invbroker_add(
                 }
                 let corp_id = ctx.db.with_snapshot(|snap| {
                     snap.characters.get(&char_id).map(|c| c.corporation_id)
-                }).or(session.corporation_id).unwrap_or(0);
+                }).unwrap_or(0);
                 if src_item.owner_id == corp_id && corp_id > 0 {
                     if let Err(err) = ctx.db.with_snapshot(|snap| {
                         super::inventory_bound::validate_corp_source_item_take_access_in_snap(
@@ -1381,7 +1381,7 @@ pub(crate) async fn handle_invbroker_add(
                         if ch_dock != new_loc {
                             return Err(BridgeRpcError { code: "DestinationAccessDenied".into(), message: format!("Installing a quantum core requires docking in structure {new_loc}"), client_error: None });
                         }
-                        let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
+                        let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
                         if caller_corp != st.owner_corp_id {
                             return Err(BridgeRpcError { code: "StructureOwnershipViolation".into(), message: format!("Character {char_id} does not belong to structure owning corp {}", st.owner_corp_id), client_error: None });
                         }
@@ -1408,7 +1408,7 @@ pub(crate) async fn handle_invbroker_add(
                             if st.state == "Destroyed" {
                                 return Err(BridgeRpcError { code: "StructureDestroyed".into(), message: format!("Structure {new_loc} is destroyed"), client_error: None });
                             }
-                            let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).or(session.corporation_id).unwrap_or(0);
+                            let caller_corp = snap.characters.get(&char_id).map(|c| c.corporation_id).unwrap_or(0);
                             if st.owner_corp_id != caller_corp
                                 && !crate::services::station_structure::structure_upwell_ops::evaluate_character_structure_access_in_snap(snap, new_loc, char_id)
                             {
@@ -1580,7 +1580,6 @@ pub(crate) async fn handle_invbroker_add(
                     .characters
                     .get(&char_id)
                     .map(|c| c.corporation_id)
-                    .or(session.corporation_id)
                     .unwrap_or(0);
 
                 if is_fitting_slot {

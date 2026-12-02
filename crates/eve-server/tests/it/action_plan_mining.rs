@@ -1050,11 +1050,6 @@ async fn test_gh1183_reprocess_destination_and_capacity_enforcement() {
             office_id,
             make_item(office_id, 27, corp_id, station_id, InventoryFlag::Hangar, 1, true),
         );
-        snap.corp_governance
-            .entry(corp_id)
-            .or_default()
-            .offices
-            .insert(station_id, office_id);
     });
     let unauth_sag_err = ctx
         .dispatch_rpc(

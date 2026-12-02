@@ -953,6 +953,21 @@ fn get_blueprint_data_enforces_corp_bp_roles_and_rejects_npc_corp() {
         corp.member_roles.insert(rent_res_id, corp_roles::ROLE_RENT_RESEARCH_FACILITY);
         corp.member_roles.insert(station_mgr_id, corp_roles::ROLE_STATION_MANAGER);
         snap.corporations.insert(corp_id, corp);
+        for (cid, co) in [
+            (ceo_id, corp_id),
+            (factory_id, corp_id),
+            (rent_fac_id, corp_id),
+            (rent_res_id, corp_id),
+            (station_mgr_id, corp_id),
+            (plain_id, corp_id),
+            (foreign_id, foreign_corp_id),
+        ] {
+            let mut ch = eve_db::CharacterRecord::default();
+            ch.character_id = cid;
+            ch.name = format!("Char {cid}");
+            ch.corporation_id = co;
+            snap.characters.insert(cid, ch);
+        }
 
         snap.items.insert(
             corp_bp_id,
