@@ -845,6 +845,7 @@ fn compute_triangulated_iou(
 /// reference gate polygons using ear-clipping triangulation + Sutherland-Hodgman clipping +
 /// shoelace area, falling back to even-odd point-in-polygon grid integration for overlapping or
 /// self-intersecting gates.
+#[cfg(test)]
 pub fn compute_polygons_iou(sub_polys: &[Vec<[f64; 2]>], ref_polys: &[Vec<[f64; 2]>]) -> f64 {
     if sub_polys.is_empty() || ref_polys.is_empty() {
         return 0.0;
@@ -1314,6 +1315,7 @@ pub(crate) fn record_graded_submission(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn grade_and_record_classification_in_parts(
     votes: &mut HashMap<i64, TaskVoteBucket>,
     store: &mut ProjectDiscoveryStore,
@@ -1346,6 +1348,7 @@ pub(crate) fn grade_and_record_classification_in_parts(
 /// `control_solution` (for control tasks) or persisted multi-player crowd consensus polygons
 /// (for standard tasks). Coordinate-free/malformed inputs return `(0.0, false)` unless an
 /// explicit admin `/pd consensus` override was seeded without prior votes.
+#[cfg(test)]
 pub fn grade_and_record_classification(
     snap: &mut WorldStateSnapshot,
     store: &mut ProjectDiscoveryStore,

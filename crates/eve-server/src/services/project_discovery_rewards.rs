@@ -2,10 +2,9 @@
 //! reward crate spawning, and classification reward execution helpers.
 #![forbid(unsafe_code)]
 
-use super::ops::{
-    grade_and_record_classification_in_parts, record_graded_submission, GradingReference,
-    PreparedSubmission,
-};
+#[cfg(test)]
+use super::ops::grade_and_record_classification_in_parts;
+use super::ops::{record_graded_submission, GradingReference, PreparedSubmission};
 use crate::services::project_discovery::{
     PlayerProjectState, ProjectDiscoveryStore, ACTIVE_PROJECT_ID, ISK_MULTIPLIERS,
     LOOT_CRATE_TYPE_ID, MIN_SUBMISSION_INTERVAL_SECS, NEEDED_LEVEL_FOR_SUPERIOR_CRATES,
@@ -189,7 +188,7 @@ pub fn format_player_statistics_rep(st: &PlayerProjectState) -> PyRep {
     ])
 }
 
-/// Outcome returned by [`execute_post_classification`] for caller formatting and notifications.
+/// Outcome returned by [`apply_precomputed_post_classification`] for caller formatting and notifications.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PostClassificationOutcome {
     pub rep: PyRep,
@@ -423,7 +422,7 @@ pub(crate) fn apply_precomputed_post_classification(
 ) -> Result<PostClassificationOutcome, BridgeRpcError> {
     validate_submission_guards(st, req_task_index, now_unix)?;
     let (sample_acc, is_accurate) = {
-        let sc = &mut snap.seasons_and_campaigns;
+        let sc = &mut *snap.seasons_and_campaigns;
         record_graded_submission(
             &mut sc.project_discovery_votes,
             &mut sc.project_discovery_store,
@@ -445,6 +444,7 @@ pub(crate) fn apply_precomputed_post_classification(
 }
 
 /// Process a citizen-science classification submission end-to-end inside a snapshot transaction.
+#[cfg(test)]
 pub fn execute_post_classification(
     snap: &mut WorldStateSnapshot,
     st: &mut PlayerProjectState,
@@ -455,7 +455,7 @@ pub fn execute_post_classification(
 ) -> Result<PostClassificationOutcome, BridgeRpcError> {
     validate_submission_guards(st, req_task_index, now_unix)?;
     let (sample_acc, is_accurate) = {
-        let sc = &mut snap.seasons_and_campaigns;
+        let sc = &mut *snap.seasons_and_campaigns;
         grade_and_record_classification_in_parts(
             &mut sc.project_discovery_votes,
             &mut sc.project_discovery_store,
