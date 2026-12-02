@@ -257,8 +257,12 @@ pub(crate) async fn handle_containers_ships_and_fitting(
                 locations.insert(item.location_id);
                 let unit_vol = fcs::effective_item_unit_volume(&ctx.sde, &item);
                 total_volume += unit_vol * (item.quantity as f64);
-                total_value_isk +=
-                    type_info.map(|t| t.base_price).unwrap_or(100.0) * (item.quantity as f64);
+                total_value_isk += crate::formulas::estimate_item_stack_value_isk(
+                    &ctx.sde,
+                    item.type_id,
+                    item.quantity,
+                    100.0,
+                );
                 rows.push(crate::services::inventory_fitting::item_to_packed_cells(
                     ctx, &item,
                 ));

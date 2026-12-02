@@ -125,6 +125,21 @@ pub const STATION_ID_MIN: i64 = 60_000_000;
 const HIGHSEC_MIN_SECURITY: f64 = 0.45;
 const STRUCTURE_ID_MIN: i64 = 1_000_000_000_000;
 
+/// Well-known EVE Online static type IDs (`invTypes`) shared across services.
+pub mod type_ids {
+    use crate::TypeId;
+
+    pub const OFFICE: TypeId = 27;
+    pub const CAPSULE: TypeId = 670;
+    pub const ASSET_SAFETY_WRAP: TypeId = 3468;
+    pub const CAPSULE_AURORAL: TypeId = 33328;
+
+    /// Returns `true` when `type_id` is a standard or Auroral pod capsule.
+    pub const fn is_capsule(type_id: TypeId) -> bool {
+        matches!(type_id, CAPSULE | CAPSULE_AURORAL)
+    }
+}
+
 /// Classification of an EVE owner/entity identifier (`eveowners` / CCP ID allocation ranges).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum OwnerKind {

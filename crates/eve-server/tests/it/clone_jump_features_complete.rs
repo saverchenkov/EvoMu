@@ -155,12 +155,13 @@ async fn test_clone_jump_preconditions_fees_and_same_location_swap() {
     assert_eq!(rpc(&ctx, &mut sess, "jumpCloneSvc", "CloneJump", vec![PyRep::Integer(8102)]).await.unwrap_err().code, "SessionChangeTimerActive");
     ctx.advance_secs(12);
 
-    // 5. InsufficientFunds (< 900,000 ISK)
-    assert_eq!(rpc(&ctx, &mut sess, "jumpCloneSvc", "CloneJump", vec![PyRep::Integer(8102)]).await.unwrap_err().code, "InsufficientFunds");
+    // 5. InsufficientFunds (< 900,000 ISK) when replacement is confirmed, and JumpCloneAlreadyAtStation when unconfirmed
+    assert_eq!(rpc(&ctx, &mut sess, "jumpCloneSvc", "CloneJump", vec![PyRep::Integer(8102)]).await.unwrap_err().code, "JumpCloneAlreadyAtStation");
+    assert_eq!(rpc(&ctx, &mut sess, "jumpCloneSvc", "CloneJump", vec![PyRep::Integer(remote_st_id), PyRep::Integer(8102), PyRep::None, PyRep::Bool(true)]).await.unwrap_err().code, "InsufficientFunds");
 
-    // 6. Successful jump: debits 900k ISK, records journal, sets cooldown
+    // 6. Successful jump: confirms replacing 8101 at dep_st_id, debits 900k ISK, records journal, sets cooldown
     ctx.db.with_mut_snapshot(|snap| snap.characters.get_mut(&pilot_id).unwrap().balance = IskCents(500_000_000));
-    assert!(matches!(rpc(&ctx, &mut sess, "jumpCloneSvc", "CloneJump", vec![PyRep::Integer(8102)]).await.expect("CloneJump"), PyRep::KeyVal(_)));
+    assert!(matches!(rpc(&ctx, &mut sess, "jumpCloneSvc", "CloneJump", vec![PyRep::Integer(remote_st_id), PyRep::Integer(8102), PyRep::None, PyRep::Bool(true)]).await.expect("CloneJump"), PyRep::KeyVal(_)));
 
     let (bal, journal_has_fee, last_jump) = ctx.db.with_snapshot(|snap| {
         let ch = snap.characters.get(&pilot_id).unwrap();
@@ -225,7 +226,7 @@ async fn test_clone_jump_preconditions_fees_and_same_location_swap() {
         snap.structure_docking_acl_denied.get_mut(&struct_id).unwrap().clear();
     });
 
-    rpc(&ctx, &mut sess, "jumpCloneSvc", "CloneJump", vec![PyRep::Integer(8104)]).await.expect("Jump to structure");
+    rpc(&ctx, &mut sess, "jumpCloneSvc", "CloneJump", vec![PyRep::Integer(struct_id), PyRep::Integer(8104), PyRep::None, PyRep::Bool(true)]).await.expect("Jump to structure");
 
     // While cooldown is active, same-structure clone swap inside Upwell structure with Cloning Center I succeeds with 0 cooldown
     ctx.advance_secs(12);
@@ -240,7 +241,7 @@ async fn test_clone_jump_preconditions_fees_and_same_location_swap() {
     sess.station_id = None;
     sess.structure_id = Some(struct_id);
     let bal_before = ctx.db.with_snapshot(|snap| snap.characters.get(&pilot_id).unwrap().balance.0);
-    rpc(&ctx, &mut sess, "jumpCloneSvc", "CloneJump", vec![PyRep::Integer(8102)]).await.expect("Jump from structure");
+    rpc(&ctx, &mut sess, "jumpCloneSvc", "CloneJump", vec![PyRep::Integer(dep_st_id), PyRep::Integer(8102), PyRep::None, PyRep::Bool(true)]).await.expect("Jump from structure");
 
     let (bal_after, corp_wallet) = ctx.db.with_snapshot(|snap| (snap.characters.get(&pilot_id).unwrap().balance.0, snap.corporations.get(&owner_corp).unwrap().master_wallet_balance().0));
     assert_eq!(bal_before - bal_after, 100, "1 ISK min fee debited");
@@ -342,7 +343,7 @@ async fn test_clone_jump_space_restrictions_and_alpha_access() {
         ch.station_id = Some(jita_st_id);
         ch.solar_system_id = 30_000_144;
     });
-    assert!(matches!(rpc(&ctx, &mut sess, "jumpCloneSvc", "CloneJump", vec![PyRep::Integer(8203)]).await.expect("Thera jump"), PyRep::KeyVal(_)));
+    assert!(matches!(rpc(&ctx, &mut sess, "jumpCloneSvc", "CloneJump", vec![PyRep::Integer(thera_struct_id), PyRep::Integer(8203), PyRep::None, PyRep::Bool(true)]).await.expect("Thera jump"), PyRep::KeyVal(_)));
 
     // 7. Alpha access: Alpha can jump between existing clones, but install requires Omega
     ctx.advance_secs(24 * 3600 + 10);
@@ -356,7 +357,7 @@ async fn test_clone_jump_space_restrictions_and_alpha_access() {
     });
     sess.station_id = Some(jita_st_id);
     sess.structure_id = None;
-    assert!(matches!(rpc(&ctx, &mut sess, "jumpCloneSvc", "CloneJump", vec![PyRep::Integer(8207)]).await.expect("Alpha clone jump"), PyRep::KeyVal(_)));
+    assert!(matches!(rpc(&ctx, &mut sess, "jumpCloneSvc", "CloneJump", vec![PyRep::Integer(thera_struct_id), PyRep::Integer(8207), PyRep::None, PyRep::Bool(true)]).await.expect("Alpha clone jump"), PyRep::KeyVal(_)));
     // Pilot is now docked at thera_struct_id, install in structure refused with OmegaCapacityRequired
     assert_eq!(rpc(&ctx, &mut sess, "jumpCloneSvc", "InstallCloneInStructure", vec![PyRep::Integer(thera_struct_id)]).await.unwrap_err().code, "OmegaCapacityRequired");
 

@@ -26,6 +26,29 @@ pub struct SystemKillEvent {
     pub timestamp_unix: u64,
 }
 
+/// Read-only wrapper around per-character skill queues enforcing the non-empty map-entry invariant
+/// across crates (`ECO-100`). Mutations outside `eve-db` must go through
+/// [`WorldStateSnapshot::set_skill_queue`], [`WorldStateSnapshot::clear_skill_queue`], or
+/// [`WorldStateSnapshot::mutate_skill_queue`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SkillQueueMap(pub(crate) CowMap<i64, Vec<SkillQueueEntry>>);
+
+impl SkillQueueMap {
+    /// Creates an empty `SkillQueueMap`.
+    pub fn new() -> Self {
+        Self(CowMap::new())
+    }
+}
+
+impl std::ops::Deref for SkillQueueMap {
+    type Target = CowMap<i64, Vec<SkillQueueEntry>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct IncursionRecord {
@@ -643,7 +666,7 @@ pub struct WorldStateSnapshot {
     pub accounts: CowCell<HashMap<String, AccountRecord>>,
     pub characters: IndexedCharacterTable,
     pub skills: CowMap<i64, HashMap<TypeId, TrainedSkillRecord>>,
-    pub skill_queues: CowMap<i64, Vec<SkillQueueEntry>>,
+    pub skill_queues: SkillQueueMap,
     pub jump_clones: CowCell<HashMap<i64, Vec<JumpCloneRecord>>>,
     pub active_implants: CowCell<HashMap<i64, Vec<TypeId>>>,
     pub items: IndexedItemTable,
@@ -1534,19 +1557,62 @@ impl WorldStateSnapshot {
         });
     }
 
+    /// Checked version of [`Self::credit_contract_issuer_with_journal`] that fails instead of
+    /// silently dropping the credit if a character or corporate division wallet would overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_credit_contract_issuer_with_journal(
+        &mut self,
+        c: &ContractRecord,
+        amount: IskCents,
+        entry_type: &str,
+        ref_type_id: i32,
+        first_party_id: i64,
+        now_unix: u64,
+        reason: impl Into<String>,
+    ) -> Result<(), &'static str> {
+        if amount.0 <= 0 {
+            return Ok(());
+        }
+        self.try_credit_contract_issuer(c, amount)?;
+        let issuer_entity_id = if c.for_corp && c.issuer_corp_id != 0 {
+            c.issuer_corp_id
+        } else {
+            c.issuer_id
+        };
+        let issuer_div = if c.for_corp {
+            self.contract_issuer_division(c.contract_id)
+        } else {
+            1
+        };
+        self.record_contract_journal(
+            issuer_entity_id,
+            issuer_div,
+            entry_type,
+            ref_type_id,
+            first_party_id,
+            issuer_entity_id,
+            c.contract_id,
+            amount,
+            now_unix,
+            reason,
+        );
+        Ok(())
+    }
+
     /// Credits the contract issuer (personal wallet or originating corporate division) and logs a journal entry.
     #[allow(clippy::too_many_arguments)]
     pub fn credit_contract_issuer_with_journal(
         &mut self, c: &ContractRecord, amount: IskCents, entry_type: &str,
         ref_type_id: i32, first_party_id: i64, now_unix: u64, reason: impl Into<String>,
     ) {
-        if amount.0 <= 0 { return; }
-        self.credit_contract_issuer(c, amount);
-        let issuer_entity_id = if c.for_corp && c.issuer_corp_id != 0 { c.issuer_corp_id } else { c.issuer_id };
-        let issuer_div = if c.for_corp { self.contract_issuer_division(c.contract_id) } else { 1 };
-        self.record_contract_journal(
-            issuer_entity_id, issuer_div, entry_type, ref_type_id,
-            first_party_id, issuer_entity_id, c.contract_id, amount, now_unix, reason,
+        let _ = self.try_credit_contract_issuer_with_journal(
+            c,
+            amount,
+            entry_type,
+            ref_type_id,
+            first_party_id,
+            now_unix,
+            reason,
         );
     }
 
@@ -1560,22 +1626,35 @@ impl WorldStateSnapshot {
         }
     }
 
-    /// Credits a contract issuer (originating corporate division when `c.for_corp`,
-    /// or character wallet when `!c.for_corp`) (`feat:lifecycle.corp-contract-wallet`, `plan:E-3`).
-    pub fn credit_contract_issuer(&mut self, c: &ContractRecord, amount: IskCents) {
+    /// Checked variant of [`Self::credit_contract_issuer`].
+    pub fn try_credit_contract_issuer(&mut self, c: &ContractRecord, amount: IskCents) -> Result<(), &'static str> {
         if amount.0 <= 0 {
-            return;
+            return Ok(());
         }
         if c.for_corp {
             let div = self.contract_issuer_division(c.contract_id);
             if let Some(corp) = self.corporations.get_mut(&c.issuer_corp_id) {
-                corp.credit_division(div, amount);
-                return;
+                let cur = corp.division_balance(div);
+                let next = cur
+                    .checked_add(amount)
+                    .ok_or("Contract issuer corporate wallet overflow")?;
+                corp.set_division_balance(div, next);
+                return Ok(());
             }
         }
         if let Some(issuer) = self.characters.get_mut(&c.issuer_id) {
-            issuer.balance = issuer.balance.checked_add(amount).unwrap_or(issuer.balance);
+            issuer.balance = issuer
+                .balance
+                .checked_add(amount)
+                .ok_or("Contract issuer wallet overflow")?;
         }
+        Ok(())
+    }
+
+    /// Credits a contract issuer (originating corporate division when `c.for_corp`,
+    /// or character wallet when `!c.for_corp`) (`feat:lifecycle.corp-contract-wallet`, `plan:E-3`).
+    pub fn credit_contract_issuer(&mut self, c: &ContractRecord, amount: IskCents) {
+        let _ = self.try_credit_contract_issuer(c, amount);
     }
 
     /// Collects all descendant item IDs contained inside `root_id` (excluding `root_id` itself)
@@ -2052,6 +2131,63 @@ impl WorldStateSnapshot {
         next
     }
 
+    /// Returns `char_id`'s queued skills when present.
+    pub fn skill_queue(&self, char_id: i64) -> Option<&Vec<SkillQueueEntry>> {
+        self.skill_queues.0.get(&char_id)
+    }
+
+    /// Returns `true` when any character holds a non-empty skill queue.
+    pub fn has_non_empty_skill_queues(&self) -> bool {
+        self.skill_queues.0.values().any(|q| !q.is_empty())
+    }
+
+    /// Sets `char_id`'s skill queue, removing both the map entry and any stale
+    /// `paused_skill_queues` flag when `queue` is empty (`ECO-100`, `ECO-104`).
+    pub fn set_skill_queue(
+        &mut self,
+        char_id: i64,
+        queue: Vec<SkillQueueEntry>,
+    ) -> Option<Vec<SkillQueueEntry>> {
+        if queue.is_empty() {
+            self.paused_skill_queues.remove(&char_id);
+            self.skill_queues.0.remove(&char_id)
+        } else {
+            self.skill_queues.0.insert(char_id, queue)
+        }
+    }
+
+    /// Removes `char_id`'s skill queue and clears any stale `paused_skill_queues` flag (`ECO-100`, `ECO-104`).
+    pub fn clear_skill_queue(&mut self, char_id: i64) -> Option<Vec<SkillQueueEntry>> {
+        self.set_skill_queue(char_id, Vec::new())
+    }
+
+    /// Mutates `char_id`'s existing skill queue in place, removing the map entry and clearing any
+    /// stale `paused_skill_queues` flag if the closure leaves the queue empty (`ECO-100`, `ECO-104`).
+    pub fn mutate_skill_queue<R>(
+        &mut self,
+        char_id: i64,
+        f: impl FnOnce(&mut Vec<SkillQueueEntry>) -> R,
+    ) -> Option<R> {
+        let out = self.skill_queues.0.get_mut(&char_id).map(f);
+        if self
+            .skill_queues
+            .0
+            .get(&char_id)
+            .is_some_and(Vec::is_empty)
+        {
+            self.paused_skill_queues.remove(&char_id);
+            self.skill_queues.0.remove(&char_id);
+        }
+        out
+    }
+
+    /// Test-only helper to seed a corrupted/legacy empty `Vec` map entry so self-healing can be verified.
+    #[cfg(any(test, feature = "testkit"))]
+    #[doc(hidden)]
+    pub fn seed_raw_empty_skill_queue_for_test(&mut self, char_id: i64) {
+        self.skill_queues.0.insert(char_id, Vec::new());
+    }
+
     /// Allocates a strictly monotonic in-game report ID persisted in `self.next_report_id` and `world_meta`,
     /// guaranteed strictly greater than any existing report in `self.owner_notes`.
     pub fn allocate_report_id(&mut self) -> i64 {
@@ -2490,6 +2626,26 @@ impl WorldStateSnapshot {
             self.item_positions.remove(&iid);
         }
         to_remove.len()
+    }
+
+    /// Inserts a persistent item record into `self.items` via the indexed table API.
+    #[inline]
+    pub fn insert_item_record(&mut self, item: InventoryItemRecord) -> Option<InventoryItemRecord> {
+        self.items.insert(item.item_id, item)
+    }
+
+    /// Returns `true` if any existing character matches `name` case-insensitively.
+    #[inline]
+    pub fn has_character_name_ci(&self, name: &str) -> bool {
+        self.characters
+            .values()
+            .any(|ch| ch.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Looks up an account record by numeric `user_id`.
+    #[inline]
+    pub fn find_account_by_user_id(&self, user_id: u64) -> Option<&AccountRecord> {
+        self.accounts.values().find(|acc| acc.user_id == user_id)
     }
 }
 

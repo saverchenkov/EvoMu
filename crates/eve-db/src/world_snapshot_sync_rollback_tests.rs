@@ -79,7 +79,7 @@ pub(crate) fn populate_world_core_entities(snap: &mut WorldStateSnapshot) {
             skill_points: 1000.0,
         },
     );
-    snap.skill_queues.insert(
+    snap.set_skill_queue(
         2001,
         vec![SkillQueueEntry {
             type_id: 3300,

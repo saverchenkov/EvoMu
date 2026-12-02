@@ -304,7 +304,7 @@ async fn test_ch3_character_creation_and_starter_assets() {
         assert_eq!(ship.quantity, 1);
         ship_id = ship.item_id;
 
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             new_char_id,
             vec![SkillQueueEntry {
                 type_id: 3300,

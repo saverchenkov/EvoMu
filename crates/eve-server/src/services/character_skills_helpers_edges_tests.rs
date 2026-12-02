@@ -214,7 +214,7 @@ fn free_sp_queue_and_skills_and_start_training_cover_alpha_omega_partial_and_mct
                 skill_points: 0.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![
                 SkillQueueEntry {
@@ -882,7 +882,7 @@ fn mutant_kill_injector_ship_cargo_active_ship_and_start_training_edges() {
         let sk_map = snap.skills.entry(char_id).or_default();
         sk_map.insert(sk_first, TrainedSkillRecord { type_id: sk_first, level: 1, skill_points: 250.0 });
         sk_map.insert(sk_second, TrainedSkillRecord { type_id: sk_second, level: 1, skill_points: 250.0 });
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![SkillQueueEntry {
                 type_id: sk_first,

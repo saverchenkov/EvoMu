@@ -453,7 +453,7 @@ fn affiliation_portrait_standings_fatigue_blueprints_clones_and_implants_edge_ca
                 skill_points: 256_000.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![SkillQueueEntry {
                 type_id: skill_tid,
@@ -956,7 +956,7 @@ fn esi_skillqueue_reflects_skill_training_multiplier() {
         let dur_1x =
             crate::formulas::skill_training_time_seconds(lvl4_sp, lvl5_sp, p_val, s_val, 1.0);
         snap.paused_skill_queues.remove(&char_id);
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![SkillQueueEntry {
                 type_id: skill_tid,

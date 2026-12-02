@@ -196,7 +196,6 @@ pub struct ClusterMiscRuntimeState {
     pub used_starter_shipcaster_chars: BTreeSet<i64>,
     pub offered_load_slots: HashMap<i64, OfferedLoadSlot>,
     pub system_population_caps: HashMap<u32, usize>,
-    pub char_energy: HashMap<i64, crate::services::character_energy::CharacterEnergyState>,
     pub target_cooldowns: HashMap<i64, u64>,
     pub target_charges: HashMap<i64, u32>,
     pub zarzakh_toll_quotes: HashMap<i64, PendingZarzakhTollQuote>,
@@ -388,7 +387,6 @@ impl ClusterMiscRuntimeState {
             used_starter_shipcaster_chars: BTreeSet::new(),
             offered_load_slots: HashMap::new(),
             system_population_caps: HashMap::new(),
-            char_energy: HashMap::new(),
             target_cooldowns: HashMap::new(),
             target_charges: HashMap::new(),
             zarzakh_toll_quotes: HashMap::new(),
@@ -399,22 +397,6 @@ impl ClusterMiscRuntimeState {
             st.char_settings = p.char_settings;
             st.used_starter_shipcaster_chars = p.used_starter_shipcaster_chars;
             st.offered_load_slots = p.offered_load_slots;
-            st.char_energy = p
-                .char_energy
-                .into_iter()
-                .map(|(k, e)| {
-                    (
-                        k,
-                        crate::services::character_energy::CharacterEnergyState {
-                            current_energy: e.current_energy,
-                            max_energy: e.max_energy,
-                            last_update_time: e.last_update_time,
-                            recharge_rate: e.recharge_rate,
-                            energy_rem: e.energy_rem,
-                        },
-                    )
-                })
-                .collect();
             st.target_cooldowns = p.target_cooldowns;
             st.target_charges = p.target_charges;
             st.zarzakh_toll_quotes = p.zarzakh_toll_quotes;
@@ -518,28 +500,22 @@ pub(crate) fn persist_misc_state_arc(
             .collect(),
         used_starter_shipcaster_chars: st.used_starter_shipcaster_chars.clone(),
         offered_load_slots: st.offered_load_slots.clone(),
-        char_energy: st
-            .char_energy
-            .iter()
-            .map(|(&k, e)| {
-                (
-                    k,
-                    eve_db::CharacterEnergyState {
-                        current_energy: e.current_energy,
-                        max_energy: e.max_energy,
-                        last_update_time: e.last_update_time,
-                        recharge_rate: e.recharge_rate,
-                        energy_rem: e.energy_rem,
-                    },
-                )
-            })
-            .collect(),
+        char_energy: HashMap::new(),
         target_cooldowns: st.target_cooldowns.clone(),
         target_charges: st.target_charges.clone(),
         zarzakh_toll_quotes: st.zarzakh_toll_quotes.clone(),
         zarzakh_horizon_siege: st.zarzakh_horizon_siege.clone(),
     });
     let _ = db.try_with_mut_snapshot(|snap| {
+        let mut p = p;
+        // `char_energy` lives authoritatively in `WorldStateSnapshot`; never overwrite DB energy
+        // when persisting unrelated runtime misc state.
+        p.char_energy = snap
+            .cluster_and_runtime
+            .cluster_misc_state
+            .as_ref()
+            .map(|m| m.char_energy.clone())
+            .unwrap_or_default();
         snap.cluster_and_runtime.cluster_misc_state = Some(p);
         Ok::<(), String>(())
     });

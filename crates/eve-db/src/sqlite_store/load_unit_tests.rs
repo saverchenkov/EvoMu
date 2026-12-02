@@ -33,7 +33,7 @@ fn build_populated_snapshot() -> WorldStateSnapshot {
             skill_points: 45_255.0,
         },
     );
-    snap.skill_queues.insert(
+    snap.set_skill_queue(
         cid,
         vec![
             SkillQueueEntry {

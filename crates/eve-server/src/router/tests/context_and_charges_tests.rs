@@ -97,7 +97,7 @@ fn context_clock_scan_progress_cooldowns_and_skill_queue_progression() {
                 skill_points: 0.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![SkillQueueEntry {
                 type_id: 3402,
@@ -537,7 +537,7 @@ async fn context_advance_secs_expires_jetcans_extractions_moon_probes_and_skill_
             c.clone_grade = 1;
             c.skill_points = 5_100_000.0;
         }
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             90_000_001,
             vec![eve_db::SkillQueueEntry {
                 type_id: 3400,

@@ -1389,8 +1389,18 @@ impl SessionState {
         }
     }
 
+    /// Returns `true` when `self` holds any role bit in `required_mask`.
+    pub fn has_role_mask(&self, required_mask: u64) -> bool {
+        (self.role & required_mask) != 0
+    }
+
     pub fn has_gm_role(&self) -> bool {
-        (self.role & service_roles::ROLE_GM_MASK) != 0
+        self.has_role_mask(service_roles::ROLE_GM_MASK)
+    }
+
+    /// Returns `true` when `self` holds at least one senior GM / Admin role bit (`ROLE_SENIOR_GM_MASK`).
+    pub fn has_senior_gm_role(&self) -> bool {
+        self.has_role_mask(service_roles::ROLE_SENIOR_GM_MASK)
     }
 }
 
@@ -1416,6 +1426,8 @@ pub mod service_roles {
 
     /// Standard player account role mask (`ROLE_PLAYER | ROLE_LOGIN`), containing zero GM/admin bits.
     pub const ROLE_PLAYER_DEFAULT: u64 = ROLE_PLAYER | ROLE_LOGIN;
+    /// Mask of elevated GM / Admin role bits excluding `ROLE_WORLDMOD` (`ROLE_GML | ROLE_GMH | ROLE_GMS | ROLE_ADMIN`).
+    pub const ROLE_SENIOR_GM_MASK: u64 = ROLE_GML | ROLE_GMH | ROLE_GMS | ROLE_ADMIN;
     /// Mask of elevated GM / Admin role bits (`ROLE_GML | ROLE_GMH | ROLE_GMS | ROLE_ADMIN | ROLE_WORLDMOD`).
     pub const ROLE_GM_MASK: u64 = ROLE_GML | ROLE_GMH | ROLE_GMS | ROLE_ADMIN | ROLE_WORLDMOD;
     /// Default provisioned GM account role mask.

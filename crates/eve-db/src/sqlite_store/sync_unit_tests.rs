@@ -171,7 +171,7 @@ fn sync_snapshot_diff_cold_tables_upserts_rewrites_and_deletions() {
             skill_points: 250.0,
         },
     );
-    snap.skill_queues.insert(
+    snap.set_skill_queue(
         cid,
         vec![SkillQueueEntry {
             type_id: 3300,
@@ -457,7 +457,7 @@ fn sync_snapshot_diff_cold_tables_upserts_rewrites_and_deletions() {
     snap.accounts.remove("temp_acc");
     snap.characters.remove(&90_000_002);
     snap.skills.clear();
-    snap.skill_queues.clear();
+    snap.skill_queues.0.clear();
     snap.jump_clones.clear();
     snap.active_implants.clear();
     snap.saved_fittings.clear();

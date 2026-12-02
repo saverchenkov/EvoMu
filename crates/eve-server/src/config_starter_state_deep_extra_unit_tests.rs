@@ -258,7 +258,7 @@ async fn router_session_guards_and_context_state_clocks_and_skill_queues() {
         });
 
         let skill_tid = ctx.sde.types.values().find(|t| t.category_id == 16).map(|t| t.type_id).unwrap_or(3402);
-        snap.skill_queues.insert(char_id, vec![SkillQueueEntry {
+        snap.set_skill_queue(char_id, vec![SkillQueueEntry {
             type_id: skill_tid, target_level: 2,
             start_sp: 0.0, end_sp: 1_500.0, started_at_unix: None, duration_seconds: 120.0,
         }]);
@@ -285,7 +285,7 @@ async fn router_session_guards_and_context_state_clocks_and_skill_queues() {
             ch.clone_grade = 1;
             ch.skill_points = 5_100_000.0;
         }
-        snap.skill_queues.insert(char2, vec![SkillQueueEntry {
+        snap.set_skill_queue(char2, vec![SkillQueueEntry {
             type_id: skill_tid, target_level: 1,
             start_sp: 0.0, end_sp: 250.0, started_at_unix: None, duration_seconds: 60.0,
         }]);

@@ -28,6 +28,30 @@ pub fn name_of(snap: &eve_db::WorldStateSnapshot, jump_clone_id: i64) -> String 
     load(snap).get(&jump_clone_id).cloned().unwrap_or_default()
 }
 
+/// Deletes persisted custom names for destroyed jump clone IDs inside an open snapshot transaction.
+pub(crate) fn remove_jump_clone_names_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    clone_ids: &[i64],
+) {
+    if clone_ids.is_empty() {
+        return;
+    }
+    let mut names = load(snap);
+    let mut removed = false;
+    for cid in clone_ids {
+        removed |= names.remove(cid).is_some();
+    }
+    if !removed {
+        return;
+    }
+    if names.is_empty() {
+        snap.item_custom_names.remove(&JUMP_CLONE_NAMES_STORE_KEY);
+    } else if let Ok(json) = serde_json::to_string(&names) {
+        snap.item_custom_names
+            .insert(JUMP_CLONE_NAMES_STORE_KEY, json);
+    }
+}
+
 /// `SetJumpCloneName(cloneID, newName)`: only the clone's owner may rename it; an empty name clears it.
 pub fn set_jump_clone_name(
     ctx: &ServerContext,
@@ -622,8 +646,8 @@ pub(crate) fn extract_skills(
         } else {
             None
         };
-        let mut remove_empty_queue = false;
-        if let Some(queue) = snap.skill_queues.get_mut(&char_id) {
+        let is_paused = snap.paused_skill_queues.contains(&char_id);
+        snap.mutate_skill_queue(char_id, |queue| {
             let mut valid_next_lvl: std::collections::HashMap<u32, u8> = projected_levels.clone();
             queue.retain_mut(|q| {
                 // Drop queued skills whose prerequisites are no longer met after extraction
@@ -686,17 +710,12 @@ pub(crate) fn extract_skills(
                 valid_next_lvl.insert(q.type_id, q.target_level);
                 true
             });
-            if queue.is_empty() {
-                remove_empty_queue = true;
-            } else if !snap.paused_skill_queues.contains(&char_id) {
+            if !queue.is_empty() && !is_paused {
                 if let Some(head) = queue.first_mut() {
                     head.started_at_unix.get_or_insert(ctx.now_unix());
                 }
             }
-        }
-        if remove_empty_queue {
-            snap.skill_queues.remove(&char_id);
-        }
+        });
 
         let now_ft = ctx.now_blueos_filetime_ticks();
         let hist = snap.skill_history.entry(char_id).or_default();

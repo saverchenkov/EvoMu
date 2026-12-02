@@ -849,7 +849,7 @@ fn gm_timer_acceleration_slash_commands_cover_all_aliases_branches_and_notificat
             },
         );
         snap.paused_skill_queues.insert(char_id);
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![eve_db::SkillQueueEntry {
                 type_id: skill_tid,
@@ -913,7 +913,7 @@ fn gm_timer_acceleration_slash_commands_cover_all_aliases_branches_and_notificat
             },
         );
         snap.paused_skill_queues.insert(char_id);
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![eve_db::SkillQueueEntry {
                 type_id: 3403_u32,
@@ -1442,7 +1442,7 @@ fn gm_bridge_batch3_slash_commands_target_explicit_player_char_id() {
                 },
             );
             snap.paused_skill_queues.insert(cid_k);
-            snap.skill_queues.insert(
+            snap.set_skill_queue(
                 cid_k,
                 vec![eve_db::SkillQueueEntry {
                     type_id: skill_tid,

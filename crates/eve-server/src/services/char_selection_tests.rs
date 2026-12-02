@@ -50,7 +50,7 @@ fn unix_to_filetime_and_character_selection_branches() {
             .mct_slots
             .insert(uid as u64, vec![now.saturating_sub(50), now + 3_600]);
         snap.cluster_and_runtime.resculpt_pending.insert(cid);
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             cid,
             vec![SkillQueueEntry {
                 type_id: 3300,

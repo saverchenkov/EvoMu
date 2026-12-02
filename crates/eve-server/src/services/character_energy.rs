@@ -11,10 +11,11 @@
 
 #![forbid(unsafe_code)]
 
+pub use eve_db::CharacterEnergyState;
 use crate::router::{cache_notifications::NotificationTarget, ServerContext};
+use eve_db::WorldStateSnapshot;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use serde::{Deserialize, Serialize};
 
 /// Maximum Complex Encryption Qubit (CEQ) pool cap (`100` CEQ, enough for 3 CRAB activations at 30 CEQ each).
 pub const DEFAULT_MAX_ENERGY: i64 = 100;
@@ -22,27 +23,46 @@ pub const DEFAULT_MAX_ENERGY: i64 = 100;
 /// Default CEQ regeneration rate: `100 / 1320` CEQ per minute (`~4.545` CEQ / hour, regenerating `0 -> 100` in 22 hours).
 pub const DEFAULT_RECHARGE_RATE: f64 = 100.0 / 1_320.0;
 
-/// Canonical character energy state representation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CharacterEnergyState {
-    pub current_energy: i64,
-    pub max_energy: i64,
-    pub last_update_time: i64, // Windows FILETIME ticks (100ns intervals since 1601)
-    pub recharge_rate: f64,    // CEQ regenerated per minute
-    #[serde(default)]
-    pub energy_rem: f64,
+fn default_energy_state(now_ft: i64) -> CharacterEnergyState {
+    CharacterEnergyState {
+        current_energy: DEFAULT_MAX_ENERGY,
+        max_energy: DEFAULT_MAX_ENERGY,
+        last_update_time: now_ft,
+        recharge_rate: DEFAULT_RECHARGE_RATE,
+        energy_rem: 0.0,
+    }
 }
 
-impl Default for CharacterEnergyState {
-    fn default() -> Self {
-        Self {
-            current_energy: DEFAULT_MAX_ENERGY,
-            max_energy: DEFAULT_MAX_ENERGY,
-            last_update_time: 0,
-            recharge_rate: DEFAULT_RECHARGE_RATE,
-            energy_rem: 0.0,
-        }
+/// Normalizes legacy pre-nerf energy entries (`max_energy > DEFAULT_MAX_ENERGY`, e.g. 5,000 CEQ
+/// even when partially depleted) onto the canonical `100` CEQ pool.
+fn migrate_legacy_energy_state(entry: &mut CharacterEnergyState) -> bool {
+    if entry.max_energy > DEFAULT_MAX_ENERGY {
+        entry.max_energy = DEFAULT_MAX_ENERGY;
+        entry.current_energy = entry.current_energy.clamp(0, DEFAULT_MAX_ENERGY);
+        entry.recharge_rate = DEFAULT_RECHARGE_RATE;
+        entry.energy_rem = 0.0;
+        true
+    } else {
+        false
     }
+}
+
+/// Accesses or initializes `PersistedClusterMiscState::char_energy` inside `snap`.
+fn char_energy_entry<'a>(
+    snap: &'a mut WorldStateSnapshot,
+    char_id: i64,
+    now_ft: i64,
+) -> (bool, &'a mut CharacterEnergyState) {
+    let misc = snap
+        .cluster_and_runtime
+        .cluster_misc_state
+        .get_or_insert_with(Default::default);
+    let had_entry = misc.char_energy.contains_key(&char_id);
+    let entry = misc
+        .char_energy
+        .entry(char_id)
+        .or_insert_with(|| default_energy_state(now_ft));
+    (had_entry, entry)
 }
 
 /// Converts a Unix timestamp in seconds to Windows FILETIME ticks.
@@ -76,28 +96,11 @@ pub fn energy_to_keyval(state: &CharacterEnergyState) -> PyRep {
     ])
 }
 
-fn default_energy_state(now_ft: i64) -> CharacterEnergyState {
-    CharacterEnergyState {
-        current_energy: DEFAULT_MAX_ENERGY,
-        max_energy: DEFAULT_MAX_ENERGY,
-        last_update_time: now_ft,
-        recharge_rate: DEFAULT_RECHARGE_RATE,
-        energy_rem: 0.0,
-    }
-}
-
 /// Applies legacy max-energy migration and elapsed regeneration onto `entry` in place,
 /// returning `(changed, regenerated)`.
 fn compute_regenerated_energy(entry: &mut CharacterEnergyState, now_ft: i64) -> (bool, bool) {
-    let mut changed = false;
+    let mut changed = migrate_legacy_energy_state(entry);
     let mut regenerated = false;
-    if entry.max_energy == 5_000 && entry.current_energy == 5_000 {
-        entry.max_energy = DEFAULT_MAX_ENERGY;
-        entry.current_energy = DEFAULT_MAX_ENERGY;
-        entry.recharge_rate = DEFAULT_RECHARGE_RATE;
-        entry.energy_rem = 0.0;
-        changed = true;
-    }
     if entry.current_energy >= entry.max_energy {
         entry.last_update_time = now_ft;
         entry.energy_rem = 0.0;
@@ -126,91 +129,131 @@ fn compute_regenerated_energy(entry: &mut CharacterEnergyState, now_ft: i64) -> 
     (changed, regenerated)
 }
 
-/// Reads and computes the character's current energy state without mutating state,
-/// persisting to DB, or emitting notifications.
-pub fn read_character_energy(ctx: &ServerContext, char_id: i64) -> CharacterEnergyState {
-    let now_ft = unix_to_filetime(ctx.now_unix());
-    let mut entry = {
-        let g = ctx.cluster_misc_state.lock().unwrap();
-        g.char_energy
-            .get(&char_id)
-            .cloned()
-            .unwrap_or_else(|| default_energy_state(now_ft))
-    };
+/// Reads and computes the character's current energy state from `snap` without mutating state.
+pub fn read_character_energy_in_snap(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    now_unix: u64,
+) -> CharacterEnergyState {
+    let now_ft = unix_to_filetime(now_unix);
+    let mut entry = snap
+        .cluster_and_runtime
+        .cluster_misc_state
+        .as_ref()
+        .and_then(|misc| misc.char_energy.get(&char_id))
+        .cloned()
+        .unwrap_or_else(|| default_energy_state(now_ft));
     let _ = compute_regenerated_energy(&mut entry, now_ft);
     entry
 }
 
-/// Retrieves or initializes the character's energy state, applying real-time regeneration.
+/// Reads and computes the character's current energy state without mutating state,
+/// persisting to DB, or emitting notifications.
+pub fn read_character_energy(ctx: &ServerContext, char_id: i64) -> CharacterEnergyState {
+    let now_unix = ctx.now_unix();
+    ctx.db
+        .with_snapshot(|snap| read_character_energy_in_snap(snap, char_id, now_unix))
+}
+
+/// Emits `OnCharacterEnergyChanged` after durable transaction commit.
+pub fn emit_character_energy_changed(
+    ctx: &ServerContext,
+    char_id: i64,
+    updated_state: &CharacterEnergyState,
+) {
+    ctx.emit_typed(
+        NotificationTarget::Character(char_id),
+        crate::router::notify_registry::OnCharacterEnergyChanged {
+            character_id: char_id,
+            new_energy_state: energy_to_keyval(updated_state),
+        },
+    );
+}
+
+/// Retrieves or initializes the character's energy state in `WorldStateSnapshot`, applying
+/// real-time regeneration and persisting changes inside the snapshot transaction.
 pub fn get_character_energy(ctx: &ServerContext, char_id: i64) -> CharacterEnergyState {
     let now_ft = unix_to_filetime(ctx.now_unix());
-    let (entry_clone, dirty, regenerated) = {
-        let mut g = ctx.cluster_misc_state.lock().unwrap();
-        let had_entry = g.char_energy.contains_key(&char_id);
-        let entry = g
-            .char_energy
-            .entry(char_id)
-            .or_insert_with(|| default_energy_state(now_ft));
+    let (entry_clone, regenerated) = ctx.db.with_mut_snapshot(|snap| {
+        let (had_entry, entry) = char_energy_entry(snap, char_id, now_ft);
         let (comp_changed, regenerated) = compute_regenerated_energy(entry, now_ft);
-        (entry.clone(), !had_entry || comp_changed, regenerated)
-    };
+        let _dirty = !had_entry || comp_changed;
+        (entry.clone(), regenerated)
+    });
 
-    if dirty {
-        crate::services::cluster_macho_misc_services::persist_misc_state(ctx);
-    }
     if regenerated {
-        ctx.emit_typed(
-            NotificationTarget::Character(char_id),
-            crate::router::notify_registry::OnCharacterEnergyChanged {
-                character_id: char_id,
-                new_energy_state: energy_to_keyval(&entry_clone),
-            },
-        );
+        emit_character_energy_changed(ctx, char_id, &entry_clone);
     }
     entry_clone
 }
 
-/// Sets or mutates the character's energy pool, emitting `OnCharacterEnergyChanged`.
+/// Sets or mutates the character's energy pool inside `snap`.
+pub fn set_character_energy_in_snap(
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    new_energy: i64,
+    now_unix: u64,
+) -> CharacterEnergyState {
+    let now_ft = unix_to_filetime(now_unix);
+    let (_, entry) = char_energy_entry(snap, char_id, now_ft);
+    migrate_legacy_energy_state(entry);
+    entry.current_energy = new_energy.clamp(0, entry.max_energy);
+    entry.energy_rem = 0.0;
+    entry.last_update_time = now_ft;
+    entry.clone()
+}
+
+/// Sets or mutates the character's energy pool in `WorldStateSnapshot`, emitting `OnCharacterEnergyChanged`.
 pub fn set_character_energy(
     ctx: &ServerContext,
     char_id: i64,
     new_energy: i64,
 ) -> CharacterEnergyState {
-    let now_ft = unix_to_filetime(ctx.now_unix());
-    let updated_state = {
-        let mut g = ctx.cluster_misc_state.lock().unwrap();
-        let entry = g.char_energy.entry(char_id).or_insert_with(|| CharacterEnergyState {
-            current_energy: DEFAULT_MAX_ENERGY,
-            max_energy: DEFAULT_MAX_ENERGY,
-            last_update_time: now_ft,
-            recharge_rate: DEFAULT_RECHARGE_RATE,
-            energy_rem: 0.0,
-        });
-        if entry.max_energy == 5_000 {
-            entry.max_energy = DEFAULT_MAX_ENERGY;
-            entry.recharge_rate = DEFAULT_RECHARGE_RATE;
-        }
-        entry.current_energy = new_energy.clamp(0, entry.max_energy);
-        entry.energy_rem = 0.0;
-        entry.last_update_time = now_ft;
-        entry.clone()
-    };
+    let now_unix = ctx.now_unix();
+    let updated_state = ctx
+        .db
+        .with_mut_snapshot(|snap| set_character_energy_in_snap(snap, char_id, new_energy, now_unix));
 
-    crate::services::cluster_macho_misc_services::persist_misc_state(ctx);
-
-    ctx.emit_typed(
-        NotificationTarget::Character(char_id),
-        crate::router::notify_registry::OnCharacterEnergyChanged {
-            character_id: char_id,
-            new_energy_state: energy_to_keyval(&updated_state),
-        },
-    );
-
+    emit_character_energy_changed(ctx, char_id, &updated_state);
     updated_state
 }
 
-/// Regenerates CEQ up to `now` and atomically deducts `amount` CEQ, returning
-/// `InsufficientEnergy` without mutating state or emitting notifications when insufficient.
+/// Regenerates CEQ up to `now_unix` and deducts `amount` CEQ inside the caller's snapshot
+/// transaction, returning `InsufficientEnergy` without modifying `snap` when insufficient.
+/// Preserves carried fractional regeneration `energy_rem` across debits (`ECO-85`).
+pub fn consume_character_energy_in_snap(
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    amount: i64,
+    now_unix: u64,
+) -> Result<CharacterEnergyState, BridgeRpcError> {
+    if amount <= 0 {
+        return Ok(read_character_energy_in_snap(snap, char_id, now_unix));
+    }
+    let now_ft = unix_to_filetime(now_unix);
+    let mut candidate = snap
+        .cluster_and_runtime
+        .cluster_misc_state
+        .as_ref()
+        .and_then(|misc| misc.char_energy.get(&char_id))
+        .cloned()
+        .unwrap_or_else(|| default_energy_state(now_ft));
+    let _ = compute_regenerated_energy(&mut candidate, now_ft);
+    if candidate.current_energy < amount {
+        return Err(BridgeRpcError::user_error("InsufficientEnergy"));
+    }
+    candidate.current_energy = (candidate.current_energy - amount).clamp(0, candidate.max_energy);
+    candidate.last_update_time = now_ft;
+    snap.cluster_and_runtime
+        .cluster_misc_state
+        .get_or_insert_with(Default::default)
+        .char_energy
+        .insert(char_id, candidate.clone());
+    Ok(candidate)
+}
+
+/// Regenerates CEQ up to `now` and atomically deducts `amount` CEQ in `WorldStateSnapshot`,
+/// returning `InsufficientEnergy` without mutating state or emitting notifications when insufficient.
 pub fn consume_character_energy(
     ctx: &ServerContext,
     char_id: i64,
@@ -219,35 +262,12 @@ pub fn consume_character_energy(
     if amount <= 0 {
         return Ok(read_character_energy(ctx, char_id));
     }
-    let now_ft = unix_to_filetime(ctx.now_unix());
-    let updated_state = {
-        let mut g = ctx.cluster_misc_state.lock().unwrap();
-        let mut candidate = g
-            .char_energy
-            .get(&char_id)
-            .cloned()
-            .unwrap_or_else(|| default_energy_state(now_ft));
-        let _ = compute_regenerated_energy(&mut candidate, now_ft);
-        if candidate.current_energy < amount {
-            return Err(BridgeRpcError::user_error("InsufficientEnergy"));
-        }
-        candidate.current_energy = (candidate.current_energy - amount).clamp(0, candidate.max_energy);
-        candidate.energy_rem = 0.0;
-        candidate.last_update_time = now_ft;
-        g.char_energy.insert(char_id, candidate.clone());
-        candidate
-    };
+    let now_unix = ctx.now_unix();
+    let updated_state = ctx
+        .db
+        .try_with_mut_snapshot(|snap| consume_character_energy_in_snap(snap, char_id, amount, now_unix))?;
 
-    crate::services::cluster_macho_misc_services::persist_misc_state(ctx);
-
-    ctx.emit_typed(
-        NotificationTarget::Character(char_id),
-        crate::router::notify_registry::OnCharacterEnergyChanged {
-            character_id: char_id,
-            new_energy_state: energy_to_keyval(&updated_state),
-        },
-    );
-
+    emit_character_energy_changed(ctx, char_id, &updated_state);
     Ok(updated_state)
 }
 

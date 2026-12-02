@@ -37,7 +37,7 @@ fn abort_training_and_respec_info_branches() {
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.entry(cid).or_default().remove(&99999);
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             cid,
             vec![SkillQueueEntry {
                 type_id: 99999,

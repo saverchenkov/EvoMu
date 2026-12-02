@@ -205,13 +205,15 @@ async fn test_ch5_gm_command_dispatcher() {
     assert_eq!(gml_deny.code, "InsufficientRole");
     gm_sess.role = saved_role;
 
-    // Verify structured GM command audit log (char_id, cmd, ts, ok)
-    let audit_log = ctx.db.with_snapshot(|s| serde_json::to_string(&s.cluster_and_runtime.gm_audit_log).unwrap());
-    assert!(!ctx.db.with_snapshot(|s| s.cluster_and_runtime.gm_audit_log.is_empty()), "gm_audit_log must exist");
-    let entries: Vec<serde_json::Value> = serde_json::from_str(&audit_log).expect("valid audit JSON");
-    assert!(entries.iter().all(|e| e.get("ts").and_then(|v| v.as_u64()).unwrap_or(0) > 0 && e.get("char_id").is_some() && e.get("ok").is_some()));
+    // Verify structured GM command audit log (char_id, cmd, ts_unix, ok)
+    let entries = ctx.db.list_gm_audit_log().expect("gm_audit_log query");
+    assert!(!entries.is_empty(), "gm_audit_log must exist");
+    assert!(entries.iter().all(|e| e.ts_unix > 0 && e.char_id > 0));
     for expected in ["/giveisk", "/giveskill", "/createitem", "/tr", "/heal", "/location"] {
-        assert!(audit_log.contains(expected), "Audit log must contain {expected}");
+        assert!(
+            entries.iter().any(|e| e.cmd.contains(expected)),
+            "Audit log must contain {expected}"
+        );
     }
 }
 
@@ -666,13 +668,15 @@ async fn test_ch5_gm_spawn_attr_fit_kill_location_online_and_qa_tools() {
 
     // Verify structured GM command audit log for /spawn, /unspawn, /setattr, /getattr, /fit, /kill, /location, /online, and failed command
     let _ = ctx.dispatch_rpc(&mut gm_sess, "slash", None, "SlashCmd", &[PyRep::String("/giveisk -5".into())], &kw, None).await.expect_err("negative /giveisk fails");
-    let audit_log = ctx.db.with_snapshot(|s| serde_json::to_string(&s.cluster_and_runtime.gm_audit_log).unwrap());
-    assert!(!ctx.db.with_snapshot(|s| s.cluster_and_runtime.gm_audit_log.is_empty()), "gm_audit_log must exist");
-    let entries: Vec<serde_json::Value> = serde_json::from_str(&audit_log).expect("valid audit JSON");
-    assert!(entries.iter().any(|e| e.get("cmd").and_then(|v| v.as_str()) == Some("/giveisk -5") && e.get("ok") == Some(&serde_json::Value::Bool(false))));
-    assert!(entries.iter().filter(|e| e.get("cmd").and_then(|v| v.as_str()) != Some("/giveisk -5")).all(|e| e.get("ts").and_then(|v| v.as_u64()).unwrap_or(0) > 0 && e.get("ok") == Some(&serde_json::Value::Bool(true))));
+    let entries = ctx.db.list_gm_audit_log().expect("gm_audit_log query");
+    assert!(!entries.is_empty(), "gm_audit_log must exist");
+    assert!(entries.iter().any(|e| e.cmd == "/giveisk -5" && !e.ok));
+    assert!(entries.iter().filter(|e| e.cmd != "/giveisk -5").all(|e| e.ts_unix > 0 && e.ok));
     for expected in ["/spawn", "/unspawn", "/setattr", "/getattr", "/fit", "/kill", "/location", "/online"] {
-        assert!(audit_log.contains(expected), "Audit log must contain {expected}");
+        assert!(
+            entries.iter().any(|e| e.cmd.contains(expected)),
+            "Audit log must contain {expected}"
+        );
     }
 }
 

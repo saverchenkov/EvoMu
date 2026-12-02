@@ -375,7 +375,7 @@ async fn context_advance_secs_and_skill_queues_omega_lapse_alpha_caps_and_partia
                 skill_points: 0.0,
             },
         );
-        snap.skill_queues.insert(char_omega_lapsing, vec![SkillQueueEntry {
+        snap.set_skill_queue(char_omega_lapsing, vec![SkillQueueEntry {
             type_id: skill_tid, target_level: 5, start_sp: 0.0, end_sp: 50_000.0,
             started_at_unix: Some(base), duration_seconds: 50_000.0,
         }]);
@@ -392,7 +392,7 @@ async fn context_advance_secs_and_skill_queues_omega_lapse_alpha_caps_and_partia
                 skill_points: 0.0,
             },
         );
-        snap.skill_queues.insert(char_alpha_capped, vec![SkillQueueEntry {
+        snap.set_skill_queue(char_alpha_capped, vec![SkillQueueEntry {
             type_id: skill_tid, target_level: 1, start_sp: 0.0, end_sp: 250.0,
             started_at_unix: None, duration_seconds: 100.0,
         }]);
@@ -411,7 +411,7 @@ async fn context_advance_secs_and_skill_queues_omega_lapse_alpha_caps_and_partia
                 skill_points: 0.0,
             },
         );
-        snap.skill_queues.insert(char_partial, vec![SkillQueueEntry {
+        snap.set_skill_queue(char_partial, vec![SkillQueueEntry {
             type_id: skill_tid, target_level: 3, start_sp: 0.0, end_sp: lvl3_sp,
             started_at_unix: None, duration_seconds: 10_000.0,
         }]);
@@ -616,7 +616,7 @@ async fn skill_queue_alpha_caps_expired_jetcans_moon_decay_and_auto_offline() {
             c.skill_points = 4_999_990.0;
             c.free_skill_points = 0.0;
         }
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![
                 eve_db::SkillQueueEntry {
@@ -639,7 +639,7 @@ async fn skill_queue_alpha_caps_expired_jetcans_moon_decay_and_auto_offline() {
         );
         // Second char already paused -> skipped cleanly
         snap.paused_skill_queues.insert(char2);
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char2,
             vec![eve_db::SkillQueueEntry {
                 type_id: 3300,
@@ -663,7 +663,7 @@ async fn skill_queue_alpha_caps_expired_jetcans_moon_decay_and_auto_offline() {
         if let Some(c) = snap.characters.get_mut(&char_id) {
             c.skill_points = 1_000.0;
         }
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![eve_db::SkillQueueEntry {
                 type_id: 3300,

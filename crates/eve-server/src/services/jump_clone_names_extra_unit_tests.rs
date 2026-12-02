@@ -505,17 +505,16 @@ async fn extract_skills_guards_prerequisites_queue_reconciliation_and_qa_move() 
     // Remove dependent skill 3301, add a skill queue entry for 3300, and extract 500,000 SP -> succeeds, mints 40520, decrements extractor stack from 2 to 1!
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.get_mut(&char_id).unwrap().retain(|&k, _| k == 3300);
-        snap.skill_queues
-            .entry(char_id)
-            .or_default()
-            .push(SkillQueueEntry {
-                type_id: 3300,
-                target_level: 5,
-                start_sp: 400_000.0,
-                end_sp: 500_000.0,
-                duration_seconds: 60.0,
-                started_at_unix: Some(1_000),
-            });
+        let mut q = snap.skill_queues.get(&char_id).cloned().unwrap_or_default();
+        q.push(SkillQueueEntry {
+            type_id: 3300,
+            target_level: 5,
+            start_sp: 400_000.0,
+            end_sp: 500_000.0,
+            duration_seconds: 60.0,
+            started_at_unix: Some(1_000),
+        });
+        snap.set_skill_queue(char_id, q);
     });
     let _ = skill_queue_rowset(&ctx, char_id);
     let ext_ok = extract_skills(
@@ -577,7 +576,7 @@ async fn emit_server_skills_changed_expert_system_guards_extract_fields_and_qa_m
     emit_server_skills_changed(&ctx, char_id, &[], Some("ExpertSystemExpired"));
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.remove(&char_id);
-        snap.skill_queues.remove(&char_id);
+        snap.clear_skill_queue(char_id);
     });
     ctx.pending_notifications.write().unwrap().clear();
 

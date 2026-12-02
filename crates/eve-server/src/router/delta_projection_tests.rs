@@ -582,7 +582,7 @@ fn skills_free_sp_and_skill_queue_project_v24_notifications() {
             .get_mut(&pilot_id)
             .expect("pilot must exist")
             .free_skill_points = 42_000.0;
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             pilot_id,
             vec![SkillQueueEntry {
                 type_id: added_skill,

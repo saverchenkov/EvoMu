@@ -251,7 +251,7 @@ fn extract_skills_emptying_queue_removes_key_and_passes_sqlite_pre_roundtrip() {
             },
         );
         snap.paused_skill_queues.remove(&char_id);
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![eve_db::SkillQueueEntry {
                 type_id: 3331,
@@ -316,7 +316,7 @@ fn extract_skills_emptying_queue_removes_key_and_passes_sqlite_pre_roundtrip() {
                 skill_points: 256_000.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![eve_db::SkillQueueEntry {
                 type_id: 3331,

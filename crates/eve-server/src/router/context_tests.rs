@@ -521,7 +521,7 @@ fn advance_skill_queues_emits_server_skills_changed_and_queue_saved_and_advance_
                 skill_points: 0.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![eve_db::SkillQueueEntry {
                 type_id: skill_tid,
@@ -606,7 +606,7 @@ fn synthetic_clock_jump_partial_skill_progress_pushes_aligned_notifications_with
                 skill_points: 45_255.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![eve_db::SkillQueueEntry {
                 type_id: long_skill_tid,
@@ -708,7 +708,7 @@ fn synthetic_clock_jump_partial_skill_progress_pushes_aligned_notifications_with
             },
         );
         let cur_long_sp = snap.skills[&char_id][&long_skill_tid].skill_points;
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![
                 eve_db::SkillQueueEntry {
@@ -1526,7 +1526,7 @@ fn advance_skill_queues_completing_last_skill_removes_key_and_passes_sqlite_pre_
                 },
             );
         }
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_a,
             vec![eve_db::SkillQueueEntry {
                 type_id: skill_tid,
@@ -1559,7 +1559,7 @@ fn advance_skill_queues_completing_last_skill_removes_key_and_passes_sqlite_pre_
     // 2) Complete final queued skill via `advance_secs` (`advance_skill_queues_for_clock`).
     let now2 = ctx.now_unix_secs();
     ctx.db.with_mut_snapshot(|snap| {
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_b,
             vec![eve_db::SkillQueueEntry {
                 type_id: skill_tid,

@@ -110,7 +110,7 @@ fn esi_openapi_validator_legacy_social_mail_contacts_and_character_details() {
                 skill_points: 45_255.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![SkillQueueEntry {
                 type_id: 3438,

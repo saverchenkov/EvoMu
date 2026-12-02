@@ -307,7 +307,7 @@ async fn dispatch_and_rbac_handlers_emit_typed_insufficient_role_facts() {
         rest: "1 60 1 Gala | Desc",
         had_whitespace_after_head: true,
     };
-    let ccp_err = services::auth_cache::dispatch_createccpevent_slash(&ctx, &gml_sess, &ccp_inv)
+    let ccp_err = services::character_gm_auth_slash::dispatch_createccpevent_slash(&ctx, &gml_sess, &ccp_inv)
         .expect_err("ROLE_GML without ROLE_GMH must fail /createccpevent");
     assert_eq!(ccp_err.code, CODE_INSUFFICIENT_ROLE);
     assert!(matches!(

@@ -322,7 +322,7 @@ fn sheet_omega_custom_ship_clone_state_rowset_paperdoll_resculpt_and_apparel_une
             },
         );
         snap.item_custom_names.insert(ship_id, "Named Ship".into());
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             cid,
             vec![SkillQueueEntry {
                 type_id: 3300,

@@ -416,7 +416,7 @@ async fn test_char_skill_injection_and_extraction_invariants() {
     // Use rank-1 leaf skills 3303 + 3301 (seeded skill 3317 requires Gunnery 3300 L4, tested in Step 3d).
     // Also seed an active skill_queues entry for 3303 (level 5, start_sp = 200_000) to verify #4 queue reconciliation
     ctx.db.with_mut_snapshot(|snap| {
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![eve_db::SkillQueueEntry {
                 type_id: 3303,

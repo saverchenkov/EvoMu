@@ -442,6 +442,15 @@ CREATE TABLE IF NOT EXISTS service_domain_blobs (
     payload_json TEXT,
     domain_json TEXT
 );
+
+CREATE TABLE IF NOT EXISTS gm_audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    char_id INTEGER NOT NULL,
+    cmd TEXT NOT NULL,
+    ts_unix INTEGER NOT NULL,
+    ok INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_gm_audit_log_char_ts ON gm_audit_log(char_id, ts_unix);
 "#;
 
 pub fn apply_migrations(conn: &Connection) -> Result<(), String> {

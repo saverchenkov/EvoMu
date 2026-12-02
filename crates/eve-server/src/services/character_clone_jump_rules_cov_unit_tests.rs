@@ -372,9 +372,13 @@ async fn handle_clone_jump_cooldown_same_station_and_titan_vat_bay() {
     activate_clone_vat_bay(&ctx, &sys_handle, host_id, titan_ship_id, vat_mod_id)
         .await
         .expect("reactivate vat bay after clock advance");
-    handle_clone_jump(&ctx, &mut sess, &[PyRep::Integer(jc_titan_bay)])
-        .expect("handled")
-        .expect("titan clone vat bay jump succeeds");
+    handle_clone_jump(
+        &ctx,
+        &mut sess,
+        &[PyRep::None, PyRep::Integer(jc_titan_bay), PyRep::None, PyRep::Bool(true)],
+    )
+    .expect("handled")
+    .expect("titan clone vat bay jump succeeds");
     assert_eq!(sess.station_id, None);
     ctx.db.with_snapshot(|snap| {
         let ch = &snap.characters[&char_id];

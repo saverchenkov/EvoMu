@@ -4820,7 +4820,7 @@ mod skills_and_reward_tx_tests {
                     skill_points: 0.0,
                 },
             );
-            snap.skill_queues.insert(
+            snap.set_skill_queue(
                 cid,
                 vec![
                     SkillQueueEntry {

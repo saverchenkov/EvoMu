@@ -71,6 +71,19 @@ pub use teardown_registry::*;
 /// Canonical MachoNet error code returned for unimplemented RPC methods.
 pub const ERR_UNIMPLEMENTED: &str = "UnimplementedRPC";
 
+/// Shared insufficient-role error for senior GM service endpoints (`ROLE_SENIOR_GM_MASK`).
+pub fn insufficient_senior_gm_role_err(
+    session: &eve_machonet::SessionState,
+    rpc: &str,
+) -> eve_proto::BridgeRpcError {
+    eve_proto::BridgeRpcError::insufficient_role(
+        eve_machonet::service_roles::ROLE_SENIOR_GM_MASK,
+        session.role,
+        rpc,
+        format!("{rpc} requires ROLE_GMH, ROLE_GML, ROLE_GMS, or ROLE_ADMIN"),
+    )
+}
+
 #[cfg(test)]
 mod binding_deep_extra_unit_tests;
 #[cfg(test)]

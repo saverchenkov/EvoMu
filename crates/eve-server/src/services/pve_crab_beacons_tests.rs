@@ -257,8 +257,18 @@ async fn test_crab_link_errors_ceq_and_interference_limits() {
     assert_eq!(err.code, "ShipAlreadyLinkedToCrab");
 
     let (dread2_id, sess2) = setup_pilot_in_space(&ctx, "crab_p2", 91_000_012, lowsec, dread, DVec3::ZERO);
+    let _ = ctx.drain_notifications_for_char(91_000_012);
     let err = handle_crab_component_call(&ctx, &sess2, lowsec, 91_000_012, dread2_id, 880_004, "linkWithShip", "InitiateLink", &[]).await.unwrap_err();
     assert_eq!(err.code, "CrabBeaconAlreadyActive");
+    // ECO-84: Failed InitiateLink transaction must NOT consume energy or emit OnCharacterEnergyChanged
+    let p2_energy = crate::services::character_energy::get_character_energy(&ctx, 91_000_012);
+    assert_eq!(p2_energy.current_energy, 100);
+    assert!(
+        !ctx.drain_notifications_for_char(91_000_012)
+            .iter()
+            .any(|n| n.event == "OnCharacterEnergyChanged"),
+        "failed InitiateLink must not emit OnCharacterEnergyChanged"
+    );
 
     ctx.advance_secs(CRAB_LINK_DURATION_SECS);
     for idx in 0..2 {
@@ -282,9 +292,19 @@ async fn test_crab_link_errors_ceq_and_interference_limits() {
         }
     }
     let (sid_extra, s_extra) = setup_pilot_in_space(&ctx, "cap_extra", 91_000_030, lowsec, dread, DVec3::ZERO);
+    let _ = ctx.drain_notifications_for_char(91_000_030);
     register_crab_beacon(&ctx, 880_299, TYPE_CRAB_BEACON, 91_000_030, lowsec, DVec3::ZERO);
     let err = handle_crab_component_call(&ctx, &s_extra, lowsec, 91_000_030, sid_extra, 880_299, "linkWithShip", "InitiateLink", &[]).await.unwrap_err();
     assert_eq!(err.code, "ExcessInterference");
+    // ECO-84: ExcessInterference failure leaves DB CEQ untouched & suppresses notification
+    let extra_energy = crate::services::character_energy::get_character_energy(&ctx, 91_000_030);
+    assert_eq!(extra_energy.current_energy, 100);
+    assert!(
+        !ctx.drain_notifications_for_char(91_000_030)
+            .iter()
+            .any(|n| n.event == "OnCharacterEnergyChanged"),
+        "ExcessInterference failure must not emit OnCharacterEnergyChanged"
+    );
     sess.notifications.clear();
 }
 

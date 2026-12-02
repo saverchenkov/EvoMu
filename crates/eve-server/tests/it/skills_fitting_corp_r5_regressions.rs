@@ -584,7 +584,7 @@ async fn r5_232_234_235_236_237_projects_skills_fitting_clones_and_agents() {
         sk.insert(3300, TrainedSkillRecord { type_id: 3300, level: 1, skill_points: 250.0 });
         eve_testkit::legal_fixture::ensure_legal_active_ship_skills_in_snap(snap, &ctx.sde, pilot_id);
         let now = ctx.now_unix();
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             pilot_id,
             vec![
                 SkillQueueEntry { type_id: 3300, target_level: 2, start_sp: 250.0, end_sp: 1415.0, duration_seconds: 600.0, started_at_unix: Some(now) },

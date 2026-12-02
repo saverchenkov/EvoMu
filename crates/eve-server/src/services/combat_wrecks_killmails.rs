@@ -659,14 +659,23 @@ pub fn process_ship_destruction_with_aggression(
 ) -> i64 {
     crate::services::inventory_fitting::fitting_cyno_portal::on_cyno_ship_destroyed(ctx, ship_id);
     crate::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(ctx, ship_id);
-    let hull_val = ctx.sde.types.get(&ship_type_id).map(|t| t.base_price).unwrap_or(250_000.0).max(250_000.0);
+    let hull_val =
+        crate::formulas::estimate_item_stack_value_isk(&ctx.sde, ship_type_id, 1, 250_000.0)
+            .max(250_000.0);
     let now_unix = ctx.now_unix();
     let kill_id = ctx.db.with_mut_snapshot(|snap| {
         let fitted_val: f64 = snap
             .items
             .values()
             .filter(|i| i.location_id == ship_id)
-            .map(|i| ctx.sde.types.get(&i.type_id).map(|t| t.base_price).unwrap_or(1_000.0) * (i.quantity.max(1) as f64))
+            .map(|i| {
+                crate::formulas::estimate_item_stack_value_isk(
+                    &ctx.sde,
+                    i.type_id,
+                    i.quantity.max(1),
+                    1_000.0,
+                )
+            })
             .sum();
         snap.next_entity_id += 1;
         let kill_id = snap.next_entity_id;

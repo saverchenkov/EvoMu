@@ -241,20 +241,12 @@ fn clone_jump_station_to_station_and_same_station_swap() {
         snap.active_implants.insert(cid, vec![9899]);
         snap.jump_clones.insert(
             cid,
-            vec![
-                JumpCloneRecord {
-                    jump_clone_id: 9101,
-                    character_id: cid,
-                    location_id: st2,
-                    implants: vec![9941],
-                },
-                JumpCloneRecord {
-                    jump_clone_id: 9102,
-                    character_id: cid,
-                    location_id: st1,
-                    implants: vec![9942],
-                },
-            ],
+            vec![JumpCloneRecord {
+                jump_clone_id: 9101,
+                character_id: cid,
+                location_id: st2,
+                implants: vec![9941],
+            }],
         );
         (uid, cid, corp, cap)
     });
@@ -1018,9 +1010,13 @@ fn clone_jump_emits_wallet_and_clone_update_notifications_and_credits_upwell_own
     });
     crate::services::space_destiny::clear_session_change_timer(&ctx, jumper_cid);
     let _ = ctx.drain_notifications_for_char(owner_cid);
-    let dep_ok = handle_clone_jump(&ctx, &mut sess, &[PyRep::Integer(dest_jc_id)])
-        .unwrap()
-        .expect("leaving Upwell structure must succeed");
+    let dep_ok = handle_clone_jump(
+        &ctx,
+        &mut sess,
+        &[PyRep::None, PyRep::Integer(dest_jc_id), PyRep::None, PyRep::Bool(true)],
+    )
+    .unwrap()
+    .expect("leaving Upwell structure must succeed");
     assert_ne!(dep_ok.dict_get("locationID"), Some(&PyRep::Integer(struct_dep)));
 
     let (jumper_after, owner_after) = ctx.db.with_snapshot(|snap| {

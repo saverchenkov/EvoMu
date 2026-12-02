@@ -955,7 +955,7 @@ fn destroy_installed_clone_unknown_id_does_not_create_empty_entry() {
     .expect("existing jump clone must be destroyed");
     assert_eq!(ok, PyRep::Bool(true));
     ctx.db.with_snapshot(|snap| {
-        assert!(snap.jump_clones.get(&char_id).is_some_and(Vec::is_empty));
+        assert!(!snap.jump_clones.contains_key(&char_id));
     });
 }
 

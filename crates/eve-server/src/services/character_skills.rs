@@ -18,6 +18,12 @@ pub mod character_clones_implants;
 pub mod character_contacts;
 #[path = "character_gm_tools.rs"]
 pub mod character_gm_tools;
+#[path = "character_paper_doll.rs"]
+pub mod character_paper_doll;
+#[path = "character_selection_rpc.rs"]
+pub mod character_selection_rpc;
+#[path = "character_sheet_standings.rs"]
+pub mod character_sheet_standings;
 #[path = "character_skills_helpers.rs"]
 pub mod character_skills_helpers;
 
@@ -174,11 +180,11 @@ pub fn catch_up_skill_queue(ctx: &ServerContext, char_id: i64) {
             let is_alpha = omega_lapsed_at.is_none() && ch.clone_grade <= 1;
             let current_char_sp = ch.skill_points + ch.free_skill_points;
             if is_alpha && current_char_sp >= 5_000_000.0 {
-                if let Some(q) = snap.skill_queues.get_mut(&char_id) {
+                snap.mutate_skill_queue(char_id, |q| {
                     if let Some(head) = q.first_mut() {
                         head.started_at_unix = Some(now_unix);
                     }
-                }
+                });
                 snap.paused_skill_queues.insert(char_id);
                 return (None, Vec::new(), false);
             }
@@ -314,11 +320,7 @@ pub fn catch_up_skill_queue(ctx: &ServerContext, char_id: i64) {
             if let Some(head) = remaining_queue.first_mut() {
                 head.started_at_unix = Some(effective_end_unix);
             }
-            if remaining_queue.is_empty() {
-                snap.skill_queues.remove(&char_id);
-            } else {
-                snap.skill_queues.insert(char_id, remaining_queue);
-            }
+            snap.set_skill_queue(char_id, remaining_queue);
             if !history_to_append.is_empty() {
                 snap.skill_history
                     .entry(char_id)
@@ -618,7 +620,7 @@ pub fn handle(
                 if !is_add_to_end {
                     let now_ft = ctx.now_blueos_filetime_ticks();
                     ctx.db.with_mut_snapshot(|snap| {
-                        if let Some(old_q) = snap.skill_queues.remove(&char_id) {
+                        if let Some(old_q) = snap.clear_skill_queue(char_id) {
                             let hist = snap.skill_history.entry(char_id).or_default();
                             for q in old_q {
                                 hist.push(SkillHistoryEntry {
@@ -806,11 +808,7 @@ pub fn handle(
 
                 let now_ft = ctx.now_blueos_filetime_ticks();
                 if !is_add_to_end {
-                    let old_q_opt = if built_queue.is_empty() {
-                        snap.skill_queues.remove(&char_id)
-                    } else {
-                        snap.skill_queues.insert(char_id, built_queue)
-                    };
+                    let old_q_opt = snap.set_skill_queue(char_id, built_queue);
                     if let Some(old_q) = old_q_opt {
                         let hist = snap.skill_history.entry(char_id).or_default();
                         for q in old_q {
@@ -828,10 +826,8 @@ pub fn handle(
                     } else {
                         snap.paused_skill_queues.insert(char_id);
                     }
-                } else if built_queue.is_empty() {
-                    snap.skill_queues.remove(&char_id);
                 } else {
-                    snap.skill_queues.insert(char_id, built_queue);
+                    snap.set_skill_queue(char_id, built_queue);
                 }
                 let hist = snap.skill_history.entry(char_id).or_default();
                 for (skill_type_id, target_level, start_sp) in new_history {
@@ -1074,11 +1070,7 @@ pub fn handle(
                         head.started_at_unix.get_or_insert(ctx.now_unix());
                     }
                 }
-                if remaining_queue.is_empty() {
-                    snap.skill_queues.remove(&char_id);
-                } else {
-                    snap.skill_queues.insert(char_id, remaining_queue);
-                }
+                snap.set_skill_queue(char_id, remaining_queue);
                 let changed_skills = !history_to_append.is_empty();
                 if changed_skills {
                     snap.skill_history

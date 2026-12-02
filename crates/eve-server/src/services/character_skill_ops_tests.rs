@@ -268,7 +268,7 @@ async fn omega_weekly_sp_abort_respec_strip_fitting_and_container_hooks() {
 
     // AbortTraining, GetRespecInfo, GetSkillChangesForISIS
     ctx.db.with_mut_snapshot(|snap| {
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             cid,
             vec![SkillQueueEntry {
                 type_id: 3300,

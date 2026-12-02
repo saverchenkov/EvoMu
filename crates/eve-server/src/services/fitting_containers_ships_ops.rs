@@ -528,11 +528,7 @@ pub(crate) async fn handle_ext_tail(
             Some(Ok(DBRowDescriptor::inv_item_header().build_crowset(rows)))
         }
 
-        ("invbroker", "ListStations") => Some(
-            crate::services::character_skills::character_clones_implants::handle_list_stations(
-                ctx, session, args, kwargs,
-            ),
-        ),
+        ("invbroker", "ListStations") => Some(handle_list_stations(ctx, session, args, kwargs)),
 
         ("invbroker", "Reprocess") => {
             let (_, _) = match ServerContext::require_character(session) {
@@ -1772,6 +1768,255 @@ pub(crate) fn foreign_ship_deny_err(deny_sma: bool, msg: String) -> BridgeRpcErr
     } else {
         BridgeRpcError::with_client_error("FleetHangarAccessDenied", msg.clone(), eve_proto::ClientError::CustomInfo(msg))
     }
+}
+
+fn parse_py_bool_flag(rep: &PyRep) -> Option<bool> {
+    rep.as_bool().or_else(|| rep.as_i64().map(|v| v != 0))
+}
+
+struct CorpOfficeStationIndex {
+    office_by_val: HashMap<i64, i64>,
+    office_by_key: HashMap<i64, i64>,
+}
+
+impl CorpOfficeStationIndex {
+    fn build(sde: &eve_sde::SdeRegistry, snap: &eve_db::WorldStateSnapshot, corp_id: i64) -> Self {
+        let mut office_by_val = HashMap::new();
+        let mut office_by_key = HashMap::new();
+        if let Some(offices) = snap.corp_governance.get(&corp_id).map(|g| &g.offices) {
+            office_by_val.reserve(offices.len());
+            for (&k, &v) in offices {
+                office_by_val.entry(v).or_insert(k);
+                if eve_sde::classification::is_station_id(sde, v)
+                    || snap.structures.contains_key(&v)
+                {
+                    office_by_key.entry(k).or_insert(v);
+                }
+            }
+        }
+        Self {
+            office_by_val,
+            office_by_key,
+        }
+    }
+
+    fn resolve(
+        &self,
+        snap: &eve_db::WorldStateSnapshot,
+        corp_id: i64,
+        raw_loc: i64,
+    ) -> i64 {
+        if let Some(parent) = snap
+            .items
+            .get(&raw_loc)
+            .filter(|p| p.type_id == eve_sde::classification::type_ids::OFFICE && p.owner_id == corp_id)
+        {
+            return parent.location_id;
+        }
+        self.office_by_val
+            .get(&raw_loc)
+            .or_else(|| self.office_by_key.get(&raw_loc))
+            .copied()
+            .unwrap_or(raw_loc)
+    }
+}
+
+fn corp_asset_required_role(flag: eve_db::InventoryFlag) -> Option<u64> {
+    match flag {
+        eve_db::InventoryFlag::CorpSAG1 => Some(eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[0]),
+        eve_db::InventoryFlag::CorpSAG2 => Some(eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[1]),
+        eve_db::InventoryFlag::CorpSAG3 => Some(eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[2]),
+        eve_db::InventoryFlag::CorpSAG4 => Some(eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[3]),
+        eve_db::InventoryFlag::CorpSAG5 => Some(eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[4]),
+        eve_db::InventoryFlag::CorpSAG6 => Some(eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[5]),
+        eve_db::InventoryFlag::CorpSAG7 => Some(eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[6]),
+        eve_db::InventoryFlag::Deliveries
+        | eve_db::InventoryFlag::CorpDeliveries
+        | eve_db::InventoryFlag::CapsuleerDeliveries => {
+            Some(eve_db::corp_roles::ROLE_DELIVERIES_HANGAR_QUERY)
+        }
+        _ => None,
+    }
+}
+
+/// Builds the `ListStations` `util.Rowset` for `invbroker` / `charMgr` / `charUnboundMgr` (`#1369`, `#1380`, `ECO-67`).
+///
+/// Matches V24 `assetsWindow.py:1131-1135` and `invbroker.ListStations` by returning
+/// `["stationID", "solarSystemID", "itemCount", "typeID"]` for NPC stations and in-space
+/// Upwell structures owned by `char_id` (or the authorized corporation when `is_corp` is set),
+/// using indexed owner iteration and per-call office/station/role caches.
+pub(crate) fn handle_list_stations(
+    ctx: &ServerContext,
+    session: &SessionState,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let rpc = crate::router::RpcArgs::new(args, kwargs);
+    let blueprint_only = rpc
+        .get_raw_any(0, &["blueprintOnly", "blueprint_only"])
+        .and_then(parse_py_bool_flag)
+        .unwrap_or(false);
+    let is_corp = rpc
+        .get_raw_any(1, &["isCorp", "isCorporation", "is_corp"])
+        .and_then(parse_py_bool_flag)
+        .unwrap_or(false);
+    let owner_id = if is_corp {
+        session
+            .corporation_id
+            .filter(|&cid| cid > 0)
+            .ok_or_else(|| {
+                BridgeRpcError::new("CorporationNotFound", "No corporation in active session")
+            })?
+    } else {
+        char_id
+    };
+    let now_unix = ctx.now_unix();
+    let full_corp_roles = eve_db::corp_roles::ROLE_DIRECTOR
+        | eve_db::corp_roles::ROLE_ACCOUNTANT
+        | eve_db::corp_roles::ROLE_JUNIOR_ACCOUNTANT
+        | eve_db::corp_roles::ROLE_TRADER
+        | eve_db::corp_roles::ROLE_STATION_MANAGER;
+    let all_hangar_query_roles = eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY
+        .iter()
+        .copied()
+        .fold(0u64, |acc, r| acc | r);
+    let any_asset_query_roles =
+        full_corp_roles | all_hangar_query_roles | eve_db::corp_roles::ROLE_DELIVERIES_HANGAR_QUERY;
+
+    let rows = ctx.db.with_snapshot(|snap| -> Result<Vec<Vec<PyRep>>, BridgeRpcError> {
+        let has_full_global_corp_access = if is_corp {
+            if !snap.corporations.contains_key(&owner_id) {
+                return Err(BridgeRpcError::new(
+                    "CorporationNotFound",
+                    format!("Corporation {owner_id} not found"),
+                ));
+            }
+            let bd = eve_db::corp_role_breakdown(snap, owner_id, char_id, now_unix);
+            if !bd.is_ceo && (bd.any_active_roles() & any_asset_query_roles) == 0 {
+                return Err(BridgeRpcError::new(
+                    "CorpRoleDenied",
+                    "Viewing corporation asset stations requires Director, Accountant, Trader, Station Manager, or Hangar Query role",
+                ));
+            }
+            bd.is_ceo || (bd.roles & full_corp_roles) != 0
+        } else {
+            false
+        };
+
+        let office_index = is_corp.then(|| CorpOfficeStationIndex::build(&ctx.sde, snap, owner_id));
+        let mut resolved_loc_cache: HashMap<i64, i64> = HashMap::new();
+        let mut st_info_cache: HashMap<i64, (bool, Option<(i64, i64)>)> = HashMap::new();
+        let mut loc_roles_cache: HashMap<i64, (bool, u64)> = HashMap::new();
+        let mut vis_cache: HashMap<(i64, u16), bool> = HashMap::new();
+        let mut counts_by_station: std::collections::BTreeMap<i64, (i64, i64, i64)> =
+            std::collections::BTreeMap::new();
+
+        for item in snap.items.items_owned_by(owner_id) {
+            if item.quantity <= 0 || item.type_id == eve_sde::classification::type_ids::OFFICE {
+                continue;
+            }
+            if eve_db::WorldStateSnapshot::is_fitted_slot_flag(item.flag)
+                || crate::services::structure_acl_defense_rules::is_structure_fuel_flag(item.flag)
+            {
+                continue;
+            }
+            if blueprint_only
+                && !ctx
+                    .sde
+                    .types
+                    .get(&item.type_id)
+                    .is_some_and(|t| t.category_id == eve_sde::classification::cat_ids::BLUEPRINT)
+            {
+                continue;
+            }
+            let loc_id = if let Some(ref idx) = office_index {
+                *resolved_loc_cache
+                    .entry(item.location_id)
+                    .or_insert_with(|| idx.resolve(snap, owner_id, item.location_id))
+            } else {
+                item.location_id
+            };
+            let (is_station, st_info) = *st_info_cache.entry(loc_id).or_insert_with(|| {
+                if eve_sde::classification::is_station_id(&ctx.sde, loc_id) {
+                    (
+                        true,
+                        ctx.sde
+                            .stations
+                            .get(&loc_id)
+                            .map(|st| (i64::from(st.solar_system_id), i64::from(st.station_type_id))),
+                    )
+                } else {
+                    (
+                        false,
+                        snap.structures
+                            .get(&loc_id)
+                            .filter(|st| {
+                                crate::services::station_structure::structure_lifecycle::is_in_space_structure_state(
+                                    &st.state,
+                                )
+                            })
+                            .map(|st| (i64::from(st.solar_system_id), i64::from(st.type_id))),
+                    )
+                }
+            });
+            if !is_station && item.flag == eve_db::InventoryFlag::FighterBay {
+                continue;
+            }
+            if let Some((sys_id, st_type_id)) = st_info {
+                if is_corp {
+                    let visible = *vis_cache
+                        .entry((loc_id, item.flag as u16))
+                        .or_insert_with(|| {
+                            let Some(div_role) = corp_asset_required_role(item.flag) else {
+                                return false;
+                            };
+                            if has_full_global_corp_access {
+                                return true;
+                            }
+                            let (is_ceo_loc, loc_role) =
+                                *loc_roles_cache.entry(loc_id).or_insert_with(|| {
+                                    snap.effective_corp_roles_at_db(
+                                        owner_id,
+                                        char_id,
+                                        Some(loc_id),
+                                        now_unix,
+                                    )
+                                });
+                            if is_ceo_loc
+                                || loc_role == u64::MAX
+                                || (loc_role & full_corp_roles) != 0
+                            {
+                                return true;
+                            }
+                            eve_db::corp_roles::has_role(loc_role, div_role)
+                        });
+                    if !visible {
+                        continue;
+                    }
+                }
+                let entry = counts_by_station
+                    .entry(loc_id)
+                    .or_insert((sys_id, 0, st_type_id));
+                entry.1 += 1;
+            }
+        }
+        Ok(counts_by_station
+            .into_iter()
+            .map(|(station_id, (solar_system_id, item_count, st_type_id))| {
+                vec![
+                    PyRep::Integer(station_id),
+                    PyRep::Integer(solar_system_id),
+                    PyRep::Integer(item_count),
+                    PyRep::Integer(st_type_id),
+                ]
+            })
+            .collect())
+    })?;
+    Ok(PyRep::rowset(
+        vec!["stationID", "solarSystemID", "itemCount", "typeID"],
+        rows,
+    ))
 }
 
 use crate::router::rpc_registry::{rpc_entry, RpcBoxFuture, RpcDispatchHandler, RpcEntry};

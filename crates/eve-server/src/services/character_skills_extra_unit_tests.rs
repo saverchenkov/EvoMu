@@ -124,7 +124,7 @@ fn catch_up_skill_queue_omega_lapse_alpha_caps_and_partial_level_crossing() {
                 skill_points: 0.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![SkillQueueEntry {
                 type_id: sk_tid,
@@ -150,9 +150,11 @@ fn catch_up_skill_queue_omega_lapse_alpha_caps_and_partial_level_crossing() {
         let ch = snap.characters.get_mut(&char_id).unwrap();
         ch.clone_grade = 1;
         ch.skill_points = 5_000_000.0;
-        if let Some(q) = snap.skill_queues.get_mut(&char_id).and_then(|q| q.first_mut()) {
-            q.started_at_unix = Some(now.saturating_sub(10));
-        }
+        snap.mutate_skill_queue(char_id, |q| {
+            if let Some(head) = q.first_mut() {
+                head.started_at_unix = Some(now.saturating_sub(10));
+            }
+        });
         snap.paused_skill_queues.remove(&char_id);
     });
     catch_up_skill_queue(&ctx, char_id);
@@ -172,7 +174,7 @@ fn catch_up_skill_queue_omega_lapse_alpha_caps_and_partial_level_crossing() {
                 skill_points: 0.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![
                 SkillQueueEntry {
@@ -268,7 +270,7 @@ fn save_skill_queue_mct_prereqs_alpha_caps_and_input_shapes() {
         );
 
         // Start active training on char_b (same user_id = 1)
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_b,
             vec![SkillQueueEntry {
                 type_id: base_sk,
@@ -417,7 +419,7 @@ fn save_new_queue_accepts_v24_dict_payload_activate_flag_and_paused_timestamps()
                 },
             );
         }
-        snap.skill_queues.remove(&char_id);
+        snap.clear_skill_queue(char_id);
         snap.paused_skill_queues.remove(&char_id);
     });
 

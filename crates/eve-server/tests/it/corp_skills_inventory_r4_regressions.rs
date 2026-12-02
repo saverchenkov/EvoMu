@@ -564,7 +564,7 @@ async fn r4_177_178_179_182_184_185_186_187_skills_corp_ammo_agents_and_killcoun
                 skill_points: 0.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             ceo_id,
             vec![SkillQueueEntry {
                 type_id: 3300,

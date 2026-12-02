@@ -139,7 +139,7 @@ async fn test_action_plan_ch1_to_ch5_character_skills_and_gm() {
                 skill_points: nav_sp_start,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![SkillQueueEntry {
                 type_id: 3449,

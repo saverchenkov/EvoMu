@@ -2354,8 +2354,9 @@ fn inspect_contract_container_items<'a>(
         if caller_corp.is_some_and(|cid| cont.owner_id == cid) {
             let (walked_loc, enclosing_div) = resolve_corp_container_context(snap, cont.item_id);
             let root_loc = walked_loc.or(location_hint).or(Some(cont.location_id));
-            // Corporate offices (`type_id == 27`) hold multiple divisions, so each child authorizes via its own flag.
-            let cont_div = enclosing_div.filter(|_| cont.type_id != 27);
+            // Corporate offices hold multiple divisions, so each child authorizes via its own flag.
+            let cont_div = enclosing_div
+                .filter(|_| cont.type_id != eve_sde::classification::type_ids::OFFICE);
             if let Some(cd) = cont_div {
                 check_corp_container_query_access(
                     ctx,

@@ -19,6 +19,7 @@ pub mod auth_cache;
 pub mod campaigns_and_milestones;
 pub mod char_selection;
 pub mod character_energy;
+pub mod character_gm_auth_slash;
 pub mod character_gm_helpers;
 pub mod character_lifecycle;
 pub mod character_skills;

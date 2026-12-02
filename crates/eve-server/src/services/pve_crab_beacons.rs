@@ -1176,65 +1176,85 @@ pub async fn handle_crab_component_call(
                 return Err(BridgeRpcError::user_error("IneligibleShipForCrabLink"));
             }
 
-            if is_ship_crab_linked(ctx, ship_id, now) {
-                return Err(BridgeRpcError::user_error("ShipAlreadyLinkedToCrab"));
-            }
-
-            // Verify beacon is idle and system signal interference has capacity for another CRAB
-            let current_level = crate::services::pve_special_sites::get_system_interference_level_decayed(
-                ctx, sys_id, now,
-            );
-            if current_level + CRAB_INTERFERENCE_DELTA > 1.0 + 1e-6 {
-                return Err(BridgeRpcError::user_error("ExcessInterference"));
-            }
-
-            let already_active = read_crab_beacons(ctx, |beacons| {
-                beacons
-                    .get(&beacon_id)
-                    .is_none_or(|b| b.phase != CrabBeaconPhase::Idle)
-            });
-            if already_active {
-                return Err(BridgeRpcError::user_error("CrabBeaconAlreadyActive"));
-            }
-
-            let (effective_ceq_cost, interference_cost_mod) =
-                ops::effective_crab_ceq_cost(CRAB_CEQ_COST, current_level);
-
-            // Deduct interference-scaled CEQ (30 base at 100 cap -> 3 activations; 4th refused with InsufficientEnergy)
-            let updated_energy = crate::services::character_energy::consume_character_energy(
-                ctx,
-                char_id,
-                effective_ceq_cost,
-            )?;
-
-            // Increase system signal interference by 1/12 (refused at 12 CRABs)
-            record_system_interference_activity_with_char(
-                ctx,
-                char_id,
-                sys_id,
-                CRAB_INTERFERENCE_DELTA,
-            );
-            let new_interference = crate::services::pve_special_sites::get_system_interference_level_decayed(
-                ctx, sys_id, now,
-            );
-
             let link_completes = now + CRAB_LINK_DURATION_SECS;
             let scan_completes = link_completes + CRAB_SCAN_DURATION_SECS;
             let self_destruct_at = scan_completes + CRAB_LOOT_EXCLUSIVE_SECS;
 
-            apply_crab_link_ship_effects(
-                ctx,
-                sys_id,
-                beacon_id,
-                char_id,
-                ship_id,
-                link_completes,
-            );
+            // Validate ship link, interference capacity, beacon state, CEQ debit, and beacon
+            // transition inside one atomic snapshot transaction so failures never lose CEQ (`ECO-84`).
+            let (
+                effective_ceq_cost,
+                interference_cost_mod,
+                updated_energy,
+                interference_change,
+                new_interference,
+                old_slim_extras,
+            ) = ctx.db.try_with_mut_snapshot(|snap| {
+                if snap.pve_special_sites.sim_clock_sec < now {
+                    snap.pve_special_sites.sim_clock_sec = now;
+                }
+                let effective_now = now.max(snap.pve_special_sites.sim_clock_sec).max(1_775_000_000);
+                if snap.crab_beacons.beacons.values().any(|b| {
+                    b.phase == CrabBeaconPhase::Linking
+                        && b.linked_ship_id == Some(ship_id)
+                        && effective_now < b.link_completes_at_sec
+                }) {
+                    return Err(BridgeRpcError::user_error("ShipAlreadyLinkedToCrab"));
+                }
 
-            let old_slim_extras: Vec<(&'static str, PyRep)> = with_crab_beacons(ctx, |beacons| {
-                let Some(b) = beacons.get_mut(&beacon_id) else {
-                    return Vec::new();
-                };
+                let current_level = ops::decayed_interference_level_in_reg(
+                    &mut snap.pve_special_sites,
+                    sys_id,
+                    now,
+                    INTERFERENCE_DECAY_WINDOW_SECS,
+                );
+                if current_level + CRAB_INTERFERENCE_DELTA > 1.0 + 1e-6 {
+                    return Err(BridgeRpcError::user_error("ExcessInterference"));
+                }
+
+                let already_active = snap
+                    .crab_beacons
+                    .beacons
+                    .get(&beacon_id)
+                    .is_none_or(|b| b.phase != CrabBeaconPhase::Idle);
+                if already_active {
+                    return Err(BridgeRpcError::user_error("CrabBeaconAlreadyActive"));
+                }
+
+                let (effective_ceq_cost, interference_cost_mod) =
+                    ops::effective_crab_ceq_cost(CRAB_CEQ_COST, current_level);
+                let updated_energy =
+                    crate::services::character_energy::consume_character_energy_in_snap(
+                        snap,
+                        char_id,
+                        effective_ceq_cost,
+                        now,
+                    )?;
+
+                let interference_change = ops::apply_interference_activity_in_reg(
+                    &mut snap.pve_special_sites,
+                    sys_id,
+                    CRAB_INTERFERENCE_DELTA,
+                    INTERFERENCE_DECAY_WINDOW_SECS,
+                    now,
+                );
+                let new_interference = ops::decayed_interference_level_in_reg(
+                    &mut snap.pve_special_sites,
+                    sys_id,
+                    now,
+                    INTERFERENCE_DECAY_WINDOW_SECS,
+                );
+
+                let b = snap
+                    .crab_beacons
+                    .beacons
+                    .get_mut(&beacon_id)
+                    .ok_or_else(|| {
+                        BridgeRpcError::new(
+                            "CrabBeaconAlreadyActive",
+                            "CrabBeaconAlreadyActive",
+                        )
+                    })?;
                 let prev_extras = match b.phase {
                     CrabBeaconPhase::Idle => Vec::new(),
                     CrabBeaconPhase::Linking => vec![
@@ -1258,8 +1278,34 @@ pub async fn handle_crab_component_call(
                 b.link_completes_at_sec = link_completes;
                 b.scan_completes_at_sec = scan_completes;
                 b.self_destruct_at_sec = self_destruct_at;
-                prev_extras
-            });
+
+                Ok((
+                    effective_ceq_cost,
+                    interference_cost_mod,
+                    updated_energy,
+                    interference_change,
+                    new_interference,
+                    prev_extras,
+                ))
+            })?;
+
+            crate::services::character_energy::emit_character_energy_changed(
+                ctx,
+                char_id,
+                &updated_energy,
+            );
+            if let Some((level, new_band)) = interference_change {
+                ops::emit_interference_changed_clusterwide(ctx, sys_id, level, new_band);
+            }
+
+            apply_crab_link_ship_effects(
+                ctx,
+                sys_id,
+                beacon_id,
+                char_id,
+                ship_id,
+                link_completes,
+            );
 
             if let Some(scene) =
                 crate::router::notify_registry::BallparkScene::try_solar_system(sys_id)

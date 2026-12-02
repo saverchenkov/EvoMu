@@ -451,7 +451,7 @@ impl WorldRepository {
             accounts: accounts.into(),
             characters,
             skills,
-            skill_queues: CowMap::new(),
+            skill_queues: crate::SkillQueueMap::new(),
             jump_clones: Default::default(),
             active_implants: Default::default(),
             items,

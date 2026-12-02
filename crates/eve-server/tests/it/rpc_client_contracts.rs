@@ -251,7 +251,7 @@ fn seed_comprehensive_world(ctx: &ServerContext) {
                 active: true,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             CHAR_ID,
             vec![SkillQueueEntry {
                 type_id: 3300,

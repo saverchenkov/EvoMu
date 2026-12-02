@@ -980,7 +980,7 @@ pub(crate) mod milestone_logon_browser_lockdown_policy {
             if let Some(ch) = snap.characters.get_mut(&90_000_001) {
                 ch.skill_points = 512_000.0;
             }
-            snap.skill_queues.insert(
+            snap.set_skill_queue(
                 90_000_001,
                 vec![eve_db::SkillQueueEntry {
                     type_id: 3300, // Gunnery

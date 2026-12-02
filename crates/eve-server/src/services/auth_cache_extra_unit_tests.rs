@@ -109,17 +109,18 @@ fn required_slash_role_and_gm_audit_cap_cover_all_branches() {
     assert!(reason.starts_with("Commands: ['"), "unexpected reason: {reason}");
     assert!(reason.ends_with("']"));
 
-    // Verify GM audit log ring buffer caps at 256 entries
+    // Verify append-only SQLite GM audit log persists >256 entries without truncation or snapshot churn (ECO-86)
     let ctx = test_ctx();
     let cid = 90_000_001_i64;
+    let commits_before = ctx.db.tx_commit_count();
     for i in 0..270 {
         record_gm_audit(&ctx, cid, &format!("cmd_{i}"), true);
     }
-    let logs: Vec<serde_json::Value> =
-        ctx.db.with_snapshot(|s| s.cluster_and_runtime.gm_audit_log.clone());
-    assert_eq!(logs.len(), 256);
-    assert_eq!(logs.first().unwrap()["cmd"].as_str(), Some("cmd_14"));
-    assert_eq!(logs.last().unwrap()["cmd"].as_str(), Some("cmd_269"));
+    assert_eq!(ctx.db.tx_commit_count(), commits_before);
+    let logs = ctx.db.list_gm_audit_log().expect("list_gm_audit_log");
+    assert_eq!(logs.len(), 270);
+    assert_eq!(logs.first().unwrap().cmd, "cmd_0");
+    assert_eq!(logs.last().unwrap().cmd, "cmd_269");
 }
 
 #[tokio::test]
@@ -535,12 +536,11 @@ async fn rowset_login_global_config_and_teleport_kill_all_mutants() {
 
     // 1. record_gm_audit exact payload & ok=false
     record_gm_audit(&ctx, 90_123_001, "/auditcheck", false);
-    ctx.db.with_snapshot(|snap| {
-        let last = snap.cluster_and_runtime.gm_audit_log.last().expect("audit entry");
-        assert_eq!(last["char_id"].as_i64(), Some(90_123_001));
-        assert_eq!(last["cmd"].as_str(), Some("/auditcheck"));
-        assert_eq!(last["ok"].as_bool(), Some(false));
-    });
+    let logs = ctx.db.list_gm_audit_log().expect("list_gm_audit_log");
+    let last = logs.last().expect("audit entry");
+    assert_eq!(last.char_id, 90_123_001);
+    assert_eq!(last.cmd, "/auditcheck");
+    assert!(!last.ok);
 
     // 2. SetGlobalConfigValue non-GM rejection + positional write persisted to ctx & DB
     let mut player_sess = auth_session(77, 90_123_001, 98_000_001, 30_000_142);

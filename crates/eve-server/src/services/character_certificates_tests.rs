@@ -852,13 +852,13 @@ fn get_certificates_by_character_hides_private_and_non_character_targets() {
     let mut caller_sess = auth_session(1, caller_cid, 98_000_001, 30_000_142);
     let mut target_sess = auth_session(2, target_cid, 98_000_002, 30_000_142);
 
-    // Clear any pre-existing public flags on target_cid and verify private profile is rejected.
+    // Clear any pre-existing public flags on target_cid and verify private profile returns empty dicts.
     ctx.db.with_mut_snapshot(|snap| {
         let mut st = load_certificate_state(snap, target_cid);
         st.flags.clear();
         save_certificate_state(snap, target_cid, &st);
     });
-    let err_private = handle(
+    let rep_private = handle(
         &ctx,
         &mut caller_sess,
         cert_svc,
@@ -867,8 +867,18 @@ fn get_certificates_by_character_hides_private_and_non_character_targets() {
         &kw,
     )
     .unwrap()
-    .unwrap_err();
-    assert_eq!(err_private.code, "CertificateAccessDenied");
+    .expect("private certificate profile should return empty dicts, not error");
+    let PyRep::KeyVal(priv_kv) = rep_private else {
+        panic!("expected KeyVal from private GetCertificatesByCharacter");
+    };
+    let Some(PyRep::Dict(priv_certs)) = priv_kv.get("certificates") else {
+        panic!("expected Dict for certificates");
+    };
+    let Some(PyRep::Dict(priv_flags)) = priv_kv.get("certificateFlags") else {
+        panic!("expected Dict for certificateFlags");
+    };
+    assert!(priv_certs.is_empty());
+    assert!(priv_flags.is_empty());
 
     // Non-character / unknown ID (e.g. corp ID) is rejected cleanly.
     let err_non_char = handle(

@@ -1215,13 +1215,9 @@ impl ServerContext {
                 }
                 RpcCallerClass::SeniorGm => {
                     let _ = Self::require_auth(session)?;
-                    let required_mask = eve_machonet::service_roles::ROLE_GMH
-                        | eve_machonet::service_roles::ROLE_GML
-                        | eve_machonet::service_roles::ROLE_GMS
-                        | eve_machonet::service_roles::ROLE_ADMIN;
-                    if (session.role & required_mask) == 0 {
+                    if !session.has_senior_gm_role() {
                         return Err(Self::insufficient_role_error(
-                            required_mask,
+                            eve_machonet::service_roles::ROLE_SENIOR_GM_MASK,
                             session.role,
                             effective_service,
                             method,

@@ -512,9 +512,12 @@ fn skill_queue_catch_up_alpha_5m_cap_and_apply_free_skillpoints_rules() {
     character_skills::handle(&ctx, &mut session, "skillMgr2", "SaveSkillQueue", lv2_args, &kw).unwrap().unwrap();
     let now_u = ctx.now_unix();
     ctx.db.with_mut_snapshot(|snap| {
-        if let Some(q) = snap.skill_queues.get_mut(&char_id).and_then(|v| v.first_mut()) {
-            (q.duration_seconds, q.started_at_unix) = (100.0, Some(now_u.saturating_sub(10_000)));
-        }
+        snap.mutate_skill_queue(char_id, |v| {
+            if let Some(q) = v.first_mut() {
+                (q.duration_seconds, q.started_at_unix) =
+                    (100.0, Some(now_u.saturating_sub(10_000)));
+            }
+        });
     });
     catch_up_skill_queue(&ctx, char_id);
     assert_eq!(ctx.db.with_snapshot(|s| s.skills[&char_id][&3402].level), 2);

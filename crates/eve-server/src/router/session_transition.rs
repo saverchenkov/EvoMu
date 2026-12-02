@@ -757,24 +757,28 @@ pub fn clear_session_character_state(session: &mut SessionState) {
     session.gender_id = None;
 }
 
-/// Synchronizes all spatial, active-ship, and character-identity attributes on `SessionState` from a `CharacterRecord`.
-pub fn apply_session_from_character(
+/// Synchronizes all spatial, active-ship, and character-identity attributes on `SessionState`
+/// from a `CharacterRecord`, allowing an explicit `solar_system_id` override when post-login
+/// normalization resolved an updated system (`character_selection_rpc`, `ECO-82`).
+pub fn apply_session_from_character_in_system(
     session: &mut SessionState,
     ch: &CharacterRecord,
+    override_system_id: Option<u32>,
     override_ship: Option<Option<i64>>,
     sde: Option<&SdeRegistry>,
 ) {
+    let eff_system_id = override_system_id.unwrap_or(ch.solar_system_id);
     let (resolved_const, resolved_reg) = if let Some(sde) = sde {
         resolve_system_hierarchy(
             sde,
-            ch.solar_system_id,
+            eff_system_id,
             ch.constellation_id,
             ch.region_id,
         )
     } else {
         (ch.constellation_id, ch.region_id)
     };
-    session.solar_system_id = Some(ch.solar_system_id);
+    session.solar_system_id = Some(eff_system_id);
     if resolved_const != 0 {
         session.constellation_id = Some(resolved_const);
     }
@@ -789,6 +793,16 @@ pub fn apply_session_from_character(
     session.race_id = Some(race_id);
     session.bloodline_id = Some(bloodline_id);
     session.gender_id = Some(ch.gender);
+}
+
+/// Synchronizes all spatial, active-ship, and character-identity attributes on `SessionState` from a `CharacterRecord`.
+pub fn apply_session_from_character(
+    session: &mut SessionState,
+    ch: &CharacterRecord,
+    override_ship: Option<Option<i64>>,
+    sde: Option<&SdeRegistry>,
+) {
+    apply_session_from_character_in_system(session, ch, None, override_ship, sde);
 }
 
 fn synthetic_session_from_character(

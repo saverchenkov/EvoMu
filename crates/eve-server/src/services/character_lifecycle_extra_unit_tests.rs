@@ -376,3 +376,196 @@ fn char_mgr_home_station_scoped_roles_public_info_and_cohorts_kill_mutations() {
     let blob_cohorts = call_char_mgr(&ctx, &mut sess, "GetCohortsForCharacter", &[], &kw).unwrap().unwrap();
     assert_eq!(blob_cohorts, PyRep::List(vec![PyRep::String("alpha".into()), PyRep::String("beta".into())]));
 }
+
+#[test]
+fn biomass_single_tx_atomicity_refund_journals_notifications_and_stock_stack_merge() {
+    let ctx = test_ctx();
+    let clock = Arc::new(VirtualServerClock::with_fixed_base(1_700_000_000));
+    ctx.set_clock(clock.clone());
+    let kw = HashMap::new();
+    let uid = 1_u64;
+    let cid = 90_000_001_i64;
+    let bidder_cid = 90_000_002_i64;
+    let sac = 90_888_201_i64;
+    let player_corp = 98_888_201_i64;
+    let st_id = 60_003_760_i64;
+
+    let bidder_uid = ctx.db.with_snapshot(|s| s.characters[&bidder_cid].user_id);
+    ctx.db
+        .acquire_online_lock(bidder_uid, 91_201, Some(bidder_cid), true, ctx.now_unix())
+        .unwrap();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut s_ch = snap.characters[&cid].clone();
+        s_ch.character_id = sac;
+        s_ch.user_id = uid;
+        s_ch.name = "AtomicBiomass".into();
+        s_ch.corporation_id = player_corp;
+        s_ch.station_id = Some(st_id);
+        s_ch.home_station_id = st_id;
+        s_ch.balance = IskCents(1_000_00);
+        snap.characters.insert(sac, s_ch);
+
+        snap.corporations.insert(player_corp, {
+            let mut c = CorporationRecord::default();
+            c.corporation_id = player_corp;
+            c.name = "AtomicInheritCorp".into();
+            c.ceo_id = cid;
+            c.hq_station_id = Some(st_id);
+            c.members = HashSet::from([cid, sac]);
+            c
+        });
+        snap.items.insert(
+            930_001,
+            InventoryItemRecord {
+                item_id: 930_001,
+                type_id: eve_sde::classification::type_ids::OFFICE,
+                owner_id: player_corp,
+                location_id: st_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        // Existing Tritanium stack at st_id so sell-order return merges into it rather than spawning a second stack
+        snap.items.insert(
+            930_010,
+            InventoryItemRecord {
+                item_id: 930_010,
+                type_id: 34,
+                owner_id: sac,
+                location_id: st_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 10,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+        snap.market_orders.insert(
+            930_020,
+            MarketOrderRecord {
+                order_id: 930_020,
+                owner_id: sac,
+                station_id: st_id,
+                region_id: 10_000_002,
+                type_id: 34,
+                is_bid: false,
+                price: IskCents(500),
+                vol_entered: 25,
+                vol_remaining: 25,
+                min_volume: 1,
+                is_npc: false,
+                escrow: IskCents(0),
+            },
+        );
+        snap.market_orders.insert(
+            930_021,
+            MarketOrderRecord {
+                order_id: 930_021,
+                owner_id: sac,
+                station_id: st_id,
+                region_id: 10_000_002,
+                type_id: 35,
+                is_bid: true,
+                price: IskCents(100),
+                vol_entered: 5,
+                vol_remaining: 5,
+                min_volume: 1,
+                is_npc: false,
+                escrow: IskCents(500_00),
+            },
+        );
+        snap.items.insert(
+            930_030,
+            InventoryItemRecord {
+                item_id: 930_030,
+                type_id: 37,
+                owner_id: 0,
+                location_id: st_id,
+                flag: InventoryFlag::Locked,
+                quantity: 4,
+                ..Default::default()
+            },
+        );
+        // Cause WalletOverflow during auction refund first to verify single-transaction atomicity (`ECO-73`)
+        snap.characters.get_mut(&bidder_cid).unwrap().balance = IskCents(i64::MAX - 50);
+        snap.contracts.insert(
+            930_031,
+            ContractRecord {
+                contract_id: 930_031,
+                issuer_id: sac,
+                status: "Outstanding".into(),
+                contract_type: "Auction".into(),
+                current_bidder_id: Some(bidder_cid),
+                current_bid: IskCents(2_000_00),
+                start_station_id: st_id,
+                item_ids: vec![930_030],
+                ..Default::default()
+            },
+        );
+    });
+
+    let mut sess = auth_session(uid, sac, player_corp, 30_000_142);
+    let _ = call_unbound(&ctx, &mut sess, "PrepareCharacterForDelete", &[PyRep::Integer(sac)], &kw)
+        .unwrap()
+        .unwrap();
+    clock.advance_secs(BIOMASS_DELAY_SECS + 1);
+    let _ = ctx.drain_notifications_for_char(bidder_cid);
+
+    let err_overflow = call_unbound(&ctx, &mut sess, "DeleteCharacter", &[PyRep::Integer(sac)], &kw)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err_overflow.code, "WalletOverflow");
+    // Single-tx rollback check: prepare timer, orders, contracts, character, and session must remain intact
+    assert_eq!(sess.character_id, Some(sac));
+    ctx.db.with_snapshot(|snap| {
+        assert!(crate::services::character_lifecycle::is_character_delete_pending(snap, sac));
+        assert!(snap.market_orders.contains_key(&930_020));
+        assert!(snap.market_orders.contains_key(&930_021));
+        assert!(snap.contracts.contains_key(&930_031));
+        assert_eq!(snap.characters[&sac].user_id, uid);
+    });
+
+    // Now set normal bidder balance and complete biomass (`ECO-74`: journals, notification, stack merge)
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&bidder_cid).unwrap().balance = IskCents(1_000_00);
+    });
+    let _ = ctx.drain_notifications_for_char(bidder_cid);
+    let ok = call_unbound(&ctx, &mut sess, "DeleteCharacter", &[PyRep::Integer(sac)], &kw)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ok.dict_get("deleted"), Some(&PyRep::Bool(true)));
+    assert_eq!(sess.character_id, None);
+
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters[&bidder_cid].balance, IskCents(3_000_00));
+        assert!(snap.wallet_journal.iter().any(|j| {
+            j.character_id == bidder_cid
+                && j.entry_type == "ContractAuctionBidRefund"
+                && j.amount == IskCents(2_000_00)
+        }));
+        assert!(snap.wallet_journal.iter().any(|j| {
+            j.character_id == sac
+                && j.entry_type == "MarketOrderCancelRefund"
+                && j.amount == IskCents(500_00)
+        }));
+        // Buy escrow refund (500) + initial balance (1_000) inherited cleanly by corp
+        assert_eq!(snap.corporations[&player_corp].division_balance(1), IskCents(1_500_00));
+        // Sell order stock merged into existing 930_010 stack (10 + 25 = 35), transferred to corp SAG1
+        assert_eq!(snap.items[&930_010].quantity, 35);
+        assert_eq!(snap.items[&930_010].owner_id, player_corp);
+        assert_eq!(snap.items[&930_010].flag, InventoryFlag::CorpSAG1);
+        let st_trit_stacks = snap
+            .items
+            .items_owned_by(player_corp)
+            .filter(|i| i.location_id == st_id && i.type_id == 34 && i.flag == InventoryFlag::CorpSAG1)
+            .count();
+        assert_eq!(st_trit_stacks, 1, "sell-order return must merge into existing stack");
+    });
+    let bidder_notifs = ctx.drain_notifications_for_char(bidder_cid);
+    assert!(
+        bidder_notifs.iter().any(|n| n.event == "OnAccountChange"),
+        "refunded auction bidder must receive OnAccountChange via delta projection"
+    );
+}
