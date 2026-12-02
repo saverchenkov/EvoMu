@@ -625,8 +625,11 @@ async fn salvage_emits_item_change_flushes_remove_ball_and_clears_target_locks()
     let _ = ctx.drain_notifications_for_char(char_id);
 
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    // Prime observer queue so `ship_id` has no pending SetState blocking `FlushPeerObserverUpdates`.
+    // Prime observer queue so `ship_id` has no pending SetState blocking `FlushPeerObserverUpdates`,
+    // then advance 1 tick past `AddBalls2` emission (`#933` producer deferral) so salvage removal
+    // emits `RemoveBalls` immediately at `current_tick > add_tick`.
     let _ = sys_handle.drain_observer_updates(ship_id).await.unwrap();
+    let _ = sys_handle.step_manual(1.0).await.unwrap();
     let mut sys_rx = sys_handle.subscribe();
 
     // Negative case: failed roll leaves wreck intact and emits zero RemoveBall / OnItemChange / OnTarget.
@@ -937,6 +940,9 @@ async fn repeating_salvager_salvage_end_flushes_remove_ball_before_single_deacti
 
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
     let _ = sys_handle.drain_observer_updates(ship_id).await.unwrap();
+    // Advance 1 tick past `AddBalls2` emission (`#933` producer deferral) before seeding cycles
+    // so `SalvageEnd` emits `RemoveBalls` immediately at `current_tick > add_tick`.
+    let _ = sys_handle.step_manual(1.0).await.unwrap();
     for module_id in [mod_id, mod_second] {
         sys_handle
             .add_module_cycle(crate::system_actor::ActiveModuleCycle {
@@ -1213,6 +1219,9 @@ async fn salvaged_wreck_flushes_remove_ball_before_cross_pilot_sibling_deactivat
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
     let _ = sys_handle.drain_observer_updates(ship_id).await.unwrap();
     let _ = sys_handle.drain_observer_updates(other_ship_id).await.unwrap();
+    // Advance 1 tick past `AddBalls2` emission (`#933` producer deferral) before seeding cycles
+    // so `SalvageEnd` emits `RemoveBalls` immediately for both pilots at `current_tick > add_tick`.
+    let _ = sys_handle.step_manual(1.0).await.unwrap();
     for (sid, mid, owner_cid, tid) in [
         (ship_id, mod_id, char_id, wreck_id),
         (other_ship_id, mod_other, other_char_id, wreck_id),

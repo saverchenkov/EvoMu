@@ -1009,11 +1009,19 @@ async fn dogma_im_targets_linking_stance_destroy_and_ops_edges() {
     assert_eq!(tethered_err.code, "TargetInvulnerable");
     assert!(tethered_err.message.contains("tethered"));
 
+    // Cloaked target rejects with TargetInvulnerable via `CombatState::blocks_targeted_effect()` (#1486);
+    // cloaked attacker rejects with TargetingFailed.
     sh.try_update_combat_state(ship_b, |cs| { cs.is_tethered = false; cs.is_cloaked = true; });
     let res = handle_dogma_im(&ctx, &mut sess, Some(&b), "dogmaIM", "AddTarget", &[PyRep::Integer(ship_b)], &HashMap::new()).await.unwrap();
-    assert_eq!(res.unwrap_err().code, "TargetingFailed");
+    let target_cloaked_err = res.unwrap_err();
+    assert_eq!(target_cloaked_err.code, "TargetInvulnerable");
+    assert!(target_cloaked_err.message.contains("cloaked"));
 
     sh.try_update_combat_state(ship_b, |cs| cs.is_cloaked = false);
+    sh.try_update_combat_state(ship_a, |cs| cs.is_cloaked = true);
+    let res = handle_dogma_im(&ctx, &mut sess, Some(&b), "dogmaIM", "AddTarget", &[PyRep::Integer(ship_b)], &HashMap::new()).await.unwrap();
+    assert_eq!(res.unwrap_err().code, "TargetingFailed");
+    sh.try_update_combat_state(ship_a, |cs| cs.is_cloaked = false);
     sh.try_update_combat_state(ship_a, |cs| cs.ecm_jammed_remaining_s = 5.0);
     let res = handle_dogma_im(&ctx, &mut sess, Some(&b), "dogmaIM", "AddTarget", &[PyRep::Integer(ship_b)], &HashMap::new()).await.unwrap();
     assert_eq!(res.unwrap_err().code, "ShipJammed");
