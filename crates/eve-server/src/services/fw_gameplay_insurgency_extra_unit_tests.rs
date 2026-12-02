@@ -602,6 +602,11 @@ async fn sync_campaign_system_npcs_roamer_waypoint_fallback_boundaries_0_1_2_3_c
         stop_at
     }
 
+    // Wake each synthetic test system before syncing campaign NPCs (`#1542`: sync skips cold systems).
+    for &s in &[sys_0, sys_1, sys_2, sys_3] {
+        let _ = ctx.systems.get_or_spawn(s);
+    }
+
     // 0 celestials: spawns at fallback0 = (24_000, 0, 8_000) (kills `vec![]`, `vec![Default::default()]`, `< 2 -> == 2 / > 2`)
     sync_campaign_system_npcs(&ctx, camp_id, sys_0).await;
     let bid0 = find_pirate_bid(sys_0);

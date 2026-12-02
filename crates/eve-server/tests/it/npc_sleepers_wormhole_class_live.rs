@@ -53,6 +53,8 @@ fn first_system_of_class(ctx: &ServerContext, class: u8) -> u32 {
 async fn enter_and_engage(ctx: &ServerContext, sid: u64, sys_id: u32) -> (Vec<eve_server::services::combat_crimewatch::ExtendedNpcEntity>, i32) {
     let mut sess = select_gm_pilot(ctx, sid, "demo", "demo-secret", PILOT_1).await;
     slash(ctx, &mut sess, &format!("/tr {sys_id}")).await;
+    // `scanSvc.GetCombatAnomalyInstances` is strictly read-pure (`#1354`/`#1542`); seed w-space sites after `/tr` wakes `sys_id`.
+    eve_server::services::pve_exploration::ensure_system_pve_sites_seeded(ctx, sys_id).await;
     rpc(ctx, &mut sess, "scanSvc", "GetCombatAnomalyInstances", &[PyRep::Integer(i64::from(sys_id))])
         .await
         .expect("GetCombatAnomalyInstances");

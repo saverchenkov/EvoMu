@@ -1277,8 +1277,18 @@ async fn deactivate_special_fx_and_cycle_deactivation_hook_and_target_char_fallb
 
     // 2. `binding.rs` `set_module_deactivation_hook` (`OnSpecialFX` with `cycle.duration_s * 1000.0`
     //    and `cycle.target_id`) + `cycles.rs` `target_char_id` resolution from `db.characters` / `db.items`.
+    //    Ensure both pilots are undocked in `sys_id` so scene-scoped `OnSpecialFX` / `OnDamageMessage` deliver (`#933`/`#1190`).
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
         if let Some(ch) = snap.characters.get_mut(&victim_char) {
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
             ch.active_ship_id = target_ship_id;
         }
     });
