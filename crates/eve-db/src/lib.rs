@@ -69,7 +69,10 @@ pub use cow::{
     CowDiffItem, CowDiffIter, CowIdVec, CowIdVecIter, CowInlineDiffItem, CowInlineDiffIter,
     CowLpLogs, CowMap, CowMapInline, CowVecDiff, HasEntityId, IMBL_ORD_CHUNK_SIZE,
 };
-pub use indexed_tables::{IndexedCharacterTable, IndexedItemTable};
+pub use durable_domain_types::{PersistedNegKind, PersistedNegStatus};
+pub use indexed_tables::{
+    IndexedAllianceTable, IndexedCharacterTable, IndexedItemTable, IndexedKillmailTable,
+};
 pub use missions::*;
 pub use fw_seed::DEFAULT_FW_WARZONE_SYSTEMS;
 pub use gateway_tokens::QuasarVerifiedToken;

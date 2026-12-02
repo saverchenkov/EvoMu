@@ -1061,6 +1061,7 @@ async fn test_corp_registry_operations_kills_and_naming() {
             kill_id: 77001, victim_character_id: 90_000_002, attacker_character_id: 90_000_001,
             solar_system_id: 30000142, ship_type_id: 587, total_value_isk: 500_000.0, killed_unix: 1700000000,
             victim_corp_id: 98_000_002, victim_alliance_id: None, attacker_corp_id: cid, attacker_alliance_id: None,
+ affiliations_stamped: false,
         });
     });
 

@@ -63,7 +63,7 @@ fn authorize_player_corp_fitting_member(
                     "NotInAlliance",
                 ));
             };
-            if !alliance.member_corp_ids.contains(&corp_id) && corp.alliance_id != Some(alliance_id) {
+            if !alliance.member_corp_ids.contains(&corp_id) {
                 return Err(crate::services::account_services::err(
                     "UserError",
                     "FittingOwnerMismatch",
@@ -86,6 +86,8 @@ fn authorize_player_corp_fitting_member(
     Ok(())
 }
 
+/// Resolves caller `(corporation_id, alliance_id)` using the single authoritative alliance
+/// membership owner (`snap.alliances` indexed by `corporation_id`).
 fn resolve_caller_corp_and_alliance(
     snap: &eve_db::WorldStateSnapshot,
     session: &SessionState,
@@ -97,29 +99,9 @@ fn resolve_caller_corp_and_alliance(
         .map(|c| c.corporation_id)
         .or(session.corporation_id)
         .unwrap_or(0);
-    let corp_opt = snap.corporations.get(&caller_corp);
-    let caller_alliance = corp_opt
-        .and_then(|c| c.alliance_id)
-        .or_else(|| {
-            if corp_opt.is_none() {
-                snap.characters.get(&char_id).and_then(|c| c.alliance_id)
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            snap.alliances
-                .values()
-                .find(|a| a.member_corp_ids.contains(&caller_corp))
-                .map(|a| a.alliance_id)
-        })
-        .or_else(|| {
-            if corp_opt.is_none() && !snap.characters.contains_key(&char_id) {
-                session.alliance_id
-            } else {
-                None
-            }
-        })
+    let caller_alliance = (caller_corp > 0)
+        .then(|| snap.alliances.alliance_of_corp(caller_corp))
+        .flatten()
         .unwrap_or(0);
     (caller_corp, caller_alliance)
 }
@@ -148,6 +130,20 @@ fn resolve_and_authorize_fitting_owner(
             return Err(community_role_denied(action_label));
         }
         return Ok(target_owner);
+    }
+    if service.starts_with("alliance") && caller_corp > 0 {
+        let (corp_exists, excluded_member) = ctx.db.with_snapshot(|snap| {
+            let corp_opt = snap.corporations.get(&caller_corp);
+            (
+                corp_opt.is_some(),
+                corp_opt.is_some_and(|corp| eve_db::is_excluded_corp_member(corp, char_id)),
+            )
+        });
+        if eve_db::is_npc_corporation(&ctx.sde, caller_corp) || !corp_exists || excluded_member {
+            return Err(deny_corp_fitting_role(format!(
+                "{action_label} alliance fittings requires player corporation membership"
+            )));
+        }
     }
     if expected_owner <= 0 {
         return Err(crate::services::account_services::err(
@@ -290,26 +286,48 @@ fn handle_get_fittings(
     let owner_id = if is_community_query {
         COMMUNITY_FITTING_CORP_ID
     } else {
-        let (caller_corp, caller_alliance, corp_exists, alliance_exists, excluded_member) =
-            ctx.db.with_snapshot(|snap| {
-                let (corp_id, ally_id) = resolve_caller_corp_and_alliance(snap, session, char_id);
-                let corp_opt = snap.corporations.get(&corp_id);
-                let excluded = corp_opt.is_some_and(|corp| eve_db::is_excluded_corp_member(corp, char_id));
-                let ally_ok = ally_id > 0 && snap.alliances.contains_key(&ally_id);
-                (corp_id, ally_id, corp_opt.is_some(), ally_ok, excluded)
-            });
+        let requested_owner_id = args.first().and_then(|a| a.as_i64()).filter(|&oid| oid > 0);
+        let (
+            caller_corp,
+            caller_alliance,
+            corp_exists,
+            alliance_exists,
+            target_alliance_exists,
+            excluded_member,
+        ) = ctx.db.with_snapshot(|snap| {
+            let (corp_id, ally_id) = resolve_caller_corp_and_alliance(snap, session, char_id);
+            let corp_opt = snap.corporations.get(&corp_id);
+            let excluded =
+                corp_opt.is_some_and(|corp| eve_db::is_excluded_corp_member(corp, char_id));
+            let ally_ok = ally_id > 0 && snap.alliances.contains_key(&ally_id);
+            let target_ally_exists =
+                requested_owner_id.is_some_and(|oid| snap.alliances.contains_key(&oid));
+            (corp_id, ally_id, corp_opt.is_some(), ally_ok, target_ally_exists, excluded)
+        });
         let expected_owner = match service {
             "corpFittingMgr" => caller_corp,
             "allianceFittingMgr" => caller_alliance,
             _ => char_id,
         };
         let default_owner = if expected_owner > 0 { expected_owner } else { char_id };
-        let owner_id = args
-            .first()
-            .and_then(|a| a.as_i64())
-            .filter(|&oid| oid > 0)
-            .unwrap_or(default_owner);
+        let owner_id = requested_owner_id.unwrap_or(default_owner);
 
+        // NPC-corp, uninserted-corp, and excluded-member callers must fail closed on
+        // `allianceFittingMgr` before `NotInAlliance` / `FittingOwnerMismatch` so they receive
+        // `CorpRoleDenied` rather than alliance-membership errors.
+        if service == "allianceFittingMgr"
+            && (eve_db::is_npc_corporation(&ctx.sde, caller_corp) || !corp_exists || excluded_member)
+        {
+            return Some(Err(deny_corp_fitting_role(
+                "Viewing corporation or alliance fittings requires player corporation membership",
+            )));
+        }
+        if service == "allianceFittingMgr" && !alliance_exists && !target_alliance_exists {
+            return Some(Err(crate::services::account_services::err(
+                "UserError",
+                "NotInAlliance",
+            )));
+        }
         if (!args.is_empty() || method == "GetFittings") && owner_id != expected_owner {
             return Some(Err(BridgeRpcError { code: "UserError".into(), message: "FittingOwnerMismatch".into(), client_error: None }));
         }

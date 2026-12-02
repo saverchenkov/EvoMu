@@ -214,6 +214,18 @@ fn emit_combat_log_variants_and_legal_war_alliance_and_fw_wars() {
 
     // 4. Alliance-level mutual war (aggressor = 99_000_001, defender = 99_000_002) and inactive war guard
     ctx.db.with_mut_snapshot(|snap| {
+        for (aid, cid) in [(99_000_001, 1_000_077), (99_000_002, 2_000_077)] {
+            snap.alliances.insert(
+                aid,
+                eve_db::AllianceRecord {
+                    alliance_id: aid,
+                    executor_corp_id: cid,
+                    member_corp_ids: [cid].into_iter().collect(),
+                    ..Default::default()
+                },
+            );
+            snap.set_corporation_alliance(cid, Some(aid));
+        }
         snap.characters.get_mut(&att_id).unwrap().war_faction_id = None;
         snap.characters.get_mut(&vic_id).unwrap().war_faction_id = None;
         snap.wars.insert(

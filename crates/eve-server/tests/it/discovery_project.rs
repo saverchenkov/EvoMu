@@ -128,6 +128,7 @@ async fn test_fast_checkout_offers_and_buy_remediation() {
                         description: "500 PLEX Pack".into(),
                         type_id: 44_992,
                         quantity: 500,
+                        ..Default::default()
                     },
                     StoreProduct {
                         id: 502,
@@ -135,6 +136,7 @@ async fn test_fast_checkout_offers_and_buy_remediation() {
                         description: "Exclusive Svipul Skin".into(),
                         type_id: SKIN_TYPE_ID,
                         quantity: 1,
+                        ..Default::default()
                     },
                 ],
                 offers: vec![
@@ -148,6 +150,7 @@ async fn test_fast_checkout_offers_and_buy_remediation() {
                         targeted: false,
                         price_cents: Some(1_499),
                         currency: Some("USD".into()),
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 5002,
@@ -159,6 +162,7 @@ async fn test_fast_checkout_offers_and_buy_remediation() {
                         targeted: false,
                         price_cents: None,
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 5003,
@@ -170,6 +174,7 @@ async fn test_fast_checkout_offers_and_buy_remediation() {
                         targeted: false,
                         price_cents: None,
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                 ],
             },

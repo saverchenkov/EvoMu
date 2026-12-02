@@ -180,8 +180,9 @@ fn war_suspect_outlaw_fw_and_ally_negotiation_legality_matrix() {
             from_corp: ally_corp,
             isk: IskCents(0),
             message: "Ally".into(),
-            status: "Accepted".into(),
+            status: eve_db::PersistedNegStatus::Accepted,
             effective_unix: Some(now + 10),
+            expires_unix: None,
         });
         assert!(!is_legal_war_or_suspect_target(snap, third_id, char_id, now));
         snap.war_state.negotiations[0].effective_unix = Some(now);

@@ -28,6 +28,7 @@ pub mod test_env;
 pub mod test_fixture_ratchet;
 pub mod test_sde;
 pub mod unmapped_custom_info_ratchet;
+pub mod workspace_layout;
 
 pub use test_env::{lock_test_env_read, lock_test_env_write, TestEnvReadGuard, TestEnvWriteGuard};
 pub use test_sde::TestSde;

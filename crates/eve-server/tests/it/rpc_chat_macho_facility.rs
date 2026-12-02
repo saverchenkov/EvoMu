@@ -453,8 +453,11 @@ async fn test_facility_manager_and_macho_stats() {
         "GetFacilityLocations must include personal hangar (flagID 4)"
     );
     assert!(
-        loc_list.iter().any(|l| field(l, "ownerID") == &PyRep::Integer(CORP_1) && field(l, "flagID") == &PyRep::Integer(115)),
-        "GetFacilityLocations must include corp SAG divisions (flagID 115..121) when caller has hangar access"
+        loc_list.iter().any(|l| {
+            field(l, "ownerID") == &PyRep::Integer(CORP_1)
+                && field(l, "flagID") == &PyRep::Integer(i64::from(eve_db::CORP_HANGAR_FLAGS[0] as u16))
+        }),
+        "GetFacilityLocations must include corp SAG divisions when caller has hangar access"
     );
 
     // Unprivileged corp member without hangar roles only sees personal hangar

@@ -255,25 +255,25 @@ pub(crate) async fn is_agent_colocated(
     if let Some(ag_st) = agent_info.station_id {
         return session.station_id == Some(ag_st);
     }
-    // In-space agent (`station_id == None`): pilot must be undocked in the same solar system
-    // and within 2,500 m of the agent ball when the agent is spawned in space.
+    // In-space agent (`station_id == None`): pilot must be undocked in the same solar system,
+    // have an active ship ball in space, and be within 2,500 m of the spawned agent ball.
+    // Fail closed if the system handle, agent ball, ship ball, or ballpark query is unavailable.
     if session.station_id.is_some() || session.structure_id.is_some() {
         return false;
     }
-    if let Some(handle) = ctx.systems.get_handle(sys_id) {
-        if let Ok(Some((_, ag_ball))) = handle.get_ball_snapshot(agent_info.agent_id).await {
-            let Some(ship_id) = session.ship_id else {
-                return false;
-            };
-            let Ok(Some((_, ship_ball))) = handle.get_ball_snapshot(ship_id).await else {
-                return false;
-            };
-            if ship_ball.position.distance(ag_ball.position) > 2_500.0 {
-                return false;
-            }
-        }
-    }
-    true
+    let Some(ship_id) = session.ship_id else {
+        return false;
+    };
+    let Some(handle) = ctx.systems.get_handle(sys_id) else {
+        return false;
+    };
+    let Ok(Some((_, ag_ball))) = handle.get_ball_snapshot(agent_info.agent_id).await else {
+        return false;
+    };
+    let Ok(Some((_, ship_ball))) = handle.get_ball_snapshot(ship_id).await else {
+        return false;
+    };
+    ship_ball.position.distance(ag_ball.position) <= 2_500.0
 }
 
 
@@ -298,15 +298,9 @@ async fn handle_agent_warp_to_location(
     let ship_id = session.ship_id.ok_or_else(|| {
         AgentWarpError::NoActiveShip.into_rpc("Session has no active ship in space")
     })?;
-    let sys_id = session
-        .solar_system_id
-        .or_else(|| {
-            ctx.db
-                .with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.solar_system_id))
-        })
-        .ok_or_else(|| {
-            AgentWarpError::NoSolarSystem.into_rpc("Session has no active solar system")
-        })?;
+    let sys_id = resolve_character_solar_system_id(ctx, session, char_id).ok_or_else(|| {
+        AgentWarpError::NoSolarSystem.into_rpc("Session has no active solar system")
+    })?;
     let parsed = parse_agent_warp_args(method, args, kwargs)?;
 
     let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
@@ -361,32 +355,6 @@ async fn handle_agent_warp_to_location(
     let is_subwarp_goto = parsed.is_goto && warp_dist_m < MIN_AGENT_WARP_DISTANCE_M;
     let (leave_entries, landing_positions): (Vec<(i64, [f64; 3], [f64; 3])>, Vec<(i64, glam::DVec3)>) =
         if is_subwarp_goto {
-        crate::services::tourney_service::check_tourney_move_restricted(ctx, sys_id, char_id)?;
-        if matches!(current_ball.mode, eve_destiny::MovementMode::Warp { .. }) {
-            return Err(AgentWarpError::ShipAlreadyInWarp.into_rpc("Ship is already in warp",
-            ));
-        }
-        if crate::services::tactical_modules::has_lance_caster_lock(ctx, ship_id) {
-            return Err(AgentWarpError::CantMoveWhileModuleActive.into_rpc("Ship is immobilized while superweapon warmup or 5-minute Lance caster lock is active",
-            ));
-        }
-        if current_ball.max_velocity <= 1e-9
-            && (crate::services::space_navigation_advanced::check_immobilizing_module_active(
-                ctx, ship_id, "maneuver",
-            )
-            .is_err()
-                || crate::services::inventory_fitting::fitting_cyno_portal::is_ship_cyno_active(
-                    ctx, ship_id,
-                ))
-        {
-            return Err(AgentWarpError::CantMoveWhileModuleActive.into_rpc("Ship is immobilized while superweapon warmup, siege/bastion, or cynosural field is active",
-            ));
-        }
-        crate::services::space_destiny::space_nav_travel::ensure_not_mjd_spooling(
-            &sys_handle,
-            ship_id,
-        )
-        .await?;
         crate::services::nav_warp_interdiction::execute_subwarp_goto_point(
             ctx,
             &sys_handle,
@@ -452,34 +420,9 @@ async fn handle_agent_warp_to_location(
                 "Warp vector distance {warp_dist_m:.1} m is below minimum {MIN_AGENT_WARP_DISTANCE_M:.0} m"
             )));
         }
-        crate::services::nav_warp_interdiction::validate_pre_warp_common(
-            ctx,
-            char_id,
-            ship_id,
-            sys_id,
-            &sys_handle,
-        )
-        .await?;
-        let cs_opt = sys_handle.get_combat_state(ship_id).await.ok().flatten();
-        let cs_non_covert_cloak = cs_opt.as_ref().is_some_and(|cs| {
-            !cs.is_covert_cloak
-                && ((cs.is_cloaked && cs.gate_cloak_remaining_ticks == 0)
-                    || cs.cloak_velocity_multiplier.is_some())
-        });
-        let db_non_covert_cloak = ctx.db.with_snapshot(|s| {
-            s.items.values().any(|it| {
-                it.location_id == ship_id
-                    && s.module_active_states.contains(&it.item_id)
-                    && ctx.sde.types.get(&it.type_id).is_some_and(|t| {
-                        t.group_id == 330
-                            && !crate::services::inventory_fitting::fitting_module_cycles::is_warp_safe_cloak_module(ctx, t)
-                    })
-            })
-        });
-        if cs_non_covert_cloak || db_non_covert_cloak {
-            return Err(AgentWarpError::CloakedCannotWarp.into_rpc("Cannot initiate agent warp while actively cloaked",
-            ));
-        }
+        // Run unified movement/cloak validation before `execute_agency_content_warp` syncs
+        // fitting cloak state so an active non-covert cloak or tackle rejects without mutating
+        // `CombatState::is_cloaked`.
         ctx.validate_ship_movement(
             char_id,
             ship_id,
@@ -1028,12 +971,6 @@ fn build_mission_briefing_text(
             } else {
                 let dungeon_name = tmpl_opt
                     .and_then(|t| t.dungeon_id)
-                    .or_else(|| {
-                        ctx.sde
-                            .dungeons
-                            .contains_key(&mission_id)
-                            .then_some(mission_id)
-                    })
                     .and_then(|did| ctx.sde.dungeons.get(&did))
                     .map(|d| d.name.as_str());
                 match dungeon_name {
@@ -1049,6 +986,1654 @@ fn build_mission_briefing_text(
     }
 }
 
+fn bound_agent_id_of(bound_entry: Option<&crate::router::BoundObjectEntry>) -> Option<i64> {
+    bound_entry
+        .filter(|b| b.service == "agentMgr" && b.object_id > 0)
+        .map(|b| b.object_id)
+}
+
+fn extract_explicit_mission_id(
+    ctx: &ServerContext,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Option<u32> {
+    kwargs
+        .get("missionID")
+        .or_else(|| kwargs.get("contentID"))
+        .and_then(PyRep::as_i64)
+        .and_then(|v| u32::try_from(v).ok())
+        .or_else(|| {
+            args.get(1)
+                .and_then(PyRep::as_i64)
+                .and_then(|v| u32::try_from(v).ok())
+        })
+        .or_else(|| {
+            args.first()
+                .and_then(PyRep::as_i64)
+                .filter(|v| *v > 0 && !ctx.sde.agents.contains_key(v))
+                .and_then(|v| u32::try_from(v).ok())
+        })
+}
+
+fn handle_get_info_service_details(
+    ctx: &ServerContext,
+    session: &SessionState,
+    bound_entry: Option<&crate::router::BoundObjectEntry>,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let Some(sys_id) = session.solar_system_id else {
+        return Err(BridgeRpcError {
+            code: "NoSolarSystem".into(),
+            message: "Session has no active solar system".into(),
+            client_error: None,
+        });
+    };
+    let (agent_id, _) =
+        resolve_target_agent_id_with_bound(ctx, session, bound_entry, char_id, sys_id, args, kwargs);
+    let Some(a) = ctx.sde.agents.get(&agent_id) else {
+        return Err(BridgeRpcError {
+            code: "UnknownAgent".into(),
+            message: format!("Agent {agent_id} does not exist in SDE"),
+            client_error: None,
+        });
+    };
+    let mut services = vec![PyRep::keyval([(
+        "agentServiceType",
+        PyRep::String("mission".into()),
+    )])];
+    if a.is_locator {
+        services.push(PyRep::keyval([(
+            "agentServiceType",
+            PyRep::String("locator".into()),
+        )]));
+    }
+    if a.agent_type_id == AGENT_TYPE_RESEARCH {
+        services.push(PyRep::keyval([(
+            "agentServiceType",
+            PyRep::String("research".into()),
+        )]));
+    }
+    Ok(PyRep::keyval([
+        ("agentID", PyRep::Integer(a.agent_id)),
+        ("agentTypeID", PyRep::Integer(a.agent_type_id as i64)),
+        ("divisionID", PyRep::Integer(a.division_id as i64)),
+        ("corporationID", PyRep::Integer(a.corporation_id)),
+        (
+            "solarSystemID",
+            a.solar_system_id
+                .map(|s| PyRep::Integer(s as i64))
+                .unwrap_or(PyRep::None),
+        ),
+        (
+            "stationID",
+            a.station_id.map(PyRep::Integer).unwrap_or(PyRep::None),
+        ),
+        ("level", PyRep::Integer(a.level as i64)),
+        ("quality", PyRep::Integer(20)),
+        ("isLocator", PyRep::Bool(a.is_locator)),
+        ("incompatible", PyRep::None),
+        ("services", PyRep::List(services)),
+    ]))
+}
+
+fn handle_get_agent_location_wrap(
+    ctx: &ServerContext,
+    session: &SessionState,
+    bound_entry: Option<&crate::router::BoundObjectEntry>,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let Some(sys_id) = session.solar_system_id else {
+        return Err(BridgeRpcError {
+            code: "NoSolarSystem".into(),
+            message: "Session has no active solar system".into(),
+            client_error: None,
+        });
+    };
+    let (agent_id, _) =
+        resolve_target_agent_id_with_bound(ctx, session, bound_entry, char_id, sys_id, args, kwargs);
+    let Some(a) = ctx.sde.agents.get(&agent_id) else {
+        return Err(BridgeRpcError {
+            code: "UnknownAgent".into(),
+            message: format!("Agent {agent_id} does not exist in SDE"),
+            client_error: None,
+        });
+    };
+    let loc_id = a
+        .station_id
+        .or_else(|| a.solar_system_id.map(|s| s as i64))
+        .unwrap_or(0);
+    let type_id = a
+        .station_id
+        .and_then(|sid| ctx.sde.stations.get(&sid))
+        .map(|st| st.station_type_id as i64)
+        .unwrap_or(TYPE_SOLAR_SYSTEM);
+    Ok(PyRep::Dict(vec![
+        (PyRep::String("agentID".into()), PyRep::Integer(a.agent_id)),
+        (
+            PyRep::String("solarsystemID".into()),
+            a.solar_system_id
+                .map(|s| PyRep::Integer(s as i64))
+                .unwrap_or(PyRep::None),
+        ),
+        (PyRep::String("locationID".into()), PyRep::Integer(loc_id)),
+        (PyRep::String("typeID".into()), PyRep::Integer(type_id)),
+        (
+            PyRep::String("stationID".into()),
+            a.station_id.map(PyRep::Integer).unwrap_or(PyRep::None),
+        ),
+    ]))
+}
+
+fn handle_get_dungeon_ship_restrictions(
+    ctx: &ServerContext,
+    session: &SessionState,
+    bound_entry: Option<&crate::router::BoundObjectEntry>,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let rpc = crate::router::RpcArgs::new(args, kwargs);
+    let dungeon_id_opt = rpc
+        .get_raw(0, "dungeonID")
+        .and_then(PyRep::as_i64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&d| d > 0);
+    let bound_aid = bound_agent_id_of(bound_entry);
+    let is_burner_restricted = ctx.db.with_snapshot(|snap| {
+        let mission_matches = snap.missions.iter_by_character(char_id).any(|m| {
+            if !m.is_anomic_burner {
+                return false;
+            }
+            if let Some(did) = dungeon_id_opt {
+                m.template_id == did
+                    || ctx
+                        .sde
+                        .missions
+                        .get(&m.template_id)
+                        .and_then(|t| t.dungeon_id)
+                        == Some(did)
+            } else {
+                bound_aid.is_some_and(|aid| m.agent_id == aid)
+            }
+        });
+        mission_matches
+            || dungeon_id_opt.is_some_and(|did| {
+                ctx.sde
+                    .missions
+                    .values()
+                    .any(|t| t.dungeon_id == Some(did) && is_anomic_burner_title(&t.title))
+            })
+    });
+    let restricted = if is_burner_restricted {
+        // Mirrors `space_nav_movement_guard` Anomic Burner hull/mass gate restrictions.
+        let mut restricted_ids: Vec<u32> = ctx
+            .sde
+            .types
+            .values()
+            .filter(|t| {
+                t.category_id == eve_sde::classification::cat_ids::SHIP
+                    && t.published
+                    && eve_sde::classification::is_anomic_burner_restricted_ship(t.group_id, t.mass)
+            })
+            .map(|t| t.type_id)
+            .collect();
+        restricted_ids.sort_unstable();
+        restricted_ids
+            .into_iter()
+            .map(|tid| PyRep::Integer(i64::from(tid)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(PyRep::Dict(vec![(
+        PyRep::String("restrictedShipTypes".into()),
+        PyRep::List(restricted),
+    )]))
+}
+
+fn handle_get_entry_point(
+    ctx: &ServerContext,
+    session: &SessionState,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let Some(sys_id) = resolve_character_solar_system_id(ctx, session, char_id) else {
+        let msg = format!("Character {char_id} has no active solar system");
+        return Err(BridgeRpcError::with_client_error(
+            "InvalidSolarSystem",
+            msg.clone(),
+            eve_proto::ClientError::CustomInfo(msg),
+        ));
+    };
+    let bm = ctx.db.with_snapshot(|snap| {
+        snap.missions
+            .iter_by_character(char_id)
+            .next()
+            .map(|m| {
+                PyRep::keyval([
+                    ("solarSystemID", PyRep::Integer(m.solar_system_id as i64)),
+                    ("locationID", PyRep::Integer(m.solar_system_id as i64)),
+                    ("bookmarkID", PyRep::Integer(m.bookmark_id.unwrap_or(1))),
+                ])
+            })
+            .unwrap_or_else(|| {
+                PyRep::keyval([
+                    ("solarSystemID", PyRep::Integer(sys_id as i64)),
+                    ("locationID", PyRep::Integer(sys_id as i64)),
+                    ("bookmarkID", PyRep::Integer(1)),
+                ])
+            })
+    });
+    Ok(bm)
+}
+
+fn handle_get_mission_keywords(
+    ctx: &ServerContext,
+    session: &SessionState,
+    bound_entry: Option<&crate::router::BoundObjectEntry>,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let rpc = crate::router::RpcArgs::new(args, kwargs);
+    let content_id_opt = rpc
+        .get_raw_any(0, &["contentID", "missionID"])
+        .and_then(PyRep::as_i64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&id| id > 0);
+    let bound_aid = bound_agent_id_of(bound_entry);
+    let kw_entries = ctx.db.with_snapshot(|snap| {
+        let mission_opt = if let Some(cid) = content_id_opt {
+            snap.missions.get_by_character_template(char_id, cid)
+        } else if let Some(aid) = bound_aid {
+            snap.missions
+                .iter_by_character(char_id)
+                .find(|m| m.agent_id == aid && m.state.is_active())
+        } else {
+            None
+        };
+        let Some(m) = mission_opt else {
+            return Vec::<(PyRep, PyRep)>::new();
+        };
+        let mut entries = vec![
+            (
+                PyRep::String("missionID".into()),
+                PyRep::Integer(i64::from(m.template_id)),
+            ),
+            (
+                PyRep::String("agentID".into()),
+                PyRep::Integer(m.agent_id),
+            ),
+            (
+                PyRep::String("solarSystemID".into()),
+                PyRep::Integer(i64::from(m.solar_system_id)),
+            ),
+        ];
+        if let Some(st_id) = m
+            .origin_station_id
+            .or_else(|| ctx.sde.agents.get(&m.agent_id).and_then(|a| a.station_id))
+        {
+            entries.push((PyRep::String("stationID".into()), PyRep::Integer(st_id)));
+        }
+        if let Some(dest_sid) = m.destination_station_id() {
+            entries.push((
+                PyRep::String("destinationStationID".into()),
+                PyRep::Integer(dest_sid),
+            ));
+        }
+        if let Some((tid, qty)) = m.required_delivery() {
+            entries.push((
+                PyRep::String("typeID".into()),
+                PyRep::Integer(i64::from(tid)),
+            ));
+            entries.push((
+                PyRep::String("quantity".into()),
+                PyRep::Integer(i64::from(qty)),
+            ));
+        }
+        entries
+    });
+    Ok(PyRep::Dict(kw_entries))
+}
+
+fn handle_get_standing_gains_for_mission(
+    ctx: &ServerContext,
+    session: &SessionState,
+    bound_entry: Option<&crate::router::BoundObjectEntry>,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let Some(sys_id) = resolve_character_solar_system_id(ctx, session, char_id) else {
+        return Err(BridgeRpcError {
+            code: "InvalidSolarSystem".into(),
+            message: format!("Character {char_id} has no active solar system"),
+            client_error: None,
+        });
+    };
+    let (agent_id, _) =
+        resolve_target_agent_id_with_bound(ctx, session, bound_entry, char_id, sys_id, args, kwargs);
+    let corp_id = ctx
+        .sde
+        .agents
+        .get(&agent_id)
+        .map_or(1_000_035, |a| a.corporation_id);
+    Ok(PyRep::Dict(vec![
+        (PyRep::Integer(agent_id), PyRep::Real(0.15)),
+        (PyRep::Integer(corp_id), PyRep::Real(0.05)),
+    ]))
+}
+
+fn handle_get_solar_system_of_agent(
+    ctx: &ServerContext,
+    session: &SessionState,
+    bound_entry: Option<&crate::router::BoundObjectEntry>,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let Some(sys_id) = session.solar_system_id else {
+        return Err(BridgeRpcError {
+            code: "NoSolarSystem".into(),
+            message: "Session has no active solar system".into(),
+            client_error: None,
+        });
+    };
+    let agent_id = bound_agent_id_of(bound_entry)
+        .or_else(|| args.first().and_then(PyRep::as_i64))
+        .unwrap_or_else(|| {
+            resolve_target_agent_id_with_bound(
+                ctx,
+                session,
+                bound_entry,
+                char_id,
+                sys_id,
+                args,
+                kwargs,
+            )
+            .0
+        });
+    let Some(a) = ctx.sde.agents.get(&agent_id) else {
+        return Err(BridgeRpcError {
+            code: "UnknownAgent".into(),
+            message: format!("Agent {agent_id} does not exist in SDE"),
+            client_error: None,
+        });
+    };
+    Ok(a.solar_system_id
+        .map(|s| PyRep::Integer(s as i64))
+        .unwrap_or(PyRep::None))
+}
+
+async fn handle_get_my_journal_details(
+    ctx: &ServerContext,
+    session: &SessionState,
+    bound_entry: Option<&crate::router::BoundObjectEntry>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let bound_agent_id = bound_agent_id_of(bound_entry);
+    let now = ctx.now_unix();
+    let (
+        missions,
+        research,
+        expired_cleanups,
+        expired_standing_changes,
+        expired_failed_agents,
+    ) = ctx.db.with_mut_snapshot(|snap| {
+        // Sweep and transition any expired offers or accepted missions (feat:pve.mission-expiration)
+        let expired_updates: Vec<(u32, i64, u32, Option<i64>, MissionState, bool)> = snap
+            .missions
+            .iter_by_character(char_id)
+            .filter_map(|m| {
+                if m.state == MissionState::Offered
+                    && m.offer_expiry_unix > 0
+                    && now > m.offer_expiry_unix
+                {
+                    Some((
+                        m.template_id,
+                        m.agent_id,
+                        m.solar_system_id,
+                        m.origin_station_id,
+                        MissionState::Expired,
+                        false,
+                    ))
+                } else if m.state == MissionState::Accepted
+                    && m.accept_expiry_unix.is_some_and(|exp| exp > 0 && now > exp)
+                {
+                    Some((
+                        m.template_id,
+                        m.agent_id,
+                        m.solar_system_id,
+                        m.origin_station_id,
+                        MissionState::Failed,
+                        true,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut expired_cleanups = Vec::with_capacity(expired_updates.len());
+        let mut expired_standing_changes = Vec::new();
+        let mut expired_failed_agents = Vec::new();
+        let char_station_id = snap.characters.get(&char_id).and_then(|c| c.station_id);
+        for (mid, m_agent_id, m_sys_id, m_station_id, target_state, zero_npcs) in expired_updates {
+            expired_cleanups.push(finalize_mission_state_cleanup(
+                snap,
+                char_id,
+                mid,
+                target_state,
+                zero_npcs,
+                now,
+            ));
+            if target_state == MissionState::Failed && m_agent_id > 0 {
+                let (corp_id, faction_id) = resolve_agent_corp_and_faction(
+                    ctx,
+                    char_id,
+                    m_agent_id,
+                    m_sys_id,
+                    m_station_id.or(char_station_id),
+                    false,
+                );
+                expired_standing_changes.extend(apply_mission_penalty_standings(
+                    ctx,
+                    snap,
+                    char_id,
+                    m_agent_id,
+                    corp_id,
+                    faction_id,
+                    -0.10,
+                    -0.10,
+                    -0.5,
+                    84,
+                ));
+                expired_failed_agents.push(m_agent_id);
+            }
+        }
+
+        let mut active: Vec<MissionInstance> = snap
+            .missions
+            .iter_by_character(char_id)
+            .filter(|m| {
+                m.state.is_active() && bound_agent_id.is_none_or(|aid| m.agent_id == aid)
+            })
+            .cloned()
+            .collect();
+        active.sort_by_key(|m| m.template_id);
+        let mission_list = active
+            .into_iter()
+            .map(|m| {
+                let tmpl = ctx.sde.missions.get(&m.template_id);
+                let title = tmpl
+                    .map(|t| t.title.clone())
+                    .unwrap_or_else(|| format!("Mission {}", m.template_id));
+                let important = tmpl.is_some_and(is_storyline_template);
+                let mission_state = m.state.client_state_num();
+                let exp_unix = if m.state == MissionState::Accepted {
+                    m.accept_expiry_unix.unwrap_or(now + 86_400)
+                } else if m.offer_expiry_unix > 0 {
+                    m.offer_expiry_unix
+                } else {
+                    now + 86_400
+                };
+                let bm_hint = m.kind.journal_mission_type_hint();
+                let matching_bms = mission_journal_bookmarks(snap, char_id, &m);
+                let bm_loc_type = m.kind.journal_location_type();
+                let bm_created_unix = m
+                    .accepted_at_unix
+                    .or((m.offered_at_unix > 0).then_some(m.offered_at_unix))
+                    .unwrap_or(now);
+                let bms: Vec<PyRep> = matching_bms
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, b)| {
+                        let bm_type_id = b
+                            .item_id
+                            .and_then(|eid| {
+                                ctx.sde
+                                    .stations
+                                    .get(&eid)
+                                    .map(|s| s.station_type_id as i64)
+                                    .or_else(|| snap.items.get(&eid).map(|i| i.type_id as i64))
+                                    .or_else(|| {
+                                        snap.structures.get(&eid).map(|st| st.type_id as i64)
+                                    })
+                            })
+                            .unwrap_or(TYPE_SOLAR_SYSTEM);
+                        let is_deadspace_bm =
+                            i64::from(bm_loc_type == "dungeon" && b.item_id.is_none());
+                        let bm_sys = if b.solar_system_id > 0 {
+                            b.solar_system_id
+                        } else {
+                            m.solar_system_id
+                        };
+                        let mut bm_fields = vec![
+                            ("bookmarkID", PyRep::Integer(b.bookmark_id)),
+                            ("agentID", PyRep::Integer(m.agent_id)),
+                            ("creatorID", PyRep::None),
+                            (
+                                "created",
+                                agents_standings_arcs::unix_to_filetime_rep(bm_created_unix),
+                            ),
+                            ("expiry", PyRep::None),
+                            ("deadspace", PyRep::Integer(is_deadspace_bm)),
+                            ("note", PyRep::String(String::new())),
+                        ];
+                        if bm_sys > 0 {
+                            bm_fields.push(("solarSystemID", PyRep::Integer(bm_sys as i64)));
+                            bm_fields.push(("solarsystemID", PyRep::Integer(bm_sys as i64)));
+                            bm_fields.push(("locationID", PyRep::Integer(bm_sys as i64)));
+                        }
+                        bm_fields.extend([
+                            ("locationNumber", PyRep::Integer(idx as i64)),
+                            ("locationType", PyRep::String(bm_loc_type.into())),
+                            (
+                                "itemID",
+                                b.item_id.map(PyRep::Integer).unwrap_or(PyRep::None),
+                            ),
+                            ("typeID", PyRep::Integer(bm_type_id)),
+                            ("hint", PyRep::String(bm_hint.into())),
+                            ("label", PyRep::String(b.label.clone())),
+                            ("x", PyRep::Real(b.x)),
+                            ("y", PyRep::Real(b.y)),
+                            ("z", PyRep::Real(b.z)),
+                        ]);
+                        PyRep::keyval(bm_fields)
+                    })
+                    .collect();
+                let exp_rep = if exp_unix > 0 {
+                    agents_standings_arcs::unix_to_filetime_rep(exp_unix)
+                } else {
+                    PyRep::None
+                };
+                PyRep::Tuple(vec![
+                    PyRep::Integer(mission_state),
+                    PyRep::Bool(important),
+                    PyRep::String(bm_hint.into()),
+                    PyRep::String(title),
+                    PyRep::Integer(m.agent_id),
+                    exp_rep,
+                    PyRep::List(bms),
+                    PyRep::Bool(false),
+                    PyRep::Bool(false),
+                    PyRep::Integer(m.template_id as i64),
+                ])
+            })
+            .collect::<Vec<PyRep>>();
+
+        let research_list = load_rnd_research_entries(snap, char_id)
+            .into_iter()
+            .filter(|r| bound_agent_id.is_none_or(|aid| r.agent_id == aid))
+            .map(|r| {
+                let elapsed_days = (now.saturating_sub(r.started_unix) as f64) / 86_400.0;
+                let total_rp = r.initial_points + r.points_per_day * elapsed_days;
+                let agent_lvl = ctx.sde.agents.get(&r.agent_id).map_or(1, |a| a.level as i64);
+                PyRep::keyval([
+                    ("agentID", PyRep::Integer(r.agent_id)),
+                    ("typeID", PyRep::Integer(r.research_type_id as i64)),
+                    ("ppd", PyRep::Real(r.points_per_day)),
+                    ("points", PyRep::Real(total_rp)),
+                    ("level", PyRep::Integer(agent_lvl)),
+                    ("quality", PyRep::Integer(20)),
+                ])
+            })
+            .collect::<Vec<PyRep>>();
+        (
+            mission_list,
+            research_list,
+            expired_cleanups,
+            expired_standing_changes,
+            expired_failed_agents,
+        )
+    });
+    notify_standing_changes(ctx, char_id, &expired_standing_changes);
+    for agent_id in expired_failed_agents {
+        ctx.emit_typed(
+            NotificationTarget::Character(char_id),
+            OnAgentMissionObjectivesFailed { agent_id },
+        );
+        ctx.emit_typed(
+            NotificationTarget::Character(char_id),
+            OnAgentMissionChange {
+                action: "failed".into(),
+                agent_id,
+            },
+        );
+    }
+    for (clean_sys, ast_id, ball_ids) in expired_cleanups {
+        agents_missions_dungeon::despawn_mission_cleanup_balls(ctx, clean_sys, ast_id, &ball_ids)
+            .await;
+    }
+    Ok(PyRep::Tuple(vec![
+        PyRep::List(missions),
+        PyRep::List(research),
+    ]))
+}
+
+async fn handle_get_mission_info(
+    ctx: &ServerContext,
+    session: &SessionState,
+    bound_entry: Option<&crate::router::BoundObjectEntry>,
+    method: &str,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let Some(sys_id) = session.solar_system_id else {
+        return Err(BridgeRpcError {
+            code: "NoSolarSystem".into(),
+            message: "Session has no active solar system".into(),
+            client_error: None,
+        });
+    };
+    let (agent_id, explicit_agent) =
+        resolve_target_agent_id_with_bound(ctx, session, bound_entry, char_id, sys_id, args, kwargs);
+    let lookup_agent_id = if explicit_agent { agent_id } else { 0 };
+    let mission_id =
+        match resolve_target_mission_id(ctx, char_id, lookup_agent_id, None, args, kwargs) {
+            Ok(v) => v,
+            Err(ref e)
+                if e.code == "MissionNotActive"
+                    && matches!(method, "GetMissionObjectiveInfo" | "GetMissionBriefingInfo") =>
+            {
+                return Ok(PyRep::None);
+            }
+            Err(e) => return Err(e),
+        };
+    let not_active_reply = |msg: String| {
+        if matches!(method, "GetMissionObjectiveInfo" | "GetMissionBriefingInfo") {
+            Ok(PyRep::None)
+        } else {
+            Err(BridgeRpcError {
+                code: "MissionNotActive".into(),
+                message: msg,
+                client_error: None,
+            })
+        }
+    };
+    let explicit_mission_id = extract_explicit_mission_id(ctx, args, kwargs);
+    let allow_history_lookup =
+        method == "GetMissionJournalInfo" || explicit_mission_id.is_some();
+    let Some(m) = ctx.db.with_snapshot(|snap| {
+        snap.missions
+            .get_by_character_template(char_id, mission_id)
+            .cloned()
+            .or_else(|| {
+                if !allow_history_lookup {
+                    return None;
+                }
+                let entry = if explicit_agent {
+                    snap.missions
+                        .iter_history_by_character(char_id)
+                        .filter(|e| e.template_id == mission_id && e.agent_id == agent_id)
+                        .max_by_key(|e| (e.ended_at_unix, e.instance_id))
+                        .or_else(|| {
+                            let arg_has_agent = args
+                                .iter()
+                                .take(2)
+                                .any(|a| a.as_i64().is_some_and(|v| ctx.sde.agents.contains_key(&v)));
+                            (bound_entry.is_none() && !arg_has_agent)
+                                .then(|| {
+                                    snap.missions
+                                        .latest_history_for_character_template(char_id, mission_id)
+                                })
+                                .flatten()
+                        })
+                } else {
+                    snap.missions
+                        .latest_history_for_character_template(char_id, mission_id)
+                };
+                entry.map(|entry| {
+                    hydrate_mission_from_history_entry(ctx, entry, sys_id, session.station_id)
+                })
+            })
+    }) else {
+        return not_active_reply(format!(
+            "Mission {mission_id} is not active for character {char_id}"
+        ));
+    };
+    if !allow_history_lookup && ((explicit_agent && m.agent_id != agent_id) || !m.state.is_active())
+    {
+        return not_active_reply(format!(
+            "No active Offered/Accepted mission for character {char_id} with agent {agent_id}"
+        ));
+    }
+    if allow_history_lookup && m.state.is_active() && explicit_agent && m.agent_id != agent_id {
+        return not_active_reply(format!(
+            "No active Offered/Accepted mission for character {char_id} with agent {agent_id}"
+        ));
+    }
+    // Always enforce agent co-location for unaccepted offers on briefing/objective RPCs even when
+    // an explicit mission ID is supplied (journal view remains readable remotely).
+    if method != "GetMissionJournalInfo" && m.state == MissionState::Offered {
+        if let Some(ref agent_info) = ctx.sde.agents.get(&m.agent_id).cloned() {
+            if !is_agent_colocated(ctx, session, sys_id, agent_info).await {
+                return not_active_reply(format!(
+                    "Offered mission {mission_id} with agent {} is not accessible remotely",
+                    m.agent_id
+                ));
+            }
+        }
+    }
+    let tmpl = ctx.sde.missions.get(&mission_id);
+    let title = tmpl
+        .map(|t| t.title.clone())
+        .unwrap_or_else(|| format!("Mission {mission_id}"));
+    let briefing = build_mission_briefing_text(
+        ctx,
+        m.agent_id,
+        mission_id,
+        &title,
+        m.solar_system_id,
+        Some(&m),
+    );
+    let req_pair = m.required_delivery();
+    let req_tid_opt = req_pair.map(|(tid, _)| tid);
+    let req_type = req_tid_opt
+        .map(|t| PyRep::Integer(t as i64))
+        .unwrap_or(PyRep::None);
+    let req_qty = req_pair.map_or(0_i64, |(_, q)| i64::from(q));
+    let is_data_center = m.kind == MissionKind::DataCenterTurnIn;
+    let is_rnd_turnin = m.kind == MissionKind::ResearchTurnIn;
+    let is_trade = m.kind == MissionKind::Trade;
+    let is_courier = m.kind == MissionKind::Courier;
+    let is_mining = m.kind == MissionKind::Mining;
+    let is_heraldry = m.kind == MissionKind::Heraldry;
+    let agent_lvl = ctx.sde.agents.get(&m.agent_id).map_or(1, |a| a.level);
+    let objectives = format_mission_objective_text(ctx, &m);
+    let mission_state = m.state.client_state_num();
+    let offer_lvl = m
+        .offered_level
+        .or_else(|| ctx.sde.agents.get(&m.agent_id).map(|a| a.level))
+        .unwrap_or(1);
+    let now = ctx.now_unix();
+    let CharacterMissionRewards {
+        isk_reward,
+        lp_reward,
+        bonus_reward: raw_bonus_reward,
+    } = compute_character_mission_rewards(ctx, char_id, m.agent_id, mission_id, sys_id);
+    let bonus_window_secs = mission_bonus_window_secs(ctx, char_id, m.agent_id, mission_id);
+    let bonus_expiry_unix = m.bonus_expiry_unix;
+    let bonus_reward = if bonus_expiry_unix.is_some_and(|bexp| now > bexp) {
+        0
+    } else {
+        raw_bonus_reward
+    };
+    let origin_sid_opt = m
+        .origin_station_id
+        .or_else(|| ctx.sde.agents.get(&m.agent_id).and_then(|a| a.station_id))
+        .or(session.station_id)
+        .filter(|&id| id > 0);
+    let Some(origin_loc_id) = origin_sid_opt
+        .or_else(|| (m.solar_system_id > 0).then_some(i64::from(m.solar_system_id)))
+        .or_else(|| (sys_id > 0).then_some(i64::from(sys_id)))
+    else {
+        return Err(BridgeRpcError {
+            code: "MissionLocationMissing".into(),
+            message: format!("Mission {mission_id} has no resolvable origin location"),
+            client_error: None,
+        });
+    };
+    let dest_sid_opt = m.destination_station_id();
+    let make_loc = |loc_id: i64, ltype: &str| {
+        let st_opt = ctx.sde.stations.get(&loc_id);
+        let is_station_loc = st_opt.is_some()
+            || origin_sid_opt.is_some_and(|sid| sid == loc_id)
+            || dest_sid_opt.is_some_and(|sid| sid == loc_id);
+        let lsys = st_opt
+            .map(|st| st.solar_system_id as i64)
+            .unwrap_or_else(|| {
+                if m.solar_system_id > 0 {
+                    m.solar_system_id as i64
+                } else {
+                    sys_id as i64
+                }
+            });
+        let (station_rep, ltid) = if is_station_loc {
+            (
+                PyRep::Integer(loc_id),
+                st_opt
+                    .map(|st| st.station_type_id as i64)
+                    .unwrap_or(TYPE_DEFAULT_STATION),
+            )
+        } else {
+            (PyRep::None, TYPE_SOLAR_SYSTEM)
+        };
+        PyRep::Dict(vec![
+            (PyRep::String("locationID".into()), PyRep::Integer(loc_id)),
+            (PyRep::String("solarsystemID".into()), PyRep::Integer(lsys)),
+            (PyRep::String("stationID".into()), station_rep),
+            (PyRep::String("typeID".into()), PyRep::Integer(ltid)),
+            (PyRep::String("agentID".into()), PyRep::Integer(m.agent_id)),
+            (PyRep::String("shipTypeID".into()), PyRep::None),
+            (
+                PyRep::String("locationType".into()),
+                PyRep::String(ltype.into()),
+            ),
+            (
+                PyRep::String("BookmarkID".into()),
+                m.bookmark_id.map(PyRep::Integer).unwrap_or(PyRep::None),
+            ),
+        ])
+    };
+    let has_dungeon_site =
+        !is_courier && !is_trade && !is_data_center && !is_rnd_turnin && !is_heraldry;
+    let (dun_sys, dungeon_loc) = if has_dungeon_site {
+        let (dun_sys, origin) = ctx.db.with_snapshot(|snap| {
+            let bm_sys = m
+                .bookmark_id
+                .filter(|bid| {
+                    !crate::services::fleet_social::is_bookmark_expired_in_snap(snap, *bid, now)
+                })
+                .and_then(|bid| snap.bookmarks.get(&bid))
+                .filter(|b| b.item_id.is_none() && b.solar_system_id > 0)
+                .map(|b| b.solar_system_id);
+            let dun_sys = (m.solar_system_id > 0)
+                .then_some(m.solar_system_id)
+                .or(bm_sys)
+                .or_else(|| ctx.sde.agents.get(&m.agent_id).and_then(|a| a.solar_system_id))
+                .unwrap_or(sys_id);
+            let origin = match agents_missions_warp::resolve_mission_pocket_origin_in_snap(
+                ctx,
+                snap,
+                Some(session),
+                &m,
+                dun_sys,
+                now,
+                true,
+            ) {
+                Ok(Some(pos)) => pos,
+                Ok(None) | Err(_) => m
+                    .site_origin_f64()
+                    .map(glam::DVec3::from)
+                    .filter(|pos| pos.is_finite())
+                    .unwrap_or_else(|| {
+                        mission_site_origin_for_instance(ctx, dun_sys, m.instance_id)
+                    }),
+            };
+            (dun_sys, origin)
+        });
+        let (dx, dy, dz) = (origin.x, origin.y, origin.z);
+        let dun_bm_rep = m.bookmark_id.map(PyRep::Integer).unwrap_or(PyRep::None);
+        let dun_coords_rep =
+            PyRep::Tuple(vec![PyRep::Real(dx), PyRep::Real(dy), PyRep::Real(dz)]);
+        (
+            dun_sys,
+            Some(PyRep::Dict(vec![
+                (
+                    PyRep::String("locationID".into()),
+                    PyRep::Integer(i64::from(dun_sys)),
+                ),
+                (
+                    PyRep::String("solarsystemID".into()),
+                    PyRep::Integer(i64::from(dun_sys)),
+                ),
+                (
+                    PyRep::String("solarSystemID".into()),
+                    PyRep::Integer(i64::from(dun_sys)),
+                ),
+                (PyRep::String("stationID".into()), PyRep::None),
+                (
+                    PyRep::String("typeID".into()),
+                    PyRep::Integer(TYPE_SOLAR_SYSTEM),
+                ),
+                (PyRep::String("agentID".into()), PyRep::Integer(m.agent_id)),
+                (PyRep::String("shipTypeID".into()), PyRep::None),
+                (PyRep::String("BookmarkID".into()), dun_bm_rep),
+                (PyRep::String("coords".into()), dun_coords_rep),
+                (
+                    PyRep::String("locationType".into()),
+                    PyRep::String("dungeon".into()),
+                ),
+            ])),
+        )
+    } else {
+        (sys_id, None)
+    };
+    let origin_loc = make_loc(origin_loc_id, "agenthomebase");
+    let dest_loc_opt = dest_sid_opt.map(|dsid| make_loc(dsid, "objective.destination"));
+    let mut locations = vec![origin_loc.clone()];
+    if let Some(ref dloc) = dest_loc_opt {
+        locations.push(dloc.clone());
+    }
+    if let Some(ref dloc) = dungeon_loc {
+        locations.push(dloc.clone());
+    }
+    let completion_status = if mission_state == 4
+        || (mission_state == 2
+            && !is_courier
+            && !is_trade
+            && !is_mining
+            && !is_data_center
+            && !is_rnd_turnin
+            && !is_heraldry
+            && m.npcs_remaining() == 0)
+    {
+        1_i64
+    } else {
+        0_i64
+    };
+    let agent_corp_id = ctx
+        .sde
+        .agents
+        .get(&m.agent_id)
+        .map(|a| a.corporation_id)
+        .filter(|&v| v > 0);
+    let agent_faction_id = agent_corp_id
+        .and_then(|cid| ctx.sde.npc_corporations.get(&cid))
+        .and_then(|c| c.faction_id)
+        .map(i64::from)
+        .filter(|&v| v > 0);
+    let station_owner_id = |sid: i64| -> Option<i64> {
+        ctx.sde.stations.get(&sid).and_then(|st| {
+            (st.owner_corporation_id > 0)
+                .then_some(st.owner_corporation_id)
+                .or_else(|| st.owner_faction_id.filter(|&f| f > 0))
+        })
+    };
+    let Some(fallback_corp_or_faction_id) = agent_corp_id
+        .or(agent_faction_id)
+        .or_else(|| origin_sid_opt.and_then(station_owner_id))
+        .or_else(|| dest_sid_opt.and_then(station_owner_id))
+    else {
+        return Err(BridgeRpcError::custom_info(format!(
+            "Cannot resolve corporation or faction for agent {}",
+            m.agent_id
+        )));
+    };
+    let pickup_owner_id = origin_sid_opt
+        .and_then(station_owner_id)
+        .unwrap_or(fallback_corp_or_faction_id);
+    let dropoff_owner_id = dest_sid_opt
+        .and_then(station_owner_id)
+        .unwrap_or(pickup_owner_id);
+    let dungeons = if let Some(dloc) = dungeon_loc {
+        // Report only the real SDE dungeon assigned to this mission template; never fabricate
+        // stand-in dungeon IDs from unrelated faction or global SDE entries.
+        let sde_dungeon_id_opt = ctx
+            .sde
+            .missions
+            .get(&mission_id)
+            .and_then(|mt| mt.dungeon_id)
+            .filter(|did| ctx.sde.dungeons.contains_key(did));
+        let has_ship_restrictions = m.is_anomic_burner
+            || ctx
+                .sde
+                .missions
+                .get(&mission_id)
+                .is_some_and(|t| is_anomic_burner_title(&t.title));
+        if let Some(sde_dungeon_id) = sde_dungeon_id_opt.map(i64::from) {
+            let dungeon_owner_id = u32::try_from(sde_dungeon_id)
+                .ok()
+                .and_then(|did| ctx.sde.dungeons.get(&did))
+                .and_then(|d| d.faction_id)
+                .map(i64::from)
+                .filter(|&v| v > 0)
+                .unwrap_or(fallback_corp_or_faction_id);
+            let mut dun_entries = vec![
+                (
+                    PyRep::String("dungeonID".into()),
+                    PyRep::Integer(sde_dungeon_id),
+                ),
+                (
+                    PyRep::String("solarsystemID".into()),
+                    PyRep::Integer(i64::from(dun_sys)),
+                ),
+                (
+                    PyRep::String("solarSystemID".into()),
+                    PyRep::Integer(i64::from(dun_sys)),
+                ),
+                (
+                    PyRep::String("locationID".into()),
+                    PyRep::Integer(i64::from(dun_sys)),
+                ),
+                (PyRep::String("stationID".into()), PyRep::None),
+                (
+                    PyRep::String("typeID".into()),
+                    PyRep::Integer(TYPE_SOLAR_SYSTEM),
+                ),
+                (PyRep::String("location".into()), dloc),
+                (
+                    PyRep::String("ownerID".into()),
+                    PyRep::Integer(dungeon_owner_id),
+                ),
+                (PyRep::String("optional".into()), PyRep::Bool(false)),
+                (
+                    PyRep::String("objectiveCompleted".into()),
+                    PyRep::Bool(completion_status > 0),
+                ),
+                (
+                    PyRep::String("shipRestrictions".into()),
+                    PyRep::Integer(i64::from(has_ship_restrictions)),
+                ),
+                (
+                    PyRep::String("completed".into()),
+                    PyRep::Bool(completion_status > 0),
+                ),
+            ];
+            if completion_status > 0 {
+                dun_entries.push((
+                    PyRep::String("completionStatus".into()),
+                    PyRep::Integer(completion_status),
+                ));
+            }
+            vec![PyRep::Dict(dun_entries)]
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let bonus_rewards_rep = {
+        let rem_secs = bonus_expiry_unix
+            .map(|bexp| bexp.saturating_sub(now))
+            .unwrap_or(bonus_window_secs);
+        let window_mins = ((bonus_window_secs + 59) / 60).max(1) as i64;
+        if bonus_reward > 0 {
+            PyRep::List(vec![PyRep::Tuple(vec![
+                PyRep::Integer(rem_secs.saturating_mul(10_000_000) as i64),
+                PyRep::Integer(TYPE_CREDITS),
+                PyRep::Integer(bonus_reward),
+                PyRep::None,
+                PyRep::Integer(window_mins),
+            ])])
+        } else {
+            PyRep::List(Vec::new())
+        }
+    };
+    if method == "GetMissionObjectiveInfo" {
+        let mut v24_objectives = vec![PyRep::Tuple(vec![
+            PyRep::String("agent".into()),
+            PyRep::Tuple(vec![PyRep::Integer(m.agent_id), origin_loc.clone()]),
+        ])];
+        let make_cargo_dict = |tid: i64, qty: i64, has_cargo: bool| {
+            let unit_vol = u32::try_from(tid)
+                .ok()
+                .and_then(|u_tid| ctx.sde.types.get(&u_tid))
+                .map_or(1.0, |t| t.volume);
+            PyRep::Dict(vec![
+                (PyRep::String("typeID".into()), PyRep::Integer(tid)),
+                (PyRep::String("quantity".into()), PyRep::Integer(qty)),
+                (
+                    PyRep::String("volume".into()),
+                    PyRep::Real((qty as f64) * unit_vol),
+                ),
+                (PyRep::String("hasCargo".into()), PyRep::Bool(has_cargo)),
+            ])
+        };
+        if let Some(dest_loc) = dest_loc_opt {
+            let cargo_tid = req_tid_opt
+                .map(i64::from)
+                .unwrap_or(i64::from(TYPE_TRITANIUM));
+            let cargo_qty = if req_qty > 0 { req_qty } else { 1 };
+            let has_transport_cargo = if completion_status > 0 {
+                true
+            } else if m.state == MissionState::Accepted {
+                let req_tid_u32 = u32::try_from(cargo_tid).unwrap_or(0);
+                if req_tid_u32 == 0 {
+                    false
+                } else if let Some(dest_sid) = dest_sid_opt {
+                    let granted_cid = m.granted_courier().and_then(|(cid, _)| cid);
+                    ctx.db.with_snapshot(|snap| {
+                        let active_ship_id = snap
+                            .characters
+                            .get(&char_id)
+                            .map(|c| c.active_ship_id)
+                            .filter(|&id| id > 0)
+                            .or(session.ship_id);
+                        agents_mission_delivery::count_eligible_courier_delivery_items(
+                            snap,
+                            char_id,
+                            mission_id,
+                            req_tid_u32,
+                            active_ship_id,
+                            dest_sid,
+                            granted_cid,
+                        ) >= cargo_qty
+                    })
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            v24_objectives.push(PyRep::Tuple(vec![
+                PyRep::String("transport".into()),
+                PyRep::Tuple(vec![
+                    PyRep::Integer(pickup_owner_id),
+                    origin_loc,
+                    PyRep::Integer(dropoff_owner_id),
+                    dest_loc,
+                    make_cargo_dict(cargo_tid, cargo_qty, has_transport_cargo),
+                ]),
+            ]));
+        } else if is_rnd_turnin || is_data_center || is_mining || is_trade || is_heraldry {
+            let (fetch_tid, fetch_qty) = if is_rnd_turnin {
+                (
+                    i64::from(req_tid_opt.unwrap_or(TYPE_TRITANIUM)),
+                    if req_qty > 0 {
+                        req_qty
+                    } else {
+                        i64::from(rnd_tritanium_required_qty(agent_lvl))
+                    },
+                )
+            } else if is_data_center {
+                (
+                    i64::from(req_tid_opt.unwrap_or(TYPE_DEFAULT_PIRATE_TAG)),
+                    if req_qty > 0 { req_qty } else { 1 },
+                )
+            } else if is_heraldry {
+                let hd = (req_tid_opt.is_none() || req_qty <= 0)
+                    .then(|| tmpl.map(|t| resolve_heraldry_mission_details(ctx, t)))
+                    .flatten();
+                (
+                    i64::from(
+                        req_tid_opt
+                            .or_else(|| hd.map(|d| d.ship_type_id))
+                            .unwrap_or(587),
+                    ),
+                    if req_qty > 0 {
+                        req_qty
+                    } else {
+                        hd.map_or(1, |d| i64::from(d.quantity))
+                    },
+                )
+            } else if is_mining {
+                let md = (req_tid_opt.is_none() || req_qty <= 0)
+                    .then(|| tmpl.map(|t| resolve_mining_mission_details(ctx, t)))
+                    .flatten();
+                (
+                    i64::from(
+                        req_tid_opt
+                            .or_else(|| md.as_ref().map(|d| d.ore_type_id))
+                            .unwrap_or(1230),
+                    ),
+                    if req_qty > 0 {
+                        req_qty
+                    } else {
+                        md.map_or(500, |d| i64::from(d.required_units))
+                    },
+                )
+            } else {
+                let td = (req_tid_opt.is_none() || req_qty <= 0)
+                    .then(|| tmpl.map(|t| resolve_trade_mission_details(ctx, t)))
+                    .flatten();
+                (
+                    i64::from(
+                        req_tid_opt
+                            .or_else(|| td.as_ref().map(|d| d.trade_type_id))
+                            .unwrap_or(43),
+                    ),
+                    if req_qty > 0 {
+                        req_qty
+                    } else {
+                        td.map_or(20, |d| i64::from(d.trade_quantity))
+                    },
+                )
+            };
+            let fetch_req_tid = u32::try_from(fetch_tid).unwrap_or(0);
+            let agent_station_id = ctx
+                .sde
+                .agents
+                .get(&m.agent_id)
+                .and_then(|a| a.station_id)
+                .or(m.origin_station_id);
+            let eligible_qty = if completion_status > 0 || fetch_req_tid == 0 {
+                0
+            } else {
+                ctx.db.with_snapshot(|snap| {
+                    let active_ship_id = snap
+                        .characters
+                        .get(&char_id)
+                        .map(|c| c.active_ship_id)
+                        .filter(|&id| id > 0)
+                        .or(session.ship_id);
+                    agents_mission_delivery::count_eligible_mission_delivery_items(
+                        snap,
+                        char_id,
+                        fetch_req_tid,
+                        is_mining || is_rnd_turnin,
+                        agent_station_id,
+                        active_ship_id,
+                        is_heraldry,
+                    )
+                })
+            };
+            let has_fetch_cargo = completion_status > 0 || eligible_qty >= fetch_qty;
+            v24_objectives.push(PyRep::Tuple(vec![
+                PyRep::String("fetch".into()),
+                PyRep::Tuple(vec![
+                    PyRep::Integer(dropoff_owner_id),
+                    origin_loc,
+                    make_cargo_dict(fetch_tid, fetch_qty, has_fetch_cargo),
+                ]),
+            ]));
+        }
+        let normal_rewards = if isk_reward > 0 {
+            PyRep::List(vec![PyRep::Tuple(vec![
+                PyRep::Integer(TYPE_CREDITS),
+                PyRep::Integer(isk_reward),
+                PyRep::None,
+            ])])
+        } else {
+            PyRep::List(Vec::new())
+        };
+        return Ok(PyRep::Dict(vec![
+            (
+                PyRep::String("completionStatus".into()),
+                PyRep::Integer(completion_status),
+            ),
+            (
+                PyRep::String("missionTitleID".into()),
+                PyRep::String(title.clone()),
+            ),
+            (
+                PyRep::String("missionState".into()),
+                PyRep::Integer(mission_state),
+            ),
+            (PyRep::String("missionName".into()), PyRep::String(title)),
+            (
+                PyRep::String("objectives".into()),
+                PyRep::List(v24_objectives),
+            ),
+            (PyRep::String("dungeons".into()), PyRep::List(dungeons)),
+            (PyRep::String("locations".into()), PyRep::List(locations)),
+            (PyRep::String("agentGift".into()), PyRep::List(Vec::new())),
+            (PyRep::String("normalRewards".into()), normal_rewards),
+            (
+                PyRep::String("loyaltyPoints".into()),
+                PyRep::Integer(lp_reward),
+            ),
+            (PyRep::String("researchPoints".into()), PyRep::Integer(0)),
+            (PyRep::String("bonusRewards".into()), bonus_rewards_rep),
+            (PyRep::String("collateral".into()), PyRep::List(Vec::new())),
+            (
+                PyRep::String("contentID".into()),
+                PyRep::Integer(mission_id as i64),
+            ),
+        ]));
+    }
+    if method == "GetMissionBriefingInfo" {
+        return Ok(PyRep::Dict(vec![
+            (
+                PyRep::String("Mission Title ID".into()),
+                PyRep::String(title),
+            ),
+            (
+                PyRep::String("ContentID".into()),
+                PyRep::Integer(mission_id as i64),
+            ),
+            (
+                PyRep::String("Mission Briefing ID".into()),
+                PyRep::String(briefing),
+            ),
+            (PyRep::String("Decline Time".into()), PyRep::Integer(-1)),
+            (PyRep::String("Expiration Time".into()), PyRep::None),
+            (
+                PyRep::String("Mission Image".into()),
+                PyRep::String(String::new()),
+            ),
+            (
+                PyRep::String("Mission Keywords".into()),
+                PyRep::Dict(Vec::new()),
+            ),
+        ]));
+    }
+    let mut info_fields = vec![
+        ("missionID", PyRep::Integer(mission_id as i64)),
+        ("contentID", PyRep::Integer(mission_id as i64)),
+        ("agentID", PyRep::Integer(m.agent_id)),
+        ("corporationID", PyRep::Integer(fallback_corp_or_faction_id)),
+        ("pickupOwnerID", PyRep::Integer(pickup_owner_id)),
+        ("dropoffOwnerID", PyRep::Integer(dropoff_owner_id)),
+        ("level", PyRep::Integer(offer_lvl as i64)),
+        ("title", PyRep::String(title)),
+        ("state", PyRep::String(m.state.as_str().into())),
+        ("missionState", PyRep::Integer(mission_state)),
+        ("completionStatus", PyRep::Integer(completion_status)),
+        ("briefing", PyRep::String(briefing)),
+        ("objectives", PyRep::String(objectives)),
+        ("locations", PyRep::List(locations)),
+        ("dungeons", PyRep::List(dungeons)),
+        (
+            "originStationID",
+            origin_sid_opt.map(PyRep::Integer).unwrap_or(PyRep::None),
+        ),
+        (
+            "destinationStationID",
+            dest_sid_opt.map(PyRep::Integer).unwrap_or(PyRep::None),
+        ),
+        ("solarsystemID", PyRep::Integer(m.solar_system_id as i64)),
+        ("currentRoomID", PyRep::Integer(m.current_room_id as i64)),
+        ("npcsRemaining", PyRep::Integer(m.npcs_remaining() as i64)),
+        ("requiredTypeID", req_type),
+        ("requiredQuantity", PyRep::Integer(req_qty)),
+        ("iskReward", PyRep::Integer(isk_reward)),
+        ("lpReward", PyRep::Integer(lp_reward)),
+        ("bonusReward", PyRep::Integer(bonus_reward)),
+        ("bonusWindowSecs", PyRep::Integer(bonus_window_secs as i64)),
+        ("bonusRewards", bonus_rewards_rep),
+    ];
+    if let Some(bexp) = bonus_expiry_unix {
+        info_fields.push(("bonusExpiryUnix", PyRep::Integer(bexp as i64)));
+    }
+    if let Some(fid) = agent_faction_id {
+        info_fields.push(("factionID", PyRep::Integer(fid)));
+    }
+    Ok(PyRep::keyval(info_fields))
+}
+
+async fn handle_do_action(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    bound_entry: Option<&crate::router::BoundObjectEntry>,
+    method: &str,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Option<Result<PyRep, BridgeRpcError>> {
+    let (_, char_id) = match ServerContext::require_character(session) {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let Some(sys_id) = session.solar_system_id else {
+        return Some(Err(BridgeRpcError {
+            code: "NoSolarSystem".into(),
+            message: "Session has no active solar system".into(),
+            client_error: None,
+        }));
+    };
+    let explicit_action_opt = if method == "GetOffer" {
+        Some(AgentDialogueAction::RequestMission)
+    } else {
+        args.first()
+            .and_then(PyRep::as_i64)
+            .and_then(AgentDialogueAction::try_from_i64)
+    };
+    let is_implicit_greeting = explicit_action_opt.is_none();
+    let action = explicit_action_opt.unwrap_or(AgentDialogueAction::RequestMission);
+
+    let bound_agent_id = bound_agent_id_of(bound_entry);
+    let (mut agent_id, explicit_agent) =
+        resolve_target_agent_id_with_bound(ctx, session, bound_entry, char_id, sys_id, args, kwargs);
+
+    if action.is_special() {
+        if bound_agent_id.is_none() {
+            if let Some(sid) = args.get(1).and_then(PyRep::as_i64) {
+                if ctx.sde.agents.contains_key(&sid) {
+                    agent_id = sid;
+                }
+            }
+        }
+        return agents_standings_arcs::handle_special_dialogue_action(
+            ctx,
+            session,
+            char_id,
+            sys_id,
+            action.as_i64(),
+            agent_id,
+            args,
+            kwargs,
+        )
+        .map(|res| res.map(build_agent_do_action_reply));
+    }
+
+    let raw_reply = match action {
+        AgentDialogueAction::ViewMission
+        | AgentDialogueAction::RequestMission
+        | AgentDialogueAction::Continue => {
+            agents_missions_offer::handle_mission_offer_action(
+                ctx,
+                session,
+                char_id,
+                sys_id,
+                agent_id,
+                explicit_agent,
+                bound_agent_id,
+                is_implicit_greeting,
+                args,
+                kwargs,
+            )
+            .await
+        }
+
+        AgentDialogueAction::Accept
+        | AgentDialogueAction::AcceptChoice
+        | AgentDialogueAction::AcceptRemotely => {
+            agents_missions_accept::handle_mission_accept_action(
+                ctx,
+                session,
+                char_id,
+                sys_id,
+                action,
+                agent_id,
+                explicit_agent,
+                args,
+                kwargs,
+            )
+            .await
+        }
+
+        AgentDialogueAction::Complete | AgentDialogueAction::CompleteRemotely => {
+            agents_missions_complete::handle_mission_complete_action(
+                ctx,
+                session,
+                char_id,
+                sys_id,
+                action,
+                agent_id,
+                explicit_agent,
+                args,
+                kwargs,
+            )
+            .await
+        }
+
+        // Defer leaves the offer open in `Offered` state without declining, archiving,
+        // applying standing penalties, or starting the 4-hour decline cooldown.
+        AgentDialogueAction::Defer => {
+            let lookup_agent_id = if explicit_agent { agent_id } else { 0 };
+            let mission_id = match resolve_target_mission_id(
+                ctx,
+                char_id,
+                lookup_agent_id,
+                Some(MissionState::Offered),
+                args,
+                kwargs,
+            ) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let check = ctx.db.with_snapshot(|snap| {
+                let Some(m) = snap.missions.get_by_character_template(char_id, mission_id) else {
+                    let msg = format!("Mission {mission_id} is not active for character {char_id}");
+                    return Err(BridgeRpcError::with_client_error(
+                        "MissionNotActive",
+                        msg.clone(),
+                        eve_proto::ClientError::CustomInfo(msg),
+                    ));
+                };
+                if m.state != MissionState::Offered {
+                    let msg = format!(
+                        "Mission {mission_id} is in state '{}', not Offered",
+                        m.state.as_str()
+                    );
+                    return Err(BridgeRpcError::with_client_error(
+                        "InvalidMissionState",
+                        msg.clone(),
+                        eve_proto::ClientError::CustomInfo(msg),
+                    ));
+                }
+                Ok(m.agent_id)
+            });
+            match check {
+                Ok(active_agent_id) => {
+                    let defer_msg = "Take your time. My offer will remain open in your journal until it expires.".to_string();
+                    Some(Ok(PyRep::keyval([
+                        ("missionID", PyRep::Integer(mission_id as i64)),
+                        ("contentID", PyRep::Integer(mission_id as i64)),
+                        ("agentID", PyRep::Integer(active_agent_id)),
+                        ("state", PyRep::String(MissionState::Offered.as_str().into())),
+                        (
+                            "missionState",
+                            PyRep::Integer(MissionState::Offered.client_state_num()),
+                        ),
+                        ("deferred", PyRep::Bool(true)),
+                        ("agentSays", PyRep::String(defer_msg.clone())),
+                        ("briefing", PyRep::String(defer_msg)),
+                        (
+                            "dialogue",
+                            PyRep::List(vec![
+                                dialogue_button(AgentDialogueAction::Accept.as_i64()),
+                                dialogue_button(AgentDialogueAction::Decline.as_i64()),
+                            ]),
+                        ),
+                        ("standingPenaltyApplied", PyRep::Bool(false)),
+                        ("dungeonCleaned", PyRep::Bool(false)),
+                    ])))
+                }
+                Err(e) => Some(Err(e)),
+            }
+        }
+
+        AgentDialogueAction::Decline | AgentDialogueAction::Quit => {
+            let expected_state = if action == AgentDialogueAction::Quit {
+                Some(MissionState::Accepted)
+            } else {
+                Some(MissionState::Offered)
+            };
+            let lookup_agent_id = if explicit_agent { agent_id } else { 0 };
+            let mission_id = match resolve_target_mission_id(
+                ctx,
+                char_id,
+                lookup_agent_id,
+                expected_state,
+                args,
+                kwargs,
+            ) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let active_agent_id = ctx.db.with_snapshot(|snap| {
+                snap.missions
+                    .get_by_character_template(char_id, mission_id)
+                    .map_or(agent_id, |m| m.agent_id)
+            });
+            match abandon_or_decline_mission_with_expected_state(
+                ctx,
+                session,
+                char_id,
+                mission_id,
+                expected_state,
+            )
+            .await
+            {
+                Ok((new_state, penalty_applied, was_accepted)) => {
+                    let mission_state = if was_accepted { 6_i64 } else { 5_i64 };
+                    if was_accepted {
+                        ctx.emit_typed(
+                            NotificationTarget::Character(char_id),
+                            OnAgentMissionObjectivesFailed {
+                                agent_id: active_agent_id,
+                            },
+                        );
+                    }
+                    let action_str = if was_accepted {
+                        "quit"
+                    } else {
+                        "offer_declined"
+                    };
+                    ctx.emit_typed(
+                        NotificationTarget::Character(char_id),
+                        OnAgentMissionChange {
+                            action: action_str.into(),
+                            agent_id: active_agent_id,
+                        },
+                    );
+                    let quit_msg = if was_accepted {
+                        "Very well. I have cancelled your active assignment.".to_string()
+                    } else {
+                        "Very well. Let me know when you are ready for another assignment."
+                            .to_string()
+                    };
+                    Some(Ok(PyRep::keyval([
+                        ("missionID", PyRep::Integer(mission_id as i64)),
+                        ("contentID", PyRep::Integer(mission_id as i64)),
+                        ("agentID", PyRep::Integer(active_agent_id)),
+                        ("state", PyRep::String(new_state)),
+                        ("missionState", PyRep::Integer(mission_state)),
+                        ("agentSays", PyRep::String(quit_msg.clone())),
+                        ("briefing", PyRep::String(quit_msg)),
+                        (
+                            "dialogue",
+                            PyRep::List(vec![dialogue_button(
+                                AgentDialogueAction::RequestMission.as_i64(),
+                            )]),
+                        ),
+                        ("standingPenaltyApplied", PyRep::Bool(penalty_applied)),
+                        ("dungeonCleaned", PyRep::Bool(was_accepted)),
+                    ])))
+                }
+                Err(e) => Some(Err(e)),
+            }
+        }
+
+        _ => Some(Err(BridgeRpcError {
+            code: "InvalidDialogueAction".into(),
+            message: format!("Unknown agent dialogue action {}", action.as_i64()),
+            client_error: None,
+        })),
+    };
+    raw_reply.map(|res| res.map(build_agent_do_action_reply))
+}
+
+async fn handle_remove_offer_from_journal(
+    ctx: &ServerContext,
+    session: &SessionState,
+    bound_entry: Option<&crate::router::BoundObjectEntry>,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let Some(sys_id) = session.solar_system_id else {
+        return Err(BridgeRpcError {
+            code: "NoSolarSystem".into(),
+            message: "Session has no active solar system".into(),
+            client_error: None,
+        });
+    };
+    let (agent_id, explicit_agent) =
+        resolve_target_agent_id_with_bound(ctx, session, bound_entry, char_id, sys_id, args, kwargs);
+    let lookup_agent_id = if explicit_agent { agent_id } else { 0 };
+    let mission_id = parse_mission_id(args).or_else(|_| {
+        resolve_target_mission_id(
+            ctx,
+            char_id,
+            lookup_agent_id,
+            Some(MissionState::Offered),
+            args,
+            kwargs,
+        )
+    })?;
+    let (new_state, penalty_applied, was_accepted) =
+        abandon_or_decline_mission_with_expected_state(
+            ctx,
+            session,
+            char_id,
+            mission_id,
+            Some(MissionState::Offered),
+        )
+        .await?;
+    Ok(PyRep::keyval([
+        ("missionID", PyRep::Integer(mission_id as i64)),
+        ("state", PyRep::String(new_state)),
+        ("standingPenaltyApplied", PyRep::Bool(penalty_applied)),
+        ("dungeonCleaned", PyRep::Bool(was_accepted)),
+    ]))
+}
+
 pub async fn handle_with_bound(
     ctx: &ServerContext,
     session: &mut SessionState,
@@ -1056,7 +2641,7 @@ pub async fn handle_with_bound(
     service: &str,
     method: &str,
     args: &[PyRep],
-    _kwargs: &HashMap<String, PyRep>,
+    kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
     if let Some(res) = agents_standings_arcs::handle_extended_with_bound(
         ctx,
@@ -1065,7 +2650,7 @@ pub async fn handle_with_bound(
         service,
         method,
         args,
-        _kwargs,
+        kwargs,
     )
     .await
     {
@@ -1074,1230 +2659,76 @@ pub async fn handle_with_bound(
 
     match (service, method) {
         ("agentMgr", "GetAgents") => {
-            Some(agents_finder_query::handle_get_agents(ctx, session, args, _kwargs))
+            Some(agents_finder_query::handle_get_agents(ctx, session, args, kwargs))
         }
-
-        ("agentMgr", "GetInfoServiceDetails") => {
-            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let Some(sys_id) = session.solar_system_id else {
-                return Some(Err(BridgeRpcError { code: "NoSolarSystem".into(), message: "Session has no active solar system".into(), client_error: None }));
-            };
-            let (agent_id, _) =
-                resolve_target_agent_id_with_bound(ctx, session, bound_entry, char_id, sys_id, args, _kwargs);
-            let Some(a) = ctx.sde.agents.get(&agent_id) else {
-                return Some(Err(BridgeRpcError { code: "UnknownAgent".into(), message: format!("Agent {agent_id} does not exist in SDE"), client_error: None }));
-            };
-            let mut services = vec![PyRep::keyval([("agentServiceType", PyRep::String("mission".into()))])];
-            if a.is_locator {
-                services.push(PyRep::keyval([("agentServiceType", PyRep::String("locator".into()))]));
-            }
-            if a.agent_type_id == 4 {
-                services.push(PyRep::keyval([("agentServiceType", PyRep::String("research".into()))]));
-            }
-            Some(Ok(PyRep::keyval([
-                ("agentID", PyRep::Integer(a.agent_id)),
-                ("agentTypeID", PyRep::Integer(a.agent_type_id as i64)),
-                ("divisionID", PyRep::Integer(a.division_id as i64)),
-                ("corporationID", PyRep::Integer(a.corporation_id)),
-                ("solarSystemID", a.solar_system_id.map(|s| PyRep::Integer(s as i64)).unwrap_or(PyRep::None)),
-                ("stationID", a.station_id.map(PyRep::Integer).unwrap_or(PyRep::None)),
-                ("level", PyRep::Integer(a.level as i64)),
-                ("quality", PyRep::Integer(20)),
-                ("isLocator", PyRep::Bool(a.is_locator)),
-                ("incompatible", PyRep::None),
-                ("services", PyRep::List(services)),
-            ])))
-        }
-
-        ("agentMgr", "GetAgentLocationWrap") => {
-            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let Some(sys_id) = session.solar_system_id else {
-                return Some(Err(BridgeRpcError { code: "NoSolarSystem".into(), message: "Session has no active solar system".into(), client_error: None }));
-            };
-            let (agent_id, _) =
-                resolve_target_agent_id_with_bound(ctx, session, bound_entry, char_id, sys_id, args, _kwargs);
-            let Some(a) = ctx.sde.agents.get(&agent_id) else {
-                return Some(Err(BridgeRpcError { code: "UnknownAgent".into(), message: format!("Agent {agent_id} does not exist in SDE"), client_error: None }));
-            };
-            let loc_id = a
-                .station_id
-                .or_else(|| a.solar_system_id.map(|s| s as i64))
-                .unwrap_or(0);
-            let type_id = a
-                .station_id
-                .and_then(|sid| ctx.sde.stations.get(&sid))
-                .map(|st| st.station_type_id as i64)
-                .unwrap_or(5);
-            Some(Ok(PyRep::Dict(vec![
-                (PyRep::String("agentID".into()), PyRep::Integer(a.agent_id)),
-                (
-                    PyRep::String("solarsystemID".into()),
-                    a.solar_system_id.map(|s| PyRep::Integer(s as i64)).unwrap_or(PyRep::None),
-                ),
-                (PyRep::String("locationID".into()), PyRep::Integer(loc_id)),
-                (PyRep::String("typeID".into()), PyRep::Integer(type_id)),
-                (
-                    PyRep::String("stationID".into()),
-                    a.station_id.map(PyRep::Integer).unwrap_or(PyRep::None),
-                ),
-            ])))
-        }
-
-        ("agentMgr", "GetDungeonShipRestrictions") => {
-            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let restricted = ctx.db.with_snapshot(|snap| {
-                let _ = snap.characters.get(&char_id);
-                Vec::<PyRep>::new()
-            });
-            Some(Ok(PyRep::Dict(vec![(
-                PyRep::String("restrictedShipTypes".into()),
-                PyRep::List(restricted),
-            )])))
-        }
-
-        ("agentMgr", "GetEntryPoint") => {
-            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let Some(sys_id) = session.solar_system_id.or_else(|| ctx.db.with_snapshot(|s| s.characters.get(&char_id).map(|c| c.solar_system_id))) else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidSolarSystem".into(),
-                    message: format!("Character {char_id} has no active solar system"),
-                    client_error: None,
-                }));
-            };
-            let bm = ctx.db.with_snapshot(|snap| {
-                snap.missions
-                    .iter_by_character(char_id)
-                    .next()
-                    .map(|m| {
-                        PyRep::keyval([
-                            ("solarSystemID", PyRep::Integer(m.solar_system_id as i64)),
-                            ("locationID", PyRep::Integer(m.solar_system_id as i64)),
-                            ("bookmarkID", PyRep::Integer(m.bookmark_id.unwrap_or(1))),
-                        ])
-                    })
-                    .unwrap_or_else(|| {
-                        PyRep::keyval([
-                            ("solarSystemID", PyRep::Integer(sys_id as i64)),
-                            ("locationID", PyRep::Integer(sys_id as i64)),
-                            ("bookmarkID", PyRep::Integer(1)),
-                        ])
-                    })
-            });
-            Some(Ok(bm))
-        }
-
-        ("agentMgr", "GetMissionKeywords") => {
-            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let kw_entries = ctx.db.with_snapshot(|snap| {
-                let _ = snap.characters.get(&char_id);
-                Vec::<(PyRep, PyRep)>::new()
-            });
-            Some(Ok(PyRep::Dict(kw_entries)))
-        }
-
-        ("agentMgr", "GetStandingGainsForMission") => {
-            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let Some(sys_id) = session.solar_system_id.or_else(|| ctx.db.with_snapshot(|s| s.characters.get(&char_id).map(|c| c.solar_system_id))) else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidSolarSystem".into(),
-                    message: format!("Character {char_id} has no active solar system"),
-                    client_error: None,
-                }));
-            };
-            let (agent_id, _) = resolve_target_agent_id_with_bound(ctx, session, bound_entry, char_id, sys_id, args, _kwargs);
-            let corp_id = ctx.sde.agents.get(&agent_id).map_or(1_000_035, |a| a.corporation_id);
-            Some(Ok(PyRep::Dict(vec![
-                (PyRep::Integer(agent_id), PyRep::Real(0.15)),
-                (PyRep::Integer(corp_id), PyRep::Real(0.05)),
-            ])))
-        }
-
+        ("agentMgr", "GetInfoServiceDetails") => Some(handle_get_info_service_details(
+            ctx,
+            session,
+            bound_entry,
+            args,
+            kwargs,
+        )),
+        ("agentMgr", "GetAgentLocationWrap") => Some(handle_get_agent_location_wrap(
+            ctx,
+            session,
+            bound_entry,
+            args,
+            kwargs,
+        )),
+        ("agentMgr", "GetDungeonShipRestrictions") => Some(handle_get_dungeon_ship_restrictions(
+            ctx,
+            session,
+            bound_entry,
+            args,
+            kwargs,
+        )),
+        ("agentMgr", "GetEntryPoint") => Some(handle_get_entry_point(ctx, session)),
+        ("agentMgr", "GetMissionKeywords") => Some(handle_get_mission_keywords(
+            ctx,
+            session,
+            bound_entry,
+            args,
+            kwargs,
+        )),
+        ("agentMgr", "GetStandingGainsForMission") => Some(handle_get_standing_gains_for_mission(
+            ctx,
+            session,
+            bound_entry,
+            args,
+            kwargs,
+        )),
         ("agentMgr", "IsCheatingWithAgent") | ("agentMgr", "ShouldAlwaysAllowReplay") => {
-            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let is_gm = ctx.db.with_snapshot(|snap| snap.characters.contains_key(&char_id)) && false;
-            Some(Ok(PyRep::Bool(is_gm)))
-        }
-
-        ("agentMgr", "GotoLocation")
-        | ("agentMgr", "WarpToAgentInSpace")
-        | ("agentMgr", "WarpToLocation") => Some(
-            handle_agent_warp_to_location(ctx, session, bound_entry, method, args, _kwargs).await,
-        ),
-
-        ("agentMgr", "GetSolarSystemOfAgent") => {
-            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let Some(sys_id) = session.solar_system_id else {
-                return Some(Err(BridgeRpcError { code: "NoSolarSystem".into(), message: "Session has no active solar system".into(), client_error: None }));
-            };
-            let agent_id = bound_entry
-                .filter(|b| b.service == "agentMgr" && b.object_id > 0)
-                .map(|b| b.object_id)
-                .or_else(|| args.first().and_then(|a| a.as_i64()))
-                .unwrap_or_else(|| resolve_target_agent_id_with_bound(ctx, session, bound_entry, char_id, sys_id, args, _kwargs).0);
-            let Some(a) = ctx.sde.agents.get(&agent_id) else {
-                return Some(Err(BridgeRpcError { code: "UnknownAgent".into(), message: format!("Agent {agent_id} does not exist in SDE"), client_error: None }));
-            };
-            Some(Ok(a.solar_system_id.map(|s| PyRep::Integer(s as i64)).unwrap_or(PyRep::None)))
-        }
-
-        ("agentMgr", "GetMyJournalDetails") => {
-            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let bound_agent_id = bound_entry
-                .filter(|b| b.service == "agentMgr" && b.object_id > 0)
-                .map(|b| b.object_id);
-            let now = ctx.now_unix();
-            let (
-                missions,
-                research,
-                expired_cleanups,
-                expired_standing_changes,
-                expired_failed_agents,
-            ) = ctx.db.with_mut_snapshot(|snap| {
-                // Sweep and transition any expired offers or accepted missions (feat:pve.mission-expiration)
-                let expired_updates: Vec<(u32, i64, u32, Option<i64>, MissionState, bool)> = snap
-                    .missions
-                    .iter_by_character(char_id)
-                    .filter_map(|m| {
-                        if m.state == MissionState::Offered
-                            && m.offer_expiry_unix > 0
-                            && now > m.offer_expiry_unix
-                        {
-                            Some((
-                                m.template_id,
-                                m.agent_id,
-                                m.solar_system_id,
-                                m.origin_station_id,
-                                MissionState::Expired,
-                                false,
-                            ))
-                        } else if m.state == MissionState::Accepted
-                            && m.accept_expiry_unix.is_some_and(|exp| exp > 0 && now > exp)
-                        {
-                            Some((
-                                m.template_id,
-                                m.agent_id,
-                                m.solar_system_id,
-                                m.origin_station_id,
-                                MissionState::Failed,
-                                true,
-                            ))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                let mut expired_cleanups = Vec::with_capacity(expired_updates.len());
-                let mut expired_standing_changes = Vec::new();
-                let mut expired_failed_agents = Vec::new();
-                let char_station_id = snap.characters.get(&char_id).and_then(|c| c.station_id);
-                for (mid, m_agent_id, m_sys_id, m_station_id, target_state, zero_npcs) in
-                    expired_updates
-                {
-                    expired_cleanups.push(finalize_mission_state_cleanup(
-                        snap,
-                        char_id,
-                        mid,
-                        target_state,
-                        zero_npcs,
-                        now,
-                    ));
-                    if target_state == MissionState::Failed && m_agent_id > 0 {
-                        let (corp_id, faction_id) = resolve_agent_corp_and_faction(
-                            ctx,
-                            char_id,
-                            m_agent_id,
-                            m_sys_id,
-                            m_station_id.or(char_station_id),
-                            false,
-                        );
-                        expired_standing_changes.extend(apply_mission_penalty_standings(
-                            ctx,
-                            snap,
-                            char_id,
-                            m_agent_id,
-                            corp_id,
-                            faction_id,
-                            -0.10,
-                            -0.10,
-                            -0.5,
-                            84,
-                        ));
-                        expired_failed_agents.push(m_agent_id);
-                    }
-                }
-
-                let mut active: Vec<MissionInstance> = snap
-                    .missions
-                    .iter_by_character(char_id)
-                    .filter(|m| {
-                        m.state.is_active()
-                            && bound_agent_id.is_none_or(|aid| m.agent_id == aid)
-                    })
-                    .cloned()
-                    .collect();
-                active.sort_by_key(|m| m.template_id);
-                let mission_list = active
-                    .into_iter().map(|m| {
-                        let tmpl = ctx.sde.missions.get(&m.template_id);
-                        let title = tmpl.map(|t| t.title.clone())
-                            .unwrap_or_else(|| format!("Mission {}", m.template_id));
-                        let important = tmpl.is_some_and(is_storyline_template);
-                        let mission_state = m.state.client_state_num();
-                        let exp_unix = if m.state == MissionState::Accepted {
-                            m.accept_expiry_unix.unwrap_or(now + 86_400)
-                        } else if m.offer_expiry_unix > 0 {
-                            m.offer_expiry_unix
-                        } else {
-                            now + 86_400
-                        };
-                        let bm_hint = m.kind.journal_mission_type_hint();
-                        let matching_bms = mission_journal_bookmarks(snap, char_id, &m);
-                        let bm_loc_type = m.kind.journal_location_type();
-                        let bm_created_unix = m
-                            .accepted_at_unix
-                            .or((m.offered_at_unix > 0).then_some(m.offered_at_unix))
-                            .unwrap_or(now);
-                        let bms: Vec<PyRep> = matching_bms
-                            .into_iter()
-                            .enumerate()
-                            .map(|(idx, b)| {
-                                let bm_type_id = b
-                                    .item_id
-                                    .and_then(|eid| {
-                                        ctx.sde
-                                            .stations
-                                            .get(&eid)
-                                            .map(|s| s.station_type_id as i64)
-                                            .or_else(|| snap.items.get(&eid).map(|i| i.type_id as i64))
-                                            .or_else(|| {
-                                                snap.structures.get(&eid).map(|st| st.type_id as i64)
-                                            })
-                                    })
-                                    .unwrap_or(5_i64);
-                                let is_deadspace_bm =
-                                    i64::from(bm_loc_type == "dungeon" && b.item_id.is_none());
-                                let bm_sys = if b.solar_system_id > 0 {
-                                    b.solar_system_id
-                                } else {
-                                    m.solar_system_id
-                                };
-                                let mut bm_fields = vec![
-                                    ("bookmarkID", PyRep::Integer(b.bookmark_id)),
-                                    ("agentID", PyRep::Integer(m.agent_id)),
-                                    ("creatorID", PyRep::None),
-                                    ("created", agents_standings_arcs::unix_to_filetime_rep(bm_created_unix)),
-                                    ("expiry", PyRep::None),
-                                    ("deadspace", PyRep::Integer(is_deadspace_bm)),
-                                    ("note", PyRep::String(String::new())),
-                                ];
-                                if bm_sys > 0 {
-                                    bm_fields.push(("solarSystemID", PyRep::Integer(bm_sys as i64)));
-                                    bm_fields.push(("solarsystemID", PyRep::Integer(bm_sys as i64)));
-                                    bm_fields.push(("locationID", PyRep::Integer(bm_sys as i64)));
-                                }
-                                bm_fields.extend([
-                                    ("locationNumber", PyRep::Integer(idx as i64)),
-                                    ("locationType", PyRep::String(bm_loc_type.into())),
-                                    (
-                                        "itemID",
-                                        b.item_id.map(PyRep::Integer).unwrap_or(PyRep::None),
-                                    ),
-                                    ("typeID", PyRep::Integer(bm_type_id)),
-                                    ("hint", PyRep::String(bm_hint.into())),
-                                    ("label", PyRep::String(b.label.clone())),
-                                    ("x", PyRep::Real(b.x)),
-                                    ("y", PyRep::Real(b.y)),
-                                    ("z", PyRep::Real(b.z)),
-                                ]);
-                                PyRep::keyval(bm_fields)
-                            })
-                            .collect();
-                        let exp_rep = if exp_unix > 0 {
-                            agents_standings_arcs::unix_to_filetime_rep(exp_unix)
-                        } else {
-                            PyRep::None
-                        };
-                        PyRep::Tuple(vec![
-                            PyRep::Integer(mission_state),
-                            PyRep::Bool(important),
-                            PyRep::String(bm_hint.into()),
-                            PyRep::String(title),
-                            PyRep::Integer(m.agent_id),
-                            exp_rep,
-                            PyRep::List(bms),
-                            PyRep::Bool(false),
-                            PyRep::Bool(false),
-                            PyRep::Integer(m.template_id as i64),
-                        ])
-                    })
-                    .collect::<Vec<PyRep>>();
-
-                let research_list = load_rnd_research_entries(snap, char_id)
-                    .into_iter()
-                    .filter(|r| bound_agent_id.is_none_or(|aid| r.agent_id == aid))
-                    .map(|r| {
-                        let elapsed_days =
-                            (now.saturating_sub(r.started_unix) as f64) / 86_400.0;
-                        let total_rp = r.initial_points + r.points_per_day * elapsed_days;
-                        let agent_lvl = ctx.sde.agents.get(&r.agent_id).map_or(1, |a| a.level as i64);
-                        PyRep::keyval([
-                            ("agentID", PyRep::Integer(r.agent_id)),
-                            ("typeID", PyRep::Integer(r.research_type_id as i64)),
-                            ("ppd", PyRep::Real(r.points_per_day)),
-                            ("points", PyRep::Real(total_rp)),
-                            ("level", PyRep::Integer(agent_lvl)),
-                            ("quality", PyRep::Integer(20)),
-                        ])
-                    })
-                    .collect::<Vec<PyRep>>();
-                (
-                    mission_list,
-                    research_list,
-                    expired_cleanups,
-                    expired_standing_changes,
-                    expired_failed_agents,
-                )
-            });
-            notify_standing_changes(ctx, char_id, &expired_standing_changes);
-            for agent_id in expired_failed_agents {
-                ctx.emit_typed(
-                    NotificationTarget::Character(char_id),
-                    OnAgentMissionObjectivesFailed { agent_id },
-                );
-                ctx.emit_typed(
-                    NotificationTarget::Character(char_id),
-                    OnAgentMissionChange {
-                        action: "failed".into(),
-                        agent_id,
-                    },
-                );
-            }
-            for (clean_sys, ast_id, ball_ids) in expired_cleanups {
-                agents_missions_dungeon::despawn_mission_cleanup_balls(
-                    ctx, clean_sys, ast_id, &ball_ids,
-                )
-                .await;
-            }
-            Some(Ok(PyRep::Tuple(vec![PyRep::List(missions), PyRep::List(research)])))
-        }
-
-        ("agentMgr", "GetMissionBriefingInfo")
-        | ("agentMgr", "GetMissionObjectiveInfo")
-        | ("agentMgr", "GetMissionJournalInfo") => {
-            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let Some(sys_id) = session.solar_system_id else {
-                return Some(Err(BridgeRpcError { code: "NoSolarSystem".into(), message: "Session has no active solar system".into(), client_error: None }));
-            };
-            let (agent_id, explicit_agent) =
-                resolve_target_agent_id_with_bound(ctx, session, bound_entry, char_id, sys_id, args, _kwargs);
-            let lookup_agent_id = if explicit_agent { agent_id } else { 0 };
-            let mission_id =
-                match resolve_target_mission_id(ctx, char_id, lookup_agent_id, None, args, _kwargs) {
-                    Ok(v) => v,
-                    Err(ref e)
-                        if e.code == "MissionNotActive"
-                            && matches!(
-                                method,
-                                "GetMissionObjectiveInfo" | "GetMissionBriefingInfo"
-                            ) =>
-                    {
-                        return Some(Ok(PyRep::None));
-                    }
-                    Err(e) => return Some(Err(e)),
-                };
-            let not_active_reply = |msg: String| {
-                if matches!(method, "GetMissionObjectiveInfo" | "GetMissionBriefingInfo") {
-                    Ok(PyRep::None)
-                } else {
-                    Err(BridgeRpcError {
-                        code: "MissionNotActive".into(),
-                        message: msg,
-                        client_error: None,
-                    })
-                }
-            };
-            let has_explicit_mission_id = args.get(1).and_then(|a| a.as_i64()).is_some()
-                || args.first().and_then(|a| a.as_i64()).is_some_and(|v| {
-                    v > 19
-                        && !ctx.sde.agents.contains_key(&v)
-                        && u32::try_from(v).is_ok_and(|mid| {
-                            ctx.sde.missions.contains_key(&mid)
-                                || ctx.db.with_snapshot(|snap| {
-                                    snap.missions.contains_character_template(char_id, mid)
-                                        || snap
-                                            .missions
-                                            .latest_history_for_character_template(char_id, mid)
-                                            .is_some()
-                                })
-                        })
-                });
-            let allow_history_lookup =
-                method == "GetMissionJournalInfo" || has_explicit_mission_id;
-            let Some(m) = ctx.db.with_snapshot(|snap| {
-                snap.missions
-                    .get_by_character_template(char_id, mission_id)
-                    .cloned()
-                    .or_else(|| {
-                        if !allow_history_lookup {
-                            return None;
-                        }
-                        let entry = if explicit_agent {
-                            snap.missions
-                                .iter_history_by_character(char_id)
-                                .filter(|e| e.template_id == mission_id && e.agent_id == agent_id)
-                                .max_by_key(|e| (e.ended_at_unix, e.instance_id))
-                                .or_else(|| {
-                                    let arg_has_agent = args
-                                        .iter()
-                                        .take(2)
-                                        .any(|a| a.as_i64().is_some_and(|v| ctx.sde.agents.contains_key(&v)));
-                                    (bound_entry.is_none() && !arg_has_agent)
-                                        .then(|| {
-                                            snap.missions.latest_history_for_character_template(
-                                                char_id, mission_id,
-                                            )
-                                        })
-                                        .flatten()
-                                })
-                        } else {
-                            snap.missions
-                                .latest_history_for_character_template(char_id, mission_id)
-                        };
-                        entry.map(|entry| {
-                            hydrate_mission_from_history_entry(
-                                ctx,
-                                entry,
-                                sys_id,
-                                session.station_id,
-                            )
-                        })
-                    })
-            }) else {
-                return Some(not_active_reply(format!(
-                    "Mission {mission_id} is not active for character {char_id}"
-                )));
-            };
-            if !allow_history_lookup {
-                if (explicit_agent && m.agent_id != agent_id) || !m.state.is_active() {
-                    return Some(not_active_reply(format!(
-                        "No active Offered/Accepted mission for character {char_id} with agent {agent_id}"
-                    )));
-                }
-                if m.state == MissionState::Offered {
-                    if let Some(ref agent_info) = ctx.sde.agents.get(&m.agent_id).cloned() {
-                        if !is_agent_colocated(ctx, session, sys_id, agent_info).await {
-                            return Some(not_active_reply(format!(
-                                "Offered mission {mission_id} with agent {} is not accessible remotely",
-                                m.agent_id
-                            )));
-                        }
-                    }
-                }
-            }
-            let tmpl = ctx.sde.missions.get(&mission_id);
-            let title = tmpl.map(|t| t.title.clone())
-                .unwrap_or_else(|| format!("Mission {mission_id}"));
-            let briefing = build_mission_briefing_text(
-                ctx,
-                m.agent_id,
-                mission_id,
-                &title,
-                m.solar_system_id,
-                Some(&m),
-            );
-            let req_pair = m.required_delivery();
-            let req_tid_opt = req_pair.map(|(tid, _)| tid);
-            let req_type = req_tid_opt
-                .map(|t| PyRep::Integer(t as i64))
-                .unwrap_or(PyRep::None);
-            let req_qty = req_pair.map_or(0_i64, |(_, q)| i64::from(q));
-            let is_data_center = m.kind == MissionKind::DataCenterTurnIn;
-            let is_rnd_turnin = m.kind == MissionKind::ResearchTurnIn;
-            let is_trade = m.kind == MissionKind::Trade;
-            let is_courier = m.kind == MissionKind::Courier;
-            let is_mining = m.kind == MissionKind::Mining;
-            let is_heraldry = m.kind == MissionKind::Heraldry;
-            let agent_lvl = ctx.sde.agents.get(&m.agent_id).map_or(1, |a| a.level);
-            let objectives = format_mission_objective_text(ctx, &m);
-            let mission_state = m.state.client_state_num();
-            let offer_lvl = m
-                .offered_level
-                .or_else(|| ctx.sde.agents.get(&m.agent_id).map(|a| a.level))
-                .unwrap_or(1);
-            let now = ctx.now_unix();
-            let CharacterMissionRewards {
-                isk_reward,
-                lp_reward,
-                bonus_reward: raw_bonus_reward,
-            } = compute_character_mission_rewards(ctx, char_id, m.agent_id, mission_id, sys_id);
-            let bonus_window_secs =
-                mission_bonus_window_secs(ctx, char_id, m.agent_id, mission_id);
-            let bonus_expiry_unix = m.bonus_expiry_unix;
-            let bonus_reward = if bonus_expiry_unix.is_some_and(|bexp| now > bexp) {
-                0
-            } else {
-                raw_bonus_reward
-            };
-            let origin_sid_opt = m
-                .origin_station_id
-                .or_else(|| ctx.sde.agents.get(&m.agent_id).and_then(|a| a.station_id))
-                .or(session.station_id)
-                .filter(|&id| id > 0);
-            let Some(origin_loc_id) = origin_sid_opt
-                .or_else(|| (m.solar_system_id > 0).then_some(i64::from(m.solar_system_id)))
-                .or_else(|| (sys_id > 0).then_some(i64::from(sys_id)))
-            else {
-                return Some(Err(BridgeRpcError {
-                    code: "MissionLocationMissing".into(),
-                    message: format!("Mission {mission_id} has no resolvable origin location"),
-                    client_error: None,
-                }));
-            };
-            let dest_sid_opt = m.destination_station_id();
-            let make_loc = |loc_id: i64, ltype: &str| {
-                let st_opt = ctx.sde.stations.get(&loc_id);
-                let is_station_loc = st_opt.is_some()
-                    || origin_sid_opt.is_some_and(|sid| sid == loc_id)
-                    || dest_sid_opt.is_some_and(|sid| sid == loc_id);
-                let lsys = st_opt
-                    .map(|st| st.solar_system_id as i64)
-                    .unwrap_or_else(|| if m.solar_system_id > 0 { m.solar_system_id as i64 } else { sys_id as i64 });
-                let (station_rep, ltid) = if is_station_loc {
-                    (
-                        PyRep::Integer(loc_id),
-                        st_opt.map(|st| st.station_type_id as i64).unwrap_or(1529),
-                    )
-                } else {
-                    (PyRep::None, 5_i64)
-                };
-                PyRep::Dict(vec![
-                    (PyRep::String("locationID".into()), PyRep::Integer(loc_id)),
-                    (PyRep::String("solarsystemID".into()), PyRep::Integer(lsys)),
-                    (PyRep::String("stationID".into()), station_rep),
-                    (PyRep::String("typeID".into()), PyRep::Integer(ltid)),
-                    (PyRep::String("agentID".into()), PyRep::Integer(m.agent_id)),
-                    (PyRep::String("shipTypeID".into()), PyRep::None),
-                    (PyRep::String("locationType".into()), PyRep::String(ltype.into())),
-                    (PyRep::String("BookmarkID".into()), m.bookmark_id.map(PyRep::Integer).unwrap_or(PyRep::None)),
-                ])
-            };
-            let has_dungeon_site =
-                !is_courier && !is_trade && !is_data_center && !is_rnd_turnin && !is_heraldry;
-            let (dun_sys, dungeon_loc) = if has_dungeon_site {
-                let (dun_sys, origin) = ctx.db.with_snapshot(|snap| {
-                    let bm_sys = m
-                        .bookmark_id
-                        .filter(|bid| {
-                            !crate::services::fleet_social::is_bookmark_expired_in_snap(
-                                snap, *bid, now,
-                            )
-                        })
-                        .and_then(|bid| snap.bookmarks.get(&bid))
-                        .filter(|b| b.item_id.is_none() && b.solar_system_id > 0)
-                        .map(|b| b.solar_system_id);
-                    let dun_sys = (m.solar_system_id > 0)
-                        .then_some(m.solar_system_id)
-                        .or(bm_sys)
-                        .or_else(|| ctx.sde.agents.get(&m.agent_id).and_then(|a| a.solar_system_id))
-                        .unwrap_or(sys_id);
-                    let origin = match agents_missions_warp::resolve_mission_pocket_origin_in_snap(
-                        ctx,
-                        snap,
-                        Some(session),
-                        &m,
-                        dun_sys,
-                        now,
-                        true,
-                    ) {
-                        Ok(Some(pos)) => pos,
-                        Ok(None) | Err(_) => m
-                            .site_origin_f64()
-                            .map(glam::DVec3::from)
-                            .filter(|pos| pos.is_finite())
-                            .unwrap_or_else(|| {
-                                mission_site_origin_for_instance(ctx, dun_sys, m.instance_id)
-                            }),
-                    };
-                    (dun_sys, origin)
-                });
-                let (dx, dy, dz) = (origin.x, origin.y, origin.z);
-                let dun_bm_rep = m.bookmark_id.map(PyRep::Integer).unwrap_or(PyRep::None);
-                let dun_coords_rep =
-                    PyRep::Tuple(vec![PyRep::Real(dx), PyRep::Real(dy), PyRep::Real(dz)]);
-                (
-                    dun_sys,
-                    Some(PyRep::Dict(vec![
-                        (PyRep::String("locationID".into()), PyRep::Integer(i64::from(dun_sys))),
-                        (PyRep::String("solarsystemID".into()), PyRep::Integer(i64::from(dun_sys))),
-                        (PyRep::String("solarSystemID".into()), PyRep::Integer(i64::from(dun_sys))),
-                        (PyRep::String("stationID".into()), PyRep::None),
-                        (PyRep::String("typeID".into()), PyRep::Integer(5)),
-                        (PyRep::String("agentID".into()), PyRep::Integer(m.agent_id)),
-                        (PyRep::String("shipTypeID".into()), PyRep::None),
-                        (PyRep::String("BookmarkID".into()), dun_bm_rep),
-                        (PyRep::String("coords".into()), dun_coords_rep),
-                        (PyRep::String("locationType".into()), PyRep::String("dungeon".into())),
-                    ])),
-                )
-            } else {
-                (sys_id, None)
-            };
-            let origin_loc = make_loc(origin_loc_id, "agenthomebase");
-            let dest_loc_opt = dest_sid_opt.map(|dsid| make_loc(dsid, "objective.destination"));
-            let mut locations = vec![origin_loc.clone()];
-            if let Some(ref dloc) = dest_loc_opt {
-                locations.push(dloc.clone());
-            }
-            if let Some(ref dloc) = dungeon_loc {
-                locations.push(dloc.clone());
-            }
-            let completion_status = if mission_state == 4
-                || (mission_state == 2
-                    && !is_courier
-                    && !is_trade
-                    && !is_mining
-                    && !is_data_center
-                    && !is_rnd_turnin
-                    && !is_heraldry
-                    && m.npcs_remaining() == 0)
-            {
-                1_i64
-            } else {
-                0_i64
-            };
-            let agent_corp_id = ctx
-                .sde
-                .agents
-                .get(&m.agent_id)
-                .map(|a| a.corporation_id)
-                .filter(|&v| v > 0);
-            let agent_faction_id = agent_corp_id
-                .and_then(|cid| ctx.sde.npc_corporations.get(&cid))
-                .and_then(|c| c.faction_id)
-                .map(i64::from)
-                .filter(|&v| v > 0);
-            let station_owner_id = |sid: i64| -> Option<i64> {
-                ctx.sde.stations.get(&sid).and_then(|st| {
-                    (st.owner_corporation_id > 0)
-                        .then_some(st.owner_corporation_id)
-                        .or_else(|| st.owner_faction_id.filter(|&f| f > 0))
-                })
-            };
-            let Some(fallback_corp_or_faction_id) = agent_corp_id
-                .or(agent_faction_id)
-                .or_else(|| origin_sid_opt.and_then(station_owner_id))
-                .or_else(|| dest_sid_opt.and_then(station_owner_id))
-            else {
-                return Some(Err(BridgeRpcError::custom_info(format!(
-                    "Cannot resolve corporation or faction for agent {}",
-                    m.agent_id
-                ))));
-            };
-            let pickup_owner_id = origin_sid_opt
-                .and_then(station_owner_id)
-                .unwrap_or(fallback_corp_or_faction_id);
-            let dropoff_owner_id = dest_sid_opt
-                .and_then(station_owner_id)
-                .unwrap_or(pickup_owner_id);
-            let dungeons = if let Some(dloc) = dungeon_loc {
-                let sde_dungeon_id_opt = ctx
-                    .sde
-                    .missions
-                    .get(&mission_id)
-                    .and_then(|mt| mt.dungeon_id)
-                    .filter(|did| ctx.sde.dungeons.contains_key(did))
-                    .or_else(|| {
-                        ctx.sde
-                            .dungeons
-                            .contains_key(&mission_id)
-                            .then_some(mission_id)
-                    })
-                    .or_else(|| {
-                        let af = agent_faction_id.and_then(|v| u32::try_from(v).ok());
-                        ctx.sde
-                            .dungeons
-                            .values()
-                            .filter(|d| af.is_some() && d.faction_id == af)
-                            .min_by_key(|d| d.dungeon_id)
-                            .or_else(|| {
-                                ctx.sde
-                                    .dungeons
-                                    .values()
-                                    .filter(|d| d.faction_id.is_some())
-                                    .min_by_key(|d| d.dungeon_id)
-                            })
-                            .or_else(|| ctx.sde.dungeons.values().min_by_key(|d| d.dungeon_id))
-                            .map(|d| d.dungeon_id)
-                    });
-                if let Some(sde_dungeon_id) = sde_dungeon_id_opt.map(i64::from) {
-                    let dungeon_owner_id = u32::try_from(sde_dungeon_id)
-                        .ok()
-                        .and_then(|did| ctx.sde.dungeons.get(&did))
-                        .and_then(|d| d.faction_id)
-                        .map(i64::from)
-                        .filter(|&v| v > 0)
-                        .unwrap_or(fallback_corp_or_faction_id);
-                    let mut dun_entries = vec![
-                        (PyRep::String("dungeonID".into()), PyRep::Integer(sde_dungeon_id)),
-                        (PyRep::String("solarsystemID".into()), PyRep::Integer(i64::from(dun_sys))),
-                        (PyRep::String("solarSystemID".into()), PyRep::Integer(i64::from(dun_sys))),
-                        (PyRep::String("locationID".into()), PyRep::Integer(i64::from(dun_sys))),
-                        (PyRep::String("stationID".into()), PyRep::None),
-                        (PyRep::String("typeID".into()), PyRep::Integer(5)),
-                        (PyRep::String("location".into()), dloc),
-                        (PyRep::String("ownerID".into()), PyRep::Integer(dungeon_owner_id)),
-                        (PyRep::String("optional".into()), PyRep::Bool(false)),
-                        (
-                            PyRep::String("objectiveCompleted".into()),
-                            PyRep::Bool(completion_status > 0),
-                        ),
-                        (PyRep::String("shipRestrictions".into()), PyRep::Integer(0)),
-                        (PyRep::String("completed".into()), PyRep::Bool(completion_status > 0)),
-                    ];
-                    if completion_status > 0 {
-                        dun_entries.push((
-                            PyRep::String("completionStatus".into()),
-                            PyRep::Integer(completion_status),
-                        ));
-                    }
-                    vec![PyRep::Dict(dun_entries)]
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
-            let bonus_rewards_rep = {
-                let rem_secs = bonus_expiry_unix
-                    .map(|bexp| bexp.saturating_sub(now))
-                    .unwrap_or(bonus_window_secs);
-                let window_mins = ((bonus_window_secs + 59) / 60).max(1) as i64;
-                if bonus_reward > 0 {
-                    PyRep::List(vec![PyRep::Tuple(vec![
-                        PyRep::Integer(rem_secs.saturating_mul(10_000_000) as i64),
-                        PyRep::Integer(29), // const.typeCredits
-                        PyRep::Integer(bonus_reward),
-                        PyRep::None,
-                        PyRep::Integer(window_mins),
-                    ])])
-                } else {
-                    PyRep::List(Vec::new())
-                }
-            };
-            if method == "GetMissionObjectiveInfo" {
-                let mut v24_objectives = vec![PyRep::Tuple(vec![
-                    PyRep::String("agent".into()),
-                    PyRep::Tuple(vec![PyRep::Integer(m.agent_id), origin_loc.clone()]),
-                ])];
-                let make_cargo_dict = |tid: i64, qty: i64, has_cargo: bool| {
-                    let unit_vol = u32::try_from(tid)
-                        .ok()
-                        .and_then(|u_tid| ctx.sde.types.get(&u_tid))
-                        .map_or(1.0, |t| t.volume);
-                    PyRep::Dict(vec![
-                        (PyRep::String("typeID".into()), PyRep::Integer(tid)),
-                        (PyRep::String("quantity".into()), PyRep::Integer(qty)),
-                        (
-                            PyRep::String("volume".into()),
-                            PyRep::Real((qty as f64) * unit_vol),
-                        ),
-                        (PyRep::String("hasCargo".into()), PyRep::Bool(has_cargo)),
-                    ])
-                };
-                if let Some(dest_loc) = dest_loc_opt {
-                    let cargo_tid = req_tid_opt.map(i64::from).unwrap_or(34);
-                    let cargo_qty = if req_qty > 0 { req_qty } else { 1 };
-                    let has_transport_cargo = completion_status > 0 || mission_state >= 2;
-                    v24_objectives.push(PyRep::Tuple(vec![
-                        PyRep::String("transport".into()),
-                        PyRep::Tuple(vec![
-                            PyRep::Integer(pickup_owner_id),
-                            origin_loc,
-                            PyRep::Integer(dropoff_owner_id),
-                            dest_loc,
-                            make_cargo_dict(cargo_tid, cargo_qty, has_transport_cargo),
-                        ]),
-                    ]));
-                } else if is_rnd_turnin || is_data_center || is_mining || is_trade || is_heraldry {
-                    let (fetch_tid, fetch_qty) = if is_rnd_turnin {
-                        (
-                            i64::from(req_tid_opt.unwrap_or(34)),
-                            if req_qty > 0 {
-                                req_qty
-                            } else {
-                                i64::from(rnd_tritanium_required_qty(agent_lvl))
-                            },
-                        )
-                    } else if is_data_center {
-                        (
-                            i64::from(req_tid_opt.unwrap_or(17202)),
-                            if req_qty > 0 { req_qty } else { 1 },
-                        )
-                    } else if is_heraldry {
-                        let hd = (req_tid_opt.is_none() || req_qty <= 0)
-                            .then(|| tmpl.map(|t| resolve_heraldry_mission_details(ctx, t)))
-                            .flatten();
-                        (
-                            i64::from(
-                                req_tid_opt
-                                    .or_else(|| hd.map(|d| d.ship_type_id))
-                                    .unwrap_or(587),
-                            ),
-                            if req_qty > 0 {
-                                req_qty
-                            } else {
-                                hd.map_or(1, |d| i64::from(d.quantity))
-                            },
-                        )
-                    } else if is_mining {
-                        let md = (req_tid_opt.is_none() || req_qty <= 0)
-                            .then(|| tmpl.map(|t| resolve_mining_mission_details(ctx, t)))
-                            .flatten();
-                        (
-                            i64::from(
-                                req_tid_opt
-                                    .or_else(|| md.as_ref().map(|d| d.ore_type_id))
-                                    .unwrap_or(1230),
-                            ),
-                            if req_qty > 0 {
-                                req_qty
-                            } else {
-                                md.map_or(500, |d| i64::from(d.required_units))
-                            },
-                        )
-                    } else {
-                        let td = (req_tid_opt.is_none() || req_qty <= 0)
-                            .then(|| tmpl.map(|t| resolve_trade_mission_details(ctx, t)))
-                            .flatten();
-                        (
-                            i64::from(
-                                req_tid_opt
-                                    .or_else(|| td.as_ref().map(|d| d.trade_type_id))
-                                    .unwrap_or(43),
-                            ),
-                            if req_qty > 0 {
-                                req_qty
-                            } else {
-                                td.map_or(20, |d| i64::from(d.trade_quantity))
-                            },
-                        )
-                    };
-                    let fetch_req_tid = u32::try_from(fetch_tid).unwrap_or(0);
-                    let agent_station_id = ctx
-                        .sde
-                        .agents
-                        .get(&m.agent_id)
-                        .and_then(|a| a.station_id)
-                        .or(m.origin_station_id);
-                    let eligible_qty = if completion_status > 0 || fetch_req_tid == 0 {
-                        0
-                    } else {
-                        ctx.db.with_snapshot(|snap| {
-                            let active_ship_id = snap
-                                .characters
-                                .get(&char_id)
-                                .map(|c| c.active_ship_id)
-                                .filter(|&id| id > 0)
-                                .or(session.ship_id);
-                            super::agents_mission_delivery::count_eligible_mission_delivery_items(
-                                snap,
-                                char_id,
-                                fetch_req_tid,
-                                is_mining,
-                                agent_station_id,
-                                active_ship_id,
-                                is_heraldry,
-                            )
-                        })
-                    };
-                    let has_fetch_cargo = completion_status > 0 || eligible_qty >= fetch_qty;
-                    v24_objectives.push(PyRep::Tuple(vec![
-                        PyRep::String("fetch".into()),
-                        PyRep::Tuple(vec![
-                            PyRep::Integer(dropoff_owner_id),
-                            origin_loc,
-                            make_cargo_dict(fetch_tid, fetch_qty, has_fetch_cargo),
-                        ]),
-                    ]));
-                }
-                let normal_rewards = if isk_reward > 0 {
-                    PyRep::List(vec![PyRep::Tuple(vec![
-                        PyRep::Integer(29), // const.typeCredits
-                        PyRep::Integer(isk_reward),
-                        PyRep::None,
-                    ])])
-                } else {
-                    PyRep::List(Vec::new())
-                };
-                return Some(Ok(PyRep::Dict(vec![
-                    (
-                        PyRep::String("completionStatus".into()),
-                        PyRep::Integer(completion_status),
-                    ),
-                    (
-                        PyRep::String("missionTitleID".into()),
-                        PyRep::String(title.clone()),
-                    ),
-                    (
-                        PyRep::String("missionState".into()),
-                        PyRep::Integer(mission_state),
-                    ),
-                    (PyRep::String("missionName".into()), PyRep::String(title)),
-                    (
-                        PyRep::String("objectives".into()),
-                        PyRep::List(v24_objectives),
-                    ),
-                    (PyRep::String("dungeons".into()), PyRep::List(dungeons)),
-                    (PyRep::String("locations".into()), PyRep::List(locations)),
-                    (PyRep::String("agentGift".into()), PyRep::List(Vec::new())),
-                    (PyRep::String("normalRewards".into()), normal_rewards),
-                    (
-                        PyRep::String("loyaltyPoints".into()),
-                        PyRep::Integer(lp_reward),
-                    ),
-                    (PyRep::String("researchPoints".into()), PyRep::Integer(0)),
-                    (PyRep::String("bonusRewards".into()), bonus_rewards_rep),
-                    (PyRep::String("collateral".into()), PyRep::List(Vec::new())),
-                    (
-                        PyRep::String("contentID".into()),
-                        PyRep::Integer(mission_id as i64),
-                    ),
-                ])));
-            }
-            if method == "GetMissionBriefingInfo" {
-                return Some(Ok(PyRep::Dict(vec![
-                    (
-                        PyRep::String("Mission Title ID".into()),
-                        PyRep::String(title),
-                    ),
-                    (
-                        PyRep::String("ContentID".into()),
-                        PyRep::Integer(mission_id as i64),
-                    ),
-                    (
-                        PyRep::String("Mission Briefing ID".into()),
-                        PyRep::String(briefing),
-                    ),
-                    (PyRep::String("Decline Time".into()), PyRep::Integer(-1)),
-                    (PyRep::String("Expiration Time".into()), PyRep::None),
-                    (
-                        PyRep::String("Mission Image".into()),
-                        PyRep::String(String::new()),
-                    ),
-                    (
-                        PyRep::String("Mission Keywords".into()),
-                        PyRep::Dict(Vec::new()),
-                    ),
-                ])));
-            }
-            let mut info_fields = vec![
-                ("missionID", PyRep::Integer(mission_id as i64)),
-                ("contentID", PyRep::Integer(mission_id as i64)),
-                ("agentID", PyRep::Integer(m.agent_id)),
-                ("corporationID", PyRep::Integer(fallback_corp_or_faction_id)),
-                ("pickupOwnerID", PyRep::Integer(pickup_owner_id)),
-                ("dropoffOwnerID", PyRep::Integer(dropoff_owner_id)),
-                ("level", PyRep::Integer(offer_lvl as i64)),
-                ("title", PyRep::String(title)),
-                ("state", PyRep::String(m.state.as_str().into())),
-                ("missionState", PyRep::Integer(mission_state)),
-                ("completionStatus", PyRep::Integer(completion_status)),
-                ("briefing", PyRep::String(briefing)),
-                ("objectives", PyRep::String(objectives.into())),
-                ("locations", PyRep::List(locations)),
-                ("dungeons", PyRep::List(dungeons)),
-                ("originStationID", origin_sid_opt.map(PyRep::Integer).unwrap_or(PyRep::None)),
-                ("destinationStationID", dest_sid_opt.map(PyRep::Integer).unwrap_or(PyRep::None)),
-                ("solarsystemID", PyRep::Integer(m.solar_system_id as i64)),
-                ("currentRoomID", PyRep::Integer(m.current_room_id as i64)),
-                ("npcsRemaining", PyRep::Integer(m.npcs_remaining() as i64)),
-                ("requiredTypeID", req_type),
-                ("requiredQuantity", PyRep::Integer(req_qty)),
-                ("iskReward", PyRep::Integer(isk_reward)),
-                ("lpReward", PyRep::Integer(lp_reward)),
-                ("bonusReward", PyRep::Integer(bonus_reward)),
-                ("bonusWindowSecs", PyRep::Integer(bonus_window_secs as i64)),
-                ("bonusRewards", bonus_rewards_rep),
-            ];
-            if let Some(bexp) = bonus_expiry_unix {
-                info_fields.push(("bonusExpiryUnix", PyRep::Integer(bexp as i64)));
-            }
-            if let Some(fid) = agent_faction_id {
-                info_fields.push(("factionID", PyRep::Integer(fid)));
-            }
-            Some(Ok(PyRep::keyval(info_fields)))
-        }
-
-        ("agentMgr", "DoAction") | ("agentMgr", "GetOffer") => {
-            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let Some(sys_id) = session.solar_system_id else {
-                return Some(Err(BridgeRpcError { code: "NoSolarSystem".into(), message: "Session has no active solar system".into(), client_error: None }));
-            };
-            let explicit_action_opt = if method == "GetOffer" {
-                Some(2_i64)
-            } else {
-                args.first()
-                    .and_then(|a| a.as_i64())
-                    .filter(|v| (1..=19).contains(v))
-            };
-            let is_implicit_greeting = explicit_action_opt.is_none();
-            let action_id = explicit_action_opt.unwrap_or(2_i64);
-
-            let bound_agent_id = bound_entry
-                .filter(|b| b.service == "agentMgr" && b.object_id > 0)
-                .map(|b| b.object_id);
-            let (mut agent_id, explicit_agent) =
-                resolve_target_agent_id_with_bound(ctx, session, bound_entry, char_id, sys_id, args, _kwargs);
-
-            if (12..=19).contains(&action_id) {
-                if bound_agent_id.is_none() {
-                    if let Some(sid) = args.get(1).and_then(|a| a.as_i64()) {
-                        if ctx.sde.agents.contains_key(&sid) {
-                            agent_id = sid;
-                        }
-                    }
-                }
-                return agents_standings_arcs::handle_special_dialogue_action(
-                    ctx, session, char_id, sys_id, action_id, agent_id, args, _kwargs,
-                )
-                .map(|res| res.map(build_agent_do_action_reply));
-            }
-
-            let raw_reply = match action_id {
-                // 1 = ViewMission, 2 = RequestMission, 8 = Continue
-                1 | 2 | 8 => {
-                    agents_missions_offer::handle_mission_offer_action(
-                        ctx,
-                        session,
-                        char_id,
-                        sys_id,
-                        agent_id,
-                        explicit_agent,
-                        bound_agent_id,
-                        is_implicit_greeting,
-                        args,
-                        _kwargs,
-                    )
-                    .await
-                }
-
-                // 3 = Accept, 4 = AcceptChoice, 5 = AcceptRemotely
-                3..=5 => {
-                    agents_missions_accept::handle_mission_accept_action(
-                        ctx,
-                        session,
-                        char_id,
-                        sys_id,
-                        action_id,
-                        agent_id,
-                        explicit_agent,
-                        args,
-                        _kwargs,
-                    )
-                    .await
-                }
-
-                // 6 = Complete, 7 = CompleteRemotely
-                6 | 7 => {
-                    agents_missions_complete::handle_mission_complete_action(
-                        ctx,
-                        session,
-                        char_id,
-                        sys_id,
-                        action_id,
-                        agent_id,
-                        explicit_agent,
-                        args,
-                        _kwargs,
-                    )
-                    .await
-                }
-
-                // 9 = Decline, 10 = Defer, 11 = Quit
-                9..=11 => {
-                    let expected_state = if action_id == 11 {
-                        Some(MissionState::Accepted)
-                    } else {
-                        Some(MissionState::Offered)
-                    };
-                    let lookup_agent_id = if explicit_agent { agent_id } else { 0 };
-                    let mission_id = match resolve_target_mission_id(ctx, char_id, lookup_agent_id, expected_state, args, _kwargs) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-                    let active_agent_id = ctx.db.with_snapshot(|snap| {
-                        snap.missions
-                            .get_by_character_template(char_id, mission_id)
-                            .map_or(agent_id, |m| m.agent_id)
-                    });
-                    match abandon_or_decline_mission(ctx, session, char_id, mission_id).await {
-                        Ok((new_state, penalty_applied, was_accepted)) => {
-                            let mission_state = if was_accepted { 6_i64 } else { 5_i64 };
-                            if was_accepted {
-                                ctx.emit_typed(
-                                    NotificationTarget::Character(char_id),
-                                    OnAgentMissionObjectivesFailed {
-                                        agent_id: active_agent_id,
-                                    },
-                                );
-                            }
-                            let action_str = if was_accepted { "quit" } else { "offer_declined" };
-                            ctx.emit_typed(
-                                NotificationTarget::Character(char_id),
-                                OnAgentMissionChange {
-                                    action: action_str.into(),
-                                    agent_id: active_agent_id,
-                                },
-                            );
-                            let quit_msg = if was_accepted {
-                                "Very well. I have cancelled your active assignment.".to_string()
-                            } else {
-                                "Very well. Let me know when you are ready for another assignment.".to_string()
-                            };
-                            Some(Ok(PyRep::keyval([
-                                ("missionID", PyRep::Integer(mission_id as i64)),
-                                ("contentID", PyRep::Integer(mission_id as i64)),
-                                ("agentID", PyRep::Integer(active_agent_id)),
-                                ("state", PyRep::String(new_state)),
-                                ("missionState", PyRep::Integer(mission_state)),
-                                ("agentSays", PyRep::String(quit_msg.clone())),
-                                ("briefing", PyRep::String(quit_msg)),
-                                ("dialogue", PyRep::List(vec![dialogue_button(2)])),
-                                ("standingPenaltyApplied", PyRep::Bool(penalty_applied)),
-                                ("dungeonCleaned", PyRep::Bool(was_accepted)),
-                            ])))
-                        }
-                        Err(e) => Some(Err(e)),
-                    }
-                }
-
-                _ => Some(Err(BridgeRpcError { code: "InvalidDialogueAction".into(), message: format!("Unknown agent dialogue action {action_id}"), client_error: None })),
-            };
-            raw_reply.map(|res| res.map(build_agent_do_action_reply))
-        }
-
-        ("agentMgr", "RemoveOfferFromJournal") => {
-            let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            let Some(sys_id) = session.solar_system_id else {
-                return Some(Err(BridgeRpcError { code: "NoSolarSystem".into(), message: "Session has no active solar system".into(), client_error: None }));
-            };
-            let (agent_id, explicit_agent) =
-                resolve_target_agent_id_with_bound(ctx, session, bound_entry, char_id, sys_id, args, _kwargs);
-            let lookup_agent_id = if explicit_agent { agent_id } else { 0 };
-            let mission_id = match parse_mission_id(args).or_else(|_| {
-                resolve_target_mission_id(ctx, char_id, lookup_agent_id, None, args, _kwargs)
-            }) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            match abandon_or_decline_mission(ctx, session, char_id, mission_id).await {
-                Ok((new_state, penalty_applied, was_accepted)) => Some(Ok(PyRep::keyval([
-                    ("missionID", PyRep::Integer(mission_id as i64)),
-                    ("state", PyRep::String(new_state)),
-                    ("standingPenaltyApplied", PyRep::Bool(penalty_applied)),
-                    ("dungeonCleaned", PyRep::Bool(was_accepted)),
-                ]))),
+            match ServerContext::require_character(session) {
+                Ok(_) => Some(Ok(PyRep::Bool(false))),
                 Err(e) => Some(Err(e)),
             }
         }
-
+        ("agentMgr", "GotoLocation")
+        | ("agentMgr", "WarpToAgentInSpace")
+        | ("agentMgr", "WarpToLocation") => Some(
+            handle_agent_warp_to_location(ctx, session, bound_entry, method, args, kwargs).await,
+        ),
+        ("agentMgr", "GetSolarSystemOfAgent") => Some(handle_get_solar_system_of_agent(
+            ctx,
+            session,
+            bound_entry,
+            args,
+            kwargs,
+        )),
+        ("agentMgr", "GetMyJournalDetails") => {
+            Some(handle_get_my_journal_details(ctx, session, bound_entry).await)
+        }
+        ("agentMgr", "GetMissionBriefingInfo")
+        | ("agentMgr", "GetMissionObjectiveInfo")
+        | ("agentMgr", "GetMissionJournalInfo") => Some(
+            handle_get_mission_info(ctx, session, bound_entry, method, args, kwargs).await,
+        ),
+        ("agentMgr", "DoAction") | ("agentMgr", "GetOffer") => {
+            handle_do_action(ctx, session, bound_entry, method, args, kwargs).await
+        }
+        ("agentMgr", "RemoveOfferFromJournal") => {
+            Some(handle_remove_offer_from_journal(ctx, session, bound_entry, args, kwargs).await)
+        }
         _ => None,
     }
 }

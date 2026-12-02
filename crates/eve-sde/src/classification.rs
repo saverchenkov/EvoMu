@@ -116,6 +116,51 @@ pub mod cat_ids {
     ];
 }
 
+/// Well-known EVE V24.01 `invGroups` primary keys (`#1544`).
+pub mod group_ids {
+    use crate::GroupId;
+
+    pub const SUN: GroupId = 6;
+    pub const PLANET: GroupId = 7;
+    pub const MOON: GroupId = 8;
+    pub const ASTEROID_BELT: GroupId = 9;
+    pub const BATTLESHIP: GroupId = 27;
+    pub const TITAN: GroupId = 30;
+    pub const SCIENCE: GroupId = 270;
+    pub const CLOAKING_DEVICE: GroupId = 330;
+    pub const DATACORES: GroupId = 333;
+    pub const COMBAT_BATTLECRUISER: GroupId = 419;
+    pub const DREADNOUGHT: GroupId = 485;
+    pub const CARRIER: GroupId = 547;
+    pub const SUPERCARRIER: GroupId = 659;
+    pub const BLACK_OPS: GroupId = 898;
+    pub const MARAUDER: GroupId = 900;
+    pub const WARP_VECTOR_DATA: GroupId = 4599;
+}
+
+/// Maximum hull mass (kg) permitted through Anomic / Burner acceleration gates.
+pub const ANOMIC_BURNER_MAX_MASS_KG: f64 = 50_000_000.0;
+
+/// Returns `true` when `group_id` is excluded from Anomic / Burner acceleration gates.
+pub const fn is_anomic_burner_restricted_ship_group(group_id: GroupId) -> bool {
+    matches!(
+        group_id,
+        group_ids::BATTLESHIP
+            | group_ids::TITAN
+            | group_ids::COMBAT_BATTLECRUISER
+            | group_ids::DREADNOUGHT
+            | group_ids::CARRIER
+            | group_ids::SUPERCARRIER
+            | group_ids::BLACK_OPS
+            | group_ids::MARAUDER
+    )
+}
+
+/// Returns `true` when a ship of `group_id` and `mass_kg` cannot enter an Anomic / Burner gate.
+pub fn is_anomic_burner_restricted_ship(group_id: GroupId, mass_kg: f64) -> bool {
+    is_anomic_burner_restricted_ship_group(group_id) || mass_kg >= ANOMIC_BURNER_MAX_MASS_KG
+}
+
 pub const POCHVEN_REGION_ID: u32 = 10_000_070;
 pub const SOLAR_SYSTEM_ID_MIN: SolarSystemId = 30_000_000;
 pub const ZARZAKH_SYSTEM_ID: SolarSystemId = 30_100_000;
@@ -550,6 +595,11 @@ impl SlotKind {
             self,
             Self::Low | Self::Med | Self::High | Self::Rig | Self::Subsystem | Self::Service
         )
+    }
+
+    /// Returns `true` for low, medium, or high module slots (`invFlags` 11..=34).
+    pub const fn is_module_slot(self) -> bool {
+        matches!(self, Self::Low | Self::Med | Self::High)
     }
 }
 

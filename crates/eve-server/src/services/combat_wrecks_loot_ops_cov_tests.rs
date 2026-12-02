@@ -581,8 +581,9 @@ async fn loot_all_abandoned_fleet_safety_stale_dock_and_war_ally_killmail_mutant
             from_corp: ally_corp,
             isk: eve_db::IskCents(0),
             message: String::new(),
-            status: "Pending".into(),
+            status: eve_db::PersistedNegStatus::Offered,
             effective_unix: Some(2_000_000),
+            expires_unix: None,
         });
     });
 
@@ -601,6 +602,7 @@ async fn loot_all_abandoned_fleet_safety_stale_dock_and_war_ally_killmail_mutant
                 None,
                 &[(90_000_993, def_corp, None)],
                 2_000_500,
+                true,
             )
             .unwrap_err()
             .code,
@@ -609,7 +611,7 @@ async fn loot_all_abandoned_fleet_safety_stale_dock_and_war_ally_killmail_mutant
     });
 
     ctx.db.with_mut_snapshot(|snap| {
-        snap.war_state.negotiations[0].status = "Accepted".into();
+        snap.war_state.negotiations[0].status = eve_db::PersistedNegStatus::Accepted;
     });
     ctx.db.with_snapshot(|snap| {
         // Before ally effective_unix -> denied (kills L460 `&& -> ||` & `>= -> <`)
@@ -626,6 +628,7 @@ async fn loot_all_abandoned_fleet_safety_stale_dock_and_war_ally_killmail_mutant
                 None,
                 &[(90_000_993, def_corp, None)],
                 1_999_999,
+                true,
             )
             .unwrap_err()
             .code,
@@ -644,30 +647,34 @@ async fn loot_all_abandoned_fleet_safety_stale_dock_and_war_ally_killmail_mutant
             None,
             &[(90_000_993, def_corp, None)],
             2_000_000,
+            true,
         )
         .unwrap();
-        // kill_time == 0 bypasses effective_unix check when Accepted (kills L460 `|| -> &&`)
-        authorize_killmail_read(
-            &ally_sess,
-            caller_id,
-            snap,
-            "secret",
-            None,
-            700_001,
-            90_000_992,
-            agg_corp,
-            None,
-            &[(90_000_993, def_corp, None)],
-            0,
-        )
-        .unwrap();
+        // Unknown kill timestamp (`kill_time == 0`) must never grant war-ally ACL access.
+        assert_eq!(
+            authorize_killmail_read(
+                &ally_sess,
+                caller_id,
+                snap,
+                "secret",
+                None,
+                700_001,
+                90_000_992,
+                agg_corp,
+                None,
+                &[(90_000_993, def_corp, None)],
+                0,
+                true,
+            )
+            .unwrap_err()
+            .code,
+            "KillmailAccessDenied"
+        );
     });
 
-    // Expired ally contract (kill_time >= ally_expires_unix) denies read, while exp - 1 allows.
+    // Expired ally contract (kill_time >= expires_unix) denies read, while exp - 1 allows.
     ctx.db.with_mut_snapshot(|snap| {
-        snap.war_state
-            .ally_expires_unix
-            .insert((810_001, ally_corp), 2_005_000);
+        snap.war_state.negotiations[0].expires_unix = Some(2_005_000);
     });
     ctx.db.with_snapshot(|snap| {
         authorize_killmail_read(
@@ -682,6 +689,7 @@ async fn loot_all_abandoned_fleet_safety_stale_dock_and_war_ally_killmail_mutant
             None,
             &[(90_000_993, def_corp, None)],
             2_004_999,
+            true,
         )
         .unwrap();
         for expired_ts in [2_005_000, 2_006_000] {
@@ -698,6 +706,7 @@ async fn loot_all_abandoned_fleet_safety_stale_dock_and_war_ally_killmail_mutant
                     None,
                     &[(90_000_993, def_corp, None)],
                     expired_ts,
+                    true,
                 )
                 .unwrap_err()
                 .code,
@@ -1212,5 +1221,385 @@ async fn loot_all_partial_split_does_not_duplicate_on_item_change_for_non_charac
         ctx.db.with_mut_snapshot(|snap| {
             snap.items.remove(&split_cargo_id);
         });
+    }
+}
+
+#[test]
+fn get_killmail_acl_enforces_stamped_solo_corp_isolation_and_historical_alliance_access() {
+    use crate::domain::wars::WAR_TIMER_SECS;
+    use eve_db::{
+        AllianceRecord, CorporationRecord, IskCents, PersistedNegKind,
+        PersistedNegStatus, PersistedWarNegotiation, WarRecord,
+    };
+
+    let (ctx, base_sess, base_char_id, _ship_id, sys_id) = make_fighter_ctx_and_session();
+    let agg_alliance = 99_410_001_i64;
+    let agg_sister_corp = 98_410_001_i64;
+    let former_corp = 98_410_005_i64;
+    let solo_corp = 98_410_003_i64;
+    let def_corp = 98_410_002_i64;
+    let ally_corp = 98_410_004_i64;
+
+    let agg_sister_char = 90_410_001_i64;
+    let former_char = 90_410_005_i64;
+    let solo_char = 90_410_003_i64;
+    let def_char = 90_410_002_i64;
+    let ally_char = 90_410_004_i64;
+
+    let war_id = 820_001_i64;
+    let t_start = 1_760_000_000_u64;
+    let t_kill = t_start + WAR_TIMER_SECS + 100;
+
+    let mk_sess = |cid: i64, corp: i64, ally: Option<i64>| {
+        let mut s = base_sess.clone();
+        s.character_id = Some(cid);
+        s.corporation_id = Some(corp);
+        s.alliance_id = ally;
+        s
+    };
+    let agg_sister_sess = mk_sess(agg_sister_char, agg_sister_corp, Some(agg_alliance));
+    let mut solo_sess = mk_sess(solo_char, solo_corp, None);
+    let def_sess = mk_sess(def_char, def_corp, None);
+    let ally_sess = mk_sess(ally_char, ally_corp, None);
+
+    let stamped_basic_km = 910_101_i64;
+    let stamped_detailed_km = 910_102_i64;
+    let unstamped_basic_km = 910_103_i64;
+    let stamped_former_ally_km = 910_104_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.alliances.insert(
+            agg_alliance,
+            AllianceRecord {
+                alliance_id: agg_alliance,
+                name: "ACL Agg Alliance".into(),
+                short_name: "ACLA".into(),
+                executor_corp_id: agg_sister_corp,
+                member_corp_ids: [agg_sister_corp, former_corp].into_iter().collect(),
+            },
+        );
+        let base_ch = snap.characters[&base_char_id].clone();
+        for (cid, corp_id, ally) in [
+            (agg_sister_char, agg_sister_corp, Some(agg_alliance)),
+            (former_char, former_corp, Some(agg_alliance)),
+            (solo_char, solo_corp, None),
+            (def_char, def_corp, None),
+            (ally_char, ally_corp, None),
+        ] {
+            let mut ch = base_ch.clone();
+            ch.character_id = cid;
+            ch.corporation_id = corp_id;
+            ch.alliance_id = ally;
+            snap.characters.insert(cid, ch);
+
+            let mut c = CorporationRecord::default();
+            c.corporation_id = corp_id;
+            c.ceo_id = cid;
+            c.alliance_id = ally;
+            snap.corporations.insert(corp_id, c);
+        }
+        snap.set_corporation_alliance(agg_sister_corp, Some(agg_alliance));
+        snap.set_corporation_alliance(former_corp, Some(agg_alliance));
+
+        snap.wars.insert(
+            war_id,
+            WarRecord {
+                war_id,
+                aggressor_corp_id: agg_alliance,
+                defender_corp_id: def_corp,
+                started_unix: t_start,
+                mutual: false,
+                active: true,
+            },
+        );
+        snap.war_state.negotiations.push(PersistedWarNegotiation {
+            id: 401,
+            war_id,
+            kind: PersistedNegKind::Ally,
+            from_corp: ally_corp,
+            isk: IskCents(0),
+            message: String::new(),
+            status: PersistedNegStatus::Accepted,
+            effective_unix: Some(t_start + WAR_TIMER_SECS),
+            expires_unix: None,
+        });
+
+        // 1. Stamped solo-corp kill (`affiliations_stamped = true`, `attacker_alliance_id = None`)
+        //    on both basic path and detailed path.
+        snap.record_killmail(
+            KillmailRecord {
+                kill_id: stamped_basic_km,
+                victim_character_id: def_char,
+                attacker_character_id: solo_char,
+                solar_system_id: sys_id,
+                ship_type_id: 587,
+                total_value_isk: 2_000_000.0,
+                ..Default::default()
+            },
+            t_kill,
+        );
+        snap.record_killmail(
+            KillmailRecord {
+                kill_id: stamped_detailed_km,
+                victim_character_id: def_char,
+                attacker_character_id: solo_char,
+                solar_system_id: sys_id,
+                ship_type_id: 587,
+                total_value_isk: 2_500_000.0,
+                ..Default::default()
+            },
+            t_kill + 1,
+        );
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .detailed_killmails
+            .insert(
+                stamped_detailed_km,
+                DetailedKillmail {
+                    kill_id: stamped_detailed_km,
+                    kill_time_unix: t_kill + 1,
+                    solar_system_id: sys_id,
+                    victim_character_id: def_char,
+                    victim_corporation_id: def_corp,
+                    victim_alliance_id: None,
+                    victim_ship_type_id: 587,
+                    victim_damage_taken: 1_000.0,
+                    victim_position: [0.0; 3],
+                    attackers: vec![KillmailAttackerEntry {
+                        character_id: solo_char,
+                        corporation_id: solo_corp,
+                        alliance_id: None,
+                        ship_type_id: 587,
+                        weapon_type_id: 2905,
+                        damage_done: 1_000.0,
+                        final_blow: true,
+                        security_status: 0.0,
+                    }],
+                    dropped_items: vec![],
+                    destroyed_items: vec![],
+                    total_value_isk: 2_500_000.0,
+                    killmail_hash: "stamped_det_hash".into(),
+                },
+            );
+
+        // 2. Unstamped legacy solo-corp kill (`affiliations_stamped = false`).
+        snap.killmails.insert(
+            unstamped_basic_km,
+            KillmailRecord {
+                kill_id: unstamped_basic_km,
+                victim_character_id: def_char,
+                attacker_character_id: solo_char,
+                solar_system_id: sys_id,
+                ship_type_id: 587,
+                total_value_isk: 3_000_000.0,
+                killed_unix: t_kill + 2,
+                victim_corp_id: def_corp,
+                victim_alliance_id: None,
+                attacker_corp_id: solo_corp,
+                attacker_alliance_id: None,
+                affiliations_stamped: false,
+            },
+        );
+
+        // 3. Stamped kill while `former_corp` was in `agg_alliance` (`attacker_alliance_id = Some(agg_alliance)`).
+        snap.record_killmail(
+            KillmailRecord {
+                kill_id: stamped_former_ally_km,
+                victim_character_id: def_char,
+                attacker_character_id: former_char,
+                solar_system_id: sys_id,
+                ship_type_id: 587,
+                total_value_isk: 4_000_000.0,
+                ..Default::default()
+            },
+            t_kill + 3,
+        );
+
+        // Now `solo_corp` joins `agg_alliance`, and `former_corp` leaves (and `agg_alliance` remains
+        // or disbands later); session alliance hints remain stale/unset to exercise DB authority.
+        snap.set_corporation_alliance(solo_corp, Some(agg_alliance));
+        snap.set_corporation_alliance(former_corp, None);
+    });
+    solo_sess.alliance_id = Some(agg_alliance);
+
+    // Hashless `handle_get_killmail` must DENY stamped solo kills to defender ally & new alliance mate.
+    for kid in [stamped_basic_km, stamped_detailed_km] {
+        for caller in [&ally_sess, &agg_sister_sess] {
+            let err = handle_get_killmail(&ctx, caller, &[PyRep::Integer(kid)])
+                .expect_err("hashless read on stamped pre-join solo kill must be denied");
+            assert_eq!(err.code, "KillmailAccessDenied");
+        }
+        // Direct participants (`solo_corp`, `def_corp`) are always allowed.
+        assert_eq!(
+            handle_get_killmail(&ctx, &solo_sess, &[PyRep::Integer(kid)])
+                .unwrap()
+                .dict_get("killID"),
+            Some(&PyRep::Integer(kid))
+        );
+        assert_eq!(
+            handle_get_killmail(&ctx, &def_sess, &[PyRep::Integer(kid)])
+                .unwrap()
+                .dict_get("killID"),
+            Some(&PyRep::Integer(kid))
+        );
+    }
+
+    // Valid hash still allows outsider / ally read on detailed stamped killmail.
+    assert_eq!(
+        handle_get_killmail(
+            &ctx,
+            &ally_sess,
+            &[
+                PyRep::Integer(stamped_detailed_km),
+                PyRep::String("stamped_det_hash".into()),
+            ],
+        )
+        .unwrap()
+        .dict_get("killID"),
+        Some(&PyRep::Integer(stamped_detailed_km))
+    );
+
+    // Unstamped legacy kill allows fallback to current alliance for both defender ally & alliance mate.
+    for caller in [&ally_sess, &agg_sister_sess] {
+        assert_eq!(
+            handle_get_killmail(&ctx, caller, &[PyRep::Integer(unstamped_basic_km)])
+                .unwrap()
+                .dict_get("killID"),
+            Some(&PyRep::Integer(unstamped_basic_km))
+        );
+    }
+
+    // Stamped historical alliance kill remains readable by defender ally even after `former_corp`
+    // leaves `agg_alliance` and after `agg_alliance` disbands.
+    assert_eq!(
+        handle_get_killmail(&ctx, &ally_sess, &[PyRep::Integer(stamped_former_ally_km)])
+            .unwrap()
+            .dict_get("killID"),
+        Some(&PyRep::Integer(stamped_former_ally_km))
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.set_corporation_alliance(agg_sister_corp, None);
+        snap.set_corporation_alliance(solo_corp, None);
+        snap.alliances.remove(&agg_alliance);
+    });
+    assert_eq!(
+        handle_get_killmail(&ctx, &ally_sess, &[PyRep::Integer(stamped_former_ally_km)])
+            .unwrap()
+            .dict_get("killID"),
+        Some(&PyRep::Integer(stamped_former_ally_km))
+    );
+}
+
+#[test]
+fn get_killmail_acl_blocks_npc_and_unregistered_corp_stale_alliance_fallback() {
+    use eve_db::{AllianceRecord, CorporationRecord};
+
+    let (ctx, base_sess, base_char_id, _ship_id, sys_id) = make_fighter_ctx_and_session();
+    let agg_alliance = 99_420_001_i64;
+    let agg_corp = 98_420_001_i64;
+    let def_corp = 98_420_002_i64;
+    let npc_corp = 1_000_009_i64; // NPC corp ID range
+    let unreg_corp = 98_420_099_i64;
+
+    let agg_char = 90_420_001_i64;
+    let def_char = 90_420_002_i64;
+    let npc_char = 90_420_003_i64;
+    let unreg_char = 90_420_004_i64;
+
+    let stamped_km = 910_201_i64;
+    let unstamped_km = 910_202_i64;
+    let t_kill = 1_760_100_000_u64;
+
+    let mk_sess = |cid: i64, corp: Option<i64>, ally: Option<i64>| {
+        let mut s = base_sess.clone();
+        s.character_id = Some(cid);
+        s.corporation_id = corp;
+        s.alliance_id = ally;
+        s
+    };
+    let agg_sess = mk_sess(agg_char, Some(agg_corp), None);
+    let npc_sess = mk_sess(npc_char, Some(npc_corp), Some(agg_alliance));
+    let unreg_sess = mk_sess(unreg_char, Some(unreg_corp), Some(agg_alliance));
+    let no_corp_sess = mk_sess(unreg_char, None, Some(agg_alliance));
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.alliances.insert(
+            agg_alliance,
+            AllianceRecord {
+                alliance_id: agg_alliance,
+                name: "ACL Authority Alliance".into(),
+                short_name: "AAUT".into(),
+                executor_corp_id: agg_corp,
+                member_corp_ids: [agg_corp].into_iter().collect(),
+            },
+        );
+        let base_ch = snap.characters[&base_char_id].clone();
+        for (cid, corp_id, ch_ally) in [
+            (agg_char, agg_corp, Some(agg_alliance)),
+            (def_char, def_corp, None),
+            (npc_char, npc_corp, Some(agg_alliance)),
+            (unreg_char, unreg_corp, Some(agg_alliance)),
+        ] {
+            let mut ch = base_ch.clone();
+            ch.character_id = cid;
+            ch.corporation_id = corp_id;
+            ch.alliance_id = ch_ally;
+            snap.characters.insert(cid, ch);
+        }
+        for (corp_id, ally) in [
+            (agg_corp, Some(agg_alliance)),
+            (def_corp, None),
+            (npc_corp, None),
+        ] {
+            let mut c = CorporationRecord::default();
+            c.corporation_id = corp_id;
+            c.alliance_id = ally;
+            snap.corporations.insert(corp_id, c);
+        }
+        snap.set_corporation_alliance(agg_corp, Some(agg_alliance));
+
+        snap.record_killmail(
+            KillmailRecord {
+                kill_id: stamped_km,
+                victim_character_id: def_char,
+                attacker_character_id: agg_char,
+                solar_system_id: sys_id,
+                ship_type_id: 587,
+                total_value_isk: 3_000_000.0,
+                ..Default::default()
+            },
+            t_kill,
+        );
+        snap.killmails.insert(
+            unstamped_km,
+            KillmailRecord {
+                kill_id: unstamped_km,
+                victim_character_id: def_char,
+                attacker_character_id: agg_char,
+                solar_system_id: sys_id,
+                ship_type_id: 587,
+                total_value_isk: 3_000_000.0,
+                killed_unix: t_kill + 1,
+                victim_corp_id: def_corp,
+                victim_alliance_id: None,
+                attacker_corp_id: agg_corp,
+                attacker_alliance_id: None,
+                affiliations_stamped: false,
+            },
+        );
+    });
+
+    for kid in [stamped_km, unstamped_km] {
+        for caller in [&npc_sess, &unreg_sess, &no_corp_sess] {
+            let err = handle_get_killmail(&ctx, caller, &[PyRep::Integer(kid)])
+                .expect_err("NPC, unregistered-corp, and corp-less callers must not inherit stale alliance ACL");
+            assert_eq!(err.code, "KillmailAccessDenied");
+        }
+        assert_eq!(
+            handle_get_killmail(&ctx, &agg_sess, &[PyRep::Integer(kid)])
+                .unwrap()
+                .dict_get("killID"),
+            Some(&PyRep::Integer(kid))
+        );
     }
 }

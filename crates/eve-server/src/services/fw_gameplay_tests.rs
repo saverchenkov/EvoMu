@@ -675,3 +675,92 @@ fn cold_complex_and_battlefield_ticks_do_not_credit_offline_time_on_wake() {
         assert_eq!(snap.fw_runtime.battlefield_pilot_seconds[&bf_id][&char_bf], 1);
     });
 }
+
+#[test]
+fn fw_complex_pockets_do_not_collide_with_deathless_shipcasters_or_each_other() {
+    let ctx = test_ctx();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // Vard (`30_002_538`) hosts Deathless Interstellar Shipcaster `105_000_012` (radius 20_000 m at [250_000, 0, 0]).
+    let vard_sys = 30_002_538_u32;
+    let vard_caster_id = 105_000_012_i64;
+
+    rt.block_on(async {
+        let vard_handle = ctx.systems.get_or_spawn(vard_sys);
+        let caster = vard_handle
+            .get_ball_snapshot(vard_caster_id)
+            .await
+            .unwrap()
+            .expect("Vard Deathless Shipcaster ball must spawn")
+            .1;
+        ensure_warzone_sites_spawned(&ctx, vard_sys).await;
+
+        let gates: Vec<i64> = ctx.db.with_snapshot(|snap| {
+            let mut v: Vec<i64> = snap
+                .fw_runtime
+                .fw_complexes
+                .iter()
+                .filter(|(_, (csys, _, _, _, done))| *csys == vard_sys && !*done)
+                .map(|(&gid, _)| gid)
+                .collect();
+            v.sort_unstable();
+            v
+        });
+        assert!(!gates.is_empty(), "Vard must spawn FW complexes");
+
+        // Step physics and verify no guard NPC is collision-ejected and every complex occupies its own GridBubble.
+        for _ in 0..10 {
+            let _ = vard_handle.tick().await;
+        }
+        let mut guard_bubbles = Vec::with_capacity(gates.len());
+        for &gid in &gates {
+            let ppos = pocket_pos_for_complex(gid);
+            assert!(
+                ppos.length() >= FW_COMPLEX_POCKET_BASE_OFFSET_METERS
+                    && ppos.length() < 14.3 * eve_destiny::AU_METERS,
+                "complex gate {gid} pocket {ppos:?} must clear stars while staying inside 14.3 AU D-scan range"
+            );
+            assert!(
+                ppos.distance(caster.position) > caster.radius + 30_000.0,
+                "complex gate {gid} pocket {ppos:?} overlaps Deathless Shipcaster {:?}",
+                caster.position
+            );
+            let guard_id = gid + 500_000_000;
+            let guard = vard_handle
+                .get_ball_snapshot(guard_id)
+                .await
+                .unwrap()
+                .expect("guard NPC ball must exist")
+                .1;
+            let expected_guard_pos = ppos + DVec3::new(500.0, 0.0, 0.0);
+            assert!(
+                guard.position.distance(expected_guard_pos) < 1e-3,
+                "guard {} must stay at pocket origin + 500m ({expected_guard_pos:?}), got {:?}",
+                guard.id,
+                guard.position
+            );
+            let bubble_id = vard_handle
+                .get_bubble_id_for_ball(guard_id)
+                .await
+                .unwrap()
+                .expect("guard NPC must belong to a GridBubble");
+            guard_bubbles.push((gid, ppos, bubble_id));
+        }
+        for (i, &(gid, ppos, bubble_id)) in guard_bubbles.iter().enumerate() {
+            for &(other_gid, other_ppos, other_bubble_id) in &guard_bubbles[i + 1..] {
+                assert!(
+                    ppos.distance(other_ppos) >= FW_COMPLEX_POCKET_SPACING_METERS
+                        && ppos.distance(other_ppos) > 2.0 * eve_destiny::BUBBLE_RADIUS_METERS
+                        && ppos.distance(other_ppos) > 2.0 * eve_destiny::MAX_GRID_EXTENT_METERS,
+                    "distinct complex pockets {gid} and {other_gid} must be separated beyond max grid extent"
+                );
+                assert_ne!(
+                    bubble_id, other_bubble_id,
+                    "distinct complex pockets {gid} and {other_gid} must occupy different GridBubbles"
+                );
+            }
+        }
+    });
+}

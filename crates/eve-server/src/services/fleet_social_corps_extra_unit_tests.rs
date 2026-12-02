@@ -504,8 +504,18 @@ fn authz_88_select_character_loads_db_roles_and_corp_handlers_reject_stale_sessi
     // 1. Seed DB roles + due 24h pending Director grant + corp.alliance_id (ch.alliance_id stale None),
     // alongside a stale forced_session_corp_sync entry from an old corporation.
     let uid = ctx.db.with_mut_snapshot(|snap| {
+        snap.alliances.insert(
+            ally_id,
+            eve_db::AllianceRecord {
+                alliance_id: ally_id,
+                name: "Authz88 Alliance".into(),
+                short_name: "A88".into(),
+                executor_corp_id: corp_id,
+                member_corp_ids: HashSet::new(),
+            },
+        );
+        snap.set_corporation_alliance(corp_id, Some(ally_id));
         let corp = snap.corporations.get_mut(&corp_id).unwrap();
-        corp.alliance_id = Some(ally_id);
         corp.member_roles
             .insert(mem_id, corp_roles::ROLE_ACCOUNTANT);
         snap.corp_governance
@@ -599,8 +609,8 @@ fn bf_r2_01_r2_02_corp_caller_executor_and_lifecycle_fail_closed() {
     let (corp_a, corp_b, mem_id, npc_corp, ally_a) = (98_000_001_i64, 98_000_099_i64, 90_000_002_i64, 1_000_009_i64, 99_000_001_i64);
     ctx.db.with_mut_snapshot(|snap| {
         snap.corporations.insert(corp_b, { let mut c = eve_db::CorporationRecord::default(); (c.corporation_id, c.ceo_id, c.members, c.member_roles) = (corp_b, mem_id, [mem_id].into(), [(mem_id, corp_roles::ROLE_DIRECTOR)].into()); c });
-        snap.corporations.get_mut(&corp_a).unwrap().alliance_id = Some(ally_a);
-        snap.alliances.insert(ally_a, eve_db::AllianceRecord { alliance_id: ally_a, executor_corp_id: corp_a, ..Default::default() });
+        snap.alliances.insert(ally_a, eve_db::AllianceRecord { alliance_id: ally_a, executor_corp_id: corp_a, member_corp_ids: [corp_a].into(), ..Default::default() });
+        snap.set_corporation_alliance(corp_a, Some(ally_a));
     });
     // BF-R2-01 (require_corp_caller): jumping from Corp A to Corp B (as CEO) or NPC corp between snapshots must fail closed.
     ctx.db.with_mut_snapshot(|snap| {

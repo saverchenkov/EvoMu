@@ -612,6 +612,10 @@ pub const COMPILED_RPC_MODULES: &[CompiledRpcModule] = &[
         rpcs: crate::services::industry_pi::RPCS,
     },
     CompiledRpcModule {
+        file: "services/industry_job_queries.rs",
+        rpcs: crate::services::industry_pi::industry_job_queries::RPCS,
+    },
+    CompiledRpcModule {
         file: "services/industry_jobs.rs",
         rpcs: crate::services::industry_pi::industry_jobs::RPCS,
     },

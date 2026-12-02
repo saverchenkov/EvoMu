@@ -866,6 +866,24 @@ async fn test_pi_colony_command_center_pins_and_links() {
     assert!(pkv.get("planetTypeID").and_then(|v| v.as_i64()).unwrap() > 0);
     assert!(pkv.get("radius").and_then(|v| v.as_f64()).unwrap() > 0.0);
 
+    let pri_no_skill = rpc(
+        &ctx,
+        &mut s1,
+        "planetMgr",
+        "GetPlanetResourceInfo",
+        &[PyRep::Integer(JITA_PLANET_ID)],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(pri_no_skill.code, "PISkillRequiredToSurveyPlanetResources");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.skills.entry(90_000_001).or_default().insert(
+            13279,
+            TrainedSkillRecord { type_id: 13279, level: 3, skill_points: 45_255.0 },
+        );
+    });
+
     let res_info = rpc(
         &ctx,
         &mut s1,

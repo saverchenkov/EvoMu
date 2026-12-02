@@ -137,13 +137,34 @@ pub fn enqueue_redeem_token_in_snapshot(
     id
 }
 
+fn sync_store_omega_subscriptions_to_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    prev_subs: &HashMap<u64, u64>,
+    next_subs: &HashMap<u64, u64>,
+) {
+    for (&uid, &exp) in next_subs {
+        if prev_subs.get(&uid).copied() != Some(exp) {
+            snap.cluster_and_runtime
+                .omega_subscriptions
+                .insert(uid, exp);
+        }
+    }
+    for uid in prev_subs.keys() {
+        if !next_subs.contains_key(uid) {
+            snap.cluster_and_runtime.omega_subscriptions.remove(uid);
+        }
+    }
+}
+
 pub fn with_store<R>(
     ctx: &ServerContext,
     f: impl FnOnce(&mut eve_db::WorldStateSnapshot, &mut AccountServicesStore) -> R,
 ) -> R {
     ctx.db.with_mut_snapshot(|snap| {
         let mut store = load_store(snap);
+        let prev_subs = store.subscription_expiry.clone();
         let out = f(snap, &mut store);
+        sync_store_omega_subscriptions_to_snap(snap, &prev_subs, &store.subscription_expiry);
         if let Ok(json) = serde_json::to_string(&store) {
             snap.item_custom_names.insert(ACCOUNT_SERVICES_STORE_KEY, json);
         }
@@ -157,7 +178,9 @@ pub(crate) fn try_with_store<T>(
 ) -> Result<T, BridgeRpcError> {
     ctx.db.try_with_mut_snapshot(|snap| {
         let mut store = load_store(snap);
+        let prev_subs = store.subscription_expiry.clone();
         let out = f(snap, &mut store)?;
+        sync_store_omega_subscriptions_to_snap(snap, &prev_subs, &store.subscription_expiry);
         if let Ok(json) = serde_json::to_string(&store) {
             snap.item_custom_names.insert(ACCOUNT_SERVICES_STORE_KEY, json);
         }
@@ -168,11 +191,25 @@ pub(crate) fn try_with_store<T>(
 /// Called by `authentication.Login`: starts the playtime accrual window for the account.
 pub fn on_login(ctx: &ServerContext, uid: u64) {
     let now = ctx.now_unix();
-    let now_ft = ctx.now_blueos_filetime_ticks();
-    with_store(ctx, |_, store| {
+    with_store(ctx, |snap, store| {
         store.login_start_unix.insert(uid, now);
         store.user_countries.entry(uid).or_insert_with(|| "US".into());
-        store.account_create_date.entry(uid).or_insert(now_ft);
+        // Preserve legacy FILETIME or earliest character timestamp when initializing
+        // missing `account_created_unix` so upgraded accounts never jump forward to `now`.
+        let initial_created_unix = eve_db::accounts::resolve_legacy_account_created_unix(
+            snap,
+            uid,
+            store.account_create_date.get(&uid).copied(),
+            now,
+        );
+        let created_unix = *snap
+            .cluster_and_runtime
+            .account_created_unix
+            .entry(uid)
+            .or_insert(initial_created_unix);
+        store.account_create_date.entry(uid).or_insert_with(|| {
+            eve_db::clock::WallFileTime::from_unix_secs_saturating(created_unix).as_ticks()
+        });
     });
 }
 
@@ -192,32 +229,57 @@ pub fn on_logout(ctx: &ServerContext, uid: u64) {
     });
 }
 
-/// Returns `(admin_expiry, merged_effective_expiry)` for `uid` without mutating `snap`.
-fn subscription_expiry_parts(
-    snap: &eve_db::WorldStateSnapshot,
-    uid: u64,
-) -> (Option<u64>, Option<u64>) {
-    let admin_exp = load_store(snap).subscription_expiry.get(&uid).copied();
-    let quasar_exp = snap
-        .owner_notes
-        .get(&-8_500_000_000_000_i64)
-        .and_then(|n| {
-            serde_json::from_str::<crate::services::quasar_auth_user::QuasarIdentityStore>(&n.note)
-                .ok()
-        })
-        .and_then(|st| st.omega_subscriptions.get(&uid).copied());
-    let merged = match (admin_exp, quasar_exp) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-    (admin_exp, merged)
+/// One-time startup migration folding legacy Omega expiry JSON maps (`-10_000_004` /
+/// `-8_500_000_000_000`) into typed `ClusterAndRuntimeStore.omega_subscriptions`.
+/// Performs zero write transactions when already populated or no legacy entries exist.
+pub(crate) fn migrate_legacy_omega_subscriptions_if_needed(db: &eve_db::WorldRepository) {
+    let missing = db.with_snapshot(|snap| {
+        let existing = &snap.cluster_and_runtime.omega_subscriptions;
+        let mut to_insert = std::collections::BTreeMap::<u64, u64>::new();
+        for (&uid, &exp) in &load_store(snap).subscription_expiry {
+            if !existing.contains_key(&uid) {
+                to_insert
+                    .entry(uid)
+                    .and_modify(|cur| *cur = (*cur).max(exp))
+                    .or_insert(exp);
+            }
+        }
+        if let Some(note) = snap.owner_notes.get(&-8_500_000_000_000_i64) {
+            if let Ok(qstore) =
+                serde_json::from_str::<crate::services::quasar_auth_user::QuasarIdentityStore>(
+                    &note.note,
+                )
+            {
+                for (&uid, &exp) in &qstore.omega_subscriptions {
+                    if !existing.contains_key(&uid) {
+                        to_insert
+                            .entry(uid)
+                            .and_modify(|cur| *cur = (*cur).max(exp))
+                            .or_insert(exp);
+                    }
+                }
+            }
+        }
+        (!to_insert.is_empty()).then_some(to_insert)
+    });
+    if let Some(to_insert) = missing {
+        db.with_mut_snapshot(|snap| {
+            for (uid, exp) in to_insert {
+                snap.cluster_and_runtime
+                    .omega_subscriptions
+                    .entry(uid)
+                    .or_insert(exp);
+            }
+        });
+    }
 }
 
-/// Reads the recorded Omega subscription expiry timestamp for `uid` from `snap`, if any.
+/// Reads the recorded Omega subscription expiry timestamp for `uid` from typed runtime storage.
 pub fn subscription_expiry_for_user(snap: &eve_db::WorldStateSnapshot, uid: u64) -> Option<u64> {
-    subscription_expiry_parts(snap, uid).1
+    snap.cluster_and_runtime
+        .omega_subscriptions
+        .get(&uid)
+        .copied()
 }
 
 /// Reads the account's effective Omega subscription status `(grade, expiry_unix)` strictly
@@ -225,7 +287,7 @@ pub fn subscription_expiry_for_user(snap: &eve_db::WorldStateSnapshot, uid: u64)
 pub fn read_subscription_state(ctx: &ServerContext, uid: u64) -> (u32, u64) {
     let now = ctx.now_unix();
     ctx.db.with_snapshot(|snap| {
-        let (_, exp) = subscription_expiry_parts(snap, uid);
+        let exp = subscription_expiry_for_user(snap, uid);
         let target = exp.map(|until| if until > now { 2u32 } else { 1u32 });
         let first_grade = snap
             .characters
@@ -243,8 +305,7 @@ pub fn read_subscription_state(ctx: &ServerContext, uid: u64) -> (u32, u64) {
 pub fn sync_subscription(ctx: &ServerContext, uid: u64) -> (u32, u64) {
     let now = ctx.now_unix();
     let (cids_to_catch_up, needs_mut, read_only_result) = ctx.db.with_snapshot(|snap| {
-        let (admin_exp, exp) = subscription_expiry_parts(snap, uid);
-        let exp_changed = exp.is_some() && exp != admin_exp;
+        let exp = subscription_expiry_for_user(snap, uid);
         let target = exp.map(|until| if until > now { 2u32 } else { 1u32 });
         let lapsed = exp.is_some_and(|until| until <= now);
         let mut catch_up = Vec::new();
@@ -261,7 +322,7 @@ pub fn sync_subscription(ctx: &ServerContext, uid: u64) -> (u32, u64) {
         }
         (
             catch_up,
-            exp_changed || grade_changed,
+            grade_changed,
             (target.or(first_grade).unwrap_or(1), exp.unwrap_or(0)),
         )
     });
@@ -271,13 +332,8 @@ pub fn sync_subscription(ctx: &ServerContext, uid: u64) -> (u32, u64) {
     for cid in cids_to_catch_up {
         crate::services::character_skills::catch_up_skill_queue(ctx, cid);
     }
-    let (res_grade, res_exp, changed_grades, exp_changed) = with_store(ctx, |snap, store| {
-        let admin_exp = store.subscription_expiry.get(&uid).copied();
-        let (_, exp) = subscription_expiry_parts(snap, uid);
-        let exp_changed = exp.is_some() && exp != admin_exp;
-        if let Some(u) = exp {
-            store.subscription_expiry.insert(uid, u);
-        }
+    let (res_grade, res_exp, changed_grades) = ctx.db.with_mut_snapshot(|snap| {
+        let exp = subscription_expiry_for_user(snap, uid);
         let target = exp.map(|until| if until > now { 2u32 } else { 1u32 });
         let mut grade = None;
         let mut changed = Vec::new();
@@ -291,11 +347,8 @@ pub fn sync_subscription(ctx: &ServerContext, uid: u64) -> (u32, u64) {
             }
             grade.get_or_insert(ch.clone_grade);
         }
-        (target.or(grade).unwrap_or(1), exp.unwrap_or(0), changed, exp_changed)
+        (target.or(grade).unwrap_or(1), exp.unwrap_or(0), changed)
     });
-    if exp_changed {
-        crate::services::notify_emitters_skills_trade_godma::emit_subscription_time_update_server(ctx, uid, res_exp);
-    }
     for (cid, g) in changed_grades {
         crate::services::notify_emitters_skills_trade_godma::emit_subscription_changed_server(ctx, cid, g);
     }
@@ -353,7 +406,12 @@ pub(crate) fn dispatch_account_slash(
 
 /// GM tooling (`/setomega <userID> <unixExpiry>`): records the account's Omega expiry and applies it.
 pub fn set_subscription_expiry(ctx: &ServerContext, uid: u64, until: u64) -> (u32, u64) {
-    with_store(ctx, |_, store| {
+    with_store(ctx, |snap, store| {
+        // Write directly to typed storage so reverting `/setomega` back to an earlier admin value
+        // never gets skipped by stale `store.subscription_expiry` diffing after a Quasar purchase.
+        snap.cluster_and_runtime
+            .omega_subscriptions
+            .insert(uid, until);
         store.subscription_expiry.insert(uid, until);
     });
     crate::services::notify_emitters_skills_trade_godma::emit_subscription_time_update_server(ctx, uid, until);
@@ -975,23 +1033,26 @@ fn handle_inner(
         }
         ("userSvc", "GetCreateDate") => {
             let uid = ServerContext::require_auth(session)?;
-            // Stable fallback timestamp (> 130_000_000_000_000_000 FILETIME) so read-only calls
-            // without a prior login/create timestamp never mutate the store or DB.
             const FALLBACK_CREATE_DATE_FILETIME: i64 =
-                (1_700_000_000_i64 + 11_644_473_600) * 10_000_000;
+                eve_db::clock::WallFileTime::from_unix_secs_saturating(1_700_000_000).as_ticks();
             let dt = ctx.db.with_snapshot(|snap| {
-                load_store(snap)
-                    .account_create_date
+                snap.cluster_and_runtime
+                    .account_created_unix
                     .get(&uid)
                     .copied()
+                    .map(|unix| {
+                        eve_db::clock::WallFileTime::from_unix_secs_saturating(unix).as_ticks()
+                    })
+                    .or_else(|| load_store(snap).account_create_date.get(&uid).copied())
                     .or_else(|| {
                         snap.characters
                             .values()
                             .filter(|c| c.user_id == uid && c.create_date_unix > 0)
                             .map(|c| {
-                                (c.create_date_unix as i64)
-                                    .saturating_add(11_644_473_600)
-                                    .saturating_mul(10_000_000)
+                                eve_db::clock::WallFileTime::from_unix_secs_saturating(
+                                    c.create_date_unix,
+                                )
+                                .as_ticks()
                             })
                             .min()
                     })

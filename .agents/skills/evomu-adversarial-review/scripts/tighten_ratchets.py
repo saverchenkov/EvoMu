@@ -17,6 +17,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import ratchet_checks as rc  # noqa: E402
+import review_lib as rl  # noqa: E402
 
 ARCH_DEBT_REL = "crates/eve-testkit/ratchets/arch_debt_ratchet.json"
 CLIENT_COMPAT_REL = "crates/eve-testkit/ratchets/client_compat_ratchet.json"
@@ -100,7 +101,7 @@ def _tighten_subset_list(label, allowed_list, observed_set):
     return kept, pruned, regressions
 
 
-def collect_all_counts(root):
+def collect_all_counts(root, *, require_it_dir=False):
     """Scan the workspace once and return canonical per-file counts for all 6 ratchet families."""
     arch_path = os.path.join(root, ARCH_DEBT_REL)
     arch_counts = {}
@@ -128,10 +129,20 @@ def collect_all_counts(root):
         "service_caller_trace_files": compat_rep["service_caller_trace_files"],
         "it_dispatch_rpc_files": compat_rep["it_dispatch_rpc_files"],
     }
+    it_layout = rl.resolve_server_it_layout(
+        root,
+        require_exists=require_it_dir,
+        require_if_workspace=True,
+    )
     untyped_ue_counts = dict(sorted(rc.scan_untyped_user_error_per_file(root).items()))
     bypass_pf, _, _ = rc.scan_stringly_error_bypass_per_file(root)
     bypass_counts = {k: dict(sorted(v.items())) for k, v in sorted(bypass_pf.items())}
-    test_fixture_pf = rc.scan_test_fixture_per_file(root, it_cache=shared_it_cache, stat_it=shared_stat_it)
+    test_fixture_pf = rc.scan_test_fixture_per_file(
+        root,
+        it_cache=shared_it_cache,
+        stat_it=shared_stat_it,
+        allow_missing_it_dir=not it_layout["exists"],
+    )
     test_fixture_counts = {k: dict(sorted(test_fixture_pf.get(k, {}).items())) for k in rc.TEST_FIXTURE_PATTERNS}
     sys_lifecycle_pf = rc.scan_system_lifecycle_per_file(root, src_cache=shared_src_cache, stat_src=shared_stat_src)
     sys_lifecycle_counts = {k: dict(sorted(sys_lifecycle_pf.get(k, {}).items())) for k in rc.SYSTEM_LIFECYCLE_RULES}
@@ -241,16 +252,17 @@ def _build_stringly_bypass_v2(old_doc, bypass_counts):
     }
 
 
-def _build_test_fixture_v2(old_doc, tf_counts):
+def _build_test_fixture_v2(old_doc, tf_counts, it_rel=rl.LEGACY_SERVER_IT_REL):
+    it_prefix = it_rel.rstrip("/") + "/"
     old_patterns = old_doc.get("patterns") if isinstance(old_doc, dict) else {}
     default_rules = {
         "hand_built_sessions": (
-            "No new hand-built SessionState { ... } struct literals in crates/eve-server/tests/it/; "
-            "use ScenarioBuilder or login flows"
+            "No new hand-built SessionState { ... } struct literals in %s; "
+            "use ScenarioBuilder or login flows" % it_prefix
         ),
         "discarded_rpc_results": (
-            "No new let _ = / let _name = RPC calls discarding results in crates/eve-server/tests/it/; "
-            "handle or assert RPC outcomes explicitly"
+            "No new let _ = / let _name = RPC calls discarding results in %s; "
+            "handle or assert RPC outcomes explicitly" % it_prefix
         ),
     }
     new_patterns = {}
@@ -275,7 +287,7 @@ def _build_test_fixture_v2(old_doc, tf_counts):
             if isinstance(old_doc, dict) and (old_doc or {}).get("description")
             else (
                 "Per-file integration test hygiene baselines (#1540): block new hand-built "
-                "SessionState { ... } structs and discarded let _ = RPC results in crates/eve-server/tests/it/."
+                "SessionState { ... } structs and discarded let _ = RPC results in %s." % it_prefix
             )
         ),
         "patterns": new_patterns,
@@ -339,7 +351,8 @@ def tighten_ratchets(root, write=False, targets=ALL_TARGETS):
     """Inspect (and optionally rewrite) v2 per-file ratchet baselines strictly downward.
 
     Returns `(changed_files, slack_total, regressions)`. Never raises any baseline entry."""
-    counts = collect_all_counts(root)
+    require_it = "test_fixture" in targets and os.path.isfile(os.path.join(root, TEST_FIXTURE_REL))
+    counts = collect_all_counts(root, require_it_dir=require_it)
     changed_files = []
     slack_total = 0
     regressions = []
@@ -649,7 +662,8 @@ def tighten_ratchets(root, write=False, targets=ALL_TARGETS):
 
 def migrate_v2(root, targets=ALL_TARGETS):
     """Generate/convert selected ratchet baselines to exact v2 per-file format from live tree counts."""
-    counts = collect_all_counts(root)
+    require_it = "test_fixture" in targets and os.path.isfile(os.path.join(root, TEST_FIXTURE_REL))
+    counts = collect_all_counts(root, require_it_dir=require_it)
     written = []
     if "arch_debt" in targets:
         p = os.path.join(root, ARCH_DEBT_REL)
@@ -677,7 +691,8 @@ def migrate_v2(root, targets=ALL_TARGETS):
     if "test_fixture" in targets:
         p = os.path.join(root, TEST_FIXTURE_REL)
         if os.path.isfile(p):
-            doc = _build_test_fixture_v2(rc._read_json(p), counts["test_fixture"])
+            it_layout = rl.resolve_server_it_layout(root, require_exists=True)
+            doc = _build_test_fixture_v2(rc._read_json(p), counts["test_fixture"], it_rel=it_layout["it_rel"])
             if _write_if_changed(p, doc):
                 written.append(TEST_FIXTURE_REL)
     if "system_lifecycle" in targets:
@@ -714,7 +729,7 @@ def main():
         targets = ALL_TARGETS
 
     if args.dump_counts_json:
-        print(json.dumps(collect_all_counts(root), indent=2, sort_keys=True))
+        print(json.dumps(collect_all_counts(root, require_it_dir=True), indent=2, sort_keys=True))
         return
 
     if args.migrate_v2:

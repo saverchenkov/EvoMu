@@ -1570,11 +1570,15 @@ pub(crate) fn resolve_combat_log_entries(
                         .map(|c| c.corporation_id)
                         .unwrap_or(0)
                 };
-                let victim_alliance_id = km.victim_alliance_id.or_else(|| {
-                    snap.corporations
-                        .get(&victim_corp_id)
-                        .and_then(|c| c.alliance_id)
-                });
+                let allow_fallback = !km.affiliations_stamped;
+                let victim_alliance_id = km
+                    .victim_alliance_id
+                    .filter(|&id| id > 0)
+                    .or_else(|| {
+                        allow_fallback
+                            .then(|| eve_db::snapshot_ext::resolve_entity_alliance_id(snap, victim_corp_id))
+                            .flatten()
+                    });
                 let att_corp_id = if km.attacker_corp_id > 0 {
                     km.attacker_corp_id
                 } else {
@@ -1583,11 +1587,14 @@ pub(crate) fn resolve_combat_log_entries(
                         .map(|c| c.corporation_id)
                         .unwrap_or(0)
                 };
-                let att_alliance_id = km.attacker_alliance_id.or_else(|| {
-                    snap.corporations
-                        .get(&att_corp_id)
-                        .and_then(|c| c.alliance_id)
-                });
+                let att_alliance_id = km
+                    .attacker_alliance_id
+                    .filter(|&id| id > 0)
+                    .or_else(|| {
+                        allow_fallback
+                            .then(|| eve_db::snapshot_ext::resolve_entity_alliance_id(snap, att_corp_id))
+                            .flatten()
+                    });
                 (
                     km.clone(),
                     snap_dkm,
@@ -1602,7 +1609,7 @@ pub(crate) fn resolve_combat_log_entries(
     if candidates.is_empty() {
         return Vec::new();
     }
-    let prepared: Vec<(CombatLogResolvedEntry, Vec<(i64, Option<i64>)>)> = candidates
+    let prepared: Vec<(CombatLogResolvedEntry, Vec<(i64, Option<i64>)>, bool)> = candidates
         .into_iter()
         .map(
             |(km, snap_dkm, victim_corp_id, victim_alliance_id, att_corp_id, att_alliance_id)| {
@@ -1681,6 +1688,7 @@ pub(crate) fn resolve_combat_log_entries(
                         kill_right_supplied: None,
                     },
                     attacker_entities,
+                    km.affiliations_stamped,
                 )
             },
         )
@@ -1688,13 +1696,14 @@ pub(crate) fn resolve_combat_log_entries(
     let mut entries: Vec<CombatLogResolvedEntry> = ctx.db.with_snapshot(|snap| {
         prepared
             .into_iter()
-            .map(|(mut entry, attackers)| {
-                entry.war_id = crate::domain::wars::resolve_killmail_war_id(
+            .map(|(mut entry, attackers, affiliations_stamped)| {
+                entry.war_id = crate::domain::wars::resolve_killmail_war_id_with_fallback(
                     snap,
                     entry.victim_corp_id,
                     entry.victim_alliance_id,
                     &attackers,
                     entry.killed_unix,
+                    !affiliations_stamped,
                 );
                 entry
             })

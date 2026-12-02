@@ -272,6 +272,7 @@ fn buy_offer_payment_tokens_plex_vault_products_omega_and_error_edges() {
                     description: "".into(),
                     type_id: crate::services::market_contracts::PLEX_TYPE_ID,
                     quantity: 100,
+                    ..Default::default()
                 },
                 StoreProduct {
                     id: 2,
@@ -279,6 +280,7 @@ fn buy_offer_payment_tokens_plex_vault_products_omega_and_error_edges() {
                     description: "".into(),
                     type_id: 34,
                     quantity: 10,
+                    ..Default::default()
                 },
             ],
             offers: vec![
@@ -292,6 +294,7 @@ fn buy_offer_payment_tokens_plex_vault_products_omega_and_error_edges() {
                     targeted: false,
                     price_cents: Some(999),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 202,
@@ -303,6 +306,7 @@ fn buy_offer_payment_tokens_plex_vault_products_omega_and_error_edges() {
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 203,
@@ -314,6 +318,7 @@ fn buy_offer_payment_tokens_plex_vault_products_omega_and_error_edges() {
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 204,
@@ -325,6 +330,7 @@ fn buy_offer_payment_tokens_plex_vault_products_omega_and_error_edges() {
                     targeted: false,
                     price_cents: Some(0),
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 205,
@@ -336,6 +342,7 @@ fn buy_offer_payment_tokens_plex_vault_products_omega_and_error_edges() {
                     targeted: false,
                     price_cents: Some(100),
                     currency: None,
+                    product_quantities: Default::default(),
                 },
             ],
         };
@@ -547,5 +554,257 @@ fn buy_offer_payment_tokens_plex_vault_products_omega_and_error_edges() {
         .unwrap_err()
         .code,
         "UserNotFound"
+    );
+}
+
+#[test]
+fn fast_checkout_eco31_eco34_eco36_and_eco37_regression_guards() {
+    let ctx = test_ctx();
+    let uid = 1_u64;
+    let cid = 90_000_001_i64;
+    let pw = "eco_fc_pw";
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(acc) = snap.accounts.values_mut().find(|a| a.user_id == uid) {
+            acc.password_token = eve_db::WorldRepository::hash_password_token(&acc.username, pw);
+        }
+        snap.account_plex_vault.insert(uid, 500);
+        let cat = eve_db::StoreCatalog {
+            categories: Vec::new(),
+            products: vec![
+                eve_db::StoreProduct {
+                    id: 1,
+                    name: "Tritanium".into(),
+                    description: "".into(),
+                    type_id: 34,
+                    quantity: 5,
+                    ..Default::default()
+                },
+                eve_db::StoreProduct {
+                    id: 2,
+                    name: "100 PLEX".into(),
+                    description: "".into(),
+                    type_id: crate::services::market_contracts::PLEX_TYPE_ID,
+                    quantity: 100,
+                    ..Default::default()
+                },
+            ],
+            offers: vec![
+                eve_db::StoreOffer {
+                    id: 10,
+                    name: "Pure Debit Item".into(),
+                    description: "".into(),
+                    category_id: 1,
+                    price_plex: 80,
+                    product_ids: vec![1],
+                    targeted: false,
+                    price_cents: None,
+                    currency: None,
+                    product_quantities: Default::default(),
+                },
+                eve_db::StoreOffer {
+                    id: 11,
+                    name: "Zero Net PLEX Swap".into(),
+                    description: "".into(),
+                    category_id: 1,
+                    price_plex: 100,
+                    product_ids: vec![2],
+                    targeted: false,
+                    price_cents: None,
+                    currency: None,
+                    product_quantities: Default::default(),
+                },
+            ],
+        };
+        crate::services::quasar_payment_store_types::save_store_catalog(snap, &cat);
+    });
+    set_user_fast_checkout_enabled(&ctx, uid, true);
+    let sess = auth_session(uid, cid, 98_000_001, 30_000_142);
+    let kw = HashMap::new();
+
+    // ECO-34: GetOffersForUser performs zero DB writes and never stores cached_session_token/cached_offers
+    let epoch_before = ctx.db.state_epoch();
+    let commits_before = ctx.db.tx_commit_count();
+    let _ = handle(&ctx, &sess, "FastCheckoutService", "GetOffersForUser", &[], &kw).unwrap();
+    assert_eq!(ctx.db.state_epoch(), epoch_before);
+    assert_eq!(ctx.db.tx_commit_count(), commits_before);
+    let st = get_user_fast_checkout_state(&ctx, uid);
+    assert!(st.cached_session_token.is_none());
+    assert!(st.cached_offers.is_none());
+
+    // ECO-36: Real offer colliding with offer_id=2 and "plex" tag is NOT synthetic default pack
+    let real_offer_2 = eve_db::FastCheckoutOfferRecord {
+        offer_id: 2,
+        plex_amount: 250,
+        price_cents: 1_249,
+        price_plex: 0,
+        name: "250 PLEX".into(),
+        description: "".into(),
+        tags: vec!["plex".into()],
+        products: Vec::new(),
+        category_id: 0,
+        is_synthetic_default_pack: false,
+    };
+    assert!(!is_synthetic_default_free_pack(&real_offer_2));
+    assert!(is_synthetic_default_free_pack(&default_free_plex_pack_offers()[1]));
+
+    // ECO-37: Malformed non-integer quantity fails InvalidQuantity instead of coercing to 1
+    assert_eq!(
+        handle(
+            &ctx,
+            &sess,
+            "FastCheckoutService",
+            "BuyOffer",
+            &[PyRep::Integer(10), PyRep::String("not-a-qty".into()), PyRep::String(pw.into())],
+            &kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "InvalidQuantity"
+    );
+
+    // ECO-31: Pure PLEX debit emits BalanceChangedNotice with exact net delta; net-zero PLEX swap emits NO balance notice
+    ctx.quasar_gateway.pending_notices.write().unwrap().clear();
+    let _ = handle(
+        &ctx,
+        &sess,
+        "FastCheckoutService",
+        "BuyOffer",
+        &[PyRep::Integer(10), PyRep::Integer(1), PyRep::String(pw.into())],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    {
+        let notices = ctx.quasar_gateway.pending_notices.read().unwrap();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].1.type_url.ends_with("BalanceChangedNotice"));
+        let notice_wm = eve_proto::quasar::WireMessage::decode(&notices[0].1.value).unwrap();
+        let attr_bytes = notice_wm
+            .fields
+            .iter()
+            .find(|f| f.field_number == 2)
+            .and_then(|f| f.value.as_bytes())
+            .unwrap();
+        let attr_wm = eve_proto::quasar::WireMessage::decode(attr_bytes).unwrap();
+        let amt_bytes = attr_wm
+            .fields
+            .iter()
+            .find(|f| f.field_number == 2)
+            .and_then(|f| f.value.as_bytes())
+            .unwrap();
+        let amt_wm = eve_proto::quasar::WireMessage::decode(amt_bytes).unwrap();
+        assert_eq!(
+            eve_proto::quasar::decode_zigzag64(amt_wm.fields[0].value.as_varint().unwrap()),
+            -8_000
+        );
+        let bal_bytes = attr_wm
+            .fields
+            .iter()
+            .find(|f| f.field_number == 3)
+            .and_then(|f| f.value.as_bytes())
+            .unwrap();
+        let bal_wm = eve_proto::quasar::WireMessage::decode(bal_bytes).unwrap();
+        assert_eq!(
+            eve_proto::quasar::decode_zigzag64(bal_wm.fields[0].value.as_varint().unwrap()),
+            42_000
+        );
+    }
+    ctx.quasar_gateway.pending_notices.write().unwrap().clear();
+    let _ = handle(
+        &ctx,
+        &sess,
+        "FastCheckoutService",
+        "BuyOffer",
+        &[PyRep::Integer(11), PyRep::Integer(1), PyRep::String(pw.into())],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(ctx.quasar_gateway.pending_notices.read().unwrap().is_empty());
+
+    // ECO-21 + ECO-33: FastCheckout GetOffersForUser + BuyOffer with unit price_cents > u32::MAX in both paid & free modes
+    let huge_unit_cents = u64::from(u32::MAX) + 705_032_705; // 5_000_000_000 (> u32::MAX)
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut cat = crate::services::quasar_payment_store_types::read_store_catalog(snap);
+        cat.offers.push(eve_db::StoreOffer {
+            id: 12,
+            name: "Bulk Pack".into(),
+            description: "High-value fiat offer".into(),
+            category_id: 2,
+            price_plex: 0,
+            product_ids: vec![1],
+            product_quantities: Default::default(),
+            targeted: false,
+            price_cents: Some(huge_unit_cents),
+            currency: Some("USD".into()),
+        });
+        crate::services::quasar_payment_store_types::save_store_catalog(snap, &cat);
+        snap.quasar_commerce.payment_tokens.push(crate::services::quasar_payment_store_types::PaymentTokenRecord {
+            id: 502,
+            user_id: uid,
+            token_str: "tok-502".into(),
+            is_quick_pay: true,
+            consumed: false,
+        });
+    });
+    let paid_offers = handle(&ctx, &sess, "FastCheckoutService", "GetOffersForUser", &[], &kw)
+        .unwrap()
+        .unwrap();
+    let paid_offer_12 = paid_offers
+        .dict_get("offers")
+        .and_then(PyRep::as_list)
+        .unwrap()
+        .iter()
+        .find(|o| o.dict_get("offerId").and_then(PyRep::as_i64) == Some(12))
+        .expect("offer 12 with price_cents > u32::MAX advertised by GetOffersForUser in paid mode");
+    assert_eq!(paid_offer_12.dict_get("currency"), Some(&PyRep::String("USD".into())));
+    assert_eq!(
+        handle(
+            &ctx,
+            &sess,
+            "FastCheckoutService",
+            "BuyOffer",
+            &[PyRep::Integer(12), PyRep::Integer(2), PyRep::String(pw.into())],
+            &kw,
+        )
+        .unwrap()
+        .unwrap()
+        .dict_get("status"),
+        Some(&PyRep::String("CONFIRMED".into()))
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap
+            .quasar_commerce
+            .payment_receipts
+            .iter()
+            .any(|r| r.user_id == uid && r.offer_id == "12" && r.amount_in_cents == huge_unit_cents * 2));
+    });
+
+    ctx.feature_flags.write().unwrap().free_fast_checkout_plex = true;
+    let free_offers = handle(&ctx, &sess, "FastCheckoutService", "GetOffersForUser", &[], &kw)
+        .unwrap()
+        .unwrap();
+    let free_offer_12 = free_offers
+        .dict_get("offers")
+        .and_then(PyRep::as_list)
+        .unwrap()
+        .iter()
+        .find(|o| o.dict_get("offerId").and_then(PyRep::as_i64) == Some(12))
+        .expect("offer 12 with price_cents > u32::MAX advertised by GetOffersForUser in free mode");
+    assert_eq!(free_offer_12.dict_get("currency"), Some(&PyRep::String("FREE".into())));
+    assert_eq!(
+        handle(
+            &ctx,
+            &sess,
+            "FastCheckoutService",
+            "BuyOffer",
+            &[PyRep::Integer(12), PyRep::Integer(1), PyRep::String(pw.into())],
+            &kw,
+        )
+        .unwrap()
+        .unwrap()
+        .dict_get("status"),
+        Some(&PyRep::String("COMPLETED".into()))
     );
 }

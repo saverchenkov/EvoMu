@@ -338,3 +338,70 @@ fn canonical_scene_and_undocked_space_guards_enforce_docking_and_structure_contr
         "NotInSpace"
     );
 }
+
+#[test]
+fn resolve_character_and_session_solar_system_id_cover_session_db_fallback_and_zero_rejection() {
+    let ctx = test_ctx();
+    let cid = 90_000_001_i64;
+    let db_sys = 30_000_142_u32;
+    let sess_sys = 30_002_187_u32;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&cid) {
+            ch.solar_system_id = db_sys;
+        }
+    });
+
+    let mut sess = SessionState::new(8_902);
+    sess.user_id = Some(1);
+    sess.character_id = Some(cid);
+    sess.solar_system_id = Some(sess_sys);
+
+    // Positive session solar_system_id wins over persisted DB character row.
+    assert_eq!(
+        ctx.resolve_character_solar_system_id(&sess, cid),
+        Some(sess_sys)
+    );
+    assert_eq!(ctx.resolve_session_solar_system_id(&sess).unwrap(), sess_sys);
+
+    // Missing or zero session solar_system_id falls back to persisted DB character row.
+    for unset_sess in [None, Some(0)] {
+        sess.solar_system_id = unset_sess;
+        assert_eq!(
+            ctx.resolve_character_solar_system_id(&sess, cid),
+            Some(db_sys)
+        );
+        assert_eq!(ctx.resolve_session_solar_system_id(&sess).unwrap(), db_sys);
+    }
+
+    // Zero DB solar_system_id fails closed rather than returning system 0.
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&cid) {
+            ch.solar_system_id = 0;
+        }
+    });
+    assert_eq!(ctx.resolve_character_solar_system_id(&sess, cid), None);
+    let err_zero_db = ctx
+        .resolve_session_solar_system_id(&sess)
+        .expect_err("zero DB solar_system_id must fail closed");
+    assert_eq!(err_zero_db.code, "NotInSpace");
+    assert!(matches!(
+        err_zero_db.client_error.as_deref(),
+        Some(eve_proto::ClientError::CustomInfo(_))
+    ));
+
+    // Missing character_id relies solely on positive session solar_system_id.
+    sess.character_id = None;
+    sess.solar_system_id = Some(sess_sys);
+    assert_eq!(ctx.resolve_session_solar_system_id(&sess).unwrap(), sess_sys);
+    for unset_sess in [None, Some(0)] {
+        sess.solar_system_id = unset_sess;
+        let err_no_char = ctx
+            .resolve_session_solar_system_id(&sess)
+            .expect_err("missing character and session solar_system_id must fail closed");
+        assert_eq!(err_no_char.code, "NotInSpace");
+        assert!(matches!(
+            err_no_char.client_error.as_deref(),
+            Some(eve_proto::ClientError::CustomInfo(_))
+        ));
+    }
+}

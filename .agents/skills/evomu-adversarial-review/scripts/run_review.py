@@ -718,15 +718,17 @@ def _load_rpc_catalog_names(root):
 
 def _load_or_build_reverse_dep_index(root):
     """Build or load cached reverse-import / RPC-service / notification / symbol index from
-    `crates/eve-server/src` and `crates/eve-server/tests/it/**/*.rs`."""
+    `crates/eve-server/src` and the active server IT directory (`crates/eve-server/tests/it`
+    or `crates/eve-server-it/tests/it`)."""
+    it_layout = rl.resolve_server_it_layout(root, require_exists=False, require_if_workspace=True)
     src_dir = os.path.join(root, "crates", "eve-server", "src")
-    it_dir = os.path.join(root, "crates", "eve-server", "tests", "it")
+    it_dir = it_layout["it_dir"]
     src_files = sorted(glob.glob(os.path.join(src_dir, "**", "*.rs"), recursive=True)) if os.path.isdir(src_dir) else []
-    it_files = sorted(glob.glob(os.path.join(it_dir, "**", "*.rs"), recursive=True)) if os.path.isdir(it_dir) else []
+    it_files = sorted(glob.glob(os.path.join(it_dir, "**", "*.rs"), recursive=True)) if it_layout["exists"] else []
 
     src_max_m = max((os.stat(p).st_mtime_ns for p in src_files), default=0)
     it_max_m = max((os.stat(p).st_mtime_ns for p in it_files), default=0)
-    sig = "%d:%d:%d:%d" % (len(src_files), src_max_m, len(it_files), it_max_m)
+    sig = "%s:%d:%d:%d:%d" % (it_layout["it_rel"], len(src_files), src_max_m, len(it_files), it_max_m)
 
     mem = _REV_DEP_MEM_CACHE.get(root)
     if mem and mem.get("sig") == sig:
@@ -789,7 +791,7 @@ def _load_or_build_reverse_dep_index(root):
             if not child.endswith(("_tests", "_test")):
                 src_parent.setdefault(child, set()).add(stem)
 
-    skip_it = {"main", "mod", "common"} | set(SENTINEL_IT_FILTERS)
+    skip_it = {"main", "mod", "common", "abyssal_real_client_sync"} | set(SENTINEL_IT_FILTERS)
     raw_it = {}
     it_reverse_helper = {}
     qual_prefixes = known_src_mods | {"eve_server", "services", "router", "sp6_lifecycle", "system_actor", "combat"}
@@ -1085,6 +1087,18 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD"):
     changed_server_stems = set()
     quasar_crate_touched = False
 
+    it_layout = rl.resolve_server_it_layout(root, require_exists=False, require_if_workspace=True)
+    head_it_pkg = it_layout["package"]
+    head_it_rel = it_layout["it_rel"]
+    if head != "HEAD":
+        has_ext_head = subprocess.run(
+            ["git", "cat-file", "-e", "%s:%s" % (head, rl.EXTRACTED_SERVER_IT_CARGO_REL)],
+            cwd=root,
+            capture_output=True,
+        ).returncode == 0
+        head_it_pkg = rl.EXTRACTED_SERVER_IT_PACKAGE if has_ext_head else rl.LEGACY_SERVER_IT_PACKAGE
+        head_it_rel = rl.EXTRACTED_SERVER_IT_REL if has_ext_head else rl.LEGACY_SERVER_IT_REL
+
     skip_server_it = {"main", "mod", "common"} | set(SENTINEL_IT_FILTERS)
 
     for rel in changed_crates:
@@ -1119,7 +1133,7 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD"):
                     direct_server_it.append("quasar_tap")
             elif crate == "eve-db":
                 direct_lib_filters_by_crate.setdefault("eve-db", set()).add("lock_rank")
-            elif crate != "eve-server":
+            elif crate not in rl.SERVER_IT_PACKAGE_NAMES:
                 whole_lib_crates.add(crate)
             continue
 
@@ -1127,12 +1141,15 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD"):
             continue
 
         if parts[2] == "tests":
-            if crate == "eve-server" and len(parts) >= 5 and parts[3] == "it":
-                submod = os.path.splitext(parts[-1])[0]
-                if submod == "mod" and len(parts) >= 6:
-                    submod = parts[-2]
-                if submod not in skip_server_it and submod not in direct_server_it:
-                    direct_server_it.append(submod)
+            if crate in rl.SERVER_IT_PACKAGE_NAMES and len(parts) >= 5 and parts[3] == "it":
+                if parts[4:] == ["abyssal_real_client_sync.rs"]:
+                    non_server_integ.append((head_it_pkg, "abyssal_real_client_sync", None))
+                else:
+                    submod = os.path.splitext(parts[-1])[0]
+                    if submod == "mod" and len(parts) >= 6:
+                        submod = parts[-2]
+                    if submod not in skip_server_it and submod not in direct_server_it:
+                        direct_server_it.append(submod)
             elif len(parts) == 4:
                 bin_name = os.path.splitext(parts[3])[0]
                 non_server_integ.append((crate, bin_name, None))
@@ -1141,6 +1158,9 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD"):
                 submod = os.path.splitext(parts[-1])[0]
                 non_server_integ.append((crate, bin_name, submod))
         elif parts[2] == "src":
+            if crate == rl.EXTRACTED_SERVER_IT_PACKAGE:
+                # Integration-only crate: any helper edit falls under IT sentinels/IT tests, never `--lib`.
+                continue
             stem = os.path.splitext(parts[-1])[0]
             if stem == "mod" and len(parts) >= 5:
                 stem = parts[-2]
@@ -1160,7 +1180,7 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD"):
                         or fname == "tests.rs" or fname.endswith(("_tests.rs", "_test.rs"))):
                     changed_server_stems.add(base_stem)
         else:
-            if crate != "eve-server":
+            if crate not in rl.SERVER_IT_PACKAGE_NAMES:
                 whole_lib_crates.add(crate)
 
     # Reverse-import / RPC-service / On*-notification / symbol test selection for `eve-server`
@@ -1197,7 +1217,7 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD"):
                 head_it = set(it_tokens.keys())
             else:
                 ls_proc = subprocess.run(
-                    ["git", "ls-tree", "-r", "--name-only", head, "crates/eve-server/tests/it/"],
+                    ["git", "ls-tree", "-r", "--name-only", head, head_it_rel + "/"],
                     cwd=root,
                     capture_output=True,
                     text=True,
@@ -1212,7 +1232,7 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD"):
                         segs = l.split("/")
                         if len(segs) >= 6:
                             base_name = segs[-2]
-                    if base_name not in ("main", "mod", "common"):
+                    if base_name not in ("main", "mod", "common", "abyssal_real_client_sync"):
                         head_it.add(base_name)
                 head_it = head_it or set(it_tokens.keys())
 
@@ -1361,9 +1381,9 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD"):
 
     if include_sentinel:
         for sflt in SENTINEL_IT_FILTERS:
-            _add_cmd([cargo, "test", "-p", "eve-server", "--test", "it", sflt])
+            _add_cmd([cargo, "test", "-p", head_it_pkg, "--test", "it", sflt])
         for cflt in SENTINEL_IT_CANARY_TESTS:
-            _add_cmd([cargo, "test", "-p", "eve-server", "--test", "it", cflt])
+            _add_cmd([cargo, "test", "-p", head_it_pkg, "--test", "it", cflt])
         _add_cmd([cargo, "test", "-p", "eve-server", "--lib", SENTINEL_LIB_FILTER])
         for cflt in SENTINEL_LIB_CANARY_TESTS:
             _add_cmd([cargo, "test", "-p", "eve-server", "--lib", cflt])
@@ -1393,9 +1413,9 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD"):
     it_limit = max(MAX_AFFECTED_IT_FILTERS, direct_present_count + max(0, MAX_AFFECTED_IT_FILTERS - 4))
     for submod in selected_server_it[:it_limit]:
         if submod == "system":
-            _add_cmd([cargo, "test", "-p", "eve-server", "--test", "it", submod, *SYSTEM_IT_SKIP_ARGS])
+            _add_cmd([cargo, "test", "-p", head_it_pkg, "--test", "it", submod, *SYSTEM_IT_SKIP_ARGS])
         else:
-            _add_cmd([cargo, "test", "-p", "eve-server", "--test", "it", submod])
+            _add_cmd([cargo, "test", "-p", head_it_pkg, "--test", "it", submod])
 
     non_root_integ = {(c, b) for c, b, s in non_server_integ if s and s not in ("main", "mod")}
     seen_integ = set()
@@ -1421,7 +1441,7 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD"):
     if router_auth_touched:
         _add_cmd([cargo, "test", "-p", "eve-server", "--lib", "router::binding"])
         _add_cmd([cargo, "test", "-p", "eve-server", "--bin", "eve-server", "main_unit_tests"])
-        _add_cmd([cargo, "test", "-p", "eve-server", "--test", "it", "quasar_gateway"])
+        _add_cmd([cargo, "test", "-p", head_it_pkg, "--test", "it", "quasar_gateway"])
         _add_cmd([
             cargo, "test", "-p", "eve-testkit", "--test", "property_coverage_suite",
             "test_t5_server_dispatch_and_quasar_gateway_routing",
@@ -1434,20 +1454,20 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD"):
         _add_cmd([cargo, "test", "-p", "eve-destiny", "--lib"])
         _add_cmd([cargo, "test", "-p", "eve-destiny", "--test", "t11_destiny_differential"])
         for tflt in T2_DESTINY_IT_TESTS:
-            _add_cmd([cargo, "test", "-p", "eve-server", "--test", "it", tflt])
+            _add_cmd([cargo, "test", "-p", head_it_pkg, "--test", "it", tflt])
     if t3_corp_touched:
         for tflt in T3_CORP_IT_TESTS:
-            _add_cmd([cargo, "test", "-p", "eve-server", "--test", "it", tflt])
+            _add_cmd([cargo, "test", "-p", head_it_pkg, "--test", "it", tflt])
         for tflt in T3_CORP_LIB_TESTS:
             _add_cmd([cargo, "test", "-p", "eve-server", "--lib", tflt])
     if t4_combat_touched:
         for tflt in T4_COMBAT_MODULE_IT_TESTS:
-            _add_cmd([cargo, "test", "-p", "eve-server", "--test", "it", tflt])
+            _add_cmd([cargo, "test", "-p", head_it_pkg, "--test", "it", tflt])
         for tflt in T4_COMBAT_MODULE_LIB_TESTS:
             _add_cmd([cargo, "test", "-p", "eve-server", "--lib", tflt])
     if t5_struct_touched:
         for tflt in T5_STRUCTURE_IT_TESTS:
-            _add_cmd([cargo, "test", "-p", "eve-server", "--test", "it", tflt])
+            _add_cmd([cargo, "test", "-p", head_it_pkg, "--test", "it", tflt])
     if t6_proto_touched:
         _add_cmd([cargo, "test", "-p", "eve-proto", "--lib", T6_PROTO_LIB_TEST])
 
@@ -1556,7 +1576,7 @@ def _coalesce_cargo_test_commands(cmds):
 
 _RUST_SUMMARY_RE = re.compile(r"^test result: (?:ok|FAILED)\.\s+(\d+) passed;\s+(\d+) failed;", re.M)
 _RUST_EXECUTED_TEST_RE = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (?:ok|FAILED)(?:\s|$)", re.M)
-_EVE_SERVER_IT_CMD_RE = re.compile(r"(?:-p|--package)(?:=|\s+)eve-server\b[^\n]*--test(?:=|\s+)it\b")
+_EVE_SERVER_IT_CMD_RE = re.compile(r"(?:-p|--package)(?:=|\s+)(?:eve-server|eve-server-it)\b[^\n]*--test(?:=|\s+)it\b")
 _EVE_SERVER_LIB_CMD_RE = re.compile(r"(?:-p|--package)(?:=|\s+)eve-server\b[^\n]*--lib\b")
 _WORKSPACE_TESTS_CMD_RE = re.compile(r"\bcargo\s+test\b[^\n]*--workspace\b")
 _PY_UNITTEST_RAN_RE = re.compile(r"^Ran (\d+) tests? in [0-9.]+s\s*$", re.M)
@@ -1581,7 +1601,7 @@ def _expected_sentinel_canaries_for_cmds(raw_cmds, full_workspace=False):
     for cmd in raw_cmds or ():
         if not cmd or len(cmd) < 4 or os.path.basename(cmd[0]) != "cargo" or cmd[1] != "test":
             continue
-        is_eve_server = False
+        pkg_name = None
         is_it = False
         is_lib = False
         i = 2
@@ -1590,12 +1610,11 @@ def _expected_sentinel_canaries_for_cmds(raw_cmds, full_workspace=False):
             if tok == "--":
                 break
             if tok in ("-p", "--package") and i + 1 < len(cmd):
-                if cmd[i + 1] == "eve-server":
-                    is_eve_server = True
+                pkg_name = cmd[i + 1]
                 i += 2
                 continue
-            if tok in ("-p=eve-server", "--package=eve-server"):
-                is_eve_server = True
+            if tok.startswith(("-p=", "--package=")):
+                pkg_name = tok.split("=", 1)[1]
             elif tok == "--test" and i + 1 < len(cmd):
                 if cmd[i + 1] == "it":
                     is_it = True
@@ -1606,10 +1625,12 @@ def _expected_sentinel_canaries_for_cmds(raw_cmds, full_workspace=False):
             elif tok == "--lib":
                 is_lib = True
             i += 1
-        if not is_eve_server or not (is_it or is_lib):
+        match_it = is_it and pkg_name in rl.SERVER_IT_PACKAGE_NAMES
+        match_lib = is_lib and pkg_name == rl.LEGACY_SERVER_IT_PACKAGE
+        if not (match_it or match_lib):
             continue
         for tok in cmd:
-            if (is_it and tok in it_set) or (is_lib and tok in lib_set):
+            if (match_it and tok in it_set) or (match_lib and tok in lib_set):
                 if tok not in seen:
                     seen.add(tok)
                     expected.append(tok)
@@ -1625,7 +1646,9 @@ def _expected_sentinel_canaries_for_external_report(raw_text, expected_canaries=
     if _WORKSPACE_TESTS_CMD_RE.search(raw_text):
         return list(SENTINEL_IT_CANARY_TESTS) + list(SENTINEL_LIB_CANARY_TESTS)
     req = []
-    if _EVE_SERVER_IT_CMD_RE.search(raw_text) or "Running tests/it/main.rs" in raw_text:
+    if _EVE_SERVER_IT_CMD_RE.search(raw_text) or re.search(
+        r"Running (?:crates/eve-server(?:-it)?/)?tests/it/main\.rs\b", raw_text
+    ):
         req.extend(SENTINEL_IT_CANARY_TESTS)
     if _EVE_SERVER_LIB_CMD_RE.search(raw_text) or (
         "Running unittests src/lib.rs" in raw_text and "eve_server" in raw_text
@@ -2280,8 +2303,9 @@ def _is_cargo_compile_error(out, rc, failed=0, target_dir=None):
 
 
 def _parse_eve_server_shard_cmd(cmd):
-    """If `cmd` is a shardable `cargo test` targeting `-p eve-server` `--lib` or `--test it`,
-    return `(base_cmd, post_flags, filters, chunk_size)`. Otherwise return `None`."""
+    """If `cmd` is a shardable `cargo test` targeting `-p eve-server --lib` or
+    `-p eve-server|eve-server-it --test it`, return `(base_cmd, post_flags, filters, chunk_size)`.
+    Otherwise return `None`."""
     if not cmd or len(cmd) < 4 or os.path.basename(cmd[0]) != "cargo" or cmd[1] != "test":
         return None
     if "--list" in cmd or "--exact" in cmd or "--workspace" in cmd:
@@ -2295,33 +2319,40 @@ def _parse_eve_server_shard_cmd(cmd):
         post = []
     base_cmd = list(pre[:2])
     pre_filters = []
-    is_eve_server = False
+    pkg_name = None
+    is_it = False
+    is_lib = False
     chunk_size = None
     i = 2
     while i < len(pre):
         tok = pre[i]
         if tok in _CARGO_VALUE_OPTS and i + 1 < len(pre):
             val = pre[i + 1]
-            if tok in ("-p", "--package") and val == "eve-server":
-                is_eve_server = True
+            if tok in ("-p", "--package"):
+                pkg_name = val
             elif tok == "--test" and val == "it":
+                is_it = True
                 chunk_size = EVE_SERVER_IT_SHARD_SIZE
             base_cmd.extend((tok, val))
             i += 2
             continue
         if tok.startswith("-"):
-            if tok in ("-p=eve-server", "--package=eve-server"):
-                is_eve_server = True
+            if tok.startswith(("-p=", "--package=")):
+                pkg_name = tok.split("=", 1)[1]
             elif tok == "--lib":
+                is_lib = True
                 chunk_size = EVE_SERVER_LIB_SHARD_SIZE
             elif tok == "--test=it":
+                is_it = True
                 chunk_size = EVE_SERVER_IT_SHARD_SIZE
             base_cmd.append(tok)
             i += 1
             continue
         pre_filters.append(tok)
         i += 1
-    if not is_eve_server or chunk_size is None:
+    if chunk_size is None:
+        return None
+    if not ((is_it and pkg_name in rl.SERVER_IT_PACKAGE_NAMES) or (is_lib and pkg_name == rl.LEGACY_SERVER_IT_PACKAGE)):
         return None
     post_flags = []
     post_filters = []

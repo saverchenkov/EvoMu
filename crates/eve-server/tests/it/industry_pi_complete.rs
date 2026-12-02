@@ -865,7 +865,17 @@ async fn run_pi_full_suite() -> (Option<bool>, Option<i64>, f64, i64, i64) {
                     PyRep::Tuple(vec![PyRep::Integer(7), PyRep::Integer(103), PyRep::Integer(p1_schem_id as i64)]),
                     PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(501), PyRep::List(vec![PyRep::Integer(102), PyRep::Integer(103)]), PyRep::Integer(first_p0_tid as i64), PyRep::Integer(3_000)]),
                     PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(502), PyRep::List(vec![PyRep::Integer(103), PyRep::Integer(104)]), PyRep::Integer(p1_out_tid as i64), PyRep::Integer(p1_out_qty as i64)]),
-                    PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(102), PyRep::Integer(first_p0_tid as i64), PyRep::Real(0.02), PyRep::Integer(3)]),
+                    PyRep::keyval([
+                        ("commandID", PyRep::Integer(10)),
+                        ("pinID", PyRep::Integer(102)),
+                        ("resourceTypeID", PyRep::Integer(first_p0_tid as i64)),
+                        ("headRadius", PyRep::Real(0.02)),
+                        ("heads", PyRep::List(vec![
+                            PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.111), PyRep::Real(0.11)]),
+                            PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Real(0.112), PyRep::Real(0.11)]),
+                            PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Real(0.113), PyRep::Real(0.11)]),
+                        ])),
+                    ]),
                 ]),
             ],
             &kw,

@@ -442,7 +442,8 @@ async fn test_esi_war_killmails_pagination_caching_and_world_state() {
                 aggressor_corp_id: aggr,
                 defender_corp_id: def,
                 mutual: false,
-                started_unix: started,
+                // Declared 24h before `started` so the combat window (`started_unix + 86_400`) began at `started`.
+                started_unix: started - 86_400,
                 active: true,
             },
         );

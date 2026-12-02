@@ -10,11 +10,14 @@
 
 #![forbid(unsafe_code)]
 
-use crate::arch_debt_ratchet::{validate_per_file_baseline, validate_per_file_counts};
+use crate::arch_debt_ratchet::{
+    validate_per_file_baseline, validate_per_file_counts_with_prefix,
+};
 use crate::client_harness::{is_ident_byte, strip_rust_comments_and_literals};
 use crate::notify_ratchet::{
     collect_rs_files_recursive, is_fn_def_header, is_test_only_rel_path, strip_cfg_test_items,
 };
+use crate::workspace_layout::{default_workspace_root, server_source_roots, CrateSourceRoot};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -88,10 +91,7 @@ pub fn default_ratchet_path() -> PathBuf {
 
 /// Default workspace path to `crates/eve-server/src`.
 pub fn default_server_src_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("eve-server")
-        .join("src")
+    crate::workspace_layout::default_server_src_dir().unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn has_word_boundary_before(b: &[u8], pos: usize) -> bool {
@@ -223,13 +223,28 @@ impl SystemLifecycleRatchet {
             .map_err(|e| format!("failed to parse {}: {e}", path.display()))
     }
 
-    /// Verifies the live `crates/eve-server/src` tree against this baseline.
+    /// Verifies all server-family crate `src/` directories in the live workspace against this baseline.
     pub fn verify_default(&self) -> Result<SystemLifecycleReport, String> {
-        self.verify_dir(&default_server_src_dir())
+        self.verify_workspace(&default_workspace_root())
+    }
+
+    /// Scans all server-family crate `src/` directories under `workspace_root` and verifies both `#1542` rules hold.
+    pub fn verify_workspace(&self, workspace_root: &Path) -> Result<SystemLifecycleReport, String> {
+        let roots = server_source_roots(workspace_root)?;
+        self.verify_roots(&roots)
     }
 
     /// Scans `server_src_dir` (non-test Rust files) and verifies both `#1542` rules hold.
     pub fn verify_dir(&self, server_src_dir: &Path) -> Result<SystemLifecycleReport, String> {
+        let single = CrateSourceRoot {
+            crate_name: crate::workspace_layout::PRIMARY_SERVER_CRATE.to_string(),
+            crate_dir: server_src_dir.parent().unwrap_or(server_src_dir).to_path_buf(),
+            src_dir: server_src_dir.to_path_buf(),
+        };
+        self.verify_roots(&[single])
+    }
+
+    fn verify_roots(&self, roots: &[CrateSourceRoot]) -> Result<SystemLifecycleReport, String> {
         if self.version != 2 {
             return Err(format!(
                 "unsupported system_lifecycle_ratchet version {} (expected 2)",
@@ -265,7 +280,12 @@ impl SystemLifecycleRatchet {
             validate_per_file_baseline(rule_name, rule.zero_required, &rule.files)?;
             if let Some(ref prefix) = rule.path_include {
                 for rel in rule.files.keys() {
-                    if !rel.starts_with(prefix.as_str()) {
+                    let stripped = rel
+                        .strip_prefix("crates/")
+                        .and_then(|rest| rest.split_once("/src/"))
+                        .map(|(_, sub)| sub)
+                        .unwrap_or(rel.as_str());
+                    if !stripped.starts_with(prefix.as_str()) {
                         return Err(format!(
                             "rule '{rule_name}' baseline entry '{rel}' must be under '{prefix}'"
                         ));
@@ -280,12 +300,17 @@ impl SystemLifecycleRatchet {
             }
         }
 
-        let mut all_files = Vec::new();
-        collect_rs_files_recursive(server_src_dir, server_src_dir, &mut all_files)?;
-        let prod_files: Vec<(String, PathBuf)> = all_files
-            .into_iter()
-            .filter(|(rel, _)| !is_test_only_rel_path(rel))
-            .collect();
+        let mut prod_files: Vec<(String, String, PathBuf)> = Vec::new();
+        for root in roots {
+            let mut all_files = Vec::new();
+            collect_rs_files_recursive(&root.src_dir, &root.src_dir, &mut all_files)?;
+            for (rel_in_src, path) in all_files {
+                if !is_test_only_rel_path(&rel_in_src) {
+                    let emit_key = root.ratchet_key_for_src_rel(&rel_in_src);
+                    prod_files.push((emit_key, rel_in_src, path));
+                }
+            }
+        }
         let scanned_files = prod_files.len();
 
         let workers = std::thread::available_parallelism()
@@ -300,10 +325,10 @@ impl SystemLifecycleRatchet {
                 for chunk in prod_files.chunks(chunk_size) {
                     handles.push(scope.spawn(move || -> Result<Vec<(String, PerFileScanCounts)>, String> {
                         let mut out = Vec::with_capacity(chunk.len());
-                        for (rel, path) in chunk {
-                            let counts = scan_production_file(rel, path)?;
+                        for (emit_key, rel_in_src, path) in chunk {
+                            let counts = scan_production_file(rel_in_src, path)?;
                             if counts.get_or_spawn_count > 0 || counts.seed_helper_count > 0 {
-                                out.push((rel.clone(), counts));
+                                out.push((emit_key.clone(), counts));
                             }
                         }
                         Ok(out)
@@ -336,9 +361,13 @@ impl SystemLifecycleRatchet {
             (RULE_SEED_IF_MISSING, observed_seed),
         ] {
             let rule = &self.rules[rule_name];
-            if let Err(err) =
-                validate_per_file_counts(rule_name, rule.zero_required, &rule.files, &observed)
-            {
+            if let Err(err) = validate_per_file_counts_with_prefix(
+                rule_name,
+                rule.zero_required,
+                &rule.files,
+                &observed,
+                Some("crates/eve-server/src/"),
+            ) {
                 errors.push(err);
             }
             reports.insert(

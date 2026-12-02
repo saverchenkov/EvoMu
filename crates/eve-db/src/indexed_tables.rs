@@ -10,8 +10,10 @@
 use crate::cow::{
     CowDiffIter, CowMap, IntoIter, Iter, IterMut, Keys, RangeIter, Values, ValuesMut,
 };
-use crate::types::{CharacterRecord, InventoryFlag, InventoryItemRecord};
-use imbl::OrdSet;
+use crate::types::{
+    AllianceRecord, CharacterRecord, InventoryFlag, InventoryItemRecord, KillmailRecord,
+};
+use imbl::{OrdMap, OrdSet};
 use serde::de::{Deserialize, Deserializer};
 use serde::ser::{Serialize, Serializer};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -22,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 trait SecondaryIndexState<V>: Default + Clone {
-    type Key: Copy + Eq;
+    type Key: Clone + Eq;
 
     fn extract_key(value: &V) -> Self::Key;
     fn insert_row(&mut self, id: i64, key: Self::Key);
@@ -301,6 +303,7 @@ macro_rules! define_indexed_table {
             }
 
             /// Single overlay entry point for every `&self` secondary index query (`D4`).
+            #[allow(dead_code)]
             #[inline]
             fn overlay_ids<'a, I, K>(
                 &'a self,
@@ -309,13 +312,14 @@ macro_rules! define_indexed_table {
             ) -> OverlaidIdIter<I>
             where
                 I: Iterator<Item = i64> + 'a,
-                K: Fn(<$indexes as SecondaryIndexState<$record>>::Key) -> bool,
+                K: Fn(&<$indexes as SecondaryIndexState<$record>>::Key) -> bool,
             {
                 let indexes = self.ensure_indexes();
-                let (skip_id, inject_id) = if let Some((pid, old_key)) = self.pending {
+                let (skip_id, inject_id) = if let Some((pid, old_key)) = self.pending.as_ref() {
+                    let pid = *pid;
                     let old_matches = key_matches(old_key);
                     let cur_matches = self.rows.get(&pid).is_some_and(|row| {
-                        key_matches(<$indexes as SecondaryIndexState<$record>>::extract_key(row))
+                        key_matches(&<$indexes as SecondaryIndexState<$record>>::extract_key(row))
                     });
                     match (old_matches, cur_matches) {
                         (false, true) => (None, Some(pid)),
@@ -599,7 +603,7 @@ macro_rules! define_indexed_table {
                 Self {
                     rows: self.rows.clone(),
                     indexes: OnceLock::from(indexes),
-                    pending: self.pending,
+                    pending: self.pending.clone(),
                     #[cfg(any(test, feature = "testkit"))]
                     walk_count: Arc::clone(&self.walk_count),
                 }
@@ -770,7 +774,7 @@ macro_rules! define_indexed_table {
                     let inserted_key =
                         <$indexes as SecondaryIndexState<$record>>::extract_key(&val);
                     if let Some(indexes) = self.table.indexes.get_mut() {
-                        indexes.insert_row(self.key, inserted_key);
+                        indexes.insert_row(self.key, inserted_key.clone());
                     }
                     self.table.rows.insert(self.key, val);
                     if self.table.indexes.get().is_some() {
@@ -1249,6 +1253,422 @@ impl IndexedCharacterTable {
             }
             _ => false,
         }
+    }
+}
+
+#[derive(Clone, Default)]
+struct AllianceIndexes {
+    by_member_corp: OrdMap<i64, i64>,
+}
+
+impl SecondaryIndexState<AllianceRecord> for AllianceIndexes {
+    type Key = OrdSet<i64>;
+
+    #[inline]
+    fn extract_key(rec: &AllianceRecord) -> Self::Key {
+        rec.member_corp_ids
+            .iter()
+            .copied()
+            .filter(|&cid| cid > 0)
+            .collect()
+    }
+
+    #[inline]
+    fn insert_row(&mut self, alliance_id: i64, members: Self::Key) {
+        if alliance_id <= 0 {
+            return;
+        }
+        for corp_id in members {
+            self.by_member_corp.insert(corp_id, alliance_id);
+        }
+    }
+
+    #[inline]
+    fn remove_row(&mut self, alliance_id: i64, members: Self::Key) {
+        for corp_id in members {
+            if self.by_member_corp.get(&corp_id) == Some(&alliance_id) {
+                self.by_member_corp.remove(&corp_id);
+            }
+        }
+    }
+
+    #[inline]
+    fn update_row(&mut self, alliance_id: i64, old: Self::Key, new: Self::Key) {
+        if alliance_id <= 0 {
+            return;
+        }
+        for corp_id in old.iter().copied() {
+            if !new.contains(&corp_id) && self.by_member_corp.get(&corp_id) == Some(&alliance_id) {
+                self.by_member_corp.remove(&corp_id);
+            }
+        }
+        for corp_id in new {
+            if !old.contains(&corp_id) {
+                self.by_member_corp.insert(corp_id, alliance_id);
+            }
+        }
+    }
+}
+
+define_indexed_table!(
+    table = IndexedAllianceTable,
+    record = AllianceRecord,
+    indexes = AllianceIndexes,
+    entry = AllianceTableEntry,
+    table_doc = "Copy-on-Write alliance table with an `O(log A)` persistent `corp_id -> alliance_id` index (`by_member_corp`).",
+);
+
+impl IndexedAllianceTable {
+    /// Resolves the positive alliance ID owning `corp_id` via `by_member_corp` in `O(log A)`
+    /// without scanning corporation or alliance tables, overlaying any pending mutable row.
+    #[inline]
+    pub fn alliance_of_corp(&self, corp_id: i64) -> Option<i64> {
+        if corp_id <= 0 {
+            return None;
+        }
+        let indexes = self.ensure_indexes();
+        if let Some((pid, old_members)) = self.pending.as_ref() {
+            if *pid > 0
+                && self
+                    .rows
+                    .get(pid)
+                    .is_some_and(|al| al.member_corp_ids.contains(&corp_id))
+                && (!old_members.contains(&corp_id)
+                    || indexes.by_member_corp.get(&corp_id) == Some(pid))
+            {
+                return Some(*pid);
+            }
+            if old_members.contains(&corp_id)
+                && indexes.by_member_corp.get(&corp_id) == Some(pid)
+            {
+                return None;
+            }
+        }
+        indexes
+            .by_member_corp
+            .get(&corp_id)
+            .copied()
+            .filter(|&aid| aid > 0)
+    }
+}
+
+#[derive(Clone, Default)]
+struct KillmailIndexes {
+    by_party_entity: OrdSet<(i64, i64)>,
+    /// Kill IDs with non-positive victim or attacker corp (`<= 0`) whose affiliation resolves
+    /// through character/alliance tables at query time (`BF-03`).
+    zero_corp_kills: OrdSet<i64>,
+}
+
+impl KillmailIndexes {
+    #[inline]
+    fn dedup_entities(keys: [i64; 4]) -> ([i64; 4], usize) {
+        let mut out = [0i64; 4];
+        let mut len = 0usize;
+        for id in keys {
+            if id > 0 && !out[..len].contains(&id) {
+                out[len] = id;
+                len += 1;
+            }
+        }
+        (out, len)
+    }
+}
+
+impl SecondaryIndexState<KillmailRecord> for KillmailIndexes {
+    type Key = ([i64; 4], bool);
+
+    #[inline]
+    fn extract_key(km: &KillmailRecord) -> Self::Key {
+        (
+            [
+                km.victim_corp_id,
+                km.victim_alliance_id.unwrap_or(0),
+                km.attacker_corp_id,
+                km.attacker_alliance_id.unwrap_or(0),
+            ],
+            km.victim_corp_id <= 0 || km.attacker_corp_id <= 0,
+        )
+    }
+
+    #[inline]
+    fn insert_row(&mut self, kill_id: i64, (key, has_zero_corp): Self::Key) {
+        let (ents, len) = Self::dedup_entities(key);
+        for &eid in &ents[..len] {
+            self.by_party_entity.insert((eid, kill_id));
+        }
+        if has_zero_corp {
+            self.zero_corp_kills.insert(kill_id);
+        }
+    }
+
+    #[inline]
+    fn remove_row(&mut self, kill_id: i64, (key, has_zero_corp): Self::Key) {
+        let (ents, len) = Self::dedup_entities(key);
+        for &eid in &ents[..len] {
+            self.by_party_entity.remove(&(eid, kill_id));
+        }
+        if has_zero_corp {
+            self.zero_corp_kills.remove(&kill_id);
+        }
+    }
+
+    #[inline]
+    fn update_row(&mut self, kill_id: i64, old: Self::Key, new: Self::Key) {
+        if old == new {
+            return;
+        }
+        let (old_ents, old_len) = Self::dedup_entities(old.0);
+        let (new_ents, new_len) = Self::dedup_entities(new.0);
+        for &eid in &old_ents[..old_len] {
+            if !new_ents[..new_len].contains(&eid) {
+                self.by_party_entity.remove(&(eid, kill_id));
+            }
+        }
+        for &eid in &new_ents[..new_len] {
+            if !old_ents[..old_len].contains(&eid) {
+                self.by_party_entity.insert((eid, kill_id));
+            }
+        }
+        if old.1 && !new.1 {
+            self.zero_corp_kills.remove(&kill_id);
+        } else if !old.1 && new.1 {
+            self.zero_corp_kills.insert(kill_id);
+        }
+    }
+}
+
+define_indexed_table!(
+    table = IndexedKillmailTableInner,
+    record = KillmailRecord,
+    indexes = KillmailIndexes,
+    entry = KillmailTableEntry,
+    table_doc = "Internal indexed killmail storage backing [`IndexedKillmailTable`].",
+);
+
+/// Copy-on-Write killmail table indexing `(entity_id, kill_id)` pairs for O(log K) war-party
+/// lookup while tracking unindexed raw `insert` / `get_mut` kill IDs outside `record_killmail`.
+#[derive(Clone, Default, Debug)]
+pub struct IndexedKillmailTable {
+    inner: IndexedKillmailTableInner,
+    raw_war_unindexed: OrdSet<i64>,
+}
+
+impl IndexedKillmailTable {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn with_capacity(_cap: usize) -> Self {
+        Self::new()
+    }
+
+    #[inline]
+    pub fn insert(&mut self, key: i64, value: KillmailRecord) -> Option<KillmailRecord> {
+        self.raw_war_unindexed.insert(key);
+        self.inner.insert(key, value)
+    }
+
+    /// Inserts a killmail already accounted for by `war_kills_index` (`record_killmail`, SQLite load).
+    #[inline]
+    pub(crate) fn insert_war_indexed(
+        &mut self,
+        key: i64,
+        value: KillmailRecord,
+    ) -> Option<KillmailRecord> {
+        self.raw_war_unindexed.remove(&key);
+        self.inner.insert(key, value)
+    }
+
+    #[inline]
+    pub fn remove(&mut self, key: &i64) -> Option<KillmailRecord> {
+        self.raw_war_unindexed.remove(key);
+        self.inner.remove(key)
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.raw_war_unindexed.clear();
+        self.inner.clear();
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, key: &i64) -> Option<&mut KillmailRecord> {
+        let row = self.inner.get_mut(key)?;
+        self.raw_war_unindexed.insert(*key);
+        Some(row)
+    }
+
+    #[inline]
+    pub fn iter_mut(&mut self) -> IterMut<'_, i64, KillmailRecord> {
+        for &id in self.inner.rows.keys() {
+            self.raw_war_unindexed.insert(id);
+        }
+        self.inner.iter_mut()
+    }
+
+    /// Returns an `O(log K + k)` iterator of killmail IDs involving `entity_id` (corp or alliance)
+    /// as either victim or attacker, sorted ascending.
+    #[inline]
+    pub fn ids_for_entity(&self, entity_id: i64) -> impl Iterator<Item = i64> + '_ {
+        self.inner.overlay_ids(
+            move |idx| {
+                (entity_id > 0)
+                    .then(|| {
+                        idx.by_party_entity
+                            .range((entity_id, i64::MIN)..=(entity_id, i64::MAX))
+                            .map(|&(_, id)| id)
+                    })
+                    .into_iter()
+                    .flatten()
+            },
+            move |(k, _)| entity_id > 0 && k.contains(&entity_id),
+        )
+    }
+
+    /// Returns an `O(log K + k_zero)` iterator of killmail IDs whose recorded victim or
+    /// attacker corporation ID is `<= 0`, sorted ascending.
+    #[inline]
+    pub fn zero_corp_ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.inner.overlay_ids(
+            |idx| idx.zero_corp_kills.iter().copied(),
+            |(_, has_zero_corp)| *has_zero_corp,
+        )
+    }
+
+    /// Returns killmail IDs inserted or mutated outside `record_killmail` / `rebuild_war_kills_index`.
+    #[inline]
+    pub fn raw_war_unindexed(&self) -> impl Iterator<Item = i64> + '_ {
+        self.raw_war_unindexed.iter().copied()
+    }
+
+    #[inline]
+    pub(crate) fn clear_raw_war_unindexed(&mut self) {
+        self.raw_war_unindexed.clear();
+    }
+
+    #[inline]
+    pub(crate) fn settle_and_ensure_index(&mut self) {
+        self.inner.settle_and_ensure_index();
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    #[inline]
+    pub(crate) fn is_settled_with_index(&self) -> bool {
+        self.inner.is_settled_with_index()
+    }
+}
+
+impl std::ops::Deref for IndexedKillmailTable {
+    type Target = IndexedKillmailTableInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl PartialEq for IndexedKillmailTable {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+impl Eq for IndexedKillmailTable {}
+
+impl Index<&i64> for IndexedKillmailTable {
+    type Output = KillmailRecord;
+
+    #[inline]
+    fn index(&self, key: &i64) -> &Self::Output {
+        &self.inner[key]
+    }
+}
+
+impl FromIterator<(i64, KillmailRecord)> for IndexedKillmailTable {
+    fn from_iter<T: IntoIterator<Item = (i64, KillmailRecord)>>(iter: T) -> Self {
+        let inner = IndexedKillmailTableInner::from_iter(iter);
+        let raw_war_unindexed: OrdSet<i64> = inner.keys().copied().collect();
+        Self {
+            inner,
+            raw_war_unindexed,
+        }
+    }
+}
+
+impl Extend<(i64, KillmailRecord)> for IndexedKillmailTable {
+    fn extend<T: IntoIterator<Item = (i64, KillmailRecord)>>(&mut self, iter: T) {
+        for (k, v) in iter {
+            self.insert(k, v);
+        }
+    }
+}
+
+impl IntoIterator for IndexedKillmailTable {
+    type Item = (i64, KillmailRecord);
+    type IntoIter = IntoIter<i64, KillmailRecord>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a IndexedKillmailTable {
+    type Item = (&'a i64, &'a KillmailRecord);
+    type IntoIter = Iter<'a, i64, KillmailRecord>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.inner.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut IndexedKillmailTable {
+    type Item = (&'a i64, &'a mut KillmailRecord);
+    type IntoIter = IterMut<'a, i64, KillmailRecord>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+impl From<HashMap<i64, KillmailRecord>> for IndexedKillmailTable {
+    fn from(map: HashMap<i64, KillmailRecord>) -> Self {
+        map.into_iter().collect()
+    }
+}
+
+impl From<BTreeMap<i64, KillmailRecord>> for IndexedKillmailTable {
+    fn from(map: BTreeMap<i64, KillmailRecord>) -> Self {
+        map.into_iter().collect()
+    }
+}
+
+impl<const N: usize> From<[(i64, KillmailRecord); N]> for IndexedKillmailTable {
+    fn from(arr: [(i64, KillmailRecord); N]) -> Self {
+        arr.into_iter().collect()
+    }
+}
+
+impl Serialize for IndexedKillmailTable {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.inner.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for IndexedKillmailTable {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let inner = IndexedKillmailTableInner::deserialize(deserializer)?;
+        let raw_war_unindexed: OrdSet<i64> = inner.keys().copied().collect();
+        Ok(Self {
+            inner,
+            raw_war_unindexed,
+        })
     }
 }
 

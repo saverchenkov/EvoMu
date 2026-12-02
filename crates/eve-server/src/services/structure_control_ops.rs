@@ -100,9 +100,7 @@ fn resolve_verified_defense_acl_corp_and_alliance(
     if corp_id <= 0 || is_npc_corp_id_range(corp_id) { return (0, 0); }
     let Some(corp) = snap.corporations.get(&corp_id) else { return (0, 0); };
     if eve_db::is_excluded_corp_member(corp, char_id) { return (0, 0); }
-    let ally = corp.alliance_id
-        .or_else(|| snap.alliances.values().find(|a| a.member_corp_ids.contains(&corp_id)).map(|a| a.alliance_id))
-        .filter(|&id| id > 0).unwrap_or(0);
+    let ally = snap.alliances.alliance_of_corp(corp_id).unwrap_or(0);
     (corp_id, ally)
 }
 

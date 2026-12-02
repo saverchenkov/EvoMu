@@ -129,7 +129,17 @@ async fn test_pi_planet_mgr_rpc() {
         PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Integer(102), PyRep::Integer(103), PyRep::Integer(0)]),
         PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Integer(103), PyRep::Integer(104), PyRep::Integer(0)]),
         PyRep::Tuple(vec![PyRep::Integer(7), PyRep::Integer(103), PyRep::Integer(water_schem)]),
-        PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(102), PyRep::Integer(AQUEOUS_LIQUIDS_P0_TYPE as i64), PyRep::Real(0.02), PyRep::Integer(3)]),
+        PyRep::keyval([
+            ("commandID", PyRep::Integer(10)),
+            ("pinID", PyRep::Integer(102)),
+            ("resourceTypeID", PyRep::Integer(AQUEOUS_LIQUIDS_P0_TYPE as i64)),
+            ("headRadius", PyRep::Real(0.02)),
+            ("heads", PyRep::List(vec![
+                PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.111), PyRep::Real(0.11)]),
+                PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Real(0.112), PyRep::Real(0.11)]),
+                PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Real(0.113), PyRep::Real(0.11)]),
+            ])),
+        ]),
     ];
     let net_rep = ctx
         .dispatch_rpc(&mut sess, "planetMgr", None, "UserUpdateNetwork", &[PyRep::Integer(JITA_PLANET_ID), PyRep::List(update_cmds)], &kw, None)

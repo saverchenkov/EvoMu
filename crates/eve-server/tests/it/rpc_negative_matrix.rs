@@ -4464,6 +4464,7 @@ fn esi_target_b_mutated(fix: &MatrixFixture, base: &EsiRuntimeSig, cur: &EsiRunt
         cluster_and_runtime: ref sb_cluster_and_runtime,
         entity_kv: _,
         insurance_contracts: _,
+        war_kills_index: _,
     } = *b;
     let WorldStateSnapshot {
         next_entity_id: _,
@@ -4639,6 +4640,7 @@ fn esi_target_b_mutated(fix: &MatrixFixture, base: &EsiRuntimeSig, cur: &EsiRunt
         cluster_and_runtime: ref sc_cluster_and_runtime,
         entity_kv: _,
         insurance_contracts: _,
+        war_kills_index: _,
     } = *c;
 
     // 1. Direct Character B / Account B / Corp B / Alliance B keyed tables.
@@ -5547,11 +5549,6 @@ fn esi_target_b_mutated(fix: &MatrixFixture, base: &EsiRuntimeSig, cur: &EsiRunt
             sb_war_state.mutual_invites.iter(),
             sc_war_state.mutual_invites.iter(),
             |&(a, b_id), _| b_entity_ids.contains(&a) || b_entity_ids.contains(&b_id),
-        )
-        || filtered_entries_changed(
-            sb_war_state.ally_expires_unix.iter(),
-            sc_war_state.ally_expires_unix.iter(),
-            |&(wid, id), _| wid == fix.b_war_id || b_entity_ids.contains(&id),
         )
         || sb_war_state
             .negotiations
@@ -6477,6 +6474,8 @@ fn target_b_sub_stores_mutated(
             char_cohorts,
             user_cohorts,
             character_locks,
+            omega_subscriptions,
+            account_created_unix,
             omega_downgraded,
             server_runtime_json,
         } = cl;
@@ -6599,6 +6598,8 @@ fn target_b_sub_stores_mutated(
             ),
             (
                 character_locks.get(&CHAR_B_ID).cloned(),
+                omega_subscriptions.get(&USER_B_ID).copied(),
+                account_created_unix.get(&USER_B_ID).copied(),
                 omega_downgraded.contains(&USER_B_ID),
                 [USER_B_ID as i64, CHAR_B_ID]
                     .into_iter()

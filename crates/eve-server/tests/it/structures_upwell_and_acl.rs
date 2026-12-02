@@ -6698,10 +6698,21 @@ async fn test_upwell_anchoring_quantum_core_pochven_and_palatine() {
     let now_war = ctx.now_unix();
     ctx.db.with_mut_snapshot(|snap| {
         snap.wars.clear();
-        snap.corporations.get_mut(&my_corp).unwrap().alliance_id = Some(ally_a);
         let mut rcorp = snap.corporations.get(&my_corp).unwrap().clone();
-        rcorp.corporation_id = RIVAL_CORP; rcorp.alliance_id = Some(ally_b);
+        rcorp.corporation_id = RIVAL_CORP;
         snap.corporations.insert(RIVAL_CORP, rcorp);
+        for (aid, cid) in [(ally_a, my_corp), (ally_b, RIVAL_CORP)] {
+            snap.alliances.insert(
+                aid,
+                eve_db::AllianceRecord {
+                    alliance_id: aid,
+                    executor_corp_id: cid,
+                    member_corp_ids: [cid].into_iter().collect(),
+                    ..Default::default()
+                },
+            );
+            snap.set_corporation_alliance(cid, Some(aid));
+        }
         snap.characters.get_mut(&OWNER).unwrap().alliance_id = Some(ally_a);
         snap.wars.insert(88, eve_db::WarRecord { war_id: 88, aggressor_corp_id: ally_a, defender_corp_id: ally_b, mutual: false, started_unix: now_war, active: true });
     });

@@ -121,7 +121,22 @@ fn cmd_route(id: i64, path: &[i64], tid: TypeId, qty: i64) -> PyRep {
 }
 
 fn cmd_extractor_program(id: i64, tid: TypeId, radius: f64, heads: i64) -> PyRep {
-    PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(id), PyRep::Integer(tid as i64), PyRep::Real(radius), PyRep::Integer(heads)])
+    let heads_list: Vec<PyRep> = (1..=heads)
+        .map(|hid| {
+            PyRep::Tuple(vec![
+                PyRep::Integer(hid),
+                PyRep::Real(0.15 + 0.005 * (hid as f64)),
+                PyRep::Real(0.15),
+            ])
+        })
+        .collect();
+    PyRep::keyval([
+        ("commandID", PyRep::Integer(10)),
+        ("pinID", PyRep::Integer(id)),
+        ("resourceTypeID", PyRep::Integer(tid as i64)),
+        ("headRadius", PyRep::Real(radius)),
+        ("heads", PyRep::List(heads_list)),
+    ])
 }
 
 /// Test colony queries and network lifecycle:
@@ -311,24 +326,13 @@ async fn test_planet_mgr_resource_info_and_planet_queries() {
         }
     });
 
-    // Determine a valid resource on the planet (V24 returns Dict {resourceTypeID: quality})
-    let res_info_initial = rpc(&ctx, &mut sess, "planetMgr", "GetPlanetResourceInfo", &[PyRep::Integer(JITA_PLANET_ID)])
+    // 1. Both GetPlanetResourceInfo and GetResourceData require Remote Sensing (13279) >= 1
+    let res_info_unlearned = rpc(&ctx, &mut sess, "planetMgr", "GetPlanetResourceInfo", &[PyRep::Integer(JITA_PLANET_ID)])
         .await
-        .expect("GetPlanetResourceInfo");
-    let PyRep::Dict(resources_initial) = res_info_initial else {
-        panic!("expected PyRep::Dict from GetPlanetResourceInfo, got {res_info_initial:?}");
-    };
-    assert!(!resources_initial.is_empty());
-    let valid_p0_tid = resources_initial[0].0.as_i64().expect("resourceTypeID");
-    assert!(
-        resources_initial[0]
-            .1
-            .as_f64()
-            .is_some_and(|q| q > 0.0 && q <= MAX_DISPLAY_QUALITY && (q / MAX_DISPLAY_QUALITY) <= 1.0)
-    );
+        .expect_err("GetPlanetResourceInfo must require Remote Sensing");
+    assert_eq!(res_info_unlearned.code, "PISkillRequiredToSurveyPlanetResources");
 
-    // 1. GetResourceData requires Remote Sensing (13279) >= 1
-    let unlearned_err = rpc(&ctx, &mut sess, "planetMgr", "GetResourceData", &[PyRep::Integer(JITA_PLANET_ID), PyRep::Integer(valid_p0_tid)])
+    let unlearned_err = rpc(&ctx, &mut sess, "planetMgr", "GetResourceData", &[PyRep::Integer(JITA_PLANET_ID), PyRep::Integer(2268)])
         .await
         .expect_err("PISkillRequiredToSurveyPlanetResources");
     assert_eq!(unlearned_err.code, "PISkillRequiredToSurveyPlanetResources");
@@ -346,7 +350,14 @@ async fn test_planet_mgr_resource_info_and_planet_queries() {
     let PyRep::Dict(res_dict) = res_info else {
         panic!("expected PyRep::Dict from GetPlanetResourceInfo, got {res_info:?}");
     };
-    assert_eq!(res_dict.len(), resources_initial.len());
+    assert!(!res_dict.is_empty());
+    let valid_p0_tid = res_dict[0].0.as_i64().expect("resourceTypeID");
+    assert!(
+        res_dict[0]
+            .1
+            .as_f64()
+            .is_some_and(|q| q > 0.0 && q <= MAX_DISPLAY_QUALITY && (q / MAX_DISPLAY_QUALITY) <= 1.0)
+    );
     for (k, v) in &res_dict {
         assert!(k.as_i64().unwrap_or(0) > 0);
         let q = v.as_f64().unwrap_or(0.0);

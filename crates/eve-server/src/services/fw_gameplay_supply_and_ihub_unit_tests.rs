@@ -232,7 +232,7 @@ async fn tick_fw_gameplay_contested_pause_guards_supply_defense_battlefield_and_
                 shield_hp: 400.0,
                 armor_hp: 500.0,
                 hull_hp: 500.0,
-                position: [250_000.0 + ((g_def_uncontested.unsigned_abs() % 11) as f64) * 4_000.0, 0.0, 0.0],
+                position: pocket_pos_for_complex(g_def_uncontested).to_array(),
                 last_damage_unix: now.saturating_sub(35),
                 ..Default::default()
             },

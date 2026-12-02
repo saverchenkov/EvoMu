@@ -798,7 +798,24 @@ fn facility_tax_corrupted_json_nested_locations_and_corp_divisional_facilities()
     sess2.corporation_id = Some(corp_id);
     sess2.solar_system_id = Some(sys_id);
     let r_bp = handle_industry_facilities_bps(&ctx2, &mut sess2, "blueprintManager", "GetBlueprintData", &[PyRep::Integer(892_301)], &kw).unwrap().unwrap();
-    assert_ne!(r_bp, PyRep::None);
+    assert_eq!(r_bp.dict_get("solarSystemID"), Some(&PyRep::Integer(i64::from(sys_id))));
+    assert_eq!(r_bp.dict_get("locationTypeID"), Some(&PyRep::Integer(5)));
+
+    // Blueprint at an unknown/unresolvable station must fail GetBlueprintData instead of fabricating caller's system or type 1529.
+    let err_unresolved = handle_industry_facilities_bps(&ctx2, &mut sess2, "blueprintManager", "GetBlueprintData", &[PyRep::Integer(892_302)], &kw).unwrap().unwrap_err();
+    assert_eq!(err_unresolved.code, "NotFound");
+
+    // GetBlueprintDataByOwner omits unresolvable-location blueprints even when caller has a session/char solarSystemID.
+    let by_owner_all = handle_industry_facilities_bps(&ctx2, &mut sess2, "blueprintManager", "GetBlueprintDataByOwner", &[PyRep::Integer(char_id)], &kw).unwrap().unwrap();
+    let PyRep::Tuple(all_pair) = by_owner_all else {
+        panic!("expected 2-tuple from GetBlueprintDataByOwner");
+    };
+    let PyRep::List(all_bps) = &all_pair[0] else {
+        panic!("expected blueprint list");
+    };
+    assert!(all_bps.iter().all(|b| b.dict_get("itemID") != Some(&PyRep::Integer(892_302))), "unresolvable blueprint must not inherit caller's solar system");
+    assert!(all_bps.iter().any(|b| b.dict_get("itemID") == Some(&PyRep::Integer(892_301))));
+
     let by_owner_filt = handle_industry_facilities_bps(&ctx2, &mut sess2, "blueprintManager", "GetBlueprintDataByOwner", &[PyRep::Integer(char_id), PyRep::Integer(jita_st)], &kw).unwrap().unwrap();
     assert_ne!(by_owner_filt, PyRep::None);
     assert_eq!(handle_industry_facilities_bps(&ctx2, &mut sess2, "blueprintManager", "GetBlueprintDataByOwner", &[PyRep::Integer(char_id + 99)], &kw).unwrap().unwrap_err().code, "IndustryBlueprintAccessDenied");

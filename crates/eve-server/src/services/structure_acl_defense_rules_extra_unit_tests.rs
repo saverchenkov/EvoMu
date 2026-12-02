@@ -346,8 +346,9 @@ fn auto_defense_highsec_concord_rule_lowsec_standing_acl_war_warmup_and_cyno_inh
             from_corp: 98820,
             isk: IskCents(0),
             message: String::new(),
-            status: "Accepted".into(),
+            status: eve_db::PersistedNegStatus::Accepted,
             effective_unix: Some(now.saturating_sub(10)),
+            expires_unix: None,
         });
         assert!(are_corps_at_war_in_snap(snap, 98822, 98820, now));
     });

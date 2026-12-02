@@ -217,7 +217,10 @@ async fn test_d6_industry_pi_and_market_wallet_history_durable_across_sqlite_res
                     PyRep::Tuple(vec![PyRep::Integer(5), PyRep::Integer(102), PyRep::Integer(103), PyRep::Integer(1)]),
                     PyRep::Tuple(vec![PyRep::Integer(7), PyRep::Integer(103), PyRep::Integer(121)]),
                     PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(501), PyRep::List(vec![PyRep::Integer(102), PyRep::Integer(103)]), PyRep::Integer(first_p0_tid), PyRep::Integer(3_000)]),
-                    PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(102), PyRep::Integer(first_p0_tid), PyRep::Real(0.02), PyRep::Integer(3)]),
+                    PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(102), PyRep::Integer(1), PyRep::Real(0.11), PyRep::Real(0.11)]),
+                    PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(102), PyRep::Integer(2), PyRep::Real(0.12), PyRep::Real(0.11)]),
+                    PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(102), PyRep::Integer(3), PyRep::Real(0.11), PyRep::Real(0.12)]),
+                    PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(102), PyRep::Integer(first_p0_tid), PyRep::Real(0.02)]),
                 ]),
             ],
         ).await.expect("UserUpdateNetwork");
@@ -380,8 +383,22 @@ async fn test_d6_pve_progress_and_abyssal_restart_durable_across_sqlite_restart(
 
         let any_agent = *ctx.sde.agents.keys().next().unwrap();
         call(&ctx, &mut sess_p1, "agentMgr", "DoAction", &[PyRep::Integer(18), PyRep::Integer(any_agent), PyRep::String("Amarr".into())]).await.expect("StartEpicArc");
+        // Co-locate at Jita's agent station (60_015_169) while requesting/declining; Jita 4-4 has no agents.
+        let prev_st = sess_p1.station_id;
+        ctx.db.with_mut_snapshot(|s| {
+            if let Some(ch) = s.characters.get_mut(&P1) {
+                ch.station_id = Some(60_015_169);
+            }
+        });
+        sess_p1.station_id = Some(60_015_169);
         call(&ctx, &mut sess_p1, "agentMgr", "DoAction", &[PyRep::Integer(2)]).await.expect("OfferMission");
         let dec1 = call(&ctx, &mut sess_p1, "agentMgr", "DoAction", &[PyRep::Integer(9)]).await.expect("DeclineMission 1");
+        ctx.db.with_mut_snapshot(|s| {
+            if let Some(ch) = s.characters.get_mut(&P1) {
+                ch.station_id = prev_st;
+            }
+        });
+        sess_p1.station_id = prev_st;
         assert_eq!(eve_server::services::agents_missions::agent_action_info(&dec1).dict_get("standingPenaltyApplied").and_then(|v| v.as_bool()), Some(false));
 
         call(&ctx, &mut sess_p1, "stationSvc", "Undock", &[]).await.expect("Undock P1");
@@ -531,8 +548,21 @@ async fn test_d6_pve_progress_and_abyssal_restart_durable_across_sqlite_restart(
 
         let arcs = call(&ctx, &mut sess_p1, "agentMgr", "GetMyEpicArcStatus", &[]).await.expect("GetMyEpicArcStatus");
         assert!(format!("{arcs:?}").contains("Amarr"));
+        let prev_st = sess_p1.station_id;
+        ctx.db.with_mut_snapshot(|s| {
+            if let Some(ch) = s.characters.get_mut(&P1) {
+                ch.station_id = Some(60_015_169);
+            }
+        });
+        sess_p1.station_id = Some(60_015_169);
         call(&ctx, &mut sess_p1, "agentMgr", "DoAction", &[PyRep::Integer(2)]).await.expect("OfferMission 2");
         let dec2 = call(&ctx, &mut sess_p1, "agentMgr", "DoAction", &[PyRep::Integer(9)]).await.expect("DeclineMission 2");
+        ctx.db.with_mut_snapshot(|s| {
+            if let Some(ch) = s.characters.get_mut(&P1) {
+                ch.station_id = prev_st;
+            }
+        });
+        sess_p1.station_id = prev_st;
         assert_eq!(eve_server::services::agents_missions::agent_action_info(&dec2).dict_get("standingPenaltyApplied").and_then(|v| v.as_bool()), Some(true));
     }
 

@@ -106,6 +106,79 @@ pub fn sync_industry_job_pause_states_on_service_change(
     sync_industry_job_pause_states_at(snap, now_unix, true);
 }
 
+/// Result of projecting or synchronizing an industry job's pause/resume state against
+/// its hosting facility's current online state and offline timestamp.
+pub(crate) struct IndustryJobPauseTransition {
+    pub(crate) job: eve_db::IndustryJobRecord,
+    pub(crate) meta: super::IndustryJobCostMeta,
+    pub(crate) job_changed: bool,
+    pub(crate) meta_changed: bool,
+}
+
+/// Computes the canonical pause/resume state transition for an active or paused industry job.
+/// Shared between mutating lifecycle sync (`sync_industry_job_pause_states_at`) and read-only
+/// job views (`effective_industry_job_view`) so UI reads match completion accounting.
+pub(crate) fn compute_industry_job_pause_transition(
+    snap: &eve_db::WorldStateSnapshot,
+    job: &eve_db::IndustryJobRecord,
+    meta: &super::IndustryJobCostMeta,
+    now_unix: u64,
+    offline_is_now: bool,
+) -> IndustryJobPauseTransition {
+    let mut j_out = job.clone();
+    let mut meta_out = meta.clone();
+    let mut job_changed = false;
+    let mut meta_changed = false;
+    if job.status != "Active" && job.status != "Paused" {
+        return IndustryJobPauseTransition {
+            job: j_out,
+            meta: meta_out,
+            job_changed,
+            meta_changed,
+        };
+    }
+    let online = is_structure_industry_service_online(snap, job.facility_id, job.activity_id);
+    if !online && job.status == "Active" {
+        if !meta.ready_before_offline {
+            let ready_at = job.start_unix.saturating_add(job.duration_seconds);
+            let offline_opt = resolve_facility_offline_moment_opt(snap, job.facility_id)
+                .or(offline_is_now.then_some(now_unix));
+            if offline_opt.is_some_and(|m| ready_at <= m) {
+                meta_out.ready_before_offline = true;
+                meta_changed = true;
+            } else {
+                let pause_ts = offline_opt.unwrap_or(now_unix).max(job.start_unix);
+                j_out.status = "Paused".into();
+                job_changed = true;
+                if meta_out.paused_at_unix.is_none() {
+                    meta_out.paused_at_unix = Some(pause_ts);
+                    meta_changed = true;
+                }
+            }
+        }
+    } else if online && job.status == "Paused" {
+        let pause_start = meta_out.paused_at_unix.unwrap_or(now_unix);
+        let paused_secs = now_unix.saturating_sub(pause_start);
+        j_out.duration_seconds = j_out.duration_seconds.saturating_add(paused_secs);
+        j_out.status = "Active".into();
+        meta_out.paused_at_unix = None;
+        job_changed = true;
+        meta_changed = true;
+    } else if !online && job.status == "Paused" && meta_out.paused_at_unix.is_none() {
+        let pause_ts = resolve_facility_offline_moment_opt(snap, job.facility_id)
+            .unwrap_or(now_unix)
+            .max(job.start_unix);
+        meta_out.paused_at_unix = Some(pause_ts);
+        meta_changed = true;
+    }
+    IndustryJobPauseTransition {
+        job: j_out,
+        meta: meta_out,
+        job_changed,
+        meta_changed,
+    }
+}
+
 pub(crate) fn sync_industry_job_pause_states_at(
     snap: &mut eve_db::WorldStateSnapshot,
     now_unix: u64,
@@ -113,56 +186,25 @@ pub(crate) fn sync_industry_job_pause_states_at(
 ) {
     let job_ids: Vec<i64> = snap.industry_jobs.keys().copied().collect();
     for jid in job_ids {
-        let Some((facility_id, activity_id, status, start_unix, duration_seconds)) = snap
-            .industry_jobs
-            .get(&jid)
-            .map(|j| {
-                (
-                    j.facility_id,
-                    j.activity_id,
-                    j.status.clone(),
-                    j.start_unix,
-                    j.duration_seconds,
-                )
-            })
-        else {
+        let Some(job_snapshot) = snap.industry_jobs.get(&jid).cloned() else {
             continue;
         };
-        if status != "Active" && status != "Paused" {
+        if job_snapshot.status != "Active" && job_snapshot.status != "Paused" {
             continue;
         }
-        let online = is_structure_industry_service_online(snap, facility_id, activity_id);
-        if !online && status == "Active" {
-            let ready_at = start_unix.saturating_add(duration_seconds);
-            let offline_opt = resolve_facility_offline_moment_opt(snap, facility_id)
-                .or(offline_is_now.then_some(now_unix));
-            let mut meta = super::load_job_cost_meta(snap, jid).unwrap_or_default();
-            if meta.ready_before_offline {
-                continue;
-            }
-            if offline_opt.is_some_and(|m| ready_at <= m) {
-                meta.ready_before_offline = true;
-                super::save_job_cost_meta(snap, jid, &meta);
-                continue;
-            }
-            let pause_ts = offline_opt.unwrap_or(now_unix).max(start_unix);
-            if let Some(j_mut) = snap.industry_jobs.get_mut(&jid) {
-                j_mut.status = "Paused".into();
-            }
-            if meta.paused_at_unix.is_none() {
-                meta.paused_at_unix = Some(pause_ts);
-                super::save_job_cost_meta(snap, jid, &meta);
-            }
-        } else if online && status == "Paused" {
-            let mut meta = super::load_job_cost_meta(snap, jid).unwrap_or_default();
-            let pause_start = meta.paused_at_unix.unwrap_or(now_unix);
-            let paused_secs = now_unix.saturating_sub(pause_start);
-            if let Some(j_mut) = snap.industry_jobs.get_mut(&jid) {
-                j_mut.duration_seconds = j_mut.duration_seconds.saturating_add(paused_secs);
-                j_mut.status = "Active".into();
-            }
-            meta.paused_at_unix = None;
-            super::save_job_cost_meta(snap, jid, &meta);
+        let meta = super::load_job_cost_meta(snap, jid).unwrap_or_default();
+        let transition = compute_industry_job_pause_transition(
+            snap,
+            &job_snapshot,
+            &meta,
+            now_unix,
+            offline_is_now,
+        );
+        if transition.job_changed {
+            snap.industry_jobs.insert(jid, transition.job);
+        }
+        if transition.meta_changed {
+            super::save_job_cost_meta(snap, jid, &transition.meta);
         }
     }
 }

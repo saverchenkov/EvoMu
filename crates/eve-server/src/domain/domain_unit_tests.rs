@@ -3134,6 +3134,24 @@ mod market_acl_tests {
         seed_char(&mut snap, make_char(agg_char, 1, agg_corp, Some(agg_alliance), 0));
         seed_char(&mut snap, make_char(def_char, 2, def_corp, Some(def_alliance), 0));
         seed_char(&mut snap, make_char(ally_char, 3, ally_corp, None, 0));
+        snap.alliances.insert(
+            agg_alliance,
+            eve_db::AllianceRecord {
+                alliance_id: agg_alliance,
+                executor_corp_id: agg_corp,
+                member_corp_ids: [agg_corp].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        snap.alliances.insert(
+            def_alliance,
+            eve_db::AllianceRecord {
+                alliance_id: def_alliance,
+                executor_corp_id: def_corp,
+                member_corp_ids: [def_corp].into_iter().collect(),
+                ..Default::default()
+            },
+        );
         snap.corporations
             .insert(agg_corp, make_corp(agg_corp, agg_char, Some(agg_alliance), &[agg_char]));
         snap.corporations
@@ -3171,12 +3189,10 @@ mod market_acl_tests {
             from_corp: ally_corp,
             isk: eve_db::IskCents::ZERO,
             message: String::new(),
-            status: "Accepted".into(),
+            status: eve_db::PersistedNegStatus::Accepted,
             effective_unix: Some(eff),
+            expires_unix: Some(ally_exp),
         });
-        snap.war_state
-            .ally_expires_unix
-            .insert((war_id, ally_corp), ally_exp);
 
         // Alliance war blocks def_char untimed (None) and during combat [eff, fin), but not during 24h warmup or >= fin.
         assert!(!character_has_structure_acl_access(&snap, def_char, &agg_st));

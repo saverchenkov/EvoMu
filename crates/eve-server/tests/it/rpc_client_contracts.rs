@@ -187,12 +187,22 @@ fn seed_comprehensive_world(ctx: &ServerContext) {
             ch.standings.insert(AGENT_ID, 5.0);
             ch.standings.insert(OTHER_CHAR_ID, 2.0);
         }
-        snap.skills.entry(CHAR_ID).or_default().insert(
+        let char_skills = snap.skills.entry(CHAR_ID).or_default();
+        char_skills.insert(
             28164,
             TrainedSkillRecord {
                 type_id: 28164,
                 level: 5,
                 skill_points: 1_280_000.0,
+            },
+        );
+        // Remote Sensing (13279) is required by GetPlanetResourceInfo / GetResourceData to survey planets.
+        char_skills.insert(
+            13279,
+            TrainedSkillRecord {
+                type_id: 13279,
+                level: 5,
+                skill_points: 256_000.0,
             },
         );
         if let Some(corp) = snap.corporations.get_mut(&CORP_ID) {
@@ -549,6 +559,7 @@ fn seed_comprehensive_world(ctx: &ServerContext) {
                 victim_alliance_id: None,
                 attacker_corp_id: CORP_ID,
                 attacker_alliance_id: Some(ALLIANCE_ID),
+                affiliations_stamped: false,
             },
         );
         snap.kill_rights.insert(
@@ -1469,6 +1480,10 @@ fn arg_from_expr(expr: &str, service: &str, method: &str, idx: usize) -> Option<
         }
         return Some(PyRep::Integer(HANGAR_ITEM_ID));
     }
+    if e == "resourcetypeid" && service == "planetMgr" {
+        // Aqueous Liquids (2268) is a valid PI P0 resource harvested on Jita IV (PLANET_ID, Gas).
+        return Some(PyRep::Integer(2268));
+    }
     if e.contains("typeid") || e.contains("type_id") {
         if service == "marketProxy" {
             return Some(PyRep::Integer(34));
@@ -1948,6 +1963,111 @@ fn cleanup_contract_link_all_weapons_probe(ctx: &ServerContext, extra_weapon_id:
     }
 }
 
+struct AssistGuardTargetRestore {
+    was_station_id: Option<i64>,
+    was_structure_id: Option<i64>,
+    was_solar_system_id: u32,
+    was_active_ship_id: i64,
+    was_ship_location_id: i64,
+    was_ship_flag: InventoryFlag,
+    was_fleet: Option<FleetRecord>,
+}
+
+async fn prepare_contract_assist_guard_target(
+    ctx: &ServerContext,
+) -> Option<AssistGuardTargetRestore> {
+    const OTHER_SHIP_ID: i64 = 100_000_002;
+    let restore = ctx.db.with_mut_snapshot(|snap| {
+        let was_fleet = snap.fleets.get(&FLEET_ID).cloned();
+        let fleet = snap.fleets.entry(FLEET_ID).or_insert_with(|| FleetRecord {
+            fleet_id: FLEET_ID,
+            boss_id: CHAR_ID,
+            wings: vec![WING_ID],
+            squads: vec![SQUAD_ID],
+            free_move: true,
+            is_registered: true,
+            ..Default::default()
+        });
+        if !fleet.members.contains(&CHAR_ID) {
+            fleet.members.push(CHAR_ID);
+        }
+        if !fleet.members.contains(&OTHER_CHAR_ID) {
+            fleet.members.push(OTHER_CHAR_ID);
+        }
+        let ch = snap.characters.get_mut(&OTHER_CHAR_ID)?;
+        let (was_ship_location_id, was_ship_flag) = snap
+            .items
+            .get(&OTHER_SHIP_ID)
+            .map_or((STATION_ID, InventoryFlag::Hangar), |it| {
+                (it.location_id, it.flag)
+            });
+        let prev = AssistGuardTargetRestore {
+            was_station_id: ch.station_id,
+            was_structure_id: ch.structure_id,
+            was_solar_system_id: ch.solar_system_id,
+            was_active_ship_id: ch.active_ship_id,
+            was_ship_location_id,
+            was_ship_flag,
+            was_fleet,
+        };
+        ch.station_id = None;
+        ch.structure_id = None;
+        ch.solar_system_id = SYSTEM_ID;
+        ch.active_ship_id = OTHER_SHIP_ID;
+        if let Some(ship) = snap.items.get_mut(&OTHER_SHIP_ID) {
+            ship.location_id = i64::from(SYSTEM_ID);
+            ship.flag = InventoryFlag::None;
+        }
+        Some(prev)
+    })?;
+    let sys_handle = ctx.systems.get_or_spawn(SYSTEM_ID);
+    let _ = sys_handle
+        .spawn_ball(eve_destiny::Ball {
+            id: OTHER_SHIP_ID,
+            type_id: 587,
+            position: glam::DVec3::new(10_500.0, 20_000.0, 30_000.0),
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 350.0,
+            inertia: 2.5,
+            mass: 1_350_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        })
+        .await;
+    Some(restore)
+}
+
+async fn cleanup_contract_assist_guard_target(
+    ctx: &ServerContext,
+    restore: Option<AssistGuardTargetRestore>,
+) {
+    const OTHER_SHIP_ID: i64 = 100_000_002;
+    let Some(prev) = restore else {
+        return;
+    };
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(fleet) = prev.was_fleet {
+            snap.fleets.insert(FLEET_ID, fleet);
+        } else {
+            snap.fleets.remove(&FLEET_ID);
+        }
+        if let Some(ch) = snap.characters.get_mut(&OTHER_CHAR_ID) {
+            ch.station_id = prev.was_station_id;
+            ch.structure_id = prev.was_structure_id;
+            ch.solar_system_id = prev.was_solar_system_id;
+            ch.active_ship_id = prev.was_active_ship_id;
+        }
+        if let Some(ship) = snap.items.get_mut(&OTHER_SHIP_ID) {
+            ship.location_id = prev.was_ship_location_id;
+            ship.flag = prev.was_ship_flag;
+        }
+    });
+    if let Some(sys_handle) = ctx.systems.get_handle(SYSTEM_ID) {
+        let _ = sys_handle.remove_ball(OTHER_SHIP_ID).await;
+    }
+}
+
 async fn reset_contract_space_drones_and_fighters(ctx: &ServerContext) {
     let sys_handle = ctx.systems.get_or_spawn(SYSTEM_ID);
     for (ball_id, type_id, pos) in [
@@ -2225,6 +2345,13 @@ async fn test_all_client_rpc_call_sites_and_reply_shape_contracts() {
                 } else {
                     None
                 };
+                let assist_target_restore = if matches!(profile, SessionProfile::InSpace)
+                    && matches!(sig.rpc_key.as_str(), "entity.CmdAssist" | "entity.CmdGuard")
+                {
+                    prepare_contract_assist_guard_target(&ctx).await
+                } else {
+                    None
+                };
                 let bound_id = bind_for_service(&ctx, &sess, &sig.service, &sig.method);
                 let res = ctx
                     .dispatch_rpc(
@@ -2280,6 +2407,7 @@ async fn test_all_client_rpc_call_sites_and_reply_shape_contracts() {
                     }
                     Err(_) => {}
                 }
+                cleanup_contract_assist_guard_target(&ctx, assist_target_restore).await;
                 cleanup_contract_link_all_weapons_probe(&ctx, temp_link_weapon_id);
                 if sig_ok {
                     break;
@@ -4003,6 +4131,17 @@ async fn test_c2_raw_dispatch_ratchet_and_none_vs_wire_harness_diff_count() {
                     } else {
                         (None, None)
                     };
+                let (raw_assist_restore, wire_assist_restore) =
+                    if matches!(profile, SessionProfile::InSpace)
+                        && matches!(sig.rpc_key.as_str(), "entity.CmdAssist" | "entity.CmdGuard")
+                    {
+                        (
+                            prepare_contract_assist_guard_target(&ctx_raw).await,
+                            prepare_contract_assist_guard_target(&ctx_wire).await,
+                        )
+                    } else {
+                        (None, None)
+                    };
                 let bound_raw =
                     bind_for_service(&ctx_raw, &sess_raw, &sig.service, &sig.method);
                 let bound_wire = bind_for_service(
@@ -4082,6 +4221,8 @@ async fn test_c2_raw_dispatch_ratchet_and_none_vs_wire_harness_diff_count() {
                     reset_contract_space_drones_and_fighters(&ctx_raw).await;
                     reset_contract_space_drones_and_fighters(&ctx_wire).await;
                 }
+                cleanup_contract_assist_guard_target(&ctx_raw, raw_assist_restore).await;
+                cleanup_contract_assist_guard_target(&ctx_wire, wire_assist_restore).await;
                 cleanup_contract_link_all_weapons_probe(&ctx_raw, temp_raw_weapon_id);
                 cleanup_contract_link_all_weapons_probe(&ctx_wire, temp_wire_weapon_id);
 

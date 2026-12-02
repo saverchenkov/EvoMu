@@ -47,25 +47,18 @@ pub fn is_excluded_corp_member(corp: &CorporationRecord, char_id: i64) -> bool {
     corp.ceo_id != char_id && !corp.members.is_empty() && !corp.members.contains(&char_id)
 }
 
-/// Resolves authoritative DB `alliance_id` for `corp_id` from existing corporation/alliance records.
+/// Resolves authoritative DB `alliance_id` for `corp_id` from the single authoritative
+/// alliance-membership owner (`snap.alliances` indexed by `corp_id`).
 pub fn resolve_corp_alliance_id(
     snap: &WorldStateSnapshot,
     sde: &SdeRegistry,
     corp_id: i64,
     _ch: Option<&CharacterRecord>,
 ) -> Option<i64> {
-    if is_npc_corporation(sde, corp_id) {
+    if is_npc_corporation(sde, corp_id) || !snap.corporations.contains_key(&corp_id) {
         return None;
     }
-    let corp = snap.corporations.get(&corp_id)?;
-    corp.alliance_id
-        .or_else(|| {
-            snap.alliances
-                .values()
-                .find(|a| a.member_corp_ids.contains(&corp_id))
-                .map(|a| a.alliance_id)
-        })
-        .filter(|&id| id > 0)
+    snap.alliances.alliance_of_corp(corp_id)
 }
 
 fn resolve_loc_station_id(

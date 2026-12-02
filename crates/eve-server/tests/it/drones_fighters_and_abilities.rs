@@ -551,10 +551,7 @@ async fn test_support_fighter_abilities_and_space_superiority() {
         assert!(slots.iter().any(|s| s.slot_index == 2 && s.ability_id == 16), "Slot 2 must be Anti-Fighter Missile Volley (ability 16)");
     }
 
-    // Recall support fighters and load Equite I
-    let _ = ctx.dispatch_rpc(&mut pilot_sess, "fighterMgr", None, "RecallFightersToTubes", &[PyRep::List(vec![PyRep::Integer(siren_ball), PyRep::Integer(dromi_ball), PyRep::Integer(cenobite_ball), PyRep::Integer(scarab_ball)])], &kw, None).await.unwrap();
-    ctx.advance_secs(15);
-
+    // Pair 1 & Pair 2 are already recalled and rearmed above; load Equite I into tube 0
     let equite_item = 310_021i64;
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(equite_item, make_item(equite_item, EQUITE_SPACE_SUPERIORITY_TYPE_ID, pilot_char_id, archon_ship_id, InventoryFlag::FighterBay, 9));

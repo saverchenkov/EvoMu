@@ -21,6 +21,10 @@ use crate::notify_ratchet::{
     collect_rs_files_recursive, is_test_only_rel_path, strip_cfg_test_items,
 };
 
+use crate::workspace_layout::{
+    default_workspace_root, lookup_baseline_count, server_source_roots, CrateSourceRoot,
+};
+
 /// Validates a v2 per-file ratchet baseline map (non-empty prohibited when `zero_required`, and
 /// all baseline values must be positive integers).
 pub(crate) fn validate_per_file_baseline(
@@ -52,6 +56,19 @@ pub(crate) fn validate_per_file_counts(
     baseline: &BTreeMap<String, usize>,
     observed: &BTreeMap<String, usize>,
 ) -> Result<(), String> {
+    validate_per_file_counts_with_prefix(label, zero_required, baseline, observed, None)
+}
+
+/// Validates a v2 per-file baseline while resolving optional `legacy_eve_server_prefix` aliases
+/// (e.g. `"crates/eve-server/src/"`) so pre-Step-5b crate-relative keys and post-Step-5b
+/// repo-relative keys match seamlessly without relaxing per-file bounds.
+pub(crate) fn validate_per_file_counts_with_prefix(
+    label: &str,
+    zero_required: bool,
+    baseline: &BTreeMap<String, usize>,
+    observed: &BTreeMap<String, usize>,
+    legacy_eve_server_prefix: Option<&str>,
+) -> Result<(), String> {
     validate_per_file_baseline(label, zero_required, baseline)?;
     let mut violations = Vec::new();
     for (rel_file, &obs_count) in observed {
@@ -61,7 +78,7 @@ pub(crate) fn validate_per_file_counts(
         let max_count = if zero_required {
             0
         } else {
-            baseline.get(rel_file).copied().unwrap_or(0)
+            lookup_baseline_count(baseline, rel_file, legacy_eve_server_prefix).unwrap_or(0)
         };
         if obs_count > max_count {
             violations.push(format!("{rel_file}: observed {obs_count} > max {max_count}"));
@@ -137,9 +154,9 @@ impl ArchDebtRatchet {
             .join("arch_debt_ratchet.json")
     }
 
-    /// Returns the repository path to `crates/eve-server/src`.
+    /// Returns the repository path to the primary server `src` directory (`crates/eve-server/src`).
     pub fn default_server_src_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../eve-server/src")
+        crate::workspace_layout::default_server_src_dir().unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Loads `arch_debt_ratchet.json` from its default repository path.
@@ -188,9 +205,16 @@ impl ArchDebtRatchet {
         Ok(parsed)
     }
 
-    /// Scans `crates/eve-server/src` and asserts every configured rule.
+    /// Scans all server-family crate `src/` directories in the live workspace and asserts every rule.
     pub fn verify_default(&self) -> Result<ArchDebtScanReport, String> {
-        self.verify_dir(&Self::default_server_src_dir())
+        self.verify_workspace(&default_workspace_root())
+    }
+
+    /// Scans all server-family crate `src/` directories under `workspace_root` and asserts every rule.
+    pub fn verify_workspace(&self, workspace_root: &Path) -> Result<ArchDebtScanReport, String> {
+        let report = scan_arch_debt_in_workspace_for_rules(workspace_root, &self.patterns)?;
+        self.assert_ratchet(&report)?;
+        Ok(report)
     }
 
     /// Scans `dir` and validates every configured rule against observed counts.
@@ -214,20 +238,20 @@ impl ArchDebtRatchet {
                 .patterns
                 .get(name)
                 .ok_or_else(|| format!("Missing scan output for rule '{name}'"))?;
-            validate_per_file_counts(
+            validate_per_file_counts_with_prefix(
                 &format!("Architecture debt '{name}'"),
                 rule.zero_required,
                 &rule.files,
                 &obs.per_file,
+                Some("crates/eve-server/src/"),
             )?;
         }
         Ok(())
     }
 }
 
-/// Scans `dir` for all known `#1197` patterns using a single pass over non-test `.rs` files.
-pub fn scan_arch_debt_in_dir(dir: &Path) -> Result<ArchDebtScanReport, String> {
-    let all: BTreeMap<String, ArchDebtRule> = PatternKind::ALL
+fn default_all_rules_map() -> BTreeMap<String, ArchDebtRule> {
+    PatternKind::ALL
         .iter()
         .map(|k| {
             (
@@ -236,20 +260,49 @@ pub fn scan_arch_debt_in_dir(dir: &Path) -> Result<ArchDebtScanReport, String> {
                     zero_required: false,
                     owning_issue: None,
                     strip_literals: Some(k.default_strip_literals()),
-                    path_include: None,
-                    path_exclude_substring: None,
+                    path_include: k.default_path_include().map(str::to_string),
+                    path_exclude_substring: k.default_path_exclude_substring().map(str::to_string),
                     regex: k.expected_regex().map(str::to_string),
                     description: None,
                     files: BTreeMap::new(),
                 },
             )
         })
-        .collect();
-    scan_arch_debt_in_dir_for_rules(dir, &all)
+        .collect()
+}
+
+/// Scans `dir` for all known `#1197` patterns using a single pass over non-test `.rs` files.
+pub fn scan_arch_debt_in_dir(dir: &Path) -> Result<ArchDebtScanReport, String> {
+    scan_arch_debt_in_dir_for_rules(dir, &default_all_rules_map())
+}
+
+/// Scans all server-family crate `src/` directories under `workspace_root` for all known `#1197` patterns.
+pub fn scan_arch_debt_in_workspace(workspace_root: &Path) -> Result<ArchDebtScanReport, String> {
+    scan_arch_debt_in_workspace_for_rules(workspace_root, &default_all_rules_map())
+}
+
+fn scan_arch_debt_in_workspace_for_rules(
+    workspace_root: &Path,
+    rules: &BTreeMap<String, ArchDebtRule>,
+) -> Result<ArchDebtScanReport, String> {
+    let roots = server_source_roots(workspace_root)?;
+    scan_arch_debt_in_roots_for_rules(&roots, rules)
 }
 
 fn scan_arch_debt_in_dir_for_rules(
     dir: &Path,
+    rules: &BTreeMap<String, ArchDebtRule>,
+) -> Result<ArchDebtScanReport, String> {
+    let single = CrateSourceRoot {
+        crate_name: crate::workspace_layout::PRIMARY_SERVER_CRATE.to_string(),
+        crate_dir: dir.parent().unwrap_or(dir).to_path_buf(),
+        src_dir: dir.to_path_buf(),
+    };
+    scan_arch_debt_in_roots_for_rules(&[single], rules)
+}
+
+fn scan_arch_debt_in_roots_for_rules(
+    roots: &[CrateSourceRoot],
     rules: &BTreeMap<String, ArchDebtRule>,
 ) -> Result<ArchDebtScanReport, String> {
     let mut active = Vec::with_capacity(rules.len());
@@ -271,14 +324,32 @@ fn scan_arch_debt_in_dir_for_rules(
         active.push((name.clone(), kind, keep_literals, rule));
     }
 
-    let mut files = Vec::new();
-    collect_rs_files_recursive(dir, dir, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    struct PendingScanFile {
+        crate_name: String,
+        emit_key: String,
+        rel_in_src: String,
+        repo_rel: String,
+        path: PathBuf,
+    }
 
-    let non_test_files: Vec<(String, PathBuf)> = files
-        .into_iter()
-        .filter(|(rel_key, _)| !is_test_only_rel_path(rel_key))
-        .collect();
+    let mut non_test_files = Vec::new();
+    for root in roots {
+        let mut files = Vec::new();
+        collect_rs_files_recursive(&root.src_dir, &root.src_dir, &mut files)?;
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel_in_src, path) in files {
+            if is_test_only_rel_path(&rel_in_src) {
+                continue;
+            }
+            non_test_files.push(PendingScanFile {
+                crate_name: root.crate_name.clone(),
+                emit_key: root.ratchet_key_for_src_rel(&rel_in_src),
+                repo_rel: root.repo_rel_for_src_rel(&rel_in_src),
+                rel_in_src,
+                path,
+            });
+        }
+    }
     let total_files = non_test_files.len();
     let workers = if total_files >= 16 { 4usize } else { 1usize };
     let chunk_size = total_files.div_ceil(workers).max(1);
@@ -289,9 +360,9 @@ fn scan_arch_debt_in_dir_for_rules(
             let active_ref = &active;
             handles.push(scope.spawn(move || -> Result<Vec<(usize, String, usize)>, String> {
                 let mut hits = Vec::new();
-                for (rel_key, path) in chunk {
-                    let raw = std::fs::read_to_string(path)
-                        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+                for file in chunk {
+                    let raw = std::fs::read_to_string(&file.path)
+                        .map_err(|e| format!("failed to read {}: {e}", file.path.display()))?;
                     let fully_stripped = strip_rust_comments_and_literals(&raw);
                     let has_cfg_test =
                         fully_stripped.contains("cfg") && fully_stripped.contains("test");
@@ -313,26 +384,44 @@ fn scan_arch_debt_in_dir_for_rules(
                     for (rule_idx, (_, kind, keep_literals, rule)) in
                         active_ref.iter().enumerate()
                     {
-                        if let Some(ref inc) = rule.path_include {
-                            if rel_key != inc {
+                        let effective_inc = rule
+                            .path_include
+                            .as_deref()
+                            .or_else(|| kind.default_path_include());
+                        if let Some(inc) = effective_inc {
+                            if !matches_rule_path_include(
+                                &file.crate_name,
+                                &file.rel_in_src,
+                                &file.repo_rel,
+                                inc,
+                            ) {
                                 continue;
                             }
                         }
-                        if let Some(ref exc) = rule.path_exclude_substring {
-                            if rel_key.contains(exc.as_str()) {
+                        let effective_exc = rule
+                            .path_exclude_substring
+                            .as_deref()
+                            .or_else(|| kind.default_path_exclude_substring());
+                        if let Some(exc) = effective_exc {
+                            if matches_rule_path_exclude(
+                                &file.crate_name,
+                                &file.rel_in_src,
+                                &file.repo_rel,
+                                exc,
+                            ) {
                                 continue;
                             }
                         }
                         let count = if *keep_literals {
                             match prod_keep_literals.as_deref() {
-                                Some(src) => count_pattern_in_source(*kind, rel_key, src),
+                                Some(src) => count_pattern_in_source(*kind, src),
                                 None => 0,
                             }
                         } else {
-                            count_pattern_in_source(*kind, rel_key, &prod_stripped)
+                            count_pattern_in_source(*kind, &prod_stripped)
                         };
                         if count > 0 {
-                            hits.push((rule_idx, rel_key.clone(), count));
+                            hits.push((rule_idx, file.emit_key.clone(), count));
                         }
                     }
                 }
@@ -507,6 +596,26 @@ impl PatternKind {
         )
     }
 
+    fn default_path_include(self) -> Option<&'static str> {
+        match self {
+            Self::RouterBindingGraceHelpers => Some("router/binding.rs"),
+            _ => None,
+        }
+    }
+
+    fn default_path_exclude_substring(self) -> Option<&'static str> {
+        match self {
+            Self::BallparkLocksOutsideSystemActor | Self::ActorStateLocksOutsideSystemActor => {
+                Some("system_actor")
+            }
+            Self::HandwrittenItemChangeEmitters | Self::HandwrittenAccountChangeEmitters => {
+                Some("router/delta_")
+            }
+            Self::DuplicateRequireUndockedHelpers => Some("router/session.rs"),
+            _ => None,
+        }
+    }
+
     fn expected_regex(self) -> Option<&'static str> {
         match self {
             Self::MasterWallet => Some(r"\bmaster_wallet\b"),
@@ -589,7 +698,66 @@ impl PatternKind {
     }
 }
 
-fn count_pattern_in_source(kind: PatternKind, rel_key: &str, text: &str) -> usize {
+/// Matches `path_include` against a scanned file:
+/// - `crates/...`-prefixed paths match strictly against `repo_rel`.
+/// - Unprefixed legacy paths match only within `eve-server` (or designated router/runtime crates
+///   for extracted `binding.rs`).
+fn matches_rule_path_include(
+    crate_name: &str,
+    rel_in_src: &str,
+    repo_rel: &str,
+    inc: &str,
+) -> bool {
+    if inc.starts_with("crates/") {
+        return repo_rel == inc;
+    }
+    if crate_name == crate::workspace_layout::PRIMARY_SERVER_CRATE {
+        return rel_in_src == inc;
+    }
+    if inc == "router/binding.rs"
+        && crate::workspace_layout::is_router_runtime_crate(crate_name)
+    {
+        return rel_in_src == "router/binding.rs" || rel_in_src == "binding.rs";
+    }
+    false
+}
+
+/// Matches `path_exclude_substring` against a scanned file without leaking unprefixed legacy
+/// exemptions (`system_actor`, `router/delta_`, `router/session.rs`) to arbitrary sibling crates:
+/// - `crates/...`-prefixed exclusions match strictly against `repo_rel`.
+/// - Unprefixed exclusions apply inside `eve-server` or the designated domain crate for that
+///   exemption.
+fn matches_rule_path_exclude(
+    crate_name: &str,
+    rel_in_src: &str,
+    repo_rel: &str,
+    exc: &str,
+) -> bool {
+    if exc.starts_with("crates/") {
+        return repo_rel.starts_with(exc);
+    }
+    if crate_name == crate::workspace_layout::PRIMARY_SERVER_CRATE {
+        return rel_in_src.contains(exc);
+    }
+    match exc {
+        "system_actor" => {
+            crate::workspace_layout::is_system_actor_crate(crate_name)
+                || (crate::workspace_layout::is_router_runtime_crate(crate_name)
+                    && rel_in_src.contains("system_actor"))
+        }
+        "router/delta_" => {
+            crate::workspace_layout::is_router_runtime_crate(crate_name)
+                && (rel_in_src.contains("router/delta_") || rel_in_src.starts_with("delta_"))
+        }
+        "router/session.rs" => {
+            crate::workspace_layout::is_router_runtime_crate(crate_name)
+                && (rel_in_src.contains("router/session.rs") || rel_in_src == "session.rs")
+        }
+        _ => false,
+    }
+}
+
+fn count_pattern_in_source(kind: PatternKind, text: &str) -> usize {
     match kind {
         PatternKind::MasterWallet => count_whole_word(text, "master_wallet"),
         PatternKind::DirectMemberRolesGet => {
@@ -610,35 +778,17 @@ fn count_pattern_in_source(kind: PatternKind, rel_key: &str, text: &str) -> usiz
         PatternKind::PositionalRpcArgsIndex => count_positional_rpc_args_index(text),
         PatternKind::StringlyBridgeRpcErrorCode => count_stringly_bridge_rpc_error_code(text),
         PatternKind::SlashCommandPrefixParse => count_slash_command_prefix_parse(text),
-        PatternKind::RouterBindingGraceHelpers => {
-            if rel_key == "router/binding.rs" {
-                count_router_binding_grace_helpers(text)
-            } else {
-                0
-            }
-        }
-        PatternKind::BallparkLocksOutsideSystemActor => {
-            if rel_key.contains("system_actor") {
-                0
-            } else {
-                count_word_dot_method_lparen(
-                    text,
-                    "ballpark",
-                    &[b"read", b"write", b"try_read", b"try_write", b"lock"],
-                )
-            }
-        }
-        PatternKind::ActorStateLocksOutsideSystemActor => {
-            if rel_key.contains("system_actor") {
-                0
-            } else {
-                count_word_dot_method_lparen(
-                    text,
-                    "actor_state",
-                    &[b"read", b"write", b"try_read", b"try_write", b"lock"],
-                )
-            }
-        }
+        PatternKind::RouterBindingGraceHelpers => count_router_binding_grace_helpers(text),
+        PatternKind::BallparkLocksOutsideSystemActor => count_word_dot_method_lparen(
+            text,
+            "ballpark",
+            &[b"read", b"write", b"try_read", b"try_write", b"lock"],
+        ),
+        PatternKind::ActorStateLocksOutsideSystemActor => count_word_dot_method_lparen(
+            text,
+            "actor_state",
+            &[b"read", b"write", b"try_read", b"try_write", b"lock"],
+        ),
         PatternKind::SystemHandleSyncLockHelpers => {
             count_word_dot_method_lparen(
                 text,
@@ -651,18 +801,10 @@ fn count_pattern_in_source(kind: PatternKind, rel_key: &str, text: &str) -> usiz
             )
         }
         PatternKind::HandwrittenItemChangeEmitters => {
-            if rel_key.contains("router/delta_") {
-                0
-            } else {
-                count_handwritten_change_emitters(text, true)
-            }
+            count_handwritten_change_emitters(text, true)
         }
         PatternKind::HandwrittenAccountChangeEmitters => {
-            if rel_key.contains("router/delta_") {
-                0
-            } else {
-                count_handwritten_change_emitters(text, false)
-            }
+            count_handwritten_change_emitters(text, false)
         }
         PatternKind::SystemTimeNowInGameplay => count_system_time_now(text),
         PatternKind::IsWriteLockedByCurrentThread => {
@@ -678,13 +820,7 @@ fn count_pattern_in_source(kind: PatternKind, rel_key: &str, text: &str) -> usiz
                 + count_whole_word(text, "rollback_post_cycle_activation_snapshot")
         }
         PatternKind::ModuleActiveStates => count_whole_word(text, "module_active_states"),
-        PatternKind::DuplicateRequireUndockedHelpers => {
-            if rel_key.contains("router/session.rs") {
-                0
-            } else {
-                count_fn_require_undocked(text)
-            }
-        }
+        PatternKind::DuplicateRequireUndockedHelpers => count_fn_require_undocked(text),
         PatternKind::DuplicateIsNpcCorpHelpers => {
             crate::arch_debt_ratchet_corp_roles::count_fn_is_npc_corp(text)
         }

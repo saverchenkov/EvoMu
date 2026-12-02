@@ -417,6 +417,7 @@ fn fast_checkout_mining_details_and_paid_omega_buy_offer_paths() {
             description: "Ore".into(),
             type_id: 34,
             quantity: 10,
+            ..Default::default()
         }],
         offers: vec![
             StoreOffer {
@@ -429,6 +430,7 @@ fn fast_checkout_mining_details_and_paid_omega_buy_offer_paths() {
                 product_ids: vec![901],
                 targeted: false,
                 currency: Some("USD".into()),
+                product_quantities: Default::default(),
             },
             StoreOffer {
                 id: omega_offer_id,
@@ -440,6 +442,7 @@ fn fast_checkout_mining_details_and_paid_omega_buy_offer_paths() {
                 product_ids: vec![901],
                 targeted: false,
                 currency: Some("USD".into()),
+                product_quantities: Default::default(),
             },
             StoreOffer {
                 id: plex_offer_id,
@@ -451,6 +454,7 @@ fn fast_checkout_mining_details_and_paid_omega_buy_offer_paths() {
                 product_ids: vec![901],
                 targeted: false,
                 currency: None,
+                product_quantities: Default::default(),
             },
         ],
     };
@@ -627,9 +631,34 @@ fn fast_checkout_mining_details_and_paid_omega_buy_offer_paths() {
             .code,
         "ArithmeticOverflow"
     );
-    // USD offer with quantity = i64::from(u32::MAX) -> amount_in_cents ArithmeticOverflow
+    // With u64 amount_in_cents, usd_offer_id * u32::MAX does not overflow u64 and reaches quick-pay token check.
     assert_eq!(
         handle(&ctx, &psess, "FastCheckoutService", "BuyOffer", &[PyRep::Integer(usd_offer_id), PyRep::Integer(i64::from(u32::MAX)), PyRep::String("secretpw".into())], &kw)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "PaymentTokenRequired"
+    );
+    // Massive USD offer whose unit_cents * qty overflows u64 -> amount_in_cents ArithmeticOverflow.
+    let huge_usd_offer_id = 88_004_u32;
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut c = crate::services::quasar_payment_store_types::read_store_catalog(snap);
+        c.offers.push(StoreOffer {
+            id: huge_usd_offer_id,
+            name: "Huge USD Offer".into(),
+            description: "Overflow test".into(),
+            price_cents: Some(u64::MAX / 2),
+            price_plex: 0,
+            category_id: 2,
+            product_ids: vec![901],
+            targeted: false,
+            currency: Some("USD".into()),
+            product_quantities: Default::default(),
+        });
+        save_store_catalog(snap, &c);
+    });
+    assert_eq!(
+        handle(&ctx, &psess, "FastCheckoutService", "BuyOffer", &[PyRep::Integer(i64::from(huge_usd_offer_id)), PyRep::Integer(3), PyRep::String("secretpw".into())], &kw)
             .unwrap()
             .unwrap_err()
             .code,
@@ -776,6 +805,7 @@ fn fast_checkout_buy_offer_edge_errors_and_free_plex_delivery() {
                     description: "PLEX".into(),
                     type_id: crate::services::market_contracts::PLEX_TYPE_ID,
                     quantity: 500,
+                    ..Default::default()
                 },
                 StoreProduct {
                     id: 502,
@@ -783,6 +813,7 @@ fn fast_checkout_buy_offer_edge_errors_and_free_plex_delivery() {
                     description: "Ship".into(),
                     type_id: 587,
                     quantity: u32::MAX,
+                    ..Default::default()
                 },
             ],
             offers: vec![
@@ -796,6 +827,7 @@ fn fast_checkout_buy_offer_edge_errors_and_free_plex_delivery() {
                     targeted: false,
                     price_cents: Some(1999),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 5002,
@@ -807,6 +839,7 @@ fn fast_checkout_buy_offer_edge_errors_and_free_plex_delivery() {
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 5003,
@@ -818,6 +851,7 @@ fn fast_checkout_buy_offer_edge_errors_and_free_plex_delivery() {
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 5004,
@@ -829,6 +863,7 @@ fn fast_checkout_buy_offer_edge_errors_and_free_plex_delivery() {
                     targeted: false,
                     price_cents: Some(100),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 },
             ],
         };
@@ -1229,6 +1264,9 @@ fn fast_checkout_no_free_pack_fallback_in_paid_mode_emits_item_change_and_readon
                     description: "Omega time".into(),
                     type_id: 0,
                     quantity: 1,
+                    entitlement: eve_db::StoreProductEntitlement::OmegaLicense {
+                        duration_secs: 30 * 86_400,
+                    },
                 },
                 StoreProduct {
                     id: 8102,
@@ -1236,6 +1274,7 @@ fn fast_checkout_no_free_pack_fallback_in_paid_mode_emits_item_change_and_readon
                     description: "Physical SKIN".into(),
                     type_id: 34_599,
                     quantity: 1,
+                    ..Default::default()
                 },
             ],
             offers: vec![
@@ -1249,6 +1288,7 @@ fn fast_checkout_no_free_pack_fallback_in_paid_mode_emits_item_change_and_readon
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 8102,
@@ -1260,6 +1300,7 @@ fn fast_checkout_no_free_pack_fallback_in_paid_mode_emits_item_change_and_readon
                     targeted: true,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
             ],
         };
@@ -1421,6 +1462,9 @@ fn fast_checkout_no_free_pack_fallback_in_paid_mode_emits_item_change_and_readon
             description: "90 days Omega".into(),
             type_id: 0,
             quantity: 3,
+            entitlement: eve_db::StoreProductEntitlement::OmegaLicense {
+                duration_secs: 3 * 30 * 86_400,
+            },
         });
         cat.offers.push(StoreOffer {
             id: 8103,
@@ -1432,6 +1476,7 @@ fn fast_checkout_no_free_pack_fallback_in_paid_mode_emits_item_change_and_readon
             targeted: false,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         save_store_catalog(snap, &cat);
     });
@@ -1518,6 +1563,7 @@ fn fast_checkout_filters_free_weekly_sp_and_aligns_dual_price_billing() {
             description: "300 PLEX".into(),
             type_id: crate::services::market_contracts::PLEX_TYPE_ID,
             quantity: 300,
+            ..Default::default()
         });
         cat.offers.push(StoreOffer {
             id: 6001,
@@ -1529,6 +1575,7 @@ fn fast_checkout_filters_free_weekly_sp_and_aligns_dual_price_billing() {
             targeted: false,
             price_cents: Some(1499),
             currency: Some("USD".into()),
+            product_quantities: Default::default(),
         });
         save_store_catalog(snap, &cat);
         snap.account_plex_vault.insert(uid, 700);
@@ -1598,7 +1645,7 @@ fn fast_checkout_filters_free_weekly_sp_and_aligns_dual_price_billing() {
     stale.cached_offers.get_or_insert_with(Vec::new).push(FastCheckoutOfferRecord {
         offer_id: 1005,
         plex_amount: 0,
-        price_usd: 0.0,
+        price_cents: 0,
         price_plex: 0,
         name: "Omega Weekly 15,000 Free SP".into(),
         description: "Stale cache entry".into(),
@@ -1608,6 +1655,7 @@ fn fast_checkout_filters_free_weekly_sp_and_aligns_dual_price_billing() {
             quantity: 15_000,
         }],
         category_id: 3,
+        is_synthetic_default_pack: false,
     });
     save_user_fast_checkout_state(&ctx, uid, &stale);
     let stale_checked = handle(&ctx, &sess, "FastCheckoutService", "GetOffersForUser", &[], &kw)
@@ -1715,72 +1763,56 @@ fn fast_checkout_filters_free_weekly_sp_and_aligns_dual_price_billing() {
 
     // 5. Malformed non-catalog cached_offers are hidden by GetOffersForUser and rejected by BuyOffer
     ctx.feature_flags.write().unwrap().free_fast_checkout_plex = false;
-    let nan_record = FastCheckoutOfferRecord {
-        offer_id: 91_003,
-        plex_amount: 100,
-        price_usd: f64::NAN,
-        price_plex: 0,
-        name: "Bad NaN usd".into(),
-        description: String::new(),
-        tags: Vec::new(),
-        products: Vec::new(),
-        category_id: 1,
-    };
-    assert_eq!(
-        resolve_fast_checkout_billing(&nan_record, false)
-            .unwrap_err()
-            .code,
-        "InvalidOffer"
-    );
     let bad_records = vec![
         FastCheckoutOfferRecord {
             offer_id: 91_001,
             plex_amount: 100,
-            price_usd: 0.0,
+            price_cents: 0,
             price_plex: -1,
             name: "Bad neg plex".into(),
             description: String::new(),
             tags: Vec::new(),
             products: Vec::new(),
             category_id: 1,
-        },
-        FastCheckoutOfferRecord {
-            offer_id: 91_002,
-            plex_amount: 100,
-            price_usd: -5.0,
-            price_plex: 0,
-            name: "Bad neg usd".into(),
-            description: String::new(),
-            tags: Vec::new(),
-            products: Vec::new(),
-            category_id: 1,
+            is_synthetic_default_pack: false,
         },
         FastCheckoutOfferRecord {
             offer_id: 91_004,
             plex_amount: 100,
-            price_usd: 0.0,
+            price_cents: 0,
             price_plex: 0,
             name: "Bad zero price".into(),
             description: String::new(),
             tags: Vec::new(),
             products: Vec::new(),
             category_id: 1,
+            is_synthetic_default_pack: false,
         },
         FastCheckoutOfferRecord {
             offer_id: 91_005,
             plex_amount: 100,
-            price_usd: 1e12,
+            price_cents: u64::from(u32::MAX) + 1,
             price_plex: 0,
-            name: "Bad overflow usd".into(),
+            name: "Large u64 usd".into(),
             description: String::new(),
             tags: Vec::new(),
             products: Vec::new(),
             category_id: 1,
+            is_synthetic_default_pack: false,
         },
     ];
-    for rec in &bad_records {
-        assert!(resolve_fast_checkout_billing(rec, false).is_err());
-    }
+    assert_eq!(resolve_fast_checkout_billing(&bad_records[0], false).unwrap_err().code, "InvalidOffer");
+    assert_eq!(resolve_fast_checkout_billing(&bad_records[1], false).unwrap_err().code, "InvalidOffer");
+    assert_eq!(
+        resolve_fast_checkout_billing(&bad_records[2], false).unwrap(),
+        FastCheckoutBilling::FiatUsd {
+            price_cents: u64::from(u32::MAX) + 1,
+        }
+    );
+    assert_eq!(
+        resolve_fast_checkout_billing(&bad_records[2], true).unwrap(),
+        FastCheckoutBilling::Free
+    );
     let mut bad_state = get_user_fast_checkout_state(&ctx, uid);
     bad_state.cached_offers = Some(bad_records);
     save_user_fast_checkout_state(&ctx, uid, &bad_state);
@@ -1794,7 +1826,7 @@ fn fast_checkout_filters_free_weekly_sp_and_aligns_dual_price_billing() {
         .iter()
         .filter_map(|o| o.dict_get("offerId").and_then(PyRep::as_i64))
         .collect();
-    for bad_id in [91_001, 91_002, 91_004, 91_005] {
+    for bad_id in [91_001, 91_004, 91_005] {
         assert!(
             !advertised_ids.contains(&bad_id),
             "stale non-catalog cached record {bad_id} must never be advertised"
@@ -1867,6 +1899,7 @@ fn fast_checkout_live_catalog_updates_quantity_overflow_virtual_reject_and_idemp
                         description: "Tritanium".into(),
                         type_id: 34,
                         quantity: 2,
+                        ..Default::default()
                     },
                     StoreProduct {
                         id: 88041,
@@ -1874,6 +1907,7 @@ fn fast_checkout_live_catalog_updates_quantity_overflow_virtual_reject_and_idemp
                         description: "Unfulfillable virtual stub".into(),
                         type_id: 0,
                         quantity: 100,
+                        ..Default::default()
                     },
                 ],
                 offers: vec![
@@ -1887,6 +1921,7 @@ fn fast_checkout_live_catalog_updates_quantity_overflow_virtual_reject_and_idemp
                         targeted: false,
                         price_cents: None,
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 8802,
@@ -1898,6 +1933,7 @@ fn fast_checkout_live_catalog_updates_quantity_overflow_virtual_reject_and_idemp
                         targeted: false,
                         price_cents: None,
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 8803,
@@ -1909,6 +1945,7 @@ fn fast_checkout_live_catalog_updates_quantity_overflow_virtual_reject_and_idemp
                         targeted: false,
                         price_cents: None,
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 8804,
@@ -1920,6 +1957,7 @@ fn fast_checkout_live_catalog_updates_quantity_overflow_virtual_reject_and_idemp
                         targeted: false,
                         price_cents: Some(499),
                         currency: Some("USD".into()),
+                        product_quantities: Default::default(),
                     },
                 ],
             },
@@ -2171,6 +2209,7 @@ fn fast_checkout_live_catalog_updates_quantity_overflow_virtual_reject_and_idemp
             targeted: true,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         save_store_catalog(snap, &cat);
         let target_key = format!("{uid}:8806");
@@ -2295,6 +2334,7 @@ fn fast_checkout_live_catalog_updates_quantity_overflow_virtual_reject_and_idemp
             description: "100 PLEX".into(),
             type_id: 44_992,
             quantity: 100,
+            ..Default::default()
         });
         cat.offers.push(StoreOffer {
             id: 8805,
@@ -2306,6 +2346,7 @@ fn fast_checkout_live_catalog_updates_quantity_overflow_virtual_reject_and_idemp
             targeted: false,
             price_cents: Some(499),
             currency: Some("USD".into()),
+            product_quantities: Default::default(),
         });
         save_store_catalog(snap, &cat);
     });

@@ -419,6 +419,21 @@ async fn deep_safe_logoff_disconnect_reconnect_and_drones_paths() {
     let pos = DVec3::new(250_000.0, 0.0, 0.0);
     undock_ship(&ctx, char_id, ship_id, sys_id, pos);
     let drone_id = 710_001;
+    ctx.systems.get_or_spawn(sys_id).try_spawn_ball_with_combat(
+        Ball {
+            id: drone_id,
+            type_id: 2454,
+            position: pos + DVec3::new(1_000.0, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 1_000.0,
+            inertia: 1.0,
+            mass: 1_000.0,
+            radius: 5.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        },
+        eve_destiny::CombatState::default(),
+    );
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(
             drone_id,
@@ -1067,6 +1082,12 @@ async fn filament_gates_safe_logoff_conditions_abandon_all_and_reconnect_edges()
             },
             CombatState::default(),
         );
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.items.insert(
+                did,
+                make_item(did, 2454, char_id, sys_id as i64, InventoryFlag::None, 1),
+            );
+        });
         drone_test_helpers::seed_active_drone(
             &ctx,
             DroneSpaceState {

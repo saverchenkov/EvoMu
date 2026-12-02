@@ -3,10 +3,28 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-use eve_db::{InventoryFlag, InventoryItemRecord};
+use eve_db::{InventoryFlag, MintItemSpec};
 use eve_destiny::{Ball, DamageVector, MovementMode};
 use glam::DVec3;
 use std::collections::HashMap;
+
+const CARGO_CONTAINER_TYPE_ID: u32 = 23;
+const CARGO_CONTAINER_DEFAULT_GROUP_ID: u32 = 12;
+const CARGO_CONTAINER_MAX_CAPACITY_M3: f64 = 27_500.0;
+const CARGO_CONTAINER_DEFAULT_MASS: f64 = 1_000.0;
+const CARGO_CONTAINER_DEFAULT_RADIUS: f64 = 20.0;
+const DEFAULT_NPC_WRECK_TYPE_ID: u32 = 26_468;
+const WRECK_GROUP_ID: u32 = 186;
+const SALVAGER_MODULE_GROUP_ID: u32 = 1_122;
+const SALVAGE_DRONE_TYPE_ID: u32 = 32_787;
+const SALVAGING_SKILL_ID: u32 = 25_863;
+const LEGACY_SALVAGING_SKILL_ID: u32 = 3_438;
+const ATTR_ACCESS_DIFFICULTY: u16 = 901;
+const ATTR_ACCESS_DIFFICULTY_BONUS: u16 = 902;
+const SALVAGER_MODULE_MIN_RANGE_M: f64 = 6_000.0;
+const SALVAGE_DRONE_MIN_RANGE_M: f64 = 60_000.0;
+const LEGACY_SALVAGE_MAX_RANGE_M: f64 = 5_000.0;
+const DEFAULT_ITEM_VOLUME_M3: f64 = 0.01;
 
 /// Outcome of attempting to salvage a wreck entity.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,37 +63,130 @@ fn target_not_in_space_error(message: String) -> eve_proto::BridgeRpcError {
     }
 }
 
-fn resolve_ship_cargo_capacity(
-    ctx: &ServerContext,
-    char_id: i64,
-    ship_id: i64,
-) -> Option<f64> {
-    ctx.get_or_rebuild_ship_fitting(char_id, ship_id)
-        .ok()
-        .map(|fs| fs.ship.get_attribute(eve_sde::attr_ids::CAPACITY, &ctx.sde))
-        .filter(|&c| c > 0.0)
-        .or_else(|| {
-            ctx.db.with_snapshot(|s| {
-                s.items
-                    .get(&ship_id)
-                    .and_then(|it| ctx.sde.types.get(&it.type_id).map(|t| t.capacity))
-                    .filter(|&c| c > 0.0)
-            })
-        })
-}
-
 fn salvage_vol_for_materials(ctx: &ServerContext, materials: &[(u32, i32)]) -> f64 {
     materials
         .iter()
         .map(|&(tid, qty)| {
-            ctx.sde.types.get(&tid).map(|t| t.volume).unwrap_or(0.01) * (qty as f64)
+            ctx.sde
+                .types
+                .get(&tid)
+                .map(|t| t.volume)
+                .unwrap_or(DEFAULT_ITEM_VOLUME_M3)
+                * (qty as f64)
         })
         .sum()
 }
 
-/// Commits yielded salvage items, optional loot-transfer jetcan, and wreck item removal,
-/// tagging `char_id` on `wtx.effects.acting_char_id` so commit-driven item projection notifies the
-/// salvager on both RPC and tick-driven salvaging cycles.
+/// Site-specific salvage subscriber boundary (`CMB-28`) isolating Homefront operation rules
+/// from generic wreck salvage mechanics.
+trait SalvageEventSubscriber {
+    fn validate_access(
+        &self,
+        ctx: &ServerContext,
+        char_id: i64,
+        sys_id: u32,
+        wreck_id: i64,
+        mod_bonus: f64,
+        skill_bonus: f64,
+        rig_bonus: f64,
+    ) -> Result<bool, eve_proto::BridgeRpcError>;
+
+    fn extra_salvage_loot(&self) -> Vec<(u32, i32)> {
+        vec![(
+            crate::services::pve_homefront_sites::HOMEFRONT_SALVAGE_DATA_TYPE_ID,
+            1,
+        )]
+    }
+}
+
+struct HomefrontSalvageSubscriber;
+
+impl SalvageEventSubscriber for HomefrontSalvageSubscriber {
+    fn validate_access(
+        &self,
+        ctx: &ServerContext,
+        char_id: i64,
+        sys_id: u32,
+        wreck_id: i64,
+        mod_bonus: f64,
+        skill_bonus: f64,
+        rig_bonus: f64,
+    ) -> Result<bool, eve_proto::BridgeRpcError> {
+        crate::services::pve_homefront_sites::validate_homefront_salvage_attempt(
+            ctx,
+            char_id,
+            sys_id,
+            wreck_id,
+            mod_bonus,
+            skill_bonus,
+            rig_bonus,
+        )
+    }
+}
+
+async fn notify_wreck_salvaged_subscribers(
+    ctx: &ServerContext,
+    sys_id: u32,
+    char_id: i64,
+    wreck_id: i64,
+) {
+    record_wreck_salvage_progression(ctx, sys_id, char_id);
+    let _handled =
+        crate::services::pve_homefront_sites::on_homefront_wreck_salvaged(ctx, char_id, sys_id, wreck_id)
+            .await;
+}
+
+/// Checks whether a salvage cargo addition fits within the ship's Cargo hold (`CMB-23`) using
+/// the same capacity and packaged/assembled volume helper used by inventory moves, failing
+/// closed whenever no positive cargo capacity exists.
+fn check_can_add_salvage_to_ship_cargo_in_snap(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    ship_id: i64,
+    eval_cargo_cap: Option<f64>,
+    adding_vol: f64,
+) -> Result<(), CommitSalvageError> {
+    let hold_cap = snap
+        .items
+        .get(&ship_id)
+        .and_then(|it| ctx.sde.types.get(&it.type_id))
+        .map(|ship_type| {
+            crate::services::fitting_saved_apply::get_ship_hold_capacity(
+                InventoryFlag::Cargo as u16,
+                ship_type,
+                eval_cargo_cap,
+            )
+        })
+        .unwrap_or(0.0);
+    if hold_cap <= 0.0 {
+        return Err(CommitSalvageError::Capacity {
+            ship_cap: 0.0,
+            used_cargo: 0.0,
+            salvage_vol: adding_vol,
+        });
+    }
+    let used_cargo: f64 = snap
+        .items
+        .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
+        .map(|i| {
+            crate::services::fitting_containers_ships::effective_item_unit_volume(&ctx.sde, i)
+                * (i.quantity.max(1) as f64)
+        })
+        .sum();
+    if used_cargo + adding_vol > hold_cap + 1e-4 {
+        return Err(CommitSalvageError::Capacity {
+            ship_cap: hold_cap,
+            used_cargo,
+            salvage_vol: adding_vol,
+        });
+    }
+    Ok(())
+}
+
+/// Commits yielded salvage items (merging into existing clean cargo stacks via `CMB-24`),
+/// optional loot-transfer jetcan, and wreck item removal, tagging `char_id` on
+/// `wtx.effects.acting_char_id` so commit-driven item projection notifies the salvager on
+/// both RPC and tick-driven salvaging cycles.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_salvaged_wreck_inventory_and_notify(
     ctx: &ServerContext,
@@ -87,7 +198,11 @@ pub(crate) fn commit_salvaged_wreck_inventory_and_notify(
     salvage_materials: &[(u32, i32)],
 ) -> Result<Option<(i64, i64)>, CommitSalvageError> {
     let salvage_vol = salvage_vol_for_materials(ctx, salvage_materials);
-    let ship_cap_opt = resolve_ship_cargo_capacity(ctx, char_id, ship_id);
+    let eval_cargo_cap = ctx
+        .get_or_rebuild_ship_fitting(char_id, ship_id)
+        .ok()
+        .map(|fs| fs.ship.get_attribute(eve_sde::attr_ids::CAPACITY, &ctx.sde))
+        .filter(|&c| c > 0.0);
     let spawned_can_opt = ctx.db.tx("commit_salvaged_wreck", |wtx| {
         wtx.effects.acting_char_id = Some(char_id);
         let snap = &mut *wtx.snap;
@@ -102,49 +217,35 @@ pub(crate) fn commit_salvaged_wreck_inventory_and_notify(
         {
             return Err(CommitSalvageError::WreckMissing);
         }
-        if let Some(ship_cap) = ship_cap_opt {
-            let used_cargo: f64 = snap
-                .items
-                .values()
-                .filter(|i| i.location_id == ship_id && i.flag == InventoryFlag::Cargo)
-                .map(|i| {
-                    ctx.sde.types.get(&i.type_id).map(|t| t.volume).unwrap_or(0.01)
-                        * (i.quantity.max(1) as f64)
-                })
-                .sum();
-            if used_cargo + salvage_vol > ship_cap + 1e-4 {
-                return Err(CommitSalvageError::Capacity {
-                    ship_cap,
-                    used_cargo,
-                    salvage_vol,
-                });
-            }
-        }
+        check_can_add_salvage_to_ship_cargo_in_snap(
+            ctx,
+            snap,
+            ship_id,
+            eval_cargo_cap,
+            salvage_vol,
+        )?;
         let wreck_owner = old_wreck.owner_id;
         let mut child_ids: Vec<i64> = snap
             .items
-            .values()
-            .filter(|i| i.location_id == wreck_id)
+            .items_in_location(wreck_id)
             .map(|i| i.item_id)
             .collect();
         child_ids.sort_unstable();
         let can_id_opt = if !child_ids.is_empty() {
-            snap.next_entity_id += 1;
-            let can_id = snap.next_entity_id;
-            snap.items.insert(
-                can_id,
-                InventoryItemRecord {
-                    item_id: can_id,
-                    type_id: 23,
+            let can = snap
+                .mint_inventory_item_in_snap(MintItemSpec {
+                    type_id: CARGO_CONTAINER_TYPE_ID,
                     owner_id: wreck_owner,
                     location_id: sys_id as i64,
                     flag: InventoryFlag::None,
                     quantity: 1,
                     singleton: true,
-                    version: 1,
-                    ..Default::default()
-                },
-            );
+                    is_blueprint_copy: false,
+                    blueprint_runs_remaining: None,
+                    merge_existing_stack: false,
+                })
+                .map_err(|e| CommitSalvageError::Wal(e.to_string()))?;
+            let can_id = can.item_id;
             snap.item_positions.insert(can_id, wreck_pos);
             for cid in child_ids {
                 if let Some(child) = snap.items.get_mut(&cid) {
@@ -161,24 +262,21 @@ pub(crate) fn commit_salvaged_wreck_inventory_and_notify(
         snap.item_positions.remove(&wreck_id);
 
         for &(tid, qty) in salvage_materials {
-            snap.next_entity_id += 1;
-            let iid = snap.next_entity_id;
-            let rec = InventoryItemRecord {
-                item_id: iid,
+            if qty <= 0 {
+                continue;
+            }
+            snap.mint_inventory_item_in_snap(MintItemSpec {
                 type_id: tid,
                 owner_id: char_id,
                 location_id: ship_id,
                 flag: InventoryFlag::Cargo,
                 quantity: qty,
                 singleton: false,
-                version: 1,
-                dynamic_attributes: HashMap::new(),
-                source_mutaplasmid_id: None,
-                insured_payout_isk: 0.0,
                 is_blueprint_copy: false,
                 blueprint_runs_remaining: None,
-            };
-            snap.items.insert(iid, rec);
+                merge_existing_stack: true,
+            })
+            .map_err(|e| CommitSalvageError::Wal(e.to_string()))?;
         }
         Ok(can_id_opt)
     })?;
@@ -186,15 +284,39 @@ pub(crate) fn commit_salvaged_wreck_inventory_and_notify(
     Ok(spawned_can_opt)
 }
 
+fn emit_salvage_target_lost(
+    ctx: &ServerContext,
+    sys_id: u32,
+    char_id: i64,
+    wreck_id: i64,
+    was_locked: bool,
+) {
+    if was_locked {
+        if let Some(scene) = crate::router::notify_registry::BallparkScene::try_solar_system(sys_id)
+        {
+            ctx.emit_typed(
+                crate::router::NotificationTarget::Character(char_id),
+                crate::router::notify_registry::OnTarget {
+                    scene,
+                    what: "lost".into(),
+                    tid: wreck_id,
+                    reason: None,
+                },
+            );
+        }
+    } else {
+        ctx.emit_typed(
+            crate::router::NotificationTarget::Character(char_id),
+            crate::router::notify_registry::FailLockTarget {
+                target_id: wreck_id,
+            },
+        );
+    }
+}
+
 /// Spawns any loot-holding cargo container ball, removes the salvaged wreck ball from `Ballpark`,
 /// emits target-lost notices for locked observers, and flushes peer observer `DoDestinyUpdate`
 /// frames immediately before module deactivation / `OnSpecialFX(start=0, active=0)` fires.
-///
-/// Pre-removes `active_module_id_opt` (when `Some`) and every sibling active module cycle targeting
-/// `wreck_id` (same ship or another pilot) prior to `remove_ball` so the actor's target-removal
-/// cleanup does not emit `OnGodmaShipEffect(false)` / `OnSpecialFX(start=0)` before `RemoveBall`
-/// flushes (`#1361`, `#1381`), then runs the module deactivation hook for those sibling cycles
-/// after `flush_peer_observer_updates(None)`.
 #[allow(clippy::too_many_arguments)]
 async fn finalize_salvaged_wreck_ball(
     ctx: &ServerContext,
@@ -212,41 +334,61 @@ async fn finalize_salvaged_wreck_ball(
             ctx,
             can_id,
             sys_id,
-            23,
+            CARGO_CONTAINER_TYPE_ID,
             wreck_owner,
             ctx.now_unix(),
             false,
         );
         if let Some(sys_handle) = sys_handle_opt {
-            let _ = sys_handle
+            let can_sde = ctx.sde.types.get(&CARGO_CONTAINER_TYPE_ID);
+            if let Err(err) = sys_handle
                 .spawn_ball_with_meta(
                     Ball {
                         id: can_id,
-                        type_id: 23,
+                        type_id: CARGO_CONTAINER_TYPE_ID,
                         position: DVec3::from_array(wreck_pos),
                         velocity: DVec3::ZERO,
                         max_velocity: 0.0,
                         inertia: 1.0,
-                        mass: 1_000.0,
-                        radius: 20.0,
+                        mass: can_sde
+                            .map(|t| t.mass)
+                            .filter(|&m| m > 0.0)
+                            .unwrap_or(CARGO_CONTAINER_DEFAULT_MASS),
+                        radius: can_sde
+                            .map(|t| t.radius)
+                            .filter(|&r| r > 0.0)
+                            .unwrap_or(CARGO_CONTAINER_DEFAULT_RADIUS),
                         speed_fraction: 0.0,
                         mode: MovementMode::Stop,
                     },
                     eve_destiny::CombatState::default(),
                     eve_destiny::SlimItemMeta {
-                        group_id: 12,
-                        category_id: 2,
+                        group_id: can_sde
+                            .map(|t| t.group_id)
+                            .unwrap_or(CARGO_CONTAINER_DEFAULT_GROUP_ID),
+                        category_id: can_sde
+                            .map(|t| t.category_id)
+                            .unwrap_or(eve_sde::classification::cat_ids::CELESTIAL),
                         owner_id: wreck_owner,
                         char_id: None,
                         corp_id: -1,
                         alliance_id: -1,
                         security_status: 0.0,
                         is_cloaked: false,
-                        name: ctx.sde.types.get(&23).map(|t| t.name.clone()),
+                        name: can_sde.map(|t| t.name.clone()),
                         ..Default::default()
                     },
                 )
-                .await;
+                .await
+            {
+                tracing::warn!(
+                    solar_system_id = sys_id,
+                    container_id = can_id,
+                    wreck_id,
+                    error = %err,
+                    "Failed to spawn loot container ball after salvage commit; tick reconciliation will retry"
+                );
+            }
         }
     }
 
@@ -305,7 +447,15 @@ async fn finalize_salvaged_wreck_ball(
             }
         }
 
-        let _ = sys_handle.remove_ball(wreck_id).await;
+        if sys_handle.remove_ball(wreck_id).await.is_none()
+            && sys_handle.view().balls.contains_key(&wreck_id)
+        {
+            tracing::warn!(
+                solar_system_id = sys_id,
+                wreck_id,
+                "Salvaged wreck ball remained present in system actor after remove_ball"
+            );
+        }
 
         if !affected_locks.is_empty() {
             let pilot_ids: Vec<(i64, bool)> = ctx.db.with_snapshot(|s| {
@@ -329,44 +479,18 @@ async fn finalize_salvaged_wreck_ball(
                     .collect()
             });
             for (cid, was_locked) in pilot_ids {
-                if was_locked {
-                    if let Some(scene) = crate::router::notify_registry::BallparkScene::try_solar_system(sys_id) {
-                        ctx.emit_typed(
-                            crate::router::NotificationTarget::Character(cid),
-                            crate::router::notify_registry::OnTarget {
-                                scene,
-                                what: "lost".into(),
-                                tid: wreck_id,
-                                reason: None,
-                            },
-                        );
-                    }
-                    ctx.emit_typed(
-                        crate::router::NotificationTarget::Character(cid),
-                        crate::router::notify_registry::OnMultiEvent {
-                            events: vec![eve_proto::PyRep::Tuple(vec![
-                                eve_proto::PyRep::Tuple(vec![
-                                    eve_proto::PyRep::String("OnTarget".into()),
-                                    eve_proto::PyRep::String("lost".into()),
-                                    eve_proto::PyRep::Integer(wreck_id),
-                                    eve_proto::PyRep::String(String::new()),
-                                ]),
-                                eve_proto::PyRep::Integer(0),
-                            ])],
-                        },
-                    );
-                } else {
-                    ctx.emit_typed(
-                        crate::router::NotificationTarget::Character(cid),
-                        crate::router::notify_registry::FailLockTarget {
-                            target_id: wreck_id,
-                        },
-                    );
-                }
+                emit_salvage_target_lost(ctx, sys_id, cid, wreck_id, was_locked);
             }
         }
 
-        let _ = sys_handle.flush_peer_observer_updates(None).await;
+        if let Err(err) = sys_handle.flush_peer_observer_updates(None).await {
+            tracing::warn!(
+                solar_system_id = sys_id,
+                wreck_id,
+                error = %err,
+                "Failed to flush peer observer updates after wreck removal"
+            );
+        }
         if !deferred_sibling_cycles.is_empty() {
             tokio::task::yield_now().await;
             let deact_hook = sys_handle
@@ -403,14 +527,358 @@ async fn finalize_salvaged_wreck_ball(
     } else {
         false
     };
-    record_wreck_salvage_progression(ctx, sys_id, char_id);
+    notify_wreck_salvaged_subscribers(ctx, sys_id, char_id, wreck_id).await;
     pre_removed_cycle
 }
 
-/// Executes a salvager cycle against a target wreck:
-/// - Evaluates base chance + salvager access difficulty bonus.
-/// - On success: removes wreck ball and item, grants salvage items (from SDE salvage materials).
-/// - On failure: wreck remains intact for subsequent attempts.
+enum SalvageAttemptMode {
+    ExplicitChanceAndRoll {
+        chance_bonus_frac: f64,
+        roll_unit: f64,
+    },
+    ModuleCycle {
+        salvager_type_id_opt: Option<u32>,
+        active_module_id_opt: Option<i64>,
+    },
+}
+
+struct SalvageExecutionResult {
+    wreck_type_id: u32,
+    wreck_difficulty_bonus: f64,
+    access_chance_pct: f64,
+    roll_pct: f64,
+    salvaged: bool,
+    failure_reason_code: Option<&'static str>,
+    yielded_materials: Vec<(u32, i32)>,
+    cycle_pre_removed: bool,
+}
+
+async fn execute_salvage_attempt_shared(
+    ctx: &ServerContext,
+    sys_id: u32,
+    char_id: i64,
+    ship_id: i64,
+    wreck_id: i64,
+    mode: SalvageAttemptMode,
+) -> Result<SalvageExecutionResult, eve_proto::BridgeRpcError> {
+    let sys_handle_opt = ctx.systems.get_handle(sys_id);
+    let (salvager_type_id_opt, active_module_id_opt, explicit_bonus_and_roll) = match mode {
+        SalvageAttemptMode::ExplicitChanceAndRoll {
+            chance_bonus_frac,
+            roll_unit,
+        } => {
+            let Some(ref sys_handle) = sys_handle_opt else {
+                return Err(target_not_in_space_error(format!(
+                    "Ship {ship_id} not found in space"
+                )));
+            };
+            let ship_ball = sys_handle
+                .get_ball_snapshot(ship_id)
+                .await
+                .map_err(|e| target_not_in_space_error(format!("Query ship failed: {e}")))?
+                .map(|(_, b)| b)
+                .ok_or_else(|| target_not_in_space_error(format!("Ship {ship_id} not found in space")))?;
+            let wreck_ball = sys_handle
+                .get_ball_snapshot(wreck_id)
+                .await
+                .map_err(|e| target_not_in_space_error(format!("Query wreck failed: {e}")))?
+                .map(|(_, b)| b)
+                .ok_or_else(|| target_not_in_space_error(format!("Wreck {wreck_id} not found in space")))?;
+            let max_salvage_range = ctx
+                .get_or_rebuild_ship_fitting(char_id, ship_id)
+                .ok()
+                .and_then(|fit| {
+                    fit.evaluated_modules
+                        .values()
+                        .filter(|ms| {
+                            ctx.sde
+                                .types
+                                .get(&ms.type_id)
+                                .is_some_and(|t| t.group_id == SALVAGER_MODULE_GROUP_ID)
+                        })
+                        .map(|ms| ms.get_attribute(eve_sde::attr_ids::MAX_RANGE, &ctx.sde))
+                        .fold(None, |acc: Option<f64>, r| Some(acc.map_or(r, |a| a.max(r))))
+                })
+                .unwrap_or(LEGACY_SALVAGE_MAX_RANGE_M)
+                .max(LEGACY_SALVAGE_MAX_RANGE_M);
+            let dist = ship_ball.position.distance(wreck_ball.position);
+            if dist > max_salvage_range {
+                return Err(eve_proto::BridgeRpcError {
+                    code: "TargetOutOfRange".into(),
+                    message: format!("Wreck is {dist:.1} m away; salvager maximum range is 5,000 m"),
+                    client_error: None,
+                });
+            }
+            (None, None, Some((chance_bonus_frac, roll_unit)))
+        }
+        SalvageAttemptMode::ModuleCycle {
+            salvager_type_id_opt,
+            active_module_id_opt,
+        } => (salvager_type_id_opt, active_module_id_opt, None),
+    };
+
+    let (wreck_type_id, wreck_ball_opt) = if explicit_bonus_and_roll.is_some() {
+        validate_wreck_salvage_common_db_and_ball(ctx, sys_id, wreck_id, false).await?
+    } else {
+        validate_wreck_salvage_target(
+            ctx,
+            sys_id,
+            char_id,
+            ship_id,
+            wreck_id,
+            salvager_type_id_opt,
+        )
+        .await?
+    };
+
+    let wreck_difficulty_bonus = ctx
+        .sde
+        .types
+        .get(&wreck_type_id)
+        .and_then(|t| t.default_attributes.get(&ATTR_ACCESS_DIFFICULTY).copied())
+        .unwrap_or(20.0);
+
+    let (mod_access_bonus, extra_skill_bonus, rig_access_bonus, access_chance_pct, roll_pct, randomize_qty) =
+        if let Some((bonus_frac, roll_u)) = explicit_bonus_and_roll {
+            let pct = (0.20 + bonus_frac).clamp(0.05, 0.95) * 100.0;
+            (pct, 0.0, 0.0, pct, roll_u * 100.0, false)
+        } else {
+            let fit_opt = ctx.get_or_rebuild_ship_fitting(char_id, ship_id).ok();
+            let dogma_salvager_state = fit_opt.as_ref().and_then(|fit| {
+                if let Some(tid) = salvager_type_id_opt {
+                    fit.evaluated_modules
+                        .values()
+                        .find(|ms| ms.type_id == tid)
+                        .or_else(|| fit.evaluated_drones.values().find(|ds| ds.type_id == tid))
+                } else {
+                    fit.evaluated_drones.values().find(|ds| {
+                        ds.type_id == SALVAGE_DRONE_TYPE_ID
+                            || ds.base_attributes.contains_key(&ATTR_ACCESS_DIFFICULTY_BONUS)
+                    })
+                }
+            });
+            let has_dogma_skill = dogma_salvager_state.is_some_and(|st| {
+                st.modifiers.iter().any(|m| {
+                    m.source_item_id == i64::from(SALVAGING_SKILL_ID)
+                        && m.target_attribute_id == ATTR_ACCESS_DIFFICULTY_BONUS
+                })
+            });
+            let has_dogma_rig = dogma_salvager_state.is_some_and(|st| {
+                st.modifiers.iter().any(|m| {
+                    m.source_item_id != i64::from(SALVAGING_SKILL_ID)
+                        && m.target_attribute_id == ATTR_ACCESS_DIFFICULTY_BONUS
+                })
+            });
+            let mod_access_bonus = dogma_salvager_state
+                .filter(|st| {
+                    st.base_attributes.contains_key(&ATTR_ACCESS_DIFFICULTY_BONUS)
+                        || st
+                            .modifiers
+                            .iter()
+                            .any(|m| m.target_attribute_id == ATTR_ACCESS_DIFFICULTY_BONUS)
+                })
+                .map(|st| st.get_attribute(ATTR_ACCESS_DIFFICULTY_BONUS, &ctx.sde))
+                .or_else(|| {
+                    salvager_type_id_opt
+                        .and_then(|tid| ctx.sde.types.get(&tid))
+                        .and_then(|t| {
+                            t.default_attributes
+                                .get(&ATTR_ACCESS_DIFFICULTY_BONUS)
+                                .copied()
+                                .or_else(|| t.default_attributes.get(&ATTR_ACCESS_DIFFICULTY).copied())
+                        })
+                })
+                .unwrap_or(3.0);
+
+            let (real_salvaging_lv, legacy_salvaging_lv, rig_access_bonus) =
+                ctx.db.with_snapshot(|snap| {
+                    let sk_map = snap.skills.get(&char_id);
+                    let sk_real = sk_map
+                        .and_then(|m| m.get(&SALVAGING_SKILL_ID))
+                        .map(|s| s.level as f64)
+                        .unwrap_or(0.0);
+                    let sk_legacy = sk_map
+                        .and_then(|m| m.get(&LEGACY_SALVAGING_SKILL_ID))
+                        .map(|s| s.level as f64)
+                        .unwrap_or(0.0);
+                    let rig_bonus: f64 = snap
+                        .items
+                        .items_in_location(ship_id)
+                        .filter(|i| {
+                            matches!(
+                                i.flag,
+                                InventoryFlag::RigSlot0
+                                    | InventoryFlag::RigSlot1
+                                    | InventoryFlag::RigSlot2
+                            )
+                        })
+                        .filter_map(|i| ctx.sde.types.get(&i.type_id))
+                        .filter_map(|t| {
+                            t.default_attributes
+                                .get(&ATTR_ACCESS_DIFFICULTY)
+                                .copied()
+                                .or_else(|| {
+                                    (!has_dogma_rig)
+                                        .then(|| {
+                                            t.default_attributes
+                                                .get(&ATTR_ACCESS_DIFFICULTY_BONUS)
+                                                .copied()
+                                        })
+                                        .flatten()
+                                })
+                        })
+                        .sum();
+                    (sk_real, sk_legacy, rig_bonus)
+                });
+            let extra_skill_bonus = if has_dogma_skill {
+                0.0
+            } else if real_salvaging_lv > 0.0 {
+                5.0 * real_salvaging_lv
+            } else {
+                5.0 * legacy_salvaging_lv
+            };
+            let access_chance_pct =
+                mod_access_bonus + extra_skill_bonus + rig_access_bonus + wreck_difficulty_bonus;
+            // DERIVED: Uniform [0.0, 100.0) salvager cycle roll drawn from `ctx.mechanic_rng`.
+            let roll_pct = ctx.mechanic_rng.try_unit_f64().unwrap_or(0.10) * 100.0;
+            (
+                mod_access_bonus,
+                extra_skill_bonus,
+                rig_access_bonus,
+                access_chance_pct,
+                roll_pct,
+                true,
+            )
+        };
+
+    let subscriber = HomefrontSalvageSubscriber;
+    let is_site_salvage = match subscriber.validate_access(
+        ctx,
+        char_id,
+        sys_id,
+        wreck_id,
+        mod_access_bonus,
+        extra_skill_bonus,
+        rig_access_bonus,
+    ) {
+        Ok(matched) => matched,
+        Err(err) => {
+            let _ = &err;
+            return Ok(SalvageExecutionResult {
+                wreck_type_id,
+                wreck_difficulty_bonus,
+                access_chance_pct,
+                roll_pct,
+                salvaged: false,
+                failure_reason_code: Some(match err.code.as_str() {
+                    "GateNotEntered" => "GateNotEntered",
+                    "InsufficientAccessChance" => "InsufficientAccessChance",
+                    _ => "InvalidSalvageTarget",
+                }),
+                yielded_materials: Vec::new(),
+                cycle_pre_removed: false,
+            });
+        }
+    };
+
+    if access_chance_pct <= 0.0 {
+        return Ok(SalvageExecutionResult {
+            wreck_type_id,
+            wreck_difficulty_bonus,
+            access_chance_pct,
+            roll_pct,
+            salvaged: false,
+            failure_reason_code: Some("InsufficientAccessChance"),
+            yielded_materials: Vec::new(),
+            cycle_pre_removed: false,
+        });
+    }
+
+    if roll_pct >= access_chance_pct {
+        if explicit_bonus_and_roll.is_none() {
+            ctx.db.with_mut_snapshot(|snap| {
+                if let Some(w) = snap.items.get_mut(&wreck_id) {
+                    w.version += 1;
+                }
+            });
+        }
+        return Ok(SalvageExecutionResult {
+            wreck_type_id,
+            wreck_difficulty_bonus,
+            access_chance_pct,
+            roll_pct,
+            salvaged: false,
+            failure_reason_code: Some("CycleRollFailed"),
+            yielded_materials: Vec::new(),
+            cycle_pre_removed: false,
+        });
+    }
+
+    let mut salvage_table = ctx
+        .sde
+        .salvage_materials_for_wreck(wreck_type_id, randomize_qty);
+    if is_site_salvage {
+        salvage_table.extend(subscriber.extra_salvage_loot());
+    }
+    let wreck_pos = wreck_ball_opt
+        .as_ref()
+        .map(|b| [b.position.x, b.position.y, b.position.z])
+        .or_else(|| ctx.db.with_snapshot(|s| s.item_positions.get(&wreck_id).copied()))
+        .unwrap_or([0.0, 0.0, 0.0]);
+    let spawned_can_opt = commit_salvaged_wreck_inventory_and_notify(
+        ctx,
+        sys_id,
+        char_id,
+        ship_id,
+        wreck_id,
+        wreck_pos,
+        &salvage_table,
+    )
+    .map_err(|err| match err {
+        CommitSalvageError::Capacity {
+            ship_cap,
+            used_cargo,
+            salvage_vol,
+        } => crate::services::inventory_fitting::ship_hold_capacity_error(
+            InventoryFlag::Cargo as u16,
+            ship_cap,
+            used_cargo,
+            salvage_vol,
+        ),
+        CommitSalvageError::WreckMissing => target_not_in_space_error(format!(
+            "Target wreck {wreck_id} no longer exists in solar system {sys_id}"
+        )),
+        CommitSalvageError::Wal(message) => {
+            <eve_proto::BridgeRpcError as eve_db::FromWalError>::from_wal_error(message)
+        }
+    })?;
+
+    let cycle_pre_removed = finalize_salvaged_wreck_ball(
+        ctx,
+        sys_handle_opt.as_ref(),
+        sys_id,
+        char_id,
+        ship_id,
+        wreck_id,
+        wreck_pos,
+        spawned_can_opt,
+        active_module_id_opt,
+    )
+    .await;
+
+    Ok(SalvageExecutionResult {
+        wreck_type_id,
+        wreck_difficulty_bonus,
+        access_chance_pct,
+        roll_pct,
+        salvaged: true,
+        failure_reason_code: None,
+        yielded_materials: salvage_table,
+        cycle_pre_removed,
+    })
+}
+
+/// Legacy wreck salvaging helper delegating through the shared salvage validation and execution core (`CMB-27`).
 pub async fn attempt_salvage_wreck(
     ctx: &ServerContext,
     sys_id: u32,
@@ -420,129 +888,36 @@ pub async fn attempt_salvage_wreck(
     salvager_access_bonus: f64,
     roll_u: f64,
 ) -> Result<SalvageOutcome, String> {
-    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
-        return Err(format!("Ship {ship_id} not found in space"));
-    };
-
-    // Verify distance between ship and wreck is within salvager range (5,000 m)
-    let ship_ball = sys_handle
-        .get_ball_snapshot(ship_id)
-        .await
-        .map_err(|e| format!("Query ship failed: {e}"))?
-        .map(|(_, b)| b)
-        .ok_or_else(|| format!("Ship {ship_id} not found in space"))?;
-
-    let wreck_ball = sys_handle
-        .get_ball_snapshot(wreck_item_id)
-        .await
-        .map_err(|e| format!("Query wreck failed: {e}"))?
-        .map(|(_, b)| b)
-        .ok_or_else(|| format!("Wreck {wreck_item_id} not found in space"))?;
-
-    let max_salvage_range = ctx
-        .get_or_rebuild_ship_fitting(char_id, ship_id)
-        .ok()
-        .and_then(|fit| {
-            fit.evaluated_modules
-                .values()
-                .filter(|ms| {
-                    ctx.sde
-                        .types
-                        .get(&ms.type_id)
-                        .is_some_and(|t| t.group_id == 1122)
-                })
-                .map(|ms| ms.get_attribute(54, &ctx.sde))
-                .fold(None, |acc: Option<f64>, r| Some(acc.map_or(r, |a| a.max(r))))
-        })
-        .unwrap_or(5_000.0)
-        .max(5_000.0);
-    let dist = ship_ball.position.distance(wreck_ball.position);
-    if dist > max_salvage_range {
-        return Err(format!(
-            "Wreck is {:.1} m away; salvager maximum range is 5,000 m",
-            dist
-        ));
-    }
-
-    let can_capacity = ctx
-        .sde
-        .types
-        .get(&23)
-        .map(|t| t.capacity)
-        .filter(|&c| c > 0.0 && c <= 27_500.0)
-        .unwrap_or(27_500.0);
-    let mut is_dungeon = false;
-    let loot_volume: f64 = ctx.db.with_snapshot(|snap| {
-        if crate::services::pve_dungeon_runtime_hooks::is_owned_dungeon_object_any_sys_in_snap(snap, wreck_item_id) {
-            is_dungeon = true;
-            return 0.0;
+    let out = execute_salvage_attempt_shared(
+        ctx,
+        sys_id,
+        char_id,
+        ship_id,
+        wreck_item_id,
+        SalvageAttemptMode::ExplicitChanceAndRoll {
+            chance_bonus_frac: salvager_access_bonus,
+            roll_unit: roll_u,
+        },
+    )
+    .await
+    .map_err(|err| match err.code.as_str() {
+        "NotEnoughCargoSpace" => "NotEnoughCargoSpace".to_string(),
+        "SalvageTooMuchLootBody" => "SalvageTooMuchLootBody".to_string(),
+        "InvalidSalvageTarget" => "InvalidSalvageTarget".to_string(),
+        "TargetNotInSpace" => {
+            if err.message.contains("not found in space") {
+                err.message
+            } else {
+                "Wreck no longer exists".to_string()
+            }
         }
-        snap.items
-            .values()
-            .filter(|i| i.location_id == wreck_item_id)
-            .map(|i| {
-                let unit_vol = ctx
-                    .sde
-                    .types
-                    .get(&i.type_id)
-                    .map(|t| t.volume)
-                    .unwrap_or(1.0);
-                unit_vol * (i.quantity.max(1) as f64)
-            })
-            .sum()
-    });
-    if is_dungeon {
-        return Err("InvalidSalvageTarget".to_string());
-    }
-    if loot_volume > can_capacity + 1e-4 {
-        return Err("SalvageTooMuchLootBody".to_string());
-    }
+        "TargetOutOfRange" => err.message,
+        _ => err.message,
+    })?;
 
-    // Base salvage chance: 20% + salvager access bonus (e.g. +30% for Salvager I = 50%)
-    let chance = (0.20 + salvager_access_bonus).clamp(0.05, 0.95);
-
-    if roll_u < chance {
-        // Select salvage materials from SDE-derived racial/tier salvage pools (`SalvageMaterialPools`).
-        let salvage_materials = ctx
-            .sde
-            .salvage_materials_for_wreck(wreck_ball.type_id, false);
-        let wreck_pos = [
-            wreck_ball.position.x,
-            wreck_ball.position.y,
-            wreck_ball.position.z,
-        ];
-
-        let spawned_can_opt = commit_salvaged_wreck_inventory_and_notify(
-            ctx,
-            sys_id,
-            char_id,
-            ship_id,
-            wreck_item_id,
-            wreck_pos,
-            &salvage_materials,
-        )
-        .map_err(|err| match err {
-            CommitSalvageError::Capacity { .. } => "NotEnoughCargoSpace".to_string(),
-            CommitSalvageError::WreckMissing => "Wreck no longer exists".to_string(),
-            CommitSalvageError::Wal(msg) => msg,
-        })?;
-
-        let _ = finalize_salvaged_wreck_ball(
-            ctx,
-            Some(&sys_handle),
-            sys_id,
-            char_id,
-            ship_id,
-            wreck_item_id,
-            wreck_pos,
-            spawned_can_opt,
-            None,
-        )
-        .await;
-
-        let types = salvage_materials.iter().map(|&(t, _)| t).collect();
-        let quantities = salvage_materials.iter().map(|&(_, q)| q).collect();
-
+    if out.salvaged {
+        let types = out.yielded_materials.iter().map(|&(t, _)| t).collect();
+        let quantities = out.yielded_materials.iter().map(|&(_, q)| q).collect();
         Ok(SalvageOutcome::Success {
             yielded_salvage_type_ids: types,
             yielded_quantities: quantities,
@@ -573,14 +948,11 @@ fn record_wreck_salvage_progression(ctx: &ServerContext, sys_id: u32, char_id: i
     });
 }
 
-/// Validates that `wreck_id` is a salvageable wreck in `sys_id`, within jetcan loot capacity, and within salvager/drone range.
-pub async fn validate_wreck_salvage_target(
+async fn validate_wreck_salvage_common_db_and_ball(
     ctx: &ServerContext,
     sys_id: u32,
-    char_id: i64,
-    ship_id: i64,
     wreck_id: i64,
-    salvager_type_id_opt: Option<u32>,
+    require_wreck_type: bool,
 ) -> Result<(u32, Option<Ball>), eve_proto::BridgeRpcError> {
     use eve_proto::BridgeRpcError;
     let sys_handle_opt = ctx.systems.get_handle(sys_id);
@@ -615,31 +987,30 @@ pub async fn validate_wreck_salvage_target(
                 eve_proto::ClientError::CustomInfo(msg),
             ));
         }
-        let is_wreck = it.type_id == 26468
-            || ctx
-                .sde
-                .types
-                .get(&it.type_id)
-                .is_some_and(|t| t.group_id == 186);
-        if !is_wreck {
-            return Err(BridgeRpcError {
-                code: "InvalidSalvageTarget".into(),
-                message: format!("Target {wreck_id} (type {}) is not a salvageable wreck", it.type_id),
-                client_error: None,
-            });
+        if require_wreck_type {
+            let is_wreck = it.type_id == DEFAULT_NPC_WRECK_TYPE_ID
+                || ctx
+                    .sde
+                    .types
+                    .get(&it.type_id)
+                    .is_some_and(|t| t.group_id == WRECK_GROUP_ID);
+            if !is_wreck {
+                return Err(BridgeRpcError {
+                    code: "InvalidSalvageTarget".into(),
+                    message: format!(
+                        "Target {wreck_id} (type {}) is not a salvageable wreck",
+                        it.type_id
+                    ),
+                    client_error: None,
+                });
+            }
         }
         let vol: f64 = snap
             .items
-            .values()
-            .filter(|i| i.location_id == wreck_id)
+            .items_in_location(wreck_id)
             .map(|i| {
-                let unit_vol = ctx
-                    .sde
-                    .types
-                    .get(&i.type_id)
-                    .map(|t| t.volume)
-                    .unwrap_or(1.0);
-                unit_vol * (i.quantity.max(1) as f64)
+                crate::services::fitting_containers_ships::effective_item_unit_volume(&ctx.sde, i)
+                    * (i.quantity.max(1) as f64)
             })
             .sum();
         Ok((it.type_id, vol))
@@ -648,10 +1019,10 @@ pub async fn validate_wreck_salvage_target(
     let can_capacity = ctx
         .sde
         .types
-        .get(&23)
+        .get(&CARGO_CONTAINER_TYPE_ID)
         .map(|t| t.capacity)
-        .filter(|&c| c > 0.0 && c <= 27_500.0)
-        .unwrap_or(27_500.0);
+        .filter(|&c| c > 0.0 && c <= CARGO_CONTAINER_MAX_CAPACITY_M3)
+        .unwrap_or(CARGO_CONTAINER_MAX_CAPACITY_M3);
     if loot_volume > can_capacity + 1e-4 {
         return Err(BridgeRpcError {
             code: "SalvageTooMuchLootBody".into(),
@@ -661,6 +1032,21 @@ pub async fn validate_wreck_salvage_target(
             client_error: None,
         });
     }
+    Ok((wreck_type_id, wreck_ball_opt))
+}
+
+/// Validates that `wreck_id` is a salvageable wreck in `sys_id`, within jetcan loot capacity, and within salvager/drone range.
+pub async fn validate_wreck_salvage_target(
+    ctx: &ServerContext,
+    sys_id: u32,
+    char_id: i64,
+    ship_id: i64,
+    wreck_id: i64,
+    salvager_type_id_opt: Option<u32>,
+) -> Result<(u32, Option<Ball>), eve_proto::BridgeRpcError> {
+    let sys_handle_opt = ctx.systems.get_handle(sys_id);
+    let (wreck_type_id, wreck_ball_opt) =
+        validate_wreck_salvage_common_db_and_ball(ctx, sys_id, wreck_id, true).await?;
 
     if let Some(salvager_tid) = salvager_type_id_opt {
         if let Some(ref sys_handle) = sys_handle_opt {
@@ -675,7 +1061,7 @@ pub async fn validate_wreck_salvage_target(
                         fit.evaluated_modules
                             .values()
                             .filter(|ms| ms.type_id == salvager_tid)
-                            .map(|ms| ms.get_attribute(54, &ctx.sde))
+                            .map(|ms| ms.get_attribute(eve_sde::attr_ids::MAX_RANGE, &ctx.sde))
                             .fold(None, |acc: Option<f64>, r| Some(acc.map_or(r, |a| a.max(r))))
                     })
                     .filter(|&v| v > 0.0);
@@ -684,10 +1070,10 @@ pub async fn validate_wreck_salvage_target(
                         ctx.sde
                             .types
                             .get(&salvager_tid)
-                            .and_then(|t| t.default_attributes.get(&54).copied())
+                            .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::MAX_RANGE).copied())
                     })
-                    .unwrap_or(6_000.0)
-                    .max(6_000.0);
+                    .unwrap_or(SALVAGER_MODULE_MIN_RANGE_M)
+                    .max(SALVAGER_MODULE_MIN_RANGE_M);
                 let dist = (sb.position.distance(wb.position) - sb.radius - wb.radius).max(0.0);
                 if dist > max_mod_range {
                     return Err(eve_proto::BridgeRpcError::target_out_of_range(
@@ -710,7 +1096,8 @@ pub async fn validate_wreck_salvage_target(
         if let Some(ref sys_handle) = sys_handle_opt {
             if let Some((_, sb)) = sys_handle.get_ball_snapshot(ship_id).await.ok().flatten() {
                 let max_drone_range =
-                    crate::services::combat_crimewatch::compute_drone_control_range(ctx, char_id, ship_id).max(60_000.0);
+                    crate::services::combat_crimewatch::compute_drone_control_range(ctx, char_id, ship_id)
+                        .max(SALVAGE_DRONE_MIN_RANGE_M);
                 let dist = sb.position.distance(wb.position);
                 if dist > max_drone_range {
                     return Err(eve_proto::BridgeRpcError::target_out_of_range(
@@ -764,252 +1151,55 @@ pub(crate) async fn execute_wreck_salvage_cycle_for_module(
     active_module_id_opt: Option<i64>,
 ) -> Result<(eve_proto::PyRep, bool), eve_proto::BridgeRpcError> {
     use eve_proto::PyRep;
-    let sys_handle_opt = ctx.systems.get_handle(sys_id);
-    let (wreck_type_id, wreck_ball_opt) = validate_wreck_salvage_target(
+    let res = execute_salvage_attempt_shared(
         ctx,
         sys_id,
         char_id,
         ship_id,
         wreck_id,
-        salvager_type_id_opt,
+        SalvageAttemptMode::ModuleCycle {
+            salvager_type_id_opt,
+            active_module_id_opt,
+        },
     )
     .await?;
 
-    let wreck_difficulty_bonus = ctx
-        .sde
-        .types
-        .get(&wreck_type_id)
-        .and_then(|t| t.default_attributes.get(&901).copied())
-        .unwrap_or(20.0);
-
-    let fit_opt = ctx.get_or_rebuild_ship_fitting(char_id, ship_id).ok();
-    let dogma_salvager_state = fit_opt.as_ref().and_then(|fit| {
-        if let Some(tid) = salvager_type_id_opt {
-            fit.evaluated_modules
-                .values()
-                .find(|ms| ms.type_id == tid)
-                .or_else(|| {
-                    fit.evaluated_drones
-                        .values()
-                        .find(|ds| ds.type_id == tid)
-                })
-        } else {
-            fit.evaluated_drones
-                .values()
-                .find(|ds| ds.type_id == 32787 || ds.base_attributes.contains_key(&902))
+    if !res.salvaged {
+        let mut fields = vec![
+            ("wreckID", PyRep::Integer(wreck_id)),
+            ("wreckTypeID", PyRep::Integer(res.wreck_type_id as i64)),
+            ("wreckDifficultyBonus", PyRep::Real(res.wreck_difficulty_bonus)),
+            ("accessChancePct", PyRep::Real(res.access_chance_pct)),
+        ];
+        if res.failure_reason_code == Some("CycleRollFailed") {
+            fields.push(("rollPct", PyRep::Real(res.roll_pct)));
         }
-    });
-    let has_dogma_skill_25863 = dogma_salvager_state.is_some_and(|st| {
-        st.modifiers
-            .iter()
-            .any(|m| m.source_item_id == 25863 && m.target_attribute_id == 902)
-    });
-    let has_dogma_rig_902 = dogma_salvager_state.is_some_and(|st| {
-        st.modifiers
-            .iter()
-            .any(|m| m.source_item_id != 25863 && m.target_attribute_id == 902)
-    });
-
-    let mod_access_bonus = dogma_salvager_state
-        .filter(|st| {
-            st.base_attributes.contains_key(&902)
-                || st.modifiers.iter().any(|m| m.target_attribute_id == 902)
-        })
-        .map(|st| st.get_attribute(902, &ctx.sde))
-        .or_else(|| {
-            salvager_type_id_opt
-                .and_then(|tid| ctx.sde.types.get(&tid))
-                .and_then(|t| {
-                    t.default_attributes
-                        .get(&902)
-                        .copied()
-                        .or_else(|| t.default_attributes.get(&901).copied())
-                })
-        })
-        .unwrap_or(3.0); // Salvage Drone I base access bonus per cycle
-
-    let (real_salvaging_lv, legacy_salvaging_lv, rig_access_bonus) = ctx.db.with_snapshot(|snap| {
-        let sk_map = snap.skills.get(&char_id);
-        let sk_real = sk_map
-            .and_then(|m| m.get(&25863))
-            .map(|s| s.level as f64)
-            .unwrap_or(0.0);
-        let sk_legacy = sk_map
-            .and_then(|m| m.get(&3438))
-            .map(|s| s.level as f64)
-            .unwrap_or(0.0);
-        let rig_bonus: f64 = snap
-            .items
-            .values()
-            .filter(|i| {
-                i.location_id == ship_id
-                    && matches!(
-                        i.flag,
-                        InventoryFlag::RigSlot0 | InventoryFlag::RigSlot1 | InventoryFlag::RigSlot2
-                    )
-            })
-            .filter_map(|i| ctx.sde.types.get(&i.type_id))
-            .filter_map(|t| {
-                t.default_attributes
-                    .get(&901)
-                    .copied()
-                    .or_else(|| (!has_dogma_rig_902).then(|| t.default_attributes.get(&902).copied()).flatten())
-            })
-            .sum();
-        (sk_real, sk_legacy, rig_bonus)
-    });
-
-    let extra_skill_bonus = if has_dogma_skill_25863 {
-        0.0
-    } else if real_salvaging_lv > 0.0 {
-        5.0 * real_salvaging_lv
-    } else {
-        5.0 * legacy_salvaging_lv
-    };
-
-    let access_chance_pct =
-        mod_access_bonus + extra_skill_bonus + rig_access_bonus + wreck_difficulty_bonus;
-    let is_homefront_salvage_wreck =
-        match crate::services::pve_homefront_sites::validate_homefront_salvage_attempt(
-            ctx,
-            char_id,
-            sys_id,
-            wreck_id,
-            mod_access_bonus,
-            extra_skill_bonus,
-            rig_access_bonus,
-        ) {
-            Ok(is_hf) => is_hf,
-            Err(err) => {
-                return Ok((
-                    PyRep::keyval([
-                        ("wreckID", PyRep::Integer(wreck_id)),
-                        ("wreckTypeID", PyRep::Integer(wreck_type_id as i64)),
-                        ("wreckDifficultyBonus", PyRep::Real(wreck_difficulty_bonus)),
-                        ("accessChancePct", PyRep::Real(access_chance_pct)),
-                        ("salvaged", PyRep::Bool(false)),
-                        ("reason", PyRep::String(err.code)),
-                    ]),
-                    false,
-                ));
-            }
-        };
-    if access_chance_pct <= 0.0 {
-        return Ok((
-            PyRep::keyval([
-                ("wreckID", PyRep::Integer(wreck_id)),
-                ("wreckTypeID", PyRep::Integer(wreck_type_id as i64)),
-                ("wreckDifficultyBonus", PyRep::Real(wreck_difficulty_bonus)),
-                ("accessChancePct", PyRep::Real(access_chance_pct)),
-                ("salvaged", PyRep::Bool(false)),
-                ("reason", PyRep::String("InsufficientAccessChance".into())),
-            ]),
-            false,
+        fields.push(("salvaged", PyRep::Bool(false)));
+        fields.push((
+            "reason",
+            PyRep::String(res.failure_reason_code.unwrap_or("CycleRollFailed").into()),
         ));
+        return Ok((PyRep::keyval(fields), false));
     }
 
-    // DERIVED: Uniform [0.0, 100.0) salvager cycle roll drawn directly from `ctx.mechanic_rng`.
-    let roll_pct = ctx.mechanic_rng.try_unit_f64().unwrap_or(0.10) * 100.0;
-    if roll_pct >= access_chance_pct {
-        ctx.db.with_mut_snapshot(|snap| {
-            if let Some(w) = snap.items.get_mut(&wreck_id) {
-                w.version += 1;
-            }
-        });
-        return Ok((
-            PyRep::keyval([
-                ("wreckID", PyRep::Integer(wreck_id)),
-                ("wreckTypeID", PyRep::Integer(wreck_type_id as i64)),
-                ("wreckDifficultyBonus", PyRep::Real(wreck_difficulty_bonus)),
-                ("accessChancePct", PyRep::Real(access_chance_pct)),
-                ("rollPct", PyRep::Real(roll_pct)),
-                ("salvaged", PyRep::Bool(false)),
-                ("reason", PyRep::String("CycleRollFailed".into())),
-            ]),
-            false,
-        ));
-    }
-
-    // Select T1, T2, or Sleeper salvage loot table from SDE-derived `SalvageMaterialPools`
-    // (`sde_types` group 754/966 + `sde_blueprints` + `wrecks.static` + Dogma attribute `901`).
-    let mut salvage_table = ctx.sde.salvage_materials_for_wreck(wreck_type_id, true);
-    if is_homefront_salvage_wreck {
-        salvage_table.push((
-            crate::services::pve_homefront_sites::HOMEFRONT_SALVAGE_DATA_TYPE_ID,
-            1,
-        ));
-    }
-
-    let yielded_type_ids: Vec<u32> = salvage_table.iter().map(|&(t, _)| t).collect();
-    let wreck_pos = wreck_ball_opt
-        .as_ref()
-        .map(|b| [b.position.x, b.position.y, b.position.z])
-        .or_else(|| ctx.db.with_snapshot(|s| s.item_positions.get(&wreck_id).copied()))
-        .unwrap_or([0.0, 0.0, 0.0]);
-    let spawned_can_opt = commit_salvaged_wreck_inventory_and_notify(
-        ctx,
-        sys_id,
-        char_id,
-        ship_id,
-        wreck_id,
-        wreck_pos,
-        &salvage_table,
-    )
-    .map_err(|err| match err {
-        CommitSalvageError::Capacity {
-            ship_cap,
-            used_cargo,
-            salvage_vol,
-        } => crate::services::inventory_fitting::ship_hold_capacity_error(
-            InventoryFlag::Cargo as u16,
-            ship_cap,
-            used_cargo,
-            salvage_vol,
-        ),
-        CommitSalvageError::WreckMissing => target_not_in_space_error(format!(
-            "Target wreck {wreck_id} no longer exists in solar system {sys_id}"
-        )),
-        CommitSalvageError::Wal(message) => {
-            <eve_proto::BridgeRpcError as eve_db::FromWalError>::from_wal_error(message)
-        }
-    })?;
-
-    let cycle_pre_removed = finalize_salvaged_wreck_ball(
-        ctx,
-        sys_handle_opt.as_ref(),
-        sys_id,
-        char_id,
-        ship_id,
-        wreck_id,
-        wreck_pos,
-        spawned_can_opt,
-        active_module_id_opt,
-    )
-    .await;
-
-    let _ = crate::services::pve_homefront_sites::on_homefront_wreck_salvaged(
-        ctx, char_id, sys_id, wreck_id,
-    )
-    .await;
-
+    let yielded_type_ids: Vec<i64> = res
+        .yielded_materials
+        .into_iter()
+        .map(|(t, _)| t as i64)
+        .collect();
     Ok((
         PyRep::keyval([
             ("wreckID", PyRep::Integer(wreck_id)),
-            ("wreckTypeID", PyRep::Integer(wreck_type_id as i64)),
-            ("wreckDifficultyBonus", PyRep::Real(wreck_difficulty_bonus)),
-            ("accessChancePct", PyRep::Real(access_chance_pct)),
+            ("wreckTypeID", PyRep::Integer(res.wreck_type_id as i64)),
+            ("wreckDifficultyBonus", PyRep::Real(res.wreck_difficulty_bonus)),
+            ("accessChancePct", PyRep::Real(res.access_chance_pct)),
             ("salvaged", PyRep::Bool(true)),
             (
                 "salvageTypeIDs",
-                PyRep::List(
-                    yielded_type_ids
-                        .into_iter()
-                        .map(|t| PyRep::Integer(t as i64))
-                        .collect(),
-                ),
+                PyRep::List(yielded_type_ids.into_iter().map(PyRep::Integer).collect()),
             ),
         ]),
-        cycle_pre_removed,
+        res.cycle_pre_removed,
     ))
 }
 

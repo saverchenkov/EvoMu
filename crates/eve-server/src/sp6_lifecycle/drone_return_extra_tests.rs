@@ -559,6 +559,11 @@ async fn drone_scoop_bay_full_missing_items_abandon_reconnect_limits_and_mining_
     let d_far_aban = 943_000_020i64;
     let d_heavy_aban = 943_000_021i64;
     let d_extra_aban = 943_000_022i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        for did in [d_far_aban, d_heavy_aban, d_extra_aban] {
+            insert_drone_item(snap, did, 2454, char_id, sys_id as i64, InventoryFlag::None, 1, None);
+        }
+    });
     spawn_ball(&ctx, sys_id, d_far_aban, 2454, DVec3::new(300_000.0, 0.0, 0.0));
     spawn_ball(&ctx, sys_id, d_heavy_aban, 2454, DVec3::new(500.0, 0.0, 0.0));
     spawn_ball(&ctx, sys_id, d_extra_aban, 2454, DVec3::new(600.0, 0.0, 0.0));
@@ -2095,6 +2100,7 @@ async fn scoop_claim_blocks_engage_return_home_assist_guard_and_mining() {
         let mut ally = snap.characters[&90_000_001].clone();
         (ally.character_id, ally.user_id, ally.solar_system_id, ally.active_ship_id, ally.station_id, ally.structure_id) = (ally_char, ally_char as u64, sys_id, 958_200_002, None, None);
         snap.characters.insert(ally_char, ally);
+        insert_drone_item(snap, 958_200_002, 593, ally_char, sys_id as i64, InventoryFlag::None, 1, None);
         for (did, tid) in [(d_combat, 2454u32), (d_miner, 10_246), (d_ret, 10_246)] {
             insert_drone_item(snap, did, tid, owner_char, sys_id as i64, InventoryFlag::None, 1, None);
         }
@@ -2102,6 +2108,7 @@ async fn scoop_claim_blocks_engage_return_home_assist_guard_and_mining() {
     });
     ctx.db.spawn_asteroid(eve_db::AsteroidRecord { asteroid_id: ast_id, solar_system_id: sys_id, belt_id: 40_000_001, type_id: 1230, quantity: 10_000, initial_quantity: 10_000, position: (1_000.0, 0.0, 0.0), radius: 50.0 });
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    spawn_ball(&ctx, sys_id, 958_200_002, 593, DVec3::new(50.0, 0.0, 0.0));
     for (did, tid) in [(d_combat, 2454u32), (d_miner, 10_246), (d_ret, 10_246)] { spawn_ball(&ctx, sys_id, did, tid, DVec3::new(100.0, 0.0, 0.0)); }
     sys_handle.spawn_asteroid(
         crate::system_actor::AsteroidState { asteroid_id: ast_id, belt_id: 40_000_001, type_id: 1230, initial_units: 10_000, remaining_units: 10_000, unit_volume: 0.1, depleted: false, respawn_at_tick: None },
@@ -2479,4 +2486,218 @@ async fn step_returning_drones_preserves_ownership_while_warping_unclaimed_and_c
     let st_c = drone_test_helpers::active_drone(&ctx, d_claimed).expect("claimed returning drone preserves disconnect");
     assert!(!st_c.is_abandoned && st_c.owner_char_id == owner_char && st_c.parent_ship_id == 0);
     assert_eq!(handle_npcs_drones(&ctx, &mut thief_sess, "ship", "ScoopToDroneBay", &[PyRep::Integer(d_claimed)], &kw).await.unwrap().unwrap_err().code, "DroneOwnedByOther");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drone_return_zero_capacity_reconnect_guards_and_shutdown_cleanup() {
+    use crate::router::context::ActiveFighterSquadron;
+    use eve_dogma::{DogmaItemState, ProjectedEwarEffect};
+
+    let ctx = Arc::new(test_ctx());
+    let sys_id = 30_000_142u32;
+    let char_id = 90_998_801i64;
+    let ship_id = 958_800_001i64;
+    let target_ship_id = 958_800_002i64;
+    let drone_zero_bay = 958_800_010i64;
+    let drone_distinct_item = 958_800_111i64;
+    let drone_distinct_ball = 958_800_211i64;
+    let drone_ghost_no_item = 958_800_012i64;
+    let drone_ghost_no_ball = 958_800_013i64;
+    let f_item = 958_800_020i64;
+    let f_ball = 958_800_021i64;
+    let kw = HashMap::new();
+
+    let mut sess = setup_race_pilot(&ctx, char_id, ship_id, sys_id, 5);
+    ctx.db
+        .acquire_online_lock(
+            sess.user_id.unwrap(),
+            958_801,
+            Some(char_id),
+            true,
+            ctx.now_unix(),
+        )
+        .unwrap();
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+
+    // 1. Zero-capacity drone bays (587 Rifter & 670 Capsule) reject return scoops (`CMB-110`).
+    ctx.db.with_mut_snapshot(|snap| {
+        insert_drone_item(snap, drone_zero_bay, 2454, char_id, sys_id as i64, InventoryFlag::None, 1, None);
+    });
+    spawn_ball(&ctx, sys_id, drone_zero_bay, 2454, DVec3::new(300.0, 0.0, 0.0));
+    for zero_cap_hull in [587u32, 670u32] {
+        ctx.db.with_mut_snapshot(|snap| {
+            let sh = snap.items.get_mut(&ship_id).unwrap();
+            sh.type_id = zero_cap_hull;
+            sh.dynamic_attributes.remove(&283);
+        });
+        ctx.invalidate_ship_fitting(ship_id);
+        drone_test_helpers::seed_active_drone(
+            &ctx,
+            make_drone_state(drone_zero_bay, drone_zero_bay, 2454, char_id, ship_id, sys_id, false, 4),
+        );
+        handle_cmd_return_bay(&ctx, &mut sess, &[PyRep::List(vec![PyRep::Integer(drone_zero_bay)])], &kw)
+            .await
+            .unwrap();
+        assert!(
+            drone_test_helpers::has_active_drone(&ctx, drone_zero_bay),
+            "hull {zero_cap_hull} with 0m3 bay must not scoop via CmdReturnBay"
+        );
+        super::step_returning_drones(&ctx).await;
+        assert_eq!(
+            ctx.db.with_snapshot(|s| (s.items[&drone_zero_bay].location_id, s.items[&drone_zero_bay].flag)),
+            (sys_id as i64, InventoryFlag::None),
+            "hull {zero_cap_hull} with 0m3 bay must not scoop on step_returning_drones"
+        );
+    }
+
+    // Restore Tristan (593, 40m3 / 25Mbps) for reconnect & shutdown tests.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.get_mut(&ship_id).unwrap().type_id = 593;
+        insert_drone_item(snap, drone_distinct_item, 2454, 0, sys_id as i64, InventoryFlag::None, 1, Some(drone_distinct_ball));
+        insert_drone_item(snap, drone_ghost_no_ball, 2454, 0, sys_id as i64, InventoryFlag::None, 1, None);
+        insert_drone_item(snap, target_ship_id, 593, char_id + 1, sys_id as i64, InventoryFlag::None, 1, None);
+        insert_drone_item(snap, f_item, 23_057, char_id, sys_id as i64, InventoryFlag::None, 9, None);
+    });
+    ctx.invalidate_ship_fitting(ship_id);
+    drone_test_helpers::remove_active_drone(&ctx, drone_zero_bay);
+
+    let mut d_distinct = make_drone_state(drone_distinct_ball, drone_distinct_item, 2454, 0, 0, sys_id, false, 0);
+    (d_distinct.is_abandoned, d_distinct.original_owner_char_id) = (true, char_id);
+    let mut d_no_item = make_drone_state(drone_ghost_no_item, drone_ghost_no_item, 2454, 0, 0, sys_id, false, 0);
+    (d_no_item.is_abandoned, d_no_item.original_owner_char_id) = (true, char_id);
+    let mut d_no_ball = make_drone_state(drone_ghost_no_ball, drone_ghost_no_ball, 2454, 0, 0, sys_id, false, 0);
+    (d_no_ball.is_abandoned, d_no_ball.original_owner_char_id) = (true, char_id);
+
+    spawn_ball(&ctx, sys_id, drone_distinct_ball, 2454, DVec3::new(600.0, 0.0, 0.0));
+    spawn_ball(&ctx, sys_id, drone_ghost_no_item, 2454, DVec3::new(700.0, 0.0, 0.0));
+    spawn_ball(&ctx, sys_id, target_ship_id, 593, DVec3::new(2_000.0, 0.0, 0.0));
+    spawn_ball(&ctx, sys_id, f_ball, 23_057, DVec3::new(900.0, 0.0, 0.0));
+    drone_test_helpers::seed_active_drones(&ctx, [d_distinct, d_no_item, d_no_ball]);
+
+    // 2. CmdReconnectToDrones rejects docked & cloaked states, rejects ghost entries, and emits
+    //    `OnDroneStateChange` with `drone_id == drone_item_id` plus character notice (`CMB-111`).
+    sess.station_id = Some(60_003_760);
+    assert_eq!(
+        super::handle_cmd_reconnect_to_drones(&ctx, &mut sess, &[PyRep::Integer(drone_distinct_item)], &kw)
+            .await
+            .unwrap_err()
+            .code,
+        "ShipNotInSpace"
+    );
+    sess.station_id = None;
+
+    let _ = sys_handle.try_update_combat_state(ship_id, |cs| {
+        cs.is_cloaked = true;
+        cs.gate_cloak_remaining_ticks = 0;
+    });
+    assert_eq!(
+        super::handle_cmd_reconnect_to_drones(&ctx, &mut sess, &[PyRep::Integer(drone_distinct_item)], &kw)
+            .await
+            .unwrap_err()
+            .code,
+        "ShipCloaked"
+    );
+    let _ = sys_handle.try_update_combat_state(ship_id, |cs| {
+        cs.is_cloaked = false;
+    });
+
+    // Ghost candidates (no DB item or no live ball) are skipped.
+    let _ = super::handle_cmd_reconnect_to_drones(
+        &ctx,
+        &mut sess,
+        &[PyRep::List(vec![PyRep::Integer(drone_ghost_no_item), PyRep::Integer(drone_ghost_no_ball)])],
+        &kw,
+    )
+    .await
+    .unwrap();
+    assert!(drone_test_helpers::active_drone(&ctx, drone_ghost_no_item).unwrap().is_abandoned);
+    assert!(drone_test_helpers::active_drone(&ctx, drone_ghost_no_ball).unwrap().is_abandoned);
+
+    let _ = ctx.drain_notifications_for_char(char_id);
+    super::handle_cmd_reconnect_to_drones(
+        &ctx,
+        &mut sess,
+        &[PyRep::List(vec![PyRep::Integer(drone_distinct_item)])],
+        &kw,
+    )
+    .await
+    .unwrap();
+    assert!(!drone_test_helpers::active_drone(&ctx, drone_distinct_ball).unwrap().is_abandoned);
+    let recon_notifs = ctx.drain_notifications_for_char(char_id);
+    assert!(
+        recon_notifs.iter().any(|n| {
+            n.event == "OnDroneStateChange"
+                && n.args.first().and_then(|v| v.as_i64()) == Some(drone_distinct_item)
+        }),
+        "reconnect must emit OnDroneStateChange keyed by drone_item_id ({drone_distinct_item}), not ball_id ({drone_distinct_ball}): {recon_notifs:?}"
+    );
+
+    // 3. `abandon_drones_and_fighters_for_ship_sync` persists drone ball positions (`CMB-112a`) and
+    //    clears active fighter projected EWAR cycles on abandoned carrier departure (`CMB-112b`).
+    crate::services::fighter_test_helpers::insert_active_fighter_in_system(
+        &ctx,
+        sys_id,
+        f_ball,
+        ActiveFighterSquadron {
+            ball_id: f_ball,
+            item_id: f_item,
+            type_id: 23_057,
+            owner_char_id: char_id,
+            parent_ship_id: ship_id,
+            tube_index: 0,
+            squadron_size: 9,
+            target_id: Some(target_ship_id),
+            is_abandoned: false,
+            mwd_active: false,
+        },
+    );
+    let synth_ewar_id = -(f_ball * 10 + 1);
+    let synth = DogmaItemState::from_sde(synth_ewar_id, 526, &ctx.sde);
+    ctx.upsert_projected_ewar_on_ship(
+        ship_id,
+        target_ship_id,
+        ProjectedEwarEffect {
+            source_module_id: synth_ewar_id,
+            source_module_type_id: 526,
+            charge_type_id: None,
+            distance: 0.0,
+            overloaded: false,
+            effective_module: synth,
+        },
+    );
+    assert!(
+        !sys_handle
+            .view()
+            .ewar
+            .projected_ewar
+            .get(&target_ship_id)
+            .map(|v| v.is_empty())
+            .unwrap_or(true)
+    );
+
+    super::abandon_drones_and_fighters_for_ship_sync(&ctx, char_id, ship_id, sys_id);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.item_positions.get(&drone_distinct_item).copied(), Some([600.0, 0.0, 0.0]));
+        assert_eq!(snap.item_positions.get(&drone_distinct_ball).copied(), Some([600.0, 0.0, 0.0]));
+    });
+    assert!(
+        sys_handle
+            .view()
+            .ewar
+            .projected_ewar
+            .get(&target_ship_id)
+            .map(|v| v.is_empty())
+            .unwrap_or(true),
+        "abandoned fighters must clear projected EWAR cycles from target ship"
+    );
+
+    // Missing ship ball rejects reconnect (`ShipNotInSpace`) (`CMB-111a`).
+    sys_handle.try_remove_ball(ship_id);
+    assert_eq!(
+        super::handle_cmd_reconnect_to_drones(&ctx, &mut sess, &[], &kw)
+            .await
+            .unwrap_err()
+            .code,
+        "ShipNotInSpace"
+    );
 }

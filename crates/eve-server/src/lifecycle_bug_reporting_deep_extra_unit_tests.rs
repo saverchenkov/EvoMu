@@ -422,6 +422,39 @@ async fn sp6_lifecycle_disconnect_reconnect_fallback_positions_and_drone_ops() {
         shield_repair_amount: 0.0, armor_repair_amount: 0.0, hull_repair_amount: 0.0,
         web_speed_factor: 0.0, neut_amount: 0.0, ecm_strength: 0.0, tp_sig_bonus_pct: 0.0,
     };
+    ctx.db.with_mut_snapshot(|snap| {
+        for did in [910_001_i64, 910_002_i64] {
+            snap.items.insert(
+                did,
+                InventoryItemRecord {
+                    item_id: did,
+                    type_id: 2454,
+                    owner_id: char_id,
+                    location_id: sys_id as i64,
+                    flag: InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    sys_handle.try_spawn_ball_with_combat(
+        eve_destiny::Ball {
+            id: 910_001,
+            type_id: 2454,
+            position: DVec3::new(500_001_000.0, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 1000.0,
+            inertia: 1.0,
+            mass: 1000.0,
+            radius: 5.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        },
+        CombatState::default(),
+    );
     drone_test_helpers::seed_active_drones(
         &ctx,
         [

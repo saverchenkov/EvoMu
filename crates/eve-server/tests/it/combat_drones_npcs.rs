@@ -523,6 +523,18 @@ async fn test_c7_drone_lifecycle_bandwidth_control_range_sentries_salvage_logi_e
         DVec3::new(1_000.0, 0.0, 0.0),
     )
     .await;
+    sess.fleet_id = Some(88_010);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.fleets.insert(
+            88_010,
+            eve_db::FleetRecord {
+                fleet_id: 88_010,
+                boss_id: char_id,
+                members: vec![char_id, fleetmate_char_id],
+                ..Default::default()
+            },
+        );
+    });
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
 
     // Populate DroneBay with:

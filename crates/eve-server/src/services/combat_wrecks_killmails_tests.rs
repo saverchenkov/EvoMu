@@ -1459,7 +1459,25 @@ async fn self_destruct_server_timer_expiry_emits_immediate_notices_without_secon
 #[tokio::test]
 async fn self_destruct_and_abort_validate_optional_pickid() {
     let (ctx, mut session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
-    let _ = ctx.systems.get_or_spawn(sys_id);
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    sys_handle
+        .spawn_ball_with_combat(
+            Ball {
+                id: ship_id,
+                type_id: 23_915,
+                position: DVec3::ZERO,
+                velocity: DVec3::ZERO,
+                max_velocity: 120.0,
+                inertia: 1.0,
+                mass: 1_000_000_000.0,
+                radius: 1_000.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState::default(),
+        )
+        .await
+        .unwrap();
     let kw = HashMap::new();
     let other_ship_id = ship_id + 999;
 

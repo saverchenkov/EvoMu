@@ -678,3 +678,66 @@ fn online_lock_and_release_rollback_auth_runtime_atomically_on_sqlite_commit_fau
     drop(repo);
     let _ = std::fs::remove_file(&db_path);
 }
+
+#[test]
+fn provision_accounts_record_account_created_unix() {
+    use crate::clock::ServerClock as _;
+    let repo = WorldRepository::with_demo_seed();
+    let vclock = std::sync::Arc::new(crate::clock::VirtualServerClock::with_fixed_base(1_812_345_678));
+    repo.set_clock(std::sync::Arc::clone(&vclock) as std::sync::Arc<dyn crate::clock::ServerClock>);
+    let p_uid = repo.provision_player_account("dated_player", "pw1");
+    repo.provision_gm_account("dated_gm", "pw2", 90_000_250, "Dated GM");
+    let g_uid = repo.find_user_id_by_username("dated_gm").expect("gm uid");
+    vclock.advance_secs(500);
+    // Re-provisioning preserves original creation timestamp.
+    assert_eq!(repo.provision_player_account("dated_player", "pw1"), p_uid);
+    repo.with_snapshot(|snap| {
+        assert_eq!(
+            snap.cluster_and_runtime.account_created_unix.get(&p_uid).copied(),
+            Some(1_812_345_678)
+        );
+        assert_eq!(
+            snap.cluster_and_runtime.account_created_unix.get(&g_uid).copied(),
+            Some(1_812_345_678)
+        );
+    });
+
+    // Re-provisioning legacy accounts (zero-char or newer-char) preserves older legacy FILETIME creation timestamp.
+    let legacy_ts = 1_640_000_000_u64;
+    let legacy_ft = crate::clock::WallFileTime::from_unix_secs_saturating(legacy_ts).as_ticks();
+    let legacy_player_uid = repo.provision_player_account("legacy_zero_char", "pw_old");
+    repo.provision_gm_account("legacy_gm_older_ft", "pw_gm", 90_000_251, "Legacy GM");
+    let legacy_gm_uid = repo.find_user_id_by_username("legacy_gm_older_ft").expect("legacy gm uid");
+    repo.try_with_mut_snapshot(|snap| {
+        snap.cluster_and_runtime.account_created_unix.remove(&legacy_player_uid);
+        snap.cluster_and_runtime.account_created_unix.remove(&legacy_gm_uid);
+        if let Some(ch) = snap.characters.get_mut(&90_000_251) {
+            ch.create_date_unix = 1_750_000_000;
+        }
+        snap.item_custom_names.insert(
+            -10_000_004,
+            serde_json::json!({
+                "account_create_date": {
+                    legacy_player_uid.to_string(): legacy_ft,
+                    legacy_gm_uid.to_string(): legacy_ft,
+                }
+            })
+            .to_string(),
+        );
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .unwrap();
+    vclock.advance_secs(1_000);
+    assert_eq!(repo.provision_player_account("legacy_zero_char", "pw_new"), legacy_player_uid);
+    repo.provision_gm_account("legacy_gm_older_ft", "pw_gm2", 90_000_251, "Legacy GM");
+    repo.with_snapshot(|snap| {
+        assert_eq!(
+            snap.cluster_and_runtime.account_created_unix.get(&legacy_player_uid).copied(),
+            Some(legacy_ts)
+        );
+        assert_eq!(
+            snap.cluster_and_runtime.account_created_unix.get(&legacy_gm_uid).copied(),
+            Some(legacy_ts)
+        );
+    });
+}

@@ -469,6 +469,8 @@ impl_service_domain_persist!(
         char_cohorts,
         user_cohorts,
         character_locks,
+        omega_subscriptions,
+        account_created_unix,
     ],
     sets: [resculpt_pending, omega_downgraded],
     scalars: [

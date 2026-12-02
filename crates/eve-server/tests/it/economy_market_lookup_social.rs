@@ -121,6 +121,7 @@ async fn test_nes_store_plex_purchase_delivery_and_negative_cases() {
                     description: "Test NES item".into(),
                     type_id: 34,
                     quantity: 100,
+                    ..Default::default()
                 }],
                 offers: vec![StoreOffer {
                     id: 100,
@@ -132,6 +133,7 @@ async fn test_nes_store_plex_purchase_delivery_and_negative_cases() {
                     price_cents: None,
                     product_ids: vec![10],
                     targeted: false,
+                    product_quantities: Default::default(),
                 }],
             },
         );

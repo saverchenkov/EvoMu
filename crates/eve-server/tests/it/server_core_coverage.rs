@@ -779,6 +779,7 @@ fn seed_rich_ctx() -> (Arc<ServerContext>, String, String, i64, i64, i64, i64, i
                 victim_alliance_id: Some(alliance_id),
                 attacker_corp_id: corp_id,
                 attacker_alliance_id: Some(alliance_id),
+                affiliations_stamped: false,
             },
         );
     });

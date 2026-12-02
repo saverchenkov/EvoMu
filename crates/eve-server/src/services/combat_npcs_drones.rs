@@ -3,11 +3,31 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::router::notify_registry::{
-    push_typed_session_notification, OnDroneSettingChanged, OnDroneStateChange,
-};
+use crate::router::notify_registry::{OnDroneSettingChanged, OnDroneStateChange};
 use eve_destiny::{Ball, MovementMode};
 use eve_sde::classification::is_player_corporation;
+
+pub(crate) const DRONE_SCOOP_MAX_SURFACE_RANGE_M: f64 = 2_500.0;
+const DRONE_HOME_ORBIT_RANGE_M: f64 = 1_000.0;
+const DRONE_ENGAGE_ORBIT_RANGE_M: f64 = 1_500.0;
+const DRONE_ACTIVITY_IDLE: i64 = 0;
+const DRONE_ACTIVITY_COMBAT: i64 = 1;
+const DRONE_ACTIVITY_ASSIST: i64 = 6;
+const DRONE_ACTIVITY_GUARD: i64 = 7;
+const DRONE_GROUP_LOGISTIC: u32 = 640;
+const DRONE_GROUP_EW_ECM: u32 = 639;
+const DRONE_GROUP_EW_NEUT: u32 = 641;
+const DRONE_GROUP_EW_WEB: u32 = 544;
+const DRONE_GROUP_EW_TP: u32 = 545;
+const DRONE_GROUP_SALVAGE: u32 = 1_159;
+const SALVAGE_DRONE_I_TYPE_ID: u32 = 32_787;
+
+const fn is_ewar_drone_group(group_id: u32) -> bool {
+    matches!(
+        group_id,
+        DRONE_GROUP_EW_ECM | DRONE_GROUP_EW_NEUT | DRONE_GROUP_EW_WEB | DRONE_GROUP_EW_TP
+    )
+}
 
 impl DroneSpaceState {
     fn evaluated_drone_attribute(&self, ctx: &ServerContext, attr_id: u16) -> Option<f64> {
@@ -814,9 +834,51 @@ fn plan_v24_launch_budget(
     (counts, errors, first_error)
 }
 
-fn drone_rpc_err(code: &'static str, message: impl Into<String>) -> BridgeRpcError {
+#[derive(Clone, Copy)]
+pub(crate) enum DroneRpcErrorCode {
+    CannotActivateCloaked,
+    NoActiveShip,
+    InvalidArgument,
+    DroneNotFound,
+    NoDronesInSpace,
+    DestinyCommandFailed,
+    DestinyQueryFailed,
+    DroneLaunchFailed,
+    NoDroneManagementAbilities,
+    NoDroneManagementAbilitiesLeft,
+    MaxBandwidthExceeded,
+}
+
+impl DroneRpcErrorCode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::CannotActivateCloaked => "CannotActivateCloaked",
+            Self::NoActiveShip => "NoActiveShip",
+            Self::InvalidArgument => "InvalidArgument",
+            Self::DroneNotFound => "DroneNotFound",
+            Self::NoDronesInSpace => "NoDronesInSpace",
+            Self::DestinyCommandFailed => "DestinyCommandFailed",
+            Self::DestinyQueryFailed => "DestinyQueryFailed",
+            Self::DroneLaunchFailed => "DroneLaunchFailed",
+            Self::NoDroneManagementAbilities => "NoDroneManagementAbilities",
+            Self::NoDroneManagementAbilitiesLeft => "NoDroneManagementAbilitiesLeft",
+            Self::MaxBandwidthExceeded => "MaxBandwidthExceeded",
+        }
+    }
+
+    fn from_launch_code(code: &str) -> Self {
+        match code {
+            "NoDroneManagementAbilities" => Self::NoDroneManagementAbilities,
+            "NoDroneManagementAbilitiesLeft" => Self::NoDroneManagementAbilitiesLeft,
+            "MaxBandwidthExceeded" => Self::MaxBandwidthExceeded,
+            _ => Self::DroneLaunchFailed,
+        }
+    }
+}
+
+fn drone_rpc_err(code: DroneRpcErrorCode, message: impl Into<String>) -> BridgeRpcError {
     BridgeRpcError {
-        code: code.into(),
+        code: code.as_str().into(),
         message: message.into(),
         client_error: None,
     }
@@ -838,37 +900,341 @@ fn extract_entity_drone_filter_ids(
     };
     match raw {
         None | Some(PyRep::None) => EntityDroneFilter::All,
-        Some(PyRep::List(items)) | Some(PyRep::Tuple(items)) => {
-            if items.is_empty() {
-                return EntityDroneFilter::All;
-            }
-            let ids: Vec<i64> = items
-                .iter()
-                .filter_map(PyRep::as_i64)
-                .filter(|&id| id > 0)
-                .collect();
-            if ids.is_empty() {
-                EntityDroneFilter::Invalid
-            } else {
-                EntityDroneFilter::Ids(ids)
-            }
-        }
-        Some(PyRep::Integer(id)) => {
-            if *id > 0 {
-                EntityDroneFilter::Ids(vec![*id])
-            } else {
-                EntityDroneFilter::Invalid
-            }
-        }
-        Some(_) => EntityDroneFilter::Invalid,
+        Some(other) => match parse_drone_id_list_rep(other) {
+            Some(ids) if ids.is_empty() => EntityDroneFilter::All,
+            Some(ids) => EntityDroneFilter::Ids(ids),
+            None => EntityDroneFilter::Invalid,
+        },
     }
 }
 
-fn normalize_forwarded_drone_args<'a>(args: &'a [PyRep]) -> &'a [PyRep] {
-    if matches!(args.first(), Some(PyRep::None)) {
-        &[]
-    } else {
-        args
+#[derive(Clone, Copy)]
+pub(crate) enum DockedRejectKind {
+    ShipNotInSpace,
+    ShipDocked,
+    CantLaunchDronesWhileDocked,
+    CannotSelfDestructWhileDocked,
+}
+
+impl DockedRejectKind {
+    fn non_ship_not_in_space_code(self) -> &'static str {
+        match self {
+            Self::ShipDocked => "ShipDocked",
+            Self::CantLaunchDronesWhileDocked => "CantLaunchDronesWhileDocked",
+            Self::CannotSelfDestructWhileDocked => "CannotSelfDestructWhileDocked",
+            Self::ShipNotInSpace => unreachable!(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum DbMismatchRejectKind {
+    ShipNotInSpace,
+    NoActiveShip,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CloakRejectKind {
+    CannotActivateCloaked,
+    CannotOpenFighterTubesWhileCloaked,
+    ShipCloaked,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct InSpacePilotPolicy {
+    pub action_label: &'static str,
+    pub allow_structure_control: bool,
+    pub allow_db_ship_fallback: bool,
+    pub require_db_character: bool,
+    pub hydrate_fighters: bool,
+    pub require_uncloaked: bool,
+    pub check_tourney_drone_restricted: bool,
+    pub docked_reject: DockedRejectKind,
+    pub db_mismatch_reject: DbMismatchRejectKind,
+    pub cloak_reject: CloakRejectKind,
+    pub actor_query_error_code: DroneRpcErrorCode,
+}
+
+pub(crate) struct InSpacePilot {
+    pub char_id: i64,
+    pub ship_id: i64,
+    pub sys_id: u32,
+    pub sys_handle: crate::system_actor::SystemHandle,
+    pub ship_ball: eve_destiny::Ball,
+}
+
+/// Fail-closed cloak predicate shared across drone, fighter, and self-destruct handlers (`CMB-35`/`CMB-43`).
+///
+/// Treats actor query failures as errors rather than uncloaked, covers active non-gate Ballpark
+/// cloaking (`is_cloaked` or residual `cloak_velocity_multiplier`), actor protection cycles, and
+/// unsynced DB group-330 cloak module activation.
+async fn is_ship_cloaked_fail_closed_inner(
+    ctx: &ServerContext,
+    sys_handle: &crate::system_actor::SystemHandle,
+    char_id: i64,
+    sys_id: u32,
+    ship_id: i64,
+    include_gate_cloak: bool,
+) -> Result<bool, String> {
+    let cs_opt = sys_handle.get_combat_state(ship_id).await?;
+    let actor_cloaked = cs_opt.as_ref().is_some_and(|cs| {
+        if include_gate_cloak {
+            cs.gate_cloak_remaining_ticks > 0
+                || cs.is_cloaked
+                || cs.cloak_velocity_multiplier.is_some()
+        } else {
+            cs.gate_cloak_remaining_ticks == 0
+                && (cs.is_cloaked || cs.cloak_velocity_multiplier.is_some())
+        }
+    });
+    let protection_cloaked = sys_handle
+        .get_protection_snapshot(ship_id)
+        .await?
+        .is_some_and(|p| {
+            if include_gate_cloak {
+                p.has_any_cloak()
+            } else {
+                p.has_active_non_gate_cloak()
+            }
+        });
+    let fitting_cloaked =
+        crate::services::space_nav_movement_guard::resolve_active_fitting_cloak_read_only(
+            ctx, char_id, sys_id, ship_id,
+        )
+        .is_some();
+    Ok(actor_cloaked || protection_cloaked || fitting_cloaked)
+}
+
+pub(crate) async fn is_ship_cloaked_fail_closed(
+    ctx: &ServerContext,
+    sys_handle: &crate::system_actor::SystemHandle,
+    char_id: i64,
+    sys_id: u32,
+    ship_id: i64,
+) -> Result<bool, String> {
+    is_ship_cloaked_fail_closed_inner(ctx, sys_handle, char_id, sys_id, ship_id, false).await
+}
+
+impl InSpacePilot {
+    pub(crate) fn cloak_rejection_error(
+        kind: CloakRejectKind,
+        action_label: &str,
+    ) -> BridgeRpcError {
+        match kind {
+            CloakRejectKind::CannotActivateCloaked => {
+                drone_rpc_err(DroneRpcErrorCode::CannotActivateCloaked, format!("Cannot {action_label} while cloaked"))
+            }
+            CloakRejectKind::CannotOpenFighterTubesWhileCloaked => {
+                BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CannotOpenFighterTubesWhileCloaked)
+            }
+            CloakRejectKind::ShipCloaked => {
+                BridgeRpcError::from_user_key(eve_proto::UserErrorKey::ShipCloaked)
+            }
+        }
+    }
+
+    pub(crate) async fn ensure_uncloaked(
+        &self,
+        ctx: &ServerContext,
+        cloak_reject: CloakRejectKind,
+        action_label: &str,
+        actor_query_error_code: DroneRpcErrorCode,
+    ) -> Result<(), BridgeRpcError> {
+        self.ensure_uncloaked_with_gate_policy(
+            ctx,
+            cloak_reject,
+            action_label,
+            actor_query_error_code,
+            false,
+        )
+        .await
+    }
+
+    /// Rejects both active module cloaks and post-jump gate cloak (`gate_cloak_remaining_ticks > 0`)
+    /// so actions that must not break or bypass gate cloak fail closed (`#1511` `REV-03`).
+    pub(crate) async fn ensure_uncloaked_strict(
+        &self,
+        ctx: &ServerContext,
+        cloak_reject: CloakRejectKind,
+        action_label: &str,
+        actor_query_error_code: DroneRpcErrorCode,
+    ) -> Result<(), BridgeRpcError> {
+        self.ensure_uncloaked_with_gate_policy(
+            ctx,
+            cloak_reject,
+            action_label,
+            actor_query_error_code,
+            true,
+        )
+        .await
+    }
+
+    async fn ensure_uncloaked_with_gate_policy(
+        &self,
+        ctx: &ServerContext,
+        cloak_reject: CloakRejectKind,
+        action_label: &str,
+        actor_query_error_code: DroneRpcErrorCode,
+        include_gate_cloak: bool,
+    ) -> Result<(), BridgeRpcError> {
+        match is_ship_cloaked_fail_closed_inner(
+            ctx,
+            &self.sys_handle,
+            self.char_id,
+            self.sys_id,
+            self.ship_id,
+            include_gate_cloak,
+        )
+        .await
+        {
+            Ok(true) => Err(Self::cloak_rejection_error(cloak_reject, action_label)),
+            Ok(false) => Ok(()),
+            Err(e) => Err(drone_rpc_err(actor_query_error_code, e)),
+        }
+    }
+
+    /// Canonical resolution for an undocked pilot with a live in-space ship ball (`CMB-39`).
+    pub(crate) async fn resolve(
+        ctx: &ServerContext,
+        session: &SessionState,
+        policy: InSpacePilotPolicy,
+    ) -> Result<Self, BridgeRpcError> {
+        let docked_msg = match policy.docked_reject {
+            DockedRejectKind::ShipNotInSpace | DockedRejectKind::ShipDocked => {
+                format!("Cannot {} while docked", policy.action_label)
+            }
+            DockedRejectKind::CantLaunchDronesWhileDocked => {
+                "Cannot launch drones while docked".to_string()
+            }
+            DockedRejectKind::CannotSelfDestructWhileDocked => {
+                "Cannot self-destruct a ship while docked in a station or structure".to_string()
+            }
+        };
+        let (char_id, sys_id) = match policy.docked_reject {
+            // Pass the `"ShipNotInSpace"` literal directly inside `require_undocked_space_system(...)`
+            // so the crate-wide `#1195` typed-error guard recognizes its safe typed mapping.
+            DockedRejectKind::ShipNotInSpace => ctx.require_undocked_space_system(
+                session,
+                "ShipNotInSpace",
+                &docked_msg,
+                true,
+                policy.allow_structure_control,
+            )?,
+            other => ctx.require_undocked_space_system(
+                session,
+                other.non_ship_not_in_space_code(),
+                &docked_msg,
+                true,
+                policy.allow_structure_control,
+            )?,
+        };
+        let db_char = ctx.db.with_snapshot(|s| {
+            s.characters
+                .get(&char_id)
+                .map(|c| (c.active_ship_id, c.solar_system_id))
+        });
+        if policy.require_db_character && db_char.is_none() {
+            return Err(drone_rpc_err(DroneRpcErrorCode::NoActiveShip, "Character not found"));
+        }
+        let ship_id_opt = if policy.allow_db_ship_fallback {
+            session.ship_id.or_else(|| db_char.map(|(sid, _)| sid))
+        } else {
+            session.ship_id
+        };
+        let Some(ship_id) = ship_id_opt.filter(|&id| id > 0) else {
+            return Err(drone_rpc_err(DroneRpcErrorCode::NoActiveShip, "Session has no active ship"));
+        };
+        if policy.check_tourney_drone_restricted {
+            crate::services::tourney_service::check_tourney_drone_restricted(ctx, sys_id, char_id)?;
+        }
+        if let Some((db_ship_id, db_sys_id)) = db_char {
+            if db_sys_id != sys_id || db_ship_id != ship_id {
+                return Err(match policy.db_mismatch_reject {
+                    DbMismatchRejectKind::ShipNotInSpace => BridgeRpcError::ship_not_in_space(
+                        ship_id,
+                        Some(char_id),
+                        Some(sys_id),
+                        policy.action_label,
+                        format!("Caller ship {ship_id} is not active in solar system {sys_id}"),
+                    ),
+                    DbMismatchRejectKind::NoActiveShip => drone_rpc_err(
+                        DroneRpcErrorCode::NoActiveShip,
+                        "Session ship is no longer active in this solar system",
+                    ),
+                });
+            }
+        }
+        let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
+            return Err(BridgeRpcError::ship_not_in_space(
+                ship_id,
+                Some(char_id),
+                Some(sys_id),
+                policy.action_label,
+                "Active ship is not spawned in space",
+            ));
+        };
+        if policy.hydrate_fighters {
+            ctx.systems
+                .ensure_live_fighters_hydrated_async(sys_id, &sys_handle)
+                .await
+                .map_err(|e| {
+                    crate::system_actor::FighterActorError::plain("StorageError", e)
+                        .into_bridge_err()
+                })?;
+        }
+        let ship_ball = match sys_handle.get_ball_snapshot(ship_id).await {
+            Ok(Some((_, b))) => b,
+            Ok(None) => {
+                return Err(BridgeRpcError::ship_not_in_space(
+                    ship_id,
+                    Some(char_id),
+                    Some(sys_id),
+                    policy.action_label,
+                    "Active ship is not spawned in space",
+                ));
+            }
+            Err(e) => {
+                return Err(drone_rpc_err(policy.actor_query_error_code, e));
+            }
+        };
+        let pilot = Self {
+            char_id,
+            ship_id,
+            sys_id,
+            sys_handle,
+            ship_ball,
+        };
+        if policy.require_uncloaked {
+            pilot
+                .ensure_uncloaked(
+                    ctx,
+                    policy.cloak_reject,
+                    policy.action_label,
+                    policy.actor_query_error_code,
+                )
+                .await?;
+        }
+        Ok(pilot)
+    }
+}
+
+pub(crate) fn drone_in_space_policy(
+    action_label: &'static str,
+    allow_db_ship_fallback: bool,
+    require_uncloaked: bool,
+) -> InSpacePilotPolicy {
+    InSpacePilotPolicy {
+        action_label,
+        allow_structure_control: false,
+        allow_db_ship_fallback,
+        require_db_character: false,
+        hydrate_fighters: false,
+        require_uncloaked,
+        check_tourney_drone_restricted: false,
+        docked_reject: DockedRejectKind::ShipNotInSpace,
+        db_mismatch_reject: DbMismatchRejectKind::ShipNotInSpace,
+        cloak_reject: CloakRejectKind::CannotActivateCloaked,
+        actor_query_error_code: DroneRpcErrorCode::DestinyCommandFailed,
     }
 }
 
@@ -876,7 +1242,7 @@ fn normalize_forwarded_drone_args<'a>(args: &'a [PyRep]) -> &'a [PyRep] {
 async fn resolve_uncloaked_drone_ship(
     ctx: &ServerContext,
     session: &SessionState,
-    action_label: &str,
+    action_label: &'static str,
 ) -> Result<
     (
         i64,
@@ -887,231 +1253,186 @@ async fn resolve_uncloaked_drone_ship(
     ),
     BridgeRpcError,
 > {
-    let (char_id, sys_id) = ctx.require_undocked_space_system(
-        session,
-        "ShipNotInSpace",
-        &format!("Cannot {action_label} while docked"),
-        true,
-        false,
-    )?;
-    let db_char = ctx.db.with_snapshot(|s| {
-        s.characters
-            .get(&char_id)
-            .map(|c| (c.active_ship_id, c.solar_system_id))
-    });
-    let Some(ship_id) = session
-        .ship_id
-        .or_else(|| db_char.map(|(sid, _)| sid))
-        .filter(|&id| id > 0)
-    else {
-        return Err(drone_rpc_err(
-            "NoActiveShip",
-            "Session has no active ship",
-        ));
-    };
-    if let Some((db_ship_id, db_sys_id)) = db_char {
-        if db_sys_id != sys_id || db_ship_id != ship_id {
-            return Err(BridgeRpcError::ship_not_in_space(
-                ship_id,
-                Some(char_id),
-                Some(sys_id),
-                action_label,
-                format!("Caller ship {ship_id} is not active in solar system {sys_id}"),
-            ));
-        }
-    }
-    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
-        return Err(BridgeRpcError::ship_not_in_space(
-            ship_id,
-            Some(char_id),
-            Some(sys_id),
-            action_label,
-            "Active ship is not spawned in space",
-        ));
-    };
-    let ship_ball = match sys_handle.get_ball_snapshot(ship_id).await {
-        Ok(Some((_, b))) => b,
-        Ok(None) => {
-            return Err(BridgeRpcError::ship_not_in_space(
-                ship_id,
-                Some(char_id),
-                Some(sys_id),
-                action_label,
-                "Active ship is not spawned in space",
-            ));
-        }
-        Err(e) => {
-            return Err(drone_rpc_err("DestinyCommandFailed", e));
-        }
-    };
-    if crate::services::inventory_fitting::fitting_module_cycles::is_ship_actively_cloaked(
+    let pilot = InSpacePilot::resolve(
         ctx,
-        &sys_handle,
-        ship_id,
+        session,
+        drone_in_space_policy(action_label, true, true),
     )
-    .await
-    {
-        return Err(drone_rpc_err(
-            "CannotActivateCloaked",
-            format!("Cannot {action_label} while cloaked"),
-        ));
-    }
-    Ok((char_id, ship_id, sys_id, sys_handle, ship_ball))
+    .await?;
+    Ok((
+        pilot.char_id,
+        pilot.ship_id,
+        pilot.sys_id,
+        pilot.sys_handle,
+        pilot.ship_ball,
+    ))
 }
 
-fn drone_matches_owner_or_ship(d: &DroneSpaceState, char_id: i64, ship_id: i64, include_original_owner: bool) -> bool {
-    d.owner_char_id == char_id
-        || d.parent_ship_id == ship_id
-        || (include_original_owner && d.original_owner_char_id == char_id)
+fn drone_is_controlled_by(d: &DroneSpaceState, char_id: i64, ship_id: i64) -> bool {
+    !d.is_abandoned && d.owner_char_id == char_id && d.parent_ship_id == ship_id
+}
+
+fn drone_is_owned_for_recall(d: &DroneSpaceState, char_id: i64) -> bool {
+    d.owner_char_id == char_id || (d.is_abandoned && d.original_owner_char_id == char_id)
+}
+
+fn drone_is_reconnectable_by(d: &DroneSpaceState, char_id: i64) -> bool {
+    (d.is_abandoned && (d.original_owner_char_id == 0 || d.original_owner_char_id == char_id))
+        || (!d.is_abandoned && d.owner_char_id == char_id && d.parent_ship_id == 0)
 }
 
 #[derive(Clone, Copy)]
-enum EmptyFilterMode {
+enum DroneFilterMode {
     ControlledInSystem,
-    AbandonedInSystem,
+    ReturnBay,
+    ReconnectInSystem,
 }
 
-fn validate_entity_drone_presence(
-    ctx: &ServerContext,
-    char_id: i64,
-    ship_id: i64,
-    sys_id: u32,
-    filter: &EntityDroneFilter,
-    require_same_system: bool,
-    require_controlled_filter: bool,
-    allow_foreign_in_system_filter: bool,
-    empty_mode: EmptyFilterMode,
-) -> Result<(), BridgeRpcError> {
-    match filter {
-        EntityDroneFilter::Invalid => Err(drone_rpc_err(
-            "DroneNotFound",
-            "No matching drone found in space",
-        )),
-        EntityDroneFilter::Ids(ids) => {
-            let matches_drone = |d: &DroneSpaceState| {
-                if d.ball_id <= 0 {
-                    return false;
-                }
-                let id_match = ids.contains(&d.ball_id) || ids.contains(&d.drone_item_id);
-                if !id_match {
-                    return false;
-                }
-                if require_same_system && d.solar_system_id != sys_id {
-                    return false;
-                }
-                if require_controlled_filter {
-                    return !d.is_abandoned
-                        && drone_matches_owner_or_ship(d, char_id, ship_id, false);
-                }
-                allow_foreign_in_system_filter
-                    || drone_matches_owner_or_ship(d, char_id, ship_id, true)
-            };
-            let found = if require_same_system {
-                ctx.systems
-                    .get_handle(sys_id)
-                    .is_some_and(|h| h.hydrated_view().active_drones_in_space.values().any(matches_drone))
+#[derive(Clone, Copy)]
+struct DroneFilterOptions {
+    mode: DroneFilterMode,
+    allow_destroyed_noop: bool,
+}
+
+enum ResolvedDroneFilter {
+    Ids(Vec<i64>),
+    DestroyedNoop,
+}
+
+fn parse_drone_id_list_rep(raw: &PyRep) -> Option<Vec<i64>> {
+    match raw {
+        PyRep::List(items) | PyRep::Tuple(items) => {
+            if items.is_empty() {
+                return Some(Vec::new());
+            }
+            let ids: Vec<i64> = items
+                .iter()
+                .filter_map(PyRep::as_i64)
+                .filter(|&id| id > 0)
+                .collect();
+            if ids.is_empty() {
+                None
             } else {
-                ctx.systems
-                    .active_system_handles()
-                    .into_iter()
-                    .any(|(_, h)| h.hydrated_view().active_drones_in_space.values().any(matches_drone))
-            };
-            if found {
-                Ok(())
-            } else {
-                Err(drone_rpc_err(
-                    "DroneNotFound",
-                    "No matching drone found in space",
-                ))
+                Some(ids)
             }
         }
-        EntityDroneFilter::All => {
-            let found = ctx.systems.get_handle(sys_id).is_some_and(|h| {
-                h.hydrated_view().active_drones_in_space.values().any(|d| {
-                    if d.ball_id <= 0 || d.solar_system_id != sys_id {
-                        return false;
-                    }
-                    match empty_mode {
-                        EmptyFilterMode::ControlledInSystem => {
-                            !d.is_abandoned
-                                && drone_matches_owner_or_ship(d, char_id, ship_id, false)
-                        }
-                        EmptyFilterMode::AbandonedInSystem => {
-                            (d.is_abandoned && d.original_owner_char_id == char_id)
-                                || (d.owner_char_id == char_id && d.parent_ship_id == 0)
-                        }
-                    }
-                })
-            });
-            if found {
-                Ok(())
-            } else {
-                Err(drone_rpc_err(
-                    "NoDronesInSpace",
-                    "No matching drones in space",
-                ))
-            }
+        PyRep::Integer(id) if *id > 0 => Some(vec![*id]),
+        _ => None,
+    }
+}
+
+fn parse_target_and_drone_filter(
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+    target_kw_name: &str,
+) -> Result<(i64, EntityDroneFilter), BridgeRpcError> {
+    if matches!(args.first(), Some(PyRep::List(_) | PyRep::Tuple(_))) {
+        let filter = extract_entity_drone_filter_ids(args, kwargs);
+        let tid = args
+            .get(1)
+            .and_then(PyRep::as_i64)
+            .filter(|&id| id > 0)
+            .ok_or_else(|| {
+                drone_rpc_err(
+                    DroneRpcErrorCode::InvalidArgument,
+                    format!("Missing or non-positive argument '{target_kw_name}'"),
+                )
+            })?;
+        return Ok((tid, filter));
+    }
+    let tid = RpcArgs::new(args, kwargs).req_positive_i64(0, target_kw_name)?;
+    let filter_raw = args.get(1).or_else(|| kwargs.get("droneIDs"));
+    let filter = match filter_raw {
+        None | Some(PyRep::None) => EntityDroneFilter::All,
+        Some(other) => match parse_drone_id_list_rep(other) {
+            Some(ids) if ids.is_empty() => EntityDroneFilter::All,
+            Some(ids) => EntityDroneFilter::Ids(ids),
+            None => EntityDroneFilter::Invalid,
+        },
+    };
+    Ok((tid, filter))
+}
+
+fn kwargs_without_drone_ids(kwargs: &HashMap<String, PyRep>) -> HashMap<String, PyRep> {
+    let mut out = kwargs.clone();
+    out.remove("droneIDs");
+    out
+}
+
+fn build_resolved_drone_args(ids: &[i64]) -> Vec<PyRep> {
+    vec![PyRep::List(ids.iter().copied().map(PyRep::Integer).collect())]
+}
+
+fn matches_filter_mode(d: &DroneSpaceState, mode: DroneFilterMode, char_id: i64, ship_id: i64, sys_id: u32) -> bool {
+    if d.ball_id <= 0 {
+        return false;
+    }
+    match mode {
+        DroneFilterMode::ControlledInSystem => {
+            d.solar_system_id == sys_id && drone_is_controlled_by(d, char_id, ship_id)
+        }
+        DroneFilterMode::ReturnBay => drone_is_owned_for_recall(d, char_id),
+        DroneFilterMode::ReconnectInSystem => {
+            d.solar_system_id == sys_id && drone_is_reconnectable_by(d, char_id)
         }
     }
 }
 
-fn is_static_world_object(ctx: &ServerContext, sys_id: u32, id: i64) -> bool {
-    ctx.sde.stations.contains_key(&id)
-        || ctx.sde.stargates().contains_key(&id)
-        || ctx
-            .sde
-            .celestials_in_system_slice(sys_id)
-            .iter()
-            .any(|c| c.celestial_id == id)
-}
-
-async fn validate_return_bay_filter(
+/// Resolves `filter` against live active drones into the exact list of caller-eligible drone
+/// IDs (`CMB-30`, `CMB-31`, `CMB-34`), ensuring mixed lists never forward foreign drone IDs.
+async fn resolve_entity_drone_filter(
     ctx: &ServerContext,
     char_id: i64,
     ship_id: i64,
     sys_id: u32,
     sys_handle: &crate::system_actor::SystemHandle,
     filter: &EntityDroneFilter,
-) -> Result<(), BridgeRpcError> {
+    opts: DroneFilterOptions,
+) -> Result<ResolvedDroneFilter, BridgeRpcError> {
     match filter {
-        EntityDroneFilter::Invalid | EntityDroneFilter::All => validate_entity_drone_presence(
-            ctx,
-            char_id,
-            ship_id,
-            sys_id,
-            filter,
-            false,
-            false,
-            false,
-            EmptyFilterMode::ControlledInSystem,
-        ),
+        EntityDroneFilter::Invalid => Err(drone_rpc_err(
+            DroneRpcErrorCode::DroneNotFound,
+            "No matching drone found in space",
+        )),
         EntityDroneFilter::Ids(ids) => {
-            let (matched_own, matched_foreign) = {
-                let mut own = false;
-                let mut foreign = false;
-                for (_, h) in ctx.systems.active_system_handles() {
-                    h.ensure_active_drones_hydrated().await;
-                    let view = h.view();
-                    for &id in ids {
-                        for d in view.active_drones_in_space.values() {
-                            if d.ball_id > 0 && (d.ball_id == id || d.drone_item_id == id) {
-                                if drone_matches_owner_or_ship(d, char_id, ship_id, true) {
-                                    own = true;
-                                } else {
-                                    foreign = true;
+            let scan_same_sys_only = !matches!(opts.mode, DroneFilterMode::ReturnBay);
+            let handles = if scan_same_sys_only {
+                vec![sys_handle.clone()]
+            } else {
+                ctx.systems
+                    .active_system_handles()
+                    .into_iter()
+                    .map(|(_, h)| h)
+                    .collect()
+            };
+            let mut matched_ids = Vec::new();
+            let mut matched_foreign = false;
+            for h in handles {
+                h.ensure_active_drones_hydrated().await;
+                let view = h.view();
+                for &id in ids {
+                    for d in view.active_drones_in_space.values() {
+                        if d.ball_id > 0 && (d.ball_id == id || d.drone_item_id == id) {
+                            if matches_filter_mode(d, opts.mode, char_id, ship_id, sys_id) {
+                                if !matched_ids.contains(&id) {
+                                    matched_ids.push(id);
                                 }
+                            } else if !scan_same_sys_only || d.solar_system_id == sys_id {
+                                matched_foreign = true;
                             }
                         }
                     }
                 }
-                (own, foreign)
-            };
-            if matched_own {
-                return Ok(());
             }
-            if matched_foreign {
+            if !matched_ids.is_empty() {
+                return Ok(ResolvedDroneFilter::Ids(matched_ids));
+            }
+            if matched_foreign && matches!(opts.mode, DroneFilterMode::ReconnectInSystem) {
+                return Ok(ResolvedDroneFilter::DestroyedNoop);
+            }
+            if matched_foreign || !opts.allow_destroyed_noop {
                 return Err(drone_rpc_err(
-                    "DroneNotFound",
+                    DroneRpcErrorCode::DroneNotFound,
                     "No matching drone found in space",
                 ));
             }
@@ -1126,22 +1447,67 @@ async fn validate_return_bay_filter(
             });
             if known_non_drone {
                 return Err(drone_rpc_err(
-                    "DroneNotFound",
+                    DroneRpcErrorCode::DroneNotFound,
                     "No matching drone found in space",
                 ));
             }
             for &id in ids {
                 if matches!(sys_handle.get_ball_snapshot(id).await, Ok(Some(_))) {
                     return Err(drone_rpc_err(
-                        "DroneNotFound",
+                        DroneRpcErrorCode::DroneNotFound,
                         "No matching drone found in space",
                     ));
                 }
             }
-            // Destroyed drones already removed from space/DB are allowed to no-op cleanly in CmdReturnBay.
-            Ok(())
+            Ok(ResolvedDroneFilter::DestroyedNoop)
+        }
+        EntityDroneFilter::All => {
+            sys_handle.ensure_active_drones_hydrated().await;
+            let view = sys_handle.view();
+            let mut matched_ids: Vec<i64> = view
+                .active_drones_in_space
+                .values()
+                .filter(|d| {
+                    d.ball_id > 0
+                        && d.solar_system_id == sys_id
+                        && match opts.mode {
+                            DroneFilterMode::ControlledInSystem | DroneFilterMode::ReturnBay => {
+                                drone_is_controlled_by(d, char_id, ship_id)
+                            }
+                            DroneFilterMode::ReconnectInSystem => {
+                                (d.is_abandoned
+                                    && (d.original_owner_char_id == 0
+                                        || d.original_owner_char_id == char_id))
+                                    || (!d.is_abandoned
+                                        && d.owner_char_id == char_id
+                                        && d.parent_ship_id == 0)
+                            }
+                        }
+                })
+                .map(|d| d.ball_id)
+                .collect();
+            matched_ids.sort_unstable();
+            matched_ids.dedup();
+            if matched_ids.is_empty() {
+                Err(drone_rpc_err(
+                    DroneRpcErrorCode::NoDronesInSpace,
+                    "No matching drones in space",
+                ))
+            } else {
+                Ok(ResolvedDroneFilter::Ids(matched_ids))
+            }
         }
     }
+}
+
+fn is_static_world_object(ctx: &ServerContext, sys_id: u32, id: i64) -> bool {
+    ctx.sde.stations.contains_key(&id)
+        || ctx.sde.stargates().contains_key(&id)
+        || ctx
+            .sde
+            .celestials_in_system_slice(sys_id)
+            .iter()
+            .any(|c| c.celestial_id == id)
 }
 
 use crate::router::rpc_registry::{rpc_entry, RpcBoxFuture, RpcDispatchHandler, RpcEntry};
@@ -1174,6 +1540,1557 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("entity", "CmdSalvage", RpcDispatchHandler::Async(dispatch_rpc)),
 ];
 
+fn enforce_pilot_not_warping(
+    ship_ball: &eve_destiny::Ball,
+    action_label: &str,
+) -> Result<(), BridgeRpcError> {
+    if matches!(ship_ball.mode, MovementMode::Warp { .. }) {
+        return Err(BridgeRpcError::cant_activate_in_warp(
+            Some(ship_ball.id),
+            action_label,
+            None,
+            format!("Cannot {action_label} while in warp"),
+        ));
+    }
+    Ok(())
+}
+
+async fn handle_launch_drones(
+    ctx: &ServerContext,
+    session: &SessionState,
+    args: &[PyRep],
+) -> Result<PyRep, BridgeRpcError> {
+    let pilot = InSpacePilot::resolve(
+        ctx,
+        session,
+        InSpacePilotPolicy {
+            check_tourney_drone_restricted: true,
+            docked_reject: DockedRejectKind::CantLaunchDronesWhileDocked,
+            ..drone_in_space_policy("launch drones", true, false)
+        },
+    )
+    .await?;
+    let (char_id, ship_id, sys_id, sys_handle_guard, ship_ball) = (
+        pilot.char_id,
+        pilot.ship_id,
+        pilot.sys_id,
+        pilot.sys_handle.clone(),
+        pilot.ship_ball.clone(),
+    );
+    pilot
+        .ensure_uncloaked(
+            ctx,
+            CloakRejectKind::CannotActivateCloaked,
+            "launch drones",
+            DroneRpcErrorCode::DestinyCommandFailed,
+        )
+        .await?;
+    enforce_pilot_not_warping(&ship_ball, "launch drones")?;
+    if let Err(e) =
+        crate::services::inventory_fitting::fitting_module_cycles::enforce_space_action_cloak_and_warp_guard(
+            ctx,
+            &sys_handle_guard,
+            char_id,
+            ship_id,
+            "launch drones",
+        )
+        .await
+    {
+        return Err(e);
+    }
+
+    let mut has_tuple_entries = false;
+    let mut seen_drones = std::collections::HashSet::new();
+    let mut requested_launches: Vec<(i64, usize)> = Vec::new();
+    match args.first() {
+        Some(PyRep::List(items)) | Some(PyRep::Tuple(items)) => {
+            for it in items {
+                if let Some(id) = it.as_i64() {
+                    if seen_drones.insert(id) {
+                        requested_launches.push((id, 1));
+                    }
+                } else if let PyRep::Tuple(pair) | PyRep::List(pair) = it {
+                    has_tuple_entries = true;
+                    if let Some(id) = pair.first().and_then(|v| v.as_i64()) {
+                        let qty = pair
+                            .get(1)
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(1)
+                            .clamp(1, 50) as usize;
+                        if seen_drones.insert(id) {
+                            requested_launches.push((id, qty));
+                        }
+                    }
+                }
+            }
+        }
+        Some(PyRep::Integer(id)) => {
+            requested_launches.push((*id, 1));
+        }
+        _ => {}
+    }
+
+    let mut ship_fit_opt = ctx.get_or_rebuild_ship_fitting(char_id, ship_id).ok();
+    let snap_type_id = ctx
+        .db
+        .with_snapshot(|snap| snap.items.get(&ship_id).map(|s| s.type_id))
+        .unwrap_or(0);
+    if snap_type_id > 0 && ship_fit_opt.as_ref().map(|f| f.ship.type_id) != Some(snap_type_id) {
+        ctx.invalidate_ship_fitting(ship_id);
+        ship_fit_opt = ctx.get_or_rebuild_ship_fitting(char_id, ship_id).ok();
+    }
+    let (max_drones_allowed, ship_bw, _ship_drone_cap) =
+        pilot_drone_capacity(ctx, char_id, ship_id, ship_fit_opt.as_ref());
+    sys_handle_guard.ensure_active_drones_hydrated().await;
+    let (cur_count, cur_bw) = {
+        let view = sys_handle_guard.view();
+        let active: Vec<&DroneSpaceState> = view
+            .active_drones_in_space
+            .values()
+            .filter(|d| d.ball_id > 0 && d.parent_ship_id == ship_id && !d.is_abandoned)
+            .collect();
+        (active.len(), active.iter().map(|d| d.bandwidth_used).sum::<f64>())
+    };
+
+    let is_v24_launch = has_tuple_entries || args.len() >= 2;
+    if !requested_launches.is_empty()
+        && (max_drones_allowed == 0
+            || cur_count >= max_drones_allowed
+            || (!is_v24_launch && cur_count + requested_launches.len() > max_drones_allowed))
+    {
+        return Err(no_drone_management_error(max_drones_allowed));
+    }
+
+    let validated_requests: Vec<(InventoryItemRecord, usize)> = ctx.db.with_snapshot(|snap| {
+        let mut out = Vec::with_capacity(requested_launches.len());
+        for &(did, req_qty) in &requested_launches {
+            let rec = validate_drone_bay_item(ctx, snap, char_id, ship_id, did)?;
+            let count = if req_qty > 1 {
+                (rec.quantity.max(1) as usize).min(req_qty)
+            } else {
+                1
+            };
+            out.push((rec, count));
+        }
+        Ok(out)
+    })?;
+
+    let mut per_item_errors: HashMap<i64, &'static str> = HashMap::new();
+    let drone_records: Vec<InventoryItemRecord> = if is_v24_launch {
+        let mut budget_reqs = Vec::with_capacity(validated_requests.len());
+        for (rec, count) in &validated_requests {
+            if let Some(ref mut f) = ship_fit_opt {
+                if !f.drones.iter().any(|&(id, _)| id == rec.item_id) {
+                    f.add_drone(rec.item_id, rec.type_id, &ctx.sde);
+                }
+            }
+            let sde_t = ctx.sde.types.get(&rec.type_id);
+            let unit_bw = drone_effective_attribute(
+                ctx,
+                ship_fit_opt.as_ref(),
+                rec,
+                sde_t,
+                eve_sde::attr_ids::DRONE_BANDWIDTH_USED,
+            )
+            .unwrap_or(5.0);
+            budget_reqs.push((rec.item_id, *count, unit_bw));
+        }
+        let (counts, errors, first_error) = plan_v24_launch_budget(
+            &budget_reqs,
+            cur_count,
+            max_drones_allowed,
+            cur_bw,
+            ship_bw,
+        );
+        let total_selected: usize = counts.iter().sum();
+        if total_selected == 0 && !validated_requests.is_empty() {
+            return Err(drone_launch_error(
+                first_error.unwrap_or("NoDroneManagementAbilitiesLeft"),
+            ));
+        }
+        per_item_errors = errors;
+        let mut selected = Vec::with_capacity(total_selected);
+        for ((rec, _), launch_qty) in validated_requests.into_iter().zip(counts.into_iter()) {
+            for _ in 0..launch_qty {
+                selected.push(rec.clone());
+            }
+        }
+        selected
+    } else {
+        let total_requested: usize = validated_requests.iter().map(|(_, c)| *c).sum();
+        if cur_count + total_requested > max_drones_allowed {
+            return Err(no_drone_management_error(max_drones_allowed));
+        }
+        let mut expanded = Vec::with_capacity(total_requested);
+        for (rec, count) in validated_requests {
+            for _ in 0..count {
+                expanded.push(rec.clone());
+            }
+        }
+        let bw_attr = eve_sde::attr_ids::DRONE_BANDWIDTH_USED;
+        let req_bw: f64 = expanded
+            .iter()
+            .map(|r| {
+                r.dynamic_attributes.get(&bw_attr).copied().unwrap_or_else(|| {
+                    ctx.sde
+                        .types
+                        .get(&r.type_id)
+                        .and_then(|t| t.default_attributes.get(&bw_attr).copied())
+                        .unwrap_or(5.0)
+                })
+            })
+            .sum();
+        if cur_bw + req_bw > ship_bw + 1e-4 {
+            return Err(BridgeRpcError::from_user_key(
+                eve_proto::UserErrorKey::MaxBandwidthExceeded,
+            ));
+        }
+        expanded
+    };
+
+    let sys_handle = sys_handle_guard;
+    let ship_pos = ship_ball.position;
+
+    let mut prepared_drones: Vec<PreparedLaunchDrone<'_>> = drone_records
+        .into_iter()
+        .enumerate()
+        .map(|(idx, rec)| {
+            let d_pos = ship_pos
+                + DVec3::new(
+                    ((idx as f64) * 50.0).cos() * 40.0,
+                    0.0,
+                    ((idx as f64) * 50.0).sin() * 40.0,
+                );
+            prepare_launch_drone(ctx, &mut ship_fit_opt, rec, d_pos)
+        })
+        .collect();
+
+    let mut res_ids: Vec<i64> = (0..prepared_drones.len())
+        .map(|_| ctx.systems.drone_rt_state.alloc_drone_reservation_id())
+        .collect();
+    let req_drones: Vec<(i64, DroneSpaceState)> = prepared_drones
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let rid = res_ids[i];
+            (
+                d.source_item_id,
+                DroneSpaceState {
+                    ball_id: rid,
+                    drone_item_id: d.rec.item_id,
+                    type_id: d.rec.type_id,
+                    group_id: d.sde_t.map(|t| t.group_id).unwrap_or(100),
+                    owner_char_id: char_id,
+                    original_owner_char_id: char_id,
+                    parent_ship_id: ship_id,
+                    solar_system_id: sys_id,
+                    target_id: None,
+                    activity_state: DRONE_ACTIVITY_IDLE,
+                    assist_char_id: None,
+                    guard_char_id: None,
+                    is_abandoned: false,
+                    is_sentry: d.is_sentry,
+                    bandwidth_used: d.bw_used,
+                    max_velocity: d.max_vel,
+                    optimal_range: d.opt_range,
+                    damage_vector: d.dmg_vec,
+                    shield_repair_amount: d.sh_rep,
+                    armor_repair_amount: d.ar_rep,
+                    hull_repair_amount: d.hu_rep,
+                    web_speed_factor: d.web_f,
+                    neut_amount: d.neut_a,
+                    ecm_strength: d.ecm_s,
+                    tp_sig_bonus_pct: d.tp_s,
+                },
+            )
+        })
+        .collect();
+    let reserve_req = crate::system_actor::ReserveDroneLaunchesReq {
+        ship_id,
+        max_drones_allowed,
+        max_bandwidth: ship_bw,
+        partial_ok: is_v24_launch,
+        drones: req_drones,
+    };
+    let reserve_outcome = sys_handle
+        .reserve_drone_launches(reserve_req)
+        .await
+        .map_err(|e| BridgeRpcError {
+            code: "DroneLaunchFailed".into(),
+            message: e,
+            client_error: None,
+        })?;
+    for &(item_id, code) in &reserve_outcome.per_item_errors {
+        per_item_errors.entry(item_id).or_insert(code);
+    }
+    if let Some(code) = reserve_outcome.rejected_error {
+        if is_v24_launch && !reserve_outcome.per_item_errors.is_empty() {
+            return Err(drone_launch_error(code));
+        }
+        if code == "MaxBandwidthExceeded" {
+            return Err(BridgeRpcError::from_user_key(
+                eve_proto::UserErrorKey::MaxBandwidthExceeded,
+            ));
+        }
+        return Err(no_drone_management_error(max_drones_allowed));
+    }
+    if is_v24_launch {
+        let mut prepared_slots: Vec<Option<PreparedLaunchDrone<'_>>> =
+            prepared_drones.into_iter().map(Some).collect();
+        prepared_drones = reserve_outcome
+            .kept_indices
+            .iter()
+            .filter_map(|&idx| prepared_slots.get_mut(idx).and_then(Option::take))
+            .collect();
+        res_ids = reserve_outcome.reserved_ids;
+    }
+    struct DroneLaunchReserveGuard<'a> {
+        sys_handle: &'a crate::system_actor::SystemHandle,
+        res_ids: Vec<i64>,
+    }
+    impl Drop for DroneLaunchReserveGuard<'_> {
+        fn drop(&mut self) {
+            if !self.res_ids.is_empty() {
+                self.sys_handle
+                    .try_rollback_drone_launches(std::mem::take(&mut self.res_ids));
+            }
+        }
+    }
+    let mut launch_reserve_guard = DroneLaunchReserveGuard {
+        sys_handle: &sys_handle,
+        res_ids: res_ids.clone(),
+    };
+
+    let db_launch = ctx.db.try_with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get(&char_id) {
+            if ch.station_id.is_some()
+                || ch.structure_id.is_some()
+                || ch.solar_system_id != sys_id
+                || ch.active_ship_id != ship_id
+            {
+                return Err(BridgeRpcError::ship_not_in_space(
+                    ship_id,
+                    Some(char_id),
+                    Some(sys_id),
+                    "LaunchDrones",
+                    format!("Ship {ship_id} is no longer undocked in system {sys_id}"),
+                ));
+            }
+        }
+        let mut results = Vec::with_capacity(prepared_drones.len());
+        for d in &prepared_drones {
+            let rec = &d.rec;
+            let d_pos = d.d_pos;
+            let cur_qty = {
+                let it = snap.items.get(&rec.item_id).ok_or_else(|| BridgeRpcError {
+                    code: "DroneNotFound".into(),
+                    message: format!("Drone item {} not found", rec.item_id),
+                    client_error: None,
+                })?;
+                if it.owner_id != char_id
+                    || it.location_id != ship_id
+                    || it.flag != InventoryFlag::DroneBay
+                    || it.quantity <= 0
+                {
+                    return Err(BridgeRpcError {
+                        code: "DroneNotInBay".into(),
+                        message: format!(
+                            "Drone {} is no longer in ship {ship_id}'s drone bay",
+                            rec.item_id
+                        ),
+                        client_error: None,
+                    });
+                }
+                it.quantity
+            };
+            let actual_item_id = if cur_qty > 1 {
+                let mut split_id = snap.alloc_entity_id();
+                while snap.items.contains_key(&split_id) {
+                    split_id = snap.alloc_entity_id();
+                }
+                let mut split_rec = {
+                    let it = snap.items.get_mut(&rec.item_id).expect("verified above");
+                    it.quantity -= 1;
+                    it.version += 1;
+                    it.clone()
+                };
+                split_rec.item_id = split_id;
+                split_rec.location_id = sys_id as i64;
+                split_rec.flag = InventoryFlag::None;
+                split_rec.quantity = 1;
+                split_rec.singleton = true;
+                split_rec.version = 1;
+                snap.items.insert(split_id, split_rec);
+                split_id
+            } else {
+                let it = snap.items.get_mut(&rec.item_id).expect("verified above");
+                it.location_id = sys_id as i64;
+                it.flag = InventoryFlag::None;
+                it.singleton = true;
+                it.version += 1;
+                rec.item_id
+            };
+            let bid = actual_item_id;
+            crate::sp6_lifecycle::record_drone_ball_meta_in_snap(snap, actual_item_id, bid);
+            snap.item_positions
+                .insert(actual_item_id, [d_pos.x, d_pos.y, d_pos.z]);
+            results.push((bid, actual_item_id, rec.type_id));
+        }
+        Ok(results)
+    });
+    let committed_launches = match db_launch {
+        Ok(v) => v,
+        Err(e) => {
+            let rollback_ids = std::mem::take(&mut launch_reserve_guard.res_ids);
+            let _ = sys_handle.finalize_drone_launches(Vec::new(), rollback_ids).await;
+            return Err(e);
+        }
+    };
+
+    let launch_mappings: Vec<(i64, i64, i64)> = committed_launches
+        .iter()
+        .enumerate()
+        .map(|(i, &(bid, launched_drone_item_id, _))| (res_ids[i], bid, launched_drone_item_id))
+        .collect();
+    if let Err(err) = sys_handle
+        .finalize_drone_launches(launch_mappings, Vec::new())
+        .await
+    {
+        tracing::warn!(
+            solar_system_id = sys_id,
+            ship_id,
+            error = %err,
+            "Failed to finalize drone launch reservations in system actor; rolling back DB items"
+        );
+        let _ = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), String> {
+            for &(_, item_id, _) in &committed_launches {
+                let _ = move_drone_item_to_bay_in_snap(
+                    snap,
+                    item_id,
+                    item_id,
+                    sys_id,
+                    Some(char_id),
+                    ship_id,
+                    false,
+                );
+            }
+            Ok(())
+        });
+        return Err(BridgeRpcError {
+            code: "DroneLaunchFailed".into(),
+            message: err,
+            client_error: None,
+        });
+    }
+    launch_reserve_guard.res_ids.clear();
+
+    let mut launched_ball_ids = Vec::with_capacity(prepared_drones.len());
+    let mut launched_by_source: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (d, (ball_id, launched_drone_item_id, _)) in
+        prepared_drones.into_iter().zip(committed_launches.into_iter())
+    {
+        let rec = d.rec;
+        let sde_t = d.sde_t;
+        let mut cs = ctx.build_type_combat_state(rec.type_id);
+        if cs.structure_hp <= 0.0 {
+            cs.structure_hp = 200.0;
+            cs.max_structure_hp = 200.0;
+        }
+        if let Some(eff_hp) = d.eff_hp {
+            cs.structure_hp = eff_hp;
+            cs.max_structure_hp = eff_hp;
+        }
+        if let Some(eff_sh) = d.eff_sh {
+            cs.shield_hp = eff_sh;
+            cs.max_shield_hp = eff_sh;
+        }
+        if let Some(eff_ar) = d.eff_ar {
+            cs.armor_hp = eff_ar;
+            cs.max_armor_hp = eff_ar;
+        }
+        let is_excavator = matches!(rec.type_id, 41030 | 43681 | 41031 | 43682 | 90621 | 90622);
+        let mass = if is_excavator {
+            10_000_000.0
+        } else {
+            sde_t.map(|t| t.mass).filter(|&m| m > 0.0).unwrap_or(10_000.0)
+        };
+        let inertia = if is_excavator {
+            2.8
+        } else {
+            sde_t
+                .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::AGILITY).copied())
+                .unwrap_or(0.5)
+                .clamp(0.1, 5.0)
+        };
+        let radius = if is_excavator {
+            50.0
+        } else {
+            sde_t.map(|t| t.radius).filter(|&r| r > 0.0).unwrap_or(10.0)
+        };
+        cs.base_max_velocity = Some(d.max_vel);
+        cs.base_mass = Some(mass);
+        cs.base_inertia = Some(inertia);
+        let (pilot_corp_id, pilot_alliance_id) = ctx
+            .db
+            .get_character(char_id)
+            .map(|ch| (ch.corporation_id, ch.alliance_id.unwrap_or(-1)))
+            .unwrap_or((
+                session.corporation_id.unwrap_or(-1),
+                session.alliance_id.unwrap_or(-1),
+            ));
+        let drone_meta = eve_destiny::SlimItemMeta {
+            group_id: sde_t.map(|t| t.group_id).unwrap_or(100),
+            category_id: sde_t
+                .map(|t| t.category_id)
+                .unwrap_or(eve_sde::classification::cat_ids::DRONE),
+            owner_id: char_id,
+            char_id: None,
+            corp_id: pilot_corp_id,
+            alliance_id: pilot_alliance_id,
+            security_status: 0.0,
+            is_cloaked: false,
+            name: sde_t.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
+            ..Default::default()
+        };
+        // Check ball spawn result and compensate DB/runtime if actor spawn fails (`CMB-37`).
+        if let Err(err) = sys_handle
+            .spawn_ball_with_meta(
+                Ball {
+                    id: ball_id,
+                    type_id: rec.type_id,
+                    position: d.d_pos,
+                    velocity: DVec3::ZERO,
+                    max_velocity: d.max_vel,
+                    inertia,
+                    mass,
+                    radius,
+                    speed_fraction: if d.is_sentry { 0.0 } else { 1.0 },
+                    mode: MovementMode::Stop,
+                },
+                cs,
+                drone_meta,
+            )
+            .await
+        {
+            tracing::warn!(
+                solar_system_id = sys_id,
+                ship_id,
+                drone_ball_id = ball_id,
+                error = %err,
+                "Failed to spawn launched drone ball; compensating runtime and DB"
+            );
+            let _ = sys_handle.remove_active_drone(ball_id).await;
+            let _ = sys_handle.clear_drone_runtime(ball_id).await;
+            let _ = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), String> {
+                let _ = move_drone_item_to_bay_in_snap(
+                    snap,
+                    launched_drone_item_id,
+                    ball_id,
+                    sys_id,
+                    Some(char_id),
+                    ship_id,
+                    false,
+                );
+                Ok(())
+            });
+            per_item_errors
+                .entry(d.source_item_id)
+                .or_insert("DroneLaunchFailed");
+            continue;
+        }
+        let _ = sys_handle
+            .emit_destiny_event(
+                ball_id,
+                eve_destiny::DestinyEvent::OnDroneStateChange {
+                    drone_id: ball_id,
+                    owner_id: char_id,
+                    controller_id: ship_id,
+                    activity_state: DRONE_ACTIVITY_IDLE,
+                    type_id: rec.type_id,
+                    controller_owner_id: char_id,
+                    target_id: None,
+                },
+            )
+            .await;
+
+        if let Some(scene) = crate::router::notify_registry::BallparkScene::try_solar_system(sys_id)
+        {
+            ctx.emit_typed(
+                NotificationTarget::Character(char_id),
+                OnDroneStateChange {
+                    scene,
+                    drone_id: ball_id,
+                    owner_id: char_id,
+                    controller_id: ship_id,
+                    activity_state: DRONE_ACTIVITY_IDLE,
+                    drone_type_id: rec.type_id as i64,
+                    controller_owner_id: char_id,
+                    target_id: None,
+                },
+            );
+        }
+        launched_by_source
+            .entry(d.source_item_id)
+            .or_default()
+            .push(ball_id);
+        launched_ball_ids.push(ball_id);
+    }
+    if launched_ball_ids.is_empty() && !requested_launches.is_empty() {
+        return Err(drone_rpc_err(
+            per_item_errors
+                .values()
+                .next()
+                .copied()
+                .map(DroneRpcErrorCode::from_launch_code)
+                .unwrap_or(DroneRpcErrorCode::DroneLaunchFailed),
+            "Failed to spawn any launched drone balls in space",
+        ));
+    }
+    if is_v24_launch {
+        let mut dict_entries = Vec::with_capacity(requested_launches.len());
+        for &(source_id, _) in &requested_launches {
+            let mut seq: Vec<PyRep> = launched_by_source
+                .remove(&source_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(PyRep::Integer)
+                .collect();
+            if let Some(&err_code) = per_item_errors.get(&source_id) {
+                seq.push(PyRep::Tuple(vec![PyRep::String(err_code.to_string())]));
+            }
+            dict_entries.push((PyRep::Integer(source_id), PyRep::List(seq)));
+        }
+        Ok(PyRep::Dict(dict_entries))
+    } else {
+        Ok(PyRep::List(
+            launched_ball_ids.into_iter().map(PyRep::Integer).collect(),
+        ))
+    }
+}
+
+async fn handle_cmd_return_bay_rpc(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (char_id, ship_id, sys_id, sys_handle, _) =
+        resolve_uncloaked_drone_ship(ctx, session, "recall drones").await?;
+    let filter = extract_entity_drone_filter_ids(args, kwargs);
+    let resolved = resolve_entity_drone_filter(
+        ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        &sys_handle,
+        &filter,
+        DroneFilterOptions {
+            mode: DroneFilterMode::ReturnBay,
+            allow_destroyed_noop: true,
+        },
+    )
+    .await?;
+    let resolved_ids = match resolved {
+        ResolvedDroneFilter::DestroyedNoop => return Ok(PyRep::Dict(Vec::new())),
+        ResolvedDroneFilter::Ids(ids) => ids,
+    };
+    let forwarded_args = build_resolved_drone_args(&resolved_ids);
+    let forwarded_kwargs = kwargs_without_drone_ids(kwargs);
+    crate::sp6_lifecycle::handle_cmd_return_bay(ctx, session, &forwarded_args, &forwarded_kwargs)
+        .await
+}
+
+async fn handle_cmd_return_home_or_orbit(
+    ctx: &ServerContext,
+    session: &SessionState,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let pilot = InSpacePilot::resolve(
+        ctx,
+        session,
+        InSpacePilotPolicy {
+            check_tourney_drone_restricted: true,
+            ..drone_in_space_policy("command drones", true, true)
+        },
+    )
+    .await?;
+    let (char_id, ship_id, sys_id, sys_handle, ship_ball) = (
+        pilot.char_id,
+        pilot.ship_id,
+        pilot.sys_id,
+        pilot.sys_handle,
+        pilot.ship_ball,
+    );
+    let filter = extract_entity_drone_filter_ids(args, kwargs);
+    let resolved_ids = match resolve_entity_drone_filter(
+        ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        &sys_handle,
+        &filter,
+        DroneFilterOptions {
+            mode: DroneFilterMode::ControlledInSystem,
+            allow_destroyed_noop: false,
+        },
+    )
+    .await?
+    {
+        ResolvedDroneFilter::Ids(ids) => ids,
+        ResolvedDroneFilter::DestroyedNoop => Vec::new(),
+    };
+    let ship_pos = ship_ball.position;
+    let max_ctrl_range = compute_drone_control_range(ctx, char_id, ship_id);
+    sys_handle.ensure_active_drones_hydrated().await;
+    let drones: Vec<DroneSpaceState> = sys_handle
+        .view()
+        .active_drones_in_space
+        .values()
+        .filter(|d| {
+            d.ball_id > 0
+                && d.solar_system_id == sys_id
+                && drone_is_controlled_by(d, char_id, ship_id)
+                && (resolved_ids.contains(&d.ball_id) || resolved_ids.contains(&d.drone_item_id))
+        })
+        .cloned()
+        .collect();
+    for d in drones {
+        let Some((_, drone_ball)) = sys_handle.get_ball_snapshot(d.ball_id).await.ok().flatten()
+        else {
+            continue;
+        };
+        if ship_pos.distance(drone_ball.position) > max_ctrl_range {
+            continue;
+        }
+        let target_bid = d.ball_id;
+        let updated = sys_handle
+            .mutate_active_drones_with_claims(move |drones, _, _, claimed| {
+                if claimed.contains_key(&target_bid) {
+                    return (false, false);
+                }
+                let Some(st) = drones.get_mut(&target_bid) else {
+                    return (false, false);
+                };
+                if st.is_abandoned
+                    || st.solar_system_id != sys_id
+                    || st.owner_char_id != char_id
+                    || st.parent_ship_id != ship_id
+                {
+                    return (false, false);
+                }
+                st.target_id = None;
+                st.activity_state = DRONE_ACTIVITY_IDLE;
+                (true, true)
+            })
+            .await
+            .unwrap_or(false);
+        if !updated {
+            continue;
+        }
+        cycle_ops::clear_drone_web_cycle(&sys_handle, d.ball_id).await;
+        if d.is_sentry {
+            let _ = sys_handle.set_movement_mode(d.ball_id, MovementMode::Stop).await;
+        } else {
+            let _ = sys_handle.set_speed_fraction(d.ball_id, 1.0).await;
+            let _ = sys_handle
+                .set_movement_mode(
+                    d.ball_id,
+                    MovementMode::Orbit {
+                        target_id: ship_id,
+                        range: DRONE_HOME_ORBIT_RANGE_M,
+                    },
+                )
+                .await;
+        }
+        let _ = sys_handle
+            .emit_destiny_event(
+                d.ball_id,
+                eve_destiny::DestinyEvent::OnDroneStateChange {
+                    drone_id: d.ball_id,
+                    owner_id: char_id,
+                    controller_id: ship_id,
+                    activity_state: DRONE_ACTIVITY_IDLE,
+                    type_id: d.type_id,
+                    controller_owner_id: char_id,
+                    target_id: None,
+                },
+            )
+            .await;
+        if let Some(scene) = crate::router::notify_registry::BallparkScene::try_solar_system(sys_id)
+        {
+            ctx.emit_typed(
+                NotificationTarget::Character(char_id),
+                OnDroneStateChange {
+                    scene,
+                    drone_id: d.ball_id,
+                    owner_id: char_id,
+                    controller_id: ship_id,
+                    activity_state: DRONE_ACTIVITY_IDLE,
+                    drone_type_id: d.type_id as i64,
+                    controller_owner_id: char_id,
+                    target_id: None,
+                },
+            );
+        }
+        crate::services::notify_emitters_space_dungeons::emit_drone_activity_change(
+            ctx,
+            char_id,
+            d.ball_id,
+            DRONE_ACTIVITY_IDLE,
+            None,
+        );
+    }
+    Ok(PyRep::Dict(Vec::new()))
+}
+
+async fn handle_cmd_engage(
+    ctx: &ServerContext,
+    session: &SessionState,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let pilot = InSpacePilot::resolve(
+        ctx,
+        session,
+        InSpacePilotPolicy {
+            check_tourney_drone_restricted: true,
+            docked_reject: DockedRejectKind::ShipDocked,
+            ..drone_in_space_policy("engage drones", true, false)
+        },
+    )
+    .await?;
+    let (char_id, ship_id, sys_id, sys_handle, ship_ball) = (
+        pilot.char_id,
+        pilot.ship_id,
+        pilot.sys_id,
+        pilot.sys_handle.clone(),
+        pilot.ship_ball.clone(),
+    );
+    let (target_id, drone_filter) = parse_target_and_drone_filter(args, kwargs, "targetID")?;
+    pilot
+        .ensure_uncloaked(
+            ctx,
+            CloakRejectKind::CannotActivateCloaked,
+            "engage drones",
+            DroneRpcErrorCode::DestinyCommandFailed,
+        )
+        .await?;
+    enforce_pilot_not_warping(&ship_ball, "engage drones")?;
+    crate::services::inventory_fitting::fitting_module_cycles::enforce_space_action_cloak_and_warp_guard(
+        ctx,
+        &sys_handle,
+        char_id,
+        ship_id,
+        "engage drones",
+    )
+    .await?;
+    if sys_handle
+        .get_combat_state(ship_id)
+        .await
+        .map_err(|e| drone_rpc_err(DroneRpcErrorCode::DestinyCommandFailed, e))?
+        .is_some_and(|cs| cs.is_tethered)
+    {
+        return Err(BridgeRpcError {
+            code: "CantActivateWhileTethered".into(),
+            message: "Cannot engage drones while tethered".into(),
+            client_error: None,
+        });
+    }
+    let ship_pos = ship_ball.position;
+    let Some((_, target_ball)) = sys_handle.get_ball_snapshot(target_id).await.ok().flatten()
+    else {
+        return Err(BridgeRpcError {
+            code: "TargetNotInSpace".into(),
+            message: format!("Target ball {target_id} is not in space"),
+            client_error: None,
+        });
+    };
+
+    let max_ctrl_range = compute_drone_control_range(ctx, char_id, ship_id);
+    let target_dist = ship_pos.distance(target_ball.position);
+    if target_dist > max_ctrl_range {
+        return Err(BridgeRpcError {
+            code: "OutOfDroneControlRange".into(),
+            message: format!(
+                "Target is {target_dist:.1} m away (exceeds drone control range {max_ctrl_range:.1} m)"
+            ),
+            client_error: None,
+        });
+    }
+    if let Some(mut target_cs) = sys_handle.get_combat_state(target_id).await.ok().flatten() {
+        target_cs.sync_action_breaks();
+        if target_cs.blocks_targeted_effect() {
+            if target_cs.is_protected() {
+                return Err(BridgeRpcError::user_error("TargetInvulnerable"));
+            }
+            return Err(BridgeRpcError::user_error("CannotTargetCloaked"));
+        }
+    }
+    let locks = sys_handle.get_target_locks(ship_id).await.unwrap_or_default();
+    if !locks.iter().any(|l| l.target_id == target_id && l.locked) {
+        return Err(BridgeRpcError {
+            code: "TargetNotLocked".into(),
+            message: format!("Target {target_id} is not locked"),
+            client_error: None,
+        });
+    }
+
+    let filter_drones: Option<Vec<i64>> = match drone_filter {
+        EntityDroneFilter::All => None,
+        EntityDroneFilter::Ids(ids) => Some(ids),
+        EntityDroneFilter::Invalid => Some(Vec::new()),
+    };
+    let drones: Vec<DroneSpaceState> = sys_handle
+        .mutate_active_drones_with_claims(move |drones, _, _, claimed| {
+            let list = drones
+                .values()
+                .filter(|d| {
+                    d.ball_id > 0
+                        && !claimed.contains_key(&d.ball_id)
+                        && d.solar_system_id == sys_id
+                        && drone_is_controlled_by(d, char_id, ship_id)
+                        && filter_drones
+                            .as_ref()
+                            .map(|f| f.contains(&d.ball_id) || f.contains(&d.drone_item_id))
+                            .unwrap_or(true)
+                })
+                .cloned()
+                .collect();
+            (false, list)
+        })
+        .await
+        .unwrap_or_default();
+
+    let mut engaging_drones = Vec::new();
+    for d in drones {
+        let Some((_, drone_ball)) = sys_handle.get_ball_snapshot(d.ball_id).await.ok().flatten()
+        else {
+            continue;
+        };
+        if ship_pos.distance(drone_ball.position) > max_ctrl_range {
+            continue;
+        }
+        engaging_drones.push((d, drone_ball));
+    }
+    let has_offensive = engaging_drones.iter().any(|(d, _)| {
+        d.group_id != DRONE_GROUP_LOGISTIC
+            && (d.damage_vector.total() > 0.0 || is_ewar_drone_group(d.group_id))
+    });
+    let has_logi = engaging_drones
+        .iter()
+        .any(|(d, _)| d.group_id == DRONE_GROUP_LOGISTIC);
+    if has_offensive {
+        super::crimewatch_timers::evaluate_and_record_pvp_aggression(
+            ctx,
+            char_id,
+            ship_id,
+            sys_id,
+            target_id,
+            target_ball.type_id == 670,
+        )?;
+    }
+    if has_logi {
+        super::crimewatch_timers::evaluate_and_record_remote_assistance(
+            ctx, char_id, ship_id, sys_id, target_id,
+        )?;
+    }
+
+    let mut total_dmg_dealt = 0.0;
+    let mut ewar_applied = false;
+    let mut target_destroyed = false;
+    let victim_char_opt = cycle_ops::resolve_victim_character_for_ball(ctx, target_id);
+    let now_unix = ctx.now_unix();
+
+    for (d, drone_ball) in engaging_drones {
+        let target_bid = d.ball_id;
+        let claim_res = sys_handle
+            .mutate_active_drones_with_claims(move |drones, _, _, claimed| {
+                if claimed.contains_key(&target_bid) {
+                    return (false, None);
+                }
+                let Some(st) = drones.get_mut(&target_bid) else {
+                    return (false, None);
+                };
+                if st.is_abandoned
+                    || st.solar_system_id != sys_id
+                    || st.parent_ship_id != ship_id
+                    || st.owner_char_id != char_id
+                {
+                    return (false, None);
+                }
+                let switched = st.target_id.is_some() && st.target_id != Some(target_id);
+                st.target_id = Some(target_id);
+                st.activity_state = DRONE_ACTIVITY_COMBAT;
+                (true, Some(switched))
+            })
+            .await
+            .ok()
+            .flatten();
+        let Some(switched_target) = claim_res else {
+            continue;
+        };
+        if switched_target && d.web_speed_factor < 0.0 {
+            cycle_ops::clear_drone_web_cycle(&sys_handle, d.ball_id).await;
+        }
+        if !d.is_sentry {
+            let _ = sys_handle.set_speed_fraction(d.ball_id, 1.0).await;
+            let _ = sys_handle
+                .set_movement_mode(
+                    d.ball_id,
+                    MovementMode::Orbit {
+                        target_id,
+                        range: DRONE_ENGAGE_ORBIT_RANGE_M,
+                    },
+                )
+                .await;
+        }
+        let _ = sys_handle
+            .emit_destiny_event(
+                d.ball_id,
+                eve_destiny::DestinyEvent::OnDroneStateChange {
+                    drone_id: d.ball_id,
+                    owner_id: char_id,
+                    controller_id: ship_id,
+                    activity_state: DRONE_ACTIVITY_COMBAT,
+                    type_id: d.type_id,
+                    controller_owner_id: char_id,
+                    target_id: Some(target_id),
+                },
+            )
+            .await;
+        if let Some(scene) = crate::router::notify_registry::BallparkScene::try_solar_system(sys_id)
+        {
+            ctx.emit_typed(
+                NotificationTarget::Character(char_id),
+                OnDroneStateChange {
+                    scene,
+                    drone_id: d.ball_id,
+                    owner_id: char_id,
+                    controller_id: ship_id,
+                    activity_state: DRONE_ACTIVITY_COMBAT,
+                    drone_type_id: d.type_id as i64,
+                    controller_owner_id: char_id,
+                    target_id: Some(target_id),
+                },
+            );
+        }
+        crate::services::notify_emitters_space_dungeons::emit_drone_activity_change(
+            ctx,
+            char_id,
+            d.ball_id,
+            DRONE_ACTIVITY_COMBAT,
+            Some("attack"),
+        );
+
+        let (_, Some(next_ready)) = cycle_ops::check_unclaimed_engaged_drone_ready(
+            &sys_handle,
+            d.ball_id,
+            sys_id,
+            Some(ship_id),
+            Some(char_id),
+            target_id,
+        )
+        .await
+        else {
+            continue;
+        };
+        let cycle_ready = now_unix >= next_ready && !target_destroyed;
+        let mut this_drone_ewar = false;
+        if cycle_ready {
+            if d.group_id == DRONE_GROUP_LOGISTIC {
+                let sh_rep = d.shield_repair_amount;
+                let ar_rep = d.armor_repair_amount;
+                if sh_rep > 0.0 || ar_rep > 0.0 {
+                    let _ = sys_handle
+                        .modify_combat_state(target_id, move |live_cs| {
+                            if sh_rep > 0.0 {
+                                live_cs.shield_hp =
+                                    (live_cs.shield_hp + sh_rep).min(live_cs.max_shield_hp);
+                            }
+                            if ar_rep > 0.0 {
+                                live_cs.armor_hp =
+                                    (live_cs.armor_hp + ar_rep).min(live_cs.max_armor_hp);
+                            }
+                        })
+                        .await;
+                }
+            } else if is_ewar_drone_group(d.group_id) {
+                let immune = cycle_ops::is_target_immune_to_drone_ewar(
+                    ctx,
+                    &sys_handle,
+                    target_id,
+                    target_ball.type_id,
+                )
+                .await;
+                if !immune {
+                    if cycle_ops::apply_drone_web_cycle(
+                        ctx,
+                        &sys_handle,
+                        &d,
+                        &drone_ball,
+                        target_id,
+                        &target_ball,
+                    )
+                    .await
+                    {
+                        this_drone_ewar = true;
+                    }
+                    let ewar_dist = drone_ball.surface_distance(&target_ball);
+                    let ewar_max_falloff_range =
+                        d.effective_optimal_range(ctx) + d.effective_falloff_range(ctx);
+                    if d.neut_amount > 0.0 && ewar_dist <= ewar_max_falloff_range {
+                        let neut = d.neut_amount;
+                        if sys_handle
+                            .modify_combat_state(target_id, move |tcs| {
+                                tcs.capacitor = (tcs.capacitor - neut).max(0.0);
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        {
+                            this_drone_ewar = true;
+                        }
+                    }
+                    if d.tp_sig_bonus_pct > 0.0 && ewar_dist <= ewar_max_falloff_range {
+                        let tp_pct = d.tp_sig_bonus_pct;
+                        let t_ball = target_ball.clone();
+                        if sys_handle
+                            .modify_combat_state(target_id, move |tcs| {
+                                tcs.capture_missing_baselines(&t_ball);
+                                let tp_mult = 1.0 + (tp_pct.min(100.0) / 100.0);
+                                tcs.tp_sig_multiplier = Some(
+                                    tcs.tp_sig_multiplier.map_or(tp_mult, |prev| prev.max(tp_mult)),
+                                );
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        {
+                            this_drone_ewar = true;
+                        }
+                    }
+                    if d.ecm_strength > 0.0
+                        && cycle_ops::try_apply_drone_ecm_jam(
+                            ctx,
+                            &sys_handle,
+                            &d,
+                            &drone_ball,
+                            target_id,
+                            &target_ball,
+                        )
+                        .await
+                    {
+                        this_drone_ewar = true;
+                    }
+                } else if d.web_speed_factor < 0.0 {
+                    cycle_ops::clear_drone_web_cycle(&sys_handle, d.ball_id).await;
+                }
+                if this_drone_ewar {
+                    ewar_applied = true;
+                    record_killmail_assist_action(
+                        ctx,
+                        target_id,
+                        char_id,
+                        d.type_id,
+                        d.type_id,
+                        0.0,
+                        true,
+                        now_unix,
+                    );
+                }
+            } else if d.damage_vector.total() > 0.0 {
+                let target_sig = sys_handle
+                    .get_combat_state(target_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|cs| cs.signature_radius)
+                    .unwrap_or(target_ball.radius.max(35.0));
+                let hit_mult =
+                    d.compute_combat_hit_multiplier(ctx, &drone_ball, &target_ball, target_sig);
+                let scaled_dmg = DamageVector {
+                    em: d.damage_vector.em * hit_mult,
+                    thermal: d.damage_vector.thermal * hit_mult,
+                    kinetic: d.damage_vector.kinetic * hit_mult,
+                    explosive: d.damage_vector.explosive * hit_mult,
+                };
+                let cyc_s = d.cycle_duration_secs(ctx).max(1) as f64;
+                if let Ok(Some((app, destroyed, _))) =
+                    crate::services::station_structure::structure_lifecycle_rpc::apply_damage_structure_or_ball(
+                        ctx,
+                        &sys_handle,
+                        d.solar_system_id,
+                        char_id,
+                        target_id,
+                        scaled_dmg,
+                        cyc_s,
+                        now_unix,
+                    )
+                    .await
+                {
+                    total_dmg_dealt += app;
+                    if app > 0.0 {
+                        super::combat_npc_ai::record_npc_threat_event(
+                            ctx, target_id, d.ball_id, app, false, false,
+                        );
+                    }
+                    record_killmail_assist_action(
+                        ctx, target_id, char_id, d.type_id, d.type_id, app, false, now_unix,
+                    );
+                    if destroyed {
+                        target_destroyed = true;
+                    }
+                }
+            }
+        }
+        let is_ewar_only_drone = is_ewar_drone_group(d.group_id) && d.damage_vector.total() <= 0.0;
+        let cycle_acted = cycle_ready && (!is_ewar_only_drone || this_drone_ewar);
+        let next_cycle_unix = if cycle_acted {
+            now_unix.saturating_add(d.cycle_duration_secs(ctx))
+        } else {
+            next_ready
+        };
+        cycle_ops::finish_engaged_drone_cycle(
+            ctx,
+            &sys_handle,
+            d.ball_id,
+            char_id,
+            ship_id,
+            target_id,
+            target_destroyed,
+            cycle_acted,
+            next_cycle_unix,
+        )
+        .await;
+    }
+
+    if total_dmg_dealt > 0.0 || ewar_applied || target_destroyed {
+        cycle_ops::renew_drone_aggression_timers(ctx, char_id, victim_char_opt, now_unix);
+    }
+    if target_destroyed {
+        cycle_ops::disengage_drones_targeting(ctx, sys_id, target_id);
+        super::combat_missiles_aoe::handle_destroyed_ball_from_missile_or_aoe(
+            ctx,
+            sys_id,
+            char_id,
+            target_id,
+            target_ball.type_id,
+            target_ball.position,
+            now_unix,
+        )
+        .await;
+    }
+
+    Ok(PyRep::Dict(Vec::new()))
+}
+
+async fn validate_assist_guard_target(
+    ctx: &ServerContext,
+    sys_handle: &crate::system_actor::SystemHandle,
+    char_id: i64,
+    sys_id: u32,
+    ship_pos: glam::DVec3,
+    target_char_id: i64,
+) -> Result<(), BridgeRpcError> {
+    if target_char_id == char_id {
+        return Err(BridgeRpcError::invalid_target_self(
+            target_char_id,
+            "drone_assist_self",
+            "Invalid drone assist/guard target",
+        ));
+    }
+    if is_static_world_object(ctx, sys_id, target_char_id) {
+        return Err(BridgeRpcError::invalid_target(
+            Some(target_char_id),
+            None,
+            "Drones",
+            "invalid_assist_target",
+            "Invalid drone assist/guard target",
+        ));
+    }
+    let target_ship_opt: Option<i64> = ctx.db.with_snapshot(|snap| {
+        let same_fleet = snap.fleets.values().any(|f| {
+            crate::domain::fleets::is_fleet_member(f, char_id)
+                && crate::domain::fleets::is_fleet_member(f, target_char_id)
+        });
+        if !same_fleet {
+            return None;
+        }
+        snap.characters
+            .get(&target_char_id)
+            .filter(|ch| {
+                ch.station_id.is_none()
+                    && ch.structure_id.is_none()
+                    && ch.solar_system_id == sys_id
+                    && ch.active_ship_id > 0
+            })
+            .map(|ch| ch.active_ship_id)
+    });
+    let Some(target_ship_id) = target_ship_opt else {
+        return Err(BridgeRpcError::invalid_target(
+            Some(target_char_id),
+            None,
+            "Drones",
+            "invalid_assist_target",
+            "Target must be an undocked fleet member in the same solar system",
+        ));
+    };
+    let on_grid = sys_handle
+        .get_ball_snapshot(target_ship_id)
+        .await
+        .map_err(|e| drone_rpc_err(DroneRpcErrorCode::DestinyCommandFailed, e))?
+        .is_some_and(|(_, target_ball)| {
+            let dist = ship_pos.distance(target_ball.position);
+            dist.is_finite() && dist <= eve_destiny::BUBBLE_RADIUS_METERS
+        });
+    if !on_grid {
+        return Err(BridgeRpcError::invalid_target(
+            Some(target_char_id),
+            None,
+            "Drones",
+            "invalid_assist_target",
+            "Target fleet member's ship is not on grid",
+        ));
+    }
+    Ok(())
+}
+
+async fn handle_cmd_assist_or_guard(
+    ctx: &ServerContext,
+    session: &SessionState,
+    method: &str,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (char_id, ship_id, sys_id, sys_handle, ship_ball) =
+        resolve_uncloaked_drone_ship(ctx, session, "command drones").await?;
+    let (target_char_id, filter) = parse_target_and_drone_filter(args, kwargs, "targetCharID")?;
+    validate_assist_guard_target(
+        ctx,
+        &sys_handle,
+        char_id,
+        sys_id,
+        ship_ball.position,
+        target_char_id,
+    )
+    .await?;
+    let drone_filter: Option<Vec<i64>> = match filter {
+        EntityDroneFilter::All => None,
+        EntityDroneFilter::Ids(ids) => Some(ids),
+        EntityDroneFilter::Invalid => Some(Vec::new()),
+    };
+    let is_assist = method == "CmdAssist";
+    let act_state = if is_assist {
+        DRONE_ACTIVITY_ASSIST
+    } else {
+        DRONE_ACTIVITY_GUARD
+    };
+    let (updated, drone_events) = sys_handle
+        .mutate_active_drones_with_claims(move |drones, _, _, claimed| {
+            let mut count = 0i64;
+            let mut events = Vec::new();
+            for d in drones.values_mut() {
+                if d.ball_id > 0
+                    && !claimed.contains_key(&d.ball_id)
+                    && d.solar_system_id == sys_id
+                    && drone_is_controlled_by(d, char_id, ship_id)
+                    && drone_filter
+                        .as_ref()
+                        .map(|ids| ids.contains(&d.ball_id) || ids.contains(&d.drone_item_id))
+                        .unwrap_or(true)
+                {
+                    d.assist_char_id = is_assist.then_some(target_char_id);
+                    d.guard_char_id = (!is_assist).then_some(target_char_id);
+                    d.target_id = None;
+                    d.activity_state = act_state;
+                    count += 1;
+                    events.push((d.ball_id, d.type_id));
+                }
+            }
+            (count > 0, (count, events))
+        })
+        .await
+        .unwrap_or((0, Vec::new()));
+    for (bid, tid) in drone_events {
+        cycle_ops::clear_drone_web_cycle(&sys_handle, bid).await;
+        let _ = sys_handle
+            .emit_destiny_event(
+                bid,
+                eve_destiny::DestinyEvent::OnDroneStateChange {
+                    drone_id: bid,
+                    owner_id: char_id,
+                    controller_id: ship_id,
+                    activity_state: act_state,
+                    type_id: tid,
+                    controller_owner_id: char_id,
+                    target_id: Some(target_char_id),
+                },
+            )
+            .await;
+        crate::services::notify_emitters_space_dungeons::emit_drone_activity_change(
+            ctx,
+            char_id,
+            bid,
+            act_state,
+            Some(if is_assist { "assist" } else { "guard" }),
+        );
+    }
+    Ok(PyRep::keyval([
+        ("mode", PyRep::String(method.into())),
+        ("assignedToCharID", PyRep::Integer(target_char_id)),
+        ("droneCount", PyRep::Integer(updated)),
+    ]))
+}
+
+fn handle_change_drone_settings(
+    ctx: &ServerContext,
+    session: &SessionState,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let rpc = RpcArgs::new(args, kwargs);
+    let parse_drone_flag = |idx: usize, kw_name: &str| -> Result<Option<bool>, BridgeRpcError> {
+        match rpc.get_raw(idx, kw_name) {
+            Some(PyRep::Real(v)) if (*v - 0.0).abs() < 1e-9 => Ok(Some(false)),
+            Some(PyRep::Real(v)) if (*v - 1.0).abs() < 1e-9 => Ok(Some(true)),
+            Some(PyRep::Real(v)) => Err(BridgeRpcError {
+                code: "InvalidArgument".into(),
+                message: format!("{kw_name} must be boolean or 0..=1 (got float {v})"),
+                client_error: None,
+            }),
+            _ => rpc.opt_bool(idx, kw_name),
+        }
+    };
+    let aggressive = parse_drone_flag(0, "aggressive")?.unwrap_or(true);
+    let focus_fire = parse_drone_flag(1, "focusFire")?.unwrap_or(true);
+    set_char_drone_settings(
+        ctx,
+        char_id,
+        DroneBehaviorSettings {
+            aggressive,
+            focus_fire,
+        },
+    );
+    ctx.emit_typed(
+        NotificationTarget::Character(char_id),
+        OnDroneSettingChanged {
+            aggressive,
+            focus_fire,
+        },
+    );
+    Ok(PyRep::keyval([
+        ("aggressive", PyRep::Bool(aggressive)),
+        ("focusFire", PyRep::Bool(focus_fire)),
+    ]))
+}
+
+async fn handle_cmd_abandon_drone_rpc(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (char_id, ship_id, sys_id, sys_handle, _) =
+        resolve_uncloaked_drone_ship(ctx, session, "abandon drones").await?;
+    let filter = extract_entity_drone_filter_ids(args, kwargs);
+    let resolved_ids = match resolve_entity_drone_filter(
+        ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        &sys_handle,
+        &filter,
+        DroneFilterOptions {
+            mode: DroneFilterMode::ControlledInSystem,
+            allow_destroyed_noop: false,
+        },
+    )
+    .await?
+    {
+        ResolvedDroneFilter::Ids(ids) => ids,
+        ResolvedDroneFilter::DestroyedNoop => return Ok(PyRep::Dict(Vec::new())),
+    };
+    let forwarded_args = build_resolved_drone_args(&resolved_ids);
+    let forwarded_kwargs = kwargs_without_drone_ids(kwargs);
+    crate::sp6_lifecycle::handle_cmd_abandon_drone(ctx, session, &forwarded_args, &forwarded_kwargs)
+        .await
+}
+
+async fn handle_cmd_reconnect_to_drones_rpc(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (char_id, ship_id, sys_id, sys_handle, _) =
+        resolve_uncloaked_drone_ship(ctx, session, "reconnect to drones").await?;
+    let filter = extract_entity_drone_filter_ids(args, kwargs);
+    let resolved_ids = match resolve_entity_drone_filter(
+        ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        &sys_handle,
+        &filter,
+        DroneFilterOptions {
+            mode: DroneFilterMode::ReconnectInSystem,
+            allow_destroyed_noop: false,
+        },
+    )
+    .await?
+    {
+        ResolvedDroneFilter::Ids(ids) => ids,
+        ResolvedDroneFilter::DestroyedNoop => return Ok(PyRep::Dict(Vec::new())),
+    };
+    let forwarded_args = build_resolved_drone_args(&resolved_ids);
+    let forwarded_kwargs = kwargs_without_drone_ids(kwargs);
+    crate::sp6_lifecycle::handle_cmd_reconnect_to_drones(
+        ctx,
+        session,
+        &forwarded_args,
+        &forwarded_kwargs,
+    )
+    .await
+}
+
+async fn handle_cmd_salvage(
+    ctx: &ServerContext,
+    session: &SessionState,
+    args: &[PyRep],
+) -> Result<PyRep, BridgeRpcError> {
+    let (char_id, ship_id, sys_id, sys_handle, _) =
+        resolve_uncloaked_drone_ship(ctx, session, "command salvage drones").await?;
+    sys_handle.ensure_active_drones_hydrated().await;
+    let has_salvage_drone = sys_handle.view().active_drones_in_space.values().any(|d| {
+        d.ball_id > 0
+            && d.solar_system_id == sys_id
+            && drone_is_controlled_by(d, char_id, ship_id)
+            && (d.group_id == DRONE_GROUP_SALVAGE || d.type_id == SALVAGE_DRONE_I_TYPE_ID)
+    });
+    if !has_salvage_drone {
+        return Err(BridgeRpcError {
+            code: "NoActiveSalvageDrones".into(),
+            message: "No active Salvage Drones in space".into(),
+            client_error: None,
+        });
+    }
+    let Some(wreck_id) = args.first().and_then(|a| a.as_i64()).filter(|&id| id > 0) else {
+        return Err(BridgeRpcError {
+            code: "TargetRequired".into(),
+            message: "CmdSalvage requires a target wreckID".into(),
+            client_error: None,
+        });
+    };
+    crate::combat::drones_salvage_tractor::execute_wreck_salvage_auto_repeat(
+        ctx, sys_id, char_id, ship_id, wreck_id, None,
+    )
+    .await
+}
+
 /// Handles all V24 client Drone RPCs (`ship.LaunchDrones`, `ship.ScoopToDroneBay`, `entity.CmdReturnBay`,
 /// `entity.CmdReturnHome`, `entity.CmdReturnAndOrbit`, `entity.CmdEngage`, `entity.CmdAssist`, `entity.CmdGuard`,
 /// `entity.ChangeDroneSettings`, `entity.SetAggressive`, `entity.CmdAbandonDrone`, `entity.CmdReconnectToDrones`, `entity.CmdSalvage`).
@@ -1186,1307 +3103,35 @@ pub async fn handle_npcs_drones(
     kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
     Box::pin(async move {
-    match (service, method) {
-        ("ship", "LaunchDrones") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            if session.station_id.is_some() || session.structure_id.is_some() {
-                return Some(Err(BridgeRpcError {
-                    code: "CantLaunchDronesWhileDocked".into(),
-                    message: "Cannot launch drones while docked".into(),
-                    client_error: None,
-                }));
+        match (service, method) {
+            ("ship", "LaunchDrones") => Some(handle_launch_drones(ctx, session, args).await),
+            ("entity", "CmdReturnBay") => {
+                Some(handle_cmd_return_bay_rpc(ctx, session, args, kwargs).await)
             }
-            let Some(ship_id) = session.ship_id.or_else(|| {
-                ctx.db
-                    .with_snapshot(|s| s.characters.get(&char_id).map(|c| c.active_ship_id))
-            }) else {
-                return Some(Err(BridgeRpcError {
-                    code: "NoActiveShip".into(),
-                    message: "Session has no active ship".into(),
-                    client_error: None,
-                }));
-            };
-            let Some(sys_id) = session.solar_system_id else {
-                return Some(Err(BridgeRpcError { code: "NoSolarSystem".into(), message: "Session has no active solar system".into(), client_error: None }));
-            };
-            if let Err(e) = crate::services::tourney_service::check_tourney_drone_restricted(ctx, sys_id, char_id) {
-                return Some(Err(e));
+            ("entity", "CmdReturnHome") | ("entity", "CmdReturnAndOrbit") => {
+                Some(handle_cmd_return_home_or_orbit(ctx, session, args, kwargs).await)
             }
-            let Some(sys_handle_guard) = ctx.systems.get_handle(sys_id) else {
-                return Some(Err(BridgeRpcError::ship_not_in_space(
-                    ship_id,
-                    Some(char_id),
-                    Some(sys_id),
-                    "LaunchDrones",
-                    "Active ship is not spawned in space",
-                )));
-            };
-            if let Err(e) = crate::services::inventory_fitting::fitting_module_cycles::enforce_space_action_cloak_and_warp_guard(
-                ctx,
-                &sys_handle_guard,
-                char_id,
-                ship_id,
-                "launch drones",
-            )
-            .await
-            {
-                return Some(Err(e));
+            ("entity", "CmdEngage") => Some(handle_cmd_engage(ctx, session, args, kwargs).await),
+            ("entity", "CmdAssist") | ("entity", "CmdGuard") => {
+                Some(handle_cmd_assist_or_guard(ctx, session, method, args, kwargs).await)
             }
-            let mut has_tuple_entries = false;
-            let mut seen_drones = std::collections::HashSet::new();
-            let mut requested_launches: Vec<(i64, usize)> = Vec::new();
-            match args.first() {
-                Some(PyRep::List(items)) | Some(PyRep::Tuple(items)) => {
-                    for it in items {
-                        if let Some(id) = it.as_i64() {
-                            if seen_drones.insert(id) {
-                                requested_launches.push((id, 1));
-                            }
-                        } else if let PyRep::Tuple(pair) | PyRep::List(pair) = it {
-                            has_tuple_entries = true;
-                            if let Some(id) = pair.first().and_then(|v| v.as_i64()) {
-                                let qty = pair
-                                    .get(1)
-                                    .and_then(|v| v.as_i64())
-                                    .unwrap_or(1)
-                                    .clamp(1, 50) as usize;
-                                if seen_drones.insert(id) {
-                                    requested_launches.push((id, qty));
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(PyRep::Integer(id)) => {
-                    requested_launches.push((*id, 1));
-                }
-                _ => {}
+            ("entity", "ChangeDroneSettings") | ("entity", "SetAggressive") => {
+                Some(handle_change_drone_settings(ctx, session, args, kwargs))
             }
-            let mut ship_fit_opt = ctx.get_or_rebuild_ship_fitting(char_id, ship_id).ok();
-            let snap_type_id = ctx.db.with_snapshot(|snap| snap.items.get(&ship_id).map(|s| s.type_id)).unwrap_or(0);
-            if snap_type_id > 0 && ship_fit_opt.as_ref().map(|f| f.ship.type_id) != Some(snap_type_id) {
-                ctx.invalidate_ship_fitting(ship_id);
-                ship_fit_opt = ctx.get_or_rebuild_ship_fitting(char_id, ship_id).ok();
+            ("entity", "CmdAbandonDrone") => {
+                Some(handle_cmd_abandon_drone_rpc(ctx, session, args, kwargs).await)
             }
-            let (max_drones_allowed, ship_bw, _ship_drone_cap) = pilot_drone_capacity(ctx, char_id, ship_id, ship_fit_opt.as_ref());
-            sys_handle_guard.ensure_active_drones_hydrated().await;
-            let (cur_count, cur_bw) = {
-                let view = sys_handle_guard.view();
-                let active: Vec<&DroneSpaceState> = view
-                    .active_drones_in_space
-                    .values()
-                    .filter(|d| d.ball_id > 0 && d.parent_ship_id == ship_id && !d.is_abandoned)
-                    .collect();
-                (active.len(), active.iter().map(|d| d.bandwidth_used).sum::<f64>())
-            };
-
-            // V24 `eveMisc.LaunchFromShip` passes `[(itemID, qty), ...]` and/or `(items, whoseBehalfID, ignoreWarning)`
-            // and expects `{ source_item_id: [launched_id, ..., (error_tuple,)] }`, launching up to remaining
-            // slots & bandwidth as long as at least one drone fits. Legacy single-arg ID lists remain all-or-nothing.
-            let is_v24_launch = has_tuple_entries || args.len() >= 2;
-            if !requested_launches.is_empty()
-                && (max_drones_allowed == 0
-                    || cur_count >= max_drones_allowed
-                    || (!is_v24_launch && cur_count + requested_launches.len() > max_drones_allowed))
-            {
-                return Some(Err(no_drone_management_error(max_drones_allowed)));
+            ("ship", "ScoopToDroneBay") | ("ship", "ScoopDrone") => {
+                Some(cycle_ops::handle_scoop_to_drone_bay(ctx, session, args, kwargs).await)
             }
-
-            let validated_requests: Vec<(InventoryItemRecord, usize)> = match ctx.db.with_snapshot(|snap| {
-                let mut out = Vec::with_capacity(requested_launches.len());
-                for &(did, req_qty) in &requested_launches {
-                    let rec = validate_drone_bay_item(ctx, snap, char_id, ship_id, did)?;
-                    let count = if req_qty > 1 {
-                        (rec.quantity.max(1) as usize).min(req_qty)
-                    } else {
-                        1
-                    };
-                    out.push((rec, count));
-                }
-                Ok(out)
-            }) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-
-            let mut per_item_errors: HashMap<i64, &'static str> = HashMap::new();
-            let drone_records: Vec<InventoryItemRecord> = if is_v24_launch {
-                let mut budget_reqs = Vec::with_capacity(validated_requests.len());
-                for (rec, count) in &validated_requests {
-                    if let Some(ref mut f) = ship_fit_opt {
-                        if !f.drones.iter().any(|&(id, _)| id == rec.item_id) {
-                            f.add_drone(rec.item_id, rec.type_id, &ctx.sde);
-                        }
-                    }
-                    let sde_t = ctx.sde.types.get(&rec.type_id);
-                    let unit_bw = drone_effective_attribute(ctx, ship_fit_opt.as_ref(), rec, sde_t, 1272).unwrap_or(5.0);
-                    budget_reqs.push((rec.item_id, *count, unit_bw));
-                }
-                let (counts, errors, first_error) = plan_v24_launch_budget(
-                    &budget_reqs,
-                    cur_count,
-                    max_drones_allowed,
-                    cur_bw,
-                    ship_bw,
-                );
-                let total_selected: usize = counts.iter().sum();
-                if total_selected == 0 && !validated_requests.is_empty() {
-                    return Some(Err(drone_launch_error(
-                        first_error.unwrap_or("NoDroneManagementAbilitiesLeft"),
-                    )));
-                }
-                per_item_errors = errors;
-                let mut selected = Vec::with_capacity(total_selected);
-                for ((rec, _), launch_qty) in validated_requests.into_iter().zip(counts.into_iter()) {
-                    for _ in 0..launch_qty {
-                        selected.push(rec.clone());
-                    }
-                }
-                selected
-            } else {
-                let total_requested: usize = validated_requests.iter().map(|(_, c)| *c).sum();
-                if cur_count + total_requested > max_drones_allowed {
-                    return Some(Err(no_drone_management_error(max_drones_allowed)));
-                }
-                let mut expanded = Vec::with_capacity(total_requested);
-                for (rec, count) in validated_requests {
-                    for _ in 0..count {
-                        expanded.push(rec.clone());
-                    }
-                }
-                let req_bw: f64 = expanded
-                    .iter()
-                    .map(|r| {
-                        r.dynamic_attributes.get(&1272).copied().unwrap_or_else(|| {
-                            ctx.sde
-                                .types
-                                .get(&r.type_id)
-                                .and_then(|t| t.default_attributes.get(&1272).copied())
-                                .unwrap_or(5.0)
-                        })
-                    })
-                    .sum();
-                if cur_bw + req_bw > ship_bw + 1e-4 {
-                    return Some(Err(BridgeRpcError::from_user_key(
-                        eve_proto::UserErrorKey::MaxBandwidthExceeded,
-                    )));
-                }
-                expanded
-            };
-
-            let sys_handle = sys_handle_guard;
-            let ship_pos = sys_handle
-                .get_ball_snapshot(ship_id)
-                .await
-                .ok()
-                .flatten()
-                .map(|(_, b)| b.position)
-                .unwrap_or(DVec3::ZERO);
-
-            let mut prepared_drones: Vec<PreparedLaunchDrone<'_>> = drone_records
-                .into_iter()
-                .enumerate()
-                .map(|(idx, rec)| {
-                    let d_pos = ship_pos
-                        + DVec3::new(
-                            ((idx as f64) * 50.0).cos() * 40.0,
-                            0.0,
-                            ((idx as f64) * 50.0).sin() * 40.0,
-                        );
-                    prepare_launch_drone(ctx, &mut ship_fit_opt, rec, d_pos)
-                })
-                .collect();
-
-            let mut res_ids: Vec<i64> = (0..prepared_drones.len())
-                .map(|_| ctx.systems.drone_rt_state.alloc_drone_reservation_id())
-                .collect();
-            let req_drones: Vec<(i64, DroneSpaceState)> = prepared_drones
-                .iter()
-                .enumerate()
-                .map(|(i, d)| {
-                    let rid = res_ids[i];
-                    (
-                        d.source_item_id,
-                        DroneSpaceState {
-                            ball_id: rid,
-                            drone_item_id: d.rec.item_id,
-                            type_id: d.rec.type_id,
-                            group_id: d.sde_t.map(|t| t.group_id).unwrap_or(100),
-                            owner_char_id: char_id,
-                            original_owner_char_id: char_id,
-                            parent_ship_id: ship_id,
-                            solar_system_id: sys_id,
-                            target_id: None,
-                            activity_state: 0,
-                            assist_char_id: None,
-                            guard_char_id: None,
-                            is_abandoned: false,
-                            is_sentry: d.is_sentry,
-                            bandwidth_used: d.bw_used,
-                            max_velocity: d.max_vel,
-                            optimal_range: d.opt_range,
-                            damage_vector: d.dmg_vec,
-                            shield_repair_amount: d.sh_rep,
-                            armor_repair_amount: d.ar_rep,
-                            hull_repair_amount: d.hu_rep,
-                            web_speed_factor: d.web_f,
-                            neut_amount: d.neut_a,
-                            ecm_strength: d.ecm_s,
-                            tp_sig_bonus_pct: d.tp_s,
-                        },
-                    )
-                })
-                .collect();
-            let reserve_req = crate::system_actor::ReserveDroneLaunchesReq {
-                ship_id,
-                max_drones_allowed,
-                max_bandwidth: ship_bw,
-                partial_ok: is_v24_launch,
-                drones: req_drones,
-            };
-            let reserve_outcome = match sys_handle.reserve_drone_launches(reserve_req).await {
-                Ok(v) => v,
-                Err(e) => {
-                    return Some(Err(BridgeRpcError {
-                        code: "DroneLaunchFailed".into(),
-                        message: e,
-                        client_error: None,
-                    }));
-                }
-            };
-            for &(item_id, code) in &reserve_outcome.per_item_errors {
-                per_item_errors.entry(item_id).or_insert(code);
+            ("entity", "CmdReconnectToDrones") => {
+                Some(handle_cmd_reconnect_to_drones_rpc(ctx, session, args, kwargs).await)
             }
-            if let Some(code) = reserve_outcome.rejected_error {
-                if is_v24_launch && !reserve_outcome.per_item_errors.is_empty() {
-                    return Some(Err(drone_launch_error(code)));
-                }
-                if code == "MaxBandwidthExceeded" {
-                    return Some(Err(BridgeRpcError::from_user_key(
-                        eve_proto::UserErrorKey::MaxBandwidthExceeded,
-                    )));
-                }
-                return Some(Err(no_drone_management_error(max_drones_allowed)));
-            }
-            if is_v24_launch {
-                let mut prepared_slots: Vec<Option<PreparedLaunchDrone<'_>>> =
-                    prepared_drones.into_iter().map(Some).collect();
-                prepared_drones = reserve_outcome
-                    .kept_indices
-                    .iter()
-                    .filter_map(|&idx| prepared_slots.get_mut(idx).and_then(Option::take))
-                    .collect();
-                res_ids = reserve_outcome.reserved_ids;
-            }
-            struct DroneLaunchReserveGuard<'a> {
-                sys_handle: &'a crate::system_actor::SystemHandle,
-                res_ids: Vec<i64>,
-            }
-            impl Drop for DroneLaunchReserveGuard<'_> {
-                fn drop(&mut self) {
-                    if !self.res_ids.is_empty() {
-                        self.sys_handle.try_rollback_drone_launches(std::mem::take(&mut self.res_ids));
-                    }
-                }
-            }
-            let mut launch_reserve_guard = DroneLaunchReserveGuard {
-                sys_handle: &sys_handle,
-                res_ids: res_ids.clone(),
-            };
-
-            let db_launch = ctx.db.try_with_mut_snapshot(|snap| {
-                if let Some(ch) = snap.characters.get(&char_id) {
-                    if ch.station_id.is_some() || ch.structure_id.is_some() || ch.solar_system_id != sys_id || ch.active_ship_id != ship_id {
-                        return Err(BridgeRpcError::ship_not_in_space(
-                            ship_id,
-                            Some(char_id),
-                            Some(sys_id),
-                            "LaunchDrones",
-                            format!("Ship {ship_id} is no longer undocked in system {sys_id}"),
-                        ));
-                    }
-                }
-                let mut results = Vec::with_capacity(prepared_drones.len());
-                for d in &prepared_drones {
-                    let rec = &d.rec;
-                    let d_pos = d.d_pos;
-                    let cur_qty = {
-                        let it = snap.items.get(&rec.item_id).ok_or_else(|| BridgeRpcError {
-                            code: "DroneNotFound".into(),
-                            message: format!("Drone item {} not found", rec.item_id),
-                            client_error: None,
-                        })?;
-                        if it.owner_id != char_id || it.location_id != ship_id || it.flag != InventoryFlag::DroneBay || it.quantity <= 0 {
-                            return Err(BridgeRpcError {
-                                code: "DroneNotInBay".into(),
-                                message: format!("Drone {} is no longer in ship {ship_id}'s drone bay", rec.item_id),
-                                client_error: None,
-                            });
-                        }
-                        it.quantity
-                    };
-                    let actual_item_id = if cur_qty > 1 {
-                        let mut split_id = snap.alloc_entity_id();
-                        while snap.items.contains_key(&split_id) {
-                            split_id = snap.alloc_entity_id();
-                        }
-                        let mut split_rec = {
-                            let it = snap.items.get_mut(&rec.item_id).expect("verified above");
-                            it.quantity -= 1;
-                            it.version += 1;
-                            it.clone()
-                        };
-                        split_rec.item_id = split_id;
-                        split_rec.location_id = sys_id as i64;
-                        split_rec.flag = InventoryFlag::None;
-                        split_rec.quantity = 1;
-                        split_rec.singleton = true;
-                        split_rec.version = 1;
-                        snap.items.insert(split_id, split_rec);
-                        split_id
-                    } else {
-                        let it = snap.items.get_mut(&rec.item_id).expect("verified above");
-                        it.location_id = sys_id as i64;
-                        it.flag = InventoryFlag::None;
-                        it.singleton = true;
-                        it.version += 1;
-                        rec.item_id
-                    };
-                    let bid = actual_item_id;
-                    crate::sp6_lifecycle::record_drone_ball_meta_in_snap(snap, actual_item_id, bid);
-                    snap.item_positions.insert(actual_item_id, [d_pos.x, d_pos.y, d_pos.z]);
-                    results.push((bid, actual_item_id, rec.type_id));
-                }
-                Ok(results)
-            });
-            let committed_launches = match db_launch {
-                Ok(v) => v,
-                Err(e) => {
-                    let rollback_ids = std::mem::take(&mut launch_reserve_guard.res_ids);
-                    let _ = sys_handle.finalize_drone_launches(Vec::new(), rollback_ids).await;
-                    return Some(Err(e));
-                }
-            };
-
-            let launch_mappings: Vec<(i64, i64, i64)> = committed_launches
-                .iter()
-                .enumerate()
-                .map(|(i, &(bid, launched_drone_item_id, _))| {
-                    (res_ids[i], bid, launched_drone_item_id)
-                })
-                .collect();
-            let _ = sys_handle
-                .finalize_drone_launches(launch_mappings, Vec::new())
-                .await;
-            launch_reserve_guard.res_ids.clear();
-
-            let mut launched_ball_ids = Vec::with_capacity(prepared_drones.len());
-            let mut launched_by_source: HashMap<i64, Vec<i64>> = HashMap::new();
-            for (d, (ball_id, _launched_drone_item_id, _)) in prepared_drones.into_iter().zip(committed_launches.into_iter()) {
-                let rec = d.rec;
-                let sde_t = d.sde_t;
-                let mut cs = ctx.build_type_combat_state(rec.type_id);
-                if cs.structure_hp <= 0.0 {
-                    cs.structure_hp = 200.0;
-                    cs.max_structure_hp = 200.0;
-                }
-                if let Some(eff_hp) = d.eff_hp {
-                    cs.structure_hp = eff_hp;
-                    cs.max_structure_hp = eff_hp;
-                }
-                if let Some(eff_sh) = d.eff_sh {
-                    cs.shield_hp = eff_sh;
-                    cs.max_shield_hp = eff_sh;
-                }
-                if let Some(eff_ar) = d.eff_ar {
-                    cs.armor_hp = eff_ar;
-                    cs.max_armor_hp = eff_ar;
-                }
-                let is_excavator = matches!(rec.type_id, 41030 | 43681 | 41031 | 43682 | 90621 | 90622);
-                let mass = if is_excavator { 10_000_000.0 } else { sde_t.map(|t| t.mass).filter(|&m| m > 0.0).unwrap_or(10_000.0) };
-                let inertia = if is_excavator { 2.8 } else { sde_t.and_then(|t| t.default_attributes.get(&70).copied()).unwrap_or(0.5).clamp(0.1, 5.0) };
-                let radius = if is_excavator { 50.0 } else { sde_t.map(|t| t.radius).filter(|&r| r > 0.0).unwrap_or(10.0) };
-                cs.base_max_velocity = Some(d.max_vel);
-                cs.base_mass = Some(mass);
-                cs.base_inertia = Some(inertia);
-                let (pilot_corp_id, pilot_alliance_id) = ctx
-                    .db
-                    .get_character(char_id)
-                    .map(|ch| (ch.corporation_id, ch.alliance_id.unwrap_or(-1)))
-                    .unwrap_or((
-                        session.corporation_id.unwrap_or(-1),
-                        session.alliance_id.unwrap_or(-1),
-                    ));
-                let drone_meta = eve_destiny::SlimItemMeta {
-                    group_id: sde_t.map(|t| t.group_id).unwrap_or(100),
-                    category_id: sde_t.map(|t| t.category_id).unwrap_or(18),
-                    owner_id: char_id,
-                    char_id: None,
-                    corp_id: pilot_corp_id,
-                    alliance_id: pilot_alliance_id,
-                    security_status: 0.0,
-                    is_cloaked: false,
-                    name: sde_t.map(|t| t.name.clone()).filter(|n| !n.is_empty()),
-                    ..Default::default()
-                };
-                let _ = sys_handle
-                    .spawn_ball_with_meta(
-                        Ball {
-                            id: ball_id,
-                            type_id: rec.type_id,
-                            position: d.d_pos,
-                            velocity: DVec3::ZERO,
-                            max_velocity: d.max_vel,
-                            inertia,
-                            mass,
-                            radius,
-                            speed_fraction: if d.is_sentry { 0.0 } else { 1.0 },
-                            mode: MovementMode::Stop,
-                        },
-                        cs,
-                        drone_meta,
-                    )
-                    .await;
-                let _ = sys_handle
-                    .emit_destiny_event(
-                        ball_id,
-                        eve_destiny::DestinyEvent::OnDroneStateChange {
-                            drone_id: ball_id,
-                            owner_id: char_id,
-                            controller_id: ship_id,
-                            activity_state: 0,
-                            type_id: rec.type_id,
-                            controller_owner_id: char_id,
-                            target_id: None,
-                        },
-                    )
-                    .await;
-
-                if let Some(scene) =
-                    crate::router::notify_registry::BallparkScene::try_solar_system(sys_id)
-                {
-                    ctx.emit_typed(
-                        NotificationTarget::Character(char_id),
-                        OnDroneStateChange {
-                            scene,
-                            drone_id: ball_id,
-                            owner_id: char_id,
-                            controller_id: ship_id,
-                            activity_state: 0,
-                            drone_type_id: rec.type_id as i64,
-                            controller_owner_id: char_id,
-                            target_id: None,
-                        },
-                    );
-                }
-                launched_by_source
-                    .entry(d.source_item_id)
-                    .or_default()
-                    .push(ball_id);
-                launched_ball_ids.push(ball_id);
-            }
-            if is_v24_launch {
-                let mut dict_entries = Vec::with_capacity(requested_launches.len());
-                for &(source_id, _) in &requested_launches {
-                    let mut seq: Vec<PyRep> = launched_by_source
-                        .remove(&source_id)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(PyRep::Integer)
-                        .collect();
-                    if let Some(&err_code) = per_item_errors.get(&source_id) {
-                        seq.push(PyRep::Tuple(vec![PyRep::String(err_code.to_string())]));
-                    }
-                    dict_entries.push((PyRep::Integer(source_id), PyRep::List(seq)));
-                }
-                Some(Ok(PyRep::Dict(dict_entries)))
-            } else {
-                Some(Ok(PyRep::List(
-                    launched_ball_ids.into_iter().map(PyRep::Integer).collect(),
-                )))
-            }
+            ("entity", "CmdSalvage") => Some(handle_cmd_salvage(ctx, session, args).await),
+            _ => None,
         }
-
-        ("entity", "CmdReturnBay") => {
-            let (char_id, ship_id, sys_id, sys_handle, _) =
-                match resolve_uncloaked_drone_ship(ctx, session, "recall drones").await {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                };
-            let filter = extract_entity_drone_filter_ids(args, kwargs);
-            if let Err(e) = validate_return_bay_filter(
-                ctx,
-                char_id,
-                ship_id,
-                sys_id,
-                &sys_handle,
-                &filter,
-            )
-            .await
-            {
-                return Some(Err(e));
-            }
-            Some(
-                crate::sp6_lifecycle::handle_cmd_return_bay(
-                    ctx,
-                    session,
-                    normalize_forwarded_drone_args(args),
-                    kwargs,
-                )
-                .await,
-            )
-        }
-
-        ("entity", "CmdReturnHome") | ("entity", "CmdReturnAndOrbit") => {
-            let (char_id, ship_id, sys_id, sys_handle, ship_ball) =
-                match resolve_uncloaked_drone_ship(ctx, session, "command drones").await {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                };
-            if let Err(e) = crate::services::tourney_service::check_tourney_drone_restricted(ctx, sys_id, char_id) {
-                return Some(Err(e));
-            }
-            let filter = extract_entity_drone_filter_ids(args, kwargs);
-            if let Err(e) = validate_entity_drone_presence(
-                ctx,
-                char_id,
-                ship_id,
-                sys_id,
-                &filter,
-                true,
-                true,
-                false,
-                EmptyFilterMode::ControlledInSystem,
-            ) {
-                return Some(Err(e));
-            }
-            let filter_drone_ids: Option<&[i64]> = match &filter {
-                EntityDroneFilter::Ids(ids) => Some(ids.as_slice()),
-                EntityDroneFilter::All => None,
-                EntityDroneFilter::Invalid => unreachable!("validated by validate_entity_drone_presence"),
-            };
-            let ship_pos = ship_ball.position;
-            let max_ctrl_range = compute_drone_control_range(ctx, char_id, ship_id);
-            sys_handle.ensure_active_drones_hydrated().await;
-            let drones: Vec<DroneSpaceState> = sys_handle
-                .view()
-                .active_drones_in_space
-                .values()
-                .filter(|d| {
-                    d.ball_id > 0
-                        && d.solar_system_id == sys_id
-                        && d.parent_ship_id == ship_id
-                        && !d.is_abandoned
-                        && filter_drone_ids
-                            .map(|f| f.contains(&d.ball_id) || f.contains(&d.drone_item_id))
-                            .unwrap_or(true)
-                })
-                .cloned()
-                .collect();
-            for d in drones {
-                let Some((_, drone_ball)) = sys_handle.get_ball_snapshot(d.ball_id).await.ok().flatten() else {
-                    continue;
-                };
-                if ship_pos.distance(drone_ball.position) > max_ctrl_range {
-                    continue;
-                }
-                let target_bid = d.ball_id;
-                let updated = sys_handle
-                    .mutate_active_drones_with_claims(move |drones, _, _, claimed| {
-                        if claimed.contains_key(&target_bid) {
-                            return (false, false);
-                        }
-                        let Some(st) = drones.get_mut(&target_bid) else {
-                            return (false, false);
-                        };
-                        if st.is_abandoned || st.solar_system_id != sys_id || st.parent_ship_id != ship_id {
-                            return (false, false);
-                        }
-                        st.target_id = None;
-                        st.activity_state = 0;
-                        (true, true)
-                    })
-                    .await
-                    .unwrap_or(false);
-                if !updated {
-                    continue;
-                }
-                cycle_ops::clear_drone_web_cycle(&sys_handle, d.ball_id).await;
-                if d.is_sentry {
-                    let _ = sys_handle.set_movement_mode(d.ball_id, MovementMode::Stop).await;
-                } else {
-                    let _ = sys_handle.set_speed_fraction(d.ball_id, 1.0).await;
-                    let _ = sys_handle.set_movement_mode(d.ball_id, MovementMode::Orbit { target_id: ship_id, range: 1_000.0 }).await;
-                }
-                let _ = sys_handle.emit_destiny_event(d.ball_id, eve_destiny::DestinyEvent::OnDroneStateChange {
-                    drone_id: d.ball_id, owner_id: char_id, controller_id: ship_id,
-                    activity_state: 0, type_id: d.type_id, controller_owner_id: char_id, target_id: None,
-                }).await;
-                if let Some(scene) =
-                    crate::router::notify_registry::BallparkScene::try_solar_system(sys_id)
-                {
-                    ctx.emit_typed(
-                        NotificationTarget::Character(char_id),
-                        OnDroneStateChange {
-                            scene,
-                            drone_id: d.ball_id,
-                            owner_id: char_id,
-                            controller_id: ship_id,
-                            activity_state: 0,
-                            drone_type_id: d.type_id as i64,
-                            controller_owner_id: char_id,
-                            target_id: None,
-                        },
-                    );
-                }
-                crate::services::notify_emitters_space_dungeons::emit_drone_activity_change(ctx, char_id, d.ball_id, 0, None);
-            }
-            Some(Ok(PyRep::Dict(Vec::new())))
-        }
-
-        ("entity", "CmdEngage") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let Some(ship_id) = session.ship_id else {
-                return Some(Err(BridgeRpcError {
-                    code: "NoActiveShip".into(),
-                    message: "Session has no active ship".into(),
-                    client_error: None,
-                }));
-            };
-            let Some(sys_id) = session.solar_system_id else {
-                return Some(Err(BridgeRpcError { code: "NoSolarSystem".into(), message: "Session has no active solar system".into(), client_error: None }));
-            };
-            if let Err(e) = crate::services::tourney_service::check_tourney_drone_restricted(ctx, sys_id, char_id) {
-                return Some(Err(e));
-            }
-            let (target_id, filter_drones) = match (args.first(), args.get(1)) {
-                (Some(PyRep::List(items) | PyRep::Tuple(items)), Some(PyRep::Integer(tid))) => {
-                    (*tid, Some(items.iter().filter_map(|it| it.as_i64()).collect::<Vec<_>>()))
-                }
-                (Some(PyRep::Integer(tid)), Some(PyRep::List(items) | PyRep::Tuple(items))) => {
-                    (*tid, Some(items.iter().filter_map(|it| it.as_i64()).collect::<Vec<_>>()))
-                }
-                (Some(PyRep::Integer(tid)), _) => (*tid, None),
-                _ => (0, None),
-            };
-            if session.station_id.is_some() || session.structure_id.is_some() {
-                return Some(Err(BridgeRpcError {
-                    code: "ShipDocked".into(),
-                    message: "Cannot engage drones while docked".into(),
-                    client_error: None,
-                }));
-            }
-            let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
-                return Some(Err(BridgeRpcError::ship_not_in_space(
-                    ship_id,
-                    Some(char_id),
-                    Some(sys_id),
-                    "CmdEngage",
-                    "Active ship is not spawned in space",
-                )));
-            };
-            if let Err(e) = crate::services::inventory_fitting::fitting_module_cycles::enforce_space_action_cloak_and_warp_guard(
-                ctx,
-                &sys_handle,
-                char_id,
-                ship_id,
-                "engage drones",
-            )
-            .await
-            {
-                return Some(Err(e));
-            }
-            if sys_handle
-                .get_combat_state(ship_id)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|cs| cs.is_tethered)
-            {
-                return Some(Err(BridgeRpcError {
-                    code: "CantActivateWhileTethered".into(),
-                    message: "Cannot engage drones while tethered".into(),
-                    client_error: None,
-                }));
-            }
-            let ship_pos = sys_handle
-                .get_ball_snapshot(ship_id)
-                .await
-                .ok()
-                .flatten()
-                .map(|(_, b)| b.position)
-                .unwrap_or(DVec3::ZERO);
-            let Some((_, target_ball)) = sys_handle.get_ball_snapshot(target_id).await.ok().flatten() else {
-                return Some(Err(BridgeRpcError {
-                    code: "TargetNotInSpace".into(),
-                    message: format!("Target ball {target_id} is not in space"),
-                    client_error: None,
-                }));
-            };
-
-            let max_ctrl_range = compute_drone_control_range(ctx, char_id, ship_id);
-            let target_dist = ship_pos.distance(target_ball.position);
-            if target_dist > max_ctrl_range {
-                return Some(Err(BridgeRpcError {
-                    code: "OutOfDroneControlRange".into(),
-                    message: format!(
-                        "Target is {target_dist:.1} m away (exceeds drone control range {max_ctrl_range:.1} m)"
-                    ),
-                    client_error: None,
-                }));
-            }
-            if let Some(mut target_cs) = sys_handle.get_combat_state(target_id).await.ok().flatten() {
-                target_cs.sync_action_breaks();
-                if target_cs.blocks_targeted_effect() {
-                    if target_cs.is_protected() {
-                        return Some(Err(BridgeRpcError::user_error("TargetInvulnerable")));
-                    }
-                    return Some(Err(BridgeRpcError::user_error("CannotTargetCloaked")));
-                }
-            }
-            let locks = sys_handle.get_target_locks(ship_id).await.unwrap_or_default();
-            if !locks.iter().any(|l| l.target_id == target_id && l.locked) {
-                return Some(Err(BridgeRpcError {
-                    code: "TargetNotLocked".into(),
-                    message: format!("Target {target_id} is not locked"),
-                    client_error: None,
-                }));
-            }
-
-            let drones: Vec<DroneSpaceState> = sys_handle
-                .mutate_active_drones_with_claims(move |drones, _, _, claimed| {
-                    let list = drones
-                        .values()
-                        .filter(|d| {
-                            d.ball_id > 0
-                                && !claimed.contains_key(&d.ball_id)
-                                && d.solar_system_id == sys_id
-                                && d.parent_ship_id == ship_id
-                                && !d.is_abandoned
-                                && filter_drones
-                                    .as_ref()
-                                    .map(|f| f.contains(&d.ball_id) || f.contains(&d.drone_item_id))
-                                    .unwrap_or(true)
-                        })
-                        .cloned()
-                        .collect();
-                    (false, list)
-                })
-                .await
-                .unwrap_or_default();
-
-            let mut engaging_drones = Vec::new();
-            for d in drones {
-                let Some((_, drone_ball)) = sys_handle.get_ball_snapshot(d.ball_id).await.ok().flatten() else {
-                    continue;
-                };
-                if ship_pos.distance(drone_ball.position) > max_ctrl_range {
-                    continue;
-                }
-                engaging_drones.push((d, drone_ball));
-            }
-            let has_offensive = engaging_drones.iter().any(|(d, _)| d.group_id != 640 && (d.damage_vector.total() > 0.0 || matches!(d.group_id, 639 | 641 | 544 | 545)));
-            let has_logi = engaging_drones.iter().any(|(d, _)| d.group_id == 640);
-            if has_offensive {
-                if let Err(e) = super::crimewatch_timers::evaluate_and_record_pvp_aggression(
-                    ctx, char_id, ship_id, sys_id, target_id, target_ball.type_id == 670,
-                ) {
-                    return Some(Err(e));
-                }
-            }
-            if has_logi {
-                if let Err(e) = super::crimewatch_timers::evaluate_and_record_remote_assistance(
-                    ctx, char_id, ship_id, sys_id, target_id,
-                ) {
-                    return Some(Err(e));
-                }
-            }
-
-            let mut total_dmg_dealt = 0.0;
-            let mut ewar_applied = false;
-            let mut target_destroyed = false;
-            let victim_char_opt = cycle_ops::resolve_victim_character_for_ball(ctx, target_id);
-            let now_unix = ctx.now_unix();
-
-            for (d, drone_ball) in engaging_drones {
-                let target_bid = d.ball_id;
-                let claim_res = sys_handle
-                    .mutate_active_drones_with_claims(move |drones, _, _, claimed| {
-                        if claimed.contains_key(&target_bid) {
-                            return (false, None);
-                        }
-                        let Some(st) = drones.get_mut(&target_bid) else {
-                            return (false, None);
-                        };
-                        if st.is_abandoned
-                            || st.solar_system_id != sys_id
-                            || st.parent_ship_id != ship_id
-                            || st.owner_char_id != char_id
-                        {
-                            return (false, None);
-                        }
-                        let switched = st.target_id.is_some() && st.target_id != Some(target_id);
-                        st.target_id = Some(target_id);
-                        st.activity_state = 1;
-                        (true, Some(switched))
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                let Some(switched_target) = claim_res else {
-                    continue;
-                };
-                if switched_target && d.web_speed_factor < 0.0 {
-                    cycle_ops::clear_drone_web_cycle(&sys_handle, d.ball_id).await;
-                }
-                if !d.is_sentry {
-                    let _ = sys_handle.set_speed_fraction(d.ball_id, 1.0).await;
-                    let _ = sys_handle.set_movement_mode(d.ball_id, MovementMode::Orbit { target_id, range: 1_500.0 }).await;
-                }
-                let _ = sys_handle.emit_destiny_event(d.ball_id, eve_destiny::DestinyEvent::OnDroneStateChange {
-                    drone_id: d.ball_id, owner_id: char_id, controller_id: ship_id, activity_state: 1,
-                    type_id: d.type_id, controller_owner_id: char_id, target_id: Some(target_id),
-                }).await;
-                if let Some(scene) =
-                    crate::router::notify_registry::BallparkScene::try_solar_system(sys_id)
-                {
-                    ctx.emit_typed(
-                        NotificationTarget::Character(char_id),
-                        OnDroneStateChange {
-                            scene,
-                            drone_id: d.ball_id,
-                            owner_id: char_id,
-                            controller_id: ship_id,
-                            activity_state: 1,
-                            drone_type_id: d.type_id as i64,
-                            controller_owner_id: char_id,
-                            target_id: Some(target_id),
-                        },
-                    );
-                }
-                crate::services::notify_emitters_space_dungeons::emit_drone_activity_change(ctx, char_id, d.ball_id, 1, Some("attack"));
-
-                let (_, Some(next_ready)) = cycle_ops::check_unclaimed_engaged_drone_ready(
-                    &sys_handle, d.ball_id, sys_id, Some(ship_id), Some(char_id), target_id,
-                )
-                .await
-                else {
-                    continue;
-                };
-                let cycle_ready = now_unix >= next_ready && !target_destroyed;
-                let mut this_drone_ewar = false;
-                if cycle_ready {
-                    if d.group_id == 640 {
-                        // Logistic drone (`feat:drones.logistic-drones`)
-                        let sh_rep = d.shield_repair_amount;
-                        let ar_rep = d.armor_repair_amount;
-                        if sh_rep > 0.0 || ar_rep > 0.0 {
-                            let _ = sys_handle
-                                .modify_combat_state(target_id, move |live_cs| {
-                                    if sh_rep > 0.0 {
-                                        live_cs.shield_hp =
-                                            (live_cs.shield_hp + sh_rep).min(live_cs.max_shield_hp);
-                                    }
-                                    if ar_rep > 0.0 {
-                                        live_cs.armor_hp =
-                                            (live_cs.armor_hp + ar_rep).min(live_cs.max_armor_hp);
-                                    }
-                                })
-                                .await;
-                        }
-                    } else if matches!(d.group_id, 639 | 641 | 544 | 545) {
-                        // EWAR drone (`feat:drones.ewar-drones`)
-                        let immune = cycle_ops::is_target_immune_to_drone_ewar(
-                            ctx,
-                            &sys_handle,
-                            target_id,
-                            target_ball.type_id,
-                        )
-                        .await;
-                        if !immune {
-                            if cycle_ops::apply_drone_web_cycle(
-                                ctx,
-                                &sys_handle,
-                                &d,
-                                &drone_ball,
-                                target_id,
-                                &target_ball,
-                            )
-                            .await
-                            {
-                                this_drone_ewar = true;
-                            }
-                            let ewar_dist = drone_ball.surface_distance(&target_ball);
-                            let ewar_max_falloff_range =
-                                d.effective_optimal_range(ctx) + d.effective_falloff_range(ctx);
-                            if d.neut_amount > 0.0 && ewar_dist <= ewar_max_falloff_range {
-                                let neut = d.neut_amount;
-                                if sys_handle
-                                    .modify_combat_state(target_id, move |tcs| {
-                                        tcs.capacitor = (tcs.capacitor - neut).max(0.0);
-                                    })
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .is_some()
-                                {
-                                    this_drone_ewar = true;
-                                }
-                            }
-                            if d.tp_sig_bonus_pct > 0.0 && ewar_dist <= ewar_max_falloff_range {
-                                let tp_pct = d.tp_sig_bonus_pct;
-                                let t_ball = target_ball.clone();
-                                if sys_handle
-                                    .modify_combat_state(target_id, move |tcs| {
-                                        tcs.capture_missing_baselines(&t_ball);
-                                        let tp_mult = 1.0 + (tp_pct.min(100.0) / 100.0);
-                                        tcs.tp_sig_multiplier = Some(
-                                            tcs.tp_sig_multiplier.map_or(tp_mult, |prev| prev.max(tp_mult)),
-                                        );
-                                    })
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .is_some()
-                                {
-                                    this_drone_ewar = true;
-                                }
-                            }
-                            if d.ecm_strength > 0.0
-                                && cycle_ops::try_apply_drone_ecm_jam(
-                                    ctx,
-                                    &sys_handle,
-                                    &d,
-                                    &drone_ball,
-                                    target_id,
-                                    &target_ball,
-                                )
-                                .await
-                            {
-                                this_drone_ewar = true;
-                            }
-                        } else if d.web_speed_factor < 0.0 {
-                            cycle_ops::clear_drone_web_cycle(&sys_handle, d.ball_id).await;
-                        }
-                        if this_drone_ewar {
-                            ewar_applied = true;
-                            record_killmail_assist_action(ctx, target_id, char_id, d.type_id, d.type_id, 0.0, true, now_unix);
-                        }
-                    } else if d.damage_vector.total() > 0.0 {
-                        // Combat / Sentry / Gecko / Augmented / Mutated drone (`feat:drones.engage-target`, `feat:drones.gecko-augmented-mutated-drones`, `feat:drones.gecko-subverted-bandwidth`)
-                        let target_sig = sys_handle
-                            .get_combat_state(target_id)
-                            .await
-                            .ok()
-                            .flatten()
-                            .map(|cs| cs.signature_radius)
-                            .unwrap_or(target_ball.radius.max(35.0));
-                        let hit_mult = d.compute_combat_hit_multiplier(ctx, &drone_ball, &target_ball, target_sig);
-                        let scaled_dmg = DamageVector {
-                            em: d.damage_vector.em * hit_mult,
-                            thermal: d.damage_vector.thermal * hit_mult,
-                            kinetic: d.damage_vector.kinetic * hit_mult,
-                            explosive: d.damage_vector.explosive * hit_mult,
-                        };
-                        let cyc_s = d.cycle_duration_secs(ctx).max(1) as f64;
-                        if let Ok(Some((app, destroyed, _))) = crate::services::station_structure::structure_lifecycle_rpc::apply_damage_structure_or_ball(ctx, &sys_handle, d.solar_system_id, char_id, target_id, scaled_dmg, cyc_s, now_unix).await {
-                            total_dmg_dealt += app;
-                            if app > 0.0 {
-                                super::combat_npc_ai::record_npc_threat_event(ctx, target_id, d.ball_id, app, false, false);
-                            }
-                            record_killmail_assist_action(ctx, target_id, char_id, d.type_id, d.type_id, app, false, now_unix);
-                            if destroyed {
-                                target_destroyed = true;
-                            }
-                        }
-                    }
-                }
-                let is_ewar_only_drone =
-                    matches!(d.group_id, 639 | 641 | 544 | 545) && d.damage_vector.total() <= 0.0;
-                let cycle_acted = cycle_ready && (!is_ewar_only_drone || this_drone_ewar);
-                let next_cycle_unix = if cycle_acted {
-                    now_unix.saturating_add(d.cycle_duration_secs(ctx))
-                } else {
-                    next_ready
-                };
-                cycle_ops::finish_engaged_drone_cycle(
-                    ctx, &sys_handle, d.ball_id, char_id, ship_id, target_id,
-                    target_destroyed, cycle_acted, next_cycle_unix,
-                )
-                .await;
-            }
-
-            if total_dmg_dealt > 0.0 || ewar_applied || target_destroyed {
-                cycle_ops::renew_drone_aggression_timers(ctx, char_id, victim_char_opt, now_unix);
-            }
-            if target_destroyed {
-                cycle_ops::disengage_drones_targeting(ctx, sys_id, target_id);
-                super::combat_missiles_aoe::handle_destroyed_ball_from_missile_or_aoe(
-                    ctx,
-                    sys_id,
-                    char_id,
-                    target_id,
-                    target_ball.type_id,
-                    target_ball.position,
-                    now_unix,
-                )
-                .await;
-            }
-
-            Some(Ok(PyRep::Dict(Vec::new())))
-        }
-
-        ("entity", "CmdAssist") | ("entity", "CmdGuard") => {
-            let (char_id, ship_id, sys_id, sys_handle, _) =
-                match resolve_uncloaked_drone_ship(ctx, session, "command drones").await {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                };
-            let target_char_id = match RpcArgs::new(args, kwargs).req_positive_i64(0, "targetCharID") {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            if target_char_id == char_id || is_static_world_object(ctx, sys_id, target_char_id) {
-                return Some(Err(if target_char_id == char_id {
-                    BridgeRpcError::invalid_target_self(
-                        target_char_id,
-                        "drone_assist_self",
-                        "Invalid drone assist/guard target",
-                    )
-                } else {
-                    BridgeRpcError::invalid_target(
-                        Some(target_char_id),
-                        None,
-                        "Drones",
-                        "invalid_assist_target",
-                        "Invalid drone assist/guard target",
-                    )
-                }));
-            }
-            let drone_filter: Option<Vec<i64>> = match args.get(1) {
-                Some(PyRep::List(items)) | Some(PyRep::Tuple(items)) => {
-                    Some(items.iter().filter_map(PyRep::as_i64).collect())
-                }
-                _ => None,
-            };
-            let is_assist = method == "CmdAssist";
-            let drone_filter_for_mut = drone_filter;
-            let (updated, drone_events) = sys_handle
-                .mutate_active_drones_with_claims(move |drones, _, _, claimed| {
-                    let mut count = 0i64;
-                    let mut events = Vec::new();
-                    for d in drones.values_mut() {
-                        if d.ball_id > 0
-                            && !claimed.contains_key(&d.ball_id)
-                            && d.solar_system_id == sys_id
-                            && !d.is_abandoned
-                            && (d.parent_ship_id == ship_id || d.owner_char_id == char_id)
-                            && drone_filter_for_mut
-                                .as_ref()
-                                .map(|ids| ids.contains(&d.ball_id) || ids.contains(&d.drone_item_id))
-                                .unwrap_or(true)
-                        {
-                            d.assist_char_id = is_assist.then_some(target_char_id);
-                            d.guard_char_id = (!is_assist).then_some(target_char_id);
-                            d.target_id = None;
-                            d.activity_state = if is_assist { 6 } else { 7 };
-                            count += 1;
-                            events.push((d.ball_id, d.type_id));
-                        }
-                    }
-                    (count > 0, (count, events))
-                })
-                .await
-                .unwrap_or((0, Vec::new()));
-            let st = if is_assist { 6 } else { 7 };
-            for (bid, tid) in drone_events {
-                cycle_ops::clear_drone_web_cycle(&sys_handle, bid).await;
-                let _ = sys_handle.emit_destiny_event(bid, eve_destiny::DestinyEvent::OnDroneStateChange {
-                    drone_id: bid, owner_id: char_id, controller_id: ship_id, activity_state: st,
-                    type_id: tid, controller_owner_id: char_id, target_id: Some(target_char_id),
-                }).await;
-                crate::services::notify_emitters_space_dungeons::emit_drone_activity_change(
-                    ctx,
-                    char_id,
-                    bid,
-                    st,
-                    Some(if is_assist { "assist" } else { "guard" }),
-                );
-            }
-            Some(Ok(PyRep::keyval([
-                ("mode", PyRep::String(method.into())),
-                ("assignedToCharID", PyRep::Integer(target_char_id)),
-                ("droneCount", PyRep::Integer(updated)),
-            ])))
-        }
-
-        ("entity", "ChangeDroneSettings") | ("entity", "SetAggressive") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let _ = ctx
-                .db
-                .with_snapshot(|s| s.characters.get(&char_id).map(|c| c.character_id));
-            let rpc = RpcArgs::new(args, kwargs);
-            let parse_drone_flag = |idx: usize, kw_name: &str| -> Result<Option<bool>, BridgeRpcError> {
-                match rpc.get_raw(idx, kw_name) {
-                    Some(PyRep::Real(v)) if (*v - 0.0).abs() < 1e-9 => Ok(Some(false)),
-                    Some(PyRep::Real(v)) if (*v - 1.0).abs() < 1e-9 => Ok(Some(true)),
-                    Some(PyRep::Real(v)) => Err(BridgeRpcError {
-                        code: "InvalidArgument".into(),
-                        message: format!(
-                            "{kw_name} must be boolean or 0..=1 (got float {v})"
-                        ),
-                        client_error: None,
-                    }),
-                    _ => rpc.opt_bool(idx, kw_name),
-                }
-            };
-            let aggressive = match parse_drone_flag(0, "aggressive") {
-                Ok(v) => v.unwrap_or(true),
-                Err(e) => return Some(Err(e)),
-            };
-            let focus_fire = match parse_drone_flag(1, "focusFire") {
-                Ok(v) => v.unwrap_or(true),
-                Err(e) => return Some(Err(e)),
-            };
-            set_char_drone_settings(
-                ctx,
-                char_id,
-                DroneBehaviorSettings {
-                    aggressive,
-                    focus_fire,
-                },
-            );
-            ctx.emit_typed(
-                NotificationTarget::Character(char_id),
-                OnDroneSettingChanged {
-                    aggressive,
-                    focus_fire,
-                },
-            );
-            push_typed_session_notification(
-                session,
-                OnDroneSettingChanged {
-                    aggressive,
-                    focus_fire,
-                },
-            );
-            Some(Ok(PyRep::keyval([
-                ("aggressive", PyRep::Bool(aggressive)),
-                ("focusFire", PyRep::Bool(focus_fire)),
-            ])))
-        }
-
-        ("entity", "CmdAbandonDrone") => {
-            let (char_id, ship_id, sys_id, _, _) =
-                match resolve_uncloaked_drone_ship(ctx, session, "abandon drones").await {
-                    Ok(v) => v,
-                    Err(e) => return Some(Err(e)),
-                };
-            let filter = extract_entity_drone_filter_ids(args, kwargs);
-            if let Err(e) = validate_entity_drone_presence(
-                ctx,
-                char_id,
-                ship_id,
-                sys_id,
-                &filter,
-                true,
-                true,
-                false,
-                EmptyFilterMode::ControlledInSystem,
-            ) {
-                return Some(Err(e));
-            }
-            Some(
-                crate::sp6_lifecycle::handle_cmd_abandon_drone(
-                    ctx,
-                    session,
-                    normalize_forwarded_drone_args(args),
-                    kwargs,
-                )
-                .await,
-            )
-        }
-
-        ("ship", "ScoopToDroneBay") | ("ship", "ScoopDrone") => {
-            Some(cycle_ops::handle_scoop_to_drone_bay(ctx, session, args, kwargs).await)
-        }
-
-        ("entity", "CmdReconnectToDrones") => {
-            let (char_id, ship_id, sys_id, _, _) = match resolve_uncloaked_drone_ship(
-                ctx,
-                session,
-                "reconnect to drones",
-            )
-            .await
-            {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let filter = extract_entity_drone_filter_ids(args, kwargs);
-            if let Err(e) = validate_entity_drone_presence(
-                ctx,
-                char_id,
-                ship_id,
-                sys_id,
-                &filter,
-                true,
-                false,
-                true,
-                EmptyFilterMode::AbandonedInSystem,
-            ) {
-                return Some(Err(e));
-            }
-            Some(
-                crate::sp6_lifecycle::handle_cmd_reconnect_to_drones(
-                    ctx,
-                    session,
-                    normalize_forwarded_drone_args(args),
-                    kwargs,
-                )
-                .await,
-            )
-        }
-
-        ("entity", "CmdSalvage") => {
-            let (char_id, ship_id, sys_id, sys_handle, _) = match resolve_uncloaked_drone_ship(
-                ctx,
-                session,
-                "command salvage drones",
-            )
-            .await
-            {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            sys_handle.ensure_active_drones_hydrated().await;
-            let has_salvage_drone = sys_handle.view().active_drones_in_space.values().any(|d| {
-                d.ball_id > 0
-                    && d.solar_system_id == sys_id
-                    && d.parent_ship_id == ship_id
-                    && !d.is_abandoned
-                    && (d.group_id == 1159 || d.type_id == 32787)
-            });
-            if !has_salvage_drone {
-                return Some(Err(BridgeRpcError { code: "NoActiveSalvageDrones".into(), message: "No active Salvage Drones in space".into(), client_error: None }));
-            }
-            let Some(wreck_id) = args.first().and_then(|a| a.as_i64()) else {
-                return Some(Err(BridgeRpcError { code: "TargetRequired".into(), message: "CmdSalvage requires a target wreckID".into(), client_error: None }));
-            };
-            Some(crate::combat::drones_salvage_tractor::execute_wreck_salvage_auto_repeat(ctx, sys_id, char_id, ship_id, wreck_id, None).await)
-        }
-
-        _ => None,
-    }
-    }).await
+    })
+    .await
 }
 
 #[cfg(test)]

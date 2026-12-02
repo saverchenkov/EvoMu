@@ -151,7 +151,7 @@ fn rust_and_python_ratchet_scanners_agree_on_live_repo() {
     )
     .expect("load arch_debt_ratchet.json");
     let rust_arch_report = arch_ratchet
-        .verify_dir(&repo_root.join("crates/eve-server/src"))
+        .verify_workspace(&repo_root)
         .expect("verify arch_debt on repo");
     let rust_arch: BTreeMap<String, BTreeMap<String, usize>> = rust_arch_report
         .patterns
@@ -178,11 +178,8 @@ fn rust_and_python_ratchet_scanners_agree_on_live_repo() {
         serde_json::from_value(py_compat["it_dispatch_rpc_files"].clone())
             .expect("parse py client_compat.it_dispatch_rpc_files");
 
-    let rust_compat = crate::client_compat_ratchet::scan_client_compat_in_dirs(
-        &repo_root.join("crates/eve-server"),
-        &repo_root.join("crates/eve-server/tests/it"),
-    )
-    .expect("scan client_compat in repo");
+    let rust_compat = crate::client_compat_ratchet::scan_client_compat_in_workspace(&repo_root)
+        .expect("scan client_compat in repo");
     assert_eq!(
         rust_compat.counters, py_compat_counters,
         "Rust vs Python client_compat per-file counters mismatch"
@@ -204,10 +201,8 @@ fn rust_and_python_ratchet_scanners_agree_on_live_repo() {
     let py_untyped: BTreeMap<String, usize> =
         serde_json::from_value(py["untyped_user_error"].clone())
             .expect("parse py untyped_user_error");
-    let rust_untyped = crate::client_contract::scan_untyped_user_error_per_file(
-        &repo_root.join("crates/eve-server/src"),
-    )
-    .expect("scan untyped_user_error in repo");
+    let rust_untyped = crate::client_contract::scan_untyped_user_error_in_workspace(&repo_root)
+        .expect("scan untyped_user_error in repo");
     assert_eq!(
         rust_untyped, py_untyped,
         "Rust vs Python untyped_user_error per-file counts mismatch"

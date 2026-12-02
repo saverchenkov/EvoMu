@@ -284,7 +284,10 @@ fn user_update_network_validation_errors_rollback_and_keyval_commands() {
             ("pinID", PyRep::Integer(2)),
             ("resourceTypeID", PyRep::Integer(2268)),
             ("cycleTimeSeconds", PyRep::Integer(300)),
-            ("headCount", PyRep::Integer(2)),
+            ("heads", PyRep::List(vec![
+                PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.15), PyRep::Real(0.15)]),
+                PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Real(0.16), PyRep::Real(0.16)]),
+            ])),
         ]),
     ]);
     let res = call_upd(&mut sess, planet_id, setup_cmds).unwrap();
@@ -441,7 +444,7 @@ fn unauth_network_args_and_remaining_command_error_branches() {
         PyRep::Tuple(vec![PyRep::Integer(4), PyRep::Integer(10), PyRep::Integer(20)]),
         PyRep::Tuple(vec![PyRep::Integer(5), PyRep::Integer(10), PyRep::Integer(20), PyRep::Integer(1)]),
         PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(1), PyRep::List(vec![PyRep::Integer(10), PyRep::Integer(20)]), PyRep::Integer(2268), PyRep::Integer(10)]),
-        PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(10), PyRep::Integer(2268), PyRep::Real(0.02), PyRep::Integer(1)]),
+        PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(10), PyRep::Integer(2268), PyRep::Real(0.02)]),
         PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(10), PyRep::Integer(1), PyRep::Real(0.0), PyRep::Real(0.0)]),
     ] {
         assert_eq!(run_upd(&mut sess, vec![cmd]).unwrap_err().code, "CannotManagePlanetWithoutCommandCenter");
@@ -507,30 +510,35 @@ fn unauth_network_args_and_remaining_command_error_branches() {
         (PyRep::Tuple(vec![PyRep::Integer(5), PyRep::Integer(20), PyRep::Integer(999), PyRep::Integer(3)]), "NotFound"),
         (PyRep::Tuple(vec![PyRep::Integer(5), PyRep::Integer(20), PyRep::Integer(30), PyRep::Integer(2)]), "InvalidArgument"),
         (PyRep::Tuple(vec![PyRep::Integer(5), PyRep::Integer(20), PyRep::Integer(30), PyRep::Integer(8)]), "CannotAddToColonyCPUUsageExceeded"),
-        (PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(999), PyRep::Integer(2268), PyRep::Real(0.02), PyRep::Integer(1)]), "PinDoesNotExist"),
-        (PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(20), PyRep::Integer(2268), PyRep::Real(0.02), PyRep::Integer(0)]), "InvalidArgument"),
-        (PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(20), PyRep::Integer(2268), PyRep::Integer(300), PyRep::Integer(1), PyRep::List(vec![PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.95), PyRep::Real(0.95)])])]), "CannotPlaceHeadTooFarAway"),
+        (PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(999), PyRep::Integer(2268), PyRep::Real(0.02)]), "PinDoesNotExist"),
+        (PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(20), PyRep::Integer(2268), PyRep::Real(0.0)]), "InvalidArgument"),
+        (PyRep::keyval([
+            ("commandID", PyRep::Integer(10)),
+            ("pinID", PyRep::Integer(20)),
+            ("resourceTypeID", PyRep::Integer(2268)),
+            ("cycleTimeSeconds", PyRep::Integer(300)),
+            ("heads", PyRep::List(vec![PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.95), PyRep::Real(0.95)])])),
+        ]), "CannotPlaceHeadTooFarAway"),
         (PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(999), PyRep::Integer(1), PyRep::Real(0.0), PyRep::Real(0.0)]), "PinDoesNotExist"),
     ] {
         assert_eq!(run_upd(&mut sess, vec![cmd]).unwrap_err().code, expected);
     }
 
-    // InstallProgram with both 3-tuple and 2-tuple head format + future expiry > now_unix (`L1051-1124`)
-    assert!(run_upd(&mut sess, vec![PyRep::Tuple(vec![
-        PyRep::Integer(10),
-        PyRep::Integer(20),
-        PyRep::Integer(2268),
-        PyRep::Integer(300),
-        PyRep::Integer(2),
-        PyRep::List(vec![
+    // InstallProgram via explicit KeyVal with strict 3-tuple heads + explicit expiryTime
+    assert!(run_upd(&mut sess, vec![PyRep::keyval([
+        ("commandID", PyRep::Integer(10)),
+        ("pinID", PyRep::Integer(20)),
+        ("resourceTypeID", PyRep::Integer(2268)),
+        ("cycleTimeSeconds", PyRep::Integer(300)),
+        ("heads", PyRep::List(vec![
             PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.01), PyRep::Real(0.01)]),
-            PyRep::Tuple(vec![PyRep::Real(0.02), PyRep::Real(0.02)]),
-        ]),
-        PyRep::Integer(1_775_403_600),
+            PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Real(0.02), PyRep::Real(0.02)]),
+        ])),
+        ("expiryTime", PyRep::Integer(1_775_403_600)),
     ])]).is_ok());
 
-    // MoveExtractorHead: move existing head 1 (`L1162-1164`), add up to 10, then 11th -> InvalidExtractorHeadCount (`L1166-1169`)
-    assert!(run_upd(&mut sess, vec![PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(20), PyRep::Integer(1), PyRep::Real(0.03), PyRep::Real(0.03)])]).is_ok());
+    // MoveExtractorHead (15) moves existing head 1, AddExtractorHead (14) adds up to 10, 11th -> CannotPlaceHeadLimitReached
+    assert!(run_upd(&mut sess, vec![PyRep::Tuple(vec![PyRep::Integer(15), PyRep::Integer(20), PyRep::Integer(1), PyRep::Real(0.03), PyRep::Real(0.03)])]).is_ok());
     let mut add_cmds = Vec::new();
     for hid in 20..28_i64 {
         add_cmds.push(PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(20), PyRep::Integer(hid), PyRep::Real(0.01), PyRep::Real(0.01)]));

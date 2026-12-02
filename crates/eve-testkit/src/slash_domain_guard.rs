@@ -22,6 +22,7 @@ use crate::client_harness::{is_ident_byte, strip_rust_comments_and_literals};
 use crate::notify_ratchet::{
     collect_rs_files_recursive, is_test_only_rel_path, strip_cfg_test_items,
 };
+use crate::workspace_layout::{default_workspace_root, server_source_roots, CrateSourceRoot};
 
 /// Relative workspace paths under `crates/eve-server/src` covered by slash-handler scans.
 pub const MONITORED_SLASH_FILES: &[&str] = &[
@@ -52,21 +53,31 @@ pub struct SlashDomainGuardReport {
 
 /// Default workspace path to `crates/eve-server/src`.
 pub fn default_server_src_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("eve-server")
-        .join("src")
+    crate::workspace_layout::default_server_src_dir().unwrap_or_else(|e| panic!("{e}"))
 }
 
-/// Scans the live workspace `crates/eve-server/src` directory and fails if any `#1193`
+/// Scans all server-family crates in the live workspace and fails if any `#1193`
 /// slash-domain closure invariant is violated.
 pub fn verify_default_slash_domain_closure() -> Result<SlashDomainGuardReport, String> {
-    verify_slash_domain_closure(&default_server_src_dir())
+    verify_workspace_slash_domain_closure(&default_workspace_root())
+}
+
+/// Scans all server-family crate `src/` trees under `workspace_root` and returns `Err` when
+/// any `#1193` closure invariant is violated.
+pub fn verify_workspace_slash_domain_closure(
+    workspace_root: &Path,
+) -> Result<SlashDomainGuardReport, String> {
+    let report = scan_workspace_slash_domain_closure(workspace_root)?;
+    assert_slash_domain_report(report)
 }
 
 /// Scans `server_src_dir` and returns `Err` when any `#1193` closure invariant is violated.
 pub fn verify_slash_domain_closure(server_src_dir: &Path) -> Result<SlashDomainGuardReport, String> {
     let report = scan_slash_domain_closure(server_src_dir)?;
+    assert_slash_domain_report(report)
+}
+
+fn assert_slash_domain_report(report: SlashDomainGuardReport) -> Result<SlashDomainGuardReport, String> {
     if !report.violations.is_empty() {
         let formatted: Vec<String> = report
             .violations
@@ -91,28 +102,65 @@ pub fn verify_slash_domain_closure(server_src_dir: &Path) -> Result<SlashDomainG
 
 /// Scans `server_src_dir` without failing early so callers and tests can inspect all violations.
 pub fn scan_slash_domain_closure(server_src_dir: &Path) -> Result<SlashDomainGuardReport, String> {
-    let mut rs_files: Vec<(String, PathBuf)> = Vec::new();
-    collect_rs_files_recursive(server_src_dir, server_src_dir, &mut rs_files)?;
-    rs_files.sort_by(|a, b| a.0.cmp(&b.0));
+    let single = CrateSourceRoot {
+        crate_name: crate::workspace_layout::PRIMARY_SERVER_CRATE.to_string(),
+        crate_dir: server_src_dir.parent().unwrap_or(server_src_dir).to_path_buf(),
+        src_dir: server_src_dir.to_path_buf(),
+    };
+    scan_slash_domain_closure_roots(&[single])
+}
 
-    let mut prod_sources: BTreeMap<String, (String, String)> = BTreeMap::new();
-    for (rel_unix, abs_path) in rs_files {
-        if is_test_only_rel_path(&rel_unix) {
-            continue;
+/// Scans all server-family crate `src/` directories under `workspace_root` without failing early.
+pub fn scan_workspace_slash_domain_closure(
+    workspace_root: &Path,
+) -> Result<SlashDomainGuardReport, String> {
+    let roots = server_source_roots(workspace_root)?;
+    scan_slash_domain_closure_roots(&roots)
+}
+
+fn scan_slash_domain_closure_roots(
+    roots: &[CrateSourceRoot],
+) -> Result<SlashDomainGuardReport, String> {
+    struct ProdSourceEntry {
+        crate_name: String,
+        rel_in_src: String,
+        raw: String,
+        code_only: String,
+    }
+
+    let mut prod_sources: BTreeMap<String, ProdSourceEntry> = BTreeMap::new();
+    for root in roots {
+        let mut rs_files: Vec<(String, PathBuf)> = Vec::new();
+        collect_rs_files_recursive(&root.src_dir, &root.src_dir, &mut rs_files)?;
+        rs_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (rel_in_src, abs_path) in rs_files {
+            if is_test_only_rel_path(&rel_in_src) {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&abs_path)
+                .map_err(|e| format!("failed to read {}: {e}", abs_path.display()))?;
+            let code_only = strip_cfg_test_items(&strip_rust_comments_and_literals(&raw));
+            let emit_key = root.ratchet_key_for_src_rel(&rel_in_src);
+            prod_sources.insert(
+                emit_key,
+                ProdSourceEntry {
+                    crate_name: root.crate_name.clone(),
+                    rel_in_src,
+                    raw,
+                    code_only,
+                },
+            );
         }
-        let raw = std::fs::read_to_string(&abs_path)
-            .map_err(|e| format!("failed to read {}: {e}", abs_path.display()))?;
-        let code_only = strip_cfg_test_items(&strip_rust_comments_and_literals(&raw));
-        prod_sources.insert(rel_unix, (raw, code_only));
     }
 
     let mut report = SlashDomainGuardReport::default();
 
     // 1. Check domain modules: no `domain/gm_*.rs` forks and every `domain/*.rs` has >= 1
     //    production non-GM gameplay caller (`#7091401173`).
-    let mut domain_modules: Vec<String> = Vec::new();
-    for rel_unix in prod_sources.keys() {
-        let Some(rest) = rel_unix.strip_prefix("domain/") else {
+    let mut domain_modules: Vec<(String, String)> = Vec::new();
+    for (emit_key, entry) in &prod_sources {
+        let Some(rest) = entry.rel_in_src.strip_prefix("domain/") else {
             continue;
         };
         if rest.contains('/') {
@@ -125,26 +173,26 @@ pub fn scan_slash_domain_closure(server_src_dir: &Path) -> Result<SlashDomainGua
         if stem.starts_with("gm_") {
             report.violations.push(SlashDomainViolation {
                 rule: "domain_gm_module_forbidden".to_string(),
-                file: rel_unix.clone(),
+                file: emit_key.clone(),
                 detail: format!("GM-only domain module `domain/{rest}` is prohibited"),
             });
             continue;
         }
-        domain_modules.push(stem.to_string());
+        domain_modules.push((stem.to_string(), emit_key.clone()));
     }
     report.scanned_domain_modules = domain_modules.len();
 
     let slash_file_set: BTreeSet<&str> = MONITORED_SLASH_FILES.iter().copied().collect();
-    for module_name in &domain_modules {
+    for (module_name, module_file) in &domain_modules {
         let mut caller_count = 0usize;
-        for (rel_unix, (_, code_only)) in &prod_sources {
-            if rel_unix.starts_with("domain/")
-                || slash_file_set.contains(rel_unix.as_str())
-                || rel_unix.contains("_gm_")
+        for entry in prod_sources.values() {
+            if entry.rel_in_src.starts_with("domain/")
+                || is_monitored_slash_entry(&entry.crate_name, &entry.rel_in_src, &slash_file_set)
+                || entry.rel_in_src.contains("_gm_")
             {
                 continue;
             }
-            if contains_domain_module_reference(code_only, module_name) {
+            if contains_domain_module_reference(&entry.code_only, module_name) {
                 caller_count += 1;
             }
         }
@@ -154,7 +202,7 @@ pub fn scan_slash_domain_closure(server_src_dir: &Path) -> Result<SlashDomainGua
         if caller_count == 0 {
             report.violations.push(SlashDomainViolation {
                 rule: "domain_missing_non_gm_caller".to_string(),
-                file: format!("domain/{module_name}.rs"),
+                file: module_file.clone(),
                 detail: format!(
                     "domain::{module_name} has 0 non-GM gameplay callers outside slash/GM modules"
                 ),
@@ -163,15 +211,17 @@ pub fn scan_slash_domain_closure(server_src_dir: &Path) -> Result<SlashDomainGua
     }
 
     // 2. Ban slash-command prefix parsing outside `router/slash_registry.rs` (and HTTP routes).
-    for (rel_unix, (raw, code_only)) in &prod_sources {
-        if rel_unix == "router/slash_registry.rs" || is_http_route_module(rel_unix) {
+    for (emit_key, entry) in &prod_sources {
+        if is_slash_registry_module(&entry.crate_name, &entry.rel_in_src)
+            || is_http_route_module(&entry.crate_name, &entry.rel_in_src)
+        {
             continue;
         }
         for method in [".strip_prefix", ".starts_with"] {
-            if has_slash_literal_string_call(raw, code_only, method) {
+            if has_slash_literal_string_call(&entry.raw, &entry.code_only, method) {
                 report.violations.push(SlashDomainViolation {
                     rule: "slash_parsing_outside_registry".to_string(),
-                    file: rel_unix.clone(),
+                    file: emit_key.clone(),
                     detail: format!(
                         "Found `{method}(\"/...` outside `router/slash_registry.rs`"
                     ),
@@ -180,24 +230,57 @@ pub fn scan_slash_domain_closure(server_src_dir: &Path) -> Result<SlashDomainGua
         }
     }
 
-    // 3. Enforce domain boundary inside slash handlers across the 6 monitored modules.
-    for &rel_unix in MONITORED_SLASH_FILES {
-        let Some((_, code_only)) = prod_sources.get(rel_unix) else {
+    // 3. Enforce domain boundary inside slash handlers across the 6 monitored modules
+    //    (including split-crate `slash_registry.rs` under designated router/runtime crates).
+    for (emit_key, entry) in &prod_sources {
+        if !is_monitored_slash_entry(&entry.crate_name, &entry.rel_in_src, &slash_file_set) {
             continue;
-        };
+        }
         report.scanned_slash_files += 1;
-        let slices = collect_slash_handler_code_slices(rel_unix, code_only);
+        let slices = collect_slash_handler_code_slices(
+            is_slash_registry_module(&entry.crate_name, &entry.rel_in_src),
+            &entry.rel_in_src,
+            &entry.code_only,
+        );
         for slice in slices {
             let normalized = normalize_code_for_pattern_scan(&slice);
-            check_slash_code_patterns(rel_unix, &normalized, &mut report.violations);
+            check_slash_code_patterns(emit_key, &normalized, &mut report.violations);
         }
     }
 
     Ok(report)
 }
 
-fn is_http_route_module(rel_unix: &str) -> bool {
-    rel_unix == "sso.rs" || rel_unix == "bug_reporting.rs" || rel_unix.starts_with("esi/")
+fn is_monitored_slash_entry(
+    crate_name: &str,
+    rel_unix: &str,
+    slash_file_set: &BTreeSet<&str>,
+) -> bool {
+    slash_file_set.contains(rel_unix) || is_slash_registry_module(crate_name, rel_unix)
+}
+
+fn is_slash_registry_module(crate_name: &str, rel_unix: &str) -> bool {
+    (crate_name == crate::workspace_layout::PRIMARY_SERVER_CRATE
+        && rel_unix == "router/slash_registry.rs")
+        || (crate::workspace_layout::is_router_runtime_crate(crate_name)
+            && (rel_unix == "slash_registry.rs" || rel_unix == "router/slash_registry.rs"))
+}
+
+fn is_http_route_module(crate_name: &str, rel_unix: &str) -> bool {
+    matches!(
+        crate_name,
+        "eve-esi"
+            | "eve-server-esi"
+            | "eve-sso"
+            | "eve-server-sso"
+            | "eve-bug-reporting"
+            | "eve-server-bug-reporting"
+    ) || (crate_name == crate::workspace_layout::PRIMARY_SERVER_CRATE
+        && (rel_unix == "sso.rs"
+            || rel_unix == "bug_reporting.rs"
+            || rel_unix.starts_with("esi/")))
+        || (crate::workspace_layout::is_router_runtime_crate(crate_name)
+            && matches!(rel_unix, "sso.rs" | "bug_reporting.rs"))
 }
 
 fn contains_domain_module_reference(code_only: &str, module_name: &str) -> bool {
@@ -296,7 +379,14 @@ fn is_monitored_slash_fn(rel_unix: &str, fn_name: &str) -> bool {
     }
 }
 
-fn collect_slash_handler_code_slices(rel_unix: &str, code_only: &str) -> Vec<String> {
+fn collect_slash_handler_code_slices(
+    is_slash_registry: bool,
+    rel_unix: &str,
+    code_only: &str,
+) -> Vec<String> {
+    if is_slash_registry {
+        return vec![code_only.to_string()];
+    }
     match rel_unix {
         "router/slash_registry.rs"
         | "services/character_gm_helpers.rs"

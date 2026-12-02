@@ -16,6 +16,7 @@ enum DroneReturnErrorCode {
     NoActiveShip,
     NoSolarSystem,
     SentryDroneOutOfScoopRange,
+    DestinyCommandFailed,
 }
 
 impl DroneReturnErrorCode {
@@ -24,6 +25,7 @@ impl DroneReturnErrorCode {
             Self::NoActiveShip => "NoActiveShip",
             Self::NoSolarSystem => "NoSolarSystem",
             Self::SentryDroneOutOfScoopRange => "SentryDroneOutOfScoopRange",
+            Self::DestinyCommandFailed => "DestinyCommandFailed",
         }
     }
 }
@@ -101,7 +103,8 @@ pub async fn handle_cmd_return_bay(
         .filter(|d| {
             d.ball_id > 0
                 && d.solar_system_id == sys_id
-                && (d.parent_ship_id == ship_id || (d.owner_char_id == char_id && d.parent_ship_id == 0))
+                && d.owner_char_id == char_id
+                && (d.parent_ship_id == ship_id || d.parent_ship_id == 0)
                 && !d.is_abandoned
                 && filter_drone_ids.as_ref().map(|f| f.contains(&d.ball_id) || f.contains(&d.drone_item_id)).unwrap_or(true)
         })
@@ -140,8 +143,8 @@ pub async fn handle_cmd_return_bay(
                     if let Some(st) = drones.get_mut(&target_bid) {
                         if !st.is_abandoned
                             && st.solar_system_id == sys_id
-                            && (st.parent_ship_id == ship_id
-                                || (st.owner_char_id == char_id && st.parent_ship_id == 0))
+                            && st.owner_char_id == char_id
+                            && (st.parent_ship_id == ship_id || st.parent_ship_id == 0)
                         {
                             st.parent_ship_id = ship_id;
                             st.target_id = Some(ship_id);
@@ -197,8 +200,8 @@ pub async fn handle_cmd_return_bay(
             let still_controlled = sys_handle.active_drone(d.ball_id).is_some_and(|st| {
                 !st.is_abandoned
                     && st.solar_system_id == sys_id
-                    && (st.parent_ship_id == ship_id
-                        || (st.owner_char_id == char_id && st.parent_ship_id == 0))
+                    && st.owner_char_id == char_id
+                    && (st.parent_ship_id == ship_id || st.parent_ship_id == 0)
             });
             if still_controlled {
                 let _ = sys_handle.remove_module_cycle(d.ball_id, -d.ball_id).await;
@@ -577,6 +580,11 @@ async fn try_atomic_scoop_drone(
         return false;
     };
     let mut scoop_guard = crate::system_actor::ScoopClaimGuard::new(sys_handle, existing.ball_id);
+    // Resolve fitted drone-bay capacity outside `with_mut_snapshot` to preserve lock ordering
+    // (Systems -> DB Snapshot). Falls back to dynamic attributes / SDE defaults inside the tx.
+    let ship_fit_opt = (existing.owner_char_id > 0)
+        .then(|| ctx.get_or_rebuild_ship_fitting(existing.owner_char_id, target_ship_id).ok())
+        .flatten();
 
     enum ScoopOutcome {
         Moved(Box<DroneSpaceState>),
@@ -633,36 +641,44 @@ async fn try_atomic_scoop_drone(
         let Some(sh) = snap.items.get(&target_ship_id) else {
             return ScoopOutcome::ShipUnavailable;
         };
-        if !snap.items.contains_key(&existing.drone_item_id) {
+        let Some(drone_item) = snap.items.get(&existing.drone_item_id) else {
             return ScoopOutcome::ItemMissing;
-        }
-        let drone_vol = ctx
-            .sde
-            .types
-            .get(&existing.type_id)
-            .map(|t| t.volume)
-            .unwrap_or(0.0);
-        let ship_cap = ctx
-            .sde
-            .types
-            .get(&sh.type_id)
-            .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::DRONE_CAPACITY))
+        };
+        let drone_vol =
+            crate::services::fitting_containers_ships::effective_item_unit_volume(&ctx.sde, drone_item);
+        let ship_cap = sh
+            .dynamic_attributes
+            .get(&eve_sde::attr_ids::DRONE_CAPACITY)
             .copied()
+            .filter(|v| v.is_finite())
+            .or_else(|| {
+                ship_fit_opt
+                    .as_ref()
+                    .filter(|fit| fit.ship.type_id == sh.type_id)
+                    .map(|fit| fit.ship.get_attribute(eve_sde::attr_ids::DRONE_CAPACITY, &ctx.sde))
+                    .filter(|v| v.is_finite())
+            })
+            .or_else(|| {
+                ctx.sde
+                    .types
+                    .get(&sh.type_id)
+                    .and_then(|t| t.default_attributes.get(&eve_sde::attr_ids::DRONE_CAPACITY))
+                    .copied()
+                    .filter(|v| v.is_finite())
+            })
             .unwrap_or(0.0);
         let used_vol: f64 = snap
             .items
-            .values()
-            .filter(|it| {
-                it.item_id != existing.drone_item_id
-                    && it.location_id == target_ship_id
-                    && it.flag == eve_db::InventoryFlag::DroneBay
-            })
+            .items_in_location_with_flag(target_ship_id, eve_db::InventoryFlag::DroneBay)
+            .filter(|it| it.item_id != existing.drone_item_id)
             .map(|it| {
-                ctx.sde.types.get(&it.type_id).map(|t| t.volume).unwrap_or(0.0)
-                    * (it.quantity as f64)
+                crate::services::fitting_containers_ships::effective_item_unit_volume(&ctx.sde, it)
+                    * (it.quantity.max(0) as f64)
             })
             .sum();
-        if ship_cap > 0.0 && used_vol + drone_vol > ship_cap + 1e-4 {
+        // Hulls without a drone bay (DRONE_CAPACITY <= 0.0, e.g. pods/shuttles/Rifters) must never
+        // accept returning drones into InventoryFlag::DroneBay (`CMB-110`).
+        if ship_cap <= 0.0 || !drone_vol.is_finite() || used_vol + drone_vol > ship_cap + 1e-4 {
             return ScoopOutcome::BayFull;
         }
         if !crate::services::combat_crimewatch::combat_npcs_drones::move_drone_item_to_bay_in_snap(
@@ -1003,9 +1019,26 @@ fn abandon_drones_on_warp_with_handle(
         Vec::new()
     };
     if !abandoned_drones.is_empty() {
+        let mut pos_updates: Vec<(i64, i64, [f64; 3])> = Vec::with_capacity(abandoned_drones.len());
         if let Some(sys_handle) = sys_handle_opt {
+            for &(bid, did, _, _) in &abandoned_drones {
+                if let Some(pos) = sys_handle.get_ball_position_sync(bid) {
+                    pos_updates.push((did, bid, [pos.x, pos.y, pos.z]));
+                }
+            }
             let abandoned_bids: Vec<i64> = abandoned_drones.iter().map(|&(bid, _, _, _)| bid).collect();
             let _ = sys_handle.clear_drone_runtime_batch_sync(abandoned_bids);
+        }
+        if !pos_updates.is_empty() {
+            // Persist live drone ball positions alongside abandonment so server restart hydration
+            // preserves where drones were left (`CMB-112`).
+            let _ = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), String> {
+                for (did, bid, pos_arr) in pos_updates {
+                    snap.item_positions.insert(did, pos_arr);
+                    snap.item_positions.insert(bid, pos_arr);
+                }
+                Ok(())
+            });
         }
         for &(bid, did, tid, notify_char_id) in &abandoned_drones {
             if let Some(sys_handle) = sys_handle_opt {
@@ -1128,6 +1161,7 @@ fn abandon_drones_and_fighters_with_handle(
         ctx.systems.flush_system_fighter_checkpoint_sync(sys_id);
     }
     if !abandoned_fighters.is_empty() {
+        let abandoned_for_ewar: Vec<(i64, i64, usize)> = abandoned_fighters.clone();
         let _ = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), String> {
             for &(iid, bid, _) in &abandoned_fighters {
                 if let Some(it) = snap.items.get_mut(&iid) {
@@ -1143,6 +1177,13 @@ fn abandon_drones_and_fighters_with_handle(
             }
             Ok(())
         });
+        // Clear any active projected EWAR cycles from abandoned fighter squadrons so targets do
+        // not retain phantom fighter web/scram/neut/TD debuffs after carrier departure (`CMB-112`).
+        for &(_, bid, _) in &abandoned_for_ewar {
+            for slot in 0usize..8 {
+                let _ = ctx.remove_projected_ewar_by_module(ship_id, -(bid * 10 + slot as i64));
+            }
+        }
     }
 }
 
@@ -1462,6 +1503,33 @@ pub async fn handle_cmd_reconnect_to_drones(
             "Session has no active solar system",
         ));
     };
+    if session.station_id.is_some() || session.structure_id.is_some() {
+        return Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(sys_id),
+            "CmdReconnectToDrones",
+            "Cannot reconnect to drones while docked in station or structure",
+        ));
+    }
+    let db_undocked_ok = ctx.db.with_snapshot(|snap| match snap.characters.get(&char_id) {
+        Some(ch) => {
+            ch.station_id.is_none()
+                && ch.structure_id.is_none()
+                && ch.solar_system_id == sys_id
+                && ch.active_ship_id == ship_id
+        }
+        None => true,
+    });
+    if !db_undocked_ok {
+        return Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(sys_id),
+            "CmdReconnectToDrones",
+            format!("Active ship {ship_id} is docked or does not match character location"),
+        ));
+    }
     if let Err(e) = crate::services::tourney_service::check_tourney_drone_restricted(ctx, sys_id, char_id) {
         return Err(e);
     }
@@ -1476,26 +1544,107 @@ pub async fn handle_cmd_reconnect_to_drones(
     }
     let (max_drones_allowed, ship_bw, _) = crate::services::combat_crimewatch::combat_npcs_drones::pilot_drone_capacity(ctx, char_id, ship_id, ship_fit_opt.as_ref());
     let outcome = if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
-        let outcome = sys_handle
-            .reconnect_drones(crate::system_actor::ReconnectDronesReq {
-                char_id,
+        // Require a live ship ball and reject cloaked reconnects fail-closed (`CMB-111`).
+        if sys_handle.get_ball_snapshot(ship_id).await.ok().flatten().is_none() {
+            return Err(BridgeRpcError::ship_not_in_space(
                 ship_id,
-                max_drones_allowed,
-                max_bandwidth: ship_bw,
-                target_ids,
-            })
-            .await
-            .unwrap_or_default();
-
-        super::drone_reconnect_finish::finish_reconnect_drones(
+                Some(char_id),
+                Some(sys_id),
+                "CmdReconnectToDrones",
+                format!("Active ship {ship_id} is not in space"),
+            ));
+        }
+        match crate::services::combat_crimewatch::combat_npcs_drones::is_ship_cloaked_fail_closed(
             ctx,
             &sys_handle,
             char_id,
+            sys_id,
             ship_id,
-            &outcome.reconnected,
         )
-        .await;
-        outcome
+        .await
+        {
+            Ok(true) => {
+                return Err(BridgeRpcError::from_user_key(
+                    eve_proto::UserErrorKey::ShipCloaked,
+                ));
+            }
+            Ok(false) => {}
+            Err(err) => {
+                return Err(drone_return_rpc_error(
+                    DroneReturnErrorCode::DestinyCommandFailed,
+                    err,
+                ));
+            }
+        }
+
+        // Pre-verify candidate abandoned drones exist both as persisted in-space DB items in
+        // `sys_id` and as live drone balls in `sys_handle` so ghost entries cannot reconnect (`CMB-111`).
+        sys_handle.ensure_active_drones_hydrated().await;
+        let requested_filter: Option<std::collections::HashSet<i64>> = if target_ids.is_empty() {
+            None
+        } else {
+            Some(target_ids.iter().copied().collect())
+        };
+        let raw_candidates: Vec<(i64, i64)> = sys_handle
+            .view()
+            .active_drones_in_space
+            .values()
+            .filter(|d| {
+                d.ball_id > 0
+                    && d.solar_system_id == sys_id
+                    && ((d.is_abandoned
+                        && (d.original_owner_char_id == 0 || d.original_owner_char_id == char_id))
+                        || (!d.is_abandoned && d.owner_char_id == char_id && d.parent_ship_id == 0))
+                    && requested_filter
+                        .as_ref()
+                        .is_none_or(|f| f.contains(&d.ball_id) || f.contains(&d.drone_item_id))
+            })
+            .map(|d| (d.ball_id, d.drone_item_id))
+            .collect();
+        let db_verified: Vec<(i64, i64)> = ctx.db.with_snapshot(|snap| {
+            raw_candidates
+                .into_iter()
+                .filter(|&(_, did)| {
+                    snap.items.get(&did).is_some_and(|it| {
+                        it.location_id == sys_id as i64 && it.flag == eve_db::InventoryFlag::None
+                    })
+                })
+                .collect()
+        });
+        let mut verified_target_ids = Vec::with_capacity(db_verified.len());
+        for (bid, did) in db_verified {
+            if sys_handle.get_ball_snapshot(bid).await.ok().flatten().is_some() {
+                verified_target_ids.push(bid);
+                if did != bid {
+                    verified_target_ids.push(did);
+                }
+            }
+        }
+        if verified_target_ids.is_empty() {
+            Default::default()
+        } else {
+            let outcome = sys_handle
+                .reconnect_drones(crate::system_actor::ReconnectDronesReq {
+                    char_id,
+                    ship_id,
+                    max_drones_allowed,
+                    max_bandwidth: ship_bw,
+                    target_ids: verified_target_ids,
+                })
+                .await
+                .unwrap_or_default();
+
+            super::drone_reconnect_finish::finish_reconnect_drones(
+                ctx,
+                &sys_handle,
+                char_id,
+                ship_id,
+                sys_id,
+                &outcome.reconnected,
+            )
+            .await;
+            outcome
+        }
     } else {
         Default::default()
     };

@@ -6,7 +6,7 @@ use crate::router::ServerContext;
 use crate::services::industry_pi::list_sde_planet_p0_resources;
 use crate::services::industry_pi::pi_helpers::{PiColonyNetworkState, PiPinState};
 use eve_db::{OwnerNoteRecord, WorldStateSnapshot};
-use eve_proto::PyRep;
+use eve_proto::{InternalFaultKind, PyRep, RpcFault};
 use eve_sde::{SdeRegistry, TypeId};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -24,7 +24,79 @@ pub const PLANET_RESOURCE_PROXIMITY_LIMITS: [(usize, usize); 5] =
     [(2, 6), (4, 10), (6, 15), (10, 20), (15, 30)];
 
 /// Exponential recovery half-life (`12h`) for planetary resource depletion once extraction stops.
+/// DERIVED: EVE keeps depletion state server-side; half-life is modeled at 12 hours (`43_200` s).
 pub const PI_DEPLETION_RECOVERY_HALF_LIFE_SECS: f64 = 43_200.0;
+
+/// DERIVED: Divisor converting normalized colony extraction pressure into fractional global depletion.
+pub const PI_COLONY_PRESSURE_SCALE: f64 = 100_000.0;
+
+/// DERIVED: Maximum colony-pressure contribution to global planetary depletion (`0.40`).
+pub const PI_COLONY_PRESSURE_MAX_DEPLETION: f64 = 0.40;
+
+/// DERIVED: Cap on total combined planetary depletion (`colony + gm + local`) before nugget boosts.
+pub const PI_TOTAL_DEPLETION_CAP: f64 = 0.85;
+
+/// DERIVED: Floor on normalized global resource yield multiplier (`1.0 - PI_TOTAL_DEPLETION_CAP`).
+pub const PI_GLOBAL_YIELD_MIN_SCALE: f64 = 0.15;
+
+/// DERIVED: Minimum normalized `l=0` SH monopole and local richness floor (`0.02`) so depleted zones remain non-zero.
+pub const PI_MIN_RESOURCE_FLOOR: f64 = 0.02;
+
+/// DERIVED: Maximum normalized `l=0` SH monopole reported by [`compute_planet_resource_quality_with_base`].
+pub const PI_MAX_DISPLAY_MONOPOLE: f64 = 0.98;
+
+/// DERIVED: Deterministic splitmix64 SH expansion base richness offset & span (`0.56 + 0.30 * u`).
+pub const PI_SH_RICHNESS_BASE_OFFSET: f64 = 0.56;
+pub const PI_SH_RICHNESS_BASE_SPAN: f64 = 0.30;
+
+/// DERIVED: Clamp bounds `[0.18, 0.88]` on the generated `l=0` monopole before depletion.
+pub const PI_SH_MONOPOLE_CLAMP: (f64, f64) = (0.18, 0.88);
+
+/// DERIVED: Amplitude scale (`0.28`) and band falloff exponent (`1.35`) for synthetic `l >= 1` SH harmonics.
+pub const PI_SH_BAND_AMP_SCALE: f64 = 0.28;
+pub const PI_SH_BAND_FALLOFF_EXPONENT: f64 = 1.35;
+
+/// DERIVED: Floor magnitude (`0.22`) for low-order (`l <= 2`) SH harmonics to prevent flat maps.
+pub const PI_SH_LOW_ORDER_MIN_ABS: f64 = 0.22;
+
+/// DERIVED: Prime stride (`104_729`, the 10,000th prime) for per-harmonic seed hashing.
+pub const PI_SH_HASH_STRIDE_PRIME: u64 = 104_729;
+
+/// DERIVED: Attenuation (`0.45`) on higher-order SH terms when evaluating local spot richness.
+pub const PI_SH_HIGHER_HARMONIC_WEIGHT: f64 = 0.45;
+
+/// DERIVED: Clamp bounds `[0.15, 0.90]` on undepleted local base richness.
+pub const PI_SH_BASE_RICHNESS_CLAMP: (f64, f64) = (0.15, 0.90);
+
+/// DERIVED: Cap on local extractor-head spot depletion (`0.50`) and GM nugget boost (`0.80`).
+pub const PI_LOCAL_DEPLETION_CAP: f64 = 0.50;
+pub const PI_NUGGET_BOOST_CAP: f64 = 0.80;
+
+/// DERIVED: Per-cycle spot depletion accrual (`0.01 * cycles`) capped at `0.25` when resetting ECU programs.
+pub const PI_SPOT_DEPLETION_PER_CYCLE: f64 = 0.01;
+pub const PI_SPOT_DEPLETION_CAP: f64 = 0.25;
+
+/// DERIVED: Fallback exponential decay per cycle (`0.015`) when colony depletion state is absent.
+pub const PI_FALLBACK_CYCLE_DECAY_PER_CYCLE: f64 = 0.015;
+
+/// DERIVED: GM depletion simulation parameters (per-head rate, curve time scale, resource cap, spot amount).
+pub const PI_GM_SIM_HEAD_DEPLETION_RATE: f64 = 0.015;
+pub const PI_GM_SIM_CURVE_TIME_SCALE: f64 = 0.1;
+pub const PI_GM_SIM_DEPLETION_STEP_WEIGHT: f64 = 0.5;
+pub const PI_GM_SIM_RESOURCE_DEPLETION_CAP: f64 = 0.90;
+pub const PI_GM_SIM_SPOT_AMOUNT: f64 = 0.05;
+pub const PI_GM_SIM_MIN_HEAD_RADIUS: f64 = 0.02;
+
+/// Computes the great-circle central angle (radians) between two surface coordinates `(lat, lon)`
+/// on the unit sphere, avoiding flat-projection distortion near poles and across the `±pi` wrap.
+pub fn spherical_central_angle_rad(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let dlat = lat2 - lat1;
+    let dlon = lon2 - lon1;
+    let a = (dlat * 0.5).sin().powi(2)
+        + lat1.cos() * lat2.cos() * (dlon * 0.5).sin().powi(2);
+    // Clamp before sqrt so floating-point cancellation at antipodal points never feeds -eps into sqrt().
+    2.0 * a.clamp(0.0, 1.0).sqrt().asin()
+}
 
 /// Persistent planet resource depletion state record stored in `WorldStateSnapshot.owner_notes`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
@@ -158,7 +230,45 @@ fn hash_unit(seed: u64) -> f64 {
 }
 
 const GLOBALTYPES_RES_PATH: &str = "res:/staticdata/globaltypes.fsdbinary";
-const DEFAULT_PLANET_RESOURCE_DISTRIBUTION_WEIGHT: f64 = 0.75;
+
+/// Errors raised when resolving SDE/CFSD resource layer metadata for a planet or P0 resource.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanetResourceWeightError {
+    /// Target `planet_id` does not resolve to an SDE planet celestial (`group_id == 7`).
+    UnknownPlanet(i64),
+    /// Target `resource_tid` is unknown in `SdeRegistry.types` or absent from planet `globaltypes` weights.
+    UnknownResource { planet_id: i64, resource_tid: TypeId },
+    /// `res:/staticdata/globaltypes.fsdbinary` is absent or failed to parse on the given `SdeRegistry`.
+    MissingGlobaltypes,
+}
+
+impl std::fmt::Display for PlanetResourceWeightError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownPlanet(pid) => write!(f, "unknown planet celestial {pid}"),
+            Self::UnknownResource { planet_id, resource_tid } => {
+                write!(f, "unknown or unsupported resource type {resource_tid} for planet {planet_id}")
+            }
+            Self::MissingGlobaltypes => {
+                write!(f, "planet resource distributions require res:/staticdata/globaltypes.fsdbinary")
+            }
+        }
+    }
+}
+
+impl From<PlanetResourceWeightError> for RpcFault {
+    fn from(err: PlanetResourceWeightError) -> Self {
+        match err {
+            PlanetResourceWeightError::UnknownPlanet(_)
+            | PlanetResourceWeightError::UnknownResource { .. } => {
+                RpcFault::internal(InternalFaultKind::InvalidArgument, err.to_string())
+            }
+            PlanetResourceWeightError::MissingGlobaltypes => {
+                RpcFault::internal(InternalFaultKind::NotFound, err.to_string())
+            }
+        }
+    }
+}
 
 /// Parses V24 `globaltypes.fsdbinary` entries into per-planet-type `resourceDistribution` weight maps.
 pub(crate) fn parse_globaltypes_resource_distributions(
@@ -215,28 +325,34 @@ pub fn load_globaltypes_resource_distributions(
 }
 
 fn resolve_planet_restriction_type_id(sde: &SdeRegistry, planet_id: i64) -> Option<TypeId> {
-    let planet_cel = sde
-        .celestials_by_system
-        .values()
-        .flatten()
-        .find(|c| c.celestial_id == planet_id && c.group_id == 7)?;
+    let planet_cel = crate::services::industry_pi::resolve_planet_celestial(sde, planet_id)?;
     let pt = sde.types.get(&planet_cel.type_id)?;
     Some(pt.variation_parent_type_id.unwrap_or(pt.type_id))
 }
 
 /// Resolves the normalized planet-type distribution weight `(0.0..=1.0]` for `(planet_id, resource_tid)`
-/// from V24 `globaltypes.fsdbinary`, defaulting to a neutral uniform weight if CFSD data is unavailable.
+/// from V24 `globaltypes.fsdbinary`, returning an error when the planet, resource, or CFSD data is unknown.
 pub fn resolve_planet_resource_distribution_weight(
     sde: &SdeRegistry,
     planet_id: i64,
     resource_tid: TypeId,
-) -> f64 {
-    let Some(restriction_tid) = resolve_planet_restriction_type_id(sde, planet_id) else {
-        return 0.78;
-    };
-    load_globaltypes_resource_distributions(sde)
-        .and_then(|map| lookup_planet_resource_distribution_weight(&map, restriction_tid, resource_tid))
-        .unwrap_or(DEFAULT_PLANET_RESOURCE_DISTRIBUTION_WEIGHT)
+) -> Result<f64, PlanetResourceWeightError> {
+    let restriction_tid = resolve_planet_restriction_type_id(sde, planet_id)
+        .ok_or(PlanetResourceWeightError::UnknownPlanet(planet_id))?;
+    if !sde.types.contains_key(&resource_tid) {
+        return Err(PlanetResourceWeightError::UnknownResource {
+            planet_id,
+            resource_tid,
+        });
+    }
+    let map = load_globaltypes_resource_distributions(sde)
+        .ok_or(PlanetResourceWeightError::MissingGlobaltypes)?;
+    lookup_planet_resource_distribution_weight(&map, restriction_tid, resource_tid).ok_or(
+        PlanetResourceWeightError::UnknownResource {
+            planet_id,
+            resource_tid,
+        },
+    )
 }
 
 pub fn depletion_recovery_factor(last_unix: u64, now_unix: u64) -> f64 {
@@ -450,7 +566,8 @@ fn colony_and_gm_depletion_from_state(
         .get(&resource_tid)
         .copied()
         .unwrap_or(0.0);
-    let colony_depletion = (colony_extracted_effective / 100_000.0).min(0.40);
+    let colony_depletion =
+        (colony_extracted_effective / PI_COLONY_PRESSURE_SCALE).min(PI_COLONY_PRESSURE_MAX_DEPLETION);
     let gm_depl = depl_state
         .resource_depletion
         .get(&resource_tid)
@@ -477,18 +594,18 @@ fn global_colony_and_gm_depletion_at(
     (colony_depletion, gm_depl, depl_state)
 }
 
-/// Computes the unified planetary resource yield multiplier `[0.15, 1.0]` directly
+/// Computes the unified planetary resource yield multiplier `[PI_GLOBAL_YIELD_MIN_SCALE, 1.0]` directly
 /// from an already-regenerated `PlanetResourceDepletionState`.
 pub(crate) fn planet_resource_yield_scale_from_state(
     depl_state: &PlanetResourceDepletionState,
     resource_tid: TypeId,
 ) -> f64 {
     let (colony_depl, gm_depl) = colony_and_gm_depletion_from_state(depl_state, resource_tid);
-    let global_depletion = (colony_depl + gm_depl).clamp(0.0, 0.85);
-    (1.0 - global_depletion).clamp(0.15, 1.0)
+    let global_depletion = (colony_depl + gm_depl).clamp(0.0, PI_TOTAL_DEPLETION_CAP);
+    (1.0 - global_depletion).clamp(PI_GLOBAL_YIELD_MIN_SCALE, 1.0)
 }
 
-/// Computes the unified planetary resource yield multiplier `[0.15, 1.0]` from
+/// Computes the unified planetary resource yield multiplier `[PI_GLOBAL_YIELD_MIN_SCALE, 1.0]` from
 /// `colony_extraction_pressure` and GM depletion at `now_unix`, respecting active planet windows.
 pub fn planet_resource_yield_scale(
     sde: &SdeRegistry,
@@ -502,63 +619,76 @@ pub fn planet_resource_yield_scale(
     planet_resource_yield_scale_from_state(&depl_state, resource_tid)
 }
 
-// DERIVED: `evomu_sde.sqlite` ships base resource distribution weights in `res:/staticdata/globaltypes.fsdbinary`
-// rather than per-planet spherical-harmonic band maps (`planet_id` maps via deterministic splitmix64 SH expansion).
-fn compute_planet_sh_bands_base(
+/// Computes the pure SDE/CFSD base spherical-harmonic band coefficients without touching
+/// `WorldStateSnapshot` so callers can load globaltypes & resolve celestials outside DB locks.
+pub fn prepare_planet_sh_bands_base(
     sde: &SdeRegistry,
     planet_id: i64,
     resource_tid: TypeId,
     num_bands: usize,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, PlanetResourceWeightError> {
+    // DERIVED: `evomu_sde.sqlite` ships base resource distribution weights in `res:/staticdata/globaltypes.fsdbinary`
+    // rather than per-planet spherical-harmonic band maps (`planet_id` maps via deterministic splitmix64 SH expansion).
     let bands = num_bands.max(1);
     let total_coeffs = bands * bands;
-    let dist_weight = resolve_planet_resource_distribution_weight(sde, planet_id, resource_tid);
+    let dist_weight = resolve_planet_resource_distribution_weight(sde, planet_id, resource_tid)?;
     let base_seed = (planet_id as u64)
         .wrapping_mul(0x517C_C1B7_2722_0A95)
         ^ (resource_tid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let richness_roll = 0.56 + 0.30 * hash_unit(base_seed);
-    let base_monopole = (dist_weight * richness_roll).clamp(0.18, 0.88);
+    let richness_roll =
+        PI_SH_RICHNESS_BASE_OFFSET + PI_SH_RICHNESS_BASE_SPAN * hash_unit(base_seed);
+    let base_monopole =
+        (dist_weight * richness_roll).clamp(PI_SH_MONOPOLE_CLAMP.0, PI_SH_MONOPOLE_CLAMP.1);
 
     let mut coeffs = vec![0.0_f64; total_coeffs];
     coeffs[0] = base_monopole;
     for l in 1..bands {
         let band_start = l * l;
         let band_len = 2 * l + 1;
-        let band_amp = base_monopole * (0.28 / (l as f64).powf(1.35));
+        let band_amp =
+            base_monopole * (PI_SH_BAND_AMP_SCALE / (l as f64).powf(PI_SH_BAND_FALLOFF_EXPONENT));
         for m_off in 0..band_len {
             let coeff_idx = band_start + m_off;
-            let signed = hash_unit(base_seed.wrapping_add((coeff_idx as u64) * 1_047_29)) * 2.0 - 1.0;
+            let signed = hash_unit(
+                base_seed.wrapping_add((coeff_idx as u64) * PI_SH_HASH_STRIDE_PRIME),
+            ) * 2.0
+                - 1.0;
             // Ensure low-order harmonics never collapse to exact zero across any planet/resource seed.
-            let shaped = if l <= 2 && signed.abs() < 0.22 {
-                if signed >= 0.0 { 0.22 } else { -0.22 }
+            let shaped = if l <= 2 && signed.abs() < PI_SH_LOW_ORDER_MIN_ABS {
+                if signed >= 0.0 {
+                    PI_SH_LOW_ORDER_MIN_ABS
+                } else {
+                    -PI_SH_LOW_ORDER_MIN_ABS
+                }
             } else {
                 signed
             };
             coeffs[coeff_idx] = shaped * band_amp;
         }
     }
-    coeffs
+    Ok(coeffs)
 }
 
-/// Computes `num_bands * num_bands` real spherical harmonic coefficients (`f32` order `(l, m)`)
-/// from V24 `globaltypes.fsdbinary` resource distribution weights, deterministic planet/resource
-/// seeding, live colony extraction + GM depletion, and active nugget layers.
-pub fn compute_planet_resource_sh_coefficients(
-    ctx: &ServerContext,
+/// Applies live snapshot depletion and nugget layers to precomputed SDE spherical-harmonic bands.
+/// Call [`prepare_planet_sh_bands_base`] outside snapshot locks before invoking this inside `with_snapshot`.
+pub fn compute_planet_resource_sh_coefficients_with_base(
+    sde: &SdeRegistry,
     snap: &WorldStateSnapshot,
     planet_id: i64,
     resource_tid: TypeId,
-    num_bands: usize,
+    mut coeffs: Vec<f64>,
+    now_unix: u64,
 ) -> Vec<f32> {
-    let mut coeffs = compute_planet_sh_bands_base(&ctx.sde, planet_id, resource_tid, num_bands);
     let (colony_depl, gm_depl, depl_state) =
-        global_colony_and_gm_depletion_at(&ctx.sde, snap, planet_id, resource_tid, ctx.now_unix());
-    let global_depletion = (colony_depl + gm_depl).min(0.85);
+        global_colony_and_gm_depletion_at(sde, snap, planet_id, resource_tid, now_unix);
+    let global_depletion = (colony_depl + gm_depl).min(PI_TOTAL_DEPLETION_CAP);
     let scale = 1.0 - global_depletion;
     for c in &mut coeffs {
         *c *= scale;
     }
-    coeffs[0] = coeffs[0].max(0.02);
+    if let Some(c0) = coeffs.first_mut() {
+        *c0 = c0.max(PI_MIN_RESOURCE_FLOOR);
+    }
 
     for layer in &depl_state.nugget_layers {
         if layer.resource_type_id == resource_tid && layer.boost > 0.0 {
@@ -573,6 +703,48 @@ pub fn compute_planet_resource_sh_coefficients(
     coeffs.into_iter().map(|c| c as f32).collect()
 }
 
+/// Computes `num_bands * num_bands` real spherical harmonic coefficients (`f32` order `(l, m)`)
+/// from V24 `globaltypes.fsdbinary` resource distribution weights, deterministic planet/resource
+/// seeding, live colony extraction + GM depletion, and active nugget layers.
+pub fn compute_planet_resource_sh_coefficients(
+    ctx: &ServerContext,
+    snap: &WorldStateSnapshot,
+    planet_id: i64,
+    resource_tid: TypeId,
+    num_bands: usize,
+) -> Result<Vec<f32>, PlanetResourceWeightError> {
+    let base_coeffs = prepare_planet_sh_bands_base(&ctx.sde, planet_id, resource_tid, num_bands)?;
+    Ok(compute_planet_resource_sh_coefficients_with_base(
+        &ctx.sde,
+        snap,
+        planet_id,
+        resource_tid,
+        base_coeffs,
+        ctx.now_unix(),
+    ))
+}
+
+/// Evaluates the normalized `[0.02, 0.98]` planetary resource average quality from precomputed base bands.
+pub fn compute_planet_resource_quality_with_base(
+    sde: &SdeRegistry,
+    snap: &WorldStateSnapshot,
+    planet_id: i64,
+    resource_tid: TypeId,
+    base_coeffs: Vec<f64>,
+    now_unix: u64,
+) -> f64 {
+    let coeffs = compute_planet_resource_sh_coefficients_with_base(
+        sde,
+        snap,
+        planet_id,
+        resource_tid,
+        base_coeffs,
+        now_unix,
+    );
+    (coeffs.first().copied().unwrap_or(PI_MIN_RESOURCE_FLOOR as f32) as f64)
+        .clamp(PI_MIN_RESOURCE_FLOOR, PI_MAX_DISPLAY_MONOPOLE)
+}
+
 /// Evaluates the normalized `[0.02, 0.98]` planetary resource average quality (`l=0` SH monopole)
 /// for `(planet_id, resource_tid)`; multiply by [`MAX_DISPLAY_QUALITY`] for V24 `GetPlanetResourceInfo`.
 pub fn compute_planet_resource_quality(
@@ -580,9 +752,68 @@ pub fn compute_planet_resource_quality(
     snap: &WorldStateSnapshot,
     planet_id: i64,
     resource_tid: TypeId,
+) -> Result<f64, PlanetResourceWeightError> {
+    let base_coeffs = prepare_planet_sh_bands_base(&ctx.sde, planet_id, resource_tid, 3)?;
+    Ok(compute_planet_resource_quality_with_base(
+        &ctx.sde,
+        snap,
+        planet_id,
+        resource_tid,
+        base_coeffs,
+        ctx.now_unix(),
+    ))
+}
+
+/// Computes resource richness (`0.02 .. 1.0`) at surface coordinates `(lat, lon)` from precomputed
+/// base SH bands and snapshot depletion/nugget layers without touching CFSD or universe-wide scans.
+pub fn compute_planet_resource_density_with_base(
+    sde: &SdeRegistry,
+    snap: &WorldStateSnapshot,
+    planet_id: i64,
+    resource_tid: TypeId,
+    lat: f64,
+    lon: f64,
+    base_coeffs: &[f64],
+    now_unix: u64,
 ) -> f64 {
-    let coeffs = compute_planet_resource_sh_coefficients(ctx, snap, planet_id, resource_tid, 3);
-    (coeffs[0] as f64).clamp(0.02, 0.98)
+    let basis = evaluate_spherical_harmonic_basis(lat, lon);
+    let mut sum = base_coeffs.first().copied().unwrap_or(0.0) * basis[0];
+    for idx in 1..9_usize {
+        if let Some(&bc) = base_coeffs.get(idx) {
+            sum += bc * basis[idx] * PI_SH_HIGHER_HARMONIC_WEIGHT;
+        }
+    }
+    let base_richness = sum.clamp(PI_SH_BASE_RICHNESS_CLAMP.0, PI_SH_BASE_RICHNESS_CLAMP.1);
+
+    let (colony_depletion, gm_depl, depl_state) =
+        global_colony_and_gm_depletion_at(sde, snap, planet_id, resource_tid, now_unix);
+
+    let mut local_depl = 0.0;
+    for spot in &depl_state.local_depletion {
+        if spot.resource_type_id == resource_tid {
+            let dist = spherical_central_angle_rad(lat, lon, spot.latitude, spot.longitude);
+            if dist < spot.radius && spot.radius > 0.0 {
+                let falloff = 1.0 - (dist / spot.radius);
+                local_depl += spot.amount_depleted * falloff;
+            }
+        }
+    }
+    local_depl = local_depl.min(PI_LOCAL_DEPLETION_CAP);
+
+    let mut nugget_boost = 0.0;
+    for layer in &depl_state.nugget_layers {
+        if layer.resource_type_id == resource_tid {
+            let dist = spherical_central_angle_rad(lat, lon, layer.latitude, layer.longitude);
+            if dist < layer.radius && layer.radius > 0.0 {
+                let falloff = 1.0 - (dist / layer.radius);
+                nugget_boost += layer.boost.max(0.0) * falloff;
+            }
+        }
+    }
+    nugget_boost = nugget_boost.min(PI_NUGGET_BOOST_CAP);
+
+    let total_depletion = (colony_depletion + gm_depl + local_depl).min(PI_TOTAL_DEPLETION_CAP);
+    (base_richness * (1.0 - total_depletion) + nugget_boost).clamp(PI_MIN_RESOURCE_FLOOR, 1.0)
 }
 
 /// Computes resource richness (`0.02 .. 1.0`) at surface coordinates `(lat, lon)` on a planet
@@ -595,44 +826,42 @@ pub fn compute_planet_resource_density(
     resource_tid: TypeId,
     lat: f64,
     lon: f64,
-) -> f64 {
-    let basis = evaluate_spherical_harmonic_basis(lat, lon);
-    let base_coeffs = compute_planet_sh_bands_base(&ctx.sde, planet_id, resource_tid, 3);
-    let mut sum = base_coeffs[0] * basis[0];
-    for idx in 1..9_usize {
-        sum += base_coeffs[idx] * basis[idx] * 0.45;
+) -> Result<f64, PlanetResourceWeightError> {
+    let base_coeffs = prepare_planet_sh_bands_base(&ctx.sde, planet_id, resource_tid, 3)?;
+    Ok(compute_planet_resource_density_with_base(
+        &ctx.sde,
+        snap,
+        planet_id,
+        resource_tid,
+        lat,
+        lon,
+        &base_coeffs,
+        ctx.now_unix(),
+    ))
+}
+
+/// Encodes 9 real spherical harmonic `f32` coefficients (`numBands = 3`) from precomputed base bands.
+pub fn compute_planet_complete_resource_sh_bytes_with_base(
+    sde: &SdeRegistry,
+    snap: &WorldStateSnapshot,
+    planet_id: i64,
+    resource_tid: TypeId,
+    base_coeffs: Vec<f64>,
+    now_unix: u64,
+) -> Vec<u8> {
+    let coeffs = compute_planet_resource_sh_coefficients_with_base(
+        sde,
+        snap,
+        planet_id,
+        resource_tid,
+        base_coeffs,
+        now_unix,
+    );
+    let mut bytes = Vec::with_capacity(coeffs.len() * 4);
+    for c in coeffs {
+        bytes.extend_from_slice(&c.to_le_bytes());
     }
-    let base_richness = sum.clamp(0.15, 0.90);
-
-    let (colony_depletion, gm_depl, depl_state) =
-        global_colony_and_gm_depletion_at(&ctx.sde, snap, planet_id, resource_tid, ctx.now_unix());
-
-    let mut local_depl = 0.0;
-    for spot in &depl_state.local_depletion {
-        if spot.resource_type_id == resource_tid {
-            let dist = (lat - spot.latitude).hypot(lon - spot.longitude);
-            if dist < spot.radius && spot.radius > 0.0 {
-                let falloff = 1.0 - (dist / spot.radius);
-                local_depl += spot.amount_depleted * falloff;
-            }
-        }
-    }
-    local_depl = local_depl.min(0.50);
-
-    let mut nugget_boost = 0.0;
-    for layer in &depl_state.nugget_layers {
-        if layer.resource_type_id == resource_tid {
-            let dist = (lat - layer.latitude).hypot(lon - layer.longitude);
-            if dist < layer.radius && layer.radius > 0.0 {
-                let falloff = 1.0 - (dist / layer.radius);
-                nugget_boost += layer.boost.max(0.0) * falloff;
-            }
-        }
-    }
-    nugget_boost = nugget_boost.min(0.80);
-
-    let total_depletion = (colony_depletion + gm_depl + local_depl).min(0.85);
-    (base_richness * (1.0 - total_depletion) + nugget_boost).clamp(0.02, 1.0)
+    bytes
 }
 
 /// Computes the 9 real spherical harmonic `f32` coefficients (36 bytes little-endian, `numBands = 3`)
@@ -642,13 +871,16 @@ pub fn compute_planet_complete_resource_sh_bytes(
     snap: &WorldStateSnapshot,
     planet_id: i64,
     resource_tid: TypeId,
-) -> Vec<u8> {
-    let coeffs = compute_planet_resource_sh_coefficients(ctx, snap, planet_id, resource_tid, 3);
-    let mut bytes = Vec::with_capacity(coeffs.len() * 4);
-    for c in coeffs {
-        bytes.extend_from_slice(&c.to_le_bytes());
-    }
-    bytes
+) -> Result<Vec<u8>, PlanetResourceWeightError> {
+    let base_coeffs = prepare_planet_sh_bands_base(&ctx.sde, planet_id, resource_tid, 3)?;
+    Ok(compute_planet_complete_resource_sh_bytes_with_base(
+        &ctx.sde,
+        snap,
+        planet_id,
+        resource_tid,
+        base_coeffs,
+        ctx.now_unix(),
+    ))
 }
 
 /// Evaluates the resource distribution report across all P0 resources for a given pin,
@@ -659,16 +891,22 @@ pub fn compute_pin_resource_distribution(
     planet_id: i64,
     pin: &PiPinState,
 ) -> HashMap<TypeId, f64> {
-    let sys_id = ctx
-        .sde
-        .solar_systems
-        .values()
-        .find(|s| s.planet_ids.contains(&planet_id))
-        .map(|s| s.solar_system_id)
+    let Some(sys_id) = crate::services::industry_pi::resolve_planet_celestial(&ctx.sde, planet_id)
+        .map(|c| c.solar_system_id)
         .or_else(|| ctx.sde.location_solar_system(planet_id))
-        .or_else(|| snap.planetary_colonies.values().find(|c| c.planet_id == planet_id).map(|c| c.solar_system_id))
-        .unwrap_or_else(|| ctx.sde.solar_systems.keys().copied().next().unwrap_or(0));
+        .or_else(|| {
+            snap.planetary_colonies
+                .values()
+                .find(|c| c.planet_id == planet_id)
+                .map(|c| c.solar_system_id)
+        })
+    else {
+        return HashMap::new();
+    };
     let p0_resources = list_sde_planet_p0_resources(ctx, sys_id, planet_id);
+    if p0_resources.is_empty() {
+        return HashMap::new();
+    }
 
     let sample_points: Vec<(f64, f64)> = if !pin.extractor_heads.is_empty() {
         pin.extractor_heads.iter().map(|&(_, lat, lon)| (lat, lon)).collect()
@@ -678,9 +916,23 @@ pub fn compute_pin_resource_distribution(
 
     let mut report = HashMap::new();
     for &tid in &p0_resources {
+        let Ok(base_coeffs) = prepare_planet_sh_bands_base(&ctx.sde, planet_id, tid, 3) else {
+            continue;
+        };
         let total_density: f64 = sample_points
             .iter()
-            .map(|&(plat, plon)| compute_planet_resource_density(ctx, snap, planet_id, tid, plat, plon))
+            .map(|&(plat, plon)| {
+                compute_planet_resource_density_with_base(
+                    &ctx.sde,
+                    snap,
+                    planet_id,
+                    tid,
+                    plat,
+                    plon,
+                    &base_coeffs,
+                    ctx.now_unix(),
+                )
+            })
             .sum();
         let avg_density = total_density / (sample_points.len() as f64);
         report.insert(tid, avg_density);
@@ -711,21 +963,24 @@ pub fn simulate_planet_depletion(
         .iter()
         .map(|p| p.extractor_head_count.max(1) as u32)
         .sum();
-    let base_rate = 0.015 * (total_heads.max(1) as f64);
+    let base_rate = PI_GM_SIM_HEAD_DEPLETION_RATE * (total_heads.max(1) as f64);
 
     let mut curve = Vec::with_capacity(duration);
     for h in 0..duration {
-        let yield_factor = (-base_rate * (h as f64) * 0.1).exp();
+        let yield_factor = (-base_rate * (h as f64) * PI_GM_SIM_CURVE_TIME_SCALE).exp();
         curve.push(yield_factor);
     }
 
     // Update depletion state for harvested resources and local spots
     for pin in &extractor_pins {
-        let res_tid = pin.extractor_resource_type_id.unwrap_or(2268);
+        let Some(res_tid) = pin.extractor_resource_type_id else {
+            continue;
+        };
         let current_depl = depl_state.resource_depletion.entry(res_tid).or_insert(0.0);
-        *current_depl = (*current_depl + base_rate * 0.5).min(0.90);
+        *current_depl = (*current_depl + base_rate * PI_GM_SIM_DEPLETION_STEP_WEIGHT)
+            .min(PI_GM_SIM_RESOURCE_DEPLETION_CAP);
 
-        let head_radius = pin.extractor_head_radius.max(0.02);
+        let head_radius = pin.extractor_head_radius.max(PI_GM_SIM_MIN_HEAD_RADIUS);
         if !pin.extractor_heads.is_empty() {
             for &(_, hlat, hlon) in &pin.extractor_heads {
                 depl_state.local_depletion.push(PiDepletionSpot {
@@ -733,7 +988,7 @@ pub fn simulate_planet_depletion(
                     longitude: hlon,
                     radius: head_radius,
                     resource_type_id: res_tid,
-                    amount_depleted: 0.05,
+                    amount_depleted: PI_GM_SIM_SPOT_AMOUNT,
                 });
             }
         } else {
@@ -742,7 +997,7 @@ pub fn simulate_planet_depletion(
                 longitude: pin.longitude,
                 radius: head_radius,
                 resource_type_id: res_tid,
-                amount_depleted: 0.05,
+                amount_depleted: PI_GM_SIM_SPOT_AMOUNT,
             });
         }
     }

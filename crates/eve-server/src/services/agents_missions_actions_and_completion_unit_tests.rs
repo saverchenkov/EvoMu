@@ -691,6 +691,31 @@ async fn unbound_briefing_and_objective_info_reject_completed_and_declined_missi
         .expect("remote Offered GetMissionObjectiveInfo returns None"),
         PyRep::None
     );
+    // Explicit `(agent_id, mission_id)` on a remote Offered mission must also fail closed.
+    assert_eq!(
+        call_agent_mgr(
+            &ctx,
+            &mut remote_sess,
+            "GetMissionBriefingInfo",
+            &[PyRep::Integer(ag.agent_id), PyRep::Integer(10_203)],
+            &kw,
+        )
+        .await
+        .expect("remote explicit Offered GetMissionBriefingInfo returns None"),
+        PyRep::None
+    );
+    assert_eq!(
+        call_agent_mgr(
+            &ctx,
+            &mut remote_sess,
+            "GetMissionObjectiveInfo",
+            &[PyRep::Integer(ag.agent_id), PyRep::Integer(10_203)],
+            &kw,
+        )
+        .await
+        .expect("remote explicit Offered GetMissionObjectiveInfo returns None"),
+        PyRep::None
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -801,7 +826,8 @@ async fn gh998_gh999_gh1000_bookmarks_dungeon_owner_and_courier_item_notificatio
     assert_eq!(bms[0].dict_get("itemID"), Some(&PyRep::None));
     assert_eq!(bms[0].dict_get("typeID"), Some(&PyRep::Integer(5)));
 
-    // #1017: Bookmark referencing an SDE station item carries itemID and station_type_id.
+    // #1017: Bookmark referencing an SDE station item carries itemID and station_type_id
+    // ONLY when explicitly linked via `mission.bookmark_id` (not via memo text substring).
     let station_id = ctx
         .sde
         .stations
@@ -827,6 +853,42 @@ async fn gh998_gh999_gh1000_bookmarks_dungeon_owner_and_courier_item_notificatio
                     is_shared: false,
                 },
             );
+        });
+        // While mission.bookmark_id still points to 888_998, an unlinked personal bookmark
+        // whose memo happens to contain "Mission Pocket" must NOT be attached to the mission.
+        let journal_unlinked = call_agent_mgr(&ctx, &mut sess, "GetMyJournalDetails", &[], &kw)
+            .await
+            .expect("GetMyJournalDetails before linking station bookmark");
+        let PyRep::Tuple(ju_parts) = journal_unlinked else {
+            panic!("expected tuple");
+        };
+        let PyRep::List(ref ju_missions) = ju_parts[0] else {
+            panic!("expected missions");
+        };
+        let PyRep::Tuple(enc_row_unlinked) = ju_missions
+            .iter()
+            .find(|r| {
+                matches!(r, PyRep::Tuple(cols) if cols.get(9) == Some(&PyRep::Integer(encounter_mid as i64)))
+            })
+            .expect("encounter row unlinked")
+        else {
+            panic!("expected 10-tuple journal row");
+        };
+        let PyRep::List(bms_unlinked) = &enc_row_unlinked[6] else {
+            panic!("expected bookmarks list");
+        };
+        assert!(
+            bms_unlinked
+                .iter()
+                .all(|b| b.dict_get("bookmarkID") != Some(&PyRep::Integer(st_bm_id))),
+            "unlinked bookmark with 'Mission Pocket' memo must not attach to mission journal"
+        );
+
+        // Link the station bookmark to the mission and verify station itemID/typeID serialization.
+        ctx.db.with_mut_snapshot(|snap| {
+            mission_fixture::edit(snap, char_id, encounter_mid, |m| {
+                m.bookmark_id = Some(st_bm_id);
+            });
         });
         let journal2 = call_agent_mgr(&ctx, &mut sess, "GetMyJournalDetails", &[], &kw)
             .await
@@ -2628,6 +2690,8 @@ async fn data_center_and_rnd_objective_and_journal_suppress_dungeons_and_auto_co
         .filter(|m| {
             let ct = m.content_template.as_deref().unwrap_or_default();
             !m.is_courier
+                && m.dungeon_id
+                    .is_some_and(|did| ctx.sde.dungeons.contains_key(&did))
                 && (ct.contains("BasicKill") || ct.contains("Kill") || ct.contains("Encounter"))
         })
         .min_by_key(|m| m.mission_id)
@@ -3331,6 +3395,7 @@ async fn in_space_agent_excludes_acl_denied_structure_hangar_delivery() {
         eve_db::clock::VirtualServerClock::with_fixed_base(1_800_000_000),
     ));
     let char_id = 90_000_001_i64;
+    let struct_id = 1_000_000_777_i64;
     let mut dc_ag = ctx
         .sde
         .agents
@@ -3339,7 +3404,10 @@ async fn in_space_agent_excludes_acl_denied_structure_hangar_delivery() {
         .min_by_key(|a| a.agent_id)
         .cloned()
         .expect("Data Center agent in SDE");
-    dc_ag.station_id = None;
+    // Host the agent inside the Upwell structure so Hangar delivery is tied to `struct_id`
+    // and governed by `structure_docking_acl_denied` (in-space agents with `station_id: None`
+    // never accept hangar items from unrelated stations/structures).
+    dc_ag.station_id = Some(struct_id);
     let dc_sys = dc_ag.solar_system_id.unwrap();
     let mid_inspace = 999_932_u32;
     let mut sde = (*ctx.sde).clone();
@@ -3348,7 +3416,7 @@ async fn in_space_agent_excludes_acl_denied_structure_hangar_delivery() {
         mid_inspace,
         eve_sde::MissionTemplate {
             mission_id: mid_inspace,
-            title: "In-Space Tag Turn-In".into(),
+            title: "Structure Tag Turn-In".into(),
             is_courier: false,
             lp_alpha: 0,
             lp_omega: 0,
@@ -3360,12 +3428,11 @@ async fn in_space_agent_excludes_acl_denied_structure_hangar_delivery() {
     ctx.sde = std::sync::Arc::new(sde);
 
     let now = ctx.now_unix();
-    let struct_id = 1_000_000_777_i64;
     let tag_id = 990_201_i64;
     ctx.db.with_mut_snapshot(|snap| {
         mission_fixture::clear_character(snap, char_id);
         if let Some(ch) = snap.characters.get_mut(&char_id) {
-            ch.station_id = None;
+            ch.station_id = Some(struct_id);
         }
         snap.items.insert(
             tag_id,
@@ -3386,14 +3453,23 @@ async fn in_space_agent_excludes_acl_denied_structure_hangar_delivery() {
             .insert(char_id);
         mission_fixture::insert(
             snap,
-            make_timed_mission(mid_inspace, char_id, dc_ag.agent_id, dc_sys, "Accepted", None, now + 3_600, Some(now + 7_200))
-                .origin_station_id(None)
-                .required_delivery_type_id(Some(17202))
-                .required_delivery_qty(1),
+            make_timed_mission(
+                mid_inspace,
+                char_id,
+                dc_ag.agent_id,
+                dc_sys,
+                "Accepted",
+                None,
+                now + 3_600,
+                Some(now + 7_200),
+            )
+            .origin_station_id(Some(struct_id))
+            .required_delivery_type_id(Some(17202))
+            .required_delivery_qty(1),
         );
     });
 
-    let mut sess = char_session(char_id, Some(dc_sys), None);
+    let mut sess = char_session(char_id, Some(dc_sys), Some(struct_id));
     let kw = HashMap::new();
     let fetch_has_cargo = |obj: &PyRep| -> Option<PyRep> {
         let Some(PyRep::List(objs)) = obj.dict_get("objectives") else {
@@ -3416,7 +3492,7 @@ async fn in_space_agent_excludes_acl_denied_structure_hangar_delivery() {
         &kw,
     )
     .await
-    .expect("in-space GetMissionObjectiveInfo ACL denied");
+    .expect("structure GetMissionObjectiveInfo ACL denied");
     assert_eq!(fetch_has_cargo(&denied_obj), Some(PyRep::Bool(false)));
     let denied_err = call_agent_mgr(
         &ctx,
@@ -3445,7 +3521,7 @@ async fn in_space_agent_excludes_acl_denied_structure_hangar_delivery() {
         &kw,
     )
     .await
-    .expect("in-space GetMissionObjectiveInfo ACL allowed");
+    .expect("structure GetMissionObjectiveInfo ACL allowed");
     assert_eq!(fetch_has_cargo(&allowed_obj), Some(PyRep::Bool(true)));
     let done = call_agent_mgr(
         &ctx,
@@ -3455,9 +3531,1858 @@ async fn in_space_agent_excludes_acl_denied_structure_hangar_delivery() {
         &kw,
     )
     .await
-    .expect("in-space DoAction(6) completes once ACL allowed");
+    .expect("structure DoAction(6) completes once ACL allowed");
     assert_eq!(agent_action_info(&done).dict_get("state"), Some(&PyRep::String("Completed".into())));
     ctx.db.with_snapshot(|snap| {
         assert!(!snap.items.contains_key(&tag_id));
     });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missions_colocation_bookmarks_remote_burner_defer_keywords_and_waves() {
+    let mut ctx = test_ctx();
+    ctx.set_clock(std::sync::Arc::new(
+        eve_db::clock::VirtualServerClock::with_fixed_base(1_800_000_000),
+    ));
+    let char_id = 90_000_001_i64;
+    let ship_id = 100_000_001_i64;
+    let kw = HashMap::new();
+    let now = ctx.now_unix();
+
+    // 1. In-space agent (`station_id: None`): fails closed when agent ball is missing,
+    //    rejects unrelated hangar items, and accepts active ship Cargo once co-located.
+    let mut dc_ag = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| a.agent_type_id == 5 && a.solar_system_id.is_some())
+        .min_by_key(|a| a.agent_id)
+        .cloned()
+        .expect("Data Center agent in SDE");
+    dc_ag.station_id = None;
+    let dc_sys = dc_ag.solar_system_id.unwrap();
+    let mid_inspace = 999_942_u32;
+    let mid_no_dun = 999_943_u32;
+    let mut sde = (*ctx.sde).clone();
+    sde.agents.insert(dc_ag.agent_id, dc_ag.clone());
+    sde.missions.insert(
+        mid_inspace,
+        eve_sde::MissionTemplate {
+            mission_id: mid_inspace,
+            title: "In-Space Ship Cargo Turn-In".into(),
+            is_courier: false,
+            lp_alpha: 0,
+            lp_omega: 0,
+            has_standing_rewards: true,
+            content_template: Some("agent.missionTemplatizedContent_BasicKillMission".into()),
+            dungeon_id: None,
+        },
+    );
+    sde.missions.insert(
+        mid_no_dun,
+        eve_sde::MissionTemplate {
+            mission_id: mid_no_dun,
+            title: "Encounter Without SDE Dungeon".into(),
+            is_courier: false,
+            lp_alpha: 0,
+            lp_omega: 0,
+            has_standing_rewards: true,
+            content_template: Some("agent.missionTemplatizedContent_BasicKillMission".into()),
+            dungeon_id: None,
+        },
+    );
+    ctx.sde = std::sync::Arc::new(sde);
+
+    let mut space_sess = char_session(char_id, Some(dc_sys), None);
+    space_sess.ship_id = Some(ship_id);
+    // Agent ball not spawned -> DoAction(2) must fail closed with AgentNotCoLocated.
+    let missing_ball_err = call_agent_mgr(
+        &ctx,
+        &mut space_sess,
+        "DoAction",
+        &[PyRep::Integer(2), PyRep::Integer(dc_ag.agent_id)],
+        &kw,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(missing_ball_err.code, "AgentNotCoLocated");
+
+    // Spawn in-space agent ball and pilot ship within 2,500m.
+    let dc_handle = ctx.systems.get_or_spawn(dc_sys);
+    let _ = dc_handle
+        .spawn_ball_with_meta(
+            eve_destiny::Ball {
+                id: dc_ag.agent_id,
+                type_id: 3764,
+                position: eve_destiny::DVec3::ZERO,
+                velocity: eve_destiny::DVec3::ZERO,
+                max_velocity: 0.0,
+                inertia: 1.0,
+                mass: 1e6,
+                radius: 50.0,
+                speed_fraction: 0.0,
+                mode: eve_destiny::MovementMode::Stop,
+            },
+            Default::default(),
+            Default::default(),
+        )
+        .await;
+    let _ = dc_handle
+        .spawn_ball_with_meta(
+            eve_destiny::Ball {
+                id: ship_id,
+                type_id: 587,
+                position: eve_destiny::DVec3::new(1_000.0, 0.0, 0.0),
+                velocity: eve_destiny::DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 1.0,
+                mass: 1e6,
+                radius: 30.0,
+                speed_fraction: 0.0,
+                mode: eve_destiny::MovementMode::Stop,
+            },
+            Default::default(),
+            Default::default(),
+        )
+        .await;
+
+    let tag_id = 990_301_i64;
+    let unrelated_hangar_id = 1_000_000_888_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        snap.items.insert(
+            tag_id,
+            InventoryItemRecord {
+                item_id: tag_id,
+                type_id: 17202,
+                owner_id: char_id,
+                location_id: unrelated_hangar_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+        mission_fixture::insert(
+            snap,
+            make_timed_mission(
+                mid_inspace,
+                char_id,
+                dc_ag.agent_id,
+                dc_sys,
+                "Accepted",
+                None,
+                now + 3_600,
+                Some(now + 7_200),
+            )
+            .origin_station_id(None)
+            .required_delivery_type_id(Some(17202))
+            .required_delivery_qty(1),
+        );
+    });
+    let fetch_has_cargo = |obj: &PyRep| -> Option<PyRep> {
+        let Some(PyRep::List(objs)) = obj.dict_get("objectives") else {
+            return None;
+        };
+        let PyRep::Tuple(entry) = &objs[1] else {
+            return None;
+        };
+        let PyRep::Tuple(args) = &entry[1] else {
+            return None;
+        };
+        args[2].dict_get("hasCargo").cloned()
+    };
+    let hangar_obj = call_agent_mgr(
+        &ctx,
+        &mut space_sess,
+        "GetMissionObjectiveInfo",
+        &[PyRep::Integer(dc_ag.agent_id), PyRep::Integer(mid_inspace as i64)],
+        &kw,
+    )
+    .await
+    .expect("in-space GetMissionObjectiveInfo with unrelated hangar item");
+    assert_eq!(fetch_has_cargo(&hangar_obj), Some(PyRep::Bool(false)));
+    assert_eq!(
+        call_agent_mgr(
+            &ctx,
+            &mut space_sess,
+            "DoAction",
+            &[PyRep::Integer(6), PyRep::Integer(dc_ag.agent_id), PyRep::Integer(mid_inspace as i64)],
+            &kw,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "MissionIncomplete"
+    );
+
+    // Moving the delivery item into the active ship Cargo allows turn-in to the in-space agent.
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(it) = snap.items.get_mut(&tag_id) {
+            it.location_id = ship_id;
+            it.flag = InventoryFlag::Cargo;
+        }
+    });
+    let cargo_obj = call_agent_mgr(
+        &ctx,
+        &mut space_sess,
+        "GetMissionObjectiveInfo",
+        &[PyRep::Integer(dc_ag.agent_id), PyRep::Integer(mid_inspace as i64)],
+        &kw,
+    )
+    .await
+    .expect("in-space GetMissionObjectiveInfo with ship Cargo item");
+    assert_eq!(fetch_has_cargo(&cargo_obj), Some(PyRep::Bool(true)));
+    let done_inspace = call_agent_mgr(
+        &ctx,
+        &mut space_sess,
+        "DoAction",
+        &[PyRep::Integer(6), PyRep::Integer(dc_ag.agent_id), PyRep::Integer(mid_inspace as i64)],
+        &kw,
+    )
+    .await
+    .expect("in-space DoAction(6) completes from ship Cargo");
+    assert_eq!(
+        agent_action_info(&done_inspace).dict_get("state"),
+        Some(&PyRep::String("Completed".into()))
+    );
+
+    // 2. Station agent co-location, encounter without SDE dungeon, bookmarks, remote completion,
+    //    Defer vs RemoveOfferFromJournal, GetDungeonShipRestrictions, GetMissionKeywords, waves.
+    let ag = find_standard_agent(&ctx, 1);
+    let sys_id = ag.solar_system_id.unwrap();
+    let st_id = ag.station_id.unwrap();
+    let mut sess = char_session(char_id, Some(sys_id), Some(st_id));
+    sess.ship_id = Some(ship_id);
+
+    // Undocked pilot in the station agent's system is NOT co-located with the docked station agent.
+    let mut undocked_same_sys = char_session(char_id, Some(sys_id), None);
+    assert_eq!(
+        call_agent_mgr(
+            &ctx,
+            &mut undocked_same_sys,
+            "DoAction",
+            &[PyRep::Integer(2), PyRep::Integer(ag.agent_id)],
+            &kw,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "AgentNotCoLocated"
+    );
+
+    // Encounter mission without an SDE dungeon emits empty `dungeons: []` (no stand-in dungeon).
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        mission_fixture::insert(
+            snap,
+            make_plain_mission(mid_no_dun, char_id, ag.agent_id, sys_id, "Accepted", None),
+        );
+    });
+    let no_dun_obj = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "GetMissionObjectiveInfo",
+        &[PyRep::Integer(ag.agent_id), PyRep::Integer(mid_no_dun as i64)],
+        &kw,
+    )
+    .await
+    .expect("GetMissionObjectiveInfo for dungeonless encounter");
+    assert_eq!(no_dun_obj.dict_get("dungeons"), Some(&PyRep::List(Vec::new())));
+
+    // Accepting a Courier mission does NOT allocate a deadspace pocket bookmark.
+    let courier_mid = ctx
+        .sde
+        .missions
+        .values()
+        .filter(|m| {
+            let ct = m.content_template.as_deref().unwrap_or_default();
+            m.is_courier && !ct.contains("Trade") && !ct.contains("Heraldry")
+        })
+        .min_by_key(|m| m.mission_id)
+        .map(|m| m.mission_id)
+        .expect("SDE courier mission");
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        mission_fixture::insert(
+            snap,
+            make_timed_mission(
+                courier_mid,
+                char_id,
+                ag.agent_id,
+                sys_id,
+                "Offered",
+                None,
+                now + 3_600,
+                None,
+            )
+            .required_delivery_type_id(Some(34))
+            .required_delivery_qty(10)
+            .origin_station_id(Some(st_id))
+            .destination_station_id(Some(st_id)),
+        );
+    });
+    let courier_acc = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(3), PyRep::Integer(ag.agent_id), PyRep::Integer(courier_mid as i64)],
+        &kw,
+    )
+    .await
+    .expect("accept courier mission");
+    assert_eq!(agent_action_info(&courier_acc).dict_get("bookmarkID"), Some(&PyRep::None));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.missions
+                .get_by_character_template(char_id, courier_mid)
+                .and_then(|m| m.bookmark_id),
+            None
+        );
+    });
+
+    // Re-accepting an Encounter mission removes any previous bookmark without leaking.
+    let enc_mid = ctx
+        .sde
+        .missions
+        .values()
+        .filter(|m| {
+            let ct = m.content_template.as_deref().unwrap_or_default();
+            !m.is_courier
+                && m.dungeon_id
+                    .is_some_and(|did| ctx.sde.dungeons.contains_key(&did))
+                && ct.contains("BasicKill")
+        })
+        .min_by_key(|m| m.mission_id)
+        .map(|m| m.mission_id)
+        .expect("SDE dungeon-backed encounter mission");
+    let stale_bm_id = 888_777_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        snap.bookmarks.insert(
+            stale_bm_id,
+            BookmarkRecord {
+                bookmark_id: stale_bm_id,
+                owner_id: char_id,
+                solar_system_id: sys_id,
+                label: "Stale Pocket".into(),
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+                item_id: None,
+                memo: "Stale".into(),
+                folder_id: None,
+                is_shared: false,
+            },
+        );
+        mission_fixture::insert(
+            snap,
+            make_timed_mission(
+                enc_mid,
+                char_id,
+                ag.agent_id,
+                sys_id,
+                "Offered",
+                Some(stale_bm_id),
+                now + 3_600,
+                None,
+            )
+            .origin_station_id(Some(st_id)),
+        );
+    });
+    let enc_acc = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(3), PyRep::Integer(ag.agent_id), PyRep::Integer(enc_mid as i64)],
+        &kw,
+    )
+    .await
+    .expect("accept encounter mission replaces prior bookmark");
+    let new_bm_id = agent_action_info(&enc_acc)
+        .dict_get("bookmarkID")
+        .and_then(PyRep::as_i64)
+        .expect("encounter accept allocates new pocket bookmark");
+    assert_ne!(new_bm_id, stale_bm_id);
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.bookmarks.contains_key(&stale_bm_id));
+        assert!(snap.bookmarks.contains_key(&new_bm_id));
+    });
+
+    // RemoveOfferFromJournal must reject Accepted missions without touching state or bookmark.
+    assert_eq!(
+        call_agent_mgr(
+            &ctx,
+            &mut sess,
+            "RemoveOfferFromJournal",
+            &[PyRep::Integer(enc_mid as i64)],
+            &kw,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "InvalidMissionState"
+    );
+    ctx.db.with_snapshot(|snap| {
+        let m = snap
+            .missions
+            .get_by_character_template(char_id, enc_mid)
+            .expect("accepted mission preserved after rejected RemoveOfferFromJournal");
+        assert_eq!(m.state, eve_db::MissionState::Accepted);
+        assert!(snap.bookmarks.contains_key(&new_bm_id));
+    });
+
+    // Remote DoAction(7) rejects regular L1 encounter, succeeds for Anomic Burner.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::edit(snap, char_id, enc_mid, |m| {
+            m.npcs_remaining = 0;
+            m.is_anomic_burner = false;
+        });
+    });
+    let mut remote_sess = char_session(char_id, Some(sys_id + 1), None);
+    assert_eq!(
+        call_agent_mgr(
+            &ctx,
+            &mut remote_sess,
+            "DoAction",
+            &[PyRep::Integer(7), PyRep::Integer(ag.agent_id), PyRep::Integer(enc_mid as i64)],
+            &kw,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "CannotCompleteRemotely"
+    );
+
+    // GetDungeonShipRestrictions returns restricted hulls for Burner missions,
+    // and GetMissionKeywords returns populated mission keywords.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::edit(snap, char_id, enc_mid, |m| {
+            m.is_anomic_burner = true;
+        });
+    });
+    let restrictions = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "GetDungeonShipRestrictions",
+        &[PyRep::Integer(enc_mid as i64)],
+        &kw,
+    )
+    .await
+    .expect("GetDungeonShipRestrictions for active burner mission");
+    let Some(PyRep::List(restricted_types)) = restrictions.dict_get("restrictedShipTypes") else {
+        panic!("expected restrictedShipTypes list");
+    };
+    assert!(
+        !restricted_types.is_empty(),
+        "Anomic Burner dungeon must report restricted heavy ship types"
+    );
+    assert!(
+        !restricted_types.contains(&PyRep::Integer(587)),
+        "T1 Frigate (Rifter 587) must not be restricted from Burner dungeon"
+    );
+    let keywords = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "GetMissionKeywords",
+        &[PyRep::Integer(enc_mid as i64)],
+        &kw,
+    )
+    .await
+    .expect("GetMissionKeywords for active mission");
+    assert_eq!(keywords.dict_get("missionID"), Some(&PyRep::Integer(enc_mid as i64)));
+    assert_eq!(keywords.dict_get("agentID"), Some(&PyRep::Integer(ag.agent_id)));
+    assert_eq!(keywords.dict_get("solarSystemID"), Some(&PyRep::Integer(sys_id as i64)));
+
+    // Burner mission completes remotely via DoAction(7).
+    let burner_done = call_agent_mgr(
+        &ctx,
+        &mut remote_sess,
+        "DoAction",
+        &[PyRep::Integer(7), PyRep::Integer(ag.agent_id), PyRep::Integer(enc_mid as i64)],
+        &kw,
+    )
+    .await
+    .expect("Anomic Burner DoAction(7) completes remotely");
+    assert_eq!(
+        agent_action_info(&burner_done).dict_get("state"),
+        Some(&PyRep::String("Completed".into()))
+    );
+
+    // DoAction(10) Defer keeps Offered mission intact with zero standing penalty,
+    // and RemoveOfferFromJournal cleans up Offered missions.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        mission_fixture::insert(
+            snap,
+            make_timed_mission(
+                enc_mid,
+                char_id,
+                ag.agent_id,
+                sys_id,
+                "Offered",
+                None,
+                now + 3_600,
+                None,
+            ),
+        );
+    });
+    let defer_res = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(10), PyRep::Integer(ag.agent_id), PyRep::Integer(enc_mid as i64)],
+        &kw,
+    )
+    .await
+    .expect("DoAction(10) Defer succeeds on Offered mission");
+    assert_eq!(agent_action_info(&defer_res).dict_get("deferred"), Some(&PyRep::Bool(true)));
+    assert_eq!(
+        agent_action_info(&defer_res).dict_get("state"),
+        Some(&PyRep::String("Offered".into()))
+    );
+    assert_eq!(
+        agent_action_info(&defer_res).dict_get("standingPenaltyApplied"),
+        Some(&PyRep::Bool(false))
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.missions
+                .get_by_character_template(char_id, enc_mid)
+                .map(|m| m.state),
+            Some(eve_db::MissionState::Offered)
+        );
+    });
+    let removed_offer = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "RemoveOfferFromJournal",
+        &[PyRep::Integer(enc_mid as i64)],
+        &kw,
+    )
+    .await
+    .expect("RemoveOfferFromJournal succeeds on Offered mission");
+    assert_eq!(
+        removed_offer.dict_get("state"),
+        Some(&PyRep::String("Declined".into()))
+    );
+
+    // Offer persists initial encounter wave and Accept preserves the exact wave without resetting.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+    });
+    let offer_rep = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(2), PyRep::Integer(ag.agent_id)],
+        &kw,
+    )
+    .await
+    .expect("docked DoAction(2) offers security mission");
+    let offered_mid = agent_action_info(&offer_rep)
+        .dict_get("missionID")
+        .and_then(PyRep::as_i64)
+        .expect("offered missionID") as u32;
+    let (offered_kind, offered_npcs, offered_wave_count, offered_wave_types) =
+        ctx.db.with_snapshot(|snap| {
+            let m = snap
+                .missions
+                .get_by_character_template(char_id, offered_mid)
+                .expect("persisted offered mission");
+            let enc = m.encounter().expect("offered mission must carry EncounterObjective");
+            (
+                m.kind,
+                enc.npcs_remaining,
+                enc.initial_wave_count,
+                enc.initial_wave_types.clone(),
+            )
+        });
+    assert_eq!(offered_kind, eve_db::MissionKind::Encounter);
+    assert!(offered_npcs >= 1);
+    assert_eq!(offered_wave_count, Some(offered_npcs));
+
+    let _ = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(3), PyRep::Integer(ag.agent_id), PyRep::Integer(offered_mid as i64)],
+        &kw,
+    )
+    .await
+    .expect("DoAction(3) accepts offered encounter");
+    ctx.db.with_snapshot(|snap| {
+        let m = snap
+            .missions
+            .get_by_character_template(char_id, offered_mid)
+            .expect("persisted accepted mission");
+        let enc = m.encounter().expect("accepted mission must carry EncounterObjective");
+        assert_eq!(enc.npcs_remaining, offered_npcs);
+        assert_eq!(enc.initial_wave_count, offered_wave_count);
+        assert_eq!(enc.initial_wave_types, offered_wave_types);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn epic_arc_legacy_state_coalescing_prevents_reoffering_completed_missions() {
+    use crate::services::agents_missions::agents_standings_arcs::{
+        save_epic_arc_states, EpicArcStateEntry,
+    };
+
+    let mut ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let kw = HashMap::new();
+
+    // Pick a Caldari Epic Arc agent (faction 500_001 -> canonical SDE arc_id 40 "Penumbra").
+    let arc_ag = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| {
+            a.agent_type_id == AGENT_TYPE_EPIC_ARC
+                && a.solar_system_id.is_some()
+                && a.station_id.is_some()
+                && ctx
+                    .sde
+                    .npc_corporations
+                    .get(&a.corporation_id)
+                    .and_then(|c| c.faction_id)
+                    == Some(500_001)
+        })
+        .min_by_key(|a| a.agent_id)
+        .cloned()
+        .expect("Caldari Epic Arc agent in SDE");
+    let sys_id = arc_ag.solar_system_id.unwrap();
+    let st_id = arc_ag.station_id.unwrap();
+
+    // Restrict EpicArc templates in cloned SDE to 14_603 & 14_616 so pool selection is deterministic.
+    let mut sde = (*ctx.sde).clone();
+    sde.missions.clear();
+    for (mid, title) in [(14_603_u32, "Meet Sinas"), (14_616_u32, "Meet Sinas (Followup)")] {
+        sde.missions.insert(
+            mid,
+            eve_sde::MissionTemplate {
+                mission_id: mid,
+                title: title.into(),
+                is_courier: false,
+                lp_alpha: 0,
+                lp_omega: 0,
+                has_standing_rewards: true,
+                content_template: Some(
+                    "agent.missionTemplatizedContent_EpicArcTalkToAgentMission".into(),
+                ),
+                dungeon_id: None,
+            },
+        );
+    }
+    ctx.sde = std::sync::Arc::new(sde);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.standings.insert(arc_ag.corporation_id, 5.0);
+            ch.standings.insert(500_001, 5.0);
+        }
+        // Pre-existing legacy `epic_arc_id = 2` (faction 500_001) with 14_603 already completed.
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[EpicArcStateEntry {
+                epic_arc_id: 2,
+                agent_id: arc_ag.agent_id,
+                faction_id: 500_001,
+                chapter: 1,
+                completed_missions: vec![14_603],
+                chosen_branch: None,
+                completed_at_unix: None,
+                cooldown_until_unix: None,
+            }],
+        );
+    });
+
+    let mut sess = char_session(char_id, Some(sys_id), Some(st_id));
+    let offer_rep = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(1), PyRep::Integer(arc_ag.agent_id)],
+        &kw,
+    )
+    .await
+    .expect("Epic Arc offer skips legacy-completed 14_603 and returns 14_616");
+    let offered_mid = agent_action_info(&offer_rep)
+        .dict_get("missionID")
+        .and_then(PyRep::as_i64)
+        .expect("offered Epic Arc missionID") as u32;
+    assert_eq!(
+        offered_mid, 14_616,
+        "legacy epic_arc_id=2 entry must exclude completed mission 14_603"
+    );
+
+    // Combining legacy (epic_arc_id=2) and canonical (epic_arc_id=40) incomplete records
+    // must aggregate completed_missions and exhaust the pool -> NoMissionsAvailable.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 1,
+                    completed_missions: vec![14_603],
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: 40,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 2,
+                    completed_missions: vec![14_616],
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+            ],
+        );
+    });
+    let exhausted_err = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(1), PyRep::Integer(arc_ag.agent_id)],
+        &kw,
+    )
+    .await
+    .expect_err("all Epic Arc missions completed across coalesced entries must exhaust pool");
+    assert_eq!(exhausted_err.code, "NoMissionsAvailable");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l4_security_vs_anomic_burner_ship_restrictions_and_remote_completion() {
+    let mut ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let kw = HashMap::new();
+    let ag4 = find_standard_agent(&ctx, 4);
+    let sys_id = ag4.solar_system_id.unwrap();
+    let st_id = ag4.station_id.unwrap();
+
+    let did_normal = 9_900_101_u32;
+    let did_burner = 9_900_102_u32;
+    let mid_normal = 990_101_u32;
+    let mid_burner = 16_154_u32;
+
+    let mut base_sde = (*ctx.sde).clone();
+    base_sde.dungeons.insert(
+        did_normal,
+        eve_sde::DungeonTemplate {
+            dungeon_id: did_normal,
+            name: "The Blockade (Level 4)".into(),
+            archetype_id: Some(20),
+            faction_id: Some(500_001),
+            difficulty: Some(4),
+        },
+    );
+    base_sde.dungeons.insert(
+        did_burner,
+        eve_sde::DungeonTemplate {
+            dungeon_id: did_burner,
+            name: "Anomic Base (Level 4)".into(),
+            archetype_id: Some(20),
+            faction_id: Some(500_010),
+            difficulty: Some(5),
+        },
+    );
+
+    // 1. Normal non-Anomic L4 Security mission must NOT set is_anomic_burner, must report
+    //    shipRestrictions == 0, empty restrictedShipTypes, and reject remote DoAction(7).
+    let mut sde_normal = base_sde.clone();
+    sde_normal.missions.clear();
+    sde_normal.missions.insert(
+        mid_normal,
+        eve_sde::MissionTemplate {
+            mission_id: mid_normal,
+            title: "The Blockade".into(),
+            is_courier: false,
+            lp_alpha: 1_000,
+            lp_omega: 2_000,
+            has_standing_rewards: true,
+            content_template: Some("agent.missionTemplatizedContent_BasicKillMission".into()),
+            dungeon_id: Some(did_normal),
+        },
+    );
+    ctx.sde = std::sync::Arc::new(sde_normal);
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.standings.insert(ag4.corporation_id, 6.0);
+        }
+    });
+
+    let mut sess = char_session(char_id, Some(sys_id), Some(st_id));
+    let normal_offer = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(1), PyRep::Integer(ag4.agent_id)],
+        &kw,
+    )
+    .await
+    .expect("L4 Security non-Anomic offer succeeds");
+    assert_eq!(
+        agent_action_info(&normal_offer).dict_get("missionID"),
+        Some(&PyRep::Integer(mid_normal as i64))
+    );
+    ctx.db.with_snapshot(|snap| {
+        let m = snap
+            .missions
+            .get_by_character_template(char_id, mid_normal)
+            .expect("offered normal L4 mission");
+        assert!(
+            !m.is_anomic_burner,
+            "normal L4 Security mission must not be flagged is_anomic_burner"
+        );
+    });
+    call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[
+            PyRep::Integer(3),
+            PyRep::Integer(ag4.agent_id),
+            PyRep::Integer(mid_normal as i64),
+        ],
+        &kw,
+    )
+    .await
+    .expect("Accept normal L4 Security mission");
+
+    for method in ["GetMissionObjectiveInfo", "GetMissionJournalInfo"] {
+        let info = call_agent_mgr(
+            &ctx,
+            &mut sess,
+            method,
+            &[PyRep::Integer(ag4.agent_id), PyRep::Integer(mid_normal as i64)],
+            &kw,
+        )
+        .await
+        .expect(method);
+        let Some(PyRep::List(duns)) = info.dict_get("dungeons") else {
+            panic!("{method} must include dungeons list");
+        };
+        assert_eq!(duns.len(), 1);
+        assert_eq!(
+            duns[0].dict_get("dungeonID"),
+            Some(&PyRep::Integer(did_normal as i64))
+        );
+        assert_eq!(
+            duns[0].dict_get("shipRestrictions"),
+            Some(&PyRep::Integer(0)),
+            "normal L4 Security mission must emit shipRestrictions == 0 in {method}"
+        );
+    }
+
+    let normal_restr = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "GetDungeonShipRestrictions",
+        &[PyRep::Integer(did_normal as i64)],
+        &kw,
+    )
+    .await
+    .expect("GetDungeonShipRestrictions for normal L4 Security mission");
+    assert_eq!(
+        normal_restr.dict_get("restrictedShipTypes"),
+        Some(&PyRep::List(Vec::new()))
+    );
+
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::edit(snap, char_id, mid_normal, |m| {
+            m.npcs_remaining = 0;
+        });
+    });
+    let mut remote_sess = char_session(char_id, Some(sys_id + 1), None);
+    let remote_err = call_agent_mgr(
+        &ctx,
+        &mut remote_sess,
+        "DoAction",
+        &[
+            PyRep::Integer(7),
+            PyRep::Integer(ag4.agent_id),
+            PyRep::Integer(mid_normal as i64),
+        ],
+        &kw,
+    )
+    .await
+    .expect_err("normal L4 Security mission must reject remote DoAction(7)");
+    assert_eq!(remote_err.code, "CannotCompleteRemotely");
+
+    // 2. Anomic Burner mission must emit shipRestrictions == 1, non-empty restrictedShipTypes,
+    //    and preserve consistent template restrictions before & after accept.
+    let mut sde_burner = base_sde;
+    sde_burner.missions.clear();
+    sde_burner.missions.insert(
+        mid_burner,
+        eve_sde::MissionTemplate {
+            mission_id: mid_burner,
+            title: "Anomic Base ".into(),
+            is_courier: false,
+            lp_alpha: 10_000,
+            lp_omega: 14_500,
+            has_standing_rewards: true,
+            content_template: Some("agent.missionTemplatizedContent_BasicKillMission".into()),
+            dungeon_id: Some(did_burner),
+        },
+    );
+    ctx.sde = std::sync::Arc::new(sde_burner);
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+    });
+
+    let template_restr = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "GetDungeonShipRestrictions",
+        &[PyRep::Integer(did_burner as i64)],
+        &kw,
+    )
+    .await
+    .expect("GetDungeonShipRestrictions by Anomic template dungeonID");
+    let Some(PyRep::List(template_restricted_list)) =
+        template_restr.dict_get("restrictedShipTypes")
+    else {
+        panic!("expected restrictedShipTypes list for Anomic dungeon");
+    };
+    assert!(
+        !template_restricted_list.is_empty(),
+        "Anomic template dungeon lookup must report restricted heavy ship types"
+    );
+
+    let burner_offer = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(1), PyRep::Integer(ag4.agent_id)],
+        &kw,
+    )
+    .await
+    .expect("L4 Security Anomic Burner offer succeeds");
+    assert_eq!(
+        agent_action_info(&burner_offer).dict_get("missionID"),
+        Some(&PyRep::Integer(mid_burner as i64))
+    );
+    ctx.db.with_snapshot(|snap| {
+        let m = snap
+            .missions
+            .get_by_character_template(char_id, mid_burner)
+            .expect("offered Anomic Burner mission");
+        assert!(m.is_anomic_burner);
+    });
+    call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[
+            PyRep::Integer(3),
+            PyRep::Integer(ag4.agent_id),
+            PyRep::Integer(mid_burner as i64),
+        ],
+        &kw,
+    )
+    .await
+    .expect("Accept Anomic Burner mission");
+
+    for method in ["GetMissionObjectiveInfo", "GetMissionJournalInfo"] {
+        let info = call_agent_mgr(
+            &ctx,
+            &mut sess,
+            method,
+            &[PyRep::Integer(ag4.agent_id), PyRep::Integer(mid_burner as i64)],
+            &kw,
+        )
+        .await
+        .expect(method);
+        let Some(PyRep::List(duns)) = info.dict_get("dungeons") else {
+            panic!("{method} must include dungeons list");
+        };
+        assert_eq!(duns.len(), 1);
+        assert_eq!(
+            duns[0].dict_get("dungeonID"),
+            Some(&PyRep::Integer(did_burner as i64))
+        );
+        assert_eq!(
+            duns[0].dict_get("shipRestrictions"),
+            Some(&PyRep::Integer(1)),
+            "Anomic Burner mission must emit shipRestrictions == 1 in {method}"
+        );
+    }
+
+    let burner_restr = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "GetDungeonShipRestrictions",
+        &[PyRep::Integer(did_burner as i64)],
+        &kw,
+    )
+    .await
+    .expect("GetDungeonShipRestrictions for active Anomic Burner mission");
+    let Some(PyRep::List(burner_restricted_list)) = burner_restr.dict_get("restrictedShipTypes")
+    else {
+        panic!("expected restrictedShipTypes list");
+    };
+    assert_eq!(burner_restricted_list, template_restricted_list);
+    assert!(burner_restricted_list.contains(&PyRep::Integer(638)));
+    assert!(!burner_restricted_list.contains(&PyRep::Integer(587)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn epic_arc_dual_legacy_and_canonical_coalescing_across_completion_restart_branching_and_status() {
+    use crate::services::agents_missions::agents_standings_arcs::{
+        handle_extended, load_epic_arc_states, resolve_entry_epic_arc_id,
+        resolve_epic_arc_id_for_agent, save_epic_arc_states, EpicArcStateEntry,
+    };
+
+    let mut ctx = test_ctx();
+    ctx.set_clock(std::sync::Arc::new(
+        eve_db::clock::VirtualServerClock::with_fixed_base(1_800_000_000),
+    ));
+    let char_id = 90_000_001_i64;
+    let kw = HashMap::new();
+    let now = ctx.now_unix();
+
+    let arc_ag = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| {
+            a.agent_type_id == AGENT_TYPE_EPIC_ARC
+                && a.solar_system_id.is_some()
+                && a.station_id.is_some()
+                && ctx
+                    .sde
+                    .npc_corporations
+                    .get(&a.corporation_id)
+                    .and_then(|c| c.faction_id)
+                    == Some(500_001)
+        })
+        .min_by_key(|a| a.agent_id)
+        .cloned()
+        .expect("Caldari Epic Arc agent in SDE");
+    let sys_id = arc_ag.solar_system_id.unwrap();
+    let st_id = arc_ag.station_id.unwrap();
+    let (arc_id, _) = resolve_epic_arc_id_for_agent(&ctx, arc_ag.agent_id);
+    assert_eq!(arc_id, 40);
+
+    let mut sde = (*ctx.sde).clone();
+    sde.missions.clear();
+    for (mid, title) in [(14_603_u32, "Meet Sinas"), (14_616_u32, "Meet Sinas (Followup)")] {
+        sde.missions.insert(
+            mid,
+            eve_sde::MissionTemplate {
+                mission_id: mid,
+                title: title.into(),
+                is_courier: false,
+                lp_alpha: 0,
+                lp_omega: 0,
+                has_standing_rewards: true,
+                content_template: Some(
+                    "agent.missionTemplatizedContent_EpicArcTalkToAgentMission".into(),
+                ),
+                dungeon_id: None,
+            },
+        );
+    }
+    let unmapped_corp_id = 1_999_500_i64;
+    let unmapped_ag_id = 3_999_500_i64;
+    sde.npc_corporations.insert(
+        unmapped_corp_id,
+        eve_sde::NpcCorporationInfo {
+            corporation_id: unmapped_corp_id,
+            name: "Unmapped Epic Corp".into(),
+            ticker_name: "UEC".into(),
+            faction_id: Some(500_999),
+            solar_system_id: Some(sys_id),
+            station_id: Some(st_id),
+            tax_rate: 0.1,
+            ceo_id: None,
+        },
+    );
+    sde.agents.insert(
+        unmapped_ag_id,
+        eve_sde::AgentInfo {
+            agent_id: unmapped_ag_id,
+            name: "Unmapped Epic Agent".into(),
+            corporation_id: unmapped_corp_id,
+            division_id: 24,
+            level: 1,
+            station_id: Some(st_id),
+            solar_system_id: Some(sys_id),
+            agent_type_id: AGENT_TYPE_EPIC_ARC,
+            is_locator: false,
+            research_skills: vec![],
+        },
+    );
+    ctx.sde = std::sync::Arc::new(sde);
+
+    // Unmapped-faction fallback on empty legacy entry matches resolve_epic_arc_id_for_agent.
+    let (expected_fallback_arc, _) = resolve_epic_arc_id_for_agent(&ctx, unmapped_ag_id);
+    let empty_unmapped_entry = EpicArcStateEntry {
+        epic_arc_id: 2,
+        agent_id: unmapped_ag_id,
+        faction_id: 500_999,
+        chapter: 1,
+        completed_missions: Vec::new(),
+        chosen_branch: None,
+        completed_at_unix: None,
+        cooldown_until_unix: None,
+    };
+    assert_eq!(
+        resolve_entry_epic_arc_id(&ctx, &empty_unmapped_entry),
+        expected_fallback_arc
+    );
+
+    let req_count = ctx
+        .sde
+        .epic_arcs
+        .get(&arc_id)
+        .and_then(|e| (e.missions_count > 0).then_some(e.missions_count as usize))
+        .unwrap_or(3)
+        .max(2);
+    let split = req_count / 2;
+    let mut legacy_done = vec![14_603_u32];
+    for offset in 1..split {
+        legacy_done.push(90_100 + offset as u32);
+    }
+    let canon_needed = (req_count - 1).saturating_sub(legacy_done.len());
+    let canon_done: Vec<u32> = (0..canon_needed).map(|offset| 90_200 + offset as u32).collect();
+    assert_eq!(legacy_done.len() + canon_done.len(), req_count - 1);
+
+    let mut sess = char_session(char_id, Some(sys_id), Some(st_id));
+
+    // A. Split completions across legacy (2) + canonical (40) entries coalesce on DoAction(6),
+    //    complete the arc cleanly without soft-locking, and enforce the 90-day cooldown.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.standings.insert(arc_ag.corporation_id, 6.0);
+            ch.standings.insert(500_001, 6.0);
+        }
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 1,
+                    completed_missions: legacy_done.clone(),
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: arc_id,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 2,
+                    completed_missions: canon_done.clone(),
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+            ],
+        );
+        mission_fixture::insert(
+            snap,
+            make_timed_mission(
+                14_616,
+                char_id,
+                arc_ag.agent_id,
+                sys_id,
+                "Accepted",
+                None,
+                now + 86_400,
+                Some(now + 86_400),
+            )
+            .origin_station_id(Some(st_id)),
+        );
+    });
+    let comp_rep = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[
+            PyRep::Integer(6),
+            PyRep::Integer(arc_ag.agent_id),
+            PyRep::Integer(14_616),
+        ],
+        &kw,
+    )
+    .await
+    .expect("dual-row Epic Arc final completion succeeds");
+    assert_eq!(
+        agent_action_info(&comp_rep).dict_get("state"),
+        Some(&PyRep::String("Completed".into()))
+    );
+    ctx.db.with_snapshot(|snap| {
+        let states = load_epic_arc_states(snap, char_id);
+        assert_eq!(
+            states.len(),
+            1,
+            "DoAction(6) must coalesce duplicate legacy+canonical rows into 1 entry"
+        );
+        assert_eq!(states[0].epic_arc_id, arc_id);
+        assert_eq!(states[0].completed_missions.len(), req_count);
+        assert!(states[0].completed_at_unix.is_some());
+        assert!(states[0].cooldown_until_unix.is_some());
+    });
+    let has_epic_cd = handle_extended(
+        &ctx,
+        &mut sess,
+        "epicArcStatus",
+        "AgentHasEpicMissionsForCharacter",
+        &[PyRep::Integer(arc_ag.agent_id)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(has_epic_cd, PyRep::Bool(false));
+    let cd_offer_err = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(1), PyRep::Integer(arc_ag.agent_id)],
+        &kw,
+    )
+    .await
+    .expect_err("completed coalesced Epic Arc must enforce 90-day cooldown");
+    assert_eq!(cd_offer_err.code, "EpicArcOnCooldown");
+
+    // B. Post-cooldown restart clears BOTH legacy and canonical rows so stale cooldowns/missions
+    //    cannot linger in unmerged sibling entries.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_603],
+                    chosen_branch: Some("LegacyBranch".into()),
+                    completed_at_unix: Some(now - 8_000_000),
+                    cooldown_until_unix: Some(now - 100),
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: arc_id,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_616],
+                    chosen_branch: Some("CanonicalBranch".into()),
+                    completed_at_unix: Some(now - 7_900_000),
+                    cooldown_until_unix: Some(now - 50),
+                },
+            ],
+        );
+        mission_fixture::insert(
+            snap,
+            make_timed_mission(
+                14_603,
+                char_id,
+                arc_ag.agent_id,
+                sys_id,
+                "Accepted",
+                None,
+                now + 86_400,
+                Some(now + 86_400),
+            )
+            .origin_station_id(Some(st_id)),
+        );
+    });
+    let has_epic_ready = handle_extended(
+        &ctx,
+        &mut sess,
+        "epicArcStatus",
+        "AgentHasEpicMissionsForCharacter",
+        &[PyRep::Integer(arc_ag.agent_id)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(has_epic_ready, PyRep::Bool(true));
+    let restart_comp = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[
+            PyRep::Integer(6),
+            PyRep::Integer(arc_ag.agent_id),
+            PyRep::Integer(14_603),
+        ],
+        &kw,
+    )
+    .await
+    .expect("post-cooldown restart mission 1 completes");
+    assert_eq!(
+        agent_action_info(&restart_comp).dict_get("state"),
+        Some(&PyRep::String("Completed".into()))
+    );
+    ctx.db.with_snapshot(|snap| {
+        let states = load_epic_arc_states(snap, char_id);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].epic_arc_id, arc_id);
+        assert_eq!(states[0].completed_missions, vec![14_603]);
+        assert_eq!(states[0].completed_at_unix, None);
+        assert_eq!(states[0].cooldown_until_unix, None);
+        assert_eq!(states[0].chosen_branch, None);
+        assert_eq!(states[0].chapter, 1);
+    });
+    let next_offer = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(1), PyRep::Integer(arc_ag.agent_id)],
+        &kw,
+    )
+    .await
+    .expect("restarted Epic Arc remains offerable after clearing stale sibling rows");
+    assert_eq!(
+        agent_action_info(&next_offer).dict_get("missionID"),
+        Some(&PyRep::Integer(14_616))
+    );
+
+    // C. DoAction(18/19) branching merges dual entries into one canonical row without duplicates.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 1,
+                    completed_missions: vec![14_603],
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: arc_id,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 2,
+                    completed_missions: vec![14_616],
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+            ],
+        );
+    });
+    let branch_rep = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[
+            PyRep::Integer(18),
+            PyRep::Integer(arc_ag.agent_id),
+            PyRep::String("Caldari".into()),
+        ],
+        &kw,
+    )
+    .await
+    .expect("Epic Arc Yes/No branching succeeds on dual entries");
+    assert_eq!(
+        branch_rep.dict_get("chosenBranch").and_then(PyRep::as_str),
+        Some("Caldari")
+    );
+    ctx.db.with_snapshot(|snap| {
+        let states = load_epic_arc_states(snap, char_id);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].epic_arc_id, arc_id);
+        assert_eq!(states[0].chosen_branch.as_deref(), Some("Caldari"));
+        assert!(states[0].completed_missions.contains(&14_603));
+        assert!(states[0].completed_missions.contains(&14_616));
+    });
+
+    // D. GetMyEpicArcStatus merges an empty legacy row + populated canonical row without emitting
+    //    a synthetic mission_id=0 placeholder entry alongside real missions.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 1,
+                    completed_missions: Vec::new(),
+                    chosen_branch: Some("LegacyBranchChoice".into()),
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: arc_id,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 2,
+                    completed_missions: vec![14_603],
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+            ],
+        );
+    });
+    let status_rep = handle_extended(
+        &ctx,
+        &mut sess,
+        "agentMgr",
+        "GetMyEpicArcStatus",
+        &[],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let PyRep::Dict(status_arcs) = status_rep else {
+        panic!("expected Dict from GetMyEpicArcStatus");
+    };
+    assert_eq!(status_arcs.len(), 1);
+    let (_, PyRep::Dict(status_missions)) = status_arcs
+        .iter()
+        .find(|(k, _)| k.as_i64() == Some(i64::from(arc_id)))
+        .expect("coalesced canonical arc key in GetMyEpicArcStatus")
+    else {
+        panic!("expected mission Dict under canonical arc key");
+    };
+    assert_eq!(
+        status_missions.len(),
+        1,
+        "must not emit synthetic mission_id=0 placeholder alongside completed 14_603: {status_missions:?}"
+    );
+    assert_eq!(status_missions[0].0.as_i64(), Some(14_603));
+    assert_eq!(
+        status_missions[0]
+            .1
+            .dict_get("chosenBranch")
+            .and_then(PyRep::as_str),
+        Some("LegacyBranchChoice")
+    );
+    assert_eq!(status_missions[0].1.dict_get("chapter"), Some(&PyRep::Integer(2)));
+
+    // E. Active legacy row + expired completed canonical row drops the stale completed canonical
+    //    row so offer filtering & status reflect the active legacy progress, and post-cooldown
+    //    branching clears prior expired completion metadata before saving 1 canonical row.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 1,
+                    completed_missions: vec![14_603],
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: arc_id,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_603, 14_616],
+                    chosen_branch: Some("OldBranch".into()),
+                    completed_at_unix: Some(now - 8_000_000),
+                    cooldown_until_unix: Some(now - 100),
+                },
+            ],
+        );
+    });
+    let active_legacy_offer = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(1), PyRep::Integer(arc_ag.agent_id)],
+        &kw,
+    )
+    .await
+    .expect("active legacy row keeps 14_603 excluded and offers 14_616 despite expired canonical row");
+    assert_eq!(
+        agent_action_info(&active_legacy_offer).dict_get("missionID"),
+        Some(&PyRep::Integer(14_616))
+    );
+    let active_legacy_status = handle_extended(
+        &ctx,
+        &mut sess,
+        "agentMgr",
+        "GetMyEpicArcStatus",
+        &[],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let PyRep::Dict(al_arcs) = active_legacy_status else {
+        panic!("expected Dict from GetMyEpicArcStatus");
+    };
+    let (_, PyRep::Dict(al_missions)) = al_arcs
+        .iter()
+        .find(|(k, _)| k.as_i64() == Some(i64::from(arc_id)))
+        .expect("arc_id present in GetMyEpicArcStatus")
+    else {
+        panic!("expected mission Dict");
+    };
+    assert!(al_missions.iter().any(|(k, v)| {
+        k.as_i64() == Some(14_603) && v.dict_get("state").and_then(PyRep::as_str) == Some("Active")
+    }));
+
+    // Post-cooldown branching clears stale expired completion state across dual entries, and
+    // GetReplayTimestamp reads active cooldowns from coalesced Epic Arc entries.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_603],
+                    chosen_branch: None,
+                    completed_at_unix: Some(now - 8_000_000),
+                    cooldown_until_unix: Some(now - 100),
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: arc_id,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_616],
+                    chosen_branch: None,
+                    completed_at_unix: Some(now - 7_900_000),
+                    cooldown_until_unix: Some(now - 50),
+                },
+            ],
+        );
+    });
+    let _ = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[
+            PyRep::Integer(19),
+            PyRep::Integer(arc_ag.agent_id),
+            PyRep::String("RestartedBranch".into()),
+        ],
+        &kw,
+    )
+    .await
+    .expect("post-cooldown branching succeeds");
+    ctx.db.with_snapshot(|snap| {
+        let states = load_epic_arc_states(snap, char_id);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].epic_arc_id, arc_id);
+        assert_eq!(states[0].chapter, 2);
+        assert_eq!(states[0].chosen_branch.as_deref(), Some("RestartedBranch"));
+        assert!(states[0].completed_missions.is_empty());
+        assert_eq!(states[0].completed_at_unix, None);
+        assert_eq!(states[0].cooldown_until_unix, None);
+    });
+
+    // Coalesced GetReplayTimestamp returns active cooldown even across split agent IDs in same arc.
+    let other_caldari_arc_ag = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| {
+            a.agent_type_id == AGENT_TYPE_EPIC_ARC
+                && a.agent_id != arc_ag.agent_id
+                && resolve_epic_arc_id_for_agent(&ctx, a.agent_id).0 == arc_id
+        })
+        .min_by_key(|a| a.agent_id)
+        .map(|a| a.agent_id)
+        .unwrap_or(arc_ag.agent_id);
+    let cd_until = now + 5_000;
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_603],
+                    chosen_branch: None,
+                    completed_at_unix: Some(now - 10),
+                    cooldown_until_unix: Some(cd_until),
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: arc_id,
+                    agent_id: other_caldari_arc_ag,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_616],
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+            ],
+        );
+    });
+    let bound_first = crate::router::BoundObjectEntry {
+        bound_id: 901,
+        session_id: sess.session_id,
+        user_id: sess.user_id.unwrap_or(1),
+        character_id: char_id,
+        service: "agentMgr".into(),
+        object_id: arc_ag.agent_id,
+        oid_str: format!("N=1:{}", arc_ag.agent_id),
+        ref_id: 901,
+        is_simulated_stub: false,
+    };
+    let replay_ts = crate::services::agents_missions::agents_standings_arcs::handle_extended_with_bound(
+        &ctx,
+        &mut sess,
+        Some(&bound_first),
+        "agentMgr",
+        "GetReplayTimestamp",
+        &[PyRep::Integer(char_id)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let expected_ft = (cd_until as i64) * 10_000_000 + 116_444_736_000_000_000;
+    assert_eq!(replay_ts, PyRep::Integer(expected_ft));
+
+    // F. Completing an accepted mission while an active 90-day cooldown is present across coalesced
+    //    dual rows (or multi-agent pre-accepted missions) must preserve cooldown_until_unix,
+    //    completed_at_unix, and chosen_branch, reject subsequent offers/branching with
+    //    EpicArcOnCooldown, and prune any older expired completed sibling rows.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_603],
+                    chosen_branch: Some("ActiveCooldownBranch".into()),
+                    completed_at_unix: Some(now - 10),
+                    cooldown_until_unix: Some(cd_until),
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: arc_id,
+                    agent_id: other_caldari_arc_ag,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_616],
+                    chosen_branch: Some("StaleExpiredBranch".into()),
+                    completed_at_unix: Some(now - 8_000_000),
+                    cooldown_until_unix: Some(now - 100),
+                },
+            ],
+        );
+        mission_fixture::insert(
+            snap,
+            make_timed_mission(
+                14_616,
+                char_id,
+                other_caldari_arc_ag,
+                sys_id,
+                "Accepted",
+                None,
+                now + 86_400,
+                Some(now + 86_400),
+            )
+            .origin_station_id(Some(st_id)),
+        );
+    });
+    let mut sess_other = char_session(
+        char_id,
+        ctx.sde.agents[&other_caldari_arc_ag].solar_system_id,
+        ctx.sde.agents[&other_caldari_arc_ag].station_id,
+    );
+    let cd_comp = call_agent_mgr(
+        &ctx,
+        &mut sess_other,
+        "DoAction",
+        &[
+            PyRep::Integer(6),
+            PyRep::Integer(other_caldari_arc_ag),
+            PyRep::Integer(14_616),
+        ],
+        &kw,
+    )
+    .await
+    .expect("completing already-accepted mission during active cooldown succeeds");
+    assert_eq!(
+        agent_action_info(&cd_comp).dict_get("state"),
+        Some(&PyRep::String("Completed".into()))
+    );
+    ctx.db.with_snapshot(|snap| {
+        let states = load_epic_arc_states(snap, char_id);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].epic_arc_id, arc_id);
+        assert_eq!(states[0].completed_at_unix, Some(now - 10));
+        assert_eq!(states[0].cooldown_until_unix, Some(cd_until));
+        assert_eq!(
+            states[0].chosen_branch.as_deref(),
+            Some("ActiveCooldownBranch")
+        );
+        assert_eq!(states[0].completed_missions, vec![14_603, 14_616]);
+    });
+    let branch_cd_err = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[
+            PyRep::Integer(18),
+            PyRep::Integer(arc_ag.agent_id),
+            PyRep::String("ShouldNotOverwrite".into()),
+        ],
+        &kw,
+    )
+    .await
+    .expect_err("branching during active cooldown must reject with EpicArcOnCooldown");
+    assert_eq!(branch_cd_err.code, "EpicArcOnCooldown");
+    for offer_action in [1_i64, 2_i64] {
+        let reoffer_cd_err = call_agent_mgr(
+            &ctx,
+            &mut sess,
+            "DoAction",
+            &[PyRep::Integer(offer_action), PyRep::Integer(arc_ag.agent_id)],
+            &kw,
+        )
+        .await
+        .expect_err("DoAction(1/2) must still enforce preserved active cooldown");
+        assert_eq!(reoffer_cd_err.code, "EpicArcOnCooldown");
+    }
+
+    // Multi-agent pre-accepted second mission must not wipe or reset the freshly set 90-day cooldown.
+    let mut multi_legacy = vec![14_603_u32];
+    for offset in 1..req_count.saturating_sub(1) {
+        multi_legacy.push(90_300 + offset as u32);
+    }
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[EpicArcStateEntry {
+                epic_arc_id: arc_id,
+                agent_id: arc_ag.agent_id,
+                faction_id: 500_001,
+                chapter: 2,
+                completed_missions: multi_legacy,
+                chosen_branch: Some("MainBranch".into()),
+                completed_at_unix: None,
+                cooldown_until_unix: None,
+            }],
+        );
+        mission_fixture::insert(
+            snap,
+            make_timed_mission(
+                14_616,
+                char_id,
+                arc_ag.agent_id,
+                sys_id,
+                "Accepted",
+                None,
+                now + 86_400,
+                Some(now + 86_400),
+            )
+            .origin_station_id(Some(st_id)),
+        );
+        mission_fixture::insert(
+            snap,
+            make_timed_mission(
+                14_603,
+                char_id,
+                other_caldari_arc_ag,
+                sys_id,
+                "Accepted",
+                None,
+                now + 86_400,
+                Some(now + 86_400),
+            )
+            .origin_station_id(Some(st_id)),
+        );
+    });
+    call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[
+            PyRep::Integer(6),
+            PyRep::Integer(arc_ag.agent_id),
+            PyRep::Integer(14_616),
+        ],
+        &kw,
+    )
+    .await
+    .expect("first agent completes final mission and starts 90-day cooldown");
+    call_agent_mgr(
+        &ctx,
+        &mut sess_other,
+        "DoAction",
+        &[
+            PyRep::Integer(6),
+            PyRep::Integer(other_caldari_arc_ag),
+            PyRep::Integer(14_603),
+        ],
+        &kw,
+    )
+    .await
+    .expect("second agent completes pre-accepted mission");
+    ctx.db.with_snapshot(|snap| {
+        let states = load_epic_arc_states(snap, char_id);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].completed_at_unix, Some(now));
+        assert_eq!(states[0].cooldown_until_unix, Some(now + 7_776_000));
+        assert_eq!(states[0].chosen_branch.as_deref(), Some("MainBranch"));
+    });
+    let multi_reoffer_err = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(1), PyRep::Integer(arc_ag.agent_id)],
+        &kw,
+    )
+    .await
+    .expect_err("multi-agent second completion must not wipe 90-day cooldown");
+    assert_eq!(multi_reoffer_err.code, "EpicArcOnCooldown");
 }

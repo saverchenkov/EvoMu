@@ -832,6 +832,7 @@ fn raw_notify_ratchet_holds_and_migrated_files_stay_clean() {
         "services/macho_cluster_mgmt.rs",
         "services/insurgency_complex_ops_ext.rs",
         "services/industry_pi.rs",
+        "services/industry_job_queries.rs",
         "services/fitting_ship_bays.rs",
         "services/fitting_containers_ships.rs",
         "services/fitting_cycles_overheat.rs",

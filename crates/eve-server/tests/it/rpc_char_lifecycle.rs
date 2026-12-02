@@ -218,6 +218,7 @@ async fn test_char_mgr_character_profile_info_and_lifecycle() {
             victim_alliance_id: None,
             attacker_corp_id: 98_000_002,
             attacker_alliance_id: None,
+            affiliations_stamped: false,
         });
         snap.killmails.insert(88002, eve_db::KillmailRecord {
             kill_id: 88002,
@@ -231,6 +232,7 @@ async fn test_char_mgr_character_profile_info_and_lifecycle() {
             victim_alliance_id: None,
             attacker_corp_id: 98_000_001,
             attacker_alliance_id: None,
+            affiliations_stamped: false,
         });
         snap.combat_crimewatch_state.detailed_killmails.insert(88002, eve_db::DetailedKillmail {
             kill_id: 88002,

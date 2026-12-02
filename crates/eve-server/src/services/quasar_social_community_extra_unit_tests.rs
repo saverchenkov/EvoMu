@@ -437,6 +437,7 @@ fn war_handlers_cover_errors_lifecycle_meta_killmail_stats_and_allies_filtering(
                     attacker_corp_id: 1_001,
                     attacker_alliance_id: None,
                     total_value_isk: 1_000.0,
+                    affiliations_stamped: false,
                 },
             );
         }
@@ -455,6 +456,7 @@ fn war_handlers_cover_errors_lifecycle_meta_killmail_stats_and_allies_filtering(
                 attacker_corp_id: 2_002,
                 attacker_alliance_id: None,
                 total_value_isk: 1_000.0,
+                affiliations_stamped: false,
             },
         );
         // Unrelated killmail (attacker 1001, victim 9999) -> must not be counted
@@ -472,6 +474,7 @@ fn war_handlers_cover_errors_lifecycle_meta_killmail_stats_and_allies_filtering(
                 attacker_corp_id: 1_001,
                 attacker_alliance_id: None,
                 total_value_isk: 1_000.0,
+                affiliations_stamped: false,
             },
         );
     });

@@ -3,30 +3,32 @@
 //!
 //! All reads of "active war / active ally" honor war combat warm-up (`WAR_TIMER_SECS` for
 //! non-mutual wars), scheduled finish timestamps (`finish_at_unix`), and ally windows
-//! (`[effective_unix, ally_expires_unix)`). All state mutations update `snap.wars`,
-//! `snap.war_state`, and `snap.war_lifecycle_meta` together so the three stores never diverge.
+//! (`[effective_unix, expires_unix)`). All state mutations update `snap.wars`,
+//! `snap.war_state`, `snap.war_lifecycle_meta`, and `snap.war_kills_index` together so the
+//! stores never diverge.
 
 #![forbid(unsafe_code)]
 
 use crate::domain::DomainError;
 use eve_db::clock::WallFileTime;
 use eve_db::snapshot_ext::WarAllyRecord;
+pub use eve_db::snapshot_ext::{
+    entity_matches_war_owner, is_ally_neg_active_at, is_ally_window_active_at,
+    resolve_entity_alliance_id, war_matches_killmail, war_matches_killmail_with_fallback,
+    war_started_unix, WAR_TIMER_SECS,
+};
 use eve_db::{
-    IskCents, PersistedNegKind, PersistedPeaceTreaty, PersistedWarMeta, PersistedWarNegotiation,
-    WarRecord, WorldStateSnapshot,
+    IskCents, PersistedNegKind, PersistedNegStatus, PersistedPeaceTreaty, PersistedWarMeta,
+    PersistedWarNegotiation, WarRecord, WorldStateSnapshot,
 };
 use eve_sde::classification::is_npc_corp_id_range;
 
 /// War declaration ISK fee charged to the aggressor corporation's master wallet (`#506`).
 pub const WAR_DECLARATION_FEE_ISK: i64 = 100_000_000;
-/// 24-hour warm-up / cooldown window (seconds) for war start, surrender, ally entry, and retraction.
-pub const WAR_TIMER_SECS: u64 = 86_400;
 /// 14-day peace treaty duration (seconds) after an accepted surrender negotiation.
 pub const PEACE_TREATY_SECS: u64 = 14 * 86_400;
-/// Maximum relative extension duration accepted by `GMExtendAllyContract` (seconds, 365 days).
-pub const MAX_ALLY_CONTRACT_EXTEND_SECS: u64 = 365 * 86_400;
 
-/// Action requested against a pending `"Offered"` ally negotiation.
+/// Action requested against a pending `Offered` ally negotiation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AllyNegotiationAction {
     Accept,
@@ -53,6 +55,13 @@ pub struct AllyNegotiationOutcome {
     pub effective_unix: Option<u64>,
 }
 
+/// Outcome of [`resolve_surrender_negotiation`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurrenderNegotiationOutcome {
+    pub war_id: i64,
+    pub timing: Option<(u64, u64)>,
+}
+
 /// Previous and updated Unix timestamps produced by [`set_declare_time`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeclareTimeUpdate {
@@ -62,13 +71,18 @@ pub struct DeclareTimeUpdate {
 }
 
 impl AllyNegotiationAction {
-    /// Wire status string written to `PersistedWarNegotiation::status`.
-    pub const fn status_str(self) -> &'static str {
+    /// Typed [`PersistedNegStatus`] written to `PersistedWarNegotiation::status`.
+    pub const fn status(self) -> PersistedNegStatus {
         match self {
-            Self::Accept => "Accepted",
-            Self::Decline => "Declined",
-            Self::Retract => "Retracted",
+            Self::Accept => PersistedNegStatus::Accepted,
+            Self::Decline => PersistedNegStatus::Declined,
+            Self::Retract => PersistedNegStatus::Retracted,
         }
+    }
+
+    /// Wire status string written to negotiation responses and notifications.
+    pub const fn status_str(self) -> &'static str {
+        self.status().as_str()
     }
 }
 
@@ -96,23 +110,6 @@ pub fn opt_unix_to_filetime(unix_secs: Option<u64>) -> Option<i64> {
     opt_unix_to_wall_filetime(unix_secs).map(WallFileTime::as_ticks)
 }
 
-/// Resolves the positive alliance ID for a corporation (`CorporationRecord::alliance_id`)
-/// or a known alliance entity (`snap.alliances` or any member corporation's `alliance_id`).
-pub fn resolve_entity_alliance_id(snap: &WorldStateSnapshot, entity_id: i64) -> Option<i64> {
-    if entity_id <= 0 {
-        return None;
-    }
-    if let Some(corp) = snap.corporations.get(&entity_id) {
-        return corp.alliance_id.filter(|&a| a > 0);
-    }
-    (snap.alliances.contains_key(&entity_id)
-        || snap
-            .corporations
-            .values()
-            .any(|c| c.alliance_id == Some(entity_id)))
-    .then_some(entity_id)
-}
-
 #[inline]
 fn effective_alliance_id(
     snap: &WorldStateSnapshot,
@@ -120,7 +117,7 @@ fn effective_alliance_id(
     alliance_hint: Option<i64>,
 ) -> Option<i64> {
     alliance_hint
-        .filter(|&a| a > 0)
+        .filter(|&a| a > 0 && snap.alliances.contains_key(&a))
         .or_else(|| resolve_entity_alliance_id(snap, entity_id))
 }
 
@@ -128,24 +125,6 @@ fn effective_alliance_id(
 pub fn same_alliance(snap: &WorldStateSnapshot, entity_a: i64, entity_b: i64) -> bool {
     let aa = resolve_entity_alliance_id(snap, entity_a);
     aa.is_some() && aa == resolve_entity_alliance_id(snap, entity_b)
-}
-
-/// Returns `true` if `entity_id` matches war owner/ally `owner_id` directly, or belongs to
-/// alliance `owner_id` (when `owner_id` is an alliance entity rather than a corporation).
-pub fn entity_matches_war_owner(
-    snap: &WorldStateSnapshot,
-    entity_id: i64,
-    entity_alliance_hint: Option<i64>,
-    owner_id: i64,
-) -> bool {
-    if owner_id <= 0 {
-        return false;
-    }
-    if entity_id > 0 && entity_id == owner_id {
-        return true;
-    }
-    let resolved_alliance = effective_alliance_id(snap, entity_id, entity_alliance_hint);
-    !snap.corporations.contains_key(&owner_id) && resolved_alliance == Some(owner_id)
 }
 
 /// Returns `true` when `corp_id` is `side_id` itself or is the executor corp of alliance `side_id`.
@@ -157,43 +136,6 @@ pub fn corp_represents_war_side(snap: &WorldStateSnapshot, corp_id: i64, side_id
                 .alliances
                 .get(&side_id)
                 .is_some_and(|a| a.executor_corp_id == corp_id))
-}
-
-/// Returns `true` when `[effective_unix, expires_unix)` covers `at_unix`.
-#[inline]
-pub fn is_ally_window_active_at(
-    effective_unix: u64,
-    expires_unix: Option<u64>,
-    at_unix: u64,
-) -> bool {
-    at_unix >= effective_unix && expires_unix.is_none_or(|exp| at_unix < exp)
-}
-
-/// Returns `true` when accepted ally negotiation `n` is active at `at_unix`
-/// (`at_unix >= effective_unix` and not past any configured `ally_expires_unix`).
-pub fn is_ally_neg_active_at(
-    snap: &WorldStateSnapshot,
-    n: &PersistedWarNegotiation,
-    at_unix: u64,
-) -> bool {
-    n.kind == PersistedNegKind::Ally
-        && n.status == "Accepted"
-        && is_ally_window_active_at(
-            n.effective_unix.unwrap_or(0),
-            snap.war_state.ally_expires_unix.get(&(n.war_id, n.from_corp)).copied(),
-            at_unix,
-        )
-}
-
-/// Returns the combat-start Unix timestamp for `w`: `started_unix` when `w.mutual` is `true`,
-/// otherwise `started_unix + WAR_TIMER_SECS`.
-#[inline]
-pub fn war_started_unix(w: &WarRecord) -> u64 {
-    if w.mutual {
-        w.started_unix
-    } else {
-        w.started_unix.saturating_add(WAR_TIMER_SECS)
-    }
 }
 
 /// Returns `true` when `w` permits legal war combat at `now_unix`:
@@ -225,15 +167,12 @@ fn is_defender_or_ally_opt(
     entity_matches_war_owner(snap, entity_id, alliance_hint, w.defender_corp_id)
         || snap.war_state.negotiations.iter().any(|n| {
             let ally_ok = match now_unix_opt {
-                Some(now) => is_ally_neg_active_at(snap, n, now),
+                Some(now) => is_ally_neg_active_at(n, now),
                 None => {
                     n.kind == PersistedNegKind::Ally
-                        && n.status == "Accepted"
-                        && snap
-                            .war_state
-                            .ally_expires_unix
-                            .get(&(n.war_id, n.from_corp))
-                            .is_none_or(|&exp| exp > n.effective_unix.unwrap_or(0))
+                        && n.status == PersistedNegStatus::Accepted
+                        && n.expires_unix
+                            .is_none_or(|exp| exp > n.effective_unix.unwrap_or(0))
                 }
             };
             n.war_id == w.war_id
@@ -413,7 +352,7 @@ pub fn is_war_participant(
     }
     snap.war_state.negotiations.iter().any(|n| {
         n.war_id == war_id
-            && is_ally_neg_active_at(snap, n, now_unix)
+            && is_ally_neg_active_at(n, now_unix)
             && entity_matches_war_owner(snap, entity_id, alliance_hint, n.from_corp)
     })
 }
@@ -429,59 +368,19 @@ fn is_war_defender_or_ally_for_killmail(
     entity_matches_war_owner(snap, corp, alliance, defender_corp_id)
         || snap.war_state.negotiations.iter().any(|n| {
             n.war_id == war_id
-                && n.kind == PersistedNegKind::Ally
-                && n.status == "Accepted"
-                && (kill_time_unix == 0 || is_ally_neg_active_at(snap, n, kill_time_unix))
+                && is_ally_neg_active_at(n, kill_time_unix)
                 && entity_matches_war_owner(snap, corp, alliance, n.from_corp)
         })
-}
-
-fn war_matches_killmail(
-    snap: &WorldStateSnapshot,
-    war_id: i64,
-    w: &WarRecord,
-    vic_corp: i64,
-    vic_alliance: Option<i64>,
-    attackers: &[(i64, Option<i64>)],
-    kill_time_unix: u64,
-) -> bool {
-    if kill_time_unix > 0 {
-        if kill_time_unix < w.started_unix {
-            return false;
-        }
-        if snap
-            .war_state
-            .wars
-            .get(&war_id)
-            .and_then(|m| m.finish_at_unix)
-            .is_some_and(|fin| kill_time_unix > fin)
-        {
-            return false;
-        }
-    }
-    let is_agg = |corp: i64, alliance: Option<i64>| {
-        entity_matches_war_owner(snap, corp, alliance, w.aggressor_corp_id)
-    };
-    let is_def = |corp: i64, alliance: Option<i64>| {
-        is_war_defender_or_ally_for_killmail(
-            snap,
-            war_id,
-            w.defender_corp_id,
-            corp,
-            alliance,
-            kill_time_unix,
-        )
-    };
-    (is_agg(vic_corp, vic_alliance) && attackers.iter().any(|&(c, a)| is_def(c, a)))
-        || (is_def(vic_corp, vic_alliance) && attackers.iter().any(|&(c, a)| is_agg(c, a)))
 }
 
 /// Returns `true` when `caller_corp` (with optional `caller_alliance`) is authorized to read a
 /// killmail (`victim` vs `attackers`) at `kill_time_unix` via an active or historical war.
 ///
-/// Honors war `[started_unix, finish_at_unix]` and ally `[effective_unix, ally_expires_unix)`
-/// windows whenever `kill_time_unix > 0`.
-pub fn is_war_killmail_authorized(
+/// Honors known kill time (`> 0`), 24h warmup (`war_started_unix`), finish timestamps, and
+/// ally `[effective_unix, expires_unix)` windows. When `allow_alliance_fallback` is `false`
+/// (definitively stamped kill-time affiliations), `None` party alliances never fall back to
+/// current `snap.alliances`.
+pub fn is_war_killmail_authorized_with_fallback(
     snap: &WorldStateSnapshot,
     caller_corp: i64,
     caller_alliance: Option<i64>,
@@ -489,12 +388,13 @@ pub fn is_war_killmail_authorized(
     vic_alliance: Option<i64>,
     attackers: &[(i64, Option<i64>)],
     kill_time_unix: u64,
+    allow_alliance_fallback: bool,
 ) -> bool {
     if caller_corp <= 0 || is_npc_corp_id_range(caller_corp) {
         return false;
     }
     snap.wars.iter().any(|(&war_id, w)| {
-        war_matches_killmail(
+        war_matches_killmail_with_fallback(
             snap,
             war_id,
             w,
@@ -502,6 +402,7 @@ pub fn is_war_killmail_authorized(
             vic_alliance,
             attackers,
             kill_time_unix,
+            allow_alliance_fallback,
         ) && (entity_matches_war_owner(snap, caller_corp, caller_alliance, w.aggressor_corp_id)
             || is_war_defender_or_ally_for_killmail(
                 snap,
@@ -514,23 +415,48 @@ pub fn is_war_killmail_authorized(
     })
 }
 
+/// Backward-compatible wrapper allowing current-alliance fallback for `None` alliance hints.
+pub fn is_war_killmail_authorized(
+    snap: &WorldStateSnapshot,
+    caller_corp: i64,
+    caller_alliance: Option<i64>,
+    vic_corp: i64,
+    vic_alliance: Option<i64>,
+    attackers: &[(i64, Option<i64>)],
+    kill_time_unix: u64,
+) -> bool {
+    is_war_killmail_authorized_with_fallback(
+        snap,
+        caller_corp,
+        caller_alliance,
+        vic_corp,
+        vic_alliance,
+        attackers,
+        kill_time_unix,
+        true,
+    )
+}
+
 /// Resolves the lowest matching `war_id` for a killmail (`victim` vs `attackers`) at
-/// `kill_time_unix`, honoring alliance wars, war `[started_unix, finish_at_unix]` bounds, and
-/// ally `[effective_unix, ally_expires_unix)` windows.
-pub fn resolve_killmail_war_id(
+/// `kill_time_unix`, honoring alliance wars, 24h warmup (`war_started_unix`), finish bounds,
+/// and ally `[effective_unix, expires_unix)` windows. When `allow_alliance_fallback` is `false`
+/// (definitively stamped kill-time affiliations), `None` alliances never fall back to current
+/// `snap.alliances`.
+pub fn resolve_killmail_war_id_with_fallback(
     snap: &WorldStateSnapshot,
     vic_corp: i64,
     vic_alliance: Option<i64>,
     attackers: &[(i64, Option<i64>)],
     kill_time_unix: u64,
+    allow_alliance_fallback: bool,
 ) -> Option<i64> {
-    if (vic_corp <= 0 && vic_alliance.is_none()) || attackers.is_empty() {
+    if kill_time_unix == 0 || (vic_corp <= 0 && vic_alliance.is_none()) || attackers.is_empty() {
         return None;
     }
     snap.wars
         .iter()
         .filter(|(&war_id, w)| {
-            war_matches_killmail(
+            eve_db::snapshot_ext::war_matches_killmail_with_fallback(
                 snap,
                 war_id,
                 w,
@@ -538,16 +464,35 @@ pub fn resolve_killmail_war_id(
                 vic_alliance,
                 attackers,
                 kill_time_unix,
+                allow_alliance_fallback,
             )
         })
         .map(|(&war_id, _)| war_id)
         .min()
 }
 
-fn ally_record_for_entity(snap: &WorldStateSnapshot, ally_id: i64) -> WarAllyRecord {
-    if !snap.corporations.contains_key(&ally_id)
-        && resolve_entity_alliance_id(snap, ally_id) == Some(ally_id)
-    {
+/// Backward-compatible wrapper allowing current-alliance fallback for `None` alliance hints.
+pub fn resolve_killmail_war_id(
+    snap: &WorldStateSnapshot,
+    vic_corp: i64,
+    vic_alliance: Option<i64>,
+    attackers: &[(i64, Option<i64>)],
+    kill_time_unix: u64,
+) -> Option<i64> {
+    resolve_killmail_war_id_with_fallback(
+        snap,
+        vic_corp,
+        vic_alliance,
+        attackers,
+        kill_time_unix,
+        true,
+    )
+}
+
+/// Builds a [`WarAllyRecord`] for an entity ID, tagging alliances vs corporations against
+/// `snap.alliances` and `snap.corporations`.
+pub fn resolve_ally_record(snap: &WorldStateSnapshot, ally_id: i64) -> WarAllyRecord {
+    if !snap.corporations.contains_key(&ally_id) && snap.alliances.contains_key(&ally_id) {
         WarAllyRecord {
             corporation_id: None,
             alliance_id: Some(ally_id),
@@ -564,6 +509,24 @@ fn ally_record_matches_id(ally: &WarAllyRecord, ally_id: i64) -> bool {
     ally.corporation_id == Some(ally_id) || ally.alliance_id == Some(ally_id)
 }
 
+fn ally_negotiation_expiry(
+    snap: &WorldStateSnapshot,
+    war_id: i64,
+    ally_id: i64,
+) -> Option<u64> {
+    snap.war_state
+        .negotiations
+        .iter()
+        .rev()
+        .find(|n| {
+            n.war_id == war_id
+                && n.kind == PersistedNegKind::Ally
+                && n.status == PersistedNegStatus::Accepted
+                && n.from_corp == ally_id
+        })
+        .and_then(|n| n.expires_unix)
+}
+
 fn is_lifecycle_ally_expired(
     snap: &WorldStateSnapshot,
     war_id: i64,
@@ -573,16 +536,11 @@ fn is_lifecycle_ally_expired(
     [ally.corporation_id, ally.alliance_id]
         .into_iter()
         .flatten()
-        .any(|id| {
-            snap.war_state
-                .ally_expires_unix
-                .get(&(war_id, id))
-                .is_some_and(|&exp| now_unix >= exp)
-        })
+        .any(|id| ally_negotiation_expiry(snap, war_id, id).is_some_and(|exp| now_unix >= exp))
 }
 
 /// Returns active defender [`WarAllyRecord`]s for `war_id` at `at_unix`, honoring ally
-/// `[effective_unix, ally_expires_unix)` windows while preserving unnegotiated lifecycle seeds.
+/// `[effective_unix, expires_unix)` windows while preserving unnegotiated lifecycle seeds.
 pub fn active_war_ally_records(
     snap: &WorldStateSnapshot,
     war_id: i64,
@@ -595,12 +553,12 @@ pub fn active_war_ally_records(
         .unwrap_or(&[]);
     let mut out: Vec<WarAllyRecord> = Vec::new();
     for n in &snap.war_state.negotiations {
-        if n.war_id == war_id && is_ally_neg_active_at(snap, n, at_unix) {
+        if n.war_id == war_id && is_ally_neg_active_at(n, at_unix) {
             let rec = lm_allies
                 .iter()
                 .find(|a| ally_record_matches_id(a, n.from_corp))
                 .cloned()
-                .unwrap_or_else(|| ally_record_for_entity(snap, n.from_corp));
+                .unwrap_or_else(|| resolve_ally_record(snap, n.from_corp));
             if !out.contains(&rec) {
                 out.push(rec);
             }
@@ -631,45 +589,60 @@ pub fn has_expired_lifecycle_allies(snap: &WorldStateSnapshot, now_unix: u64) ->
     })
 }
 
-/// Prunes expired allies (`now_unix >= ally_expires_unix`) from `snap.war_lifecycle_meta`.
+/// Prunes expired allies (`now_unix >= expires_unix`) from `snap.war_lifecycle_meta`.
 pub fn prune_expired_lifecycle_allies(snap: &mut WorldStateSnapshot, now_unix: u64) {
-    let exp_map = &snap.war_state.ally_expires_unix;
-    for (&war_id, lm) in &mut snap.war_lifecycle_meta {
-        lm.allies.retain(|ally| {
-            ![ally.corporation_id, ally.alliance_id]
-                .into_iter()
-                .flatten()
-                .any(|id| exp_map.get(&(war_id, id)).is_some_and(|&exp| now_unix >= exp))
-        });
+    let expired_by_war: Vec<(i64, Vec<i64>)> = snap
+        .war_lifecycle_meta
+        .iter()
+        .filter_map(|(&war_id, lm)| {
+            let expired: Vec<i64> = lm
+                .allies
+                .iter()
+                .filter_map(|ally| {
+                    [ally.corporation_id, ally.alliance_id]
+                        .into_iter()
+                        .flatten()
+                        .find(|&id| {
+                            ally_negotiation_expiry(snap, war_id, id)
+                                .is_some_and(|exp| now_unix >= exp)
+                        })
+                })
+                .collect();
+            (!expired.is_empty()).then_some((war_id, expired))
+        })
+        .collect();
+    for (war_id, expired_ids) in expired_by_war {
+        if let Some(lm) = snap.war_lifecycle_meta.get_mut(&war_id) {
+            lm.allies.retain(|ally| {
+                !expired_ids
+                    .iter()
+                    .any(|&id| ally_record_matches_id(ally, id))
+            });
+        }
+        snap.refresh_war_kills_for_war(war_id);
     }
 }
 
 /// Resolves `(time_started_unix, time_finished_unix)` for an accepted ally in `war_id`.
+///
+/// Returns `None` for `time_finished_unix` when the ally contract has no stored expiry, rather
+/// than synthesizing an arbitrary finish timestamp.
 pub fn ally_contract_window(
     snap: &WorldStateSnapshot,
     war_id: i64,
     ally_id: i64,
     fallback_now_unix: u64,
-) -> (u64, u64) {
-    let started = snap
-        .war_state
-        .negotiations
-        .iter()
-        .rev()
-        .find(|n| {
-            n.war_id == war_id
-                && n.kind == PersistedNegKind::Ally
-                && n.status == "Accepted"
-                && n.from_corp == ally_id
-        })
+) -> (u64, Option<u64>) {
+    let neg_opt = snap.war_state.negotiations.iter().rev().find(|n| {
+        n.war_id == war_id
+            && n.kind == PersistedNegKind::Ally
+            && n.status == PersistedNegStatus::Accepted
+            && n.from_corp == ally_id
+    });
+    let started = neg_opt
         .and_then(|n| n.effective_unix)
         .unwrap_or(fallback_now_unix);
-    let finished = snap
-        .war_state
-        .ally_expires_unix
-        .get(&(war_id, ally_id))
-        .copied()
-        .unwrap_or_else(|| started.saturating_add(WAR_TIMER_SECS));
+    let finished = neg_opt.and_then(|n| n.expires_unix);
     (started, finished)
 }
 
@@ -696,22 +669,13 @@ pub fn war_ally_record_for_entity(
             format!("Target {ally_id} cannot ally with its own war {}", war.war_id),
         ));
     }
-    if snap.corporations.contains_key(&ally_id) {
-        Ok(WarAllyRecord {
-            corporation_id: Some(ally_id),
-            alliance_id: None,
-        })
-    } else if resolve_entity_alliance_id(snap, ally_id) == Some(ally_id) {
-        Ok(WarAllyRecord {
-            corporation_id: None,
-            alliance_id: Some(ally_id),
-        })
-    } else {
-        Err(DomainError::invalid_input(
+    if !snap.corporations.contains_key(&ally_id) && !snap.alliances.contains_key(&ally_id) {
+        return Err(DomainError::invalid_input(
             "InvalidWarTarget",
             format!("Unknown corporation or alliance allyID {ally_id}"),
-        ))
+        ));
     }
+    Ok(resolve_ally_record(snap, ally_id))
 }
 
 /// Debits `amount` from `corp_id` master wallet division 1.
@@ -789,6 +753,7 @@ fn insert_war_record(
     meta.finished_unix = None;
     meta.open_for_allies = Some(false);
     meta.allies.clear();
+    snap.refresh_war_kills_for_war(war_id);
 }
 
 /// Charges `fee` from `aggressor_corp_id` and records a new non-mutual war across
@@ -878,6 +843,28 @@ pub fn set_open_for_allies(snap: &mut WorldStateSnapshot, war_id: i64, open: boo
     std::mem::replace(&mut meta.open_for_allies, open)
 }
 
+/// Atomically authorizes defender identity inside the write snapshot and updates `open_for_allies`.
+pub fn set_open_for_allies_checked(
+    snap: &mut WorldStateSnapshot,
+    war_id: i64,
+    caller_corp: i64,
+    open: bool,
+) -> Result<bool, DomainError> {
+    let Some(w) = snap.wars.get(&war_id) else {
+        return Err(DomainError::not_found(
+            "WarNotFound",
+            format!("War {war_id} not found"),
+        ));
+    };
+    if caller_corp != w.defender_corp_id {
+        return Err(DomainError::forbidden(
+            "NotWarDefender",
+            "Only the defender can open a war for allies",
+        ));
+    }
+    Ok(set_open_for_allies(snap, war_id, open))
+}
+
 /// Updates `started_unix` (`timeDeclared`) and lifecycle metadata (`declared_unix`, `started_unix`),
 /// returning [`DeclareTimeUpdate`] with previous/updated Unix timestamps.
 pub fn set_declare_time(
@@ -898,6 +885,7 @@ pub fn set_declare_time(
     let lm = snap.war_lifecycle_meta.entry(war_id).or_default();
     lm.declared_unix = Some(declared_unix);
     lm.started_unix = Some(new_started_unix);
+    snap.refresh_war_kills_for_war(war_id);
     Ok(DeclareTimeUpdate {
         prev_declared_unix,
         prev_started_unix,
@@ -923,6 +911,7 @@ pub fn set_finish_time(
     snap.war_state.wars.entry(war_id).or_default().finish_at_unix = new_finish;
     snap.war_lifecycle_meta.entry(war_id).or_default().finished_unix = new_finish;
     w.active = new_finish.is_none_or(|f| f > now_unix);
+    snap.refresh_war_kills_for_war(war_id);
     Ok(prev_finish)
 }
 
@@ -971,6 +960,7 @@ pub fn retract_mutual_war(
     let lm = snap.war_lifecycle_meta.entry(war_id).or_default();
     lm.retracted_unix = Some(now_unix);
     lm.finished_unix = Some(finish);
+    snap.refresh_war_kills_for_war(war_id);
     Ok(finish)
 }
 
@@ -979,25 +969,21 @@ fn has_unexpired_accepted_ally(
     war_id: i64,
     ally_id: i64,
     now_unix: u64,
-    skip_idx: Option<usize>,
+    skip_neg_id: Option<i64>,
 ) -> bool {
-    let ally_unexpired = snap
-        .war_state
-        .ally_expires_unix
-        .get(&(war_id, ally_id))
-        .is_none_or(|&exp| exp > now_unix);
-    ally_unexpired
-        && snap.war_state.negotiations.iter().enumerate().any(|(i, other)| {
-            Some(i) != skip_idx
-                && other.war_id == war_id
-                && other.kind == PersistedNegKind::Ally
-                && other.from_corp == ally_id
-                && other.status == "Accepted"
-        })
+    snap.war_state.negotiations.iter().any(|other| {
+        Some(other.id) != skip_neg_id
+            && other.war_id == war_id
+            && other.kind == PersistedNegKind::Ally
+            && other.from_corp == ally_id
+            && other.status == PersistedNegStatus::Accepted
+            && other.expires_unix.is_none_or(|exp| exp > now_unix)
+    })
 }
 
-/// Inserts a new `"Offered"` surrender or ally negotiation in `snap.war_state.negotiations`,
-/// enforcing ally offer uniqueness and cancelling superseded pending surrender offers.
+/// Inserts a new [`PersistedNegStatus::Offered`] surrender or ally negotiation inside the write
+/// transaction, validating war state, caller participation/eligibility, ally uniqueness, and
+/// cancelling superseded pending surrender offers atomically.
 pub fn create_negotiation(
     snap: &mut WorldStateSnapshot,
     war_id: i64,
@@ -1007,12 +993,50 @@ pub fn create_negotiation(
     message: String,
     now_unix: u64,
 ) -> Result<i64, DomainError> {
+    let Some(w) = snap.wars.get(&war_id).cloned() else {
+        return Err(DomainError::not_found(
+            "WarNotFound",
+            format!("War {war_id} not found"),
+        ));
+    };
+    if !w.active {
+        return Err(DomainError::precondition_failed(
+            "WarNotActive",
+            format!("War {war_id} has ended"),
+        ));
+    }
+    let war_meta = snap.war_state.wars.get(&war_id).cloned().unwrap_or_default();
     if kind == PersistedNegKind::Ally {
+        if from_corp == w.aggressor_corp_id
+            || from_corp == w.defender_corp_id
+            || same_alliance(snap, from_corp, w.aggressor_corp_id)
+            || same_alliance(snap, from_corp, w.defender_corp_id)
+        {
+            return Err(DomainError::forbidden(
+                "CannotAllyOwnWar",
+                "War participants cannot offer themselves as allies",
+            ));
+        }
+        if !war_meta.open_for_allies {
+            return Err(DomainError::precondition_failed(
+                "WarNotOpenForAllies",
+                "The defender has not opened this war for allies",
+            ));
+        }
+        if is_npc_corp_id_range(from_corp)
+            || (!snap.corporations.contains_key(&from_corp)
+                && !snap.alliances.contains_key(&from_corp))
+        {
+            return Err(DomainError::forbidden(
+                "NpcCorporationCannotAlly",
+                "Only player corporations can ally in wars",
+            ));
+        }
         let has_offered = snap.war_state.negotiations.iter().any(|neg| {
             neg.war_id == war_id
                 && neg.kind == PersistedNegKind::Ally
                 && neg.from_corp == from_corp
-                && neg.status == "Offered"
+                && neg.status == PersistedNegStatus::Offered
         });
         if has_offered || has_unexpired_accepted_ally(snap, war_id, from_corp, now_unix, None) {
             return Err(DomainError::conflict(
@@ -1021,12 +1045,26 @@ pub fn create_negotiation(
             ));
         }
     } else {
+        if !corp_represents_war_side(snap, from_corp, w.aggressor_corp_id)
+            && !corp_represents_war_side(snap, from_corp, w.defender_corp_id)
+        {
+            return Err(DomainError::forbidden(
+                "NotWarParticipant",
+                "Only war participants can negotiate surrender",
+            ));
+        }
+        if war_meta.finish_at_unix.is_some() {
+            return Err(DomainError::conflict(
+                "WarAlreadyEnding",
+                format!("War {war_id} surrender has already been accepted"),
+            ));
+        }
         for neg in &mut snap.war_state.negotiations {
             if neg.war_id == war_id
                 && neg.kind == PersistedNegKind::Surrender
-                && neg.status == "Offered"
+                && neg.status == PersistedNegStatus::Offered
             {
-                neg.status = "Cancelled".into();
+                neg.status = PersistedNegStatus::Cancelled;
             }
         }
     }
@@ -1040,8 +1078,9 @@ pub fn create_negotiation(
         from_corp,
         isk,
         message,
-        status: "Offered".into(),
+        status: PersistedNegStatus::Offered,
         effective_unix: None,
+        expires_unix: None,
     });
     Ok(id)
 }
@@ -1050,13 +1089,12 @@ fn find_offered_negotiation(
     snap: &WorldStateSnapshot,
     neg_id: i64,
     expected_kind: PersistedNegKind,
-) -> Result<(usize, PersistedWarNegotiation), DomainError> {
-    let Some((idx, neg)) = snap
+) -> Result<PersistedWarNegotiation, DomainError> {
+    let Some(neg) = snap
         .war_state
         .negotiations
         .iter()
-        .enumerate()
-        .find(|(_, n)| n.id == neg_id && n.status == "Offered")
+        .find(|n| n.id == neg_id && n.status == PersistedNegStatus::Offered)
     else {
         return Err(DomainError::not_found(
             "NegotiationNotFound",
@@ -1069,19 +1107,20 @@ fn find_offered_negotiation(
             format!("Negotiation {neg_id} is not of the requested kind"),
         ));
     }
-    Ok((idx, neg.clone()))
+    Ok(neg.clone())
 }
 
-/// Resolves a pending surrender negotiation (`AcceptSurrender` / `DeclineSurrender`), updating
-/// war finish timestamps, peace treaty state, and `war_lifecycle_meta` together.
+/// Resolves a pending surrender negotiation (`AcceptSurrender` / `DeclineSurrender`), addressing
+/// the negotiation by `neg_id` inside the write transaction and updating war finish timestamps,
+/// peace treaty state, `war_lifecycle_meta`, and `war_kills_index` together.
 pub fn resolve_surrender_negotiation(
     snap: &mut WorldStateSnapshot,
     neg_id: i64,
     caller_corp: i64,
     accepting: bool,
     now_unix: u64,
-) -> Result<Option<(u64, u64)>, DomainError> {
-    let (neg_idx, neg) = find_offered_negotiation(snap, neg_id, PersistedNegKind::Surrender)?;
+) -> Result<SurrenderNegotiationOutcome, DomainError> {
+    let neg = find_offered_negotiation(snap, neg_id, PersistedNegKind::Surrender)?;
     let Some(w) = snap.wars.get(&neg.war_id).cloned() else {
         return Err(DomainError::not_found(
             "WarNotFound",
@@ -1101,8 +1140,18 @@ pub fn resolve_surrender_negotiation(
         ));
     }
     if !accepting {
-        snap.war_state.negotiations[neg_idx].status = "Declined".into();
-        return Ok(None);
+        if let Some(target) = snap
+            .war_state
+            .negotiations
+            .iter_mut()
+            .find(|n| n.id == neg_id)
+        {
+            target.status = PersistedNegStatus::Declined;
+        }
+        return Ok(SurrenderNegotiationOutcome {
+            war_id: neg.war_id,
+            timing: None,
+        });
     }
     if !w.active {
         return Err(DomainError::precondition_failed(
@@ -1128,16 +1177,18 @@ pub fn resolve_surrender_negotiation(
     let effective = now_unix + WAR_TIMER_SECS;
     let expiry = effective + PEACE_TREATY_SECS;
     let st = &mut snap.war_state;
-    st.negotiations[neg_idx].status = "Accepted".into();
-    st.negotiations[neg_idx].effective_unix = Some(effective);
+    if let Some(target) = st.negotiations.iter_mut().find(|n| n.id == neg_id) {
+        target.status = PersistedNegStatus::Accepted;
+        target.effective_unix = Some(effective);
+    }
     st.wars.entry(neg.war_id).or_default().finish_at_unix = Some(effective);
-    for (i, other) in st.negotiations.iter_mut().enumerate() {
-        if i != neg_idx
+    for other in &mut st.negotiations {
+        if other.id != neg_id
             && other.war_id == neg.war_id
             && other.kind == PersistedNegKind::Surrender
-            && other.status == "Offered"
+            && other.status == PersistedNegStatus::Offered
         {
-            other.status = "Cancelled".into();
+            other.status = PersistedNegStatus::Cancelled;
         }
     }
     st.peace_treaties.push(PersistedPeaceTreaty {
@@ -1150,7 +1201,11 @@ pub fn resolve_surrender_negotiation(
         .entry(neg.war_id)
         .or_default()
         .finished_unix = Some(effective);
-    Ok(Some((effective, expiry)))
+    snap.refresh_war_kills_for_war(neg.war_id);
+    Ok(SurrenderNegotiationOutcome {
+        war_id: neg.war_id,
+        timing: Some((effective, expiry)),
+    })
 }
 
 fn ensure_lifecycle_ally(snap: &mut WorldStateSnapshot, war_id: i64, ally_rec: WarAllyRecord) {
@@ -1160,8 +1215,9 @@ fn ensure_lifecycle_ally(snap: &mut WorldStateSnapshot, war_id: i64, ally_rec: W
     }
 }
 
-/// Resolves an `"Offered"` ally negotiation (`AcceptAllyNegotiation`, `DeclineAllyOffer`, or
-/// `RetractWarAllyOffer`), syncing `negotiations`, `ally_expires_unix`, and `war_lifecycle_meta`.
+/// Resolves an `Offered` ally negotiation (`AcceptAllyNegotiation`, `DeclineAllyOffer`, or
+/// `RetractWarAllyOffer`), addressing negotiations by `neg_id` inside the write transaction and
+/// syncing `negotiations` (including `expires_unix`), `war_lifecycle_meta`, and `war_kills_index`.
 pub fn resolve_ally_negotiation(
     snap: &mut WorldStateSnapshot,
     neg_id: i64,
@@ -1169,7 +1225,7 @@ pub fn resolve_ally_negotiation(
     action: AllyNegotiationAction,
     now_unix: u64,
 ) -> Result<AllyNegotiationOutcome, DomainError> {
-    let (neg_idx, neg) = find_offered_negotiation(snap, neg_id, PersistedNegKind::Ally)?;
+    let neg = find_offered_negotiation(snap, neg_id, PersistedNegKind::Ally)?;
     let Some((w_active, defender_corp_id)) =
         snap.wars.get(&neg.war_id).map(|w| (w.active, w.defender_corp_id))
     else {
@@ -1189,7 +1245,14 @@ pub fn resolve_ally_negotiation(
         ));
     }
     if action != AllyNegotiationAction::Accept {
-        snap.war_state.negotiations[neg_idx].status = action.status_str().into();
+        if let Some(target) = snap
+            .war_state
+            .negotiations
+            .iter_mut()
+            .find(|n| n.id == neg_id)
+        {
+            target.status = action.status();
+        }
         return Ok(AllyNegotiationOutcome {
             war_id: neg.war_id,
             ally_id: neg.from_corp,
@@ -1202,7 +1265,7 @@ pub fn resolve_ally_negotiation(
             format!("War {} has ended", neg.war_id),
         ));
     }
-    if has_unexpired_accepted_ally(snap, neg.war_id, neg.from_corp, now_unix, Some(neg_idx)) {
+    if has_unexpired_accepted_ally(snap, neg.war_id, neg.from_corp, now_unix, Some(neg_id)) {
         return Err(DomainError::conflict(
             "AlreadyWarAlly",
             format!(
@@ -1225,24 +1288,27 @@ pub fn resolve_ally_negotiation(
 
     let effective = now_unix + WAR_TIMER_SECS;
     let st = &mut snap.war_state;
-    st.negotiations[neg_idx].status = "Accepted".into();
-    st.negotiations[neg_idx].effective_unix = Some(effective);
-    st.ally_expires_unix.remove(&(neg.war_id, neg.from_corp));
-    for (i, other) in st.negotiations.iter_mut().enumerate() {
-        if i != neg_idx
+    if let Some(target) = st.negotiations.iter_mut().find(|n| n.id == neg_id) {
+        target.status = PersistedNegStatus::Accepted;
+        target.effective_unix = Some(effective);
+        target.expires_unix = None;
+    }
+    for other in &mut st.negotiations {
+        if other.id != neg_id
             && other.war_id == neg.war_id
             && other.kind == PersistedNegKind::Ally
             && other.from_corp == neg.from_corp
         {
-            if other.status == "Offered" {
-                other.status = "Cancelled".into();
-            } else if other.status == "Accepted" {
-                other.status = "Expired".into();
+            if other.status == PersistedNegStatus::Offered {
+                other.status = PersistedNegStatus::Cancelled;
+            } else if other.status == PersistedNegStatus::Accepted {
+                other.status = PersistedNegStatus::Expired;
             }
         }
     }
-    let ally_rec = ally_record_for_entity(snap, neg.from_corp);
+    let ally_rec = resolve_ally_record(snap, neg.from_corp);
     ensure_lifecycle_ally(snap, neg.war_id, ally_rec);
+    snap.refresh_war_kills_for_war(neg.war_id);
     Ok(AllyNegotiationOutcome {
         war_id: neg.war_id,
         ally_id: neg.from_corp,
@@ -1250,8 +1316,8 @@ pub fn resolve_ally_negotiation(
     })
 }
 
-/// Applies `warRegistry.GMJoinDefender` across `negotiations`, `ally_expires_unix`, `war_state.wars`,
-/// and `war_lifecycle_meta`. Returns previous `open_for_allies`.
+/// Applies `warRegistry.GMJoinDefender` across `negotiations`, `war_state.wars`,
+/// `war_lifecycle_meta`, and `war_kills_index`. Returns previous `open_for_allies`.
 pub fn gm_join_defender(
     snap: &mut WorldStateSnapshot,
     war_id: i64,
@@ -1263,9 +1329,10 @@ pub fn gm_join_defender(
         n.war_id == war_id
             && n.kind == PersistedNegKind::Ally
             && n.from_corp == ally_id
-            && n.status == "Accepted"
+            && n.status == PersistedNegStatus::Accepted
     }) {
         existing.effective_unix = Some(effective_unix);
+        existing.expires_unix = None;
     } else {
         snap.war_state.next_negotiation_id += 1;
         let neg_id = snap.war_state.next_negotiation_id;
@@ -1276,13 +1343,15 @@ pub fn gm_join_defender(
             from_corp: ally_id,
             isk: IskCents::ZERO,
             message: "GMJoinDefender".into(),
-            status: "Accepted".into(),
+            status: PersistedNegStatus::Accepted,
             effective_unix: Some(effective_unix),
+            expires_unix: None,
         });
     }
-    snap.war_state.ally_expires_unix.remove(&(war_id, ally_id));
     ensure_lifecycle_ally(snap, war_id, ally_rec);
-    set_open_for_allies(snap, war_id, true)
+    let prev_open = set_open_for_allies(snap, war_id, true);
+    snap.refresh_war_kills_for_war(war_id);
+    prev_open
 }
 
 /// Applies `warRegistry.GMActivateDefender`, returning `(prev_active, prev_open)`.
@@ -1303,10 +1372,16 @@ pub fn gm_activate_defender(
             n.war_id == war_id
                 && n.kind == PersistedNegKind::Ally
                 && n.from_corp == aid
-                && matches!(n.status.as_str(), "Accepted" | "Offered")
+                && matches!(
+                    n.status,
+                    PersistedNegStatus::Accepted | PersistedNegStatus::Offered
+                )
         }) {
-            existing.status = "Accepted".into();
+            existing.status = PersistedNegStatus::Accepted;
             existing.effective_unix = Some(now_unix);
+            if existing.expires_unix.is_some_and(|exp| exp <= now_unix) {
+                existing.expires_unix = None;
+            }
         } else {
             snap.war_state.next_negotiation_id += 1;
             let neg_id = snap.war_state.next_negotiation_id;
@@ -1317,50 +1392,32 @@ pub fn gm_activate_defender(
                 from_corp: aid,
                 isk: IskCents::ZERO,
                 message: "GMActivateDefender".into(),
-                status: "Accepted".into(),
+                status: PersistedNegStatus::Accepted,
                 effective_unix: Some(now_unix),
+                expires_unix: None,
             });
-        }
-        if snap
-            .war_state
-            .ally_expires_unix
-            .get(&(war_id, aid))
-            .is_some_and(|&exp| exp <= now_unix)
-        {
-            snap.war_state.ally_expires_unix.remove(&(war_id, aid));
         }
         ensure_lifecycle_ally(snap, war_id, ally_rec);
     } else {
+        let mut reactivated_allies = Vec::new();
         for neg in &mut snap.war_state.negotiations {
             if neg.war_id == war_id
                 && neg.kind == PersistedNegKind::Ally
-                && neg.status == "Accepted"
-                && neg.effective_unix.is_none_or(|e| e > now_unix)
+                && neg.status == PersistedNegStatus::Accepted
             {
-                neg.effective_unix = Some(now_unix);
+                if neg.effective_unix.is_none_or(|e| e > now_unix) {
+                    neg.effective_unix = Some(now_unix);
+                }
+                if neg.expires_unix.is_some_and(|exp| exp <= now_unix) {
+                    neg.expires_unix = None;
+                }
+                if !reactivated_allies.contains(&neg.from_corp) {
+                    reactivated_allies.push(neg.from_corp);
+                }
             }
         }
-        snap.war_state
-            .ally_expires_unix
-            .retain(|&(wid, _), exp| wid != war_id || *exp > now_unix);
-        let reactivated_allies: Vec<i64> = snap
-            .war_state
-            .negotiations
-            .iter()
-            .filter(|n| {
-                n.war_id == war_id
-                    && n.kind == PersistedNegKind::Ally
-                    && n.status == "Accepted"
-                    && snap
-                        .war_state
-                        .ally_expires_unix
-                        .get(&(war_id, n.from_corp))
-                        .is_none_or(|&exp| exp > now_unix)
-            })
-            .map(|n| n.from_corp)
-            .collect();
         for aid in reactivated_allies {
-            let rec = ally_record_for_entity(snap, aid);
+            let rec = resolve_ally_record(snap, aid);
             ensure_lifecycle_ally(snap, war_id, rec);
         }
     }
@@ -1379,12 +1436,13 @@ pub fn gm_activate_defender(
     if clear_expired {
         lm.finished_unix = None;
     }
+    snap.refresh_war_kills_for_war(war_id);
     Ok((prev_active, prev_open))
 }
 
-/// Applies `warRegistry.GMDeactivateDefender` across `negotiations`, `ally_expires_unix`,
-/// `war_state.wars`, and `war_lifecycle_meta`. Returns `Ok(Some(prev_open))` when deactivating all
-/// allies, or `Ok(None)` when deactivating a single `ally_id`.
+/// Applies `warRegistry.GMDeactivateDefender` across `negotiations`, `war_state.wars`,
+/// `war_lifecycle_meta`, and `war_kills_index`. Returns `Ok(Some(prev_open))` when deactivating
+/// all allies, or `Ok(None)` when deactivating a single `ally_id`.
 pub fn gm_deactivate_defender(
     snap: &mut WorldStateSnapshot,
     war_id: i64,
@@ -1395,7 +1453,10 @@ pub fn gm_deactivate_defender(
             n.war_id == war_id
                 && n.kind == PersistedNegKind::Ally
                 && n.from_corp == aid
-                && matches!(n.status.as_str(), "Accepted" | "Offered")
+                && matches!(
+                    n.status,
+                    PersistedNegStatus::Accepted | PersistedNegStatus::Offered
+                )
         });
         let has_lm = snap.war_lifecycle_meta.get(&war_id).is_some_and(|lm| {
             lm.allies
@@ -1412,89 +1473,80 @@ pub fn gm_deactivate_defender(
             if neg.war_id == war_id
                 && neg.kind == PersistedNegKind::Ally
                 && neg.from_corp == aid
-                && matches!(neg.status.as_str(), "Accepted" | "Offered")
+                && matches!(
+                    neg.status,
+                    PersistedNegStatus::Accepted | PersistedNegStatus::Offered
+                )
             {
-                neg.status = "GMDeactivated".into();
+                neg.status = PersistedNegStatus::GmDeactivated;
+                neg.expires_unix = None;
             }
         }
         if let Some(lm) = snap.war_lifecycle_meta.get_mut(&war_id) {
             lm.allies
                 .retain(|a| a.corporation_id != Some(aid) && a.alliance_id != Some(aid));
         }
-        snap.war_state.ally_expires_unix.remove(&(war_id, aid));
+        snap.refresh_war_kills_for_war(war_id);
         Ok(None)
     } else {
         for neg in &mut snap.war_state.negotiations {
             if neg.war_id == war_id
                 && neg.kind == PersistedNegKind::Ally
-                && matches!(neg.status.as_str(), "Accepted" | "Offered")
+                && matches!(
+                    neg.status,
+                    PersistedNegStatus::Accepted | PersistedNegStatus::Offered
+                )
             {
-                neg.status = "GMDeactivated".into();
+                neg.status = PersistedNegStatus::GmDeactivated;
+                neg.expires_unix = None;
             }
         }
         if let Some(lm) = snap.war_lifecycle_meta.get_mut(&war_id) {
             lm.allies.clear();
         }
-        snap.war_state
-            .ally_expires_unix
-            .retain(|&(wid, _), _| wid != war_id);
         let prev_open = set_open_for_allies(snap, war_id, false);
+        snap.refresh_war_kills_for_war(war_id);
         Ok(Some(prev_open))
     }
 }
 
-/// Extends or sets the ally contract expiry timestamp (`ally_expires_unix`) for `(war_id, ally_id)`.
+/// Sets the absolute expiry timestamp (`expires_unix`) on the accepted ally negotiation for
+/// `(war_id, ally_id)`.
 pub fn gm_extend_ally_contract(
     snap: &mut WorldStateSnapshot,
     war_id: i64,
     ally_id: i64,
-    ts_or_delta: u64,
+    expires_unix: u64,
     now_unix: u64,
 ) -> Result<u64, DomainError> {
-    let Some(effective_unix) = snap
-        .war_state
-        .negotiations
-        .iter()
-        .rev()
-        .find(|n| {
-            n.war_id == war_id
-                && n.kind == PersistedNegKind::Ally
-                && n.from_corp == ally_id
-                && n.status == "Accepted"
-        })
-        .map(|n| n.effective_unix.unwrap_or(now_unix))
-    else {
+    if expires_unix == 0 {
+        return Err(DomainError::invalid_input(
+            "InvalidArgument",
+            "GMExtendAllyContract requires a positive FILETIME expiry timestamp",
+        ));
+    }
+    let Some(neg) = snap.war_state.negotiations.iter_mut().rev().find(|n| {
+        n.war_id == war_id
+            && n.kind == PersistedNegKind::Ally
+            && n.from_corp == ally_id
+            && n.status == PersistedNegStatus::Accepted
+    }) else {
         return Err(DomainError::not_found(
             "AllyNotFound",
             format!("Accepted ally {ally_id} not found in war {war_id}"),
         ));
     };
-    let current_exp = snap
-        .war_state
-        .ally_expires_unix
-        .get(&(war_id, ally_id))
-        .copied();
-    let updated_exp = if ts_or_delta <= MAX_ALLY_CONTRACT_EXTEND_SECS {
-        current_exp
-            .unwrap_or(effective_unix)
-            .max(now_unix)
-            .max(effective_unix)
-            .saturating_add(ts_or_delta)
-    } else {
-        ts_or_delta
-    };
-    snap.war_state
-        .ally_expires_unix
-        .insert((war_id, ally_id), updated_exp);
-    if updated_exp <= now_unix {
+    neg.expires_unix = Some(expires_unix);
+    if expires_unix <= now_unix {
         if let Some(lm) = snap.war_lifecycle_meta.get_mut(&war_id) {
             lm.allies.retain(|a| !ally_record_matches_id(a, ally_id));
         }
     } else {
-        let rec = ally_record_for_entity(snap, ally_id);
+        let rec = resolve_ally_record(snap, ally_id);
         ensure_lifecycle_ally(snap, war_id, rec);
     }
-    Ok(updated_exp)
+    snap.refresh_war_kills_for_war(war_id);
+    Ok(expires_unix)
 }
 
 #[cfg(test)]
@@ -1612,6 +1664,99 @@ mod tests {
             exp
         ));
 
+        // Stamped solo-corp kills before joining an alliance must never authorize war allies
+        // under `allow_alliance_fallback = false`, while stamped alliance kills remain readable
+        // by allies even after the alliance disbands.
+        let agg_all = 99_120_001_i64;
+        let exec_corp = 98_120_010_i64;
+        let solo_corp = 98_120_011_i64;
+        let war_all_id = 55_100_i64;
+        for cid in [exec_corp, solo_corp] {
+            let mut c = eve_db::CorporationRecord::default();
+            c.corporation_id = cid;
+            snap.corporations.insert(cid, c);
+        }
+        snap.alliances.insert(
+            agg_all,
+            eve_db::AllianceRecord {
+                alliance_id: agg_all,
+                executor_corp_id: exec_corp,
+                member_corp_ids: [exec_corp, solo_corp].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        snap.set_corporation_alliance(exec_corp, Some(agg_all));
+        snap.set_corporation_alliance(solo_corp, Some(agg_all));
+        snap.wars.insert(
+            war_all_id,
+            WarRecord {
+                war_id: war_all_id,
+                aggressor_corp_id: agg_all,
+                defender_corp_id: def,
+                started_unix: t0,
+                mutual: false,
+                active: true,
+            },
+        );
+        snap.war_state.negotiations.push(PersistedWarNegotiation {
+            id: 9_101,
+            war_id: war_all_id,
+            kind: PersistedNegKind::Ally,
+            from_corp: ally,
+            isk: IskCents(0),
+            message: String::new(),
+            status: PersistedNegStatus::Accepted,
+            effective_unix: Some(eff),
+            expires_unix: None,
+        });
+        // Solo corp had `attacker_alliance = None` at kill time (`allow_alliance_fallback = false`):
+        // neither defender ally nor alliance mate `exec_corp` gets war ACL after `solo_corp` joins.
+        assert!(!is_war_killmail_authorized_with_fallback(
+            &snap,
+            ally,
+            None,
+            def,
+            None,
+            &[(solo_corp, None)],
+            eff + 10,
+            false,
+        ));
+        assert!(!is_war_killmail_authorized_with_fallback(
+            &snap,
+            exec_corp,
+            Some(agg_all),
+            def,
+            None,
+            &[(solo_corp, None)],
+            eff + 10,
+            false,
+        ));
+        // Unstamped fallback (`true`) grants war ACL after join.
+        assert!(is_war_killmail_authorized_with_fallback(
+            &snap,
+            ally,
+            None,
+            def,
+            None,
+            &[(solo_corp, None)],
+            eff + 10,
+            true,
+        ));
+        // Stamped alliance kill (`Some(agg_all)`) stays authorized for `ally` after `agg_all` disbands.
+        snap.set_corporation_alliance(exec_corp, None);
+        snap.set_corporation_alliance(solo_corp, None);
+        snap.alliances.remove(&agg_all);
+        assert!(is_war_killmail_authorized_with_fallback(
+            &snap,
+            ally,
+            None,
+            def,
+            None,
+            &[(exec_corp, Some(agg_all))],
+            eff + 10,
+            false,
+        ));
+
         // Deactivation keeps wars, war_state, and war_lifecycle_meta synchronized.
         deactivate_war(&mut snap, war_id, exp + 100);
         assert!(!snap.wars[&war_id].active);
@@ -1718,7 +1863,16 @@ mod tests {
 
         gm_deactivate_defender(&mut snap, mwar_id, Some(ally)).expect("deactivate ally");
         assert!(snap.war_lifecycle_meta[&mwar_id].allies.is_empty());
-        assert!(!snap.war_state.ally_expires_unix.contains_key(&(mwar_id, ally)));
+        let ally_neg = snap
+            .war_state
+            .negotiations
+            .iter()
+            .rfind(|n| {
+                n.war_id == mwar_id && n.kind == PersistedNegKind::Ally && n.from_corp == ally
+            })
+            .expect("gm_join_defender negotiation");
+        assert_eq!(ally_neg.status, PersistedNegStatus::GmDeactivated);
+        assert_eq!(ally_neg.expires_unix, None);
         assert!(!is_war_participant(&snap, mwar_id, ally, None, t0));
 
         let retract_finish = retract_mutual_war(&mut snap, mwar_id, agg, t0).expect("retract mutual war");
@@ -1751,6 +1905,8 @@ mod tests {
         let def_corp = 98_200_002_i64;
         let ally_alliance = 99_200_003_i64;
         let ally_member_corp = 98_200_003_i64;
+        let ghost_alliance = 99_200_099_i64;
+        let ghost_corp = 98_200_099_i64;
 
         for (cid, aid) in [
             (agg_corp, agg_ally),
@@ -1759,9 +1915,29 @@ mod tests {
         ] {
             let mut c = eve_db::CorporationRecord::default();
             c.corporation_id = cid;
-            c.alliance_id = Some(aid);
             snap.corporations.insert(cid, c);
+            snap.alliances.insert(
+                aid,
+                eve_db::AllianceRecord {
+                    alliance_id: aid,
+                    executor_corp_id: cid,
+                    member_corp_ids: [cid].into_iter().collect(),
+                    ..Default::default()
+                },
+            );
+            snap.set_corporation_alliance(cid, Some(aid));
         }
+        // A corporation pointing at an unregistered alliance ID must not manufacture alliance membership.
+        let mut ghost_rec = eve_db::CorporationRecord::default();
+        ghost_rec.corporation_id = ghost_corp;
+        ghost_rec.alliance_id = Some(ghost_alliance);
+        snap.corporations.insert(ghost_corp, ghost_rec);
+        assert_eq!(eve_db::snapshot_ext::resolve_entity_alliance_id(&snap, ghost_corp), None);
+        assert_eq!(
+            eve_db::snapshot_ext::resolve_entity_alliance_id(&snap, ghost_alliance),
+            None
+        );
+
         let war_id = 707_i64;
         let t0 = 1_760_000_000_u64;
         insert_war_record(&mut snap, war_id, agg_ally, def_ally, false, Some(880_007), t0);
@@ -1779,10 +1955,26 @@ mod tests {
         );
         gm_extend_ally_contract(&mut snap, war_id, ally_alliance, exp, eff).expect("extend ally");
 
+        // Unknown kill timestamp (0) never attributes to a war, even if sides match.
+        assert_eq!(
+            resolve_killmail_war_id(&snap, def_corp, None, &[(agg_corp, None)], 0),
+            None
+        );
+        // Non-mutual war does not attribute kills during the 24h declaration warmup.
+        assert_eq!(
+            resolve_killmail_war_id(&snap, def_corp, None, &[(agg_corp, None)], eff - 1),
+            None
+        );
         // Aggressor alliance vs defender alliance (even without explicit hints on killmail).
         assert_eq!(
             resolve_killmail_war_id(&snap, def_corp, None, &[(agg_corp, None)], eff),
             Some(war_id)
+        );
+        // Ghost war on an unregistered alliance ID must not match ghost_corp via stale corp.alliance_id.
+        insert_war_record(&mut snap, 706, agg_ally, ghost_alliance, false, Some(880_006), t0);
+        assert_eq!(
+            resolve_killmail_war_id(&snap, ghost_corp, None, &[(agg_corp, None)], eff),
+            None
         );
         // Active defender alliance ally in [eff, exp) -> matched; before eff or >= exp -> None.
         assert_eq!(
@@ -1825,12 +2017,21 @@ mod tests {
         let outsider = 98_210_003_i64;
         let ally_alliance = 99_210_004_i64;
         let ally_corp = 98_210_004_i64;
-        for (cid, aid) in [(agg, None), (def, None), (outsider, None), (ally_corp, Some(ally_alliance))] {
+        for cid in [agg, def, outsider, ally_corp] {
             let mut c = eve_db::CorporationRecord::default();
             c.corporation_id = cid;
-            c.alliance_id = aid;
             snap.corporations.insert(cid, c);
         }
+        snap.alliances.insert(
+            ally_alliance,
+            eve_db::AllianceRecord {
+                alliance_id: ally_alliance,
+                executor_corp_id: ally_corp,
+                member_corp_ids: [ally_corp].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        snap.set_corporation_alliance(ally_corp, Some(ally_alliance));
         let t0 = 1_760_000_000_u64;
         let war_id = 708_i64;
         insert_war_record(&mut snap, war_id, agg, def, false, Some(880_008), t0);
@@ -1860,6 +2061,22 @@ mod tests {
             "NotNegotiationCounterparty"
         );
 
+        // Ally offer requires open_for_allies inside create_negotiation.
+        assert_eq!(
+            create_negotiation(
+                &mut snap,
+                war_id,
+                PersistedNegKind::Ally,
+                ally_alliance,
+                IskCents::ZERO,
+                "assist".into(),
+                t0,
+            )
+            .unwrap_err()
+            .code,
+            "WarNotOpenForAllies"
+        );
+        assert!(!set_open_for_allies_checked(&mut snap, war_id, def, true).expect("open allies"));
         let ally_neg_id = create_negotiation(
             &mut snap,
             war_id,
@@ -1903,7 +2120,14 @@ mod tests {
         assert!(snap.war_lifecycle_meta[&war_id].allies.is_empty());
 
         gm_activate_defender(&mut snap, war_id, None, exp).expect("reactivate all allies");
-        assert!(!snap.war_state.ally_expires_unix.contains_key(&(war_id, ally_alliance)));
+        let reactivated_neg = snap
+            .war_state
+            .negotiations
+            .iter()
+            .find(|n| n.id == ally_neg_id)
+            .expect("reactivated ally neg");
+        assert_eq!(reactivated_neg.status, PersistedNegStatus::Accepted);
+        assert_eq!(reactivated_neg.expires_unix, None);
         assert_eq!(snap.war_lifecycle_meta[&war_id].allies, vec![expected_ally_rec]);
 
         // Alliance-defender executor authz and ISK conservation when an alliance offers itself as ally.
@@ -1917,28 +2141,35 @@ mod tests {
         ] {
             let mut c = eve_db::CorporationRecord::default();
             c.corporation_id = cid;
-            c.alliance_id = Some(aid);
             c.set_division_balance(1, IskCents::from_isk(isk));
             snap.corporations.insert(cid, c);
+            snap.alliances.insert(
+                aid,
+                eve_db::AllianceRecord {
+                    alliance_id: aid,
+                    executor_corp_id: cid,
+                    member_corp_ids: if aid == ally_alliance {
+                        [ally_corp, cid].into_iter().collect()
+                    } else {
+                        [cid].into_iter().collect()
+                    },
+                    ..Default::default()
+                },
+            );
+            snap.set_corporation_alliance(cid, Some(aid));
         }
         snap.alliances.insert(
-            def_alliance,
+            missing_ally,
             eve_db::AllianceRecord {
-                alliance_id: def_alliance,
-                executor_corp_id: def_exec_corp,
-                ..Default::default()
-            },
-        );
-        snap.alliances.insert(
-            ally_alliance,
-            eve_db::AllianceRecord {
-                alliance_id: ally_alliance,
-                executor_corp_id: ally_exec_corp,
+                alliance_id: missing_ally,
+                executor_corp_id: 98_210_999,
+                member_corp_ids: [98_210_999].into_iter().collect(),
                 ..Default::default()
             },
         );
         let awar_id = 709_i64;
         insert_war_record(&mut snap, awar_id, agg, def_alliance, false, Some(880_009), t0);
+        set_open_for_allies(&mut snap, awar_id, true);
         let missing_isk_neg = create_negotiation(
             &mut snap,
             awar_id,

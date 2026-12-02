@@ -315,6 +315,9 @@ fn advance_skill_queues_edges_alpha_cap_omega_lapse_and_no_ops() {
         alt.clone_grade = 2;
         snap.characters.insert(alt_char_id, alt);
 
+        snap.cluster_and_runtime
+            .omega_subscriptions
+            .insert(user_id, base + 100);
         let mut store = QuasarIdentityStore::default();
         store.omega_subscriptions.insert(user_id, base + 100);
         snap.owner_notes.insert(

@@ -481,46 +481,56 @@ async fn agents_missions_in_space_rnd_epic_arc_trade_heraldry_and_respawn_branch
         snap.characters.insert(char_id, ch);
     });
 
-    // 1. In-space agent colocation distance/docked/no-ship/missing-ship checks (`L59-77`)
+    // 1. In-space agent colocation fail-closed & distance/docked/no-ship/missing-ship checks
     if let Some(space_ag) = ctx.sde.agents.values().filter(|a| a.station_id.is_none() && a.solar_system_id.is_some() && a.level == 1).min_by_key(|a| a.agent_id).cloned() {
         let s_sys = space_ag.solar_system_id.unwrap();
         let mut ss = char_session(char_id, Some(s_sys), None);
+        // Unspawned in-space agent ball must fail closed with AgentNotCoLocated.
+        assert_eq!(
+            call_agent_mgr(&ctx, &mut ss, "DoAction", &[PyRep::Integer(2), PyRep::Integer(space_ag.agent_id)], &kw)
+                .await
+                .unwrap_err()
+                .code,
+            "AgentNotCoLocated"
+        );
+        let handle = ctx.systems.get_or_spawn(s_sys);
+        let ship_id = 980_999_001_i64;
+        let space_agent_id = space_ag.agent_id;
+        handle
+            .test_with_ballpark_mut_async(move |bp| {
+                let mk = |eid: i64, x: f64| eve_destiny::Ball {
+                    id: eid,
+                    type_id: 587,
+                    position: eve_destiny::DVec3::new(x, 0.0, 0.0),
+                    velocity: eve_destiny::DVec3::ZERO,
+                    max_velocity: 300.0,
+                    inertia: 1.0,
+                    mass: 1e6,
+                    radius: 50.0,
+                    speed_fraction: 0.0,
+                    mode: eve_destiny::MovementMode::Stop,
+                };
+                bp.balls.insert(space_agent_id, mk(space_agent_id, 0.0));
+                bp.balls.insert(ship_id, mk(ship_id, 500.0));
+            })
+            .await;
+        ss.ship_id = Some(ship_id);
         if call_agent_mgr(&ctx, &mut ss, "DoAction", &[PyRep::Integer(2), PyRep::Integer(space_ag.agent_id)], &kw).await.is_ok() {
             let smid = ctx.db.with_snapshot(|snap| {
                 mission_fixture::list(snap).into_iter().filter(|m| m.character_id == char_id && m.agent_id == space_ag.agent_id && m.state == "Offered").map(|m| m.mission_id).min()
             });
             if let Some(smid) = smid {
-                let handle = ctx.systems.get_or_spawn(s_sys);
-                let ship_id = 980_999_001_i64;
-                let space_agent_id = space_ag.agent_id;
-                handle
-                    .test_with_ballpark_mut_async(move |bp| {
-                        let mk = |eid: i64, x: f64| eve_destiny::Ball {
-                            id: eid,
-                            type_id: 587,
-                            position: eve_destiny::DVec3::new(x, 0.0, 0.0),
-                            velocity: eve_destiny::DVec3::ZERO,
-                            max_velocity: 300.0,
-                            inertia: 1.0,
-                            mass: 1e6,
-                            radius: 50.0,
-                            speed_fraction: 0.0,
-                            mode: eve_destiny::MovementMode::Stop,
-                        };
-                        bp.balls.insert(space_agent_id, mk(space_agent_id, 0.0));
-                        bp.balls.insert(ship_id, mk(ship_id, 10_000.0));
-                    })
-                    .await;
-                // Docked fails (`L62-63`)
+                let _ = handle.set_ball_position(ship_id, eve_destiny::DVec3::new(10_000.0, 0.0, 0.0)).await;
+                // Docked fails
                 let mut docked_ss = char_session(char_id, Some(s_sys), Some(60_003_760));
                 assert_eq!(call_agent_mgr(&ctx, &mut docked_ss, "DoAction", &[PyRep::Integer(3), PyRep::Integer(space_ag.agent_id), PyRep::Integer(smid as i64)], &kw).await.unwrap_err().code, "AgentNotCoLocated");
-                // ship_id == None fails (`L67-68`)
+                // ship_id == None fails
                 ss.ship_id = None;
                 assert_eq!(call_agent_mgr(&ctx, &mut ss, "DoAction", &[PyRep::Integer(3), PyRep::Integer(space_ag.agent_id), PyRep::Integer(smid as i64)], &kw).await.unwrap_err().code, "AgentNotCoLocated");
-                // Ship not spawned fails (`L70-71`)
+                // Ship not spawned fails
                 ss.ship_id = Some(980_999_777);
                 assert_eq!(call_agent_mgr(&ctx, &mut ss, "DoAction", &[PyRep::Integer(3), PyRep::Integer(space_ag.agent_id), PyRep::Integer(smid as i64)], &kw).await.unwrap_err().code, "AgentNotCoLocated");
-                // Ship > 2500m fails (`L73-75`)
+                // Ship > 2500m fails
                 ss.ship_id = Some(ship_id);
                 assert_eq!(call_agent_mgr(&ctx, &mut ss, "DoAction", &[PyRep::Integer(3), PyRep::Integer(space_ag.agent_id), PyRep::Integer(smid as i64)], &kw).await.unwrap_err().code, "AgentNotCoLocated");
                 ctx.db.with_mut_snapshot(|snap| {
