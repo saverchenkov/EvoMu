@@ -144,7 +144,7 @@ async fn anchor_skyhook_error_branches_and_weapon_damage_reinforcement_transitio
             .await
             .unwrap_err()
             .code,
-        "InsufficientCorpRoles"
+        "CantAnchorGantryInsufficientRoles"
     );
     sess.corp_role = eve_db::corp_roles::ROLE_DIRECTOR;
     assert_eq!(
@@ -152,7 +152,7 @@ async fn anchor_skyhook_error_branches_and_weapon_damage_reinforcement_transitio
             .await
             .unwrap_err()
             .code,
-        "InsufficientCorpRoles"
+        "CantAnchorGantryInsufficientRoles"
     );
     sess.corp_role = 0;
     ctx.db.with_mut_snapshot(|snap| {
@@ -163,13 +163,13 @@ async fn anchor_skyhook_error_branches_and_weapon_damage_reinforcement_transitio
             .insert(char_id, eve_db::corp_roles::ROLE_DIRECTOR);
     });
 
-    // 3. InvalidPlanet
+    // 3. InvalidArgument
     assert_eq!(
         handle_anchor_skyhook_rpc(&ctx, &mut sess, &[PyRep::Integer(999_999)])
             .await
             .unwrap_err()
             .code,
-        "InvalidPlanet"
+        "InvalidArgument"
     );
 
     // 4. ShipNotInSpace when ship ball is not spawned
@@ -181,7 +181,7 @@ async fn anchor_skyhook_error_branches_and_weapon_damage_reinforcement_transitio
         "ShipNotInSpace"
     );
 
-    // 5. Spawn ship ball > 500km from planet -> TooFarFromPlanet
+    // 5. Spawn ship ball > 500km from planet -> CantAnchorItemNotNearPlanet
     let sys_handle = ctx.systems.get_or_spawn(null_sys);
     let _ = sys_handle
         .spawn_ball(Ball {
@@ -202,10 +202,10 @@ async fn anchor_skyhook_error_branches_and_weapon_damage_reinforcement_transitio
             .await
             .unwrap_err()
             .code,
-        "TooFarFromPlanet"
+        "CantAnchorItemNotNearPlanet"
     );
 
-    // 6. Move ship within 500km, no sov_alliance in system -> CannotAnchorSkyhookInEmpireSpace
+    // 6. Move ship within 500km, no sov_alliance in system -> CantAnchor
     let _ = sys_handle
         .set_ball_position(
             ship_id,
@@ -217,10 +217,10 @@ async fn anchor_skyhook_error_branches_and_weapon_damage_reinforcement_transitio
             .await
             .unwrap_err()
             .code,
-        "CannotAnchorSkyhookInEmpireSpace"
+        "CantAnchor"
     );
 
-    // 7. Set sov_alliance to a different alliance -> NotSovereigntyHolder
+    // 7. Set sov_alliance to a different alliance -> CantAnchorStructureRequiresSovereignty
     let ally_id = 99_000_077_i64;
     ctx.db.with_mut_snapshot(|snap| {
         snap.system_states.entry(null_sys).or_default().sov_alliance_id = Some(ally_id);
@@ -231,7 +231,7 @@ async fn anchor_skyhook_error_branches_and_weapon_damage_reinforcement_transitio
             .await
             .unwrap_err()
             .code,
-        "NotSovereigntyHolder"
+        "CantAnchorStructureRequiresSovereignty"
     );
 
     // 8. Match alliance, test item validation errors: MissingSkyhookItem, ItemOwnershipViolation, ItemNotInCargo
@@ -267,7 +267,7 @@ async fn anchor_skyhook_error_branches_and_weapon_damage_reinforcement_transitio
             .await
             .unwrap_err()
             .code,
-        "MissingSkyhookItem"
+        "NotFound"
     );
     assert_eq!(
         handle_anchor_skyhook_rpc(
@@ -278,7 +278,7 @@ async fn anchor_skyhook_error_branches_and_weapon_damage_reinforcement_transitio
         .await
         .unwrap_err()
         .code,
-        "ItemOwnershipViolation"
+        "OwnershipOrLocationViolation"
     );
     assert_eq!(
         handle_anchor_skyhook_rpc(
@@ -289,7 +289,7 @@ async fn anchor_skyhook_error_branches_and_weapon_damage_reinforcement_transitio
         .await
         .unwrap_err()
         .code,
-        "ItemNotInCargo"
+        "InvalidState"
     );
 
     // 9. Weapon damage branches: StructureNotFound, StructureDestroyed, outside-window 0 HP -> ArmorReinforced -> StructureInvulnerable
@@ -297,7 +297,7 @@ async fn anchor_skyhook_error_branches_and_weapon_damage_reinforcement_transitio
         apply_skyhook_weapon_damage(&ctx, 999_888_777, 100.0)
             .unwrap_err()
             .code,
-        "StructureNotFound"
+        "NotFound"
     );
     let sh_id = 1_071_000_099_i64;
     ctx.set_clock(std::sync::Arc::new(
@@ -328,7 +328,7 @@ async fn anchor_skyhook_error_branches_and_weapon_damage_reinforcement_transitio
         apply_skyhook_weapon_damage(&ctx, sh_id, 100.0)
             .unwrap_err()
             .code,
-        "StructureDestroyed"
+        "InvalidState"
     );
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -344,7 +344,7 @@ async fn anchor_skyhook_error_branches_and_weapon_damage_reinforcement_transitio
         apply_skyhook_weapon_damage(&ctx, sh_id, 100.0)
             .unwrap_err()
             .code,
-        "StructureInvulnerable"
+        "SovStructureReinforcedCantPerformOperation"
     );
     let _ = TYPE_SOVEREIGNTY_HUB;
 }
@@ -365,12 +365,12 @@ async fn skyhook_damage_nan_in_window_hackable_and_authorisation_branches() {
     // 1. Shield resonances bounded 0..=1 and NaN/Inf damage rejected
     let res = skyhook_shield_resonances(&ctx.sde);
     assert!(res.iter().all(|r| (0.0..=1.0).contains(r)));
-    assert_eq!(apply_skyhook_weapon_damage(&ctx, sh_id, f64::NAN).unwrap_err().code, "InvalidDamage");
+    assert_eq!(apply_skyhook_weapon_damage(&ctx, sh_id, f64::NAN).unwrap_err().code, "InvalidArgument");
     assert_eq!(
         apply_skyhook_weapon_damage_typed(&ctx, sh_id, 10.0, f64::INFINITY, 0.0, 0.0)
             .unwrap_err()
             .code,
-        "InvalidDamage"
+        "InvalidArgument"
     );
 
     // 2. Inside theft window: dropping shield <= 10% sets hackable=true & keeps ShieldVulnerable even at 0 HP
@@ -460,7 +460,7 @@ async fn skyhook_damage_nan_in_window_hackable_and_authorisation_branches() {
         .await
         .unwrap_err()
         .code,
-        "SkyhookSiloShieldTooHigh"
+        "InvalidState"
     );
     assert_eq!(
         handle_skyhook_component_call(
@@ -493,7 +493,7 @@ async fn skyhook_damage_nan_in_window_hackable_and_authorisation_branches() {
         .await
         .unwrap_err()
         .code,
-        "NotAuthorisedForSkyhookExtraction"
+        "CannotExtractPermissionDenied"
     );
 
     // Session-only ROLE_DIRECTOR without DB corp role must stay unauthorized.
@@ -530,7 +530,7 @@ async fn skyhook_damage_nan_in_window_hackable_and_authorisation_branches() {
         .await
         .unwrap_err()
         .code,
-        "NotAuthorisedForSkyhookExtraction"
+        "CannotExtractPermissionDenied"
     );
 
     sess.corp_role = 0;
@@ -842,7 +842,7 @@ async fn skyhook_anchor_filters_link_silo_initiation_and_tick_skyhooks_lifecycle
             .await
             .unwrap_err()
             .code,
-        "InsufficientCorpRoles"
+        "CantAnchorGantryInsufficientRoles"
     );
 
     sess.corp_role = 0;
@@ -854,13 +854,13 @@ async fn skyhook_anchor_filters_link_silo_initiation_and_tick_skyhooks_lifecycle
             .insert(char_id, eve_db::corp_roles::ROLE_DIRECTOR);
     });
 
-    // 1. Anchoring skips quantity == 0 and contract-locked items -> MissingSkyhookItem
+    // 1. Anchoring skips quantity == 0 and contract-locked items -> NotFound
     assert_eq!(
         handle_anchor_skyhook_rpc(&ctx, &mut sess, &[PyRep::Integer(planet_id)])
             .await
             .unwrap_err()
             .code,
-        "MissingSkyhookItem"
+        "NotFound"
     );
     // Add valid item AFTER the zero-qty & locked items; it is selected & consumed cleanly
     ctx.db.with_mut_snapshot(|snap| {
@@ -940,7 +940,7 @@ async fn skyhook_anchor_filters_link_silo_initiation_and_tick_skyhooks_lifecycle
 
     assert_eq!(
         handle_skyhook_component_call(&ctx, &h_sess, null_sys, hacker_id, hacker_ship, sh_raid, "linkWithShip", "InitiateLink", &[]).await.unwrap_err().code,
-        "IneligibleShipForSkyhookLink"
+        "InvalidArgument"
     );
     // Switch to eligible cruiser (620)
     let _ = sys_h.remove_ball(hacker_ship).await;
@@ -960,15 +960,15 @@ async fn skyhook_anchor_filters_link_silo_initiation_and_tick_skyhooks_lifecycle
         .await;
     assert_eq!(
         handle_skyhook_component_call(&ctx, &h_sess, null_sys, hacker_id, hacker_ship, sh_raid, "linkWithShip", "InitiateLinkQuick", &[]).await.unwrap_err().code,
-        "SkyhookNotVulnerableToTheft"
+        "InvalidState"
     );
-    // Fallback skyhook_hackable == true (no theft window entry) passes vulnerability check, hits InsecureReagentBayEmpty
+    // Fallback skyhook_hackable == true (no theft window entry) passes vulnerability check, hits InvalidState
     ctx.db.with_mut_snapshot(|snap| {
         snap.sov_runtime.skyhook_hackable.insert(sh_raid, true);
     });
     assert_eq!(
         handle_skyhook_component_call(&ctx, &h_sess, null_sys, hacker_id, hacker_ship, sh_raid, "linkWithShip", "InitiateLink", &[]).await.unwrap_err().code,
-        "InsecureReagentBayEmpty"
+        "InvalidState"
     );
     // Populate insecure bay & add expired link -> Initiates link cleanly via InitiateLinkQuick!
     ctx.db.with_mut_snapshot(|snap| {
@@ -989,10 +989,10 @@ async fn skyhook_anchor_filters_link_silo_initiation_and_tick_skyhooks_lifecycle
     assert_eq!(link_res.dict_get("completesAtUnix").and_then(PyRep::as_i64), Some((now + SKYHOOK_SILO_LINK_DURATION_SECS) as i64));
     assert_eq!(link_res.dict_get("maxVelocityCap").and_then(PyRep::as_f64), Some(SKYHOOK_SILO_LINK_MAX_SPEED_MS));
 
-    // Duplicate while active -> SkyhookAlreadyLinked
+    // Duplicate while active -> InvalidState
     assert_eq!(
         handle_skyhook_component_call(&ctx, &h_sess, null_sys, hacker_id, hacker_ship, sh_raid, "linkWithShip", "InitiateLink", &[]).await.unwrap_err().code,
-        "SkyhookAlreadyLinked"
+        "InvalidState"
     );
 
     // 3. tick_skyhooks: ArmorReinforced expiration, non-expired / zero / non-skyhook preservation, ongoing link cap, broken cloak & completed drop

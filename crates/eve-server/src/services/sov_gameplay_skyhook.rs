@@ -18,12 +18,16 @@
 use crate::quasar_gateway::NoticeScope;
 use crate::router::{NotificationTarget, ServerContext};
 use crate::services::sov_services::{
+    require_sov_character, sov_fault_into_bridge_rpc_error, try_sov_mut_snapshot,
     TYPE_MAGMATIC_GAS, TYPE_ORBITAL_SKYHOOK, TYPE_SUPERIONIC_ICE,
 };
 use eve_db::{InventoryFlag, InventoryItemRecord, UpwellStructureRecord, WorldStateSnapshot};
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, PyRep};
+use eve_proto::{
+    BridgeRpcError, ClientError, InternalFaultKind, PyRep, RejectionFacts, RpcFault, UserErrorArg,
+    UserErrorKey,
+};
 use glam::DVec3;
 
 /// Skyhook reagent maturity cycle (24 hours = 86,400 seconds).
@@ -310,30 +314,42 @@ pub async fn handle_anchor_skyhook_rpc(
     session: &mut SessionState,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
-    let (_, char_id) = ServerContext::require_character(session)?;
+    handle_anchor_skyhook_rpc_fault(ctx, session, args)
+        .await
+        .map_err(sov_fault_into_bridge_rpc_error)
+}
+
+async fn handle_anchor_skyhook_rpc_fault(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    args: &[PyRep],
+) -> Result<PyRep, RpcFault> {
+    let (_, char_id) = require_sov_character(session)?;
     if session.station_id.is_some() || session.structure_id.is_some() {
-        return Err(BridgeRpcError::ship_not_in_space(
-            session.ship_id.unwrap_or(0),
-            Some(char_id),
-            session.solar_system_id,
-            "anchor_skyhook",
-            "Cannot anchor an Orbital Skyhook while docked",
-        ));
+        return Err(RpcFault::client(ClientError::rejected(
+            UserErrorKey::CantShipNotPresent,
+            RejectionFacts::ShipNotInSpace {
+                ship_id: session.ship_id.unwrap_or(0),
+                char_id: Some(char_id),
+                solar_system_id: session.solar_system_id,
+                action: "anchor_skyhook".into(),
+            },
+        )));
     }
     let corp_id = session.corporation_id.unwrap_or(0);
-    let sys_id = session.solar_system_id.ok_or_else(|| BridgeRpcError {
-        code: "NoSolarSystem".into(),
-        message: "No active solar system".into(),
-        client_error: None,
-    })?;
+    let sys_id = session
+        .solar_system_id
+        .ok_or_else(|| RpcFault::session_mismatch("No active solar system"))?;
     let ship_id = session.ship_id.ok_or_else(|| {
-        BridgeRpcError::ship_not_in_space(
-            0,
-            Some(char_id),
-            Some(sys_id),
-            "anchor_skyhook",
-            "Active ship required",
-        )
+        RpcFault::client(ClientError::rejected(
+            UserErrorKey::CantShipNotPresent,
+            RejectionFacts::ShipNotInSpace {
+                ship_id: 0,
+                char_id: Some(char_id),
+                solar_system_id: Some(sys_id),
+                action: "anchor_skyhook".into(),
+            },
+        ))
     })?;
 
     let has_role = ctx.db.with_snapshot(|s| {
@@ -342,14 +358,13 @@ pub async fn handle_anchor_skyhook_rpc(
         )
     });
     if !has_role {
-        return Err(BridgeRpcError {
-            code: "InsufficientCorpRoles".into(),
-            message: "Anchoring an Orbital Skyhook requires Director or Station Manager role".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::CantAnchorGantryInsufficientRoles,
+            [("typeName", UserErrorArg::Str("Orbital Skyhook".into()))],
+        )));
     }
 
-    let sys_sec = ctx
+    let _sys_sec = ctx
         .sde
         .solar_systems
         .get(&sys_id)
@@ -383,10 +398,11 @@ pub async fn handle_anchor_skyhook_rpc(
         .celestials_in_system(sys_id)
         .into_iter()
         .find(|c| c.celestial_id == planet_id && c.group_id == 7)
-        .ok_or_else(|| BridgeRpcError {
-            code: "InvalidPlanet".into(),
-            message: format!("Planet {planet_id} does not exist in solar system {sys_id}"),
-            client_error: None,
+        .ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::InvalidArgument,
+                format!("Planet {planet_id} does not exist in solar system {sys_id}"),
+            )
         })?;
     let planet_type_id = celestial.type_id;
 
@@ -401,13 +417,15 @@ pub async fn handle_anchor_skyhook_rpc(
         None => None,
     };
     let (Some(sys_handle), Some(ship_pos)) = (sys_handle_opt, ship_pos_opt) else {
-        return Err(BridgeRpcError::ship_not_in_space(
-            ship_id,
-            Some(char_id),
-            Some(sys_id),
-            "anchor_skyhook",
-            format!("Active ship {ship_id} is not present in space in system {sys_id}"),
-        ));
+        return Err(RpcFault::client(ClientError::rejected(
+            UserErrorKey::CantShipNotPresent,
+            RejectionFacts::ShipNotInSpace {
+                ship_id,
+                char_id: Some(char_id),
+                solar_system_id: Some(sys_id),
+                action: "anchor_skyhook".into(),
+            },
+        )));
     };
     let planet_anchor_pos = DVec3::new(
         celestial.position.x + 150_000.0,
@@ -417,16 +435,18 @@ pub async fn handle_anchor_skyhook_rpc(
     if ship_pos.distance(planet_anchor_pos) > 500_000.0
         && ship_pos.distance(celestial.position) > 500_000.0
     {
-        return Err(BridgeRpcError {
-            code: "TooFarFromPlanet".into(),
-            message: format!("Ship must be within 500 km of planet {planet_id} orbital anchor point"),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::CantAnchorItemNotNearPlanet,
+            [
+                ("typeName", UserErrorArg::Str("Orbital Skyhook".into())),
+                ("anchorDistance", UserErrorArg::Int(500)),
+            ],
+        )));
     }
 
     let first_arg = flat_args.first().and_then(|a| a.as_i64()).unwrap_or(0);
     let now = ctx.now_unix();
-    let skyhook_id = ctx.db.try_with_mut_snapshot(|snap| {
+    let skyhook_id = try_sov_mut_snapshot(&ctx.db, |snap| {
         let sov_alliance = snap
             .system_states
             .get(&sys_id)
@@ -435,13 +455,10 @@ pub async fn handle_anchor_skyhook_rpc(
         if !crate::services::sov_gameplay::is_claimable_nullsec_system(&ctx.sde, sys_id)
             || sov_alliance == 0
         {
-            return Err(BridgeRpcError {
-                code: "CannotAnchorSkyhookInEmpireSpace".into(),
-                message: format!(
-                    "Orbital Skyhooks can only be anchored in sovereign null-sec solar systems (system {sys_id}, security {sys_sec:.2})"
-                ),
-                client_error: None,
-            });
+            return Err(RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::CantAnchor,
+                [("type", UserErrorArg::Int(i64::from(TYPE_ORBITAL_SKYHOOK)))],
+            )));
         }
         let corp_alliance = snap
             .corporations
@@ -449,13 +466,10 @@ pub async fn handle_anchor_skyhook_rpc(
             .and_then(|c| c.alliance_id)
             .unwrap_or(0);
         if corp_alliance != sov_alliance {
-            return Err(BridgeRpcError {
-                code: "NotSovereigntyHolder".into(),
-                message: format!(
-                    "Corporation {corp_id} (alliance {corp_alliance}) does not hold sovereignty in system {sys_id} (held by {sov_alliance})"
-                ),
-                client_error: None,
-            });
+            return Err(RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::CantAnchorStructureRequiresSovereignty,
+                [("typeID", UserErrorArg::Int(i64::from(TYPE_ORBITAL_SKYHOOK)))],
+            )));
         }
         if snap
             .sov_runtime
@@ -469,11 +483,10 @@ pub async fn handle_anchor_skyhook_rpc(
                         .is_some_and(|s| !s.state.eq_ignore_ascii_case("destroyed"))
             })
         {
-            return Err(BridgeRpcError {
-                code: "SkyhookAlreadyExistsAtPlanet".into(),
-                message: format!("Planet {planet_id} already has an anchored Orbital Skyhook"),
-                client_error: None,
-            });
+            return Err(RpcFault::internal(
+                InternalFaultKind::InvalidState,
+                format!("Planet {planet_id} already has an anchored Orbital Skyhook"),
+            ));
         }
         let item_id = if first_arg > 0
             && first_arg != i64::from(TYPE_ORBITAL_SKYHOOK)
@@ -483,31 +496,35 @@ pub async fn handle_anchor_skyhook_rpc(
                 .items
                 .get(&first_arg)
                 .filter(|i| i.type_id == TYPE_ORBITAL_SKYHOOK && i.quantity >= 1)
-                .ok_or_else(|| BridgeRpcError {
-                    code: "MissingSkyhookItem".into(),
-                    message: format!("Orbital Skyhook item {first_arg} not found"),
-                    client_error: None,
+                .ok_or_else(|| {
+                    RpcFault::internal(
+                        InternalFaultKind::NotFound,
+                        format!("Orbital Skyhook item {first_arg} not found"),
+                    )
                 })?;
             if it.owner_id != char_id && it.owner_id != corp_id {
-                return Err(BridgeRpcError {
-                    code: "ItemOwnershipViolation".into(),
-                    message: format!("Character {char_id} does not own Orbital Skyhook item {first_arg}"),
-                    client_error: None,
-                });
+                return Err(RpcFault::client(ClientError::rejected(
+                    UserErrorKey::CantDoThatWithSomeoneElsesStuff,
+                    RejectionFacts::OwnershipOrLocationViolation {
+                        item_id: first_arg,
+                        owner_id: Some(it.owner_id),
+                        location_id: Some(it.location_id),
+                        required_owner_id: Some(char_id),
+                        required_location_id: Some(ship_id),
+                    },
+                )));
             }
             if it.location_id != ship_id || it.flag != InventoryFlag::Cargo {
-                return Err(BridgeRpcError {
-                    code: "ItemNotInCargo".into(),
-                    message: format!("Orbital Skyhook item {first_arg} must be in active ship cargo"),
-                    client_error: None,
-                });
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidState,
+                    format!("Orbital Skyhook item {first_arg} must be in active ship cargo"),
+                ));
             }
             if snap.is_item_or_ancestor_locked_or_impounded(first_arg) {
-                return Err(BridgeRpcError {
-                    code: "ItemLockedInContractOrJob".into(),
-                    message: format!("Orbital Skyhook item {first_arg} is locked in an open contract or industry job"),
-                    client_error: None,
-                });
+                return Err(RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::ItemLocked,
+                    [("item", UserErrorArg::Str(format!("Orbital Skyhook item {first_arg}")))],
+                )));
             }
             first_arg
         } else {
@@ -535,12 +552,13 @@ pub async fn handle_anchor_skyhook_rpc(
                 })
                 .map(|i| i.item_id)
                 .min()
-                .ok_or_else(|| BridgeRpcError {
-                    code: "MissingSkyhookItem".into(),
-                    message: format!(
-                        "Anchoring requires an unlocked Orbital Skyhook item (type {TYPE_ORBITAL_SKYHOOK}) in ship cargo"
-                    ),
-                    client_error: None,
+                .ok_or_else(|| {
+                    RpcFault::internal(
+                        InternalFaultKind::NotFound,
+                        format!(
+                            "Anchoring requires an unlocked Orbital Skyhook item (type {TYPE_ORBITAL_SKYHOOK}) in ship cargo"
+                        ),
+                    )
                 })?
         };
         let item_owner = snap.items.get(&item_id).map(|it| it.owner_id).unwrap_or(char_id);
@@ -553,11 +571,7 @@ pub async fn handle_anchor_skyhook_rpc(
                 eve_db::ItemClassPolicy::ExactAssembledItem,
             ),
         )
-        .map_err(|e| BridgeRpcError {
-            code: "InventoryError".into(),
-            message: e.to_string(),
-            client_error: None,
-        })?;
+        .map_err(|e| RpcFault::internal(InternalFaultKind::InvalidState, e.to_string()))?;
         snap.next_entity_id += 1;
         let id = snap.next_entity_id;
         let pos_arr = [planet_anchor_pos.x, planet_anchor_pos.y, planet_anchor_pos.z];
@@ -706,15 +720,22 @@ pub fn apply_skyhook_weapon_damage(
     skyhook_id: i64,
     damage: f64,
 ) -> Result<PyRep, BridgeRpcError> {
+    apply_skyhook_weapon_damage_fault(ctx, skyhook_id, damage).map_err(sov_fault_into_bridge_rpc_error)
+}
+
+fn apply_skyhook_weapon_damage_fault(
+    ctx: &ServerContext,
+    skyhook_id: i64,
+    damage: f64,
+) -> Result<PyRep, RpcFault> {
     if !damage.is_finite() {
-        return Err(BridgeRpcError {
-            code: "InvalidDamage".into(),
-            message: "Weapon damage must be a finite number".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "Weapon damage must be a finite number",
+        ));
     }
     let q = damage.max(0.0) * 0.25;
-    apply_skyhook_weapon_damage_typed(ctx, skyhook_id, q, q, q, q)
+    apply_skyhook_weapon_damage_with_attacker_fault(ctx, skyhook_id, q, q, q, q, 0)
 }
 
 /// Applies typed live weapon damage (`[em, thermal, kinetic, explosive]`) to an Orbital Skyhook's
@@ -744,12 +765,32 @@ pub(crate) fn apply_skyhook_weapon_damage_with_attacker(
     explosive: f64,
     attacker_char_id: i64,
 ) -> Result<PyRep, BridgeRpcError> {
+    apply_skyhook_weapon_damage_with_attacker_fault(
+        ctx,
+        skyhook_id,
+        em,
+        thermal,
+        kinetic,
+        explosive,
+        attacker_char_id,
+    )
+    .map_err(sov_fault_into_bridge_rpc_error)
+}
+
+pub(crate) fn apply_skyhook_weapon_damage_with_attacker_fault(
+    ctx: &ServerContext,
+    skyhook_id: i64,
+    em: f64,
+    thermal: f64,
+    kinetic: f64,
+    explosive: f64,
+    attacker_char_id: i64,
+) -> Result<PyRep, RpcFault> {
     if !em.is_finite() || !thermal.is_finite() || !kinetic.is_finite() || !explosive.is_finite() {
-        return Err(BridgeRpcError {
-            code: "InvalidDamage".into(),
-            message: "Weapon damage components must be finite numbers".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidArgument,
+            "Weapon damage components must be finite numbers",
+        ));
     }
     let eff_shield = effective_layer_damage(
         skyhook_shield_resonances(&ctx.sde),
@@ -790,7 +831,7 @@ pub(crate) fn apply_skyhook_weapon_damage_with_attacker(
         state_changed,
         destroyed_now,
         pending_sig,
-    ) = ctx.db.try_with_mut_snapshot(|snap| {
+    ) = try_sov_mut_snapshot(&ctx.db, |snap| {
         let window = snap.sov_runtime.skyhook_theft_windows.get(&skyhook_id).copied();
         let in_window = window.is_some_and(|(s, e)| s <= now && now < e);
         let (
@@ -805,24 +846,23 @@ pub(crate) fn apply_skyhook_weapon_damage_with_attacker(
             hackable,
             newly_hackable,
         ) = {
-            let st = snap.structures.get_mut(&skyhook_id).ok_or_else(|| BridgeRpcError {
-                code: "StructureNotFound".into(),
-                message: format!("Orbital Skyhook {skyhook_id} not found"),
-                client_error: None,
+            let st = snap.structures.get_mut(&skyhook_id).ok_or_else(|| {
+                RpcFault::internal(
+                    InternalFaultKind::NotFound,
+                    format!("Orbital Skyhook {skyhook_id} not found"),
+                )
             })?;
             if st.state.eq_ignore_ascii_case("destroyed") {
-                return Err(BridgeRpcError {
-                    code: "StructureDestroyed".into(),
-                    message: format!("Orbital Skyhook {skyhook_id} is destroyed"),
-                    client_error: None,
-                });
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidState,
+                    format!("Orbital Skyhook {skyhook_id} is destroyed"),
+                ));
             }
             if st.state == "ArmorReinforced" && now < st.reinforced_until_unix {
-                return Err(BridgeRpcError {
-                    code: "StructureInvulnerable".into(),
-                    message: format!("Orbital Skyhook {skyhook_id} is reinforced"),
-                    client_error: None,
-                });
+                return Err(RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::SovStructureReinforcedCantPerformOperation,
+                    [("structure", UserErrorArg::Str("Orbital Skyhook".into()))],
+                )));
             }
             let prev_state = st.state.clone();
             let mut state_changed = false;
@@ -1006,19 +1046,48 @@ pub async fn handle_skyhook_component_call(
     comp_method: &str,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
+    handle_skyhook_component_call_fault(
+        ctx,
+        session,
+        sys_id,
+        char_id,
+        ship_id,
+        skyhook_id,
+        comp_name,
+        comp_method,
+        args,
+    )
+    .await
+    .map_err(sov_fault_into_bridge_rpc_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_skyhook_component_call_fault(
+    ctx: &ServerContext,
+    session: &SessionState,
+    sys_id: u32,
+    char_id: i64,
+    ship_id: i64,
+    skyhook_id: i64,
+    comp_name: &str,
+    comp_method: &str,
+    args: &[PyRep],
+) -> Result<PyRep, RpcFault> {
     let sys_handle_opt = ctx.systems.get_handle(sys_id);
     let ship_ball_opt = match sys_handle_opt {
         Some(ref sys_handle) => sys_handle.get_ball_snapshot(ship_id).await.ok().flatten(),
         None => None,
     };
     let (Some(sys_handle), Some((_, ship_ball))) = (sys_handle_opt, ship_ball_opt) else {
-        return Err(BridgeRpcError::ship_not_in_space(
-            ship_id,
-            Some(char_id),
-            Some(sys_id),
-            "skyhook_component_call",
-            format!("Ship {ship_id} is not present in space in system {sys_id}"),
-        ));
+        return Err(RpcFault::client(ClientError::rejected(
+            UserErrorKey::CantShipNotPresent,
+            RejectionFacts::ShipNotInSpace {
+                ship_id,
+                char_id: Some(char_id),
+                solar_system_id: Some(sys_id),
+                action: "skyhook_component_call".into(),
+            },
+        )));
     };
     let cs = sys_handle
         .get_combat_state(ship_id)
@@ -1027,31 +1096,27 @@ pub async fn handle_skyhook_component_call(
         .flatten()
         .unwrap_or_default();
     if cs.is_cloaked {
-        return Err(BridgeRpcError {
-            code: "CannotLinkWhileCloaked".into(),
-            message: "Cannot link with Orbital Skyhook while cloaked".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user(UserErrorKey::ShipCloaked)));
     }
 
     let skyhook_st = ctx
         .db
         .with_snapshot(|snap| snap.structures.get(&skyhook_id).cloned())
         .filter(|st| st.type_id == TYPE_ORBITAL_SKYHOOK && st.state != "Destroyed")
-        .ok_or_else(|| BridgeRpcError {
-            code: "SkyhookNotFound".into(),
-            message: format!("Orbital Skyhook {skyhook_id} not found"),
-            client_error: None,
+        .ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::NotFound,
+                format!("Orbital Skyhook {skyhook_id} not found"),
+            )
         })?;
     if skyhook_st.solar_system_id != sys_id {
-        return Err(BridgeRpcError {
-            code: "TargetNotInSameSystem".into(),
-            message: format!(
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidState,
+            format!(
                 "Orbital Skyhook {skyhook_id} is in system {}, caller is in {sys_id}",
                 skyhook_st.solar_system_id
             ),
-            client_error: None,
-        });
+        ));
     }
     let skyhook_pos = if let Some((_, b)) = sys_handle.get_ball_snapshot(skyhook_id).await.ok().flatten() {
         b.position
@@ -1060,42 +1125,44 @@ pub async fn handle_skyhook_component_call(
     };
     let dist = (ship_ball.position.distance(skyhook_pos) - ship_ball.radius - 500.0).max(0.0);
     if dist > SKYHOOK_SILO_LINK_RANGE_M {
-        return Err(BridgeRpcError {
-            code: "OutOfSkyhookLinkRange".into(),
-            message: format!(
-                "Ship is {dist:.1} m from Orbital Skyhook {skyhook_id} (must be <= {SKYHOOK_SILO_LINK_RANGE_M:.0} m)"
-            ),
-            client_error: None,
-        });
+        let target_name = crate::services::inventory_fitting::fitting_dogma_im::resolve_target_display_name(
+            ctx,
+            skyhook_id,
+        );
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::TargetNotWithinRangeGeneric,
+            [
+                ("targetName", UserErrorArg::Str(target_name)),
+                ("desiredRange", UserErrorArg::Real(SKYHOOK_SILO_LINK_RANGE_M)),
+            ],
+        )));
     }
 
     let now = ctx.now_unix();
     match (comp_name, comp_method) {
         ("linkWithShip", "InitiateLink" | "InitiateLinkQuick") => {
             if !is_eligible_skyhook_link_hull(ctx, ship_ball.type_id) {
-                return Err(BridgeRpcError {
-                    code: "IneligibleShipForSkyhookLink".into(),
-                    message: format!(
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    format!(
                         "Ship hull type {} cannot link to a Skyhook Reagent Silo (requires Cruiser+ or Upwell Hauler)",
                         ship_ball.type_id
                     ),
-                    client_error: None,
-                });
+                ));
             }
             let max_shield = SKYHOOK_BASE_SHIELD_HP;
             if skyhook_st.shield_hp > max_shield * 0.10 + 1e-6 {
-                return Err(BridgeRpcError {
-                    code: "SkyhookSiloShieldTooHigh".into(),
-                    message: format!(
+                return Err(RpcFault::internal(
+                    InternalFaultKind::InvalidState,
+                    format!(
                         "Orbital Skyhook {skyhook_id} shield HP ({:.1}/{max_shield:.1}) must be damaged to <= 10% before Reagent Silo linking",
                         skyhook_st.shield_hp
                     ),
-                    client_error: None,
-                });
+                ));
             }
             let completes_at = now + SKYHOOK_SILO_LINK_DURATION_SECS;
             let orig_max_vel = ship_ball.max_velocity;
-            ctx.db.try_with_mut_snapshot(|snap| {
+            try_sov_mut_snapshot(&ctx.db, |snap| {
                 let _ = advance_skyhook_reagents_in_snap(snap, &ctx.sde, skyhook_id, now);
                 let window_open = match snap
                     .sov_runtime
@@ -1112,25 +1179,23 @@ pub async fn handle_skyhook_component_call(
                         .unwrap_or(false),
                 };
                 if !window_open {
-                    return Err(BridgeRpcError {
-                        code: "SkyhookNotVulnerableToTheft".into(),
-                        message: format!(
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::InvalidState,
+                        format!(
                             "Skyhook {skyhook_id} is outside its reagent theft vulnerability window"
                         ),
-                        client_error: None,
-                    });
+                    ));
                 }
                 if let Some(&(_, existing_ship, until, _)) =
                     snap.sov_runtime.skyhook_silo_links.get(&skyhook_id)
                 {
                     if now < until {
-                        return Err(BridgeRpcError {
-                            code: "SkyhookAlreadyLinked".into(),
-                            message: format!(
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::InvalidState,
+                            format!(
                                 "Skyhook {skyhook_id} is already linked by ship {existing_ship}"
                             ),
-                            client_error: None,
-                        });
+                        ));
                     }
                 }
                 let insec = snap
@@ -1140,13 +1205,12 @@ pub async fn handle_skyhook_component_call(
                     .map(|b| b.2)
                     .unwrap_or(0);
                 if insec == 0 {
-                    return Err(BridgeRpcError {
-                        code: "InsecureReagentBayEmpty".into(),
-                        message: format!(
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::InvalidState,
+                        format!(
                             "Skyhook {skyhook_id} insecure bay has no maturing reagents to steal"
                         ),
-                        client_error: None,
-                    });
+                    ));
                 }
                 snap.sov_runtime.skyhook_silo_links.insert(
                     skyhook_id,
@@ -1190,33 +1254,31 @@ pub async fn handle_skyhook_component_call(
                     )
                 });
             if !authorised {
-                return Err(BridgeRpcError {
-                    code: "NotAuthorisedForSkyhookExtraction".into(),
-                    message: "Only owning corporation Directors or Station Managers may extract secured Skyhook reagents".into(),
-                    client_error: None,
-                });
+                return Err(RpcFault::client(ClientError::user(
+                    UserErrorKey::CannotExtractPermissionDenied,
+                )));
             }
             let req_qty_opt = args.get(4).and_then(|a| a.as_i64()).filter(|&q| q > 0).map(|q| q as u64);
             let (reagent_tid, extracted, rem_sec, rem_insec, cycle_ts, planet_id) =
-                ctx.db.try_with_mut_snapshot(|snap| {
-                    let free_m3 = super::ship_free_cargo_m3(ctx, snap, ship_id)?;
+                try_sov_mut_snapshot(&ctx.db, |snap| {
+                    let free_m3 = super::ship_free_cargo_m3_fault(ctx, snap, ship_id)?;
                     let _ = advance_skyhook_reagents_in_snap(snap, &ctx.sde, skyhook_id, now);
                     let pid = snap.sov_runtime.skyhook_planets.get(&skyhook_id).copied();
                     let entry = snap
                         .sov_runtime
                         .skyhook_reagent_bays
                         .get_mut(&skyhook_id)
-                        .ok_or_else(|| BridgeRpcError {
-                            code: "SkyhookReagentBayNotFound".into(),
-                            message: format!("Skyhook {skyhook_id} has no reagent bay"),
-                            client_error: None,
+                        .ok_or_else(|| {
+                            RpcFault::internal(
+                                InternalFaultKind::NotFound,
+                                format!("Skyhook {skyhook_id} has no reagent bay"),
+                            )
                         })?;
                     if entry.1 == 0 {
-                        return Err(BridgeRpcError {
-                            code: "NoSecuredReagentsAvailable".into(),
-                            message: format!("Skyhook {skyhook_id} has 0 secured reagents available"),
-                            client_error: None,
-                        });
+                        return Err(RpcFault::internal(
+                            InternalFaultKind::InvalidState,
+                            format!("Skyhook {skyhook_id} has 0 secured reagents available"),
+                        ));
                     }
                     let unit_vol = ctx
                         .sde
@@ -1228,17 +1290,11 @@ pub async fn handle_skyhook_component_call(
                     let max_units = ((free_m3 + 1e-9) / unit_vol).floor() as u64;
                     if max_units == 0 {
                         let req_vol = (req_qty_opt.unwrap_or(1) as f64) * unit_vol;
-                        return Err(BridgeRpcError::with_client_error(
-                            "NotEnoughCargoSpace",
-                            format!(
-                                "Active ship {ship_id} does not have enough free cargo capacity to extract Skyhook reagents"
-                            ),
-                            eve_proto::ClientError::hold_capacity_error(
-                                eve_proto::UserErrorKey::NotEnoughCargoSpace,
-                                req_vol,
-                                free_m3.max(0.0),
-                            ),
-                        ));
+                        return Err(RpcFault::client(ClientError::hold_capacity_error(
+                            UserErrorKey::NotEnoughCargoSpace,
+                            req_vol,
+                            free_m3.max(0.0),
+                        )));
                     }
                     let take = req_qty_opt.unwrap_or(entry.1).min(entry.1).min(max_units);
                     entry.1 -= take;
@@ -1289,11 +1345,10 @@ pub async fn handle_skyhook_component_call(
                 ("remainingSecureQuantity", PyRep::Integer(rem_sec as i64)),
             ]))
         }
-        _ => Err(BridgeRpcError {
-            code: "UnsupportedComponentCall".into(),
-            message: format!("Unsupported Skyhook component call {comp_name}.{comp_method}"),
-            client_error: None,
-        }),
+        _ => Err(RpcFault::internal(
+            InternalFaultKind::NotSupported,
+            format!("Unsupported Skyhook component call {comp_name}.{comp_method}"),
+        )),
     }
 }
 

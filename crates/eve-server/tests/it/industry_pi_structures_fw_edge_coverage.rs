@@ -1667,7 +1667,7 @@ async fn test_fw_enlistment_warzone_insurgency_and_sov_ops() {
     )
     .await
     .expect_err("Sov Hub in highsec must fail");
-    assert_eq!(sov_hs_err.code, "CannotAnchorSovHubOutsideNullSec");
+    assert_eq!(sov_hs_err.code, "CantAnchor");
 
     // Move to deterministic claimable nullsec system without alliance -> AllianceRequired
     let null_sys = find_deterministic_system(&ctx, |s| {
@@ -1688,7 +1688,7 @@ async fn test_fw_enlistment_warzone_insurgency_and_sov_ops() {
     )
     .await
     .expect_err("Sov Hub without alliance must fail");
-    assert_eq!(sov_no_ally_err.code, "AllianceRequired");
+    assert_eq!(sov_no_ally_err.code, "CannotLaunchRequiresAlliance");
 
     // 4. Quasar Sovereignty Hub & Skyhook gateway RPCs
     let defs_rsp = quasar_call(

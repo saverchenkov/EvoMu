@@ -428,7 +428,7 @@ async fn test_live_sovereignty_hub_adm_upgrades_skyhook_and_esi_campaigns() {
     slash(&ctx, &mut s_def, "/tr 30000142").await;
     let hub_item = give_item(&ctx, &mut s_def, TYPE_SOVEREIGNTY_HUB, 1).await;
     let err_hs = rpc(&ctx, &mut s_def, "structureDeployment", "Anchor", &[PyRep::Integer(hub_item), PyRep::String("Bad Hub".into())]).await.unwrap_err();
-    assert_eq!(err_hs.code, "CannotAnchorSovHubOutsideNullSec");
+    assert_eq!(err_hs.code, "CantAnchor");
 
     slash(&ctx, &mut s_def, &format!("/tr {sys_id}")).await;
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
@@ -443,7 +443,7 @@ async fn test_live_sovereignty_hub_adm_upgrades_skyhook_and_esi_campaigns() {
         .unwrap();
     let dup_item = give_item(&ctx, &mut s_def, TYPE_SOVEREIGNTY_HUB, 1).await;
     let err_dup = rpc(&ctx, &mut s_def, "structureDeployment", "Anchor", &[PyRep::Integer(dup_item), PyRep::String("Dup Hub".into())]).await.unwrap_err();
-    assert_eq!(err_dup.code, "SovHubAlreadyPresent");
+    assert_eq!(err_dup.code, "CantAnchorInfrastructureHubAnotherHubPresent");
 
     ctx.advance_secs(905);
     eve_server::sp6_lifecycle::tick_background_cluster(&ctx).await;

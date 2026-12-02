@@ -261,7 +261,7 @@ pub(super) fn should_invalidate_bound_object(
     active_dock_id: Option<i64>,
     reason: &str,
 ) -> bool {
-    if matches!(reason, "set_account_key" | "login") {
+    if crate::router::binding_transition_policy::is_non_invalidating_transition_reason(reason) {
         return false;
     }
     let char_id = entry.character_id;
@@ -322,17 +322,29 @@ pub(super) fn should_invalidate_bound_object(
             )
         });
     let _ = dock_is_structure;
-    let inv_in_ctx = inv_in_ctx
-        || (entry.service == "invbroker"
-            && crate::services::inventory_bound::resolve_missing_ship_stub_type_id(
-                ctx,
-                char_id,
-                oid,
-                true,
-                active_dock_id.is_some(),
-                ship_id,
-            )
-            .is_some());
+    let is_space_jump =
+        crate::router::binding_transition_policy::is_space_jump_transition_reason(reason);
+    if entry.service == "invbroker" {
+        let regular_inv_in_ctx = inv_in_ctx
+            || (!crate::services::inventory_bound::is_simulated_ship_stub_id(oid)
+                && crate::services::inventory_bound::resolve_missing_ship_stub_type_id(
+                    ctx,
+                    char_id,
+                    oid,
+                    true,
+                    active_dock_id.is_some(),
+                    ship_id,
+                )
+                .is_some());
+        return crate::router::binding_transition_policy::should_invalidate_invbroker_bound_object(
+            ctx,
+            entry,
+            system_id,
+            active_dock_id,
+            reason,
+            regular_inv_in_ctx,
+        );
+    }
 
     if reason == "corp_change" {
         return match entry.service.as_str() {
@@ -365,7 +377,6 @@ pub(super) fn should_invalidate_bound_object(
                     && active_dock_id != Some(oid)
                     && oid != i64::from(system_id)
             }
-            "invbroker" => !inv_in_ctx,
             "station" | "stationSvc" | "corpStationMgr" | "repairSvc" | "reprocessingSvc"
             | "insuranceSvc" => active_dock_id != Some(oid),
             "officeManager" => active_dock_id != Some(oid) && corp_id != Some(oid),
@@ -380,24 +391,6 @@ pub(super) fn should_invalidate_bound_object(
             reason,
             "dock" | "podding" | "clone_jump" | "turbo_dock" | "self_destruct_clone"
         );
-    let is_space_jump = matches!(
-        reason,
-        "stargate_jump"
-            | "wormhole_jump"
-            | "jump_drive"
-            | "cyno_jump"
-            | "filamentJump"
-            | "filament_jump"
-            | "abyssal_entry"
-            | "abyssal_exit"
-            | "void_entry"
-            | "void_exit"
-            | "pvp_arena_entry"
-            | "pvp_arena_exit"
-            | "jump_bridge"
-            | "shipcaster"
-            | "tourney_teleport"
-    );
 
     match entry.service.as_str() {
         "beyonce" | "scanMgr" | "entity" => is_docked || is_space_jump || oid != i64::from(system_id),
@@ -421,7 +414,6 @@ pub(super) fn should_invalidate_bound_object(
                 && active_dock_id != Some(oid)
                 && oid != i64::from(system_id)
         }
-        "invbroker" => !inv_in_ctx,
         "corpRegistry" | "corpmgr" => corp_id.is_some_and(|cid| oid != cid),
         "allianceRegistry" => corp_id.is_some() && alliance_id != Some(oid),
         "fleetObjectHandler" => corp_id.is_some() && fleet_id != Some(oid),

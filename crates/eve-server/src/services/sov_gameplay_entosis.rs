@@ -11,12 +11,15 @@ use crate::services::quasar_sov_hub::{
 };
 use crate::services::quasar_sov_mercden::{complete_mercenary_activity_in_snap, refresh_activities_with_sde};
 use crate::services::sov_services::{
-    calculate_adm, is_hub_hacked,
+    calculate_adm, is_hub_hacked, sov_fault_into_bridge_rpc_error,
     TYPE_PHAROLUX_CYNO_BEACON, TYPE_SOVEREIGNTY_HUB, TYPE_TENEBREX_CYNO_JAMMER as SOV_TENEBREX_TYPE,
 };
 use eve_db::{CosmicAnomalyRecord, WorldStateSnapshot};
 use eve_destiny::{Ball, MovementMode};
-use eve_proto::BridgeRpcError;
+use eve_proto::{
+    BridgeRpcError, ClientError, InternalFaultKind, RejectionFacts, RpcFault, UserErrorArg,
+    UserErrorKey,
+};
 use glam::DVec3;
 use std::sync::{Arc, RwLock};
 
@@ -182,6 +185,17 @@ pub async fn precheck_entosis_activation(
     ship_id: i64,
     char_id: i64,
 ) -> Result<bool, BridgeRpcError> {
+    precheck_entosis_activation_fault(ctx, target_id, ship_id, char_id)
+        .await
+        .map_err(sov_fault_into_bridge_rpc_error)
+}
+
+async fn precheck_entosis_activation_fault(
+    ctx: &ServerContext,
+    target_id: i64,
+    ship_id: i64,
+    char_id: i64,
+) -> Result<bool, RpcFault> {
     let now = ctx.now_unix();
     let has_expired_hack = ctx.db.with_snapshot(|snap| {
         snap.sov_runtime.hacked_hubs.get(&target_id).is_some_and(|&u| now >= u)
@@ -190,7 +204,7 @@ pub async fn precheck_entosis_activation(
         ctx.db.with_mut_snapshot(|snap| expire_hacked_hubs_in_snap(snap, &ctx.sde, now));
     }
     let sov_types = crate::esi::sov_fw_routes::sov_structure_type_ids(&ctx.sde);
-    let info = ctx.db.with_snapshot(|snap| {
+    let info = ctx.db.with_snapshot(|snap| -> Result<Option<_>, RpcFault> {
         let is_hub = snap
             .structures
             .get(&target_id)
@@ -199,19 +213,50 @@ pub async fn precheck_entosis_activation(
         if !is_hub && node.is_none() {
             return Ok(None);
         }
-        let ch = snap.characters.get(&char_id).ok_or_else(|| BridgeRpcError {
-            code: "CharNotFound".into(),
-            message: format!("Character {char_id} not found"),
-            client_error: None,
+        let ch = snap.characters.get(&char_id).ok_or_else(|| {
+            RpcFault::internal(
+                InternalFaultKind::NotFound,
+                format!("Character {char_id} not found"),
+            )
         })?;
+        const ENTOSIS_LINK_GROUP_ID: eve_sde::GroupId = 1313;
+        const TYPE_ENTOSIS_LINK_I: u32 = 34_593;
+        const TYPE_ENTOSIS_LINK_II: u32 = 34_595;
+        let module_type_id = snap
+            .items
+            .items_in_location(ship_id)
+            .filter(|i| {
+                i.type_id == TYPE_ENTOSIS_LINK_I
+                    || i.type_id == TYPE_ENTOSIS_LINK_II
+                    || ctx
+                        .sde
+                        .types
+                        .get(&i.type_id)
+                        .is_some_and(|t| t.group_id == ENTOSIS_LINK_GROUP_ID)
+            })
+            .map(|i| i.type_id)
+            .min()
+            .unwrap_or(TYPE_ENTOSIS_LINK_I);
+        let target_type_id = if is_hub {
+            snap.structures
+                .get(&target_id)
+                .map(|st| st.type_id)
+                .unwrap_or(TYPE_SOVEREIGNTY_HUB)
+        } else {
+            TYPE_STRUCTURE_COMMAND_NODE
+        };
         let attacker_alliance = ch
             .alliance_id
             .or_else(|| snap.corporations.get(&ch.corporation_id).and_then(|c| c.alliance_id))
             .filter(|&a| a > 0)
-            .ok_or_else(|| BridgeRpcError {
-                code: "MustBeInAlliance".into(),
-                message: "Pilot must belong to an alliance to Entosis sovereignty structures".into(),
-                client_error: None,
+            .ok_or_else(|| {
+                RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::DeniedActivateEntosisRequiresAllianceMembership,
+                    [
+                        ("moduleTypeID", UserErrorArg::Int(i64::from(module_type_id))),
+                        ("targetTypeID", UserErrorArg::Int(i64::from(target_type_id))),
+                    ],
+                ))
             })?;
         if is_hub {
             let st = snap.structures.get(&target_id).expect("checked");
@@ -229,26 +274,29 @@ pub async fn precheck_entosis_activation(
                     .get(&target_id)
                     .is_some_and(|e| e.3 > 1e-6);
                 if !has_attacker_link && !has_progress {
-                    return Err(BridgeRpcError {
-                        code: "CannotEntosisFriendlyStructure".into(),
-                        message: "Cannot activate Entosis Link on your own uncontested Sovereignty Hub".into(),
-                        client_error: None,
-                    });
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::PermissionDenied,
+                        "Cannot activate Entosis Link on your own uncontested Sovereignty Hub",
+                    ));
                 }
             }
             if !matches!(st.state.as_str(), "ShieldVulnerable" | "Online") {
-                return Err(BridgeRpcError {
-                    code: "SovHubAlreadyReinforced".into(),
-                    message: format!("Sovereignty Hub {target_id} is currently in state {}", st.state),
-                    client_error: None,
-                });
+                return Err(RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::DeniedActivateTargetCurrentlyInvulnerableToEntosis,
+                    [
+                        ("moduleTypeID", UserErrorArg::Int(i64::from(module_type_id))),
+                        ("targetTypeID", UserErrorArg::Int(i64::from(target_type_id))),
+                    ],
+                )));
             }
             if !is_hub_within_vulnerability_window_in_snap(snap, target_id, now) {
-                return Err(BridgeRpcError {
-                    code: "SovHubInvulnerableOutsideWindow".into(),
-                    message: format!("Sovereignty Hub {target_id} is outside its daily vulnerability window"),
-                    client_error: None,
-                });
+                return Err(RpcFault::client(ClientError::user_with_args(
+                    UserErrorKey::DeniedActivateTargetCurrentlyInvulnerableToEntosis,
+                    [
+                        ("moduleTypeID", UserErrorArg::Int(i64::from(module_type_id))),
+                        ("targetTypeID", UserErrorArg::Int(i64::from(target_type_id))),
+                    ],
+                )));
             }
             Ok(Some((sys_id, DVec3::from_array(st.position), attacker_alliance)))
         } else {
@@ -271,13 +319,15 @@ pub async fn precheck_entosis_activation(
         None => None,
     };
     let (Some(sys_handle), Some((_, ship_ball))) = (sys_handle_opt, ship_ball_opt) else {
-        return Err(BridgeRpcError::ship_not_in_space(
-            ship_id,
-            Some(char_id),
-            Some(target_sys),
-            "entosis_link",
-            format!("Ship {ship_id} is not in space in system {target_sys}"),
-        ));
+        return Err(RpcFault::client(ClientError::rejected(
+            UserErrorKey::CantShipNotPresent,
+            RejectionFacts::ShipNotInSpace {
+                ship_id,
+                char_id: Some(char_id),
+                solar_system_id: Some(target_sys),
+                action: "entosis_link".into(),
+            },
+        )));
     };
     let target_pos = sys_handle
         .get_ball_snapshot(target_id)
@@ -288,11 +338,17 @@ pub async fn precheck_entosis_activation(
         .unwrap_or(fallback_pos);
     let dist = ship_ball.position.distance(target_pos);
     if dist > ENTOSIS_MAX_RANGE_M {
-        return Err(BridgeRpcError {
-            code: "TargetOutOfEntosisRange".into(),
-            message: format!("Target {target_id} is {dist:.0} m away (max 250,000 m)"),
-            client_error: None,
-        });
+        let target_name = crate::services::inventory_fitting::fitting_dogma_im::resolve_target_display_name(
+            ctx,
+            target_id,
+        );
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::TargetNotWithinRangeGeneric,
+            [
+                ("targetName", UserErrorArg::Str(target_name)),
+                ("desiredRange", UserErrorArg::Real(ENTOSIS_MAX_RANGE_M)),
+            ],
+        )));
     }
     Ok(true)
 }
@@ -578,6 +634,15 @@ pub fn require_flex_sov_upgrade_online(
     solar_system_id: u32,
     structure_type_id: u32,
 ) -> Result<(), BridgeRpcError> {
+    require_flex_sov_upgrade_online_fault(ctx, solar_system_id, structure_type_id)
+        .map_err(sov_fault_into_bridge_rpc_error)
+}
+
+fn require_flex_sov_upgrade_online_fault(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    structure_type_id: u32,
+) -> Result<(), RpcFault> {
     let sys_sec = ctx
         .sde
         .solar_systems
@@ -585,13 +650,10 @@ pub fn require_flex_sov_upgrade_online(
         .map(|s| s.security_status)
         .unwrap_or(1.0);
     if sys_sec >= 0.0 || solar_system_id >= 31_000_000 {
-        return Err(BridgeRpcError {
-            code: "CannotAnchorFlexOutsideSovNull".into(),
-            message: format!(
-                "FLEX structure type {structure_type_id} can only be anchored in sovereign K-space null-security space (system {solar_system_id})"
-            ),
-            client_error: None,
-        });
+        return Err(RpcFault::client(ClientError::user_with_args(
+            UserErrorKey::CantAnchor,
+            [("type", UserErrorArg::Int(i64::from(structure_type_id)))],
+        )));
     }
     let Some(req_upgrade) = required_upgrade_for_flex_structure(structure_type_id) else {
         return Ok(());
@@ -605,18 +667,15 @@ pub fn require_flex_sov_upgrade_online(
                     && st.state != "Destroyed"
             })
             .map(|st| st.structure_id)
-            .ok_or_else(|| BridgeRpcError {
-                code: "MissingSovereigntyHub".into(),
-                message: "A Sovereignty Hub with the required upgrade online is required".into(),
-                client_error: None,
+            .ok_or_else(|| {
+                RpcFault::client(ClientError::user(UserErrorKey::CantAnchorNoInfrastructureHub))
             })
     })?;
     if is_hub_hacked(ctx, hub_id) {
-        return Err(BridgeRpcError {
-            code: "SovHubHacked".into(),
-            message: "Sovereignty Hub upgrades are temporarily disabled by a hostile hack".into(),
-            client_error: None,
-        });
+        return Err(RpcFault::internal(
+            InternalFaultKind::InvalidState,
+            "Sovereignty Hub upgrades are temporarily disabled by a hostile hack",
+        ));
     }
     ctx.db.with_snapshot(|snap| {
         let online = snap
@@ -629,11 +688,16 @@ pub fn require_flex_sov_upgrade_online(
                     .any(|u| u.type_id == req_upgrade && u.online && !u.low_power)
             });
         if !online {
-            return Err(BridgeRpcError {
-                code: "RequiredSovUpgradeOffline".into(),
-                message: format!("Required Sovereignty Hub upgrade {req_upgrade} is not online"),
-                client_error: None,
-            });
+            let needs = ctx
+                .sde
+                .types
+                .get(&req_upgrade)
+                .map(|t| t.name.clone())
+                .unwrap_or_else(|| format!("Sovereignty Hub upgrade {req_upgrade}"));
+            return Err(RpcFault::client(ClientError::user_with_args(
+                UserErrorKey::CantAnchorMissingUpgrade,
+                [("needs", UserErrorArg::Str(needs))],
+            )));
         }
         Ok(())
     })

@@ -7,7 +7,8 @@ use crate::services::fw_services::{
     compute_all_frontline_statuses, frontline_status_to_adjacency_state, STATUS_REARGUARD,
 };
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, PyRep};
+use crate::services::sov_services::{require_sov_character, sov_fault_into_bridge_rpc_error};
+use eve_proto::{BridgeRpcError, InternalFaultKind, PyRep, RpcFault};
 use eve_sde::classification::{classify_system, SystemClass};
 use std::collections::HashMap;
 
@@ -118,8 +119,8 @@ fn dynamic_resource_settings_from_db(ctx: &ServerContext) -> PyRep {
 fn handle_get_dynamic_resource_settings(
     ctx: &ServerContext,
     session: &SessionState,
-) -> Result<PyRep, BridgeRpcError> {
-    ServerContext::require_character(session)?;
+) -> Result<PyRep, RpcFault> {
+    require_sov_character(session)?;
     Ok(dynamic_resource_settings_from_db(ctx))
 }
 
@@ -127,8 +128,8 @@ fn handle_sov_mgr_remove_from_cache(
     ctx: &ServerContext,
     session: &SessionState,
     args: &[PyRep],
-) -> Result<PyRep, BridgeRpcError> {
-    ServerContext::require_character(session)?;
+) -> Result<PyRep, RpcFault> {
+    require_sov_character(session)?;
     if let Some(arg_oid) = args.first() {
         ctx.invalidate_cached_object(arg_oid);
     }
@@ -157,8 +158,8 @@ fn handle_fw_warzone_collection(
     ctx: &ServerContext,
     session: &SessionState,
     method: &str,
-) -> Result<PyRep, BridgeRpcError> {
-    ServerContext::require_character(session)?;
+) -> Result<PyRep, RpcFault> {
+    require_sov_character(session)?;
     let systems = collect_all_warzone_systems(ctx);
     let list: Vec<PyRep> = match method {
         "iteritems" => systems
@@ -229,11 +230,24 @@ pub async fn handle(
     service: &str,
     method: &str,
     args: &[PyRep],
-    _kwargs: &HashMap<String, PyRep>,
+    kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    handle_fault(ctx, session, service, method, args, kwargs)
+        .await
+        .map(|res| res.map_err(sov_fault_into_bridge_rpc_error))
+}
+
+async fn handle_fault(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    service: &str,
+    method: &str,
+    args: &[PyRep],
+    _kwargs: &HashMap<String, PyRep>,
+) -> Option<Result<PyRep, RpcFault>> {
     match (service, method) {
         ("dynamicResourceCacheMgr", "GetDBSMapData") => {
-            let _ = match ServerContext::require_character(session) {
+            let _ = match require_sov_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -264,7 +278,7 @@ pub async fn handle(
         }
 
         ("dynamicResourceCacheMgr", "GetESSAgencyData") => {
-            let _ = match ServerContext::require_character(session) {
+            let _ = match require_sov_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -312,7 +326,7 @@ pub async fn handle(
         }
 
         ("dynamicResourceCacheMgr", "GetESSReserveBankKeys") => {
-            let _ = match ServerContext::require_character(session) {
+            let _ = match require_sov_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -336,7 +350,7 @@ pub async fn handle(
         }
 
         ("dynamicResourceCacheMgr", "GetESSSystemDetails") => {
-            let _ = match ServerContext::require_character(session) {
+            let _ = match require_sov_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -346,11 +360,10 @@ pub async fn handle(
                 .and_then(|v| u32::try_from(v).ok())
                 .or(session.solar_system_id)
             else {
-                return Some(Err(BridgeRpcError {
-                    code: "NoSolarSystem".into(),
-                    message: "GetESSSystemDetails requires solarSystemID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(RpcFault::internal(
+                    InternalFaultKind::InvalidArgument,
+                    "GetESSSystemDetails requires solarSystemID",
+                )));
             };
             let now_u = ctx.now_unix();
             let rep = ctx.db.with_snapshot(|snap| {
@@ -396,7 +409,7 @@ pub async fn handle(
         }
 
         ("dynamicResourceCacheMgr", "get") => {
-            let _ = match ServerContext::require_character(session) {
+            let _ = match require_sov_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -423,7 +436,7 @@ pub async fn handle(
         }
 
         ("dynamicResourceCacheMgr", "iteritems") => {
-            let _ = match ServerContext::require_character(session) {
+            let _ = match require_sov_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };

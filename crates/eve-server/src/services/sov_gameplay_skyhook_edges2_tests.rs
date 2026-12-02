@@ -114,17 +114,17 @@ fn skyhook_helpers_hull_eligibility_reagent_harvest_and_damage_edges() {
     // 4. apply_skyhook_weapon_damage & typed damage error/edge paths
     assert_eq!(
         apply_skyhook_weapon_damage(&ctx, 1, f64::NAN).unwrap_err().code,
-        "InvalidDamage"
+        "InvalidArgument"
     );
     assert_eq!(
         apply_skyhook_weapon_damage(&ctx, 1, f64::INFINITY).unwrap_err().code,
-        "InvalidDamage"
+        "InvalidArgument"
     );
     assert_eq!(
         apply_skyhook_weapon_damage_typed(&ctx, 1, 1.0, f64::NAN, 0.0, 0.0)
             .unwrap_err()
             .code,
-        "InvalidDamage"
+        "InvalidArgument"
     );
 
     // Inside theft window, dropping shield to 0 stays ShieldVulnerable (does NOT enter ArmorReinforced) and sets hackable=true;
@@ -192,7 +192,7 @@ async fn anchor_skyhook_extra_paths_and_component_extraction_edges() {
             .await
             .unwrap_err()
             .code,
-        "NoSolarSystem"
+        "UnMachoDestination"
     );
     sess.solar_system_id = Some(null_sys);
     assert_eq!(
@@ -288,7 +288,7 @@ async fn anchor_skyhook_extra_paths_and_component_extraction_edges() {
         .await
         .unwrap_err()
         .code,
-        "InsufficientCorpRoles"
+        "CantAnchorGantryInsufficientRoles"
     );
 
     sess.corp_role = 0;
@@ -308,7 +308,7 @@ async fn anchor_skyhook_extra_paths_and_component_extraction_edges() {
         .await
         .unwrap_err()
         .code,
-        "ItemLockedInContractOrJob"
+        "ItemLocked"
     );
 
     // 3. Anchor via 7-element Tuple with extra_vars KeyVal {"planetID": planet_id}, using TYPE_ORBITAL_SKYHOOK as arg0
@@ -336,7 +336,7 @@ async fn anchor_skyhook_extra_paths_and_component_extraction_edges() {
             .await
             .unwrap_err()
             .code,
-        "SkyhookAlreadyExistsAtPlanet"
+        "InvalidState"
     );
 
     // 5. Component calls:
@@ -389,10 +389,10 @@ async fn anchor_skyhook_extra_paths_and_component_extraction_edges() {
         .await
         .unwrap_err()
         .code,
-        "TargetNotInSameSystem"
+        "InvalidState"
     );
 
-    // - SkyhookSiloShieldTooHigh while shield_hp == 10_000.0 (> 10%)
+    // - InvalidState while shield_hp == 10_000.0 (> 10%)
     assert_eq!(
         handle_skyhook_component_call(
             &ctx,
@@ -408,7 +408,7 @@ async fn anchor_skyhook_extra_paths_and_component_extraction_edges() {
         .await
         .unwrap_err()
         .code,
-        "SkyhookSiloShieldTooHigh"
+        "InvalidState"
     );
 
     // - is_character_authorised true for owner director, false for other corp
@@ -461,7 +461,7 @@ async fn anchor_skyhook_extra_paths_and_component_extraction_edges() {
         .await
         .unwrap_err()
         .code,
-        "NotAuthorisedForSkyhookExtraction"
+        "CannotExtractPermissionDenied"
     );
 
     // - ExtractReagentsToShip: NoSecuredReagentsAvailable, SkyhookReagentBayNotFound,
@@ -481,7 +481,7 @@ async fn anchor_skyhook_extra_paths_and_component_extraction_edges() {
         .await
         .unwrap_err()
         .code,
-        "NoSecuredReagentsAvailable"
+        "InvalidState"
     );
 
     let saved_bay = ctx.db.with_mut_snapshot(|s| s.sov_runtime.skyhook_reagent_bays.remove(&skyhook_id));
@@ -500,7 +500,7 @@ async fn anchor_skyhook_extra_paths_and_component_extraction_edges() {
         .await
         .unwrap_err()
         .code,
-        "SkyhookReagentBayNotFound"
+        "NotFound"
     );
 
     let now = ctx.now_unix();

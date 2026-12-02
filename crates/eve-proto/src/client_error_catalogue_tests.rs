@@ -45,7 +45,7 @@ fn v24_catalogue_covers_all_4233_dialogs_and_all_user_error_keys() {
     let catalogue = V24ClientErrorCatalogue::load_embedded().expect("load embedded V24 catalogue");
     assert_eq!(catalogue.version, 1);
     assert_eq!(catalogue.dialog_count(), 4_233);
-    assert_eq!(UserErrorKey::ALL.len(), 198);
+    assert_eq!(UserErrorKey::ALL.len(), 225);
 
     for &key in UserErrorKey::ALL {
         catalogue
@@ -1674,4 +1674,136 @@ fn industry_user_error_keys_match_v24_catalogue_and_reject_missing_params() {
         bad_skill_id_kind.iter().any(|e| e.contains("skillID")),
         "{bad_skill_id_kind:?}"
     );
+}
+
+#[test]
+fn sov_user_error_keys_and_params_validate_against_v24_catalogue() {
+    let catalogue = V24ClientErrorCatalogue::load_embedded().expect("load embedded V24 catalogue");
+
+    let valid_samples = [
+        ClientError::user_with_args(UserErrorKey::CantAnchor, [("type", UserErrorArg::Int(32_458))]),
+        ClientError::user_with_args(
+            UserErrorKey::CantAnchorGantryInsufficientRoles,
+            [("typeName", UserErrorArg::Str("Orbital Skyhook".into()))],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::CantAnchorStructureRequiresSovereignty,
+            [("typeID", UserErrorArg::Int(32_458))],
+        ),
+        ClientError::user(UserErrorKey::CantAnchorInfrastructureHubAnotherHubPresent),
+        ClientError::user(UserErrorKey::CantAnchorNoInfrastructureHub),
+        ClientError::user_with_args(
+            UserErrorKey::CantAnchorMissingUpgrade,
+            [("needs", UserErrorArg::Str("Cynosural Suppression".into()))],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::CantAnchorItemNotNearPlanet,
+            [
+                ("typeName", UserErrorArg::Str("Orbital Skyhook".into())),
+                ("anchorDistance", UserErrorArg::Int(500)),
+            ],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::CannotLaunchRequiresAlliance,
+            [("deployTypeID", UserErrorArg::Int(32_458))],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::MercenaryDenDeploymentFailedRequiresNearbySkyhook,
+            [
+                ("minDistance", UserErrorArg::Real(10_000.0)),
+                ("typeID", UserErrorArg::Int(85_230)),
+            ],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::MercenaryDenDeploymentFailedMustBeTemperatePlanet,
+            [("typeID", UserErrorArg::Int(85_230))],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::MercenaryDenDeploymentFailedMaximumDensReached,
+            [("typeID", UserErrorArg::Int(85_230))],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::MercenaryDenDeploymentFailedSkillLimits,
+            [
+                ("typeID", UserErrorArg::Int(85_230)),
+                ("skillTypeID", UserErrorArg::Int(85_233)),
+                ("level", UserErrorArg::Int(1)),
+            ],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::MercenaryDenDeploymentFailedSkyhookAlreadyOccupied,
+            [("typeID", UserErrorArg::Int(85_230))],
+        ),
+        ClientError::user(UserErrorKey::MercenaryDenMustBeInShipInSolarsystem),
+        ClientError::user(UserErrorKey::MercenaryDenUnknown),
+        ClientError::user(UserErrorKey::MercenaryDenExtractionDeniedReinforced),
+        ClientError::user_with_args(
+            UserErrorKey::MercenaryDenExtractionWithoutShieldHp,
+            [
+                ("minShieldHpPercent", UserErrorArg::Int(50)),
+                ("currentShieldHpPercent", UserErrorArg::Int(20)),
+            ],
+        ),
+        ClientError::user(UserErrorKey::CannotExtractPermissionDenied),
+        ClientError::user(UserErrorKey::CannotAccessCorpStructureListLackingRoles),
+        ClientError::user(UserErrorKey::CantConfigureCorpStationMgrRoleLacking),
+        ClientError::user(UserErrorKey::NotAvailableForNpcCorp),
+        ClientError::user(UserErrorKey::GroupNotFound),
+        ClientError::user(UserErrorKey::ConContractNotFound),
+        ClientError::user_with_args(
+            UserErrorKey::SovStructureReinforcedCantPerformOperation,
+            [("structure", UserErrorArg::Str("Orbital Skyhook".into()))],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::DeniedActivateEntosisRequiresAllianceMembership,
+            [
+                ("moduleTypeID", UserErrorArg::Int(34_593)),
+                ("targetTypeID", UserErrorArg::Int(32_458)),
+            ],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::DeniedActivateTargetCurrentlyInvulnerableToEntosis,
+            [
+                ("moduleTypeID", UserErrorArg::Int(34_593)),
+                ("targetTypeID", UserErrorArg::Int(32_458)),
+            ],
+        ),
+        ClientError::user_with_args(
+            UserErrorKey::TargetNotWithinRangeGeneric,
+            [
+                ("targetName", UserErrorArg::Str("Sovereignty Hub".into())),
+                ("desiredRange", UserErrorArg::Real(250_000.0)),
+            ],
+        ),
+    ];
+
+    for err in &valid_samples {
+        catalogue
+            .validate_client_error(err)
+            .unwrap_or_else(|e| panic!("sov sample {err:?} failed V24 validation: {e:?}"));
+        let mapped = BridgeRpcError::from_rpc_fault(RpcFault::client(err.clone()))
+            .to_client_error_mapped("sovMgr", "Anchor");
+        assert!(!mapped.used_unmapped_custom_info_fallback);
+        assert_eq!(&mapped.client_error, err);
+    }
+
+    let missing_skill = catalogue
+        .validate_client_error(&ClientError::user(
+            UserErrorKey::MercenaryDenDeploymentFailedSkillLimits,
+        ))
+        .expect_err("MercenaryDenDeploymentFailedSkillLimits without params must fail");
+    assert!(
+        missing_skill.iter().any(|e| e.contains("typeID"))
+            && missing_skill.iter().any(|e| e.contains("skillTypeID"))
+            && missing_skill.iter().any(|e| e.contains("level")),
+        "{missing_skill:?}"
+    );
+
+    let bad_item_kind = catalogue
+        .validate_client_error(&ClientError::user_with_args(
+            UserErrorKey::CantAnchor,
+            [("type", UserErrorArg::Str("Sovereignty Hub".into()))],
+        ))
+        .expect_err("non-integer type must fail V24ParamKind::Item validation");
+    assert!(bad_item_kind.iter().any(|e| e.contains("type")), "{bad_item_kind:?}");
 }

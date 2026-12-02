@@ -144,7 +144,7 @@ async fn test_sov_hub_anchor_from_cargo_claims_system_and_rejects_invalid_space(
     for sys in [high_sec, low_sec, npc_null] {
         slash(&ctx, &mut s_def, &format!("/tr {sys}")).await;
         let err = anchor_hub(&ctx, &mut s_def, hub_item).await.expect_err("anchoring outside claimable null-sec must fail");
-        assert_eq!(err.code, "CannotAnchorSovHubOutsideNullSec", "system {sys}");
+        assert_eq!(err.code, "CantAnchor", "system {sys}");
     }
     let def_ship = ctx.db.with_snapshot(|s| s.characters[&PILOT_2].active_ship_id);
     assert!(
@@ -179,9 +179,9 @@ async fn test_sov_hub_anchor_from_cargo_claims_system_and_rejects_invalid_space(
 
     // 4. Negative: a rival alliance cannot anchor in the claimed system; the holder cannot anchor a second hub.
     let rival_item = give_item(&ctx, &mut s_rival, TYPE_SOVEREIGNTY_HUB, 1).await;
-    assert_eq!(anchor_hub(&ctx, &mut s_rival, rival_item).await.unwrap_err().code, "SovereigntyHeldByAnotherAlliance");
+    assert_eq!(anchor_hub(&ctx, &mut s_rival, rival_item).await.unwrap_err().code, "CantAnchorStructureRequiresSovereignty");
     let second_item = give_item(&ctx, &mut s_def, TYPE_SOVEREIGNTY_HUB, 1).await;
-    assert_eq!(anchor_hub(&ctx, &mut s_def, second_item).await.unwrap_err().code, "SovHubAlreadyPresent");
+    assert_eq!(anchor_hub(&ctx, &mut s_def, second_item).await.unwrap_err().code, "CantAnchorInfrastructureHubAnotherHubPresent");
     assert_ne!(sov_holder(&ctx, null_sys), Some(rival_ally));
 }
 
