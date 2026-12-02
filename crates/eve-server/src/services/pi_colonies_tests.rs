@@ -833,6 +833,155 @@ fn user_update_network_rejects_ambiguous_cmd10_duplicate_heads_and_enforces_geod
     });
 }
 
+#[test]
+fn extractor_head_mutations_reject_non_ecu_and_settle_before_head_change() {
+    let ctx = make_ctx();
+    ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_800_000_000)));
+    let (char_id, planet_id, sys_id) = (90_000_001_i64, 40_009_080_i64, 30_000_142_u32);
+    let mut sess = SessionState {
+        user_id: Some(1),
+        character_id: Some(char_id),
+        solar_system_id: Some(sys_id),
+        ..Default::default()
+    };
+    let kw = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.balance = IskCents::from_isk(50_000_000);
+        }
+        snap.planetary_colonies.insert(
+            (char_id, planet_id),
+            PlanetaryColonyRecord {
+                planet_id,
+                owner_id: char_id,
+                solar_system_id: sys_id,
+                command_center_level: 2,
+                pins_count: 2,
+                extracted_commodities: HashMap::new(),
+                last_extracted_unix: ctx.now_unix(),
+            },
+        );
+        save_pi_network(
+            snap,
+            char_id,
+            planet_id,
+            &PiColonyNetworkState {
+                pins: vec![
+                    PiPinState {
+                        pin_id: 1,
+                        type_id: 2469,
+                        latitude: 0.0,
+                        longitude: 0.0,
+                        ..Default::default()
+                    },
+                    PiPinState {
+                        pin_id: 20,
+                        type_id: 2848,
+                        latitude: 0.0,
+                        longitude: 0.0,
+                        ..Default::default()
+                    },
+                ],
+                cpu_max: 20_000.0,
+                pg_max: 20_000.0,
+                last_simulated_unix: ctx.now_unix(),
+                ..Default::default()
+            },
+        );
+    });
+
+    let run = |s: &mut SessionState, cmds: Vec<PyRep>| {
+        handle_pi_colonies(
+            &ctx,
+            s,
+            "planetMgr",
+            "UserUpdateNetwork",
+            &[PyRep::Integer(planet_id), PyRep::List(cmds)],
+            &kw,
+            None,
+        )
+        .unwrap()
+    };
+
+    // 1. Non-ECU pin (2469 Basic Industry Facility) must reject cmd 10, 13, 14, and 15 with InvalidPinType.
+    for non_ecu_cmd in [
+        PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(1), PyRep::Integer(2268), PyRep::Real(0.02)]),
+        PyRep::Tuple(vec![PyRep::Integer(13), PyRep::Integer(1), PyRep::Integer(1)]),
+        PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(1), PyRep::Integer(1), PyRep::Real(0.01), PyRep::Real(0.01)]),
+        PyRep::Tuple(vec![PyRep::Integer(15), PyRep::Integer(1), PyRep::Integer(1), PyRep::Real(0.02), PyRep::Real(0.02)]),
+    ] {
+        assert_eq!(run(&mut sess, vec![non_ecu_cmd]).unwrap_err().code, "InvalidPinType");
+    }
+
+    // 2. Start a 1-head 7200s program (1800s cycles), advance 1800s (1 cycle), then add 4 heads via cmd 14.
+    // Pre-mutation settlement must lock in 1-head extraction for cycle 1 before adding heads 2..=5.
+    run(
+        &mut sess,
+        vec![PyRep::keyval([
+            ("commandID", PyRep::Integer(10)),
+            ("pinID", PyRep::Integer(20)),
+            ("resourceTypeID", PyRep::Integer(2268)),
+            ("cycleTimeSeconds", PyRep::Integer(1_800)),
+            ("durationSeconds", PyRep::Integer(7_200)),
+            ("heads", PyRep::List(vec![PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.01), PyRep::Real(0.01)])])),
+        ])],
+    )
+    .expect("install 1-head program");
+
+    ctx.advance_secs(1_800);
+    run(
+        &mut sess,
+        vec![
+            PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(20), PyRep::Integer(2), PyRep::Real(0.05), PyRep::Real(0.01)]),
+            PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(20), PyRep::Integer(3), PyRep::Real(0.01), PyRep::Real(0.05)]),
+            PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(20), PyRep::Integer(4), PyRep::Real(-0.05), PyRep::Real(0.01)]),
+            PyRep::Tuple(vec![PyRep::Integer(14), PyRep::Integer(20), PyRep::Integer(5), PyRep::Real(0.01), PyRep::Real(-0.05)]),
+        ],
+    )
+    .expect("add 4 heads mid-program");
+
+    let settled_one_head = ctx.db.with_snapshot(|snap| {
+        snap.planetary_colonies
+            .get(&(char_id, planet_id))
+            .unwrap()
+            .extracted_commodities
+            .get(&2268)
+            .copied()
+            .unwrap_or(0)
+    });
+    assert!(
+        (500..=1_500).contains(&settled_one_head),
+        "cycle 1 settled before cmd 14 must yield 1-head baseline (~1000), got {settled_one_head}"
+    );
+
+    // Advance another 1800s and move/kill a head (cmd 15 then cmd 13) -> settles 5-head cycle 2 cleanly.
+    ctx.advance_secs(1_800);
+    run(
+        &mut sess,
+        vec![
+            PyRep::Tuple(vec![PyRep::Integer(15), PyRep::Integer(20), PyRep::Integer(2), PyRep::Real(0.06), PyRep::Real(0.01)]),
+            PyRep::Tuple(vec![PyRep::Integer(13), PyRep::Integer(20), PyRep::Integer(5)]),
+        ],
+    )
+    .expect("move and kill head after cycle 2");
+
+    let after_two_cycles = ctx.db.with_snapshot(|snap| {
+        let col = snap.planetary_colonies.get(&(char_id, planet_id)).unwrap();
+        let net = load_pi_network(snap, char_id, planet_id, 2);
+        let ecu = net.pins.iter().find(|p| p.pin_id == 20).unwrap();
+        assert_eq!(ecu.extractor_head_count, 4);
+        assert_eq!(ecu.extractor_heads.len(), 4);
+        col.extracted_commodities.get(&2268).copied().unwrap_or(0)
+    });
+    let cycle2_gain = after_two_cycles.saturating_sub(settled_one_head);
+    assert!(
+        cycle2_gain >= settled_one_head * 3 && after_two_cycles < settled_one_head * 8,
+        "cycle 2 (~5 heads) must vastly exceed cycle 1 ({settled_one_head}) while total ({after_two_cycles}) must not retroactively multiply cycle 1"
+    );
+}
+
 #[cfg(test)]
 #[path = "pi_colonies_extra_unit_tests.rs"]
 mod extra_unit_tests;

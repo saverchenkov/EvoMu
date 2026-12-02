@@ -1913,6 +1913,58 @@ fn apply_upgrade_command_center(
     Ok(())
 }
 
+fn require_ecu_pin_for_mutation(
+    uctx: &PiUpdateContext<'_>,
+    snap: &eve_db::WorldStateSnapshot,
+    pin_map: &HashMap<i64, i64>,
+    pin_id_raw: i64,
+) -> Result<(eve_db::PlanetaryColonyRecord, PiColonyNetworkState, usize), RpcFault> {
+    let pin_id = resolve_mapped_pin_id(pin_map, pin_id_raw);
+    let (col_mut, net) = require_colony_and_network(snap, uctx.char_id, uctx.planet_id)?;
+    let Some(pin_idx) = net.pins.iter().position(|p| p.pin_id == pin_id) else {
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::PinDoesNotExist,
+        )));
+    };
+    if !crate::services::industry_pi::pi_helpers::is_extractor_pin_sde(&uctx.ctx.sde, &net.pins[pin_idx]) {
+        return Err(RpcFault::client(ClientError::user(
+            UserErrorKey::InvalidPinType,
+        )));
+    }
+    Ok((col_mut, net, pin_idx))
+}
+
+/// Settles elapsed colony extraction/processing and depletion up to `uctx.now_unix`
+/// before mutating extractor heads or programs so mid-program head changes cannot
+/// retroactively multiply or erase already-elapsed extraction.
+fn settle_colony_before_ecu_mutation(
+    uctx: &PiUpdateContext<'_>,
+    snap: &mut eve_db::WorldStateSnapshot,
+    col_mut: &mut eve_db::PlanetaryColonyRecord,
+    net: &mut PiColonyNetworkState,
+) {
+    let baseline = crate::services::industry_pi::pi_helpers::colony_sim_baseline(col_mut, net);
+    let sim_elapsed = if baseline > 0 && uctx.now_unix > baseline {
+        uctx.now_unix.saturating_sub(baseline)
+    } else {
+        0
+    };
+    let (settled_ext, settled_proc) =
+        crate::services::industry_pi::pi_helpers::advance_colony_and_update_depletion(
+            uctx.ctx,
+            snap,
+            uctx.planet_id,
+            col_mut,
+            net,
+            baseline,
+            sim_elapsed,
+            uctx.now_unix,
+            false,
+        );
+    net.pending_login_extracted = net.pending_login_extracted.saturating_add(settled_ext);
+    net.pending_login_processed = net.pending_login_processed.saturating_add(settled_proc);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_install_program(
     uctx: &PiUpdateContext<'_>,
@@ -1925,8 +1977,8 @@ fn apply_install_program(
     duration: ProgramDurationSpec,
     parsed_heads: Option<Vec<(i64, f64, f64)>>,
 ) -> Result<(), RpcFault> {
-    let pin_id = resolve_mapped_pin_id(pin_map, pin_id_raw);
-    let (mut col_mut, mut net) = require_colony_and_network(snap, uctx.char_id, uctx.planet_id)?;
+    let (mut col_mut, mut net, pin_idx) =
+        require_ecu_pin_for_mutation(uctx, snap, pin_map, pin_id_raw)?;
     let Some(res_tid) = TypeId::try_from(resource_type_raw).ok().filter(|&id| id > 0) else {
         return Err(RpcFault::internal(
             InternalFaultKind::InvalidArgument,
@@ -1939,11 +1991,6 @@ fn apply_install_program(
         uctx.planet_id,
         Some(res_tid),
     )?;
-    let Some(pin_idx) = net.pins.iter().position(|p| p.pin_id == pin_id) else {
-        return Err(RpcFault::client(ClientError::user(
-            UserErrorKey::PinDoesNotExist,
-        )));
-    };
     if let Some(ref heads) = parsed_heads {
         for &(_, hlat, hlon) in heads {
             validate_extractor_head_coords(&net.pins[pin_idx], hlat, hlon)?;
@@ -1984,26 +2031,7 @@ fn apply_install_program(
         )
     };
 
-    let baseline = crate::services::industry_pi::pi_helpers::colony_sim_baseline(&col_mut, &net);
-    let sim_elapsed = if baseline > 0 && uctx.now_unix > baseline {
-        uctx.now_unix.saturating_sub(baseline)
-    } else {
-        0
-    };
-    let (settled_ext, settled_proc) =
-        crate::services::industry_pi::pi_helpers::advance_colony_and_update_depletion(
-            uctx.ctx,
-            snap,
-            uctx.planet_id,
-            &mut col_mut,
-            &mut net,
-            baseline,
-            sim_elapsed,
-            uctx.now_unix,
-            false,
-        );
-    net.pending_login_extracted = net.pending_login_extracted.saturating_add(settled_ext);
-    net.pending_login_processed = net.pending_login_processed.saturating_add(settled_proc);
+    settle_colony_before_ecu_mutation(uctx, snap, &mut col_mut, &mut net);
 
     let remaining_prev_elapsed =
         extractor_elapsed_canonical_cycles(&net.pins[pin_idx], uctx.now_unix);
@@ -2105,21 +2133,21 @@ fn apply_kill_extractor_head(
     pin_id_raw: i64,
     head_id: i64,
 ) -> Result<(), RpcFault> {
-    let pin_id = resolve_mapped_pin_id(pin_map, pin_id_raw);
-    let (_, mut net) = require_colony_and_network(snap, uctx.char_id, uctx.planet_id)?;
-    let Some(pin) = net.pins.iter_mut().find(|p| p.pin_id == pin_id) else {
-        return Err(RpcFault::client(ClientError::user(
-            UserErrorKey::PinDoesNotExist,
-        )));
-    };
-    let Some(idx) = pin.extractor_heads.iter().position(|h| h.0 == head_id) else {
+    let (mut col_mut, mut net, pin_idx) =
+        require_ecu_pin_for_mutation(uctx, snap, pin_map, pin_id_raw)?;
+    let pin_id = net.pins[pin_idx].pin_id;
+    let Some(idx) = net.pins[pin_idx].extractor_heads.iter().position(|h| h.0 == head_id) else {
         return Err(RpcFault::internal(
             InternalFaultKind::NotFound,
             format!("Extractor head {head_id} not found on pin {pin_id}"),
         ));
     };
+    settle_colony_before_ecu_mutation(uctx, snap, &mut col_mut, &mut net);
+    let pin = &mut net.pins[pin_idx];
     pin.extractor_heads.remove(idx);
     pin.extractor_head_count = pin.extractor_heads.len() as u8;
+    snap.planetary_colonies
+        .insert((uctx.char_id, uctx.planet_id), col_mut);
     save_pi_network(snap, uctx.char_id, uctx.planet_id, &net);
     Ok(())
 }
@@ -2133,27 +2161,26 @@ fn apply_add_extractor_head(
     hlat: f64,
     hlon: f64,
 ) -> Result<(), RpcFault> {
-    let pin_id = resolve_mapped_pin_id(pin_map, pin_id_raw);
-    let (_, mut net) = require_colony_and_network(snap, uctx.char_id, uctx.planet_id)?;
-    let Some(pin) = net.pins.iter_mut().find(|p| p.pin_id == pin_id) else {
-        return Err(RpcFault::client(ClientError::user(
-            UserErrorKey::PinDoesNotExist,
-        )));
-    };
-    validate_extractor_head_coords(pin, hlat, hlon)?;
-    if pin.extractor_heads.iter().any(|h| h.0 == head_id) {
+    let (mut col_mut, mut net, pin_idx) =
+        require_ecu_pin_for_mutation(uctx, snap, pin_map, pin_id_raw)?;
+    validate_extractor_head_coords(&net.pins[pin_idx], hlat, hlon)?;
+    if net.pins[pin_idx].extractor_heads.iter().any(|h| h.0 == head_id) {
         return Err(RpcFault::internal(
             InternalFaultKind::InvalidArgument,
             format!("Duplicate extractor head ID {head_id}"),
         ));
     }
-    if pin.extractor_heads.len() >= 10 {
+    if net.pins[pin_idx].extractor_heads.len() >= 10 {
         return Err(RpcFault::client(ClientError::user(
             UserErrorKey::CannotPlaceHeadLimitReached,
         )));
     }
+    settle_colony_before_ecu_mutation(uctx, snap, &mut col_mut, &mut net);
+    let pin = &mut net.pins[pin_idx];
     pin.extractor_heads.push((head_id, hlat, hlon));
     pin.extractor_head_count = pin.extractor_heads.len() as u8;
+    snap.planetary_colonies
+        .insert((uctx.char_id, uctx.planet_id), col_mut);
     save_pi_network(snap, uctx.char_id, uctx.planet_id, &net);
     Ok(())
 }
@@ -2167,23 +2194,23 @@ fn apply_move_extractor_head(
     hlat: f64,
     hlon: f64,
 ) -> Result<(), RpcFault> {
-    let pin_id = resolve_mapped_pin_id(pin_map, pin_id_raw);
-    let (_, mut net) = require_colony_and_network(snap, uctx.char_id, uctx.planet_id)?;
-    let Some(pin) = net.pins.iter_mut().find(|p| p.pin_id == pin_id) else {
-        return Err(RpcFault::client(ClientError::user(
-            UserErrorKey::PinDoesNotExist,
-        )));
-    };
-    validate_extractor_head_coords(pin, hlat, hlon)?;
-    let Some(existing) = pin.extractor_heads.iter_mut().find(|h| h.0 == head_id) else {
+    let (mut col_mut, mut net, pin_idx) =
+        require_ecu_pin_for_mutation(uctx, snap, pin_map, pin_id_raw)?;
+    let pin_id = net.pins[pin_idx].pin_id;
+    validate_extractor_head_coords(&net.pins[pin_idx], hlat, hlon)?;
+    let Some(head_pos) = net.pins[pin_idx].extractor_heads.iter().position(|h| h.0 == head_id) else {
         return Err(RpcFault::internal(
             InternalFaultKind::NotFound,
             format!("Extractor head {head_id} not found on pin {pin_id}"),
         ));
     };
-    existing.1 = hlat;
-    existing.2 = hlon;
+    settle_colony_before_ecu_mutation(uctx, snap, &mut col_mut, &mut net);
+    let pin = &mut net.pins[pin_idx];
+    pin.extractor_heads[head_pos].1 = hlat;
+    pin.extractor_heads[head_pos].2 = hlon;
     pin.extractor_head_count = pin.extractor_heads.len() as u8;
+    snap.planetary_colonies
+        .insert((uctx.char_id, uctx.planet_id), col_mut);
     save_pi_network(snap, uctx.char_id, uctx.planet_id, &net);
     Ok(())
 }
