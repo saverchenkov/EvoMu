@@ -1431,8 +1431,9 @@ fn realistic_nov25_24_key_ext_json_str() -> String {
 
 #[test]
 fn retired_extended_runtime_json_nov25_24_key_and_invalid_json_tolerated_and_deleted_on_save() {
-    use crate::persistence::{TxError, WorldRepository};
+    use crate::persistence::WorldRepository;
     use crate::sqlite_store::quarantine::LoadContext;
+    use crate::tx_engine::TxError;
 
     let nov25_payload = realistic_nov25_24_key_ext_json_str();
     let encoded_nov25 = serde_json::to_string(&nov25_payload).unwrap();
