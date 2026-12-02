@@ -393,17 +393,34 @@ fn take_offer_standing_militia_locked_tradein_and_corp_role_guards() {
         );
     }
     sess.station_id = None;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = None;
+        }
+    });
     assert_eq!(
         call_lp(&ctx, &mut sess, "LPStoreMgr", "TakeOfferForCharacter", &[PyRep::Integer(npc_corp), PyRep::Integer(1), PyRep::Integer(1)]).unwrap_err().code,
         "UserError"
     );
     sess.structure_id = Some(1_040_000_000_001);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.structure_id = Some(1_040_000_000_001);
+        }
+    });
     assert_eq!(
         call_lp(&ctx, &mut sess, "LPStoreMgr", "TakeOfferForCharacter", &[PyRep::Integer(npc_corp), PyRep::Integer(1), PyRep::Integer(1)]).unwrap_err().code,
         "StationServiceUnavailable"
     );
     sess.structure_id = None;
     sess.station_id = Some(station_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.structure_id = None;
+            ch.station_id = Some(station_id);
+        }
+    });
 
     assert_eq!(
         call_lp(&ctx, &mut sess, "LPStoreMgr", "TakeOfferForCharacter", &[PyRep::Integer(1_000_125), PyRep::Integer(1), PyRep::Integer(1)]).unwrap_err().code,
@@ -653,4 +670,798 @@ fn rw_manager_returns_empty_site_queries() {
         .unwrap(),
         PyRep::Dict(Vec::new())
     );
+}
+
+#[test]
+fn lp_store_isk_underflow_and_missing_records_fail_closed() {
+    use super::super::{debit_take_offer_isk_and_journal, TakeOfferCosts, TakeOfferPlan};
+
+    let ctx = make_ctx();
+    let char_id = 90_000_001_i64;
+    let player_corp = 98_710_001_i64;
+    let missing_corp = 98_710_999_i64;
+    let station_id = 60_003_760_i64;
+    let npc_corp = 1_000_035_i64;
+    let now_unix = ctx.now_unix();
+
+    let offer = LPOffer {
+        offer_id: 781_001,
+        corp_id: npc_corp,
+        type_id: 34,
+        quantity: 10,
+        lp_cost: 100,
+        isk_cost: IskCents::from_isk(5_000),
+        ak_cost: 0,
+        req_items: Vec::new(),
+        min_standing: None,
+    };
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = player_corp;
+            ch.station_id = Some(station_id);
+            ch.balance = IskCents::from_isk(1_200);
+            ch.loyalty_points.insert(npc_corp, 1_000);
+        }
+        let mut corp = CorporationRecord::default();
+        corp.corporation_id = player_corp;
+        corp.name = "Underflow Guard Corp".into();
+        corp.ticker = "UFGC".into();
+        corp.ceo_id = char_id;
+        corp.members = [char_id].into_iter().collect();
+        corp.set_division_balance(1, IskCents::from_isk(1_500));
+        corp.ensure_wallet_divisions();
+        snap.corporations.insert(player_corp, corp);
+        save_corp_lp_balances(snap, player_corp, &[(npc_corp, 1_000)].into_iter().collect());
+        register_lp_store_offer(snap, offer.clone());
+    });
+
+    let base_costs = TakeOfferCosts {
+        total_lp_cost: 100,
+        total_isk_cost: IskCents::from_isk(5_000),
+        total_items_qty: 10,
+        total_ak_cost: 0,
+        is_blueprint: false,
+    };
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let journal_before = snap.wallet_journal.len();
+
+        // 1. Personal debit underflow must return InsufficientFunds and preserve balance (never clamp to 0)
+        let char_plan = TakeOfferPlan {
+            char_id,
+            player_corp_id: player_corp,
+            active_ship_id: 0,
+            session_ship_id: None,
+            delivery_loc_id: station_id,
+            delivery_flag: InventoryFlag::Hangar,
+            offer: &offer,
+            qty_i32: 1,
+            costs: base_costs,
+            is_corp_take: false,
+            corp_access: None,
+            now_unix,
+        };
+        let char_err = debit_take_offer_isk_and_journal(snap, &char_plan).unwrap_err();
+        assert_eq!(char_err.code, "InsufficientFunds");
+        assert_eq!(snap.characters[&char_id].balance, IskCents::from_isk(1_200));
+
+        // 2. Corporation debit underflow must return InsufficientFunds and preserve corp division-1 balance
+        let corp_plan = TakeOfferPlan {
+            is_corp_take: true,
+            ..char_plan
+        };
+        let corp_err = debit_take_offer_isk_and_journal(snap, &corp_plan).unwrap_err();
+        assert_eq!(corp_err.code, "InsufficientFunds");
+        assert_eq!(
+            snap.corporations[&player_corp].division_balance(1),
+            IskCents::from_isk(1_500)
+        );
+
+        // 3. Missing corporation record must fail with CorporationNotFound (even for 0-ISK offers)
+        let missing_corp_plan = TakeOfferPlan {
+            player_corp_id: missing_corp,
+            is_corp_take: true,
+            ..char_plan
+        };
+        assert_eq!(
+            debit_take_offer_isk_and_journal(snap, &missing_corp_plan)
+                .unwrap_err()
+                .code,
+            "CorporationNotFound"
+        );
+        let missing_corp_zero_isk = TakeOfferPlan {
+            player_corp_id: missing_corp,
+            is_corp_take: true,
+            costs: TakeOfferCosts {
+                total_isk_cost: IskCents::ZERO,
+                ..base_costs
+            },
+            ..char_plan
+        };
+        assert_eq!(
+            debit_take_offer_isk_and_journal(snap, &missing_corp_zero_isk)
+                .unwrap_err()
+                .code,
+            "CorporationNotFound"
+        );
+
+        // 4. Missing character record must fail with CharacterNotFound
+        let missing_char_plan = TakeOfferPlan {
+            char_id: 90_999_999,
+            is_corp_take: false,
+            ..char_plan
+        };
+        assert_eq!(
+            debit_take_offer_isk_and_journal(snap, &missing_char_plan)
+                .unwrap_err()
+                .code,
+            "CharacterNotFound"
+        );
+        assert_eq!(snap.wallet_journal.len(), journal_before);
+    });
+
+    // 5. Full RPC InsufficientFunds rolls back LP, wallet, and LP logs atomically for char and corp
+    let mut sess = make_session(char_id, player_corp, Some(station_id));
+    sess.corp_role = corp_roles::ROLE_DIRECTOR;
+    assert_eq!(
+        call_lp(
+            &ctx,
+            &mut sess,
+            "LPStoreMgr",
+            "TakeOfferForCharacter",
+            &[PyRep::Integer(npc_corp), PyRep::Integer(781_001), PyRep::Integer(1)],
+        )
+        .unwrap_err()
+        .code,
+        "InsufficientFunds"
+    );
+    assert_eq!(
+        call_lp(
+            &ctx,
+            &mut sess,
+            "LPStoreMgr",
+            "TakeOfferForCorporation",
+            &[PyRep::Integer(npc_corp), PyRep::Integer(781_001), PyRep::Integer(1)],
+        )
+        .unwrap_err()
+        .code,
+        "InsufficientFunds"
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters[&char_id].balance, IskCents::from_isk(1_200));
+        assert_eq!(snap.characters[&char_id].loyalty_points[&npc_corp], 1_000);
+        assert_eq!(
+            snap.corporations[&player_corp].division_balance(1),
+            IskCents::from_isk(1_500)
+        );
+        assert_eq!(
+            load_corp_lp_balances(snap, player_corp).get(&npc_corp).copied(),
+            Some(1_000)
+        );
+    });
+}
+
+#[test]
+fn lp_store_typed_negative_journal_meta_and_corp_lp_spend_log() {
+    use eve_db::ledger::{ref_types, JournalContext, ACCOUNTING_KEY_CASH};
+
+    let ctx = make_ctx();
+    let char_id = 90_000_001_i64;
+    let player_corp = 98_710_002_i64;
+    let station_id = 60_003_760_i64;
+    let npc_corp = 1_000_035_i64;
+    let mut sess = make_session(char_id, player_corp, Some(station_id));
+    sess.corp_role = corp_roles::ROLE_DIRECTOR;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = player_corp;
+            ch.station_id = Some(station_id);
+            ch.balance = IskCents::from_isk(100_000);
+            ch.loyalty_points.insert(npc_corp, 5_000);
+        }
+        let mut corp = CorporationRecord::default();
+        corp.corporation_id = player_corp;
+        corp.name = "Typed Journal Corp".into();
+        corp.ticker = "TJC".into();
+        corp.ceo_id = char_id;
+        corp.members = [char_id].into_iter().collect();
+        corp.set_division_balance(1, IskCents::from_isk(200_000));
+        corp.ensure_wallet_divisions();
+        snap.corporations.insert(player_corp, corp);
+        save_corp_lp_balances(snap, player_corp, &[(npc_corp, 6_000)].into_iter().collect());
+        snap.char_lp_logs.remove(&char_id);
+        snap.char_lp_logs.remove(&player_corp);
+
+        register_lp_store_offer(
+            snap,
+            LPOffer {
+                offer_id: 781_010,
+                corp_id: npc_corp,
+                type_id: 34,
+                quantity: 20,
+                lp_cost: 300,
+                isk_cost: IskCents::from_isk(2_500),
+                ak_cost: 0,
+                req_items: Vec::new(),
+                min_standing: None,
+            },
+        );
+        register_lp_store_offer(
+            snap,
+            LPOffer {
+                offer_id: 781_011,
+                corp_id: npc_corp,
+                type_id: 34,
+                quantity: 5,
+                lp_cost: 50,
+                isk_cost: IskCents::ZERO,
+                ak_cost: 0,
+                req_items: Vec::new(),
+                min_standing: None,
+            },
+        );
+    });
+
+    // 1. Personal purchase writes negative debit + JournalMeta + timestamp + char LP spend log
+    call_lp(
+        &ctx,
+        &mut sess,
+        "LPStoreMgr",
+        "TakeOfferForCharacter",
+        &[PyRep::Integer(npc_corp), PyRep::Integer(781_010), PyRep::Integer(2)],
+    )
+    .expect("TakeOfferForCharacter 781_010 2x");
+
+    ctx.db.with_snapshot(|snap| {
+        let entry = snap
+            .wallet_journal
+            .iter()
+            .rev()
+            .find(|j| j.character_id == char_id && j.entry_type == "LPStorePurchase")
+            .expect("char LPStorePurchase journal row");
+        assert_eq!(entry.amount, IskCents::from_isk(-5_000));
+        assert_eq!(entry.balance_after, IskCents::from_isk(95_000));
+        let meta = snap
+            .wallet_journal_meta
+            .get(&entry.entry_id)
+            .expect("char LPStorePurchase JournalMeta");
+        assert_eq!(meta.ref_type_id, ref_types::MARKET_TRANSACTION);
+        assert_eq!(meta.first_party_id, char_id);
+        assert_eq!(meta.second_party_id, npc_corp);
+        assert_eq!(meta.context, JournalContext::Type);
+        assert_eq!(meta.context_id, 34);
+        assert_eq!(meta.account_key, ACCOUNTING_KEY_CASH);
+        assert!(snap.wallet_journal_timestamps.contains_key(&entry.entry_id));
+    });
+
+    // 2. Zero-ISK offer must not write a spurious 0-ISK wallet journal entry
+    let journal_count_before_zero_isk = ctx.db.with_snapshot(|snap| snap.wallet_journal.len());
+    call_lp(
+        &ctx,
+        &mut sess,
+        "LPStoreMgr",
+        "TakeOfferForCharacter",
+        &[PyRep::Integer(npc_corp), PyRep::Integer(781_011), PyRep::Integer(1)],
+    )
+    .expect("TakeOfferForCharacter zero-ISK 781_011");
+    assert_eq!(
+        ctx.db.with_snapshot(|snap| snap.wallet_journal.len()),
+        journal_count_before_zero_isk
+    );
+
+    // 3. Corp purchase writes negative debit + JournalMeta + corp_wallet_journals + corp LP spend log (not on char)
+    let char_lp_logs_before_corp = ctx
+        .db
+        .with_snapshot(|snap| snap.char_lp_logs.get(&char_id).map_or(0, Vec::len));
+    call_lp(
+        &ctx,
+        &mut sess,
+        "LPStoreMgr",
+        "TakeOfferForCorporation",
+        &[PyRep::Integer(npc_corp), PyRep::Integer(781_010), PyRep::Integer(3)],
+    )
+    .expect("TakeOfferForCorporation 781_010 3x");
+
+    ctx.db.with_snapshot(|snap| {
+        let entry = snap
+            .wallet_journal
+            .iter()
+            .rev()
+            .find(|j| j.character_id == player_corp && j.entry_type == "LPStorePurchase")
+            .expect("corp LPStorePurchase journal row");
+        assert_eq!(entry.amount, IskCents::from_isk(-7_500));
+        assert_eq!(entry.balance_after, IskCents::from_isk(192_500));
+        let meta = snap
+            .wallet_journal_meta
+            .get(&entry.entry_id)
+            .expect("corp LPStorePurchase JournalMeta");
+        assert_eq!(meta.ref_type_id, ref_types::MARKET_TRANSACTION);
+        assert_eq!(meta.first_party_id, player_corp);
+        assert_eq!(meta.second_party_id, npc_corp);
+        assert_eq!(meta.context, JournalContext::Type);
+        assert_eq!(meta.context_id, 34);
+        assert_eq!(meta.account_key, ACCOUNTING_KEY_CASH);
+
+        let corp_j = snap
+            .corp_wallet_journals
+            .get(&(player_corp, 1))
+            .expect("corp division-1 wallet journal");
+        assert!(corp_j.iter().any(|r| {
+            r.id == entry.entry_id
+                && r.ref_type == "LPStorePurchase"
+                && (r.amount - (-7_500.0)).abs() < 0.001
+                && r.first_party_id == Some(player_corp)
+                && r.second_party_id == Some(npc_corp)
+        }));
+
+        let corp_lp_logs = snap
+            .char_lp_logs
+            .get(&player_corp)
+            .expect("corporation LP spend log recorded");
+        assert!(corp_lp_logs
+            .iter()
+            .any(|l| l.corp_id == npc_corp && l.amount == -900));
+        assert_eq!(
+            snap.char_lp_logs.get(&char_id).map_or(0, Vec::len),
+            char_lp_logs_before_corp,
+            "corporation LP store purchase must not write LP spend log against acting character"
+        );
+    });
+}
+
+#[test]
+fn lp_store_corp_take_notifies_other_online_corp_members() {
+    let ctx = make_ctx();
+    let actor_id = 90_000_001_i64;
+    let watcher_id = 90_000_002_i64;
+    let player_corp = 98_710_003_i64;
+    let station_id = 60_003_760_i64;
+    let npc_corp = 1_000_035_i64;
+
+    let _ = ctx
+        .db
+        .acquire_online_lock(2, 502, Some(watcher_id), true, 1_775_400_000);
+    let mut sess = make_session(actor_id, player_corp, Some(station_id));
+    sess.corp_role = corp_roles::ROLE_DIRECTOR;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for cid in [actor_id, watcher_id] {
+            if let Some(ch) = snap.characters.get_mut(&cid) {
+                ch.corporation_id = player_corp;
+                ch.station_id = Some(station_id);
+                ch.structure_id = None;
+            }
+        }
+        let mut corp = CorporationRecord::default();
+        corp.corporation_id = player_corp;
+        corp.name = "Corp Hangar Watchers".into();
+        corp.ticker = "CHW".into();
+        corp.ceo_id = actor_id;
+        corp.members = [actor_id, watcher_id].into_iter().collect();
+        corp.member_roles = [(actor_id, corp_roles::ROLE_DIRECTOR)].into_iter().collect();
+        corp.set_division_balance(1, IskCents::from_isk(500_000));
+        corp.ensure_wallet_divisions();
+        snap.corporations.insert(player_corp, corp);
+        save_corp_lp_balances(snap, player_corp, &[(npc_corp, 10_000)].into_iter().collect());
+
+        register_lp_store_offer(
+            snap,
+            LPOffer {
+                offer_id: 781_020,
+                corp_id: npc_corp,
+                type_id: 34,
+                quantity: 40,
+                lp_cost: 250,
+                isk_cost: IskCents::from_isk(1_000),
+                ak_cost: 0,
+                req_items: vec![(35, 10)],
+                min_standing: None,
+            },
+        );
+        snap.items
+            .retain(|_, it| !(it.owner_id == player_corp && it.type_id == 35));
+        snap.items.insert(
+            911_201,
+            InventoryItemRecord {
+                item_id: 911_201,
+                type_id: 35,
+                owner_id: player_corp,
+                location_id: station_id,
+                flag: InventoryFlag::CorpSAG1,
+                quantity: 25,
+                ..Default::default()
+            },
+        );
+    });
+    let _ = ctx.drain_notifications_for_char(actor_id);
+    let _ = ctx.drain_notifications_for_char(watcher_id);
+
+    let rep = call_lp(
+        &ctx,
+        &mut sess,
+        "LPStoreMgr",
+        "TakeOfferForCorporation",
+        &[PyRep::Integer(npc_corp), PyRep::Integer(781_020), PyRep::Integer(1)],
+    )
+    .expect("TakeOfferForCorporation multi-member notify");
+    let delivered_id = rep
+        .dict_get("deliveredItemID")
+        .and_then(|v| v.as_i64())
+        .expect("deliveredItemID");
+
+    let watcher_notifs = ctx.drain_notifications_for_char(watcher_id);
+    assert!(
+        watcher_notifs.iter().any(|n| {
+            n.event == "OnItemChange"
+                && n.id_type == "corpid"
+                && n.args.first().and_then(|a| a.dbrow_get("itemID")).and_then(|v| v.as_i64())
+                    == Some(911_201)
+                && n.args.first().and_then(|a| a.dbrow_get("quantity")).and_then(|v| v.as_i64())
+                    == Some(15)
+        }),
+        "online corp member must receive OnItemChange for consumed corp trade-in stack"
+    );
+    assert!(
+        watcher_notifs.iter().any(|n| {
+            n.event == "OnItemChange"
+                && n.id_type == "corpid"
+                && n.args.first().and_then(|a| a.dbrow_get("itemID")).and_then(|v| v.as_i64())
+                    == Some(delivered_id)
+                && n.args.first().and_then(|a| a.dbrow_get("flagID")).and_then(|v| v.as_i64())
+                    == Some(InventoryFlag::CorpDeliveries as i64)
+        }),
+        "online corp member must receive OnItemChange for granted CorpDeliveries reward"
+    );
+    assert!(watcher_notifs.iter().any(|n| n.event == "OnCorpLPChange"));
+}
+
+#[test]
+fn lp_store_sde_militia_fallback_and_transfer_strict_args_and_corp_log() {
+    use super::super::fw_militia_faction_for_corp;
+
+    let ctx = make_ctx();
+    let char_id = 90_000_001_i64;
+    let sender_corp = 98_710_004_i64;
+    let target_corp = 98_710_005_i64;
+    let npc_corp = 1_000_035_i64;
+    let state_prot = 1_000_180_i64;
+    let state_prot_station = 60_015_067_i64;
+
+    // 1. SDE-driven militia corp -> faction resolution (no hardcoded fallback table)
+    for (cid, expected_fid) in [
+        (1_000_179, 500_003),
+        (1_000_180, 500_001),
+        (1_000_181, 500_004),
+        (1_000_182, 500_002),
+        (1_000_127, 500_010),
+        (1_000_437, 500_010),
+        (1_000_138, 500_011),
+        (1_000_436, 500_011),
+    ] {
+        assert_eq!(
+            fw_militia_faction_for_corp(&ctx.sde, cid),
+            Some(expected_fid),
+            "expected SDE militia faction {expected_fid} for corp {cid}"
+        );
+    }
+    assert_eq!(fw_militia_faction_for_corp(&ctx.sde, npc_corp), None);
+    assert_eq!(fw_militia_faction_for_corp(&ctx.sde, CONCORD_CORP_ID), None);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = sender_corp;
+            ch.station_id = Some(state_prot_station);
+            ch.structure_id = None;
+            ch.war_faction_id = Some(500_001);
+            ch.balance = IskCents::from_isk(100_000);
+            ch.loyalty_points.clear();
+            ch.loyalty_points.insert(500_001, 2_000);
+            ch.loyalty_points.insert(npc_corp, 4_000);
+        }
+        for (cid, name, ticker) in [
+            (sender_corp, "Sender LP Corp", "SLPC"),
+            (target_corp, "Target LP Corp", "TLPC"),
+        ] {
+            let mut corp = CorporationRecord::default();
+            corp.corporation_id = cid;
+            corp.name = name.into();
+            corp.ticker = ticker.into();
+            corp.ceo_id = char_id;
+            corp.members = [char_id].into_iter().collect();
+            corp.ensure_wallet_divisions();
+            snap.corporations.insert(cid, corp);
+        }
+        save_corp_lp_balances(snap, sender_corp, &[(npc_corp, 3_000)].into_iter().collect());
+        snap.char_lp_logs.remove(&char_id);
+        snap.char_lp_logs.remove(&sender_corp);
+        // Remove demo corp 98_000_001 to verify special-case target bypass is gone
+        snap.corporations.remove(&98_000_001);
+
+        register_lp_store_offer(
+            snap,
+            LPOffer {
+                offer_id: 781_030,
+                corp_id: state_prot,
+                type_id: 34,
+                quantity: 10,
+                lp_cost: 600,
+                isk_cost: IskCents::ZERO,
+                ak_cost: 0,
+                req_items: Vec::new(),
+                min_standing: None,
+            },
+        );
+    });
+
+    let mut sess = make_session(char_id, sender_corp, Some(state_prot_station));
+    sess.corp_role = corp_roles::ROLE_DIRECTOR;
+
+    // 2. Character holding faction-keyed FW LP (500_001) redeems State Protectorate (1_000_180) offer
+    let fw_take = call_lp(
+        &ctx,
+        &mut sess,
+        "LPStoreMgr",
+        "TakeOfferForCharacter",
+        &[PyRep::Integer(state_prot), PyRep::Integer(781_030), PyRep::Integer(1)],
+    )
+    .expect("FW militia SDE faction LP fallback");
+    assert_eq!(fw_take.dict_get("remainingLP").and_then(|v| v.as_i64()), Some(1_400));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters[&char_id].loyalty_points.get(&500_001), Some(&1_400));
+        assert!(!snap.characters[&char_id].loyalty_points.contains_key(&0));
+    });
+
+    // 3. TransferLP requires explicit positive npcCorpID (missing/None must NOT default to 1_000_035)
+    for bad_args in [
+        vec![PyRep::Integer(target_corp), PyRep::None, PyRep::Integer(500)],
+        vec![PyRep::Integer(target_corp)],
+    ] {
+        assert_eq!(
+            call_lp(
+                &ctx,
+                &mut sess,
+                "LPSvc",
+                "TransferLPFromMyWalletToOtherCorp",
+                &bad_args,
+            )
+            .unwrap_err()
+            .code,
+            "InvalidCorpID"
+        );
+    }
+    assert_eq!(
+        ctx.db.with_snapshot(|snap| snap.characters[&char_id].loyalty_points[&npc_corp]),
+        4_000,
+        "missing npcCorpID must not silently move Caldari Navy LP"
+    );
+
+    // 4. Special-case target 98_000_001 fails with CorporationNotFound when absent from DB
+    assert_eq!(
+        call_lp(
+            &ctx,
+            &mut sess,
+            "LPSvc",
+            "TransferLPFromMyWalletToOtherCorp",
+            &[
+                PyRep::Integer(98_000_001),
+                PyRep::Integer(npc_corp),
+                PyRep::Integer(100),
+            ],
+        )
+        .unwrap_err()
+        .code,
+        "CorporationNotFound"
+    );
+
+    // 5. Corp-to-corp LP transfer logs against sender_corp, NOT acting character
+    let char_logs_before = ctx
+        .db
+        .with_snapshot(|snap| snap.char_lp_logs.get(&char_id).map_or(0, Vec::len));
+    let xfer_ok = call_lp(
+        &ctx,
+        &mut sess,
+        "LPSvc",
+        "TransferLPFromMyCorpWalletToOtherCorp",
+        &[
+            PyRep::Integer(target_corp),
+            PyRep::Integer(npc_corp),
+            PyRep::Integer(750),
+        ],
+    )
+    .expect("corp-to-corp LP transfer");
+    assert_eq!(
+        xfer_ok.dict_get("senderRemainingLP").and_then(|v| v.as_i64()),
+        Some(2_250)
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.char_lp_logs.get(&char_id).map_or(0, Vec::len),
+            char_logs_before,
+            "corp-to-corp LP transfer must not write debit log against acting character"
+        );
+        let corp_logs = snap
+            .char_lp_logs
+            .get(&sender_corp)
+            .expect("corp LP transfer log recorded against sender corp");
+        assert!(corp_logs
+            .iter()
+            .any(|l| l.corp_id == npc_corp && l.amount == -750));
+    });
+}
+
+#[test]
+fn lp_store_db_dock_authoritative_nonempty_container_excluded_and_zero_lp_no_key_zero() {
+    let ctx = make_ctx();
+    let char_id = 90_000_001_i64;
+    let player_corp = 98_710_006_i64;
+    let jita_station = 60_003_760_i64;
+    let dodixie_station = 60_011_866_i64;
+    let caldari_navy = 1_000_035_i64;
+    let fed_navy = 1_000_120_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = player_corp;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.balance = IskCents::from_isk(50_000);
+            ch.loyalty_points.clear();
+        }
+        register_lp_store_offer(
+            snap,
+            LPOffer {
+                offer_id: 781_040,
+                corp_id: caldari_navy,
+                type_id: 34,
+                quantity: 10,
+                lp_cost: 0,
+                isk_cost: IskCents::ZERO,
+                ak_cost: 0,
+                req_items: vec![(17_366, 1)],
+                min_standing: None,
+            },
+        );
+        register_lp_store_offer(
+            snap,
+            LPOffer {
+                offer_id: 781_041,
+                corp_id: fed_navy,
+                type_id: 34,
+                quantity: 5,
+                lp_cost: 0,
+                isk_cost: IskCents::ZERO,
+                ak_cost: 0,
+                req_items: Vec::new(),
+                min_standing: None,
+            },
+        );
+    });
+
+    // 1. Stale session claiming docked at Jita while DB character is undocked must fail MustBeDocked
+    let mut stale_sess = make_session(char_id, player_corp, Some(jita_station));
+    let undocked_err = call_lp(
+        &ctx,
+        &mut stale_sess,
+        "LPStoreMgr",
+        "TakeOfferForCharacter",
+        &[PyRep::Integer(caldari_navy), PyRep::Integer(781_040), PyRep::Integer(1)],
+    )
+    .unwrap_err();
+    assert_eq!(undocked_err.code, "UserError");
+    assert_eq!(undocked_err.message, "MustBeDocked");
+
+    // 2. Stale session pointing to Jita while DB character is docked at Dodixie uses Dodixie (DB)
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = Some(dodixie_station);
+        }
+    });
+    assert_eq!(
+        call_lp(
+            &ctx,
+            &mut stale_sess,
+            "LPStoreMgr",
+            "TakeOfferForCharacter",
+            &[PyRep::Integer(caldari_navy), PyRep::Integer(781_040), PyRep::Integer(1)],
+        )
+        .unwrap_err()
+        .code,
+        "InvalidStationCorpForLPStore"
+    );
+    let dodixie_ok = call_lp(
+        &ctx,
+        &mut stale_sess,
+        "LPStoreMgr",
+        "TakeOfferForCharacter",
+        &[PyRep::Integer(fed_navy), PyRep::Integer(781_041), PyRep::Integer(1)],
+    )
+    .expect("DB-authoritative Dodixie redemption");
+    let dodixie_item_id = dodixie_ok
+        .dict_get("deliveredItemID")
+        .and_then(|v| v.as_i64())
+        .expect("deliveredItemID");
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&dodixie_item_id].location_id, dodixie_station);
+        assert!(
+            !snap.characters[&char_id].loyalty_points.contains_key(&0),
+            "zero-LP offer for non-militia corp must never insert junk loyalty_points[0] = 0"
+        );
+    });
+
+    // 3. Non-empty container trade-in is rejected via indexed child check; empty container succeeds
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = Some(jita_station);
+        }
+        snap.items
+            .retain(|_, it| !(it.owner_id == char_id && it.type_id == 17_366));
+        // Non-empty station container (911_401) holding child item (911_402)
+        snap.items.insert(
+            911_401,
+            InventoryItemRecord {
+                item_id: 911_401,
+                type_id: 17_366,
+                owner_id: char_id,
+                location_id: jita_station,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            911_402,
+            InventoryItemRecord {
+                item_id: 911_402,
+                type_id: 34,
+                owner_id: char_id,
+                location_id: 911_401,
+                flag: InventoryFlag::Hangar,
+                quantity: 5,
+                ..Default::default()
+            },
+        );
+    });
+    assert_eq!(
+        call_lp(
+            &ctx,
+            &mut stale_sess,
+            "LPStoreMgr",
+            "TakeOfferForCharacter",
+            &[PyRep::Integer(caldari_navy), PyRep::Integer(781_040), PyRep::Integer(1)],
+        )
+        .unwrap_err()
+        .code,
+        "MissingRequiredItems"
+    );
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            911_403,
+            InventoryItemRecord {
+                item_id: 911_403,
+                type_id: 17_366,
+                owner_id: char_id,
+                location_id: jita_station,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                ..Default::default()
+            },
+        );
+    });
+    call_lp(
+        &ctx,
+        &mut stale_sess,
+        "LPStoreMgr",
+        "TakeOfferForCharacter",
+        &[PyRep::Integer(caldari_navy), PyRep::Integer(781_040), PyRep::Integer(1)],
+    )
+    .expect("empty trade-in container fulfills zero-LP offer");
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.items.contains_key(&911_401), "non-empty container untouched");
+        assert!(snap.items.contains_key(&911_402), "child item untouched");
+        assert!(!snap.items.contains_key(&911_403), "empty stack consumed");
+        assert!(!snap.characters[&char_id].loyalty_points.contains_key(&0));
+    });
 }

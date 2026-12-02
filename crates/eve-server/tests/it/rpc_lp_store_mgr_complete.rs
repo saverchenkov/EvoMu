@@ -385,7 +385,7 @@ async fn test_lp_store_mgr_take_offer_for_character() {
         assert!(snap.wallet_journal.iter().any(|j| {
             j.character_id == CHAR_ID
                 && j.entry_type == "LPStorePurchase"
-                && j.amount == IskCents::from_isk(10_500_000)
+                && j.amount == IskCents::from_isk(-10_500_000)
         }));
         let logs = snap.char_lp_logs.get(&CHAR_ID).expect("LP logs");
         assert!(logs.iter().any(|l| l.corp_id == CALDARI_NAVY_CORP && l.amount == -10_500));
@@ -857,7 +857,7 @@ async fn test_lp_store_mgr_take_offer_for_corporation() {
         assert!(snap.wallet_journal.iter().any(|j| {
             j.character_id == CORP_ID
                 && j.entry_type == "LPStorePurchase"
-                && j.amount == IskCents::from_isk(7_200_000)
+                && j.amount == IskCents::from_isk(-7_200_000)
         }));
 
         let rem_ammo: i32 = snap
