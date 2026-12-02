@@ -620,6 +620,55 @@ async fn test_entity_drone_space_commands() {
 
     // 3. rpc:entity.CmdAssist & rpc:entity.CmdGuard: fleet commands
     let fleetmate_char_id = 90_000_888;
+    let fleetmate_ship_id = 930_888;
+    sess.fleet_id = Some(93_888);
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut mate = snap.characters[&char_id].clone();
+        mate.character_id = fleetmate_char_id;
+        mate.user_id = fleetmate_char_id as u64;
+        mate.active_ship_id = fleetmate_ship_id;
+        mate.solar_system_id = SYS_JITA;
+        mate.station_id = None;
+        mate.structure_id = None;
+        snap.characters.insert(fleetmate_char_id, mate);
+        snap.items.insert(
+            fleetmate_ship_id,
+            InventoryItemRecord {
+                item_id: fleetmate_ship_id,
+                type_id: 606,
+                owner_id: fleetmate_char_id,
+                location_id: SYS_JITA as i64,
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.fleets.insert(
+            93_888,
+            eve_db::FleetRecord {
+                fleet_id: 93_888,
+                boss_id: char_id,
+                members: vec![char_id, fleetmate_char_id],
+                ..Default::default()
+            },
+        );
+    });
+    let _ = sys_handle
+        .spawn_ball(Ball {
+            id: fleetmate_ship_id,
+            type_id: 606,
+            position: DVec3::new(10_500.0, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 250.0,
+            inertia: 0.5,
+            mass: 1_000_000.0,
+            radius: 50.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await;
     let assist_res = rpc_call(
         &ctx,
         &mut sess,
@@ -693,6 +742,22 @@ async fn test_entity_drone_space_commands() {
         })
         .await;
     {
+        ctx.db.with_mut_snapshot(|s| {
+            s.items.insert(
+                distant_drone_id,
+                InventoryItemRecord {
+                    item_id: distant_drone_id,
+                    type_id: HOBGOBLIN_I,
+                    owner_id: char_id,
+                    location_id: SYS_JITA as i64,
+                    flag: InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        });
         let mut d = eve_server::services::drone_test_helpers::active_drone(&ctx, drone_ball_id)
             .expect("drone");
         d.ball_id = distant_drone_id;

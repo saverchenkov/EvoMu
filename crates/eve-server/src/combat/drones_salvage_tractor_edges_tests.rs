@@ -942,3 +942,185 @@ async fn validate_drone_bandwidth_and_launch_drones_pin_dps_vel_fit_and_slim_met
     assert!(!meta1.is_cloaked);
     assert_eq!(meta1.name.as_deref(), Some("Alpha Drone"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn salvage_stacking_zero_hold_capacity_and_single_target_lost_notification() {
+    let ctx = test_ctx();
+    let sys_id = 30_000_142u32;
+    let char_id = 90_000_001i64;
+    let rifter_ship = 100_910_001i64;
+    let capsule_ship = 100_910_002i64;
+    let wreck_stack_a = 100_910_010i64;
+    let wreck_stack_b = 100_910_011i64;
+    let wreck_zero_cap = 100_910_012i64;
+    let packed_hull_cargo = 100_910_020i64;
+
+    let user_id = ctx.db.with_mut_snapshot(|snap| {
+        let uid = if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.solar_system_id = sys_id;
+            ch.active_ship_id = rifter_ship;
+            ch.user_id
+        } else {
+            1
+        };
+        snap.items.insert(
+            rifter_ship,
+            make_item(rifter_ship, 587, char_id, sys_id as i64, InventoryFlag::None, 1),
+        );
+        snap.items.insert(
+            capsule_ship,
+            make_item(capsule_ship, 670, char_id, sys_id as i64, InventoryFlag::None, 1),
+        );
+        for wid in [wreck_stack_a, wreck_stack_b, wreck_zero_cap] {
+            snap.items.insert(
+                wid,
+                make_item(wid, 26_557, char_id, sys_id as i64, InventoryFlag::None, 1),
+            );
+            snap.item_positions.insert(wid, [1_000.0, 0.0, 0.0]);
+        }
+        uid
+    });
+    ctx.db
+        .acquire_online_lock(user_id, 9_791, Some(char_id), true, ctx.now_unix())
+        .unwrap();
+
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    for (bid, tid, pos) in [
+        (rifter_ship, 587u32, DVec3::ZERO),
+        (capsule_ship, 670u32, DVec3::new(100.0, 0.0, 0.0)),
+        (wreck_stack_a, 26_557u32, DVec3::new(1_000.0, 0.0, 0.0)),
+        (wreck_stack_b, 26_557u32, DVec3::new(1_100.0, 0.0, 0.0)),
+        (wreck_zero_cap, 26_557u32, DVec3::new(1_200.0, 0.0, 0.0)),
+    ] {
+        sys.try_spawn_ball_with_combat(
+            Ball {
+                id: bid,
+                type_id: tid,
+                position: pos,
+                velocity: DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 1.0,
+                mass: 10_000.0,
+                radius: 25.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState::default(),
+        );
+    }
+    sys.add_target_lock(
+        rifter_ship,
+        eve_destiny::TargetLock {
+            target_id: wreck_stack_a,
+            lock_time_ms: 0.0,
+            remaining_lock_ms: 0.0,
+            locked: true,
+            max_range_m: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 1. Legacy `attempt_salvage_wreck` uses shared execution/teardown (`CMB-27`) and emits exactly one
+    //    `OnTarget(lost)` notice (`CMB-21`) while deleting the wreck ball and item cleanly.
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let out_a = attempt_salvage_wreck(&ctx, sys_id, char_id, rifter_ship, wreck_stack_a, 1.0, 0.0)
+        .await
+        .expect("first salvage succeeds");
+    let SalvageOutcome::Success {
+        yielded_salvage_type_ids: tids_a,
+        yielded_quantities: qtys_a,
+    } = out_a
+    else {
+        panic!("expected SalvageOutcome::Success");
+    };
+    assert!(!tids_a.is_empty());
+    let lost_notifs: Vec<_> = ctx
+        .drain_notifications_for_char(char_id)
+        .into_iter()
+        .filter(|n| {
+            n.event == "OnTarget"
+                && n.args.first().and_then(|v| v.as_str()) == Some("lost")
+                && n.args.get(1).and_then(|v| v.as_i64()) == Some(wreck_stack_a)
+        })
+        .collect();
+    assert_eq!(lost_notifs.len(), 1, "expected single OnTarget(lost) notice");
+    assert!(sys.get_ball_snapshot(wreck_stack_a).await.unwrap().is_none());
+
+    // 2. Subsequent salvage yielding an already-carried salvage type merges stacks in Cargo (`CMB-24`).
+    let first_tid = tids_a[0];
+    let first_qty = qtys_a[0];
+    let seeded_stack = 100_910_099i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.retain(|_, it| !(it.location_id == rifter_ship && it.flag == InventoryFlag::Cargo));
+        snap.items.insert(
+            seeded_stack,
+            make_item(seeded_stack, first_tid, char_id, rifter_ship, InventoryFlag::Cargo, first_qty),
+        );
+    });
+    let out_b = attempt_salvage_wreck(&ctx, sys_id, char_id, rifter_ship, wreck_stack_b, 1.0, 0.0)
+        .await
+        .expect("second salvage succeeds");
+    let SalvageOutcome::Success {
+        yielded_salvage_type_ids: tids_b,
+        yielded_quantities: qtys_b,
+    } = out_b
+    else {
+        panic!("expected SalvageOutcome::Success");
+    };
+    let expected_extra: i32 = tids_b
+        .iter()
+        .zip(qtys_b.iter())
+        .filter(|(&tid, _)| tid == first_tid)
+        .map(|(_, &q)| q)
+        .sum();
+    if expected_extra > 0 {
+        let matching_stacks: Vec<(i64, i32)> = ctx.db.with_snapshot(|snap| {
+            snap.items
+                .items_in_location_with_flag(rifter_ship, InventoryFlag::Cargo)
+                .filter(|it| it.type_id == first_tid)
+                .map(|it| (it.item_id, it.quantity))
+                .collect()
+        });
+        assert_eq!(matching_stacks.len(), 1, "identical salvage loot must stack in Cargo");
+        assert_eq!(matching_stacks[0].1, first_qty + expected_extra);
+    }
+
+    // 3. Zero-capacity ship hold (`670` Capsule) and packaged-hull-filled hold reject cargo insert
+    //    with `NotEnoughCargoSpace` instead of shoving salvage into an invalid/full hold (`CMB-23`).
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.active_ship_id = capsule_ship;
+        }
+        snap.items.insert(
+            packed_hull_cargo,
+            InventoryItemRecord {
+                singleton: false,
+                ..make_item(packed_hull_cargo, 587, char_id, rifter_ship, InventoryFlag::Cargo, 1)
+            },
+        );
+    });
+    let err_zero = attempt_salvage_wreck(&ctx, sys_id, char_id, capsule_ship, wreck_zero_cap, 1.0, 0.0)
+        .await
+        .expect_err("zero-capacity capsule hold must reject salvage with NotEnoughCargoSpace");
+    assert_eq!(err_zero, "NotEnoughCargoSpace");
+    let capsule_cargo_cnt = ctx.db.with_snapshot(|snap| {
+        snap.items
+            .items_in_location_with_flag(capsule_ship, InventoryFlag::Cargo)
+            .count()
+    });
+    assert_eq!(capsule_cargo_cnt, 0, "0m3 capsule hold must not receive salvaged cargo");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.active_ship_id = rifter_ship;
+        }
+    });
+    let err_packed = attempt_salvage_wreck(&ctx, sys_id, char_id, rifter_ship, wreck_zero_cap, 1.0, 0.0)
+        .await
+        .expect_err("hold filled by packaged ship must reject salvage via effective_item_unit_volume");
+    assert_eq!(err_packed, "NotEnoughCargoSpace");
+    assert!(ctx.db.with_snapshot(|s| s.items.contains_key(&wreck_zero_cap)));
+}

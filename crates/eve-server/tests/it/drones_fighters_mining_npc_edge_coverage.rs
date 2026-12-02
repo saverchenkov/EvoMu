@@ -468,24 +468,28 @@ async fn test_drone_launch_bandwidth_bay_control_range_and_non_owner_edges() {
         .await,
         "DroneOwnedByOther"
     );
-    let assist_other = rpc_ok(
-        &ctx,
-        &mut intruder.sess,
-        "entity",
-        "CmdAssist",
-        &[PyRep::Integer(owner.ship_id), ilist(&[launched_drone_id])],
-    )
-    .await;
-    assert_eq!(assist_other.dict_get("droneCount"), Some(&PyRep::Integer(0)));
-    let guard_other = rpc_ok(
-        &ctx,
-        &mut intruder.sess,
-        "entity",
-        "CmdGuard",
-        &[PyRep::Integer(owner.ship_id), ilist(&[launched_drone_id])],
-    )
-    .await;
-    assert_eq!(guard_other.dict_get("droneCount"), Some(&PyRep::Integer(0)));
+    assert_eq!(
+        rpc_err_code(
+            &ctx,
+            &mut intruder.sess,
+            "entity",
+            "CmdAssist",
+            &[PyRep::Integer(owner.char_id), ilist(&[launched_drone_id])],
+        )
+        .await,
+        "InvalidTarget"
+    );
+    assert_eq!(
+        rpc_err_code(
+            &ctx,
+            &mut intruder.sess,
+            "entity",
+            "CmdGuard",
+            &[PyRep::Integer(owner.char_id), ilist(&[launched_drone_id])],
+        )
+        .await,
+        "InvalidTarget"
+    );
 
     // Owner CmdSalvage without active salvage drones -> NoActiveSalvageDrones
     let salv_err = rpc_err_code(
@@ -968,7 +972,7 @@ async fn test_carrier_fighter_tubes_launch_recall_movement_abilities_and_scoop_e
         "FighterNotAbandoned"
     );
     assert_eq!(
-        rpc_ok(
+        rpc_err_code(
             &ctx,
             &mut vexor.sess,
             "fighterMgr",
@@ -976,7 +980,7 @@ async fn test_carrier_fighter_tubes_launch_recall_movement_abilities_and_scoop_e
             &[PyRep::Integer(f_id)],
         )
         .await,
-        PyRep::List(vec![])
+        "FighterNotFound"
     );
     let abandoned_ids = rpc_ok(
         &ctx,
