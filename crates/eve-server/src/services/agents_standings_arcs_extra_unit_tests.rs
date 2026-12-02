@@ -383,6 +383,7 @@ async fn extended_rpcs_plausible_missions_career_standings_mission_tracker_and_n
             object_id: career_aid,
             oid_str: format!("N=1:{career_aid}"),
             ref_id: 1,
+            is_simulated_stub: false,
         },
     );
     for attr in ["agentID", "factionID", "solarsystemID", "stationID"] {

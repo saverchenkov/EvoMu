@@ -1136,7 +1136,7 @@ impl ServerContext {
 
         if let Some(entry) = bound_entry.as_ref() {
             if entry.service == "invbroker"
-                && crate::services::inventory_bound::is_simulated_ship_stub_id(entry.object_id)
+                && entry.is_simulated_stub
                 && !crate::services::inventory_bound::is_read_only_simulated_stub_method(method)
             {
                 return Err(crate::services::inventory_bound::simulated_stub_read_only_err(

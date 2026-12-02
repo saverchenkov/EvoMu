@@ -235,6 +235,7 @@ async fn ice_harvesting_module_compatibility_and_bound_system_resolution() {
         object_id: sys_id as i64,
         oid_str: "oid:1".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
 
     // Specifying incompatible ore_mod_id on Ice asteroid -> InvalidMiningModule

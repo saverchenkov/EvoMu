@@ -133,6 +133,7 @@ fn resolve_bound_or_session_sys_and_bookmark_expired_err_cover_branches() {
         object_id: 60_003_760,
         oid_str: "N=888444:1".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let wrong_err = resolve_bound_or_session_sys(Some(&wrong_bound), &sess).unwrap_err();
     assert_eq!(wrong_err.code.to_ascii_lowercase(), "invalidboundservice");
@@ -2699,6 +2700,7 @@ async fn merlin_3_95au_warp_under_dedicated_ticker_avoids_spurious_tidi_and_dock
         object_id: sys_id as i64,
         oid_str: format!("N=1:{sys_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     crate::services::space_destiny::handle(
         &ctx,

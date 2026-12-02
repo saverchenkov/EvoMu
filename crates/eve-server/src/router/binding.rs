@@ -465,6 +465,29 @@ impl ServerContext {
         Ok(bound_id)
     }
 
+    /// Binds a read-only synthetic `invbroker` simulated fitting stub (`GH #1631`).
+    /// Only `inventory_bound` calls this when binding an active simulated stub so real
+    /// ships in the same numeric range never inherit `is_simulated_stub = true`.
+    pub(crate) fn bind_verified_simulated_stub(
+        &self,
+        session: &SessionState,
+        stub_id: i64,
+    ) -> Result<u64, BridgeRpcError> {
+        let (user_id, char_id) = Self::require_character(session)?;
+        let bound_id = self.allocate_bound_id();
+        let mut entry = self.make_bound_object_entry(
+            session.session_id,
+            bound_id,
+            user_id,
+            char_id,
+            "invbroker",
+            stub_id,
+        );
+        entry.is_simulated_stub = true;
+        self.insert_bound_entry_record(entry);
+        Ok(bound_id)
+    }
+
     pub(super) fn retain_bound_objects(
         &self,
         pred: impl FnMut(&u64, &mut BoundObjectEntry) -> bool,
@@ -498,6 +521,7 @@ impl ServerContext {
             object_id,
             oid_str,
             ref_id,
+            is_simulated_stub: false,
         }
     }
 
@@ -808,11 +832,7 @@ impl ServerContext {
             for &bid in &target_bids {
                 if map.get(&bid).is_some_and(|e| e.session_id == session_id) {
                     if let Some(entry) = map.remove(&bid) {
-                        if entry.service == "invbroker"
-                            && crate::services::inventory_bound::is_simulated_ship_stub_id(
-                                entry.object_id,
-                            )
-                        {
+                        if entry.service == "invbroker" && entry.is_simulated_stub {
                             candidate_sim_stubs.push((entry.session_id, entry.object_id));
                         }
                         count += 1;
@@ -826,7 +846,10 @@ impl ServerContext {
                 .into_iter()
                 .filter(|&(sid, oid)| {
                     !map.values().any(|e| {
-                        e.session_id == sid && e.service == "invbroker" && e.object_id == oid
+                        e.session_id == sid
+                            && e.service == "invbroker"
+                            && e.object_id == oid
+                            && e.is_simulated_stub
                     })
                 })
                 .collect();
@@ -1139,6 +1162,7 @@ impl ServerContext {
                 .unwrap_or_else(|e| e.into_inner());
             map.retain(|&bid, entry| {
                 let drop_entry = entry.service == "invbroker"
+                    && entry.is_simulated_stub
                     && targets.contains(&(entry.session_id, entry.object_id));
                 if drop_entry {
                     removed_ids.push((entry.session_id, bid));
@@ -1213,13 +1237,12 @@ impl ServerContext {
             let entry = map.remove(&bound_id);
             let orphaned = entry.as_ref().and_then(|removed_entry| {
                 if removed_entry.service == "invbroker"
-                    && crate::services::inventory_bound::is_simulated_ship_stub_id(
-                        removed_entry.object_id,
-                    )
+                    && removed_entry.is_simulated_stub
                     && !map.values().any(|e| {
                         e.session_id == removed_entry.session_id
                             && e.service == "invbroker"
                             && e.object_id == removed_entry.object_id
+                            && e.is_simulated_stub
                     })
                 {
                     Some((removed_entry.session_id, removed_entry.object_id))

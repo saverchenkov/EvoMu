@@ -310,6 +310,7 @@ async fn test_downtime_active_in_db_shutdown_disconnects_and_tidi_recompute_guar
                 object_id: 100_000_001,
                 oid_str: "ship".into(),
                 ref_id: 1,
+                is_simulated_stub: false,
             },
         );
         bounds.insert(
@@ -323,6 +324,7 @@ async fn test_downtime_active_in_db_shutdown_disconnects_and_tidi_recompute_guar
                 object_id: 100_000_002,
                 oid_str: "ship".into(),
                 ref_id: 2,
+                is_simulated_stub: false,
             },
         );
     }

@@ -255,6 +255,7 @@ async fn downtime_recover_probes_bounties_safe_logoff_and_courier_mission() {
             object_id: ship_ok_id,
             oid_str: "bound-safe-test".into(),
             ref_id: 1,
+            is_simulated_stub: false,
         },
     );
     with_mut_sp6_state(&ctx.db, |st| {

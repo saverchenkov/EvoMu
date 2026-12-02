@@ -255,6 +255,7 @@ async fn full_state_qa_rpcs_activity_states_system_scan_mgr_and_anomalies() {
         object_id: other_sys as i64,
         oid_str: format!("scanMgr:{other_sys}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     assert_eq!(
         handle_scan_and_wormhole_extras(
@@ -1692,6 +1693,7 @@ async fn reconnect_to_lost_probes_enforces_cap_filtering_expiry_and_idempotency_
         object_id: 0,
         oid_str: "scanMgr:0".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let rep = handle_scan_and_wormhole_extras(
         &ctx,

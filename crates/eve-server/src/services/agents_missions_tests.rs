@@ -57,6 +57,7 @@ fn bound_agent(char_id: i64, agent_id: i64) -> BoundObjectEntry {
         object_id: agent_id,
         oid_str: format!("N=1:{agent_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     }
 }
 

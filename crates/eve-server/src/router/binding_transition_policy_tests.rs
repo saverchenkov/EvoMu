@@ -520,6 +520,7 @@ fn declarative_late_call_policy_table_covers_benign_rebind_and_stale_fail_closed
         object_id: i64::from(jita_sys),
         oid_str: "N=888:99001".to_string(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     assert!(matches!(
         ctx.execute_late_call_policy(
@@ -563,6 +564,7 @@ fn declarative_late_call_policy_table_covers_benign_rebind_and_stale_fail_closed
         object_id: jita_station,
         oid_str: "N=888:99002".to_string(),
         ref_id: 2,
+        is_simulated_stub: false,
     };
     assert!(matches!(
         ctx.execute_late_call_policy(

@@ -264,6 +264,7 @@ async fn cmd_unanchor_validates_auth_range_single_use_and_mutates_drone_and_depl
         object_id: dep_id,
         oid_str: format!("N=1:{dep_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let dep_bound_ok = super::handle_cmd_unanchor(&ctx, &sess, Some(&bound), &[], &HashMap::new()).await.unwrap();
     assert_eq!(kv_field(&dep_bound_ok, "isDrone").and_then(|v| v.as_bool()), Some(false));

@@ -61,6 +61,7 @@ fn session_guards_validate_shutdown_auth_gm_character_and_bound_system() {
         session_id: 10,
         oid_str: "N=1:1".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     assert!(ServerContext::require_bound_system(Some(&wrong_svc_entry), "beyonce").is_err());
 

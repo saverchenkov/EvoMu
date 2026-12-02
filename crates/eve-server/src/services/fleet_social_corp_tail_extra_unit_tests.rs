@@ -803,6 +803,7 @@ async fn mutants_cov_title_roles_member_update_release_kicks_and_vote_director()
             object_id: corp_id,
             oid_str: format!("N=1:{bound_id}"),
             ref_id: 1,
+            is_simulated_stub: false,
         },
     );
     execute_pending_auto_kicks_for_docked_char(&ctx, &mut kick_sess, kick_docked_id);

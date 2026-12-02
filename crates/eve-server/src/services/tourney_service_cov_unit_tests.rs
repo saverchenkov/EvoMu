@@ -412,6 +412,7 @@ async fn pregame_points_cleanup_radius_boundary_teleport_return_and_fleet_sync()
             object_id: i64::from(sys_home),
             oid_str: "oid=(1, 501)".into(),
             ref_id: 1,
+            is_simulated_stub: false,
         },
     );
     ctx.db.with_mut_snapshot(|snap| {

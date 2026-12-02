@@ -489,6 +489,7 @@ async fn strip_fitting_variants_container_range_boundary_and_post_hooks() {
         object_id: cont_id,
         oid_str: "oid=(1, 1)".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     post_inventory_fitting_hook(&ctx, &sess, Some(&bound), "ValidateItemCanBeOpened", &[PyRep::Integer(cont_id)]).await;
     post_inventory_fitting_hook(&ctx, &sess, None, "List", &[PyRep::Tuple(vec![PyRep::Integer(cont_id)])]).await;

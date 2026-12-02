@@ -45,6 +45,35 @@ pub struct BoundObjectEntry {
     pub object_id: i64,
     pub oid_str: String,
     pub ref_id: i64,
+    /// `true` only when `inventory_bound` explicitly bound a synthetic V24 ghost-fitting stub (`#1631`).
+    pub(crate) is_simulated_stub: bool,
+}
+
+impl BoundObjectEntry {
+    /// Constructs a regular (non-simulated-stub) bound object entry (`is_simulated_stub: false`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        bound_id: u64,
+        session_id: u64,
+        user_id: u64,
+        character_id: i64,
+        service: String,
+        object_id: i64,
+        oid_str: String,
+        ref_id: i64,
+    ) -> Self {
+        Self {
+            bound_id,
+            session_id,
+            user_id,
+            character_id,
+            service,
+            object_id,
+            oid_str,
+            ref_id,
+            is_simulated_stub: false,
+        }
+    }
 }
 
 #[derive(Clone)]
