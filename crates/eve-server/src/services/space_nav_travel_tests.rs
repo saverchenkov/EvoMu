@@ -1252,7 +1252,7 @@ async fn sync_tether_and_cloak_preserve_concurrent_combat_state_and_decloak_dela
         .await
         .expect("spawn ship inside tether range after proximity decloak");
 
-    sync_ship_cloak_and_mjfg_from_fitting(&ctx, char_id, sys_id, ship_id).await;
+    sync_ship_cloak_and_mjfg_after_movement(&ctx, char_id, sys_id, ship_id).await;
     let cs = sys_h.get_combat_state(ship_id).await.unwrap().unwrap();
     // Stale `module_active_states` must not re-cloak a ship in active post-decloak targeting delay,
     // and must be cleared so expiration of the targeting delay does not re-cloak later (`RT-80`).
@@ -1362,5 +1362,179 @@ async fn rejected_subwarp_cmd_goto_point_leaves_unsynced_cloak_untouched() {
     assert!(
         !cs_after.is_cloaked,
         "rejected subwarp command must not sync DB cloak state into actor"
+    );
+}
+
+#[tokio::test]
+async fn dogma_activate_recloak_during_decloak_targeting_delay_succeeds_without_split_brain() {
+    let mut ctx = test_ctx();
+    let sys_id = 30_000_142_u32;
+    let char_id = 90_000_001_i64;
+    let ship_id = 1_000_770_901_i64;
+    let cloak_mod_id = 1_000_770_902_i64;
+    let base_cloak_tid = ctx
+        .sde
+        .types
+        .iter()
+        .find(|(_, t)| {
+            t.group_id == 330
+                && !t.effect_ids.iter().any(|&eid| {
+                    ctx.sde
+                        .effects
+                        .get(&eid)
+                        .is_some_and(|e| e.name == "cloakingWarpSafe" || e.is_warp_safe)
+                })
+        })
+        .map(|(&tid, _)| tid)
+        .expect("SDE must include a non-covert cloak type");
+    let cloak_tid = 999_330_u32;
+    {
+        let reg = Arc::make_mut(&mut ctx.sde);
+        let mut cloak = reg.types[&base_cloak_tid].clone();
+        cloak.type_id = cloak_tid;
+        // Zero CPU (50), PG (30), and moduleReactivationDelay (669) while retaining nonzero targeting
+        // delay (560) so Activate -> Deactivate -> Activate triggers inside `decloak_targeting_delay_remaining_s > 0.0`.
+        cloak.default_attributes.insert(50, 0.0);
+        cloak.default_attributes.insert(30, 0.0);
+        cloak.default_attributes.insert(669, 0.0);
+        cloak.default_attributes.insert(560, 15_000.0);
+        reg.types.insert(cloak_tid, cloak);
+    }
+
+    let ship_tid = ctx
+        .sde
+        .types
+        .iter()
+        .find(|(_, t)| {
+            t.category_id == 6
+                && t.published
+                && t.default_attributes.get(&14).copied().unwrap_or(0.0) >= 1.0
+        })
+        .map(|(&tid, _)| tid)
+        .unwrap_or(587);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = 98_000_001;
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        snap.skills
+            .entry(char_id)
+            .or_default()
+            .entry(11579)
+            .or_insert(eve_db::TrainedSkillRecord {
+                type_id: 11579,
+                level: 5,
+                skill_points: 256_000.0,
+            });
+        put_item(
+            snap,
+            ship_id,
+            ship_tid,
+            char_id,
+            i64::from(sys_id),
+            InventoryFlag::None,
+            1,
+            true,
+        );
+        put_item(
+            snap,
+            cloak_mod_id,
+            cloak_tid,
+            char_id,
+            ship_id,
+            InventoryFlag::HiSlot0,
+            1,
+            true,
+        );
+    });
+    ctx.invalidate_ship_fitting(ship_id);
+
+    let sys_h = ctx.systems.get_or_spawn(sys_id);
+    sys_h
+        .spawn_ball_with_combat(
+            make_ship_ball(ship_id, ship_tid, 98_000_001, DVec3::ZERO),
+            eve_destiny::CombatState::default(),
+        )
+        .await
+        .expect("spawn ship");
+
+    let mut sess = make_session(char_id, 98_000_001, Some(sys_id), Some(ship_id));
+    sess.user_id = Some(1);
+    ctx.db
+        .acquire_online_lock(1, sess.session_id, Some(char_id), true, ctx.now_unix())
+        .expect("acquire online lock for dispatch_rpc");
+    let kw = HashMap::new();
+
+    // 1. Activate cloak -> cs.is_cloaked == true and DB module_active_states records cloak.
+    let act1 = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "dogmaIM",
+            None,
+            "Activate",
+            &[PyRep::Integer(cloak_mod_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("first Activate succeeds");
+    assert!(
+        matches!(&act1, PyRep::KeyVal(kv) if matches!(kv.get("active"), Some(PyRep::Bool(true)))),
+        "dogmaIM.Activate returns KeyVal with active=true, got {act1:?}"
+    );
+    let cs1 = sys_h.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!(cs1.is_cloaked, "first Activate must cloak the ship");
+    assert!(
+        ctx.db
+            .with_snapshot(|snap| snap.module_active_states.contains(&cloak_mod_id))
+    );
+
+    // 2. Deactivate cloak -> enters decloak_targeting_delay_remaining_s > 0.0 with multiplier cleared.
+    let _ = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "dogmaIM",
+            None,
+            "Deactivate",
+            &[PyRep::Integer(cloak_mod_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("Deactivate succeeds");
+    let cs2 = sys_h.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!(!cs2.is_cloaked);
+    assert!(
+        cs2.decloak_targeting_delay_remaining_s > 0.0,
+        "Deactivate must leave active decloak targeting delay"
+    );
+    assert!(cs2.cloak_velocity_multiplier.is_none());
+
+    // 3. Immediately re-activate cloak while `decloak_targeting_delay_remaining_s > 0.0` (`F-OWN-1`).
+    let _ = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "dogmaIM",
+            None,
+            "Activate",
+            &[PyRep::Integer(cloak_mod_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("re-Activate during decloak targeting delay must succeed");
+    let cs3 = sys_h.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!(
+        cs3.is_cloaked,
+        "explicit dogmaIM.Activate during decloak_targeting_delay_remaining_s > 0 must cloak ship"
+    );
+    assert!(
+        ctx.db
+            .with_snapshot(|snap| snap.module_active_states.contains(&cloak_mod_id)),
+        "explicit re-Activate must retain cloak_mod_id in snap.module_active_states"
     );
 }

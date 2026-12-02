@@ -862,7 +862,7 @@ pub(crate) async fn execute_agency_content_warp(
     );
     // Sync tether/cloak after warp initiation succeeds so rejected warps cannot mutate
     // ballpark/cloak state (`RT-79`) and `sync_tether` never grants free repair in `Warp`.
-    crate::services::space_destiny::sync_ship_cloak_and_mjfg_from_fitting(
+    crate::services::space_destiny::space_nav_travel::sync_ship_cloak_and_mjfg_after_movement(
         ctx, char_id, sys_id, ship_id,
     )
     .await;
@@ -959,7 +959,7 @@ pub(crate) async fn execute_subwarp_goto_point(
     );
 
     // Sync cloak/MJFG/tether only after all checks and the subwarp commit succeed (`RT-79`).
-    crate::services::space_destiny::sync_ship_cloak_and_mjfg_from_fitting(
+    crate::services::space_destiny::space_nav_travel::sync_ship_cloak_and_mjfg_after_movement(
         ctx, char_id, sys_id, ship_id,
     )
     .await;

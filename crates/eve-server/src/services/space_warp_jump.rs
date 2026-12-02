@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 
 use super::{
     check_session_change_timer_active, record_session_change_timer,
-    sync_ship_cloak_and_mjfg_from_fitting, wormhole_item_id_for_signature,
+    wormhole_item_id_for_signature,
 };
 
 const BEYONCE_SVC: &str = "beyonce";
@@ -995,7 +995,10 @@ async fn handle_cmd_warp_to_stuff(
     );
     // Run tether & fitting cloak reconciliation only after `ball.mode` is `MovementMode::Warp`
     // so `sync_tether` breaks tether cleanly without granting a +25% capacitor repair.
-    sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
+    crate::services::space_destiny::space_nav_travel::sync_ship_cloak_and_mjfg_after_movement(
+        ctx, char_id, sys_id, ship_id,
+    )
+    .await;
     if stuff_type == "item" && target_id > 0 {
         let _ = ctx.systems.ensure_stargate_destination_loaded_for_intent(
             sys_id,

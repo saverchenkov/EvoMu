@@ -472,7 +472,7 @@ pub(crate) async fn handle_cmd_goto_point(
             .await,
     )?;
     let res = PyRep::Integer(tick as i64);
-    super::sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
+    sync_ship_cloak_and_mjfg_after_movement(ctx, char_id, sys_id, ship_id).await;
     cancel_pending_warp_align_if_needed(&handle, ship_id, &current_ball.mode);
     let _ = crate::services::pve_dungeon_runtime::on_dungeon_approach(
         ctx, char_id, sys_id, ship_id, None,
@@ -965,7 +965,7 @@ pub(crate) async fn handle_cmd_goto_direction(
         current_ball.speed_fraction <= 0.0,
     )
     .await?;
-    super::sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
+    sync_ship_cloak_and_mjfg_after_movement(ctx, char_id, sys_id, ship_id).await;
     cancel_pending_warp_align_if_needed(&handle, ship_id, &current_ball.mode);
     Ok(PyRep::Integer(tick as i64))
 }
@@ -1017,7 +1017,7 @@ pub(crate) async fn handle_cmd_stop(
         false,
     )
     .await?;
-    super::sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
+    sync_ship_cloak_and_mjfg_after_movement(ctx, char_id, sys_id, ship_id).await;
     cancel_pending_warp_align_if_needed(&handle, ship_id, &current_ball.mode);
     // Live TCP sessions (`!session.address.is_empty()`) receive `[SetSpeedFraction, Stop, SetBallVelocity]`
     // via `macho_listener` / `main` draining `observer_events` into a single `DoDestinyUpdate`.
@@ -1184,7 +1184,7 @@ pub(crate) async fn handle_cmd_set_speed_fraction(
                 .await,
         )?,
     };
-    super::sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
+    sync_ship_cloak_and_mjfg_after_movement(ctx, char_id, sys_id, ship_id).await;
     Ok(PyRep::Integer(tick as i64))
 }
 
@@ -1284,7 +1284,7 @@ pub(crate) async fn handle_cmd_orbit_or_follow(
         needs_full_speed,
     )
     .await?;
-    super::sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
+    sync_ship_cloak_and_mjfg_after_movement(ctx, char_id, sys_id, ship_id).await;
     let res = PyRep::Integer(tick as i64);
     let _ = ctx.systems.ensure_stargate_destination_loaded_for_intent(
         sys_id,
@@ -1402,7 +1402,7 @@ pub(crate) async fn handle_cmd_align_to(
         true,
     )
     .await?;
-    super::sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
+    sync_ship_cloak_and_mjfg_after_movement(ctx, char_id, sys_id, ship_id).await;
     let res = PyRep::Integer(tick as i64);
     if target_id > 0 {
         let _ = ctx.systems.ensure_stargate_destination_loaded_for_intent(
@@ -1430,6 +1430,29 @@ pub(crate) async fn sync_ship_cloak_and_mjfg_from_fitting(
     char_id: i64,
     sys_id: u32,
     ship_id: i64,
+) {
+    sync_ship_cloak_and_mjfg_with_options(ctx, char_id, sys_id, ship_id, false).await;
+}
+
+/// Passive post-movement / warp cloak & MJFG reconciliation that respects an active
+/// proximity/forced actor decloak window (`!cs.is_cloaked && decloak_targeting_delay > 0`
+/// with no fresh cloak cycle velocity multiplier) and cleans up stale `module_active_states`
+/// without interfering with explicit `dogmaIM.Activate` re-cloaking (`F-OWN-1`, `RT-80`).
+pub(crate) async fn sync_ship_cloak_and_mjfg_after_movement(
+    ctx: &ServerContext,
+    char_id: i64,
+    sys_id: u32,
+    ship_id: i64,
+) {
+    sync_ship_cloak_and_mjfg_with_options(ctx, char_id, sys_id, ship_id, true).await;
+}
+
+async fn sync_ship_cloak_and_mjfg_with_options(
+    ctx: &ServerContext,
+    char_id: i64,
+    sys_id: u32,
+    ship_id: i64,
+    respect_actor_decloak_delay: bool,
 ) {
     #[derive(Default)]
     struct CloakSyncOutcome {
@@ -1551,10 +1574,13 @@ pub(crate) async fn sync_ship_cloak_and_mjfg_from_fitting(
             let mut ball_changed = false;
             let mut record_cloak_db = None;
             let cloak_before = cs.is_cloaked;
-            // Respect a recent actor proximity/forced decloak while `decloak_targeting_delay_remaining_s > 0`
-            // so stale DB `module_active_states` cannot re-cloak the ship.
-            let actor_recently_decloaked =
-                !cs.is_cloaked && cs.decloak_targeting_delay_remaining_s > 0.0;
+            // Only suppress stale DB cloak state during passive post-movement syncs when
+            // `decloak_targeting_delay_remaining_s > 0` and no active cloak cycle multiplier
+            // has been staged by `dogmaIM.Activate` (`F-OWN-1`, `RT-80`).
+            let actor_recently_decloaked = respect_actor_decloak_delay
+                && !cs.is_cloaked
+                && cs.decloak_targeting_delay_remaining_s > 0.0
+                && cs.cloak_velocity_multiplier.is_none();
 
             if let Some((is_covert, vel_mult, targeting_delay_s)) =
                 cloak_params.filter(|_| !actor_recently_decloaked)
