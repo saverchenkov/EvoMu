@@ -616,7 +616,7 @@ class CheckMoveByteIdenticalTests(unittest.TestCase):
             _init_repo(repo)
             base_src = (
                 "#![forbid(unsafe_code, clippy::todo)]\n"
-                "#![deny(unsafe_code)]\n"
+                "#![deny(unsafe_code, warnings)]\n"
                 "\n"
                 "use crate::esi::sample_routes::{\n"
                 "    asset_location_flag_str, fitting_flag_str,\n"
@@ -736,11 +736,33 @@ class CheckMoveByteIdenticalTests(unittest.TestCase):
             # 6. Weakening inner lint attributes -> MUST FAIL
             for bad_replace in (
                 ("#![forbid(unsafe_code, clippy::todo)]\n", "#![forbid(unsafe_code)]\n"),
-                ("#![deny(unsafe_code)]\n", ""),
-                ("#![deny(unsafe_code)]\n", "#![deny(unsafe_code)]\n#![allow(warnings)]\n"),
-                ("#![deny(unsafe_code)]\n", "#![deny(unsafe_code)]\n#![allow(dead_code, warnings)]\n"),
-                ("#![deny(unsafe_code)]\n", "#![deny(unsafe_code)]\n#![warn(unsafe_code)]\n"),
-                ("#![deny(unsafe_code)]\n", "#![deny(unsafe_code)]\n#![expect(unsafe_code)]\n"),
+                ("#![deny(unsafe_code, warnings)]\n", "#![deny(unsafe_code)]\n"),
+                ("#![deny(unsafe_code, warnings)]\n", "#![deny(warnings)]\n"),
+                ("#![deny(unsafe_code, warnings)]\n", ""),
+                (
+                    "#![deny(unsafe_code, warnings)]\n",
+                    "#![deny(unsafe_code, warnings)]\n#![allow(warnings)]\n",
+                ),
+                (
+                    "#![deny(unsafe_code, warnings)]\n",
+                    "#![deny(unsafe_code, warnings)]\n#![allow(dead_code, warnings)]\n",
+                ),
+                (
+                    "#![deny(unsafe_code, warnings)]\n",
+                    "#![deny(unsafe_code, warnings)]\n#![warn(warnings)]\n",
+                ),
+                (
+                    "#![deny(unsafe_code, warnings)]\n",
+                    "#![deny(unsafe_code, warnings)]\n#![expect(warnings)]\n",
+                ),
+                (
+                    "#![deny(unsafe_code, warnings)]\n",
+                    "#![deny(unsafe_code, warnings)]\n#![warn(unsafe_code)]\n",
+                ),
+                (
+                    "#![deny(unsafe_code, warnings)]\n",
+                    "#![deny(unsafe_code, warnings)]\n#![expect(unsafe_code)]\n",
+                ),
             ):
                 self.assertEqual(run_worktree(base_src.replace(*bad_replace)), 1, f"failed for {bad_replace}")
 

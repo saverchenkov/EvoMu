@@ -33,10 +33,10 @@ _NON_HEADER_START_RE = re.compile(
     r"#\s*\["
     r"|(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:\"[^\"]*\"\s+)?)?"
     r"(?:fn|struct|enum|union|trait|impl|const|static|type)\b"
-    r"|(?:pub(?:\s*\([^)]*\))?\s+)?macro_rules!\s*"
-    r"|(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{"
+    r"|(?:pub(?:\s*\([^)]*\))?\s+)?macro_rules\s*!"
+    r"|(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*\s*\{"
     r"|extern\s+(?:\"[^\"]*\"\s*)?\{"
-    r"|(?:::)?(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*!\s*[\(\[\{]"
+    r"|(?:::)?(?:(?:r#)?[A-Za-z_][A-Za-z0-9_]*::)*(?:r#)?[A-Za-z_][A-Za-z0-9_]*\s*!\s*[\(\[\{]"
     r")"
 )
 _IDENT_RE = r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*"
@@ -419,15 +419,14 @@ def _check_header_attr_invariants(old_header_lines: list[str], new_header_lines:
     for lint, old_cnt in sorted(old_levels["forbid"].items()):
         if new_levels["forbid"].get(lint, 0) < old_cnt:
             return f"module_header cannot remove #![forbid({lint})]"
-    if new_levels["deny"].get("unsafe_code", 0) < old_levels["deny"].get("unsafe_code", 0):
-        return "module_header cannot remove #![deny(unsafe_code)]"
-
     for lint in ("unsafe_code", "warnings"):
-        if new_levels["allow"].get(lint, 0) > old_levels["allow"].get(lint, 0):
-            return f"module_header cannot add #![allow({lint})]"
-    for level in ("warn", "expect"):
-        if new_levels[level].get("unsafe_code", 0) > old_levels[level].get("unsafe_code", 0):
-            return f"module_header cannot add #![{level}(unsafe_code)]"
+        if new_levels["deny"].get(lint, 0) < old_levels["deny"].get(lint, 0):
+            return f"module_header cannot remove #![deny({lint})]"
+
+    for level in ("allow", "warn", "expect"):
+        for lint in ("unsafe_code", "warnings"):
+            if new_levels[level].get(lint, 0) > old_levels[level].get(lint, 0):
+                return f"module_header cannot add #![{level}({lint})]"
     for attr, count in sorted(new_cfg.items()):
         if count > old_cfg.get(attr, 0):
             return f"module_header cannot add #![{attr}]"
@@ -510,7 +509,7 @@ def _check_mechanical_diff(
     old_has_crlf = "\r\n" in old_text
     old_has_lf = "\n" in old_text.replace("\r\n", "")
 
-    sm = difflib.SequenceMatcher(None, old_lines, new_lines)
+    sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
     matched_rules: list[str] = []
     disallowed_hunks: list[str] = []
 
