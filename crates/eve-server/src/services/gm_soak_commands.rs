@@ -848,6 +848,176 @@ async fn handle_deadwarp_parsed(
     Ok(deadwarp_status_pyrep(cmd, ship_id, sys_id, Some(&state), None))
 }
 
+/// Live PvE site object/container/wreck IDs in a solar system that `/sysjunkclear` must never purge.
+struct ProtectedPveSiteObjects {
+    ids: HashSet<i64>,
+}
+
+impl ProtectedPveSiteObjects {
+    fn collect_in_snap(
+        snap: &eve_db::WorldStateSnapshot,
+        sys_id: u32,
+        now_unix: u64,
+        now_ft: i64,
+    ) -> Self {
+        let mut ids = HashSet::new();
+
+        // Exploration sites (hackable cans, DED gates, active NPCs), un-scooped active spewed loot
+        // cans, and wormhole decloaked relays stored in `PVE_EXPLORATION_NOTE_ID`.
+        if let Some(note) = snap
+            .owner_notes
+            .get(&crate::services::pve_exploration::PVE_EXPLORATION_NOTE_ID)
+        {
+            if let Ok(reg) = serde_json::from_str::<
+                crate::services::pve_exploration::PveExplorationRegistry,
+            >(&note.note)
+            {
+                if let Some(sites) = reg.sites_by_system.get(&sys_id) {
+                    for site in sites {
+                        if !site.cleared
+                            && !crate::services::pve_exploration::is_site_expired_in_reg(
+                                &reg, site, now_unix,
+                            )
+                        {
+                            for &can_id in &site.hackable_can_ids {
+                                if can_id > 0 {
+                                    ids.insert(can_id);
+                                }
+                            }
+                            if let Some(gid) = site.gate_ball_id.filter(|&id| id > 0) {
+                                ids.insert(gid);
+                            }
+                            for &nid in &site.active_npc_ball_ids {
+                                if nid > 0 {
+                                    ids.insert(nid);
+                                }
+                            }
+                        }
+                    }
+                }
+                for can in reg.spewed_cans.values() {
+                    if can.solar_system_id == sys_id
+                        && !can.scooped
+                        && now_unix < can.despawn_at_sec
+                        && can.can_item_id > 0
+                    {
+                        ids.insert(can.can_item_id);
+                    }
+                }
+                for relay in reg.active_relays.values() {
+                    if relay.solar_system_id == sys_id {
+                        if relay.relay_ball_id > 0 {
+                            ids.insert(relay.relay_ball_id);
+                        }
+                        if let Some(dbid) = relay.spawned_drifter_ball_id.filter(|&id| id > 0) {
+                            ids.insert(dbid);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Active seasonal event site relays and encounter balls.
+        if let Some(sites) = snap.pve_special_sites.seasonal_event_sites.get(&sys_id) {
+            let active_season_id =
+                crate::services::pve_special_sites_combat::active_season_in_snapshot(snap, now_ft)
+                    .map(|s| s.season_id);
+            let details_map =
+                crate::services::pve_special_sites_combat::load_seasonal_site_details_map(snap);
+            for site in sites {
+                if crate::services::pve_special_sites_combat::seasonal_site_valid_in_snap(
+                    snap,
+                    sys_id,
+                    site,
+                    active_season_id,
+                    now_ft,
+                    now_unix,
+                ) {
+                    if site.boss_npc_ball_id > 0 {
+                        ids.insert(site.boss_npc_ball_id);
+                    }
+                    for &ebid in &site.escort_ball_ids {
+                        if ebid > 0 {
+                            ids.insert(ebid);
+                        }
+                    }
+                    if let Some(d) = details_map.get(&site.instance_id) {
+                        if d.relay_ball_id > 0 {
+                            ids.insert(d.relay_ball_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Active Abyssal pocket caches/subnodes/traces, Drifter/Triglavian beacons, observatories,
+        // and active GM dungeon editor room spawns.
+        for pocket in snap.abyssal_state.pockets.values() {
+            if pocket.completed || pocket.collapsed_destroyed {
+                continue;
+            }
+            if pocket.abyssal_solar_system_id == sys_id {
+                for room in &pocket.rooms {
+                    if room.cache_item_id > 0 {
+                        ids.insert(room.cache_item_id);
+                        ids.insert(room.cache_item_id + 500_000);
+                    }
+                }
+            }
+            if pocket.origin_solar_system_id == sys_id && pocket.trace_ball_id > 0 {
+                ids.insert(pocket.trace_ball_id);
+            }
+        }
+        if let Some(hive) = snap.pve_special_sites.drifter_hives.get(&sys_id) {
+            if !hive.cleared {
+                for room in &hive.rooms {
+                    if room.beacon_ball_id > 0 {
+                        ids.insert(room.beacon_ball_id);
+                    }
+                }
+            }
+        }
+        if let Some(sites) = snap.pve_special_sites.triglavian_sites.get(&sys_id) {
+            for site in sites {
+                if !site.completed && site.beacon_ball_id > 0 {
+                    ids.insert(site.beacon_ball_id);
+                }
+            }
+        }
+        for obs in snap.fob_observatory_state.observatory_sites.values() {
+            if obs.solar_system_id == sys_id {
+                if obs.gate_id > 0 {
+                    ids.insert(obs.gate_id);
+                }
+                if obs.world_ark_id > 0 {
+                    ids.insert(obs.world_ark_id);
+                }
+            }
+        }
+        for ed in snap.dungeon_editor.active_editors.values() {
+            if ed.solar_system_id == Some(sys_id) {
+                for &bid in &ed.spawned_ball_ids {
+                    if bid > 0 {
+                        ids.insert(bid);
+                    }
+                }
+            }
+        }
+
+        Self { ids }
+    }
+
+    fn contains(&self, snap: &eve_db::WorldStateSnapshot, id: i64) -> bool {
+        self.ids.contains(&id)
+            || crate::services::pve_dungeon_runtime_hooks::is_active_dungeon_object_in_snap(
+                snap, id,
+            )
+            || crate::services::pve_homefront_runtime::is_active_homefront_space_object_in_snap(
+                snap, id,
+            )
+    }
+}
+
 async fn handle_sysjunkclear_parsed(
     ctx: &ServerContext,
     session: &SessionState,
@@ -868,21 +1038,50 @@ async fn handle_sysjunkclear_parsed(
     }
 
     let now_unix = ctx.now_unix();
+    let now_ft = ctx.now_blueos_filetime_ticks();
     let sys_id_i64 = i64::from(sys_id);
     let mut wreck_ids: HashSet<i64> = HashSet::new();
     let mut jetcan_ids: HashSet<i64> = HashSet::new();
     let mut expired_dep_ids: HashSet<i64> = HashSet::new();
     let mut warp_bubble_ids: HashSet<i64> = HashSet::new();
 
+    // Snapshot candidate ballpark wrecks/containers before taking the DB snapshot (Systems -> Ballpark
+    // -> DB Snapshot lock order) so every live PvE site registry check evaluates on the same snapshot
+    // and never purges ballpark-only PvE props like Deadspace Relay Beacons (`type_id == 23`).
+    let sys_handle_opt = ctx.systems.get_handle(sys_id);
+    let ball_candidates: Vec<(i64, bool)> = if let Some(ref sys_handle) = sys_handle_opt {
+        let view = sys_handle.view();
+        let mut candidates = Vec::new();
+        for (&bid, b) in &view.balls {
+            let group_id = view
+                .group_id(bid)
+                .or_else(|| ctx.sde.types.get(&b.type_id).map(|t| t.group_id))
+                .unwrap_or(0);
+            if group_id == GROUP_WRECK {
+                candidates.push((bid, true));
+            } else if b.type_id == 23 || group_id == GROUP_CARGO_CONTAINER {
+                candidates.push((bid, false));
+            }
+        }
+        candidates
+    } else {
+        Vec::new()
+    };
+
     ctx.db.with_snapshot(|snap| {
+        let protected_pve =
+            ProtectedPveSiteObjects::collect_in_snap(snap, sys_id, now_unix, now_ft);
         let dep_state = read_deployable_state_snap(snap);
         for rec in dep_state.deployables.values() {
-            if rec.solar_system_id == sys_id && now_unix >= rec.expires_at_unix {
+            if rec.solar_system_id == sys_id
+                && now_unix >= rec.expires_at_unix
+                && !protected_pve.contains(snap, rec.item_id)
+            {
                 expired_dep_ids.insert(rec.item_id);
             }
         }
         for item in snap.items.values() {
-            if item.location_id != sys_id_i64 {
+            if item.location_id != sys_id_i64 || protected_pve.contains(snap, item.item_id) {
                 continue;
             }
             let sde_type = ctx.sde.types.get(&item.type_id);
@@ -915,10 +1114,10 @@ async fn handle_sysjunkclear_parsed(
         }
         // Also include persisted container-lifetime wrecks/jetcans and any ballpark-only wreck/jetcan balls.
         for entry in snap.combat_crimewatch_state.container_lifetimes.values() {
-            if entry.solar_system_id != sys_id {
-                continue;
-            }
-            if expired_dep_ids.contains(&entry.item_id) {
+            if entry.solar_system_id != sys_id
+                || expired_dep_ids.contains(&entry.item_id)
+                || protected_pve.contains(snap, entry.item_id)
+            {
                 continue;
             }
             let group_id = ctx
@@ -940,22 +1139,19 @@ async fn handle_sysjunkclear_parsed(
                 wreck_ids.insert(entry.item_id);
             }
         }
-    });
-
-    let sys_handle_opt = ctx.systems.get_handle(sys_id);
-    if let Some(ref sys_handle) = sys_handle_opt {
-        let view = sys_handle.view();
-        for (&bid, b) in &view.balls {
-            let group_id = view
-                .group_id(bid)
-                .or_else(|| ctx.sde.types.get(&b.type_id).map(|t| t.group_id))
-                .unwrap_or(0);
-            if group_id == GROUP_WRECK {
+        for (bid, is_wreck) in ball_candidates {
+            if expired_dep_ids.contains(&bid) || protected_pve.contains(snap, bid) {
+                continue;
+            }
+            if is_wreck {
                 wreck_ids.insert(bid);
-            } else if b.type_id == 23 || group_id == GROUP_CARGO_CONTAINER {
+            } else {
                 jetcan_ids.insert(bid);
             }
         }
+    });
+
+    if let Some(ref sys_handle) = sys_handle_opt {
         for &bid in &warp_bubble_ids {
             let _ = sys_handle.remove_warp_bubble(bid).await;
         }

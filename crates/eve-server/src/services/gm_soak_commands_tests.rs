@@ -1063,3 +1063,443 @@ async fn g3s2b_r5_concurrent_stop_during_step_does_not_resurrect_soak_or_deadwar
         assert!(matches!(sys.view().movement_mode(dw_ship_id), Some(MovementMode::Stop)));
     }
 }
+
+#[tokio::test]
+async fn test_sysjunkclear_preserves_active_pve_site_objects_and_purges_junk() {
+    let (mut ctx, cid) = make_test_ctx();
+    let sys_id: u32 = 30_000_142;
+
+    // Ensure SDE types for containers and wrecks exist in the unit-test SDE registry.
+    let mut sde_mut = (*ctx.sde).clone();
+    sde_mut.types.entry(23).or_insert_with(|| {
+        make_test_inv_type(23, 12, 2, "Cargo Container", 100.0, 1_000.0, 27_500.0, 25.0, 0.0, None, None)
+    });
+    sde_mut.types.entry(3_293).or_insert_with(|| {
+        make_test_inv_type(3_293, 12, 2, "Medium Standard Container", 100.0, 100.0, 1_000.0, 15.0, 0.0, None, None)
+    });
+    sde_mut.types.entry(26_557).or_insert_with(|| {
+        make_test_inv_type(26_557, 186, 2, "Wreck", 100.0, 1_000.0, 5_000.0, 25.0, 0.0, None, None)
+    });
+    sde_mut.types.entry(81_438).or_insert_with(|| {
+        make_test_inv_type(81_438, 186, 2, "Wreckage", 100.0, 1_000.0, 5_000.0, 60.0, 0.0, None, None)
+    });
+    ctx = ServerContext::with_sde_and_repository(Arc::new(sde_mut), Arc::clone(&ctx.db));
+
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    let now = ctx.now_unix();
+    let now_ft = ctx.now_blueos_filetime_ticks();
+
+    let dungeon_relay_ball_id = 910_000_001_i64;
+    let dungeon_strongbox_id = 910_000_002_i64;
+    let dungeon_grace_can_id = 910_000_003_i64;
+    let homefront_depot_id = 910_000_004_i64;
+    let homefront_crate_id = 910_000_005_i64;
+    let homefront_wreck_id = 910_000_006_i64;
+    let exp_site_can_id = 910_000_007_i64;
+    let active_spew_can_id = 910_000_008_i64;
+    let scooped_spew_can_id = 910_000_009_i64;
+    let seasonal_relay_id = 910_000_010_i64;
+    let disposable_jetcan_id = 910_000_011_i64;
+    let disposable_ball_only_jetcan_id = 910_000_012_i64;
+    let disposable_wreck_id = 910_000_013_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&cid) {
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+        }
+
+        // 1a. Active Deadspace dungeon with ballpark-only Relay Beacon + itemized Strongbox.
+        snap.dungeon_runtime.instances.insert(
+            991_001,
+            eve_db::DungeonRuntimeInstance {
+                instance_id: 991_001,
+                dungeon_id: 98,
+                dungeon_name: "Guristas Scout Outpost".into(),
+                solar_system_id: sys_id,
+                rooms: vec![eve_db::DungeonRuntimeRoom {
+                    room_index: 1,
+                    room_id: 9801,
+                    spawned: true,
+                    objects: vec![
+                        eve_db::DungeonRuntimeObject {
+                            ball_id: dungeon_relay_ball_id,
+                            type_id: 23,
+                            name: "Deadspace Relay Beacon".into(),
+                            is_container: false,
+                            spawned: true,
+                            destroyed: false,
+                            ..Default::default()
+                        },
+                        eve_db::DungeonRuntimeObject {
+                            ball_id: dungeon_strongbox_id,
+                            type_id: 23,
+                            name: "Overseer Strongbox".into(),
+                            is_container: true,
+                            spawned: true,
+                            destroyed: false,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        // 1b. Completed (loot-grace, not despawned) dungeon container must also survive.
+        snap.dungeon_runtime.instances.insert(
+            991_002,
+            eve_db::DungeonRuntimeInstance {
+                instance_id: 991_002,
+                dungeon_id: 99,
+                dungeon_name: "Finished Site".into(),
+                solar_system_id: sys_id,
+                completed: true,
+                despawned: false,
+                rooms: vec![eve_db::DungeonRuntimeRoom {
+                    room_index: 1,
+                    room_id: 9901,
+                    spawned: true,
+                    objects: vec![eve_db::DungeonRuntimeObject {
+                        ball_id: dungeon_grace_can_id,
+                        type_id: 23,
+                        name: "Grace Strongbox".into(),
+                        is_container: true,
+                        spawned: true,
+                        destroyed: false,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+
+        // 2. Active Homefront Raid (depot + dropped crate) and SalvageResearch (wreck).
+        snap.dungeon_runtime.homefront_runtimes.insert(
+            992_001,
+            eve_db::HomefrontRuntimeRecord {
+                instance_id: 992_001,
+                solar_system_id: sys_id,
+                spawned_ball_ids: vec![homefront_depot_id, homefront_crate_id],
+                progress: eve_db::HomefrontProgressRecord::Raid {
+                    haulers_spawned: 1,
+                    haulers_destroyed: 1,
+                    haulers_escaped: 0,
+                    active_hauler_ball_id: None,
+                    active_hauler_tackled: false,
+                    active_hauler_escape_at_sec: 0,
+                    freighter_ball_id: 992_101,
+                    delivery_depot_ball_id: homefront_depot_id,
+                    dropped_crate_ball_ids: vec![homefront_crate_id],
+                    dropped_crate_item_ids: Vec::new(),
+                    cargo_dropped: 1,
+                    cargo_delivered: 0,
+                    required_deliveries: 4,
+                },
+                ..Default::default()
+            },
+        );
+        snap.dungeon_runtime.homefront_runtimes.insert(
+            992_002,
+            eve_db::HomefrontRuntimeRecord {
+                instance_id: 992_002,
+                solar_system_id: sys_id,
+                spawned_ball_ids: vec![homefront_wreck_id],
+                progress: eve_db::HomefrontProgressRecord::SalvageResearch {
+                    werpost_ball_id: 992_201,
+                    wreck_ball_ids: vec![homefront_wreck_id],
+                    wrecks_salvaged: 0,
+                    total_wrecks: 1,
+                    werpost_activated: false,
+                },
+                ..Default::default()
+            },
+        );
+
+        // 3. Active Exploration site hackable container + active SpewedLootCan + scooped SpewedLootCan.
+        let mut exp_reg = crate::services::pve_exploration::PveExplorationRegistry::default();
+        exp_reg.sites_by_system.insert(
+            sys_id,
+            vec![crate::services::pve_exploration::PveSiteInstance {
+                site_id: "DAT-TEST-1".into(),
+                dungeon_id: 1133,
+                dungeon_name: "Digital Plexus".into(),
+                solar_system_id: sys_id,
+                site_category: "Data".into(),
+                hackable_can_ids: vec![exp_site_can_id],
+                created_unix: now,
+                lifetime_seconds: 86_400,
+                ..Default::default()
+            }],
+        );
+        exp_reg.spewed_cans.insert(
+            active_spew_can_id,
+            crate::services::pve_exploration::SpewedLootCan {
+                can_item_id: active_spew_can_id,
+                parent_container_id: exp_site_can_id,
+                solar_system_id: sys_id,
+                position: [1_000.0, 0.0, 0.0],
+                loot_type_id: 34,
+                loot_quantity: 10,
+                spawned_at_sec: now,
+                despawn_at_sec: now + 60,
+                scooped: false,
+            },
+        );
+        exp_reg.spewed_cans.insert(
+            scooped_spew_can_id,
+            crate::services::pve_exploration::SpewedLootCan {
+                can_item_id: scooped_spew_can_id,
+                parent_container_id: exp_site_can_id,
+                solar_system_id: sys_id,
+                position: [1_500.0, 0.0, 0.0],
+                loot_type_id: 34,
+                loot_quantity: 10,
+                spawned_at_sec: now,
+                despawn_at_sec: now + 60,
+                scooped: true,
+            },
+        );
+        snap.owner_notes.insert(
+            crate::services::pve_exploration::PVE_EXPLORATION_NOTE_ID,
+            eve_db::OwnerNoteRecord {
+                note_id: crate::services::pve_exploration::PVE_EXPLORATION_NOTE_ID,
+                character_id: -82,
+                item_id: 0,
+                label: "pve_exploration_registry".into(),
+                note: serde_json::to_string(&exp_reg).unwrap(),
+                timestamp_unix: now,
+            },
+        );
+
+        // 4. Active Seasonal Event site relay (`type_id == 23` transient item + ballpark ball).
+        snap.seasons_and_campaigns.season_configuration = Some(eve_db::SeasonConfig {
+            season_id: 77,
+            start_time_ft: now_ft - 10_000_000,
+            end_time_ft: now_ft + 10_000_000_000,
+            ..Default::default()
+        });
+        snap.cosmic_anomalies.entry(sys_id).or_default().push(
+            eve_db::CosmicAnomalyRecord {
+                anomaly_id: "dng-9010-5501".into(),
+                solar_system_id: sys_id,
+                anomaly_type: "SeasonalEventSite".into(),
+                name: "Test Seasonal Site".into(),
+                position: [5_000.0, 0.0, 0.0],
+                signal_strength: 1.0,
+                created_unix: now,
+                lifetime_seconds: 86_400,
+                cleared: false,
+                ..Default::default()
+            },
+        );
+        snap.pve_special_sites.seasonal_event_sites.entry(sys_id).or_default().push(
+            eve_db::SeasonalEventSiteRecord {
+                instance_id: 5501,
+                season_id: 77,
+                dungeon_id: 9010,
+                dungeon_name: "Test Seasonal Site".into(),
+                solar_system_id: sys_id,
+                window_start_ft: now_ft - 10_000_000,
+                window_end_ft: now_ft + 10_000_000_000,
+                boss_npc_ball_id: 910_000_901,
+                boss_type_id: 29_768,
+                completed: false,
+                ..Default::default()
+            },
+        );
+        let seasonal_details = std::collections::BTreeMap::from([(
+            5501_i64,
+            crate::services::pve_special_sites_combat::SeasonalSiteDetails {
+                instance_id: 5501,
+                dungeon_id: 9010,
+                dungeon_name: "Test Seasonal Site".into(),
+                relay_ball_id: seasonal_relay_id,
+                relay_type_id: 23,
+                exploration_site_id: "SHK-9010-5501".into(),
+                ..Default::default()
+            },
+        )]);
+        crate::services::pve_special_sites_combat::save_seasonal_site_details_map(
+            snap,
+            &seasonal_details,
+        );
+        snap.insert_transient_item(eve_db::InventoryItemRecord {
+            item_id: seasonal_relay_id,
+            type_id: 23,
+            owner_id: 1,
+            location_id: i64::from(sys_id),
+            flag: eve_db::InventoryFlag::None,
+            quantity: 1,
+            singleton: true,
+            ..Default::default()
+        });
+
+        // Insert items + container_lifetimes entries for itemized protected objects and regular junk.
+        for &(id, tid) in &[
+            (dungeon_strongbox_id, 23_u32),
+            (dungeon_grace_can_id, 23_u32),
+            (homefront_depot_id, 23_u32),
+            (homefront_crate_id, 23_u32),
+            (homefront_wreck_id, 81_438_u32),
+            (exp_site_can_id, 23_u32),
+            (active_spew_can_id, 3_293_u32),
+            (scooped_spew_can_id, 3_293_u32),
+            (disposable_jetcan_id, 23_u32),
+            (disposable_wreck_id, 26_557_u32),
+        ] {
+            snap.items.insert(
+                id,
+                eve_db::InventoryItemRecord {
+                    item_id: id,
+                    type_id: tid,
+                    owner_id: cid,
+                    location_id: i64::from(sys_id),
+                    flag: eve_db::InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+            snap.combat_crimewatch_state.as_inner_mut().container_lifetimes.insert(
+                id,
+                eve_db::PersistedContainerLifetimeEntry {
+                    item_id: id,
+                    solar_system_id: sys_id,
+                    type_id: tid,
+                    owner_id: cid,
+                    created_unix: now,
+                    lifetime_secs: 7_200,
+                    is_abandoned: false,
+                },
+            );
+        }
+    });
+
+    for &(id, tid, gid) in &[
+        (dungeon_relay_ball_id, 23_u32, 12_u32),
+        (dungeon_strongbox_id, 23, 12),
+        (dungeon_grace_can_id, 23, 12),
+        (homefront_depot_id, 23, 12),
+        (homefront_crate_id, 23, 12),
+        (homefront_wreck_id, 81_438, 186),
+        (exp_site_can_id, 23, 12),
+        (active_spew_can_id, 3_293, 12),
+        (scooped_spew_can_id, 3_293, 12),
+        (seasonal_relay_id, 23, 12),
+        (disposable_jetcan_id, 23, 12),
+        (disposable_ball_only_jetcan_id, 23, 12),
+        (disposable_wreck_id, 26_557, 186),
+    ] {
+        sys.spawn_ball_with_meta(
+            make_test_ball(id, tid, DVec3::new((id % 100) as f64 * 500.0, 0.0, 0.0)),
+            eve_destiny::CombatState::default(),
+            SlimItemMeta {
+                group_id: gid,
+                category_id: 2,
+                owner_id: cid,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn ball");
+    }
+
+    let mut sess = SessionState::new(777_199);
+    sess.user_id = Some(1);
+    sess.character_id = Some(cid);
+    sess.solar_system_id = Some(sys_id);
+
+    let cleared = handle_gm_soak_slash_cmd(&ctx, &sess, cid, "/sysjunkclear")
+        .await
+        .expect("matched")
+        .expect("/sysjunkclear");
+    assert_eq!(cleared.dict_get("wrecksPurged").and_then(PyRep::as_i64), Some(1));
+    assert_eq!(cleared.dict_get("jetcansPurged").and_then(PyRep::as_i64), Some(3));
+    assert_eq!(cleared.dict_get("totalPurged").and_then(PyRep::as_i64), Some(4));
+
+    let protected_ids = [
+        dungeon_relay_ball_id,
+        dungeon_strongbox_id,
+        dungeon_grace_can_id,
+        homefront_depot_id,
+        homefront_crate_id,
+        homefront_wreck_id,
+        exp_site_can_id,
+        active_spew_can_id,
+        seasonal_relay_id,
+    ];
+    let purged_ids = [
+        scooped_spew_can_id,
+        disposable_jetcan_id,
+        disposable_ball_only_jetcan_id,
+        disposable_wreck_id,
+    ];
+    ctx.db.with_snapshot(|snap| {
+        for &id in &[
+            dungeon_strongbox_id,
+            dungeon_grace_can_id,
+            homefront_depot_id,
+            homefront_crate_id,
+            homefront_wreck_id,
+            exp_site_can_id,
+            active_spew_can_id,
+        ] {
+            assert!(snap.items.contains_key(&id), "protected PvE item {id} must survive");
+        }
+        for &id in &purged_ids {
+            assert!(!snap.items.contains_key(&id), "junk item {id} must be purged");
+        }
+    });
+    let ball_status = sys
+        .test_with_ballpark_async(move |bp| {
+            let kept = protected_ids
+                .iter()
+                .all(|id| bp.balls.contains_key(id));
+            let removed = purged_ids
+                .iter()
+                .all(|id| !bp.balls.contains_key(id));
+            (kept, removed)
+        })
+        .await;
+    assert_eq!(ball_status, (true, true));
+
+    // Once the PvE sites are finished/despawned/cleared/expired, /sysjunkclear can purge leftovers.
+    ctx.db.with_mut_snapshot(|snap| {
+        for inst in snap.dungeon_runtime.instances.values_mut() {
+            inst.despawned = true;
+        }
+        for hf in snap.dungeon_runtime.homefront_runtimes.values_mut() {
+            hf.completed = true;
+        }
+        if let Some(note) = snap
+            .owner_notes
+            .get_mut(&crate::services::pve_exploration::PVE_EXPLORATION_NOTE_ID)
+        {
+            let mut reg: crate::services::pve_exploration::PveExplorationRegistry =
+                serde_json::from_str(&note.note).unwrap();
+            for site in reg.sites_by_system.values_mut().flatten() {
+                site.cleared = true;
+            }
+            for can in reg.spewed_cans.values_mut() {
+                can.despawn_at_sec = now;
+            }
+            note.note = serde_json::to_string(&reg).unwrap();
+        }
+        if let Some(sites) = snap.pve_special_sites.seasonal_event_sites.get_mut(&sys_id) {
+            for site in sites {
+                site.completed = true;
+            }
+        }
+    });
+
+    let cleared_after = handle_gm_soak_slash_cmd(&ctx, &sess, cid, "/sysjunkclear")
+        .await
+        .expect("matched")
+        .expect("/sysjunkclear after site completion");
+    assert_eq!(cleared_after.dict_get("wrecksPurged").and_then(PyRep::as_i64), Some(1));
+    assert_eq!(cleared_after.dict_get("jetcansPurged").and_then(PyRep::as_i64), Some(8));
+    assert_eq!(cleared_after.dict_get("totalPurged").and_then(PyRep::as_i64), Some(9));
+}
