@@ -187,12 +187,22 @@ fn seed_comprehensive_world(ctx: &ServerContext) {
             ch.standings.insert(AGENT_ID, 5.0);
             ch.standings.insert(OTHER_CHAR_ID, 2.0);
         }
-        snap.skills.entry(CHAR_ID).or_default().insert(
+        let char_skills = snap.skills.entry(CHAR_ID).or_default();
+        char_skills.insert(
             28164,
             TrainedSkillRecord {
                 type_id: 28164,
                 level: 5,
                 skill_points: 1_280_000.0,
+            },
+        );
+        // Remote Sensing (13279) is required by GetPlanetResourceInfo / GetResourceData to survey planets.
+        char_skills.insert(
+            13279,
+            TrainedSkillRecord {
+                type_id: 13279,
+                level: 5,
+                skill_points: 256_000.0,
             },
         );
         if let Some(corp) = snap.corporations.get_mut(&CORP_ID) {
@@ -1468,6 +1478,10 @@ fn arg_from_expr(expr: &str, service: &str, method: &str, idx: usize) -> Option<
             return Some(PyRep::Integer(MODULE_ID));
         }
         return Some(PyRep::Integer(HANGAR_ITEM_ID));
+    }
+    if e == "resourcetypeid" && service == "planetMgr" {
+        // Aqueous Liquids (2268) is a valid PI P0 resource harvested on Jita IV (PLANET_ID, Gas).
+        return Some(PyRep::Integer(2268));
     }
     if e.contains("typeid") || e.contains("type_id") {
         if service == "marketProxy" {
