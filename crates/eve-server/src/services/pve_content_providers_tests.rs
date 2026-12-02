@@ -179,7 +179,6 @@ fn bare_registry_starts_empty_and_server_context_registers_t2a_providers_in_orde
         &ctx.systems,
         Arc::clone(&ctx.sde),
         Arc::clone(&ctx.db),
-        ctx.systems.npc_runtime_lock(),
         Arc::clone(&ctx.mechanic_rng),
     )
     .expect("idempotent default provider registration");

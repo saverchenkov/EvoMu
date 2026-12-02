@@ -50,6 +50,7 @@ pub use types::*;
 mod commands;
 pub use commands::*;
 mod handle_cmds;
+mod npc_runtime;
 mod view;
 pub use view::*;
 
@@ -578,7 +579,17 @@ pub struct SystemRegistry {
     /// Per-solar-system environment effect overrides owned by this `SystemRegistry` (`#1583` Track 2).
     pub system_wide_effects: RankedRwLock<view::SystemWideEffectsState, RANK_LEAF>,
     pub(crate) drone_rt_state: drones::RegistryDroneRuntimeState,
-    npc_runtime: Arc<RankedRwLock<crate::services::npc_runtime_store::NpcRuntimeState, RANK_LEAF>>,
+    /// NPC runtime partitions parked for currently-Cold (or non-live) solar systems (`G3s-N2b`, `#1541`).
+    pub(in crate::system_actor) cold_npc_runtime: Arc<
+        RankedRwLock<
+            ColdProbeStore<Arc<crate::services::npc_runtime_store::SystemNpcRuntime>>,
+            RANK_LEAF,
+        >,
+    >,
+    /// Monotonic bulk-replacement epoch for NPC runtime partitions (`G3s-N2b`, `#1541`).
+    pub(in crate::system_actor) npc_runtime_replace_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Committed Cold map epoch for NPC runtime partitions (`G3s-N2b`, `#1541`).
+    pub(in crate::system_actor) cold_npc_runtime_epoch: Arc<std::sync::atomic::AtomicU64>,
     runtime_handle: RankedRwLock<Option<tokio::runtime::Handle>, RANK_LEAF>,
     ct_actor_driver: std::sync::Mutex<Option<Arc<CtActorDriver>>>,
 }
@@ -2747,6 +2758,71 @@ fn make_moon_probe_replace_recovery(
     })
 }
 
+pub(in crate::system_actor) fn npc_runtime_arc_is_empty(
+    v: &Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+) -> bool {
+    v.is_empty()
+}
+
+fn make_npc_runtime_replace_cmd(
+    state: Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+    epoch: u64,
+) -> SystemCommand {
+    let (reply, _) = tokio::sync::oneshot::channel();
+    SystemCommand::ReplaceNpcRuntime {
+        state,
+        epoch,
+        recover_on_late_shutdown: true,
+        reply,
+    }
+}
+
+fn extract_npc_runtime_replace_cmd(
+    cmd: SystemCommand,
+) -> Option<Arc<crate::services::npc_runtime_store::SystemNpcRuntime>> {
+    match cmd {
+        SystemCommand::ReplaceNpcRuntime { state, .. } => Some(state),
+        _ => None,
+    }
+}
+
+pub(in crate::system_actor) fn make_npc_runtime_replace_recovery(
+    sys_id: SolarSystemId,
+    systems_weak: std::sync::Weak<
+        RankedRwLock<HashMap<SolarSystemId, lifecycle_sm::SystemLifecycleSlot>, RANK_SYSTEM_REGISTRY>,
+    >,
+    cold_npc_runtime: Arc<
+        RankedRwLock<
+            ColdProbeStore<Arc<crate::services::npc_runtime_store::SystemNpcRuntime>>,
+            RANK_LEAF,
+        >,
+    >,
+    replace_epoch: Arc<std::sync::atomic::AtomicU64>,
+    cold_epoch_atomic: Arc<std::sync::atomic::AtomicU64>,
+    seq_refs: Option<ScannerProbeSeqRefs>,
+    hops_left: u8,
+) -> Box<dyn FnOnce(SystemCommand) + Send + 'static> {
+    Box::new(move |cmd| {
+        if let SystemCommand::ReplaceNpcRuntime { state, epoch, .. } = cmd {
+            recover_closed_probe_replace_cmd(
+                sys_id,
+                systems_weak,
+                cold_npc_runtime,
+                replace_epoch,
+                cold_epoch_atomic,
+                seq_refs,
+                state,
+                epoch,
+                hops_left,
+                npc_runtime_arc_is_empty,
+                make_npc_runtime_replace_cmd,
+                extract_npc_runtime_replace_cmd,
+                make_npc_runtime_replace_recovery,
+            );
+        }
+    })
+}
+
 impl Default for SystemRegistry {
     fn default() -> Self {
         Self::new()
@@ -2798,17 +2874,12 @@ impl SystemRegistry {
             lifecycle_test_hooks: Default::default(),
             system_wide_effects: RankedRwLock::new(view::SystemWideEffectsState::default()),
             drone_rt_state: drones::RegistryDroneRuntimeState::default(),
-            npc_runtime: Arc::new(RankedRwLock::new(Default::default())),
+            cold_npc_runtime: Arc::new(RankedRwLock::new(ColdProbeStore::default())),
+            npc_runtime_replace_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            cold_npc_runtime_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             runtime_handle: RankedRwLock::new(None),
             ct_actor_driver: std::sync::Mutex::new(None),
         }
-    }
-
-    /// Returns the shared lock guarding the single-copy NPC runtime store (`#1541`).
-    pub fn npc_runtime_lock(
-        &self,
-    ) -> Arc<RankedRwLock<crate::services::npc_runtime_store::NpcRuntimeState, RANK_LEAF>> {
-        Arc::clone(&self.npc_runtime)
     }
 
     fn get_or_init_ct_driver(&self) -> Arc<CtActorDriver> {
@@ -3368,6 +3439,8 @@ impl SystemRegistry {
         HashMap<i64, crate::router::ActiveScannerProbe>,
         Vec<crate::router::ActiveMoonSurveyProbe>,
         HashMap<i64, Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>>,
+        Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+        u64,
         u64,
         u64,
     ) {
@@ -3389,9 +3462,24 @@ impl SystemRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&solar_system_id)
             .unwrap_or_default();
-        (scanner, moon, scan_contexts, scanner_epoch, moon_epoch)
+        let (npc_runtime, npc_runtime_epoch) = {
+            let mut guard = self.cold_npc_runtime.write().unwrap_or_else(|e| e.into_inner());
+            let ep = guard.system_epochs.get(&solar_system_id).copied()
+                .unwrap_or_else(|| self.cold_npc_runtime_epoch.load(std::sync::atomic::Ordering::Acquire));
+            (guard.by_system.remove(&solar_system_id).unwrap_or_default(), ep)
+        };
+        (
+            scanner,
+            moon,
+            scan_contexts,
+            npc_runtime,
+            scanner_epoch,
+            moon_epoch,
+            npc_runtime_epoch,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::system_actor) fn restore_cold_probes_after_closed_publish(
         &self,
         solar_system_id: SolarSystemId,
@@ -3401,8 +3489,10 @@ impl SystemRegistry {
             i64,
             Vec<crate::services::space_destiny::space_probe_scanning::ActiveProbeScanContext>,
         >,
+        npc_runtime: Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
         scanner_epoch: u64,
         moon_epoch: u64,
+        npc_runtime_epoch: u64,
     ) {
         scanner.retain(|&pid, _| pid > 0);
         if !scanner.is_empty() {
@@ -3429,7 +3519,7 @@ impl SystemRegistry {
                 }
             }
         }
-            if !scan_contexts.is_empty() {
+        if !scan_contexts.is_empty() {
             let mut guard = self
                 .cold_probe_scan_contexts
                 .write()
@@ -3437,6 +3527,22 @@ impl SystemRegistry {
             let entry = guard.entry(solar_system_id).or_default();
             for (cid, ctxs) in scan_contexts {
                 entry.entry(cid).or_default().extend(ctxs);
+            }
+        }
+        if !npc_runtime.is_empty() {
+            let mut guard = self.cold_npc_runtime.write().unwrap_or_else(|e| e.into_inner());
+            let cur = guard.system_epochs.get(&solar_system_id).copied()
+                .unwrap_or_else(|| self.cold_npc_runtime_epoch.load(std::sync::atomic::Ordering::Acquire));
+            if npc_runtime_epoch == cur {
+                guard.system_epochs.insert(solar_system_id, npc_runtime_epoch);
+                match guard.by_system.entry(solar_system_id) {
+                    std::collections::hash_map::Entry::Vacant(v) => {
+                        v.insert(npc_runtime);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut o) => {
+                        Arc::make_mut(o.get_mut()).merge_from_cold(&npc_runtime);
+                    }
+                }
             }
         }
     }
@@ -5430,22 +5536,28 @@ impl SystemRegistry {
         let persisted_sim_times_actor = Arc::clone(&self.persisted_system_sim_times_s);
         let cold_scanner_probes_actor = Arc::clone(&self.cold_scanner_probes);
         let cold_moon_probes_actor = Arc::clone(&self.cold_moon_probes);
+        let cold_npc_runtime_actor = Arc::clone(&self.cold_npc_runtime);
         let cold_probe_scan_contexts_actor = Arc::clone(&self.cold_probe_scan_contexts);
         let parked_npc_spawns_actor = Arc::clone(&self.parked_npc_spawns);
         let scanner_probe_replace_epoch_actor = Arc::clone(&self.scanner_probe_replace_epoch);
         let cold_scanner_probe_epoch_actor = Arc::clone(&self.cold_scanner_probe_epoch);
         let moon_probe_replace_epoch_actor = Arc::clone(&self.moon_probe_replace_epoch);
         let cold_moon_probe_epoch_actor = Arc::clone(&self.cold_moon_probe_epoch);
+        let npc_runtime_replace_epoch_actor = Arc::clone(&self.npc_runtime_replace_epoch);
+        let cold_npc_runtime_epoch_actor = Arc::clone(&self.cold_npc_runtime_epoch);
         let scanner_probe_seq_refs_actor = self.scanner_probe_seq_refs();
         let scanner_probe_seq_refs_for_meta = scanner_probe_seq_refs_actor.clone();
         let scanner_probe_seq_refs_shutdown = scanner_probe_seq_refs_actor.clone();
         let systems_weak_actor = Arc::downgrade(&self.systems);
         let cold_scanner_probes_shutdown = Arc::clone(&self.cold_scanner_probes);
         let cold_moon_probes_shutdown = Arc::clone(&self.cold_moon_probes);
+        let cold_npc_runtime_shutdown = Arc::clone(&self.cold_npc_runtime);
         let scanner_probe_replace_epoch_shutdown = Arc::clone(&self.scanner_probe_replace_epoch);
         let cold_scanner_probe_epoch_shutdown = Arc::clone(&self.cold_scanner_probe_epoch);
         let moon_probe_replace_epoch_shutdown = Arc::clone(&self.moon_probe_replace_epoch);
         let cold_moon_probe_epoch_shutdown = Arc::clone(&self.cold_moon_probe_epoch);
+        let npc_runtime_replace_epoch_shutdown = Arc::clone(&self.npc_runtime_replace_epoch);
+        let cold_npc_runtime_epoch_shutdown = Arc::clone(&self.cold_npc_runtime_epoch);
         let pending_cold_probes =
             Arc::new(std::sync::Mutex::new(types::ColdProbeHandoffState::default()));
         let pending_cold_probes_actor = Arc::clone(&pending_cold_probes);
@@ -5594,6 +5706,12 @@ impl SystemRegistry {
             cold_moon_probes: Arc<
                 RankedRwLock<ColdProbeStore<Vec<crate::router::ActiveMoonSurveyProbe>>, RANK_LEAF>,
             >,
+            cold_npc_runtime: Arc<
+                RankedRwLock<
+                    ColdProbeStore<Arc<crate::services::npc_runtime_store::SystemNpcRuntime>>,
+                    RANK_LEAF,
+                >,
+            >,
             cold_probe_scan_contexts: Arc<
                 RankedRwLock<
                     HashMap<
@@ -5613,6 +5731,8 @@ impl SystemRegistry {
             cold_scanner_probe_epoch: Arc<std::sync::atomic::AtomicU64>,
             moon_probe_replace_epoch: Arc<std::sync::atomic::AtomicU64>,
             cold_moon_probe_epoch: Arc<std::sync::atomic::AtomicU64>,
+            npc_runtime_replace_epoch: Arc<std::sync::atomic::AtomicU64>,
+            cold_npc_runtime_epoch: Arc<std::sync::atomic::AtomicU64>,
             scanner_probe_seq_refs: ScannerProbeSeqRefs,
             pending_cold_probes: Arc<std::sync::Mutex<types::ColdProbeHandoffState>>,
             view_tx: Arc<tokio::sync::watch::Sender<Arc<SystemView>>>,
@@ -5650,6 +5770,16 @@ impl SystemRegistry {
                 actor_state.scanner_probe_epoch.max(adopted.scanner_epoch);
             actor_state.moon_probe_epoch =
                 actor_state.moon_probe_epoch.max(adopted.moon_epoch);
+            if !adopted.npc_runtime.is_empty() {
+                if actor_state.npc_runtime.is_empty() {
+                    actor_state.npc_runtime = adopted.npc_runtime;
+                } else {
+                    Arc::make_mut(&mut actor_state.npc_runtime)
+                        .merge_from_cold(&adopted.npc_runtime);
+                }
+            }
+            actor_state.npc_runtime_epoch =
+                actor_state.npc_runtime_epoch.max(adopted.npc_runtime_epoch);
             if let Some(adopted_npcs) = adopted.npc_spawns {
                 if !actor_state.npc_spawns_initialized {
                     actor_state.npc_spawns = adopted_npcs;
@@ -5770,6 +5900,19 @@ impl SystemRegistry {
                         else { guard.by_system.insert(meta.solar_system_id, moon); }
                     }
                 }
+                let npc_runtime = std::mem::take(&mut self.actor_state.npc_runtime);
+                {
+                    let mut guard = meta.cold_npc_runtime.write().unwrap_or_else(|e| e.into_inner());
+                    let actor_ep = self.actor_state.npc_runtime_epoch;
+                    let replace_ep = meta.npc_runtime_replace_epoch.load(std::sync::atomic::Ordering::Acquire);
+                    let sys_ep = guard.system_epochs.get(&meta.solar_system_id).copied()
+                        .unwrap_or_else(|| meta.cold_npc_runtime_epoch.load(std::sync::atomic::Ordering::Acquire));
+                    if actor_ep >= replace_ep && actor_ep >= sys_ep {
+                        guard.system_epochs.insert(meta.solar_system_id, actor_ep);
+                        if npc_runtime.is_empty() { guard.by_system.remove(&meta.solar_system_id); }
+                        else { guard.by_system.insert(meta.solar_system_id, npc_runtime); }
+                    }
+                }
                 // Eviction/stop discards ephemeral scan contexts cleanly without leaving Cold entries.
                 meta.cold_probe_scan_contexts
                     .write()
@@ -5782,6 +5925,8 @@ impl SystemRegistry {
                     view.active_probe_scan_contexts.clear();
                     view.active_moon_probes.clear();
                     view.moon_probe_epoch = 0;
+                    view.npc_runtime = Arc::default();
+                    view.npc_runtime_epoch = 0;
                     view.npc_spawn_entity_ids = Arc::default();
                     view.sentry_gun_aggression = Arc::default();
                     view.gm_logi_soak = Arc::default();
@@ -5903,12 +6048,15 @@ impl SystemRegistry {
                 probes_flushed_gate: probes_flushed_gate_actor,
                 cold_scanner_probes: cold_scanner_probes_actor,
                 cold_moon_probes: cold_moon_probes_actor,
+                cold_npc_runtime: cold_npc_runtime_actor,
                 cold_probe_scan_contexts: cold_probe_scan_contexts_actor,
                 parked_npc_spawns: parked_npc_spawns_actor,
                 scanner_probe_replace_epoch: Arc::clone(&scanner_probe_replace_epoch_actor),
                 cold_scanner_probe_epoch: cold_scanner_probe_epoch_actor,
                 moon_probe_replace_epoch: Arc::clone(&moon_probe_replace_epoch_actor),
                 cold_moon_probe_epoch: cold_moon_probe_epoch_actor,
+                npc_runtime_replace_epoch: Arc::clone(&npc_runtime_replace_epoch_actor),
+                cold_npc_runtime_epoch: cold_npc_runtime_epoch_actor,
                 scanner_probe_seq_refs: scanner_probe_seq_refs_for_meta,
                 pending_cold_probes: Arc::clone(&pending_cold_probes_actor),
                 view_tx: Arc::clone(&view_tx_actor),
@@ -6106,6 +6254,20 @@ impl SystemRegistry {
                     }
                     let _ = reply.send(());
                 }
+                SystemCommand::ReplaceNpcRuntime { state, epoch, reply, .. } => {
+                    adopt_pending_cold_probes(&mut owned.actor_state, &pending_cold_probes_actor, &scanner_probe_seq_refs_actor);
+                    let cur_replace_ep = npc_runtime_replace_epoch_actor.load(std::sync::atomic::Ordering::Acquire);
+                    if ((epoch > 0 && epoch >= cur_replace_ep) || (epoch == 0 && owned.actor_state.npc_runtime_epoch >= cur_replace_ep))
+                        && handle_cmds::apply_replace_npc_runtime_in_state(&mut owned.actor_state, solar_system_id, state, epoch)
+                    {
+                        view_tx_actor.send_modify(|v| {
+                            let view = Arc::make_mut(v);
+                            view.npc_runtime = Arc::clone(&owned.actor_state.npc_runtime);
+                            view.npc_runtime_epoch = owned.actor_state.npc_runtime_epoch;
+                        });
+                    }
+                    let _ = reply.send(());
+                }
                 _ => {}
             };
             while let Ok(cmd) = cmd_rx.try_recv() {
@@ -6277,6 +6439,17 @@ impl SystemRegistry {
                             Arc::clone(&cold_moon_probes_shutdown),
                             Arc::clone(&moon_probe_replace_epoch_shutdown),
                             Arc::clone(&cold_moon_probe_epoch_shutdown),
+                            None,
+                            8,
+                        )(cmd);
+                    }
+                    cmd @ SystemCommand::ReplaceNpcRuntime { recover_on_late_shutdown: true, .. } => {
+                        make_npc_runtime_replace_recovery(
+                            solar_system_id,
+                            systems_weak_actor.clone(),
+                            Arc::clone(&cold_npc_runtime_shutdown),
+                            Arc::clone(&npc_runtime_replace_epoch_shutdown),
+                            Arc::clone(&cold_npc_runtime_epoch_shutdown),
                             None,
                             8,
                         )(cmd);

@@ -6,7 +6,6 @@ use super::{
 };
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::ExtendedNpcEntity;
-use crate::services::npc_runtime_store;
 use crate::services::mission_fixture::{self, MissionFixture};
 use crate::sp6_lifecycle::{
     with_mut_sp6_state, with_sp6_state, PersistedCombatHp, PersistedSpaceObjectMeta,
@@ -147,7 +146,8 @@ async fn downtime_wreck_filter_system_bounds_group186_and_mission_target_counts(
         );
     });
 
-    npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), 30_000_000, |part| {
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(30_000_000, move |part| {
         part.npc_entities.insert(
             w_low_bound,
             ExtendedNpcEntity {
@@ -196,9 +196,10 @@ async fn downtime_wreck_filter_system_bounds_group186_and_mission_target_counts(
         assert!(st.ship_combat_hp.contains_key(&w_non_wreck_type));
     });
 
-    npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), 30_000_000, |part| {
-        assert!(!part.npc_entities.contains_key(&w_low_bound));
-    });
+    ctx.systems
+        .read_npc_runtime_for_system_with(30_000_000, |part| {
+            assert!(!part.npc_entities.contains_key(&w_low_bound));
+        });
 
     ctx.db.with_snapshot(|snap| {
         assert!(!snap.items.contains_key(&w_low_bound));
@@ -286,7 +287,7 @@ async fn spawn_mission_wave_handles_custom_types_fallback_stats_and_geometry() {
 
     let expected_pirate_faction =
         crate::combat::npc_ai::regional_pirate_faction_id_for_sde(&ctx.sde, sys_id);
-    npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
+    ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
         // idx 0 -> valid_npc_tid at angle 0: origin + (4500, 0, 0)
         let e0 = &part.npc_entities[&bids[0]];
         assert_eq!(e0.type_id, valid_npc_tid);

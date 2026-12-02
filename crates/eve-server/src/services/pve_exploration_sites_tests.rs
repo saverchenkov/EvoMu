@@ -2254,7 +2254,7 @@ async fn exploration_sites_cold_system_operations_fail_closed_without_waking() {
     assert!(ctx.systems.get_handle(cold_sys).is_none());
 
     let unreg_bid = 9_991_234_i64;
-    let _ = cleanup_unclaimed_wave_balls(&ctx.systems, &ctx.systems.npc_runtime_lock(), cold_sys, &[unreg_bid], true).await;
+    let _ = cleanup_unclaimed_wave_balls(&ctx.systems, cold_sys, &[unreg_bid], true).await;
     assert!(ctx.systems.get_handle(cold_sys).is_none());
 
     with_pve_exploration_reg(&ctx, |reg| {

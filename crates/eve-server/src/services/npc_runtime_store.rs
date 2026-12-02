@@ -1,22 +1,17 @@
-//! Single-copy NPC runtime state owned by `SystemRegistry` (`#1541`).
+//! Pure per-system NPC runtime data model and partition invariants (`#1541` Track G3s-N2b).
 //!
-//! Partitioned per `solar_system_id` (`SystemNpcRuntime`) behind one `RankedRwLock`.
-//! Lock rule: while the store lock is held, a closure must not start a world write transaction,
-//! call a `SystemHandle`, or call another store helper.
+//! Live solar-system actors own their `Arc<SystemNpcRuntime>` partition in `SystemActorState` and
+//! publish it lock-free in `SystemView`; Cold solar systems park their partitions in
+//! `SystemRegistry::cold_npc_runtime`. This module holds zero locks and performs no DB access.
 
 #![forbid(unsafe_code)]
 
 use crate::combat::npc_ai_weapons_loot::ExtendedNpcWeaponRuntime;
 use crate::services::combat_crimewatch::{EncounterWaveDirector, ExtendedNpcEntity};
-use eve_db::lock_rank::{RankedRwLock, RANK_LEAF};
-use eve_db::{WorldRepository, WorldStateSnapshot};
 use std::collections::{HashMap, HashSet};
 
-/// Ranked lock guarding [`NpcRuntimeState`] on `SystemRegistry`.
-pub type NpcRuntimeLock = RankedRwLock<NpcRuntimeState, RANK_LEAF>;
-
 /// Per-solar-system partition of in-memory runtime state for specialized/PvE NPCs and encounter
-/// waves (`#1541` Track G3s-N2a).
+/// waves (`#1541` Track G3s-N2b).
 ///
 /// Only `npc_entities` and `encounter_waves` are checkpointed across restarts; the remaining
 /// four parts are runtime-only and start empty on restart or checkpoint clear.
@@ -89,12 +84,12 @@ impl SystemNpcRuntime {
         removed
     }
 
-    /// Retains only NPC entities in this partition for which `keep` returns `true` and removes
-    /// `extended_npc_weapon_runtime` entries for pruned NPCs.
+    /// Retains only NPC entities in this partition for which `keep` returns `true`, removes
+    /// `extended_npc_weapon_runtime` entries for pruned NPCs, and returns the pruned ball IDs.
     pub fn retain_npc_entities(
         &mut self,
         mut keep: impl FnMut(&i64, &mut ExtendedNpcEntity) -> bool,
-    ) {
+    ) -> Vec<i64> {
         let mut removed_ids = Vec::new();
         self.npc_entities.retain(|bid, entity| {
             if keep(bid, entity) {
@@ -104,52 +99,44 @@ impl SystemNpcRuntime {
                 false
             }
         });
-        for ball_id in removed_ids {
+        for &ball_id in &removed_ids {
             self.extended_npc_weapon_runtime.remove(&ball_id);
+        }
+        removed_ids
+    }
+
+    /// Merges older Cold entries into `self` without clobbering concurrent live mutations made
+    /// prior to Cold -> Live adoption (`#1541` Track G3s-N2b).
+    ///
+    /// For map collections, Cold entries are inserted only where `self` does not already hold
+    /// that key. For set collections (`behavior_debugging_active`, `npc_scrambled_ships`), entries
+    /// are unioned so neither live nor Cold entries are lost.
+    pub(crate) fn merge_from_cold(&mut self, older_cold: &SystemNpcRuntime) {
+        for (&k, v) in &older_cold.npc_entities {
+            self.npc_entities.entry(k).or_insert_with(|| v.clone());
+        }
+        for (&k, v) in &older_cold.encounter_waves {
+            self.encounter_waves.entry(k).or_insert_with(|| v.clone());
+        }
+        self.behavior_debugging_active
+            .extend(older_cold.behavior_debugging_active.iter().copied());
+        for (&k, v) in &older_cold.destroyed_npc_cache {
+            self.destroyed_npc_cache
+                .entry(k)
+                .or_insert_with(|| v.clone());
+        }
+        self.npc_scrambled_ships
+            .extend(older_cold.npc_scrambled_ships.iter().copied());
+        for (&k, v) in &older_cold.extended_npc_weapon_runtime {
+            self.extended_npc_weapon_runtime
+                .entry(k)
+                .or_insert_with(|| v.clone());
         }
     }
 }
 
-/// Single-copy in-memory runtime store partitioned by `solar_system_id` (`#1541`).
-///
-/// Invariant: only non-empty [`SystemNpcRuntime`] partitions are stored; removing the last entry
-/// from a system partition immediately prunes its key.
-#[derive(Debug, Default)]
-pub struct NpcRuntimeState {
-    systems: HashMap<u32, SystemNpcRuntime>,
-}
-
-fn prune_if_empty(systems: &mut HashMap<u32, SystemNpcRuntime>, solar_system_id: u32) {
-    if systems
-        .get(&solar_system_id)
-        .is_some_and(SystemNpcRuntime::is_empty)
-    {
-        systems.remove(&solar_system_id);
-    }
-}
-
-struct PruneEmptyPartitionGuard<'a> {
-    systems: &'a mut HashMap<u32, SystemNpcRuntime>,
-    solar_system_id: u32,
-}
-
-impl Drop for PruneEmptyPartitionGuard<'_> {
-    fn drop(&mut self) {
-        prune_if_empty(self.systems, self.solar_system_id);
-    }
-}
-
-fn read<R>(store: &NpcRuntimeLock, f: impl FnOnce(&NpcRuntimeState) -> R) -> R {
-    let guard = store.read().unwrap_or_else(|e| e.into_inner());
-    f(&guard)
-}
-
-fn mutate<R>(store: &NpcRuntimeLock, f: impl FnOnce(&mut NpcRuntimeState) -> R) -> R {
-    let mut guard = store.write().unwrap_or_else(|e| e.into_inner());
-    f(&mut guard)
-}
-
-fn assert_partition_system_invariant(solar_system_id: u32, part: &SystemNpcRuntime) {
+/// Asserts that every system-tagged entry in `part` belongs to `solar_system_id`.
+pub(crate) fn assert_partition_system_invariant(solar_system_id: u32, part: &SystemNpcRuntime) {
     debug_assert!(
         part.npc_entities
             .values()
@@ -170,171 +157,6 @@ fn assert_partition_system_invariant(solar_system_id: u32, part: &SystemNpcRunti
     );
 }
 
-/// Executes a read-only closure over `solar_system_id`'s partition under the store read lock.
-/// Absent partitions read as empty without inserting into the store.
-pub fn read_system<R>(
-    store: &NpcRuntimeLock,
-    solar_system_id: u32,
-    f: impl FnOnce(&SystemNpcRuntime) -> R,
-) -> R {
-    read(store, |rt| {
-        if let Some(part) = rt.systems.get(&solar_system_id) {
-            f(part)
-        } else {
-            let empty = SystemNpcRuntime::default();
-            f(&empty)
-        }
-    })
-}
-
-/// Executes a mutating closure over `solar_system_id`'s partition under the store write lock
-/// without opening a world transaction, cloning state, or serializing JSON.
-///
-/// Creates the partition on demand and prunes it immediately afterward if empty.
-pub fn mutate_system<R>(
-    store: &NpcRuntimeLock,
-    solar_system_id: u32,
-    f: impl FnOnce(&mut SystemNpcRuntime) -> R,
-) -> R {
-    mutate(store, |rt| {
-        let _prune = PruneEmptyPartitionGuard {
-            systems: &mut rt.systems,
-            solar_system_id,
-        };
-        let part = _prune.systems.entry(solar_system_id).or_default();
-        let out = f(part);
-        assert_partition_system_invariant(solar_system_id, part);
-        out
-    })
-}
-
-/// Executes an infallible closure with both `&mut WorldStateSnapshot` and `solar_system_id`'s
-/// `&mut SystemNpcRuntime` inside `db.with_mut_snapshot`, acquiring the NPC store write lock after
-/// the world writer (`RANK_WORLD_INNER` -> `RANK_LEAF`) and pruning empty partitions afterward.
-pub fn with_mut_world_and_system_npc_runtime<R>(
-    db: &WorldRepository,
-    store: &NpcRuntimeLock,
-    solar_system_id: u32,
-    f: impl FnOnce(&mut WorldStateSnapshot, &mut SystemNpcRuntime) -> R,
-) -> R {
-    db.with_mut_snapshot(|snap| {
-        mutate_system(store, solar_system_id, |part| f(snap, part))
-    })
-}
-
-/// Cross-system R4 helper: finds the `solar_system_id` partition holding `ball_id` in
-/// `npc_entities`, if any.
-pub fn find_npc_system_id(store: &NpcRuntimeLock, ball_id: i64) -> Option<u32> {
-    read(store, |rt| {
-        rt.systems
-            .iter()
-            .find_map(|(&sys_id, part)| part.npc_entities.contains_key(&ball_id).then_some(sys_id))
-    })
-}
-
-/// Cross-system R4 helper: mutates the [`ExtendedNpcEntity`] for `ball_id` in whichever system
-/// partition owns it, returning `None` if absent.
-pub fn mutate_npc_any_system<R>(
-    store: &NpcRuntimeLock,
-    ball_id: i64,
-    f: impl FnOnce(&mut ExtendedNpcEntity) -> R,
-) -> Option<R> {
-    mutate(store, |rt| {
-        for (&sys_id, part) in &mut rt.systems {
-            if let Some(npc) = part.npc_entities.get_mut(&ball_id) {
-                let out = f(npc);
-                debug_assert_eq!(npc.solar_system_id, sys_id);
-                return Some(out);
-            }
-        }
-        None
-    })
-}
-
-/// Cross-system R4 helper: removes the [`ExtendedNpcEntity`] for `ball_id` (and its weapon
-/// runtime) from whichever system partition owns it, pruning that partition if it becomes empty.
-pub fn remove_npc_any_system(store: &NpcRuntimeLock, ball_id: i64) -> Option<ExtendedNpcEntity> {
-    mutate(store, |rt| {
-        let target_sys = rt.systems.iter().find_map(|(&sys_id, part)| {
-            part.npc_entities.contains_key(&ball_id).then_some(sys_id)
-        })?;
-        let removed = rt
-            .systems
-            .get_mut(&target_sys)
-            .and_then(|part| part.remove_npc_entity(ball_id));
-        prune_if_empty(&mut rt.systems, target_sys);
-        removed
-    })
-}
-
-/// Cross-system R4 helper: visits every stored non-empty `(solar_system_id, &SystemNpcRuntime)`
-/// partition once under the store read lock.
-pub fn visit_all_partitions(
-    store: &NpcRuntimeLock,
-    mut visitor: impl FnMut(u32, &SystemNpcRuntime),
-) {
-    read(store, |rt| {
-        for (&sys_id, part) in &rt.systems {
-            debug_assert!(!part.is_empty(), "empty partition {sys_id} stored in NpcRuntimeState");
-            visitor(sys_id, part);
-        }
-    });
-}
-
-/// Cross-system R4 helper: replaces all partitions atomically (checkpoint load), skipping empty
-/// partitions and validating per-system invariants.
-pub fn replace_all_partitions(
-    store: &NpcRuntimeLock,
-    partitions: impl IntoIterator<Item = (u32, SystemNpcRuntime)>,
-) {
-    mutate(store, |rt| {
-        rt.systems.clear();
-        for (sys_id, part) in partitions {
-            if part.is_empty() {
-                continue;
-            }
-            assert_partition_system_invariant(sys_id, &part);
-            rt.systems.insert(sys_id, part);
-        }
-    });
-}
-
-/// Cross-system R4 helper: clears all partitions from the store.
-pub fn clear_all_partitions(store: &NpcRuntimeLock) {
-    mutate(store, |rt| {
-        rt.systems.clear();
-    });
-}
-
-/// Cross-system R4 helper: removes `entity_id` from `behavior_debugging_active` across all system
-/// partitions (pruning any partition that becomes empty) and returns whether `caller_system_id`'s
-/// partition still has active debugging entries (`false` when `caller_system_id` is `None`).
-pub fn remove_behavior_debugging_any_system(
-    store: &NpcRuntimeLock,
-    entity_id: i64,
-    caller_system_id: Option<u32>,
-) -> bool {
-    mutate(store, |rt| {
-        rt.systems.retain(|_, part| {
-            part.behavior_debugging_active.remove(&entity_id);
-            !part.is_empty()
-        });
-        caller_system_id
-            .and_then(|sys_id| rt.systems.get(&sys_id))
-            .is_some_and(|part| !part.behavior_debugging_active.is_empty())
-    })
-}
-
-#[cfg(test)]
-pub(crate) fn has_partition(store: &NpcRuntimeLock, solar_system_id: u32) -> bool {
-    read(store, |rt| rt.systems.contains_key(&solar_system_id))
-}
-
-#[cfg(test)]
-pub(crate) fn partition_count(store: &NpcRuntimeLock) -> usize {
-    read(store, |rt| rt.systems.len())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,7 +164,12 @@ mod tests {
     use eve_destiny::DamageVector;
     use glam::DVec3;
 
-    fn make_npc(ball_id: i64, solar_system_id: u32, type_id: u32, bounty_isk: f64) -> ExtendedNpcEntity {
+    fn make_npc(
+        ball_id: i64,
+        solar_system_id: u32,
+        type_id: u32,
+        bounty_isk: f64,
+    ) -> ExtendedNpcEntity {
         ExtendedNpcEntity {
             ball_id,
             type_id,
@@ -421,222 +248,71 @@ mod tests {
     }
 
     #[test]
-    fn t1_partition_isolation_across_all_six_parts_with_identical_ids() {
-        let lock: NpcRuntimeLock = RankedRwLock::new(NpcRuntimeState::default());
-        let sys_a = 30_000_142_u32;
-        let sys_b = 30_000_144_u32;
-        let shared_ball = 7_777_001_i64;
-        let shared_enc = 42_u32;
-        let shared_debug = 8_888_001_i64;
-        let shared_ship = 9_999_001_i64;
+    fn merge_from_cold_preserves_live_mutations_and_unions_sets() {
+        let sys_id = 30_000_142_u32;
+        let mut live = SystemNpcRuntime::default();
+        live.insert_npc_entity(sys_id, make_npc(100, sys_id, 10_001, 99_999.0));
+        live.insert_encounter_wave(sys_id, make_encounter(1, sys_id, 2, 100));
+        live.behavior_debugging_active.insert(10);
+        live.destroyed_npc_cache
+            .insert(200, make_npc(200, sys_id, 10_002, 55_555.0));
+        live.npc_scrambled_ships.insert(300);
+        live.extended_npc_weapon_runtime
+            .insert(100, make_weapon_runtime(10_001, 7.5));
 
-        mutate_system(&lock, sys_a, |part| {
-            part.insert_npc_entity(sys_a, make_npc(shared_ball, sys_a, 10_001, 11_111.0));
-            part.insert_encounter_wave(sys_a, make_encounter(shared_enc, sys_a, 1, shared_ball));
-            part.behavior_debugging_active.insert(shared_debug);
-            part.destroyed_npc_cache
-                .insert(shared_ball, make_npc(shared_ball, sys_a, 10_002, 22_222.0));
-            part.npc_scrambled_ships.insert(shared_ship);
-            part.extended_npc_weapon_runtime
-                .insert(shared_ball, make_weapon_runtime(10_001, 4.5));
-        });
+        let mut cold = SystemNpcRuntime::default();
+        // Conflicting keys (must NOT overwrite live) + cold-only keys (MUST be adopted).
+        cold.insert_npc_entity(sys_id, make_npc(100, sys_id, 10_001, 1_111.0));
+        cold.insert_npc_entity(sys_id, make_npc(101, sys_id, 10_003, 2_222.0));
+        cold.insert_encounter_wave(sys_id, make_encounter(1, sys_id, 1, 100));
+        cold.insert_encounter_wave(sys_id, make_encounter(2, sys_id, 1, 101));
+        cold.behavior_debugging_active.insert(11);
+        cold.destroyed_npc_cache
+            .insert(200, make_npc(200, sys_id, 10_002, 1_234.0));
+        cold.destroyed_npc_cache
+            .insert(201, make_npc(201, sys_id, 10_004, 3_333.0));
+        cold.npc_scrambled_ships.insert(301);
+        cold.extended_npc_weapon_runtime
+            .insert(100, make_weapon_runtime(10_001, 1.0));
+        cold.extended_npc_weapon_runtime
+            .insert(101, make_weapon_runtime(10_003, 4.0));
 
-        mutate_system(&lock, sys_b, |part| {
-            part.insert_npc_entity(sys_b, make_npc(shared_ball, sys_b, 20_001, 33_333.0));
-            part.insert_encounter_wave(sys_b, make_encounter(shared_enc, sys_b, 2, shared_ball + 1));
-            part.behavior_debugging_active.insert(shared_debug);
-            part.destroyed_npc_cache
-                .insert(shared_ball, make_npc(shared_ball, sys_b, 20_002, 44_444.0));
-            part.npc_scrambled_ships.insert(shared_ship);
-            part.extended_npc_weapon_runtime
-                .insert(shared_ball, make_weapon_runtime(20_001, 9.25));
-        });
+        live.merge_from_cold(&cold);
+        assert_partition_system_invariant(sys_id, &live);
 
-        assert_eq!(partition_count(&lock), 2);
-        // Reading an unpopulated system returns default empty without creating a partition.
-        let unpopulated = read_system(&lock, 30_999_999, |part| part.is_empty());
-        assert!(unpopulated);
-        assert!(!has_partition(&lock, 30_999_999));
-
-        // Mutate & clear all six parts in sys_a; sys_b must remain completely intact.
-        mutate_system(&lock, sys_a, |part| {
-            assert_eq!(
-                part.extended_npc_weapon_runtime.remove(&shared_ball).unwrap().npc_type_id,
-                10_001
-            );
-            assert_eq!(part.remove_npc_entity(shared_ball).unwrap().solar_system_id, sys_a);
-            assert_eq!(part.encounter_waves.remove(&shared_enc).unwrap().current_wave, 1);
-            assert!(part.behavior_debugging_active.remove(&shared_debug));
-            assert_eq!(part.destroyed_npc_cache.remove(&shared_ball).unwrap().type_id, 10_002);
-            assert!(part.npc_scrambled_ships.remove(&shared_ship));
-        });
-        assert!(!has_partition(&lock, sys_a));
-        assert_eq!(partition_count(&lock), 1);
-
-        read_system(&lock, sys_b, |part| {
-            let npc = part.npc_entities.get(&shared_ball).expect("sys_b npc");
-            assert_eq!(npc.type_id, 20_001);
-            assert_eq!(npc.bounty_isk, 33_333.0);
-            assert_eq!(part.encounter_waves[&shared_enc].current_wave, 2);
-            assert!(part.behavior_debugging_active.contains(&shared_debug));
-            assert_eq!(part.destroyed_npc_cache[&shared_ball].type_id, 20_002);
-            assert!(part.npc_scrambled_ships.contains(&shared_ship));
-            assert_eq!(part.extended_npc_weapon_runtime[&shared_ball].turret_cooldown_s, 9.25);
-        });
+        assert_eq!(live.npc_entities[&100].bounty_isk, 99_999.0);
+        assert_eq!(live.npc_entities[&101].bounty_isk, 2_222.0);
+        assert_eq!(live.encounter_waves[&1].current_wave, 2);
+        assert_eq!(live.encounter_waves[&2].current_wave, 1);
+        assert_eq!(live.behavior_debugging_active, HashSet::from([10, 11]));
+        assert_eq!(live.destroyed_npc_cache[&200].bounty_isk, 55_555.0);
+        assert_eq!(live.destroyed_npc_cache[&201].bounty_isk, 3_333.0);
+        assert_eq!(live.npc_scrambled_ships, HashSet::from([300, 301]));
+        assert_eq!(live.extended_npc_weapon_runtime[&100].turret_cooldown_s, 7.5);
+        assert_eq!(live.extended_npc_weapon_runtime[&101].turret_cooldown_s, 4.0);
     }
 
     #[test]
-    fn t3_empty_partition_pruning_on_all_mutation_and_removal_paths() {
-        let lock: NpcRuntimeLock = RankedRwLock::new(NpcRuntimeState::default());
-        let sys_a = 30_000_142_u32;
-        let sys_b = 30_000_144_u32;
+    fn retain_and_remove_npc_entities_clean_weapon_runtime_and_return_removed_ids() {
+        let sys_id = 30_000_142_u32;
+        let mut part = SystemNpcRuntime::default();
+        assert!(part.is_empty());
 
-        // Empty mutate_system closure creates no partition.
-        mutate_system(&lock, sys_a, |_part| {});
-        assert!(!has_partition(&lock, sys_a));
-
-        // Each of the 6 part types creates and then prunes when emptied.
-        mutate_system(&lock, sys_a, |part| {
-            part.insert_npc_entity(sys_a, make_npc(1, sys_a, 10_001, 0.0));
-            part.insert_npc_entity(sys_a, make_npc(2, sys_a, 10_001, 0.0));
-        });
-        mutate_system(&lock, sys_a, |part| {
-            let _ = part.remove_npc_entity(1);
-        });
-        assert!(has_partition(&lock, sys_a));
-        mutate_system(&lock, sys_a, |part| {
-            let _ = part.remove_npc_entities([2]);
-        });
-        assert!(!has_partition(&lock, sys_a));
-
-        mutate_system(&lock, sys_a, |part| {
-            part.insert_npc_entity(sys_a, make_npc(3, sys_a, 10_001, 0.0));
-        });
-        mutate_system(&lock, sys_a, |part| {
-            part.retain_npc_entities(|_, _| false);
-        });
-        assert!(!has_partition(&lock, sys_a));
-
-        mutate_system(&lock, sys_a, |part| {
-            part.insert_encounter_wave(sys_a, make_encounter(10, sys_a, 1, 3));
-        });
-        mutate_system(&lock, sys_a, |part| {
-            part.encounter_waves.remove(&10);
-        });
-        assert!(!has_partition(&lock, sys_a));
-
-        mutate_system(&lock, sys_a, |part| {
-            part.behavior_debugging_active.insert(50);
-        });
-        mutate_system(&lock, sys_a, |part| {
-            part.behavior_debugging_active.remove(&50);
-        });
-        assert!(!has_partition(&lock, sys_a));
-
-        mutate_system(&lock, sys_a, |part| {
-            part.destroyed_npc_cache.insert(60, make_npc(60, sys_a, 10_001, 0.0));
-        });
-        mutate_system(&lock, sys_a, |part| {
-            part.destroyed_npc_cache.remove(&60);
-        });
-        assert!(!has_partition(&lock, sys_a));
-
-        mutate_system(&lock, sys_a, |part| {
-            part.npc_scrambled_ships.insert(70);
-        });
-        mutate_system(&lock, sys_a, |part| {
-            part.npc_scrambled_ships.remove(&70);
-        });
-        assert!(!has_partition(&lock, sys_a));
-
-        mutate_system(&lock, sys_a, |part| {
+        for bid in [1_i64, 2, 3] {
+            part.insert_npc_entity(sys_id, make_npc(bid, sys_id, 10_001, 100.0));
             part.extended_npc_weapon_runtime
-                .insert(80, make_weapon_runtime(10_001, 1.0));
-        });
-        mutate_system(&lock, sys_a, |part| {
-            part.extended_npc_weapon_runtime.remove(&80);
-        });
-        assert!(!has_partition(&lock, sys_a));
+                .insert(bid, make_weapon_runtime(10_001, 2.0));
+        }
+        assert!(!part.is_empty());
 
-        // Combined world + system NPC mutation prunes when emptied, and no-op creates no partition.
-        let db = WorldRepository::with_demo_seed_in_memory();
-        with_mut_world_and_system_npc_runtime(&db, &lock, sys_a, |snap, _part| {
-            snap.next_entity_id += 1;
-        });
-        assert!(!has_partition(&lock, sys_a));
-        with_mut_world_and_system_npc_runtime(&db, &lock, sys_a, |_snap, part| {
-            part.insert_npc_entity(sys_a, make_npc(90, sys_a, 10_001, 0.0));
-        });
-        assert!(has_partition(&lock, sys_a));
-        with_mut_world_and_system_npc_runtime(&db, &lock, sys_a, |_snap, part| {
-            let _ = part.remove_npc_entity(90);
-        });
-        assert!(!has_partition(&lock, sys_a));
+        let mut pruned = part.retain_npc_entities(|&bid, _| bid == 2);
+        pruned.sort_unstable();
+        assert_eq!(pruned, vec![1, 3]);
+        assert!(!part.extended_npc_weapon_runtime.contains_key(&1));
+        assert!(part.extended_npc_weapon_runtime.contains_key(&2));
+        assert!(!part.extended_npc_weapon_runtime.contains_key(&3));
 
-        // remove_npc_any_system & remove_behavior_debugging_any_system prune emptied partitions.
-        mutate_system(&lock, sys_a, |part| {
-            part.insert_npc_entity(sys_a, make_npc(101, sys_a, 10_001, 0.0));
-        });
-        assert!(remove_npc_any_system(&lock, 101).is_some());
-        assert!(!has_partition(&lock, sys_a));
-
-        mutate_system(&lock, sys_a, |part| {
-            part.behavior_debugging_active.insert(555);
-        });
-        mutate_system(&lock, sys_b, |part| {
-            part.behavior_debugging_active.insert(555);
-            part.behavior_debugging_active.insert(556);
-        });
-        assert!(remove_behavior_debugging_any_system(&lock, 555, Some(sys_b)));
-        assert!(!has_partition(&lock, sys_a));
-        assert!(has_partition(&lock, sys_b));
-        assert!(!remove_behavior_debugging_any_system(&lock, 556, Some(sys_b)));
-        assert!(!has_partition(&lock, sys_b));
-
-        // replace_all_partitions drops empty partitions.
-        let mut nonempty = SystemNpcRuntime::default();
-        nonempty.npc_scrambled_ships.insert(1);
-        replace_all_partitions(
-            &lock,
-            [(sys_a, SystemNpcRuntime::default()), (sys_b, nonempty)],
-        );
-        assert!(!has_partition(&lock, sys_a));
-        assert!(has_partition(&lock, sys_b));
-        clear_all_partitions(&lock);
-        assert_eq!(partition_count(&lock), 0);
-    }
-
-    #[test]
-    fn t4_cross_system_helpers_locate_mutate_remove_and_visit_partitions() {
-        let lock: NpcRuntimeLock = RankedRwLock::new(NpcRuntimeState::default());
-        let (s1, s2, s3) = (30_000_142_u32, 30_000_144_u32, 31_000_005_u32);
-        mutate_system(&lock, s1, |p| p.insert_npc_entity(s1, make_npc(1_001, s1, 10_001, 100.0)));
-        mutate_system(&lock, s2, |p| p.insert_npc_entity(s2, make_npc(2_002, s2, 10_002, 200.0)));
-        mutate_system(&lock, s3, |p| p.insert_npc_entity(s3, make_npc(3_003, s3, 10_003, 300.0)));
-
-        assert_eq!(find_npc_system_id(&lock, 1_001), Some(s1));
-        assert_eq!(find_npc_system_id(&lock, 2_002), Some(s2));
-        assert_eq!(find_npc_system_id(&lock, 3_003), Some(s3));
-        assert_eq!(find_npc_system_id(&lock, 9_999), None);
-
-        let updated = mutate_npc_any_system(&lock, 2_002, |npc| {
-            npc.ecm_jammed = true;
-            npc.bounty_isk
-        });
-        assert_eq!(updated, Some(200.0));
-        assert!(read_system(&lock, s2, |p| p.npc_entities[&2_002].ecm_jammed));
-
-        let mut seen = Vec::new();
-        visit_all_partitions(&lock, |sid, part| seen.push((sid, part.npc_entities.len())));
-        seen.sort_by_key(|&(sid, _)| sid);
-        assert_eq!(seen, vec![(s1, 1), (s2, 1), (s3, 1)]);
-
-        assert_eq!(remove_npc_any_system(&lock, 2_002).unwrap().solar_system_id, s2);
-        assert!(!has_partition(&lock, s2));
-
-        let mut seen_after = Vec::new();
-        visit_all_partitions(&lock, |sid, _| seen_after.push(sid));
-        seen_after.sort();
-        assert_eq!(seen_after, vec![s1, s3]);
+        assert!(part.remove_npc_entity(2).is_some());
+        assert!(part.is_empty());
     }
 }

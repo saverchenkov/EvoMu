@@ -4279,24 +4279,25 @@ async fn cold_system_ticks_cleanups_and_tourney_return_do_not_spawn() {
             snap.next_entity_id,
         )
     });
-    crate::services::npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), enc_sys, |part| {
-        part.encounter_waves.insert(
-            enc_id,
-            crate::services::combat_crimewatch::EncounterWaveDirector {
-                encounter_id: enc_id,
-                solar_system_id: enc_sys,
-                current_wave: 1,
-                max_waves: 3,
-                trigger_ball_id: enc_trigger_bid,
-                npc_type_id: 10_001,
-                active_wave_ball_ids: vec![enc_trigger_bid],
-                completed: false,
-                wave_npc_types: vec![vec![10_001], vec![10_002], vec![10_003]],
-                origin_position: glam::DVec3::ZERO,
-                next_wave_pending: false,
-            },
-        );
-    });
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(enc_sys, move |part| {
+            part.encounter_waves.insert(
+                enc_id,
+                crate::services::combat_crimewatch::EncounterWaveDirector {
+                    encounter_id: enc_id,
+                    solar_system_id: enc_sys,
+                    current_wave: 1,
+                    max_waves: 3,
+                    trigger_ball_id: enc_trigger_bid,
+                    npc_type_id: 10_001,
+                    active_wave_ball_ids: vec![enc_trigger_bid],
+                    completed: false,
+                    wave_npc_types: vec![vec![10_001], vec![10_002], vec![10_003]],
+                    origin_position: glam::DVec3::ZERO,
+                    next_wave_pending: false,
+                },
+            );
+        });
     let mut trig_npc = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
         enc_trigger_bid,
         10_001,
@@ -4344,7 +4345,7 @@ async fn cold_system_ticks_cleanups_and_tourney_return_do_not_spawn() {
         enc_sys,
         drifter_bid
     ));
-    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), enc_sys, |part| {
+    ctx.systems.read_npc_runtime_for_system_with(enc_sys, |part| {
         assert!(part.destroyed_npc_cache.contains_key(&enc_trigger_bid));
         assert!(part.destroyed_npc_cache.contains_key(&drifter_bid));
     });
@@ -4361,7 +4362,7 @@ async fn cold_system_ticks_cleanups_and_tourney_return_do_not_spawn() {
     )
     .await;
     assert!(ctx.systems.get_handle(enc_sys).is_none());
-    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), enc_sys, |part| {
+    ctx.systems.read_npc_runtime_for_system_with(enc_sys, |part| {
         let enc = &part.encounter_waves[&enc_id];
         assert_eq!(enc.current_wave, 1, "cold system must not advance current_wave");
         assert!(!enc.completed);

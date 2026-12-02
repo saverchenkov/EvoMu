@@ -704,7 +704,6 @@ impl ServerContext {
             &ctx.systems,
             Arc::clone(&ctx.sde),
             Arc::clone(&ctx.db),
-            ctx.systems.npc_runtime_lock(),
             Arc::clone(&ctx.mechanic_rng),
         ) {
             tracing::warn!(error = %err, "Failed to register default Track-2 content providers");
@@ -762,7 +761,7 @@ impl ServerContext {
                 crate::services::fw_gameplay::on_fw_complex_guard_destroyed(sys, db, sys_id, npc_id).await;
                 if let Some(kid) = killer_opt {
                     let now_s = db.clock().now_unix_secs();
-                    let (clr, esc, step) = crate::services::pve_exploration::handle_pve_site_npc_destruction_core(sys, db, sde, &ctx.mechanic_rng, &ctx.systems.npc_runtime_lock(), sys_id, npc_id, kid, true).await;
+                    let (clr, esc, step) = crate::services::pve_exploration::handle_pve_site_npc_destruction_core(sys, db, sde, &ctx.mechanic_rng, sys_id, npc_id, kid, true).await;
                     crate::quasar_gateway::isolate_side_effect("router.context.npc_destroyed_progression", || {
                         ctx.quasar_gateway.progression.achievements.on_gameplay_event_by_name(kid as u32, &["destroyHostileNPC"], 1, now_s, &ctx.quasar_gateway);
                         if let Some(ref sid) = clr {

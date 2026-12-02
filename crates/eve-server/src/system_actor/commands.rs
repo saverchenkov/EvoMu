@@ -1300,6 +1300,18 @@ pub enum SystemCommand {
         char_id: Option<i64>,
         reply: oneshot::Sender<Option<crate::services::gm_soak_commands::GmDeadwarpState>>,
     },
+    /// Mutates actor-owned `npc_runtime` atomically (`G3s-N2b`, `#1541`).
+    MutateNpcRuntime {
+        op: NpcRuntimeMutOp,
+        reply: oneshot::Sender<()>,
+    },
+    /// Replaces this system's NPC runtime partition with monotonic epoch guarding (`G3s-N2b`, `#1541`).
+    ReplaceNpcRuntime {
+        state: Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+        epoch: u64,
+        recover_on_late_shutdown: bool,
+        reply: oneshot::Sender<()>,
+    },
     /// Test-only exclusive access to actor `Ballpark` and `SystemActorState` through the mailbox (`#1342`).
     #[cfg(any(test, feature = "testkit"))]
     TestAccess {
@@ -1397,6 +1409,22 @@ impl ScannerProbeMutOp {
 
     pub(crate) fn run(self, probes: &mut HashMap<i64, crate::router::ActiveScannerProbe>) {
         (self.0)(probes);
+    }
+}
+
+pub struct NpcRuntimeMutOp(
+    pub(crate) Box<dyn FnOnce(&mut crate::services::npc_runtime_store::SystemNpcRuntime) + Send>,
+);
+
+impl NpcRuntimeMutOp {
+    pub(crate) fn new(
+        op: impl FnOnce(&mut crate::services::npc_runtime_store::SystemNpcRuntime) + Send + 'static,
+    ) -> Self {
+        Self(Box::new(op))
+    }
+
+    pub(crate) fn run(self, part: &mut crate::services::npc_runtime_store::SystemNpcRuntime) {
+        (self.0)(part);
     }
 }
 
@@ -1752,6 +1780,8 @@ impl SystemCommand {
             UpdateGmLogiSoakNpcIds,
             InsertGmDeadwarp,
             RemoveGmDeadwarp,
+            MutateNpcRuntime,
+            ReplaceNpcRuntime,
         )
     }
 }
