@@ -128,6 +128,39 @@ pub async fn apply_damage_to_fighter_squadron(
     (lost, after_size, wiped_out)
 }
 
+const ATTR_FIGHTER_SQUADRON_MAX_SIZE: u16 = 2215;
+const ATTR_FIGHTER_UNIT_SHIELD_CAPACITY: u16 = 263;
+const ATTR_FIGHTER_UNIT_STRUCTURE_HP: u16 = 9;
+const ATTR_FIGHTER_BAY_CAPACITY: u16 = 2055;
+const ATTR_FIGHTER_CAPACITY_ALT: u16 = 2216;
+const GROUP_HEAVY_FIGHTER: u32 = 1537;
+const GROUP_SUPPORT_FIGHTER: u32 = 1653;
+const GROUP_STRUCTURE_HEAVY_FIGHTER: u32 = 4778;
+const GROUP_STRUCTURE_SUPPORT_FIGHTER: u32 = 4779;
+const FIGHTER_TUBE_FLAG_BASE: u16 = 159;
+const FIGHTER_RECALL_SURFACE_RANGE_M: f64 = 2_500.0;
+const FIGHTER_FALLBACK_BAY_UNIT_VOL_M3: f64 = 100.0;
+
+/// Resolves max squadron unit count from SDE attribute `2215` with class-group fallback (`CMB-104`).
+fn fighter_max_squadron_size(sde: &eve_sde::SdeRegistry, type_id: u32) -> u32 {
+    sde.types
+        .get(&type_id)
+        .map(|t| {
+            t.default_attributes
+                .get(&ATTR_FIGHTER_SQUADRON_MAX_SIZE)
+                .copied()
+                .filter(|v| v.is_finite() && *v >= 1.0)
+                .map(|v| v as u32)
+                .unwrap_or(match t.group_id {
+                    GROUP_HEAVY_FIGHTER | GROUP_STRUCTURE_HEAVY_FIGHTER => 3,
+                    GROUP_SUPPORT_FIGHTER | GROUP_STRUCTURE_SUPPORT_FIGHTER => 6,
+                    _ => 9,
+                })
+        })
+        .unwrap_or(9)
+        .max(1)
+}
+
 fn fighter_rpc_err(code: &'static str, message: impl Into<String>) -> BridgeRpcError {
     BridgeRpcError {
         code: code.into(),
@@ -183,77 +216,42 @@ fn parse_fighter_id_filter(
 /// Resolves an undocked in-space ship session and ball. Unconditionally rejects station-docked
 /// sessions/DB characters with `ShipDocked`, and allows `structure_id` only when the pilot is
 /// actively controlling that structure (`structure_id == Some(ship_id)`).
-async fn resolve_in_space_fighter_ship(
-    ctx: &ServerContext,
-    session: &SessionState,
-    action_label: &str,
-) -> Result<
-    (
-        i64,
-        i64,
-        u32,
-        crate::system_actor::SystemHandle,
-        eve_destiny::Ball,
-    ),
-    BridgeRpcError,
-> {
-    let (char_id, sys_id, ship_id) = ctx.require_undocked_space_ship(
-        session,
-        "ShipDocked",
-        &format!("Cannot {action_label} while docked"),
-        true,
-        true,
-    )?;
-    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
-        return Err(BridgeRpcError::ship_not_in_space(
-            ship_id,
-            Some(char_id),
-            Some(sys_id),
-            action_label,
-            "Active ship is not spawned in space",
-        ));
+fn fighter_in_space_policy(
+    action_label: &'static str,
+    require_uncloaked: bool,
+    cloak_reject: crate::services::combat_crimewatch::combat_npcs_drones::CloakRejectKind,
+) -> crate::services::combat_crimewatch::combat_npcs_drones::InSpacePilotPolicy {
+    use crate::services::combat_crimewatch::combat_npcs_drones::{
+        DbMismatchRejectKind, DockedRejectKind, DroneRpcErrorCode, InSpacePilotPolicy,
     };
-    ctx.systems
-        .ensure_live_fighters_hydrated_async(sys_id, &sys_handle)
-        .await
-        .map_err(|e| crate::system_actor::FighterActorError::plain("StorageError", e).into_bridge_err())?;
-    let ship_ball = match sys_handle.get_ball_snapshot(ship_id).await {
-        Ok(Some((_, b))) => b,
-        Ok(None) => {
-            return Err(BridgeRpcError::ship_not_in_space(
-                ship_id,
-                Some(char_id),
-                Some(sys_id),
-                action_label,
-                "Active ship is not spawned in space",
-            ));
-        }
-        Err(e) => return Err(fighter_rpc_err("DestinyCommandFailed", e)),
-    };
-    Ok((char_id, ship_id, sys_id, sys_handle, ship_ball))
+    InSpacePilotPolicy {
+        action_label,
+        allow_structure_control: true,
+        allow_db_ship_fallback: false,
+        require_db_character: false,
+        hydrate_fighters: true,
+        require_uncloaked,
+        docked_reject: DockedRejectKind::ShipDocked,
+        db_mismatch_reject: DbMismatchRejectKind::ShipNotInSpace,
+        cloak_reject,
+        actor_query_error_code: DroneRpcErrorCode::DestinyCommandFailed,
+    }
 }
 
 /// Validates that the caller's session is undocked with an active ship ball in space and is not actively cloaked.
 async fn resolve_uncloaked_fighter_ship(
     ctx: &ServerContext,
     session: &SessionState,
-    action_label: &str,
+    action_label: &'static str,
 ) -> Result<(i64, i64, u32, crate::system_actor::SystemHandle), BridgeRpcError> {
-    let (char_id, ship_id, sys_id, sys_handle, _) =
-        resolve_in_space_fighter_ship(ctx, session, action_label).await?;
-    if crate::services::inventory_fitting::fitting_module_cycles::is_ship_actively_cloaked(
+    use crate::services::combat_crimewatch::combat_npcs_drones::{CloakRejectKind, InSpacePilot};
+    let pilot = InSpacePilot::resolve(
         ctx,
-        &sys_handle,
-        ship_id,
+        session,
+        fighter_in_space_policy(action_label, true, CloakRejectKind::CannotActivateCloaked),
     )
-    .await
-    {
-        return Err(fighter_rpc_err(
-            "CannotActivateCloaked",
-            format!("Cannot {action_label} while cloaked"),
-        ));
-    }
-    Ok((char_id, ship_id, sys_id, sys_handle))
+    .await?;
+    Ok((pilot.char_id, pilot.ship_id, pilot.sys_id, pilot.sys_handle))
 }
 
 use crate::router::rpc_registry::{rpc_entry, RpcBoxFuture, RpcDispatchHandler, RpcEntry};
@@ -604,22 +602,7 @@ async fn handle_load_fighters_to_tube(
         Err(e) => return Some(Err(e.into_bridge_err())),
     };
 
-    let max_squadron_size = ctx
-        .sde
-        .types
-        .get(&item.type_id)
-        .map(|t| {
-            t.default_attributes
-                .get(&2215)
-                .copied()
-                .map(|v| v as u32)
-                .unwrap_or(match t.group_id {
-                    1537 | 4778 => 3,
-                    1653 | 4779 => 6,
-                    _ => 9,
-                })
-        })
-        .unwrap_or(9);
+    let max_squadron_size = fighter_max_squadron_size(&ctx.sde, item.type_id);
 
     let loaded_fighter_id = fighter_item_id;
     let max_sz_i32 = max_squadron_size as i32;
@@ -785,49 +768,54 @@ async fn handle_launch_fighters_from_tubes(
     session: &mut SessionState,
     args: &[PyRep],
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    let (char_id, ship_id, sys_id, sys_handle, ship_ball) =
-        match resolve_in_space_fighter_ship(ctx, session, "launch fighters").await {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
+    use crate::services::combat_crimewatch::combat_npcs_drones::{CloakRejectKind, InSpacePilot};
+    let pilot = match InSpacePilot::resolve(
+        ctx,
+        session,
+        fighter_in_space_policy(
+            "launch fighters",
+            false,
+            CloakRejectKind::CannotOpenFighterTubesWhileCloaked,
+        ),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    let (char_id, ship_id, sys_id) = (pilot.char_id, pilot.ship_id, pilot.sys_id);
+    if matches!(pilot.ship_ball.mode, eve_destiny::MovementMode::Warp { .. }) {
+        return Some(Err(BridgeRpcError::from_user_key(
+            eve_proto::UserErrorKey::CannotOpenFighterTubesWhileWarping,
+        )));
+    }
+    if let Err(e) = pilot
+        .ensure_uncloaked(
+            ctx,
+            CloakRejectKind::CannotOpenFighterTubesWhileCloaked,
+            "launch fighters",
+            crate::services::combat_crimewatch::combat_npcs_drones::DroneRpcErrorCode::DestinyCommandFailed,
+        )
+        .await
+    {
+        return Some(Err(e));
+    }
+    let sys_handle = pilot.sys_handle;
+    let ship_ball = pilot.ship_ball;
     let entry_db_state = ctx.db.with_snapshot(|snap| {
         snap.characters
             .get(&char_id)
             .map(|c| (c.station_id, c.structure_id, c.solar_system_id, c.active_ship_id))
     });
-    if matches!(ship_ball.mode, eve_destiny::MovementMode::Warp { .. }) {
-        return Some(Err(BridgeRpcError {
-            code: "CannotOpenFighterTubesWhileWarping".into(),
-            message: "UserError: Cannot launch fighters while ship is in warp".into(),
-            client_error: None,
-        }));
-    }
-    let pre_ship_cs = sys_handle.get_combat_state(ship_id).await.ok().flatten();
-    let is_cloaked = pre_ship_cs
-        .as_ref()
-        .is_some_and(|cs| cs.is_cloaked || cs.cloak_velocity_multiplier.is_some())
-        || crate::services::inventory_fitting::fitting_module_cycles::is_ship_actively_cloaked(
-            ctx,
-            &sys_handle,
-            ship_id,
-        )
-        .await;
-    if is_cloaked {
-        return Some(Err(BridgeRpcError {
-            code: "CannotOpenFighterTubesWhileCloaked".into(),
-            message: "UserError: Cannot launch fighters while cloaked".into(),
-            client_error: None,
-        }));
-    }
     crate::services::space_destiny::space_nav_travel::sync_tether(ctx, char_id, sys_id, ship_id).await;
-    if let Ok(Some(ship_cs)) = sys_handle.get_combat_state(ship_id).await {
-        if ship_cs.is_tethered {
-            return Some(Err(BridgeRpcError {
-                code: "DeniedTethered".into(),
-                message: "UserError: Cannot launch fighters while tethered to a structure".into(),
-                client_error: None,
-            }));
+    match sys_handle.get_combat_state(ship_id).await {
+        Ok(Some(ship_cs)) if ship_cs.is_tethered => {
+            return Some(Err(BridgeRpcError::from_user_key(
+                eve_proto::UserErrorKey::DeniedTethered,
+            )));
         }
+        Ok(_) => {}
+        Err(e) => return Some(Err(fighter_rpc_err("DestinyCommandFailed", e))),
     }
 
     let raw_req: Option<Vec<i64>> = match args.first() {
@@ -1040,12 +1028,9 @@ async fn handle_launch_fighters_from_tubes(
             let item_type_id = snap.items.get(&fighter_item_id)
                 .ok_or_else(|| crate::system_actor::FighterActorError::plain("ItemNotFound", format!("Fighter item {fighter_item_id} in tube {tube_idx} no longer exists")).into_bridge_err())?
                 .type_id;
-            let max_squadron_size = ctx.sde.types.get(&item_type_id).map(|t| {
-                t.default_attributes.get(&2215).copied().map(|v| v as u32)
-                    .unwrap_or(match t.group_id { 1537 | 4778 => 3, 1653 | 4779 => 6, _ => 9 })
-            }).unwrap_or(9);
-            let cap = max_squadron_size.max(1) as i32;
-            let tube_flag = InventoryFlag::from_u16(159 + tube_idx as u16);
+            let max_squadron_size = fighter_max_squadron_size(&ctx.sde, item_type_id);
+            let cap = max_squadron_size as i32;
+            let tube_flag = InventoryFlag::from_u16(FIGHTER_TUBE_FLAG_BASE + tube_idx as u16);
 
             let (orig_qty, orig_loc, orig_flag, launched_units, rem_excess) = {
                 let it = snap.items.get_mut(&fighter_item_id).unwrap();
@@ -1317,7 +1302,7 @@ async fn handle_recall_fighters_to_tubes(
                     .as_ref()
                     .map(|ids| {
                         ids.contains(&(f.tube_index as i64))
-                            || ids.contains(&(159 + f.tube_index as i64))
+                            || ids.contains(&(i64::from(FIGHTER_TUBE_FLAG_BASE) + f.tube_index as i64))
                             || ids.contains(&f.ball_id)
                             || ids.contains(&f.item_id)
                     })
@@ -1326,24 +1311,6 @@ async fn handle_recall_fighters_to_tubes(
         .map(|f| (f.ball_id, f.type_id))
         .collect();
     if candidate_ids.is_empty() {
-        let all_already_recalled_own = filter_ids.as_ref().is_some_and(|ids| {
-            ctx.db.with_snapshot(|snap| {
-                ids.iter().all(|&id| {
-                    snap.sp6_lifecycle
-                        .space_object_meta
-                        .iter()
-                        .any(|(item_id, meta)| {
-                            meta.drone_ball_id == Some(id)
-                                && snap.items.get(item_id).is_some_and(|it| {
-                                    it.owner_id == char_id && it.location_id == ship_id
-                                })
-                        })
-                })
-            })
-        });
-        if all_already_recalled_own {
-            return Some(Ok(PyRep::List(Vec::new())));
-        }
         return Some(Err(fighter_rpc_err(
             if filter_ids.is_some() {
                 "FighterNotFound"
@@ -1354,7 +1321,6 @@ async fn handle_recall_fighters_to_tubes(
         )));
     }
 
-    const FIGHTER_RECALL_SURFACE_RANGE_M: f64 = 2_500.0;
     let mut prechecked = Vec::with_capacity(candidate_ids.len());
     for (bid, type_id) in candidate_ids {
         let Some((_, f_ball)) = sys_handle.get_ball_snapshot(bid).await.ok().flatten() else {
@@ -1430,26 +1396,24 @@ async fn handle_recall_fighters_to_tubes(
             .map(|ms| (ms / 1_000.0).clamp(2.0, 10.0))
             .unwrap_or(3.0);
         let unit_hp = f_sde
-            .and_then(|t| t.default_attributes.get(&263).copied().or_else(|| t.default_attributes.get(&9).copied()))
+            .and_then(|t| {
+                t.default_attributes
+                    .get(&ATTR_FIGHTER_UNIT_SHIELD_CAPACITY)
+                    .copied()
+                    .or_else(|| t.default_attributes.get(&ATTR_FIGHTER_UNIT_STRUCTURE_HP).copied())
+            })
             .unwrap_or(1_000.0)
             .max(250.0);
         let repair_s = (((accum_dmg + missing_cs_hp) / unit_hp).clamp(0.0, 4.0)) * 1.5;
 
-        let max_squadron_size = f_sde
-            .map(|t| {
-                t.default_attributes.get(&2215).copied().map(|v| v as i32).unwrap_or(match t.group_id {
-                    1537 | 4778 => 3,
-                    1653 | 4779 => 6,
-                    _ => 9,
-                })
-            })
-            .unwrap_or(9);
+        let max_squadron_size = fighter_max_squadron_size(&ctx.sde, f.type_id) as i32;
         struct RecallDbDelta {
             main_existed: bool,
             orig_loc: i64,
             orig_flag: InventoryFlag,
             orig_qty: i32,
             orig_pos: Option<[f64; 3]>,
+            orig_drone_ball: Option<Option<i64>>,
             consumed_reserves: Vec<(i64, i32, Option<InventoryItemRecord>)>,
         }
         let db_res = ctx.db.try_with_mut_snapshot(|snap| -> Result<(i32, RecallDbDelta), BridgeRpcError> {
@@ -1474,14 +1438,23 @@ async fn handle_recall_fighters_to_tubes(
                 ));
             }
             let mut refilled_units = 0i32;
+            let orig_drone_ball = snap
+                .sp6_lifecycle
+                .space_object_meta
+                .get(&f.item_id)
+                .map(|m| m.drone_ball_id);
             let mut delta = RecallDbDelta {
                 main_existed: false,
                 orig_loc: sys_id as i64,
                 orig_flag: InventoryFlag::None,
                 orig_qty: f.squadron_size as i32,
                 orig_pos: snap.item_positions.remove(&f.item_id),
+                orig_drone_ball,
                 consumed_reserves: Vec::new(),
             };
+            if let Some(meta) = snap.sp6_lifecycle.space_object_meta.get_mut(&f.item_id) {
+                meta.drone_ball_id = None;
+            }
             if let Some(main_it) = snap.items.get_mut(&f.item_id) {
                 delta.main_existed = true;
                 delta.orig_loc = main_it.location_id;
@@ -1496,11 +1469,14 @@ async fn handle_recall_fighters_to_tubes(
             if needed > 0 {
                 let reserve_ids: Vec<i64> = snap
                     .items
-                    .values()
+                    .items_in_location_with_flag(ship_id, InventoryFlag::FighterBay)
                     .filter(|i| {
-                        i.location_id == ship_id && i.flag == InventoryFlag::FighterBay && i.owner_id == char_id
-                            && i.type_id == f.type_id && i.item_id != f.item_id && !loaded_tube_ids.contains(&i.item_id)
-                            && !snap.is_item_locked_in_contract_or_job(i.item_id) && i.quantity > 0
+                        i.owner_id == char_id
+                            && i.type_id == f.type_id
+                            && i.item_id != f.item_id
+                            && !loaded_tube_ids.contains(&i.item_id)
+                            && !snap.is_item_locked_in_contract_or_job(i.item_id)
+                            && i.quantity > 0
                     })
                     .map(|i| i.item_id)
                     .collect();
@@ -1591,6 +1567,11 @@ async fn handle_recall_fighters_to_tubes(
                 if let Some(pos) = recall_delta.orig_pos {
                     snap.item_positions.insert(f.item_id, pos);
                 }
+                if let Some(prev_ball) = recall_delta.orig_drone_ball {
+                    if let Some(meta) = snap.sp6_lifecycle.space_object_meta.get_mut(&f.item_id) {
+                        meta.drone_ball_id = prev_ball;
+                    }
+                }
                 for (rid, took, removed_rec) in &recall_delta.consumed_reserves {
                     if let Some(rec) = removed_rec {
                         snap.items.entry(*rid).or_insert_with(|| rec.clone());
@@ -1612,7 +1593,7 @@ async fn handle_recall_fighters_to_tubes(
             sys_handle.try_stop_ball(bid);
             return Some(Err(crate::system_actor::FighterActorError::plain("SolarSystemUnavailable", err).into_bridge_err()));
         }
-        let tube_flag = (159 + f.tube_index) as i64;
+        let tube_flag = i64::from(FIGHTER_TUBE_FLAG_BASE) + f.tube_index as i64;
         let recalled_qty = ctx.db.with_snapshot(|s| s.items.get(&f.item_id).map(|i| i.quantity).unwrap_or(f.squadron_size as i32)) as i64;
         let now_ft = ctx.now_system_sim_filetime_for_ship(char_id, ship_id);
         let end_ft = now_ft.saturating_add_secs(total_rearm_secs as i64);
@@ -1657,20 +1638,16 @@ async fn handle_execute_movement_command_on_fighters(
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
-    let fighter_ids: Vec<i64> = match args.first() {
-        Some(PyRep::List(items)) | Some(PyRep::Tuple(items)) => {
-            items.iter().filter_map(|x| x.as_i64()).collect()
+    let fighter_ids = match parse_fighter_id_filter(args, false) {
+        Ok(Some(ids)) => ids,
+        Ok(None) => {
+            return Some(Err(fighter_rpc_err(
+                "InvalidArgument",
+                "ExecuteMovementCommandOnFighters requires fighterIDs",
+            )));
         }
-        Some(a) => a.as_i64().into_iter().collect(),
-        None => Vec::new(),
+        Err(e) => return Some(Err(e)),
     };
-    if fighter_ids.is_empty() {
-        return Some(Err(BridgeRpcError {
-            code: "InvalidArgument".into(),
-            message: "ExecuteMovementCommandOnFighters requires fighterIDs".into(),
-            client_error: None,
-        }));
-    }
     {
         let view = sys_handle.view();
         let fighters = &view.fighters.active_fighters;
@@ -1900,9 +1877,8 @@ async fn handle_cmd_abandon_fighter(
         Err(e) => return Some(Err(fighter_rpc_err("SolarSystemUnavailable", e))),
     };
     if ab_res.abandoned.is_empty() {
-        if ab_res.foreign_active_match {
-            return Some(Ok(PyRep::List(Vec::new())));
-        }
+        // Reject foreign active fighter IDs rather than returning an empty success list (`CMB-40`).
+        let _ = ab_res.foreign_active_match;
         return Some(Err(fighter_rpc_err(
             if filter_ids.is_some() {
                 "FighterNotFound"
@@ -2113,11 +2089,23 @@ async fn handle_scoop_abandoned_fighter(
             }
         }
         let ship_type = snap.items.get(&ship_id).map(|s| s.type_id).unwrap_or(0);
-        let bay_capacity = ctx.sde.types.get(&ship_type).and_then(|t| {
-            t.default_attributes.get(&2055).copied().or_else(|| t.default_attributes.get(&2216).copied())
-        }).unwrap_or(0.0);
+        let bay_capacity = ctx
+            .sde
+            .types
+            .get(&ship_type)
+            .and_then(|t| {
+                t.default_attributes
+                    .get(&ATTR_FIGHTER_BAY_CAPACITY)
+                    .copied()
+                    .or_else(|| t.default_attributes.get(&ATTR_FIGHTER_CAPACITY_ALT).copied())
+            })
+            .unwrap_or(0.0);
         let has_fighter_bay = bay_capacity > 0.0
-            || snap.items.values().any(|it| it.location_id == ship_id && it.flag == InventoryFlag::FighterBay);
+            || snap
+                .items
+                .items_in_location_with_flag(ship_id, InventoryFlag::FighterBay)
+                .next()
+                .is_some();
         if !has_fighter_bay {
             return Err(BridgeRpcError {
                 code: "NoFighterBay".into(),
@@ -2139,17 +2127,28 @@ async fn handle_scoop_abandoned_fighter(
                 client_error: None,
             });
         }
-        let fighter_unit_vol = ctx.sde.types.get(&squad.type_id).map(|t| t.volume).unwrap_or(100.0);
-        let squad_size = existing_item.quantity as f64;
+        let fighter_unit_vol = ctx
+            .sde
+            .types
+            .get(&squad.type_id)
+            .map(|t| t.volume)
+            .unwrap_or(FIGHTER_FALLBACK_BAY_UNIT_VOL_M3);
+        let squad_size = existing_item.quantity.max(0) as f64;
         let total_fighter_vol = fighter_unit_vol * squad_size;
-        let current_used_vol: f64 = snap.items.values()
-            .filter(|it| it.location_id == ship_id && it.flag == InventoryFlag::FighterBay)
+        let current_used_vol: f64 = snap
+            .items
+            .items_in_location_with_flag(ship_id, InventoryFlag::FighterBay)
             .map(|it| {
-                let unit_v = ctx.sde.types.get(&it.type_id).map(|t| t.volume).unwrap_or(100.0);
-                unit_v * (it.quantity as f64)
+                let unit_v = ctx
+                    .sde
+                    .types
+                    .get(&it.type_id)
+                    .map(|t| t.volume)
+                    .unwrap_or(FIGHTER_FALLBACK_BAY_UNIT_VOL_M3);
+                unit_v * (it.quantity.max(0) as f64)
             })
             .sum();
-        if bay_capacity > 0.0 && current_used_vol + total_fighter_vol > bay_capacity {
+        if bay_capacity <= 0.0 || current_used_vol + total_fighter_vol > bay_capacity {
             return Err(BridgeRpcError {
                 code: "FighterBayFull".into(),
                 message: format!("Fighter bay volume full: requires {total_fighter_vol:.1}m3, available {:.1}m3", bay_capacity - current_used_vol),

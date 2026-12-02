@@ -946,7 +946,7 @@ pub(crate) async fn handle_scoop_to_drone_bay(
             eve_proto::ClientError::CustomInfo(msg),
         ));
     };
-    if ship_ball.surface_distance(&d_ball) > 2_500.0 {
+    if ship_ball.surface_distance(&d_ball) > super::DRONE_SCOOP_MAX_SURFACE_RANGE_M {
         let msg = "Drone must be within 2,500 m to scoop to drone bay".to_string();
         return Err(BridgeRpcError::with_client_error(
             "OutOfScoopRange",
@@ -1213,7 +1213,7 @@ pub(crate) async fn handle_scoop_to_drone_bay(
                     eve_proto::ClientError::CustomInfo(msg),
                 ));
             };
-            if t.category_id != 18 {
+            if t.category_id != eve_sde::classification::cat_ids::DRONE {
                 let msg = format!("Item {drone_item_id} (type {}) is not a drone", it.type_id);
                 return ScoopTxResult::Err(BridgeRpcError::with_client_error(
                     "NotADrone",
@@ -1234,25 +1234,38 @@ pub(crate) async fn handle_scoop_to_drone_bay(
                 .items
                 .get(&ship_id)
                 .and_then(|sh| {
-                    sh.dynamic_attributes.get(&283).copied().or_else(|| {
-                        ctx.sde
-                            .types
-                            .get(&sh.type_id)
-                            .and_then(|st| st.default_attributes.get(&283).copied())
-                    })
+                    sh.dynamic_attributes
+                        .get(&eve_sde::attr_ids::DRONE_CAPACITY)
+                        .copied()
+                        .or_else(|| {
+                            ctx.get_or_rebuild_ship_fitting(char_id, ship_id)
+                                .ok()
+                                .filter(|fit| fit.ship.type_id == sh.type_id)
+                                .map(|fit| {
+                                    fit.ship
+                                        .get_attribute(eve_sde::attr_ids::DRONE_CAPACITY, &ctx.sde)
+                                })
+                                .filter(|&c| c > 0.0)
+                        })
+                        .or_else(|| {
+                            ctx.sde
+                                .types
+                                .get(&sh.type_id)
+                                .and_then(|st| {
+                                    st.default_attributes
+                                        .get(&eve_sde::attr_ids::DRONE_CAPACITY)
+                                        .copied()
+                                })
+                        })
                 })
                 .unwrap_or(0.0)
                 .max(0.0);
             let used_vol: f64 = snap
                 .items
-                .values()
-                .filter(|i| i.location_id == ship_id && i.flag == InventoryFlag::DroneBay)
+                .items_in_location_with_flag(ship_id, InventoryFlag::DroneBay)
                 .map(|i| {
-                    ctx.sde
-                        .types
-                        .get(&i.type_id)
-                        .map(|dt| dt.volume * (i.quantity.max(1) as f64))
-                        .unwrap_or(0.0)
+                    crate::services::fitting_containers_ships::effective_item_unit_volume(&ctx.sde, i)
+                        * (i.quantity.max(1) as f64)
                 })
                 .sum();
             let incoming_vol = t.volume * (it.quantity.max(1) as f64);
@@ -1386,7 +1399,16 @@ pub(crate) async fn handle_scoop_to_drone_bay(
         }
     };
     clear_drone_web_cycle(&sys_handle, drone_ball_id).await;
-    let _ = sys_handle.remove_ball(drone_ball_id).await;
+    if sys_handle.remove_ball(drone_ball_id).await.is_none()
+        && sys_handle.view().balls.contains_key(&drone_ball_id)
+    {
+        tracing::warn!(
+            solar_system_id = sys_id,
+            drone_ball_id,
+            "Scooped drone ball still present after first remove_ball; retrying"
+        );
+        let _ = sys_handle.remove_ball(drone_ball_id).await;
+    }
     Ok(PyRep::keyval([
         ("scoopedDroneItemID", PyRep::Integer(drone_item_id)),
         ("newOwnerID", PyRep::Integer(char_id)),

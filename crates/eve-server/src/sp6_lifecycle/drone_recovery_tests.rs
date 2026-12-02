@@ -82,7 +82,7 @@ async fn cmd_return_bay_and_step_returning_drones_cover_scoop_and_return() {
             ship_id,
             InventoryItemRecord {
                 item_id: ship_id,
-                type_id: 587,
+                type_id: 593,
                 owner_id: char_id,
                 location_id: sys_id as i64,
                 flag: InventoryFlag::None,
@@ -122,7 +122,7 @@ async fn cmd_return_bay_and_step_returning_drones_cover_scoop_and_return() {
         .acquire_online_lock_with_computer_hash(uid, 1, Some(char_id), None, true, ctx.now_unix())
         .expect("register online");
 
-    spawn_ball(&ctx, sys_id, ship_id, 587, DVec3::ZERO);
+    spawn_ball(&ctx, sys_id, ship_id, 593, DVec3::ZERO);
     spawn_ball(&ctx, sys_id, close_drone, 2454, DVec3::new(1_000.0, 0.0, 0.0));
     spawn_ball(&ctx, sys_id, far_drone, 2454, DVec3::new(5_000.0, 0.0, 0.0));
     spawn_ball(&ctx, sys_id, sentry_drone, 23561, DVec3::new(4_000.0, 0.0, 0.0));

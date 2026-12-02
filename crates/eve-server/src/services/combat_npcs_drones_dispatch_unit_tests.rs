@@ -191,8 +191,11 @@ async fn handle_npcs_drones_launch_return_engage_scoop_and_salvage_branches() {
     );
     session.solar_system_id = Some(sys_id);
 
-    // Spawn the solar system before running in-space validation checks (`#1542` cold fail-closed).
+    // Spawn the solar system and ship ball before running in-space validation checks (`#1542`, `CMB-39`).
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let _ = sys_handle
+        .spawn_ball(make_ball(ship_id, 587, DVec3::ZERO, DVec3::ZERO))
+        .await;
 
     // Drones skill 0 -> NoDroneManagementAbilities
     seed_skill(&ctx, char_id, 3436, 0);

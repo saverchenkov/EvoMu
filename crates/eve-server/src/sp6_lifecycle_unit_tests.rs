@@ -483,11 +483,11 @@ async fn safe_logoff_disconnect_reconnect_and_drone_lifecycle_work_end_to_end() 
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(
             drone_item_ok,
-            make_item(drone_item_ok, 2454, char_id, sys_id as i64, InventoryFlag::DroneBay, 1),
+            make_item(drone_item_ok, 2454, char_id, sys_id as i64, InventoryFlag::None, 1),
         );
         snap.items.insert(
             drone_item_far,
-            make_item(drone_item_far, 2454, char_id, sys_id as i64, InventoryFlag::DroneBay, 1),
+            make_item(drone_item_far, 2454, char_id, sys_id as i64, InventoryFlag::None, 1),
         );
     });
     let sys_handle = ctx.systems.get_or_spawn(sys_id);

@@ -713,14 +713,41 @@ async fn fighters_movement_abandon_and_scoop_edges() {
     );
 
     // Outsider cannot scoop
+    let thief_ship = 90_000_202i64;
     ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            thief_ship,
+            make_fighter_item(thief_ship, 23_915, 90_000_002, sys_id as i64, InventoryFlag::None, 1),
+        );
         if let Some(ch) = snap.characters.get_mut(&90_000_002) {
             ch.station_id = None;
             ch.structure_id = None;
+            ch.solar_system_id = sys_id;
+            ch.active_ship_id = thief_ship;
         }
     });
+    ctx.systems
+        .get_or_spawn(sys_id)
+        .spawn_ball_with_combat(
+            Ball {
+                id: thief_ship,
+                type_id: 23_915,
+                position: DVec3::new(50.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 120.0,
+                inertia: 1.0,
+                mass: 1_000_000_000.0,
+                radius: 1_000.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState::default(),
+        )
+        .await
+        .unwrap();
     let mut thief_sess = session.clone();
     thief_sess.character_id = Some(90_000_002);
+    thief_sess.ship_id = Some(thief_ship);
     thief_sess.corporation_id = Some(1_000_010);
     assert_eq!(
         handle_fighters(
@@ -743,8 +770,7 @@ async fn fighters_movement_abandon_and_scoop_edges() {
         let c1_corp = snap.characters[&90_000_001].corporation_id;
         snap.characters.get_mut(&90_000_002).unwrap().corporation_id = c1_corp;
     });
-    let mut corpmate_sess = session.clone();
-    corpmate_sess.character_id = Some(90_000_002);
+    let mut corpmate_sess = thief_sess.clone();
     corpmate_sess.corporation_id = Some(1_000_009);
     assert_eq!(
         handle_fighters(
@@ -960,7 +986,8 @@ async fn w4_mutant_killers_fighters_slots_launch_movement_scoop_and_persistence(
         );
     });
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
-    sys_handle
+    ctx.systems
+        .get_or_spawn(sys_id)
         .spawn_ball_with_combat(
             Ball {
                 id: ship_id,
@@ -1225,7 +1252,8 @@ async fn w4_mutant_killers_fighters_slots_launch_movement_scoop_and_persistence(
         solar_system_id: Some(sys_id),
         ..Default::default()
     };
-    sys_handle
+    ctx.systems
+        .get_or_spawn(sys_id)
         .spawn_ball_with_combat(
             Ball {
                 id: other_ship,

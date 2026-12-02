@@ -275,6 +275,32 @@ async fn drone_assist_guard_auto_aggression_return_scoop_damage_and_salvage() {
 
     // 2. CmdAssist & step_drone_auto_aggression_and_assist
     let fleetmate = 90_000_777i64;
+    let fleetmate_ship = ship_id + 777;
+    session.fleet_id = Some(77_001);
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut mate = snap.characters[&char_id].clone();
+        mate.character_id = fleetmate;
+        mate.user_id = fleetmate as u64;
+        mate.active_ship_id = fleetmate_ship;
+        mate.solar_system_id = sys_id;
+        mate.station_id = None;
+        mate.structure_id = None;
+        snap.characters.insert(fleetmate, mate);
+        snap.items.insert(
+            fleetmate_ship,
+            make_fighter_item(fleetmate_ship, 587, fleetmate, sys_id as i64, InventoryFlag::None, 1),
+        );
+        snap.fleets.insert(
+            77_001,
+            eve_db::FleetRecord {
+                fleet_id: 77_001,
+                boss_id: char_id,
+                members: vec![char_id, fleetmate],
+                ..Default::default()
+            },
+        );
+    });
+    spawn_test_ball(&ctx, sys_id, fleetmate_ship, 587, DVec3::new(500.0, 0.0, 0.0), 2_000.0).await;
     let assist_res = handle_npcs_drones(
         &ctx,
         &mut session,
@@ -1282,6 +1308,36 @@ async fn drone_web_sets_finite_max_range_and_clears_on_assist_guard_and_auto_swi
     spawn_test_ball(&ctx, sys_id, ship_id, 587, DVec3::ZERO, 2_000.0).await;
     spawn_test_ball(&ctx, sys_id, target_a, 587, DVec3::new(3_000.0, 0.0, 0.0), 5_000.0).await;
     spawn_test_ball(&ctx, sys_id, target_b, 587, DVec3::new(3_500.0, 0.0, 0.0), 5_000.0).await;
+    session.fleet_id = Some(77_002);
+    ctx.db.with_mut_snapshot(|snap| {
+        for offset in [10_i64, 11_i64] {
+            let mate_id = char_id + offset;
+            let mate_ship = ship_id + offset;
+            let mut mate = snap.characters[&char_id].clone();
+            mate.character_id = mate_id;
+            mate.user_id = mate_id as u64;
+            mate.active_ship_id = mate_ship;
+            mate.solar_system_id = sys_id;
+            mate.station_id = None;
+            mate.structure_id = None;
+            snap.characters.insert(mate_id, mate);
+            snap.items.insert(
+                mate_ship,
+                make_fighter_item(mate_ship, 587, mate_id, sys_id as i64, InventoryFlag::None, 1),
+            );
+        }
+        snap.fleets.insert(
+            77_002,
+            eve_db::FleetRecord {
+                fleet_id: 77_002,
+                boss_id: char_id,
+                members: vec![char_id, char_id + 10, char_id + 11],
+                ..Default::default()
+            },
+        );
+    });
+    spawn_test_ball(&ctx, sys_id, ship_id + 10, 587, DVec3::new(400.0, 0.0, 0.0), 2_000.0).await;
+    spawn_test_ball(&ctx, sys_id, ship_id + 11, 587, DVec3::new(450.0, 0.0, 0.0), 2_000.0).await;
     sys_handle.set_speed_fraction(target_a, 0.55).await.unwrap();
     for tid in [target_a, target_b] {
         sys_handle

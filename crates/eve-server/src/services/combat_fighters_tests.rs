@@ -873,7 +873,7 @@ async fn fighter_recall_abandon_and_launch_guards_preserve_docked_tube_managemen
         )
         .await
         .unwrap();
-    let other_ab_res = handle_fighters(
+    let other_ab_err = handle_fighters(
         &ctx,
         &mut other_session,
         "fighterMgr",
@@ -883,8 +883,8 @@ async fn fighter_recall_abandon_and_launch_guards_preserve_docked_tube_managemen
     )
     .await
     .unwrap()
-    .expect("non-owner CmdAbandonFighter returns empty list");
-    assert_eq!(other_ab_res, PyRep::List(Vec::new()));
+    .unwrap_err();
+    assert_eq!(other_ab_err.code, CODE_FIGHTER_NOT_FOUND);
     assert!(!fighter_test_helpers::active_fighter(&ctx, fball).unwrap().is_abandoned);
 
     // 6. Valid List-arg CmdAbandonFighter succeeds once, then rejects duplicate abandon as FighterNotFound
@@ -2167,4 +2167,179 @@ async fn apply_damage_to_fighter_squadron_leaves_cold_system_cold() {
     .await;
     assert_eq!(res, (0, 0, false));
     assert!(ctx.systems.get_handle(sys_id).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fighter_movement_selector_recall_meta_clear_and_zero_bay_validation() {
+    let (mut ctx, mut session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
+    let kw = HashMap::new();
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    sys_handle
+        .spawn_ball_with_combat(
+            Ball {
+                id: ship_id,
+                type_id: 23_915,
+                position: DVec3::ZERO,
+                velocity: DVec3::ZERO,
+                max_velocity: 120.0,
+                inertia: 1.0,
+                mass: 1_000_000_000.0,
+                radius: 1_000.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState::default(),
+        )
+        .await
+        .unwrap();
+
+    let f_item = 640_101i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            f_item,
+            make_fighter_item(f_item, 23_057, char_id, ship_id, InventoryFlag::FighterBay, 9),
+        );
+    });
+    handle_fighters(
+        &ctx,
+        &mut session,
+        "fighterMgr",
+        "LoadFightersToTube",
+        &[PyRep::Integer(0), PyRep::Integer(f_item)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let PyRep::List(launched) = handle_fighters(
+        &ctx,
+        &mut session,
+        "fighterMgr",
+        "LaunchFightersFromTubes",
+        &[PyRep::List(vec![PyRep::Integer(0)])],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    else {
+        panic!("expected launched list");
+    };
+    let f_ball = launched[0].as_i64().unwrap();
+
+    // 1. ExecuteMovementCommandOnFighters validates via shared `parse_fighter_id_filter` (`CMB-43`).
+    for (bad_arg, expected_code) in [
+        (PyRep::List(vec![]), "InvalidArgument"),
+        (PyRep::Integer(0), "FighterNotFound"),
+    ] {
+        let err = handle_fighters(
+            &ctx,
+            &mut session,
+            "fighterMgr",
+            "ExecuteMovementCommandOnFighters",
+            &[bad_arg, PyRep::String("STOP".into())],
+            &kw,
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.code, expected_code);
+    }
+
+    // 2. RecallFightersToTubes clears stale `space_object_meta.drone_ball_id` and rejects subsequent
+    //    recall of old ball ID (`CMB-41`).
+    handle_fighters(
+        &ctx,
+        &mut session,
+        "fighterMgr",
+        "RecallFightersToTubes",
+        &[PyRep::List(vec![PyRep::Integer(f_ball)])],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        ctx.db.with_snapshot(|s| {
+            s.sp6_lifecycle
+                .space_object_meta
+                .get(&f_item)
+                .and_then(|m| m.drone_ball_id)
+        }),
+        None,
+        "recall must clear drone_ball_id"
+    );
+    let err_stale = handle_fighters(
+        &ctx,
+        &mut session,
+        "fighterMgr",
+        "RecallFightersToTubes",
+        &[PyRep::List(vec![PyRep::Integer(f_ball)])],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err_stale.code, "FighterNotFound");
+
+    // 3. CmdScoopAbandonedFighterFromSpace rejects zero-capacity fighter bay even if another item
+    //    was present under FighterBay flag (`CMB-104`).
+    {
+        let mut sde = (*ctx.sde).clone();
+        sde.types
+            .get_mut(&23_915)
+            .unwrap()
+            .default_attributes
+            .insert(2055, 0.0);
+        sde.types
+            .get_mut(&23_915)
+            .unwrap()
+            .default_attributes
+            .remove(&2216);
+        ctx.sde = Arc::new(sde);
+    }
+    let ab_f_item = 640_102i64;
+    let ab_f_ball = 640_103i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ab_f_item,
+            make_fighter_item(ab_f_item, 23_057, char_id, sys_id as i64, InventoryFlag::None, 3),
+        );
+    });
+    sys_handle
+        .spawn_ball_with_combat(
+            Ball {
+                id: ab_f_ball,
+                type_id: 23_057,
+                position: DVec3::new(100.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 400.0,
+                inertia: 1.0,
+                mass: 1_000.0,
+                radius: 25.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState::default(),
+        )
+        .await
+        .unwrap();
+    fighter_test_helpers::insert_active_fighter_in_system(
+        &ctx,
+        sys_id,
+        ab_f_ball,
+        make_test_fighter_sq(ab_f_ball, ab_f_item, 23_057, char_id, 0, 0, true),
+    );
+    let scoop_err = handle_fighters(
+        &ctx,
+        &mut session,
+        "fighterMgr",
+        "CmdScoopAbandonedFighterFromSpace",
+        &[PyRep::Integer(ab_f_ball)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(scoop_err.code, "FighterBayFull");
 }

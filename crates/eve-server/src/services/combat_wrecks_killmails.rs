@@ -621,7 +621,15 @@ pub async fn step_wreck_and_jetcan_decay(
                 let _ = sys_handle.remove_warp_bubble(bid).await;
             }
             for &iid in &expired {
-                let _ = sys_handle.remove_ball(iid).await;
+                if sys_handle.remove_ball(iid).await.is_none()
+                    && sys_handle.view().balls.contains_key(&iid)
+                {
+                    tracing::warn!(
+                        solar_system_id,
+                        item_id = iid,
+                        "Expired wreck/container ball still present after remove_ball"
+                    );
+                }
             }
         }
         ctx.db.with_mut_snapshot(|snap| {
@@ -641,6 +649,86 @@ pub async fn step_wreck_and_jetcan_decay(
                 }
             }
         });
+    }
+
+    // Reconcile persisted space container/wreck items <-> system actor balls on tick (`CMB-22`).
+    if let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) {
+        let view = sys_handle.view();
+        let (missing_balls, ghost_lifetimes): (Vec<(i64, u32, i64, [f64; 3])>, Vec<(i64, bool)>) =
+            ctx.db.with_snapshot(|snap| {
+                let mut spawn_list = Vec::new();
+                let mut cleanup_list = Vec::new();
+                for (&cid, entry) in &snap.combat_crimewatch_state.container_lifetimes {
+                    if entry.solar_system_id != solar_system_id {
+                        continue;
+                    }
+                    match snap.items.get(&cid) {
+                        Some(item) if item.location_id == i64::from(solar_system_id) => {
+                            if !view.balls.contains_key(&cid) {
+                                if let Some(&pos) = snap.item_positions.get(&cid) {
+                                    spawn_list.push((cid, item.type_id, item.owner_id, pos));
+                                }
+                            }
+                        }
+                        _ => {
+                            cleanup_list.push((cid, view.balls.contains_key(&cid)));
+                        }
+                    }
+                }
+                (spawn_list, cleanup_list)
+            });
+        for (cid, has_ball) in ghost_lifetimes {
+            if has_ball {
+                let _ = sys_handle.remove_ball(cid).await;
+            }
+            ctx.db.with_mut_snapshot(|snap| {
+                snap.combat_crimewatch_state
+                    .as_inner_mut()
+                    .container_lifetimes
+                    .remove(&cid);
+                snap.item_positions.remove(&cid);
+            });
+        }
+        for (cid, type_id, owner_id, pos) in missing_balls {
+            let sde_t = ctx.sde.types.get(&type_id);
+            let ball = eve_destiny::Ball {
+                id: cid,
+                type_id,
+                position: DVec3::from_array(pos),
+                velocity: DVec3::ZERO,
+                max_velocity: 0.0,
+                inertia: 1.0,
+                mass: sde_t.map(|t| t.mass).filter(|&m| m > 0.0).unwrap_or(1_000.0),
+                radius: sde_t.map(|t| t.radius).filter(|&r| r > 0.0).unwrap_or(20.0),
+                speed_fraction: 0.0,
+                mode: eve_destiny::MovementMode::Stop,
+            };
+            let meta = eve_destiny::SlimItemMeta {
+                group_id: sde_t.map(|t| t.group_id).unwrap_or(12),
+                category_id: sde_t
+                    .map(|t| t.category_id)
+                    .unwrap_or(eve_sde::classification::cat_ids::CELESTIAL),
+                owner_id,
+                char_id: None,
+                corp_id: -1,
+                alliance_id: -1,
+                security_status: 0.0,
+                is_cloaked: false,
+                name: sde_t.map(|t| t.name.clone()),
+                ..Default::default()
+            };
+            if let Err(err) = sys_handle
+                .spawn_ball_with_meta(ball, eve_destiny::CombatState::default(), meta)
+                .await
+            {
+                tracing::warn!(
+                    solar_system_id,
+                    container_id = cid,
+                    error = %err,
+                    "Failed to reconcile missing container/wreck ball on tick"
+                );
+            }
+        }
     }
     expired
 }
@@ -860,7 +948,6 @@ fn validate_optional_self_destruct_pickid(
 enum SelfDestructErrorCode {
     CannotSelfDestructWhileDocked,
     NoActiveShip,
-    DestinyQueryFailed,
 }
 
 impl SelfDestructErrorCode {
@@ -868,7 +955,6 @@ impl SelfDestructErrorCode {
         match self {
             Self::CannotSelfDestructWhileDocked => "CannotSelfDestructWhileDocked",
             Self::NoActiveShip => "NoActiveShip",
-            Self::DestinyQueryFailed => "DestinyQueryFailed",
         }
     }
 }
@@ -937,61 +1023,45 @@ pub async fn handle_wrecks_killmails(
     match (service, method) {
         // rpc-lint: allow legacy combat_death_crimewatch self-destruct alias
         ("ship", "SelfDestruct") | ("beyonce", "CmdSelfDestruct") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
+            use crate::services::combat_crimewatch::combat_npcs_drones::{
+                CloakRejectKind, DbMismatchRejectKind, DockedRejectKind, DroneRpcErrorCode,
+                InSpacePilot, InSpacePilotPolicy,
             };
-            if session.station_id.is_some() || session.structure_id.is_some() {
-                return Some(Err(cannot_self_destruct_docked_err()));
-            }
-            let Some(ship_id) = session.ship_id else {
-                return Some(Err(no_active_ship_err("Session has no active ship")));
-            };
-            if let Err(e) = validate_optional_self_destruct_pickid(args, kwargs, ship_id) {
-                return Some(Err(e));
-            }
-            let Some(sys_id) = session.solar_system_id else {
-                return Some(Err(BridgeRpcError {
-                    code: "NoSolarSystem".into(),
-                    message: "Session has no solar system".into(),
-                    client_error: None,
-                }));
-            };
-            if let Err(e) = ctx.db.with_snapshot(|snap| {
-                validate_self_destruct_snap_preconditions(snap, char_id, sys_id, ship_id)
-            }) {
-                return Some(Err(e));
-            }
-            let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
-                return Some(Err(BridgeRpcError::ship_not_in_space(
-                    ship_id,
-                    Some(char_id),
-                    Some(sys_id),
-                    "wrecks_killmails",
-                    "Active ship is not spawned in space",
-                )));
-            };
-            match crate::services::space_nav_movement_guard::is_ship_module_cloaked_fail_closed(
+            let pilot = match InSpacePilot::resolve(
                 ctx,
-                &sys_handle,
-                char_id,
-                sys_id,
-                ship_id,
+                session,
+                InSpacePilotPolicy {
+                    action_label: "self-destruct a ship",
+                    allow_structure_control: false,
+                    allow_db_ship_fallback: false,
+                    require_db_character: true,
+                    hydrate_fighters: false,
+                    require_uncloaked: false,
+                    docked_reject: DockedRejectKind::CannotSelfDestructWhileDocked,
+                    db_mismatch_reject: DbMismatchRejectKind::NoActiveShip,
+                    cloak_reject: CloakRejectKind::ShipCloaked,
+                    actor_query_error_code: DroneRpcErrorCode::DestinyQueryFailed,
+                },
             )
             .await
             {
-                Ok(true) => {
-                    return Some(Err(BridgeRpcError::from_user_key(
-                        eve_proto::UserErrorKey::ShipCloaked,
-                    )));
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    return Some(Err(self_destruct_rpc_error(
-                        SelfDestructErrorCode::DestinyQueryFailed,
-                        e,
-                    )));
-                }
+                Ok(p) => p,
+                Err(e) => return Some(Err(e)),
+            };
+            let (char_id, sys_id, ship_id) = (pilot.char_id, pilot.sys_id, pilot.ship_id);
+            if let Err(e) = validate_optional_self_destruct_pickid(args, kwargs, ship_id) {
+                return Some(Err(e));
+            }
+            if let Err(e) = pilot
+                .ensure_uncloaked(
+                    ctx,
+                    CloakRejectKind::ShipCloaked,
+                    "self-destruct a ship",
+                    DroneRpcErrorCode::DestinyQueryFailed,
+                )
+                .await
+            {
+                return Some(Err(e));
             }
             let now_unix = ctx.now_unix();
             let tidi = crate::services::serverops_cluster::get_system_tidi_factor(ctx, sys_id)

@@ -814,10 +814,32 @@ fn extract_v24_launch_entry(rep: &PyRep, source_item_id: i64) -> &[PyRep] {
         .unwrap_or_else(|| panic!("missing source item {source_item_id} in {entries:?}"))
 }
 
+async fn spawn_test_ship_ball(ctx: &ServerContext, sys_id: u32, ship_id: i64) {
+    ctx.systems
+        .get_or_spawn(sys_id)
+        .spawn_ball_with_combat(
+            Ball {
+                id: ship_id,
+                type_id: 587,
+                position: DVec3::ZERO,
+                velocity: DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState::default(),
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v24_launch_drones_partial_stack_respects_active_cap_and_returns_per_item_error_tuple() {
     let (mut ctx, mut session, char_id, ship_id, sys_id) = make_drone_test_ctx();
-    let _ = ctx.systems.get_or_spawn(sys_id);
+    spawn_test_ship_ball(&ctx, sys_id, ship_id).await;
     ctx.db
         .acquire_online_lock(1, session.session_id, Some(char_id), true, ctx.now_unix_secs())
         .expect("online lock");
@@ -913,7 +935,7 @@ async fn v24_launch_drones_partial_stack_respects_active_cap_and_returns_per_ite
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v24_launch_drones_partial_stack_bandwidth_cap_and_zero_capacity_errors() {
     let (mut ctx, mut session, char_id, ship_id, sys_id) = make_drone_test_ctx();
-    let _ = ctx.systems.get_or_spawn(sys_id);
+    spawn_test_ship_ball(&ctx, sys_id, ship_id).await;
     ctx.db
         .acquire_online_lock(1, session.session_id, Some(char_id), true, ctx.now_unix_secs())
         .expect("online lock");
@@ -989,7 +1011,7 @@ async fn v24_launch_drones_partial_stack_bandwidth_cap_and_zero_capacity_errors(
 
     // With Drones skill 0 (max_drones_allowed == 0), V24 launch returns top-level NoDroneManagementAbilities.
     let (ctx_no_skill, mut sess_no_skill, char2, ship2, sys2) = make_drone_test_ctx();
-    let _ = ctx_no_skill.systems.get_or_spawn(sys2);
+    spawn_test_ship_ball(&ctx_no_skill, sys2, ship2).await;
     seed_pilot_skill(&ctx_no_skill, char2, 3_436, 0);
     ctx_no_skill.db.with_mut_snapshot(|snap| {
         snap.items.insert(
@@ -1021,7 +1043,7 @@ async fn v24_launch_drones_partial_stack_bandwidth_cap_and_zero_capacity_errors(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v24_launch_drones_multi_item_partial_and_per_item_errors() {
     let (mut ctx, mut session, char_id, ship_id, sys_id) = make_drone_test_ctx();
-    let _ = ctx.systems.get_or_spawn(sys_id);
+    spawn_test_ship_ball(&ctx, sys_id, ship_id).await;
     ctx.db
         .acquire_online_lock(1, session.session_id, Some(char_id), true, ctx.now_unix_secs())
         .expect("online lock");
@@ -1106,7 +1128,7 @@ async fn v24_launch_drones_partial_with_existing_space_drones_and_boundary_input
 
     // 1. Existing 3/5 drones in space (15/25 Mbit/s) + launch 4 -> launches 2, leaves 2, emits 3 OnItemChange & 2 OnDroneStateChange.
     let (mut ctx, mut session, char_id, ship_id, sys_id) = make_drone_test_ctx();
-    let _ = ctx.systems.get_or_spawn(sys_id);
+    spawn_test_ship_ball(&ctx, sys_id, ship_id).await;
     ctx.db
         .acquire_online_lock(1, session.session_id, Some(char_id), true, ctx.now_unix_secs())
         .expect("online lock");
@@ -1179,7 +1201,7 @@ async fn v24_launch_drones_partial_with_existing_space_drones_and_boundary_input
 
     // 2. Existing 10/25 Mbit/s bandwidth used (1x 10 Mbit/s) + launch 4x 10 Mbit/s -> launches 1, leaves 3, MaxBandwidthExceeded.
     let (mut ctx_bw, mut sess_bw, char_bw, ship_bw, sys_bw) = make_drone_test_ctx();
-    let _ = ctx_bw.systems.get_or_spawn(sys_bw);
+    spawn_test_ship_ball(&ctx_bw, sys_bw, ship_bw).await;
     set_test_hull_bandwidth(&mut ctx_bw, 587, 25.0);
     ctx_bw.invalidate_ship_fitting(ship_bw);
     let med_seed = 710_030_i64;
@@ -1245,7 +1267,7 @@ async fn v24_launch_drones_partial_with_existing_space_drones_and_boundary_input
     // 3. Requesting more than stack quantity (8 requested from 3-unit stack) on empty 5-cap ship launches all 3 cleanly with NO error tuple,
     //    empty V24 LaunchDrones([], None, False) returns empty Dict, and legacy list [d1, d2] at 4/5 slots still rejects all-or-nothing.
     let (mut ctx_edge, mut sess_edge, char_e, ship_e, sys_e) = make_drone_test_ctx();
-    let _ = ctx_edge.systems.get_or_spawn(sys_e);
+    spawn_test_ship_ball(&ctx_edge, sys_e, ship_e).await;
     set_test_hull_bandwidth(&mut ctx_edge, 587, 25.0);
     ctx_edge.invalidate_ship_fitting(ship_e);
     let over_req_stack = 710_040_i64;
@@ -1448,6 +1470,34 @@ async fn entity_drone_commands_reject_docked_cloaked_missing_ship_and_invalid_ta
         .await
         .unwrap();
 
+    let fleetmate_id = 90_000_777_i64;
+    let fleetmate_ship_id = ship_id + 777;
+    sess.fleet_id = Some(700_077);
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut mate = snap.characters[&char_id].clone();
+        mate.character_id = fleetmate_id;
+        mate.user_id = fleetmate_id as u64;
+        mate.active_ship_id = fleetmate_ship_id;
+        mate.solar_system_id = sys_id;
+        mate.station_id = None;
+        mate.structure_id = None;
+        snap.characters.insert(fleetmate_id, mate);
+        snap.items.insert(
+            fleetmate_ship_id,
+            make_fighter_item(fleetmate_ship_id, 587, fleetmate_id, sys_id as i64, InventoryFlag::None, 1),
+        );
+        snap.fleets.insert(
+            700_077,
+            eve_db::FleetRecord {
+                fleet_id: 700_077,
+                boss_id: char_id,
+                members: vec![char_id, fleetmate_id],
+                ..Default::default()
+            },
+        );
+    });
+    spawn_test_ship_ball(&ctx, sys_id, fleetmate_ship_id).await;
+
     // With 0 drones in space, Station/invalid IDs and empty selectors reject without mutation
     for method in [
         "CmdReturnBay",
@@ -1481,12 +1531,12 @@ async fn entity_drone_commands_reject_docked_cloaked_missing_ship_and_invalid_ta
             &mut sess,
             "entity",
             method,
-            &[PyRep::Integer(90_000_777)],
+            &[PyRep::Integer(fleetmate_id)],
             &kwargs,
         )
         .await
         .unwrap()
-        .expect("CmdAssist/CmdGuard with 0 active drones returns non-mutating droneCount 0");
+        .expect("CmdAssist/CmdGuard with 0 active drones on valid fleetmate returns droneCount 0");
         assert_eq!(py_dict_get(&res_none, "droneCount").and_then(PyRep::as_i64), Some(0));
     }
 
@@ -2454,7 +2504,7 @@ async fn two_contexts_isolate_drone_reservation_id_allocation() {
     let pair =
         eve_testkit::process_global_ratchet::TwoContextPair::from_factory(make_drone_test_ctx);
     let (ctx_a, mut sess_a, char_a, ship_a, sys_a) = pair.left;
-    let _ = ctx_a.systems.get_or_spawn(sys_a);
+    spawn_test_ship_ball(&ctx_a, sys_a, ship_a).await;
     let (ctx_b, _sess_b, _char_b, _ship_b, _sys_b) = pair.right;
 
     assert_eq!(ctx_a.systems.drone_rt_state.alloc_drone_reservation_id(), -200_000);
@@ -2497,4 +2547,251 @@ async fn two_contexts_isolate_drone_reservation_id_allocation() {
 
     // ctx_b's reservation ID sequence must remain completely unadvanced by ctx_a.
     assert_eq!(ctx_b.systems.drone_rt_state.alloc_drone_reservation_id(), -200_001);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drone_mixed_filter_hull_boarding_ownership_and_fleet_assist_guards() {
+    let (ctx, mut sess_a, char_a, ship_a, sys_id) = make_drone_test_ctx();
+    let char_b = 90_000_781_i64;
+    let ship_b = 200_000_781_i64;
+    let docked_mate = 90_000_782_i64;
+    let docked_ship = 200_000_782_i64;
+    let offgrid_mate = 90_000_783_i64;
+    let offgrid_ship = 200_000_783_i64;
+    let outsider = 90_000_784_i64;
+    let outsider_ship = 200_000_784_i64;
+    let drone_a = 710_801_i64;
+    let drone_b = 710_802_i64;
+    let kw = HashMap::new();
+
+    spawn_test_ship_ball(&ctx, sys_id, ship_a).await;
+    spawn_test_ship_ball(&ctx, sys_id, ship_b).await;
+    spawn_test_ship_ball(&ctx, sys_id, outsider_ship).await;
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for (cid, sid, docked, ship_sys) in [
+            (char_b, ship_b, None, sys_id),
+            (docked_mate, docked_ship, Some(60_003_760_i64), sys_id),
+            (offgrid_mate, offgrid_ship, None, sys_id),
+            (outsider, outsider_ship, None, sys_id),
+        ] {
+            let mut ch = snap.characters[&char_a].clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.active_ship_id = sid;
+            ch.solar_system_id = ship_sys;
+            ch.station_id = docked;
+            ch.structure_id = None;
+            snap.characters.insert(cid, ch);
+            snap.items.insert(
+                sid,
+                make_fighter_item(
+                    sid,
+                    587,
+                    cid,
+                    docked.unwrap_or(ship_sys as i64),
+                    if docked.is_some() {
+                        InventoryFlag::Hangar
+                    } else {
+                        InventoryFlag::None
+                    },
+                    1,
+                ),
+            );
+        }
+        snap.fleets.insert(
+            77_781,
+            eve_db::FleetRecord {
+                fleet_id: 77_781,
+                boss_id: char_a,
+                members: vec![char_a, char_b, docked_mate, offgrid_mate],
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            drone_a,
+            make_fighter_item(drone_a, 2_456, char_a, sys_id as i64, InventoryFlag::None, 1),
+        );
+        crate::sp6_lifecycle::record_drone_ball_meta_in_snap(snap, drone_a, drone_a);
+        snap.items.insert(
+            drone_b,
+            make_fighter_item(drone_b, 2_456, char_b, sys_id as i64, InventoryFlag::None, 1),
+        );
+        crate::sp6_lifecycle::record_drone_ball_meta_in_snap(snap, drone_b, drone_b);
+    });
+    for (did, pos) in [(drone_a, 500.0), (drone_b, 800.0)] {
+        sys_handle
+            .spawn_ball_with_combat(
+                Ball {
+                    id: did,
+                    type_id: 2_456,
+                    position: DVec3::new(pos, 0.0, 0.0),
+                    velocity: DVec3::ZERO,
+                    max_velocity: 2_600.0,
+                    inertia: 1.0,
+                    mass: 1_000.0,
+                    radius: 10.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                },
+                CombatState::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let mk_drone = |did: i64, owner: i64, ship: i64| DroneSpaceState {
+        ball_id: did,
+        drone_item_id: did,
+        type_id: 2_456,
+        group_id: 100,
+        owner_char_id: owner,
+        original_owner_char_id: owner,
+        parent_ship_id: ship,
+        solar_system_id: sys_id,
+        target_id: None,
+        activity_state: 0,
+        assist_char_id: None,
+        guard_char_id: None,
+        is_abandoned: false,
+        is_sentry: false,
+        bandwidth_used: 5.0,
+        max_velocity: 2_600.0,
+        optimal_range: 5_000.0,
+        damage_vector: DamageVector::default(),
+        shield_repair_amount: 0.0,
+        armor_repair_amount: 0.0,
+        hull_repair_amount: 0.0,
+        web_speed_factor: 0.0,
+        neut_amount: 0.0,
+        ecm_strength: 0.0,
+        tp_sig_bonus_pct: 0.0,
+    };
+    crate::services::drone_test_helpers::seed_active_drones(
+        &ctx,
+        [mk_drone(drone_a, char_a, ship_a), mk_drone(drone_b, char_b, ship_b)],
+    );
+
+    sess_a.fleet_id = Some(77_781);
+    let mut sess_b = SessionState::default();
+    sess_b.user_id = Some(char_b as u64);
+    sess_b.character_id = Some(char_b);
+    sess_b.ship_id = Some(ship_b);
+    sess_b.solar_system_id = Some(sys_id);
+    sess_b.fleet_id = Some(77_781);
+
+    let mut sess_out = SessionState::default();
+    sess_out.user_id = Some(outsider as u64);
+    sess_out.character_id = Some(outsider);
+    sess_out.ship_id = Some(outsider_ship);
+    sess_out.solar_system_id = Some(sys_id);
+
+    // 1. Mixed list [own, foreign] resolves only own drone across CmdAbandonDrone, CmdReconnectToDrones, CmdReturnBay (`CMB-30`).
+    handle_npcs_drones(
+        &ctx,
+        &mut sess_a,
+        "entity",
+        "CmdAbandonDrone",
+        &[PyRep::List(vec![PyRep::Integer(drone_a), PyRep::Integer(drone_b)])],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(crate::services::drone_test_helpers::active_drone(&ctx, drone_a).unwrap().is_abandoned);
+    assert!(!crate::services::drone_test_helpers::active_drone(&ctx, drone_b).unwrap().is_abandoned);
+
+    handle_npcs_drones(
+        &ctx,
+        &mut sess_a,
+        "entity",
+        "CmdReconnectToDrones",
+        &[PyRep::List(vec![PyRep::Integer(drone_a), PyRep::Integer(drone_b)])],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!crate::services::drone_test_helpers::active_drone(&ctx, drone_a).unwrap().is_abandoned);
+    assert_eq!(crate::services::drone_test_helpers::active_drone(&ctx, drone_b).unwrap().owner_char_id, char_b);
+
+    handle_npcs_drones(
+        &ctx,
+        &mut sess_a,
+        "entity",
+        "CmdReturnBay",
+        &[PyRep::List(vec![PyRep::Integer(drone_a), PyRep::Integer(drone_b)])],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(crate::services::drone_test_helpers::has_active_drone(&ctx, drone_b));
+
+    const CODE_DRONE_NOT_FOUND: &str = "DroneNotFound";
+    const CODE_INVALID_TARGET: &str = "InvalidTarget";
+
+    // 2. Pilot B boarding hull `ship_a` with active drone owned by Pilot A cannot command or recall it (`CMB-31`).
+    crate::services::drone_test_helpers::seed_active_drone(&ctx, mk_drone(drone_a, char_a, ship_a));
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_b).unwrap().active_ship_id = ship_a;
+    });
+    let mut sess_b_boarded = sess_b.clone();
+    sess_b_boarded.ship_id = Some(ship_a);
+    for (meth, args) in [
+        ("CmdReturnHome", vec![PyRep::List(vec![PyRep::Integer(drone_a)])]),
+        ("CmdReturnBay", vec![PyRep::List(vec![PyRep::Integer(drone_a)])]),
+        ("CmdAbandonDrone", vec![PyRep::List(vec![PyRep::Integer(drone_a)])]),
+    ] {
+        let err = handle_npcs_drones(&ctx, &mut sess_b_boarded, "entity", meth, &args, &kw)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.code, CODE_DRONE_NOT_FOUND, "boarded non-owner must be blocked on {meth}");
+    }
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_b).unwrap().active_ship_id = ship_b;
+    });
+
+    // 3. CmdAssist/CmdGuard reject non-fleetmate, docked fleetmate, and off-grid fleetmate (`CMB-32`).
+    for bad_target in [outsider, docked_mate, offgrid_mate] {
+        for meth in ["CmdAssist", "CmdGuard"] {
+            let err = handle_npcs_drones(
+                &ctx,
+                &mut sess_a,
+                "entity",
+                meth,
+                &[PyRep::Integer(bad_target)],
+                &kw,
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert_eq!(err.code, CODE_INVALID_TARGET, "{meth} must reject target {bad_target}");
+        }
+    }
+    handle_npcs_drones(&ctx, &mut sess_a, "entity", "CmdAssist", &[PyRep::Integer(char_b)], &kw)
+        .await
+        .unwrap()
+        .expect("on-grid fleetmate assist succeeds");
+    assert_eq!(
+        crate::services::drone_test_helpers::active_drone(&ctx, drone_a).unwrap().assist_char_id,
+        Some(char_b)
+    );
+
+    // 4. Active drone with `space_object_meta.drone_ball_id` populated still rejects foreign scoop
+    //    even if runtime state is missing (`CMB-36`).
+    crate::services::drone_test_helpers::remove_active_drone(&ctx, drone_b);
+    let err_scoop = handle_npcs_drones(
+        &ctx,
+        &mut sess_out,
+        "ship",
+        "ScoopToDroneBay",
+        &[PyRep::Integer(drone_b)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err_scoop.code, "DroneOwnedByOther");
 }
