@@ -718,6 +718,101 @@ class ApplyMoveManifestTests(unittest.TestCase):
             )
             self.assertEqual(amm.main(["--root", str(root), "--manifest", str(manifest)]), 2)
 
+    def test_move_to_eve_server_it_preserves_bare_compat_keys_and_rewrites_test_fixture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = _write(
+                root / "move_to_it_crate.json",
+                json.dumps(
+                    {
+                        "crates/eve-server/tests/it/foo.rs": "crates/eve-server-it/tests/it/foo.rs",
+                        "crates/eve-server/tests/it/nested/bar.rs": "crates/eve-server-it/tests/it/nested/bar.rs",
+                    }
+                ),
+            )
+            compat_raw = (
+                json.dumps(
+                    {
+                        "version": 2,
+                        "allowed_it_dispatch_rpc_files": [
+                            "foo.rs",
+                            "nested/bar.rs",
+                            "untouched.rs",
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+            compat = _write(root / "crates/eve-testkit/ratchets/client_compat_ratchet.json", compat_raw)
+            tf = _write(
+                root / "crates/eve-testkit/ratchets/test_fixture_ratchet.json",
+                json.dumps(
+                    {
+                        "version": 2,
+                        "patterns": {
+                            "discarded_rpc_results": {
+                                "files": {
+                                    "crates/eve-server/tests/it/foo.rs": 3,
+                                    "crates/eve-server/tests/it/nested/bar.rs": 2,
+                                    "crates/eve-server/tests/it/untouched.rs": 1,
+                                }
+                            }
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+
+            self.assertEqual(amm.main(["--root", str(root), "--manifest", str(manifest), "--check"]), 1)
+            self.assertEqual(amm.main(["--root", str(root), "--manifest", str(manifest)]), 0)
+            self.assertEqual(amm.main(["--root", str(root), "--manifest", str(manifest), "--check"]), 0)
+
+            # Bare <file>.rs keys preserved untouched in client_compat_ratchet.json
+            self.assertEqual(compat.read_text(encoding="utf-8"), compat_raw)
+            compat_obj = json.loads(compat.read_text(encoding="utf-8"))
+            self.assertEqual(
+                compat_obj["allowed_it_dispatch_rpc_files"],
+                ["foo.rs", "nested/bar.rs", "untouched.rs"],
+            )
+
+            # Full repo-relative paths rewritten in test_fixture_ratchet.json
+            tf_obj = json.loads(tf.read_text(encoding="utf-8"))
+            self.assertEqual(
+                tf_obj["patterns"]["discarded_rpc_results"]["files"],
+                {
+                    "crates/eve-server-it/tests/it/foo.rs": 3,
+                    "crates/eve-server-it/tests/it/nested/bar.rs": 2,
+                    "crates/eve-server/tests/it/untouched.rs": 1,
+                },
+            )
+
+            # Subsequent rename inside crates/eve-server-it/tests/it/ also preserves bare key format
+            rename_manifest = _write(
+                root / "rename_inside_it.json",
+                json.dumps(
+                    {
+                        "crates/eve-server-it/tests/it/foo.rs": "crates/eve-server-it/tests/it/foo_renamed.rs",
+                    }
+                ),
+            )
+            self.assertEqual(amm.main(["--root", str(root), "--manifest", str(rename_manifest)]), 0)
+            compat_obj2 = json.loads(compat.read_text(encoding="utf-8"))
+            self.assertEqual(
+                compat_obj2["allowed_it_dispatch_rpc_files"],
+                ["foo_renamed.rs", "nested/bar.rs", "untouched.rs"],
+            )
+            tf_obj2 = json.loads(tf.read_text(encoding="utf-8"))
+            self.assertEqual(
+                tf_obj2["patterns"]["discarded_rpc_results"]["files"],
+                {
+                    "crates/eve-server-it/tests/it/foo_renamed.rs": 3,
+                    "crates/eve-server-it/tests/it/nested/bar.rs": 2,
+                    "crates/eve-server/tests/it/untouched.rs": 1,
+                },
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

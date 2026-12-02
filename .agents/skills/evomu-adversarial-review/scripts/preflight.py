@@ -430,18 +430,21 @@ def record_timing(root, wall, out):
 
 
 def lint_new_test_files(root, base):
-    """Once eve-server has a single integration-test binary (tests/it/main.rs), new standalone files under
-    crates/eve-server/tests/*.rs would each relink the whole server again. Block them."""
-    if not os.path.exists(os.path.join(root, "crates/eve-server/tests/it/main.rs")):
+    """Once server integration tests live in a single binary (`tests/it/main.rs`), new standalone
+    files under `crates/eve-server/tests/*.rs` or `crates/eve-server-it/tests/*.rs` would each
+    relink the whole server again. Block them."""
+    it_layout = rl.resolve_server_it_layout(root, require_exists=True)
+    if not os.path.exists(it_layout["it_main_path"]):
         return []
     new = set()
     if base:
         new |= set(sh(["git", "diff", "--name-only", "--diff-filter=A", base], root)[1].split())
     new |= set(sh(["git", "ls-files", "--others", "--exclude-standard"], root)[1].split())
-    pat = re.compile(r"^crates/eve-server/tests/[^/]+\.rs$")
+    pat = re.compile(r"^crates/eve-server(?:-it)?/tests/[^/]+\.rs$")
     return [("NEW_STANDALONE_TEST_BINARY",
-             "%s adds a separate test binary that relinks eve_server; put it in crates/eve-server/tests/it/ and "
-             "add `mod` to tests/it/main.rs" % f, f, 1) for f in sorted(new) if pat.match(f)]
+             "%s adds a separate test binary that relinks eve_server; put it in %s and "
+             "add `mod` to %s" % (f, it_layout["it_prefix"], it_layout["it_main_rel"]), f, 1)
+            for f in sorted(new) if pat.match(f)]
 
 
 # Increment-size reporting (owner decision 2026-11-30: 60-file / 8,000-line cap removed for all tracks).
@@ -625,18 +628,23 @@ def run_early_gate(root, base, added, claims_path, early_only=False, inc_size=No
     violations += lint_increment_size(root, claims_path, size=inc_size)
 
     # 2e. Client RPC & notification contract suite integrity check
-    contract_test_rel = "crates/eve-server/tests/it/rpc_client_contracts.rs"
-    contract_test_full = os.path.join(root, contract_test_rel)
-    it_main_full = os.path.join(root, "crates/eve-server/tests/it/main.rs")
+    it_layout = rl.resolve_server_it_layout(root, require_exists=True)
+    contract_test_rel = it_layout["it_prefix"] + "rpc_client_contracts.rs"
+    contract_test_full = os.path.join(it_layout["it_dir"], "rpc_client_contracts.rs")
+    it_main_rel = it_layout["it_main_rel"]
+    it_main_full = it_layout["it_main_path"]
     exp_json_full = os.path.join(os.path.dirname(HERE), "references", "parity", "sources", "client_expectations.json")
     if not os.path.isfile(contract_test_full):
         violations.append(("MISSING_RPC_CONTRACT_SUITE",
                            "Required client RPC/notification acceptance test suite is missing",
                            contract_test_rel, 1))
-    elif os.path.isfile(it_main_full) and "mod rpc_client_contracts;" not in open(it_main_full, errors="replace").read():
-        violations.append(("UNREGISTERED_RPC_CONTRACT_SUITE",
-                           "rpc_client_contracts module must be registered in crates/eve-server/tests/it/main.rs",
-                           "crates/eve-server/tests/it/main.rs", 1))
+    elif os.path.isfile(it_main_full):
+        with open(it_main_full, errors="replace") as it_main_fh:
+            it_main_src = it_main_fh.read()
+        if "mod rpc_client_contracts;" not in it_main_src:
+            violations.append(("UNREGISTERED_RPC_CONTRACT_SUITE",
+                               "rpc_client_contracts module must be registered in %s" % it_main_rel,
+                               it_main_rel, 1))
     if not os.path.isfile(exp_json_full):
         violations.append(("MISSING_CLIENT_EXPECTATIONS",
                            "client_expectations.json is missing from references/parity/sources/",

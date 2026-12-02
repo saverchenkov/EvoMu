@@ -527,6 +527,114 @@ def check_behind_trunk_ratchet(root, target_commit="HEAD", trunk_ref=None):
     )]
 
 
+LEGACY_SERVER_IT_PACKAGE = "eve-server"
+LEGACY_SERVER_IT_REL = "crates/eve-server/tests/it"
+EXTRACTED_SERVER_IT_PACKAGE = "eve-server-it"
+EXTRACTED_SERVER_IT_CARGO_REL = "crates/eve-server-it/Cargo.toml"
+EXTRACTED_SERVER_IT_REL = "crates/eve-server-it/tests/it"
+SERVER_IT_PACKAGE_NAMES = (LEGACY_SERVER_IT_PACKAGE, EXTRACTED_SERVER_IT_PACKAGE)
+
+
+def _workspace_expects_server_it_dir(root):
+    """Return True when `root` looks like a real/integration workspace rather than a tiny src-only fixture."""
+    if os.path.isfile(os.path.join(root, "crates", "eve-server", "Cargo.toml")):
+        return True
+    if os.path.isfile(os.path.join(root, "crates", "eve-testkit", "ratchets", "raw_dispatch_ratchet.json")):
+        return True
+    if os.path.isfile(os.path.join(root, "crates", "eve-testkit", "ratchets", "test_fixture_ratchet.json")):
+        return True
+    compat_path = os.path.join(root, "crates", "eve-testkit", "ratchets", "client_compat_ratchet.json")
+    if os.path.isfile(compat_path):
+        try:
+            with open(compat_path, "r", encoding="utf-8", errors="replace") as fh:
+                data = json.load(fh)
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            if data.get("allowed_it_dispatch_rpc_files"):
+                return True
+            for section_key in ("counts", "limits", "file_limits"):
+                sec = data.get(section_key)
+                if isinstance(sec, dict):
+                    dl_map = sec.get("direct_layer_test_calls")
+                    if isinstance(dl_map, dict) and any(
+                        str(k).startswith(("crates/eve-server/tests/it/", "crates/eve-server-it/tests/it/"))
+                        for k in dl_map
+                    ):
+                        return True
+    return False
+
+
+def resolve_server_it_layout(root, *, require_exists=True, require_if_workspace=False):
+    """Auto-detect `crates/eve-server-it` vs `crates/eve-server/tests/it` integration-test layout.
+
+    Detection rule:
+      - If `crates/eve-server-it/Cargo.toml` exists: use package `eve-server-it` and IT directory
+        `crates/eve-server-it/tests/it`.
+      - Otherwise: fall back to package `eve-server` and IT directory `crates/eve-server/tests/it`.
+
+    Fails loudly with `FileNotFoundError` when the resolved IT directory does not exist (zero
+    silent skips). `require_exists=False` only softens missing legacy `crates/eve-server/tests/it`
+    for isolated synthetic `src`-only test fixtures unless `require_if_workspace=True` detects a
+    real or IT-expecting workspace.
+    """
+    extracted_cargo = os.path.join(root, "crates", "eve-server-it", "Cargo.toml")
+    extracted_crate_dir = os.path.join(root, "crates", "eve-server-it")
+    extracted_it_dir = os.path.join(root, "crates", "eve-server-it", "tests", "it")
+    legacy_it_dir = os.path.join(root, "crates", "eve-server", "tests", "it")
+
+    if os.path.isfile(extracted_cargo):
+        package = EXTRACTED_SERVER_IT_PACKAGE
+        crate_rel = "crates/eve-server-it"
+        it_rel = EXTRACTED_SERVER_IT_REL
+        it_dir = extracted_it_dir
+        extracted = True
+    else:
+        package = LEGACY_SERVER_IT_PACKAGE
+        crate_rel = "crates/eve-server"
+        it_rel = LEGACY_SERVER_IT_REL
+        it_dir = legacy_it_dir
+        extracted = False
+
+    exists = os.path.isdir(it_dir)
+    if not exists:
+        partial_extracted = (not extracted) and os.path.isdir(extracted_crate_dir)
+        must_exist = require_exists or extracted or partial_extracted
+        if not must_exist and require_if_workspace:
+            must_exist = _workspace_expects_server_it_dir(root)
+        if must_exist:
+            if extracted:
+                raise FileNotFoundError(
+                    "Detected %s, but expected server integration test directory is missing: %s"
+                    % (EXTRACTED_SERVER_IT_CARGO_REL, it_rel)
+                )
+            if partial_extracted:
+                raise FileNotFoundError(
+                    "Found crates/eve-server-it without %s and fallback IT directory is missing: %s"
+                    % (EXTRACTED_SERVER_IT_CARGO_REL, LEGACY_SERVER_IT_REL)
+                )
+            raise FileNotFoundError(
+                "Server integration test directory not found: %s (and %s does not exist)"
+                % (LEGACY_SERVER_IT_REL, EXTRACTED_SERVER_IT_CARGO_REL)
+            )
+
+    crate_parts = crate_rel.split("/")
+    return {
+        "extracted": extracted,
+        "package": package,
+        "crate_rel": crate_rel,
+        "crate_dir": os.path.join(root, *crate_parts),
+        "tests_rel": crate_rel + "/tests",
+        "tests_dir": os.path.join(root, *crate_parts, "tests"),
+        "it_rel": it_rel,
+        "it_prefix": it_rel + "/",
+        "it_dir": it_dir,
+        "it_main_rel": it_rel + "/main.rs",
+        "it_main_path": os.path.join(it_dir, "main.rs"),
+        "exists": exists,
+    }
+
+
 if __name__ == "__main__":
     r = repo_root(os.getcwd())
     print(worktree_fingerprint(r))
