@@ -1557,6 +1557,29 @@ impl SystemHandle {
         }
         max_exp
     }
+
+    /// Spawns a static (`MovementMode::Rigid`) celestial/beacon ball with explicit [`SlimItemMeta`]
+    /// and no [`CombatState`] so it stays undamageable and outside `ballpark.combat_states` (`#1447`).
+    pub async fn spawn_static_ball_with_meta(
+        &self,
+        ball: Ball,
+        slim_meta: SlimItemMeta,
+    ) -> Result<u64, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.send_actor_cmd(SystemCommand::SpawnStaticBallWithMeta {
+            ball,
+            slim_meta,
+            reply: tx,
+        })
+        .await
+        .map_err(|_| format!("system {} actor closed", self.solar_system_id))?;
+        rx.await.map_err(|_| {
+            format!(
+                "system {} actor dropped SpawnStaticBallWithMeta reply",
+                self.solar_system_id
+            )
+        })?
+    }
 }
 
 impl SystemRegistry {
@@ -1733,11 +1756,82 @@ pub(in crate::system_actor) fn apply_ball_damage_in_actor(
     }
 }
 
+/// Inserts a static (`MovementMode::Rigid`) celestial/beacon ball with explicit [`SlimItemMeta`]
+/// via `Ballpark::add_static_ball_with_meta` without creating a `ballpark.combat_states` entry,
+/// keeping static celestials/beacons undamageable and preserving `Ballpark::step`'s empty-system fast path (`#1447`).
+pub(in crate::system_actor) fn spawn_static_ball_with_meta_in_actor(
+    exec_ctx: &mut ActorExecCtx<'_>,
+    mut ball: Ball,
+    slim_meta: SlimItemMeta,
+) -> u64 {
+    let ball_id = ball.id;
+    exec_ctx.ball_spawn_tokens.remove(&ball_id);
+    let had_existing = exec_ctx.ballpark.balls.contains_key(&ball_id)
+        || exec_ctx.ballpark.combat_states.contains_key(&ball_id);
+    let was_warping = matches!(
+        exec_ctx.ballpark.balls.get(&ball_id).map(|b| &b.mode),
+        Some(MovementMode::Warp { .. })
+    );
+    if exec_ctx.ballpark.balls.contains_key(&ball_id) {
+        let _ = exec_ctx.ballpark.remove_ball(ball_id);
+    }
+    exec_ctx.ballpark.combat_states.remove(&ball_id);
+    exec_ctx.actor_st.base_scramble_strengths.remove(&ball_id);
+    exec_ctx.actor_st.base_core_strengths.remove(&ball_id);
+    if was_warping {
+        exec_ctx.actor_st.warp_state.clear_ball(ball_id, true);
+    }
+    ball.velocity = DVec3::ZERO;
+    ball.max_velocity = 0.0;
+    ball.speed_fraction = 0.0;
+    ball.mode = MovementMode::Rigid;
+    exec_ctx
+        .ballpark
+        .add_static_ball_with_meta(ball.clone(), slim_meta);
+    exec_ctx
+        .ballpark
+        .pending_events
+        .push(eve_destiny::DestinyEvent::AddBall { ball: ball.clone() });
+    exec_ctx.ballpark.queue_event_for_all_grid_observers(
+        Some(ball_id),
+        &eve_destiny::DestinyEvent::AddBalls2 { balls: vec![ball] },
+    );
+    if had_existing && !exec_ctx.actor_st.active_module_cycles.is_empty() {
+        let deact_guard = super::protection::read_deact_hook(exec_ctx);
+        reconcile_tackle_and_bubbles_collecting(
+            exec_ctx.solar_system_id,
+            exec_ctx.ballpark,
+            &mut exec_ctx.actor_st.active_module_cycles,
+            &exec_ctx.actor_st.base_scramble_strengths,
+            &exec_ctx.actor_st.base_core_strengths,
+            &exec_ctx.actor_st.db_opt,
+            deact_guard.as_ref(),
+            exec_ctx.post_unlock_ops,
+        );
+    }
+    *exec_ctx.spawned_checkpoint_ball = Some(ball_id);
+    super::protection::sync_ball_protection_in_actor(
+        exec_ctx.ballpark,
+        exec_ctx.actor_st,
+        ball_id,
+    );
+    sync_positions_only(exec_ctx);
+    exec_ctx.ballpark.current_tick
+}
+
 pub(in crate::system_actor) fn handle_tackle_or_damage_command(
     exec_ctx: &mut ActorExecCtx<'_>,
     cmd: SystemCommand,
 ) -> Option<SystemCommand> {
     match cmd {
+        SystemCommand::SpawnStaticBallWithMeta { ball, slim_meta, reply } => {
+            if reply.is_closed() {
+                return None;
+            }
+            let tick = spawn_static_ball_with_meta_in_actor(exec_ctx, ball, slim_meta);
+            defer_cmd_reply(exec_ctx, reply, Ok(tick));
+            None
+        }
         SystemCommand::SetWarpScrambleStrength { ball_id, strength, reply } => {
             let res = if exec_ctx.ballpark.set_warp_scramble_strength(ball_id, strength) {
                 exec_ctx.actor_st.base_scramble_strengths.insert(ball_id, strength);

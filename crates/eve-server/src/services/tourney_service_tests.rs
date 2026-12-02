@@ -362,3 +362,89 @@ fn tourney_match_lifecycle_bans_locks_and_arena_restrictions() {
         assert!(!snap.tourney_state.matches.is_empty());
     });
 }
+
+#[tokio::test]
+async fn tourney_create_match_spawns_undamageable_static_beacons_without_combat_state() {
+    let ctx = test_ctx();
+    let ref_id = 961_001_i64;
+    let sys_id = 30_000_142_u32;
+    let match_id = 5_147_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base = snap.characters.values().next().unwrap().clone();
+        let mut ch = base;
+        ch.character_id = ref_id;
+        ch.name = "StaticBeaconRef".to_string();
+        ch.solar_system_id = sys_id;
+        snap.characters.insert(ref_id, ch);
+    });
+
+    let mut gm = gm_tourney_session(ref_id, sys_id);
+    let kw = HashMap::new();
+    let reply = handle(
+        &ctx,
+        &mut gm,
+        "tourneyMgr",
+        "CreateMatch",
+        &[
+            PyRep::Integer(1),
+            PyRep::Integer(match_id),
+            PyRep::Integer(100),
+            PyRep::Integer(600),
+            PyRep::Integer(0),
+            PyRep::Integer(0),
+        ],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect("CreateMatch");
+
+    let PyRep::Tuple(parts) = reply else {
+        panic!("expected CreateMatch 3-tuple, got {reply:?}");
+    };
+    let PyRep::List(beacon_reps) = &parts[1] else {
+        panic!("expected beacon list in CreateMatch return");
+    };
+    let beacon_ids: Vec<i64> = beacon_reps.iter().filter_map(|r| r.as_i64()).collect();
+    assert_eq!(beacon_ids.len(), 2);
+
+    let sys = ctx.systems.get_handle(sys_id).expect("match system woken");
+    let view = sys.view();
+    assert!(
+        view.combat_states.is_empty(),
+        "CreateMatch beacons must leave ballpark.combat_states empty"
+    );
+
+    for &bid in &beacon_ids {
+        let ball = view.ball(bid).expect("beacon ball spawned");
+        assert_eq!(ball.type_id, 2977);
+        assert!(matches!(ball.mode, eve_destiny::MovementMode::Rigid));
+        assert!(view.is_static_ball(bid));
+        assert!(view.combat_state(bid).is_none());
+        let meta = view.ball_slim_meta.get(&bid).expect("beacon slim meta");
+        assert_eq!(meta.group_id, 310);
+        assert_eq!(meta.category_id, 2);
+        assert!(sys.get_combat_state(bid).await.unwrap().is_none());
+
+        let dmg = eve_destiny::DamageVector {
+            em: 25_000.0,
+            thermal: 25_000.0,
+            kinetic: 25_000.0,
+            explosive: 25_000.0,
+        };
+        assert!(sys.apply_damage(bid, dmg).await.unwrap().is_none());
+        assert!(sys.apply_true_damage(bid, 25_000.0).await.unwrap().is_none());
+        assert!(sys.get_ball_snapshot(bid).await.unwrap().is_some());
+    }
+
+    // Empty-system fast path: stepping an arena with only static beacons produces no combat/physics work.
+    let second_step_empty = sys
+        .test_with_ballpark_mut_async(|bp| {
+            let _ = bp.step(1.0);
+            let evs = bp.step(1.0);
+            evs.is_empty() && bp.combat_states.is_empty() && bp.grids.is_empty()
+        })
+        .await;
+    assert!(second_step_empty);
+}

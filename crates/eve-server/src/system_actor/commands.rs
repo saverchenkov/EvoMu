@@ -30,6 +30,13 @@ pub enum SystemCommand {
         spawn_token: u64,
         reply: oneshot::Sender<Result<u64, String>>,
     },
+    /// Spawns a static (`MovementMode::Rigid`) celestial/beacon ball with explicit `SlimItemMeta`
+    /// and no `CombatState` (`#1447`).
+    SpawnStaticBallWithMeta {
+        ball: Ball,
+        slim_meta: SlimItemMeta,
+        reply: oneshot::Sender<Result<u64, String>>,
+    },
     ChangeSlimItem {
         ball_id: BallId,
         slim_meta: SlimItemMeta,
@@ -1452,7 +1459,9 @@ impl SystemCommand {
     pub(in crate::system_actor) fn is_cancelled_spawn_with_meta(&self) -> bool {
         matches!(
             self,
-            Self::SpawnBallWithMeta { reply, .. } | Self::SpawnBallWithMetaTagged { reply, .. }
+            Self::SpawnBallWithMeta { reply, .. }
+                | Self::SpawnBallWithMetaTagged { reply, .. }
+                | Self::SpawnStaticBallWithMeta { reply, .. }
                 if reply.is_closed()
         )
     }
@@ -1521,6 +1530,7 @@ impl SystemCommand {
             SpawnBallWithCombat,
             SpawnBallWithMeta,
             SpawnBallWithMetaTagged,
+            SpawnStaticBallWithMeta,
             ChangeSlimItem,
             SetBallWormholeStages,
             SetBallMaxVelocity,
