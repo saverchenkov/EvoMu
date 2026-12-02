@@ -927,9 +927,10 @@ async fn test_gm_role_gating_rejects_non_privileged_sessions() {
     let dev_err = ctx
         .dispatch_rpc(
             &mut player_sess,
+            // rpc-lint: allow unregistered devToolsProvider GM-gate check
             "devToolsProvider",
             None,
-            "GetDevTools", // rpc-lint: allow unregistered negative dispatch test fixture
+            "GetDevTools",
             &[],
             &kw,
             None,
