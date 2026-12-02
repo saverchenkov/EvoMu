@@ -97,13 +97,6 @@ fn resolve_fast_checkout_billing(
             offer.offer_id
         )));
     }
-    if u32::try_from(offer.price_cents).is_err() {
-        return Err(BridgeRpcError {
-            code: "ArithmeticOverflow".into(),
-            message: "Payment amount overflows u32".into(),
-            client_error: None,
-        });
-    }
     if free_plex_mode {
         Ok(FastCheckoutBilling::Free)
     } else {

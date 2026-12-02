@@ -1793,7 +1793,7 @@ fn fast_checkout_filters_free_weekly_sp_and_aligns_dual_price_billing() {
             plex_amount: 100,
             price_cents: u64::from(u32::MAX) + 1,
             price_plex: 0,
-            name: "Bad overflow usd".into(),
+            name: "Large u64 usd".into(),
             description: String::new(),
             tags: Vec::new(),
             products: Vec::new(),
@@ -1803,7 +1803,16 @@ fn fast_checkout_filters_free_weekly_sp_and_aligns_dual_price_billing() {
     ];
     assert_eq!(resolve_fast_checkout_billing(&bad_records[0], false).unwrap_err().code, "InvalidOffer");
     assert_eq!(resolve_fast_checkout_billing(&bad_records[1], false).unwrap_err().code, "InvalidOffer");
-    assert_eq!(resolve_fast_checkout_billing(&bad_records[2], false).unwrap_err().code, "ArithmeticOverflow");
+    assert_eq!(
+        resolve_fast_checkout_billing(&bad_records[2], false).unwrap(),
+        FastCheckoutBilling::FiatUsd {
+            price_cents: u64::from(u32::MAX) + 1,
+        }
+    );
+    assert_eq!(
+        resolve_fast_checkout_billing(&bad_records[2], true).unwrap(),
+        FastCheckoutBilling::Free
+    );
     let mut bad_state = get_user_fast_checkout_state(&ctx, uid);
     bad_state.cached_offers = Some(bad_records);
     save_user_fast_checkout_state(&ctx, uid, &bad_state);

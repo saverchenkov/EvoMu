@@ -998,6 +998,69 @@ fn omega_subscriptions_typed_lookup_migration_and_provisioned_create_date() {
     });
     assert_eq!(read_subscription_state(&ctx, provisioned_uid), (2, legacy_exp));
     assert_eq!(sync_subscription(&ctx, provisioned_uid), (2, legacy_exp));
+
+    // Legacy accounts preserve historical FILETIME / character timestamps across on_login & re-provisioning
+    let legacy_uid = 42_001_u64;
+    let legacy_ts = 1_650_000_000_u64;
+    let legacy_ft = eve_db::clock::WallFileTime::from_unix_secs_saturating(legacy_ts).as_ticks();
+    with_store(&ctx, |snap, store| {
+        snap.cluster_and_runtime.account_created_unix.remove(&legacy_uid);
+        store.account_create_date.insert(legacy_uid, legacy_ft);
+    });
+    on_login(&ctx, legacy_uid);
+    let mut legacy_sess = auth_session(legacy_uid, 0, 0, 0);
+    let legacy_dt = handle_inner(&ctx, &mut legacy_sess, "userSvc", "GetCreateDate", &[], &kw)
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_dt, PyRep::Integer(legacy_ft));
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.cluster_and_runtime.account_created_unix.get(&legacy_uid).copied()),
+        Some(legacy_ts)
+    );
+
+    // Character-only legacy account preserves earliest character create_date_unix on login & provision_player_account
+    let char_legacy_ts = 1_660_000_000_u64;
+    let char_legacy_ft = eve_db::clock::WallFileTime::from_unix_secs_saturating(char_legacy_ts).as_ticks();
+    let char_uid = ctx.db.provision_player_account("legacy_char_acct", "pw1");
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.cluster_and_runtime.account_created_unix.remove(&char_uid);
+        snap.characters.insert(
+            90_420_002,
+            eve_db::CharacterRecord {
+                character_id: 90_420_002,
+                user_id: char_uid,
+                name: "LegacyPilot".into(),
+                create_date_unix: char_legacy_ts,
+                ..eve_db::CharacterRecord::default()
+            },
+        );
+    });
+    on_login(&ctx, char_uid);
+    let mut char_sess = auth_session(char_uid, 90_420_002, 0, 0);
+    let char_dt = handle_inner(&ctx, &mut char_sess, "userSvc", "GetCreateDate", &[], &kw)
+        .unwrap()
+        .unwrap();
+    assert_eq!(char_dt, PyRep::Integer(char_legacy_ft));
+
+    let char_uid_reprov = ctx.db.provision_player_account("legacy_char_reprov", "pw1");
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.cluster_and_runtime.account_created_unix.remove(&char_uid_reprov);
+        snap.characters.insert(
+            90_420_003,
+            eve_db::CharacterRecord {
+                character_id: 90_420_003,
+                user_id: char_uid_reprov,
+                name: "ReprovPilot".into(),
+                create_date_unix: char_legacy_ts,
+                ..eve_db::CharacterRecord::default()
+            },
+        );
+    });
+    let _ = ctx.db.provision_player_account("legacy_char_reprov", "pw2");
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.cluster_and_runtime.account_created_unix.get(&char_uid_reprov).copied()),
+        Some(char_legacy_ts)
+    );
 }
 
 #[test]

@@ -723,8 +723,8 @@ fn fast_checkout_eco31_eco34_eco36_and_eco37_regression_guards() {
     .unwrap();
     assert!(ctx.quasar_gateway.pending_notices.read().unwrap().is_empty());
 
-    // ECO-21 + ECO-33: FastCheckout multi-quantity USD purchase overflowing u32::MAX records exact u64 receipt
-    let huge_unit_cents = 3_000_000_000_u64;
+    // ECO-21 + ECO-33: FastCheckout GetOffersForUser + BuyOffer with unit price_cents > u32::MAX in both paid & free modes
+    let huge_unit_cents = u64::from(u32::MAX) + 705_032_705; // 5_000_000_000 (> u32::MAX)
     ctx.db.with_mut_snapshot(|snap| {
         let mut cat = crate::services::quasar_payment_store_types::read_store_catalog(snap);
         cat.offers.push(eve_db::StoreOffer {
@@ -748,6 +748,17 @@ fn fast_checkout_eco31_eco34_eco36_and_eco37_regression_guards() {
             consumed: false,
         });
     });
+    let paid_offers = handle(&ctx, &sess, "FastCheckoutService", "GetOffersForUser", &[], &kw)
+        .unwrap()
+        .unwrap();
+    let paid_offer_12 = paid_offers
+        .dict_get("offers")
+        .and_then(PyRep::as_list)
+        .unwrap()
+        .iter()
+        .find(|o| o.dict_get("offerId").and_then(PyRep::as_i64) == Some(12))
+        .expect("offer 12 with price_cents > u32::MAX advertised by GetOffersForUser in paid mode");
+    assert_eq!(paid_offer_12.dict_get("currency"), Some(&PyRep::String("USD".into())));
     assert_eq!(
         handle(
             &ctx,
@@ -769,4 +780,31 @@ fn fast_checkout_eco31_eco34_eco36_and_eco37_regression_guards() {
             .iter()
             .any(|r| r.user_id == uid && r.offer_id == "12" && r.amount_in_cents == huge_unit_cents * 2));
     });
+
+    ctx.feature_flags.write().unwrap().free_fast_checkout_plex = true;
+    let free_offers = handle(&ctx, &sess, "FastCheckoutService", "GetOffersForUser", &[], &kw)
+        .unwrap()
+        .unwrap();
+    let free_offer_12 = free_offers
+        .dict_get("offers")
+        .and_then(PyRep::as_list)
+        .unwrap()
+        .iter()
+        .find(|o| o.dict_get("offerId").and_then(PyRep::as_i64) == Some(12))
+        .expect("offer 12 with price_cents > u32::MAX advertised by GetOffersForUser in free mode");
+    assert_eq!(free_offer_12.dict_get("currency"), Some(&PyRep::String("FREE".into())));
+    assert_eq!(
+        handle(
+            &ctx,
+            &sess,
+            "FastCheckoutService",
+            "BuyOffer",
+            &[PyRep::Integer(12), PyRep::Integer(1), PyRep::String(pw.into())],
+            &kw,
+        )
+        .unwrap()
+        .unwrap()
+        .dict_get("status"),
+        Some(&PyRep::String("COMPLETED".into()))
+    );
 }

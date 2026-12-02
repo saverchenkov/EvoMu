@@ -1272,6 +1272,18 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
                 currency: None,
                 product_quantities: Default::default(),
             },
+            StoreOffer {
+                id: 7205,
+                name: "Public PLEX SKIN 10x".into(),
+                description: "10x per-offer link multiplier sharing product 7204".into(),
+                category_id: 2,
+                price_plex: 990,
+                product_ids: vec![7204],
+                targeted: false,
+                price_cents: None,
+                currency: None,
+                product_quantities: std::collections::BTreeMap::from([(7204, 10)]),
+            },
         ]);
         crate::services::quasar_payment_store_types::save_store_catalog(snap, &cat);
         snap.quasar_commerce
@@ -1279,7 +1291,8 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
             .insert(7203, vec!["omega-weekly-free-sp".into()]);
     });
 
-    // 1. storeManager.get_offers must exclude price_cents > 0 / price_plex == 0 offers while keeping PLEX offers.
+    // 1. storeManager.get_offers must exclude price_cents > 0 / price_plex == 0 offers while keeping PLEX offers
+    // and applying per-offer StoreOffer.product_quantities multipliers.
     let offers_rep = ctx
         .dispatch_rpc(&mut session, "storeManager", None, "get_offers", &[], &kw, None)
         .await
@@ -1295,8 +1308,21 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
         })
         .collect();
     assert!(offer_ids.contains(&7204), "expected PLEX offer 7204 in get_offers: {offer_ids:?}");
+    assert!(offer_ids.contains(&7205), "expected 10x offer 7205 in get_offers: {offer_ids:?}");
     assert!(!offer_ids.contains(&7201), "real-money offer 7201 leaked into get_offers: {offer_ids:?}");
     assert!(!offer_ids.contains(&7203), "real-money weekly offer 7203 leaked into get_offers: {offer_ids:?}");
+    let advertised_first_qty = |oid: i64| -> Option<i64> {
+        let products = offers
+            .iter()
+            .find(|o| o.dict_get("id") == Some(&PyRep::Integer(oid)))?
+            .dict_get("products")?;
+        let PyRep::List(prods) = products else {
+            return None;
+        };
+        prods.first()?.dict_get("quantity")?.as_i64()
+    };
+    assert_eq!(advertised_first_qty(7204), Some(1));
+    assert_eq!(advertised_first_qty(7205), Some(10));
 
     // 2. can_purchase_offer & buy_offer must reject real-money and unpriced untagged SP offers without granting SP.
     for oid in [7201_i64, 7202, 7203] {

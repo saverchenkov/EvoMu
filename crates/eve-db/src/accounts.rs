@@ -282,14 +282,24 @@ impl WorldRepository {
         }
         let hashed_token = Self::hash_password_token(username, password_token);
         let created_at_unix = self.now_unix_secs();
+        let earliest_char_unix = |snap: &WorldStateSnapshot, uid: u64| {
+            snap.characters
+                .values()
+                .filter(|c| c.user_id == uid && c.create_date_unix > 0)
+                .map(|c| c.create_date_unix)
+                .min()
+        };
         let user_id = self.try_with_mut_snapshot(|snap| {
             if let Some(existing) = snap.accounts.get_mut(username) {
                 existing.password_token = hashed_token;
+                let existing_uid = existing.user_id;
+                let fallback_created =
+                    earliest_char_unix(snap, existing_uid).unwrap_or(created_at_unix);
                 snap.cluster_and_runtime
                     .account_created_unix
-                    .entry(existing.user_id)
-                    .or_insert(created_at_unix);
-                return Ok::<u64, std::convert::Infallible>(existing.user_id);
+                    .entry(existing_uid)
+                    .or_insert(fallback_created);
+                return Ok::<u64, std::convert::Infallible>(existing_uid);
             }
             let user_id = snap.accounts.values().map(|a| a.user_id).max().unwrap_or(0) + 1;
             snap.accounts.insert(
@@ -377,15 +387,25 @@ impl WorldRepository {
             ])
         };
         let created_at_unix = self.now_unix_secs();
+        let earliest_char_unix = |snap: &WorldStateSnapshot, uid: u64| {
+            snap.characters
+                .values()
+                .filter(|c| c.user_id == uid && c.create_date_unix > 0)
+                .map(|c| c.create_date_unix)
+                .min()
+        };
         let _ = self.try_with_mut_snapshot(|snap| {
             let user_id = if let Some(existing) = snap.accounts.get_mut(username) {
                 existing.password_token = hashed_token;
                 existing.role |= service_roles::ROLE_GM_DEFAULT;
+                let existing_uid = existing.user_id;
+                let fallback_created =
+                    earliest_char_unix(snap, existing_uid).unwrap_or(created_at_unix);
                 snap.cluster_and_runtime
                     .account_created_unix
-                    .entry(existing.user_id)
-                    .or_insert(created_at_unix);
-                existing.user_id
+                    .entry(existing_uid)
+                    .or_insert(fallback_created);
+                existing_uid
             } else {
                 let uid = snap
                     .accounts

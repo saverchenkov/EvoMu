@@ -531,7 +531,7 @@ pub fn resolve_omega_weekly_free_sp_grant(
             weekly_free_sp_amount_for_product(p)
                 .map(|sp| i64::from(sp).saturating_mul(i64::from(offer.product_link_multiplier(p.id))))
         })
-        .sum();
+        .fold(0_i64, i64::saturating_add);
     (sp_from_products > 0).then_some(sp_from_products)
 }
 
@@ -826,7 +826,11 @@ fn ensure_default_store_offer_metadata(
             quantity: 15_000,
             entitlement: StoreProductEntitlement::WeeklyFreeSkillPoints { sp_amount: 15_000 },
         });
-    } else if cat.offers.iter().any(|o| o.id == 1005) {
+    } else if cat
+        .offers
+        .iter()
+        .any(|o| o.id == 1005 && o.product_ids.contains(&105))
+    {
         // Legacy DB upgrade: migrate pre-entitlement default seed product 105 using its own quantity.
         if let Some(prod_105) = cat.products.iter_mut().find(|p| p.id == 105) {
             if prod_105.type_id == 0
@@ -873,26 +877,28 @@ fn ensure_default_store_offer_metadata(
         if omega_offer.product_ids.is_empty() {
             omega_offer.product_ids = vec![101];
         }
-        if let Some(prod_101) = cat.products.iter_mut().find(|p| p.id == 101) {
-            if prod_101.type_id == 0
-                && prod_101.quantity > 0
-                && matches!(prod_101.entitlement, StoreProductEntitlement::None)
-            {
-                prod_101.entitlement = StoreProductEntitlement::OmegaLicense {
-                    duration_secs: u64::from(prod_101.quantity).saturating_mul(30 * 86_400),
-                };
+        if omega_offer.product_ids.contains(&101) {
+            if let Some(prod_101) = cat.products.iter_mut().find(|p| p.id == 101) {
+                if prod_101.type_id == 0
+                    && prod_101.quantity > 0
+                    && matches!(prod_101.entitlement, StoreProductEntitlement::None)
+                {
+                    prod_101.entitlement = StoreProductEntitlement::OmegaLicense {
+                        duration_secs: u64::from(prod_101.quantity).saturating_mul(30 * 86_400),
+                    };
+                }
+            } else {
+                cat.products.push(StoreProduct {
+                    id: 101,
+                    name: "30 Days Omega Clone State".into(),
+                    description: "30 Days Omega clone subscription".into(),
+                    type_id: 0,
+                    quantity: 1,
+                    entitlement: StoreProductEntitlement::OmegaLicense {
+                        duration_secs: 30 * 86_400,
+                    },
+                });
             }
-        } else {
-            cat.products.push(StoreProduct {
-                id: 101,
-                name: "30 Days Omega Clone State".into(),
-                description: "30 Days Omega clone subscription".into(),
-                type_id: 0,
-                quantity: 1,
-                entitlement: StoreProductEntitlement::OmegaLicense {
-                    duration_secs: 30 * 86_400,
-                },
-            });
         }
         for tag in ["UpsellStarterPack", "omega"] {
             ensure_offer_tag(&mut snap.quasar_commerce.nes_store_offer_tags, 1001, tag);

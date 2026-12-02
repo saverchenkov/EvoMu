@@ -254,7 +254,10 @@ fn handle_store_get_offers(
                             ("productID", PyRep::Integer(p.id as i64)),
                             ("typeID", PyRep::Integer(p.type_id as i64)),
                             ("typeId", PyRep::Integer(p.type_id as i64)),
-                            ("quantity", PyRep::Integer(p.quantity as i64)),
+                            (
+                                "quantity",
+                                PyRep::Integer(i64::from(o.effective_product_quantity(p))),
+                            ),
                             ("name", PyRep::String(p.name.clone())),
                             ("productName", PyRep::String(p.name.clone())),
                             ("imageUrl", PyRep::String(String::new())),
@@ -265,7 +268,10 @@ fn handle_store_get_offers(
                             ("productID", PyRep::Integer(*pid as i64)),
                             ("typeID", PyRep::Integer(*pid as i64)),
                             ("typeId", PyRep::Integer(*pid as i64)),
-                            ("quantity", PyRep::Integer(1)),
+                            (
+                                "quantity",
+                                PyRep::Integer(i64::from(o.product_link_multiplier(*pid))),
+                            ),
                             ("name", PyRep::String(format!("Product {pid}"))),
                             ("productName", PyRep::String(format!("Product {pid}"))),
                             ("imageUrl", PyRep::String(String::new())),
