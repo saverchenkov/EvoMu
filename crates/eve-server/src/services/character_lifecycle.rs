@@ -1073,6 +1073,21 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
             }
         }
 
+        let clear_structure_active_ship = snap.characters.get(&char_id).is_some_and(|ch| {
+            snap.structures.contains_key(&ch.active_ship_id)
+                || released_structure_ids.contains(&ch.active_ship_id)
+        });
+        if clear_structure_active_ship {
+            let _ = crate::router::apply_character_transition_in_snap(
+                snap,
+                &ctx.sde,
+                char_id,
+                crate::router::TransitionLocation::KeepCurrent,
+                Some(0),
+                false,
+                false,
+            );
+        }
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             // Biomassed: the character leaves the account (freeing the slot) and joins Doomheim.
             ch.user_id = 0;
@@ -1080,11 +1095,6 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
             ch.alliance_id = None;
             ch.war_faction_id = None;
             ch.balance = eve_db::IskCents(0);
-            if snap.structures.contains_key(&ch.active_ship_id)
-                || released_structure_ids.contains(&ch.active_ship_id)
-            {
-                ch.active_ship_id = 0;
-            }
             ch.version += 1;
         }
         Ok((
