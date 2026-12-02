@@ -278,7 +278,7 @@ async fn anchor_skyhook_rpc_validation_and_deployment() {
     )
     .await
     .unwrap_err();
-    assert_eq!(dup_err.code, "SkyhookAlreadyExistsAtPlanet");
+    assert_eq!(dup_err.code, "InvalidState");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -389,7 +389,7 @@ async fn skyhook_weapon_damage_silo_link_theft_and_owner_extraction() {
     )
     .await
     .unwrap_err();
-    assert_eq!(shield_err.code, "SkyhookSiloShieldTooHigh");
+    assert_eq!(shield_err.code, "InvalidState");
 
     // Damage shields below 10% (12,250 raw * 0.8 SDE shield resonance = 9,800 effective -> 200 HP remaining)
     let dmg = apply_skyhook_weapon_damage(&ctx, skyhook_id, 12_250.0).unwrap();
@@ -645,9 +645,9 @@ async fn skyhook_anchor_component_error_guards_and_tick_branches() {
     assert_eq!(extract_extra_var(None, "planetID"), None);
 
     // Non-finite damage checks
-    assert_eq!(apply_skyhook_weapon_damage(&ctx, 1, f64::NAN).unwrap_err().code, "InvalidDamage");
-    assert_eq!(apply_skyhook_weapon_damage_typed(&ctx, 1, f64::INFINITY, 0.0, 0.0, 0.0).unwrap_err().code, "InvalidDamage");
-    assert_eq!(apply_skyhook_weapon_damage_typed(&ctx, 999_999, 100.0, 0.0, 0.0, 0.0).unwrap_err().code, "StructureNotFound");
+    assert_eq!(apply_skyhook_weapon_damage(&ctx, 1, f64::NAN).unwrap_err().code, "InvalidArgument");
+    assert_eq!(apply_skyhook_weapon_damage_typed(&ctx, 1, f64::INFINITY, 0.0, 0.0, 0.0).unwrap_err().code, "InvalidArgument");
+    assert_eq!(apply_skyhook_weapon_damage_typed(&ctx, 999_999, 100.0, 0.0, 0.0, 0.0).unwrap_err().code, "NotFound");
 
     let corp_id = ctx.db.with_mut_snapshot(|snap| {
         let cid = snap.characters[&char_id].corporation_id;
@@ -701,7 +701,7 @@ async fn skyhook_anchor_component_error_guards_and_tick_branches() {
     let mut s_nosys = SessionState::new(902);
     s_nosys.user_id = Some(1);
     s_nosys.character_id = Some(char_id);
-    assert_eq!(handle_anchor_skyhook_rpc(&ctx, &mut s_nosys, &[]).await.unwrap_err().code, "NoSolarSystem");
+    assert_eq!(handle_anchor_skyhook_rpc(&ctx, &mut s_nosys, &[]).await.unwrap_err().code, "UnMachoDestination");
 
     let mut s_hi = SessionState::new(903);
     s_hi.user_id = Some(1);
@@ -730,7 +730,7 @@ async fn skyhook_anchor_component_error_guards_and_tick_branches() {
         speed_fraction: 0.0,
         mode: MovementMode::Stop,
     }).await;
-    assert_eq!(handle_anchor_skyhook_rpc(&ctx, &mut s_hi, &[PyRep::Integer(jita_planet)]).await.unwrap_err().code, "CannotAnchorSkyhookInEmpireSpace");
+    assert_eq!(handle_anchor_skyhook_rpc(&ctx, &mut s_hi, &[PyRep::Integer(jita_planet)]).await.unwrap_err().code, "CantAnchor");
 
     let mut s_ok = SessionState::new(904);
     s_ok.user_id = Some(1);
@@ -758,12 +758,12 @@ async fn skyhook_anchor_component_error_guards_and_tick_branches() {
     let mut s_nondir = s_ok.clone();
     s_nondir.corp_role = 0;
     s_nondir.character_id = Some(non_dir_char);
-    assert_eq!(handle_anchor_skyhook_rpc(&ctx, &mut s_nondir, &[]).await.unwrap_err().code, "InsufficientCorpRoles");
+    assert_eq!(handle_anchor_skyhook_rpc(&ctx, &mut s_nondir, &[]).await.unwrap_err().code, "CantAnchorGantryInsufficientRoles");
 
-    // Ship >500km from planet & anchor point -> TooFarFromPlanet
+    // Ship >500km from planet & anchor point -> CantAnchorItemNotNearPlanet
     assert_eq!(
         handle_anchor_skyhook_rpc(&ctx, &mut s_ok, &[PyRep::Integer(i64::from(planet_id))]).await.unwrap_err().code,
-        "TooFarFromPlanet"
+        "CantAnchorItemNotNearPlanet"
     );
 
     // Move ship close to planet, no item in cargo -> MissingSkyhookItem
@@ -782,7 +782,7 @@ async fn skyhook_anchor_component_error_guards_and_tick_branches() {
     }).await;
     assert_eq!(
         handle_anchor_skyhook_rpc(&ctx, &mut s_ok, &[PyRep::Integer(i64::from(TYPE_ORBITAL_SKYHOOK)), PyRep::Integer(i64::from(planet_id))]).await.unwrap_err().code,
-        "MissingSkyhookItem"
+        "NotFound"
     );
 
     // Skyhook component errors + damage state transitions + tick_skyhooks window rollover & broken/completed link
@@ -818,8 +818,8 @@ async fn skyhook_anchor_component_error_guards_and_tick_branches() {
         snap.sov_runtime.skyhook_theft_windows.insert(sh_id, (now.saturating_sub(20_000), now.saturating_sub(10_000)));
     });
 
-    assert_eq!(apply_skyhook_weapon_damage(&ctx, sh_dead, 100.0).unwrap_err().code, "StructureDestroyed");
-    // Ship with item in cargo on already-hosted planet -> SkyhookAlreadyAnchoredOnPlanet
+    assert_eq!(apply_skyhook_weapon_damage(&ctx, sh_dead, 100.0).unwrap_err().code, "InvalidState");
+    // Ship with item in cargo on already-hosted planet -> InvalidState
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(888_111, InventoryItemRecord {
             item_id: 888_111,
@@ -833,12 +833,12 @@ async fn skyhook_anchor_component_error_guards_and_tick_branches() {
     });
     assert_eq!(
         handle_anchor_skyhook_rpc(&ctx, &mut s_ok, &[PyRep::Integer(888_111), PyRep::Integer(i64::from(planet_id))]).await.unwrap_err().code,
-        "SkyhookAlreadyExistsAtPlanet"
+        "InvalidState"
     );
 
-    // Component guards: ShipNotInSpace, SkyhookNotFound, TargetNotInSameSystem, OutOfSkyhookLinkRange, IneligibleShipForSkyhookLink, SkyhookSiloShieldTooHigh, SkyhookNotVulnerableToTheft, Extract errors, Unsupported
+    // Component guards: ShipNotInSpace, NotFound, InvalidState, TargetNotWithinRangeGeneric, InvalidArgument, InvalidState, CannotExtractPermissionDenied, NotSupported
     assert_eq!(handle_skyhook_component_call(&ctx, &s_ok, sys_id, char_id, 999_777, sh_id, "orbitalSkyhook", "is_character_authorised", &[]).await.unwrap_err().code, "ShipNotInSpace");
-    assert_eq!(handle_skyhook_component_call(&ctx, &s_ok, sys_id, char_id, ship_cruiser, 999_666, "orbitalSkyhook", "is_character_authorised", &[]).await.unwrap_err().code, "SkyhookNotFound");
+    assert_eq!(handle_skyhook_component_call(&ctx, &s_ok, sys_id, char_id, ship_cruiser, 999_666, "orbitalSkyhook", "is_character_authorised", &[]).await.unwrap_err().code, "NotFound");
     assert_eq!(handle_skyhook_component_call(&ctx, &s_ok, sys_id + 1, char_id, ship_cruiser, sh_id, "orbitalSkyhook", "is_character_authorised", &[]).await.unwrap_err().code, "ShipNotInSpace");
 
     // Move ship_cruiser within 1 km of skyhook at p_pos; keep ship_frig far for OutOfSkyhookLinkRange then move close for IneligibleShipForSkyhookLink
@@ -867,7 +867,7 @@ async fn skyhook_anchor_component_error_guards_and_tick_branches() {
         speed_fraction: 0.0,
         mode: MovementMode::Stop,
     }).await;
-    assert_eq!(handle_skyhook_component_call(&ctx, &s_ok, sys_id, char_id, ship_frig, sh_id, "linkWithShip", "InitiateLink", &[]).await.unwrap_err().code, "OutOfSkyhookLinkRange");
+    assert_eq!(handle_skyhook_component_call(&ctx, &s_ok, sys_id, char_id, ship_frig, sh_id, "linkWithShip", "InitiateLink", &[]).await.unwrap_err().code, "TargetNotWithinRangeGeneric");
 
     let _ = sys_handle.remove_ball(ship_frig).await;
     let _ = sys_handle.spawn_ball(Ball {
@@ -882,18 +882,18 @@ async fn skyhook_anchor_component_error_guards_and_tick_branches() {
         speed_fraction: 0.0,
         mode: MovementMode::Stop,
     }).await;
-    assert_eq!(handle_skyhook_component_call(&ctx, &s_ok, sys_id, char_id, ship_frig, sh_id, "linkWithShip", "InitiateLink", &[]).await.unwrap_err().code, "IneligibleShipForSkyhookLink");
+    assert_eq!(handle_skyhook_component_call(&ctx, &s_ok, sys_id, char_id, ship_frig, sh_id, "linkWithShip", "InitiateLink", &[]).await.unwrap_err().code, "InvalidArgument");
 
     ctx.db.with_mut_snapshot(|snap| { snap.structures.get_mut(&sh_id).unwrap().shield_hp = 5_000_000.0; });
-    assert_eq!(handle_skyhook_component_call(&ctx, &s_ok, sys_id, char_id, ship_cruiser, sh_id, "linkWithShip", "InitiateLink", &[]).await.unwrap_err().code, "SkyhookSiloShieldTooHigh");
+    assert_eq!(handle_skyhook_component_call(&ctx, &s_ok, sys_id, char_id, ship_cruiser, sh_id, "linkWithShip", "InitiateLink", &[]).await.unwrap_err().code, "InvalidState");
 
     ctx.db.with_mut_snapshot(|snap| { snap.structures.get_mut(&sh_id).unwrap().shield_hp = 0.0; });
-    assert_eq!(handle_skyhook_component_call(&ctx, &s_ok, sys_id, char_id, ship_cruiser, sh_id, "linkWithShip", "InitiateLink", &[]).await.unwrap_err().code, "SkyhookNotVulnerableToTheft");
+    assert_eq!(handle_skyhook_component_call(&ctx, &s_ok, sys_id, char_id, ship_cruiser, sh_id, "linkWithShip", "InitiateLink", &[]).await.unwrap_err().code, "InvalidState");
 
     ctx.db.with_mut_snapshot(|snap| { snap.sov_runtime.skyhook_theft_windows.insert(sh_id, (now - 10, now + 3_600)); });
-    assert_eq!(handle_skyhook_component_call(&ctx, &s_nondir, sys_id, non_dir_char, ship_cruiser, sh_id, "orbitalSkyhook", "ExtractReagentsToShip", &[]).await.unwrap_err().code, "NotAuthorisedForSkyhookExtraction");
-    assert_eq!(handle_skyhook_component_call(&ctx, &s_ok, sys_id, char_id, ship_cruiser, sh_id, "orbitalSkyhook", "ExtractReagentsToShip", &[]).await.unwrap_err().code, "NoSecuredReagentsAvailable");
-    assert_eq!(handle_skyhook_component_call(&ctx, &s_ok, sys_id, char_id, ship_cruiser, sh_id, "orbitalSkyhook", "unknownMethod", &[]).await.unwrap_err().code, "UnsupportedComponentCall");
+    assert_eq!(handle_skyhook_component_call(&ctx, &s_nondir, sys_id, non_dir_char, ship_cruiser, sh_id, "orbitalSkyhook", "ExtractReagentsToShip", &[]).await.unwrap_err().code, "CannotExtractPermissionDenied");
+    assert_eq!(handle_skyhook_component_call(&ctx, &s_ok, sys_id, char_id, ship_cruiser, sh_id, "orbitalSkyhook", "ExtractReagentsToShip", &[]).await.unwrap_err().code, "InvalidState");
+    assert_eq!(handle_skyhook_component_call(&ctx, &s_ok, sys_id, char_id, ship_cruiser, sh_id, "orbitalSkyhook", "unknownMethod", &[]).await.unwrap_err().code, "NotSupported");
 
     // Deplete shield outside window -> ArmorReinforced -> StructureInvulnerable on subsequent hit
     ctx.db.with_mut_snapshot(|snap| {
@@ -902,7 +902,7 @@ async fn skyhook_anchor_component_error_guards_and_tick_branches() {
     });
     let reinforced = apply_skyhook_weapon_damage(&ctx, sh_id, 5_000.0).unwrap();
     assert_eq!(reinforced.dict_get("state").and_then(PyRep::as_str), Some("ArmorReinforced"));
-    assert_eq!(apply_skyhook_weapon_damage(&ctx, sh_id, 500.0).unwrap_err().code, "StructureInvulnerable");
+    assert_eq!(apply_skyhook_weapon_damage(&ctx, sh_id, 500.0).unwrap_err().code, "SovStructureReinforcedCantPerformOperation");
 
     // tick_skyhooks: expired window rolls forward, dead link removed, broken link (cloaked) restored, completed link drops jetcan!
     ctx.db.with_mut_snapshot(|snap| {
@@ -963,7 +963,7 @@ async fn skyhook_anchor_component_error_guards_and_tick_branches() {
             .await
             .unwrap_err()
             .code,
-        "SkyhookReagentBayNotFound"
+        "NotFound"
     );
 }
 
@@ -1250,7 +1250,7 @@ async fn skyhook_zero_shield_during_theft_window_reinforces_after_window_and_rep
     // Negative guard: hits during ArmorReinforced are rejected and do not damage armor/hull.
     let err = apply_skyhook_weapon_damage_with_attacker(&ctx, sh_a, 50_000.0, 0.0, 0.0, 0.0, attacker_id)
         .unwrap_err();
-    assert_eq!(err.code, "StructureInvulnerable");
+    assert_eq!(err.code, "SovStructureReinforcedCantPerformOperation");
 
     // Advance past reinforcement expiry -> tick_skyhooks exits to ArmorVulnerable with bumped last_damage_unix.
     ctx.advance_secs(reinf_until - ctx.now_unix() + 1);
@@ -1412,4 +1412,189 @@ async fn skyhook_zero_shield_during_theft_window_reinforces_after_window_and_rep
     assert_eq!(shield_hp, SKYHOOK_BASE_SHIELD_HP);
     assert_eq!(armor_hp, SKYHOOK_BASE_ARMOR_HP);
     assert_eq!(structure_hp, SKYHOOK_BASE_HULL_HP);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sov_gameplay_skyhook_rejections_populate_v24_typed_client_errors() {
+    use eve_proto::{BridgeRpcError, UserErrorKey, V24ClientErrorCatalogue};
+
+    let ctx = test_ctx();
+    let catalogue =
+        V24ClientErrorCatalogue::load_embedded().expect("load embedded V24 catalogue");
+    let assert_typed_v24 =
+        |err: BridgeRpcError, svc: &str, method: &str, expected: UserErrorKey| {
+            assert!(
+                err.client_error.is_some(),
+                "{svc}.{method} must populate client_error: {err:?}"
+            );
+            let mapped = err.to_client_error_mapped(svc, method);
+            assert!(
+                !mapped.used_unmapped_custom_info_fallback,
+                "{svc}.{method} hit unmapped CustomInfo fallback: {mapped:?}"
+            );
+            assert_eq!(
+                mapped.client_error.as_user_error().map(|(k, _)| k),
+                Some(expected),
+                "{svc}.{method} unexpected UserErrorKey: {mapped:?}"
+            );
+            catalogue
+                .validate_client_error(&mapped.client_error)
+                .unwrap_or_else(|v| panic!("{svc}.{method} failed V24 validation: {v:?}"));
+        };
+
+    let (sys_id, planet_id, _rtid, p_pos) = find_null_system_with_reagent_planet(&ctx);
+    let char_id = 91_810_001_i64;
+    let ceo_id = 91_810_002_i64;
+    let corp_id = 98_810_001_i64;
+    let other_corp_id = 98_810_002_i64;
+    let ship_id = 1_098_810_001_i64;
+    let skyhook_id = 1_098_810_010_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for (cid, co) in [(char_id, corp_id), (ceo_id, corp_id)] {
+            snap.characters.insert(
+                cid,
+                eve_db::CharacterRecord {
+                    character_id: cid,
+                    user_id: cid as u64,
+                    name: format!("Skyhook Tester {cid}"),
+                    corporation_id: co,
+                    solar_system_id: sys_id,
+                    active_ship_id: ship_id,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut corp = eve_db::CorporationRecord::new(corp_id, "Skyhook Ops", "SKOP", ceo_id);
+        corp.members.insert(char_id);
+        snap.corporations.insert(corp_id, corp);
+        snap.structures.insert(
+            skyhook_id,
+            UpwellStructureRecord {
+                structure_id: skyhook_id,
+                type_id: TYPE_ORBITAL_SKYHOOK,
+                owner_corp_id: other_corp_id,
+                solar_system_id: sys_id,
+                name: "Hostile Skyhook".into(),
+                position: p_pos,
+                state: "Online".into(),
+                ..Default::default()
+            },
+        );
+    });
+
+    let mut line_sess = SessionState::new(98_201);
+    line_sess.user_id = Some(char_id as u64);
+    line_sess.character_id = Some(char_id);
+    line_sess.corporation_id = Some(corp_id);
+    line_sess.solar_system_id = Some(sys_id);
+    line_sess.ship_id = Some(ship_id);
+
+    let role_err = handle_anchor_skyhook_rpc(&ctx, &mut line_sess, &[PyRep::Integer(i64::from(planet_id))])
+        .await
+        .unwrap_err();
+    assert_typed_v24(
+        role_err,
+        "structureDeployment",
+        "Anchor",
+        UserErrorKey::CantAnchorGantryInsufficientRoles,
+    );
+
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let _ = sys_handle
+        .spawn_ball(Ball {
+            id: ship_id,
+            type_id: 621,
+            position: DVec3::new(p_pos[0] + 1_000_000.0, p_pos[1], p_pos[2]),
+            velocity: DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 1.0,
+            mass: 1.0e7,
+            radius: 120.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await;
+
+    let mut dir_sess = SessionState::new(98_202);
+    dir_sess.user_id = Some(ceo_id as u64);
+    dir_sess.character_id = Some(ceo_id);
+    dir_sess.corporation_id = Some(corp_id);
+    dir_sess.corp_role = eve_db::corp_roles::ROLE_DIRECTOR;
+    dir_sess.solar_system_id = Some(sys_id);
+    dir_sess.ship_id = Some(ship_id);
+
+    let far_planet_err = handle_anchor_skyhook_rpc(
+        &ctx,
+        &mut dir_sess,
+        &[PyRep::Integer(i64::from(planet_id))],
+    )
+    .await
+    .unwrap_err();
+    assert_typed_v24(
+        far_planet_err,
+        "structureDeployment",
+        "Anchor",
+        UserErrorKey::CantAnchorItemNotNearPlanet,
+    );
+
+    sys_handle
+        .test_with_ballpark_mut_async(move |bp| {
+            bp.combat_states.entry(ship_id).or_default().is_cloaked = true;
+        })
+        .await;
+    let cloaked_err = handle_skyhook_component_call(
+        &ctx,
+        &dir_sess,
+        sys_id,
+        ceo_id,
+        ship_id,
+        skyhook_id,
+        "orbitalSkyhook",
+        "is_character_authorised",
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert_typed_v24(
+        cloaked_err,
+        "beyonce",
+        "CallComponentFromClient",
+        UserErrorKey::ShipCloaked,
+    );
+
+    let _ = sys_handle.remove_ball(ship_id).await;
+    let _ = sys_handle
+        .spawn_ball(Ball {
+            id: ship_id,
+            type_id: 621,
+            position: DVec3::new(p_pos[0] + 1_000.0, p_pos[1], p_pos[2]),
+            velocity: DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 1.0,
+            mass: 1.0e7,
+            radius: 120.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await;
+    let unauth_extract_err = handle_skyhook_component_call(
+        &ctx,
+        &dir_sess,
+        sys_id,
+        ceo_id,
+        ship_id,
+        skyhook_id,
+        "orbitalSkyhook",
+        "ExtractReagentsToShip",
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert_typed_v24(
+        unauth_extract_err,
+        "beyonce",
+        "CallComponentFromClient",
+        UserErrorKey::CannotExtractPermissionDenied,
+    );
 }

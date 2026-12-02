@@ -117,21 +117,21 @@ fn claimable_nullsec_exclusions_hack_errors_and_aftermath_noop() {
             .unwrap()
             .unwrap_err()
             .code,
-        "TargetDestroyed"
+        "InvalidState"
     );
     assert_eq!(
         try_handle_sov_hub_data_hack(&ctx, cid, hub_friendly, 1, &data_mod, 60.0, 20.0)
             .unwrap()
             .unwrap_err()
             .code,
-        "CannotHackFriendlySovHub"
+        "PermissionDenied"
     );
     assert_eq!(
         try_handle_sov_hub_data_hack(&ctx, cid, hub_hostile, 1, &data_mod, 60.0, 20.0)
             .unwrap()
             .unwrap_err()
             .code,
-        "HackingSkillRequired"
+        "PermissionDenied"
     );
 
     // Archaeology (3408) fallback skill allows hack
@@ -284,14 +284,14 @@ async fn mercden_component_guards_skyhook_auth_and_anchor_sov_hub_validation() {
             .await
             .unwrap_err()
             .code,
-        "MercenaryDenNotFound"
+        "NotFound"
     );
     assert_eq!(
         handle_mercden_component_call(&ctx, &sess, null_sys, cid, ship_id, den_id, "mercenaryDen", "extract_infomorphs", &[])
             .await
             .unwrap_err()
             .code,
-        "MercenaryDenNotInSystem"
+        "MercenaryDen_MustBeInShipInSolarsystem"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.get_mut(&den_id).unwrap().solar_system_id = null_sys;
@@ -301,7 +301,7 @@ async fn mercden_component_guards_skyhook_auth_and_anchor_sov_hub_validation() {
             .await
             .unwrap_err()
             .code,
-        "MercenaryDenOutOfRange"
+        "TargetNotWithinRangeGeneric"
     );
     let _ = ctx.systems.get_or_spawn(null_sys).remove_ball(ship_id).await;
     let _ = ctx
@@ -325,7 +325,7 @@ async fn mercden_component_guards_skyhook_auth_and_anchor_sov_hub_validation() {
             .await
             .unwrap_err()
             .code,
-        "NotMercenaryDenOwner"
+        "MercenaryDenUnknown"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.sov_runtime.mercenary_dens.get_mut(&den_id).unwrap().owner_char_id = cid;
@@ -335,7 +335,7 @@ async fn mercden_component_guards_skyhook_auth_and_anchor_sov_hub_validation() {
             .await
             .unwrap_err()
             .code,
-        "MercenaryDenReinforced"
+        "MercenaryDenExtractionDenied_Reinforced"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.sov_runtime.mercenary_dens.get_mut(&den_id).unwrap().enabled = true;
@@ -345,20 +345,20 @@ async fn mercden_component_guards_skyhook_auth_and_anchor_sov_hub_validation() {
             .await
             .unwrap_err()
             .code,
-        "NoInfomorphsAvailable"
+        "InvalidState"
     );
 
     // ConfirmSkyhookSovManagement: missing args, unauthorized role, then sov alliance director clamp (>100 -> 100)
     assert_eq!(
         handle_confirm_skyhook_sov_management(&ctx, &sess, &[]).await.unwrap_err().code,
-        "InvalidArguments"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_confirm_skyhook_sov_management(&ctx, &sess, &[PyRep::Integer(skyhook_id), PyRep::Integer(25)])
             .await
             .unwrap_err()
             .code,
-        "CorpRoleDenied"
+        "CantConfigureCorpStationMgrRoleLacking"
     );
     ctx.db.with_mut_snapshot(|snap| {
         let c = snap.corporations.get_mut(&corp_id).unwrap();
@@ -385,25 +385,25 @@ async fn mercden_component_guards_skyhook_auth_and_anchor_sov_hub_validation() {
 
     // handle_anchor_sov_hub_rpc guards
     sess.station_id = Some(60_003_760);
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "ShipDocked");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "ShipNotInSpace");
     sess.station_id = None;
 
     sess.solar_system_id = None;
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "NoSolarSystem");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "UnMachoDestination");
     sess.solar_system_id = Some(30_000_142);
     assert_eq!(
         handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code,
-        "CannotAnchorSovHubOutsideNullSec"
+        "CantAnchor"
     );
     sess.solar_system_id = Some(null_sys);
 
-    // Other alliance owns sov -> SovereigntyHeldByAnotherAlliance
+    // Other alliance owns sov -> CantAnchorStructureRequiresSovereignty
     ctx.db.with_mut_snapshot(|snap| {
         snap.system_states.get_mut(&null_sys).unwrap().sov_alliance_id = Some(ally_id + 1);
     });
     assert_eq!(
         handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code,
-        "SovereigntyHeldByAnotherAlliance"
+        "CantAnchorStructureRequiresSovereignty"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.system_states.get_mut(&null_sys).unwrap().sov_alliance_id = Some(ally_id);
@@ -425,7 +425,7 @@ async fn mercden_component_guards_skyhook_auth_and_anchor_sov_hub_validation() {
             .await
             .unwrap_err()
             .code,
-        "ItemOwnershipViolation"
+        "OwnershipOrLocationViolation"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.get_mut(&hub_item_id).unwrap().owner_id = cid;
@@ -435,14 +435,14 @@ async fn mercden_component_guards_skyhook_auth_and_anchor_sov_hub_validation() {
             .await
             .unwrap_err()
             .code,
-        "ItemNotInCargo"
+        "InvalidState"
     );
     assert_eq!(
         handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(9_999_998)])
             .await
             .unwrap_err()
             .code,
-        "MissingStructureItem"
+        "NotFound"
     );
 
     // Direct check for `tick_mercenary_den_reinforcements_in_snap`: HullReinforced -> HullVulnerable -> ShieldVulnerable

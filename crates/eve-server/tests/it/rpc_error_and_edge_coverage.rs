@@ -1667,14 +1667,14 @@ async fn test_corp_alliance_war_fw_and_sov_edges() {
             .await
             .unwrap_err()
             .code,
-        "InvalidArguments"
+        "InvalidArgument"
     );
     assert_eq!(
         rpc(&ctx, &mut s1, "sovMgr", "GetSovHubFuelAccessGroup", &[])
             .await
             .unwrap_err()
             .code,
-        "InvalidArguments"
+        "InvalidArgument"
     );
     assert!(rpc(&ctx, &mut s1, "sovMgr", "IsOnLocalSovHubFuelAccessGroup", &[]).await.is_ok());
 }

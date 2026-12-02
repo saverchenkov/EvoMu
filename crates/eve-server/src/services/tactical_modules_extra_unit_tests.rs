@@ -1127,7 +1127,7 @@ async fn two_context_isolation_for_entosis_nav_lock_and_precheck() {
         .await
         .unwrap_err()
         .code,
-        "CannotEntosisFriendlyStructure"
+        "PermissionDenied"
     );
 }
 

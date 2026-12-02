@@ -344,7 +344,7 @@ async fn skyhook_silo_link_preserves_combat_state_and_locks_enforces_shield_gate
         apply_skyhook_weapon_damage(&ctx, skyhook_id, f64::NAN)
             .unwrap_err()
             .code,
-        "InvalidDamage"
+        "InvalidArgument"
     );
     let hit1 = apply_skyhook_weapon_damage(&ctx, skyhook_id, 1_000.0).unwrap();
     assert_eq!(hit1.dict_get("shieldHP").and_then(PyRep::as_f64), Some(9_200.0));
@@ -464,7 +464,7 @@ async fn skyhook_silo_link_preserves_combat_state_and_locks_enforces_shield_gate
     )
     .await
     .unwrap_err();
-    assert_eq!(too_high.code, "SkyhookSiloShieldTooHigh");
+    assert_eq!(too_high.code, "InvalidState");
     ctx.db
         .with_mut_snapshot(|s| s.structures.get_mut(&skyhook_id).unwrap().shield_hp = 800.0);
 

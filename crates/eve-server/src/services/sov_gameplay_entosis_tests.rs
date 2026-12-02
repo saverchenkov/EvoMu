@@ -103,11 +103,11 @@ fn adm_vulnerability_windows_midnight_wrap_and_flex_upgrade_gates() {
 
     // High-sec rejects Flex structures
     let hs_err = require_flex_sov_upgrade_online(&ctx, 30_000_142, TYPE_ANSIBLEX_JUMP_BRIDGE).unwrap_err();
-    assert_eq!(hs_err.code, "CannotAnchorFlexOutsideSovNull");
+    assert_eq!(hs_err.code, "CantAnchor");
 
     // Null-sec without online upgrade rejects Ansiblex
     let upg_err = require_flex_sov_upgrade_online(&ctx, null_sys, TYPE_ANSIBLEX_JUMP_BRIDGE).unwrap_err();
-    assert_eq!(upg_err.code, "RequiredSovUpgradeOffline");
+    assert_eq!(upg_err.code, "CantAnchorMissingUpgrade");
 
     // Install online upgrade -> passes
     ctx.db.with_mut_snapshot(|snap| {
@@ -124,7 +124,7 @@ fn adm_vulnerability_windows_midnight_wrap_and_flex_upgrade_gates() {
     // Hacked hub blocks Flex structure anchoring
     crate::services::sov_services::record_hub_hack(&ctx, null_sys, hub_id, 600);
     let hack_err = require_flex_sov_upgrade_online(&ctx, null_sys, TYPE_ANSIBLEX_JUMP_BRIDGE).unwrap_err();
-    assert_eq!(hack_err.code, "SovHubHacked");
+    assert_eq!(hack_err.code, "InvalidState");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -216,7 +216,7 @@ async fn entosis_precheck_capture_progress_strontium_and_reinforcement() {
     let friendly_err = precheck_entosis_activation(&ctx, hub_id, def_ship, def_char)
         .await
         .unwrap_err();
-    assert_eq!(friendly_err.code, "CannotEntosisFriendlyStructure");
+    assert_eq!(friendly_err.code, "PermissionDenied");
 
     // Attacker precheck succeeds
     assert!(precheck_entosis_activation(&ctx, hub_id, att_ship, att_char)
@@ -266,7 +266,7 @@ async fn entosis_precheck_capture_progress_strontium_and_reinforcement() {
             .await
             .unwrap_err()
             .code,
-        "CannotEntosisFriendlyStructure"
+        "PermissionDenied"
     );
     clear_active_entosis_links(&ctx);
     insert_active_entosis_link(
@@ -1912,6 +1912,141 @@ async fn cold_system_tick_sov_gameplay_defers_upgrade_and_mto_balls_without_waki
         + 1;
     assert!(upg_h.get_ball_snapshot(first_ore_aid).await.unwrap().is_some());
     assert!(mto_h.get_ball_snapshot(mto_ball_id).await.unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sov_gameplay_entosis_rejections_populate_v24_typed_client_errors() {
+    use eve_proto::{BridgeRpcError, UserErrorKey, V24ClientErrorCatalogue};
+
+    let ctx = test_ctx();
+    let catalogue =
+        V24ClientErrorCatalogue::load_embedded().expect("load embedded V24 catalogue");
+    let assert_typed_v24 =
+        |err: BridgeRpcError, svc: &str, method: &str, expected: UserErrorKey| {
+            assert!(
+                err.client_error.is_some(),
+                "{svc}.{method} must populate client_error: {err:?}"
+            );
+            let mapped = err.to_client_error_mapped(svc, method);
+            assert!(
+                !mapped.used_unmapped_custom_info_fallback,
+                "{svc}.{method} hit unmapped CustomInfo fallback: {mapped:?}"
+            );
+            assert_eq!(
+                mapped.client_error.as_user_error().map(|(k, _)| k),
+                Some(expected),
+                "{svc}.{method} unexpected UserErrorKey: {mapped:?}"
+            );
+            catalogue
+                .validate_client_error(&mapped.client_error)
+                .unwrap_or_else(|v| panic!("{svc}.{method} failed V24 validation: {v:?}"));
+        };
+
+    let mut null_systems: Vec<u32> = ctx
+        .sde
+        .solar_systems
+        .values()
+        .filter(|s| crate::services::sov_gameplay::is_claimable_nullsec_system(&ctx.sde, s.solar_system_id))
+        .map(|s| s.solar_system_id)
+        .collect();
+    null_systems.sort_unstable();
+    let null_sys = null_systems[0];
+
+    let no_hub_err = require_flex_sov_upgrade_online(&ctx, null_sys, TYPE_ANSIBLEX_JUMP_BRIDGE)
+        .unwrap_err();
+    assert_typed_v24(
+        no_hub_err,
+        "structureDeployment",
+        "Anchor",
+        UserErrorKey::CantAnchorNoInfrastructureHub,
+    );
+
+    let hub_id = 1_098_830_010_i64;
+    let ship_id = 1_098_830_001_i64;
+    let no_ally_char = 91_830_001_i64;
+    let att_char = 91_830_002_i64;
+    let no_ally_corp = 98_830_001_i64;
+    let att_corp = 98_830_002_i64;
+    let att_ally = 99_830_002_i64;
+    let def_ally = 99_830_001_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.insert(
+            no_ally_char,
+            eve_db::CharacterRecord {
+                character_id: no_ally_char,
+                user_id: no_ally_char as u64,
+                name: "No Ally Attacker".into(),
+                corporation_id: no_ally_corp,
+                alliance_id: None,
+                solar_system_id: null_sys,
+                ..Default::default()
+            },
+        );
+        snap.characters.insert(
+            att_char,
+            eve_db::CharacterRecord {
+                character_id: att_char,
+                user_id: att_char as u64,
+                name: "Ally Attacker".into(),
+                corporation_id: att_corp,
+                alliance_id: Some(att_ally),
+                solar_system_id: null_sys,
+                ..Default::default()
+            },
+        );
+        snap.corporations.insert(
+            no_ally_corp,
+            eve_db::CorporationRecord::new(no_ally_corp, "No Ally", "NOAL", no_ally_char),
+        );
+        let mut ac = eve_db::CorporationRecord::new(att_corp, "Ally Corp", "ALCP", att_char);
+        ac.alliance_id = Some(att_ally);
+        snap.corporations.insert(att_corp, ac);
+        snap.system_states.entry(null_sys).or_default().sov_alliance_id = Some(def_ally);
+        snap.structures.insert(
+            hub_id,
+            UpwellStructureRecord {
+                structure_id: hub_id,
+                type_id: TYPE_SOVEREIGNTY_HUB,
+                owner_corp_id: 98_830_099,
+                solar_system_id: null_sys,
+                name: "Entosis V24 Hub".into(),
+                position: [0.0, 0.0, 0.0],
+                state: "ArmorReinforced".into(),
+                fuel_blocks: 500,
+                ..Default::default()
+            },
+        );
+    });
+
+    let missing_upg_err =
+        require_flex_sov_upgrade_online(&ctx, null_sys, TYPE_ANSIBLEX_JUMP_BRIDGE).unwrap_err();
+    assert_typed_v24(
+        missing_upg_err,
+        "structureDeployment",
+        "Anchor",
+        UserErrorKey::CantAnchorMissingUpgrade,
+    );
+
+    let no_ally_err = precheck_entosis_activation(&ctx, hub_id, ship_id, no_ally_char)
+        .await
+        .unwrap_err();
+    assert_typed_v24(
+        no_ally_err,
+        "dogmaIM",
+        "Activate",
+        UserErrorKey::DeniedActivateEntosisRequiresAllianceMembership,
+    );
+
+    let invuln_err = precheck_entosis_activation(&ctx, hub_id, ship_id, att_char)
+        .await
+        .unwrap_err();
+    assert_typed_v24(
+        invuln_err,
+        "dogmaIM",
+        "Activate",
+        UserErrorKey::DeniedActivateTargetCurrentlyInvulnerableToEntosis,
+    );
 }
 
 
