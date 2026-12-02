@@ -165,6 +165,74 @@ pub fn emit_interference_changed_clusterwide(
     }
 }
 
+/// Computes decayed Signal Interference for `solar_system_id` inside `reg` without persisting separately.
+pub(super) fn decayed_interference_level_in_reg(
+    reg: &mut crate::services::pve_special_sites::PveSpecialSitesRegistry,
+    solar_system_id: SolarSystemId,
+    now_sec: u64,
+    decay_window_secs: f64,
+) -> f64 {
+    let Some(entry) = reg.interference_by_system.get_mut(&solar_system_id) else {
+        return 0.0;
+    };
+    if entry.last_updated_sec > 0 && now_sec > entry.last_updated_sec {
+        let elapsed = now_sec - entry.last_updated_sec;
+        let decay = (elapsed as f64) / decay_window_secs;
+        entry.interference_level = (entry.interference_level - decay).max(0.0);
+        entry.band = if entry.interference_level >= 0.70 {
+            3
+        } else if entry.interference_level >= 0.35 {
+            2
+        } else {
+            1
+        };
+        entry.last_updated_sec = now_sec;
+    }
+    entry.interference_level
+}
+
+/// Applies Signal Interference delta & decay inside `reg`, returning `Some((level, band))` on change.
+pub(super) fn apply_interference_activity_in_reg(
+    reg: &mut crate::services::pve_special_sites::PveSpecialSitesRegistry,
+    solar_system_id: SolarSystemId,
+    activity_delta: f64,
+    decay_window_secs: f64,
+    now_sec: u64,
+) -> Option<(f64, u8)> {
+    let delta = activity_delta.clamp(0.0, 1.0);
+    let entry = reg.interference_by_system.entry(solar_system_id).or_insert(
+        crate::services::pve_special_sites::SystemInterferenceRecord {
+            solar_system_id,
+            interference_level: 0.0,
+            band: 1,
+            last_updated_sec: now_sec,
+        },
+    );
+    let initial_level = entry.interference_level;
+    if entry.last_updated_sec > 0 && now_sec > entry.last_updated_sec {
+        let elapsed = now_sec - entry.last_updated_sec;
+        let decay = (elapsed as f64) / decay_window_secs;
+        entry.interference_level = (entry.interference_level - decay).max(0.0);
+    }
+    let prev = entry.band;
+    if delta > 0.0 {
+        entry.interference_level = (entry.interference_level + delta).clamp(0.0, 1.0);
+    }
+    entry.band = if entry.interference_level >= 0.70 {
+        3
+    } else if entry.interference_level >= 0.35 {
+        2
+    } else {
+        1
+    };
+    entry.last_updated_sec = now_sec;
+    if (entry.interference_level - initial_level).abs() > 1e-9 || entry.band != prev {
+        Some((entry.interference_level, entry.band))
+    } else {
+        None
+    }
+}
+
 /// Applies Signal Interference delta & decay for `solar_system_id`, returning `Some((level, band))` on change.
 pub(super) fn apply_interference_activity(
     ctx: &ServerContext,
@@ -172,43 +240,10 @@ pub(super) fn apply_interference_activity(
     activity_delta: f64,
     decay_window_secs: f64,
 ) -> Option<(f64, u8)> {
-    let delta = activity_delta.clamp(0.0, 1.0);
     let now_sec = ctx.now_unix();
-    let (prev_level, level, old_band, new_band) =
-        crate::services::pve_special_sites::with_pve_special_reg(ctx, |reg| {
-            let entry = reg.interference_by_system.entry(solar_system_id).or_insert(
-                crate::services::pve_special_sites::SystemInterferenceRecord {
-                    solar_system_id,
-                    interference_level: 0.0,
-                    band: 1,
-                    last_updated_sec: now_sec,
-                },
-            );
-            let initial_level = entry.interference_level;
-            if entry.last_updated_sec > 0 && now_sec > entry.last_updated_sec {
-                let elapsed = now_sec - entry.last_updated_sec;
-                let decay = (elapsed as f64) / decay_window_secs;
-                entry.interference_level = (entry.interference_level - decay).max(0.0);
-            }
-            let prev = entry.band;
-            if delta > 0.0 {
-                entry.interference_level = (entry.interference_level + delta).clamp(0.0, 1.0);
-            }
-            entry.band = if entry.interference_level >= 0.70 {
-                3
-            } else if entry.interference_level >= 0.35 {
-                2
-            } else {
-                1
-            };
-            entry.last_updated_sec = now_sec;
-            (initial_level, entry.interference_level, prev, entry.band)
-        });
-    if (level - prev_level).abs() > 1e-9 || new_band != old_band {
-        Some((level, new_band))
-    } else {
-        None
-    }
+    crate::services::pve_special_sites::with_pve_special_reg(ctx, |reg| {
+        apply_interference_activity_in_reg(reg, solar_system_id, activity_delta, decay_window_secs, now_sec)
+    })
 }
 
 #[cfg(test)]

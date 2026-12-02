@@ -92,10 +92,7 @@ pub fn reconcile_skill_queue_in_snap(
         .get(&char_id)
         .is_some_and(|q| !q.is_empty())
     {
-        if snap.skill_queues.contains_key(&char_id) {
-            snap.skill_queues.remove(&char_id);
-        }
-        return false;
+        return snap.clear_skill_queue(char_id).is_some();
     }
 
     let train_mult = ctx.skill_training_multiplier();
@@ -112,10 +109,7 @@ pub fn reconcile_skill_queue_in_snap(
         .unwrap_or_default();
     let paused = snap.paused_skill_queues.contains(&char_id);
 
-    let (changed, remove_empty_queue) = {
-        let Some(queue) = snap.skill_queues.get_mut(&char_id) else {
-            return false;
-        };
+    snap.mutate_skill_queue(char_id, |queue| {
         let prev_queue = queue.clone();
         let prev_head = prev_queue.first().map(|e| (e.type_id, e.target_level));
         queue.retain_mut(|q| {
@@ -195,12 +189,9 @@ pub fn reconcile_skill_queue_in_snap(
                 head.started_at_unix.get_or_insert(now_unix);
             }
         }
-        (*queue != prev_queue, queue.is_empty())
-    };
-    if remove_empty_queue {
-        snap.skill_queues.remove(&char_id);
-    }
-    changed
+        *queue != prev_queue
+    })
+    .unwrap_or(false)
 }
 
 /// Applies a validated skill mutation inside `snap`: updates `snap.skills`, keeps
@@ -582,8 +573,7 @@ pub fn reset_character_skills_to_race_starter(
         } else {
             wtx.snap.skills.insert(char_id, starter_skills_map);
         }
-        wtx.snap.skill_queues.remove(&char_id);
-        wtx.snap.paused_skill_queues.remove(&char_id);
+        wtx.snap.clear_skill_queue(char_id);
         if starter_history.is_empty() {
             wtx.snap.skill_history.remove(&char_id);
         } else {
@@ -662,7 +652,7 @@ mod tests {
                     skill_points: 256_000.0,
                 },
             );
-            snap.skill_queues.insert(
+            snap.set_skill_queue(
                 cid,
                 vec![eve_db::SkillQueueEntry {
                     type_id: extra_skill_id,

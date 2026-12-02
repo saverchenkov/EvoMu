@@ -358,7 +358,7 @@ async fn mutant_killers_load_slot_online_sort_db_blob_horizon_fallback_and_full_
     });
     assert!(!is_zarzakh_horizon_siege_active(&ctx));
 
-    // 3. Full ClusterMiscRuntimeState::from_db round-trip for char_energy, pads with materials, target cooldown/charges, used starters, toll quotes
+    // 3. Full DB round-trip for char_energy, pads with materials, target cooldown/charges, used starters, toll quotes
     let pad_sys = 30_002_537_u32;
     with_misc_state(&ctx, |st| {
         st.landing_pads.push(LandingPadRecord {
@@ -388,16 +388,6 @@ async fn mutant_killers_load_slot_online_sort_db_blob_horizon_fallback_and_full_
             contributed_materials: BTreeMap::new(),
         });
         st.used_starter_shipcaster_chars.insert(cid);
-        st.char_energy.insert(
-            cid,
-            crate::services::character_energy::CharacterEnergyState {
-                current_energy: 42,
-                max_energy: 100,
-                last_update_time: 1_800_000_000,
-                recharge_rate: 1.5,
-                energy_rem: 0.25,
-            },
-        );
         st.target_cooldowns.insert(104_888_001, 1_800_000_500);
         st.target_charges.insert(104_888_001, 2);
         st.zarzakh_toll_quotes.insert(
@@ -411,6 +401,7 @@ async fn mutant_killers_load_slot_online_sort_db_blob_horizon_fallback_and_full_
             },
         );
     });
+    let _ = crate::services::character_energy::set_character_energy(&ctx, cid, 42);
     persist_misc_state(&ctx);
 
     let mut bp_pad = eve_destiny::Ballpark::new(pad_sys);
@@ -424,7 +415,10 @@ async fn mutant_killers_load_slot_online_sort_db_blob_horizon_fallback_and_full_
 
     let rehydrated = ClusterMiscRuntimeState::from_db(&ctx.db);
     assert!(rehydrated.used_starter_shipcaster_chars.contains(&cid));
-    assert_eq!(rehydrated.char_energy[&cid].current_energy, 42);
+    assert_eq!(
+        crate::services::character_energy::read_character_energy(&ctx, cid).current_energy,
+        42
+    );
     assert_eq!(rehydrated.target_charges.get(&104_888_001), Some(&2));
     assert_eq!(
         rehydrated.zarzakh_toll_quotes[&cid].quoted_toll_cents,

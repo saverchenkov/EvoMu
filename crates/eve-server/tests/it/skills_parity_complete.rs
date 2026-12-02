@@ -1236,7 +1236,7 @@ async fn queue_save_user_errors() {
                 },
             );
         }
-        snap.skill_queues.remove(&char_id);
+        snap.clear_skill_queue(char_id);
         snap.paused_skill_queues.remove(&char_id);
     });
     let _ = ctx.drain_notifications_for_char(char_id);

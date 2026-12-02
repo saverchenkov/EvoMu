@@ -60,7 +60,7 @@ pub struct TradeSessionState {
     pub cancelled: bool,
 }
 
-fn trade_note_id(trade_id: i64) -> i64 {
+pub(crate) fn trade_note_id(trade_id: i64) -> i64 {
     -(7_300_000_000_000_i64.saturating_add(trade_id.abs()))
 }
 
@@ -108,11 +108,10 @@ pub fn cancel_open_trades_for_character_in_snap(
     removed
 }
 
-pub fn cancel_open_trades_for_character(ctx: &ServerContext, char_id: i64) {
-    let cancelled = ctx
-        .db
-        .with_mut_snapshot(|snap| cancel_open_trades_for_character_in_snap(snap, char_id));
-    for (trade_id, char_a, char_b) in cancelled {
+/// Releases `trademgr` bound objects and emits `OnTradeCancel` for each cancelled trade tuple
+/// `(trade_id, char_a, char_b)`. Call strictly after DB transaction commit.
+pub fn notify_cancelled_trades(ctx: &ServerContext, cancelled: &[(i64, i64, i64)]) {
+    for &(trade_id, char_a, char_b) in cancelled {
         ctx.release_bound_objects_for_object("trademgr", trade_id);
         for party in [char_a, char_b] {
             ctx.emit_typed(
@@ -123,6 +122,13 @@ pub fn cancel_open_trades_for_character(ctx: &ServerContext, char_id: i64) {
             );
         }
     }
+}
+
+pub fn cancel_open_trades_for_character(ctx: &ServerContext, char_id: i64) {
+    let cancelled = ctx
+        .db
+        .with_mut_snapshot(|snap| cancel_open_trades_for_character_in_snap(snap, char_id));
+    notify_cancelled_trades(ctx, &cancelled);
 }
 
 pub(super) fn bill_note_id(bill_id: i64) -> i64 {

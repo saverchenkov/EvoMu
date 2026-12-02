@@ -7,17 +7,16 @@
 use crate::router::ServerContext;
 use eve_db::WorldStateSnapshot;
 use eve_machonet::SessionState;
-use crate::services::inventory_fitting::fitting_containers_ships::rpc_err;
 use eve_proto::{BridgeRpcError, PyRep};
 use std::collections::HashMap;
 
-/// Authorizes mutating certificate operations: requires GM role (`ServerContext::has_canonical_gm_role`).
+/// Authorizes mutating certificate operations: requires GM role (`SessionState::has_gm_role`).
 fn check_target_auth(
     session: &SessionState,
     _caller_cid: i64,
     _target_cid: i64,
 ) -> Result<(), BridgeRpcError> {
-    if crate::router::ServerContext::has_canonical_gm_role(session) {
+    if session.has_gm_role() {
         return Ok(());
     }
     Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::AccessDenied))
@@ -29,9 +28,7 @@ fn check_flags_auth(
     caller_cid: i64,
     target_cid: i64,
 ) -> Result<(), BridgeRpcError> {
-    if target_cid == caller_cid
-        || crate::router::ServerContext::has_canonical_gm_role(session)
-    {
+    if target_cid == caller_cid || session.has_gm_role() {
         return Ok(());
     }
     Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::AccessDenied))
@@ -170,8 +167,7 @@ pub fn get_my_certificates_pyrep(
 ) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
     let mut cert_map = derive_certificate_levels(ctx, char_id);
-    if crate::router::ServerContext::has_canonical_gm_role(session)
-    {
+    if session.has_gm_role() {
         ctx.db.with_snapshot(|snap| {
             let state = load_certificate_state(snap, char_id);
             for (cid, lvl) in state.certificates {
@@ -276,20 +272,20 @@ pub fn handle(
                 Some(arg) => match arg.as_i64() {
                     Some(id) if id > 0 => id,
                     _ => {
-                        return Some(Err(rpc_err(
+                        return Some(Err(BridgeRpcError::new(
                             "InvalidCharacterID",
                             "GetCertificatesByCharacter requires a positive characterID",
                         )))
                     }
                 },
             };
-            let is_gm = crate::router::ServerContext::has_canonical_gm_role(session);
+            let is_gm = session.has_gm_role();
             if target_char_id != char_id && !is_gm {
                 let char_exists = ctx
                     .db
                     .with_snapshot(|snap| snap.characters.contains_key(&target_char_id));
                 if !char_exists {
-                    return Some(Err(rpc_err(
+                    return Some(Err(BridgeRpcError::new(
                         "CharacterNotFound",
                         format!("Character {target_char_id} not found"),
                     )));
@@ -307,30 +303,13 @@ pub fn handle(
                     }
                 });
             }
-            let flags_map =
+            let mut flags_map =
                 ctx.db.with_snapshot(|snap| load_certificate_state(snap, target_char_id).flags);
             if target_char_id != char_id && !is_gm {
+                // Non-GM viewers receive only publicly flagged certificates; when all are private,
+                // EVE show-info expects empty dicts rather than an exception.
                 cert_map.retain(|cid, _| flags_map.get(cid).copied().unwrap_or(0) != 0);
-                if cert_map.is_empty() {
-                    return Some(Err(rpc_err(
-                        "CertificateAccessDenied",
-                        format!("Certificates for character {target_char_id} are private"),
-                    )));
-                }
-                let entries: Vec<(PyRep, PyRep)> = cert_map
-                    .into_iter()
-                    .map(|(cid, lvl)| (PyRep::Integer(cid as i64), PyRep::Integer(lvl as i64)))
-                    .collect();
-                let flag_entries: Vec<(PyRep, PyRep)> = flags_map
-                    .into_iter()
-                    .filter(|(_, f)| *f != 0)
-                    .map(|(cid, f)| (PyRep::Integer(cid as i64), PyRep::Integer(f as i64)))
-                    .collect();
-                return Some(Ok(PyRep::keyval([
-                    ("characterID", PyRep::Integer(target_char_id)),
-                    ("certificates", PyRep::Dict(entries)),
-                    ("certificateFlags", PyRep::Dict(flag_entries)),
-                ])));
+                flags_map.retain(|cid, f| *f != 0 && cert_map.contains_key(cid));
             }
             let entries: Vec<(PyRep, PyRep)> = cert_map
                 .into_iter()

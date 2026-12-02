@@ -35,7 +35,7 @@ pub(super) fn build_populated_snapshot() -> WorldStateSnapshot {
     snap.next_entity_id = 91_234_567;
     snap.wal_seq = 42;
     snap.markets_seeded = true;
-    snap.skill_queues.insert(
+    snap.set_skill_queue(
         cid,
         vec![SkillQueueEntry {
             type_id: 3300,

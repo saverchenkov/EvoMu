@@ -245,7 +245,7 @@ password_token = "cadet_secret_token"
     // Populate relational domain tables
     repo.with_mut_snapshot(|snap| {
         snap.skills.entry(c1_id).or_default().insert(3300, TrainedSkillRecord { type_id: 3300, level: 5, skill_points: 256_000.0 });
-        snap.skill_queues.insert(c1_id, vec![SkillQueueEntry { type_id: 3302, target_level: 4, start_sp: 8_000.0, end_sp: 45_255.0, duration_seconds: 1200.0, started_at_unix: None }]);
+        snap.set_skill_queue(c1_id, vec![SkillQueueEntry { type_id: 3302, target_level: 4, start_sp: 8_000.0, end_sp: 45_255.0, duration_seconds: 1200.0, started_at_unix: None }]);
         snap.market_orders.insert(800_101, MarketOrderRecord { order_id: 800_101, owner_id: c1_id, station_id: JITA_STATION_ID, region_id: 10_000_002, type_id: 34, is_bid: true, price: IskCents::from_isk(5), vol_entered: 5_000, vol_remaining: 5_000, min_volume: 1, is_npc: false, escrow: IskCents::from_isk(25_000) });
         snap.wallet_journal.push(WalletJournalEntry { entry_id: 900_101, character_id: c1_id, entry_type: "market_escrow".to_string(), amount: IskCents::from_isk(-25_000), balance_after: IskCents::from_isk(75_000), reason: "Buy order escrow".to_string() });
         snap.contracts.insert(910_101, eve_db::ContractRecord { contract_id: 910_101, issuer_id: c1_id, acceptor_id: None, contract_type: "ItemExchange".to_string(), status: "Outstanding".to_string(), price: IskCents::from_isk(200_000), reward: IskCents(0), collateral: IskCents(0), start_station_id: JITA_STATION_ID, end_station_id: JITA_STATION_ID, item_ids: vec![], expiration_unix: 2_000_000_000, ..Default::default() });

@@ -302,7 +302,7 @@ fn free_sp_skills_validation_prereqs_and_apply_branches() {
             ch.free_skill_points = 500.0;
             ch.skill_points = 0.0;
         }
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![
                 SkillQueueEntry {
@@ -445,7 +445,7 @@ fn free_sp_queue_get_and_apply_cover_alpha_skip_partial_and_errors() {
                 },
             );
         }
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![
                 SkillQueueEntry {
@@ -638,7 +638,7 @@ fn char_start_training_skill_covers_item_lookup_caps_reordering_and_mct() {
         );
         snap.paused_skill_queues.insert(char_id);
         snap.paused_skill_queues.remove(&other_char_id);
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![
                 SkillQueueEntry {
@@ -1072,7 +1072,7 @@ fn skill_points_level_and_bundle_info_cover_fallbacks() {
             ch.skill_points = 12_345.0;
         }
         snap.skills.remove(&char_id);
-        snap.skill_queues.remove(&char_id);
+        snap.clear_skill_queue(char_id);
     });
 
     // Fallback when skills map is empty -> ch.skill_points

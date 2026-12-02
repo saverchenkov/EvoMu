@@ -18,7 +18,6 @@ use std::collections::{HashMap, HashSet};
 pub const PLEX_TYPE_ID: TypeId = 44_992;
 pub const JITA_STATION_ID: i64 = 60_003_760;
 pub const THE_FORGE_REGION_ID: u32 = 10_000_002;
-const CORP_OFFICE_TYPE_ID: TypeId = 27;
 const MAX_CONTAINER_QUERY_BATCH: usize = 256;
 const MAX_CONTAINER_NESTING_DEPTH: usize = 8;
 const CORP_SAG_FIRST_FLAG: i64 = 116;
@@ -2945,7 +2944,8 @@ fn inspect_contract_container_items<'a>(
             let (walked_loc, enclosing_div) = resolve_corp_container_context(snap, cont.item_id)?;
             let root_loc = walked_loc.or(opts.location_hint).or(Some(cont.location_id));
             // Corporate offices hold multiple divisions, so each child authorizes via its own flag.
-            let cont_div = enclosing_div.filter(|_| cont.type_id != CORP_OFFICE_TYPE_ID);
+            let cont_div = enclosing_div
+                .filter(|_| cont.type_id != eve_sde::classification::type_ids::OFFICE);
             if let Some(cd) = cont_div {
                 access_cache.check(ctx, snap, cont.owner_id, char_id, root_loc, cd, now_unix)?;
             }

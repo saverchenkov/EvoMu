@@ -10,6 +10,7 @@ use eve_db::{AccountRecord, InventoryFlag};
 use eve_destiny::{Ball, MovementMode};
 use eve_machonet::service_roles;
 use eve_proto::PyRep;
+use glam::DVec3;
 use std::collections::HashMap;
 
 #[tokio::test]
@@ -1903,7 +1904,7 @@ async fn gm_giveskill_sets_syncs_removes_targets_and_prunes_queue_gh1137_1138() 
     let _ = ctx.drain_notifications_for_char(cid);
     ctx.db.with_mut_snapshot(|snap| {
         snap.paused_skill_queues.remove(&cid);
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             cid,
             vec![
                 eve_db::SkillQueueEntry {
@@ -2412,7 +2413,7 @@ async fn gm_setskill_and_giveskill_emptying_queue_removes_key_and_passes_sqlite_
     // 1. /giveskill completing the sole queued entry removes cid from snap.skill_queues.
     ctx.db.with_mut_snapshot(|snap| {
         snap.paused_skill_queues.remove(&cid);
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             cid,
             vec![eve_db::SkillQueueEntry {
                 type_id: 3300,
@@ -2448,7 +2449,7 @@ async fn gm_setskill_and_giveskill_emptying_queue_removes_key_and_passes_sqlite_
     // 2. /setskill removing prerequisite Spaceship Command (3327 -> 0) drops sole dependent
     //    queued entry Amarr Frigate (3331 L1) and removes cid from snap.skill_queues.
     ctx.db.with_mut_snapshot(|snap| {
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             cid,
             vec![eve_db::SkillQueueEntry {
                 type_id: 3331,
@@ -2483,7 +2484,7 @@ async fn gm_setskill_and_giveskill_emptying_queue_removes_key_and_passes_sqlite_
 
     // 3. /setskill removing a queued skill directly (3300 -> 0) empties the queue and removes key.
     ctx.db.with_mut_snapshot(|snap| {
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             cid,
             vec![eve_db::SkillQueueEntry {
                 type_id: 3300,
@@ -2516,9 +2517,11 @@ async fn gm_setskill_and_giveskill_emptying_queue_removes_key_and_passes_sqlite_
     );
     assert_removed_and_pre_clean(&ctx, "/setskill 0 removing sole queued skill");
 
-    // 4. Stale pre-existing empty Vec in snap.skill_queues is also cleaned up on /giveskill.
+    // 4. Stale pre-existing empty Vec in snap.skill_queues is also cleaned up on /giveskill,
+    // returning changed=true and clearing any stale paused flag (`ECO-104`).
     ctx.db.with_mut_snapshot(|snap| {
-        snap.skill_queues.insert(cid, Vec::new());
+        snap.seed_raw_empty_skill_queue_for_test(cid);
+        snap.paused_skill_queues.insert(cid);
     });
     let _ = ctx.drain_notifications_for_char(cid);
     let _ = ctx
@@ -2533,7 +2536,90 @@ async fn gm_setskill_and_giveskill_emptying_queue_removes_key_and_passes_sqlite_
         )
         .await
         .expect("/giveskill 3300 1 on stale empty queue");
+    assert!(
+        ctx.drain_notifications_for_char(cid)
+            .iter()
+            .any(|n| n.event == "OnNewSkillQueueSaved"),
+        "cleaning stale empty queue entry must report changed=true and emit OnNewSkillQueueSaved"
+    );
+    assert!(
+        ctx.db.with_snapshot(|s| !s.paused_skill_queues.contains(&cid)),
+        "cleaning stale empty queue entry must clear stale paused flag"
+    );
     assert_removed_and_pre_clean(&ctx, "/giveskill cleaning pre-existing empty Vec");
+
+    // 5. /setskill emptying a paused queue clears paused_skill_queues so the next created queue
+    // starts active rather than inheriting a stale paused flag (`ECO-104`).
+    ctx.dispatch_rpc(
+        &mut sess,
+        "skillMgr2",
+        None,
+        "SaveSkillQueue",
+        &[PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::Integer(3300),
+            PyRep::Integer(2),
+        ])])],
+        &kw,
+        None,
+    )
+    .await
+    .expect("SaveSkillQueue [3300 L2]");
+    ctx.dispatch_rpc(&mut sess, "skillMgr2", None, "AbortTraining", &[], &kw, None)
+        .await
+        .expect("pause skill queue via AbortTraining");
+    assert!(
+        ctx.db.with_snapshot(|s| s.paused_skill_queues.contains(&cid)),
+        "queue must be paused after AbortTraining"
+    );
+    ctx.dispatch_rpc(
+        &mut sess,
+        "slash",
+        None,
+        "SlashCmd",
+        &[PyRep::String("/setskill 3300 0".into())],
+        &kw,
+        None,
+    )
+    .await
+    .expect("/setskill 3300 0 while queue paused");
+    ctx.db.with_snapshot(|s| {
+        assert!(!s.skill_queues.contains_key(&cid));
+        assert!(
+            !s.paused_skill_queues.contains(&cid),
+            "/setskill emptying a paused queue must clear paused_skill_queues"
+        );
+    });
+    // Next queue built via SaveSkillQueue after re-injecting 3300 must not be blocked by stale paused flag.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.skills.entry(cid).or_default().insert(
+            3300,
+            eve_db::TrainedSkillRecord {
+                type_id: 3300,
+                level: 0,
+                skill_points: 0.0,
+            },
+        );
+    });
+    ctx.dispatch_rpc(
+        &mut sess,
+        "skillMgr2",
+        None,
+        "SaveSkillQueue",
+        &[PyRep::List(vec![PyRep::Tuple(vec![
+            PyRep::Integer(3300),
+            PyRep::Integer(1),
+        ])])],
+        &kw,
+        None,
+    )
+    .await
+    .expect("SaveSkillQueue after /setskill cleared queue");
+    ctx.db.with_snapshot(|s| {
+        assert!(!s.paused_skill_queues.contains(&cid));
+        let q = s.skill_queues.get(&cid).expect("new queue created");
+        assert_eq!(q.len(), 1);
+        assert!(q[0].started_at_unix.is_some());
+    });
 }
 
 #[tokio::test]

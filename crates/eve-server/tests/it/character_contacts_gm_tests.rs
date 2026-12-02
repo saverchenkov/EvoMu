@@ -205,13 +205,15 @@ async fn test_ch5_gm_command_dispatcher() {
     assert_eq!(gml_deny.code, "InsufficientRole");
     gm_sess.role = saved_role;
 
-    // Verify structured GM command audit log (char_id, cmd, ts, ok)
-    let audit_log = ctx.db.with_snapshot(|s| serde_json::to_string(&s.cluster_and_runtime.gm_audit_log).unwrap());
-    assert!(!ctx.db.with_snapshot(|s| s.cluster_and_runtime.gm_audit_log.is_empty()), "gm_audit_log must exist");
-    let entries: Vec<serde_json::Value> = serde_json::from_str(&audit_log).expect("valid audit JSON");
-    assert!(entries.iter().all(|e| e.get("ts").and_then(|v| v.as_u64()).unwrap_or(0) > 0 && e.get("char_id").is_some() && e.get("ok").is_some()));
+    // Verify structured GM command audit log (char_id, cmd, ts_unix, ok)
+    let entries = ctx.db.list_gm_audit_log().expect("gm_audit_log query");
+    assert!(!entries.is_empty(), "gm_audit_log must exist");
+    assert!(entries.iter().all(|e| e.ts_unix > 0 && e.char_id > 0));
     for expected in ["/giveisk", "/giveskill", "/createitem", "/tr", "/heal", "/location"] {
-        assert!(audit_log.contains(expected), "Audit log must contain {expected}");
+        assert!(
+            entries.iter().any(|e| e.cmd.contains(expected)),
+            "Audit log must contain {expected}"
+        );
     }
 }
 
@@ -666,13 +668,15 @@ async fn test_ch5_gm_spawn_attr_fit_kill_location_online_and_qa_tools() {
 
     // Verify structured GM command audit log for /spawn, /unspawn, /setattr, /getattr, /fit, /kill, /location, /online, and failed command
     let _ = ctx.dispatch_rpc(&mut gm_sess, "slash", None, "SlashCmd", &[PyRep::String("/giveisk -5".into())], &kw, None).await.expect_err("negative /giveisk fails");
-    let audit_log = ctx.db.with_snapshot(|s| serde_json::to_string(&s.cluster_and_runtime.gm_audit_log).unwrap());
-    assert!(!ctx.db.with_snapshot(|s| s.cluster_and_runtime.gm_audit_log.is_empty()), "gm_audit_log must exist");
-    let entries: Vec<serde_json::Value> = serde_json::from_str(&audit_log).expect("valid audit JSON");
-    assert!(entries.iter().any(|e| e.get("cmd").and_then(|v| v.as_str()) == Some("/giveisk -5") && e.get("ok") == Some(&serde_json::Value::Bool(false))));
-    assert!(entries.iter().filter(|e| e.get("cmd").and_then(|v| v.as_str()) != Some("/giveisk -5")).all(|e| e.get("ts").and_then(|v| v.as_u64()).unwrap_or(0) > 0 && e.get("ok") == Some(&serde_json::Value::Bool(true))));
+    let entries = ctx.db.list_gm_audit_log().expect("gm_audit_log query");
+    assert!(!entries.is_empty(), "gm_audit_log must exist");
+    assert!(entries.iter().any(|e| e.cmd == "/giveisk -5" && !e.ok));
+    assert!(entries.iter().filter(|e| e.cmd != "/giveisk -5").all(|e| e.ts_unix > 0 && e.ok));
     for expected in ["/spawn", "/unspawn", "/setattr", "/getattr", "/fit", "/kill", "/location", "/online"] {
-        assert!(audit_log.contains(expected), "Audit log must contain {expected}");
+        assert!(
+            entries.iter().any(|e| e.cmd.contains(expected)),
+            "Audit log must contain {expected}"
+        );
     }
 }
 
@@ -848,5 +852,202 @@ async fn test_ch5_gm_spawn_veldspar_1230_in_space_delivers_add_balls2() {
             )
         }),
         "/unspawn must emit RemoveBall/RemoveBalls to observer: {rem_evs:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_gm_role_gating_rejects_non_privileged_sessions() {
+    // parity: feat:admin.gm-role-gating
+    eve_testkit::attest(&["feat:admin.gm-role-gating"]);
+    let ctx = ServerContext::new();
+    let kw = HashMap::new();
+
+    // 1. Regular player session (`ROLE_PLAYER_DEFAULT`) is rejected across slash, QA tools,
+    //    `GM_*` methods, `machoNet` GM endpoints, and `devToolsProvider`.
+    let mut player_sess = SessionState::new(945);
+    common::login_pilot(&ctx, &mut player_sess, "other", "other-secret").await;
+    ctx.dispatch_rpc(
+        &mut player_sess,
+        "charUnboundMgr",
+        None,
+        "SelectCharacterID",
+        &[PyRep::Integer(90_000_002)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("SelectCharacterID player");
+    assert!(!player_sess.has_gm_role());
+    assert!(!player_sess.has_senior_gm_role());
+
+    for (svc, method, args) in [
+        ("slash", "SlashCmd", vec![PyRep::String("/giveisk 1000".into())]),
+        ("slash", "SlashCmd", vec![PyRep::String("/online".into())]),
+        ("publicQaToolsServer", "MoveMeTo", vec![PyRep::Integer(30_000_142)]),
+        ("publicQaToolsServer", "SlashCmd", vec![PyRep::String("/whoami".into())]),
+        ("charUnboundMgr", "GetQAStarterSystemIDs", Vec::new()),
+        ("charUnboundMgr", "ToggleValidation", Vec::new()),
+        ("contractProxy", "GM_ExpireContract", vec![PyRep::Integer(1)]),
+        ("warRegistry", "GMJoinDefender", vec![PyRep::Integer(1)]),
+        (
+            "machoNet",
+            "ForwardCharacterNotification",
+            vec![PyRep::Integer(90_000_002)],
+        ),
+        (
+            "machoNet",
+            "SetGlobalConfigValue",
+            vec![PyRep::String("k".into()), PyRep::Integer(1)],
+        ),
+    ] {
+        let err = ctx
+            .dispatch_rpc(&mut player_sess, svc, None, method, &args, &kw, None)
+            .await
+            .expect_err("non-privileged player must be rejected");
+        assert_eq!(
+            err.code, "InsufficientRole",
+            "expected InsufficientRole for {svc}.{method}"
+        );
+    }
+
+    let player_can_give = ctx
+        .dispatch_rpc(
+            &mut player_sess,
+            "publicQaToolsServer",
+            None,
+            "CanGiveItemForMultifit",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .expect("CanGiveItemForMultifit returns Bool(false) for player");
+    assert_eq!(player_can_give, PyRep::Bool(false));
+
+    let dev_err = ctx
+        .dispatch_rpc(
+            &mut player_sess,
+            // rpc-lint: allow unregistered devToolsProvider GM-gate check
+            "devToolsProvider",
+            None,
+            "GetDevTools",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("devToolsProvider must have no accessible non-GM endpoints");
+    assert_eq!(dev_err.code, "UnimplementedRPC");
+
+    // 2. ROLE_QA passes QA endpoints (`publicQaToolsServer.*`), while `GM_*` and SeniorGm endpoints still reject.
+    ctx.db
+        .provision_gm_account("qa_gate_user", "qa-gate-pass", 90_991_001, "QA Gate");
+    ctx.db
+        .set_account_role(
+            "qa_gate_user",
+            eve_machonet::service_roles::ROLE_PLAYER_DEFAULT
+                | eve_machonet::service_roles::ROLE_QA,
+        )
+        .expect("set QA role");
+    let mut qa_sess = SessionState::new(946);
+    common::login_pilot(&ctx, &mut qa_sess, "qa_gate_user", "qa-gate-pass").await;
+    ctx.dispatch_rpc(
+        &mut qa_sess,
+        "charUnboundMgr",
+        None,
+        "SelectCharacterID",
+        &[PyRep::Integer(90_991_001)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("SelectCharacterID qa");
+    assert!(!qa_sess.has_gm_role());
+    assert!(!qa_sess.has_senior_gm_role());
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut qa_sess,
+            "publicQaToolsServer",
+            None,
+            "CanGiveItemForMultifit",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .expect("QA CanGiveItemForMultifit"),
+        PyRep::Bool(true)
+    );
+    for (svc, method, args) in [
+        ("slash", "SlashCmd", vec![PyRep::String("/giveisk 1000".into())]),
+        ("contractProxy", "GM_ExpireContract", vec![PyRep::Integer(1)]),
+        ("warRegistry", "GMJoinDefender", vec![PyRep::Integer(1)]),
+        ("charUnboundMgr", "GetQAStarterSystemIDs", Vec::new()),
+        ("charUnboundMgr", "ToggleValidation", Vec::new()),
+        (
+            "machoNet",
+            "ForwardCharacterNotification",
+            vec![PyRep::Integer(90_991_001)],
+        ),
+    ] {
+        let err = ctx
+            .dispatch_rpc(&mut qa_sess, svc, None, method, &args, &kw, None)
+            .await
+            .expect_err("ROLE_QA without GM mask must be rejected on GM/SeniorGm endpoints");
+        assert_eq!(
+            err.code, "InsufficientRole",
+            "expected InsufficientRole for QA session on {svc}.{method}"
+        );
+    }
+
+    // 3. Full GM session (`ROLE_GM_DEFAULT`) satisfies `has_gm_role`/`has_senior_gm_role` and passes.
+    ctx.db
+        .provision_gm_account("gm_gate_user", "gm-gate-pass", 90_991_002, "GM Gate");
+    let mut gm_sess = SessionState::new(947);
+    common::login_pilot(&ctx, &mut gm_sess, "gm_gate_user", "gm-gate-pass").await;
+    ctx.dispatch_rpc(
+        &mut gm_sess,
+        "charUnboundMgr",
+        None,
+        "SelectCharacterID",
+        &[PyRep::Integer(90_991_002)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("SelectCharacterID gm");
+    assert!(gm_sess.has_gm_role());
+    assert!(gm_sess.has_senior_gm_role());
+    let starter_ids = ctx
+        .dispatch_rpc(
+            &mut gm_sess,
+            "charUnboundMgr",
+            None,
+            "GetQAStarterSystemIDs",
+            &[],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GM GetQAStarterSystemIDs");
+    assert!(matches!(starter_ids, PyRep::List(ref items) if !items.is_empty()));
+    let isk_before = ctx
+        .db
+        .with_snapshot(|s| s.characters[&90_991_002].balance.to_wire_f64());
+    let giveisk = ctx
+        .dispatch_rpc(
+            &mut gm_sess,
+            "slash",
+            None,
+            "SlashCmd",
+            &[PyRep::String("/giveisk 100".into())],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GM /giveisk");
+    assert_eq!(
+        giveisk.dict_get("newBalanceISK").and_then(PyRep::as_f64),
+        Some(isk_before + 100.0)
     );
 }

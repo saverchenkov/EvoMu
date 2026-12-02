@@ -994,7 +994,7 @@ async fn skills_clones_location_ship_and_fittings_edge_branches() {
                 skill_points: 45_255.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             DEMO_CHAR_ID,
             vec![SkillQueueEntry {
                 type_id: 3402,

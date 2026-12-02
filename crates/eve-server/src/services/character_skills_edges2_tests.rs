@@ -139,7 +139,7 @@ fn catch_up_skill_queue_omega_lapse_paused_empty_future_and_midqueue_caps() {
         snap.characters.get_mut(&alt_char_id).unwrap().clone_grade = 2;
         snap.paused_skill_queues.remove(&char_id);
         snap.paused_skill_queues.remove(&alt_char_id);
-        snap.skill_queues.remove(&char_id);
+        snap.clear_skill_queue(char_id);
     });
     catch_up_skill_queue(&ctx, char_id);
     ctx.db.with_snapshot(|snap| {
@@ -159,7 +159,7 @@ fn catch_up_skill_queue_omega_lapse_paused_empty_future_and_midqueue_caps() {
     ctx.db.with_mut_snapshot(|snap| {
         snap.characters.get_mut(&char_id).unwrap().clone_grade = 2;
         snap.paused_skill_queues.remove(&char_id);
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![SkillQueueEntry {
                 type_id: sk_a,
@@ -190,7 +190,7 @@ fn catch_up_skill_queue_omega_lapse_paused_empty_future_and_midqueue_caps() {
                 },
             );
         }
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![
                 SkillQueueEntry {
@@ -258,7 +258,7 @@ fn catch_up_skill_queue_omega_lapse_paused_empty_future_and_midqueue_caps() {
                     skill_points: 0.0,
                 },
             );
-            snap.skill_queues.insert(
+            snap.set_skill_queue(
                 char_id,
                 vec![
                     SkillQueueEntry {
@@ -317,7 +317,7 @@ fn skill_queries_save_shapes_and_end_of_training_edge_cases() {
     // Empty skills & empty queue
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.remove(&char_id);
-        snap.skill_queues.remove(&char_id);
+        snap.clear_skill_queue(char_id);
         snap.paused_skill_queues.remove(&char_id);
     });
     match handle(&ctx, &mut sess, "skillMgr2", "GetAllSkills", &[], &kw).unwrap().unwrap() {
@@ -407,7 +407,7 @@ fn skill_queries_save_shapes_and_end_of_training_edge_cases() {
                 },
             );
         }
-        snap.skill_queues.remove(&char_id);
+        snap.clear_skill_queue(char_id);
         snap.paused_skill_queues.remove(&char_id);
     });
     let kv_payload = PyRep::keyval([
@@ -545,7 +545,7 @@ fn apply_free_sp_queue_sync_errors_and_inject_skill_into_brain_edges() {
                 skill_points: 0.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![
                 SkillQueueEntry {
@@ -974,7 +974,7 @@ fn skill_queue_requires_injected_and_published_skills_and_guards_catchup() {
             },
         );
 
-        snap.skill_queues.insert(char_id, vec![base_entry.clone()]);
+        snap.set_skill_queue(char_id, vec![base_entry.clone()]);
         snap.paused_skill_queues.insert(char_id);
         initial_hist_len = snap.skill_history.get(&char_id).map(|h| h.len()).unwrap_or(0);
 
@@ -1210,7 +1210,7 @@ fn skill_queue_requires_injected_and_published_skills_and_guards_catchup() {
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.paused_skill_queues.remove(&char_id);
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![
                 forged_uninjected.clone(),
@@ -1256,7 +1256,7 @@ fn skill_queue_requires_injected_and_published_skills_and_guards_catchup() {
 
     // ApplyFreeSkillPoints (1-arg) ignores & strips forged entries while advancing valid queued skill
     ctx.db.with_mut_snapshot(|snap| {
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![
                 forged_uninjected.clone(),
@@ -1289,7 +1289,7 @@ fn skill_queue_requires_injected_and_published_skills_and_guards_catchup() {
 
     // catch_up_skill_queue and advance_skill_queues skip & strip forged entries without granting them
     ctx.db.with_mut_snapshot(|snap| {
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![
                 SkillQueueEntry {
@@ -1310,7 +1310,7 @@ fn skill_queue_requires_injected_and_published_skills_and_guards_catchup() {
     });
 
     ctx.db.with_mut_snapshot(|snap| {
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![
                 SkillQueueEntry {
@@ -1393,7 +1393,7 @@ fn skill_queue_emptying_paths_remove_key_and_pass_sqlite_pre_roundtrip() {
                     skill_points: 0.0,
                 },
             );
-            snap.skill_queues.insert(
+            snap.set_skill_queue(
                 char_id,
                 vec![SkillQueueEntry {
                     type_id: skill_tid,

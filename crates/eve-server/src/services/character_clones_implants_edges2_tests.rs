@@ -513,9 +513,36 @@ fn jump_clone_station_structure_clone_state_price_and_standings_edges() {
         .code,
         "CloneNotFound"
     );
-    let clone_id_1 = ctx
-        .db
-        .with_snapshot(|s| s.jump_clones[&char_id][0].jump_clone_id);
+    let (clone_id_1, clone_id_2) = ctx.db.with_snapshot(|s| {
+        let clones = &s.jump_clones[&char_id];
+        (clones[0].jump_clone_id, clones[1].jump_clone_id)
+    });
+    assert_eq!(
+        handle_clones_and_sheet(
+            &ctx,
+            &mut sess,
+            "jumpCloneSvc",
+            "SetJumpCloneName",
+            &[PyRep::Integer(clone_id_1), PyRep::String("Alpha Clone".into())],
+            &kw,
+        )
+        .unwrap()
+        .unwrap(),
+        PyRep::None
+    );
+    assert_eq!(
+        handle_clones_and_sheet(
+            &ctx,
+            &mut sess,
+            "jumpCloneSvc",
+            "SetJumpCloneName",
+            &[PyRep::Integer(clone_id_2), PyRep::String("Beta Clone".into())],
+            &kw,
+        )
+        .unwrap()
+        .unwrap(),
+        PyRep::None
+    );
     assert_eq!(
         handle_clones_and_sheet(
             &ctx,
@@ -529,6 +556,30 @@ fn jump_clone_station_structure_clone_state_price_and_standings_edges() {
         .unwrap(),
         PyRep::Bool(true)
     );
+    ctx.db.with_snapshot(|s| {
+        assert!(crate::services::jump_clone_names::name_of(s, clone_id_1).is_empty());
+        assert_eq!(s.jump_clones.get(&char_id).map(Vec::len), Some(1));
+    });
+    assert_eq!(
+        handle_clones_and_sheet(
+            &ctx,
+            &mut sess,
+            "jumpCloneSvc",
+            "DestroyInstalledClone",
+            &[PyRep::Integer(clone_id_2)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap(),
+        PyRep::Bool(true)
+    );
+    ctx.db.with_snapshot(|s| {
+        assert!(
+            !s.jump_clones.contains_key(&char_id),
+            "destroying the last jump clone must remove the empty jump_clones map entry"
+        );
+        assert!(crate::services::jump_clone_names::name_of(s, clone_id_2).is_empty());
+    });
 
     // standingMgr.GetCharStandings & GetStandingTransactions (with & without from_filter)
     let ch_standings =

@@ -368,7 +368,7 @@ fn noop_mut_snapshot_skips_wal_and_skill_tick_emits_incremental_delta() {
                 skill_points: 8_000.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             90_000_001,
             vec![SkillQueueEntry {
                 type_id: 3300,
@@ -410,7 +410,7 @@ fn noop_mut_snapshot_skips_wal_and_skill_tick_emits_incremental_delta() {
         if let Some(sk) = snap.skills.get_mut(&90_000_001).and_then(|m| m.get_mut(&3300)) {
             sk.skill_points += 0.5;
         }
-        if let Some(q) = snap.skill_queues.get_mut(&90_000_001).and_then(|v| v.first_mut()) {
+        if let Some(q) = snap.skill_queues.0.get_mut(&90_000_001).and_then(|v| v.first_mut()) {
             q.start_sp += 0.5;
             q.duration_seconds -= 1.0;
         }
@@ -1241,7 +1241,7 @@ fn issue_826_with_mut_snapshot_cowmap_and_domain_rows_zero_cold_clones_and_zero_
             },
         );
         snap.skills.insert(cid, sk);
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             cid,
             vec![SkillQueueEntry {
                 type_id: 3300,
@@ -1340,7 +1340,7 @@ fn issue_826_with_mut_snapshot_cowmap_and_domain_rows_zero_cold_clones_and_zero_
                 skill_points: 1_415.0,
             },
         );
-        snap.skill_queues.get_mut(&cid).unwrap()[0].target_level = 5;
+        snap.skill_queues.0.get_mut(&cid).unwrap()[0].target_level = 5;
         snap.items.get_mut(&item_id).unwrap().quantity = 75;
         snap.market_orders.get_mut(&order_id).unwrap().vol_remaining = 60;
         snap.wallet_journal_meta.insert(

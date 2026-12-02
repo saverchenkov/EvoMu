@@ -1593,6 +1593,16 @@ pub struct StandingTransactionRecord {
     pub event_type_id: i64,
 }
 
+/// Append-only GM slash command audit entry persisted in SQLite `gm_audit_log` (`ECO-86`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GmAuditEntry {
+    pub id: i64,
+    pub char_id: i64,
+    pub cmd: String,
+    pub ts_unix: u64,
+    pub ok: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AsteroidRecord {

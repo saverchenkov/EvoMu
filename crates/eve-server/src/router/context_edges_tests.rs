@@ -258,7 +258,7 @@ fn advance_skill_queues_edges_alpha_cap_omega_lapse_and_no_ops() {
     // Paused queue character is skipped even with queue items present
     ctx.db.with_mut_snapshot(|snap| {
         snap.paused_skill_queues.insert(char_id);
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![SkillQueueEntry {
                 type_id: 3300,
@@ -331,7 +331,7 @@ fn advance_skill_queues_edges_alpha_cap_omega_lapse_and_no_ops() {
                 timestamp_unix: base,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![SkillQueueEntry {
                 type_id: 3300,

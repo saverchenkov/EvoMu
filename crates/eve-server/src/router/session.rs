@@ -32,7 +32,7 @@ impl ServerContext {
 
     /// Returns `true` when `session` holds at least one canonical GM privilege bit (`ROLE_GM_CANONICAL_MASK`).
     pub fn has_canonical_gm_role(session: &SessionState) -> bool {
-        Self::has_gm_role_mask(session.role, Self::ROLE_GM_CANONICAL_MASK)
+        session.has_gm_role()
     }
 
     pub fn require_auth(session: &SessionState) -> Result<u64, BridgeRpcError> {

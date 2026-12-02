@@ -170,6 +170,22 @@ pub const STATION_ID_MIN: i64 = 60_000_000;
 const HIGHSEC_MIN_SECURITY: f64 = 0.45;
 const STRUCTURE_ID_MIN: i64 = 1_000_000_000_000;
 
+/// Well-known EVE Online static type IDs (`invTypes`) shared across services.
+pub mod type_ids {
+    use crate::TypeId;
+
+    pub const OFFICE: TypeId = 27;
+    pub const ASSET_SAFETY_WRAP: TypeId = 60;
+    pub const CAPSULE: TypeId = 670;
+    pub const PLASTIC_WRAP: TypeId = 3468;
+    pub const CAPSULE_AURORAL: TypeId = 33328;
+
+    /// Returns `true` when `type_id` is a standard or Auroral pod capsule.
+    pub const fn is_capsule(type_id: TypeId) -> bool {
+        matches!(type_id, CAPSULE | CAPSULE_AURORAL)
+    }
+}
+
 /// Classification of an EVE owner/entity identifier (`eveowners` / CCP ID allocation ranges).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum OwnerKind {
@@ -1134,4 +1150,33 @@ fn classify_npc_group_name(lower: &str) -> NpcKind {
     }
 
     NpcKind::CombatPirate
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn type_id_constants_match_sde_inv_types() {
+        let sde = SdeRegistry::open(SdeRegistry::default_db_path())
+            .expect("data/evomu_sde.sqlite must open cleanly");
+        assert_eq!(sde.get_type(type_ids::OFFICE).unwrap().name, "Office");
+        assert_eq!(
+            sde.get_type(type_ids::ASSET_SAFETY_WRAP).unwrap().name,
+            "Asset Safety Wrap"
+        );
+        assert_eq!(sde.get_type(type_ids::CAPSULE).unwrap().name, "Capsule");
+        assert_eq!(
+            sde.get_type(type_ids::PLASTIC_WRAP).unwrap().name,
+            "Plastic Wrap"
+        );
+        assert_eq!(
+            sde.get_type(type_ids::CAPSULE_AURORAL).unwrap().name,
+            "Capsule - Genolution 'Auroral' 197-variant"
+        );
+        assert!(type_ids::is_capsule(type_ids::CAPSULE));
+        assert!(type_ids::is_capsule(type_ids::CAPSULE_AURORAL));
+        assert!(!type_ids::is_capsule(type_ids::PLASTIC_WRAP));
+        assert!(!type_ids::is_capsule(type_ids::ASSET_SAFETY_WRAP));
+    }
 }

@@ -179,7 +179,7 @@ fn setup_ui_and_features_env() -> (Arc<ServerContext>, EsiRouter) {
         );
         snap.skills.insert(char_id, skill_map);
 
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![
                 SkillQueueEntry {

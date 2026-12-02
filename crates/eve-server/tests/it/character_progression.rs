@@ -187,7 +187,7 @@ async fn test_ch1_skill_training_queue_engine() {
                 );
             }
         }
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             omega_char_id,
             vec![SkillQueueEntry {
                 type_id: 3300,
@@ -198,7 +198,7 @@ async fn test_ch1_skill_training_queue_engine() {
                 started_at_unix: None,
             }],
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             alpha_char_id,
             vec![SkillQueueEntry {
                 type_id: 3300,
@@ -244,7 +244,7 @@ async fn test_ch1_skill_training_queue_engine() {
         // Queue two skills:
         // Skill 1: Gunnery (3300) lvl 1, 30.0 -> 250.0 (needs 220 SP = 440 seconds)
         // Skill 2: Small Hybrid Turret (3301) lvl 1, 0.0 -> 250.0 (needs 250 SP = 500 seconds)
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             omega_char_id,
             vec![
                 SkillQueueEntry {
@@ -354,7 +354,7 @@ async fn test_ch1_skill_training_queue_engine() {
                 skill_points: 0.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             alpha_cap_id,
             vec![SkillQueueEntry {
                 type_id: 3300,

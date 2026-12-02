@@ -579,7 +579,7 @@ async fn test_esi4_character_clones_skills_location_fittings_assets_wallet_loyal
                 skill_points: 40_000.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![SkillQueueEntry {
                 type_id: 3300,

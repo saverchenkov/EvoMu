@@ -1478,3 +1478,614 @@ fn indexed_biomass_lock_chain_and_delete_character_zero_item_walks() {
     });
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_character_preserves_live_ship_ball_when_transaction_aborts() {
+    let ctx = test_ctx();
+    let uid = 1_u64;
+    let gm_cid = 90_000_001_i64;
+    let corp_id = 98_890_001_i64;
+    let sys_id = 30_000_142_u32;
+    let station_id = 60_003_760_i64;
+    let undocked_cid = 90_890_001_i64;
+    let undocked_ship = 91_890_001_i64;
+    let overflow_cid = 90_890_002_i64;
+    let overflow_ship = 91_890_002_i64;
+    let kw = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = snap.corporations.values().next().unwrap().clone();
+        corp.corporation_id = corp_id;
+        corp.name = "Biomass Rollback Corp".into();
+        corp.ticker = "BRBK".into();
+        corp.ceo_id = gm_cid;
+        corp.members = [gm_cid, overflow_cid].into_iter().collect();
+        corp.ensure_wallet_divisions();
+        corp.set_division_balance(1, IskCents(i64::MAX - 10));
+        snap.corporations.insert(corp_id, corp);
+
+        for (cid, ship_id, name, st_opt, bal, c_id) in [
+            (undocked_cid, undocked_ship, "UndockedBiomass", None, IskCents(0), 1_000_006),
+            (
+                overflow_cid,
+                overflow_ship,
+                "OverflowBiomass",
+                Some(station_id),
+                IskCents(1_000_00),
+                corp_id,
+            ),
+        ] {
+            let mut ch = snap.characters.get(&gm_cid).unwrap().clone();
+            ch.character_id = cid;
+            ch.user_id = uid;
+            ch.name = name.into();
+            ch.corporation_id = c_id;
+            ch.solar_system_id = sys_id;
+            ch.station_id = st_opt;
+            ch.structure_id = None;
+            ch.home_station_id = station_id;
+            ch.active_ship_id = ship_id;
+            ch.balance = bal;
+            snap.characters.insert(cid, ch);
+            snap.items.insert(
+                ship_id,
+                InventoryItemRecord {
+                    item_id: ship_id,
+                    type_id: 587,
+                    owner_id: cid,
+                    location_id: i64::from(sys_id),
+                    flag: InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+            let mut st = load_store(snap);
+            st.delete_prepared_unix.insert(cid, 1);
+            save_store(snap, &st);
+        }
+    });
+
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    for ship_id in [undocked_ship, overflow_ship] {
+        sys.spawn_ball_with_combat(
+            eve_destiny::Ball {
+                id: ship_id,
+                type_id: 587,
+                position: glam::DVec3::ZERO,
+                velocity: glam::DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 2.0,
+                mass: 1_000_000.0,
+                radius: 40.0,
+                speed_fraction: 1.0,
+                mode: eve_destiny::MovementMode::Stop,
+            },
+            eve_destiny::CombatState::default(),
+        )
+        .await
+        .expect("spawn test ship ball");
+    }
+
+    // 1. Non-GM DeleteCharacter when character is undocked in DB fails with CharacterMustBeDocked
+    // and leaves the live ship ball in space intact (no pre-commit remove_ball_sync).
+    let mut player_sess = SessionState {
+        session_id: 88_901,
+        user_id: Some(uid),
+        character_id: Some(undocked_cid),
+        corporation_id: Some(1_000_006),
+        solar_system_id: Some(sys_id),
+        role: eve_machonet::service_roles::ROLE_PLAYER_DEFAULT,
+        ..Default::default()
+    };
+    let undocked_err = handle(
+        &ctx,
+        &mut player_sess,
+        "charUnboundMgr",
+        "DeleteCharacter",
+        &[PyRep::Integer(undocked_cid)],
+        &kw,
+    )
+    .unwrap()
+    .expect_err("undocked DeleteCharacter must fail");
+    assert_eq!(undocked_err.code, "CharacterMustBeDocked");
+    assert!(sys.view().contains_ball(undocked_ship));
+    assert!(sys.view().combat_states.contains_key(&undocked_ship));
+
+    // 2. GM forced DeleteCharacter whose DB transaction aborts (WalletOverflow on corp inheritance)
+    // must leave the live ship ball in SystemActor intact.
+    let mut gm_sess = auth_session(uid, gm_cid, corp_id, sys_id);
+    gm_sess.role = eve_machonet::service_roles::ROLE_GML;
+    let overflow_err = handle(
+        &ctx,
+        &mut gm_sess,
+        "charUnboundMgr",
+        "DeleteCharacter",
+        &[PyRep::Integer(overflow_cid)],
+        &kw,
+    )
+    .unwrap()
+    .expect_err("WalletOverflow must abort forced DeleteCharacter");
+    assert_eq!(overflow_err.code, "WalletOverflow");
+    assert!(sys.view().contains_ball(overflow_ship));
+    assert!(sys.view().combat_states.contains_key(&overflow_ship));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters.get(&overflow_cid).unwrap().user_id, uid);
+    });
+}
+
+#[test]
+fn delete_character_destroys_plastic_wrap_preserves_asset_safety_wrap_and_clears_clone_names() {
+    use eve_sde::classification::type_ids;
+
+    let ctx = test_ctx();
+    let uid = 1_u64;
+    let ceo_cid = 90_000_001_i64;
+    let sac_cid = 90_890_101_i64;
+    let corp_id = 98_890_101_i64;
+    let station_id = 60_003_760_i64;
+    let wrap_id = 91_890_101_i64;
+    let wrapped_item_id = 91_890_102_i64;
+    let plastic_wrap_id = 91_890_103_i64;
+    let clone_id = 777_890_i64;
+    let kw = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = snap.corporations.values().next().unwrap().clone();
+        corp.corporation_id = corp_id;
+        corp.name = "Asset Safety Inherit Corp".into();
+        corp.ticker = "ASIC".into();
+        corp.ceo_id = ceo_cid;
+        corp.members = [ceo_cid, sac_cid].into_iter().collect();
+        snap.corporations.insert(corp_id, corp);
+
+        let mut ch = snap.characters.get(&ceo_cid).unwrap().clone();
+        ch.character_id = sac_cid;
+        ch.user_id = uid;
+        ch.name = "WrapOwner".into();
+        ch.corporation_id = corp_id;
+        ch.station_id = Some(station_id);
+        ch.structure_id = None;
+        ch.home_station_id = station_id;
+        ch.balance = IskCents(0);
+        snap.characters.insert(sac_cid, ch);
+
+        snap.items.insert(
+            91_890_100,
+            InventoryItemRecord {
+                item_id: 91_890_100,
+                type_id: type_ids::OFFICE,
+                owner_id: corp_id,
+                location_id: station_id,
+                flag: InventoryFlag::CorpSAG1,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            wrap_id,
+            InventoryItemRecord {
+                item_id: wrap_id,
+                type_id: type_ids::ASSET_SAFETY_WRAP,
+                owner_id: sac_cid,
+                location_id: station_id,
+                flag: InventoryFlag::Locked,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            wrapped_item_id,
+            InventoryItemRecord {
+                item_id: wrapped_item_id,
+                type_id: 34,
+                owner_id: sac_cid,
+                location_id: wrap_id,
+                flag: InventoryFlag::Locked,
+                quantity: 500,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            plastic_wrap_id,
+            InventoryItemRecord {
+                item_id: plastic_wrap_id,
+                type_id: type_ids::PLASTIC_WRAP,
+                owner_id: sac_cid,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+
+        let mut ext =
+            crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
+        ext.asset_safety_wraps.insert(
+            wrap_id,
+            crate::services::station_structure::structure_upwell_ops::AssetSafetyWrapRecord {
+                wrap_id,
+                owner_id: sac_cid,
+                is_corp: false,
+                source_structure_id: 1_000_000_000_999,
+                source_structure_name: "Test Astrahus".into(),
+                solar_system_id: 30_000_142,
+                created_unix: 100,
+                deliverable_after_unix: 200,
+                delivered_to_id: Some(station_id),
+                item_ids: vec![wrapped_item_id],
+                estimated_value_isk: 1_000.0,
+                nearest_npc_station_id: Some(station_id),
+                auto_delivered: false,
+                retrieval_fee_paid: true,
+            },
+        );
+        crate::services::station_structure::structure_upwell_ops::save_ext_state(snap, &ext);
+
+        snap.jump_clones.insert(
+            sac_cid,
+            vec![eve_db::JumpCloneRecord {
+                jump_clone_id: clone_id,
+                character_id: sac_cid,
+                location_id: station_id,
+                implants: Vec::new(),
+            }],
+        );
+        snap.item_custom_names.insert(
+            crate::services::jump_clone_names::JUMP_CLONE_NAMES_STORE_KEY,
+            serde_json::json!({ clone_id.to_string(): "PvP Clone" }).to_string(),
+        );
+
+        let mut st = load_store(snap);
+        st.delete_prepared_unix.insert(sac_cid, 1);
+        save_store(snap, &st);
+    });
+
+    let mut gm_sess = auth_session(uid, ceo_cid, corp_id, 30_000_142);
+    let rep = handle(
+        &ctx,
+        &mut gm_sess,
+        "charUnboundMgr",
+        "DeleteCharacter",
+        &[PyRep::Integer(sac_cid)],
+        &kw,
+    )
+    .unwrap()
+    .expect("DeleteCharacter ok");
+    assert_eq!(rep.dict_get("deleted"), Some(&PyRep::Bool(true)));
+
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            !snap.items.contains_key(&plastic_wrap_id),
+            "ephemeral Plastic Wrap (3468) must be removed on biomass"
+        );
+        let inherited_wrap = snap
+            .items
+            .get(&wrap_id)
+            .expect("Asset Safety Wrap (60) must be inherited by player corp with office");
+        assert_eq!(inherited_wrap.owner_id, corp_id);
+        let inherited_child = snap
+            .items
+            .get(&wrapped_item_id)
+            .expect("wrapped item must be inherited by player corp");
+        assert_eq!(inherited_child.owner_id, corp_id);
+        assert_eq!(inherited_child.location_id, wrap_id);
+        assert!(
+            crate::services::jump_clone_names::name_of(snap, clone_id).is_empty(),
+            "custom jump clone name must be cleared on biomass"
+        );
+    });
+}
+
+#[test]
+fn delete_character_cancels_open_station_trades_before_asset_disposition() {
+    use crate::services::wallet_services_ext::{trade_note_id, TradeSessionState};
+    use eve_sde::classification::type_ids;
+
+    let ctx = test_ctx();
+    let uid = 1_u64;
+    let ceo_cid = 90_000_001_i64;
+    let partner_cid = 90_000_002_i64;
+    let corp_sac_cid = 90_890_201_i64;
+    let npc_sac_cid = 90_890_202_i64;
+    let player_corp = 98_890_201_i64;
+    let npc_corp = 1_000_006_i64;
+    let station_id = 60_003_760_i64;
+    let corp_offer_item = 91_890_201_i64;
+    let npc_offer_item = 91_890_202_i64;
+    let partner_offer_item = 91_890_203_i64;
+    let corp_trade_id = 92_890_201_i64;
+    let npc_trade_id = 92_890_202_i64;
+    let kw = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = snap.corporations.values().next().unwrap().clone();
+        corp.corporation_id = player_corp;
+        corp.name = "Trade Biomass Corp".into();
+        corp.ticker = "TBC".into();
+        corp.ceo_id = ceo_cid;
+        corp.members = [ceo_cid, corp_sac_cid].into_iter().collect();
+        snap.corporations.insert(player_corp, corp);
+
+        for (cid, name, c_id, item_id) in [
+            (corp_sac_cid, "CorpTradeVictim", player_corp, corp_offer_item),
+            (npc_sac_cid, "NpcTradeVictim", npc_corp, npc_offer_item),
+        ] {
+            let mut ch = snap.characters.get(&ceo_cid).unwrap().clone();
+            ch.character_id = cid;
+            ch.user_id = uid;
+            ch.name = name.into();
+            ch.corporation_id = c_id;
+            ch.station_id = Some(station_id);
+            ch.structure_id = None;
+            ch.home_station_id = station_id;
+            ch.balance = IskCents(0);
+            snap.characters.insert(cid, ch);
+            snap.items.insert(
+                item_id,
+                InventoryItemRecord {
+                    item_id,
+                    type_id: 34,
+                    owner_id: cid,
+                    location_id: station_id,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 250,
+                    singleton: false,
+                    ..Default::default()
+                },
+            );
+            let mut st = load_store(snap);
+            st.delete_prepared_unix.insert(cid, 1);
+            save_store(snap, &st);
+        }
+
+        snap.items.insert(
+            91_890_200,
+            InventoryItemRecord {
+                item_id: 91_890_200,
+                type_id: type_ids::OFFICE,
+                owner_id: player_corp,
+                location_id: station_id,
+                flag: InventoryFlag::CorpSAG1,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            partner_offer_item,
+            InventoryItemRecord {
+                item_id: partner_offer_item,
+                type_id: 34,
+                owner_id: partner_cid,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 100,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+
+        for (tid, char_a, item_a, items_b) in [
+            (
+                corp_trade_id,
+                corp_sac_cid,
+                corp_offer_item,
+                vec![(partner_offer_item, 100)],
+            ),
+            (npc_trade_id, npc_sac_cid, npc_offer_item, Vec::new()),
+        ] {
+            let st = TradeSessionState {
+                trade_id: tid,
+                station_id,
+                char_a,
+                char_b: partner_cid,
+                items_a: vec![(item_a, 250)],
+                items_b,
+                money_a_cents: 0,
+                money_b_cents: 0,
+                accept_a: false,
+                accept_b: false,
+                completed: false,
+                cancelled: false,
+            };
+            snap.owner_notes.insert(
+                trade_note_id(tid),
+                eve_db::OwnerNoteRecord {
+                    note_id: trade_note_id(tid),
+                    character_id: -73,
+                    item_id: tid,
+                    label: format!("trade:{tid}"),
+                    note: serde_json::to_string(&st).unwrap(),
+                    timestamp_unix: 100,
+                },
+            );
+        }
+    });
+
+    let partner_uid = ctx
+        .db
+        .with_snapshot(|snap| snap.characters[&partner_cid].user_id);
+    ctx.db
+        .acquire_online_lock(partner_uid, 91_890_299, Some(partner_cid), true, ctx.now_unix())
+        .expect("register trade partner online lock");
+    let _ = ctx.drain_notifications_for_char(partner_cid);
+    let mut gm_sess = auth_session(uid, ceo_cid, player_corp, 30_000_142);
+    gm_sess.role = eve_machonet::service_roles::ROLE_GML;
+
+    // 1. Player corp with office inherits offered item rather than orphaning it on Doomheim.
+    let rep1 = handle(
+        &ctx,
+        &mut gm_sess,
+        "charUnboundMgr",
+        "DeleteCharacter",
+        &[PyRep::Integer(corp_sac_cid)],
+        &kw,
+    )
+    .unwrap()
+    .expect("DeleteCharacter corp trade victim");
+    assert_eq!(rep1.dict_get("deleted"), Some(&PyRep::Bool(true)));
+
+    // 2. NPC corp member's offered item is destroyed rather than orphaned on Doomheim.
+    let rep2 = handle(
+        &ctx,
+        &mut gm_sess,
+        "charUnboundMgr",
+        "DeleteCharacter",
+        &[PyRep::Integer(npc_sac_cid)],
+        &kw,
+    )
+    .unwrap()
+    .expect("DeleteCharacter npc trade victim");
+    assert_eq!(rep2.dict_get("deleted"), Some(&PyRep::Bool(true)));
+
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.owner_notes.contains_key(&trade_note_id(corp_trade_id)));
+        assert!(!snap.owner_notes.contains_key(&trade_note_id(npc_trade_id)));
+        assert_eq!(
+            snap.items
+                .get(&corp_offer_item)
+                .expect("offered item inherited by player corp")
+                .owner_id,
+            player_corp
+        );
+        assert!(
+            !snap.items.contains_key(&npc_offer_item),
+            "NPC corp offered item must be destroyed on biomass, not orphaned on Doomheim"
+        );
+        assert_eq!(snap.items.ids_owned_by(corp_sac_cid).count(), 0);
+        assert_eq!(snap.items.ids_owned_by(npc_sac_cid).count(), 0);
+        assert_eq!(snap.items[&partner_offer_item].owner_id, partner_cid);
+        assert!(!snap.is_item_locked_excluding_trade(partner_offer_item, None));
+    });
+    let partner_notifs = ctx.drain_notifications_for_char(partner_cid);
+    assert!(
+        partner_notifs
+            .iter()
+            .filter(|n| n.event == "OnTradeCancel")
+            .count()
+            >= 2,
+        "trade partner must receive OnTradeCancel for both cancelled biomass trades"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_character_releases_structure_control_without_phantom_capsule_or_structure_ball_removal() {
+    let ctx = test_ctx();
+    let uid = 1_u64;
+    let gm_cid = 90_000_001_i64;
+    let pilot_cid = 90_890_301_i64;
+    let corp_id = 98_890_301_i64;
+    let sys_id = 30_000_142_u32;
+    let struct_id = 1_000_890_301_i64;
+    let prev_ship_id = 91_890_301_i64;
+    let kw = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = snap.corporations.values().next().unwrap().clone();
+        corp.corporation_id = corp_id;
+        corp.name = "Structure Control Biomass Corp".into();
+        corp.ticker = "SCBC".into();
+        corp.ceo_id = gm_cid;
+        corp.members = [gm_cid, pilot_cid].into_iter().collect();
+        snap.corporations.insert(corp_id, corp);
+
+        snap.structures.insert(
+            struct_id,
+            eve_db::UpwellStructureRecord {
+                structure_id: struct_id,
+                type_id: 35832,
+                owner_corp_id: corp_id,
+                solar_system_id: sys_id,
+                name: "Controlled Astrahus".into(),
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 100,
+                ..Default::default()
+            },
+        );
+        let mut ext =
+            crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
+        ext.active_pilot_by_structure.insert(struct_id, pilot_cid);
+        ext.previous_ship_by_structure
+            .insert(struct_id, prev_ship_id);
+        crate::services::station_structure::structure_upwell_ops::save_ext_state(snap, &ext);
+
+        let mut ch = snap.characters.get(&gm_cid).unwrap().clone();
+        ch.character_id = pilot_cid;
+        ch.user_id = uid;
+        ch.name = "StructureController".into();
+        ch.corporation_id = 1_000_006;
+        ch.solar_system_id = sys_id;
+        // Undocked GM-forced biomass while controlling structure (`active_ship_id == struct_id`)
+        ch.station_id = None;
+        ch.structure_id = None;
+        ch.home_station_id = 60_003_760;
+        ch.active_ship_id = struct_id;
+        ch.balance = IskCents(0);
+        snap.characters.insert(pilot_cid, ch);
+    });
+
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    sys.spawn_ball_with_combat(
+        eve_destiny::Ball {
+            id: struct_id,
+            type_id: 35832,
+            position: glam::DVec3::new(10_000.0, 0.0, 0.0),
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 1.0,
+            mass: 1_000_000_000.0,
+            radius: 5_000.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Rigid,
+        },
+        eve_destiny::CombatState::default(),
+    )
+    .await
+    .expect("spawn structure ball");
+
+    let ball_ids_before: HashSet<i64> = sys.view().balls.keys().copied().collect();
+    let mut gm_sess = auth_session(uid, gm_cid, corp_id, sys_id);
+    gm_sess.role = eve_machonet::service_roles::ROLE_GML;
+    let rep = handle(
+        &ctx,
+        &mut gm_sess,
+        "charUnboundMgr",
+        "DeleteCharacter",
+        &[PyRep::Integer(pilot_cid)],
+        &kw,
+    )
+    .unwrap()
+    .expect("forced GM DeleteCharacter of structure controller succeeds");
+    assert_eq!(rep.dict_get("deleted"), Some(&PyRep::Bool(true)));
+
+    ctx.db.with_snapshot(|snap| {
+        let ext =
+            crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
+        assert!(!ext.active_pilot_by_structure.contains_key(&struct_id));
+        assert!(!ext.previous_ship_by_structure.contains_key(&struct_id));
+        assert_eq!(
+            snap.items.ids_owned_by(pilot_cid).count(),
+            0,
+            "biomassed structure controller must not receive a post-biomass phantom capsule"
+        );
+        let ch = &snap.characters[&pilot_cid];
+        assert_eq!(ch.user_id, 0);
+        assert_eq!(ch.active_ship_id, 0);
+    });
+    assert!(
+        sys.view().contains_ball(struct_id),
+        "live Upwell structure ball must remain in space when controller is biomassed"
+    );
+    let ball_ids_after: HashSet<i64> = sys.view().balls.keys().copied().collect();
+    assert_eq!(
+        ball_ids_after, ball_ids_before,
+        "biomass must neither remove the structure ball nor spawn any phantom capsule ball into SystemActor"
+    );
+}
+
+

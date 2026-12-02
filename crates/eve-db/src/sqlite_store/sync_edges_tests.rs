@@ -173,7 +173,7 @@ fn sync_dirty_skill_in_place_update_and_optional_field_paths() {
             skill_points: 24_000.0,
         },
     );
-    snap.skill_queues.insert(
+    snap.set_skill_queue(
         cid,
         vec![SkillQueueEntry {
             type_id: 3412,
@@ -393,7 +393,7 @@ fn replace_sqlite_and_sync_dirty_propagate_sqlite_errors_on_all_table_paths() {
             skill_points: 250.0,
         },
     );
-    snap.skill_queues.insert(
+    snap.set_skill_queue(
         cid,
         vec![SkillQueueEntry {
             type_id: 3300,
@@ -710,7 +710,7 @@ fn replace_sqlite_and_sync_dirty_propagate_sqlite_errors_on_all_table_paths() {
     cleared.accounts.clear();
     cleared.characters.clear();
     cleared.skills.clear();
-    cleared.skill_queues.clear();
+    cleared.skill_queues.0.clear();
     cleared.jump_clones.clear();
     cleared.active_implants.clear();
     cleared.items.clear();
@@ -814,7 +814,7 @@ fn changeset_and_selective_cold_domain_sync_branches() {
             skill_points: 1_415.0,
         },
     );
-    snap.skill_queues.insert(
+    snap.set_skill_queue(
         cid1,
         vec![SkillQueueEntry {
             type_id: 3300,
@@ -833,7 +833,7 @@ fn changeset_and_selective_cold_domain_sync_branches() {
     after = snap.clone();
     after.characters.get_mut(&cid1).unwrap().balance = IskCents(999_888_777);
     after.skills.get_mut(&cid1).unwrap().get_mut(&3300).unwrap().skill_points = 5_000.0;
-    after.skill_queues.get_mut(&cid1).unwrap()[0].start_sp = 5_000.0;
+    after.skill_queues.0.get_mut(&cid1).unwrap()[0].start_sp = 5_000.0;
     after.items.get_mut(&item_keep).unwrap().quantity += 7;
     after.items.remove(&item_del);
     after.market_orders.get_mut(&ord_upd).unwrap().vol_remaining = 4;

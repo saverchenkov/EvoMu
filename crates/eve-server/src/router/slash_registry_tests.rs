@@ -987,7 +987,7 @@ async fn slash_registry_batch4_gm_soak_commands_final_cutover_parity() {
                 skill_points: 256_000.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             cid,
             vec![eve_db::SkillQueueEntry {
                 type_id: 3300,
@@ -1334,7 +1334,8 @@ fn track2_wallet_and_skill_domain_parity_source_guard() {
 
     // 2. `auth_cache.rs` delegates `/giveisk` and `/giveskill`/`/setskill` to shared domain ops
     //    and retains zero direct wallet balance or trained-skill table mutations.
-    let auth_raw = fs::read_to_string(src_root.join("services/auth_cache.rs")).expect("auth_cache.rs");
+    let auth_raw = fs::read_to_string(src_root.join("services/character_gm_auth_slash.rs"))
+        .expect("character_gm_auth_slash.rs");
     let auth_prod = production_prefix(&auth_raw);
     for forbidden in [
         "reconcile_skill_queue_after_set_skill",
@@ -1519,7 +1520,8 @@ fn track2_items_domain_parity_source_guard() {
 
     // 1. `auth_cache.rs` routes `/giveitem` and `/createitem` through `domain::items`
     //    with zero raw `snap.items.insert` or `InventoryItemRecord` construction.
-    let auth_raw = fs::read_to_string(src_root.join("services/auth_cache.rs")).expect("auth_cache.rs");
+    let auth_raw = fs::read_to_string(src_root.join("services/character_gm_auth_slash.rs"))
+        .expect("character_gm_auth_slash.rs");
     let auth_prod = production_prefix(&auth_raw);
     for forbidden in [
         "handle_slash_give_item",
@@ -1787,8 +1789,8 @@ fn track2_combat_domain_parity_source_guard() {
 fn track2_transition_domain_parity_source_guard() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
 
-    let auth_raw =
-        fs::read_to_string(src_root.join("services/auth_cache.rs")).expect("services/auth_cache.rs");
+    let auth_raw = fs::read_to_string(src_root.join("services/character_gm_auth_slash.rs"))
+        .expect("services/character_gm_auth_slash.rs");
     let auth_prod = production_prefix(&auth_raw);
     let tp_start = auth_prod
         .find("async fn handle_slash_teleport(")

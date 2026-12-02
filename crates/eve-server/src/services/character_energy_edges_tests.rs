@@ -84,26 +84,36 @@ fn get_character_energy_edge_cases_and_notifications() {
     assert!(ctx.drain_notifications_for_char(cid).is_empty());
 
     // 1. Sub-minute elapsed with gained == 0: no update, no notification.
-    {
-        let mut g = ctx.cluster_misc_state.lock().unwrap();
-        let entry = g.char_energy.get_mut(&cid).unwrap();
+    ctx.db.with_mut_snapshot(|snap| {
+        let entry = snap
+            .cluster_and_runtime
+            .cluster_misc_state
+            .get_or_insert_with(Default::default)
+            .char_energy
+            .get_mut(&cid)
+            .unwrap();
         entry.current_energy = 50;
         entry.last_update_time = now_ft - 300_000_000; // 0.5 min
         entry.energy_rem = 0.0;
-    }
+    });
     let st_submin = get_character_energy(&ctx, cid);
     assert_eq!(st_submin.current_energy, 50);
     assert_eq!(st_submin.last_update_time, now_ft - 300_000_000);
     assert!(ctx.drain_notifications_for_char(cid).is_empty());
 
     // 2. >= 1 minute elapsed with gained == 0: accumulates remainder without notifying.
-    {
-        let mut g = ctx.cluster_misc_state.lock().unwrap();
-        let entry = g.char_energy.get_mut(&cid).unwrap();
+    ctx.db.with_mut_snapshot(|snap| {
+        let entry = snap
+            .cluster_and_runtime
+            .cluster_misc_state
+            .get_or_insert_with(Default::default)
+            .char_energy
+            .get_mut(&cid)
+            .unwrap();
         entry.current_energy = 50;
         entry.last_update_time = now_ft - 5 * 600_000_000; // 5 min * (100/1320) ~= 0.378 < 1.0
         entry.energy_rem = 0.0;
-    }
+    });
     let st_rem = get_character_energy(&ctx, cid);
     assert_eq!(st_rem.current_energy, 50);
     assert!(st_rem.energy_rem > 0.3 && st_rem.energy_rem < 0.4);
@@ -111,13 +121,18 @@ fn get_character_energy_edge_cases_and_notifications() {
     assert!(ctx.drain_notifications_for_char(cid).is_empty());
 
     // 3. Positive gain capped at max_energy zeroes remainder and emits OnCharacterEnergyChanged.
-    {
-        let mut g = ctx.cluster_misc_state.lock().unwrap();
-        let entry = g.char_energy.get_mut(&cid).unwrap();
+    ctx.db.with_mut_snapshot(|snap| {
+        let entry = snap
+            .cluster_and_runtime
+            .cluster_misc_state
+            .get_or_insert_with(Default::default)
+            .char_energy
+            .get_mut(&cid)
+            .unwrap();
         entry.current_energy = 98;
         entry.last_update_time = now_ft - 120 * 600_000_000; // ~9.09 CEQ
         entry.energy_rem = 0.7;
-    }
+    });
     let st_capped = get_character_energy(&ctx, cid);
     assert_eq!(st_capped.current_energy, DEFAULT_MAX_ENERGY);
     assert_eq!(st_capped.energy_rem, 0.0);
@@ -126,39 +141,54 @@ fn get_character_energy_edge_cases_and_notifications() {
     assert_eq!(notifs[0].event, "OnCharacterEnergyChanged");
 
     // 4. Full energy resets stale energy_rem and refreshes last_update_time.
-    {
-        let mut g = ctx.cluster_misc_state.lock().unwrap();
-        let entry = g.char_energy.get_mut(&cid).unwrap();
+    ctx.db.with_mut_snapshot(|snap| {
+        let entry = snap
+            .cluster_and_runtime
+            .cluster_misc_state
+            .get_or_insert_with(Default::default)
+            .char_energy
+            .get_mut(&cid)
+            .unwrap();
         entry.current_energy = DEFAULT_MAX_ENERGY;
         entry.last_update_time = now_ft - 600_000_000;
         entry.energy_rem = 0.42;
-    }
+    });
     let st_full = get_character_energy(&ctx, cid);
     assert_eq!(st_full.energy_rem, 0.0);
     assert_eq!(st_full.last_update_time, now_ft);
     assert!(ctx.drain_notifications_for_char(cid).is_empty());
 
     // 5. last_update_time <= 0 initializes timestamp without regenerating.
-    {
-        let mut g = ctx.cluster_misc_state.lock().unwrap();
-        let entry = g.char_energy.get_mut(&cid).unwrap();
+    ctx.db.with_mut_snapshot(|snap| {
+        let entry = snap
+            .cluster_and_runtime
+            .cluster_misc_state
+            .get_or_insert_with(Default::default)
+            .char_energy
+            .get_mut(&cid)
+            .unwrap();
         entry.current_energy = 25;
         entry.last_update_time = 0;
         entry.energy_rem = 0.25;
-    }
+    });
     let st_zero_ts = get_character_energy(&ctx, cid);
     assert_eq!(st_zero_ts.current_energy, 25);
     assert_eq!(st_zero_ts.last_update_time, now_ft);
     assert!(ctx.drain_notifications_for_char(cid).is_empty());
 
     // 6. recharge_rate <= 0 does not regenerate even after long elapsed time.
-    {
-        let mut g = ctx.cluster_misc_state.lock().unwrap();
-        let entry = g.char_energy.get_mut(&cid).unwrap();
+    ctx.db.with_mut_snapshot(|snap| {
+        let entry = snap
+            .cluster_and_runtime
+            .cluster_misc_state
+            .get_or_insert_with(Default::default)
+            .char_energy
+            .get_mut(&cid)
+            .unwrap();
         entry.current_energy = 10;
         entry.last_update_time = now_ft - 600 * 600_000_000;
         entry.recharge_rate = 0.0;
-    }
+    });
     let st_no_rate = get_character_energy(&ctx, cid);
     assert_eq!(st_no_rate.current_energy, 10);
     assert!(ctx.drain_notifications_for_char(cid).is_empty());
@@ -179,14 +209,30 @@ fn set_consume_and_rpc_edge_cases() {
     assert_eq!(notifs[0].event, "OnCharacterEnergyChanged");
 
     // set_character_energy migrates legacy max_energy == 5_000 even when current_energy != 5_000.
-    {
-        let mut g = ctx.cluster_misc_state.lock().unwrap();
-        let entry = g.char_energy.get_mut(&fresh_cid).unwrap();
+    ctx.db.with_mut_snapshot(|snap| {
+        let entry = snap
+            .cluster_and_runtime
+            .cluster_misc_state
+            .get_or_insert_with(Default::default)
+            .char_energy
+            .get_mut(&fresh_cid)
+            .unwrap();
         entry.max_energy = 5_000;
         entry.current_energy = 4_200;
         entry.recharge_rate = 9.0;
         entry.energy_rem = 0.8;
-    }
+    });
+    // read_character_energy, get_character_energy, and consume_character_energy all apply
+    // the exact same partial legacy migration (`max_energy > DEFAULT_MAX_ENERGY`, `ECO-103`).
+    let read_migrated = read_character_energy(&ctx, fresh_cid);
+    assert_eq!(read_migrated.max_energy, DEFAULT_MAX_ENERGY);
+    assert_eq!(read_migrated.current_energy, DEFAULT_MAX_ENERGY);
+    assert_eq!(read_migrated.energy_rem, 0.0);
+    let consumed_migrated = consume_character_energy(&ctx, fresh_cid, 30).unwrap();
+    assert_eq!(consumed_migrated.max_energy, DEFAULT_MAX_ENERGY);
+    assert_eq!(consumed_migrated.current_energy, 70);
+    let _ = ctx.drain_notifications_for_char(fresh_cid);
+
     let migrated = set_character_energy(&ctx, fresh_cid, 150);
     assert_eq!(migrated.max_energy, DEFAULT_MAX_ENERGY);
     assert_eq!(migrated.current_energy, DEFAULT_MAX_ENERGY);
@@ -213,4 +259,33 @@ fn set_consume_and_rpc_edge_cases() {
         .unwrap();
     assert_eq!(kv.dict_get("currentEnergy"), Some(&PyRep::Integer(DEFAULT_MAX_ENERGY)));
     assert_eq!(kv.dict_get("quiescentEnergyLevel"), Some(&PyRep::Integer(DEFAULT_MAX_ENERGY)));
+
+    // consume_character_energy preserves carried fractional energy_rem (`ECO-85`) and survives
+    // unrelated `persist_misc_state` calls (`ECO-84`).
+    let base_now_ft = unix_to_filetime(ctx.now_unix());
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.cluster_and_runtime
+            .cluster_misc_state
+            .get_or_insert_with(Default::default)
+            .char_energy
+            .insert(
+                fresh_cid,
+                CharacterEnergyState {
+                    current_energy: 60,
+                    max_energy: DEFAULT_MAX_ENERGY,
+                    last_update_time: base_now_ft,
+                    recharge_rate: DEFAULT_RECHARGE_RATE,
+                    energy_rem: 0.75,
+                },
+            );
+    });
+    let after_consume = consume_character_energy(&ctx, fresh_cid, 10).unwrap();
+    assert_eq!(after_consume.current_energy, 50);
+    assert!(
+        (after_consume.energy_rem - 0.75).abs() < 1e-9,
+        "consume must preserve carried fractional remainder"
+    );
+    crate::services::cluster_macho_misc_services::persist_misc_state(&ctx);
+    assert_eq!(read_character_energy(&ctx, fresh_cid).current_energy, 50);
+    let _ = ctx.drain_notifications_for_char(fresh_cid);
 }

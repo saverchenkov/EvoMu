@@ -397,7 +397,7 @@ impl WorldStateWalDelta {
             snap.skills.entry(cid).or_default().insert(sk.type_id, sk);
         }
         for (cid, q) in self.upserted_skill_queues {
-            snap.skill_queues.insert(cid, q);
+            snap.skill_queues.0.insert(cid, q);
         }
         for id in self.removed_items {
             snap.items.remove(&id);
@@ -1137,6 +1137,53 @@ impl WorldRepository {
         sqlite_store::list_quarantined_rows(&writer.conn)
     }
 
+    /// Appends a GM slash-command audit record directly to the append-only SQLite `gm_audit_log` table (`ECO-86`).
+    ///
+    /// Writes outside `WorldStateSnapshot` so slash commands never trigger hot-snapshot WAL churn
+    /// or truncate historical audit entries at a fixed cap.
+    pub fn append_gm_audit_entry(
+        &self,
+        char_id: i64,
+        cmd: &str,
+        ts_unix: u64,
+        ok: bool,
+    ) -> Result<i64, String> {
+        self.with_sqlite_conn(|conn| {
+            conn.execute(
+                "INSERT INTO gm_audit_log (char_id, cmd, ts_unix, ok) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![char_id, cmd, ts_unix as i64, i64::from(ok)],
+            )
+            .map_err(|e| format!("gm_audit_log insert failed: {e}"))?;
+            Ok(conn.last_insert_rowid())
+        })
+    }
+
+    /// Returns all append-only GM slash-command audit entries in insertion order (`ECO-86`).
+    pub fn list_gm_audit_log(&self) -> Result<Vec<crate::types::GmAuditEntry>, String> {
+        self.with_sqlite_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, char_id, cmd, ts_unix, ok FROM gm_audit_log ORDER BY id ASC",
+                )
+                .map_err(|e| format!("gm_audit_log prepare failed: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let ts_raw: i64 = row.get(3)?;
+                    let ok_raw: i64 = row.get(4)?;
+                    Ok(crate::types::GmAuditEntry {
+                        id: row.get(0)?,
+                        char_id: row.get(1)?,
+                        cmd: row.get(2)?,
+                        ts_unix: ts_raw.max(0) as u64,
+                        ok: ok_raw != 0,
+                    })
+                })
+                .map_err(|e| format!("gm_audit_log query failed: {e}"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("gm_audit_log row decode failed: {e}"))
+        })
+    }
+
     /// Returns the file path of the backing SQLite database if opened via [`Self::open_sqlite`].
     pub fn sqlite_path(&self) -> Option<&Path> {
         self.inner.sqlite_path.as_deref()
@@ -1163,6 +1210,7 @@ impl WorldRepository {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let audit_entries = self.list_gm_audit_log()?;
         let mut writer = repo.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         sqlite_store::replace_sqlite_from_snapshot(&mut writer.conn, &snap)?;
         sqlite_store::system_checkpoint::persist_clock_offset_secs(&writer.conn, offset_secs)?;
@@ -1172,6 +1220,43 @@ impl WorldRepository {
         )?;
         sqlite_store::save_jwt_secret(&writer.conn, &auth_rt.jwt_signing_secret)?;
         sqlite_store::replace_auth_runtime_in_sqlite(&mut writer.conn, &auth_rt)?;
+        {
+            let tx = writer
+                .conn
+                .transaction()
+                .map_err(|e| format!("gm_audit_log save transaction failed: {e}"))?;
+            tx.execute("DELETE FROM gm_audit_log", [])
+                .map_err(|e| format!("gm_audit_log clear failed: {e}"))?;
+            let seq_exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence')",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("sqlite_sequence lookup failed: {e}"))?;
+            if seq_exists {
+                tx.execute(
+                    "DELETE FROM sqlite_sequence WHERE name = 'gm_audit_log'",
+                    [],
+                )
+                .map_err(|e| format!("gm_audit_log sequence clear failed: {e}"))?;
+            }
+            for entry in &audit_entries {
+                tx.execute(
+                    "INSERT INTO gm_audit_log (id, char_id, cmd, ts_unix, ok) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    rusqlite::params![
+                        entry.id,
+                        entry.char_id,
+                        &entry.cmd,
+                        entry.ts_unix as i64,
+                        i64::from(entry.ok),
+                    ],
+                )
+                .map_err(|e| format!("gm_audit_log copy failed: {e}"))?;
+            }
+            tx.commit()
+                .map_err(|e| format!("gm_audit_log commit failed: {e}"))?;
+        }
         Ok(())
     }
 
@@ -1222,7 +1307,7 @@ impl WorldRepository {
             accounts: CowCell::new(HashMap::new()),
             characters: crate::indexed_tables::IndexedCharacterTable::new(),
             skills: CowMap::new(),
-            skill_queues: CowMap::new(),
+            skill_queues: SkillQueueMap::new(),
             jump_clones: CowCell::new(HashMap::new()),
             active_implants: CowCell::new(HashMap::new()),
             items: crate::indexed_tables::IndexedItemTable::new(),
@@ -2227,6 +2312,85 @@ mod r4_persistence_tests {
 
         drop(repo);
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn test_gm_audit_log_unbounded_sqlite_persistence_and_no_snapshot_churn() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "evomu_gm_audit_unbounded_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_path);
+        {
+            let repo = WorldRepository::open_sqlite(&tmp_path).expect("open_sqlite");
+            let before_snap = repo.snapshot_tables();
+            let before_commits = repo.tx_commit_count();
+            for i in 0..320_u64 {
+                repo.append_gm_audit_entry(90_000_001, &format!("/cmd_{i}"), 1_700_000_000 + i, i % 2 == 0)
+                    .expect("append_gm_audit_entry");
+            }
+            assert_eq!(repo.tx_commit_count(), before_commits);
+            before_snap.assert_unchanged(&repo.snapshot_tables(), "gm_audit_log must not dirty WorldStateSnapshot");
+            let listed = repo.list_gm_audit_log().expect("list_gm_audit_log");
+            assert_eq!(listed.len(), 320);
+            assert_eq!(listed.first().unwrap().cmd, "/cmd_0");
+            assert_eq!(listed.last().unwrap().cmd, "/cmd_319");
+        }
+        let reopened = WorldRepository::open_sqlite(&tmp_path).expect("reopen sqlite");
+        let reloaded = reopened.list_gm_audit_log().expect("list_gm_audit_log after reopen");
+        assert_eq!(reloaded.len(), 320);
+        assert_eq!(reloaded.first().unwrap().cmd, "/cmd_0");
+        assert_eq!(reloaded[319].ok, false);
+        drop(reopened);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn test_save_to_sqlite_gm_audit_log_repeat_save_and_empty_overwrite() {
+        let pid = std::process::id();
+        let src_path = std::env::temp_dir().join(format!("evomu_gm_audit_save_src_{pid}.sqlite"));
+        let dst_path = std::env::temp_dir().join(format!("evomu_gm_audit_save_dst_{pid}.sqlite"));
+        let _ = std::fs::remove_file(&src_path);
+        let _ = std::fs::remove_file(&dst_path);
+
+        let src_repo = WorldRepository::open_sqlite(&src_path).expect("open src sqlite");
+        src_repo
+            .append_gm_audit_entry(90_000_001, "/heal", 1_700_000_010, true)
+            .expect("append 1");
+        src_repo
+            .append_gm_audit_entry(90_000_001, "/giveisk 500", 1_700_000_020, true)
+            .expect("append 2");
+
+        // Saving twice to the same destination must succeed without UNIQUE constraint violations.
+        src_repo.save_to_sqlite(&dst_path).expect("first save_to_sqlite");
+        src_repo.save_to_sqlite(&dst_path).expect("repeat save_to_sqlite");
+
+        {
+            let dst_repo = WorldRepository::open_sqlite(&dst_path).expect("open dst after repeat save");
+            let entries = dst_repo.list_gm_audit_log().expect("list dst entries");
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].cmd, "/heal");
+            assert_eq!(entries[1].cmd, "/giveisk 500");
+        }
+
+        // Overwriting the populated destination from a repo with an empty audit log must clear stale rows.
+        let empty_repo = WorldRepository::new_empty();
+        empty_repo
+            .save_to_sqlite(&dst_path)
+            .expect("empty save_to_sqlite overwrite");
+        {
+            let dst_repo = WorldRepository::open_sqlite(&dst_path).expect("open dst after empty save");
+            let entries = dst_repo.list_gm_audit_log().expect("list cleared dst entries");
+            assert!(entries.is_empty(), "stale gm_audit_log rows must be cleared on empty save");
+            let next_id = dst_repo
+                .append_gm_audit_entry(90_000_002, "/online", 1_700_000_030, true)
+                .expect("append after empty overwrite");
+            assert_eq!(next_id, 1, "sqlite_sequence should reset cleanly after empty overwrite");
+        }
+
+        drop(src_repo);
+        let _ = std::fs::remove_file(&src_path);
+        let _ = std::fs::remove_file(&dst_path);
     }
 }
 #[cfg(test)] #[path = "persistence_unit_tests.rs"] mod persistence_unit_tests;

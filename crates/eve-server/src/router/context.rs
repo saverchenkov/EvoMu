@@ -2129,7 +2129,10 @@ impl ServerContext {
         if elapsed_secs <= 0.0 || !elapsed_secs.is_finite() {
             return;
         }
-        if !self.db.with_snapshot(|snap| snap.skill_queues.values().any(|q| !q.is_empty())) {
+        if !self
+            .db
+            .with_snapshot(eve_db::WorldStateSnapshot::has_non_empty_skill_queues)
+        {
             return;
         }
         let sde = self.sde.clone();
@@ -2280,6 +2283,7 @@ impl ServerContext {
                     if let Some(head) = remaining_queue.first_mut() {
                         head.started_at_unix = Some(exp_t);
                     }
+                    snap.set_skill_queue(char_id, remaining_queue);
                     for c in snap.characters.values_mut().filter(|c| c.user_id == ch.user_id) {
                         if c.clone_grade != 1 {
                             c.clone_grade = 1;
@@ -2289,17 +2293,16 @@ impl ServerContext {
                     }
                     paused_chars.push(char_id);
                 } else if is_alpha && (current_char_sp + total_sp_gained) >= 5_000_000.0 {
+                    snap.set_skill_queue(char_id, remaining_queue);
                     snap.paused_skill_queues.insert(char_id);
                     paused_chars.push(char_id);
-                } else if let Some(head) = remaining_queue.first_mut() {
-                    if head.started_at_unix.is_none() {
-                        head.started_at_unix = Some(now_unix);
-                    }
-                }
-                if remaining_queue.is_empty() {
-                    snap.skill_queues.remove(&char_id);
                 } else {
-                    snap.skill_queues.insert(char_id, remaining_queue);
+                    if let Some(head) = remaining_queue.first_mut() {
+                        if head.started_at_unix.is_none() {
+                            head.started_at_unix = Some(now_unix);
+                        }
+                    }
+                    snap.set_skill_queue(char_id, remaining_queue);
                 }
                 let level_completed = !history_to_append.is_empty();
                 if !history_to_append.is_empty() {

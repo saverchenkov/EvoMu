@@ -1785,6 +1785,15 @@ pub struct BridgeRpcError {
 }
 
 impl BridgeRpcError {
+    /// Constructs a generic MachoNet/RPC error with the given wire error `code` and `message`.
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            client_error: None,
+        }
+    }
+
     pub fn user_error(code: impl Into<String>) -> Self {
         let code = code.into();
         Self {

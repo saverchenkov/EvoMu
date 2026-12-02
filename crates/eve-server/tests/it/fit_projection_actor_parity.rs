@@ -898,7 +898,7 @@ async fn fit_projection_actor_parity_active_hardener_no_skill_queue_and_deactiva
 
     // Ensure the defender has NO skill queue whatsoever.
     ctx.db.with_mut_snapshot(|snap| {
-        snap.skill_queues.remove(&def_char);
+        snap.clear_skill_queue(def_char);
     });
     assert!(
         ctx.db.with_snapshot(|snap| snap.skill_queues.get(&def_char).is_none_or(|q| q.is_empty())),

@@ -558,18 +558,18 @@ pub fn abort_training(
     let now_unix = ctx.now_unix();
     ctx.db.with_mut_snapshot(|snap| {
         snap.paused_skill_queues.insert(char_id);
-        if let Some(q) = snap.skill_queues.get_mut(&char_id) {
+        let skills_for_char = snap.skills.get(&char_id).cloned();
+        snap.mutate_skill_queue(char_id, |q| {
             if let Some(head) = q.first_mut() {
-                let cur_sp = snap
-                    .skills
-                    .get(&char_id)
+                let cur_sp = skills_for_char
+                    .as_ref()
                     .and_then(|m| m.get(&head.type_id))
                     .map(|s| s.skill_points)
                     .unwrap_or(head.start_sp);
                 head.start_sp = cur_sp;
                 head.started_at_unix = Some(now_unix);
             }
-        }
+        });
     });
     let _ = ctx.notify_skill_queue_paused_server(char_id);
     Ok(PyRep::Bool(true))

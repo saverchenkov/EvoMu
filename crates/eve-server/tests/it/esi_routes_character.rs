@@ -147,7 +147,7 @@ async fn test_esi4_character_clones_skills_location_fittings_assets_wallet_loyal
             }],
         );
         let queue_start = now.saturating_sub(600);
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             90_000_001,
             vec![SkillQueueEntry {
                 type_id: 3300,

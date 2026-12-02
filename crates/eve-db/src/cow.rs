@@ -2227,7 +2227,7 @@ mod tests {
     #[test]
     fn world_state_snapshot_clone_shares_all_five_hot_tables_without_copying() {
         let mut snap = WorldRepository::create_demo_snapshot();
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             90_000_001,
             vec![SkillQueueEntry {
                 type_id: 3300,

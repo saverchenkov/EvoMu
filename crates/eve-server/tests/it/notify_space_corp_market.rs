@@ -377,7 +377,7 @@ async fn notify_batch9_skill_bundles_refresh_logon_and_mct() {
     // 6. OnLogonSkillsTrained: Queue a skill started in the past and trigger CheckAndSendNotifications
     let now_unix = ctx.now_unix();
     ctx.db.with_mut_snapshot(|snap| {
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             PILOT_A,
             vec![eve_db::SkillQueueEntry {
                 type_id: 3300,

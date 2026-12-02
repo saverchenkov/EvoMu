@@ -635,7 +635,7 @@ async fn gm_sysjunkclear_backintime_spawnwreck_session_and_role_gating() {
             ch.race_id = 1;
             ch.free_skill_points = 12_345.0;
         }
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             pilot.char_id,
             vec![SkillQueueEntry {
                 type_id: 20_533,

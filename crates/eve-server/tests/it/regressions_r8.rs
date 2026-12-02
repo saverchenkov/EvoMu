@@ -1526,7 +1526,7 @@ pub(crate) async fn run_fitting_and_combat_regressions(
                 skill_points: 0.0,
             },
         );
-        snap.skill_queues.entry(90_000_002).or_default().clear();
+        snap.clear_skill_queue(90_000_002);
     });
     // Queue Navigation (3449, rank 1, requires Spaceship Command 3327 I which 90_000_002 has at level 3) to level 1 (needs 250 SP)
     ctx.dispatch_rpc(

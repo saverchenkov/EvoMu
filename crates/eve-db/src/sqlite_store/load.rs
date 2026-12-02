@@ -418,7 +418,7 @@ pub fn load_snapshot_from_sqlite_with_options(
                 ))
             })() {
                 Ok((cid, q)) => {
-                    snap.skill_queues.entry(cid).or_default().push(q);
+                    snap.skill_queues.0.entry(cid).or_default().push(q);
                 }
                 Err(err) => {
                     ctx.record_bad_row("skill_queues", "skill_queues", key, payload, err, rowid)?;

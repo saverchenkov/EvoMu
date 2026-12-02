@@ -17,7 +17,7 @@ use crate::services::station_structure::structure_upwell_ops;
 use eve_db::{InventoryFlag, IskCents, WorldStateSnapshot};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
-use eve_sde::classification::is_structure_id;
+use eve_sde::classification::{is_structure_id, type_ids};
 
 /// Pochven region ID (10000070).
 pub const POCHVEN_REGION_ID: u32 = 10_000_070;
@@ -149,54 +149,21 @@ pub fn handle_clone_jump(
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    if session.station_id.is_none() && session.structure_id.is_none() {
-        return Some(Err(BridgeRpcError {
-            code: "MustBeDocked".into(),
-            message: "Clone jump requires being docked at a station or structure".into(),
-            client_error: None,
-        }));
-    }
-    let Some(departure_loc_id) = ctx
-        .db
-        .with_snapshot(|snap| {
-            snap.characters
-                .get(&char_id)
-                .and_then(|c| c.station_id.or(c.structure_id))
-        })
-        .or_else(|| session.station_id.or(session.structure_id))
-    else {
-        return Some(Err(BridgeRpcError {
-            code: "MustBeDocked".into(),
-            message: "Clone jump requires being docked at a station or structure".into(),
-            client_error: None,
-        }));
-    };
-
-    let target_jc_id = if args.len() >= 2 {
-        args.get(1).and_then(|a| a.as_i64()).unwrap_or(0)
-    } else {
-        args.first().and_then(|a| a.as_i64()).unwrap_or(0)
+    let (target_jc_id, confirm_destroy_existing) = match args {
+        [_, jc, _, confirm, ..] => (
+            jc.as_i64().unwrap_or(0),
+            matches!(confirm, PyRep::Bool(true)) || confirm.as_i64().is_some_and(|n| n != 0),
+        ),
+        [_, jc, ..] | [jc] => (jc.as_i64().unwrap_or(0), false),
+        [] => (0, false),
     };
     if target_jc_id <= 0 {
-        return Some(Err(BridgeRpcError {
-            code: "InvalidJumpCloneID".into(),
-            message: "CloneJump requires a positive jumpCloneID".into(),
-            client_error: None,
-        }));
+        return Some(Err(BridgeRpcError::new(
+            "InvalidJumpCloneID",
+            "CloneJump requires a positive jumpCloneID",
+        )));
     }
 
-    let departure_has_clone_bay = if is_structure_id(departure_loc_id) {
-        ctx.db
-            .with_snapshot(|snap| structure_has_online_clone_bay(snap, departure_loc_id))
-    } else {
-        ctx.sde
-            .solar_systems
-            .values()
-            .flat_map(|s| s.stations.iter())
-            .find(|st| st.station_id == departure_loc_id)
-            .map(|st| st.has_clone_bay)
-            .unwrap_or(false)
-    };
     let now_unix = ctx.now_unix();
     let pre_ship_host: Option<(i64, u32)> = ctx.db.with_snapshot(|snap| {
         let loc_id = snap
@@ -238,11 +205,29 @@ pub fn handle_clone_jump(
         let full_cooldown_sec = clone_jump_cooldown_seconds(sync_level);
 
         let Some(ch_check) = snap.characters.get(&char_id) else {
-            return Err(BridgeRpcError {
-                code: "CharacterNotFound".into(),
-                message: format!("Character {char_id} not found"),
-                client_error: None,
-            });
+            return Err(BridgeRpcError::new(
+                "CharacterNotFound",
+                format!("Character {char_id} not found"),
+            ));
+        };
+        // Authoritative departure dock lookup from DB inside transaction (never fall back to
+        // session state, which can lag undock and leave a live ship ball behind in space, `ECO-126`).
+        let departure_loc_id = ch_check.station_id.or(ch_check.structure_id).ok_or_else(|| {
+            BridgeRpcError::new(
+                "MustBeDocked",
+                "Clone jump requires being docked at a station or structure",
+            )
+        })?;
+        let departure_has_clone_bay = if is_structure_id(departure_loc_id) {
+            structure_has_online_clone_bay(snap, departure_loc_id)
+        } else {
+            ctx.sde
+                .solar_systems
+                .values()
+                .flat_map(|s| s.stations.iter())
+                .find(|st| st.station_id == departure_loc_id)
+                .map(|st| st.has_clone_bay)
+                .unwrap_or(false)
         };
 
         let dest_loc_id = {
@@ -458,32 +443,6 @@ pub fn handle_clone_jump(
             (sys.solar_system_id, sys.constellation_id, sys.region_id)
         };
 
-        // feat:clones.clone-jump-preconditions-and-fees: no session-change timer running
-        if let Some(_active) = crate::services::space_destiny::check_session_change_timer_active(ctx, char_id, now_unix, None) {
-            return Err(BridgeRpcError {
-                code: "SessionChangeTimerActive".into(),
-                message: "Session change timer is active".into(),
-                client_error: None,
-            });
-        }
-
-        if !same_location_swap
-            && ch_check.last_clone_jump_unix > 0
-            && now_unix < ch_check.last_clone_jump_unix.saturating_add(full_cooldown_sec)
-        {
-            return Err(BridgeRpcError {
-                code: "CloneJumpCooldownActive".into(),
-                message: format!(
-                    "Clone jump is on cooldown for {} seconds",
-                    ch_check
-                        .last_clone_jump_unix
-                        .saturating_add(full_cooldown_sec)
-                        .saturating_sub(now_unix)
-                ),
-                client_error: None,
-            });
-        }
-
         // feat:clones.clone-jump-preconditions-and-fees: in a capsule (not in any ship)
         let active_ship_opt = snap
             .characters
@@ -494,7 +453,7 @@ pub fn handle_clone_jump(
             let is_capsule = snap
                 .items
                 .get(&active_ship_id)
-                .is_some_and(|it| matches!(it.type_id, 670 | 33328));
+                .is_some_and(|it| type_ids::is_capsule(it.type_id));
             if !is_capsule {
                 return Err(BridgeRpcError {
                     code: "MustBeInCapsule".into(),
@@ -563,6 +522,34 @@ pub fn handle_clone_jump(
             }
         }
 
+        // Enforce one-jump-clone-per-location invariant on departure (`ECO-127`): jumping away from
+        // `departure_loc_id` turns the active body into a jump clone there, so refuse unless the
+        // client explicitly confirmed destroying the existing local clone.
+        let existing_dep_clone_ids: Vec<i64> = if same_station {
+            Vec::new()
+        } else {
+            snap.jump_clones
+                .get(&char_id)
+                .map(|clones| {
+                    clones
+                        .iter()
+                        .filter(|c| {
+                            c.jump_clone_id != target_jc_id && c.location_id == departure_loc_id
+                        })
+                        .map(|c| c.jump_clone_id)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        if !existing_dep_clone_ids.is_empty() && !confirm_destroy_existing {
+            return Err(BridgeRpcError::new(
+                "JumpCloneAlreadyAtStation",
+                format!(
+                    "Character already has a jump clone installed at {departure_loc_id}; confirm destruction before clone jumping"
+                ),
+            ));
+        }
+
         // feat:clones.clone-jump-preconditions-and-fees:
         // Leaving current body behind at an NPC station costs 900,000 ISK, debited and journaled.
         // At an Upwell structure the owner sets the fee per standing, minimum 1 ISK (in-structure swap is free).
@@ -619,7 +606,17 @@ pub fn handle_clone_jump(
             }
         }
 
-        // Swap clone record to departure station (old body becomes jump clone at departure_loc_id)
+        // Swap clone record to departure station (old body becomes jump clone at departure_loc_id),
+        // destroying any confirmed duplicate clone already stored at `departure_loc_id`.
+        if !existing_dep_clone_ids.is_empty() {
+            if let Some(clones) = snap.jump_clones.get_mut(&char_id) {
+                clones.retain(|c| !existing_dep_clone_ids.contains(&c.jump_clone_id));
+            }
+            crate::services::jump_clone_names::remove_jump_clone_names_in_snap(
+                snap,
+                &existing_dep_clone_ids,
+            );
+        }
         let jc_idx = {
             let clones = snap.jump_clones.entry(char_id).or_default();
             let idx = clones
@@ -630,14 +627,22 @@ pub fn handle_clone_jump(
             idx
         };
 
-        // Ensure character is placed in a Capsule (type_id 670) at dest_loc_id (or in space near host ship)
+        // Ensure character is placed in a Capsule (670 or 33328) at dest_loc_id, or spawn a fresh
+        // capsule in space near the host ship for Clone Vat Bay jumps without hijacking unrelated pods.
         let cap_loc = if ship_clone_spawn_pos.is_some() { dest_sys_id as i64 } else { dest_loc_id };
         let cap_flag = if ship_clone_spawn_pos.is_some() { InventoryFlag::None } else { InventoryFlag::Hangar };
-        let existing_capsule_id = snap
-            .items
-            .values()
-            .find(|i| i.owner_id == char_id && i.type_id == 670 && i.location_id == cap_loc)
-            .map(|i| i.item_id);
+        let existing_capsule_id = if ship_clone_spawn_pos.is_some() {
+            None
+        } else {
+            snap.items
+                .items_owned_by(char_id)
+                .find(|i| {
+                    type_ids::is_capsule(i.type_id)
+                        && i.location_id == cap_loc
+                        && i.flag == cap_flag
+                })
+                .map(|i| i.item_id)
+        };
         let capsule_id = if let Some(cid) = existing_capsule_id {
             cid
         } else {
@@ -647,7 +652,7 @@ pub fn handle_clone_jump(
                 cid,
                 eve_db::InventoryItemRecord {
                     item_id: cid,
-                    type_id: 670, // Capsule
+                    type_id: type_ids::CAPSULE,
                     owner_id: char_id,
                     location_id: cap_loc,
                     flag: cap_flag,
@@ -673,7 +678,12 @@ pub fn handle_clone_jump(
             }
             char_implants.clone()
         };
-        crate::services::implant_plugging::sync_clone_jump_implants_and_boosters(&ctx.sde, snap, char_id);
+        let boosters_stripped =
+            crate::services::implant_plugging::sync_clone_jump_implants_and_boosters(
+                &ctx.sde,
+                snap,
+                char_id,
+            );
 
         let target_loc = if ship_clone_spawn_pos.is_some() {
             crate::router::TransitionLocation::Space { solar_system_id: dest_sys_id }
@@ -682,7 +692,7 @@ pub fn handle_clone_jump(
         } else {
             crate::router::TransitionLocation::Station { solar_system_id: Some(dest_sys_id), station_id: dest_loc_id }
         };
-        let _ = crate::router::apply_character_transition_in_snap(
+        crate::router::apply_character_transition_in_snap(
             snap,
             &ctx.sde,
             char_id,
@@ -690,7 +700,13 @@ pub fn handle_clone_jump(
             Some(capsule_id),
             false,
             false,
-        );
+        )
+        .map_err(|e| {
+            BridgeRpcError::new(
+                "CloneJumpTransitionFailed",
+                format!("Failed to transition character on clone jump: {e}"),
+            )
+        })?;
         if !same_location_swap {
             if let Some(ch) = snap.characters.get_mut(&char_id) {
                 ch.last_clone_jump_unix = now_unix;
@@ -703,6 +719,7 @@ pub fn handle_clone_jump(
         };
         Ok((
             target_jc_id,
+            departure_loc_id,
             dest_loc_id,
             dest_sys_id,
             dest_const_id,
@@ -710,6 +727,7 @@ pub fn handle_clone_jump(
             capsule_id,
             effective_cooldown,
             active_implants,
+            boosters_stripped,
             cleared_zarzakh_gate,
             ship_clone_spawn_pos,
         ))
@@ -718,6 +736,7 @@ pub fn handle_clone_jump(
     match res {
         Ok((
             jc_id,
+            departure_loc_id,
             dest_loc_id,
             dest_sys_id,
             _dest_const_id,
@@ -725,6 +744,7 @@ pub fn handle_clone_jump(
             capsule_id,
             cooldown_sec,
             active_implants,
+            boosters_stripped,
             cleared_zarzakh_gate,
             ship_clone_spawn_pos,
         )) => {
@@ -754,11 +774,11 @@ pub fn handle_clone_jump(
                     crate::system_actor::SessionArrivalWakeReason::CloneJump,
                 ) {
                     Ok(sys_handle) => {
-                        let cap_sde = ctx.sde.types.get(&670);
+                        let cap_sde = ctx.sde.types.get(&type_ids::CAPSULE);
                         sys_handle.try_spawn_ball_with_meta(
                             eve_destiny::Ball {
                                 id: capsule_id,
-                                type_id: 670,
+                                type_id: type_ids::CAPSULE,
                                 position: glam::DVec3::from_array(spawn_pos),
                                 velocity: glam::DVec3::ZERO,
                                 max_velocity: cap_sde
@@ -772,7 +792,7 @@ pub fn handle_clone_jump(
                                 speed_fraction: 0.0,
                                 mode: eve_destiny::MovementMode::Stop,
                             },
-                            ctx.build_ship_combat_state(char_id, capsule_id, 670),
+                            ctx.build_ship_combat_state(char_id, capsule_id, type_ids::CAPSULE),
                             eve_destiny::SlimItemMeta {
                                 group_id: cap_sde.map(|t| t.group_id).unwrap_or(29),
                                 category_id: 6,
@@ -833,11 +853,19 @@ pub fn handle_clone_jump(
             ctx.invalidate_bound_objects_for_session_transition(
                 char_id,
                 dest_sys_id,
-                session.station_id.or(session.structure_id),
+                Some(departure_loc_id),
                 timer_reason,
             );
             if timer_reason == "clone_jump" {
                 crate::services::map_service::record_solar_system_visit(ctx, char_id, dest_sys_id);
+            }
+            if departure_loc_id != dest_loc_id {
+                crate::services::jump_clone_names::emit_station_jump_clone_invalidated(
+                    ctx,
+                    char_id,
+                    departure_loc_id,
+                    false,
+                );
             }
             crate::services::jump_clone_names::emit_station_jump_clone_invalidated(
                 ctx,
@@ -849,6 +877,16 @@ pub fn handle_clone_jump(
                 NotificationTarget::Character(char_id),
                 crate::router::notify_registry::OnCloneJumpUpdate,
             );
+            ctx.emit_typed(
+                NotificationTarget::Character(char_id),
+                crate::router::notify_registry::OnServerImplantsChanged,
+            );
+            if boosters_stripped {
+                ctx.emit_typed(
+                    NotificationTarget::Character(char_id),
+                    crate::router::notify_registry::OnServerBoostersChanged,
+                );
+            }
             ctx.push_brain_update(char_id);
             let implant_reps: Vec<PyRep> = active_implants
                 .into_iter()

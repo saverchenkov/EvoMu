@@ -388,11 +388,7 @@ fn handle_apply_free_skill_points_to_queue(
                 head.started_at_unix.get_or_insert(now_unix);
             }
         }
-        if remaining_queue.is_empty() {
-            snap.skill_queues.remove(&char_id);
-        } else {
-            snap.skill_queues.insert(char_id, remaining_queue);
-        }
+        snap.set_skill_queue(char_id, remaining_queue);
         if !history_to_append.is_empty() {
             snap.skill_history.entry(char_id).or_default().extend(history_to_append);
         }
@@ -702,7 +698,7 @@ fn handle_char_start_training_skill(
             ctx.skill_training_multiplier(),
         );
 
-        let mut queue = snap.skill_queues.remove(&char_id).unwrap_or_default();
+        let mut queue = snap.skill_queues.get(&char_id).cloned().unwrap_or_default();
         queue.retain(|q| !(q.type_id == skill_tid && q.target_level == target_level));
         if let Some(prev_head) = queue.first_mut() {
             prev_head.started_at_unix = None;
@@ -718,7 +714,7 @@ fn handle_char_start_training_skill(
                 end_sp,
             },
         );
-        snap.skill_queues.insert(char_id, queue);
+        snap.set_skill_queue(char_id, queue);
         snap.paused_skill_queues.remove(&char_id);
 
         let mct_slots: Vec<u64> = snap

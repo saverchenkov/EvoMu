@@ -1164,7 +1164,7 @@ async fn skill_queue_invalidation_only_on_level_completion_and_single_system_syn
             ch.structure_id = None;
             ch.active_ship_id = ship_id;
         }
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![eve_db::SkillQueueEntry {
                 type_id: 3300, // Gunnery (rank 1, L1 = 250 SP)
@@ -1931,7 +1931,7 @@ async fn tick_delta_restart_gm_advance_overrun_and_backward_clock_avoid_double_s
                     skill_points: 0.0,
                 },
             );
-            snap.skill_queues.insert(
+            snap.set_skill_queue(
                 char_id,
                 vec![eve_db::SkillQueueEntry {
                     type_id: skill_tid,

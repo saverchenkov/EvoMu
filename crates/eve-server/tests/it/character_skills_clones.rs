@@ -142,7 +142,7 @@ async fn test_ch1_skill_training_engine_and_caps() {
                 );
             }
         }
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             omega_char_id,
             vec![SkillQueueEntry {
                 type_id: 3300,
@@ -153,7 +153,7 @@ async fn test_ch1_skill_training_engine_and_caps() {
                 started_at_unix: None,
             }],
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             alpha_char_id,
             vec![SkillQueueEntry {
                 type_id: 3300,
@@ -195,7 +195,7 @@ async fn test_ch1_skill_training_engine_and_caps() {
     // 3. Skill level completion event & auto-advance next skill in queue
     ctx.drain_notifications_for_char(omega_char_id);
     ctx.db.with_mut_snapshot(|snap| {
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             omega_char_id,
             vec![
                 SkillQueueEntry {
@@ -253,7 +253,7 @@ async fn test_ch1_skill_training_engine_and_caps() {
                 skill_points: 0.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             alpha_cap_id,
             vec![SkillQueueEntry {
                 type_id: 3300,
@@ -471,7 +471,7 @@ async fn test_ch1_skill_training_engine_and_caps() {
 
     // 5. Skill queue pause & resume (feat:skills.queue-pause)
     ctx.db.with_mut_snapshot(|snap| {
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             omega_char_id,
             vec![SkillQueueEntry {
                 type_id: 3302,
@@ -617,7 +617,7 @@ async fn test_ch2_skill_handling_and_prerequisites() {
                 },
             );
         }
-        snap.skill_queues.remove(&char_id);
+        snap.clear_skill_queue(char_id);
     });
 
     let prereq_fail = ctx
@@ -1167,7 +1167,7 @@ async fn test_ch1_ch2_effective_attributes_catchup_and_2arg_free_sp() {
                 skill_points: 0.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![
                 SkillQueueEntry {

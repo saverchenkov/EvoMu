@@ -308,7 +308,7 @@ async fn test_sqlite_context_charges_skill_queue_and_dispatch_edges() {
         if let Some(c) = snap.characters.get_mut(&char1) {
             c.clone_grade = 1;
         }
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char1,
             vec![SkillQueueEntry {
                 type_id: 3438,

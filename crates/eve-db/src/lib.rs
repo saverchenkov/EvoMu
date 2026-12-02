@@ -98,7 +98,7 @@ pub use corp_actor::{
 pub use snapshot_ext::{
     CalendarEventRecord, ChatChannelAclRecord, CorpVoteBallotRecord, CorpVoteCaseRecord,
     LpRewardLogEntry, MailingListRecord, MarketDailySummary, MarketHistoryDayRecord,
-    PersistedInsuranceContractRecord, ShipFitInputsRecord, SocialContactRecord,
+    PersistedInsuranceContractRecord, ShipFitInputsRecord, SkillQueueMap, SocialContactRecord,
     StarbaseDetailSettings,
 };
 pub use durable_domain_types::{

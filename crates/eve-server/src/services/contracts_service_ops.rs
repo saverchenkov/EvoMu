@@ -11,6 +11,228 @@ use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use std::collections::{HashMap, HashSet};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContractStatus {
+    Outstanding,
+    InProgress,
+    Completed,
+    Rejected,
+    Deleted,
+    Failed,
+    Expired,
+    Other,
+}
+
+impl ContractStatus {
+    pub(crate) fn from_wire(s: &str) -> Self {
+        match s {
+            "Outstanding" => Self::Outstanding,
+            "InProgress" => Self::InProgress,
+            "Completed" => Self::Completed,
+            "Rejected" => Self::Rejected,
+            "Deleted" => Self::Deleted,
+            "Failed" => Self::Failed,
+            "Expired" => Self::Expired,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Refunds an auction bid to the previous bidder (corporate division or personal wallet) inside an
+/// open snapshot transaction with a `ContractAuctionBidRefund` journal entry and checked
+/// arithmetic so overflow fails the transaction instead of dropping ISK (`ECO-74`).
+pub(crate) fn refund_auction_bid_with_journal(
+    snap: &mut WorldStateSnapshot,
+    cid: i64,
+    bidder_id: i64,
+    bid_amount: IskCents,
+    now_unix: u64,
+    reason: impl Into<String>,
+) -> Result<(), BridgeRpcError> {
+    if bid_amount.0 <= 0 {
+        return Ok(());
+    }
+    let reason = reason.into();
+    let sub = bidder_id.to_string();
+    let kv_div = snap.kv(eve_db::Ns::ContractBidDiv).get::<u8>(cid, &sub);
+    snap.kv_mut(eve_db::Ns::ContractBidDiv).remove(cid, &sub);
+    let legacy_div = contract_legacy_bid_div(snap, cid, bidder_id, true);
+    let div = kv_div
+        .or(legacy_div)
+        .filter(|&d| (1..=7).contains(&d))
+        .unwrap_or(1);
+    if let Some(corp) = snap.corporations.get_mut(&bidder_id) {
+        let refunded = corp
+            .division_balance(div)
+            .checked_add(bid_amount)
+            .ok_or_else(|| {
+                rpc_err(
+                    "WalletOverflow",
+                    format!("Refunding bid on contract {cid} overflows corp {bidder_id} div {div}"),
+                )
+            })?;
+        corp.set_division_balance(div, refunded);
+        snap.record_contract_journal(
+            bidder_id,
+            div,
+            "ContractAuctionBidRefund",
+            eve_db::ledger::ref_types::CONTRACT_PRICE,
+            cid,
+            bidder_id,
+            cid,
+            bid_amount,
+            now_unix,
+            reason,
+        );
+    } else if let Some(ch) = snap.characters.get_mut(&bidder_id) {
+        ch.balance = ch.balance.checked_add(bid_amount).ok_or_else(|| {
+            rpc_err(
+                "WalletOverflow",
+                format!("Refunding bid on contract {cid} overflows character {bidder_id} wallet"),
+            )
+        })?;
+        snap.record_contract_journal(
+            bidder_id,
+            1,
+            "ContractAuctionBidRefund",
+            eve_db::ledger::ref_types::CONTRACT_PRICE,
+            cid,
+            bidder_id,
+            cid,
+            bid_amount,
+            now_unix,
+            reason,
+        );
+    }
+    Ok(())
+}
+
+/// Settles all personal contracts touching `char_id` inside a biomass transaction (`ECO-74`),
+/// using the same checked bidder/reward/escrow/journal domain helpers as live contract RPCs.
+pub(crate) fn cleanup_character_contracts_for_biomass_in_snap(
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    now_unix: u64,
+) -> Result<(), BridgeRpcError> {
+    let mut contract_ids: Vec<i64> = snap
+        .contracts
+        .values()
+        .filter(|c| {
+            !c.for_corp
+                && (c.issuer_id == char_id
+                    || c.assignee_id == char_id
+                    || c.acceptor_id == Some(char_id)
+                    || c.current_bidder_id == Some(char_id))
+        })
+        .map(|c| c.contract_id)
+        .collect();
+    contract_ids.sort_unstable();
+    for cid in contract_ids {
+        let Some(c) = snap.contracts.get(&cid).cloned() else {
+            continue;
+        };
+        match ContractStatus::from_wire(&c.status) {
+            ContractStatus::Outstanding => {
+                if c.issuer_id == char_id {
+                    if let Some(bidder_id) = c
+                        .current_bidder_id
+                        .filter(|&b| b != char_id && c.current_bid.0 > 0)
+                    {
+                        refund_auction_bid_with_journal(
+                            snap,
+                            cid,
+                            bidder_id,
+                            c.current_bid,
+                            now_unix,
+                            format!("Bid refunded on contract {cid} after issuer biomass"),
+                        )?;
+                    }
+                    if c.reward.0 > 0 {
+                        snap.try_credit_contract_issuer_with_journal(
+                            &c,
+                            c.reward,
+                            "ContractRewardRefund",
+                            eve_db::ledger::ref_types::CONTRACT_REWARD,
+                            cid,
+                            now_unix,
+                            format!("Reward refunded on biomass-cancelled contract {cid}"),
+                        )
+                        .map_err(|e| rpc_err("WalletOverflow", e))?;
+                    }
+                    let _ = snap.settle_contract_escrow_items(
+                        cid,
+                        &c.item_ids,
+                        char_id,
+                        c.start_station_id,
+                        Some(InventoryFlag::Hangar),
+                        false,
+                    );
+                    snap.clear_contract_divisions(cid);
+                    snap.contracts.remove(&cid);
+                } else if c.assignee_id == char_id {
+                    if let Some(bidder_id) = c.current_bidder_id.filter(|_| c.current_bid.0 > 0) {
+                        refund_auction_bid_with_journal(
+                            snap,
+                            cid,
+                            bidder_id,
+                            c.current_bid,
+                            now_unix,
+                            format!("Bid refunded on contract {cid} after assignee biomass"),
+                        )?;
+                    }
+                    if c.reward.0 > 0 {
+                        snap.try_credit_contract_issuer_with_journal(
+                            &c,
+                            c.reward,
+                            "ContractRewardRefund",
+                            eve_db::ledger::ref_types::CONTRACT_REWARD,
+                            cid,
+                            now_unix,
+                            format!("Reward refunded on contract {cid} after assignee biomass"),
+                        )
+                        .map_err(|e| rpc_err("WalletOverflow", e))?;
+                    }
+                    let _ = snap.settle_contract_escrow_items(
+                        cid,
+                        &c.item_ids,
+                        c.issuer_id,
+                        c.start_station_id,
+                        Some(InventoryFlag::Hangar),
+                        false,
+                    );
+                    snap.clear_contract_divisions(cid);
+                    if let Some(c_mut) = snap.contracts.get_mut(&cid) {
+                        c_mut.status = "Rejected".to_string();
+                        c_mut.current_bidder_id = None;
+                        c_mut.current_bid = IskCents(0);
+                    }
+                } else if c.current_bidder_id == Some(char_id) {
+                    if c.current_bid.0 > 0 {
+                        refund_auction_bid_with_journal(
+                            snap,
+                            cid,
+                            char_id,
+                            c.current_bid,
+                            now_unix,
+                            format!("Bid refunded due to bidder {char_id} biomass"),
+                        )?;
+                    }
+                    if let Some(c_mut) = snap.contracts.get_mut(&cid) {
+                        c_mut.current_bidder_id = None;
+                        c_mut.current_bid = IskCents(0);
+                    }
+                }
+            }
+            ContractStatus::InProgress if c.acceptor_id == Some(char_id) => {
+                snap.fail_courier_contract(cid, now_unix);
+                snap.contracts.remove(&cid);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub fn notify_contract(ctx: &ServerContext, char_id: i64, event: &str, cid: i64) {
     match event {
         "OnContractCreated" => {
@@ -914,35 +1136,14 @@ pub(crate) fn handle_place_bid(
 
             let prev_bidder_opt = c.current_bidder_id;
             if let Some(prev_bidder) = prev_bidder_opt {
-                if c.current_bid.0 > 0 {
-                    let prev_sub = prev_bidder.to_string();
-                    let kv_div = snap.kv(eve_db::Ns::ContractBidDiv).get::<u8>(cid, &prev_sub);
-                    snap.kv_mut(eve_db::Ns::ContractBidDiv).remove(cid, &prev_sub);
-                    let legacy_div = contract_legacy_bid_div(snap, cid, prev_bidder, true);
-                    let prev_div = kv_div
-                        .or(legacy_div)
-                        .filter(|&d| (1..=7).contains(&d))
-                        .unwrap_or(1);
-                    if let Some(prev_corp) = snap.corporations.get_mut(&prev_bidder) {
-                        let refunded = prev_corp
-                            .division_balance(prev_div)
-                            .checked_add(c.current_bid)
-                            .unwrap_or(prev_corp.division_balance(prev_div));
-                        prev_corp.set_division_balance(prev_div, refunded);
-                        snap.record_contract_journal(
-                            prev_bidder, prev_div, "ContractAuctionBidRefund",
-                            eve_db::ledger::ref_types::CONTRACT_PRICE, cid, prev_bidder, cid,
-                            c.current_bid, now_unix, format!("Outbid refund on auction contract {cid}"),
-                        );
-                    } else if let Some(prev_ch) = snap.characters.get_mut(&prev_bidder) {
-                        prev_ch.balance = prev_ch.balance.checked_add(c.current_bid).unwrap_or(prev_ch.balance);
-                        snap.record_contract_journal(
-                            prev_bidder, 1, "ContractAuctionBidRefund",
-                            eve_db::ledger::ref_types::CONTRACT_PRICE, cid, prev_bidder, cid,
-                            c.current_bid, now_unix, format!("Outbid refund on auction contract {cid}"),
-                        );
-                    }
-                }
+                refund_auction_bid_with_journal(
+                    snap,
+                    cid,
+                    prev_bidder,
+                    c.current_bid,
+                    now_unix,
+                    format!("Outbid refund on auction contract {cid}"),
+                )?;
             }
 
             if bid_for_corp {

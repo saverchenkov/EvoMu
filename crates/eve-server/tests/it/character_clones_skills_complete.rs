@@ -370,9 +370,9 @@ async fn test_jump_clone_state_clones_implants_and_timers() {
     assert_eq!(sh_rows[0][1].as_i64(), Some(90_000_002));
     assert_eq!(sh_rows[0][2].as_i64(), Some(rorq_id));
 
-    // 4. Jump to remote clone 8002: updates timeLastJump to a filetime timestamp and swaps clone 8002's location/implants.
+    // 4. Jump to remote clone 8002 (confirming destruction of 8001 at 60_003_760): updates timeLastJump to a filetime timestamp and swaps clone 8002's location/implants.
     ctx.advance_secs(12);
-    rpc(&ctx, &mut s, "jumpCloneSvc", "CloneJump", vec![PyRep::Integer(8002)]).await.expect("CloneJump");
+    rpc(&ctx, &mut s, "jumpCloneSvc", "CloneJump", vec![PyRep::Integer(remote_station_id), PyRep::Integer(8002), PyRep::None, PyRep::Bool(true)]).await.expect("CloneJump");
     let after = rpc(&ctx, &mut s, "jumpCloneSvc", "GetCloneState", vec![]).await.expect("GetCloneState after jump");
     let last_jump_ft = after.dict_get("timeLastJump").and_then(|v| v.as_i64()).expect("timeLastJump filetime");
     assert!(last_jump_ft > 116_444_736_000_000_000, "timeLastJump must be a valid Windows filetime");

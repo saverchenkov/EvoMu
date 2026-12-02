@@ -491,7 +491,7 @@ fn test_d3_sqlite_relational_world_db_and_concurrent_sessions() {
                 skill_points: 256_000.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             c1.character_id,
             vec![SkillQueueEntry {
                 type_id: 3302,

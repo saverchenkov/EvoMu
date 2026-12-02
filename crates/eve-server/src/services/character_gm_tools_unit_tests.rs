@@ -2818,6 +2818,54 @@ fn displaced_docked_character_selection_runs_logoff_teardown_only_when_offline()
         err_ban.code, "UserBanned",
         "banned session teardown must preserve UserBanned instead of SessionKicked"
     );
+
+    // ECO-81: finalize_displaced_character_selection must also log off a DIFFERENT character
+    // recorded in pending_displaced_logoffs for the same session.
+    let multi_uid = 779_u64;
+    let pending_cid = 90_000_003_i64;
+    let incoming_cid = 90_000_004_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.accounts.insert(
+            "eco81_multi".into(),
+            eve_db::AccountRecord {
+                user_id: multi_uid,
+                username: "eco81_multi".into(),
+                password_token: String::new(),
+                role: eve_db::service_roles::ROLE_PLAYER_DEFAULT,
+                banned_until_unix: None,
+                ban_reason: None,
+            },
+        );
+        for (cid, name) in [(pending_cid, "PendingChar"), (incoming_cid, "IncomingChar")] {
+            let mut ch = snap.characters.values().next().cloned().expect("seed char");
+            ch.character_id = cid;
+            ch.user_id = multi_uid;
+            ch.name = name.into();
+            ch.station_id = Some(60_003_760);
+            ch.structure_id = None;
+            snap.characters.insert(cid, ch);
+        }
+    });
+    let s_old = 88_101_u64;
+    ctx.record_pending_displaced_logoff(s_old, multi_uid, pending_cid);
+    ctx.notify(
+        crate::router::NotificationTarget::Character(pending_cid),
+        "OnAccountChange",
+        "charid",
+        vec![],
+    );
+    let mut sess_multi = SessionState::new(s_old);
+    sess_multi.user_id = Some(multi_uid);
+    let _ = super::finalize_displaced_character_selection(
+        &ctx,
+        &mut sess_multi,
+        multi_uid,
+        incoming_cid,
+    );
+    assert!(
+        ctx.drain_notifications_for_char(pending_cid).is_empty(),
+        "ECO-81: pending displaced logoff for different character must trigger logoff_character_sync"
+    );
 }
 
 #[tokio::test]

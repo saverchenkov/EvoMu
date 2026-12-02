@@ -157,7 +157,7 @@ fn extract_skills_rules_prerequisites_queue_and_injector_creation() {
         skills.insert(3331, TrainedSkillRecord { type_id: 3331, level: 5, skill_points: 512_000.0 });
         skills.insert(3300, TrainedSkillRecord { type_id: 3300, level: 5, skill_points: 256_000.0 });
 
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![SkillQueueEntry {
                 type_id: 3301,

@@ -44,19 +44,22 @@ fn energy_state_default_keyval_regen_consume_and_rpc() {
     assert_eq!(st0.current_energy, DEFAULT_MAX_ENERGY);
 
     // Legacy 5_000 max migration
-    {
-        let mut g = ctx.cluster_misc_state.lock().unwrap();
-        g.char_energy.insert(
-            cid,
-            CharacterEnergyState {
-                current_energy: 5_000,
-                max_energy: 5_000,
-                last_update_time: 100,
-                recharge_rate: 1.0,
-                energy_rem: 0.5,
-            },
-        );
-    }
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.cluster_and_runtime
+            .cluster_misc_state
+            .get_or_insert_with(Default::default)
+            .char_energy
+            .insert(
+                cid,
+                CharacterEnergyState {
+                    current_energy: 5_000,
+                    max_energy: 5_000,
+                    last_update_time: 100,
+                    recharge_rate: 1.0,
+                    energy_rem: 0.5,
+                },
+            );
+    });
     let st_migrated = get_character_energy(&ctx, cid);
     assert_eq!(st_migrated.max_energy, DEFAULT_MAX_ENERGY);
     assert_eq!(st_migrated.current_energy, DEFAULT_MAX_ENERGY);
@@ -95,13 +98,18 @@ fn energy_state_default_keyval_regen_consume_and_rpc() {
 
     // Regeneration over elapsed FILETIME ticks (60 minutes = 60 * 600_000_000 ticks)
     let now_ft = unix_to_filetime(ctx.now_unix());
-    {
-        let mut g = ctx.cluster_misc_state.lock().unwrap();
-        let entry = g.char_energy.get_mut(&cid).unwrap();
+    ctx.db.with_mut_snapshot(|snap| {
+        let entry = snap
+            .cluster_and_runtime
+            .cluster_misc_state
+            .get_or_insert_with(Default::default)
+            .char_energy
+            .get_mut(&cid)
+            .unwrap();
         entry.current_energy = 50;
         entry.last_update_time = now_ft - 60 * 600_000_000;
         entry.energy_rem = 0.0;
-    }
+    });
     let st_regen = get_character_energy(&ctx, cid);
     // 60 minutes * (100 / 1320) = 4.545 -> +4 CEQ and ~0.545 remainder
     assert_eq!(st_regen.current_energy, 54);
@@ -146,12 +154,14 @@ fn get_my_energy_state_rpc_is_read_pure() {
         Some(&PyRep::Integer(DEFAULT_MAX_ENERGY))
     );
     assert!(
-        !ctx.cluster_misc_state
-            .lock()
-            .unwrap()
-            .char_energy
-            .contains_key(&uninit_cid),
-        "read path must not insert default energy into cluster_misc_state"
+        ctx.db.with_snapshot(|snap| {
+            !snap
+                .cluster_and_runtime
+                .cluster_misc_state
+                .as_ref()
+                .is_some_and(|m| m.char_energy.contains_key(&uninit_cid))
+        }),
+        "read path must not insert default energy into snapshot state"
     );
     assert!(ctx.drain_notifications_for_char(uninit_cid).is_empty());
     assert_eq!(ctx.db.state_epoch(), epoch_before);
@@ -277,12 +287,12 @@ fn get_my_energy_state_auth_guards_and_regen_reads_are_strictly_pure() {
             .code,
         "CharacterNotSelected"
     );
-    assert!(ctx
-        .cluster_misc_state
-        .lock()
-        .unwrap()
-        .char_energy
-        .is_empty());
+    assert!(ctx.db.with_snapshot(|snap| {
+        snap.cluster_and_runtime
+            .cluster_misc_state
+            .as_ref()
+            .is_none_or(|m| m.char_energy.is_empty())
+    }));
     assert_eq!(ctx.db.state_epoch(), epoch0);
     assert_eq!(ctx.db.tx_commit_count(), commits0);
 
@@ -304,12 +314,13 @@ fn get_my_energy_state_auth_guards_and_regen_reads_are_strictly_pure() {
     assert_eq!(first.dict_get("currentEnergy"), Some(&PyRep::Integer(54)));
     assert_eq!(first.dict_get("maxEnergy"), Some(&PyRep::Integer(100)));
     assert_eq!(
-        ctx.cluster_misc_state
-            .lock()
-            .unwrap()
-            .char_energy
-            .get(&cid)
-            .map(|s| s.current_energy),
+        ctx.db.with_snapshot(|snap| {
+            snap.cluster_and_runtime
+                .cluster_misc_state
+                .as_ref()
+                .and_then(|m| m.char_energy.get(&cid))
+                .map(|s| s.current_energy)
+        }),
         Some(50)
     );
     assert!(ctx.drain_notifications_for_char(cid).is_empty());

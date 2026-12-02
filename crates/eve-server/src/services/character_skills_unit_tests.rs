@@ -68,7 +68,7 @@ fn catch_up_skill_queue_completes_finished_entries_and_advances_partial_sp() {
                 skill_points: 0.0,
             },
         );
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             char_id,
             vec![
                 SkillQueueEntry {
@@ -563,7 +563,7 @@ fn skill_training_multiplier_scales_queue_save_display_catch_up_tick_free_sp_and
                 skill_points: 0.0,
             },
         );
-        snap.skill_queues.remove(&char_id);
+        snap.clear_skill_queue(char_id);
         snap.paused_skill_queues.remove(&char_id);
     });
 
@@ -656,9 +656,11 @@ fn skill_training_multiplier_scales_queue_save_display_catch_up_tick_free_sp_and
     let now = ctx.now_unix();
     let elapsed_for_lvl1 = (dur0_100x.ceil() as u64) + 1;
     ctx.db.with_mut_snapshot(|snap| {
-        if let Some(head) = snap.skill_queues.get_mut(&char_id).and_then(|q| q.first_mut()) {
-            head.started_at_unix = Some(now.saturating_sub(elapsed_for_lvl1));
-        }
+        snap.mutate_skill_queue(char_id, |q| {
+            if let Some(head) = q.first_mut() {
+                head.started_at_unix = Some(now.saturating_sub(elapsed_for_lvl1));
+            }
+        });
     });
     catch_up_skill_queue(&ctx, char_id);
     ctx.db.with_snapshot(|snap| {
@@ -682,7 +684,7 @@ fn skill_training_multiplier_scales_queue_save_display_catch_up_tick_free_sp_and
                 skill_points: lvl2_sp,
             },
         );
-        snap.skill_queues.remove(&char_id);
+        snap.clear_skill_queue(char_id);
     });
     handle(
         &ctx,
@@ -735,7 +737,7 @@ fn skill_training_multiplier_scales_queue_save_display_catch_up_tick_free_sp_and
     );
 
     ctx.db.with_mut_snapshot(|snap| {
-        snap.skill_queues.remove(&char_id);
+        snap.clear_skill_queue(char_id);
         snap.skills.entry(char_id).or_default().insert(
             skill_tid,
             TrainedSkillRecord {
@@ -778,7 +780,7 @@ async fn get_skills_emits_identical_v24_dict_with_and_without_caller_trace() {
             if let Some(ch) = snap.characters.get_mut(&char_id) {
                 ch.clone_grade = 2;
             }
-            snap.skill_queues.remove(&char_id);
+            snap.clear_skill_queue(char_id);
             snap.paused_skill_queues.remove(&char_id);
             let sk_map = snap.skills.entry(char_id).or_default();
             sk_map.clear();

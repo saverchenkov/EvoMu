@@ -752,7 +752,7 @@ impl ServerContext {
         method: &str,
     ) -> Result<(), BridgeRpcError> {
         let required_mask = eve_machonet::service_roles::ROLE_SENIOR_GM_MASK;
-        if (session.role & required_mask) == 0 {
+        if !session.has_senior_gm_role() {
             return Err(Self::insufficient_role_error(
                 required_mask,
                 session.role,

@@ -625,6 +625,50 @@ pub fn clamp_ship_insurance_reference_value(base_hull_price: f64, candidate: f64
     )
 }
 
+/// Estimates an item stack's ISK value from SDE `base_price`, falling back to
+/// `fallback_unit_isk` when the type lacks a positive finite `base_price`.
+#[inline]
+pub fn estimate_item_stack_value_isk(
+    sde: &eve_sde::SdeRegistry,
+    type_id: eve_sde::TypeId,
+    quantity: i32,
+    fallback_unit_isk: f64,
+) -> f64 {
+    let sde_isk = sde
+        .types
+        .get(&type_id)
+        .map(|t| t.base_price)
+        .filter(|p| p.is_finite() && *p > 0.0)
+        .unwrap_or(0.0);
+    let unit_isk = if sde_isk > 0.0 {
+        sde_isk
+    } else {
+        fallback_unit_isk.max(0.0)
+    };
+    unit_isk * (quantity.max(0) as f64)
+}
+
+/// Computes ISK destroyed on a killmail (`total_value_isk` minus dropped items' estimated ISK
+/// value, clamped at `0.0`). Returns `None` when total killmail value is non-positive/non-finite.
+pub fn compute_killmail_isk_destroyed<I>(
+    sde: &eve_sde::SdeRegistry,
+    dropped_items: I,
+    total_value_isk: f64,
+) -> Option<f64>
+where
+    I: IntoIterator<Item = (eve_sde::TypeId, i32)>,
+{
+    if !total_value_isk.is_finite() || total_value_isk <= 0.0 {
+        return None;
+    }
+    let dropped_isk: f64 = dropped_items
+        .into_iter()
+        .filter(|&(_, qty)| qty > 0)
+        .map(|(type_id, qty)| estimate_item_stack_value_isk(sde, type_id, qty, 100.0))
+        .sum();
+    Some((total_value_isk - dropped_isk).max(0.0))
+}
+
 /// #75-#82: Checked Manufacturing Material Efficiency (ME `0..10`) calculation returning
 /// `None` if bonuses are non-finite or the ceiled total exceeds `u64::MAX`.
 /// $$M_{\text{req}} = \max\left(\text{runs}, \left\lceil \text{runs} \cdot M_{\text{base}} \cdot \left(1 - \frac{\text{ME}}{100}\right) \cdot (1 - f_{\text{structure}}) \right\rceil\right)$$
@@ -990,6 +1034,22 @@ mod tests {
         assert_eq!(
             try_compute_manufacturing_time_seconds(2, 100, 0, 0, 0, f64::INFINITY),
             None
+        );
+    }
+
+    #[test]
+    fn test_item_valuation_and_killmail_isk_destroyed() {
+        let mut sde = eve_sde::SdeRegistry::default();
+        let mut trit = eve_sde::SdeRegistry::with_canonical_seed().types[&34].clone();
+        trit.base_price = 250.0;
+        sde.types.insert(34, trit);
+        assert_eq!(estimate_item_stack_value_isk(&sde, 34, 4, 100.0), 1_000.0);
+        // Missing SDE entry uses the provided fallback unit price
+        assert_eq!(estimate_item_stack_value_isk(&sde, 999_999, 3, 100.0), 300.0);
+        assert_eq!(compute_killmail_isk_destroyed(&sde, [(34, 2)], 0.0), None);
+        assert_eq!(
+            compute_killmail_isk_destroyed(&sde, [(34, 2), (999_999, 1)], 1_500.0),
+            Some(900.0)
         );
     }
 }

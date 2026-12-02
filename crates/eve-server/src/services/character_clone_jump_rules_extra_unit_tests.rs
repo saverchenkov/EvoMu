@@ -197,12 +197,18 @@ fn structure_fees_preconditions_fulcrum_thera_and_structure_to_structure_jump() 
         (uid, cid, corp, cap)
     });
 
-    // 1. Undocked session -> MustBeDocked; invalid clone ID -> InvalidJumpCloneID; missing clone -> JumpCloneNotFound
+    // 1. Undocked DB state -> MustBeDocked; invalid clone ID -> InvalidJumpCloneID; missing clone -> JumpCloneNotFound
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&cid).unwrap().station_id = None;
+    });
     let mut undocked = make_sess(uid, cid, corp_id, hs_sys, None, None, Some(cap_id));
     assert_eq!(
         handle_clone_jump(&ctx, &mut undocked, &[PyRep::Integer(1)]).unwrap().unwrap_err().code,
         "MustBeDocked"
     );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&cid).unwrap().station_id = Some(hs_st);
+    });
 
     let mut sess = make_sess(uid, cid, corp_id, hs_sys, Some(hs_st), None, Some(cap_id));
     assert_eq!(
@@ -814,10 +820,14 @@ async fn mutant_kill_clone_bay_acl_fee_structure_jump_swap_cooldown_and_vat_bay(
 
     crate::services::space_destiny::clear_session_change_timer(&ctx, cid);
 
-    // Jump to Upwell structure (>= 1e12): sets structure_id on both char & session and updates cooldown timestamp
-    let to_struct = handle_clone_jump(&ctx, &mut sess, &[PyRep::Integer(902)])
-        .unwrap()
-        .unwrap();
+    // Jump to Upwell structure (>= 1e12): confirms replacing swapped clone 901 at st1, sets structure_id on both char & session and updates cooldown timestamp
+    let to_struct = handle_clone_jump(
+        &ctx,
+        &mut sess,
+        &[PyRep::Integer(struct_id), PyRep::Integer(902), PyRep::None, PyRep::Bool(true)],
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(
         to_struct.dict_get("locationID"),
         Some(&PyRep::Integer(struct_id))
@@ -923,4 +933,265 @@ async fn mutant_kill_clone_bay_acl_fee_structure_jump_swap_cooldown_and_vat_bay(
         .await
         .expect("expired boundary activates");
     assert_eq!(act2.dict_get("durationSeconds"), Some(&PyRep::Real(120.0)));
+}
+
+#[test]
+fn clone_jump_departure_toctou_duplicate_policy_capsule_selection_and_notifications() {
+    use eve_sde::classification::type_ids;
+    let ctx = new_ctx();
+    let mut clone_stations = ctx
+        .sde
+        .solar_systems
+        .values()
+        .filter(|s| s.solar_system_id < 31_000_000 && s.region_id != POCHVEN_REGION_ID)
+        .flat_map(|s| s.stations.iter().map(move |st| (s.solar_system_id, st.station_id, st.has_clone_bay)))
+        .filter(|&(_, st_id, has_cb)| has_cb && st_id != 60_015_187)
+        .collect::<Vec<_>>();
+    clone_stations.sort_by_key(|t| t.1);
+    let (sys1, st1, _) = clone_stations[0];
+    let (sys2, st2, _) = clone_stations[1];
+
+    let struct_dep = 1_040_600_001_000_i64;
+    let owner_corp = 98_600_001_i64;
+    let dep_dup_jc = 99_101_i64;
+    let target_jc = 99_102_i64;
+    let auroral_cap_id = 99_201_i64;
+    let cargo_decoy_cap_id = 99_202_i64;
+    let dep_cap_id = 99_200_i64;
+
+    let (uid, cid, corp_id) = ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.values_mut().next().expect("demo char");
+        let cid = ch.character_id;
+        let uid = ch.user_id;
+        let corp = ch.corporation_id;
+        // DB says undocked, even if a stale session claims st1 or struct_dep
+        ch.solar_system_id = sys1;
+        ch.station_id = None;
+        ch.structure_id = None;
+        ch.active_ship_id = dep_cap_id;
+        ch.balance = IskCents::from_isk(20_000_000);
+        ch.last_clone_jump_unix = 0;
+
+        snap.skills.entry(cid).or_default().insert(
+            24242,
+            TrainedSkillRecord {
+                type_id: 24242,
+                level: 5,
+                skill_points: 256_000.0,
+            },
+        );
+        snap.corporations.insert(owner_corp, {
+            let mut c = CorporationRecord::default();
+            c.corporation_id = owner_corp;
+            c.name = "DepOwner".into();
+            c
+        });
+        snap.structures.insert(
+            struct_dep,
+            UpwellStructureRecord {
+                structure_id: struct_dep,
+                type_id: 35832,
+                owner_corp_id: owner_corp,
+                solar_system_id: sys1,
+                name: "Dep Citadel".into(),
+                state: "ShieldVulnerable".into(),
+                quantum_core_installed: true,
+                fuel_blocks: 100,
+                ..Default::default()
+            },
+        );
+        snap.jump_clones.insert(
+            cid,
+            vec![
+                JumpCloneRecord {
+                    jump_clone_id: dep_dup_jc,
+                    character_id: cid,
+                    location_id: st1,
+                    implants: vec![9942],
+                },
+                JumpCloneRecord {
+                    jump_clone_id: target_jc,
+                    character_id: cid,
+                    location_id: st2,
+                    implants: vec![9941],
+                },
+            ],
+        );
+        // Departure capsule at st1 Hangar
+        snap.items.insert(
+            dep_cap_id,
+            InventoryItemRecord {
+                item_id: dep_cap_id,
+                type_id: type_ids::CAPSULE,
+                owner_id: cid,
+                location_id: st1,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        // Cargo decoy capsule at st2 (must be ignored by destination Hangar capsule lookup)
+        snap.items.insert(
+            cargo_decoy_cap_id,
+            InventoryItemRecord {
+                item_id: cargo_decoy_cap_id,
+                type_id: type_ids::CAPSULE,
+                owner_id: cid,
+                location_id: st2,
+                flag: InventoryFlag::Cargo,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        // Auroral 19734-era capsule (33328) in Hangar at st2 must be selected cleanly
+        snap.items.insert(
+            auroral_cap_id,
+            InventoryItemRecord {
+                item_id: auroral_cap_id,
+                type_id: type_ids::CAPSULE_AURORAL,
+                owner_id: cid,
+                location_id: st2,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        (uid, cid, corp)
+    });
+
+    // ECO-126: stale session.station_id while DB undocked -> MustBeDocked
+    let mut stale_sess = make_sess(uid, cid, corp_id, sys1, Some(st1), None, Some(cargo_decoy_cap_id));
+    let err_stale = handle_clone_jump(&ctx, &mut stale_sess, &[PyRep::Integer(target_jc)])
+        .expect("handled")
+        .expect_err("stale session must reject");
+    assert_eq!(err_stale.code, "MustBeDocked");
+
+    // ECO-126: InstallCloneInStructure with stale session.structure_id while DB undocked -> MustBeDocked
+    let mut stale_struct_sess = make_sess(uid, cid, corp_id, sys1, None, Some(struct_dep), None);
+    let _ = crate::services::character_skills::character_clones_implants::handle_clones_and_sheet(
+        &ctx,
+        &mut stale_struct_sess,
+        "jumpCloneSvc",
+        "SetJumpCloneName",
+        &[PyRep::Integer(dep_dup_jc), PyRep::String("Old Local Clone".into())],
+        &std::collections::HashMap::new(),
+    )
+    .expect("handled")
+    .expect("SetJumpCloneName ok");
+    let err_install_stale = crate::services::character_skills::character_clones_implants::handle_clones_and_sheet(
+        &ctx,
+        &mut stale_struct_sess,
+        "jumpCloneSvc",
+        "InstallCloneInStructure",
+        &[],
+        &std::collections::HashMap::new(),
+    )
+    .expect("handled")
+    .expect_err("stale structure session must reject");
+    assert_eq!(err_install_stale.code, "MustBeDocked");
+
+    // ECO-126: docked in structure without online clone bay -> StationHasNoCloneBay
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&cid).unwrap();
+        ch.structure_id = Some(struct_dep);
+        ch.station_id = None;
+    });
+    let err_no_bay = handle_clone_jump(&ctx, &mut stale_struct_sess, &[PyRep::Integer(target_jc)])
+        .expect("handled")
+        .expect_err("structure without clone bay must reject");
+    assert_eq!(err_no_bay.code, "StationHasNoCloneBay");
+
+    // Now dock at st1 where dep_dup_jc already lives and register online lock so notifications record
+    ctx.db
+        .acquire_online_lock(uid, 777, Some(cid), true, ctx.now_unix())
+        .unwrap();
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&cid).unwrap();
+        ch.structure_id = None;
+        ch.station_id = Some(st1);
+    });
+    let mut sess = make_sess(uid, cid, corp_id, sys1, Some(st1), None, Some(dep_cap_id));
+
+    // ECO-127: Without confirmation (missing 4th arg or false), jumping away while a local clone exists fails
+    let err_dup = handle_clone_jump(&ctx, &mut sess, &[PyRep::Integer(target_jc)])
+        .expect("handled")
+        .expect_err("duplicate departure clone refused without confirmation");
+    assert_eq!(err_dup.code, "JumpCloneAlreadyAtStation");
+    let err_dup_false = handle_clone_jump(
+        &ctx,
+        &mut sess,
+        &[PyRep::Integer(st2), PyRep::Integer(target_jc), PyRep::None, PyRep::Bool(false)],
+    )
+    .expect("handled")
+    .expect_err("explicit false must still refuse duplicate clone");
+    assert_eq!(err_dup_false.code, "JumpCloneAlreadyAtStation");
+
+    // ECO-127 + ECO-128: Confirmed (4th arg true) destroys old departure clone + name, reuses Auroral capsule at Hangar st2,
+    // and emits cache invalidation for BOTH departure st1 and destination st2 plus OnServerImplantsChanged.
+    let _ = ctx.drain_notifications_for_char(cid);
+    let ok = handle_clone_jump(
+        &ctx,
+        &mut sess,
+        &[PyRep::Integer(st2), PyRep::Integer(target_jc), PyRep::None, PyRep::Bool(true)],
+    )
+    .expect("handled")
+    .expect("confirmed clone jump replaces departure clone");
+    assert_eq!(ok.dict_get("solarSystemID").and_then(PyRep::as_i64), Some(sys2 as i64));
+    assert_eq!(ok.dict_get("shipID").and_then(PyRep::as_i64), Some(auroral_cap_id));
+    ctx.db.with_snapshot(|snap| {
+        let clones = snap.jump_clones.get(&cid).expect("clones");
+        assert_eq!(clones.len(), 1, "duplicate clone at departure must be destroyed");
+        assert_eq!(clones[0].jump_clone_id, target_jc);
+        assert_eq!(clones[0].location_id, st1);
+        assert!(crate::services::jump_clone_names::name_of(snap, dep_dup_jc).is_empty());
+    });
+    let notifs = ctx.drain_notifications_for_char(cid);
+    assert!(notifs.iter().any(|n| n.event == "OnServerImplantsChanged"));
+    assert!(notifs.iter().any(|n| n.event == "OnCloneJumpUpdate"));
+    let cache_locs: Vec<i64> = notifs
+        .iter()
+        .filter(|n| n.event == "OnStationJumpCloneCacheInvalidated")
+        .filter_map(|n| n.args.first().and_then(PyRep::as_i64))
+        .collect();
+    assert!(cache_locs.contains(&st1), "departure location cache must be invalidated");
+    assert!(cache_locs.contains(&st2), "destination location cache must be invalidated");
+
+    // ECO-126: unrefreshed session (`station_id == None, structure_id == None`) while DB-docked at `st2`
+    // succeeds on `handle_clone_jump`, and same-station swap with combat booster emits OnServerBoostersChanged.
+    let booster_id = 99_301_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.jump_clones.get_mut(&cid).unwrap().push(JumpCloneRecord {
+            jump_clone_id: 99_103,
+            character_id: cid,
+            location_id: st2,
+            implants: vec![],
+        });
+        snap.items.insert(
+            booster_id,
+            InventoryItemRecord {
+                item_id: booster_id,
+                type_id: 28668,
+                owner_id: cid,
+                location_id: cid,
+                flag: InventoryFlag::Booster,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+    });
+    crate::services::space_destiny::clear_session_change_timer(&ctx, cid);
+    let _ = ctx.drain_notifications_for_char(cid);
+    let mut unrefreshed_sess = make_sess(uid, cid, corp_id, sys2, None, None, Some(auroral_cap_id));
+    let swap_ok = handle_clone_jump(&ctx, &mut unrefreshed_sess, &[PyRep::Integer(99_103)])
+        .expect("handled")
+        .expect("unrefreshed DB-docked same-station swap with booster strip ok");
+    assert_eq!(swap_ok.dict_get("locationID").and_then(PyRep::as_i64), Some(st2));
+    assert_eq!(unrefreshed_sess.station_id, Some(st2));
+    let swap_notifs = ctx.drain_notifications_for_char(cid);
+    assert!(swap_notifs.iter().any(|n| n.event == "OnServerBoostersChanged"));
+    assert!(swap_notifs.iter().any(|n| n.event == "OnServerImplantsChanged"));
 }

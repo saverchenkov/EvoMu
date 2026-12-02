@@ -40,6 +40,145 @@ fn checked_order_total_fault(order_price: IskCents, quantity_i32: i32) -> Result
         })
 }
 
+/// Settles escrow refund (buy order) or remaining sell-order stock return inside an open
+/// transaction, marking the order closed (`remove_order_entry == false`) or removing the order
+/// record (`remove_order_entry == true`, for character biomass).
+pub(crate) fn settle_cancelled_market_order_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    order_id: i64,
+    is_corp_order: bool,
+    account_key_override: Option<u16>,
+    now_unix: u64,
+    remove_order_entry: bool,
+) -> Result<i64, BridgeRpcError> {
+    let Some(order) = snap.market_orders.get(&order_id).cloned() else {
+        return Err(BridgeRpcError::new(
+            "MktNonExistingOrder",
+            format!("Order {order_id} does not exist"),
+        ));
+    };
+    let mut meta = load_market_order_meta(snap, &order, now_unix);
+    let remaining_qty = order.vol_remaining;
+    if remaining_qty > 0 {
+        if order.is_bid {
+            if order.escrow.0 > 0 {
+                if let Some(buyer) = snap.characters.get_mut(&order.owner_id) {
+                    let bal_after = buyer.balance.checked_add(order.escrow).ok_or_else(|| {
+                        BridgeRpcError::new(
+                            "WalletOverflow",
+                            format!(
+                                "Refunding buy order {order_id} escrow overflows character {} wallet",
+                                order.owner_id
+                            ),
+                        )
+                    })?;
+                    buyer.balance = bal_after;
+                    snap.append_journal_entry(eve_db::ledger::JournalEntryInput {
+                        owner_id: order.owner_id,
+                        entry_type: "MarketOrderCancelRefund",
+                        amount: order.escrow,
+                        balance_after: bal_after,
+                        reason: format!("Refunded escrow for cancelled buy order {order_id}"),
+                        meta: eve_db::ledger::JournalMeta::new(
+                            eve_db::ledger::ref_types::MARKET_ESCROW,
+                            0,
+                            order.owner_id,
+                            now_unix,
+                        )
+                        .with_context(eve_db::ledger::JournalContext::MarketOrder, order_id),
+                    });
+                } else if let Some(corp) = snap.corporations.get_mut(&order.owner_id) {
+                    let div_id = (account_key_override
+                        .or(meta.account_key)
+                        .unwrap_or(1000)
+                        .saturating_sub(999))
+                    .clamp(1, 7) as u8;
+                    let bal_after = corp
+                        .division_balance(div_id)
+                        .checked_add(order.escrow)
+                        .ok_or_else(|| {
+                            BridgeRpcError::new(
+                                "WalletOverflow",
+                                format!(
+                                    "Refunding buy order {order_id} escrow overflows corp {} div {div_id}",
+                                    order.owner_id
+                                ),
+                            )
+                        })?;
+                    corp.set_division_balance(div_id, bal_after);
+                    snap.append_journal(
+                        order.owner_id,
+                        "MarketOrderCancelRefund",
+                        order.escrow,
+                        bal_after,
+                        format!("Refunded escrow for cancelled corporate buy order {order_id}"),
+                    );
+                }
+            }
+        } else if order.type_id == crate::services::market_contracts::PLEX_TYPE_ID
+            && !is_corp_order
+        {
+            let _ = snap.adjust_plex_vault(order.owner_id, remaining_qty as i64);
+        } else {
+            // Merge returned sell-order stock into an existing non-singleton stack at the order's
+            // station/hangar before creating a new row (`ECO-74`).
+            let target_flag = if is_corp_order {
+                InventoryFlag::Deliveries
+            } else {
+                InventoryFlag::Hangar
+            };
+            let existing_item = snap
+                .items
+                .items_owned_by(order.owner_id)
+                .find(|i| {
+                    i.location_id == order.station_id
+                        && i.flag == target_flag
+                        && i.type_id == order.type_id
+                        && !i.singleton
+                })
+                .map(|i| i.item_id);
+            if let Some(eid) = existing_item {
+                if let Some(item) = snap.items.get_mut(&eid) {
+                    item.quantity = item.quantity.saturating_add(remaining_qty);
+                    item.version += 1;
+                }
+            } else {
+                snap.next_entity_id += 1;
+                let nid = snap.next_entity_id;
+                snap.items.insert(
+                    nid,
+                    InventoryItemRecord {
+                        item_id: nid,
+                        type_id: order.type_id,
+                        owner_id: order.owner_id,
+                        location_id: order.station_id,
+                        flag: target_flag,
+                        quantity: remaining_qty,
+                        singleton: false,
+                        version: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+
+    if remove_order_entry {
+        snap.market_orders.remove(&order_id);
+        snap.market_order_meta.remove(&order_id);
+    } else {
+        if let Some(o_mut) = snap.market_orders.get_mut(&order_id) {
+            o_mut.vol_remaining = 0;
+            o_mut.escrow = IskCents(0);
+        }
+        meta.order_state = Some(3);
+        meta.final_vol_remaining = Some(remaining_qty);
+        meta.closed_unix = Some(now_unix);
+        save_market_order_meta(snap, order_id, meta);
+    }
+    Ok(order.owner_id)
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_multi_sell_entry_source(
@@ -1452,7 +1591,7 @@ pub(crate) fn handle_orders_escrow_fault(
                         UserErrorKey::MktNotOwner,
                     )));
                 }
-                let mut meta = load_market_order_meta(snap, &order, now_unix);
+                let meta = load_market_order_meta(snap, &order, now_unix);
                 if is_corp_order {
                     if !snap.corporations.contains_key(&caller_corp_id) {
                         return Err(RpcFault::internal(
@@ -1485,94 +1624,15 @@ pub(crate) fn handle_orders_escrow_fault(
                         format!("Order {order_id} is already filled or cancelled"),
                     ));
                 }
-                let remaining_qty = order.vol_remaining;
-                if order.is_bid {
-                    // Buy order: refund remaining escrow to character or corporation balance
-                    if order.escrow.0 > 0 {
-                        if let Some(buyer) = snap.characters.get_mut(&order.owner_id) {
-                            buyer.balance = buyer
-                                .balance
-                                .checked_add(order.escrow)
-                                .unwrap_or(buyer.balance);
-                            let bal_after = buyer.balance;
-                            snap.append_journal_entry(eve_db::ledger::JournalEntryInput {
-                                owner_id: order.owner_id,
-                                entry_type: "MarketOrderCancelRefund",
-                                amount: order.escrow,
-                                balance_after: bal_after,
-                                reason: format!("Refunded escrow for cancelled buy order {order_id}"),
-                                meta: eve_db::ledger::JournalMeta::new(
-                                    eve_db::ledger::ref_types::MARKET_ESCROW,
-                                    0,
-                                    order.owner_id,
-                                    now_unix,
-                                )
-                                .with_context(eve_db::ledger::JournalContext::MarketOrder, order_id),
-                            });
-                        } else if let Some(corp) = snap.corporations.get_mut(&order.owner_id) {
-                            let div_id = (meta.account_key.unwrap_or(1000).saturating_sub(999)).clamp(1, 7) as u8;
-                            let bal_after = corp.credit_division(div_id, order.escrow);
-                            snap.append_journal(
-                                order.owner_id,
-                                "MarketOrderCancelRefund",
-                                order.escrow,
-                                bal_after,
-                                format!("Refunded escrow for cancelled corporate buy order {order_id}"),
-                            );
-                        }
-                    }
-                } else {
-                    // Sell order: return remaining items to seller's station hangar or corp deliveries (personal PLEX goes back to the PLEX Vault)
-                    if order.type_id == crate::services::market_contracts::PLEX_TYPE_ID
-                        && !is_corp_order
-                    {
-                        let _ = snap.adjust_plex_vault(order.owner_id, remaining_qty as i64);
-                    } else {
-                        let target_flag = if is_corp_order { InventoryFlag::Deliveries } else { InventoryFlag::Hangar };
-                        let existing_item = snap
-                            .items
-                            .items_owned_by(order.owner_id)
-                            .find(|i| {
-                                i.location_id == order.station_id
-                                    && i.flag == target_flag
-                                    && i.type_id == order.type_id
-                                    && !i.singleton
-                            })
-                            .map(|i| i.item_id);
-
-                        if let Some(eid) = existing_item {
-                            if let Some(item) = snap.items.get_mut(&eid) {
-                                item.quantity = item.quantity.saturating_add(remaining_qty);
-                                item.version += 1;
-                            }
-                        } else {
-                            snap.next_entity_id += 1;
-                            let nid = snap.next_entity_id;
-                            let new_rec = InventoryItemRecord {
-                                item_id: nid,
-                                type_id: order.type_id,
-                                owner_id: order.owner_id,
-                                location_id: order.station_id,
-                                flag: target_flag,
-                                quantity: remaining_qty,
-                                singleton: false,
-                                version: 1,
-                                ..Default::default()
-                            };
-                            snap.items.insert(nid, new_rec);
-                        }
-                    }
-                }
-
-                if let Some(o_mut) = snap.market_orders.get_mut(&order_id) {
-                    o_mut.vol_remaining = 0;
-                    o_mut.escrow = IskCents(0);
-                }
-                meta.order_state = Some(3);
-                meta.final_vol_remaining = Some(remaining_qty);
-                meta.closed_unix = Some(now_unix);
-                save_market_order_meta(snap, order_id, meta);
-                Ok(order.owner_id)
+                settle_cancelled_market_order_in_snap(
+                    snap,
+                    order_id,
+                    is_corp_order,
+                    meta.account_key,
+                    now_unix,
+                    false,
+                )
+                .map_err(|e| RpcFault::internal(InternalFaultKind::InvalidState, e.message))
             });
             match res {
                 Ok(order_owner_id) => {

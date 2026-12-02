@@ -452,7 +452,8 @@ async fn test_journey_08_skills_training() {
                 skill_points: 250.0,
             },
         );
-        snap.skill_queues.entry(90_000_001).or_default().push(SkillQueueEntry {
+        let mut q = snap.skill_queues.get(&90_000_001).cloned().unwrap_or_default();
+        q.push(SkillQueueEntry {
             type_id: 3402,
             target_level: 2,
             start_sp: 250.0,
@@ -460,6 +461,7 @@ async fn test_journey_08_skills_training() {
             duration_seconds: 600.0,
             started_at_unix: Some(ctx.now_unix()),
         });
+        snap.set_skill_queue(90_000_001, q);
     });
     ctx.advance_secs(700);
     let q = rpc(&ctx, &mut sess, "skillMgr2", "GetSkillQueue", &[]).await.unwrap();

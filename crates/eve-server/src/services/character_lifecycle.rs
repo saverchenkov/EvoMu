@@ -32,31 +32,7 @@ pub struct LifecycleStore {
     pub validation_toggled_by_user: HashMap<u64, bool>,
 }
 
-fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
-    BridgeRpcError {
-        code: code.into(),
-        message: message.into(),
-        client_error: None,
-    }
-}
-
-const PRIVILEGED_GM_ROLE_MASK: u64 = eve_machonet::service_roles::ROLE_GMH
-    | eve_machonet::service_roles::ROLE_GML
-    | eve_machonet::service_roles::ROLE_GMS
-    | eve_machonet::service_roles::ROLE_ADMIN;
-
-fn has_privileged_gm_role(session: &SessionState) -> bool {
-    (session.role & PRIVILEGED_GM_ROLE_MASK) != 0
-}
-
-fn insufficient_gm_role_err(session: &SessionState, rpc: &str) -> BridgeRpcError {
-    BridgeRpcError::insufficient_role(
-        PRIVILEGED_GM_ROLE_MASK,
-        session.role,
-        rpc,
-        format!("{rpc} requires ROLE_GMH, ROLE_GML, ROLE_GMS, or ROLE_ADMIN"),
-    )
-}
+use crate::router::insufficient_senior_gm_role_err;
 
 pub fn load_store(snap: &eve_db::WorldStateSnapshot) -> LifecycleStore {
     snap.item_custom_names
@@ -94,14 +70,14 @@ fn owned_char_arg(
     let char_id = args
         .first()
         .and_then(|a| a.as_i64())
-        .ok_or_else(|| err("InvalidArgument", format!("{method} requires characterID")))?;
+        .ok_or_else(|| BridgeRpcError::new("InvalidArgument", format!("{method} requires characterID")))?;
     let owns = ctx
         .db
         .get_characters_for_user(user_id)
         .iter()
         .any(|c| c.character_id == char_id);
     if !owns {
-        return Err(err(
+        return Err(BridgeRpcError::new(
             "CharacterOwnershipMismatch",
             format!("Character {char_id} does not belong to this account"),
         ));
@@ -167,14 +143,14 @@ pub fn handle_pre_dispatch_guards(
                 Err(e) => return Some(Err(e)),
             };
             if ctx.db.get_characters_for_user(user_id).len() >= MAX_CHARACTERS_PER_ACCOUNT {
-                return Some(Err(err(
+                return Some(Err(BridgeRpcError::new(
                     "MaxCharacterSlotsReached",
                     format!("An account can hold at most {MAX_CHARACTERS_PER_ACCOUNT} characters"),
                 )));
             }
             if let Some(name) = args.first().and_then(|a| a.as_str()) {
                 if !crate::services::lookup_svc::is_word_allowed(name) {
-                    return Some(Err(err("UserError", "CharacterNameContainsBannedWords")));
+                    return Some(Err(BridgeRpcError::new("UserError", "CharacterNameContainsBannedWords")));
                 }
             }
             None
@@ -197,7 +173,7 @@ pub fn handle_pre_dispatch_guards(
                 None
             });
             if let Some(reason) = lock {
-                return Some(Err(err("CharacterLocked", reason)));
+                return Some(Err(BridgeRpcError::new("CharacterLocked", reason)));
             }
             None
         }
@@ -250,8 +226,8 @@ pub fn handle(
             Some(handle_delete_character(ctx, session, user_id, args))
         }
         ("charUnboundMgr", "GetQAStarterSystemIDs") => {
-            if !has_privileged_gm_role(session) {
-                return Some(Err(insufficient_gm_role_err(
+            if !session.has_senior_gm_role() {
+                return Some(Err(insufficient_senior_gm_role_err(
                     session,
                     "charUnboundMgr.GetQAStarterSystemIDs",
                 )));
@@ -286,7 +262,7 @@ pub fn handle(
                 Err(e) => return Some(Err(e)),
             };
             let Some(binfo) = ctx.sde.bloodlines.get(&bloodline_id) else {
-                return Some(Err(err("InvalidBloodline", format!("Bloodline {bloodline_id} is invalid"))));
+                return Some(Err(BridgeRpcError::new("InvalidBloodline", format!("Bloodline {bloodline_id} is invalid"))));
             };
             let is_gm = session.has_gm_role();
             let token_key = user_id.to_string();
@@ -303,10 +279,10 @@ pub fn handle(
                 let resculpt_allowed =
                     is_pending || token_count > 0 || current_race == binfo.race_id || is_gm;
                 if !resculpt_allowed {
-                    return Err(err("ResculptRequired", "Bloodline change requires active resculpt"));
+                    return Err(BridgeRpcError::new("ResculptRequired", "Bloodline change requires active resculpt"));
                 }
                 if binfo.race_id != current_race && has_trained_skills && !is_gm {
-                    return Err(err(
+                    return Err(BridgeRpcError::new(
                         "RaceChangeNotAllowed",
                         "Cannot change character empire race after initial character creation",
                     ));
@@ -370,8 +346,8 @@ fn handle_toggle_validation(
         Ok(uid) => uid,
         Err(e) => return Some(Err(e)),
     };
-    if !has_privileged_gm_role(session) {
-        return Some(Err(insufficient_gm_role_err(
+    if !session.has_senior_gm_role() {
+        return Some(Err(insufficient_senior_gm_role_err(
             session,
             "charUnboundMgr.ToggleValidation",
         )));
@@ -410,13 +386,13 @@ fn validate_character_safe_for_biomass(
     has_combat_timer: bool,
 ) -> Result<(), BridgeRpcError> {
     let ch = snap.characters.get(&char_id).ok_or_else(|| {
-        err(
+        BridgeRpcError::new(
             "CharacterNotFound",
             format!("Character {char_id} not found"),
         )
     })?;
     if ch.station_id.is_none() && ch.structure_id.is_none() {
-        return Err(err(
+        return Err(BridgeRpcError::new(
             "CharacterMustBeDocked",
             "Character must be docked in a station or structure before biomassing",
         ));
@@ -426,7 +402,7 @@ fn validate_character_safe_for_biomass(
         && session.station_id.is_none()
         && session.structure_id.is_none()
     {
-        return Err(err(
+        return Err(BridgeRpcError::new(
             "CharacterMustBeDocked",
             "Active character session is undocked in space",
         ));
@@ -437,7 +413,7 @@ fn validate_character_safe_for_biomass(
                 .ok()
                 .is_some_and(|sid| ctx.sde.solar_systems.contains_key(&sid))
             {
-                return Err(err(
+                return Err(BridgeRpcError::new(
                     "CharacterMustBeDocked",
                     "Character's active ship is currently undocked in space",
                 ));
@@ -457,13 +433,13 @@ fn validate_character_safe_for_biomass(
             .any(|e| e.char_id == char_id)
         || snap.sp6_lifecycle.abyssal_sessions.contains_key(&char_id)
     {
-        return Err(err(
+        return Err(BridgeRpcError::new(
             "CharacterInSpace",
             "Character still has an active or disconnecting ship in space",
         ));
     }
     if has_combat_timer {
-        return Err(err(
+        return Err(BridgeRpcError::new(
             "CombatTimerActive",
             "Cannot biomass a character while Crimewatch combat or aggression timers are active",
         ));
@@ -482,7 +458,7 @@ fn handle_prepare_character_delete(
     let has_combat_timer = has_active_combat_timer(ctx, char_id, now);
     ctx.db.try_with_mut_snapshot(|snap| {
         if snap.corporations.values().any(|c| c.ceo_id == char_id) {
-            return Err(err(
+            return Err(BridgeRpcError::new(
                 "CannotDeleteCorpCEO",
                 "A corporation CEO cannot be biomassed; transfer CEO role or dissolve the corporation first",
             ));
@@ -517,7 +493,7 @@ fn check_delete_preconditions(
     is_forced: bool,
 ) -> Result<(u32, i64), BridgeRpcError> {
     if snap.corporations.values().any(|c| c.ceo_id == char_id) {
-        return Err(err(
+        return Err(BridgeRpcError::new(
             "CannotDeleteCorpCEO",
             "A corporation CEO cannot be biomassed; transfer CEO role or dissolve the corporation first",
         ));
@@ -527,7 +503,7 @@ fn check_delete_preconditions(
         Some(t) => t,
         None => {
             if !is_forced {
-                return Err(err(
+                return Err(BridgeRpcError::new(
                     "DeleteNotPrepared",
                     "PrepareCharacterForDelete must be called first",
                 ));
@@ -536,7 +512,7 @@ fn check_delete_preconditions(
         }
     };
     if !is_forced && now < prepared + BIOMASS_DELAY_SECS {
-        return Err(err(
+        return Err(BridgeRpcError::new(
             "DeleteTimerNotExpired",
             format!(
                 "Character can be deleted after {}",
@@ -548,12 +524,19 @@ fn check_delete_preconditions(
         validate_character_safe_for_biomass(ctx, session, snap, char_id, now, has_combat_timer)?;
     }
     let Some(ch_rec) = snap.characters.get(&char_id) else {
-        return Err(err(
+        return Err(BridgeRpcError::new(
             "CharacterNotFound",
             format!("Character {char_id} not found"),
         ));
     };
-    Ok((ch_rec.solar_system_id, ch_rec.active_ship_id))
+    // When a character is controlling an Upwell structure (`active_ship_id == structure_id`),
+    // never treat the structure ID as the pilot's removable ship ball.
+    let ship_id = if snap.structures.contains_key(&ch_rec.active_ship_id) {
+        0
+    } else {
+        ch_rec.active_ship_id
+    };
+    Ok((ch_rec.solar_system_id, ship_id))
 }
 
 /// Returns `true` if `item_id` or an ancestor container up to 8 hops is in `direct_escrow`.
@@ -617,10 +600,93 @@ fn is_item_or_ancestor_locked_for_biomass(
     false
 }
 
+fn probe_system_actor_ball_sync(
+    registry: &crate::system_actor::SystemRegistry,
+    handle: &crate::system_actor::SystemHandle,
+    ball_id: i64,
+) -> Result<(), BridgeRpcError> {
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let map_err = |e: String| {
+        BridgeRpcError::with_client_error(
+            "DestinyQueryFailed",
+            e.clone(),
+            eve_proto::ClientError::CustomInfo(e),
+        )
+    };
+    let res: Result<Option<(u64, eve_destiny::Ball)>, String> = match tokio::runtime::Handle::try_current() {
+        Ok(cur_rt) if cur_rt.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread => {
+            tokio::task::block_in_place(|| {
+                cur_rt.block_on(async {
+                    tokio::time::timeout(PROBE_TIMEOUT, handle.get_ball_snapshot(ball_id))
+                        .await
+                        .map_err(|_| {
+                            format!(
+                                "system {} actor timed out awaiting GetBallSnapshot",
+                                handle.solar_system_id
+                            )
+                        })?
+                })
+            })
+        }
+        Ok(cur_rt) => {
+            if let Some(actor_rt) = registry
+                .runtime_handle()
+                .filter(|r| r.id() != cur_rt.id())
+            {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let cloned_handle = handle.clone();
+                actor_rt.spawn(async move {
+                    let r = tokio::time::timeout(
+                        PROBE_TIMEOUT,
+                        cloned_handle.get_ball_snapshot(ball_id),
+                    )
+                    .await;
+                    let _ = tx.send(r);
+                });
+                match rx.recv_timeout(PROBE_TIMEOUT.saturating_add(std::time::Duration::from_secs(1))) {
+                    Ok(Ok(inner)) => inner,
+                    Ok(Err(_)) => Err(format!(
+                        "system {} actor timed out awaiting GetBallSnapshot",
+                        handle.solar_system_id
+                    )),
+                    Err(_) => Err(format!(
+                        "system {} actor probe reply channel closed",
+                        handle.solar_system_id
+                    )),
+                }
+            } else {
+                Err(format!(
+                    "system {} actor runtime unavailable on current_thread",
+                    handle.solar_system_id
+                ))
+            }
+        }
+        Err(_) => match tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+        {
+            Ok(rt) => rt.block_on(async {
+                tokio::time::timeout(PROBE_TIMEOUT, handle.get_ball_snapshot(ball_id))
+                    .await
+                    .map_err(|_| {
+                        format!(
+                            "system {} actor timed out awaiting GetBallSnapshot",
+                            handle.solar_system_id
+                        )
+                    })?
+            }),
+            Err(e) => Err(format!("failed to build transient runtime: {e}")),
+        },
+    };
+    res.map(|_| ()).map_err(map_err)
+}
+
 fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user_id: u64, args: &[PyRep]) -> Result<PyRep, BridgeRpcError> {
+    use eve_sde::classification::type_ids;
+
     let char_id = owned_char_arg(ctx, user_id, args, "DeleteCharacter")?;
     let doomheim = doomheim_corp_id(ctx)
-        .ok_or_else(|| err("SdeMissing", "Doomheim corporation not found in SDE"))?;
+        .ok_or_else(|| BridgeRpcError::new("SdeMissing", "Doomheim corporation not found in SDE"))?;
     let now = ctx.now_unix();
     let is_forced = session.has_gm_role();
     let has_combat_timer = if is_forced {
@@ -628,6 +694,8 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
     } else {
         has_active_combat_timer(ctx, char_id, now)
     };
+    // Read-only precondition and actor-liveness probe first so an unreachable SystemActor aborts
+    // before DB commit without mutating or removing any live space ball prior to transaction commit.
     let (_, pre_ship_id) = ctx.db.with_snapshot(|snap| {
         check_delete_preconditions(ctx, session, snap, char_id, now, has_combat_timer, is_forced)
     })?;
@@ -635,19 +703,23 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
         for (_, h) in ctx.systems.active_system_handles() {
             let view = h.view();
             if view.contains_ball(pre_ship_id) || view.combat_states.contains_key(&pre_ship_id) {
-                h.remove_ball_sync(pre_ship_id).map_err(|e| {
-                    BridgeRpcError::with_client_error(
-                        "DestinyQueryFailed",
-                        e.clone(),
-                        eve_proto::ClientError::CustomInfo(e),
-                    )
-                })?;
+                probe_system_actor_ball_sync(&ctx.systems, &h, pre_ship_id)?;
             }
         }
     }
-    let (ch_sys_id, ch_ship_id) = ctx.db.try_with_mut_snapshot(|snap| {
-        let sys_and_ship =
+
+    // Durable character, order, contract, open-trade, structure-control, asset, and Doomheim
+    // state transitions execute in ONE atomic transaction (`ECO-73`, `ECO-74`). Post-commit
+    // cleanup handles space-ball removal, order/trade notifications, and `on_character_logout`
+    // fleet/chat/login-stat teardown.
+    let (ch_sys_id, ch_ship_id, cancelled_order_ids, cancelled_trades, released_structure_ids) =
+        ctx.db.try_with_mut_snapshot(|snap| {
+        let (ch_sys_id, ch_ship_id) =
             check_delete_preconditions(ctx, session, snap, char_id, now, has_combat_timer, is_forced)?;
+        let Some(ch_snap) = snap.characters.get(&char_id).cloned() else {
+            return Err(BridgeRpcError::new("CharacterNotFound", format!("Character {char_id} not found")));
+        };
+
         let mut store = load_store(snap);
         store.delete_prepared_unix.remove(&char_id);
         save_store(snap, &store);
@@ -657,167 +729,41 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
             .self_destructs
             .retain(|_, e| e.char_id != char_id);
         snap.sp6_lifecycle.abyssal_sessions.remove(&char_id);
-        Ok(sys_and_ship)
-    })?;
-    if ch_ship_id > 0
-        && ctx.systems.active_systems_count() > 0
-        && tokio::runtime::Handle::try_current().is_ok()
-    {
-        crate::sp6_lifecycle::abandon_drones_and_fighters_for_ship_sync(
-            ctx, char_id, ch_ship_id, ch_sys_id,
-        );
-        crate::services::inventory_fitting::fitting_cyno_portal::on_cyno_ship_destroyed(
-            ctx, ch_ship_id,
-        );
-    }
 
-    // Remove character from all fleets and chat channels (`feat:lifecycle.character-biomass-cleanup`).
-    crate::services::fleet_social::fleet_social_notify::on_character_logout(ctx, char_id);
-    if session.character_id == Some(char_id) {
-        session.character_id = None;
-        session.fleet_id = None;
-    }
-
-    ctx.db.with_mut_snapshot(|snap| {
-        let Some(ch_snap) = snap.characters.get(&char_id).cloned() else {
-            return;
-        };
         let old_corp_id = ch_snap.corporation_id;
         let char_name = ch_snap.name.clone();
         let home_st = ch_snap
             .station_id
             .or(ch_snap.structure_id)
             .unwrap_or(ch_snap.home_station_id);
-        let mut escrow_and_reward_refund = eve_db::IskCents(0);
 
-        // 1. Cancel personal market orders; buy-order escrow and sell-order items follow the asset rule.
-        let order_ids: Vec<i64> = snap
+        // 1. Cancel personal market orders via shared market domain helper (checked escrow refund,
+        // journal row, and Hangar stack merge for sell stock).
+        let mut order_ids: Vec<i64> = snap
             .market_orders
             .values()
             .filter(|o| o.owner_id == char_id && !o.is_npc)
             .map(|o| o.order_id)
             .collect();
-        for oid in order_ids {
-            if let Some(order) = snap.market_orders.remove(&oid) {
-                snap.market_order_meta.remove(&oid);
-                if order.vol_remaining > 0 {
-                    if order.is_bid {
-                        escrow_and_reward_refund = escrow_and_reward_refund
-                            .checked_add(order.escrow)
-                            .unwrap_or(escrow_and_reward_refund);
-                    } else {
-                        snap.next_entity_id += 1;
-                        let nid = snap.next_entity_id;
-                        snap.items.insert(
-                            nid,
-                            eve_db::InventoryItemRecord {
-                                item_id: nid,
-                                type_id: order.type_id,
-                                owner_id: char_id,
-                                location_id: order.station_id,
-                                flag: eve_db::InventoryFlag::Hangar,
-                                quantity: order.vol_remaining,
-                                singleton: false,
-                                version: 1,
-                                ..Default::default()
-                            },
-                        );
-                    }
-                }
-            }
+        order_ids.sort_unstable();
+        for &oid in &order_ids {
+            crate::services::market_trading::market_orders_escrow::settle_cancelled_market_order_in_snap(
+                snap,
+                oid,
+                false,
+                None,
+                now,
+                true,
+            )?;
         }
 
-        // 2. Remove outstanding contracts and fail in-progress courier contracts accepted by character.
-        let contract_ids: Vec<i64> = snap
-            .contracts
-            .values()
-            .filter(|c| {
-                !c.for_corp
-                    && (c.issuer_id == char_id
-                        || c.assignee_id == char_id
-                        || c.acceptor_id == Some(char_id)
-                        || c.current_bidder_id == Some(char_id))
-            })
-            .map(|c| c.contract_id)
-            .collect();
-        for cid in contract_ids {
-            let Some(c) = snap.contracts.get(&cid).cloned() else {
-                continue;
-            };
-            if c.status == "Outstanding" {
-                if c.issuer_id == char_id {
-                    if let Some(bidder_id) = c.current_bidder_id.filter(|&b| b != char_id && c.current_bid.0 > 0) {
-                        if let Some(bidder) = snap.characters.get_mut(&bidder_id) {
-                            bidder.balance = bidder
-                                .balance
-                                .checked_add(c.current_bid)
-                                .unwrap_or(bidder.balance);
-                        }
-                    }
-                    if c.reward.0 > 0 {
-                        escrow_and_reward_refund = escrow_and_reward_refund
-                            .checked_add(c.reward)
-                            .unwrap_or(escrow_and_reward_refund);
-                    }
-                    for iid in &c.item_ids {
-                        if let Some(item) = snap.items.get_mut(iid) {
-                            item.owner_id = char_id;
-                            item.location_id = c.start_station_id;
-                            item.flag = eve_db::InventoryFlag::Hangar;
-                            item.version += 1;
-                        }
-                    }
-                    snap.contracts.remove(&cid);
-                } else if c.assignee_id == char_id {
-                    if let Some(bidder_id) = c.current_bidder_id.filter(|_| c.current_bid.0 > 0) {
-                        if bidder_id == char_id {
-                            escrow_and_reward_refund = escrow_and_reward_refund
-                                .checked_add(c.current_bid)
-                                .unwrap_or(escrow_and_reward_refund);
-                        } else if let Some(bidder) = snap.characters.get_mut(&bidder_id) {
-                            bidder.balance = bidder
-                                .balance
-                                .checked_add(c.current_bid)
-                                .unwrap_or(bidder.balance);
-                        }
-                    }
-                    if c.reward.0 > 0 {
-                        if let Some(issuer) = snap.characters.get_mut(&c.issuer_id) {
-                            issuer.balance = issuer
-                                .balance
-                                .checked_add(c.reward)
-                                .unwrap_or(issuer.balance);
-                        }
-                    }
-                    for iid in &c.item_ids {
-                        if let Some(item) = snap.items.get_mut(iid) {
-                            item.owner_id = c.issuer_id;
-                            item.location_id = c.start_station_id;
-                            item.flag = eve_db::InventoryFlag::Hangar;
-                            item.version += 1;
-                        }
-                    }
-                    if let Some(c_mut) = snap.contracts.get_mut(&cid) {
-                        c_mut.status = "Rejected".to_string();
-                        c_mut.current_bidder_id = None;
-                        c_mut.current_bid = eve_db::IskCents(0);
-                    }
-                } else if c.current_bidder_id == Some(char_id) {
-                    if c.current_bid.0 > 0 {
-                        escrow_and_reward_refund = escrow_and_reward_refund
-                            .checked_add(c.current_bid)
-                            .unwrap_or(escrow_and_reward_refund);
-                    }
-                    if let Some(c_mut) = snap.contracts.get_mut(&cid) {
-                        c_mut.current_bidder_id = None;
-                        c_mut.current_bid = eve_db::IskCents(0);
-                    }
-                }
-            } else if c.status == "InProgress" && c.acceptor_id == Some(char_id) {
-                snap.fail_courier_contract(cid, now);
-                snap.contracts.remove(&cid);
-            }
-        }
+        // 2. Cancel/reject/fail contracts via shared contracts domain helper (checked bidder &
+        // reward refunds with wallet journal rows, item escrow restoration, status transitions).
+        crate::services::contracts_service::contracts_service_ops::cleanup_character_contracts_for_biomass_in_snap(
+            snap,
+            char_id,
+            now,
+        )?;
 
         // 3. Resolve personal industry jobs and planetary colonies (corporate jobs continue `#519`).
         let job_ids: Vec<i64> = snap
@@ -849,11 +795,11 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
         snap.planetary_colony_layouts
             .retain(|&(cid, _), _| cid != char_id);
 
-        // Ensure character's capsule (type 670) is materialized so asset rules include the capsule.
+        // Ensure character's capsule is materialized so asset rules include the capsule.
         let has_capsule = snap
             .items
             .items_owned_by(char_id)
-            .any(|i| i.type_id == 670);
+            .any(|i| type_ids::is_capsule(i.type_id));
         if !has_capsule {
             snap.next_entity_id += 1;
             let cap_id = snap.next_entity_id;
@@ -861,7 +807,7 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
                 cap_id,
                 eve_db::InventoryItemRecord {
                     item_id: cap_id,
-                    type_id: 670,
+                    type_id: type_ids::CAPSULE,
                     owner_id: char_id,
                     location_id: home_st,
                     flag: eve_db::InventoryFlag::Capsule,
@@ -877,10 +823,12 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
         let is_player_corp = !eve_db::is_npc_corporation(&ctx.sde, old_corp_id)
             && snap.corporations.contains_key(&old_corp_id)
             && old_corp_id != doomheim;
-        let total_isk = ch_snap
-            .balance
-            .checked_add(escrow_and_reward_refund)
-            .unwrap_or(ch_snap.balance);
+        // Wallet already includes checked order escrow and contract reward/bidder refunds settled above.
+        let total_isk = snap
+            .characters
+            .get(&char_id)
+            .map(|c| c.balance)
+            .unwrap_or(eve_db::IskCents(0));
 
         for corp in snap.corporations.values_mut() {
             corp.members.remove(&char_id);
@@ -889,7 +837,16 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
         }
         snap.corp_role_assignments.remove(&(old_corp_id, char_id));
         snap.corp_member_titles.remove(&(old_corp_id, char_id));
-        snap.jump_clones.remove(&char_id);
+        if let Some(removed_clones) = snap.jump_clones.remove(&char_id) {
+            let removed_ids: Vec<i64> = removed_clones
+                .into_iter()
+                .map(|c| c.jump_clone_id)
+                .collect();
+            crate::services::jump_clone_names::remove_jump_clone_names_in_snap(
+                snap,
+                &removed_ids,
+            );
+        }
         snap.active_implants.remove(&char_id);
 
         let ephemeral_char_items: Vec<i64> = snap
@@ -902,9 +859,9 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
                         | eve_db::InventoryFlag::Booster
                         | eve_db::InventoryFlag::Skill
                 ) || (i.location_id == char_id
-                    && i.type_id != 670
+                    && !type_ids::is_capsule(i.type_id)
                     && i.flag != eve_db::InventoryFlag::Capsule)
-                    || i.type_id == 3468
+                    || i.type_id == type_ids::PLASTIC_WRAP
             })
             .map(|i| i.item_id)
             .collect();
@@ -912,6 +869,13 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
             snap.items.remove(&iid);
         }
 
+        // Cancel active `-73` station trades inside the transaction before computing
+        // `direct_escrow_locked_item_ids`, so offered items are inherited or destroyed cleanly
+        // rather than skipped and left orphaned on a deleted Doomheim character.
+        let cancelled_trades =
+            crate::services::wallet_services_ext::cancel_open_trades_for_character_in_snap(
+                snap, char_id,
+            );
         let direct_escrow = snap.direct_escrow_locked_item_ids(None);
         let mut locked_contract_items: std::collections::HashSet<i64> = snap
             .items
@@ -922,6 +886,19 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
 
         let mut struct_ext =
             crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
+        // Release active Upwell structure control inside the transaction before asset teardown so
+        // post-commit `on_character_logout` does not mint a phantom capsule or spawn a live space
+        // ball owned by the deleted Doomheim character.
+        let released_structure_ids: Vec<i64> = struct_ext
+            .active_pilot_by_structure
+            .iter()
+            .filter_map(|(&sid, &pid)| (pid == char_id).then_some(sid))
+            .collect();
+        let struct_ext_dirty = !released_structure_ids.is_empty();
+        for sid in &released_structure_ids {
+            struct_ext.active_pilot_by_structure.remove(sid);
+            struct_ext.previous_ship_by_structure.remove(sid);
+        }
         let char_wrap_ids: std::collections::HashSet<i64> = struct_ext
             .asset_safety_wraps
             .values()
@@ -943,7 +920,7 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
             let mut office_stations: Vec<i64> = snap
                 .items
                 .items_owned_by(old_corp_id)
-                .filter(|i| i.type_id == 27)
+                .filter(|i| i.type_id == type_ids::OFFICE)
                 .map(|i| i.location_id)
                 .collect();
             office_stations.sort_unstable();
@@ -1005,7 +982,7 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
                 }
                 snap.strip_ship_cosmetics(&transferred_ids);
             }
-            if !char_wrap_ids.is_empty() {
+            if !char_wrap_ids.is_empty() || struct_ext_dirty {
                 crate::services::station_structure::structure_upwell_ops::save_ext_state(
                     snap,
                     &struct_ext,
@@ -1022,7 +999,12 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
                 if total_isk.0 > 0 {
                     corp.ensure_wallet_divisions();
                     let cur = corp.division_balance(1);
-                    new_div1_bal = cur.checked_add(total_isk).unwrap_or(cur);
+                    new_div1_bal = cur.checked_add(total_isk).ok_or_else(|| {
+                        BridgeRpcError::new(
+                            "WalletOverflow",
+                            format!("Inheritance to corp {old_corp_id} overflows master wallet"),
+                        )
+                    })?;
                     corp.set_division_balance(1, new_div1_bal);
                 }
             }
@@ -1072,7 +1054,7 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
             }
         } else {
             // NPC corporation member: all assets, asset-safety wraps, and wallet ISK are destroyed.
-            if !char_wrap_ids.is_empty() {
+            if !char_wrap_ids.is_empty() || struct_ext_dirty {
                 for wid in &char_wrap_ids {
                     struct_ext.asset_safety_wraps.remove(wid);
                 }
@@ -1091,6 +1073,21 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
             }
         }
 
+        let clear_structure_active_ship = snap.characters.get(&char_id).is_some_and(|ch| {
+            snap.structures.contains_key(&ch.active_ship_id)
+                || released_structure_ids.contains(&ch.active_ship_id)
+        });
+        if clear_structure_active_ship {
+            let _ = crate::router::apply_character_transition_in_snap(
+                snap,
+                &ctx.sde,
+                char_id,
+                crate::router::TransitionLocation::KeepCurrent,
+                Some(0),
+                false,
+                false,
+            );
+        }
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             // Biomassed: the character leaves the account (freeing the slot) and joins Doomheim.
             ch.user_id = 0;
@@ -1100,7 +1097,56 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
             ch.balance = eve_db::IskCents(0);
             ch.version += 1;
         }
-    });
+        Ok((
+            ch_sys_id,
+            ch_ship_id,
+            order_ids,
+            cancelled_trades,
+            released_structure_ids,
+        ))
+    })?;
+
+    if ch_ship_id > 0 && ctx.systems.active_systems_count() > 0 {
+        for (_, h) in ctx.systems.active_system_handles() {
+            let view = h.view();
+            if view.contains_ball(ch_ship_id) || view.combat_states.contains_key(&ch_ship_id) {
+                if let Err(err) = h.remove_ball_sync(ch_ship_id) {
+                    tracing::warn!(
+                        char_id,
+                        ship_id = ch_ship_id,
+                        error = %err,
+                        "post-commit DeleteCharacter ship ball removal failed"
+                    );
+                }
+            }
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            crate::sp6_lifecycle::abandon_drones_and_fighters_for_ship_sync(
+                ctx, char_id, ch_ship_id, ch_sys_id,
+            );
+            crate::services::inventory_fitting::fitting_cyno_portal::on_cyno_ship_destroyed(
+                ctx, ch_ship_id,
+            );
+        }
+    }
+
+    // Remove character from all fleets and chat channels (`feat:lifecycle.character-biomass-cleanup`),
+    // emit post-commit order/trade cancellations, then clear active session fields.
+    for oid in cancelled_order_ids {
+        crate::services::market_trading::notify_own_order_changed(ctx, char_id, char_id, oid, "Expiry");
+    }
+    crate::services::wallet_services_ext::notify_cancelled_trades(ctx, &cancelled_trades);
+    crate::services::fleet_social::fleet_social_notify::on_character_logout(ctx, char_id);
+    if session.character_id == Some(char_id) {
+        session.character_id = None;
+        session.fleet_id = None;
+        if session
+            .ship_id
+            .is_some_and(|sid| released_structure_ids.contains(&sid))
+        {
+            session.ship_id = None;
+        }
+    }
     Ok(PyRep::keyval([
         ("deleted", PyRep::Bool(true)),
         ("characterID", PyRep::Integer(char_id)),
@@ -1230,7 +1276,7 @@ fn handle_char_mgr(
                         )
                 });
                 if !authorized {
-                    return Some(Err(err(
+                    return Some(Err(BridgeRpcError::new(
                         "CustomError",
                         "Access denied: viewing private corp change info requires Director or Personnel Manager role",
                     )));
@@ -1363,9 +1409,9 @@ fn handle_char_mgr(
                     e.war_id.map(PyRep::Integer).unwrap_or(PyRep::None),
                     e.isk_lost.map(PyRep::Real).unwrap_or(PyRep::None),
                     e.isk_destroyed.map(PyRep::Real).unwrap_or(PyRep::None),
-                    PyRep::None,
-                    PyRep::None,
-                    PyRep::None,
+                    e.bounty_claimed.map(PyRep::Real).unwrap_or(PyRep::None),
+                    e.loyalty_points.map(PyRep::Integer).unwrap_or(PyRep::None),
+                    e.kill_right_supplied.map(PyRep::Integer).unwrap_or(PyRep::None),
                 ]
             })
             .collect();
@@ -1425,7 +1471,7 @@ fn handle_char_mgr(
             };
             let char_id = args.first().and_then(|a| a.as_i64()).unwrap_or(session_char_id);
             if char_id != session_char_id {
-                return Some(Err(err(
+                return Some(Err(BridgeRpcError::new(
                     "CustomError",
                     "Access denied: cannot query cohorts for another character",
                 )));
@@ -1477,34 +1523,29 @@ pub(crate) struct CombatLogResolvedEntry {
     pub war_id: Option<i64>,
     pub isk_lost: Option<f64>,
     pub isk_destroyed: Option<f64>,
+    // Per-kill reward telemetry (`bountyClaimed`, `loyaltyPoints`, `killRightSupplied`) is not yet
+    // persisted on `KillmailRecord` / `DetailedKillmail` by the protected `combat/death_pipeline`
+    // writer, so resolved rows carry explicit `None` fields until `#1541` exposes those columns.
+    pub bounty_claimed: Option<f64>,
+    pub loyalty_points: Option<i64>,
+    pub kill_right_supplied: Option<i64>,
 }
 
 /// Computes total ISK destroyed (`total_value_isk` minus dropped items' SDE value) when a
-/// `DetailedKillmail` is present and total value is positive.
+/// `DetailedKillmail` is present and total value is positive, delegating to `formulas`.
 fn resolve_killmail_isk_destroyed(
     sde: &eve_sde::SdeRegistry,
     dkm: Option<&eve_db::DetailedKillmail>,
     total_value_isk: f64,
 ) -> Option<f64> {
     let dkm = dkm?;
-    if total_value_isk <= 0.0 {
-        return None;
-    }
-    let dropped_isk: f64 = dkm
-        .dropped_items
-        .iter()
-        .filter(|it| it.qty_dropped > 0)
-        .map(|it| {
-            let sde_isk = sde
-                .types
-                .get(&it.type_id)
-                .map(|t| t.base_price.max(0.0))
-                .unwrap_or(0.0);
-            let unit_isk = if sde_isk > 0.0 { sde_isk } else { 100.0 };
-            unit_isk * (it.qty_dropped as f64)
-        })
-        .sum();
-    Some((total_value_isk - dropped_isk).max(0.0))
+    crate::formulas::compute_killmail_isk_destroyed(
+        sde,
+        dkm.dropped_items
+            .iter()
+            .map(|it| (it.type_id, it.qty_dropped)),
+        total_value_isk,
+    )
 }
 
 pub(crate) fn resolve_combat_log_entries(
@@ -1642,6 +1683,9 @@ pub(crate) fn resolve_combat_log_entries(
                         war_id: None,
                         isk_lost,
                         isk_destroyed,
+                        bounty_claimed: None,
+                        loyalty_points: None,
+                        kill_right_supplied: None,
                     },
                     attacker_entities,
                     km.affiliations_stamped,

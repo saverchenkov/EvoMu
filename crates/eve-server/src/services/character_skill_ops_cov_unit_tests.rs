@@ -324,7 +324,7 @@ fn tuesday_downtime_boundaries_omega_catalog_override_abort_and_respec() {
     // `abort_training` when head skill is absent from `snap.skills` preserves `head.start_sp`
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.entry(cid).or_default().remove(&88_888);
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             cid,
             vec![SkillQueueEntry {
                 type_id: 88_888,
@@ -610,7 +610,7 @@ fn store_manager_offer_id_snake_case_purchase_boundaries_and_abort_present_skill
     let now_u = ctx.now_unix();
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.entry(cid).or_default().insert(sk_pub1, tr_skill(sk_pub1, 2, 1_234.5));
-        snap.skill_queues.insert(
+        snap.set_skill_queue(
             cid,
             vec![SkillQueueEntry {
                 type_id: sk_pub1,
@@ -646,7 +646,7 @@ fn skill_changes_for_isis_7day_cutoff_and_strip_fitting_rigs_structure_variants(
     let now_ft = ctx.now_blueos_filetime_ticks();
     let cutoff_ft = now_ft.saturating_sub(7 * 86_400 * 10_000_000);
     ctx.db.with_mut_snapshot(|snap| {
-        snap.skill_queues.remove(&cid);
+        snap.clear_skill_queue(cid);
         let sks = snap.skills.entry(cid).or_default();
         sks.clear();
         sks.insert(3301, tr_skill(3301, 2, 1_600.0));

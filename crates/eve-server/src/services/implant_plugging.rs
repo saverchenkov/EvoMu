@@ -302,11 +302,13 @@ pub fn active_combat_boosters_for_char(
 /// Synchronizes `InventoryFlag::Implant` items on `char_id` with `snap.active_implants[&char_id]`
 /// and removes active boosters that do not have SDE attribute `1916` (`followsJumpClones`) set
 /// (`feat:clones.clone-jump-booster-and-implant-handling`).
+/// Synchronizes active implant items and strips non-persisting boosters during a jump-clone
+/// transition, returning `true` when at least one booster item was removed.
 pub fn sync_clone_jump_implants_and_boosters(
     sde: &SdeRegistry,
     snap: &mut WorldStateSnapshot,
     char_id: i64,
-) {
+) -> bool {
     // Remove active boosters on `char_id` unless SDE attribute `1916` (`followsJumpClones`) >= 1.0.
     let booster_ids_to_remove: Vec<i64> = snap
         .items
@@ -322,6 +324,7 @@ pub fn sync_clone_jump_implants_and_boosters(
         })
         .map(|item| item.item_id)
         .collect();
+    let boosters_removed = !booster_ids_to_remove.is_empty();
     for bid in booster_ids_to_remove {
         snap.remove_system_cleanup_item(bid);
     }
@@ -363,6 +366,7 @@ pub fn sync_clone_jump_implants_and_boosters(
             },
         );
     }
+    boosters_removed
 }
 
 /// `dogmaIM.InjectImplant(itemID)`: validates ownership, reachability, skill prerequisites, and slot

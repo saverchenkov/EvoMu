@@ -2,14 +2,15 @@
 
 #![forbid(unsafe_code)]
 
-use super::{alpha_skill_cap_for_character, catch_up_skill_queue, effective_character_attributes, parse_id_list};
 use crate::formulas::clone_jump_cooldown_seconds;
 use crate::router::ServerContext;
-use eve_db::{InventoryFlag, IskCents, JumpCloneRecord};
+use eve_db::{IskCents, JumpCloneRecord};
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, DBRowDescriptor, DbColumnType, PyRep};
-use eve_sde::classification::is_station_id;
+use eve_proto::{BridgeRpcError, PyRep};
 use std::collections::HashMap;
+
+#[cfg(test)]
+pub(crate) use super::character_paper_doll::paperdoll_data_keyval;
 
 /// Canonical jump clone installation fee at NPC stations (`900,000 ISK` per `Jump_clones.md:20, 54`; `R23-P1-2`).
 pub fn jump_clone_install_fee_cents() -> IskCents {
@@ -50,186 +51,6 @@ fn resolve_structure_clone_install_fee_cents_in_snap(
     Ok(jump_clone_install_fee_cents())
 }
 
-/// Builds the V24.01 `paperDollServer.GetMyPaperDollData` / `GetPaperDollData` /
-/// `GetPaperDollDataBatch` KeyVal (`#1014`, `#1684`).
-///
-/// `corpse.GetCorpseColor` (`GetSkinTypeOrToneColorVariation`),
-/// `Character.AddCharacterToScene -> ApplyDBRowToDoll`, and recustomization in
-/// `characterCreationContainer*.pyj` (`GetMyPaperDollData -> ApplyDBRowToDoll`)
-/// all require `.modifiers`, `.colors`, `.sculpts`, and `.appearance` (including
-/// `.appearance.hairDarkness`) attributes on the returned row.
-fn paperdoll_data_keyval(
-    ctx: &ServerContext,
-    snap: &eve_db::WorldStateSnapshot,
-    target_cid: i64,
-) -> Option<PyRep> {
-    let c = snap.characters.get(&target_cid)?;
-    let (doll_dna, portrait_info) = snap
-        .character_doll_info
-        .get(&target_cid)
-        .cloned()
-        .unwrap_or_else(|| {
-            (
-                format!("bloodline:{}", c.bloodline_id),
-                format!("portrait:bloodline:{}", c.bloodline_id),
-            )
-        });
-    let mut worn_apparel: Vec<u32> = snap
-        .items
-        .items_owned_by(target_cid)
-        .filter(|i| {
-            matches!(i.flag, InventoryFlag::Wardrobe | InventoryFlag::Pilot)
-                && ctx
-                    .sde
-                    .types
-                    .get(&i.type_id)
-                    .is_some_and(|t| t.category_id == 30)
-        })
-        .map(|i| i.type_id)
-        .collect();
-    worn_apparel.sort_unstable();
-    let gender_label = if c.gender == 0 { "female" } else { "male" };
-    Some(PyRep::keyval([
-        ("characterID", PyRep::Integer(target_cid)),
-        ("dollDNA", PyRep::String(doll_dna.clone())),
-        ("dollInfo", PyRep::String(doll_dna.clone())),
-        ("paperdollState", PyRep::String(doll_dna)),
-        ("portraitInfo", PyRep::String(portrait_info)),
-        ("gender", PyRep::Integer(c.gender as i64)),
-        ("genderLabel", PyRep::String(gender_label.into())),
-        ("bloodlineID", PyRep::Integer(c.bloodline_id as i64)),
-        (
-            "wornApparel",
-            PyRep::List(
-                worn_apparel
-                    .into_iter()
-                    .map(|t| PyRep::Integer(i64::from(t)))
-                    .collect(),
-            ),
-        ),
-        (
-            "appearance",
-            PyRep::keyval([
-                ("hairDarkness", PyRep::Real(0.0)),
-                ("lastUpdate", PyRep::Integer(0)),
-            ]),
-        ),
-        ("sculpts", PyRep::List(Vec::new())),
-        ("colors", PyRep::List(Vec::new())),
-        ("modifiers", PyRep::List(Vec::new())),
-    ]))
-}
-
-/// Builds the V24 `blue.DBRow` returned inside `GetPaperDollPortraitDataFor`'s `(rows, None)`
-/// 2-tuple, matching `paperdoll/common/npc.pyj` (`portrait_params`) and gender defaults
-/// (`PortraitDataMale` / `PortraitDataFemale`), overridden by parsed `k=v&...` portrait metadata.
-fn portrait_dbrow(gender: u32, portrait: &str) -> PyRep {
-    let mut kv: HashMap<String, &str> = HashMap::new();
-    for pair in portrait.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            let k_clean = k.trim().to_ascii_lowercase();
-            let v_clean = v.trim();
-            if !k_clean.is_empty() && !v_clean.is_empty() {
-                kv.insert(k_clean, v_clean);
-            }
-        }
-    }
-    let get_i32 = |key: &str, alias: Option<&str>, default: i32, min_val: i32| -> PyRep {
-        let val = kv
-            .get(&key.to_ascii_lowercase())
-            .or_else(|| alias.and_then(|a| kv.get(&a.to_ascii_lowercase())))
-            .and_then(|s| s.parse::<i64>().ok())
-            .and_then(|v| i32::try_from(v).ok())
-            .filter(|&v| v >= min_val)
-            .unwrap_or(default);
-        PyRep::Integer(i64::from(val))
-    };
-    let get_f64 = |key: &str, default: f64| -> PyRep {
-        let val = kv
-            .get(&key.to_ascii_lowercase())
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(default);
-        PyRep::Real(val)
-    };
-    let is_female = gender == 0;
-    let desc = DBRowDescriptor::new([
-        ("backgroundID", DbColumnType::I4),
-        ("lightID", DbColumnType::I4),
-        ("lightColorID", DbColumnType::I4),
-        ("lightIntensity", DbColumnType::R8),
-        ("portraitPoseNumber", DbColumnType::I4),
-        ("cameraX", DbColumnType::R8),
-        ("cameraY", DbColumnType::R8),
-        ("cameraZ", DbColumnType::R8),
-        ("cameraPoiX", DbColumnType::R8),
-        ("cameraPoiY", DbColumnType::R8),
-        ("cameraPoiZ", DbColumnType::R8),
-        ("cameraFieldOfView", DbColumnType::R8),
-        ("headLookTargetX", DbColumnType::R8),
-        ("headLookTargetY", DbColumnType::R8),
-        ("headLookTargetZ", DbColumnType::R8),
-        ("headTilt", DbColumnType::R8),
-        ("orientChar", DbColumnType::R8),
-        ("browLeftCurl", DbColumnType::R8),
-        ("browLeftTighten", DbColumnType::R8),
-        ("browLeftUpDown", DbColumnType::R8),
-        ("browRightCurl", DbColumnType::R8),
-        ("browRightTighten", DbColumnType::R8),
-        ("browRightUpDown", DbColumnType::R8),
-        ("eyeClose", DbColumnType::R8),
-        ("eyesLookVertical", DbColumnType::R8),
-        ("eyesLookHorizontal", DbColumnType::R8),
-        ("squintLeft", DbColumnType::R8),
-        ("squintRight", DbColumnType::R8),
-        ("jawSideways", DbColumnType::R8),
-        ("jawUp", DbColumnType::R8),
-        ("puckerLips", DbColumnType::R8),
-        ("frownLeft", DbColumnType::R8),
-        ("frownRight", DbColumnType::R8),
-        ("smileLeft", DbColumnType::R8),
-        ("smileRight", DbColumnType::R8),
-    ]);
-    desc.build_dbrow(vec![
-        get_i32("backgroundID", Some("background"), 1, 1),
-        get_i32("lightID", None, 10_866, 1),
-        get_i32("lightColorID", None, 10_866, 1),
-        get_f64("lightIntensity", 0.5),
-        get_i32("portraitPoseNumber", Some("pose"), 0, 0),
-        get_f64("cameraX", if is_female { 0.006534777 } else { 0.09127 }),
-        get_f64("cameraY", if is_female { 1.614088 } else { 1.53818 }),
-        get_f64("cameraZ", if is_female { 1.299908 } else { 1.36897 }),
-        get_f64("cameraPoiX", if is_female { -0.0075 } else { 0.001 }),
-        get_f64("cameraPoiY", if is_female { 1.607588 } else { 1.693813 }),
-        get_f64("cameraPoiZ", if is_female { 0.0 } else { 0.08148827 }),
-        get_f64("cameraFieldOfView", 0.3),
-        get_f64("headLookTargetX", 0.0),
-        get_f64("headLookTargetY", 1.5),
-        get_f64("headLookTargetZ", 1.0),
-        get_f64("headTilt", 0.0),
-        get_f64("orientChar", 0.0),
-        get_f64("browLeftCurl", if is_female { 0.251 } else { 0.5 }),
-        get_f64("browLeftTighten", if is_female { 0.2300002 } else { 0.0 }),
-        get_f64("browLeftUpDown", 0.5),
-        get_f64("browRightCurl", 0.5),
-        get_f64("browRightTighten", 0.0),
-        get_f64("browRightUpDown", 0.5),
-        get_f64("eyeClose", 0.0),
-        get_f64("eyesLookVertical", 0.5),
-        get_f64("eyesLookHorizontal", 0.5),
-        get_f64("squintLeft", 0.0),
-        get_f64("squintRight", 0.0),
-        get_f64("jawSideways", 0.5),
-        get_f64("jawUp", 0.5),
-        get_f64("puckerLips", 0.0),
-        get_f64("frownLeft", 0.0),
-        get_f64("frownRight", 0.0),
-        get_f64("smileLeft", if is_female { 0.5600001 } else { 0.0 }),
-        get_f64("smileRight", if is_female { 0.245 } else { 0.0 }),
-    ])
-}
-
-
 pub fn handle_clones_and_sheet(
     ctx: &ServerContext,
     session: &mut SessionState,
@@ -239,291 +60,74 @@ pub fn handle_clones_and_sheet(
     _kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
     match (service, method) {
-        ("charUnboundMgr", "GetCharacterInfo") | ("charMgr", "GetCharacterInfo") => {
-            let user_id = match ServerContext::require_auth(session) {
-                Ok(u) => u,
-                Err(e) => return Some(Err(e)),
-            };
-            let chars = ctx.db.get_characters_for_user(user_id);
-            let target_char_id = args
-                .first()
-                .and_then(|a| a.as_i64())
-                .or(session.character_id);
-            let Some(cid) = target_char_id else {
-                return Some(Err(BridgeRpcError {
-                    code: "CharacterNotSelected".into(),
-                    message: "GetCharacterInfo requires an explicit charID argument or selected character".into(),
-                    client_error: None,
-                }));
-            };
-            if !chars.iter().any(|ch| ch.character_id == cid) {
-                return Some(Err(BridgeRpcError {
-                    code: "CharacterOwnershipMismatch".into(),
-                    message: format!("Character {cid} does not belong to user {user_id}"),
-                    client_error: None,
-                }));
-            }
-            catch_up_skill_queue(ctx, cid);
-            let Some(c) = ctx.db.get_character(cid).ok() else {
-                return Some(Err(BridgeRpcError {
-                    code: "CharacterNotFound".into(),
-                    message: format!("Character {cid} not found"),
-                    client_error: None,
-                }));
-            };
-            let sheet = ctx.db.with_snapshot(|snap| {
-                let (ship_type_id, ship_name) = snap
-                    .items
-                    .get(&c.active_ship_id)
-                    .map(|item| {
-                        let nm = snap
-                            .item_custom_names
-                            .get(&item.item_id)
-                            .cloned()
-                            .or_else(|| ctx.esi_state.get_custom_item_name(item.item_id))
-                            .or_else(|| ctx.sde.types.get(&item.type_id).map(|t| t.name.clone()))
-                            .unwrap_or_else(|| format!("Ship {}", item.type_id));
-                        (item.type_id as i64, nm)
-                    })
-                    .unwrap_or((0, String::new()));
-                let (doll_dna, portrait_meta) = snap
-                    .character_doll_info
-                    .get(&cid)
-                    .cloned()
-                    .unwrap_or_else(|| (format!("bloodline:{}", c.bloodline_id), "portrait:default".to_string()));
-                let queue = snap.skill_queues.get(&cid).cloned().unwrap_or_default();
-                let (training_skill_id, training_level, training_start_sp, training_dest_sp) = queue
-                    .first()
-                    .map(|q| (q.type_id as i64, q.target_level as i64, q.start_sp, q.end_sp))
-                    .unwrap_or((0, 0, 0.0, 0.0));
-                let mut skills_list = Vec::new();
-                if let Some(smap) = snap.skills.get(&cid) {
-                    let mut sorted: Vec<_> = smap.values().collect();
-                    sorted.sort_by_key(|s| s.type_id);
-                    for s in sorted {
-                        let active_lvl = if c.clone_grade <= 1 {
-                            s.level.min(alpha_skill_cap_for_character(&ctx.sde, c.race_id, s.type_id))
-                        } else {
-                            s.level
-                        };
-                        skills_list.push(PyRep::keyval([
-                            ("typeID", PyRep::Integer(s.type_id as i64)),
-                            ("skillLevel", PyRep::Integer(s.level as i64)),
-                            ("activeSkillLevel", PyRep::Integer(active_lvl as i64)),
-                            ("skillPoints", PyRep::Real(s.skill_points)),
-                        ]));
-                    }
-                }
-                let implants_list: Vec<PyRep> = snap
-                    .active_implants
-                    .get(&cid)
-                    .map(|v| v.iter().map(|&tid| PyRep::Integer(tid as i64)).collect())
-                    .unwrap_or_default();
-                let jump_clones_list: Vec<PyRep> = snap
-                    .jump_clones
-                    .get(&cid)
-                    .map(|v| {
-                        v.iter()
-                            .map(|jc| {
-                                PyRep::keyval([
-                                    ("jumpCloneID", PyRep::Integer(jc.jump_clone_id)),
-                                    ("locationID", PyRep::Integer(jc.location_id)),
-                                    (
-                                        "implants",
-                                        PyRep::List(
-                                            jc.implants.iter().map(|&t| PyRep::Integer(t as i64)).collect(),
-                                        ),
-                                    ),
-                                ])
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let mut standings_entries: Vec<_> = c.standings.iter().collect();
-                standings_entries.sort_by_key(|(&fid, _)| fid);
-                let standings_list: Vec<PyRep> = standings_entries
-                    .into_iter()
-                    .map(|(&from_id, &val)| {
-                        PyRep::keyval([
-                            ("fromID", PyRep::Integer(from_id)),
-                            ("standing", PyRep::Real(val)),
-                        ])
-                    })
-                    .collect();
-                let kill_rights_list: Vec<PyRep> = snap
-                    .kill_rights
-                    .values()
-                    .filter(|kr| kr.owner_id == cid || kr.target_id == cid)
-                    .map(|kr| {
-                        PyRep::keyval([
-                            ("killRightID", PyRep::Integer(kr.kill_right_id)),
-                            ("fromID", PyRep::Integer(kr.owner_id)),
-                            ("toID", PyRep::Integer(kr.target_id)),
-                            ("isActiveSuspect", PyRep::Bool(kr.is_active_suspect)),
-                            ("price", PyRep::Real(kr.activation_fee.to_wire_f64())),
-                        ])
-                    })
-                    .collect();
-                let (eff_cha, eff_int, eff_mem, eff_per, eff_wil) =
-                    effective_character_attributes(&ctx.sde, snap, cid);
-                let attrs_kv = PyRep::keyval([
-                    ("charisma", PyRep::Integer(eff_cha.round() as i64)),
-                    ("intelligence", PyRep::Integer(eff_int.round() as i64)),
-                    ("memory", PyRep::Integer(eff_mem.round() as i64)),
-                    ("perception", PyRep::Integer(eff_per.round() as i64)),
-                    ("willpower", PyRep::Integer(eff_wil.round() as i64)),
-                    ("baseCharisma", PyRep::Integer(c.neural.charisma as i64)),
-                    ("baseIntelligence", PyRep::Integer(c.neural.intelligence as i64)),
-                    ("baseMemory", PyRep::Integer(c.neural.memory as i64)),
-                    ("basePerception", PyRep::Integer(c.neural.perception as i64)),
-                    ("baseWillpower", PyRep::Integer(c.neural.willpower as i64)),
-                    ("bonusRemaps", PyRep::Integer(c.neural.bonus_remaps as i64)),
-                    (
-                        "lastRemapDate",
-                        c.neural.last_remap_unix.map(|u| PyRep::Integer(u as i64)).unwrap_or(PyRep::None),
-                    ),
-                    (
-                        "accruedRemapCooldownDate",
-                        c.neural
-                            .remap_cooldown_until_unix
-                            .map(|u| PyRep::Integer(u as i64))
-                            .unwrap_or(PyRep::None),
-                    ),
-                ]);
-
-                let (medals_list, decorations_list) =
-                    crate::services::fleet_social::fleet_social_corps::get_character_medals_and_decorations(snap, cid);
-
-                PyRep::keyval([
-                    ("characterID", PyRep::Integer(c.character_id)),
-                    ("characterName", PyRep::String(c.name)),
-                    ("corporationID", PyRep::Integer(c.corporation_id)),
-                    (
-                        "allianceID",
-                        c.alliance_id.map(PyRep::Integer).unwrap_or(PyRep::None),
-                    ),
-                    ("stationID", PyRep::Integer(c.station_id.unwrap_or(0))),
-                    (
-                        "structureID",
-                        c.structure_id.map(PyRep::Integer).unwrap_or(PyRep::None),
-                    ),
-                    ("solarSystemID", PyRep::Integer(c.solar_system_id as i64)),
-                    ("constellationID", PyRep::Integer(c.constellation_id as i64)),
-                    ("regionID", PyRep::Integer(c.region_id as i64)),
-                    ("raceID", PyRep::Integer(c.race_id as i64)),
-                    ("bloodlineID", PyRep::Integer(c.bloodline_id as i64)),
-                    ("ancestryID", PyRep::Integer(c.ancestry_id as i64)),
-                    ("schoolID", PyRep::Integer(c.school_id as i64)),
-                    ("gender", PyRep::Integer(c.gender as i64)),
-                    ("createDateTime", PyRep::Integer(c.create_date_unix as i64)),
-                    ("balance", PyRep::Real(c.balance.to_wire_f64())),
-                    ("skillPoints", PyRep::Real(c.skill_points)),
-                    ("freeSkillPoints", PyRep::Real(c.free_skill_points)),
-                    ("securityStatus", PyRep::Real(c.security_status)),
-                    ("cloneGrade", PyRep::Integer(c.clone_grade as i64)),
-                    ("shipID", PyRep::Integer(c.active_ship_id)),
-                    ("shipTypeID", PyRep::Integer(ship_type_id)),
-                    ("shipName", PyRep::String(ship_name)),
-                    ("dollInfo", PyRep::String(doll_dna.clone())),
-                    ("paperdollState", PyRep::String(doll_dna)),
-                    ("portraitInfo", PyRep::String(portrait_meta)),
-                    ("trainingSkillTypeID", PyRep::Integer(training_skill_id)),
-                    ("trainingToLevel", PyRep::Integer(training_level)),
-                    ("trainingStartSP", PyRep::Real(training_start_sp)),
-                    ("trainingDestinationSP", PyRep::Real(training_dest_sp)),
-                    ("skillQueueLength", PyRep::Integer(queue.len() as i64)),
-                    ("skills", PyRep::List(skills_list)),
-                    ("attributes", attrs_kv),
-                    ("implants", PyRep::List(implants_list)),
-                    ("jumpClones", PyRep::List(jump_clones_list)),
-                    ("standings", PyRep::List(standings_list)),
-                    ("killRights", PyRep::List(kill_rights_list)),
-                    ("medals", PyRep::List(medals_list)),
-                    ("decorations", PyRep::List(decorations_list)),
-                ])
-            });
-            if service == "charUnboundMgr" {
-                Some(Ok(PyRep::List(vec![sheet])))
-            } else {
-                Some(Ok(sheet))
-            }
-        }
-
         ("jumpCloneSvc", "InstallCloneInStation") => {
             let (_, char_id) = match ServerContext::require_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            if session.station_id.is_none() {
-                return Some(Err(BridgeRpcError {
-                    code: "MustBeDocked".into(),
-                    message: "InstallCloneInStation requires being docked at an NPC station".into(),
-                    client_error: None,
-                }));
-            }
-            let Some(station_id) = ctx
-                .db
-                .with_snapshot(|snap| snap.characters.get(&char_id).and_then(|c| c.station_id))
-                .or(session.station_id)
-            else {
-                return Some(Err(BridgeRpcError {
-                    code: "MustBeDocked".into(),
-                    message: "InstallCloneInStation requires being docked at an NPC station".into(),
-                    client_error: None,
-                }));
-            };
-            let is_structure = ctx
-                .db
-                .with_snapshot(|snap| snap.structures.contains_key(&station_id));
-            let mut station_owner_corp_id: Option<i64> = None;
-            let mut station_owner_faction_id: Option<i64> = None;
-            if is_structure {
-                let has_online_clone_bay = ctx.db.with_snapshot(|snap| {
-                    crate::services::character_clone_jump_rules::structure_has_online_clone_bay(
+            let res = ctx.db.try_with_mut_snapshot(|snap| {
+                // Read docked station solely from authoritative DB snapshot inside the write
+                // transaction so an undock race or stale session.station_id cannot remotely
+                // install a jump clone, and a newly docked char with stale session succeeds (`ECO-126`).
+                let station_id = snap
+                    .characters
+                    .get(&char_id)
+                    .and_then(|c| c.station_id)
+                    .ok_or_else(|| {
+                        BridgeRpcError::new(
+                            "MustBeDocked",
+                            "InstallCloneInStation requires being docked at an NPC station",
+                        )
+                    })?;
+                let is_structure = snap.structures.contains_key(&station_id);
+                let mut station_owner_corp_id: Option<i64> = None;
+                let mut station_owner_faction_id: Option<i64> = None;
+                if is_structure {
+                    if !crate::services::character_clone_jump_rules::structure_has_online_clone_bay(
                         snap,
                         station_id,
-                    )
-                });
-                if !has_online_clone_bay {
-                    return Some(Err(BridgeRpcError {
-                        code: "NoCloneBayService".into(),
-                        message: format!(
-                            "Structure {station_id} does not have an online Standup Cloning Center service module fitted in a service slot"
-                        ),
-                        client_error: None,
-                    }));
+                    ) {
+                        return Err(BridgeRpcError::new(
+                            "NoCloneBayService",
+                            format!(
+                                "Structure {station_id} does not have an online Standup Cloning Center service module fitted in a service slot"
+                            ),
+                        ));
+                    }
+                } else {
+                    let station_info = ctx.sde.stations.get(&station_id).or_else(|| {
+                        ctx.sde
+                            .solar_systems
+                            .values()
+                            .flat_map(|s| s.stations.iter())
+                            .find(|st| st.station_id == station_id)
+                    });
+                    let Some(station) = station_info else {
+                        return Err(BridgeRpcError::new(
+                            "StationNotFound",
+                            format!("Station {station_id} not found in SDE"),
+                        ));
+                    };
+                    if !crate::services::station_structure::npc_station_offers_service(
+                        &ctx.sde,
+                        station_id,
+                        10,
+                    ) && !crate::services::station_structure::npc_station_offers_service(
+                        &ctx.sde,
+                        station_id,
+                        24,
+                    ) {
+                        return Err(BridgeRpcError::new(
+                            "StationHasNoCloneBay",
+                            format!(
+                                "Station {} ({station_id}) does not have a medical/clone bay service",
+                                station.name
+                            ),
+                        ));
+                    }
+                    station_owner_corp_id = Some(station.owner_corporation_id);
+                    station_owner_faction_id = station.owner_faction_id;
                 }
-            } else {
-                let station_info = ctx.sde.stations.get(&station_id).or_else(|| {
-                    ctx.sde
-                        .solar_systems
-                        .values()
-                        .flat_map(|s| s.stations.iter())
-                        .find(|st| st.station_id == station_id)
-                });
-                let Some(station) = station_info else {
-                    return Some(Err(BridgeRpcError {
-                        code: "StationNotFound".into(),
-                        message: format!("Station {station_id} not found in SDE"),
-                        client_error: None,
-                    }));
-                };
-                if !crate::services::station_structure::npc_station_offers_service(&ctx.sde, station_id, 10)
-                    && !crate::services::station_structure::npc_station_offers_service(&ctx.sde, station_id, 24)
-                {
-                    return Some(Err(BridgeRpcError {
-                        code: "StationHasNoCloneBay".into(),
-                        message: format!(
-                            "Station {} ({station_id}) does not have a medical/clone bay service",
-                            station.name
-                        ),
-                        client_error: None,
-                    }));
-                }
-                station_owner_corp_id = Some(station.owner_corporation_id);
-                station_owner_faction_id = station.owner_faction_id;
-            }
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
                 if station_id == 60_015_187 {
                     let war_fac = snap.characters.get(&char_id).and_then(|c| c.war_faction_id);
                     if !matches!(war_fac, Some(500_010 | 500_011)) {
@@ -665,10 +269,10 @@ pub fn handle_clones_and_sheet(
                     location_id: station_id,
                     implants: Vec::new(),
                 });
-                Ok((id, clone_jump_cooldown_seconds(sync_level)))
+                Ok((id, clone_jump_cooldown_seconds(sync_level), station_id))
             });
             match res {
-                Ok((jc_id, cooldown_sec)) => {
+                Ok((jc_id, cooldown_sec, station_id)) => {
                     crate::services::jump_clone_names::emit_station_jump_clone_invalidated(ctx, char_id, station_id, false);
                     Some(Ok(PyRep::keyval([
                         ("jumpCloneID", PyRep::Integer(jc_id)),
@@ -685,39 +289,35 @@ pub fn handle_clones_and_sheet(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let Some(structure_id) = ctx
-                .db
-                .with_snapshot(|snap| snap.characters.get(&char_id).and_then(|c| c.structure_id))
-                .or(session.structure_id)
-            else {
-                return Some(Err(BridgeRpcError {
-                    code: "MustBeDocked".into(),
-                    message:
-                        "InstallCloneInStructure requires being docked at an Upwell structure"
-                            .into(),
-                    client_error: None,
-                }));
-            };
             let res = ctx.db.try_with_mut_snapshot(|snap| {
+                // Re-read docked structure from authoritative DB state inside the write
+                // transaction so an undock race or stale session cannot install into a
+                // structure the character is no longer docked in.
+                let Some(structure_id) =
+                    snap.characters.get(&char_id).and_then(|c| c.structure_id)
+                else {
+                    return Err(BridgeRpcError::new(
+                        "MustBeDocked",
+                        "InstallCloneInStructure requires being docked at an Upwell structure",
+                    ));
+                };
                 crate::services::character_clone_jump_rules::check_alpha_clone_install_capacity(snap, char_id)?;
                 if !snap.structures.contains_key(&structure_id) {
-                    return Err(BridgeRpcError {
-                        code: "StructureNotFound".into(),
-                        message: format!("Structure {structure_id} not found"),
-                        client_error: None,
-                    });
+                    return Err(BridgeRpcError::new(
+                        "StructureNotFound",
+                        format!("Structure {structure_id} not found"),
+                    ));
                 }
                 if !crate::services::character_clone_jump_rules::structure_has_online_clone_bay(
                     snap,
                     structure_id,
                 ) {
-                    return Err(BridgeRpcError {
-                        code: "NoCloneBayService".into(),
-                        message: format!(
+                    return Err(BridgeRpcError::new(
+                        "NoCloneBayService",
+                        format!(
                             "Structure {structure_id} does not have an online Standup Cloning Center service module fitted in a service slot"
                         ),
-                        client_error: None,
-                    });
+                    ));
                 }
                 let resolved_structure_fee =
                     resolve_structure_clone_install_fee_cents_in_snap(
@@ -816,10 +416,10 @@ pub fn handle_clones_and_sheet(
                     location_id: structure_id,
                     implants: Vec::new(),
                 });
-                Ok((id, clone_jump_cooldown_seconds(sync_level)))
+                Ok((id, clone_jump_cooldown_seconds(sync_level), structure_id))
             });
             match res {
-                Ok((jc_id, cooldown_sec)) => {
+                Ok((jc_id, cooldown_sec, structure_id)) => {
                     crate::services::jump_clone_names::emit_station_jump_clone_invalidated(ctx, char_id, structure_id, false);
                     Some(Ok(PyRep::keyval([
                         ("jumpCloneID", PyRep::Integer(jc_id)),
@@ -984,479 +584,57 @@ pub fn handle_clones_and_sheet(
             };
             let jc_id = args.first().and_then(|a| a.as_i64()).unwrap_or(0);
             if jc_id <= 0 {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidJumpCloneID".into(),
-                    message: "DestroyInstalledClone requires a positive jump clone ID".into(),
-                    client_error: None,
-                }));
+                return Some(Err(BridgeRpcError::new(
+                    "InvalidJumpCloneID",
+                    "DestroyInstalledClone requires a positive jump clone ID",
+                )));
             }
-            let exists = ctx.db.with_snapshot(|snap| {
-                snap.jump_clones
-                    .get(&char_id)
-                    .is_some_and(|clones| clones.iter().any(|c| c.jump_clone_id == jc_id))
-            });
-            if !exists {
-                return Some(Err(
-                    crate::services::inventory_fitting::fitting_containers_ships::rpc_err(
+            let removed_loc = match ctx.db.try_with_mut_snapshot(|snap| {
+                let Some(clones) = snap.jump_clones.get_mut(&char_id) else {
+                    return Err(BridgeRpcError::new(
                         "CloneNotFound",
                         format!("Jump clone {jc_id} not found for character {char_id}"),
-                    ),
-                ));
-            }
-            let removed_loc = ctx.db.with_mut_snapshot(|snap| {
-                let clones = snap.jump_clones.get_mut(&char_id)?;
-                let loc = clones.iter().find(|c| c.jump_clone_id == jc_id).map(|c| c.location_id);
-                clones.retain(|c| c.jump_clone_id != jc_id);
-                loc
-            });
-            let Some(loc_id) = removed_loc else {
-                return Some(Err(BridgeRpcError {
-                    code: "CloneNotFound".into(),
-                    message: format!("Jump clone {jc_id} not found for character {char_id}"),
-                    client_error: None,
-                }));
+                    ));
+                };
+                let Some(pos) = clones.iter().position(|c| c.jump_clone_id == jc_id) else {
+                    return Err(BridgeRpcError::new(
+                        "CloneNotFound",
+                        format!("Jump clone {jc_id} not found for character {char_id}"),
+                    ));
+                };
+                let loc = clones.swap_remove(pos).location_id;
+                if clones.is_empty() {
+                    snap.jump_clones.remove(&char_id);
+                }
+                crate::services::jump_clone_names::remove_jump_clone_names_in_snap(snap, &[jc_id]);
+                Ok(loc)
+            }) {
+                Ok(loc) => loc,
+                Err(e) => return Some(Err(e)),
             };
-            crate::services::jump_clone_names::emit_station_jump_clone_invalidated(ctx, char_id, loc_id, false);
+            crate::services::jump_clone_names::emit_station_jump_clone_invalidated(
+                ctx,
+                char_id,
+                removed_loc,
+                false,
+            );
             Some(Ok(PyRep::Bool(true)))
-        }
-
-        ("standingMgr", "GetCharStandings") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let rows = ctx.db.with_snapshot(|snap| {
-                snap.characters
-                    .get(&char_id)
-                    .map(|c| {
-                        let mut entries: Vec<(i64, f64)> = c
-                            .standings
-                            .iter()
-                            .filter(|(&from_id, _)| {
-                                crate::services::agents_missions::agents_standings_arcs::is_valid_standing_owner_id(
-                                    ctx, snap, from_id,
-                                )
-                            })
-                            .map(|(&from_id, &val)| (from_id, val))
-                            .collect();
-                        entries.sort_by_key(|&(fid, _)| fid);
-                        entries
-                            .into_iter()
-                            .map(|(from_id, val)| vec![PyRep::Integer(from_id), PyRep::Real(val)])
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            });
-            Some(Ok(PyRep::rowset(vec!["fromID", "standing"], rows)))
-        }
-
-        ("standingMgr", "GetStandingTransactions") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let from_filter = args.first().and_then(|a| a.as_i64()).filter(|&id| id > 0);
-            let rows = ctx.db.with_snapshot(|snap| {
-                snap.standing_transactions
-                    .get(&char_id)
-                    .map(|txs| {
-                        txs.iter()
-                            .filter(|tx| {
-                                from_filter.map_or(true, |f| f == tx.from_id)
-                                    && crate::services::agents_missions::agents_standings_arcs::is_valid_standing_owner_id(
-                                        ctx, snap, tx.from_id,
-                                    )
-                                    && crate::services::agents_missions::agents_standings_arcs::is_valid_standing_owner_id(
-                                        ctx, snap, tx.to_id,
-                                    )
-                            })
-                            .map(|tx| {
-                                vec![
-                                    PyRep::Integer(tx.event_id),
-                                    PyRep::Integer(tx.from_id),
-                                    PyRep::Integer(tx.to_id),
-                                    PyRep::Real(tx.modification),
-                                    PyRep::Integer(tx.event_type_id),
-                                ]
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            });
-            Some(Ok(PyRep::rowset(
-                vec!["eventID", "fromID", "toID", "modification", "eventTypeID"],
-                rows,
-            )))
-        }
-
-        ("paperDollServer", "GetMyPaperDollData") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let Some(details) = ctx
-                .db
-                .with_snapshot(|snap| paperdoll_data_keyval(ctx, snap, char_id))
-            else {
-                return Some(Err(BridgeRpcError {
-                    code: "CharacterNotFound".into(),
-                    message: format!("Character {char_id} not found"),
-                    client_error: None,
-                }));
-            };
-            Some(Ok(details))
-        }
-
-        ("paperDollServer", "GetPaperDollData") => {
-            let _ = match ServerContext::require_auth(session) {
-                Ok(u) => u,
-                Err(e) => return Some(Err(e)),
-            };
-            let Some(target_cid) = args
-                .first()
-                .and_then(|a| a.as_i64())
-                .or(session.character_id)
-            else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidArgument".into(),
-                    message: "GetPaperDollData requires characterID".into(),
-                    client_error: None,
-                }));
-            };
-            let Some(details) = ctx
-                .db
-                .with_snapshot(|snap| paperdoll_data_keyval(ctx, snap, target_cid))
-            else {
-                return Some(Err(BridgeRpcError {
-                    code: "CharacterNotFound".into(),
-                    message: format!("Character {target_cid} not found"),
-                    client_error: None,
-                }));
-            };
-            Some(Ok(details))
-        }
-
-        ("paperDollServer", "GetPaperDollDataBatch") => {
-            let _ = match ServerContext::require_auth(session) {
-                Ok(u) => u,
-                Err(e) => return Some(Err(e)),
-            };
-            let mut char_ids = parse_id_list(args.first());
-            if char_ids.is_empty() {
-                if let Some(cid) = session.character_id {
-                    char_ids.push(cid);
-                }
-            }
-            let entries = ctx.db.with_snapshot(|snap| {
-                let mut out = Vec::new();
-                for cid in char_ids {
-                    if let Some(details) = paperdoll_data_keyval(ctx, snap, cid) {
-                        out.push((PyRep::Integer(cid), details));
-                    }
-                }
-                out
-            });
-            Some(Ok(PyRep::Dict(entries)))
-        }
-
-        ("paperDollServer", "GetPaperDollPortraitDataFor") => {
-            let _ = match ServerContext::require_auth(session) {
-                Ok(u) => u,
-                Err(e) => return Some(Err(e)),
-            };
-            let Some(target_cid) = args
-                .first()
-                .and_then(|a| a.as_i64())
-                .or(session.character_id)
-            else {
-                return Some(Err(BridgeRpcError {
-                    code: "InvalidArgument".into(),
-                    message: "GetPaperDollPortraitDataFor requires characterID".into(),
-                    client_error: None,
-                }));
-            };
-            let res = ctx.db.with_snapshot(|snap| {
-                snap.characters.get(&target_cid).map(|c| {
-                    let portrait = snap
-                        .character_doll_info
-                        .get(&target_cid)
-                        .map(|(_, p)| p.clone())
-                        .filter(|p| !p.trim().is_empty());
-                    (c.gender, portrait)
-                })
-            });
-            let Some((gender, portrait_opt)) = res else {
-                return Some(Err(BridgeRpcError {
-                    code: "CharacterNotFound".into(),
-                    message: format!("Character {target_cid} not found"),
-                    client_error: None,
-                }));
-            };
-            let rows = portrait_opt
-                .map(|portrait| vec![portrait_dbrow(gender, &portrait)])
-                .unwrap_or_default();
-            Some(Ok(PyRep::Tuple(vec![PyRep::List(rows), PyRep::None])))
-        }
-
-        ("paperDollServer", "UpdateExistingCharacterFull")
-        | ("paperDollServer", "UpdateExistingCharacterLimited") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let (doll_arg, portrait_arg) = match args.first().and_then(|a| a.as_i64()) {
-                Some(tid) if tid != char_id => return Some(Err(BridgeRpcError {
-                    code: "CharacterOwnershipMismatch".into(),
-                    message: format!("Cannot update paperdoll for character {tid} from session {char_id}"),
-                    client_error: None,
-                })),
-                Some(_) => (args.get(1), args.get(2)),
-                None => (args.first(), args.get(1)),
-            };
-            let Some(doll_rep) = doll_arg else {
-                return Some(Err(BridgeRpcError { code: "InvalidDollInfo".into(), message: "UpdateExistingCharacter requires structured dollInfo argument".into(), client_error: None }));
-            };
-            if !super::is_valid_doll_or_portrait_payload(doll_rep) {
-                return Some(Err(BridgeRpcError { code: "InvalidDollInfo".into(), message: "dollInfo must be a non-empty structured KeyVal or Dict".into(), client_error: None }));
-            }
-            if let Some(p_rep) = portrait_arg {
-                if !matches!(p_rep, PyRep::None) && !super::is_valid_doll_or_portrait_payload(p_rep) {
-                    return Some(Err(BridgeRpcError { code: "InvalidDollInfo".into(), message: "portraitInfo must be a non-empty structured KeyVal or Dict".into(), client_error: None }));
-                }
-            }
-            let new_doll_str = super::serialize_doll_pyrep(doll_rep);
-            let new_portrait_opt = portrait_arg
-                .filter(|p| !matches!(p, PyRep::None))
-                .map(super::serialize_portrait_pyrep);
-            let apparel_arg = match doll_rep {
-                PyRep::KeyVal(kv) => kv.get("apparel"),
-                PyRep::Dict(entries) => entries.iter().find(|(k, _)| k.as_str() == Some("apparel")).map(|(_, v)| v),
-                _ => None,
-            };
-            let apparel_list_opt: Option<Vec<i64>> = apparel_arg.and_then(|a| match a {
-                PyRep::List(items) | PyRep::Tuple(items) => Some(items.iter().filter_map(|x| x.as_i64()).collect()),
-                _ => None,
-            });
-
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
-                if !snap.characters.contains_key(&char_id) {
-                    return Err(BridgeRpcError {
-                        code: "CharacterNotFound".into(),
-                        message: format!("Character {char_id} not found"),
-                        client_error: None,
-                    });
-                }
-                if method == "UpdateExistingCharacterFull" {
-                    let mut store = crate::services::account_services::load_store(snap);
-                    let uid = session.user_id.unwrap_or(0);
-                    let uid_key = uid.to_string();
-                    let account_tokens = snap
-                        .cluster_and_runtime
-                        .account_resculpt_tokens
-                        .get(&uid_key)
-                        .copied()
-                        .unwrap_or(0);
-                    let is_pending = store.resculpt_pending.contains(&char_id)
-                        || snap.cluster_and_runtime.resculpt_pending.contains(&char_id)
-                        || account_tokens > 0
-                        || session.has_gm_role();
-                    if !is_pending {
-                        return Err(BridgeRpcError {
-                            code: "UserError".into(),
-                            message: "NoResculptAvailable".into(),
-                            client_error: None,
-                        });
-                    }
-                    store.resculpt_pending.remove(&char_id);
-                    if let Ok(j) = serde_json::to_string(&store) {
-                        snap.item_custom_names.insert(crate::services::account_services::ACCOUNT_SERVICES_STORE_KEY, j);
-                    }
-                    snap.cluster_and_runtime.resculpt_pending.remove(&char_id);
-                    if account_tokens > 0 {
-                        snap.cluster_and_runtime
-                            .account_resculpt_tokens
-                            .insert(uid_key, account_tokens - 1);
-                    }
-                }
-                let mut worn_types = Vec::new();
-                if let Some(ref req_apparel) = apparel_list_opt {
-                    let docked_loc = session
-                        .station_id
-                        .or(session.structure_id)
-                        .ok_or_else(|| BridgeRpcError {
-                            code: "NotDocked".into(),
-                            message: "Must be docked at a station or structure to equip or unequip apparel".into(),
-                            client_error: None,
-                        })?;
-                    let mut equipped_item_ids: Vec<i64> = Vec::with_capacity(req_apparel.len());
-                    let mut seen_requests: std::collections::HashSet<i64> =
-                        std::collections::HashSet::with_capacity(req_apparel.len());
-                    let mut consumed_source_ids: std::collections::HashSet<i64> =
-                        std::collections::HashSet::with_capacity(req_apparel.len());
-                    let mut occupied_apparel_groups: std::collections::HashSet<u32> =
-                        std::collections::HashSet::with_capacity(req_apparel.len());
-                    for &id_or_tid in req_apparel {
-                        if !seen_requests.insert(id_or_tid) {
-                            return Err(BridgeRpcError {
-                                code: "InvalidApparelItem".into(),
-                                message: format!("Duplicate apparel entry {id_or_tid} in request"),
-                                client_error: None,
-                            });
-                        }
-                        let mut candidates: Vec<(i64, bool, bool)> = snap
-                            .items
-                            .items_owned_by(char_id)
-                            .filter(|i| {
-                                i.quantity > 0
-                                    && !equipped_item_ids.contains(&i.item_id)
-                                    && !consumed_source_ids.contains(&i.item_id)
-                                    && (i.item_id == id_or_tid || i64::from(i.type_id) == id_or_tid)
-                                    && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 30)
-                            })
-                            .map(|i| {
-                                let already_worn = matches!(i.flag, InventoryFlag::Wardrobe | InventoryFlag::Pilot)
-                                    && (i.location_id == char_id || i.location_id == docked_loc);
-                                let in_local_hangar =
-                                    i.location_id == docked_loc && i.flag == InventoryFlag::Hangar;
-                                let locked = snap.is_item_locked_in_contract_or_job(i.item_id);
-                                (i.item_id, already_worn || in_local_hangar, locked)
-                            })
-                            .collect();
-                        candidates.sort_by_key(|&(iid, valid_loc, locked)| (!valid_loc, locked, iid));
-                        let Some(&(iid, valid_loc, locked)) = candidates.first() else {
-                            return Err(BridgeRpcError {
-                                code: "InvalidApparelItem".into(),
-                                message: format!("Character {char_id} does not own apparel item/type {id_or_tid} (category 30)"),
-                                client_error: None,
-                            });
-                        };
-                        if !valid_loc {
-                            return Err(BridgeRpcError {
-                                code: "InvalidApparelItem".into(),
-                                message: format!("Apparel item/type {id_or_tid} is not in current docked hangar ({docked_loc}) or wardrobe"),
-                                client_error: None,
-                            });
-                        }
-                        if locked {
-                            return Err(BridgeRpcError {
-                                code: "ItemLockedInContractOrJob".into(),
-                                message: format!("Apparel item/type {id_or_tid} is locked in an open contract or industry job"),
-                                client_error: None,
-                            });
-                        }
-                        let src = snap.items.get(&iid).unwrap().clone();
-                        let apparel_group = ctx.sde.types.get(&src.type_id).map(|t| t.group_id).unwrap_or(0);
-                        if apparel_group > 0 && !occupied_apparel_groups.insert(apparel_group) {
-                            return Err(BridgeRpcError {
-                                code: "InvalidApparelItem".into(),
-                                message: format!("Cannot equip multiple garments in wearable group {apparel_group}"),
-                                client_error: None,
-                            });
-                        }
-                        consumed_source_ids.insert(iid);
-                        worn_types.push(src.type_id);
-                        if src.quantity > 1 {
-                            if let Some(it) = snap.items.get_mut(&iid) {
-                                it.quantity -= 1;
-                                it.version += 1;
-                            }
-                            let max_existing = snap
-                                .items
-                                .range(..)
-                                .next_back()
-                                .map(|(&id, _)| id)
-                                .unwrap_or(0);
-                            let split_id = snap
-                                .next_entity_id
-                                .max(1_000_000_000)
-                                .max(max_existing.saturating_add(1));
-                            snap.next_entity_id = split_id.saturating_add(1);
-                            let worn_unit = eve_db::InventoryItemRecord {
-                                item_id: split_id,
-                                type_id: src.type_id,
-                                owner_id: char_id,
-                                location_id: char_id,
-                                flag: InventoryFlag::Wardrobe,
-                                quantity: 1,
-                                singleton: true,
-                                version: 1,
-                                ..Default::default()
-                            };
-                            snap.items.insert(split_id, worn_unit);
-                            equipped_item_ids.push(split_id);
-                        } else if let Some(it) = snap.items.get_mut(&iid) {
-                            if it.location_id != char_id || it.flag != InventoryFlag::Wardrobe {
-                                it.location_id = char_id;
-                                it.flag = InventoryFlag::Wardrobe;
-                                it.singleton = true;
-                                it.version += 1;
-                            }
-                            equipped_item_ids.push(iid);
-                        }
-                    }
-                    let unequip_ids: Vec<i64> = snap
-                        .items
-                        .items_owned_by(char_id)
-                        .filter(|it| {
-                            !equipped_item_ids.contains(&it.item_id)
-                                && matches!(it.flag, InventoryFlag::Wardrobe | InventoryFlag::Pilot)
-                                && ctx.sde.types.get(&it.type_id).is_some_and(|t| t.category_id == 30)
-                        })
-                        .map(|it| it.item_id)
-                        .collect();
-                    for uid in unequip_ids {
-                        if let Some(it) = snap.items.get_mut(&uid) {
-                            it.location_id = docked_loc;
-                            it.flag = InventoryFlag::Hangar;
-                            it.version += 1;
-                        }
-                    }
-                } else {
-                    worn_types = snap
-                        .items
-                        .items_owned_by(char_id)
-                        .filter(|i| {
-                            matches!(i.flag, InventoryFlag::Wardrobe | InventoryFlag::Pilot)
-                                && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 30)
-                        })
-                        .map(|i| i.type_id)
-                        .collect();
-                }
-                worn_types.sort_unstable();
-                let ch = snap.characters.get_mut(&char_id).unwrap();
-                ch.version += 1;
-                let existing_portrait = snap
-                    .character_doll_info
-                    .get(&char_id)
-                    .map(|(_, p)| p.clone())
-                    .unwrap_or_default();
-                let final_portrait = new_portrait_opt.unwrap_or(existing_portrait);
-                snap.character_doll_info.insert(char_id, (new_doll_str.clone(), final_portrait.clone()));
-                Ok((new_doll_str, final_portrait, worn_types))
-            });
-            match res {
-                Ok((doll, portrait, worn_types)) => {
-                    Some(Ok(PyRep::keyval([
-                        ("characterID", PyRep::Integer(char_id)),
-                        ("dollDNA", PyRep::String(doll.clone())),
-                        ("dollInfo", PyRep::String(doll)),
-                        ("portraitInfo", PyRep::String(portrait)),
-                        ("wornApparel", PyRep::List(worn_types.into_iter().map(|t| PyRep::Integer(i64::from(t))).collect())),
-                        ("updated", PyRep::Bool(true)),
-                    ])))
-                }
-                Err(e) => Some(Err(e)),
-            }
         }
 
         ("charMgr", "ListStations") | ("charUnboundMgr", "ListStations") => {
             Some(handle_list_stations(ctx, session, args, _kwargs))
         }
 
-        // =========================================================================
-        // CH-4: Contacts, Blocklist, Labels, & Online Status (`charMgr`, `onlineStatus`)
-        // =========================================================================
-        _ => super::character_contacts::handle_contacts(ctx, session, service, method, args, _kwargs),
+        // CH-3/4/5: PaperDoll, Character Sheet, Standings, Contacts, & Online Status
+        _ => super::character_paper_doll::handle_paperdoll(ctx, session, service, method, args)
+            .or_else(|| {
+                super::character_sheet_standings::handle_sheet_and_standings(
+                    ctx, session, service, method, args,
+                )
+            })
+            .or_else(|| {
+                super::character_contacts::handle_contacts(ctx, session, service, method, args, _kwargs)
+            }),
     }
 }
 
@@ -1480,6 +658,8 @@ fn handle_validate_install_jump_clone(
     ))
 }
 
+pub(crate) use crate::services::inventory_fitting::fitting_containers_ships_ops::handle_list_stations;
+
 fn handle_get_ship_clone_state(
     ctx: &ServerContext,
     session: &SessionState,
@@ -1487,260 +667,6 @@ fn handle_get_ship_clone_state(
 ) -> Option<Result<PyRep, BridgeRpcError>> {
     Some(crate::services::jump_clone_names::get_ship_clone_state(
         ctx, session, args,
-    ))
-}
-
-fn parse_py_bool_flag(rep: &PyRep) -> Option<bool> {
-    rep.as_bool().or_else(|| rep.as_i64().map(|v| v != 0))
-}
-
-fn resolve_list_stations_location(
-    sde: &eve_sde::SdeRegistry,
-    snap: &eve_db::WorldStateSnapshot,
-    is_corp: bool,
-    corp_id: i64,
-    raw_loc: i64,
-) -> i64 {
-    if !is_corp {
-        return raw_loc;
-    }
-    if let Some(parent) = snap
-        .items
-        .get(&raw_loc)
-        .filter(|p| p.type_id == 27 && p.owner_id == corp_id)
-    {
-        return parent.location_id;
-    }
-    if let Some(offices) = snap.corp_governance.get(&corp_id).map(|g| &g.offices) {
-        for (&k, &v) in offices {
-            if v == raw_loc {
-                return k;
-            }
-            if k == raw_loc && (is_station_id(sde, v) || snap.structures.contains_key(&v)) {
-                return v;
-            }
-        }
-    }
-    raw_loc
-}
-
-fn corp_asset_required_role(flag: InventoryFlag) -> Option<u64> {
-    match flag {
-        InventoryFlag::CorpSAG1 => Some(eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[0]),
-        InventoryFlag::CorpSAG2 => Some(eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[1]),
-        InventoryFlag::CorpSAG3 => Some(eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[2]),
-        InventoryFlag::CorpSAG4 => Some(eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[3]),
-        InventoryFlag::CorpSAG5 => Some(eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[4]),
-        InventoryFlag::CorpSAG6 => Some(eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[5]),
-        InventoryFlag::CorpSAG7 => Some(eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[6]),
-        InventoryFlag::Deliveries
-        | InventoryFlag::CorpDeliveries
-        | InventoryFlag::CapsuleerDeliveries => {
-            Some(eve_db::corp_roles::ROLE_DELIVERIES_HANGAR_QUERY)
-        }
-        _ => None,
-    }
-}
-
-fn corp_item_visible_to_role(
-    snap: &eve_db::WorldStateSnapshot,
-    corp_id: i64,
-    char_id: i64,
-    loc_id: i64,
-    flag: InventoryFlag,
-    full_corp_roles: u64,
-    has_full_global_corp_access: bool,
-    now_unix: u64,
-) -> bool {
-    let Some(div_role) = corp_asset_required_role(flag) else {
-        return false;
-    };
-    if has_full_global_corp_access {
-        return true;
-    }
-    let (is_ceo_loc, loc_role) =
-        snap.effective_corp_roles_at_db(corp_id, char_id, Some(loc_id), now_unix);
-    if is_ceo_loc || loc_role == u64::MAX || (loc_role & full_corp_roles) != 0 {
-        return true;
-    }
-    eve_db::corp_roles::has_role(loc_role, div_role)
-}
-
-#[derive(Clone, Copy)]
-enum ListStationsErrorCode {
-    CorporationNotFound,
-    CorpRoleDenied,
-}
-
-impl ListStationsErrorCode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::CorporationNotFound => "CorporationNotFound",
-            Self::CorpRoleDenied => "CorpRoleDenied",
-        }
-    }
-}
-
-fn list_stations_rpc_error(
-    code: ListStationsErrorCode,
-    message: impl Into<String>,
-) -> BridgeRpcError {
-    BridgeRpcError {
-        code: code.as_str().to_string(),
-        message: message.into(),
-        client_error: None,
-    }
-}
-
-/// Builds the `ListStations` `util.Rowset` for `charMgr` / `charUnboundMgr` / `invbroker` (#1369, #1380).
-///
-/// Matches V24 `assetsWindow.py:1131-1135` and `invbroker.ListStations` by returning
-/// `["stationID", "solarSystemID", "itemCount", "typeID"]` for both NPC stations and in-space
-/// Upwell structures while scoping ownership strictly to `char_id` (or the caller's authorized
-/// player corporation when `is_corp` is set, resolving rented offices and enforcing corp RBAC).
-pub(crate) fn handle_list_stations(
-    ctx: &ServerContext,
-    session: &SessionState,
-    args: &[PyRep],
-    kwargs: &HashMap<String, PyRep>,
-) -> Result<PyRep, BridgeRpcError> {
-    let (_, char_id) = ServerContext::require_character(session)?;
-    let rpc = crate::router::RpcArgs::new(args, kwargs);
-    let blueprint_only = rpc
-        .get_raw_any(0, &["blueprintOnly", "blueprint_only"])
-        .and_then(parse_py_bool_flag)
-        .unwrap_or(false);
-    let is_corp = rpc
-        .get_raw_any(1, &["isCorp", "isCorporation", "is_corp"])
-        .and_then(parse_py_bool_flag)
-        .unwrap_or(false);
-    let owner_id = if is_corp {
-        session
-            .corporation_id
-            .filter(|&cid| cid > 0)
-            .ok_or_else(|| {
-                list_stations_rpc_error(
-                    ListStationsErrorCode::CorporationNotFound,
-                    "No corporation in active session",
-                )
-            })?
-    } else {
-        char_id
-    };
-    let now_unix = ctx.now_unix();
-    let full_corp_roles = eve_db::corp_roles::ROLE_DIRECTOR
-        | eve_db::corp_roles::ROLE_ACCOUNTANT
-        | eve_db::corp_roles::ROLE_JUNIOR_ACCOUNTANT
-        | eve_db::corp_roles::ROLE_TRADER
-        | eve_db::corp_roles::ROLE_STATION_MANAGER;
-    let all_hangar_query_roles = eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY
-        .iter()
-        .copied()
-        .fold(0u64, |acc, r| acc | r);
-    let any_asset_query_roles =
-        full_corp_roles | all_hangar_query_roles | eve_db::corp_roles::ROLE_DELIVERIES_HANGAR_QUERY;
-
-    let rows = ctx.db.with_snapshot(|snap| -> Result<Vec<Vec<PyRep>>, BridgeRpcError> {
-        let has_full_global_corp_access = if is_corp {
-            if !snap.corporations.contains_key(&owner_id) {
-                return Err(list_stations_rpc_error(
-                    ListStationsErrorCode::CorporationNotFound,
-                    format!("Corporation {owner_id} not found"),
-                ));
-            }
-            let bd = eve_db::corp_role_breakdown(snap, owner_id, char_id, now_unix);
-            if !bd.is_ceo && (bd.any_active_roles() & any_asset_query_roles) == 0 {
-                return Err(list_stations_rpc_error(
-                    ListStationsErrorCode::CorpRoleDenied,
-                    "Viewing corporation asset stations requires Director, Accountant, Trader, Station Manager, or Hangar Query role",
-                ));
-            }
-            bd.is_ceo || (bd.roles & full_corp_roles) != 0
-        } else {
-            false
-        };
-
-        let mut counts_by_station: std::collections::BTreeMap<i64, (i64, i64, i64)> =
-            std::collections::BTreeMap::new();
-        for item in snap.items.items_owned_by(owner_id) {
-            if item.quantity <= 0 || item.type_id == 27 {
-                continue;
-            }
-            if eve_db::WorldStateSnapshot::is_fitted_slot_flag(item.flag)
-                || crate::services::structure_acl_defense_rules::is_structure_fuel_flag(item.flag)
-            {
-                continue;
-            }
-            if blueprint_only
-                && !ctx
-                    .sde
-                    .types
-                    .get(&item.type_id)
-                    .is_some_and(|t| t.category_id == 9)
-            {
-                continue;
-            }
-            let loc_id = resolve_list_stations_location(
-                &ctx.sde,
-                snap,
-                is_corp,
-                owner_id,
-                item.location_id,
-            );
-            let st_info = if is_station_id(&ctx.sde, loc_id) {
-                ctx.sde
-                    .stations
-                    .get(&loc_id)
-                    .map(|st| (i64::from(st.solar_system_id), i64::from(st.station_type_id)))
-            } else {
-                if item.flag == InventoryFlag::FighterBay {
-                    continue;
-                }
-                snap.structures
-                    .get(&loc_id)
-                    .filter(|st| {
-                        crate::services::station_structure::structure_lifecycle::is_in_space_structure_state(
-                            &st.state,
-                        )
-                    })
-                    .map(|st| (i64::from(st.solar_system_id), i64::from(st.type_id)))
-            };
-            if let Some((sys_id, st_type_id)) = st_info {
-                if is_corp
-                    && !corp_item_visible_to_role(
-                        snap,
-                        owner_id,
-                        char_id,
-                        loc_id,
-                        item.flag,
-                        full_corp_roles,
-                        has_full_global_corp_access,
-                        now_unix,
-                    )
-                {
-                    continue;
-                }
-                let entry = counts_by_station
-                    .entry(loc_id)
-                    .or_insert((sys_id, 0, st_type_id));
-                entry.1 += 1;
-            }
-        }
-        Ok(counts_by_station
-            .into_iter()
-            .map(|(station_id, (solar_system_id, item_count, st_type_id))| {
-                vec![
-                    PyRep::Integer(station_id),
-                    PyRep::Integer(solar_system_id),
-                    PyRep::Integer(item_count),
-                    PyRep::Integer(st_type_id),
-                ]
-            })
-            .collect())
-    })?;
-    Ok(PyRep::rowset(
-        vec!["stationID", "solarSystemID", "itemCount", "typeID"],
-        rows,
     ))
 }
 
