@@ -1908,13 +1908,9 @@ impl SystemRegistry {
                 loading_guard.enter_publishing(handle_opt.take().expect("loading handle present"));
                 let h_ref = loading_guard.publishing_handle().expect("publishing handle present");
                 for cb in callbacks_opt.take().unwrap_or_default() {
-                    match cb {
-                        super::lifecycle::StagedPostCommitCallback::Plain(f) => f(),
-                        super::lifecycle::StagedPostCommitCallback::WithHandle(f) => {
-                            ran_handle_post_commit = true;
-                            f(h_ref, self);
-                        }
-                    }
+                    let super::lifecycle::StagedPostCommitCallback::WithHandle(f) = cb;
+                    ran_handle_post_commit = true;
+                    f(h_ref, self);
                 }
                 if ran_handle_post_commit {
                     gate.mark_needs_handle_flush();

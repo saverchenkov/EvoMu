@@ -2671,14 +2671,6 @@ impl SystemHandle {
         )
     }
 
-    #[cfg(test)]
-    pub(in crate::system_actor) fn replace_npc_runtime_sync(
-        &self,
-        state: Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
-    ) -> bool {
-        self.replace_npc_runtime_sync_with_epoch_recover(state, 0, None)
-    }
-
     /// Plans belt/special NPC spawns on this live system handle without blocking (`None` if stopped/closed).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn npc_spawns_plan_belt_rats(

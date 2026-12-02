@@ -148,13 +148,14 @@ impl SystemRegistry {
                 assert_partition_system_invariant(solar_system_id, entry.as_ref());
             },
         )?;
-        result_slot
+        let res = result_slot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or_else(|| {
                 format!("NPC runtime mutator for system {solar_system_id} produced no result")
-            })
+            });
+        res
     }
 
     /// Atomically mutates `solar_system_id`'s [`SystemNpcRuntime`] partition, routing to a live

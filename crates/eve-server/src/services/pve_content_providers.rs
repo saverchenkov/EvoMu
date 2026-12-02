@@ -202,16 +202,6 @@ impl<'a, 'b> ActivationBallSink<'a, 'b> {
         }
     }
 
-    pub(crate) fn stage_post_commit<F>(&mut self, cb: F)
-    where
-        F: FnOnce() + Send + 'static,
-    {
-        match self {
-            Self::SeedCtx(s) => s.stage_post_commit(cb),
-            Self::LiveHandle { .. } => cb(),
-        }
-    }
-
     pub(crate) fn stage_post_commit_with_handle<F>(&mut self, cb: F)
     where
         F: FnOnce(&SystemHandle, &SystemRegistry) + Send + 'static,
