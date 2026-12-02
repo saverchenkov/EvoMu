@@ -982,3 +982,245 @@ fn issue_1479_iterative_pyrep_ops_and_bounded_encode_survive_small_stack() {
     handle.join().expect("deep iterative test thread panicked or overflowed");
 }
 
+#[test]
+fn depth_64_valid_roundtrip_and_depth_65_rejection_survive_small_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(|| {
+            let mut depth_64 = PyRep::Integer(77);
+            for i in 0..MAX_RECURSION_DEPTH {
+                depth_64 = match i % 4 {
+                    0 => PyRep::Tuple(vec![depth_64]),
+                    1 => PyRep::List(vec![depth_64]),
+                    2 => PyRep::SubStruct(Box::new(depth_64)),
+                    _ => PyRep::SubStream(Box::new(depth_64)),
+                };
+            }
+            let wire = try_encode(&depth_64).expect("exact depth 64 must encode");
+            assert_eq!(encode(&depth_64), wire);
+            let zwire = encode_zlib(&depth_64).expect("exact depth 64 must zlib-encode");
+            assert_eq!(decode(&wire).expect("depth 64 wire decodes"), depth_64);
+            assert_eq!(decode(&zwire).expect("depth 64 zlib decodes"), depth_64);
+
+            let depth_65 = PyRep::Tuple(vec![depth_64]);
+            assert_eq!(try_encode(&depth_65), Err(ProtoError::RecursionLimitExceeded));
+            assert_eq!(encode_zlib(&depth_65), Err(ProtoError::RecursionLimitExceeded));
+        })
+        .expect("spawn depth-64 small-stack test thread");
+
+    handle.join().expect("depth-64 small-stack test thread panicked");
+}
+
+#[test]
+fn write_size_ex_dbrow_caps_and_pre_push_error_cleanliness() {
+    // 1. `write_size_ex` encodes `u32::MAX` cleanly and rejects `> u32::MAX` without partial `0xFF`.
+    let mut out_max = Vec::new();
+    write_size_ex(&mut out_max, u32::MAX as usize).expect("u32::MAX fits in 32-bit size_ex");
+    assert_eq!(out_max, vec![0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        let over_u32 = (u32::MAX as usize) + 1;
+        let mut out_over = vec![0xAA];
+        assert_eq!(
+            write_size_ex(&mut out_over, over_u32),
+            Err(ProtoError::FrameTooLarge(over_u32))
+        );
+        assert_eq!(out_over, vec![0xAA], "rejected write_size_ex must not leave partial 0xFF");
+    }
+
+    // 2. `PyRep::DBRow` rejects oversized `columns.len()`, oversized `expected_bytes`, and
+    //    insufficient frame room BEFORE packing columns.
+    let too_many_cols = PyRep::DBRow {
+        header: Box::new(PyRep::None),
+        columns: vec![("c".into(), PyRep::None); MAX_COLLECTION_LEN + 1],
+        raw_rle: Vec::new(),
+    };
+    assert_eq!(
+        try_encode(&too_many_cols),
+        Err(ProtoError::CollectionTooLarge(MAX_COLLECTION_LEN + 1))
+    );
+    assert_eq!(
+        encode_zlib(&too_many_cols),
+        Err(ProtoError::CollectionTooLarge(MAX_COLLECTION_LEN + 1))
+    );
+
+    let over_expected_defs: Vec<(&str, crate::DbColumnType)> =
+        vec![("c", crate::DbColumnType::I8); 16_132];
+    let over_expected_row = crate::DBRowDescriptor::new(over_expected_defs)
+        .build_dbrow(vec![PyRep::Integer(1); 16_132]);
+    assert_eq!(
+        try_encode(&over_expected_row),
+        Err(ProtoError::CollectionTooLarge(MAX_COLLECTION_LEN + 1))
+    );
+
+    let medium_defs: Vec<(&str, crate::DbColumnType)> =
+        vec![("c", crate::DbColumnType::I8); 32];
+    let medium_row =
+        crate::DBRowDescriptor::new(medium_defs).build_dbrow(vec![PyRep::Integer(1); 32]);
+    assert!(matches!(
+        try_encode_with_limits(&medium_row, 300),
+        Err(ProtoError::FrameTooLarge(_))
+    ));
+    let near_full = PyRep::Tuple(vec![
+        PyRep::Bytes(vec![b'x'; MAX_FRAME_SIZE - 400]),
+        medium_row,
+    ]);
+    assert!(matches!(
+        try_encode(&near_full),
+        Err(ProtoError::FrameTooLarge(_))
+    ));
+
+    // 3. Depth/collection/room checks run before first push so internal encoder buffer stays clean
+    //    and `encode_rep_into_iter` preserves caller's `out` state (no dangling opcode on Err).
+    let mut existing = vec![0x7E, 0, 0, 0, 0];
+    let over_depth_sub = {
+        let mut r = PyRep::None;
+        for _ in 0..=MAX_RECURSION_DEPTH {
+            r = PyRep::Tuple(vec![r]);
+        }
+        PyRep::Rowset {
+            columns: vec!["a".into()],
+            rows: vec![vec![r]],
+        }
+    };
+    assert_eq!(
+        encode_rep_into_iter(&over_depth_sub, &mut existing, EncodeLimits::strict(MAX_FRAME_SIZE)),
+        Err(ProtoError::RecursionLimitExceeded)
+    );
+    assert!(existing.is_empty());
+
+    let mut small_state = EncoderState::new(vec![0x7E, 0, 0, 0, 0], EncodeLimits::strict(8)).unwrap();
+    let mut work = Vec::new();
+    assert!(matches!(
+        expand_encode_rep(
+            &PyRep::SubStream(Box::new(PyRep::None)),
+            0,
+            &mut small_state,
+            &mut work
+        ),
+        Err(ProtoError::FrameTooLarge(_))
+    ));
+    assert_eq!(
+        small_state.frames[0],
+        vec![0x7E, 0, 0, 0, 0],
+        "open_substream failure must not leave a dangling PySubStream opcode"
+    );
+}
+
+#[test]
+fn varint_9byte_negative_sign_check_checksumed_doc_and_rowset_set_depth_parity() {
+    let wrap = |payload: &[u8]| -> Vec<u8> {
+        let mut f = vec![MARSHAL_HEADER_BYTE, 0, 0, 0, 0];
+        f.extend_from_slice(payload);
+        f
+    };
+
+    // 1. Reject 9-byte negative varints `< -2^63` (`input[8] == 0xFF` with bit 7 of `input[7]` clear)
+    //    instead of silently wrapping them to positive `i64`.
+    let non_sign_ext_neg = [
+        MarshalOpcode::PyVarInteger as u8,
+        9,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0x7F,
+        0xFF, // -2^63 - 1
+    ];
+    assert_eq!(
+        decode(&wrap(&non_sign_ext_neg)),
+        Err(ProtoError::UnexpectedEof)
+    );
+
+    let non_sign_ext_neg_zero_msb = [
+        MarshalOpcode::PyVarInteger as u8,
+        9,
+        0x00,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x00,
+        0xFF,
+    ];
+    assert_eq!(
+        decode(&wrap(&non_sign_ext_neg_zero_msb)),
+        Err(ProtoError::UnexpectedEof)
+    );
+
+    // Accept valid sign-extended 9-byte negative varints (`i64::MIN` and `-1`)
+    let min_i64_9b = [
+        MarshalOpcode::PyVarInteger as u8,
+        9,
+        0x00,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x80,
+        0xFF,
+    ];
+    assert_eq!(decode(&wrap(&min_i64_9b)), Ok(PyRep::Integer(i64::MIN)));
+
+    let minus_one_9b = [
+        MarshalOpcode::PyVarInteger as u8,
+        9,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+        0xFF,
+    ];
+    assert_eq!(decode(&wrap(&minus_one_9b)), Ok(PyRep::Integer(-1)));
+
+    // 2. Documented unverified `PyChecksumedStream`: preserves arbitrary 32-bit checksum tags verbatim.
+    let chk = PyRep::ChecksumedStream {
+        checksum: 0xCAFE_BABE,
+        body: Box::new(PyRep::String("unverified-tag".into())),
+    };
+    assert_eq!(decode(&try_encode(&chk).unwrap()), Ok(chk));
+
+    // 3. Direct `Rowset` and `PySet`/`Set` encoding uses exact wire depth (no synthetic PyRep wrapper
+    //    overhead): depth 60 with scalar leaf elements (wire depth 64) succeeds on both encode and
+    //    decode, while depth 61 (wire depth 65) fails cleanly.
+    let wrap_tuples = |mut inner: PyRep, count: usize| -> PyRep {
+        for _ in 0..count {
+            inner = PyRep::Tuple(vec![inner]);
+        }
+        inner
+    };
+
+    let rs = PyRep::Rowset {
+        columns: vec!["id".into()],
+        rows: vec![vec![PyRep::Integer(42)]],
+    };
+    let rs_60 = wrap_tuples(rs.clone(), 60);
+    let rs_wire = try_encode(&rs_60).expect("Rowset at depth 60 (wire depth 64) must encode");
+    assert_eq!(decode(&rs_wire), Ok(rs_60));
+    let rs_61 = wrap_tuples(rs, 61);
+    assert_eq!(try_encode(&rs_61), Err(ProtoError::RecursionLimitExceeded));
+
+    let pyset = PyRep::PySet(vec![PyRep::Integer(99)]);
+    let set_60 = wrap_tuples(pyset.clone(), 60);
+    let set_wire = try_encode(&set_60).expect("PySet at depth 60 (wire depth 64) must encode");
+    assert_eq!(decode(&set_wire), Ok(set_60));
+    let set_61 = wrap_tuples(pyset, 61);
+    assert_eq!(try_encode(&set_61), Err(ProtoError::RecursionLimitExceeded));
+
+    let set_alias_60 = wrap_tuples(PyRep::Set(vec![PyRep::Integer(99)]), 60);
+    assert_eq!(try_encode(&set_alias_60).unwrap(), set_wire);
+}
+
+

@@ -4,7 +4,6 @@
 
 use crate::dbrow::{
     dbtype_bit_width, extract_dbrow_col_defs, extract_dbrow_header_col_defs,
-    pack_packed_row_columns,
 };
 use crate::{
     MarshalOpcode, ProtoError, PyRep, MARSHAL_HEADER_BYTE, MARSHAL_STRING_TABLE,
@@ -186,7 +185,7 @@ impl EncoderState {
     fn push_size_ex(&mut self, len: usize) -> Result<(), ProtoError> {
         let encoded_len = if len < 0xFF { 1 } else { 5 };
         self.reserve_room(encoded_len)?;
-        write_size_ex(self.cur_mut(), len);
+        write_size_ex(self.cur_mut(), len)?;
         self.total_bytes += encoded_len;
         Ok(())
     }
@@ -197,10 +196,13 @@ impl EncoderState {
         bytes: &[u8],
     ) -> Result<(), ProtoError> {
         let size_len = if bytes.len() < 0xFF { 1 } else { 5 };
+        if bytes.len() >= 0xFF && u32::try_from(bytes.len()).is_err() {
+            return Err(ProtoError::FrameTooLarge(bytes.len()));
+        }
         self.reserve_room(1usize.saturating_add(size_len).saturating_add(bytes.len()))?;
         let out = self.cur_mut();
         out.push(opcode as u8);
-        write_size_ex(out, bytes.len());
+        write_size_ex(out, bytes.len())?;
         out.extend_from_slice(bytes);
         self.total_bytes += 1 + size_len + bytes.len();
         Ok(())
@@ -237,31 +239,40 @@ impl EncoderState {
             0 => self.push_u8(MarshalOpcode::PyEmptyList as u8),
             1 => self.push_u8(MarshalOpcode::PyOneList as u8),
             n => {
-                self.push_u8(MarshalOpcode::PyList as u8)?;
-                self.push_size_ex(n)
+                let size_len = if n < 0xFF { 1 } else { 5 };
+                self.reserve_room(1usize.saturating_add(size_len))?;
+                let out = self.cur_mut();
+                out.push(MarshalOpcode::PyList as u8);
+                write_size_ex(out, n)?;
+                self.total_bytes += 1 + size_len;
+                Ok(())
             }
         }
     }
 
     fn emit_string_list(&mut self, cols: &[String], item_depth: usize) -> Result<(), ProtoError> {
-        self.emit_list_header(cols.len())?;
+        self.check_collection(cols.len())?;
         if !cols.is_empty() {
             self.check_depth(item_depth)?;
-            for c in cols {
-                self.emit_wstring(c)?;
-            }
+        }
+        self.emit_list_header(cols.len())?;
+        for c in cols {
+            self.emit_wstring(c)?;
         }
         Ok(())
     }
 
     fn open_substream(&mut self) -> Result<(), ProtoError> {
-        self.push_u8(MarshalOpcode::PySubStream as u8)?;
-        // Reserve 5 bytes for nested stream header plus at least 1 byte for this substream's length prefix.
-        let pending_prefixes = self.frames.len();
-        let projected = self.total_bytes.saturating_add(5).saturating_add(pending_prefixes);
+        // Reserve 1 byte for PySubStream opcode, 5 bytes for nested stream header, plus
+        // 1 byte per pending nested frame length prefix BEFORE pushing any opcode byte.
+        let projected = self
+            .total_bytes
+            .saturating_add(6)
+            .saturating_add(self.frames.len());
         if projected > self.limits.max_frame_bytes {
             return Err(ProtoError::FrameTooLarge(projected));
         }
+        self.push_u8(MarshalOpcode::PySubStream as u8)?;
         let mut sub_buf = Vec::with_capacity(64.min(self.limits.max_frame_bytes));
         sub_buf.push(MARSHAL_HEADER_BYTE);
         sub_buf.extend_from_slice(&0u32.to_le_bytes());
@@ -285,7 +296,7 @@ impl EncoderState {
             return Err(ProtoError::FrameTooLarge(projected));
         }
         let parent = self.cur_mut();
-        write_size_ex(parent, sub.len());
+        write_size_ex(parent, sub.len())?;
         parent.extend_from_slice(&sub);
         self.total_bytes += prefix_len;
         Ok(())
@@ -340,19 +351,39 @@ fn push_encode_scalar(state: &mut EncoderState, rep: &PyRep) -> Result<bool, Pro
             state.push_slice(&[MarshalOpcode::PySignedShort as u8, b[0], b[1]])?;
         }
         PyRep::Integer(v) if (i32::MIN as i64..=i32::MAX as i64).contains(v) => {
-            state.push_u8(MarshalOpcode::PyLong as u8)?;
-            state.push_slice(&(*v as i32).to_le_bytes())?;
+            let b = (*v as i32).to_le_bytes();
+            state.push_slice(&[MarshalOpcode::PyLong as u8, b[0], b[1], b[2], b[3]])?;
         }
         PyRep::Integer(v) => {
-            state.push_u8(MarshalOpcode::PyLongLong as u8)?;
-            state.push_slice(&v.to_le_bytes())?;
+            let b = v.to_le_bytes();
+            state.push_slice(&[
+                MarshalOpcode::PyLongLong as u8,
+                b[0],
+                b[1],
+                b[2],
+                b[3],
+                b[4],
+                b[5],
+                b[6],
+                b[7],
+            ])?;
         }
         PyRep::Real(v) if *v == 0.0 && v.is_sign_positive() => {
             state.push_u8(MarshalOpcode::PyZeroReal as u8)?;
         }
         PyRep::Real(v) => {
-            state.push_u8(MarshalOpcode::PyReal as u8)?;
-            state.push_slice(&v.to_le_bytes())?;
+            let b = v.to_le_bytes();
+            state.push_slice(&[
+                MarshalOpcode::PyReal as u8,
+                b[0],
+                b[1],
+                b[2],
+                b[3],
+                b[4],
+                b[5],
+                b[6],
+                b[7],
+            ])?;
         }
         PyRep::Bytes(b) => state.emit_bytes_atom(b)?,
         PyRep::String(s) => state.emit_wstring(s)?,
@@ -376,6 +407,9 @@ fn expand_encode_rep<'a>(
     match rep {
         PyRep::Tuple(items) => {
             state.check_collection(items.len())?;
+            if !items.is_empty() {
+                state.check_depth(depth + 1)?;
+            }
             match items.len() {
                 0 => state.push_u8(MarshalOpcode::PyEmptyTuple as u8)?,
                 1 => {
@@ -390,6 +424,8 @@ fn expand_encode_rep<'a>(
                     push_rep_seq(work, items, depth + 1);
                 }
                 n => {
+                    let size_len = if n < 0xFF { 1 } else { 5 };
+                    state.reserve_room(1usize.saturating_add(size_len))?;
                     state.push_u8(MarshalOpcode::PyTuple as u8)?;
                     state.push_size_ex(n)?;
                     push_rep_seq(work, items, depth + 1);
@@ -397,11 +433,20 @@ fn expand_encode_rep<'a>(
             }
         }
         PyRep::List(items) => {
+            state.check_collection(items.len())?;
+            if !items.is_empty() {
+                state.check_depth(depth + 1)?;
+            }
             state.emit_list_header(items.len())?;
             push_rep_seq(work, items, depth + 1);
         }
         PyRep::Dict(entries) => {
             state.check_collection(entries.len())?;
+            if !entries.is_empty() {
+                state.check_depth(depth + 1)?;
+            }
+            let size_len = if entries.len() < 0xFF { 1 } else { 5 };
+            state.reserve_room(1usize.saturating_add(size_len))?;
             state.push_u8(MarshalOpcode::PyDict as u8)?;
             state.push_size_ex(entries.len())?;
             // EVE marshal writes VALUE first, then KEY.
@@ -417,6 +462,7 @@ fn expand_encode_rep<'a>(
             }
         }
         PyRep::SubStruct(inner) => {
+            state.check_depth(depth + 1)?;
             state.push_u8(MarshalOpcode::PySubStruct as u8)?;
             work.push(EncodeTask::Rep {
                 rep: inner,
@@ -424,8 +470,16 @@ fn expand_encode_rep<'a>(
             });
         }
         PyRep::ChecksumedStream { checksum, body } => {
-            state.push_u8(MarshalOpcode::PyChecksumedStream as u8)?;
-            state.push_slice(&checksum.to_le_bytes())?;
+            // Wire format carries an unverified 32-bit checksum header preserved verbatim.
+            state.check_depth(depth + 1)?;
+            let b = checksum.to_le_bytes();
+            state.push_slice(&[
+                MarshalOpcode::PyChecksumedStream as u8,
+                b[0],
+                b[1],
+                b[2],
+                b[3],
+            ])?;
             work.push(EncodeTask::Rep {
                 rep: body,
                 depth: depth + 1,
@@ -443,12 +497,14 @@ fn expand_encode_rep<'a>(
         PyRep::KeyVal(map) => {
             state.check_collection(map.len())?;
             state.check_depth(depth + 1)?;
+            if !map.is_empty() {
+                state.check_depth(depth + 2)?;
+            }
             state.push_u8(MarshalOpcode::PyObject as u8)?;
             state.emit_bytes_atom(V24_KEYVAL_CLASS.as_bytes())?;
             state.push_u8(MarshalOpcode::PyDict as u8)?;
             state.push_size_ex(map.len())?;
             if !map.is_empty() {
-                state.check_depth(depth + 2)?;
                 let mut pairs: Vec<(&str, &PyRep)> =
                     map.iter().map(|(k, v)| (k.as_str(), v)).collect();
                 pairs.sort_by_key(|(a, _)| *a);
@@ -468,6 +524,9 @@ fn expand_encode_rep<'a>(
             state.check_collection(columns.len())?;
             state.check_collection(rows.len())?;
             state.check_depth(depth + 2)?;
+            if !columns.is_empty() || !rows.is_empty() {
+                state.check_depth(depth + 3)?;
+            }
             state.push_u8(MarshalOpcode::PyObject as u8)?;
             state.emit_bytes_atom(V24_ROWSET_CLASS.as_bytes())?;
             state.push_u8(MarshalOpcode::PyDict as u8)?;
@@ -496,6 +555,9 @@ fn expand_encode_rep<'a>(
             state.check_collection(columns.len())?;
             state.check_collection(items.len())?;
             state.check_depth(depth + 2)?;
+            if !columns.is_empty() || !items.is_empty() {
+                state.check_depth(depth + 3)?;
+            }
             state.push_u8(MarshalOpcode::PyObject as u8)?;
             state.emit_bytes_atom(V24_INDEX_ROWSET_CLASS.as_bytes())?;
             state.push_u8(MarshalOpcode::PyDict as u8)?;
@@ -527,6 +589,9 @@ fn expand_encode_rep<'a>(
             state.check_collection(columns.len())?;
             state.check_collection(rows.len())?;
             state.check_depth(depth + 1)?;
+            if !columns.is_empty() || !rows.is_empty() {
+                state.check_depth(depth + 2)?;
+            }
             state.push_u8(MarshalOpcode::PyTwoTuple as u8)?;
             state.emit_string_list(columns, depth + 2)?;
             state.emit_list_header(rows.len())?;
@@ -543,6 +608,9 @@ fn expand_encode_rep<'a>(
             // `(Token("__builtin__.set"), (List(items),))` with empty list/dict slots.
             state.check_collection(items.len())?;
             state.check_depth(depth + 3)?;
+            if !items.is_empty() {
+                state.check_depth(depth + 4)?;
+            }
             state.push_u8(MarshalOpcode::PyObjectEx1 as u8)?;
             state.push_u8(MarshalOpcode::PyTwoTuple as u8)?;
             state.emit_len_prefixed_bytes(MarshalOpcode::PyToken, b"__builtin__.set")?;
@@ -557,6 +625,24 @@ fn expand_encode_rep<'a>(
             columns,
             raw_rle,
         } => {
+            state.check_depth(depth + 1)?;
+            state.check_collection(columns.len())?;
+            if let Some(col_defs) = extract_dbrow_header_col_defs(header) {
+                state.check_collection(col_defs.len())?;
+                if !columns.is_empty() {
+                    let expected_bytes = crate::dbrow::packed_row_expected_bytes(&col_defs);
+                    state.check_collection(expected_bytes)?;
+                    state.reserve_room(1usize.saturating_add(expected_bytes))?;
+                }
+            }
+            if columns.is_empty() {
+                let rle_size_len = if raw_rle.len() < 0xFF { 1 } else { 5 };
+                state.reserve_room(
+                    1usize
+                        .saturating_add(rle_size_len)
+                        .saturating_add(raw_rle.len()),
+                )?;
+            }
             state.push_u8(MarshalOpcode::PyPackedRow as u8)?;
             work.push(EncodeTask::PackedRowTail {
                 header,
@@ -610,6 +696,7 @@ fn expand_encode_rep<'a>(
         } => {
             state.check_collection(list.len())?;
             state.check_collection(dict.len())?;
+            state.check_depth(depth + 1)?;
             state.push_u8(if *is_type_2 {
                 MarshalOpcode::PyObjectEx2 as u8
             } else {
@@ -663,6 +750,10 @@ fn encode_rep_into_iter(
             }
             EncodeTask::ListSlice { items, depth } => {
                 state.check_depth(depth)?;
+                state.check_collection(items.len())?;
+                if !items.is_empty() {
+                    state.check_depth(depth + 1)?;
+                }
                 state.emit_list_header(items.len())?;
                 push_rep_seq(&mut work, items, depth + 1);
             }
@@ -672,14 +763,27 @@ fn encode_rep_into_iter(
                 raw_rle,
                 depth,
             } => {
+                let defs = extract_dbrow_header_col_defs(header);
                 let rle_cow: std::borrow::Cow<'_, [u8]> = if !columns.is_empty() {
-                    std::borrow::Cow::Owned(pack_packed_row_columns(header, columns))
+                    if let Some(ref col_defs) = defs {
+                        state.check_collection(col_defs.len())?;
+                        let expected_bytes = crate::dbrow::packed_row_expected_bytes(col_defs);
+                        state.check_collection(expected_bytes)?;
+                        state.reserve_room(expected_bytes)?;
+                        std::borrow::Cow::Owned(crate::dbrow::pack_packed_row_columns_from_defs(
+                            col_defs, columns,
+                        ))
+                    } else {
+                        std::borrow::Cow::Owned(Vec::new())
+                    }
                 } else {
                     std::borrow::Cow::Borrowed(raw_rle)
                 };
+                let size_len: usize = if rle_cow.len() < 0xFF { 1 } else { 5 };
+                state.reserve_room(size_len.saturating_add(rle_cow.len()))?;
                 state.push_size_ex(rle_cow.len())?;
                 state.push_slice(&rle_cow)?;
-                if let Some(defs) = extract_dbrow_header_col_defs(header) {
+                if let Some(defs) = defs {
                     let zero_vals: Vec<&PyRep> = defs
                         .iter()
                         .filter(|(_, dbtype)| dbtype_bit_width(*dbtype) == 0)
@@ -789,6 +893,9 @@ pub fn decode_partial_call_header(
         return None;
     }
     let capped_inflate = max_inflate_bytes.min(MAX_FRAME_SIZE);
+    if input.len() > capped_inflate {
+        return None;
+    }
     let inflated_buf: Vec<u8>;
     let stream: &[u8] = if is_zlib_stream_header(input) {
         inflated_buf = inflate_partial_zlib(input, capped_inflate)?;
@@ -805,21 +912,14 @@ pub fn decode_partial_call_header(
         return None;
     }
     let map_byte_len = save_count.checked_mul(4)?;
-    let (mut body_cursor, mut save_map_cursor, mut saved_slots): (
-        &[u8],
-        &[u8],
-        Vec<Option<SavedSlot>>,
-    ) = if stream.len() >= 5 + map_byte_len {
-        let body_end = stream.len() - map_byte_len;
-        (
-            &stream[5..body_end],
-            &stream[body_end..],
-            vec![None; save_count],
-        )
-    } else {
-        // Truncated before the trailing save map: only saved-slot-free prefixes can decode.
-        (&stream[5..], &[][..], Vec::new())
-    };
+    let (mut body_cursor, mut save_map_cursor, save_slot_limit): (&[u8], &[u8], usize) =
+        if stream.len() >= 5 + map_byte_len {
+            let body_end = stream.len() - map_byte_len;
+            (&stream[5..body_end], &stream[body_end..], save_count)
+        } else {
+            // Truncated before the trailing save map: only saved-slot-free prefixes can decode.
+            (&stream[5..], &[][..], 0)
+        };
 
     let mut remaining_budget = max_nodes.clamp(1, 1024);
     let mut remaining_inflate_budget = capped_inflate;
@@ -827,7 +927,7 @@ pub fn decode_partial_call_header(
         &mut body_cursor,
         &mut save_map_cursor,
         0,
-        &mut saved_slots,
+        save_slot_limit,
         &mut remaining_budget,
         &mut remaining_inflate_budget,
     )
@@ -836,7 +936,7 @@ pub fn decode_partial_call_header(
 fn peek_saved_and_opcode(
     input: &mut &[u8],
     save_map: &mut &[u8],
-    saved_slots: &[Option<SavedSlot>],
+    save_slot_limit: usize,
 ) -> Option<u8> {
     if input.is_empty() {
         return None;
@@ -849,7 +949,7 @@ fn peek_saved_and_opcode(
         }
         let idx = u32::from_le_bytes(save_map[..4].try_into().ok()?) as usize;
         *save_map = &save_map[4..];
-        if idx == 0 || idx > saved_slots.len() {
+        if idx == 0 || idx > save_slot_limit {
             return None;
         }
     }
@@ -874,24 +974,30 @@ fn decode_partial_packet_pair(
     body: &mut &[u8],
     save_map: &mut &[u8],
     initial_depth: usize,
-    saved_slots: &mut Vec<Option<SavedSlot>>,
+    save_slot_limit: usize,
     remaining_budget: &mut usize,
     remaining_inflate_budget: &mut usize,
 ) -> Option<PyRep> {
+    // Use sparse saved-slot tracking without pre-allocating `save_count` slots so a malformed
+    // frame with `save_count = MAX_COLLECTION_LEN` cannot allocate multi-MiB tables under a 1024-node cap.
+    let mut saved_slots = SavedSlots::BoundedSparse {
+        limit: save_slot_limit,
+        entries: HashMap::new(),
+    };
     let mut depth = initial_depth;
     loop {
         if depth > MAX_RECURSION_DEPTH {
             return None;
         }
         *remaining_budget = remaining_budget.checked_sub(1)?;
-        let opcode = peek_saved_and_opcode(body, save_map, saved_slots)?;
+        let opcode = peek_saved_and_opcode(body, save_map, save_slot_limit)?;
         match opcode {
             x if x == MarshalOpcode::PyObject as u8 => {
                 let (type_rep, _) = decode_inner(
                     body,
                     save_map,
                     depth + 1,
-                    saved_slots,
+                    &mut saved_slots,
                     remaining_budget,
                     remaining_inflate_budget,
                 )
@@ -903,7 +1009,7 @@ fn decode_partial_packet_pair(
                 || x == MarshalOpcode::PyObjectEx2 as u8 =>
             {
                 *remaining_budget = remaining_budget.checked_sub(1)?;
-                let hdr_op = peek_saved_and_opcode(body, save_map, saved_slots)?;
+                let hdr_op = peek_saved_and_opcode(body, save_map, save_slot_limit)?;
                 let hdr_len = read_tuple_len_for_opcode(hdr_op, body)?;
                 if hdr_len < 2 {
                     return None;
@@ -912,7 +1018,7 @@ fn decode_partial_packet_pair(
                     body,
                     save_map,
                     depth + 2,
-                    saved_slots,
+                    &mut saved_slots,
                     remaining_budget,
                     remaining_inflate_budget,
                 )
@@ -928,7 +1034,7 @@ fn decode_partial_packet_pair(
                     body,
                     save_map,
                     depth + 1,
-                    saved_slots,
+                    &mut saved_slots,
                     remaining_budget,
                     remaining_inflate_budget,
                 )
@@ -937,7 +1043,7 @@ fn decode_partial_packet_pair(
                     body,
                     save_map,
                     depth + 1,
-                    saved_slots,
+                    &mut saved_slots,
                     remaining_budget,
                     remaining_inflate_budget,
                 )
@@ -1052,16 +1158,61 @@ impl<'a> StreamCursor<'a> {
     }
 }
 
+enum SavedSlots {
+    Dense(Vec<Option<SavedSlot>>),
+    BoundedSparse {
+        limit: usize,
+        entries: HashMap<usize, SavedSlot>,
+    },
+}
+
+impl Default for SavedSlots {
+    fn default() -> Self {
+        Self::Dense(Vec::new())
+    }
+}
+
+impl SavedSlots {
+    fn len(&self) -> usize {
+        match self {
+            Self::Dense(v) => v.len(),
+            Self::BoundedSparse { limit, .. } => *limit,
+        }
+    }
+
+    fn get(&self, zero_idx: usize) -> Option<&SavedSlot> {
+        match self {
+            Self::Dense(v) => v.get(zero_idx).and_then(|opt| opt.as_ref()),
+            Self::BoundedSparse { entries, .. } => entries.get(&zero_idx),
+        }
+    }
+
+    fn insert(&mut self, zero_idx: usize, slot: SavedSlot) {
+        match self {
+            Self::Dense(v) => v[zero_idx] = Some(slot),
+            Self::BoundedSparse { entries, .. } => {
+                entries.insert(zero_idx, slot);
+            }
+        }
+    }
+}
+
+pub(crate) fn save_slot_budget_cost(save_count: usize) -> usize {
+    let slot_bytes = save_count.saturating_mul(std::mem::size_of::<Option<SavedSlot>>());
+    (slot_bytes / 64).max(save_count)
+}
+
 struct StreamFrame<'a> {
     body: StreamCursor<'a>,
     save_map: StreamCursor<'a>,
-    saved_slots: Vec<Option<SavedSlot>>,
+    saved_slots: SavedSlots,
 }
 
 /// Validates and opens a raw or `zlib`-compressed `eveMarshal` stream (outer or nested `PySubStream`).
 fn open_stream_frame<'a>(
     raw: StreamCursor<'a>,
     depth: usize,
+    remaining_budget: &mut usize,
     remaining_inflate_budget: &mut usize,
 ) -> Result<StreamFrame<'a>, ProtoError> {
     if depth > MAX_RECURSION_DEPTH {
@@ -1103,6 +1254,14 @@ fn open_stream_frame<'a>(
         return Err(ProtoError::UnexpectedEof);
     }
 
+    // Charge the heap allocation weight of `saved_slots` (64 bytes per budget unit, minimum
+    // 1 unit per slot) BEFORE allocating `vec![None; save_count]`, stopping nested `PySubStream`
+    // packets with `save_count = MAX_COLLECTION_LEN` from amplifying memory on few body nodes.
+    let save_slot_cost = save_slot_budget_cost(save_count);
+    *remaining_budget = remaining_budget
+        .checked_sub(save_slot_cost)
+        .ok_or(ProtoError::NodeBudgetExceeded)?;
+
     let body_end = stream.pos + bytes.len() - map_byte_len;
     let body = StreamCursor {
         backing: stream.backing.clone(),
@@ -1118,7 +1277,7 @@ fn open_stream_frame<'a>(
     Ok(StreamFrame {
         body,
         save_map,
-        saved_slots: vec![None; save_count],
+        saved_slots: SavedSlots::Dense(vec![None; save_count]),
     })
 }
 
@@ -1131,6 +1290,7 @@ fn decode_stream_slice(
     let frame = open_stream_frame(
         StreamCursor::from_slice(stream),
         depth,
+        remaining_budget,
         remaining_inflate_budget,
     )?;
     let (decoded, remaining_body) = decode_from_frame(
@@ -1170,7 +1330,11 @@ fn decode_var_integer(input: &mut &[u8]) -> Result<PyRep, ProtoError> {
     }
     let mut bytes = [0u8; 8];
     if len == 9 {
-        if input[8] != 0x00 && input[8] != 0xFF {
+        // Accept `0x00` (including unsigned 64-bit values `>= 2^63` per #414) and sign-extended
+        // `0xFF` (`(input[7] & 0x80) != 0`), while rejecting negative varints `< -2^63` (`0xFF`
+        // with bit 7 of `input[7]` clear) that would silently wrap into positive `i64`.
+        let valid_nine_byte = input[8] == 0x00 || (input[8] == 0xFF && (input[7] & 0x80) != 0);
+        if !valid_nine_byte {
             return Err(ProtoError::UnexpectedEof);
         }
         bytes.copy_from_slice(&input[..8]);
@@ -1366,7 +1530,7 @@ fn build_py_object_ex(
 fn decode_saved_element(
     input: &mut &[u8],
     depth: usize,
-    saved_slots: &[Option<SavedSlot>],
+    saved_slots: &SavedSlots,
     remaining_budget: &mut usize,
 ) -> Result<(PyRep, usize), ProtoError> {
     let idx = read_size_ex(input)?;
@@ -1375,7 +1539,6 @@ fn decode_saved_element(
         .ok_or(ProtoError::InvalidSaveReference(idx))?;
     let target = saved_slots
         .get(zero_idx)
-        .and_then(|opt| opt.as_ref())
         .ok_or(ProtoError::InvalidSaveReference(idx))?;
 
     // Reject depth amplification BEFORE paying `node_count()` traversal or `.clone()`.
@@ -1527,17 +1690,20 @@ fn save_decoded_slot(
     slot_idx: usize,
     value: &PyRep,
     subtree_height: usize,
-    saved_slots: &mut [Option<SavedSlot>],
+    saved_slots: &mut SavedSlots,
     remaining_budget: &mut usize,
 ) -> Result<(), ProtoError> {
     let retained = value.node_count().saturating_sub(1);
     *remaining_budget = remaining_budget
         .checked_sub(retained)
         .ok_or(ProtoError::NodeBudgetExceeded)?;
-    saved_slots[slot_idx] = Some(SavedSlot {
-        rep: value.clone(),
-        height: subtree_height,
-    });
+    saved_slots.insert(
+        slot_idx,
+        SavedSlot {
+            rep: value.clone(),
+            height: subtree_height,
+        },
+    );
     Ok(())
 }
 
@@ -1894,6 +2060,8 @@ fn dispatch_decode_item(depth: usize, st: &mut DecodeState<'_, '_>) -> Result<()
             if frame.body.len() < 4 {
                 return Err(ProtoError::UnexpectedEof);
             }
+            // The 32-bit wire checksum is preserved verbatim on `PyRep::ChecksumedStream` without
+            // CRC/Adler verification so lossless golden fixtures and round-trips work on arbitrary tags.
             let checksum = u32::from_le_bytes(frame.body.as_slice()[..4].try_into().unwrap());
             frame.body.pos += 4;
             if let Some(slot_idx) = storage_index {
@@ -1906,8 +2074,12 @@ fn dispatch_decode_item(depth: usize, st: &mut DecodeState<'_, '_>) -> Result<()
         x if x == MarshalOpcode::PySubStream as u8 => {
             let len = frame.body.with_slice(read_size_ex)?;
             let sub_cursor = frame.body.slice_sub(len)?;
-            let child_frame =
-                open_stream_frame(sub_cursor, depth + 1, st.remaining_inflate_budget)?;
+            let child_frame = open_stream_frame(
+                sub_cursor,
+                depth + 1,
+                st.remaining_budget,
+                st.remaining_inflate_budget,
+            )?;
             if let Some(slot_idx) = storage_index {
                 st.work.push(DecodeTask::SaveSlot { slot_idx });
             }
@@ -2192,7 +2364,7 @@ fn decode_inner(
     input: &mut &[u8],
     save_map: &mut &[u8],
     depth: usize,
-    saved_slots: &mut Vec<Option<SavedSlot>>,
+    saved_slots: &mut SavedSlots,
     remaining_budget: &mut usize,
     remaining_inflate_budget: &mut usize,
 ) -> Result<(PyRep, usize), ProtoError> {
@@ -2348,12 +2520,15 @@ fn try_extract_object_ex_set(
     None
 }
 
-pub(crate) fn write_size_ex(out: &mut Vec<u8>, len: usize) {
+pub(crate) fn write_size_ex(out: &mut Vec<u8>, len: usize) -> Result<(), ProtoError> {
     if len < 0xFF {
         out.push(len as u8);
+        Ok(())
     } else {
+        let len32 = u32::try_from(len).map_err(|_| ProtoError::FrameTooLarge(len))?;
         out.push(0xFF);
-        out.extend_from_slice(&(len as u32).to_le_bytes());
+        out.extend_from_slice(&len32.to_le_bytes());
+        Ok(())
     }
 }
 
