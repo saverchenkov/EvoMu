@@ -655,19 +655,14 @@ pub(crate) async fn handle_invbroker_add(
                             }
                         }
                     }
-                    if let Some(sys) = session
-                        .solar_system_id
-                        .and_then(|sys_id| ctx.systems.get_handle(sys_id))
-                    {
-                        if sys.has_active_nanite_repair_sync(src_item.location_id, item_id) {
-                            return Some(Err(BridgeRpcError { code: "ModuleBeingRepaired".into(), message: format!("Module {item_id} cannot be unfitted while undergoing nanite repair"), client_error: None }));
-                        }
-                        let _ = sys.remove_module_cycle(src_item.location_id, item_id).await;
+                    if let Err(err) = ensure_module_not_under_nanite_repair(
+                        ctx,
+                        session.solar_system_id,
+                        src_item.location_id,
+                        item_id,
+                    ) {
+                        return Some(Err(err));
                     }
-                    let _ = crate::services::notify_emitters_space_dungeons::flush_module_profile_and_ewar_end(
-                        ctx, char_id, session.solar_system_id, src_item.location_id, item_id,
-                    );
-                    crate::services::tactical_modules::remove_projected_remote_assistance(ctx, src_item.location_id, item_id);
                 }
             }
 
@@ -1478,6 +1473,7 @@ pub(crate) async fn handle_invbroker_add(
                     moved_tid: u32,
                     moved_qty: i32,
                     dst_ship_bay_foreign_owner: Option<i64>,
+                    direct_unloaded_charge: Option<(InventoryFlag, i32, i32)>,
                 },
                 Moved {
                     updated: eve_db::InventoryItemRecord,
@@ -1492,7 +1488,8 @@ pub(crate) async fn handle_invbroker_add(
                     src_ship_bay_owner: Option<i64>,
                     dst_ship_bay_foreign_owner: Option<i64>,
                     recursive_owner_changes: Vec<(eve_db::InventoryItemRecord, eve_db::InventoryItemRecord)>,
-                    unfitted_charge_deltas: Vec<(i64, u32, i32)>,
+                    unfitted_charges: Vec<(eve_db::InventoryItemRecord, eve_db::InventoryItemRecord)>,
+                    direct_unloaded_charge: Option<(InventoryFlag, i32, i32)>,
                 },
             }
 
@@ -1754,7 +1751,8 @@ pub(crate) async fn handle_invbroker_add(
                                 src_ship_bay_owner: None,
                                 dst_ship_bay_foreign_owner: None,
                                 recursive_owner_changes: Vec::new(),
-                                unfitted_charge_deltas: Vec::new(),
+                                unfitted_charges: Vec::new(),
+                                direct_unloaded_charge: None,
                             });
                         }
                     }
@@ -1922,12 +1920,29 @@ pub(crate) async fn handle_invbroker_add(
                                     target_iid, orig_item_id, active_src_record.type_id, active_src_record.quantity,
                                     orig_item.location_id, orig_item.flag as u16, new_loc, flag_u16, supplied_pw, ctx.now_unix_secs(),
                                 )?;
+                                let orig_is_slot_charge = ctx
+                                    .sde
+                                    .types
+                                    .get(&active_src_record.type_id)
+                                    .is_some_and(|t| t.category_id == 8)
+                                    && (11..=34).contains(&(orig_item.flag as u16))
+                                    && (orig_item.location_id != new_loc || orig_item.flag != flag);
+                                let direct_unloaded_charge = orig_is_slot_charge.then(|| {
+                                    // Preserve remaining slot stack count when only a partial quantity was split out.
+                                    let remaining_qty = snap
+                                        .items
+                                        .get(&orig_item_id)
+                                        .filter(|r| r.location_id == orig_item.location_id && r.flag == orig_item.flag)
+                                        .map_or(0, |r| r.quantity);
+                                    (orig_item.flag, orig_item.quantity, remaining_qty)
+                                });
                                 return Ok(AddTxOutcome::Merged {
                                     merged_item: merged_snapshot,
                                     old_loc_id: orig_item.location_id,
                                     moved_tid: active_src_record.type_id,
                                     moved_qty: active_src_record.quantity,
                                     dst_ship_bay_foreign_owner,
+                                    direct_unloaded_charge,
                                 });
                             }
                         }
@@ -2014,7 +2029,6 @@ pub(crate) async fn handle_invbroker_add(
                     updated = fin;
                 }
 
-                let mut unfitted_charges = Vec::new();
                 if is_fitting_slot {
                     crate::domain::fitting::record_fitted_module_online_state_in_snap(
                         snap,
@@ -2036,35 +2050,25 @@ pub(crate) async fn handle_invbroker_add(
                         banks.retain(|k, v| *k != effective_item_id && v.len() > 1);
                     }
                 }
-                if old_was_fitted
+                let unfitted_charges = if old_was_fitted
                     && active_cat != 8
                     && (11..=34).contains(&(old_flag_id as u16))
                     && (old_loc_id != new_loc || orig_item.flag != flag)
                 {
-                    let old_slot_flag = orig_item.flag;
-                    let charge_ids: Vec<i64> = snap
-                        .items
-                        .values()
-                        .filter(|i| {
-                            i.location_id == old_loc_id
-                                && i.flag == old_slot_flag
-                                && i.item_id != effective_item_id
-                                && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 8)
-                        })
-                        .map(|i| i.item_id)
-                        .collect();
-                    for cid in charge_ids {
-                        if let Some(ci) = snap.items.get_mut(&cid) {
-                            let pre = ci.clone();
-                            ci.location_id = new_loc;
-                            ci.flag = flag;
-                            ci.singleton = false;
-                            ci.owner_id = updated.owner_id;
-                            ci.version += 1;
-                            unfitted_charges.push((pre, ci.clone()));
-                        }
-                    }
-                }
+                    relocate_fitted_slot_charges_in_snap(
+                        ctx,
+                        snap,
+                        old_loc_id,
+                        orig_item.flag,
+                        new_loc,
+                        flag,
+                        effective_item_id,
+                        &[],
+                        updated.owner_id,
+                    )
+                } else {
+                    Vec::new()
+                };
 
                 let supplied_pw = kwargs.get("password").and_then(|v| v.as_str()).or_else(|| args.iter().find_map(|a| a.as_str()));
                 let mut custom_flag_ids = Vec::with_capacity(1 + unfitted_charges.len());
@@ -2077,6 +2081,18 @@ pub(crate) async fn handle_invbroker_add(
                     old_loc_id, old_flag_id as u16, updated.location_id, flag_u16, supplied_pw, ctx.now_unix_secs(),
                 )?;
 
+                let direct_unloaded_charge = (!old_was_fitted
+                    && active_cat == 8
+                    && (11..=34).contains(&(old_flag_id as u16))
+                    && (old_loc_id != new_loc || orig_item.flag != flag))
+                    .then(|| {
+                        let remaining_qty = snap
+                            .items
+                            .get(&orig_item_id)
+                            .filter(|r| r.location_id == old_loc_id && r.flag == orig_item.flag)
+                            .map_or(0, |r| r.quantity);
+                        (orig_item.flag, orig_item.quantity, remaining_qty)
+                    });
                 Ok(AddTxOutcome::Moved {
                     updated,
                     effective_item_id,
@@ -2090,11 +2106,8 @@ pub(crate) async fn handle_invbroker_add(
                     src_ship_bay_owner,
                     dst_ship_bay_foreign_owner,
                     recursive_owner_changes,
-                    unfitted_charge_deltas: unfitted_charges
-                        .into_iter()
-                        .filter(|(pre, post)| pre.location_id != post.location_id)
-                        .map(|(pre, post)| (pre.location_id, post.type_id, post.quantity))
-                        .collect(),
+                    unfitted_charges,
+                    direct_unloaded_charge,
                 })
             });
 
@@ -2106,6 +2119,7 @@ pub(crate) async fn handle_invbroker_add(
                     moved_tid,
                     moved_qty,
                     dst_ship_bay_foreign_owner,
+                    direct_unloaded_charge,
                 }) => {
                     if looted_from_space {
                         let fid = session.fleet_id.or_else(|| crate::services::notify_emitters_seasons_tactical::char_fleet_id(ctx, char_id));
@@ -2171,6 +2185,17 @@ pub(crate) async fn handle_invbroker_add(
                             merged_item.flag as i64,
                         );
                     }
+                    if let Some((old_slot_flag, old_slot_qty, remaining_qty)) = direct_unloaded_charge {
+                        fitting_module_cycles::emit_charge_sublocation_quantity_change(
+                            ctx,
+                            char_id,
+                            old_loc_id,
+                            old_slot_flag,
+                            moved_tid,
+                            old_slot_qty,
+                            remaining_qty,
+                        );
+                    }
                     Some(Ok(PyRep::keyval([
                         ("itemID", PyRep::Integer(merged_item.item_id)), ("locationID", PyRep::Integer(merged_item.location_id)),
                         ("flagID", PyRep::Integer(merged_item.flag as i64)), ("quantity", PyRep::Integer(merged_item.quantity as i64)),
@@ -2190,7 +2215,8 @@ pub(crate) async fn handle_invbroker_add(
                     src_ship_bay_owner,
                     dst_ship_bay_foreign_owner,
                     recursive_owner_changes,
-                    unfitted_charge_deltas,
+                    unfitted_charges,
+                    direct_unloaded_charge,
                 }) => {
                     item_id = effective_item_id;
                     if updated.owner_id != old_owner_id {
@@ -2232,17 +2258,19 @@ pub(crate) async fn handle_invbroker_add(
                         )
                         .await;
                     }
-                    for (chg_src, chg_tid, chg_qty) in unfitted_charge_deltas {
-                        crate::services::pve_dungeon_runtime::on_dungeon_container_cargo_changed(
-                            ctx,
-                            char_id,
-                            session.solar_system_id,
-                            chg_src,
-                            updated.location_id,
-                            chg_tid,
-                            i64::from(chg_qty),
-                        )
-                        .await;
+                    for (pre_c, post_c) in &unfitted_charges {
+                        if pre_c.location_id != post_c.location_id {
+                            crate::services::pve_dungeon_runtime::on_dungeon_container_cargo_changed(
+                                ctx,
+                                char_id,
+                                session.solar_system_id,
+                                pre_c.location_id,
+                                post_c.location_id,
+                                post_c.type_id,
+                                i64::from(post_c.quantity),
+                            )
+                            .await;
+                        }
                     }
                     if pending_alsc_take.is_none() && orig_source_loc_id != new_loc && orig_source_loc_id > 0 {
                         crate::services::pve_dungeon_runtime::on_dungeon_item_looted(
@@ -2305,6 +2333,37 @@ pub(crate) async fn handle_invbroker_add(
                         old_loc_id,
                         old_flag_id,
                     );
+                    for (pre_c, post_c) in &unfitted_charges {
+                        crate::router::notify_registry::emit_process_inventory_change(
+                            ctx,
+                            char_id,
+                            post_c,
+                            pre_c.location_id,
+                            pre_c.flag as i64,
+                        );
+                        if let Some(dst_owner) = dst_ship_bay_foreign_owner {
+                            if dst_owner != char_id {
+                                crate::router::notify_registry::emit_process_inventory_change(
+                                    ctx,
+                                    dst_owner,
+                                    post_c,
+                                    pre_c.location_id,
+                                    pre_c.flag as i64,
+                                );
+                            }
+                        }
+                    }
+                    if let Some((old_slot_flag, old_slot_qty, remaining_qty)) = direct_unloaded_charge {
+                        fitting_module_cycles::emit_charge_sublocation_quantity_change(
+                            ctx,
+                            char_id,
+                            old_loc_id,
+                            old_slot_flag,
+                            updated.type_id,
+                            old_slot_qty,
+                            remaining_qty,
+                        );
+                    }
                     let extra_ship_owners: Vec<i64> = if did_split.is_some() || updated.item_id != effective_item_id {
                         dst_ship_bay_foreign_owner.into_iter().collect()
                     } else {
@@ -2322,11 +2381,33 @@ pub(crate) async fn handle_invbroker_add(
                         }
                     }
                     if is_fitting_slot {
+                        for (pre_c, _) in &unfitted_charges {
+                            fitting_module_cycles::emit_charge_sublocation_quantity_change(
+                                ctx,
+                                char_id,
+                                old_loc_id,
+                                pre_c.flag,
+                                pre_c.type_id,
+                                pre_c.quantity,
+                                0,
+                            );
+                        }
                         if old_was_fitted && old_loc_id != new_loc {
                             ctx.invalidate_ship_fitting(old_loc_id);
                             emit_ship_fitting_attr_changes_for_ship(
                                 ctx, char_id, old_loc_id, old_src_ship_attrs.as_ref(), false,
                             );
+                            cleanup_unfitted_module_runtime_post_commit(
+                                ctx, session.solar_system_id, char_id, old_loc_id, item_id,
+                            )
+                            .await;
+                        } else if old_was_fitted && (old_flag_id != i64::from(flag as u16)) {
+                            if let Some(sys) = session
+                                .solar_system_id
+                                .and_then(|sys_id| ctx.systems.get_handle(sys_id))
+                            {
+                                let _ = sys.remove_module_cycle(old_loc_id, item_id).await;
+                            }
                         }
                         ctx.invalidate_ship_fitting(new_loc);
                         let new_fit_opt = ctx.get_or_rebuild_ship_fitting(char_id, new_loc).ok();
@@ -2341,26 +2422,47 @@ pub(crate) async fn handle_invbroker_add(
                             new_fit_opt.as_ref(),
                             true,
                         );
+                        for (_, post_c) in &unfitted_charges {
+                            fitting_module_cycles::emit_godma_charge_sublocation_prime(
+                                ctx, char_id, new_loc, post_c,
+                            );
+                        }
                     } else if old_was_fitted {
                         ctx.invalidate_ship_fitting(old_loc_id);
                         let new_fit_opt = ctx.get_or_rebuild_ship_fitting(char_id, old_loc_id).ok();
-                        let _ = ctx.notify_module_online_state(char_id, item_id, false);
-                        let eff_id = ctx
-                            .effect_id_for_module(updated.type_id, Some("online"))
-                            .unwrap_or(16) as i32;
-                        let _ = ctx.notify_godma_ship_effect(
-                            crate::router::NotificationTarget::Character(char_id),
+                        emit_unfitted_module_offline_notifications(
+                            ctx,
+                            char_id,
                             item_id,
-                            eff_id,
-                            false,
-                            0,
-                            0,
+                            updated.type_id,
                         );
+                        for (pre_c, _) in &unfitted_charges {
+                            fitting_module_cycles::emit_charge_sublocation_quantity_change(
+                                ctx,
+                                char_id,
+                                old_loc_id,
+                                pre_c.flag,
+                                pre_c.type_id,
+                                pre_c.quantity,
+                                0,
+                            );
+                        }
                         if let Some(ref new_fit) = new_fit_opt {
                             emit_ship_fitting_attr_changes_from_fit(
                                 ctx, char_id, old_loc_id, old_ship_attrs.as_ref(), new_fit, false,
                             );
                         }
+                        // Run cycle stop, EWAR end, and OnGodmaFlushLocationProfile strictly after
+                        // transaction commit and inventory/attribute/online notifications so the
+                        // client never purges godma entries out-of-order or on failed moves (#1639).
+                        cleanup_unfitted_module_runtime_post_commit(
+                            ctx,
+                            session.solar_system_id,
+                            char_id,
+                            old_loc_id,
+                            item_id,
+                        )
+                        .await;
                     } else {
                         ctx.invalidate_ship_fitting(new_loc);
                     }
@@ -2369,6 +2471,123 @@ pub(crate) async fn handle_invbroker_add(
                 }
                 Err(e) => Some(Err(e)),
             }
+}
+
+/// Rejects module unfit/removal while an active nanite repair cycle is running on it.
+pub(crate) fn ensure_module_not_under_nanite_repair(
+    ctx: &ServerContext,
+    solar_system_id: Option<u32>,
+    ship_id: i64,
+    module_id: i64,
+) -> Result<(), BridgeRpcError> {
+    if let Some(sys) = solar_system_id.and_then(|sys_id| ctx.systems.get_handle(sys_id)) {
+        if sys.has_active_nanite_repair_sync(ship_id, module_id) {
+            return Err(BridgeRpcError {
+                code: "ModuleBeingRepaired".into(),
+                message: format!(
+                    "Module {module_id} cannot be unfitted while undergoing nanite repair"
+                ),
+                client_error: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Relocates loaded `category_id == 8` charges out of `(old_loc, old_flag)` alongside an unfitted
+/// or reslotted module, skipping `module_item_id` and any charge IDs moved explicitly in a batch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn relocate_fitted_slot_charges_in_snap(
+    ctx: &ServerContext,
+    snap: &mut eve_db::WorldStateSnapshot,
+    old_loc: i64,
+    old_flag: InventoryFlag,
+    new_loc: i64,
+    new_flag: InventoryFlag,
+    module_item_id: i64,
+    excluded_item_ids: &[i64],
+    new_owner_id: i64,
+) -> Vec<(eve_db::InventoryItemRecord, eve_db::InventoryItemRecord)> {
+    let charge_ids: Vec<i64> = snap
+        .items
+        .items_in_location(old_loc)
+        .filter(|i| {
+            i.flag == old_flag
+                && i.item_id != module_item_id
+                && !excluded_item_ids.contains(&i.item_id)
+                && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 8)
+        })
+        .map(|i| i.item_id)
+        .collect();
+    let mut relocated = Vec::with_capacity(charge_ids.len());
+    for cid in charge_ids {
+        if let Some(ci) = snap.items.get_mut(&cid) {
+            let pre = ci.clone();
+            ci.location_id = new_loc;
+            ci.flag = new_flag;
+            ci.singleton = false;
+            ci.owner_id = new_owner_id;
+            ci.version += 1;
+            relocated.push((pre, ci.clone()));
+        }
+    }
+    relocated
+}
+
+/// Emits `OnModuleAttributeChanges` (`isOnline -> 0`) and `OnGodmaShipEffect` (`online`, active=0)
+/// when a fitted module leaves fitting slots.
+pub(crate) fn emit_unfitted_module_offline_notifications(
+    ctx: &ServerContext,
+    char_id: i64,
+    module_id: i64,
+    module_type_id: u32,
+) {
+    let _ = ctx.notify_module_online_state(char_id, module_id, false);
+    let eff_id = ctx
+        .effect_id_for_module(module_type_id, Some("online"))
+        .unwrap_or(16) as i32;
+    let _ = ctx.notify_godma_ship_effect(
+        crate::router::NotificationTarget::Character(char_id),
+        module_id,
+        eff_id,
+        false,
+        0,
+        0,
+    );
+}
+
+/// Removes active module cycles, projected remote assistance, EWAR state, and emits
+/// `OnGodmaFlushLocationProfile` for a module that has left `ship_id`.
+pub(crate) async fn cleanup_unfitted_module_runtime_post_commit(
+    ctx: &ServerContext,
+    solar_system_id: Option<u32>,
+    char_id: i64,
+    ship_id: i64,
+    module_id: i64,
+) {
+    let sys_opt = solar_system_id.and_then(|sys_id| ctx.systems.get_handle(sys_id));
+    if let Some(ref sys) = sys_opt {
+        let _ = sys.remove_module_cycle(ship_id, module_id).await;
+    }
+    crate::services::tactical_modules::remove_projected_remote_assistance(ctx, ship_id, module_id);
+    let affected_ewar =
+        crate::services::notify_emitters_space_dungeons::flush_module_profile_and_ewar_end(
+            ctx,
+            char_id,
+            solar_system_id,
+            ship_id,
+            module_id,
+        );
+    if !affected_ewar.is_empty() {
+        if let Some(ref sys) = sys_opt {
+            for tid in affected_ewar {
+                let tp_mult = ctx.effective_target_painter_multiplier(tid);
+                sys.try_recompute_combat_attributes(tid, move |t_cs| {
+                    t_cs.tp_sig_multiplier = (tp_mult > 1.0 + 1e-6).then_some(tp_mult);
+                });
+            }
+        }
+    }
 }
 
 pub(crate) fn ship_hold_capacity_error_key(flag_u16: u16) -> eve_proto::UserErrorKey {

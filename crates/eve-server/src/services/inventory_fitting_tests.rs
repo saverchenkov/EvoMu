@@ -2756,3 +2756,678 @@ async fn cold_system_station_unfit_via_invbroker_add_does_not_spawn_system() {
         crate::system_actor::SystemLifecycleState::Cold
     );
 }
+
+async fn setup_charged_venture_1639(
+    char_id: i64,
+    station_id: i64,
+    ship_id: i64,
+    launcher_id: i64,
+    loaded_probe_id: i64,
+    hangar_probe_id: Option<i64>,
+) -> (ServerContext, SessionState, BoundObjectEntry) {
+    let ctx = ServerContext::with_sde_and_repository(
+        shared_sde(),
+        Arc::new(WorldRepository::with_demo_seed()),
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().cloned().expect("seed char");
+        ch.character_id = char_id;
+        ch.user_id = 1;
+        ch.name = "ProbeVenturePilot".into();
+        ch.corporation_id = 1_000_009;
+        ch.station_id = Some(station_id);
+        ch.solar_system_id = 30_000_142;
+        ch.active_ship_id = ship_id;
+        snap.characters.insert(char_id, ch);
+        let sk_map = snap.skills.entry(char_id).or_default();
+        for sid in [3300_u32, 3318, 3412, 3413, 3426, 33_275] {
+            sk_map.insert(
+                sid,
+                TrainedSkillRecord {
+                    type_id: sid,
+                    level: 5,
+                    skill_points: 256_000.0,
+                },
+            );
+        }
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 32_880, // Venture
+                owner_id: char_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            launcher_id,
+            InventoryItemRecord {
+                item_id: launcher_id,
+                type_id: 17_938, // Core Probe Launcher I
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot1, // slot 28
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(launcher_id, true);
+        snap.items.insert(
+            loaded_probe_id,
+            InventoryItemRecord {
+                item_id: loaded_probe_id,
+                type_id: 30_013, // Core Scanner Probe I
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot1, // slot 28
+                quantity: 8,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        if let Some(hp_id) = hangar_probe_id {
+            snap.items.insert(
+                hp_id,
+                InventoryItemRecord {
+                    item_id: hp_id,
+                    type_id: 30_013, // Core Scanner Probe I
+                    owner_id: char_id,
+                    location_id: station_id,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 16,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let mut session = SessionState::new(char_id as u64);
+    session.user_id = Some(1);
+    session.character_id = Some(char_id);
+    session.corporation_id = Some(1_000_009);
+    session.station_id = Some(station_id);
+    session.solar_system_id = Some(30_000_142);
+    session.ship_id = Some(ship_id);
+    ctx.sync_session(&mut session);
+    ctx.db
+        .acquire_online_lock(1, session.session_id, Some(char_id), true, ctx.now_unix())
+        .expect("char online");
+
+    let hangar_bound = crate::router::BoundObjectEntry {
+        bound_id: 1,
+        session_id: session.session_id,
+        user_id: 1,
+        character_id: char_id,
+        service: "invbroker".into(),
+        object_id: station_id,
+        oid_str: "bound_station".into(),
+        ref_id: 1,
+        is_simulated_stub: false,
+    };
+    (ctx, session, hangar_bound)
+}
+
+fn find_module_attr_delta(
+    notifs: &[crate::router::PendingMachoNotification],
+    ship_id: i64,
+    slot_flag: Option<u16>,
+    type_or_item_id: i64,
+    attr_id: u16,
+) -> Option<(f64, f64)> {
+    for n in notifs {
+        if n.event != "OnModuleAttributeChanges" {
+            continue;
+        }
+        let Some(PyRep::List(entries)) = n.args.first() else { continue };
+        for e in entries {
+            let (PyRep::Tuple(t) | PyRep::List(t)) = e else { continue };
+            let slice = if t.first().and_then(|v| v.as_str()) == Some("OnModuleAttributeChange") {
+                &t[1..]
+            } else {
+                t.as_slice()
+            };
+            if slice.len() < 6 {
+                continue;
+            }
+            if slice[2].as_i64() != Some(i64::from(attr_id)) {
+                continue;
+            }
+            let key_ok = match slot_flag {
+                Some(sf) => matches!(
+                    &slice[1],
+                    PyRep::Tuple(sub)
+                        if sub.len() == 3
+                            && sub[0].as_i64() == Some(ship_id)
+                            && sub[1].as_i64() == Some(i64::from(sf))
+                            && sub[2].as_i64() == Some(type_or_item_id)
+                ),
+                None => slice[1].as_i64() == Some(type_or_item_id),
+            };
+            if key_ok {
+                if let (Some(new_v), Some(old_v)) = (slice[4].as_f64(), slice[5].as_f64()) {
+                    return Some((old_v, new_v));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn flight_recorder_unload_ammo_then_bound_station_unfit_launcher_converges_and_orders_flush_1639()
+{
+    let (char_id, station_id, ship_id) = (96_581_001_i64, 60_003_760_i64, 96_581_100_i64);
+    let (launcher_id, loaded_probe_id, hangar_probe_id) =
+        (96_581_201_i64, 96_581_202_i64, 96_581_203_i64);
+    let (ctx, mut session, hangar_bound) = setup_charged_venture_1639(
+        char_id,
+        station_id,
+        ship_id,
+        launcher_id,
+        loaded_probe_id,
+        Some(hangar_probe_id),
+    )
+    .await;
+    let mut shadow = eve_testkit::shadow_client::ShadowClient::from_world(
+        char_id,
+        &ctx.db,
+        Some(&ctx.sde),
+    );
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let kw = HashMap::new();
+
+    // 1. V24 UnloadModuleToContainer first invokes dogmaIM.UnloadAmmo(ship_id, launcher_id, station_id).
+    handle(
+        &ctx,
+        &mut session,
+        None,
+        "dogmaIM",
+        "UnloadAmmo",
+        &[
+            PyRep::Integer(ship_id),
+            PyRep::Integer(launcher_id),
+            PyRep::Integer(station_id),
+        ],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("UnloadAmmo succeeds");
+
+    let unload_notifs = ctx.drain_notifications_for_char(char_id);
+    assert_eq!(
+        find_module_attr_delta(
+            &unload_notifs,
+            ship_id,
+            Some(28),
+            30_013,
+            eve_sde::attr_ids::QUANTITY
+        ),
+        Some((8.0, 0.0)),
+        "UnloadAmmo must clear sublocation attr 805 -> 0.0"
+    );
+    for n in &unload_notifs {
+        shadow.apply_notification(&n.event, &n.args);
+    }
+    shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+
+    // 2. V24 UnloadModuleToContainer then calls bound invbroker@60003760.Add(launcher_id, ship_id) with 2 args.
+    let rep = handle(
+        &ctx,
+        &mut session,
+        Some(&hangar_bound),
+        "invbroker",
+        "Add",
+        &[PyRep::Integer(launcher_id), PyRep::Integer(ship_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("2-arg bound-station Add unfits launcher to Hangar");
+    assert_eq!(
+        rep.dict_get("locationID"),
+        Some(&PyRep::Integer(station_id))
+    );
+    assert_eq!(
+        rep.dict_get("flagID"),
+        Some(&PyRep::Integer(InventoryFlag::Hangar as i64))
+    );
+
+    ctx.db.with_snapshot(|snap| {
+        let launcher = &snap.items[&launcher_id];
+        assert_eq!(launcher.location_id, station_id);
+        assert_eq!(launcher.flag, InventoryFlag::Hangar);
+        assert!(!snap.module_online_states.contains_key(&launcher_id));
+        let unloaded = &snap.items[&loaded_probe_id];
+        assert_eq!(unloaded.location_id, station_id);
+        assert_eq!(unloaded.flag, InventoryFlag::Hangar);
+        assert_eq!(unloaded.quantity, 8);
+        let probes = &snap.items[&hangar_probe_id];
+        assert_eq!(probes.location_id, station_id);
+        assert_eq!(probes.flag, InventoryFlag::Hangar);
+        assert_eq!(probes.quantity, 16);
+    });
+
+    let unfit_notifs = ctx.drain_notifications_for_char(char_id);
+    for n in &unfit_notifs {
+        shadow.apply_notification(&n.event, &n.args);
+    }
+    shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+
+    let post_fit = ctx
+        .get_or_rebuild_ship_fitting(char_id, ship_id)
+        .expect("rebuild fit after unfit");
+    assert_eq!(
+        post_fit
+            .ship
+            .get_attribute(eve_sde::attr_ids::CPU_LOAD, &ctx.sde),
+        0.0
+    );
+    assert_eq!(
+        post_fit
+            .ship
+            .get_attribute(eve_sde::attr_ids::POWER_LOAD, &ctx.sde),
+        0.0
+    );
+
+    assert_eq!(
+        find_module_attr_delta(&unfit_notifs, ship_id, None, ship_id, eve_sde::attr_ids::CPU_LOAD)
+            .map(|(_, new_v)| new_v),
+        Some(0.0),
+        "ship cpuLoad must drop to 0.0 on unfit: {unfit_notifs:?}"
+    );
+    assert_eq!(
+        find_module_attr_delta(
+            &unfit_notifs,
+            ship_id,
+            None,
+            ship_id,
+            eve_sde::attr_ids::POWER_LOAD
+        )
+        .map(|(_, new_v)| new_v),
+        Some(0.0),
+        "ship powerLoad must drop to 0.0 on unfit: {unfit_notifs:?}"
+    );
+    assert_eq!(
+        find_module_attr_delta(
+            &unfit_notifs,
+            ship_id,
+            None,
+            launcher_id,
+            2, // const.attributeIsOnline
+        ),
+        Some((1.0, 0.0)),
+        "module isOnline must drop 1.0 -> 0.0"
+    );
+
+    let ic_idx = unfit_notifs
+        .iter()
+        .position(|n| n.event == "OnItemChange")
+        .expect("OnItemChange emitted");
+    let pic_idx = unfit_notifs
+        .iter()
+        .position(|n| n.event == "ProcessInventoryChange")
+        .expect("ProcessInventoryChange emitted");
+    let godma_idx = unfit_notifs
+        .iter()
+        .position(|n| n.event == "OnGodmaShipEffect")
+        .expect("OnGodmaShipEffect emitted");
+    let attr_idx = unfit_notifs
+        .iter()
+        .rposition(|n| n.event == "OnModuleAttributeChanges")
+        .expect("OnModuleAttributeChanges emitted");
+    let flush_idx = unfit_notifs
+        .iter()
+        .position(|n| n.event == "OnGodmaFlushLocationProfile")
+        .expect("OnGodmaFlushLocationProfile emitted");
+    assert!(
+        ic_idx < flush_idx && pic_idx < flush_idx && godma_idx < flush_idx && attr_idx < flush_idx,
+        "OnGodmaFlushLocationProfile must fire AFTER OnItemChange/ProcessInventoryChange/OnGodmaShipEffect/OnModuleAttributeChanges: {unfit_notifs:?}"
+    );
+    assert_eq!(
+        unfit_notifs[flush_idx].args,
+        vec![
+            PyRep::Integer(ship_id),
+            PyRep::Tuple(vec![
+                PyRep::String("effect".into()),
+                PyRep::Integer(launcher_id),
+            ]),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn direct_charged_unfit_charge_merge_reslot_and_failed_unfit_no_flush_1639() {
+    let kw = HashMap::new();
+
+    // A. Direct 2-arg bound-station Add(launcher_id, ship_id) without prior UnloadAmmo.
+    {
+        let (char_id, station_id, ship_id) = (96_582_001_i64, 60_003_760_i64, 96_582_100_i64);
+        let (launcher_id, loaded_probe_id) = (96_582_201_i64, 96_582_202_i64);
+        let (ctx, mut session, hangar_bound) = setup_charged_venture_1639(
+            char_id,
+            station_id,
+            ship_id,
+            launcher_id,
+            loaded_probe_id,
+            None,
+        )
+        .await;
+        let mut shadow = eve_testkit::shadow_client::ShadowClient::from_world(
+            char_id,
+            &ctx.db,
+            Some(&ctx.sde),
+        );
+        let _ = ctx.drain_notifications_for_char(char_id);
+
+        handle(
+            &ctx,
+            &mut session,
+            Some(&hangar_bound),
+            "invbroker",
+            "Add",
+            &[PyRep::Integer(launcher_id), PyRep::Integer(ship_id)],
+            &kw,
+        )
+        .await
+        .expect("handled")
+        .expect("direct charged unfit succeeds");
+
+        let notifs = ctx.drain_notifications_for_char(char_id);
+        for n in &notifs {
+            shadow.apply_notification(&n.event, &n.args);
+        }
+        shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+
+        assert_eq!(
+            find_module_attr_delta(&notifs, ship_id, Some(28), 30_013, eve_sde::attr_ids::QUANTITY),
+            Some((8.0, 0.0)),
+            "direct charged unfit must expel sublocation attr 805 -> 0.0"
+        );
+        let proc_count = notifs
+            .iter()
+            .filter(|n| n.event == "ProcessInventoryChange")
+            .count();
+        assert_eq!(
+            proc_count, 2,
+            "ProcessInventoryChange must emit for both unfitted launcher and relocated probes"
+        );
+        let flush_idx = notifs
+            .iter()
+            .position(|n| n.event == "OnGodmaFlushLocationProfile")
+            .expect("OnGodmaFlushLocationProfile");
+        let last_attr_idx = notifs
+            .iter()
+            .rposition(|n| n.event == "OnModuleAttributeChanges")
+            .expect("OnModuleAttributeChanges");
+        assert!(last_attr_idx < flush_idx);
+    }
+
+    // B. Direct charge merge out of fitting slot (Merged arm, both partial split and full merge)
+    //    when moving Core Scanner Probe I directly into ship Cargo (flag 5) onto an existing stack.
+    {
+        let (char_id, station_id, ship_id) = (96_583_001_i64, 60_003_760_i64, 96_583_100_i64);
+        let (launcher_id, loaded_probe_id, cargo_probe_id) =
+            (96_583_201_i64, 96_583_202_i64, 96_583_203_i64);
+        let (ctx, mut session, _) = setup_charged_venture_1639(
+            char_id,
+            station_id,
+            ship_id,
+            launcher_id,
+            loaded_probe_id,
+            None,
+        )
+        .await;
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.items.insert(
+                cargo_probe_id,
+                InventoryItemRecord {
+                    item_id: cargo_probe_id,
+                    type_id: 30_013, // Core Scanner Probe I
+                    owner_id: char_id,
+                    location_id: ship_id,
+                    flag: InventoryFlag::Cargo,
+                    quantity: 16,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        });
+        let mut shadow = eve_testkit::shadow_client::ShadowClient::from_world(
+            char_id,
+            &ctx.db,
+            Some(&ctx.sde),
+        );
+        let _ = ctx.drain_notifications_for_char(char_id);
+
+        // B1. Partial split-merge (qty=3) into ship Cargo leaves 5 probes in slot 28 and 19 in Cargo.
+        let mut split_kw = HashMap::new();
+        split_kw.insert("qty".into(), PyRep::Integer(3));
+        let partial_rep = handle(
+            &ctx,
+            &mut session,
+            None,
+            "invbroker",
+            "Add",
+            &[
+                PyRep::Integer(loaded_probe_id),
+                PyRep::Integer(ship_id),
+                PyRep::Integer(InventoryFlag::Cargo as i64),
+            ],
+            &split_kw,
+        )
+        .await
+        .expect("handled")
+        .expect("partial split-merge into cargo stack succeeds");
+        assert_eq!(partial_rep.dict_get("itemID"), Some(&PyRep::Integer(cargo_probe_id)));
+        assert_eq!(partial_rep.dict_get("quantity"), Some(&PyRep::Integer(19)));
+        ctx.db.with_snapshot(|snap| {
+            assert_eq!(snap.items[&loaded_probe_id].quantity, 5);
+            assert_eq!(snap.items[&loaded_probe_id].flag, InventoryFlag::HiSlot1);
+            assert_eq!(snap.items[&cargo_probe_id].quantity, 19);
+        });
+
+        let partial_notifs = ctx.drain_notifications_for_char(char_id);
+        for n in &partial_notifs {
+            shadow.apply_notification(&n.event, &n.args);
+        }
+        shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+        assert_eq!(
+            find_module_attr_delta(&partial_notifs, ship_id, Some(28), 30_013, eve_sde::attr_ids::QUANTITY),
+            Some((8.0, 5.0)),
+            "partial Merged charge unload must set sublocation attr 805 -> 5.0"
+        );
+
+        // B2. Full merge of remaining 5 probes into ship Cargo deletes loaded_probe_id and clears slot 28 -> 0.0.
+        let full_rep = handle(
+            &ctx,
+            &mut session,
+            None,
+            "invbroker",
+            "Add",
+            &[
+                PyRep::Integer(loaded_probe_id),
+                PyRep::Integer(ship_id),
+                PyRep::Integer(InventoryFlag::Cargo as i64),
+            ],
+            &kw,
+        )
+        .await
+        .expect("handled")
+        .expect("full direct charge merge into cargo stack succeeds");
+        assert_eq!(full_rep.dict_get("itemID"), Some(&PyRep::Integer(cargo_probe_id)));
+        assert_eq!(full_rep.dict_get("quantity"), Some(&PyRep::Integer(24)));
+        ctx.db.with_snapshot(|snap| {
+            assert!(
+                !snap.items.contains_key(&loaded_probe_id),
+                "source stack must be deleted on Merged outcome"
+            );
+            assert_eq!(snap.items[&cargo_probe_id].quantity, 24);
+        });
+
+        let notifs = ctx.drain_notifications_for_char(char_id);
+        for n in &notifs {
+            shadow.apply_notification(&n.event, &n.args);
+        }
+        shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+        assert_eq!(
+            find_module_attr_delta(&notifs, ship_id, Some(28), 30_013, eve_sde::attr_ids::QUANTITY),
+            Some((5.0, 0.0)),
+            "Merged direct charge unload must clear sublocation attr 805 -> 0.0"
+        );
+        assert!(
+            !notifs.iter().any(|n| n.event == "OnGodmaFlushLocationProfile" || n.event == "OnGodmaShipEffect"),
+            "direct charge unload must not flush or offline host launcher"
+        );
+    }
+
+    // C. Reslot charged module HiSlot1 (28) -> HiSlot0 (27) clears old sublocation and primes new slot,
+    //    and D. Failed unfit (NotEnoughCargoSpace) emits ZERO flush/EWAR/effect notices.
+    {
+        let (char_id, station_id, ship_id) = (96_584_001_i64, 60_003_760_i64, 96_584_100_i64);
+        let (launcher_id, loaded_probe_id) = (96_584_201_i64, 96_584_202_i64);
+        let (ctx, mut session, _hangar_bound) = setup_charged_venture_1639(
+            char_id,
+            station_id,
+            ship_id,
+            launcher_id,
+            loaded_probe_id,
+            None,
+        )
+        .await;
+        let mut shadow = eve_testkit::shadow_client::ShadowClient::from_world(
+            char_id,
+            &ctx.db,
+            Some(&ctx.sde),
+        );
+        let _ = ctx.drain_notifications_for_char(char_id);
+
+        handle(
+            &ctx,
+            &mut session,
+            None,
+            "invbroker",
+            "Add",
+            &[
+                PyRep::Integer(launcher_id),
+                PyRep::Integer(ship_id),
+                PyRep::Integer(InventoryFlag::HiSlot0 as i64),
+            ],
+            &kw,
+        )
+        .await
+        .expect("handled")
+        .expect("reslot HiSlot1 -> HiSlot0 succeeds");
+
+        let reslot_notifs = ctx.drain_notifications_for_char(char_id);
+        for n in &reslot_notifs {
+            shadow.apply_notification(&n.event, &n.args);
+        }
+        shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+        assert_eq!(
+            find_module_attr_delta(&reslot_notifs, ship_id, Some(28), 30_013, eve_sde::attr_ids::QUANTITY),
+            Some((8.0, 0.0)),
+            "reslot must clear old slot 28 sublocation attr 805 -> 0.0"
+        );
+        assert!(
+            reslot_notifs.iter().any(|n| n.event == "OnGodmaPrimeItem"
+                && n.args.first().and_then(PyRep::as_i64) == Some(ship_id)
+                && matches!(
+                    n.args.get(1).and_then(|row| row.dict_get("itemID")),
+                    Some(PyRep::Tuple(sub))
+                        if sub.len() == 3
+                            && sub[0].as_i64() == Some(ship_id)
+                            && sub[1].as_i64() == Some(27)
+                            && sub[2].as_i64() == Some(30_013)
+                )),
+            "reslot must prime new slot 27 charge sublocation: {reslot_notifs:?}"
+        );
+        assert!(
+            !reslot_notifs.iter().any(|n| n.event == "OnGodmaFlushLocationProfile"),
+            "same-ship reslot must NOT emit OnGodmaFlushLocationProfile"
+        );
+
+        // Fill Venture Cargo (50 m3) so unfitting charged Core Probe Launcher I to Cargo fails cleanly.
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.items.insert(
+                96_584_999,
+                InventoryItemRecord {
+                    item_id: 96_584_999,
+                    type_id: 34, // Tritanium (0.01 m3/unit -> 5000 units = 50.0 m3)
+                    owner_id: char_id,
+                    location_id: ship_id,
+                    flag: InventoryFlag::Cargo,
+                    quantity: 5_000,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        });
+        let _sys_handle = ctx.systems.get_or_spawn(30_000_142);
+        ctx.record_active_ewar_start_for_test(
+            Some(30_000_142),
+            ship_id,
+            launcher_id,
+            96_584_888,
+            "warpScrambler",
+        );
+        assert_eq!(
+            ctx.ewar_starts_count_for_test(),
+            1,
+            "active EWAR entry must be recorded in spawned system 30000142"
+        );
+        let _ = ctx.drain_notifications_for_char(char_id);
+
+        let err = handle(
+            &ctx,
+            &mut session,
+            None,
+            "invbroker",
+            "Add",
+            &[
+                PyRep::Integer(launcher_id),
+                PyRep::Integer(ship_id),
+                PyRep::Integer(InventoryFlag::Cargo as i64),
+            ],
+            &kw,
+        )
+        .await
+        .expect("handled")
+        .expect_err("overfull cargo must reject unfit");
+        assert_eq!(err.code, "NotEnoughCargoSpace");
+        assert_eq!(
+            ctx.ewar_starts_count_for_test(),
+            1,
+            "rejected unfit must preserve active EWAR entry on spawned system"
+        );
+
+        let failed_notifs = ctx.drain_notifications_for_char(char_id);
+        assert!(
+            !failed_notifs.iter().any(|n| matches!(
+                n.event.as_str(),
+                "OnGodmaFlushLocationProfile" | "OnEwarEnd" | "OnGodmaShipEffect"
+            )),
+            "failed unfit must NEVER emit OnGodmaFlushLocationProfile, OnEwarEnd, or OnGodmaShipEffect: {failed_notifs:?}"
+        );
+        ctx.db.with_snapshot(|snap| {
+            let launcher = &snap.items[&launcher_id];
+            assert_eq!(launcher.location_id, ship_id);
+            assert_eq!(launcher.flag, InventoryFlag::HiSlot0);
+            let probes = &snap.items[&loaded_probe_id];
+            assert_eq!(probes.location_id, ship_id);
+            assert_eq!(probes.flag, InventoryFlag::HiSlot0);
+        });
+    }
+}

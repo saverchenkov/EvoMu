@@ -138,9 +138,19 @@ pub(crate) async fn handle_multi_add(
     if should_auto_fit {
         return handle_multi_add_auto_fit(ctx, session, char_id, new_loc, &item_ids, kwargs).await;
     }
+    let new_loc_is_station_or_structure = ctx.db.with_snapshot(|snap| {
+        is_station_id(&ctx.sde, new_loc)
+            || is_structure_id(new_loc)
+            || snap.structures.contains_key(&new_loc)
+    });
+    let default_flag = if new_loc_is_station_or_structure {
+        InventoryFlag::Hangar as u16
+    } else {
+        InventoryFlag::Cargo as u16
+    };
     let raw_flag_u16 = raw_flag_opt
         .filter(|&f| f != 0)
-        .unwrap_or(InventoryFlag::Cargo as u16);
+        .unwrap_or(default_flag);
     validate_multi_add_dest_flag(raw_flag_u16)?;
     let flag = InventoryFlag::from_u16(raw_flag_u16);
     let flag_u16 = flag as u16;
@@ -203,7 +213,7 @@ pub(crate) async fn handle_multi_add(
     let pre_balls = crate::services::structure_acl_defense_rules::snapshot_system_balls_for_inventory(
         ctx, session, char_id,
     );
-    let (fitted_unfit_ids, _) = ctx.db.with_snapshot(|snap| {
+    let (fitted_unfit_ids, _, charge_unfit_ship_ids) = ctx.db.with_snapshot(|snap| {
         validate_multi_add_in_snap(
             ctx,
             snap,
@@ -250,6 +260,12 @@ pub(crate) async fn handle_multi_add(
         }
     }
     for &(old_loc, item_id, old_flag) in &fitted_unfit_ids {
+        super::inventory_fitting::ensure_module_not_under_nanite_repair(
+            ctx,
+            session.solar_system_id,
+            old_loc,
+            item_id,
+        )?;
         if (125..=132).contains(&old_flag) {
             let has_remaining_fitted_modules = ctx.db.with_snapshot(|snap| {
                 snap.items.items_in_location(old_loc).any(|other| {
@@ -335,7 +351,11 @@ pub(crate) async fn handle_multi_add(
     }
     let mut old_ship_attrs: std::collections::HashMap<i64, std::collections::BTreeMap<u16, f64>> =
         std::collections::HashMap::new();
-    for &(old_loc, _, _) in &fitted_unfit_ids {
+    for old_loc in fitted_unfit_ids
+        .iter()
+        .map(|&(old_loc, _, _)| old_loc)
+        .chain(charge_unfit_ship_ids.iter().copied())
+    {
         if !old_ship_attrs.contains_key(&old_loc) {
             if let Some(snap) =
                 crate::services::notify_emitters_skills_trade_godma::snapshot_ship_fitting_attrs_for_ship(
@@ -348,8 +368,15 @@ pub(crate) async fn handle_multi_add(
             }
         }
     }
-    let (moved, old_containers, dst_ship_bay_foreign_owner) = ctx.db.try_with_mut_snapshot(|snap| {
-        let (_, src_foreign_ship_bay_ids) = validate_multi_add_in_snap(
+    let (
+        moved,
+        old_containers,
+        dst_ship_bay_foreign_owner,
+        unfitted_modules,
+        unfitted_charges,
+        direct_unloaded_charges,
+    ) = ctx.db.try_with_mut_snapshot(|snap| {
+        let (_, src_foreign_ship_bay_ids, _) = validate_multi_add_in_snap(
             ctx,
             snap,
             session,
@@ -366,6 +393,10 @@ pub(crate) async fn handle_multi_add(
         )?;
         let mut moved = Vec::with_capacity(item_ids.len());
         let mut old_containers = HashSet::new();
+        let mut unfitted_modules: Vec<(i64, i64, u32)> = Vec::new();
+        let mut unfitted_charges: Vec<(eve_db::InventoryItemRecord, eve_db::InventoryItemRecord)> =
+            Vec::new();
+        let mut direct_unloaded_charges: Vec<(i64, InventoryFlag, u32, i32)> = Vec::new();
         let dest_ship_bay_owner = super::inventory_bound::ship_bay_target_owner_in_snap(
             ctx, snap, new_loc, flag_u16,
         );
@@ -453,6 +484,14 @@ pub(crate) async fn handle_multi_add(
             } else {
                 Vec::new()
             };
+            let it_cat = ctx
+                .sde
+                .types
+                .get(&it_tid)
+                .map(|t| t.category_id)
+                .unwrap_or(0);
+            let old_is_fitted_module =
+                matches!(old_flag_u16, 11..=34 | 125..=132) && it_cat != 8;
             let mut spec = eve_db::TransferItemSpec::move_whole(
                 if bypass_take { None } else { Some(char_id) },
                 if bypass_take { Some(it_snapshot.owner_id) } else { None },
@@ -474,6 +513,22 @@ pub(crate) async fn handle_multi_add(
             let (fin_opt, _) = crate::services::structure_acl_defense_rules::finalize_fuel_bay_move_in_snap(
                 ctx, snap, item_id, old_loc, old_flag, new_loc, flag, char_id, caller_corp_id,
             );
+            if old_is_fitted_module && (old_loc != new_loc || old_flag != flag) {
+                unfitted_modules.push((old_loc, item_id, it_tid));
+                if (11..=34).contains(&old_flag_u16) {
+                    unfitted_charges.extend(
+                        super::inventory_fitting::relocate_fitted_slot_charges_in_snap(
+                            ctx, snap, old_loc, old_flag, new_loc, flag, item_id, &item_ids,
+                            new_owner,
+                        ),
+                    );
+                }
+            } else if it_cat == 8
+                && (11..=34).contains(&old_flag_u16)
+                && (old_loc != new_loc || old_flag != flag)
+            {
+                direct_unloaded_charges.push((old_loc, old_flag, it_tid, it_qty));
+            }
             let merged_into_other =
                 tx_item.item_id != item_id || fin_opt.as_ref().is_some_and(|f| f.item_id != item_id);
             let recursive_owner_changes: Vec<(eve_db::InventoryItemRecord, eve_db::InventoryItemRecord)> =
@@ -574,7 +629,54 @@ pub(crate) async fn handle_multi_add(
                 )?;
             }
         }
-        Ok((moved, old_containers, dst_ship_bay_foreign_owner))
+        for (pre_c, post_c) in &unfitted_charges {
+            if matches!(flag_u16, 90 | 155) {
+                fitting_containers_ships::set_custom_item_flag_snap(
+                    snap,
+                    post_c.item_id,
+                    Some(flag_u16),
+                    now_unix,
+                )?;
+            } else if fitting_containers_ships::custom_item_flag_snap(snap, post_c.item_id).is_some()
+            {
+                fitting_containers_ships::set_custom_item_flag_snap(
+                    snap,
+                    post_c.item_id,
+                    None,
+                    now_unix,
+                )?;
+            }
+            fitting_containers_ships::record_container_add_log_in_snap(
+                &ctx.sde,
+                snap,
+                char_id,
+                post_c.item_id,
+                post_c.type_id,
+                post_c.quantity,
+                new_loc,
+                now_unix,
+            )?;
+            if pre_c.location_id != new_loc && pre_c.location_id > 0 {
+                fitting_containers_ships::record_container_take_log_in_snap(
+                    &ctx.sde,
+                    snap,
+                    char_id,
+                    pre_c.item_id,
+                    pre_c.type_id,
+                    pre_c.quantity,
+                    pre_c.location_id,
+                    now_unix,
+                )?;
+            }
+        }
+        Ok((
+            moved,
+            old_containers,
+            dst_ship_bay_foreign_owner,
+            unfitted_modules,
+            unfitted_charges,
+            direct_unloaded_charges,
+        ))
     })?;
     let mut despawn_set = HashSet::new();
     let mut moved_ids = Vec::with_capacity(moved.len());
@@ -683,6 +785,38 @@ pub(crate) async fn handle_multi_add(
         }
         moved_ids.push(fin_id);
     }
+    for (pre_c, post_c) in &unfitted_charges {
+        if pre_c.location_id != post_c.location_id {
+            crate::services::pve_dungeon_runtime::on_dungeon_container_cargo_changed(
+                ctx,
+                char_id,
+                session.solar_system_id,
+                pre_c.location_id,
+                post_c.location_id,
+                post_c.type_id,
+                i64::from(post_c.quantity),
+            )
+            .await;
+        }
+        crate::router::notify_registry::emit_process_inventory_change(
+            ctx,
+            char_id,
+            post_c,
+            pre_c.location_id,
+            pre_c.flag as i64,
+        );
+        if let Some(dst_owner) = dst_ship_bay_foreign_owner {
+            if dst_owner != char_id {
+                crate::router::notify_registry::emit_process_inventory_change(
+                    ctx,
+                    dst_owner,
+                    post_c,
+                    pre_c.location_id,
+                    pre_c.flag as i64,
+                );
+            }
+        }
+    }
     for (old_cont, _item_id, it_tid, _it_qty) in old_containers {
         crate::services::pve_dungeon_runtime::on_dungeon_item_looted(
             ctx,
@@ -699,21 +833,33 @@ pub(crate) async fn handle_multi_add(
     }
     let moved = moved_ids;
     let mut source_ships = HashSet::new();
-    for &(old_loc, item_id, _) in &fitted_unfit_ids {
-        let _ = crate::services::notify_emitters_space_dungeons::flush_module_profile_and_ewar_end(
+    for &(old_loc, _, _) in &fitted_unfit_ids {
+        source_ships.insert(old_loc);
+    }
+    for &(old_loc, item_id, mod_tid) in &unfitted_modules {
+        super::inventory_fitting::emit_unfitted_module_offline_notifications(
             ctx,
             char_id,
-            session.solar_system_id,
-            old_loc,
             item_id,
+            mod_tid,
         );
-        crate::services::tactical_modules::remove_projected_remote_assistance(ctx, old_loc, item_id);
-        if let Some(sys) = session
-            .solar_system_id
-            .and_then(|sys_id| ctx.systems.get_handle(sys_id))
-        {
-            let _ = sys.remove_module_cycle(old_loc, item_id).await;
-        }
+        source_ships.insert(old_loc);
+    }
+    for (pre_c, _) in &unfitted_charges {
+        super::inventory_fitting::fitting_module_cycles::emit_charge_sublocation_quantity_change(
+            ctx,
+            char_id,
+            pre_c.location_id,
+            pre_c.flag,
+            pre_c.type_id,
+            pre_c.quantity,
+            0,
+        );
+    }
+    for (old_loc, old_flag, charge_tid, old_qty) in direct_unloaded_charges {
+        super::inventory_fitting::fitting_module_cycles::emit_charge_sublocation_quantity_change(
+            ctx, char_id, old_loc, old_flag, charge_tid, old_qty, 0,
+        );
         source_ships.insert(old_loc);
     }
     for old_ship in source_ships {
@@ -742,6 +888,17 @@ pub(crate) async fn handle_multi_add(
                 .await;
             }
         }
+    }
+    // Stop cycles and emit OnGodmaFlushLocationProfile after inventory/attribute/offline updates.
+    for &(old_loc, item_id, _) in &unfitted_modules {
+        super::inventory_fitting::cleanup_unfitted_module_runtime_post_commit(
+            ctx,
+            session.solar_system_id,
+            char_id,
+            old_loc,
+            item_id,
+        )
+        .await;
     }
     if is_ship_hold || matches!(flag_u16, 90 | 155) {
         ctx.invalidate_ship_fitting(new_loc);
@@ -2028,9 +2185,10 @@ fn validate_multi_add_in_snap(
     eval_cargo_cap: Option<f64>,
     pre_balls: &HashMap<i64, (glam::DVec3, f64)>,
     supplied_pw: Option<&str>,
-) -> Result<(Vec<(i64, i64, u16)>, HashSet<i64>), BridgeRpcError> {
+) -> Result<(Vec<(i64, i64, u16)>, HashSet<i64>, Vec<i64>), BridgeRpcError> {
     let mut fitted_unfit_ids: Vec<(i64, i64, u16)> = Vec::new();
     let mut src_foreign_ship_bay_ids: HashSet<i64> = HashSet::new();
+    let mut charge_unfit_ship_ids: Vec<i64> = Vec::new();
     let ch = snap.characters.get(&char_id).ok_or_else(|| BridgeRpcError {
         code: "CharacterNotFound".into(),
         message: format!("Character {char_id} not found"),
@@ -2182,7 +2340,16 @@ fn validate_multi_add_in_snap(
                     ctx, snap, ch_dock,
                 )?;
             }
-            if matches!(item.flag as u16, 11..=34 | 125..=132) {
+            let is_charge = ctx
+                .sde
+                .types
+                .get(&item.type_id)
+                .is_some_and(|t| t.category_id == 8);
+            if is_charge && matches!(item.flag as u16, 11..=34) {
+                if item.location_id != new_loc || (item.flag as u16) != flag_u16 {
+                    charge_unfit_ship_ids.push(item.location_id);
+                }
+            } else if matches!(item.flag as u16, 11..=34 | 125..=132) && !is_charge {
                 fitted_unfit_ids.push((item.location_id, item_id, item.flag as u16));
             }
         }
@@ -2238,6 +2405,21 @@ fn validate_multi_add_in_snap(
         }
         batch_vol += fitting_containers_ships::effective_item_unit_volume(&ctx.sde, item)
             * (item.quantity.max(1) as f64);
+        if (11..=34).contains(&(item.flag as u16))
+            && ctx.sde.types.get(&item.type_id).is_none_or(|t| t.category_id != 8)
+            && (item.location_id != new_loc || (item.flag as u16) != flag_u16)
+        {
+            for charge in snap.items.items_in_location(item.location_id) {
+                if charge.flag == item.flag
+                    && charge.item_id != item_id
+                    && !item_ids.contains(&charge.item_id)
+                    && ctx.sde.types.get(&charge.type_id).is_some_and(|t| t.category_id == 8)
+                {
+                    batch_vol += fitting_containers_ships::effective_item_unit_volume(&ctx.sde, charge)
+                        * (charge.quantity.max(1) as f64);
+                }
+            }
+        }
     }
 
     if let Some(dest_type) = dest_type_opt {
@@ -2304,7 +2486,7 @@ fn validate_multi_add_in_snap(
             }
         }
     }
-    Ok((fitted_unfit_ids, src_foreign_ship_bay_ids))
+    Ok((fitted_unfit_ids, src_foreign_ship_bay_ids, charge_unfit_ship_ids))
 }
 
 #[cfg(test)]
