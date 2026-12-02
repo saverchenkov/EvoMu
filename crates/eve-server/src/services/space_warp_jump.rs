@@ -1364,7 +1364,17 @@ fn rollback_stargate_db_transition(
                     }
                 }
             }
-            let _ = refund_zarzakh_gate_toll_in_snap(snap, char_id, debited_toll)?;
+            if let Err(err) = refund_zarzakh_gate_toll_in_snap(snap, char_id, debited_toll) {
+                // Keep character, ship, module, and gate-lock rollback committed rather than
+                // returning `false` (which `prepare_rollback_cleanup` treats as a superseding
+                // concurrent transition that disarms ship-ball restoration).
+                tracing::error!(
+                    char_id,
+                    debited_toll = ?debited_toll,
+                    error = ?err,
+                    "rollback_stargate_db_transition toll refund failed; preserving entity/lock rollback"
+                );
+            }
             Ok(true)
         });
     match outcome {

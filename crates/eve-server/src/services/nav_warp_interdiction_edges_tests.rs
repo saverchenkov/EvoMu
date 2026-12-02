@@ -1483,8 +1483,8 @@ async fn rejected_subwarp_goto_does_not_mutate_and_commit_warp_preserves_cap_wit
         "rejected subwarp command must not sync cloak into actor CombatState"
     );
 
-    // 2. `commit_warp_with_capacitor` failure rolls back capacitor relatively via
-    //    `add_capacitor_clamped` and never applies the legacy 250.0 -> SDE cap refill (`RT-78`, `RT-85`).
+    // 2. `commit_warp_with_capacitor` checks sufficiency read-only before committing warp
+    //    and never applies the legacy 250.0 -> SDE cap refill or mutates cap on failure (`F-2`, `RT-78`, `RT-85`).
     sys_h
         .modify_combat_state(ship_id, |cs| {
             cs.mjfg_spool_remaining_s = 0.0;
@@ -1510,7 +1510,7 @@ async fn rejected_subwarp_goto_does_not_mutate_and_commit_warp_preserves_cap_wit
         },
     )
     .await
-    .expect_err("scrambled warp must fail in actor and refund capacitor");
+    .expect_err("scrambled warp must fail in actor without touching capacitor");
     assert_eq!(warp_err.code, "WarpScrambled");
     let cs_after_warp = sys_h.get_combat_state(ship_id).await.unwrap().unwrap();
     assert!(
@@ -1519,6 +1519,110 @@ async fn rejected_subwarp_goto_does_not_mutate_and_commit_warp_preserves_cap_wit
     );
     assert!(
         (cs_after_warp.capacitor - 250.0).abs() < 1e-6,
-        "failed warp must refund debited capacitor back to 250.0"
+        "failed warp must leave capacitor untouched at 250.0"
+    );
+
+    // 3. Exploit guard (`F-2`): a subsequent failing warp (e.g. ShipAlreadyInWarp or neutralizer
+    //    + scram at low cap) must neither duplicate capacitor nor fabricate cap over 0.0 GJ.
+    sys_h
+        .modify_combat_state(ship_id, |cs| {
+            cs.warp_scramble_strength = 0;
+        })
+        .await
+        .unwrap();
+    commit_warp_with_capacitor(
+        &ctx,
+        &sys_h,
+        WarpCommitParams {
+            char_id,
+            ship_id,
+            sys_id,
+            origin_pos: DVec3::ZERO,
+            raw_dest_pos: DVec3::new(1_000_000_000_000.0, 0.0, 0.0),
+            ship_type_id: big_cap_ship_tid,
+            ship_mass: ball.mass,
+            is_covert_cloaked: false,
+            cap_module_label: "Warp Drive",
+            asteroid_belt_target_id: None,
+        },
+    )
+    .await
+    .expect("first unscrambled warp succeeds");
+    let cap_after_first = sys_h.get_combat_state(ship_id).await.unwrap().unwrap().capacitor;
+    assert!(cap_after_first < 250.0, "first warp must debit capacitor");
+
+    // Advance actor simulation out of `Aligning` into `Accelerating`/`Cruising` (`is_in_active_warp == true`).
+    for _ in 0..30 {
+        let _ = sys_h.step_manual(1.0).await;
+        if let Ok(Some((_, ball_now))) = sys_h.get_ball_snapshot(ship_id).await {
+            if matches!(
+                ball_now.mode,
+                MovementMode::Warp {
+                    phase: WarpPhase::Accelerating | WarpPhase::Cruising,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+    }
+    let cap_before_dup = sys_h.get_combat_state(ship_id).await.unwrap().unwrap().capacitor;
+
+    let second_warp_err = commit_warp_with_capacitor(
+        &ctx,
+        &sys_h,
+        WarpCommitParams {
+            char_id,
+            ship_id,
+            sys_id,
+            origin_pos: DVec3::ZERO,
+            raw_dest_pos: DVec3::new(1_000_000_000_000.0, 0.0, 0.0),
+            ship_type_id: big_cap_ship_tid,
+            ship_mass: ball.mass,
+            is_covert_cloaked: false,
+            cap_module_label: "Warp Drive",
+            asteroid_belt_target_id: None,
+        },
+    )
+    .await
+    .expect_err("duplicate concurrent warp while already in warp must fail");
+    assert_eq!(second_warp_err.code, "ShipAlreadyInWarp");
+    let cap_after_dup = sys_h.get_combat_state(ship_id).await.unwrap().unwrap().capacitor;
+    assert!(
+        (cap_after_dup - cap_before_dup).abs() < 1e-6,
+        "failing duplicate warp must never refund/duplicate capacitor ({cap_after_dup} vs {cap_before_dup})"
+    );
+
+    // Zero capacitor + scramble failure must stay strictly 0.0 (no neutralizer-bypass creation).
+    sys_h
+        .modify_combat_state(ship_id, |cs| {
+            cs.capacitor = 0.0;
+            cs.warp_scramble_strength = 2;
+        })
+        .await
+        .unwrap();
+    let zero_cap_err = commit_warp_with_capacitor(
+        &ctx,
+        &sys_h,
+        WarpCommitParams {
+            char_id,
+            ship_id,
+            sys_id,
+            origin_pos: DVec3::ZERO,
+            raw_dest_pos: DVec3::new(1_000_000_000_000.0, 0.0, 0.0),
+            ship_type_id: big_cap_ship_tid,
+            ship_mass: ball.mass,
+            is_covert_cloaked: false,
+            cap_module_label: "Warp Drive",
+            asteroid_belt_target_id: None,
+        },
+    )
+    .await
+    .expect_err("0 GJ cap must fail read-only before warp");
+    assert_eq!(zero_cap_err.code, "NotEnoughCapacitor");
+    let cs_zero = sys_h.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!(
+        cs_zero.capacitor.abs() < 1e-9,
+        "0 GJ capacitor must never become positive on failed warp"
     );
 }

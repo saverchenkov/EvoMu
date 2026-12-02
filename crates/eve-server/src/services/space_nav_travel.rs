@@ -1437,6 +1437,7 @@ pub(crate) async fn sync_ship_cloak_and_mjfg_from_fitting(
         cloak_now: bool,
         new_max_velocity: Option<f64>,
         record_cloak_db: Option<bool>,
+        clear_stale_cloak_db: bool,
     }
 
     let (has_cloak_mod, active_cloak, active_cap_mjfg, db_ship_type_id) =
@@ -1618,6 +1619,7 @@ pub(crate) async fn sync_ship_cloak_and_mjfg_from_fitting(
                 out.cloak_now = cs.is_cloaked;
                 out.new_max_velocity = ball_changed.then_some(ball_scratch.max_velocity);
                 out.record_cloak_db = record_cloak_db;
+                out.clear_stale_cloak_db = actor_recently_decloaked && cloak_params.is_some();
             }
         })
         .await;
@@ -1625,17 +1627,19 @@ pub(crate) async fn sync_ship_cloak_and_mjfg_from_fitting(
         return;
     }
 
-    let (cloak_before, cloak_now, new_max_velocity, record_cloak_db) = outcome_arc
-        .lock()
-        .map(|out| {
-            (
-                out.cloak_before,
-                out.cloak_now,
-                out.new_max_velocity,
-                out.record_cloak_db,
-            )
-        })
-        .unwrap_or((false, false, None, None));
+    let (cloak_before, cloak_now, new_max_velocity, record_cloak_db, clear_stale_cloak_db) =
+        outcome_arc
+            .lock()
+            .map(|out| {
+                (
+                    out.cloak_before,
+                    out.cloak_now,
+                    out.new_max_velocity,
+                    out.record_cloak_db,
+                    out.clear_stale_cloak_db,
+                )
+            })
+            .unwrap_or((false, false, None, None, false));
 
     match record_cloak_db {
         Some(true) => crate::services::mobile_deployables_ext::record_ship_cloak_activated(ctx, ship_id),
@@ -1659,7 +1663,7 @@ pub(crate) async fn sync_ship_cloak_and_mjfg_from_fitting(
             );
         }
     }
-    if in_abyssal {
+    if in_abyssal || clear_stale_cloak_db {
         if let Some((cloak_item_id, _)) = active_cloak {
             let mut removed = false;
             let _: Result<(), ()> = ctx.db.try_with_mut_snapshot(|snap| {

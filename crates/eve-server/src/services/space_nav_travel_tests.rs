@@ -1254,9 +1254,14 @@ async fn sync_tether_and_cloak_preserve_concurrent_combat_state_and_decloak_dela
 
     sync_ship_cloak_and_mjfg_from_fitting(&ctx, char_id, sys_id, ship_id).await;
     let cs = sys_h.get_combat_state(ship_id).await.unwrap().unwrap();
-    // Stale `module_active_states` must not re-cloak a ship in active post-decloak targeting delay.
+    // Stale `module_active_states` must not re-cloak a ship in active post-decloak targeting delay,
+    // and must be cleared so expiration of the targeting delay does not re-cloak later (`RT-80`).
     assert!(!cs.is_cloaked);
     assert!((cs.decloak_targeting_delay_remaining_s - 3.5).abs() < 1e-6);
+    assert!(
+        !ctx.db.with_snapshot(|snap| snap.module_active_states.contains(&cloak_mod_id)),
+        "stale active cloak state must be cleared once actor post-decloak state is observed"
+    );
     // Atomic `modify_combat_state` preserves unrelated timers (`undock_invulnerable_remaining_ticks`) while applying tether repair.
     assert!(cs.is_tethered);
     assert_eq!(cs.undock_invulnerable_remaining_ticks, 15);

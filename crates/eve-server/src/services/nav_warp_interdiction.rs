@@ -84,9 +84,10 @@ pub(crate) struct WarpCommitOutcome {
     pub protection_events: crate::system_actor::ProtectionBreakEvents,
 }
 
-/// Atomically checks warp capacitor (no 250 GJ magic refill), deducts capacitor inside the
-/// `SystemActor`, initiates warp, and rolls back via relative `add_capacitor_clamped` if warp
-/// initiation fails (`RT-53`, `RT-78`, `RT-85`).
+/// Checks warp capacitor eligibility read-only (without a 250 GJ magic refill), commits warp on
+/// `SystemActor`, and debits capacitor against live `CombatState` after warp initiation succeeds
+/// (`RT-53`, `RT-78`, `RT-85`). Note: combining warp validation, live cap debit, and mode
+/// transition into a single `StartWarp` actor message requires out-of-scope `system_actor` work.
 pub(crate) async fn commit_warp_with_capacitor(
     ctx: &ServerContext,
     sys_handle: &crate::system_actor::SystemHandle,
@@ -129,10 +130,10 @@ pub(crate) async fn commit_warp_with_capacitor(
     let cap_per_m = (eff_warp_cap_need * ship_mass) / AU_IN_METERS;
     let req_cap = cap_per_m * requested_dist_m;
 
-    let (dest_pos, cap_debit_info, needs_covert_sync) =
+    let (dest_pos, debit_cap, needs_covert_sync) =
         if let Ok(Some(cs)) = sys_handle.get_combat_state(ship_id).await {
             let old_cap = cs.capacitor;
-            let (final_dest_pos, new_cap) = if old_cap < req_cap {
+            let (final_dest_pos, debit) = if old_cap < req_cap {
                 let affordable_dist_m = if cap_per_m > 0.0 {
                     old_cap / cap_per_m
                 } else {
@@ -149,26 +150,15 @@ pub(crate) async fn commit_warp_with_capacitor(
                         ),
                     ));
                 }
-                (origin_pos + warp_dir * affordable_dist_m, 0.0)
+                (origin_pos + warp_dir * affordable_dist_m, old_cap.max(0.0))
             } else {
-                (raw_dest_pos, (old_cap - req_cap).max(0.0))
+                (raw_dest_pos, req_cap.max(0.0))
             };
-            let debited = (old_cap - new_cap).max(0.0);
             let needs_covert = is_covert_cloaked && cs.is_cloaked && !cs.is_covert_cloak;
-            (
-                final_dest_pos,
-                Some((debited, new_cap, cs.max_capacitor, old_cap)),
-                needs_covert,
-            )
+            (final_dest_pos, Some(debit), needs_covert)
         } else {
             (raw_dest_pos, None, false)
         };
-
-    if let Some((_, new_cap, _, _)) = cap_debit_info {
-        // Deduct capacitor via `set_capacitor` rather than `modify_combat_state` so custom
-        // ball kinematics (`inertia`, `mass`) are never overwritten by attribute recomputation.
-        let _ = sys_handle.set_capacitor(ship_id, new_cap).await;
-    }
 
     if needs_covert_sync {
         // Ensure a stale `is_covert_cloak = false` flag on `CombatState` does not cause
@@ -201,7 +191,7 @@ pub(crate) async fn commit_warp_with_capacitor(
     );
     let mode = MovementMode::new_warp(origin_pos, dest_pos, warp_speed);
     let now = ctx.now_unix();
-    let (tick, protection_events) = match sys_handle
+    let (tick, protection_events) = sys_handle
         .set_warp_movement_mode_breaking_protection(
             ship_id,
             Some(char_id),
@@ -211,23 +201,14 @@ pub(crate) async fn commit_warp_with_capacitor(
             now,
         )
         .await
-    {
-        Ok(res) => res,
-        Err(e) => {
-            // Refund relative to live capacitor (`add_capacitor_clamped`) rather than restoring a
-            // stale pre-debit value that would clobber concurrent cycles/neutralizers (`RT-53`, `RT-78`).
-            if let Some((debited, _, _, _)) = cap_debit_info {
-                if debited > 0.0 {
-                    let _ = sys_handle.add_capacitor_clamped(ship_id, debited).await;
-                }
-            }
+        .map_err(|e| {
             if e.contains("ShipAlreadyInWarp") {
-                return Err(BridgeRpcError::ship_already_in_warp(
+                return BridgeRpcError::ship_already_in_warp(
                     Some(ship_id),
                     "WarpTo",
                     None,
                     e,
-                ));
+                );
             }
             let code = if e.contains("WarpScrambled") {
                 "WarpScrambled"
@@ -236,16 +217,52 @@ pub(crate) async fn commit_warp_with_capacitor(
             } else {
                 ERR_DESTINY_COMMAND_FAILED
             };
-            return Err(BridgeRpcError {
+            BridgeRpcError {
                 code: code.into(),
                 message: e,
                 client_error: None,
-            });
-        }
-    };
+            }
+        })?;
 
-    if let Some((_, new_cap, max_cap, old_cap)) = cap_debit_info {
-        let _ = ctx.notify_ship_capacitor_change(char_id, ship_id, new_cap, max_cap, Some(old_cap));
+    // Debit capacitor only AFTER warp initiation commits, relative to live actor capacitor
+    // (preserving concurrent neutralizer drains and avoiding pre-debit + refund races).
+    if let Some(debit) = debit_cap.filter(|d| *d > 0.0) {
+        match sys_handle.get_combat_state(ship_id).await {
+            Ok(Some(live_cs)) => {
+                let live_old_cap = live_cs.capacitor;
+                let live_new_cap = (live_old_cap - debit).max(0.0);
+                // Use `set_capacitor` rather than `modify_combat_state` so custom ball kinematics
+                // (`inertia`, `mass`) are never overwritten by attribute recomputation.
+                if let Err(err) = sys_handle.set_capacitor(ship_id, live_new_cap).await {
+                    tracing::warn!(
+                        ship_id,
+                        error = %err,
+                        "commit_warp_with_capacitor failed to debit live capacitor after warp commit"
+                    );
+                } else {
+                    let _ = ctx.notify_ship_capacitor_change(
+                        char_id,
+                        ship_id,
+                        live_new_cap,
+                        live_cs.max_capacitor,
+                        Some(live_old_cap),
+                    );
+                }
+            }
+            Ok(None) => {
+                tracing::warn!(
+                    ship_id,
+                    "commit_warp_with_capacitor skipped post-warp debit: missing combat state"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    ship_id,
+                    error = %err,
+                    "commit_warp_with_capacitor failed to read post-warp live capacitor"
+                );
+            }
+        }
     }
 
     Ok(WarpCommitOutcome {

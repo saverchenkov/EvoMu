@@ -594,3 +594,87 @@ fn online_session_lease_verifies_in_snapshot_without_auth_runtime_lock() {
         .expect_err("in-tx snapshot verification rejects released lease");
     assert_eq!(rel_err, SessionLeaseError::DisplacedOrClosed);
 }
+
+#[test]
+fn online_lock_and_release_rollback_auth_runtime_atomically_on_sqlite_commit_fault() {
+    let dir = std::env::temp_dir();
+    let db_path = dir.join(format!(
+        "evomu_accounts_commit_fault_{}.sqlite",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&db_path);
+    let repo = WorldRepository::open_sqlite(&db_path).expect("open_sqlite");
+    let uid = repo.provision_player_account("fault_pilot", "pw");
+    let cid_a = repo.with_mut_snapshot(|snap| {
+        let cid = 90_100_501_i64;
+        snap.characters.insert(
+            cid,
+            CharacterRecord {
+                character_id: cid,
+                user_id: uid,
+                name: "FaultPilotA".into(),
+                ..Default::default()
+            },
+        );
+        cid
+    });
+    let cid_b = repo.with_mut_snapshot(|snap| {
+        let cid = 90_100_502_i64;
+        snap.characters.insert(
+            cid,
+            CharacterRecord {
+                character_id: cid,
+                user_id: uid,
+                name: "FaultPilotB".into(),
+                ..Default::default()
+            },
+        );
+        cid
+    });
+    let now = 1_750_100_000_u64;
+
+    repo.acquire_online_lock(uid, 2001, Some(cid_a), true, now)
+        .expect("S1 acquires online lock before fault");
+    let lease_s1 = repo
+        .check_online_session_lease(Some(uid), 2001, cid_a, true, now)
+        .expect("S1 lease valid");
+
+    // Aborting `acquire_online_lock_with_computer_hash` at SQLite commit (`character_login_stats`)
+    // must keep `auth_runtime.online_sessions`, `displaced_sessions`, and `snap.sessions` intact.
+    repo.set_fault_plan_for_test(crate::TxFaultPlan::FailAtCommit);
+    let err = repo
+        .acquire_online_lock_with_computer_hash(uid, 2002, Some(cid_b), None, true, now + 1)
+        .expect_err("SQLite commit fault must abort S2 lock displacement");
+    assert!(matches!(err, DbError::PersistenceFailure(_)));
+    assert_eq!(repo.get_online_session(uid).map(|s| s.session_id), Some(2001));
+    assert_eq!(
+        repo.read_state().sessions.get(&uid).map(|s| s.session_id),
+        Some(2001)
+    );
+    assert_eq!(repo.check_session_revoked(uid, 2001, now + 1), None);
+    assert!(repo.session_owns_online_lease(Some(uid), 2001, cid_a, now + 1));
+    repo.with_mut_snapshot(|snap| lease_s1.verify_in_snapshot(snap, now + 1))
+        .expect("S1 lease remains valid in snap.sessions after aborted displacement");
+
+    // Aborting `release_online_lock` at SQLite commit (`character_login_stats` logout timestamp)
+    // must keep both `auth_runtime.online_sessions` and `snap.sessions` owning S1.
+    repo.set_fault_plan_for_test(crate::TxFaultPlan::FailAtCommit);
+    assert!(
+        !repo.release_online_lock(uid, 2001),
+        "aborted release_online_lock commit must return false"
+    );
+    assert_eq!(repo.get_online_session(uid).map(|s| s.session_id), Some(2001));
+    assert_eq!(
+        repo.read_state().sessions.get(&uid).map(|s| s.session_id),
+        Some(2001)
+    );
+    assert!(repo.session_owns_online_lease(Some(uid), 2001, cid_a, now + 2));
+
+    // Clean commit succeeds and removes both mirrors together.
+    assert!(repo.release_online_lock(uid, 2001));
+    assert_eq!(repo.get_online_session(uid), None);
+    assert_eq!(repo.read_state().sessions.get(&uid), None);
+
+    drop(repo);
+    let _ = std::fs::remove_file(&db_path);
+}

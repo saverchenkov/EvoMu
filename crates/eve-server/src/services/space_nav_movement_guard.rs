@@ -459,8 +459,11 @@ pub(crate) async fn is_ship_module_cloaked_fail_closed(
     let actor_cloaked = cs_opt
         .as_ref()
         .is_some_and(|cs| cs.is_cloaked && cs.gate_cloak_remaining_ticks == 0);
-    let fitting_cloaked =
-        resolve_active_fitting_cloak_read_only(ctx, char_id, sys_id, ship_id).is_some();
+    let actor_recently_decloaked = cs_opt
+        .as_ref()
+        .is_some_and(|cs| !cs.is_cloaked && cs.decloak_targeting_delay_remaining_s > 0.0);
+    let fitting_cloaked = !actor_recently_decloaked
+        && resolve_active_fitting_cloak_read_only(ctx, char_id, sys_id, ship_id).is_some();
     Ok(actor_cloaked || fitting_cloaked)
 }
 
