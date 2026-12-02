@@ -1420,18 +1420,21 @@ async fn activate_character_resculpt_v24_certificates_and_item_id_validation() {
         assert!(!snap.cluster_and_runtime.resculpt_pending.contains(&cid));
     });
 
-    // Explicit positional item_id selects cert_untradeable (89956) and leaves cert_tradeable (34132) untouched.
+    // Explicit positional item_id with live wire `machoVersion` kwarg selects cert_untradeable (89956)
+    // and leaves cert_tradeable (34132) untouched.
+    let mut macho_kw = HashMap::new();
+    macho_kw.insert("machoVersion".to_string(), PyRep::Integer(1));
     let ok1 = handle(
         &ctx,
         &mut sess,
         "userSvc",
         "ActivateCharacterReSculpt",
         &[PyRep::Integer(cert_untradeable_id)],
-        &kw,
+        &macho_kw,
     )
     .await
     .expect("handled")
-    .expect("activate 89956 by item_id");
+    .expect("activate 89956 by item_id with machoVersion kwarg");
     assert_eq!(ok1, PyRep::Bool(true));
     ctx.db.with_snapshot(|snap| {
         assert_eq!(snap.items[&cert_untradeable_id].quantity, 1);

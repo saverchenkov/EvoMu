@@ -1215,16 +1215,17 @@ fn handle_inner(
                 client_error: None,
             };
             let rpc = crate::router::RpcArgs::new(args, kwargs);
+            let has_item_id_kwarg = kwargs.contains_key("itemID");
             if rpc.len() > 1
-                || kwargs.keys().any(|k| k != "itemID")
-                || (!args.is_empty() && !kwargs.is_empty())
+                || kwargs.keys().any(|k| k != "itemID" && k != "machoVersion")
+                || (!args.is_empty() && has_item_id_kwarg)
             {
                 return Err(resculpt_err());
             }
             let explicit_item_id = rpc
                 .opt_positive_i64(0, "itemID")
                 .map_err(|_| resculpt_err())?;
-            if (!args.is_empty() || kwargs.contains_key("itemID")) && explicit_item_id.is_none() {
+            if (!args.is_empty() || has_item_id_kwarg) && explicit_item_id.is_none() {
                 return Err(resculpt_err());
             }
             let res: Result<(), BridgeRpcError> = ctx.db.try_with_mut_snapshot(|snap| {
