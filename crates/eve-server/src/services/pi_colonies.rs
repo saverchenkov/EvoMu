@@ -1066,8 +1066,14 @@ fn parse_pi_dict_command(kv: &HashMap<String, PyRep>) -> Result<PiNetworkCommand
                 Some(rep) => parse_valid_head_radius(rep)?,
                 None => DEFAULT_EXTRACTOR_HEAD_RADIUS,
             };
-            let cycle_seconds = match kv.get("cycleTimeSeconds") {
-                Some(rep) => {
+            let cycle_seconds = match (kv.get("cycleTimeSeconds"), kv.get("cycleTime")) {
+                (Some(_), Some(_)) => {
+                    return Err(RpcFault::internal(
+                        InternalFaultKind::InvalidArgument,
+                        "InstallProgram cannot specify both `cycleTimeSeconds` and `cycleTime`",
+                    ));
+                }
+                (Some(rep), None) | (None, Some(rep)) => {
                     let cyc = require_i64_arg(Some(rep), "cycleTimeSeconds")?;
                     if cyc <= 0 {
                         return Err(RpcFault::internal(
@@ -1077,7 +1083,7 @@ fn parse_pi_dict_command(kv: &HashMap<String, PyRep>) -> Result<PiNetworkCommand
                     }
                     (cyc as u64).clamp(60, MAX_EXTRACTOR_PROGRAM_SECS)
                 }
-                None => DEFAULT_EXTRACTOR_CYCLE_SECS,
+                (None, None) => DEFAULT_EXTRACTOR_CYCLE_SECS,
             };
             let duration = match (kv.get("durationSeconds"), kv.get("expiryTime")) {
                 (Some(_), Some(_)) => {

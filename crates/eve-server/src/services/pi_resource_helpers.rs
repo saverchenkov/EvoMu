@@ -94,7 +94,8 @@ pub fn spherical_central_angle_rad(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -
     let dlon = lon2 - lon1;
     let a = (dlat * 0.5).sin().powi(2)
         + lat1.cos() * lat2.cos() * (dlon * 0.5).sin().powi(2);
-    2.0 * a.sqrt().clamp(0.0, 1.0).asin()
+    // Clamp before sqrt so floating-point cancellation at antipodal points never feeds -eps into sqrt().
+    2.0 * a.clamp(0.0, 1.0).sqrt().asin()
 }
 
 /// Persistent planet resource depletion state record stored in `WorldStateSnapshot.owner_notes`.

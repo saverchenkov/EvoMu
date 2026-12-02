@@ -292,7 +292,7 @@ fn require_planet_celestial_metadata(
     })?;
     if std::num::NonZeroU32::new(planet_cel.type_id).is_none()
         || planet_cel.celestial_index.is_none()
-        || (require_radius && planet_cel.radius <= 0.0)
+        || (require_radius && (!planet_cel.radius.is_finite() || planet_cel.radius <= 0.0))
     {
         return Err(RpcFault::internal(
             InternalFaultKind::NotFound,
