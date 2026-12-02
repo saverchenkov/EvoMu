@@ -216,29 +216,6 @@ async fn active_drones_checkpoint_persists_across_stop_and_sqlite_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn legacy_extended_runtime_json_fallback_is_one_way_and_system_scoped() {
-    let (tmp, _guard) = temp_sqlite_db("legacy_d2b_2");
-    let db = Arc::new(eve_db::WorldRepository::open_sqlite(&tmp).expect("open_sqlite legacy"));
-    let (sde, jita_sys, perim_sys) = (Arc::new(eve_sde::SdeRegistry::with_canonical_seed()), 30_000_142u32, 30_000_144u32);
-    let (d1, d2) = (make_space_drone(880_101, 100_001, 900_001, jita_sys, false), make_space_drone(880_102, 100_002, 900_002, perim_sys, true));
-    db.with_mut_snapshot(|s| s.combat_crimewatch_state.extended_runtime_json = serde_json::json!({"active_drones_in_space": {"880101": d1, "880102": d2}}).to_string());
-
-    let ctx = crate::router::ServerContext::with_sde_and_repository(sde, Arc::clone(&db));
-    assert!(ctx.systems.get_handle(perim_sys).is_none(), "upfront legacy migration must not wake cold {perim_sys}");
-    let sys_jita = ctx.systems.get_or_spawn(jita_sys);
-    assert!(sys_jita.active_drone(880_101).is_some() && sys_jita.active_drone(880_102).is_none());
-    assert!(db.with_snapshot(|s| !s.combat_crimewatch_state.extended_runtime_json.contains("active_drones_in_space")));
-    assert!(ctx.systems.stop_system(jita_sys).await);
-    let persisted = db.with_sqlite_conn(|c| eve_db::sqlite_store::system_checkpoint::load_system_checkpoints::<DroneSpaceState>(c, jita_sys, eve_db::sqlite_store::system_checkpoint::KIND_ACTIVE_DRONES)).expect("load migrated jita checkpoint");
-    assert_eq!((persisted.len(), persisted[0].1.ball_id), (1, 880_101));
-
-    let sys_perim = ctx.systems.get_or_spawn(perim_sys);
-    let restored_perim = sys_perim.active_drone(880_102).expect("cold perim_sys must restore migrated 880_102");
-    assert_eq!((restored_perim.solar_system_id, restored_perim.is_abandoned), (perim_sys, true));
-    assert!(ctx.systems.stop_system(perim_sys).await);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reserve_finalize_mutate_and_hibernation_policy() {
     let reg = Arc::new(SystemRegistry::new());
     let sys_id = 30_000_142u32;
@@ -299,27 +276,6 @@ async fn system_actor_step_manual_drives_engaged_drones_in_system() {
     let _ = sys.step_manual(1.0).await.unwrap();
     assert!(sys.get_combat_state(target_id).await.unwrap().unwrap().shield_hp < 500.0, "SystemActor::step_manual must fire engaged drone volley");
     assert!(sys.drone_next_ready_unix(drone_id).unwrap_or(0) > now, "step_engaged_drones_in_system must advance drone cooldown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn upfront_legacy_migration_clears_disk_json_without_flush_preventing_resurrection() {
-    let (tmp, _guard) = temp_sqlite_db("legacy_clear_3");
-    let (sde, jita_sys, perim_sys) = (Arc::new(eve_sde::SdeRegistry::with_canonical_seed()), 30_000_142u32, 30_000_144u32);
-    let (d1, d2) = (make_space_drone(880_201, 100_001, 900_001, jita_sys, false), make_space_drone(880_202, 100_002, 900_002, perim_sys, true));
-    {
-        let db1 = Arc::new(eve_db::WorldRepository::open_sqlite(&tmp).expect("open_sqlite 1"));
-        db1.with_mut_snapshot(|s| s.combat_crimewatch_state.extended_runtime_json = serde_json::json!({"active_drones_in_space": {"880201": d1, "880202": d2}}).to_string());
-        let ctx1 = crate::router::ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db1));
-        assert!(db1.with_snapshot(|s| !s.combat_crimewatch_state.extended_runtime_json.contains("active_drones_in_space")));
-        let (sys_jita, sys_perim) = (ctx1.systems.get_or_spawn(jita_sys), ctx1.systems.get_or_spawn(perim_sys));
-        assert!(sys_jita.active_drone(880_201).is_some() && sys_perim.active_drone(880_202).is_some());
-        assert!(sys_jita.remove_active_drone(880_201).await.unwrap().is_some() && sys_perim.remove_active_drone(880_202).await.unwrap().is_some());
-        assert!(ctx1.systems.stop_system(jita_sys).await && ctx1.systems.stop_system(perim_sys).await);
-    }
-    let db2 = Arc::new(eve_db::WorldRepository::open_sqlite(&tmp).expect("open_sqlite 2"));
-    assert!(db2.with_snapshot(|s| !s.combat_crimewatch_state.extended_runtime_json.contains("active_drones_in_space")));
-    let ctx2 = crate::router::ServerContext::with_sde_and_repository(sde, db2);
-    assert!(ctx2.systems.get_or_spawn(jita_sys).active_drone(880_201).is_none() && ctx2.systems.get_or_spawn(perim_sys).active_drone(880_202).is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -455,28 +411,6 @@ fn stale_seq_active_drone_flush_does_not_overwrite_newer_sqlite_checkpoint() {
         c, sys_id, eve_db::sqlite_store::system_checkpoint::KIND_ACTIVE_DRONES,
     )).unwrap();
     assert_eq!((rows.len(), rows[0].1.ball_id), (1, 951_602));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_deferred_hydration_preserves_legacy_json_drones_until_commit() {
-    let (tmp, _guard) = temp_sqlite_db("conc_leg_hyd_8");
-    let db = Arc::new(eve_db::WorldRepository::open_sqlite(&tmp).expect("open_sqlite conc legacy"));
-    let (sde, sys_id) = (Arc::new(eve_sde::SdeRegistry::with_canonical_seed()), 30_000_142u32);
-    let d_leg = make_space_drone(951_701, 100_001, 900_001, sys_id, true);
-    db.with_mut_snapshot(|s| s.combat_crimewatch_state.extended_runtime_json = serde_json::json!({"active_drones_in_space": {"951701": d_leg}}).to_string());
-    let reg = Arc::new(SystemRegistry::with_sde_and_db(Arc::clone(&sde), Arc::clone(&db)));
-    let shared = drones::ActiveDronesSharedCtx {
-        db_opt: Some(Arc::clone(&db)), migrated_opt: Some(Arc::clone(&reg.drone_rt_state.migrated_legacy_drone_systems)),
-        needs_hydration: Arc::new(std::sync::atomic::AtomicBool::new(true)), ..Default::default()
-    };
-    let ((r1, ld1), (r2, ld2)) = (drones::read_sqlite_for_shared(&shared, sys_id, true).unwrap(), drones::read_sqlite_for_shared(&shared, sys_id, true).unwrap());
-    assert_eq!((r1.len(), ld1, r2.len(), ld2), (1, true, 1, true));
-    assert!(!reg.drone_rt_state.migrated_legacy_drone_systems.lock().unwrap().contains(&sys_id));
-    let sys = db.with_snapshot(|_| reg.get_or_spawn(sys_id));
-    let _ = sys.flush_condition_checkpoint().await.unwrap();
-    assert!(sys.active_drone(951_701).is_some() && reg.drone_rt_state.migrated_legacy_drone_systems.lock().unwrap().contains(&sys_id));
-    assert!(sys.remove_active_drone(951_701).await.unwrap().is_some() && reg.stop_system(sys_id).await);
-    assert!(reg.get_or_spawn(sys_id).active_drone(951_701).is_none() && reg.stop_system(sys_id).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

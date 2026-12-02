@@ -745,7 +745,6 @@ pub enum SystemCommand {
     },
     HydrateActiveDronesFromSqlite {
         drones: Vec<super::DroneSpaceState>,
-        legacy_dirty: bool,
         reply: oneshot::Sender<Result<(), String>>,
     },
     SnapshotDirtyActiveDrones {
@@ -888,7 +887,6 @@ pub enum SystemCommand {
         spools: Vec<((i64, i64), super::EntropicSpoolState)>,
         missiles: Vec<(i64, super::InFlightMissileState)>,
         breachers: Vec<(i64, super::ActiveBreacherDot)>,
-        legacy_prune: Option<super::LegacyWeaponEffectsPruneKeys>,
         reply: oneshot::Sender<Result<bool, String>>,
     },
     UpsertEntropicSpoolActivation {

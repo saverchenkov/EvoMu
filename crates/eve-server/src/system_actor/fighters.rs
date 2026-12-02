@@ -1321,7 +1321,7 @@ impl SystemHandle {
         match self.fighter_ctx.db_opt {
             Some(ref db) => fighters_persistence::persist_live_fighter_snapshot_sync(
                 db, self.solar_system_id, &self.fighter_ctx.persist, snap,
-                &self.fighter_ctx.dirty_stamp, self.fighter_ctx.sde_opt.as_deref(), false,
+                &self.fighter_ctx.dirty_stamp, false,
             ),
             None => Ok(0),
         }
