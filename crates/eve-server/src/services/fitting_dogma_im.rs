@@ -902,11 +902,9 @@ fn handle_item_get_info(
                         })
                     })
                     .is_some_and(|sys_id| {
-                        crate::services::npc_runtime_store::read_system(
-                            &ctx.systems.npc_runtime_lock(),
-                            sys_id,
-                            |part| part.destroyed_npc_cache.contains_key(&raw_id),
-                        )
+                        ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
+                            part.destroyed_npc_cache.contains_key(&raw_id)
+                        })
                     }));
         if is_destroyed_entity {
             return Ok(PyRep::None);

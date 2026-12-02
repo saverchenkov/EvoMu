@@ -50,6 +50,7 @@ async fn space_warp_jump_helpers_cover_bound_resolution_notifications_and_undock
         object_id: i64::from(sys_id),
         oid_str: format!("N=1:{sys_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     assert_eq!(
         resolve_bound_or_session_sys(Some(&bound_ok), &sess, "beyonce").expect("bound ok"),

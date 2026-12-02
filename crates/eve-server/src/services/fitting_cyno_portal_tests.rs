@@ -819,6 +819,7 @@ async fn each_action_breaks_cyno_protection_once_while_other_pilot_keeps_protect
             object_id: i64::from(dest_sys),
             oid_str: format!("N=1:{dest_sys}"),
             ref_id: 1,
+            is_simulated_stub: false,
         };
 
         match action {

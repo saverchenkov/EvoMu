@@ -584,6 +584,7 @@ fn test_pi_orbitals_gm_edge_cases_bound_objects_and_error_branches() {
         object_id: planet_id,
         oid_str: String::new(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let depl_bound = handle_pi_orbitals_gm(
         &ctx,

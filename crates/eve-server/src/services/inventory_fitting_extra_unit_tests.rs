@@ -239,6 +239,7 @@ async fn invbroker_add_argument_flag_quantity_and_corp_role_validations() {
         object_id: ship_id,
         oid_str: "N=1:1".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let moved_corp = handle(
         &ctx,
@@ -1197,6 +1198,7 @@ async fn invbroker_add_preserves_native_ship_hangar_and_fleet_hangar_flags_and_c
         object_id: titan_id,
         oid_str: format!("N=901:{titan_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let bound_fh_err = handle(
         &ctx,
@@ -1750,6 +1752,7 @@ async fn venture_station_hangar_and_active_cargo_capacity_for_issue_1301() {
         object_id: npc_station,
         oid_str: format!("N=950:{npc_station}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
 
     // Active Venture bound via GetInventoryFromId(active_venture, 0) + Add(probes, 60004423) (#1301):
@@ -1773,6 +1776,7 @@ async fn venture_station_hangar_and_active_cargo_capacity_for_issue_1301() {
         object_id: active_venture,
         oid_str: format!("N=951:{active_venture}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
 
     // 1. Empty active Venture has 50.0 m3 main cargo -> moving 1.6 m3 Core Scanner Probe I succeeds.
@@ -1886,6 +1890,7 @@ async fn venture_station_hangar_and_active_cargo_capacity_for_issue_1301() {
         object_id: spare_venture,
         oid_str: format!("N=952:{spare_venture}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let ok_spare = handle(
         &ctx,
@@ -2214,6 +2219,7 @@ async fn bf_1290_r2_01_blocks_bare_space_and_piloted_ship_teleport_and_fails_clo
         object_id: sys_id,
         oid_str: format!("N=970:{sys_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let foreign_bound = BoundObjectEntry {
         bound_id: 971,
@@ -2224,6 +2230,7 @@ async fn bf_1290_r2_01_blocks_bare_space_and_piloted_ship_teleport_and_fails_clo
         object_id: foreign_space_carrier,
         oid_str: format!("N=971:{foreign_space_carrier}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     assert!(crate::services::inventory_bound::handle(
         &ctx,
@@ -2397,6 +2404,7 @@ async fn bf_1290_r2_02_recursive_sma_owner_transfer_and_nested_bay_containers() 
         object_id: station_id,
         oid_str: format!("N=972:{station_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let mate_box_bound = BoundObjectEntry {
         bound_id: 973,
@@ -2407,6 +2415,7 @@ async fn bf_1290_r2_02_recursive_sma_owner_transfer_and_nested_bay_containers() 
         object_id: fh_box,
         oid_str: format!("N=973:{fh_box}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let owner_stored_ship_bound = BoundObjectEntry {
         bound_id: 974,
@@ -2417,6 +2426,7 @@ async fn bf_1290_r2_02_recursive_sma_owner_transfer_and_nested_bay_containers() 
         object_id: stored_hull,
         oid_str: format!("N=974:{stored_hull}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
 
     // 1. Nested container inside locked foreign FleetHangar rejects BEFORE password unlock.
@@ -2522,6 +2532,7 @@ async fn bf_1290_r2_02_recursive_sma_owner_transfer_and_nested_bay_containers() 
         object_id: station_id,
         oid_str: format!("N=975:{station_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let stranger_box_bound = BoundObjectEntry {
         bound_id: 976,
@@ -2532,6 +2543,7 @@ async fn bf_1290_r2_02_recursive_sma_owner_transfer_and_nested_bay_containers() 
         object_id: fh_box,
         oid_str: format!("N=976:{fh_box}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     assert!(crate::services::inventory_bound::handle(
         &ctx,
@@ -2682,6 +2694,7 @@ fn bf_1290_r2_03_space_titan_surface_range_self_inv_item_and_no_tokio_panic() {
         object_id: sys_id,
         oid_str: format!("N=980:{sys_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let titan_bound = BoundObjectEntry {
         bound_id: 981,
@@ -2692,6 +2705,7 @@ fn bf_1290_r2_03_space_titan_surface_range_self_inv_item_and_no_tokio_panic() {
         object_id: owner_titan,
         oid_str: format!("N=981:{owner_titan}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let box_bound = BoundObjectEntry {
         bound_id: 982,
@@ -2702,6 +2716,7 @@ fn bf_1290_r2_03_space_titan_surface_range_self_inv_item_and_no_tokio_panic() {
         object_id: titan_fh_box,
         oid_str: format!("N=982:{titan_fh_box}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
 
     // Synchronous test outside Tokio runtime: none of GetInventoryFromId / GetSelfInvItem / handle_list panic,
@@ -3469,6 +3484,7 @@ async fn bf_1180_invbroker_add_to_alsc_cargo_and_omitted_flag_enforces_rules_pw_
         object_id: alsc_id,
         oid_str: "N=11:1".into(),
         ref_id: 11,
+        is_simulated_stub: false,
     };
     let freighter_bound = BoundObjectEntry {
         bound_id: 12,
@@ -3631,6 +3647,7 @@ async fn bf_1180_invbroker_add_merge_into_lock_by_default_alsc_locks_target() {
         object_id: alsc_id,
         oid_str: "N=21:1".into(),
         ref_id: 21,
+        is_simulated_stub: false,
     };
     handle(
         &ctx,
@@ -3695,6 +3712,7 @@ async fn bf_1180_invbroker_add_partial_split_take_from_alsc_logs_orig_item_id() 
         object_id: station_id,
         oid_str: "N=31:1".into(),
         ref_id: 31,
+        is_simulated_stub: false,
     };
     let dst_alsc_bound = BoundObjectEntry {
         bound_id: 32,
@@ -3705,6 +3723,7 @@ async fn bf_1180_invbroker_add_partial_split_take_from_alsc_logs_orig_item_id() 
         object_id: dst_alsc_id,
         oid_str: "N=32:1".into(),
         ref_id: 32,
+        is_simulated_stub: false,
     };
 
     // 1. Direct-move partial split-take (qty 4) from ALSC -> station hangar must log orig_item_id (`src_iid`).

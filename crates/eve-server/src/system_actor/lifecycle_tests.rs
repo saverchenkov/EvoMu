@@ -2299,6 +2299,8 @@ async fn g3q_r2_p1_01_pending_cold_probes_atomic_publish_view_guard_and_closed_r
             scan_contexts: HashMap::new(),
             scanner_epoch: 0,
             moon_epoch: 0,
+            npc_runtime: Arc::default(),
+            npc_runtime_epoch: 0,
             npc_spawns: None,
             npc_spawn_entity_ids: Arc::default(),
         });
@@ -2864,7 +2866,7 @@ async fn g3q_r4_p1_03_04_stopping_gate_waited_cold_epoch_handoff_and_empty_shutd
     assert!(committed_epoch >= 1);
     reg.scanner_probe_replace_epoch
         .store(committed_epoch + 5, std::sync::atomic::Ordering::Release);
-    let (_, _, _, drained_scanner_epoch, _) = reg.drain_cold_probes_for_publish(SYS_B);
+    let (_, _, _, _, drained_scanner_epoch, _, _) = reg.drain_cold_probes_for_publish(SYS_B);
     assert_eq!(
         drained_scanner_epoch, committed_epoch,
         "publish must adopt committed Cold epoch rather than in-flight replace_epoch"
@@ -3047,7 +3049,7 @@ async fn g3q_r9_p1_stopping_view_republish_midpass_epoch_and_recovery_guards() {
         let sys_guard = reg.read_systems_slot_map();
         write_non_live_cold_probes(&sys_guard, &reg.cold_scanner_probes, &reg.scanner_probe_replace_epoch, &reg.cold_scanner_probe_epoch, None, rep_ep, &HashMap::from([(JITA_SYSTEM_ID, 1)]), HashMap::new(), HashMap::is_empty);
     }
-    let (_, _, _, drained_ep, _) = reg.drain_cold_probes_for_publish(JITA_SYSTEM_ID);
+    let (_, _, _, _, drained_ep, _, _) = reg.drain_cold_probes_for_publish(JITA_SYSTEM_ID);
     assert!(drained_ep < rep_ep, "locked unsettled system must keep prior epoch < rep_ep");
     drop(h_l); assert!(reg.stop_system(JITA_SYSTEM_ID).await);
     reg.mutate_scanner_probes_for_system_sync(JITA_SYSTEM_ID, |m| { m.insert(998_708, make_probe_for_lifecycle_test(998_708, JITA_SYSTEM_ID)); });

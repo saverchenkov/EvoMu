@@ -249,7 +249,7 @@ async fn test_npc_archetypes_dynamically_derived_from_sde() {
         .await;
 
     // Insert hostile target into threat table
-    update_npc_entity(&ctx, edencom_npc, |npc| {
+    update_npc_entity(&ctx, edencom_npc, move |npc| {
         npc.threat_table.insert(hostile_ship_id, 150.0);
         npc.aggression_threat.insert(hostile_ship_id, 150.0);
     });

@@ -526,6 +526,7 @@ async fn alsc_lock_unlock_log_assemble_and_decode_item_branches() {
         object_id: cont_id,
         oid_str: "N=1:1".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
 }
 
@@ -1591,6 +1592,7 @@ async fn invbroker_misc_crystal_damage_fit_fitting_edge_cases_and_pi_errors() {
         object_id: pw_cont_id,
         oid_str: "N=1:2".into(),
         ref_id: 2,
+        is_simulated_stub: false,
     };
     assert_eq!(
         handle_containers_ships_and_fitting(&ctx, &mut sess, Some(&bound_pw), "invbroker", "RetrievePassword", &[PyRep::Integer(1)], &kw)
@@ -2522,6 +2524,7 @@ async fn bl01_concurrent_set_password_rotation_rejects_stale_open_list_and_move_
         object_id: alsc_id,
         oid_str: format!("N=invbroker:{alsc_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let list_err = super::inventory_fitting::handle(
         &ctx,

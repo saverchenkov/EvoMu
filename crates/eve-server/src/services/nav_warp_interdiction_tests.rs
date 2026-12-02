@@ -1239,6 +1239,7 @@ async fn gh1195_t1_f02_ship_not_in_space_actions_match_invoked_rpcs() {
         object_id: sys_id as i64,
         oid_str: format!("N=1:{sys_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
 
     let expected_code = ["Ship", "NotInSpace"].concat();

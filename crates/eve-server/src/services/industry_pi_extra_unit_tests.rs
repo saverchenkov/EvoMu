@@ -292,6 +292,7 @@ fn resolve_sde_planet_p0_extraction_and_planet_mgr_edge_cases() {
         ref_id: 1,
         service: "planetMgr".into(),
         object_id: planet_id,
+        is_simulated_stub: false,
     };
     assert_eq!(
         call_pi_err(&ctx, &mut sess, "planetMgr", "GetResourceData", &[PyRep::Integer(888_888)], Some(&bound)).code,

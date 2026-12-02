@@ -265,6 +265,13 @@ impl LifecycleGate {
         matches!(self.current_resolution(), GateResolution::Pending)
     }
 
+    pub(in crate::system_actor) fn is_owned_by_current_thread(&self) -> bool {
+        matches!(
+            self.kind,
+            GateKind::Loading { owner_thread } if owner_thread == std::thread::current().id()
+        )
+    }
+
     fn current_resolution(&self) -> GateResolution {
         *self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -1901,13 +1908,9 @@ impl SystemRegistry {
                 loading_guard.enter_publishing(handle_opt.take().expect("loading handle present"));
                 let h_ref = loading_guard.publishing_handle().expect("publishing handle present");
                 for cb in callbacks_opt.take().unwrap_or_default() {
-                    match cb {
-                        super::lifecycle::StagedPostCommitCallback::Plain(f) => f(),
-                        super::lifecycle::StagedPostCommitCallback::WithHandle(f) => {
-                            ran_handle_post_commit = true;
-                            f(h_ref, self);
-                        }
-                    }
+                    let super::lifecycle::StagedPostCommitCallback::WithHandle(f) = cb;
+                    ran_handle_post_commit = true;
+                    f(h_ref, self);
                 }
                 if ran_handle_post_commit {
                     gate.mark_needs_handle_flush();
@@ -1944,8 +1947,15 @@ impl SystemRegistry {
             self.commit_staged_seed_claims(solar_system_id, staged_claims);
             self.fighter_persist.slot_for(solar_system_id).mark_live(generation);
             let _probe_seq_guard = self.enter_scanner_probe_mutation_guard();
-            let (cold_scanner, cold_moon, cold_scan_contexts, scanner_epoch, moon_epoch) =
-                self.drain_cold_probes_for_publish(solar_system_id);
+            let (
+                cold_scanner,
+                cold_moon,
+                cold_scan_contexts,
+                cold_npc_runtime,
+                scanner_epoch,
+                moon_epoch,
+                npc_runtime_epoch,
+            ) = self.drain_cold_probes_for_publish(solar_system_id);
             let parked_npc_spawns = self.drain_parked_npc_spawns_for_publish(solar_system_id);
             let npc_spawn_entity_ids = Arc::new(
                 parked_npc_spawns
@@ -1959,6 +1969,8 @@ impl SystemRegistry {
                 scan_contexts: cold_scan_contexts,
                 scanner_epoch,
                 moon_epoch,
+                npc_runtime: cold_npc_runtime,
+                npc_runtime_epoch,
                 npc_spawns: parked_npc_spawns,
                 npc_spawn_entity_ids,
             });
@@ -1978,12 +1990,16 @@ impl SystemRegistry {
                         || !adopted.scan_contexts.is_empty()
                         || adopted.scanner_epoch > 0
                         || adopted.moon_epoch > 0
+                        || !adopted.npc_runtime.is_empty()
+                        || adopted.npc_runtime_epoch > 0
                         || !adopted.npc_spawn_entity_ids.is_empty();
                     if has_probes {
                         let view = Arc::make_mut(v);
                         view.scanner_probe_epoch =
                             view.scanner_probe_epoch.max(adopted.scanner_epoch);
                         view.moon_probe_epoch = view.moon_probe_epoch.max(adopted.moon_epoch);
+                        view.npc_runtime_epoch =
+                            view.npc_runtime_epoch.max(adopted.npc_runtime_epoch);
                         if !adopted.scanner.is_empty() {
                             view.active_scanner_probes = adopted.scanner.clone();
                         }
@@ -1992,6 +2008,14 @@ impl SystemRegistry {
                         }
                         if !adopted.scan_contexts.is_empty() {
                             view.active_probe_scan_contexts = adopted.scan_contexts.clone();
+                        }
+                        if !adopted.npc_runtime.is_empty() {
+                            if view.npc_runtime.is_empty() {
+                                view.npc_runtime = Arc::clone(&adopted.npc_runtime);
+                            } else {
+                                Arc::make_mut(&mut view.npc_runtime)
+                                    .merge_from_cold(&adopted.npc_runtime);
+                            }
                         }
                         if !adopted.npc_spawn_entity_ids.is_empty() {
                             view.npc_spawn_entity_ids = Arc::clone(&adopted.npc_spawn_entity_ids);
@@ -2010,8 +2034,10 @@ impl SystemRegistry {
                     adopted.scanner,
                     adopted.moon,
                     adopted.scan_contexts,
+                    adopted.npc_runtime,
                     adopted.scanner_epoch,
                     adopted.moon_epoch,
+                    adopted.npc_runtime_epoch,
                 );
                 self.restore_parked_npc_spawns_after_closed_publish(
                     solar_system_id,
@@ -2454,7 +2480,9 @@ impl SystemRegistry {
         let outcome = match sys_guard.get(&solar_system_id) {
             Some(SystemLifecycleSlot::Loading { gate, .. })
             | Some(SystemLifecycleSlot::Publishing { gate, .. }) => {
-                if locks_held {
+                if gate.is_owned_by_current_thread() {
+                    Outcome::Cold
+                } else if locks_held {
                     Outcome::PendingLockedLoadingOrPub
                 } else if matches!(gate.current_resolution(), GateResolution::Pending) {
                     Outcome::WaitGate(Arc::clone(gate))
@@ -2507,7 +2535,8 @@ impl SystemRegistry {
             .filter_map(|(&sys_id, slot)| match slot {
                 SystemLifecycleSlot::Loading { gate, .. }
                 | SystemLifecycleSlot::Publishing { gate, .. }
-                    if matches!(gate.current_resolution(), GateResolution::Pending) =>
+                    if matches!(gate.current_resolution(), GateResolution::Pending)
+                        && !gate.is_owned_by_current_thread() =>
                 {
                     Some((sys_id, Arc::clone(gate)))
                 }

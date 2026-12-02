@@ -624,6 +624,7 @@ async fn station_dock_invalidates_space_bound_objects_and_emits_ship_item_change
             object_id: jita_sys as i64,
             oid_str: format!("N=1:{jita_sys}"),
             ref_id: 1,
+            is_simulated_stub: false,
         },
     );
     let inv_space_oid = 70_300_002_u64;
@@ -638,6 +639,7 @@ async fn station_dock_invalidates_space_bound_objects_and_emits_ship_item_change
             object_id: jita_sys as i64,
             oid_str: format!("N=1:{jita_sys}"),
             ref_id: 2,
+            is_simulated_stub: false,
         },
     );
     assert!(ctx.bound_objects.read().unwrap().contains_key(&beyonce_oid));

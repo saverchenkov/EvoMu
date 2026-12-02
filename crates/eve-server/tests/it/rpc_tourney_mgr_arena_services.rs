@@ -173,16 +173,16 @@ async fn test_tourney_setup_pairings_and_teleportation() {
     let bound_oid = 99_001;
     ctx.bound_objects.write().expect("bound_objects write").insert(
         bound_oid,
-        eve_server::router::BoundObjectEntry {
-            bound_id: bound_oid,
-            session_id: sess.session_id,
-            user_id: sess.user_id.unwrap_or(0),
-            character_id: P1,
-            service: "beyonce".to_string(),
-            object_id: 30_000_144,
-            oid_str: format!("N=888444:{bound_oid}"),
-            ref_id: 133_000_000_000_000_000,
-        },
+        eve_server::router::BoundObjectEntry::new(
+            bound_oid,
+            sess.session_id,
+            sess.user_id.unwrap_or(0),
+            P1,
+            "beyonce".to_string(),
+            30_000_144,
+            format!("N=888444:{bound_oid}"),
+            133_000_000_000_000_000,
+        ),
     );
 
     let p1_ship = ctx.db.with_snapshot(|s| s.characters.get(&P1).expect("P1 character").active_ship_id);

@@ -348,7 +348,7 @@ fn weapon_runtime_is_pruned_synchronously_across_all_npc_removal_and_reload_path
     // 5. apply_extended_npc_updates_in_system
     let _ = seed_npc_with_wrt(9_920_005, sys_a);
     crate::services::combat_crimewatch::apply_extended_npc_updates_in_system(
-        &ctx.systems.npc_runtime_lock(),
+        &ctx.systems,
         sys_a,
         [],
         &[9_920_005],
@@ -362,16 +362,11 @@ fn weapon_runtime_is_pruned_synchronously_across_all_npc_removal_and_reload_path
     assert!(!has_wrt(sys_a, 9_920_006));
     assert!(has_wrt(sys_b, b_keep));
 
-    // 7. SystemExtendedNpcsTx::remove via with_mut_system_extended_npcs
+    // 7. SystemNpcRuntime::remove_npc_entity via SystemRegistry::mutate_npc_runtime_for_system_sync
     let _ = seed_npc_with_wrt(9_920_007, sys_a);
-    crate::services::combat_crimewatch::with_mut_system_extended_npcs(
-        &ctx.db,
-        &ctx.systems.npc_runtime_lock(),
-        sys_a,
-        |_snap, tx| {
-            tx.remove(9_920_007);
-        },
-    );
+    ctx.systems.mutate_npc_runtime_for_system_sync(sys_a, |part| {
+        let _ = part.remove_npc_entity(9_920_007);
+    });
     assert!(!has_wrt(sys_a, 9_920_007));
     assert!(has_wrt(sys_b, b_keep));
 

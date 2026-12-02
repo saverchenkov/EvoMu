@@ -190,6 +190,7 @@ async fn entity_unanchor_behavior_debug_extra_fleet_members_and_shipping_unit_br
         object_id: sys_id as i64,
         oid_str: format!("N=1:{sys_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     assert!(handle(&ctx, &mut no_sys_sess, Some(&bound), "entity", "GetBehaviorTreeManager", &[], &kw)
         .await

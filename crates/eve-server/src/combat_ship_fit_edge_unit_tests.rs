@@ -193,6 +193,7 @@ fn bound_entry(char_id: i64, svc: &str, object_id: i64) -> BoundObjectEntry {
         object_id,
         oid_str: object_id.to_string(),
         ref_id: 1,
+        is_simulated_stub: false,
     }
 }
 

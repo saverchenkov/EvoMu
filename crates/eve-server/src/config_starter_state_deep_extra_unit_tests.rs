@@ -204,6 +204,7 @@ async fn router_session_guards_and_context_state_clocks_and_skill_queues() {
     let bound = BoundObjectEntry {
         bound_id: 1, session_id: 10, user_id: 42, character_id: 90_000_001,
         service: "expected_bound_svc".into(), object_id: 30_000_142, oid_str: "N=1:1".into(), ref_id: 1,
+        is_simulated_stub: false,
     };
     assert_eq!(ServerContext::require_bound_system(Some(&bound), "custom_bound_svc").unwrap_err().code, "InvalidBoundService");
     assert_eq!(ServerContext::require_bound_system(Some(&bound), "expected_bound_svc").unwrap(), 30_000_142);

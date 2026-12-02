@@ -7,9 +7,9 @@ use super::{
     belts, celestials, cycles, cycles_tackle, defer_barrier_cmd_reply, defer_reply, drones,
     ewar_cooldowns, missiles, post_unlock, protection, sync_ball_positions, ActiveNaniteRepair,
     ActorExecCtx, AsteroidState, CharacterId, CooldownPersistGate, ExternalActiveModuleOp,
-    PendingCycleAction, PendingDestroyedOutbox, ScannerProbeMutOp, StepFullTickOutput,
-    SystemActorState, SystemCommand, SystemHandle, SystemView, TargetLockCompletedHook,
-    TickBroadcast, TryRepairCombatOutcome, WarpStateMutOp,
+    NpcRuntimeMutOp, PendingCycleAction, PendingDestroyedOutbox, ScannerProbeMutOp,
+    StepFullTickOutput, SystemActorState, SystemCommand, SystemHandle, SystemView,
+    TargetLockCompletedHook, TickBroadcast, TryRepairCombatOutcome, WarpStateMutOp,
 };
 use eve_db::lock_rank::{held_lock_ranks, AnyRwLock, RankedRwLock, RANK_LEAF};
 use eve_destiny::{Ball, BallId, Ballpark, CombatState, DamageVector, DestinyEvent, MovementMode, SlimItemMeta};
@@ -1215,6 +1215,30 @@ pub(in crate::system_actor) fn handle_sync_handle_command(
         }
         SystemCommand::ReplaceScannerProbes { probes, epoch, reply, .. } => {
             let _ = apply_replace_scanner_probes_in_state(exec_ctx.actor_st, probes, epoch);
+            defer_reply(exec_ctx.deferred_replies, reply, ());
+            None
+        }
+        SystemCommand::MutateNpcRuntime { op, reply } => {
+            op.run(Arc::make_mut(&mut exec_ctx.actor_st.npc_runtime));
+            crate::services::npc_runtime_store::assert_partition_system_invariant(
+                exec_ctx.solar_system_id,
+                &exec_ctx.actor_st.npc_runtime,
+            );
+            defer_reply(exec_ctx.deferred_replies, reply, ());
+            None
+        }
+        SystemCommand::ReplaceNpcRuntime {
+            state,
+            epoch,
+            reply,
+            ..
+        } => {
+            let _ = apply_replace_npc_runtime_in_state(
+                exec_ctx.actor_st,
+                exec_ctx.solar_system_id,
+                state,
+                epoch,
+            );
             defer_reply(exec_ctx.deferred_replies, reply, ());
             None
         }
@@ -2604,6 +2628,49 @@ impl SystemHandle {
         self.replace_moon_probes_sync_with_epoch_recover(probes, 0, None)
     }
 
+    pub(in crate::system_actor) fn try_mutate_npc_runtime_op_sync(
+        &self,
+        op: NpcRuntimeMutOp,
+    ) -> ActorProbeDispatch<(), NpcRuntimeMutOp> {
+        match ball_ops::dispatch_actor_sync_reply_recover_closed(
+            self,
+            "MutateNpcRuntime",
+            ACTOR_CMD_TIMEOUT,
+            op,
+            |op, reply| SystemCommand::MutateNpcRuntime { op, reply },
+        ) {
+            ball_ops::ActorSyncDispatch::Done(()) => ActorProbeDispatch::Done(()),
+            ball_ops::ActorSyncDispatch::ClosedBeforeEnqueue(cmd) => match *cmd {
+                SystemCommand::MutateNpcRuntime { op, .. } => {
+                    ActorProbeDispatch::ClosedBeforeEnqueue(op)
+                }
+                _ => unreachable!("MutateNpcRuntime variant sent above"),
+            },
+            ball_ops::ActorSyncDispatch::FailedOrTimedOut(e) => {
+                ActorProbeDispatch::FailedOrTimedOut(e)
+            }
+        }
+    }
+
+    pub(in crate::system_actor) fn replace_npc_runtime_sync_with_epoch_recover(
+        &self,
+        state: Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+        epoch: u64,
+        on_closed: Option<Box<dyn FnOnce(SystemCommand) + Send + 'static>>,
+    ) -> bool {
+        self.send_unit_cmd_sync_or_fire_and_forget_with_closed_recovery(
+            "ReplaceNpcRuntime",
+            (state, epoch),
+            |(state, epoch), recover_on_late_shutdown, reply| SystemCommand::ReplaceNpcRuntime {
+                state,
+                epoch,
+                recover_on_late_shutdown,
+                reply,
+            },
+            on_closed,
+        )
+    }
+
     /// Plans belt/special NPC spawns on this live system handle without blocking (`None` if stopped/closed).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn npc_spawns_plan_belt_rats(
@@ -2991,6 +3058,24 @@ pub(in crate::system_actor) fn apply_replace_moon_probes_in_state(
         actor_st.active_moon_probes = probes;
         if epoch > 0 {
             actor_st.moon_probe_epoch = epoch;
+        }
+        true
+    } else {
+        false
+    }
+}
+
+pub(in crate::system_actor) fn apply_replace_npc_runtime_in_state(
+    actor_st: &mut SystemActorState,
+    solar_system_id: SolarSystemId,
+    state: Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+    epoch: u64,
+) -> bool {
+    crate::services::npc_runtime_store::assert_partition_system_invariant(solar_system_id, &state);
+    if epoch == 0 || epoch > actor_st.npc_runtime_epoch {
+        actor_st.npc_runtime = state;
+        if epoch > 0 {
+            actor_st.npc_runtime_epoch = epoch;
         }
         true
     } else {

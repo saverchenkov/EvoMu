@@ -437,6 +437,7 @@ async fn invbroker_misc_and_encoded_items_decode_item() {
         object_id: 100_000_001,
         oid_str: "N=1:1".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let char_id = sess.character_id.unwrap_or(90_000_001);
     let wrap_loc = sess.station_id.unwrap_or(60_003_760);

@@ -19,7 +19,6 @@ use super::common;
 use eve_server::combat::npc_ai::npc_test_helpers::seed_npc_entity;
 use eve_server::router::ServerContext;
 use eve_server::services::combat_crimewatch::ExtendedNpcEntity;
-use eve_server::services::npc_runtime_store;
 
 const SYS_JITA: u32 = 30_000_142;
 const STATION_JITA_4_4: i64 = 60_003_760;
@@ -938,7 +937,7 @@ async fn test_entity_grid_ai_behavior_and_shipping() {
         dict_get(&enable_dbg, "targetEntityID"),
         Some(&PyRep::Integer(char_id))
     );
-    assert!(npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), SYS_JITA, |part| {
+    assert!(ctx.systems.read_npc_runtime_for_system_with(SYS_JITA, |part| {
         part.behavior_debugging_active.contains(&char_id)
     }));
 
@@ -949,7 +948,7 @@ async fn test_entity_grid_ai_behavior_and_shipping() {
         dict_get(&disable_dbg, "behaviorDebuggingEnabled"),
         Some(&PyRep::Bool(false))
     );
-    assert!(!npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), SYS_JITA, |part| {
+    assert!(!ctx.systems.read_npc_runtime_for_system_with(SYS_JITA, |part| {
         part.behavior_debugging_active.contains(&char_id)
     }));
 

@@ -311,6 +311,7 @@ async fn command_burst_dogma_activate_and_invbroker_hangar_branches() {
         object_id: 60_003_761,
         oid_str: "oid".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let viol_err = handle_corp_hangar_invbroker(
         &ctx,
