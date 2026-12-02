@@ -474,6 +474,20 @@ fn plex_hangar_consume_options(char_id: i64, station_id: i64) -> eve_db::Consume
     opts
 }
 
+fn is_sellable_plex_hangar_stack(
+    snap: &eve_db::WorldStateSnapshot,
+    item: &InventoryItemRecord,
+    opts: &eve_db::ConsumeExactOptions,
+) -> bool {
+    item.type_id == PLEX_TYPE_ID
+        && item.quantity > 0
+        && snap.validate_item_for_consumption(item, opts).is_ok()
+        && !snap
+            .items
+            .items_in_location(item.item_id)
+            .any(|other| other.item_id != item.item_id && other.quantity > 0)
+}
+
 fn find_sellable_plex_hangar_stack(
     snap: &eve_db::WorldStateSnapshot,
     char_id: i64,
@@ -483,17 +497,52 @@ fn find_sellable_plex_hangar_stack(
     let opts = plex_hangar_consume_options(char_id, station_id);
     snap.items
         .items_in_location_with_flag(station_id, InventoryFlag::Hangar)
-        .filter(|i| {
-            i.type_id == PLEX_TYPE_ID
-                && i.quantity >= qty_i32
-                && snap.validate_item_for_consumption(i, &opts).is_ok()
-                && !snap
-                    .items
-                    .items_in_location(i.item_id)
-                    .any(|other| other.item_id != i.item_id && other.quantity > 0)
-        })
+        .filter(|i| i.quantity >= qty_i32 && is_sellable_plex_hangar_stack(snap, i, &opts))
         .min_by_key(|i| i.item_id)
         .map(|i| i.item_id)
+}
+
+fn resolve_plex_hangar_consumptions(
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    station_id: i64,
+    qty_i32: i32,
+    preferred_item_id: Option<i64>,
+) -> Option<Vec<(i64, i32)>> {
+    let opts = plex_hangar_consume_options(char_id, station_id);
+    if let Some(pref_id) = preferred_item_id {
+        if let Some(item) = snap.items.get(&pref_id) {
+            if item.quantity >= qty_i32 && is_sellable_plex_hangar_stack(snap, item, &opts) {
+                return Some(vec![(pref_id, qty_i32)]);
+            }
+        }
+    }
+    if let Some(hid) = find_sellable_plex_hangar_stack(snap, char_id, station_id, qty_i32) {
+        return Some(vec![(hid, qty_i32)]);
+    }
+    // When PLEX in the docked station hangar is split across multiple unlocked stacks whose
+    // combined quantity covers the order, consume them deterministically before touching Vault
+    // (never mix partial hangar stacks with Vault so Vault-only fallback tests stay intact).
+    let mut stacks: Vec<(i64, i32)> = snap
+        .items
+        .items_in_location_with_flag(station_id, InventoryFlag::Hangar)
+        .filter(|i| is_sellable_plex_hangar_stack(snap, i, &opts))
+        .map(|i| (i.item_id, i.quantity))
+        .collect();
+    stacks.sort_by_key(|&(iid, _)| (Some(iid) != preferred_item_id, iid));
+    let mut plan = Vec::new();
+    let mut remaining = qty_i32;
+    for (iid, avail) in stacks {
+        if remaining <= 0 {
+            break;
+        }
+        let take = remaining.min(avail);
+        if take > 0 {
+            plan.push((iid, take));
+            remaining -= take;
+        }
+    }
+    (remaining == 0).then_some(plan)
 }
 
 pub(crate) fn insufficient_plex_balance_error(vault_plex: i64, quantity: i64) -> BridgeRpcError {
@@ -508,19 +557,27 @@ pub(crate) fn insufficient_plex_balance_error(vault_plex: i64, quantity: i64) ->
 
 fn resolve_plex_sell_source_checked(
     snap: &eve_db::WorldStateSnapshot,
-    docked_station_id: Option<i64>,
+    hangar_station_id: Option<i64>,
+    preferred_item_id: Option<i64>,
     char_id: i64,
     quantity: i64,
     qty_i32: i32,
-) -> Result<Option<(i64, i64)>, BridgeRpcError> {
-    // Only docked callers may sell from a station/structure hangar PLEX stack: undocked callers
-    // must resolve strictly from global PLEX Vault so the `JITA_STATION_ID` fallback never allows
-    // remote consumption of Jita 4-4 hangar PLEX. When docked, prefer a matching sellable
-    // station-hangar PLEX stack before falling back to PLEX Vault (V24 "Sell PLEX for ISK"
-    // withdraws into `InventoryFlag::Hangar` first).
-    if let Some(docked_id) = docked_station_id {
-        if let Some(hid) = find_sellable_plex_hangar_stack(snap, char_id, docked_id, qty_i32) {
-            return Ok(Some((hid, docked_id)));
+) -> Result<Option<(Vec<(i64, i32)>, i64)>, BridgeRpcError> {
+    // Only docked callers selling at their docked station may consume station/structure hangar
+    // PLEX stacks: undocked callers (or orders explicitly targeting another stationID) resolve
+    // strictly from global PLEX Vault so `JITA_STATION_ID` fallback never permits remote hangar
+    // consumption. When docked at the target station, prefer matching sellable station-hangar
+    // PLEX stack(s) — honoring explicit `itemID` first — before falling back to PLEX Vault
+    // (V24 "Sell PLEX for ISK" withdraws into `InventoryFlag::Hangar` first).
+    if let Some(docked_id) = hangar_station_id {
+        if let Some(plan) = resolve_plex_hangar_consumptions(
+            snap,
+            char_id,
+            docked_id,
+            qty_i32,
+            preferred_item_id,
+        ) {
+            return Ok(Some((plan, docked_id)));
         }
     }
     let vault_plex = snap.plex_vault_balance(char_id);
@@ -551,11 +608,13 @@ pub(crate) fn pending_expired_personal_plex_sell_refund(
         .sum()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_plex_sell_preconditions(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     station_id: i64,
-    docked_station_id: Option<i64>,
+    hangar_station_id: Option<i64>,
+    preferred_item_id: Option<i64>,
     char_id: i64,
     quantity: i64,
     qty_i32: i32,
@@ -564,8 +623,15 @@ fn validate_plex_sell_preconditions(
     let _ = crate::services::structure_profile_services::check_upwell_market_access_and_rate(
         ctx, snap, station_id, char_id, now_unix, "MarketHubOffline",
     )?;
-    if resolve_plex_sell_source_checked(snap, docked_station_id, char_id, quantity, qty_i32)
-        .is_err()
+    if resolve_plex_sell_source_checked(
+        snap,
+        hangar_station_id,
+        preferred_item_id,
+        char_id,
+        quantity,
+        qty_i32,
+    )
+    .is_err()
     {
         let vault_plex = snap.plex_vault_balance(char_id);
         let pending_refund = pending_expired_personal_plex_sell_refund(snap, char_id, now_unix);
@@ -574,6 +640,81 @@ fn validate_plex_sell_preconditions(
         }
     }
     Ok(())
+}
+
+struct ParsedPlexSellArgs {
+    price_isk: f64,
+    quantity: i64,
+    duration_days: i64,
+    requested_item_id: Option<i64>,
+    requested_station_id: Option<i64>,
+}
+
+fn plex_item_field<'a>(rep: &'a PyRep, key: &str) -> Option<&'a PyRep> {
+    match rep {
+        PyRep::KeyVal(kv) => kv.get(key),
+        PyRep::Dict(entries) => entries
+            .iter()
+            .find(|(k, _)| k.as_str() == Some(key))
+            .map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+fn parse_plex_sell_order_args(
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<ParsedPlexSellArgs, BridgeRpcError> {
+    let rpc = RpcArgs::new(args, kwargs);
+    if let Some(item @ (PyRep::KeyVal(_) | PyRep::Dict(_))) = args.first() {
+        let parse_item_fields = || -> Result<ParsedPlexSellArgs, String> {
+            if let Some(tid) = plex_item_field(item, "typeID").and_then(PyRep::as_i64) {
+                if tid != i64::from(PLEX_TYPE_ID) {
+                    return Err(format!(
+                        "PlacePlexSellOrder requires PLEX typeID {PLEX_TYPE_ID}, got {tid}"
+                    ));
+                }
+            }
+            let price_isk = match plex_item_field(item, "price") {
+                Some(PyRep::Real(v)) if v.is_finite() => *v,
+                Some(PyRep::Integer(v)) => *v as f64,
+                _ => return Err("PlacePlexSellOrder requires finite positive price".into()),
+            };
+            let quantity = match plex_item_field(item, "quantity") {
+                Some(PyRep::Integer(v)) => *v,
+                _ => return Err("PlacePlexSellOrder requires integer quantity".into()),
+            };
+            let duration_days = match plex_item_field(item, "duration") {
+                Some(PyRep::Integer(v)) => *v,
+                Some(_) => return Err("duration must be an integer".into()),
+                None => rpc
+                    .opt_i64(2, "duration")
+                    .map_err(|e| e.message)?
+                    .unwrap_or(90),
+            };
+            let requested_item_id = plex_item_field(item, "itemID")
+                .and_then(PyRep::as_i64)
+                .filter(|&id| id > 0);
+            let requested_station_id = plex_item_field(item, "stationID")
+                .and_then(PyRep::as_i64)
+                .filter(|&id| id > 0);
+            Ok(ParsedPlexSellArgs {
+                price_isk,
+                quantity,
+                duration_days,
+                requested_item_id,
+                requested_station_id,
+            })
+        };
+        return parse_item_fields().map_err(|msg| rpc_err("InvalidMarketOrder", msg));
+    }
+    Ok(ParsedPlexSellArgs {
+        price_isk: rpc.req_positive_f64(0, "price")?,
+        quantity: rpc.req_positive_i64(1, "quantity")?,
+        duration_days: rpc.opt_i64(2, "duration")?.unwrap_or(90),
+        requested_item_id: None,
+        requested_station_id: None,
+    })
 }
 
 pub fn handle(
@@ -1266,34 +1407,14 @@ pub fn handle(
                 let docked_station_id = session.station_id.or(session.structure_id).filter(|&id| id > 0);
                 let station_id = docked_station_id.unwrap_or(JITA_STATION_ID);
                 let region_id = session.region_id.unwrap_or(THE_FORGE_REGION_ID);
-                let rpc = RpcArgs::new(args, _kwargs);
-                let (price_isk, quantity, duration_days) = match args.first() {
-                    Some(PyRep::KeyVal(kv)) => {
-                        let p = match kv.get("price") {
-                            Some(PyRep::Real(v)) if v.is_finite() => *v,
-                            Some(PyRep::Integer(v)) => *v as f64,
-                            _ => return Some(Err(rpc_err("InvalidMarketOrder", "PlacePlexSellOrder requires finite positive price"))),
-                        };
-                        let q = match kv.get("quantity") {
-                            Some(PyRep::Integer(v)) => *v,
-                            _ => return Some(Err(rpc_err("InvalidMarketOrder", "PlacePlexSellOrder requires integer quantity"))),
-                        };
-                        let d = match kv.get("duration") {
-                            Some(PyRep::Integer(v)) => *v,
-                            Some(_) => return Some(Err(rpc_err("InvalidMarketOrder", "duration must be an integer"))),
-                            None => match rpc.opt_i64(2, "duration") {
-                                Ok(v) => v.unwrap_or(90),
-                                Err(e) => return Some(Err(e)),
-                            },
-                        };
-                        (p, q, d)
-                    }
-                    _ => (
-                        match rpc.req_positive_f64(0, "price") { Ok(v) => v, Err(e) => return Some(Err(e)) },
-                        match rpc.req_positive_i64(1, "quantity") { Ok(v) => v, Err(e) => return Some(Err(e)) },
-                        match rpc.opt_i64(2, "duration") { Ok(v) => v.unwrap_or(90), Err(e) => return Some(Err(e)) },
-                    ),
+                let parsed = match parse_plex_sell_order_args(args, _kwargs) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
                 };
+                let (price_isk, quantity, duration_days) =
+                    (parsed.price_isk, parsed.quantity, parsed.duration_days);
+                let hangar_station_id = docked_station_id
+                    .filter(|&did| parsed.requested_station_id.is_none_or(|req| req == did));
                 if !is_valid_4_sig_fig_price(price_isk) {
                     return Some(Err(rpc_err("InvalidPriceTickSize", format!(
                             "PLEX order price {price_isk} violates 4-significant-figure tick size rule"
@@ -1313,7 +1434,8 @@ pub fn handle(
                         ctx,
                         snap,
                         station_id,
-                        docked_station_id,
+                        hangar_station_id,
+                        parsed.requested_item_id,
                         char_id,
                         quantity,
                         qty_i32,
@@ -1337,19 +1459,26 @@ pub fn handle(
                         .unwrap_or_else(|| compute_broker_fee_rate(broker_lvl, 0.0, 0.0));
                     let broker_ppm = (broker_rate * 1_000_000.0).round() as i128;
 
-                    // When docked, consume a matching sellable station-hangar PLEX stack (`44992`)
-                    // first (commit-time projection emits `OnItemChange` automatically for partial
-                    // update or deletion); when undocked or when no docked hangar stack covers the
-                    // order, fall back strictly to PLEX Vault, recording a `plex_tx_logs` entry and
-                    // emitting `BalanceChangedNotice` on commit.
+                    // When docked at the target station, consume matching sellable station-hangar
+                    // PLEX stack(s) (`44992`) first (commit-time projection emits `OnItemChange`
+                    // automatically for partial update or deletion); when undocked or when docked
+                    // hangar stacks do not cover the order, fall back strictly to PLEX Vault,
+                    // recording a `plex_tx_logs` entry and emitting `BalanceChangedNotice` on commit.
                     let vault_plex = snap.plex_vault_balance(char_id);
                     let vault_tx_opt = match resolve_plex_sell_source_checked(
-                        snap, docked_station_id, char_id, quantity, qty_i32,
+                        snap,
+                        hangar_station_id,
+                        parsed.requested_item_id,
+                        char_id,
+                        quantity,
+                        qty_i32,
                     )? {
-                        Some((hid, docked_id)) => {
+                        Some((consumptions, docked_id)) => {
                             let opts = plex_hangar_consume_options(char_id, docked_id);
-                            snap.consume_exact_item_quantity(hid, qty_i32, opts)
-                                .map_err(|_| insufficient_plex_balance_error(vault_plex, quantity))?;
+                            for (hid, take_qty) in consumptions {
+                                snap.consume_exact_item_quantity(hid, take_qty, opts)
+                                    .map_err(|_| insufficient_plex_balance_error(vault_plex, quantity))?;
+                            }
                             None
                         }
                         None => Some(
