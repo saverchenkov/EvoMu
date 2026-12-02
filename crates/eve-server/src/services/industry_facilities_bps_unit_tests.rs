@@ -1337,7 +1337,7 @@ fn industry_facilities_bps_db_first_roles_and_corp_facility_locations() {
         "IndustryBlueprintAccessDenied"
     );
 
-    // 2. DB division take role grants only that division's corp facility location (flagID 116) even with session.corp_role == 0.
+    // 2. DB division take role grants only division 2's corp facility location even with session.corp_role == 0.
     let mut div2_sess = char_session(div2_id, st_id);
     div2_sess.corporation_id = Some(corp_id);
     div2_sess.corp_role = 0;
@@ -1359,7 +1359,8 @@ fn industry_facilities_bps_db_first_roles_and_corp_facility_locations() {
         .filter(|row| row.dict_get("ownerID").and_then(PyRep::as_i64) == Some(corp_id))
         .filter_map(|row| row.dict_get("flagID").and_then(PyRep::as_i64))
         .collect();
-    assert_eq!(corp_flags, vec![116]);
+    let div2_flag = i64::from(eve_db::corp_flag_from_division(1).expect("div 2 flag") as u16);
+    assert_eq!(corp_flags, vec![div2_flag]);
 
     // 3. Unregistered corp (>= 98M without DB CorporationRecord) is denied SetFacilityTaxes and GetBlueprintDataByOwner
     // even with ROLE_DIRECTOR in session and an orphaned corp_role_assignments row.
@@ -1672,7 +1673,8 @@ fn get_facility_locations_allows_exact_corp_hangar_divisions_one_through_seven()
     let member_id = 2_901_494_i64;
     setup_hangar_rbac_corp(&ctx, corp_id, ceo_id, member_id);
 
-    for (div_idx, expected_flag) in (115_i64..=121).enumerate() {
+    for (div_idx, expected_flag_enum) in eve_db::CORP_HANGAR_FLAGS.iter().enumerate() {
+        let expected_flag = i64::from(*expected_flag_enum as u16);
         for (kind, role_bits) in [
             ("take", corp_roles::ROLE_HANGAR_CAN_TAKE[div_idx]),
             ("query", corp_roles::ROLE_HANGAR_CAN_QUERY[div_idx]),
@@ -1700,7 +1702,10 @@ fn get_facility_locations_allows_exact_corp_hangar_divisions_one_through_seven()
         }
     }
 
-    let all_div_flags: Vec<i64> = (115_i64..=121).collect();
+    let all_div_flags: Vec<i64> = eve_db::CORP_HANGAR_FLAGS
+        .iter()
+        .map(|f| i64::from(*f as u16))
+        .collect();
     for (label, cid, role_bits) in [
         ("ROLE_DIRECTOR", member_id, corp_roles::ROLE_DIRECTOR),
         ("ROLE_FACTORY_MANAGER", member_id, corp_roles::ROLE_FACTORY_MANAGER),
@@ -1970,6 +1975,175 @@ fn facility_manager_and_blueprint_manager_rejections_populate_typed_client_error
         "GetBlueprintDataByOwner",
         Some(eve_proto::UserErrorKey::IndustryBlueprintAccessDenied),
     );
+}
+
+#[test]
+fn unresolved_blueprint_and_facility_locations_do_not_inherit_caller_context() {
+    let ctx = test_ctx();
+    let kw = HashMap::new();
+    let char_id = 2_901_501_i64;
+    let unknown_loc_id = 60_999_888_i64;
+    let jita_st = 60_003_760_i64;
+    let bp_tid = *ctx.sde.blueprints.keys().next().expect("SDE has at least one blueprint");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().unwrap().clone();
+        ch.character_id = char_id;
+        ch.solar_system_id = 30_000_142;
+        ch.station_id = Some(jita_st);
+        ch.home_station_id = jita_st;
+        snap.characters.insert(char_id, ch);
+        snap.items.insert(
+            9_901_501,
+            InventoryItemRecord {
+                item_id: 9_901_501,
+                type_id: bp_tid,
+                owner_id: char_id,
+                location_id: unknown_loc_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+    });
+
+    let mut sess = char_session(char_id, jita_st);
+    sess.solar_system_id = Some(30_000_142);
+
+    // GetBlueprintDataByOwner omits the unresolvable blueprint instead of assigning caller's solar system.
+    let by_owner = handle_industry_facilities_bps(
+        &ctx,
+        &mut sess,
+        "blueprintManager",
+        "GetBlueprintDataByOwner",
+        &[PyRep::Integer(char_id)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    let PyRep::Tuple(pair) = by_owner else {
+        panic!("expected tuple from GetBlueprintDataByOwner");
+    };
+    let PyRep::List(bps) = &pair[0] else {
+        panic!("expected blueprint list");
+    };
+    let PyRep::Dict(counts) = &pair[1] else {
+        panic!("expected counts dict");
+    };
+    assert!(
+        bps.iter()
+            .all(|b| b.dict_get("itemID") != Some(&PyRep::Integer(9_901_501))),
+        "unresolvable blueprint must be omitted even when caller has active session/char solarSystemID"
+    );
+    assert!(
+        counts.is_empty(),
+        "omitted unresolvable blueprint must not be counted under None facility"
+    );
+
+    // GetBlueprintData rejects the unresolvable blueprint instead of fabricating type 1529 or caller's system.
+    let bp_err = handle_industry_facilities_bps(
+        &ctx,
+        &mut sess,
+        "blueprintManager",
+        "GetBlueprintData",
+        &[PyRep::Integer(9_901_501)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(bp_err.code, "NotFound");
+
+    // GetFacilityLocations rejects an unknown explicit facility ID instead of falling back to caller's system / type 1529.
+    let fac_err = handle_industry_facilities_bps(
+        &ctx,
+        &mut sess,
+        "facilityManager",
+        "GetFacilityLocations",
+        &[PyRep::Integer(unknown_loc_id)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(fac_err.code, "IndustryFacilityNotFound");
+}
+
+#[test]
+fn get_blueprint_data_by_owner_shares_max_limit_with_get_limits_and_preserves_counts() {
+    let ctx = test_ctx();
+    let kw = HashMap::new();
+    let char_id = 2_901_502_i64;
+    let jita_st = 60_003_760_i64;
+    let bp_tid = *ctx.sde.blueprints.keys().next().expect("SDE has at least one blueprint");
+    let extra = 5_usize;
+    let total = MAX_BLUEPRINT_RESULTS + extra;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().unwrap().clone();
+        ch.character_id = char_id;
+        ch.solar_system_id = 30_000_142;
+        ch.station_id = Some(jita_st);
+        ch.home_station_id = jita_st;
+        snap.characters.insert(char_id, ch);
+        for offset in 0..total {
+            let iid = 9_910_000 + offset as i64;
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: bp_tid,
+                    owner_id: char_id,
+                    location_id: jita_st,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let mut sess = char_session(char_id, jita_st);
+    let limits = handle_industry_facilities_bps(
+        &ctx,
+        &mut sess,
+        "blueprintManager",
+        "GetLimits",
+        &[],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        limits.dict_get("maxBlueprintResults"),
+        Some(&PyRep::Integer(MAX_BLUEPRINT_RESULTS as i64))
+    );
+
+    let by_owner = handle_industry_facilities_bps(
+        &ctx,
+        &mut sess,
+        "blueprintManager",
+        "GetBlueprintDataByOwner",
+        &[PyRep::Integer(char_id)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    let PyRep::Tuple(pair) = by_owner else {
+        panic!("expected tuple from GetBlueprintDataByOwner");
+    };
+    let PyRep::List(bps) = &pair[0] else {
+        panic!("expected blueprint list");
+    };
+    let PyRep::Dict(counts) = &pair[1] else {
+        panic!("expected counts dict");
+    };
+    assert_eq!(bps.len(), MAX_BLUEPRINT_RESULTS);
+    let facility_count = counts
+        .iter()
+        .find(|(k, _)| *k == PyRep::Integer(jita_st))
+        .and_then(|(_, v)| v.as_i64());
+    assert_eq!(facility_count, Some(total as i64));
 }
 
 #[cfg(test)]

@@ -124,6 +124,7 @@ pub struct IndustryJobCostMeta {
 
 #[path = "industry_facilities_bps_helpers.rs"]
 mod industry_facilities_bps_helpers;
+pub(crate) use industry_facilities_bps_helpers::compute_industry_job_pause_transition;
 #[allow(unused_imports)]
 pub use industry_facilities_bps_helpers::{
     facility_tax_note_id, is_fulcrum_pirate_ship_bonus_applicable,
@@ -686,6 +687,9 @@ pub struct BlueprintJobDetailsRep {
     pub total_job_cost_isk: f64,
 }
 
+/// Hard upper bound on blueprint rows returned by `GetBlueprintDataByOwner`, shared with `GetLimits`.
+pub const MAX_BLUEPRINT_RESULTS: usize = 25_000;
+
 /// Typed V24 `BlueprintInstance` reply payload for `blueprintManager.GetBlueprintData` and `GetBlueprintDataByOwner`.
 #[derive(Debug, Clone)]
 pub struct BlueprintInstanceRep {
@@ -972,7 +976,8 @@ fn resolve_bp_facility_loc(
             let cat = ctx.sde.types.get(&p.type_id).map(|t| t.category_id).unwrap_or(0);
             let sys_opt = ctx.sde.stations.get(&p.location_id).map(|s| s.solar_system_id as i64)
                 .or_else(|| snap.structures.get(&p.location_id).map(|s| s.solar_system_id as i64))
-                .or_else(|| ctx.sde.location_solar_system(p.location_id).map(|s| s as i64));
+                .or_else(|| ctx.sde.location_solar_system(p.location_id).map(|s| s as i64))
+                .or_else(|| u32::try_from(p.location_id).ok().filter(|s| ctx.sde.solar_systems.contains_key(s)).map(i64::from));
             if cat == 65 || matches!(p.type_id, 35825..=35836) {
                 return (Some(cur), loc_type_id, sys_opt);
             }
@@ -1081,23 +1086,31 @@ pub(crate) fn handle_industry_facilities_bps_fault(
                     owned.sort_by_key(|it| it.item_id);
                     let mut counts: std::collections::BTreeMap<Option<i64>, i64> = std::collections::BTreeMap::new();
                     let mut bps: Vec<BlueprintInstanceRep> = Vec::new();
+                    let mut truncated_count: usize = 0;
                     for it in owned {
                         let Some(bp) = ctx.sde.blueprints.get(&it.type_id) else { continue };
-                        let (fac_opt, loc_type_id, sys_opt) = resolve_bp_facility_loc(ctx, snap, it.location_id);
-                        let Some(resolved_sys_id) = sys_opt
-                            .filter(|&sid| sid > 0)
-                            .or_else(|| session.solar_system_id.map(i64::from).filter(|&sid| sid > 0))
-                            .or_else(|| {
-                                snap.characters
-                                    .get(&char_id)
-                                    .map(|c| i64::from(c.solar_system_id))
-                                    .filter(|&sid| sid > 0)
-                            })
-                        else {
+                        let (fac_opt, raw_loc_type_id, sys_opt) = resolve_bp_facility_loc(ctx, snap, it.location_id);
+                        // Omit blueprints whose solar system or location type cannot be resolved
+                        // rather than misattributing them to the caller's session/character system
+                        // or inflating facility_counts with unresolved containers.
+                        let (Some(resolved_sys_id), Some(loc_type_id)) = (
+                            sys_opt.filter(|&sid| sid > 0),
+                            (raw_loc_type_id > 0).then_some(raw_loc_type_id),
+                        ) else {
+                            tracing::warn!(
+                                blueprint_item_id = it.item_id,
+                                owner_id = it.owner_id,
+                                location_id = it.location_id,
+                                "GetBlueprintDataByOwner: unresolvable blueprint location; omitting row instead of attributing caller solar system"
+                            );
                             continue;
                         };
                         *counts.entry(fac_opt).or_insert(0) += 1;
-                        if facility_filter.is_some_and(|fid| fac_opt != Some(fid)) || bps.len() >= 25_000 {
+                        if facility_filter.is_some_and(|fid| fac_opt != Some(fid)) {
+                            continue;
+                        }
+                        if bps.len() >= MAX_BLUEPRINT_RESULTS {
+                            truncated_count += 1;
                             continue;
                         }
                         let me = it.dynamic_attributes.get(&ATTR_BLUEPRINT_ME).copied().unwrap_or(0.0) as i64;
@@ -1131,6 +1144,14 @@ pub(crate) fn handle_industry_facilities_bps_fault(
                             estimated_item_value_isk: cost_meta.eiv_isk,
                             details: None,
                         });
+                    }
+                    if truncated_count > 0 {
+                        tracing::warn!(
+                            owner_id = owner_id,
+                            limit = MAX_BLUEPRINT_RESULTS,
+                            truncated_count = truncated_count,
+                            "GetBlueprintDataByOwner: truncated blueprint results at MAX_BLUEPRINT_RESULTS while preserving full facility counts"
+                        );
                     }
                     Ok(BlueprintDataByOwnerRep {
                         blueprints: bps,
@@ -1206,12 +1227,10 @@ pub(crate) fn handle_industry_facilities_bps_fault(
                     UserErrorKey::IndustryBlueprintNotFound,
                 ))));
             };
-            let facility_id = resolve_caller_facility_id(
-                ctx,
-                session,
-                char_id,
-                bp_item_opt.as_ref().map(|i| i.location_id),
-            );
+            let loc_id = bp_item_opt
+                .as_ref()
+                .map(|i| i.location_id)
+                .unwrap_or_else(|| resolve_caller_facility_id(ctx, session, char_id, None));
             let is_reaction = bp.activities.contains_key("reaction")
                 && !bp.activities.contains_key("manufacturing");
             let act_id = if is_reaction { 9 } else { 1 };
@@ -1246,8 +1265,24 @@ pub(crate) fn handle_industry_facilities_bps_fault(
                 .map(i64::from)
                 .unwrap_or(if is_copy { 1 } else { -1 });
             let qty_code = if is_copy { -2_i64 } else { -1_i64 };
-            let (cost_meta, loc_type_id, solar_system_id, active_job_id) =
+            let (fac_opt, cost_meta, loc_type_id, solar_system_id, active_job_id) =
                 match ctx.db.with_snapshot(|snap| -> Result<_, RpcFault> {
+                    let (fac_opt, raw_loc_type_id, resolved_sys) =
+                        resolve_bp_facility_loc(ctx, snap, loc_id);
+                    // Fail cleanly when a blueprint's facility/location or solar system cannot be
+                    // resolved rather than fabricating locationTypeID 1529 or caller's system.
+                    let solar_system_id = resolved_sys.filter(|&sid| sid > 0).ok_or_else(|| {
+                        RpcFault::internal(
+                            InternalFaultKind::NotFound,
+                            format!("Cannot resolve solar system for blueprint {raw_id}"),
+                        )
+                    })?;
+                    let loc_type_id = (raw_loc_type_id > 0).then_some(raw_loc_type_id).ok_or_else(|| {
+                        RpcFault::internal(
+                            InternalFaultKind::NotFound,
+                            format!("Cannot resolve location type for blueprint {raw_id}"),
+                        )
+                    })?;
                     let cost_meta = compute_industry_job_costs_with_step_fault(
                         ctx,
                         snap,
@@ -1256,33 +1291,10 @@ pub(crate) fn handle_industry_facilities_bps_fault(
                         act_id,
                         0,
                         1,
-                        facility_id,
+                        fac_opt.unwrap_or(loc_id),
                         false,
                     )
                     .unwrap_or_default();
-                    let (_, raw_loc_type_id, resolved_sys) =
-                        resolve_bp_facility_loc(ctx, snap, facility_id);
-                    let loc_type_id = if raw_loc_type_id > 0 { raw_loc_type_id } else { 1529 };
-                    let solar_system_id = ctx
-                        .sde
-                        .stations
-                        .get(&facility_id)
-                        .map(|st| i64::from(st.solar_system_id))
-                        .filter(|&sid| sid > 0)
-                        .or_else(|| resolved_sys.filter(|&sid| sid > 0))
-                        .or_else(|| session.solar_system_id.map(i64::from).filter(|&sid| sid > 0))
-                        .or_else(|| {
-                            snap.characters
-                                .get(&char_id)
-                                .map(|c| i64::from(c.solar_system_id))
-                                .filter(|&sid| sid > 0)
-                        })
-                        .ok_or_else(|| {
-                            RpcFault::internal(
-                                InternalFaultKind::NotFound,
-                                format!("Cannot resolve solar system for blueprint {raw_id}"),
-                            )
-                        })?;
                     let active_job_id = snap
                         .industry_jobs
                         .values()
@@ -1298,7 +1310,7 @@ pub(crate) fn handle_industry_facilities_bps_fault(
                                 )
                         })
                         .map(|j| j.job_id);
-                    Ok((cost_meta, loc_type_id, solar_system_id, active_job_id))
+                    Ok((fac_opt, cost_meta, loc_type_id, solar_system_id, active_job_id))
                 }) {
                     Ok(v) => v,
                     Err(e) => return Some(Err(e)),
@@ -1308,8 +1320,8 @@ pub(crate) fn handle_industry_facilities_bps_fault(
                 type_id: i64::from(bp.blueprint_type_id),
                 product_type_id: i64::from(prod_type_id),
                 owner_id: bp_owner_id,
-                facility_id: Some(facility_id),
-                location_id: facility_id,
+                facility_id: fac_opt,
+                location_id: loc_id,
                 location_type_id: loc_type_id,
                 flag_id: bp_flag_id,
                 solar_system_id,
@@ -1361,7 +1373,7 @@ pub(crate) fn handle_industry_facilities_bps_fault(
                 let sci_range = (skill_lvl(24270) as i64) * 5;
                 let react_range = (skill_lvl(45750) as i64) * 5;
                 PyRep::keyval([
-                    ("maxBlueprintResults", PyRep::Integer(25_000)),
+                    ("maxBlueprintResults", PyRep::Integer(MAX_BLUEPRINT_RESULTS as i64)),
                     ("maxManufacturingJobs", PyRep::Integer(mfg_max)),
                     ("maxResearchJobs", PyRep::Integer(sci_max)),
                     ("maxReactionsJobs", PyRep::Integer(react_max)),
@@ -1454,11 +1466,16 @@ pub(crate) fn handle_industry_facilities_bps_fault(
                 let explicit_ids: Vec<i64> = ids.iter().filter_map(|v| v.as_i64()).collect();
                 let locs = ctx.db.with_snapshot(|snap| {
                     explicit_ids.into_iter().filter_map(|fid| {
-                        let sys_id = snap.structures.get(&fid).map(|s| s.solar_system_id)
-                            .or_else(|| ctx.sde.stations.get(&fid).map(|st| st.solar_system_id as u32))?;
-                        let type_id = snap.structures.get(&fid).map(|s| s.type_id as i64)
-                            .or_else(|| ctx.sde.stations.get(&fid).map(|st| st.station_type_id as i64))
-                            .unwrap_or(1529);
+                        let (sys_id, type_id) = snap
+                            .structures
+                            .get(&fid)
+                            .map(|s| (s.solar_system_id, i64::from(s.type_id)))
+                            .or_else(|| {
+                                ctx.sde
+                                    .stations
+                                    .get(&fid)
+                                    .map(|st| (st.solar_system_id as u32, i64::from(st.station_type_id)))
+                            })?;
                         let reg = ctx.sde.solar_systems.get(&sys_id).map(|sys| sys.region_id as i64).unwrap_or(0);
                         Some(FacilityLocationRep {
                             item_id: fid,
@@ -1479,16 +1496,19 @@ pub(crate) fn handle_industry_facilities_bps_fault(
             let fid = resolve_caller_facility_id(ctx, session, char_id, args.first().and_then(|a| a.as_i64()));
             let owner_filter = args.get(1).and_then(|a| a.as_i64());
             let locs = match ctx.db.with_snapshot(|snap| -> Result<Vec<PyRep>, RpcFault> {
-                let sys_id = snap.structures.get(&fid).map(|s| s.solar_system_id)
-                    .or_else(|| ctx.sde.stations.get(&fid).map(|st| st.solar_system_id as u32))
-                    .or(session.solar_system_id)
-                    .or_else(|| snap.characters.get(&char_id).map(|c| c.solar_system_id))
+                let (sys_id, type_id) = snap
+                    .structures
+                    .get(&fid)
+                    .map(|s| (s.solar_system_id, i64::from(s.type_id)))
+                    .or_else(|| {
+                        ctx.sde
+                            .stations
+                            .get(&fid)
+                            .map(|st| (st.solar_system_id as u32, i64::from(st.station_type_id)))
+                    })
                     .ok_or_else(|| RpcFault::client(ClientError::user(
                         UserErrorKey::IndustryFacilityNotFound,
                     )))?;
-                let type_id = snap.structures.get(&fid).map(|s| s.type_id as i64)
-                    .or_else(|| ctx.sde.stations.get(&fid).map(|st| st.station_type_id as i64))
-                    .unwrap_or(1529);
                 let reg = ctx.sde.solar_systems.get(&sys_id).map(|sys| sys.region_id as i64).unwrap_or(0);
                 let mut out = Vec::new();
                 if owner_filter.is_none() || owner_filter == Some(char_id) {
@@ -1521,13 +1541,15 @@ pub(crate) fn handle_industry_facilities_bps_fault(
                             );
                             let full = is_ceo || (roles & (eve_db::corp_roles::ROLE_DIRECTOR | eve_db::corp_roles::ROLE_FACTORY_MANAGER)) != 0;
                             // Use explicit corp_roles tables; shifting 128<<d hit Personnel/Accountant/etc.
-                            for d in 0..7u8 {
-                                let div = usize::from(d);
+                            for div in 0..7usize {
+                                let Some(flag_enum) = eve_db::corp_flag_from_division(div) else {
+                                    continue;
+                                };
                                 let div_mask = eve_db::corp_roles::ROLE_HANGAR_CAN_TAKE[div]
                                     | eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[div]
                                     | eve_db::corp_roles::ROLE_CONTAINER_CAN_TAKE[div];
                                 if full || (roles & div_mask) != 0 {
-                                    let flag = 115 + i64::from(d);
+                                    let flag = i64::from(flag_enum as u16);
                                     out.push(
                                         FacilityLocationRep {
                                             item_id: fid,

@@ -715,6 +715,7 @@ pub(crate) mod pi_command_center_budget_launchpads {
             let sk = snap.skills.entry(char_id).or_default();
             sk.insert(2505, TrainedSkillRecord { type_id: 2505, level: 2, skill_points: 8_000.0 });
             sk.insert(2495, TrainedSkillRecord { type_id: 2495, level: 5, skill_points: 256_000.0 });
+            sk.insert(13279, TrainedSkillRecord { type_id: 13279, level: 4, skill_points: 256_000.0 });
         });
 
         // 1. Planet type resource restrictions
@@ -807,7 +808,7 @@ pub(crate) mod pi_command_center_budget_launchpads {
                     PyRep::Integer(JITA_PLANET_ID),
                     PyRep::List(vec![
                         PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Integer(102), PyRep::Integer(3060), PyRep::Real(0.11), PyRep::Real(0.11)]),
-                        PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(102), PyRep::Integer(2307), PyRep::Integer(300), PyRep::Integer(1)]),
+                        PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(102), PyRep::Integer(2307), PyRep::Real(0.02)]),
                     ]),
                 ],
                 &kw,
@@ -971,12 +972,20 @@ pub(crate) mod pi_command_center_budget_launchpads {
                 "UserUpdateNetwork",
                 &[
                     PyRep::Integer(JITA_PLANET_ID),
-                    PyRep::List(vec![PyRep::Tuple(vec![
-                        PyRep::Integer(10),
-                        PyRep::Integer(ext_id),
-                        PyRep::Integer(2268),
-                        PyRep::Integer(300),
-                        PyRep::Integer(11),
+                    PyRep::List(vec![PyRep::keyval([
+                        ("commandID", PyRep::Integer(10)),
+                        ("pinID", PyRep::Integer(ext_id)),
+                        ("resourceTypeID", PyRep::Integer(2268)),
+                        ("cycleTimeSeconds", PyRep::Integer(300)),
+                        ("heads", PyRep::List(
+                            (1..=11)
+                                .map(|hid| PyRep::Tuple(vec![
+                                    PyRep::Integer(hid),
+                                    PyRep::Real(0.10 + 0.005 * (hid as f64)),
+                                    PyRep::Real(0.10),
+                                ]))
+                                .collect(),
+                        )),
                     ])]),
                 ],
                 &kw,
@@ -1016,16 +1025,15 @@ pub(crate) mod pi_command_center_budget_launchpads {
             "UserUpdateNetwork",
             &[
                 PyRep::Integer(JITA_PLANET_ID),
-                PyRep::List(vec![PyRep::Tuple(vec![
-                    PyRep::Integer(10),
-                    PyRep::Integer(ext_id),
-                    PyRep::Integer(2268),
-                    PyRep::Real(0.03),
-                    PyRep::Integer(2),
-                    PyRep::List(vec![
+                PyRep::List(vec![PyRep::keyval([
+                    ("commandID", PyRep::Integer(10)),
+                    ("pinID", PyRep::Integer(ext_id)),
+                    ("resourceTypeID", PyRep::Integer(2268)),
+                    ("headRadius", PyRep::Real(0.03)),
+                    ("heads", PyRep::List(vec![
                         PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.11), PyRep::Real(0.11)]),
                         PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Real(0.20), PyRep::Real(0.20)]),
-                    ]),
+                    ])),
                 ])]),
             ],
             &kw,

@@ -302,7 +302,7 @@ async fn test_journey_planetary() {
     let ship_id = sess.ship_id.unwrap();
     ctx.db.with_mut_snapshot(|snap| {
         let skills = snap.skills.entry(90_000_001).or_default();
-        for sid in [2495_u32, 2505, 2403, 2406] {
+        for sid in [2495_u32, 2505, 2403, 2406, 13279] {
             skills.insert(sid, eve_db::TrainedSkillRecord { type_id: sid, level: 5, skill_points: 256_000.0 });
         }
     });

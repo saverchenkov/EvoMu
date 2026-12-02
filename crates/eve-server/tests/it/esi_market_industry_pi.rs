@@ -1541,12 +1541,16 @@ async fn test_esi_planetary_interaction_schematics_and_colonies() {
             PyRep::Real(1.24),
         ]),
         PyRep::Tuple(vec![PyRep::Integer(8), PyRep::Integer(103), PyRep::Integer(121)]),
-        PyRep::Tuple(vec![
-            PyRep::Integer(10),
-            PyRep::Integer(102),
-            PyRep::Integer(2268),
-            PyRep::Integer(300),
-            PyRep::Integer(1),
+        PyRep::keyval([
+            ("commandID", PyRep::Integer(10)),
+            ("pinID", PyRep::Integer(102)),
+            ("resourceTypeID", PyRep::Integer(2268)),
+            ("cycleTimeSeconds", PyRep::Integer(300)),
+            ("heads", PyRep::List(vec![PyRep::Tuple(vec![
+                PyRep::Integer(1),
+                PyRep::Real(0.501),
+                PyRep::Real(1.201),
+            ])])),
         ]),
         PyRep::Tuple(vec![
             PyRep::Integer(3),
@@ -3300,12 +3304,16 @@ pub(crate) mod esi6_contracts_character_corporation_public {
                 PyRep::Real(1.24),
             ]),
             PyRep::Tuple(vec![PyRep::Integer(8), PyRep::Integer(103), PyRep::Integer(121)]),
-            PyRep::Tuple(vec![
-                PyRep::Integer(10),
-                PyRep::Integer(102),
-                PyRep::Integer(2268),
-                PyRep::Integer(300),
-                PyRep::Integer(1),
+            PyRep::keyval([
+                ("commandID", PyRep::Integer(10)),
+                ("pinID", PyRep::Integer(102)),
+                ("resourceTypeID", PyRep::Integer(2268)),
+                ("cycleTimeSeconds", PyRep::Integer(300)),
+                ("heads", PyRep::List(vec![PyRep::Tuple(vec![
+                    PyRep::Integer(1),
+                    PyRep::Real(0.501),
+                    PyRep::Real(1.201),
+                ])])),
             ]),
             PyRep::Tuple(vec![
                 PyRep::Integer(3),

@@ -10,78 +10,23 @@ use eve_proto::{BridgeRpcError, InternalFaultKind, ItemQty, ItemQtyError, PyRep,
 use eve_sde::TypeId;
 use std::collections::HashMap;
 
-/// Resolves target planet, solar system, and P0 resource type for GM planet RPCs.
+/// Resolves target planet, solar system, and P0 resource type strictly from an explicit
+/// `planetID` or bound `planetMgr` moniker (never falling back to colonies or arbitrary universe planets).
 fn resolve_gm_planet_and_resource_fault(
     ctx: &ServerContext,
-    snap: &eve_db::WorldStateSnapshot,
-    session: &SessionState,
-    char_id: i64,
     explicit_planet: Option<i64>,
     res_tid_arg: Option<TypeId>,
 ) -> Result<(i64, u32, TypeId), RpcFault> {
-    let invalid_planet = |message: String| RpcFault::internal(InternalFaultKind::InvalidArgument, message);
-    let planet_id = if let Some(pid) = explicit_planet {
-        let known = snap.planetary_colonies.values().any(|c| c.planet_id == pid)
-            || ctx.sde.solar_systems.values().any(|s| s.planet_ids.contains(&pid));
-        if !known {
-            return Err(invalid_planet(format!("Planet {pid} not found")));
-        }
-        pid
-    } else {
-        snap.planetary_colonies
-            .keys()
-            .filter(|(cid, _)| *cid == char_id)
-            .map(|(_, pid)| *pid)
-            .min()
-            .or_else(|| {
-                let target_sys_id = session.solar_system_id.or_else(|| {
-                    snap.characters
-                        .get(&char_id)
-                        .map(|c| c.solar_system_id)
-                        .filter(|&sid| sid > 0)
-                });
-                target_sys_id
-                    .and_then(|sid| ctx.sde.solar_systems.get(&sid))
-                    .and_then(|s| s.planet_ids.first().copied())
-            })
-            .or_else(|| {
-                ctx.sde
-                    .solar_systems
-                    .values()
-                    .filter_map(|s| {
-                        s.planet_ids
-                            .iter()
-                            .copied()
-                            .min()
-                            .map(|pid| (s.solar_system_id, pid))
-                    })
-                    .min_by_key(|&(sys_id, _)| sys_id)
-                    .map(|(_, pid)| pid)
-            })
-            .ok_or_else(|| invalid_planet("No planet found for GM planet command".into()))?
-    };
-    let sys_id = ctx
-        .sde
-        .solar_systems
-        .values()
-        .filter(|s| s.planet_ids.contains(&planet_id))
-        .min_by_key(|s| s.solar_system_id)
-        .map(|s| s.solar_system_id)
-        .or_else(|| {
-            snap.planetary_colonies
-                .values()
-                .filter(|c| c.planet_id == planet_id && c.solar_system_id > 0)
-                .min_by_key(|c| (c.solar_system_id, c.owner_id))
-                .map(|c| c.solar_system_id)
-        })
-        .or(session.solar_system_id)
-        .or_else(|| {
-            snap.characters
-                .get(&char_id)
-                .map(|c| c.solar_system_id)
-                .filter(|&sid| sid > 0)
-        })
-        .ok_or_else(|| invalid_planet(format!("Solar system not found for planet {planet_id}")))?;
+    let invalid_planet =
+        |message: String| RpcFault::internal(InternalFaultKind::InvalidArgument, message);
+    let planet_id = explicit_planet
+        .ok_or_else(|| invalid_planet("GM planet command requires planetID or bound planetMgr moniker".into()))?;
+    let planet_cel = crate::services::industry_pi::resolve_planet_celestial(&ctx.sde, planet_id)
+        .ok_or_else(|| invalid_planet(format!("Planet {planet_id} not found")))?;
+    let sys_id = planet_cel.solar_system_id;
+    if sys_id == 0 || !ctx.sde.solar_systems.contains_key(&sys_id) {
+        return Err(invalid_planet(format!("Solar system not found for planet {planet_id}")));
+    }
     let resource_type_id = match res_tid_arg {
         Some(tid) => tid,
         None => crate::services::industry_pi::list_sde_planet_p0_resources(ctx, sys_id, planet_id)
@@ -451,27 +396,44 @@ pub(crate) fn handle_pi_orbitals_gm_fault(
                     "planetMgr.GMGetLocalDistributionReport requires planetID",
                 )));
             };
-            let Some(sys_id) = ctx
-                .sde
-                .solar_systems
-                .values()
-                .filter(|s| s.planet_ids.contains(&planet_id))
-                .min_by_key(|s| s.solar_system_id)
-                .map(|s| s.solar_system_id)
+            let Some(planet_cel) =
+                crate::services::industry_pi::resolve_planet_celestial(&ctx.sde, planet_id)
             else {
                 return Some(Err(RpcFault::internal(
                     InternalFaultKind::InvalidArgument,
                     format!("Planet {planet_id} not found in SDE"),
                 )));
             };
+            let sys_id = planet_cel.solar_system_id;
             let (theta, phi) = parse_theta_phi(theta_rep, phi_rep);
+            let p0_res = crate::services::industry_pi::list_sde_planet_p0_resources(ctx, sys_id, planet_id);
+            let mut base_bands = Vec::with_capacity(p0_res.len());
+            for tid in p0_res {
+                let base = match prepare_planet_sh_bands_base(&ctx.sde, planet_id, tid, 3) {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e.into())),
+                };
+                base_bands.push((tid, base));
+            }
+            let now_unix = ctx.now_unix();
             let (pins_count, report_dict) = ctx.db.with_snapshot(|snap| {
                 let p_cnt = snap.planetary_colonies.get(&(char_id, planet_id)).map(|c| i64::from(c.pins_count)).unwrap_or(0);
-                let p0_res = crate::services::industry_pi::list_sde_planet_p0_resources(ctx, sys_id, planet_id);
-                let mut dist: Vec<(PyRep, PyRep)> = p0_res.into_iter().map(|tid| {
-                    let richness = compute_planet_resource_density(ctx, snap, planet_id, tid, theta, phi);
-                    (PyRep::Integer(i64::from(tid)), PyRep::Real(richness))
-                }).collect();
+                let mut dist: Vec<(PyRep, PyRep)> = base_bands
+                    .into_iter()
+                    .map(|(tid, base)| {
+                        let richness = compute_planet_resource_density_with_base(
+                            &ctx.sde,
+                            snap,
+                            planet_id,
+                            tid,
+                            theta,
+                            phi,
+                            &base,
+                            now_unix,
+                        );
+                        (PyRep::Integer(i64::from(tid)), PyRep::Real(richness))
+                    })
+                    .collect();
                 dist.sort_by_key(|(k, _)| k.as_i64().unwrap_or(0));
                 (p_cnt, PyRep::Dict(dist))
             });
@@ -586,7 +548,7 @@ pub(crate) fn handle_pi_orbitals_gm_fault(
         }
 
         ("planetMgr", "GMCreateNuggetLayer") => {
-            let (_, char_id) = match require_pi_character(session) {
+            let (_, _char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -613,15 +575,12 @@ pub(crate) fn handle_pi_orbitals_gm_fault(
                 .and_then(|a| a.as_f64())
                 .filter(|&b| b > 0.0 && b.is_finite())
                 .unwrap_or(0.25);
+            let (planet_id, _sys_id, resource_type_id) =
+                match resolve_gm_planet_and_resource_fault(ctx, explicit_planet, res_tid_arg) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
             let res = try_pi_mut_snapshot(&ctx.db, |snap| {
-                let (planet_id, _sys_id, resource_type_id) = resolve_gm_planet_and_resource_fault(
-                    ctx,
-                    snap,
-                    session,
-                    char_id,
-                    explicit_planet,
-                    res_tid_arg,
-                )?;
                 let mut depl = load_planet_depletion(snap, planet_id);
                 depl.nugget_layers.push(PiNuggetLayer {
                     resource_type_id,
@@ -644,7 +603,7 @@ pub(crate) fn handle_pi_orbitals_gm_fault(
         }
 
         ("planetMgr", "GMGetCompleteResource") => {
-            let (_, char_id) = match require_pi_character(session) {
+            let (_, _char_id) = match require_pi_character(session) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -659,32 +618,33 @@ pub(crate) fn handle_pi_orbitals_gm_fault(
                 .and_then(|a| a.as_i64())
                 .filter(|&v| v > 0)
                 .and_then(|v| TypeId::try_from(v).ok());
-            let res = ctx.db.with_snapshot(|snap| {
-                let (planet_id, _sys_id, resource_type_id) = resolve_gm_planet_and_resource_fault(
-                    ctx,
-                    snap,
-                    session,
-                    char_id,
-                    explicit_planet,
-                    res_tid_arg,
-                )?;
-                let data = compute_planet_complete_resource_sh_bytes(
-                    ctx,
+            let (planet_id, _sys_id, resource_type_id) =
+                match resolve_gm_planet_and_resource_fault(ctx, explicit_planet, res_tid_arg) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
+            let base_coeffs =
+                match prepare_planet_sh_bands_base(&ctx.sde, planet_id, resource_type_id, 3) {
+                    Ok(b) => b,
+                    Err(e) => return Some(Err(e.into())),
+                };
+            let now_unix = ctx.now_unix();
+            let data = ctx.db.with_snapshot(|snap| {
+                compute_planet_complete_resource_sh_bytes_with_base(
+                    &ctx.sde,
                     snap,
                     planet_id,
                     resource_type_id,
-                );
-                Ok((data, planet_id, resource_type_id))
+                    base_coeffs,
+                    now_unix,
+                )
             });
-            match res {
-                Ok((data, planet_id, resource_type_id)) => Some(Ok(PyRep::keyval([
-                    ("planetID", PyRep::Integer(planet_id)),
-                    ("resourceTypeID", PyRep::Integer(i64::from(resource_type_id))),
-                    ("data", PyRep::Bytes(data)),
-                    ("numBands", PyRep::Integer(3)),
-                ]))),
-                Err(e) => Some(Err(e)),
-            }
+            Some(Ok(PyRep::keyval([
+                ("planetID", PyRep::Integer(planet_id)),
+                ("resourceTypeID", PyRep::Integer(i64::from(resource_type_id))),
+                ("data", PyRep::Bytes(data)),
+                ("numBands", PyRep::Integer(3)),
+            ])))
         }
 
         _ => None,

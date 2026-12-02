@@ -7,7 +7,7 @@ use std::sync::Arc;
 fn track_2g_registry_eliminates_all_non_binding_allowlist_gaps() {
     let registry =
         RpcRegistry::try_from_modules(COMPILED_RPC_MODULES).expect("zero duplicate entries");
-    assert_eq!(COMPILED_RPC_MODULES.len(), 122);
+    assert_eq!(COMPILED_RPC_MODULES.len(), 123);
     assert_eq!(registry.all_entries().len(), 1962);
 
     let unique_pairs: BTreeSet<(&str, &str)> = registry

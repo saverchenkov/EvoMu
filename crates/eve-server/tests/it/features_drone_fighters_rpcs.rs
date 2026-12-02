@@ -367,7 +367,17 @@ async fn test_b30_industry_pause_many_and_owner_notes_persistence() {
         pi_cmd(5, 102, 103, 1),
         PyRep::Tuple(vec![PyRep::Integer(7), PyRep::Integer(103), PyRep::Integer(121)]),
         PyRep::Tuple(vec![PyRep::Integer(6), PyRep::Integer(501), PyRep::List(vec![PyRep::Integer(102), PyRep::Integer(103)]), PyRep::Integer(p0_tid), PyRep::Integer(3_000)]),
-        PyRep::Tuple(vec![PyRep::Integer(10), PyRep::Integer(102), PyRep::Integer(p0_tid), PyRep::Real(0.02), PyRep::Integer(3)]),
+        PyRep::keyval([
+            ("commandID", PyRep::Integer(10)),
+            ("pinID", PyRep::Integer(102)),
+            ("resourceTypeID", PyRep::Integer(p0_tid)),
+            ("headRadius", PyRep::Real(0.02)),
+            ("heads", PyRep::List(vec![
+                PyRep::Tuple(vec![PyRep::Integer(1), PyRep::Real(0.111), PyRep::Real(0.11)]),
+                PyRep::Tuple(vec![PyRep::Integer(2), PyRep::Real(0.112), PyRep::Real(0.11)]),
+                PyRep::Tuple(vec![PyRep::Integer(3), PyRep::Real(0.113), PyRep::Real(0.11)]),
+            ])),
+        ]),
     ];
     rpc(&ctx, &mut sess, "planetMgr", "UserUpdateNetwork", &[PyRep::Integer(JITA_PLANET_ID), PyRep::List(pi_cmds)]).await.unwrap();
     ctx.db.with_mut_snapshot(|snap| {
