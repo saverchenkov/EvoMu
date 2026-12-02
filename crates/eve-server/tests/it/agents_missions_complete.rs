@@ -423,7 +423,9 @@ async fn test_mission_archetypes_combat_courier_mining_and_burner() {
         .await.expect_err("Security mission cannot complete while NPCs remain");
     assert_eq!(incomplete_err.code, "MissionIncomplete");
 
-    // 5. Test ship size restriction on acceleration gate
+    // 5. Normal L4 Security mission allows a Battleship through its acceleration gate;
+    //    real Anomic Burner missions (`Anomic Base ` 16_154) reject Battleships and allow Frigates.
+    let anomic_mid = 16_154_u32;
     let battleship_id = ctx.db.with_mut_snapshot(|snap| {
         snap.next_entity_id += 1;
         let bsid = snap.next_entity_id;
@@ -432,17 +434,29 @@ async fn test_mission_archetypes_combat_courier_mining_and_burner() {
         mission_fixture::edit(snap, char_id, burner_mid, |m| {
             m.npcs_remaining = 0;
         });
+        mission_fixture::insert(
+            snap,
+            make_mission(char_id, anomic_mid, agent_id, agent_sys_id, "Accepted")
+                .npcs_remaining(0)
+                .is_anomic_burner(true),
+        );
         bsid
     });
     sess.station_id = None; sess.ship_id = Some(battleship_id);
 
-    let gate_err = rpc_call(&ctx, &mut sess, "keeper", "ActivateAccelerationGate", &[PyRep::Integer(burner_mid as i64)])
+    if !burner_tmpl.title.to_ascii_lowercase().contains("anomic") {
+        let normal_gate = rpc_call(&ctx, &mut sess, "keeper", "ActivateAccelerationGate", &[PyRep::Integer(burner_mid as i64)])
+            .await.expect("Battleship passes non-Anomic L4 Security acceleration gate");
+        assert_eq!(normal_gate.dict_get("currentRoomID").and_then(|v| v.as_i64()), Some(2));
+    }
+
+    let gate_err = rpc_call(&ctx, &mut sess, "keeper", "ActivateAccelerationGate", &[PyRep::Integer(anomic_mid as i64)])
         .await.expect_err("Battleship must be rejected by Anomic Burner acceleration gate");
     assert_eq!(gate_err.code, "ShipRestrictedByGate");
 
     ctx.db.with_mut_snapshot(|snap| { if let Some(ship) = snap.items.get_mut(&battleship_id) { ship.type_id = 587; } });
-    let gate_ok = rpc_call(&ctx, &mut sess, "keeper", "ActivateAccelerationGate", &[PyRep::Integer(burner_mid as i64)])
-        .await.expect("Frigate passes acceleration gate");
+    let gate_ok = rpc_call(&ctx, &mut sess, "keeper", "ActivateAccelerationGate", &[PyRep::Integer(anomic_mid as i64)])
+        .await.expect("Frigate passes Anomic Burner acceleration gate");
     assert_eq!(
         gate_ok.dict_get("currentRoomID").and_then(|v| v.as_i64()),
         Some(2)

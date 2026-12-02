@@ -221,13 +221,14 @@ pub(super) async fn handle_mission_complete_action(
         if action == AgentDialogueAction::CompleteRemotely
             && (is_courier || req_delivery.is_some())
         {
-            return Err(BridgeRpcError {
-                code: "CannotCompleteRemotely".into(),
-                message: format!(
-                    "Mission {mission_id} requires physical item delivery and cannot be completed remotely"
-                ),
-                client_error: None,
-            });
+            let msg = format!(
+                "Mission {mission_id} requires physical item delivery and cannot be completed remotely"
+            );
+            return Err(BridgeRpcError::with_client_error(
+                "CannotCompleteRemotely",
+                msg.clone(),
+                eve_proto::ClientError::CustomInfo(msg),
+            ));
         }
         if let Some((req_tid, req_units)) = req_delivery {
             let current_station = snap.characters.get(&char_id).and_then(|c| c.station_id).or(session.station_id);

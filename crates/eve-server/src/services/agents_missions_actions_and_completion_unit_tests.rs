@@ -4124,3 +4124,419 @@ async fn missions_colocation_bookmarks_remote_burner_defer_keywords_and_waves() 
         assert_eq!(enc.initial_wave_types, offered_wave_types);
     });
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn epic_arc_legacy_state_coalescing_prevents_reoffering_completed_missions() {
+    use crate::services::agents_missions::agents_standings_arcs::{
+        save_epic_arc_states, EpicArcStateEntry,
+    };
+
+    let mut ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let kw = HashMap::new();
+
+    // Pick a Caldari Epic Arc agent (faction 500_001 -> canonical SDE arc_id 40 "Penumbra").
+    let arc_ag = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| {
+            a.agent_type_id == AGENT_TYPE_EPIC_ARC
+                && a.solar_system_id.is_some()
+                && a.station_id.is_some()
+                && ctx
+                    .sde
+                    .npc_corporations
+                    .get(&a.corporation_id)
+                    .and_then(|c| c.faction_id)
+                    == Some(500_001)
+        })
+        .min_by_key(|a| a.agent_id)
+        .cloned()
+        .expect("Caldari Epic Arc agent in SDE");
+    let sys_id = arc_ag.solar_system_id.unwrap();
+    let st_id = arc_ag.station_id.unwrap();
+
+    // Restrict EpicArc templates in cloned SDE to 14_603 & 14_616 so pool selection is deterministic.
+    let mut sde = (*ctx.sde).clone();
+    sde.missions.clear();
+    for (mid, title) in [(14_603_u32, "Meet Sinas"), (14_616_u32, "Meet Sinas (Followup)")] {
+        sde.missions.insert(
+            mid,
+            eve_sde::MissionTemplate {
+                mission_id: mid,
+                title: title.into(),
+                is_courier: false,
+                lp_alpha: 0,
+                lp_omega: 0,
+                has_standing_rewards: true,
+                content_template: Some(
+                    "agent.missionTemplatizedContent_EpicArcTalkToAgentMission".into(),
+                ),
+                dungeon_id: None,
+            },
+        );
+    }
+    ctx.sde = std::sync::Arc::new(sde);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.standings.insert(arc_ag.corporation_id, 5.0);
+            ch.standings.insert(500_001, 5.0);
+        }
+        // Pre-existing legacy `epic_arc_id = 2` (faction 500_001) with 14_603 already completed.
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[EpicArcStateEntry {
+                epic_arc_id: 2,
+                agent_id: arc_ag.agent_id,
+                faction_id: 500_001,
+                chapter: 1,
+                completed_missions: vec![14_603],
+                chosen_branch: None,
+                completed_at_unix: None,
+                cooldown_until_unix: None,
+            }],
+        );
+    });
+
+    let mut sess = char_session(char_id, Some(sys_id), Some(st_id));
+    let offer_rep = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(1), PyRep::Integer(arc_ag.agent_id)],
+        &kw,
+    )
+    .await
+    .expect("Epic Arc offer skips legacy-completed 14_603 and returns 14_616");
+    let offered_mid = agent_action_info(&offer_rep)
+        .dict_get("missionID")
+        .and_then(PyRep::as_i64)
+        .expect("offered Epic Arc missionID") as u32;
+    assert_eq!(
+        offered_mid, 14_616,
+        "legacy epic_arc_id=2 entry must exclude completed mission 14_603"
+    );
+
+    // Combining legacy (epic_arc_id=2) and canonical (epic_arc_id=40) incomplete records
+    // must aggregate completed_missions and exhaust the pool -> NoMissionsAvailable.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 1,
+                    completed_missions: vec![14_603],
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: 40,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 2,
+                    completed_missions: vec![14_616],
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+            ],
+        );
+    });
+    let exhausted_err = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(1), PyRep::Integer(arc_ag.agent_id)],
+        &kw,
+    )
+    .await
+    .expect_err("all Epic Arc missions completed across coalesced entries must exhaust pool");
+    assert_eq!(exhausted_err.code, "NoMissionsAvailable");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l4_security_vs_anomic_burner_ship_restrictions_and_remote_completion() {
+    let mut ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let kw = HashMap::new();
+    let ag4 = find_standard_agent(&ctx, 4);
+    let sys_id = ag4.solar_system_id.unwrap();
+    let st_id = ag4.station_id.unwrap();
+
+    let did_normal = 9_900_101_u32;
+    let did_burner = 9_900_102_u32;
+    let mid_normal = 990_101_u32;
+    let mid_burner = 16_154_u32;
+
+    let mut base_sde = (*ctx.sde).clone();
+    base_sde.dungeons.insert(
+        did_normal,
+        eve_sde::DungeonTemplate {
+            dungeon_id: did_normal,
+            name: "The Blockade (Level 4)".into(),
+            archetype_id: Some(20),
+            faction_id: Some(500_001),
+            difficulty: Some(4),
+        },
+    );
+    base_sde.dungeons.insert(
+        did_burner,
+        eve_sde::DungeonTemplate {
+            dungeon_id: did_burner,
+            name: "Anomic Base (Level 4)".into(),
+            archetype_id: Some(20),
+            faction_id: Some(500_010),
+            difficulty: Some(5),
+        },
+    );
+
+    // 1. Normal non-Anomic L4 Security mission must NOT set is_anomic_burner, must report
+    //    shipRestrictions == 0, empty restrictedShipTypes, and reject remote DoAction(7).
+    let mut sde_normal = base_sde.clone();
+    sde_normal.missions.clear();
+    sde_normal.missions.insert(
+        mid_normal,
+        eve_sde::MissionTemplate {
+            mission_id: mid_normal,
+            title: "The Blockade".into(),
+            is_courier: false,
+            lp_alpha: 1_000,
+            lp_omega: 2_000,
+            has_standing_rewards: true,
+            content_template: Some("agent.missionTemplatizedContent_BasicKillMission".into()),
+            dungeon_id: Some(did_normal),
+        },
+    );
+    ctx.sde = std::sync::Arc::new(sde_normal);
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.standings.insert(ag4.corporation_id, 6.0);
+        }
+    });
+
+    let mut sess = char_session(char_id, Some(sys_id), Some(st_id));
+    let normal_offer = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(1), PyRep::Integer(ag4.agent_id)],
+        &kw,
+    )
+    .await
+    .expect("L4 Security non-Anomic offer succeeds");
+    assert_eq!(
+        agent_action_info(&normal_offer).dict_get("missionID"),
+        Some(&PyRep::Integer(mid_normal as i64))
+    );
+    ctx.db.with_snapshot(|snap| {
+        let m = snap
+            .missions
+            .get_by_character_template(char_id, mid_normal)
+            .expect("offered normal L4 mission");
+        assert!(
+            !m.is_anomic_burner,
+            "normal L4 Security mission must not be flagged is_anomic_burner"
+        );
+    });
+    call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[
+            PyRep::Integer(3),
+            PyRep::Integer(ag4.agent_id),
+            PyRep::Integer(mid_normal as i64),
+        ],
+        &kw,
+    )
+    .await
+    .expect("Accept normal L4 Security mission");
+
+    for method in ["GetMissionObjectiveInfo", "GetMissionJournalInfo"] {
+        let info = call_agent_mgr(
+            &ctx,
+            &mut sess,
+            method,
+            &[PyRep::Integer(ag4.agent_id), PyRep::Integer(mid_normal as i64)],
+            &kw,
+        )
+        .await
+        .expect(method);
+        let Some(PyRep::List(duns)) = info.dict_get("dungeons") else {
+            panic!("{method} must include dungeons list");
+        };
+        assert_eq!(duns.len(), 1);
+        assert_eq!(
+            duns[0].dict_get("dungeonID"),
+            Some(&PyRep::Integer(did_normal as i64))
+        );
+        assert_eq!(
+            duns[0].dict_get("shipRestrictions"),
+            Some(&PyRep::Integer(0)),
+            "normal L4 Security mission must emit shipRestrictions == 0 in {method}"
+        );
+    }
+
+    let normal_restr = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "GetDungeonShipRestrictions",
+        &[PyRep::Integer(did_normal as i64)],
+        &kw,
+    )
+    .await
+    .expect("GetDungeonShipRestrictions for normal L4 Security mission");
+    assert_eq!(
+        normal_restr.dict_get("restrictedShipTypes"),
+        Some(&PyRep::List(Vec::new()))
+    );
+
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::edit(snap, char_id, mid_normal, |m| {
+            m.npcs_remaining = 0;
+        });
+    });
+    let mut remote_sess = char_session(char_id, Some(sys_id + 1), None);
+    let remote_err = call_agent_mgr(
+        &ctx,
+        &mut remote_sess,
+        "DoAction",
+        &[
+            PyRep::Integer(7),
+            PyRep::Integer(ag4.agent_id),
+            PyRep::Integer(mid_normal as i64),
+        ],
+        &kw,
+    )
+    .await
+    .expect_err("normal L4 Security mission must reject remote DoAction(7)");
+    assert_eq!(remote_err.code, "CannotCompleteRemotely");
+
+    // 2. Anomic Burner mission must emit shipRestrictions == 1, non-empty restrictedShipTypes,
+    //    and preserve consistent template restrictions before & after accept.
+    let mut sde_burner = base_sde;
+    sde_burner.missions.clear();
+    sde_burner.missions.insert(
+        mid_burner,
+        eve_sde::MissionTemplate {
+            mission_id: mid_burner,
+            title: "Anomic Base ".into(),
+            is_courier: false,
+            lp_alpha: 10_000,
+            lp_omega: 14_500,
+            has_standing_rewards: true,
+            content_template: Some("agent.missionTemplatizedContent_BasicKillMission".into()),
+            dungeon_id: Some(did_burner),
+        },
+    );
+    ctx.sde = std::sync::Arc::new(sde_burner);
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+    });
+
+    let template_restr = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "GetDungeonShipRestrictions",
+        &[PyRep::Integer(did_burner as i64)],
+        &kw,
+    )
+    .await
+    .expect("GetDungeonShipRestrictions by Anomic template dungeonID");
+    let Some(PyRep::List(template_restricted_list)) =
+        template_restr.dict_get("restrictedShipTypes")
+    else {
+        panic!("expected restrictedShipTypes list for Anomic dungeon");
+    };
+    assert!(
+        !template_restricted_list.is_empty(),
+        "Anomic template dungeon lookup must report restricted heavy ship types"
+    );
+
+    let burner_offer = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(1), PyRep::Integer(ag4.agent_id)],
+        &kw,
+    )
+    .await
+    .expect("L4 Security Anomic Burner offer succeeds");
+    assert_eq!(
+        agent_action_info(&burner_offer).dict_get("missionID"),
+        Some(&PyRep::Integer(mid_burner as i64))
+    );
+    ctx.db.with_snapshot(|snap| {
+        let m = snap
+            .missions
+            .get_by_character_template(char_id, mid_burner)
+            .expect("offered Anomic Burner mission");
+        assert!(m.is_anomic_burner);
+    });
+    call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[
+            PyRep::Integer(3),
+            PyRep::Integer(ag4.agent_id),
+            PyRep::Integer(mid_burner as i64),
+        ],
+        &kw,
+    )
+    .await
+    .expect("Accept Anomic Burner mission");
+
+    for method in ["GetMissionObjectiveInfo", "GetMissionJournalInfo"] {
+        let info = call_agent_mgr(
+            &ctx,
+            &mut sess,
+            method,
+            &[PyRep::Integer(ag4.agent_id), PyRep::Integer(mid_burner as i64)],
+            &kw,
+        )
+        .await
+        .expect(method);
+        let Some(PyRep::List(duns)) = info.dict_get("dungeons") else {
+            panic!("{method} must include dungeons list");
+        };
+        assert_eq!(duns.len(), 1);
+        assert_eq!(
+            duns[0].dict_get("dungeonID"),
+            Some(&PyRep::Integer(did_burner as i64))
+        );
+        assert_eq!(
+            duns[0].dict_get("shipRestrictions"),
+            Some(&PyRep::Integer(1)),
+            "Anomic Burner mission must emit shipRestrictions == 1 in {method}"
+        );
+    }
+
+    let burner_restr = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "GetDungeonShipRestrictions",
+        &[PyRep::Integer(did_burner as i64)],
+        &kw,
+    )
+    .await
+    .expect("GetDungeonShipRestrictions for active Anomic Burner mission");
+    let Some(PyRep::List(burner_restricted_list)) = burner_restr.dict_get("restrictedShipTypes")
+    else {
+        panic!("expected restrictedShipTypes list");
+    };
+    assert_eq!(burner_restricted_list, template_restricted_list);
+    assert!(burner_restricted_list.contains(&PyRep::Integer(638)));
+    assert!(!burner_restricted_list.contains(&PyRep::Integer(587)));
+}

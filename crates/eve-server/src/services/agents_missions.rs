@@ -1165,7 +1165,7 @@ fn handle_get_dungeon_ship_restrictions(
                 ctx.sde
                     .missions
                     .values()
-                    .any(|t| t.dungeon_id == Some(did) && t.title.contains("Anomic"))
+                    .any(|t| t.dungeon_id == Some(did) && is_anomic_burner_title(&t.title))
             })
     });
     let restricted = if is_burner_restricted {
@@ -1960,6 +1960,12 @@ async fn handle_get_mission_info(
             .get(&mission_id)
             .and_then(|mt| mt.dungeon_id)
             .filter(|did| ctx.sde.dungeons.contains_key(did));
+        let has_ship_restrictions = m.is_anomic_burner
+            || ctx
+                .sde
+                .missions
+                .get(&mission_id)
+                .is_some_and(|t| is_anomic_burner_title(&t.title));
         if let Some(sde_dungeon_id) = sde_dungeon_id_opt.map(i64::from) {
             let dungeon_owner_id = u32::try_from(sde_dungeon_id)
                 .ok()
@@ -2000,7 +2006,10 @@ async fn handle_get_mission_info(
                     PyRep::String("objectiveCompleted".into()),
                     PyRep::Bool(completion_status > 0),
                 ),
-                (PyRep::String("shipRestrictions".into()), PyRep::Integer(0)),
+                (
+                    PyRep::String("shipRestrictions".into()),
+                    PyRep::Integer(i64::from(has_ship_restrictions)),
+                ),
                 (
                     PyRep::String("completed".into()),
                     PyRep::Bool(completion_status > 0),

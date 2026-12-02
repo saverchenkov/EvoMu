@@ -644,47 +644,21 @@ async fn warp_target_enum_replaces_loc_lt_64_heuristics_and_resolves_typed_varia
         ));
     }
 
-    // Typed UserErrorKey mapping on AgentWarpError::into_rpc (no CustomInfo fallback for real keys).
-    assert!(matches!(
-        AgentWarpError::InvalidMissionLocation.into_rpc("gone").client_error.as_deref(),
-        Some(eve_proto::ClientError::User {
-            key: eve_proto::UserErrorKey::WarpDestinationGone,
-            ..
-        })
-    ));
-    assert!(matches!(
-        AgentWarpError::NoActiveShip.into_rpc("no ship").client_error.as_deref(),
-        Some(eve_proto::ClientError::User {
-            key: eve_proto::UserErrorKey::CantShipNotPresent,
-            ..
-        })
-    ));
-    assert!(matches!(
-        AgentWarpError::ShipDocked.into_rpc("docked").client_error.as_deref(),
-        Some(eve_proto::ClientError::User {
-            key: eve_proto::UserErrorKey::CantShipNotPresent,
-            ..
-        })
-    ));
-    assert!(matches!(
-        AgentWarpError::ShipNotInSpace.into_rpc("not in space").client_error.as_deref(),
-        Some(eve_proto::ClientError::Rejected {
-            key: eve_proto::UserErrorKey::CantShipNotPresent,
-            ..
-        })
-    ));
-    assert!(matches!(
-        AgentWarpError::CrossSystemWarp.into_rpc("cross").client_error.as_deref(),
-        Some(eve_proto::ClientError::User {
-            key: eve_proto::UserErrorKey::WarpDestinationGone,
-            ..
-        })
-    ));
-    assert!(matches!(
-        AgentWarpError::BookmarkExpired.into_rpc("expired").client_error.as_deref(),
-        Some(eve_proto::ClientError::User {
-            key: eve_proto::UserErrorKey::WarpDestinationGone,
-            ..
-        })
-    ));
+    // Typed UserErrorKey + RejectionFacts mapping on AgentWarpError::into_rpc.
+    for (variant, expected_key) in [
+        (AgentWarpError::InvalidMissionLocation, eve_proto::UserErrorKey::WarpDestinationGone),
+        (AgentWarpError::NoActiveShip, eve_proto::UserErrorKey::CantShipNotPresent),
+        (AgentWarpError::ShipDocked, eve_proto::UserErrorKey::CantShipNotPresent),
+        (AgentWarpError::ShipNotInSpace, eve_proto::UserErrorKey::CantShipNotPresent),
+        (AgentWarpError::CrossSystemWarp, eve_proto::UserErrorKey::WarpDestinationGone),
+        (AgentWarpError::BookmarkExpired, eve_proto::UserErrorKey::WarpDestinationGone),
+        (AgentWarpError::BookmarkNotFound, eve_proto::UserErrorKey::WarpDestinationGone),
+    ] {
+        let rpc_err = variant.into_rpc("rejected");
+        assert!(matches!(
+            rpc_err.client_error.as_deref(),
+            Some(eve_proto::ClientError::Rejected { key, .. }) if *key == expected_key
+        ));
+        assert!(rpc_err.rejection_facts().is_some());
+    }
 }

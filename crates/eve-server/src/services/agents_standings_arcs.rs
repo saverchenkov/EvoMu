@@ -2989,7 +2989,11 @@ pub(crate) async fn handle_activate_acceleration_gate(
             snap.missions
                 .get_by_character_template(char_id, mission_id)
                 .is_some_and(|mt| mt.is_anomic_burner)
-                || ctx.sde.missions.get(&mission_id).is_some_and(|t| t.title.contains("Anomic"))
+                || ctx
+                    .sde
+                    .missions
+                    .get(&mission_id)
+                    .is_some_and(|t| super::is_anomic_burner_title(&t.title))
         });
         let kind = if is_burner_gate {
             crate::services::space_nav_movement_guard::AccelerationGateKind::AnomicBurner
@@ -3016,9 +3020,11 @@ pub(crate) async fn handle_activate_acceleration_gate(
             .missions
             .get_by_character_template(char_id, mission_id)
             .is_some_and(|mt| mt.is_anomic_burner)
-            || ctx.sde.missions
+            || ctx
+                .sde
+                .missions
                 .get(&mission_id)
-                .is_some_and(|t| t.title.contains("Anomic"));
+                .is_some_and(|t| super::is_anomic_burner_title(&t.title));
         if is_burner {
             if let Some(ship_id) = session.ship_id {
                 if let Some(ship_item) = snap.items.get(&ship_id) {

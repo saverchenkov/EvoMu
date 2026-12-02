@@ -395,17 +395,40 @@ impl AgentWarpError {
             Self::InvalidMissionLocation => BridgeRpcError::with_client_error(
                 "InvalidMissionLocation",
                 msg,
-                eve_proto::ClientError::user(eve_proto::UserErrorKey::WarpDestinationGone),
+                eve_proto::ClientError::rejected(
+                    eve_proto::UserErrorKey::WarpDestinationGone,
+                    eve_proto::RejectionFacts::InvalidTarget {
+                        target_id: None,
+                        module_id: None,
+                        reason: "invalid_mission_location".into(),
+                    },
+                ),
             ),
             Self::ShipDocked => BridgeRpcError::with_client_error(
                 "ShipDocked",
                 msg,
-                eve_proto::ClientError::user(eve_proto::UserErrorKey::CantShipNotPresent),
+                eve_proto::ClientError::rejected(
+                    eve_proto::UserErrorKey::CantShipNotPresent,
+                    eve_proto::RejectionFacts::ShipNotInSpace {
+                        ship_id: 0,
+                        char_id: None,
+                        solar_system_id: None,
+                        action: "AgentMissionWarpDocked".into(),
+                    },
+                ),
             ),
             Self::NoActiveShip => BridgeRpcError::with_client_error(
                 "NoActiveShip",
                 msg,
-                eve_proto::ClientError::user(eve_proto::UserErrorKey::CantShipNotPresent),
+                eve_proto::ClientError::rejected(
+                    eve_proto::UserErrorKey::CantShipNotPresent,
+                    eve_proto::RejectionFacts::ShipNotInSpace {
+                        ship_id: 0,
+                        char_id: None,
+                        solar_system_id: None,
+                        action: "AgentMissionWarpNoShip".into(),
+                    },
+                ),
             ),
             Self::NoSolarSystem => {
                 BridgeRpcError::with_client_error("NoSolarSystem", msg, custom_info)
@@ -419,17 +442,38 @@ impl AgentWarpError {
             Self::CrossSystemWarp => BridgeRpcError::with_client_error(
                 "CrossSystemWarp",
                 msg,
-                eve_proto::ClientError::user(eve_proto::UserErrorKey::WarpDestinationGone),
+                eve_proto::ClientError::rejected(
+                    eve_proto::UserErrorKey::WarpDestinationGone,
+                    eve_proto::RejectionFacts::InvalidTarget {
+                        target_id: None,
+                        module_id: None,
+                        reason: "cross_system_warp".into(),
+                    },
+                ),
             ),
             Self::BookmarkExpired => BridgeRpcError::with_client_error(
                 "BookmarkExpired",
                 msg,
-                eve_proto::ClientError::user(eve_proto::UserErrorKey::WarpDestinationGone),
+                eve_proto::ClientError::rejected(
+                    eve_proto::UserErrorKey::WarpDestinationGone,
+                    eve_proto::RejectionFacts::InvalidTarget {
+                        target_id: None,
+                        module_id: None,
+                        reason: "bookmark_expired".into(),
+                    },
+                ),
             ),
             Self::BookmarkNotFound => BridgeRpcError::with_client_error(
                 "BookmarkNotFound",
                 msg,
-                eve_proto::ClientError::user(eve_proto::UserErrorKey::WarpDestinationGone),
+                eve_proto::ClientError::rejected(
+                    eve_proto::UserErrorKey::WarpDestinationGone,
+                    eve_proto::RejectionFacts::InvalidTarget {
+                        target_id: None,
+                        module_id: None,
+                        reason: "bookmark_not_found".into(),
+                    },
+                ),
             ),
         }
     }

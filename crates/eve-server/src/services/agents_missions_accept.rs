@@ -78,13 +78,14 @@ pub(super) async fn handle_mission_accept_action(
                     .is_some_and(|m| m.is_anomic_burner)
             });
             if !is_mission_remote_eligible(agent_info, tmpl_opt.as_ref(), is_burner) {
-                return Some(Err(BridgeRpcError {
-                    code: "CannotAcceptRemotely".into(),
-                    message: format!(
-                        "Mission {mission_id} from agent {actual_agent_id} requires visiting the agent to accept"
-                    ),
-                    client_error: None,
-                }));
+                let msg = format!(
+                    "Mission {mission_id} from agent {actual_agent_id} requires visiting the agent to accept"
+                );
+                return Some(Err(BridgeRpcError::with_client_error(
+                    "CannotAcceptRemotely",
+                    msg.clone(),
+                    eve_proto::ClientError::CustomInfo(msg),
+                )));
             }
         }
     }

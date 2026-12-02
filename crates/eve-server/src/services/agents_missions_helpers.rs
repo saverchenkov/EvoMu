@@ -259,6 +259,12 @@ pub fn is_fw_agent(agent: &eve_sde::AgentInfo) -> bool {
     )
 }
 
+/// Returns `true` when `title` names an Anomic / Burner encounter mission.
+pub(crate) fn is_anomic_burner_title(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower.contains("anomic") || lower.contains("burner")
+}
+
 pub fn rnd_tritanium_required_qty(agent_level: u8) -> i32 {
     // Scaled by agent level: Level 1: 300, Level 2: 900, Level 3: 2700, Level 4: 8100, Level 5: 24300
     let lvl = agent_level.clamp(1, 5) as u32;
@@ -326,8 +332,7 @@ pub fn mission_matches_agent_pool_with_sde(
     if !mission_matches_agent_pool(tmpl, agent) {
         return false;
     }
-    let title_lc = tmpl.title.to_lowercase();
-    if title_lc.contains("anomic") || title_lc.contains("burner") {
+    if is_anomic_burner_title(&tmpl.title) {
         return agent.level >= 4;
     }
     let dungeon_diff = tmpl
