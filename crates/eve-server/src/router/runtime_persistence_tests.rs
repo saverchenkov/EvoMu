@@ -2207,9 +2207,9 @@ async fn r4_f2_02_serialized_rev_and_retired_gen_rejects_stale_and_post_stop_flu
     let snap2 = h_a
         .test_with_actor_state_async(|st| st.take_fighter_checkpoint_snapshot().unwrap())
         .await;
-    assert!(persist_live_fighter_snapshot_sync(&db, sys_a, &coord, &snap2, &h_a.fighter_ctx.dirty_stamp, Some(&sde), false).unwrap() >= 2);
+    assert!(persist_live_fighter_snapshot_sync(&db, sys_a, &coord, &snap2, &h_a.fighter_ctx.dirty_stamp, false).unwrap() >= 2);
     assert!(!h_a.test_with_actor_state_async(|st| st.is_fighters_dirty()).await);
-    assert_eq!(persist_live_fighter_snapshot_sync(&db, sys_a, &coord, &snap1, &h_a.fighter_ctx.dirty_stamp, Some(&sde), false).unwrap(), 0);
+    assert_eq!(persist_live_fighter_snapshot_sync(&db, sys_a, &coord, &snap1, &h_a.fighter_ctx.dirty_stamp, false).unwrap(), 0);
     assert_eq!(crate::system_actor::load_cold_fighters_for_system(&db, Some(&sde), sys_a).unwrap().tube_loads.len(), 2);
 
     fighter_test_helpers::set_fighter_unit_damage_accum_in_system(&ctx, sys_a, f1_id, 55.0);
@@ -2220,7 +2220,7 @@ async fn r4_f2_02_serialized_rev_and_retired_gen_rejects_stale_and_post_stop_flu
     assert!(ctx.systems.stop_system(sys_a).await);
     assert_eq!(ctx.systems.load_or_unload_fighter_tube(sys_a, FighterTubeOp::Unload { ship_id, tube_index: 1 }).await.unwrap(), Some(f2_id));
     let detached = std::sync::atomic::AtomicU64::new(0);
-    assert_eq!(persist_live_fighter_snapshot_sync(&db, sys_a, &coord, &stale_after_stop, &detached, Some(&sde), false).unwrap(), 0);
+    assert_eq!(persist_live_fighter_snapshot_sync(&db, sys_a, &coord, &stale_after_stop, &detached, false).unwrap(), 0);
     assert!(ctx.systems.snapshot_fighters_for_system(sys_a).tube_loads.get(&(ship_id, 1)).is_none());
 }
 
@@ -2301,7 +2301,7 @@ async fn r5_f2_03_live_legacy_migration_preserves_live_mutations_and_rejects_sta
     crate::system_actor::migrate_legacy_monolith_fighters_one_way(&db, Some(&sde), &ctx.systems, legacy, vec![], vec![], vec![((ship_id, 0), f1_id)]);
     let fg = &h.view().fighters;
     assert_eq!((fg.tube_loads.get(&(ship_id, 0)), fg.tube_loads.get(&(ship_id, 1)), fg.unit_damage_accum.get(&f2_id), fg.active_fighters.get(&f1_id).map(|s| s.squadron_size)), (Some(&(f1_id, 23_057)), Some(&(f2_id, 23_057)), Some(&99.0), Some(6)));
-    assert_eq!(persist_live_fighter_snapshot_sync(&db, sys_jita, &coord, &stale_snap, &h.fighter_ctx.dirty_stamp, Some(&sde), false).unwrap(), 0);
+    assert_eq!(persist_live_fighter_snapshot_sync(&db, sys_jita, &coord, &stale_snap, &h.fighter_ctx.dirty_stamp, false).unwrap(), 0);
     let persisted = crate::system_actor::load_cold_fighters_for_system(&db, Some(&sde), sys_jita).unwrap();
     assert_eq!((persisted.tube_loads.get(&(ship_id, 0)), persisted.unit_damage_accum.get(&f2_id)), (Some(&(f1_id, 23_057)), Some(&99.0)));
 }

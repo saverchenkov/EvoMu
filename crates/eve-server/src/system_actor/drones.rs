@@ -394,7 +394,7 @@ fn read_sqlite_drones_for_hydration(
     db: &eve_db::WorldRepository,
     solar_system_id: SolarSystemId,
     blocking: bool,
-) -> Option<(Vec<DroneSpaceState>, bool)> {
+) -> Option<Vec<DroneSpaceState>> {
     let load_res = if blocking {
         Some(db.with_sqlite_conn(|conn| {
             eve_db::sqlite_store::system_checkpoint::load_system_checkpoints::<DroneSpaceState>(
@@ -421,14 +421,13 @@ fn read_sqlite_drones_for_hydration(
             hydrated.insert(d.ball_id, d.in_solar_system(solar_system_id));
         }
     }
-    Some((hydrated.into_values().collect(), false))
+    Some(hydrated.into_values().collect())
 }
 
 pub(in crate::system_actor) fn hydrate_active_drones_in_state(
     actor_st: &mut SystemActorState,
     solar_system_id: SolarSystemId,
     drones: Vec<DroneSpaceState>,
-    _legacy_dirty: bool,
 ) -> bool {
     if !actor_st.active_drones_needs_sqlite_hydration {
         return false;
@@ -487,9 +486,9 @@ pub(in crate::system_actor) fn read_sqlite_for_shared(
     shared: &ActiveDronesSharedCtx,
     solar_system_id: SolarSystemId,
     blocking: bool,
-) -> Option<(Vec<DroneSpaceState>, bool)> {
+) -> Option<Vec<DroneSpaceState>> {
     let Some(ref db) = shared.db_opt else {
-        return Some((Vec::new(), false));
+        return Some(Vec::new());
     };
     let _flush_guard = if blocking {
         shared.flush_mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -558,9 +557,8 @@ pub(in crate::system_actor) fn hydrate_in_actor_and_refresh(
     tidi_factor_bits: &std::sync::atomic::AtomicU64,
     active_subscribers: usize,
     hydrated_drones: Vec<DroneSpaceState>,
-    legacy_dirty: bool,
 ) -> bool {
-    if hydrate_active_drones_in_state(st, solar_system_id, hydrated_drones, legacy_dirty) {
+    if hydrate_active_drones_in_state(st, solar_system_id, hydrated_drones) {
         refresh_view_and_hibernation(bp, st, view_tx, tidi_factor_bits, active_subscribers);
     }
     st.active_drones_checkpoint_dirty
@@ -579,7 +577,7 @@ pub(in crate::system_actor) fn finish_flush_in_actor(
     }
 }
 
-fn read_deferred_hydration_for_handle(handle: &SystemHandle) -> Option<(Vec<DroneSpaceState>, bool)> {
+fn read_deferred_hydration_for_handle(handle: &SystemHandle) -> Option<Vec<DroneSpaceState>> {
     handle.view().active_drones_needs_sqlite_hydration
         .then(|| read_sqlite_for_shared(&handle.drone_hydration, handle.solar_system_id, true))
         .flatten()
@@ -590,12 +588,12 @@ pub(crate) fn ensure_active_drones_hydrated_sync(handle: &SystemHandle) {
     if !handle.view().active_drones_needs_sqlite_hydration || !eve_db::lock_rank::held_lock_ranks().is_empty() {
         return;
     }
-    let Some((drones, legacy_dirty)) = read_deferred_hydration_for_handle(handle) else { return; };
+    let Some(drones) = read_deferred_hydration_for_handle(handle) else { return; };
     let _ = dispatch_actor_sync_with_deadline(
-        handle, "HydrateActiveDronesFromSqlite", ACTOR_CMD_TIMEOUT, (drones, legacy_dirty),
-        |(drones, legacy_dirty), reply| SystemCommand::HydrateActiveDronesFromSqlite { drones, legacy_dirty, reply },
-        |ctx, (drones, legacy_dirty)| {
-            hydrate_active_drones_in_state(ctx.actor_st, ctx.solar_system_id, drones, legacy_dirty);
+        handle, "HydrateActiveDronesFromSqlite", ACTOR_CMD_TIMEOUT, drones,
+        |drones, reply| SystemCommand::HydrateActiveDronesFromSqlite { drones, reply },
+        |ctx, drones| {
+            hydrate_active_drones_in_state(ctx.actor_st, ctx.solar_system_id, drones);
             Ok(())
         },
     );
@@ -618,13 +616,13 @@ fn flush_sync_from_handle(handle: &SystemHandle, shared: &ActiveDronesSharedCtx,
     let (dirty, needs) = active_drone_flush_flags(shared);
     if !dirty && !needs { return; }
     if needs {
-        let Some((drones, legacy_dirty)) = read_sqlite_for_shared(shared, sys_id, blocking) else { return; };
+        let Some(drones) = read_sqlite_for_shared(shared, sys_id, blocking) else { return; };
         let _ = send_drone_flush_step(
             handle,
-            (drones, legacy_dirty),
-            |(drones, legacy_dirty), reply| SystemCommand::HydrateActiveDronesFromSqlite { drones, legacy_dirty, reply },
-            |ctx, (drones, legacy_dirty)| {
-                hydrate_active_drones_in_state(ctx.actor_st, sys_id, drones, legacy_dirty);
+            drones,
+            |drones, reply| SystemCommand::HydrateActiveDronesFromSqlite { drones, reply },
+            |ctx, drones| {
+                hydrate_active_drones_in_state(ctx.actor_st, sys_id, drones);
                 Ok(())
             },
         );
@@ -653,9 +651,9 @@ pub(in crate::system_actor) async fn flush_from_handle_async(handle: &SystemHand
     if !dirty && !needs { return; }
     if needs {
         let (shared, sys_id) = (shared_ref.clone(), handle.solar_system_id);
-        if let Some((drones, legacy_dirty)) = tokio::task::spawn_blocking(move || read_sqlite_for_shared(&shared, sys_id, true)).await.ok().flatten() {
+        if let Some(drones) = tokio::task::spawn_blocking(move || read_sqlite_for_shared(&shared, sys_id, true)).await.ok().flatten() {
             let _ = call_actor_result_with_deadline(handle, "HydrateActiveDronesFromSqlite", ACTOR_CMD_TIMEOUT, |reply| {
-                SystemCommand::HydrateActiveDronesFromSqlite { drones, legacy_dirty, reply }
+                SystemCommand::HydrateActiveDronesFromSqlite { drones, reply }
             }).await;
         }
     }
@@ -1306,14 +1304,12 @@ pub(in crate::system_actor) fn handle_drone_runtime_command(
         }
         SystemCommand::HydrateActiveDronesFromSqlite {
             drones,
-            legacy_dirty,
             reply,
         } => {
             hydrate_active_drones_in_state(
                 exec_ctx.actor_st,
                 exec_ctx.solar_system_id,
                 drones,
-                legacy_dirty,
             );
             defer_cmd_reply(exec_ctx, reply, Ok(()));
             None
@@ -1651,7 +1647,7 @@ impl SystemHandle {
             return;
         }
         let h = self.clone();
-        if let Some((drones, legacy_dirty)) =
+        if let Some(drones) =
             tokio::task::spawn_blocking(move || read_deferred_hydration_for_handle(&h))
                 .await
                 .ok()
@@ -1663,7 +1659,6 @@ impl SystemHandle {
                 ACTOR_CMD_TIMEOUT,
                 |reply| SystemCommand::HydrateActiveDronesFromSqlite {
                     drones,
-                    legacy_dirty,
                     reply,
                 },
             )

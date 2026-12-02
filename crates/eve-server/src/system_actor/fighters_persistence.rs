@@ -34,7 +34,6 @@ pub(crate) struct FighterHandleCtx {
     pub(crate) dirty_stamp: Arc<AtomicU64>,
     pub(crate) persist: Arc<FighterPersistCoord>,
     pub(crate) db_opt: Option<Arc<WorldRepository>>,
-    pub(crate) sde_opt: Option<Arc<SdeRegistry>>,
 }
 
 const DEFAULT_FALLBACK_SYSTEM_ID: SolarSystemId = 30_000_142;
@@ -375,7 +374,6 @@ pub(crate) fn persist_live_fighter_snapshot_sync(
     coord: &FighterPersistCoord,
     snap: &FighterCheckpointSnapshot,
     dirty_stamp: &AtomicU64,
-    _sde_opt: Option<&SdeRegistry>,
     allow_during_stopping: bool,
 ) -> Result<usize, String> {
     if solar_system_id == CLUSTER_SYSTEM_ID {

@@ -228,8 +228,6 @@ pub(crate) struct WeaponEffectsFlushCoord {
     pub dirty: AtomicBool,
     pub needs_hydration: AtomicBool,
     pub retry_needed: AtomicBool,
-    /// Retired legacy-prune flag retained at `false` for untouched `system_actor` flush guards.
-    pub has_pending_legacy_prune: AtomicBool,
     pub seq: AtomicU64,
     pub flushed_seq: AtomicU64,
     pub sqlite_persist_lock: Mutex<u64>,
@@ -278,13 +276,6 @@ pub(in crate::system_actor) fn mark_intents_retry_needed(intents: &[post_unlock:
         }
     }
 }
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct RegistryWeaponEffectsState;
-
-/// Retired command payload marker retained for untouched `system_actor/commands.rs`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LegacyWeaponEffectsPruneKeys;
 
 #[derive(Debug, Clone)]
 pub(crate) struct WeaponEffectsCheckpointOp {
@@ -487,16 +478,13 @@ pub(in crate::system_actor) fn init_actor_weapon_effects(
     state: &mut SystemActorState,
     registry: &SystemRegistry,
     solar_system_id: SolarSystemId,
-    _ballpark: &Ballpark,
     db_read_safe: bool,
     initial_ops: &mut post_unlock::PostUnlockOps,
 ) {
-    let _ = &registry.weapon_effects_rt_state; // Field on SystemRegistry (`system_actor.rs:581`) is outside amended R6 scope.
     let coord = Arc::new(WeaponEffectsFlushCoord {
         dirty: AtomicBool::new(false),
         needs_hydration: AtomicBool::new(false),
         retry_needed: AtomicBool::new(false),
-        has_pending_legacy_prune: AtomicBool::new(false),
         seq: AtomicU64::new(0),
         flushed_seq: AtomicU64::new(0),
         sqlite_persist_lock: Mutex::new(0),
@@ -1177,7 +1165,6 @@ pub(in crate::system_actor) fn handle_weapon_effects_command(
             spools,
             missiles,
             breachers,
-            legacy_prune: _,
             reply,
         } => {
             let applied = if exec_ctx.actor_st.weapon_effects_needs_sqlite_hydration {
@@ -1400,7 +1387,6 @@ impl SystemHandle {
                 spools: loaded.spools,
                 missiles: loaded.missiles,
                 breachers: loaded.breachers,
-                legacy_prune: None,
                 reply,
             },
         )
@@ -1435,7 +1421,6 @@ impl SystemHandle {
                 spools: loaded.spools,
                 missiles: loaded.missiles,
                 breachers: loaded.breachers,
-                legacy_prune: None,
                 reply,
             },
             |ctx: &mut BallOpsCtx<'_>, loaded| {

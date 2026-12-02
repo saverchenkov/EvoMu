@@ -578,7 +578,6 @@ pub struct SystemRegistry {
     /// Per-solar-system environment effect overrides owned by this `SystemRegistry` (`#1583` Track 2).
     pub system_wide_effects: RankedRwLock<view::SystemWideEffectsState, RANK_LEAF>,
     pub(crate) drone_rt_state: drones::RegistryDroneRuntimeState,
-    pub(crate) weapon_effects_rt_state: weapon_effects::RegistryWeaponEffectsState,
     npc_runtime: Arc<RankedRwLock<crate::services::npc_runtime_store::NpcRuntimeState, RANK_LEAF>>,
     runtime_handle: RankedRwLock<Option<tokio::runtime::Handle>, RANK_LEAF>,
     ct_actor_driver: std::sync::Mutex<Option<Arc<CtActorDriver>>>,
@@ -922,13 +921,8 @@ impl<'a> ActorCallbackState<'a> {
                 .weapon_effects_coord
                 .retry_needed
                 .load(std::sync::atomic::Ordering::Acquire);
-            let pending_prune = actor_st
-                .weapon_effects_coord
-                .has_pending_legacy_prune
-                .load(std::sync::atomic::Ordering::Acquire);
             if actor_st.weapon_effects_dirty
                 && !retry
-                && !pending_prune
                 && flushed >= actor_st.weapon_effects_seq
             {
                 actor_st.weapon_effects_dirty = false;
@@ -1103,7 +1097,7 @@ fn flush_actor_active_drones_with(
         return;
     }
     if needs {
-        let Some((h, l)) =
+        let Some(h) =
             drones::read_sqlite_for_shared(drone_hydration_actor, solar_system_id, blocking)
         else {
             return;
@@ -1116,7 +1110,6 @@ fn flush_actor_active_drones_with(
             tidi_factor_bits_actor,
             event_tx_actor.receiver_count(),
             h,
-            l,
         );
     }
     if !dirty {
@@ -2805,7 +2798,6 @@ impl SystemRegistry {
             lifecycle_test_hooks: Default::default(),
             system_wide_effects: RankedRwLock::new(view::SystemWideEffectsState::default()),
             drone_rt_state: drones::RegistryDroneRuntimeState::default(),
-            weapon_effects_rt_state: Default::default(),
             npc_runtime: Arc::new(RankedRwLock::new(Default::default())),
             runtime_handle: RankedRwLock::new(None),
             ct_actor_driver: std::sync::Mutex::new(None),
@@ -5290,7 +5282,7 @@ impl SystemRegistry {
             ..Default::default()
         };
         drones::init_actor_active_drones(&mut initial_actor_state, self, solar_system_id, db_read_safe);
-        weapon_effects::init_actor_weapon_effects(&mut initial_actor_state, self, solar_system_id, &initial_ballpark, db_read_safe, &mut initial_post_unlock_ops);
+        weapon_effects::init_actor_weapon_effects(&mut initial_actor_state, self, solar_system_id, db_read_safe, &mut initial_post_unlock_ops);
         let broadcast_seq_gate_actor = Arc::clone(&initial_actor_state.broadcast_seq_gate);
         if db_read_safe {
             let dyn_ids: Vec<BallId> = initial_ballpark.balls.keys().copied().filter(|&bid| !initial_ballpark.is_static_ball(bid)).collect();
@@ -6196,7 +6188,7 @@ impl SystemRegistry {
                 };
                 if ok_to_flush {
                     if let Some(snap) = owned_state.actor_state.take_fighter_checkpoint_snapshot() {
-                        if let Err(err) = fighters_persistence::persist_live_fighter_snapshot_sync(db, solar_system_id, &coord, &snap, &dirty_stamp, sde.as_deref(), true) {
+                        if let Err(err) = fighters_persistence::persist_live_fighter_snapshot_sync(db, solar_system_id, &coord, &snap, &dirty_stamp, true) {
                             tracing::warn!(solar_system_id, error = %err, "SystemActor failed to flush fighter checkpoint on shutdown; keeping dirty flag");
                         }
                     }
@@ -6298,7 +6290,7 @@ impl SystemRegistry {
         let fighters_needs_hydration =
             Arc::new(std::sync::atomic::AtomicBool::new(fighters_needs_sqlite_hydration));
         let fighter_ctx = Arc::new(fighters_persistence::FighterHandleCtx {
-            dirty_stamp: fighters_dirty_stamp, persist: Arc::clone(&self.fighter_persist), db_opt: self.db.clone(), sde_opt: self.sde.clone(),
+            dirty_stamp: fighters_dirty_stamp, persist: Arc::clone(&self.fighter_persist), db_opt: self.db.clone(),
         });
         let handle = SystemHandle {
             solar_system_id, cmd_tx,
