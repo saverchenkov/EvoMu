@@ -480,7 +480,7 @@ pub fn collect_production_crate_src_dirs(
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if excluded_crates.contains(name) {
+        if excluded_crates.contains(name) || name == crate::workspace_layout::EXTRACTED_IT_CRATE {
             continue;
         }
         let src_dir = path.join("src");
@@ -1512,9 +1512,9 @@ fn find_matching_delim_end(bytes: &[u8], mut pos: usize, open: u8, close: u8) ->
 /// Generic side-by-side container holding two independent test contexts (`left` and `right`)
 /// running concurrently within the same OS process (`#1583` Track 1).
 ///
-/// Placed in `eve-testkit` so both DB/SDE tests here and `ServerContext`-level tests in
-/// `eve-server/tests/it/common.rs` can share the same pair semantics without reversing the
-/// workspace dependency direction (`eve-server` -> `eve-testkit`).
+/// Placed in `eve-testkit` so both DB/SDE tests here and `ServerContext`-level integration tests
+/// (under `crates/eve-server/tests/it` or `crates/eve-server-it`) can share the same pair semantics
+/// without reversing the workspace dependency direction (`eve-server` -> `eve-testkit`).
 #[derive(Debug, Clone)]
 pub struct TwoContextPair<C> {
     pub left: C,

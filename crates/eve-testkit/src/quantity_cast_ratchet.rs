@@ -12,10 +12,15 @@
 
 #![forbid(unsafe_code)]
 
-use crate::arch_debt_ratchet::{validate_per_file_baseline, validate_per_file_counts};
+use crate::arch_debt_ratchet::{
+    validate_per_file_baseline, validate_per_file_counts_with_prefix,
+};
 use crate::client_harness::{is_ident_byte, strip_rust_comments_and_literals};
 use crate::notify_ratchet::{
     collect_rs_files_recursive, find_cfg_test_attr_end, is_test_only_rel_path, strip_cfg_test_items,
+};
+use crate::workspace_layout::{
+    default_workspace_root, lookup_baseline_count, server_source_roots, CrateSourceRoot,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
@@ -97,10 +102,8 @@ pub fn default_ratchet_path() -> PathBuf {
 
 /// Returns the default path to `crates/eve-server/src/services`.
 pub fn default_services_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("eve-server")
-        .join("src")
+    crate::workspace_layout::default_server_src_dir()
+        .unwrap_or_else(|e| panic!("{e}"))
         .join("services")
 }
 
@@ -141,9 +144,16 @@ impl QuantityCastRatchet {
         Ok(())
     }
 
-    /// Scans live `crates/eve-server/src/services/` and enforces all ratchet rules.
+    /// Scans all server-family crate `services/` directories in the live workspace and enforces all rules.
     pub fn verify_default(&self) -> Result<QuantityCastVerifiedSummary, String> {
-        self.verify_dir(&default_services_dir())
+        self.verify_workspace(&default_workspace_root())
+    }
+
+    /// Scans all server-family crate `services/` directories under `workspace_root` and enforces all rules.
+    pub fn verify_workspace(&self, workspace_root: &Path) -> Result<QuantityCastVerifiedSummary, String> {
+        self.validate()?;
+        let report = scan_workspace_for_quantity_casts(workspace_root)?;
+        self.assert_ratchet(&report)
     }
 
     /// Scans `services_dir` and asserts observed counts do not exceed per-file baselines.
@@ -177,23 +187,36 @@ impl QuantityCastRatchet {
                 .rules
                 .get(rule_name)
                 .ok_or_else(|| format!("missing rule `{rule_name}`"))?;
-            if let Err(err) =
-                validate_per_file_counts(rule_name, rule.zero_required, &rule.files, observed)
-            {
+            if let Err(err) = validate_per_file_counts_with_prefix(
+                rule_name,
+                rule.zero_required,
+                &rule.files,
+                observed,
+                Some("crates/eve-server/src/services/"),
+            ) {
                 let mut detail = vec![err];
                 for (rel_file, &obs_count) in observed {
                     let max_count = if rule.zero_required {
                         0
                     } else {
-                        rule.files.get(rel_file).copied().unwrap_or(0)
+                        lookup_baseline_count(
+                            &rule.files,
+                            rel_file,
+                            Some("crates/eve-server/src/services/"),
+                        )
+                        .unwrap_or(0)
                     };
                     if obs_count > max_count {
                         for finding in report.findings.iter().filter(|f| {
                             f.kind == kind && f.rel_file == *rel_file
                         }) {
+                            let loc_path = if finding.rel_file.starts_with("crates/") {
+                                finding.rel_file.clone()
+                            } else {
+                                format!("crates/eve-server/src/services/{}", finding.rel_file)
+                            };
                             detail.push(format!(
-                                "  - crates/eve-server/src/services/{}:{} (`{} as {}`)",
-                                finding.rel_file,
+                                "  - {loc_path}:{} (`{} as {}`)",
                                 finding.line,
                                 finding.lhs.split_whitespace().collect::<Vec<_>>().join(" "),
                                 finding.target_type
@@ -225,15 +248,15 @@ impl QuantityCastRatchet {
     }
 }
 
-/// Loads `quantity_cast_ratchet.json`, verifies live `crates/eve-server/src/services` against
-/// its falling baseline, and returns the verified summary (panicking with diagnostics on failure).
+/// Loads `quantity_cast_ratchet.json`, verifies all server-family `services/` directories in the
+/// live workspace against its falling baseline, and returns the verified summary.
 pub fn verify_repo_ratchet() -> QuantityCastVerifiedSummary {
     let ratchet =
         QuantityCastRatchet::load_default().expect("load quantity_cast_ratchet.json");
     assert_eq!(ratchet.version, 2);
     let summary = ratchet
         .verify_default()
-        .expect("live crates/eve-server/src/services must satisfy quantity_cast_ratchet.json");
+        .expect("live server services must satisfy quantity_cast_ratchet.json");
     assert!(summary.scanned_files >= 100);
     assert!(
         ratchet.rules[RULE_DIRECT_QUANTITY_CASTS].zero_required,
@@ -266,32 +289,68 @@ pub fn assert_ratchet() {
 pub fn scan_services_dir_for_quantity_casts(
     services_dir: &Path,
 ) -> Result<QuantityCastScanReport, String> {
-    let mut files = Vec::new();
-    collect_rs_files_recursive(services_dir, services_dir, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let primary_root = CrateSourceRoot {
+        crate_name: crate::workspace_layout::PRIMARY_SERVER_CRATE.to_string(),
+        crate_dir: services_dir.to_path_buf(),
+        src_dir: services_dir.to_path_buf(),
+    };
+    scan_services_roots_for_quantity_casts(&[(primary_root, services_dir.to_path_buf())])
+}
 
-    let cfg_test_targets = collect_cfg_test_module_targets(&files)?;
+/// Scans all server-family crate `services/` directories under `workspace_root` for quantity-narrowing casts.
+pub fn scan_workspace_for_quantity_casts(
+    workspace_root: &Path,
+) -> Result<QuantityCastScanReport, String> {
+    let roots = server_source_roots(workspace_root)?;
+    let service_roots: Vec<(CrateSourceRoot, PathBuf)> = roots
+        .into_iter()
+        .filter_map(|root| {
+            let svc_dir = root.src_dir.join("services");
+            svc_dir.is_dir().then_some((root, svc_dir))
+        })
+        .collect();
+    if service_roots.is_empty() {
+        return Err(format!(
+            "No server-family services/ directories found under {}",
+            workspace_root.join("crates").display()
+        ));
+    }
+    scan_services_roots_for_quantity_casts(&service_roots)
+}
+
+fn scan_services_roots_for_quantity_casts(
+    service_roots: &[(CrateSourceRoot, PathBuf)],
+) -> Result<QuantityCastScanReport, String> {
     let mut report = QuantityCastScanReport::default();
 
-    for (rel_file, path) in files {
-        if is_test_only_rel_path(&rel_file) || cfg_test_targets.contains(&rel_file) {
-            continue;
-        }
-        let raw = std::fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        let clean = strip_cfg_test_items(&strip_rust_comments_and_literals(&raw));
-        report.scanned_files += 1;
+    for (root, services_dir) in service_roots {
+        let mut files = Vec::new();
+        collect_rs_files_recursive(services_dir, services_dir, &mut files)?;
+        files.sort_by(|a, b| a.0.cmp(&b.0));
 
-        for finding in scan_clean_source_for_quantity_casts(&rel_file, &clean) {
-            match finding.kind {
-                QuantityCastKind::Direct => {
-                    *report.direct_counts.entry(finding.rel_file.clone()).or_insert(0) += 1;
-                }
-                QuantityCastKind::Clamped => {
-                    *report.clamped_counts.entry(finding.rel_file.clone()).or_insert(0) += 1;
-                }
+        let cfg_test_targets = collect_cfg_test_module_targets(&files)?;
+
+        for (rel_file, path) in files {
+            if is_test_only_rel_path(&rel_file) || cfg_test_targets.contains(&rel_file) {
+                continue;
             }
-            report.findings.push(finding);
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            let clean = strip_cfg_test_items(&strip_rust_comments_and_literals(&raw));
+            report.scanned_files += 1;
+
+            let emit_key = root.ratchet_key_for_services_rel(&rel_file);
+            for finding in scan_clean_source_for_quantity_casts(&emit_key, &clean) {
+                match finding.kind {
+                    QuantityCastKind::Direct => {
+                        *report.direct_counts.entry(finding.rel_file.clone()).or_insert(0) += 1;
+                    }
+                    QuantityCastKind::Clamped => {
+                        *report.clamped_counts.entry(finding.rel_file.clone()).or_insert(0) += 1;
+                    }
+                }
+                report.findings.push(finding);
+            }
         }
     }
 

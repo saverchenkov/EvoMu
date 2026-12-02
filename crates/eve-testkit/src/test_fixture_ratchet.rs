@@ -1,10 +1,10 @@
 //! Per-file test fixture hygiene counters (`#1540`, `#1538` v2 schema, `#1496`).
 //!
-//! Tracks `crates/eve-server/tests/it/` for hand-built sessions / discarded RPC results and
-//! `crates/eve-server/tests/`, test modules, and inline `#[cfg(test)]` blocks under
-//! `crates/eve-server/src/` (excluding `mission_fixture.rs`) for direct mission store access
-//! against `crates/eve-testkit/ratchets/test_fixture_ratchet.json` so new tests use
-//! [`crate::scenario::ScenarioBuilder`], explicit RPC assertions, and `mission_fixture`.
+//! Tracks the integration-test suite (`crates/eve-server/tests/it/` or `crates/eve-server-it/`)
+//! for hand-built sessions / discarded RPC results and all server-family `tests/`, test modules,
+//! and inline `#[cfg(test)]` blocks under server `src/` (excluding `mission_fixture.rs`) for direct
+//! mission store access against `crates/eve-testkit/ratchets/test_fixture_ratchet.json` so new
+//! tests use [`crate::scenario::ScenarioBuilder`], explicit RPC assertions, and `mission_fixture`.
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +12,10 @@ use crate::arch_debt_ratchet::validate_per_file_counts;
 use crate::client_harness::{is_ident_byte, strip_rust_comments_and_literals};
 use crate::notify_ratchet::{collect_rs_files_recursive, is_test_only_rel_path};
 use crate::process_global_ratchet::cfg_test_item_ranges;
+use crate::workspace_layout::{
+    default_workspace_root, repo_rel_prefix_for_dir, resolve_it_crate_dir, resolve_it_scan_roots,
+    server_source_roots,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -46,11 +50,15 @@ fn manifest_dir() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")) }
 
 pub fn default_ratchet_path() -> PathBuf { manifest_dir().join("ratchets/test_fixture_ratchet.json") }
 
-pub fn default_it_dir() -> PathBuf { manifest_dir().join("../eve-server/tests/it") }
+pub fn default_it_dir() -> PathBuf {
+    crate::workspace_layout::default_it_tests_dir().unwrap_or_else(|e| panic!("{e}"))
+}
 
-pub fn default_server_tests_dir() -> PathBuf { manifest_dir().join("../eve-server/tests") }
+pub fn default_server_tests_dir() -> PathBuf { default_workspace_root().join("crates/eve-server/tests") }
 
-pub fn default_server_src_dir() -> PathBuf { manifest_dir().join("../eve-server/src") }
+pub fn default_server_src_dir() -> PathBuf {
+    crate::workspace_layout::default_server_src_dir().unwrap_or_else(|e| panic!("{e}"))
+}
 
 pub fn load_test_fixture_ratchet(path: &Path) -> Result<TestFixtureRatchet, String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
@@ -457,18 +465,90 @@ fn extract_cfg_test_only_src(raw: &str) -> String {
 
 /// Scans every `.rs` file under `it_dir` and returns per-file counts keyed relative to repo root.
 pub fn scan_it_fixture_counts(it_dir: &Path) -> Result<(BTreeMap<String, usize>, BTreeMap<String, usize>), String> {
-    let mut files = Vec::new();
-    collect_rs_files_recursive(it_dir, it_dir, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    scan_it_fixture_counts_in_dirs(&[it_dir.to_path_buf()])
+}
+
+/// Scans every `.rs` file across all integration-test source roots (`it_dirs`) and returns per-file
+/// counts keyed relative to repo root.
+pub fn scan_it_fixture_counts_in_dirs(
+    it_dirs: &[PathBuf],
+) -> Result<(BTreeMap<String, usize>, BTreeMap<String, usize>), String> {
+    if it_dirs.is_empty() {
+        return Err("scan_it_fixture_counts_in_dirs requires at least one directory".to_string());
+    }
     let (mut sessions, mut discards) = (BTreeMap::new(), BTreeMap::new());
-    for (rel, abs) in files {
-        let raw = std::fs::read_to_string(&abs).map_err(|e| format!("failed reading {}: {e}", abs.display()))?;
-        let key = format!("crates/eve-server/tests/it/{rel}");
-        let counts = scan_test_fixture_source(&raw);
-        if counts.hand_built_sessions > 0 { sessions.insert(key.clone(), counts.hand_built_sessions); }
-        if counts.discarded_rpc_results > 0 { discards.insert(key, counts.discarded_rpc_results); }
+    for it_dir in it_dirs {
+        let mut files = Vec::new();
+        collect_rs_files_recursive(it_dir, it_dir, &mut files)?;
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let prefix = repo_rel_prefix_for_dir(it_dir, "crates/eve-server/tests/it");
+        for (rel, abs) in files {
+            let raw = std::fs::read_to_string(&abs)
+                .map_err(|e| format!("failed reading {}: {e}", abs.display()))?;
+            let key = format!("{prefix}/{rel}");
+            let counts = scan_test_fixture_source(&raw);
+            if counts.hand_built_sessions > 0 {
+                sessions.insert(key.clone(), counts.hand_built_sessions);
+            }
+            if counts.discarded_rpc_results > 0 {
+                discards.insert(key, counts.discarded_rpc_results);
+            }
+        }
     }
     Ok((sessions, discards))
+}
+
+fn scan_mission_store_in_tests_and_src(
+    tests_dir: Option<&Path>,
+    tests_repo_prefix: &str,
+    src_dir: Option<&Path>,
+    src_repo_prefix: &str,
+    observed: &mut BTreeMap<String, usize>,
+) -> Result<(), String> {
+    if let Some(tests_dir) = tests_dir {
+        let mut test_files = Vec::new();
+        collect_rs_files_recursive(tests_dir, tests_dir, &mut test_files)?;
+        test_files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, abs) in test_files {
+            let raw = std::fs::read_to_string(&abs)
+                .map_err(|e| format!("failed reading {}: {e}", abs.display()))?;
+            let count = count_direct_mission_store_access(&raw);
+            if count > 0 {
+                observed.insert(format!("{tests_repo_prefix}/{rel}"), count);
+            }
+        }
+    }
+
+    if let Some(src_dir) = src_dir {
+        let mut src_files = Vec::new();
+        collect_rs_files_recursive(src_dir, src_dir, &mut src_files)?;
+        src_files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, abs) in src_files {
+            let Some(fname) = abs.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if fname == "mission_fixture.rs" {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&abs)
+                .map_err(|e| format!("failed reading {}: {e}", abs.display()))?;
+            let is_test_file = is_test_only_rel_path(&rel) || fname.contains("test");
+            let count = if is_test_file {
+                count_direct_mission_store_access(&raw)
+            } else {
+                let inline_tests = extract_cfg_test_only_src(&raw);
+                if inline_tests.is_empty() {
+                    0
+                } else {
+                    count_direct_mission_store_access(&inline_tests)
+                }
+            };
+            if count > 0 {
+                observed.insert(format!("{src_repo_prefix}/{rel}"), count);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Scans `crates/eve-server/tests/`, test modules under `crates/eve-server/src/`, and inline
@@ -479,46 +559,80 @@ pub fn scan_direct_mission_store_access_counts(
     server_src_dir: &Path,
 ) -> Result<BTreeMap<String, usize>, String> {
     let mut observed = BTreeMap::new();
-    let mut test_files = Vec::new();
-    collect_rs_files_recursive(server_tests_dir, server_tests_dir, &mut test_files)?;
-    test_files.sort_by(|a, b| a.0.cmp(&b.0));
-    for (rel, abs) in test_files {
-        let raw = std::fs::read_to_string(&abs)
-            .map_err(|e| format!("failed reading {}: {e}", abs.display()))?;
-        let count = count_direct_mission_store_access(&raw);
-        if count > 0 {
-            observed.insert(format!("crates/eve-server/tests/{rel}"), count);
-        }
-    }
+    let tests_prefix = repo_rel_prefix_for_dir(server_tests_dir, "crates/eve-server/tests");
+    let src_prefix = repo_rel_prefix_for_dir(server_src_dir, "crates/eve-server/src");
+    scan_mission_store_in_tests_and_src(
+        Some(server_tests_dir),
+        &tests_prefix,
+        Some(server_src_dir),
+        &src_prefix,
+        &mut observed,
+    )?;
+    Ok(observed)
+}
 
-    let mut src_files = Vec::new();
-    collect_rs_files_recursive(server_src_dir, server_src_dir, &mut src_files)?;
-    src_files.sort_by(|a, b| a.0.cmp(&b.0));
-    for (rel, abs) in src_files {
-        let Some(fname) = abs.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if fname == "mission_fixture.rs" {
-            continue;
-        }
-        let raw = std::fs::read_to_string(&abs)
-            .map_err(|e| format!("failed reading {}: {e}", abs.display()))?;
-        let is_test_file = is_test_only_rel_path(&rel) || fname.contains("test");
-        let count = if is_test_file {
-            count_direct_mission_store_access(&raw)
-        } else {
-            let inline_tests = extract_cfg_test_only_src(&raw);
-            if inline_tests.is_empty() {
-                0
-            } else {
-                count_direct_mission_store_access(&inline_tests)
+/// Scans all server-family crates (`src/` + `tests/`) and any extracted `crates/eve-server-it`
+/// crate for direct mission persistence access (`#1496`).
+pub fn scan_direct_mission_store_access_counts_in_workspace(
+    workspace_root: &Path,
+) -> Result<BTreeMap<String, usize>, String> {
+    let mut observed = BTreeMap::new();
+    for root in server_source_roots(workspace_root)? {
+        let tests_dir = root.crate_dir.join("tests");
+        scan_mission_store_in_tests_and_src(
+            tests_dir.is_dir().then_some(tests_dir.as_path()),
+            &root.repo_rel_for_crate_rel("tests"),
+            Some(root.src_dir.as_path()),
+            &format!("crates/{}/src", root.crate_name),
+            &mut observed,
+        )?;
+    }
+    if let Some(it_crate) = resolve_it_crate_dir(workspace_root) {
+        let mut it_files = Vec::new();
+        collect_rs_files_recursive(&it_crate, &it_crate, &mut it_files)?;
+        it_files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, abs) in it_files {
+            if rel.starts_with("src/")
+                && abs.file_name().and_then(|s| s.to_str()) == Some("mission_fixture.rs")
+            {
+                continue;
             }
-        };
-        if count > 0 {
-            observed.insert(format!("crates/eve-server/src/{rel}"), count);
+            let raw = std::fs::read_to_string(&abs)
+                .map_err(|e| format!("failed reading {}: {e}", abs.display()))?;
+            let count = count_direct_mission_store_access(&raw);
+            if count > 0 {
+                observed.insert(
+                    format!("crates/{}/{rel}", crate::workspace_layout::EXTRACTED_IT_CRATE),
+                    count,
+                );
+            }
         }
     }
     Ok(observed)
+}
+
+fn validate_fixture_ratchet_counts(
+    ratchet: &TestFixtureRatchet,
+    sessions_obs: &BTreeMap<String, usize>,
+    discards_obs: &BTreeMap<String, usize>,
+    mission_obs: Option<&BTreeMap<String, usize>>,
+) -> Result<(), String> {
+    let sess_pat = ratchet.patterns.get("hand_built_sessions").ok_or("missing `hand_built_sessions` pattern in test_fixture_ratchet.json")?;
+    let disc_pat = ratchet.patterns.get("discarded_rpc_results").ok_or("missing `discarded_rpc_results` pattern in test_fixture_ratchet.json")?;
+    let mut errs = Vec::new();
+    if let Err(msg) = validate_per_file_counts("hand_built_sessions", sess_pat.zero_required, &sess_pat.files, sessions_obs) {
+        errs.push(msg);
+    }
+    if let Err(msg) = validate_per_file_counts("discarded_rpc_results", disc_pat.zero_required, &disc_pat.files, discards_obs) {
+        errs.push(msg);
+    }
+    if let Some(mission_obs) = mission_obs {
+        let mission_pat = ratchet.patterns.get("direct_mission_store_access").ok_or("missing `direct_mission_store_access` pattern in test_fixture_ratchet.json")?;
+        if let Err(msg) = validate_per_file_counts("direct_mission_store_access", mission_pat.zero_required, &mission_pat.files, mission_obs) {
+            errs.push(msg);
+        }
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs.join("\n")) }
 }
 
 /// Validates live `crates/eve-server/tests/` and unit-test fixture baselines against `test_fixture_ratchet.json`.
@@ -530,26 +644,32 @@ pub fn check_test_fixture_ratchet_with_dirs(
 ) -> Result<(), String> {
     let ratchet = load_test_fixture_ratchet(ratchet_path)?;
     let (sessions_obs, discards_obs) = scan_it_fixture_counts(it_dir)?;
-    let sess_pat = ratchet.patterns.get("hand_built_sessions").ok_or("missing `hand_built_sessions` pattern in test_fixture_ratchet.json")?;
-    let disc_pat = ratchet.patterns.get("discarded_rpc_results").ok_or("missing `discarded_rpc_results` pattern in test_fixture_ratchet.json")?;
-    let mut errs = Vec::new();
-    if let Err(msg) = validate_per_file_counts("hand_built_sessions", sess_pat.zero_required, &sess_pat.files, &sessions_obs) {
-        errs.push(msg);
-    }
-    if let Err(msg) = validate_per_file_counts("discarded_rpc_results", disc_pat.zero_required, &disc_pat.files, &discards_obs) {
-        errs.push(msg);
-    }
-    if let (Some(tests_dir), Some(src_dir)) = (server_tests_dir, server_src_dir) {
-        let mission_pat = ratchet.patterns.get("direct_mission_store_access").ok_or("missing `direct_mission_store_access` pattern in test_fixture_ratchet.json")?;
-        let mission_obs = scan_direct_mission_store_access_counts(tests_dir, src_dir)?;
-        if let Err(msg) = validate_per_file_counts("direct_mission_store_access", mission_pat.zero_required, &mission_pat.files, &mission_obs) {
-            errs.push(msg);
-        }
-    }
-    if errs.is_empty() { Ok(()) } else { Err(errs.join("\n")) }
+    let mission_obs = match (server_tests_dir, server_src_dir) {
+        (Some(tests_dir), Some(src_dir)) => Some(scan_direct_mission_store_access_counts(tests_dir, src_dir)?),
+        _ => None,
+    };
+    validate_fixture_ratchet_counts(&ratchet, &sessions_obs, &discards_obs, mission_obs.as_ref())
 }
 
-/// Validates live `crates/eve-server/tests/it/` (and mission test store baselines when sibling
+/// Validates dual-path integration-test roots and all server-family crate source/test directories
+/// under `workspace_root` against `ratchet_path`.
+pub fn check_test_fixture_ratchet_in_workspace(
+    ratchet_path: &Path,
+    workspace_root: &Path,
+) -> Result<(), String> {
+    let ratchet = load_test_fixture_ratchet(ratchet_path)?;
+    let it_dirs = resolve_it_scan_roots(workspace_root)?;
+    let (sessions_obs, discards_obs) = scan_it_fixture_counts_in_dirs(&it_dirs)?;
+    let mission_obs = scan_direct_mission_store_access_counts_in_workspace(workspace_root)?;
+    validate_fixture_ratchet_counts(&ratchet, &sessions_obs, &discards_obs, Some(&mission_obs))
+}
+
+/// Validates the live workspace against `crates/eve-testkit/ratchets/test_fixture_ratchet.json`.
+pub fn verify_default() -> Result<(), String> {
+    check_test_fixture_ratchet_in_workspace(&default_ratchet_path(), &default_workspace_root())
+}
+
+/// Validates integration tests at `it_dir` (and mission test store baselines when sibling
 /// `tests/` and `src/` directories exist) against `test_fixture_ratchet.json`.
 pub fn check_test_fixture_ratchet(ratchet_path: &Path, it_dir: &Path) -> Result<(), String> {
     let tests_dir = it_dir.parent().filter(|p| p.is_dir());
@@ -735,15 +855,7 @@ mod tests {
 
     #[test]
     fn live_tests_it_meets_test_fixture_ratchet_baselines() {
-        let (ratchet_path, it_dir, tests_dir, src_dir) = (
-            default_ratchet_path(),
-            default_it_dir(),
-            default_server_tests_dir(),
-            default_server_src_dir(),
-        );
-        if !it_dir.is_dir() { return; }
-        assert!(tests_dir.is_dir() && src_dir.is_dir(), "expected crates/eve-server tests and src dirs");
-        check_test_fixture_ratchet_with_dirs(&ratchet_path, &it_dir, Some(&tests_dir), Some(&src_dir))
+        verify_default()
             .unwrap_or_else(|e| panic!("test_fixture_ratchet regression:\n{e}"));
     }
 }
