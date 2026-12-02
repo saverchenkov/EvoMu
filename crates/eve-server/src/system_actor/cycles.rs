@@ -2456,8 +2456,7 @@ fn capacitor_telemetry_key(n: &crate::router::PendingMachoNotification) -> Optio
     None
 }
 
-#[cfg(test)]
-fn enqueue_cycle_char_notification<N: TypedNotification>(
+pub(in crate::system_actor) fn enqueue_cycle_char_notification<N: TypedNotification>(
     db_opt: Option<&std::sync::Arc<eve_db::WorldRepository>>,
     pending: &dyn AnyRwLock<
         std::collections::HashMap<i64, Vec<crate::router::PendingMachoNotification>>,

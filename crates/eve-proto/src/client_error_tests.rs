@@ -586,12 +586,29 @@ fn gh1195_t1_targeting_warp_phase_and_activate_in_warp_map_without_custom_info()
     use RejectionFacts as F;
     use UserErrorKey as K;
 
-    for policy in WARP_PHASE_REJECTION_TABLE {
-        assert_eq!(policy.phase.blocks_active_warp_actions(), policy.blocks_active_warp);
-        assert_eq!(policy.phase.blocks_warp_restricted_actions(), policy.blocks_restricted_ops);
-        assert_eq!(policy.phase.active_warp_error_key(), policy.active_warp_key);
-        assert_eq!(policy.phase.active_module_error_key(), policy.active_module_key);
-        assert_eq!(policy.phase.restricted_warp_error_key(), policy.restricted_op_key);
+    for row in crate::WARP_COMMAND_PHASE_TABLE {
+        if matches!(
+            row.command,
+            crate::WarpCommand::ActivateModule | crate::WarpCommand::ActivateFighterAbility
+        ) {
+            assert_eq!(
+                matches!(row.aligning, crate::WarpPhaseOutcome::Reject(_)),
+                WarpPhaseKind::Aligning.blocks_active_warp_actions()
+            );
+            assert_eq!(
+                matches!(row.accelerating, crate::WarpPhaseOutcome::Reject(_)),
+                WarpPhaseKind::Accelerating.blocks_active_warp_actions()
+            );
+        }
+        if matches!(
+            row.command,
+            crate::WarpCommand::StargateJump | crate::WarpCommand::ActivateDeployable
+        ) {
+            assert_eq!(
+                matches!(row.aligning, crate::WarpPhaseOutcome::Reject(_)),
+                WarpPhaseKind::Aligning.blocks_warp_restricted_actions()
+            );
+        }
     }
 
     let restricted_align_err = E::ship_in_warp_for_restricted_phase(

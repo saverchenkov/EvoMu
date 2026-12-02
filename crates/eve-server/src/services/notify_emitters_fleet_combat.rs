@@ -386,13 +386,20 @@ pub(crate) async fn handle_set_password(
                         "Active ship is not spawned in space",
                     )
                 })?;
-                if cloaked || matches!(sb.mode, eve_destiny::MovementMode::Warp { .. }) {
+                if cloaked {
                     return Err(BridgeRpcError {
                         code: "CannotDoWhileWarpingOrCloaked".into(),
                         message: "Cannot configure container password while warping or cloaked".into(),
                         client_error: None,
                     });
                 }
+                crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+                    None,
+                    sb,
+                    eve_proto::WarpCommand::SetContainerPassword,
+                    "configure_container_password",
+                    true,
+                )?;
                 let (_, cb) = cb_opt.as_ref().ok_or_else(|| BridgeRpcError {
                     code: "ContainerNotInSpace".into(),
                     message: format!("Container {container_id} is not spawned in space"),

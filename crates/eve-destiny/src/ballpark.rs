@@ -130,6 +130,7 @@ impl Ballpark {
             same_tick_owner_goto_tick: BTreeMap::new(),
             last_acquired_tick_by_ball: BTreeMap::new(),
             warp_align_ticks: BTreeMap::new(),
+            warp_accel_entered_tick: BTreeMap::new(),
             ecm_jam_sources: BTreeMap::new(),
             zarzakh_tracking: BTreeMap::new(),
             sim_tick_accum: 0.0,
@@ -144,6 +145,15 @@ impl Ballpark {
         let catalog = capital_ship_catalog_fallback_or_default_db();
         self.capital_ship_catalog = Some(std::sync::Arc::clone(&catalog));
         catalog
+    }
+
+    /// Returns `true` iff `ball_id` naturally transitioned out of `WarpPhase::Aligning` within the
+    /// last `max_ticks` simulation ticks (`#1454` 1-tick client/server warp-entry tolerance).
+    #[inline]
+    pub fn entered_warp_tunnel_within_ticks(&self, ball_id: BallId, max_ticks: u64) -> bool {
+        self.warp_accel_entered_tick
+            .get(&ball_id)
+            .is_some_and(|&entered| self.current_tick.saturating_sub(entered) <= max_ticks)
     }
 
     pub fn set_bubble_radius(&mut self, radius_meters: f64) {
@@ -1321,6 +1331,7 @@ impl Ballpark {
         self.same_tick_owner_goto_tick.remove(&ball_id);
         self.last_acquired_tick_by_ball.remove(&ball_id);
         self.warp_align_ticks.remove(&ball_id);
+        self.warp_accel_entered_tick.remove(&ball_id);
         self.ecm_jam_sources.remove(&ball_id);
         self.zarzakh_tracking.remove(&ball_id);
         self.scheduled_observer_events

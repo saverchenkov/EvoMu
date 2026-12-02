@@ -363,6 +363,23 @@ async fn handle_anchor_skyhook_rpc_fault(
             [("typeName", UserErrorArg::Str("Orbital Skyhook".into()))],
         )));
     }
+    if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+        if let Err(e) = crate::services::nav_warp_interdiction::enforce_ship_warp_command_in_system(
+            &sys_handle,
+            ship_id,
+            eve_proto::WarpCommand::AnchorStructureOrOrbital,
+            "anchor_skyhook",
+        )
+        .await
+        {
+            return Err(RpcFault::client(
+                e.client_error
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_else(|| ClientError::CustomInfo(e.message)),
+            ));
+        }
+    }
 
     let _sys_sec = ctx
         .sde

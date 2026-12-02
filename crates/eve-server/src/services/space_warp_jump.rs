@@ -2744,10 +2744,12 @@ fn max_center_dist_for_perimeter(ball: &eve_destiny::Ball, target_radius: f64) -
 /// Returns `Ok(true)` when an arriving warp must be terminated, `Ok(false)` when already inside
 /// the static perimeter in a non-warp mode, or builds the caller's error on mid-warp / out-of-range.
 fn evaluate_surface_perimeter(
+    command: eve_proto::WarpCommand,
+    action: &str,
+    warp_rejection_msg: &str,
     ball: &eve_destiny::Ball,
     target_pos: DVec3,
     target_radius: f64,
-    on_in_warp: impl FnOnce(Option<String>) -> BridgeRpcError,
     on_outside: impl FnOnce(f64, f64, f64) -> BridgeRpcError,
 ) -> Result<bool, BridgeRpcError> {
     let target_r = target_radius.max(0.0);
@@ -2756,16 +2758,23 @@ fn evaluate_surface_perimeter(
     let dist = ball.position.distance(target_pos);
     match ball.mode {
         MovementMode::Warp { destination, phase, .. } => {
-            if destination.distance(target_pos) <= max_dist
-                && (dist <= max_dist
-                    || eve_destiny::physics::is_warp_finishing_within(ball, 4.0))
-            {
-                Ok(true)
-            } else {
-                let phase_str = crate::services::nav_warp_interdiction::warp_phase_kind(phase)
-                    .as_str()
-                    .to_owned();
-                Err(on_in_warp(Some(phase_str)))
+            let ctx = crate::services::nav_warp_interdiction::warp_phase_context_for_ball(
+                ball,
+                false,
+                destination.distance(target_pos) <= max_dist,
+                dist <= max_dist,
+                true,
+            );
+            match eve_proto::evaluate_warp_command_policy(command, ctx) {
+                eve_proto::WarpPhaseOutcome::Accept => Ok(true),
+                eve_proto::WarpPhaseOutcome::NoopSuccess
+                | eve_proto::WarpPhaseOutcome::DeferUntilWarpEnd => Ok(true),
+                eve_proto::WarpPhaseOutcome::Reject(kind) => Err(kind.into_bridge_error(
+                    Some(ball.id),
+                    action,
+                    crate::services::nav_warp_interdiction::warp_phase_kind(phase),
+                    warp_rejection_msg,
+                )),
             }
         }
         _ => {
@@ -2780,25 +2789,19 @@ fn evaluate_surface_perimeter(
 }
 
 /// Evaluates the unconditional `gate_radius + ball.radius + 2,500 m` EVE stargate jump
-/// perimeter (`surface_dist <= 2,500 m`), mirroring `evaluate_dock_perimeter`:
-///
-/// - When `ball.mode` is `MovementMode::Warp`, jumping is permitted (`Ok(true)`, signalling
-///   that the active warp must be terminated on jump) only when `destination` lies inside
-///   `gate_radius + ball.radius + 2,500 m` of `gate_pos` AND the ship is either already inside
-///   that range or within the final `<= 4.0 s` of `WarpPhase::Decelerating` (`#1001`); all other
-///   warp states return `ShipInWarp`.
-/// - For non-warp movement modes, returns `NotCloseEnoughToJump` when
-///   `(dist - ball.radius - gate_radius).max(0.0) > 2,500.0` and `Ok(false)` otherwise.
+/// perimeter (`surface_dist <= 2,500 m`), mirroring `evaluate_dock_perimeter`.
 pub(crate) fn evaluate_stargate_jump_perimeter(
     ball: &eve_destiny::Ball,
     gate_pos: DVec3,
     gate_radius: f64,
 ) -> Result<bool, BridgeRpcError> {
     evaluate_surface_perimeter(
+        eve_proto::WarpCommand::StargateJump,
+        "stargate_jump",
+        "Cannot jump stargate while ship is still in warp",
         ball,
         gate_pos,
         gate_radius,
-        |warp_phase| BridgeRpcError::ship_in_warp(Some(ball.id), "stargate_jump", warp_phase, "Cannot jump stargate while ship is still in warp"),
         |dist, max_dist, surface_dist| {
             BridgeRpcError::not_close_enough_to_jump(
                 surface_dist,
@@ -2813,25 +2816,18 @@ pub(crate) fn evaluate_stargate_jump_perimeter(
 /// Evaluates the unconditional `target_radius + ball.radius + 2,500 m` EVE docking perimeter
 /// (`surface_dist <= 2,500 m`, `SP-4`) across `beyonce.CmdDock`, `stationSvc.Dock`, and
 /// `structureDocking.Dock`.
-///
-/// - When `ball.mode` is `MovementMode::Warp`, docking is permitted (`Ok(true)`, signalling that
-///   the active warp must be terminated) only when `destination` lies inside
-///   `target_radius + ball.radius + 2,500 m` of `target_pos` AND the ship is either already inside
-///   `max_dock_dist` or within the final `<= 4.0 s` of `WarpPhase::Decelerating`
-///   (`eve_destiny::physics::is_warp_finishing_within`, `#1001`); all other warp states return
-///   `ShipInWarp`.
-/// - For non-warp movement modes, returns `OutsideDockingPerimeter` when `dist > max_dock_dist`
-///   and `Ok(false)` otherwise, regardless of `session.address`.
 pub(crate) fn evaluate_dock_perimeter(
     ball: &eve_destiny::Ball,
     target_pos: DVec3,
     target_radius: f64,
 ) -> Result<bool, BridgeRpcError> {
     evaluate_surface_perimeter(
+        eve_proto::WarpCommand::Dock,
+        "dock",
+        "Cannot dock while ship is still in warp",
         ball,
         target_pos,
         target_radius,
-        |warp_phase| BridgeRpcError::ship_in_warp(Some(ball.id), "dock", warp_phase, "Cannot dock while ship is still in warp"),
         |dist, max_dock_dist, _surface_dist| {
             BridgeRpcError::outside_docking_perimeter(dist, max_dock_dist)
         },

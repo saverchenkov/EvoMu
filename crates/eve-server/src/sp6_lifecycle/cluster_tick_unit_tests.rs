@@ -5142,3 +5142,124 @@ async fn sp6_indexed_ship_fit_cleanup_and_overrun_rebase_avoid_full_table_walks(
     );
 }
 
+#[test]
+fn populate_persisted_space_objects_mid_warp_advances_tick_and_tracks_warp_finished() {
+    let ctx = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()));
+    let sys_id = 30_000_142_u32;
+    let char_id = 90_145_488_i64;
+    let ship_id = 8_814_548_801_i64;
+    let char_ew_id = 90_145_489_i64;
+    let ship_ew_id = 8_814_548_802_i64;
+    let venture_type_id = 32_880_u32;
+    let now_unix = ctx.db.clock().now_unix_secs();
+    let origin = DVec3::ZERO;
+    let dest = DVec3::new(20.0 * AU_METERS, 0.0, 0.0);
+    let cruise_vel = 5.0 * AU_METERS;
+    let pos = DVec3::new(10.0 * AU_METERS, 0.0, 0.0);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let sp6 = snap.sp6_lifecycle.as_inner_mut();
+        // Mid-warp disconnect (`pre_warp_position: None`) restores as `PlayerOrFleetWarp`.
+        sp6.disconnected_ships.insert(
+            char_id,
+            DisconnectedShipEntry {
+                char_id,
+                ship_id,
+                ship_type_id: venture_type_id,
+                solar_system_id: sys_id,
+                disconnected_at_unix: now_unix,
+                remove_at_unix: now_unix + 60,
+                emergency_warp_dest: Some(dest.to_array()),
+                last_position: pos.to_array(),
+                last_velocity: [cruise_vel, 0.0, 0.0],
+                removed_from_space: false,
+                pre_warp_position: None,
+            },
+        );
+        // Sub-warp disconnect emergency warp (`pre_warp_position: Some(_)`) restores as `DisconnectedEmergencyWarp`.
+        sp6.disconnected_ships.insert(
+            char_ew_id,
+            DisconnectedShipEntry {
+                char_id: char_ew_id,
+                ship_id: ship_ew_id,
+                ship_type_id: venture_type_id,
+                solar_system_id: sys_id,
+                disconnected_at_unix: now_unix,
+                remove_at_unix: now_unix + 60,
+                emergency_warp_dest: Some(dest.to_array()),
+                last_position: pos.to_array(),
+                last_velocity: [cruise_vel, 0.0, 0.0],
+                removed_from_space: false,
+                pre_warp_position: Some(origin.to_array()),
+            },
+        );
+    });
+
+    let mut ballpark = Ballpark::new(sys_id);
+    ballpark.current_tick = 1;
+    let mut warp_state = crate::system_actor::ActorWarpState::default();
+    let _ = populate_persisted_space_objects_with_warps(
+        &mut ballpark,
+        sys_id,
+        &ctx.sde,
+        &ctx.db,
+        &mut warp_state,
+    );
+
+    let b = ballpark.balls.get(&ship_id).expect("restored mid-warp ship ball");
+    let eve_destiny::MovementMode::Warp {
+        phase,
+        elapsed_warp_time,
+        ..
+    } = b.mode
+    else {
+        panic!("expected MovementMode::Warp, got {:?}", b.mode);
+    };
+    assert_eq!(phase, eve_destiny::WarpPhase::Cruising);
+    assert!(elapsed_warp_time > 1.0);
+    assert!(
+        ballpark.current_tick >= (elapsed_warp_time.ceil() as u64) + 2,
+        "populate_persisted_space_objects_with_warps must advance current_tick ({}) past elapsed ({})",
+        ballpark.current_tick,
+        elapsed_warp_time
+    );
+    assert_eq!(warp_state.active_warps.get(&ship_id), Some(&char_id));
+    assert_eq!(
+        warp_state.provenance.get(&ship_id),
+        Some(&crate::system_actor::WarpProvenance::PlayerOrFleetWarp)
+    );
+    assert!(!warp_state.active_warps.contains_key(&ship_ew_id));
+    assert_eq!(
+        warp_state.provenance.get(&ship_ew_id),
+        Some(&crate::system_actor::WarpProvenance::DisconnectedEmergencyWarp)
+    );
+
+    // Step the naturally reconstructed mid-warp ships all the way to landing:
+    // `pending_warp_finished` must fire for `PlayerOrFleetWarp`, not `DisconnectedEmergencyWarp`.
+    let mut saw_warp_finished = false;
+    for _ in 0..45 {
+        let events = ballpark.step(1.0);
+        crate::system_actor::clear_landed_warp_tracking_from_events(
+            &ballpark,
+            &events,
+            &mut warp_state,
+        );
+        if warp_state.pending_warp_finished.contains(&ship_id) {
+            saw_warp_finished = true;
+            break;
+        }
+    }
+    assert!(
+        saw_warp_finished,
+        "restored mid-warp PlayerOrFleetWarp must populate pending_warp_finished upon landing"
+    );
+    assert!(
+        !matches!(ballpark.balls[&ship_ew_id].mode, eve_destiny::MovementMode::Warp { .. }),
+        "DisconnectedEmergencyWarp ship must also have landed on the same tick"
+    );
+    assert!(
+        !warp_state.pending_warp_finished.contains(&ship_ew_id),
+        "DisconnectedEmergencyWarp must not populate pending_warp_finished upon landing"
+    );
+}
+

@@ -1768,7 +1768,7 @@ pub(in crate::system_actor) fn spawn_static_ball_with_meta_in_actor(
     exec_ctx.ball_spawn_tokens.remove(&ball_id);
     let had_existing = exec_ctx.ballpark.balls.contains_key(&ball_id)
         || exec_ctx.ballpark.combat_states.contains_key(&ball_id);
-    let was_warping = matches!(
+    let _was_warping = matches!(
         exec_ctx.ballpark.balls.get(&ball_id).map(|b| &b.mode),
         Some(MovementMode::Warp { .. })
     );
@@ -1778,9 +1778,7 @@ pub(in crate::system_actor) fn spawn_static_ball_with_meta_in_actor(
     exec_ctx.ballpark.combat_states.remove(&ball_id);
     exec_ctx.actor_st.base_scramble_strengths.remove(&ball_id);
     exec_ctx.actor_st.base_core_strengths.remove(&ball_id);
-    if was_warping {
-        exec_ctx.actor_st.warp_state.clear_ball(ball_id, true);
-    }
+    exec_ctx.actor_st.warp_state.clear_ball(ball_id, true);
     ball.velocity = DVec3::ZERO;
     ball.max_velocity = 0.0;
     ball.speed_fraction = 0.0;
@@ -2133,7 +2131,7 @@ pub(in crate::system_actor) fn execute_pending_step_in_actor(
         &exec_ctx.actor_st.active_guided_missiles,
     );
     let prev_tick = exec_ctx.ballpark.current_tick;
-    let events = exec_ctx.ballpark.step(dt_sim);
+    let mut events = exec_ctx.ballpark.step(dt_sim);
     let completed_sim_steps = exec_ctx.ballpark.current_tick.saturating_sub(prev_tick);
     missiles::flush_pending_missile_deploy_fx(
         exec_ctx.ballpark,
@@ -2149,11 +2147,16 @@ pub(in crate::system_actor) fn execute_pending_step_in_actor(
             || !exec_ctx.post_unlock_ops.is_empty(),
         exec_ctx.post_unlock_ops,
     );
+    let post_warp_events = {
+        let mut pctx = super::protection::ActorProtectionMutCtx::from_exec_ctx(exec_ctx);
+        celestials::apply_pending_post_warp_actions_in_step(&mut pctx, &events)
+    };
     celestials::clear_landed_warp_tracking_from_events(
         exec_ctx.ballpark,
         &events,
         &mut exec_ctx.actor_st.warp_state,
     );
+    events.extend(post_warp_events);
     cycles::flush_target_lost_notifications(
         exec_ctx.ballpark,
         &events,

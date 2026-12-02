@@ -785,10 +785,14 @@ async fn handle_launch_fighters_from_tubes(
         Err(e) => return Some(Err(e)),
     };
     let (char_id, ship_id, sys_id) = (pilot.char_id, pilot.ship_id, pilot.sys_id);
-    if matches!(pilot.ship_ball.mode, eve_destiny::MovementMode::Warp { .. }) {
-        return Some(Err(BridgeRpcError::from_user_key(
-            eve_proto::UserErrorKey::CannotOpenFighterTubesWhileWarping,
-        )));
+    if let Err(e) = crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+        Some(&pilot.sys_handle),
+        &pilot.ship_ball,
+        eve_proto::WarpCommand::OpenFighterTubes,
+        "OpenFighterTubes",
+        true,
+    ) {
+        return Some(Err(e));
     }
     if let Err(e) = pilot
         .ensure_uncloaked_strict(

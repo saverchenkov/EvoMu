@@ -340,15 +340,18 @@ pub(crate) async fn emit_cloak_transition(ctx: &ServerContext, sys_id: u32, ship
 }
 
 pub(crate) fn map_destiny_nav_err(e: String) -> BridgeRpcError {
-    if e.starts_with("ShipAlreadyInWarp") {
-        BridgeRpcError::ship_already_in_warp(None, "DestinyCommand", None, e)
-    } else {
-        BridgeRpcError {
-            code: "DestinyCommandFailed".into(),
-            message: e,
-            client_error: None,
-        }
-    }
+    crate::services::nav_warp_interdiction::map_actor_warp_rejection(
+        eve_proto::WarpCommand::WarpTo,
+        None,
+        "DestinyCommand",
+        None,
+        &e,
+    )
+    .unwrap_or_else(|| BridgeRpcError {
+        code: "DestinyCommandFailed".into(),
+        message: e,
+        client_error: None,
+    })
 }
 
 /// Propagates an atomic movement-plus-protection actor result and emits break notifications only on `Ok`.
@@ -441,7 +444,7 @@ pub(crate) async fn handle_cmd_goto_point(
             "Active ship is not spawned in Ballpark",
         ));
     };
-    let Some((_, current_ball)) = handle
+    let Some((snap_tick, current_ball)) = handle
         .get_ball_snapshot(ship_id)
         .await
         .map_err(|e| err("DestinyCommandFailed", e))?
@@ -454,9 +457,34 @@ pub(crate) async fn handle_cmd_goto_point(
             "Active ship is not spawned in Ballpark",
         ));
     };
-    crate::services::nav_warp_interdiction::ensure_not_in_active_warp(&current_ball.mode)?;
+    let warp_decision = crate::services::nav_warp_interdiction::evaluate_warp_command_decision(
+        Some(&handle),
+        &current_ball,
+        eve_proto::WarpCommand::GotoPoint,
+        "CmdGotoPoint",
+        true,
+    )?;
     ensure_ship_not_immobilized(ctx, &handle, ship_id).await?;
     ensure_not_mjd_spooling(&handle, ship_id).await?;
+    match warp_decision {
+        crate::services::nav_warp_interdiction::WarpCommandCheck::NoopSuccess => {
+            return Ok(PyRep::Integer(snap_tick as i64));
+        }
+        crate::services::nav_warp_interdiction::WarpCommandCheck::DeferredUntilWarpEnd => {
+            crate::services::nav_warp_interdiction::commit_deferred_warp_command(
+                &handle,
+                ship_id,
+                eve_proto::WarpPhaseKind::Decelerating,
+                "CmdGotoPoint",
+                crate::system_actor::PendingPostWarpAction::GotoPoint {
+                    point: DVec3::new(x, y, z),
+                },
+            )
+            .await?;
+            return Ok(PyRep::Integer(snap_tick as i64));
+        }
+        crate::services::nav_warp_interdiction::WarpCommandCheck::Proceed => {}
+    }
     let tick = finish_movement_breaking_protection(
         ctx,
         char_id,
@@ -944,9 +972,32 @@ pub(crate) async fn handle_cmd_goto_direction(
     })? else {
         return Err(BridgeRpcError::ship_not_in_space(ship_id, Some(char_id), Some(sys_id), "CmdGotoDirection", "Active ship is not spawned in Ballpark"));
     };
-    crate::services::nav_warp_interdiction::ensure_not_in_active_warp(&current_ball.mode)?;
+    let warp_decision = crate::services::nav_warp_interdiction::evaluate_warp_command_decision(
+        Some(&handle),
+        &current_ball,
+        eve_proto::WarpCommand::GotoDirection,
+        "CmdGotoDirection",
+        true,
+    )?;
     ensure_ship_not_immobilized(ctx, &handle, ship_id).await?;
     ensure_not_mjd_spooling(&handle, ship_id).await?;
+    match warp_decision {
+        crate::services::nav_warp_interdiction::WarpCommandCheck::NoopSuccess => {
+            return Ok(PyRep::Integer(snap_tick as i64));
+        }
+        crate::services::nav_warp_interdiction::WarpCommandCheck::DeferredUntilWarpEnd => {
+            crate::services::nav_warp_interdiction::commit_deferred_warp_command(
+                &handle,
+                ship_id,
+                eve_proto::WarpPhaseKind::Decelerating,
+                "CmdGotoDirection",
+                crate::system_actor::PendingPostWarpAction::GotoDirection { direction },
+            )
+            .await?;
+            return Ok(PyRep::Integer(snap_tick as i64));
+        }
+        crate::services::nav_warp_interdiction::WarpCommandCheck::Proceed => {}
+    }
     if current_ball.speed_fraction > 0.0 {
         if let MovementMode::GotoDirection { direction: cur_dir } = &current_ball.mode {
             if crate::router::destiny_delivery_policy::directions_within_duplicate_threshold(
@@ -998,14 +1049,27 @@ pub(crate) async fn handle_cmd_stop(
         return Err(BridgeRpcError::ship_not_in_space(ship_id, Some(char_id), Some(sys_id), "CmdStop", "Active ship is not spawned in Ballpark"));
     };
     ensure_not_mjd_spooling(&handle, ship_id).await?;
-    let Some((_, current_ball)) = handle.get_ball_snapshot(ship_id).await.map_err(|e| BridgeRpcError {
+    let Some((snap_tick, current_ball)) = handle.get_ball_snapshot(ship_id).await.map_err(|e| BridgeRpcError {
         code: "DestinyCommandFailed".into(),
         message: e,
         client_error: None,
     })? else {
         return Err(BridgeRpcError::ship_not_in_space(ship_id, Some(char_id), Some(sys_id), "CmdStop", "Active ship is not spawned in Ballpark"));
     };
-    crate::services::nav_warp_interdiction::ensure_not_in_active_warp(&current_ball.mode)?;
+    if !matches!(
+        crate::services::nav_warp_interdiction::evaluate_ball_warp_command(
+            Some(&handle),
+            &current_ball,
+            eve_proto::WarpCommand::Stop,
+            "CmdStop",
+            Some(crate::system_actor::PendingPostWarpAction::Stop),
+            false,
+        )
+        .await?,
+        crate::services::nav_warp_interdiction::WarpCommandCheck::Proceed
+    ) {
+        return Ok(PyRep::Integer(snap_tick as i64));
+    }
     let was_stationary_stop = matches!(current_ball.mode, MovementMode::Stop)
         && current_ball.speed_fraction <= 0.0;
     let tick = set_mode_breaking_protection_and_throttle(
@@ -1112,15 +1176,24 @@ pub(crate) async fn handle_cmd_set_speed_fraction(
     })? else {
         return Err(BridgeRpcError::ship_not_in_space(ship_id, Some(char_id), Some(sys_id), "CmdSetSpeedFraction", "Active ship is not spawned in Ballpark"));
     };
-    let warp_exit_noop = crate::services::nav_warp_interdiction::check_warp_exit_approach_or_reject(
-        &current_ball,
-        true,
-    )?;
+    let warp_exit_deferred_or_noop = matches!(
+        crate::services::nav_warp_interdiction::evaluate_ball_warp_command(
+            Some(&handle),
+            &current_ball,
+            eve_proto::WarpCommand::SetSpeedFraction,
+            "CmdSetSpeedFraction",
+            (fraction <= 0.0).then_some(crate::system_actor::PendingPostWarpAction::Stop),
+            fraction > 0.0,
+        )
+        .await?,
+        crate::services::nav_warp_interdiction::WarpCommandCheck::NoopSuccess
+            | crate::services::nav_warp_interdiction::WarpCommandCheck::DeferredUntilWarpEnd
+    );
     if fraction > 0.0 {
         ensure_ship_not_immobilized(ctx, &handle, ship_id).await?;
     }
-    if warp_exit_noop {
-        // Pure no-op during final `<= 4.0 s` warp deceleration skew (`#1439`).
+    if warp_exit_deferred_or_noop {
+        // Autopilot `CmdSetSpeedFraction(>0)` is a no-op during decel skew (`#1439`); `0.0` defers within 1 tick of exit.
         return Ok(PyRep::Integer(snap_tick as i64));
     }
     let clamped = fraction.clamp(0.0, 1.0);
@@ -1236,9 +1309,17 @@ pub(crate) async fn handle_cmd_orbit_or_follow(
     })? else {
         return Err(BridgeRpcError::ship_not_in_space(ship_id, Some(char_id), Some(sys_id), method, "Active ship is not spawned in Ballpark"));
     };
-    let warp_exit_noop = crate::services::nav_warp_interdiction::check_warp_exit_approach_or_reject(
+    let warp_cmd = if method == "CmdFollowBall" {
+        eve_proto::WarpCommand::FollowBall
+    } else {
+        eve_proto::WarpCommand::Orbit
+    };
+    let warp_decision = crate::services::nav_warp_interdiction::evaluate_warp_command_decision(
+        Some(&handle),
         &current_ball,
-        method == "CmdFollowBall",
+        warp_cmd,
+        method,
+        true,
     )?;
     let Some(_) = resolve_system_target_position(ctx, sys_id, char_id, target_id).await else {
         return Err(BridgeRpcError {
@@ -1267,11 +1348,32 @@ pub(crate) async fn handle_cmd_orbit_or_follow(
     };
     ensure_ship_not_immobilized(ctx, &handle, ship_id).await?;
     ensure_not_mjd_spooling(&handle, ship_id).await?;
-    if warp_exit_noop {
-        let _ = ctx.systems.ensure_stargate_destination_loaded_for_intent(
-            sys_id, target_id, ctx.now_machonet_wallclock_ms(),
-        );
-        return Ok(PyRep::Integer(snap_tick as i64));
+    match warp_decision {
+        crate::services::nav_warp_interdiction::WarpCommandCheck::NoopSuccess => {
+            let _ = ctx.systems.ensure_stargate_destination_loaded_for_intent(
+                sys_id, target_id, ctx.now_machonet_wallclock_ms(),
+            );
+            return Ok(PyRep::Integer(snap_tick as i64));
+        }
+        crate::services::nav_warp_interdiction::WarpCommandCheck::DeferredUntilWarpEnd => {
+            let deferred_action = crate::system_actor::PendingPostWarpAction::Orbit {
+                target_id,
+                range,
+            };
+            crate::services::nav_warp_interdiction::commit_deferred_warp_command(
+                &handle,
+                ship_id,
+                eve_proto::WarpPhaseKind::Decelerating,
+                method,
+                deferred_action,
+            )
+            .await?;
+            let _ = ctx.systems.ensure_stargate_destination_loaded_for_intent(
+                sys_id, target_id, ctx.now_machonet_wallclock_ms(),
+            );
+            return Ok(PyRep::Integer(snap_tick as i64));
+        }
+        crate::services::nav_warp_interdiction::WarpCommandCheck::Proceed => {}
     }
     let needs_full_speed =
         !matches!(mode, MovementMode::Follow { .. }) && current_ball.speed_fraction <= 0.0;
@@ -1353,14 +1455,20 @@ pub(crate) async fn handle_cmd_align_to(
     let Some(handle) = ctx.systems.get_handle(sys_id) else {
         return Err(BridgeRpcError::ship_not_in_space(ship_id, Some(char_id), Some(sys_id), "CmdAlignTo", "Active ship is not spawned in Ballpark"));
     };
-    let Some((_, current_ball)) = handle.get_ball_snapshot(ship_id).await.map_err(|e| BridgeRpcError {
+    let Some((snap_tick, current_ball)) = handle.get_ball_snapshot(ship_id).await.map_err(|e| BridgeRpcError {
         code: "DestinyCommandFailed".into(),
         message: e,
         client_error: None,
     })? else {
         return Err(BridgeRpcError::ship_not_in_space(ship_id, Some(char_id), Some(sys_id), "CmdAlignTo", "Active ship is not spawned in Ballpark"));
     };
-    crate::services::nav_warp_interdiction::ensure_not_in_active_warp(&current_ball.mode)?;
+    let warp_decision = crate::services::nav_warp_interdiction::evaluate_warp_command_decision(
+        Some(&handle),
+        &current_ball,
+        eve_proto::WarpCommand::AlignTo,
+        "CmdAlignTo",
+        true,
+    )?;
     let target_pos_opt = if let Some(bm_id) = bookmark_id {
         if is_abyssal_system(&ctx.sde, sys_id) {
             return Err(BridgeRpcError {
@@ -1393,6 +1501,23 @@ pub(crate) async fn handle_cmd_align_to(
     let direction = if dir.length_squared() > 1e-6 { dir } else { DVec3::X };
     ensure_ship_not_immobilized(ctx, &handle, ship_id).await?;
     ensure_not_mjd_spooling(&handle, ship_id).await?;
+    match warp_decision {
+        crate::services::nav_warp_interdiction::WarpCommandCheck::NoopSuccess => {
+            return Ok(PyRep::Integer(snap_tick as i64));
+        }
+        crate::services::nav_warp_interdiction::WarpCommandCheck::DeferredUntilWarpEnd => {
+            crate::services::nav_warp_interdiction::commit_deferred_warp_command(
+                &handle,
+                ship_id,
+                eve_proto::WarpPhaseKind::Decelerating,
+                "CmdAlignTo",
+                crate::system_actor::PendingPostWarpAction::AlignToPoint { target_pos },
+            )
+            .await?;
+            return Ok(PyRep::Integer(snap_tick as i64));
+        }
+        crate::services::nav_warp_interdiction::WarpCommandCheck::Proceed => {}
+    }
     let tick = set_mode_breaking_protection_and_throttle(
         ctx,
         &handle,

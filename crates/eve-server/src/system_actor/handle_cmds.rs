@@ -552,45 +552,48 @@ pub(in crate::system_actor) fn cancel_nanite_repairs_for_ship_in_ctx(ctx: &mut B
 }
 
 pub(in crate::system_actor) fn mutate_warp_state_in_ctx(ctx: &mut BallOpsCtx<'_>, op: WarpStateMutOp) -> bool {
-    let w = &mut ctx.actor_st.warp_state;
     match op {
         WarpStateMutOp::SetProvenance { ball_id, provenance } => {
-            w.provenance.insert(ball_id, provenance);
+            ctx.actor_st.warp_state.provenance.insert(ball_id, provenance);
             true
         }
-        WarpStateMutOp::ClearProvenance { ball_id } => w.provenance.remove(&ball_id).is_some(),
+        WarpStateMutOp::ClearProvenance { ball_id } => {
+            ctx.actor_st.warp_state.provenance.remove(&ball_id).is_some()
+        }
         WarpStateMutOp::TrackPlayerOrFleet { ball_id, char_id } => {
-            w.track_player_or_fleet_warp(ball_id, char_id);
+            ctx.actor_st.warp_state.track_player_or_fleet_warp(ball_id, char_id);
             true
         }
         WarpStateMutOp::TrackReturn { ball_id } => {
-            w.track_return_warp(ball_id);
+            ctx.actor_st.warp_state.track_return_warp(ball_id);
             true
         }
         WarpStateMutOp::ClearBall { ball_id } => {
-            w.clear_ball(ball_id, true);
+            ctx.actor_st.warp_state.clear_ball(ball_id, true);
             true
         }
         WarpStateMutOp::ClearReturnAndPending { ball_id } => {
-            w.return_warps.remove(&ball_id);
-            w.pending_warp_finished.remove(&ball_id);
+            ctx.actor_st.warp_state.return_warps.remove(&ball_id);
+            ctx.actor_st.warp_state.pending_warp_finished.remove(&ball_id);
             true
         }
-        WarpStateMutOp::ConsumeFinished { ball_id } => w.consume_warp_finished(ball_id),
+        WarpStateMutOp::ConsumeFinished { ball_id } => {
+            ctx.actor_st.warp_state.consume_warp_finished(ball_id)
+        }
         WarpStateMutOp::InsertActiveForTest { ball_id, char_id } => {
-            w.active_warps.insert(ball_id, char_id);
+            ctx.actor_st.warp_state.active_warps.insert(ball_id, char_id);
             true
         }
         WarpStateMutOp::InsertReturnForTest { ball_id } => {
-            w.return_warps.insert(ball_id);
+            ctx.actor_st.warp_state.return_warps.insert(ball_id);
             true
         }
         WarpStateMutOp::ClearAllForTest => {
-            *w = super::types::ActorWarpState::default();
+            ctx.actor_st.warp_state = super::types::ActorWarpState::default();
             true
         }
         WarpStateMutOp::RestoreForTest(state) => {
-            *w = *state;
+            ctx.actor_st.warp_state = *state;
             true
         }
     }
@@ -661,11 +664,25 @@ pub(in crate::system_actor) fn step_manual_in_ctx(
         st.sim_elapsed_secs += dt_sim;
         env.sim_elapsed_secs_bits.store(st.sim_elapsed_secs.to_bits(), Ordering::Release);
     }
-    let events = bp.step(dt_sim);
+    let mut events = bp.step(dt_sim);
     super::collect_landed_warps_for_post_unlock_with_in_flight(
         bp, &events, &st.db_opt, &st.ball_space_entry_epochs, env.has_in_flight_post_unlock, post_unlock_ops,
     );
+    let post_warp_events = {
+        let mut pctx = protection::ActorProtectionMutCtx {
+            solar_system_id: env.solar_system_id,
+            ballpark: bp,
+            actor_st: st,
+            ball_positions: env.ball_positions,
+            scrambled_balls: env.scrambled_balls,
+            active_module_ships: env.active_module_ships,
+            deactivation_sink_hook: &env.deactivation_sink_hook,
+            post_unlock_ops,
+        };
+        super::apply_pending_post_warp_actions_in_step(&mut pctx, &events)
+    };
     super::clear_landed_warp_tracking_from_events(bp, &events, &mut st.warp_state);
+    events.extend(post_warp_events);
     sync_ball_positions(bp, env.ball_positions, env.scrambled_balls);
     protection::sync_all_protection_registry_in_actor(bp, st);
     publish_view_snapshot(env.view_tx, env.tidi_factor_bits, bp, st, env.tidi);
@@ -691,35 +708,60 @@ pub(in crate::system_actor) fn step_full_tick_in_ctx(
     let dt_sim = ewar_cooldowns::prepare_tick_cooldowns_with_gate(
         env.solar_system_id, env.cooldown_persist_gate, env.sim_elapsed_secs_bits, st, dt, env.tidi,
     );
-    let SystemActorState {
-        active_module_cycles, pending_anchoring_disruptors, active_nanite_repairs, ship_rack_heat,
-        rah_incoming_damage, base_scramble_strengths, base_core_strengths, asteroids,
-        asteroid_templates, sde_opt, db_opt, mechanic_rng_opt, sim_elapsed_secs,
-        pending_cycle_actions, tactical, pending_notifications_opt, notify_tx_opt,
-        ball_space_entry_epochs, fit_projections, weapon_cycle_start_modules, module_cooldowns,
-        module_reload_sim_remaining, pending_missile_launches, pending_missile_deploy_fx,
-        active_guided_missiles, next_missile_ball_id, warp_state, external_active_modules, mining_cycles,
-        active_drone_miners, drone_next_ready_unix, next_post_unlock_seq, post_unlock_shadows,
-        broadcast_seq_gate, ..
-    } = &mut *st;
-    let dt = dt_sim;
-    belts::respawn_due_asteroids_collecting(bp, asteroids, asteroid_templates, sde_opt, db_opt, post_unlock_ops);
-    belts::sync_player_slim_items(bp, db_opt);
-    if let Some(db) = db_opt.as_ref() {
+    belts::respawn_due_asteroids_collecting(
+        bp,
+        &mut st.asteroids,
+        &mut st.asteroid_templates,
+        &st.sde_opt,
+        &st.db_opt,
+        post_unlock_ops,
+    );
+    belts::sync_player_slim_items(bp, &st.db_opt);
+    if let Some(db) = st.db_opt.as_ref() {
         let now_unix = db.clock().now_unix_secs();
         if now_unix > bp.sim_unix_secs {
             bp.sim_unix_secs = now_unix;
         }
     }
-    let pre_tick_caps = cycles::snapshot_player_ship_capacitors(bp, db_opt.as_ref());
-    let pre_missile_positions = missiles::snapshot_missile_positions(bp, active_guided_missiles);
-    let events = bp.step(dt);
-    missiles::flush_pending_missile_deploy_fx(bp, pending_missile_deploy_fx);
+    let pre_tick_caps = cycles::snapshot_player_ship_capacitors(bp, st.db_opt.as_ref());
+    let pre_missile_positions = missiles::snapshot_missile_positions(bp, &st.active_guided_missiles);
+    let mut events = bp.step(dt_sim);
+    missiles::flush_pending_missile_deploy_fx(bp, &mut st.pending_missile_deploy_fx);
     super::collect_landed_warps_for_post_unlock_with_in_flight(
-        bp, &events, db_opt, ball_space_entry_epochs,
-        env.has_in_flight_post_unlock || !post_unlock_ops.is_empty(), post_unlock_ops,
+        bp,
+        &events,
+        &st.db_opt,
+        &st.ball_space_entry_epochs,
+        env.has_in_flight_post_unlock || !post_unlock_ops.is_empty(),
+        post_unlock_ops,
     );
-    super::clear_landed_warp_tracking_from_events(bp, &events, warp_state);
+    let post_warp_events = {
+        let mut pctx = protection::ActorProtectionMutCtx {
+            solar_system_id: env.solar_system_id,
+            ballpark: bp,
+            actor_st: st,
+            ball_positions: env.ball_positions,
+            scrambled_balls: env.scrambled_balls,
+            active_module_ships: env.active_module_ships,
+            deactivation_sink_hook: &env.deactivation_sink_hook,
+            post_unlock_ops,
+        };
+        super::apply_pending_post_warp_actions_in_step(&mut pctx, &events)
+    };
+    super::clear_landed_warp_tracking_from_events(bp, &events, &mut st.warp_state);
+    events.extend(post_warp_events);
+    let SystemActorState {
+        active_module_cycles, pending_anchoring_disruptors, active_nanite_repairs, ship_rack_heat,
+        rah_incoming_damage, base_scramble_strengths, base_core_strengths,
+        sde_opt, db_opt, mechanic_rng_opt, sim_elapsed_secs,
+        pending_cycle_actions, tactical, pending_notifications_opt, notify_tx_opt,
+        ball_space_entry_epochs, fit_projections, weapon_cycle_start_modules, module_cooldowns,
+        module_reload_sim_remaining, pending_missile_launches, pending_missile_deploy_fx,
+        active_guided_missiles, next_missile_ball_id, external_active_modules, mining_cycles,
+        active_drone_miners, drone_next_ready_unix, next_post_unlock_seq, post_unlock_shadows,
+        broadcast_seq_gate, ..
+    } = &mut *st;
+    let dt = dt_sim;
     cycles::flush_target_lost_notifications(
         bp, &events, db_opt.as_ref(),
         pending_notifications_opt.as_deref().map(|r| r as &dyn AnyRwLock<_>), notify_tx_opt.as_ref(),
@@ -1051,6 +1093,11 @@ pub(in crate::system_actor) fn handle_sync_handle_command(
             let mut ctx = BallOpsCtx::from_exec_ctx(exec_ctx);
             let res = mutate_warp_state_in_ctx(&mut ctx, op);
             defer_reply(exec_ctx.deferred_replies, reply, res);
+            None
+        }
+        SystemCommand::QueuePostWarpAction { ball_id, action, wait_for_post_unlock, reply } => {
+            let res = super::queue_post_warp_action_in_actor(exec_ctx, ball_id, action);
+            defer_maybe_barrier_reply(exec_ctx, wait_for_post_unlock, reply, res);
             None
         }
         SystemCommand::FinishWarpForDock { ball_id, landing_pos, reply } => {
@@ -2166,6 +2213,7 @@ impl SystemHandle {
             active_warps: v.active_warps.clone(),
             return_warps: v.return_warps.clone(),
             pending_warp_finished: v.pending_warp_finished.clone(),
+            pending_post_warp_actions: v.pending_post_warp_actions.clone(),
         }
     }
     #[cfg(any(test, feature = "testkit"))]

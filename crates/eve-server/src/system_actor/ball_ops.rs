@@ -741,6 +741,37 @@ fn step_ext_deployables_in_ball_ops(
     Ok(())
 }
 
+/// Ensures a freshly woken ballpark's `current_tick` exceeds any restored active warp's
+/// `elapsed_warp_time` before queuing `SetState` when no other observer clients exist, so
+/// `WARP_Struct.effectStamp = stamp - elapsed.round()` never clamps to `0` (`#1454`).
+fn advance_tick_above_active_warp_if_solo(ballpark: &mut eve_destiny::Ballpark, ship_id: BallId) {
+    let Some(MovementMode::Warp {
+        phase,
+        elapsed_warp_time,
+        ..
+    }) = ballpark.balls.get(&ship_id).map(|b| &b.mode)
+    else {
+        return;
+    };
+    let phase = *phase;
+    let elapsed_warp_time = *elapsed_warp_time;
+    if phase == eve_destiny::WarpPhase::Aligning
+        || !elapsed_warp_time.is_finite()
+        || elapsed_warp_time <= 0.0
+    {
+        return;
+    }
+    let min_tick = (elapsed_warp_time.ceil() as u64).saturating_add(2);
+    let has_other_observers = ballpark
+        .registered_observers
+        .as_ref()
+        .is_some_and(|obs| obs.iter().any(|&id| id != ship_id))
+        || ballpark.observer_events.keys().any(|&id| id != ship_id);
+    if !has_other_observers && ballpark.current_tick < min_tick {
+        ballpark.current_tick = min_tick;
+    }
+}
+
 fn reconnect_live_ship_in_space_in_actor(
     ctx: &mut BallOpsCtx<'_>,
     req: &ReconnectLiveShipRequest,
@@ -790,6 +821,9 @@ fn reconnect_live_ship_in_space_in_actor(
         let _ = ctx.ballpark.force_stop_warp(ship_id);
     }
     ctx.ballpark.observer_events.remove(&ship_id);
+    if req.keep_client_warp {
+        advance_tick_above_active_warp_if_solo(ctx.ballpark, ship_id);
+    }
     ctx.ballpark.queue_set_state(ship_id);
 
     if started_return_warp {
@@ -865,6 +899,9 @@ fn spawn_reconnected_ship_in_space_in_actor(
         }
     }
     ctx.ballpark.observer_events.remove(&ship_id);
+    if resume_client_warp {
+        advance_tick_above_active_warp_if_solo(ctx.ballpark, ship_id);
+    }
     ctx.ballpark.queue_set_state(ship_id);
 
     if started_return_warp {

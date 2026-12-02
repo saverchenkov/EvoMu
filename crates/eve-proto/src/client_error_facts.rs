@@ -64,53 +64,6 @@ impl WarpPhaseKind {
     }
 }
 
-/// Canonical `#1454` per-phase rejection policy row for active-warp vs warp-restricted ops.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WarpPhasePolicy {
-    pub phase: WarpPhaseKind,
-    pub blocks_active_warp: bool,
-    pub blocks_restricted_ops: bool,
-    pub active_warp_key: Option<UserErrorKey>,
-    pub active_module_key: Option<UserErrorKey>,
-    pub restricted_op_key: UserErrorKey,
-}
-
-/// Canonical `#1454` warp-phase policy table across all four [`WarpPhaseKind`] states.
-pub const WARP_PHASE_REJECTION_TABLE: &[WarpPhasePolicy] = &[
-    WarpPhasePolicy {
-        phase: WarpPhaseKind::Aligning,
-        blocks_active_warp: false,
-        blocks_restricted_ops: true,
-        active_warp_key: None,
-        active_module_key: None,
-        restricted_op_key: UserErrorKey::ShipInWarp,
-    },
-    WarpPhasePolicy {
-        phase: WarpPhaseKind::Accelerating,
-        blocks_active_warp: true,
-        blocks_restricted_ops: true,
-        active_warp_key: Some(UserErrorKey::ShipInWarp),
-        active_module_key: Some(UserErrorKey::DeniedActivateInWarp),
-        restricted_op_key: UserErrorKey::ShipInWarp,
-    },
-    WarpPhasePolicy {
-        phase: WarpPhaseKind::Cruising,
-        blocks_active_warp: true,
-        blocks_restricted_ops: true,
-        active_warp_key: Some(UserErrorKey::ShipInWarp),
-        active_module_key: Some(UserErrorKey::DeniedActivateInWarp),
-        restricted_op_key: UserErrorKey::ShipInWarp,
-    },
-    WarpPhasePolicy {
-        phase: WarpPhaseKind::Decelerating,
-        blocks_active_warp: true,
-        blocks_restricted_ops: true,
-        active_warp_key: Some(UserErrorKey::ShipInWarp),
-        active_module_key: Some(UserErrorKey::DeniedActivateInWarp),
-        restricted_op_key: UserErrorKey::ShipInWarp,
-    },
-];
-
 /// Structured game-state facts explaining why a server RPC rejected a client request (`#1195`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RejectionFacts {

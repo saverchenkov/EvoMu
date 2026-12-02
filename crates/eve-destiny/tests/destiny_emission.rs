@@ -730,3 +730,111 @@ async fn test_sov_controller_fleet_ship_state_dbuff_dot_and_drone_state_emission
     assert_eq!(args_of(&step_actions, "OnDotVictimUpdated")[0][0], PyRep::Integer(SHIP_B));
     assert!(matches!(args_of(&step_actions, "OnDotVictimUpdated")[0][1], PyRep::PySet(_)));
 }
+
+#[tokio::test]
+async fn test_set_state_mid_warp_populates_effect_states_and_positive_effect_stamp() {
+    let mut park = two_ship_park();
+    let origin = park.balls[&SHIP_A].position;
+    let dest = origin + DVec3::new(100_000_000_000.0, 0.0, 0.0);
+    park.set_mode(SHIP_A, MovementMode::new_warp(origin, dest, 5.0))
+        .expect("start warp");
+
+    // Step until Aligning transitions into Accelerating.
+    let mut entered = false;
+    for _ in 0..30 {
+        park.step(1.0);
+        if matches!(
+            park.balls[&SHIP_A].mode,
+            MovementMode::Warp {
+                phase: eve_destiny::WarpPhase::Accelerating,
+                ..
+            }
+        ) {
+            entered = true;
+            assert!(
+                park.entered_warp_tunnel_within_ticks(SHIP_A, 1),
+                "1-tick warp-tunnel entry grace flag must be active right at Aligning -> Accelerating"
+            );
+            break;
+        }
+    }
+    assert!(entered, "ship must enter Accelerating phase");
+    park.step(1.0);
+    park.step(1.0);
+    assert!(
+        !park.entered_warp_tunnel_within_ticks(SHIP_A, 1),
+        "1-tick warp-tunnel entry grace flag must expire after subsequent ticks"
+    );
+
+    let set_state = eve_destiny::wire::encode_set_state_payload_at(
+        &park,
+        SHIP_A,
+        park.current_tick as u32,
+    );
+    let effect_states = match set_state.dict_get("effectStates") {
+        Some(PyRep::List(items)) => items,
+        other => panic!("SetState.effectStates must be List, got {other:?}"),
+    };
+    let warp_fx = effect_states
+        .iter()
+        .find_map(|item| match item {
+            PyRep::Tuple(cols)
+                if cols.first() == Some(&PyRep::Integer(SHIP_A))
+                    && cols.get(5).and_then(|v| v.as_str()) == Some("effects.Warping") =>
+            {
+                Some(cols)
+            }
+            _ => None,
+        })
+        .expect("SetState.effectStates must contain effects.Warping tuple for mid-warp ship");
+    assert_eq!(warp_fx.len(), 14);
+    assert_eq!(warp_fx[7], PyRep::Integer(1), "effects.Warping start flag");
+    assert_eq!(warp_fx[8], PyRep::Integer(1), "effects.Warping active flag");
+
+    let PyRep::Bytes(state_bytes) = set_state.dict_get("state").expect("SetState state bytes") else {
+        panic!("SetState.state must be Bytes");
+    };
+    let mut cur = Cur(state_bytes, 5);
+    assert_free_ball_prefix(&mut cur, &park.balls[&SHIP_A], eve_destiny::wire::DST_BALL_WARP, 1_000_170, 0);
+    assert_eq!(cur.u8(), 0xFF);
+    let _ = [cur.f64(), cur.f64(), cur.f64()];
+    let effect_stamp = cur.i32();
+    assert!(
+        effect_stamp > 0,
+        "mid-warp SetState WARP_Struct.effectStamp must be positive, got {effect_stamp}"
+    );
+}
+
+#[test]
+fn test_stop_warp_exit_coast_clears_invuln_and_ignores_subwarp_without_warp_invuln() {
+    let mut park = two_ship_park();
+    park.combat_states.get_mut(&SHIP_A).unwrap().warp_exit_invulnerable_remaining_ticks = 10;
+    park.combat_states.get_mut(&SHIP_A).unwrap().undock_invulnerable_remaining_ticks = 10;
+    park.balls.get_mut(&SHIP_A).unwrap().mode = MovementMode::Stop;
+    park.balls.get_mut(&SHIP_A).unwrap().speed_fraction = 0.0;
+    park.balls.get_mut(&SHIP_A).unwrap().velocity = DVec3::new(35.0, 0.0, 0.0);
+
+    park.stop_warp_exit_coast(SHIP_A);
+    assert_eq!(park.balls[&SHIP_A].velocity, DVec3::ZERO);
+    assert_eq!(
+        park.combat_states[&SHIP_A].warp_exit_invulnerable_remaining_ticks, 0,
+        "stop_warp_exit_coast must clear warp-exit invulnerability"
+    );
+    assert_eq!(
+        park.combat_states[&SHIP_A].undock_invulnerable_remaining_ticks, 0,
+        "stop_warp_exit_coast must clear undock invulnerability"
+    );
+
+    // An ordinary moving sub-warp ship with no active warp-exit coast invulnerability must NOT have
+    // its velocity snapped instantaneously to zero by stop_warp_exit_coast.
+    park.balls.get_mut(&SHIP_B).unwrap().mode = MovementMode::Stop;
+    park.balls.get_mut(&SHIP_B).unwrap().speed_fraction = 0.0;
+    park.balls.get_mut(&SHIP_B).unwrap().velocity = DVec3::new(42.0, 0.0, 0.0);
+    park.combat_states.get_mut(&SHIP_B).unwrap().warp_exit_invulnerable_remaining_ticks = 0;
+    park.stop_warp_exit_coast(SHIP_B);
+    assert_eq!(
+        park.balls[&SHIP_B].velocity,
+        DVec3::new(42.0, 0.0, 0.0),
+        "non-warp-exit sub-warp ship velocity must not be halted instantaneously"
+    );
+}

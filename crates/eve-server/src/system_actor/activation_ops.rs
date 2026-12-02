@@ -53,6 +53,8 @@ pub(in crate::system_actor) fn handle_activate_module_cycle_atomic(
     }
 
     if ball_in_space {
+        // Interdiction nullifiers must activate before warp tunnel entry (`Aligning`), because
+        // bubble interception already locks at `Aligning -> Accelerating` (`R1454-04`).
         validate_activation_warp_and_cloak(
             exec_ctx,
             ship_id,
@@ -428,6 +430,7 @@ pub(crate) fn apply_set_movement_mode_command(
                 sync_ball_positions(ballpark, ball_positions_actor, scrambled_balls_actor);
             }
             if is_warp {
+                warp_state.pending_post_warp_actions.remove(&ball_id);
                 if let Some(prov) = provenance {
                     if !matches!(prov, WarpProvenance::DisconnectedEmergencyWarp) {
                         if let Some(cs) = ballpark.combat_states.get_mut(&ball_id) {
@@ -859,7 +862,14 @@ pub(in crate::system_actor) fn handle_activation_and_movement_command(
                 reason,
                 real_now_unix,
                 |ctx| {
+                    let was_warping = matches!(
+                        ctx.ballpark.balls.get(&ball_id).map(|b| &b.mode),
+                        Some(MovementMode::Warp { .. })
+                    );
                     ctx.ballpark.goto_point(ball_id, point)?;
+                    if was_warping {
+                        ctx.actor_st.warp_state.clear_ball(ball_id, true);
+                    }
                     collect_ball_positions_for_post_unlock(
                         ctx.ballpark,
                         &[ball_id],

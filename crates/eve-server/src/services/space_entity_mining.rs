@@ -102,13 +102,13 @@ pub(crate) async fn handle_mine(
     let Some((_, ship_ball)) = handle.get_ball_snapshot(ship_id).await.ok().flatten() else {
         return Err(BridgeRpcError::ship_not_in_space(ship_id, Some(char_id), Some(sys_id), "CmdMineRepeatedly", "Active ship is not spawned in Ballpark"));
     };
-    if matches!(ship_ball.mode, eve_destiny::MovementMode::Warp { .. }) {
-        return Err(BridgeRpcError {
-            code: "CannotMineInWarp".into(),
-            message: "Cannot activate mining lasers or drones while in warp".into(),
-            client_error: None,
-        });
-    }
+    crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+        Some(&handle),
+        &ship_ball,
+        eve_proto::WarpCommand::Mine,
+        "CmdMineRepeatedly",
+        true,
+    )?;
     if handle
         .get_combat_state(ship_id)
         .await

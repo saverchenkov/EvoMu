@@ -651,6 +651,7 @@ fn system_command_all_variants_construct_and_match() {
             SystemCommand::SpawnStaticBallWithMeta { .. } => "SpawnStaticBallWithMeta",
             #[cfg(any(test, feature = "testkit"))]
             SystemCommand::TestAccess { .. } => "TestAccess",
+            SystemCommand::QueuePostWarpAction { .. } => "QueuePostWarpAction",
         }
     }
 

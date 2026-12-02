@@ -9,7 +9,7 @@ use crate::services::doomsday_aoe_tick::{
     GTFO_WARP_SUPPRESSION_SECS, PersistedSuperweaponCycle, SuperweaponCycleKind,
     mutate_superweapon_runtime, read_superweapon_runtime,
 };
-use eve_destiny::{DVec3, DamageVector, MovementMode};
+use eve_destiny::{DVec3, DamageVector};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 
@@ -351,17 +351,13 @@ where
             format!("Active Titan {ship_id} is not in space in solar system {sys_id}"),
         ));
     };
-    if let MovementMode::Warp { phase, .. } = titan_ball_initial.mode {
-        let kind = crate::services::nav_warp_interdiction::warp_phase_kind(phase);
-        if kind.blocks_active_warp_actions() {
-            return Err(BridgeRpcError::cant_activate_in_warp_for_phase(
-                Some(ship_id),
-                "ActivateDoomsday",
-                kind,
-                "Cannot activate Doomsday superweapon while in warp",
-            ));
-        }
-    }
+    crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+        Some(&sys),
+        &titan_ball_initial,
+        eve_proto::WarpCommand::ActivateModule,
+        "ActivateDoomsday",
+        true,
+    )?;
     let ship_pos = titan_ball_initial.position;
     if crate::services::inventory_fitting::fitting_ship_forcefield::is_pos_forcefield_protected(
         ctx,

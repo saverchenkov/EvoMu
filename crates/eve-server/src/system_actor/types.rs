@@ -25,13 +25,25 @@ pub enum WarpProvenance {
     ReconnectReturnWarp,
 }
 
+/// Sub-warp navigation action deferred when client/server differ by 1 tick at warp exit (`#1454`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PendingPostWarpAction {
+    Stop,
+    GotoPoint { point: glam::DVec3 },
+    GotoDirection { direction: glam::DVec3 },
+    AlignToPoint { target_pos: glam::DVec3 },
+    Orbit { target_id: BallId, range: f64 },
+}
+
 /// Per-system authoritative ship warp tracking owned by `SystemActorState` (`#1541`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ActorWarpState {
     pub provenance: HashMap<BallId, WarpProvenance>,
     pub active_warps: HashMap<BallId, CharacterId>,
     pub return_warps: HashSet<BallId>,
     pub pending_warp_finished: HashSet<BallId>,
+    /// Deferred navigation commands queued on the final tick before warp exit (`#1454`).
+    pub pending_post_warp_actions: HashMap<BallId, PendingPostWarpAction>,
 }
 
 impl ActorWarpState {
@@ -39,6 +51,7 @@ impl ActorWarpState {
     pub fn track_player_or_fleet_warp(&mut self, ball_id: BallId, char_id: CharacterId) {
         self.provenance.insert(ball_id, WarpProvenance::PlayerOrFleetWarp);
         self.pending_warp_finished.remove(&ball_id);
+        self.pending_post_warp_actions.remove(&ball_id);
         self.return_warps.remove(&ball_id);
         self.active_warps.insert(ball_id, char_id);
     }
@@ -48,6 +61,7 @@ impl ActorWarpState {
         self.provenance.insert(ball_id, WarpProvenance::ReconnectReturnWarp);
         self.active_warps.remove(&ball_id);
         self.pending_warp_finished.remove(&ball_id);
+        self.pending_post_warp_actions.remove(&ball_id);
         self.return_warps.insert(ball_id);
     }
 
@@ -56,6 +70,7 @@ impl ActorWarpState {
         self.provenance.remove(&ball_id);
         self.active_warps.remove(&ball_id);
         self.return_warps.remove(&ball_id);
+        self.pending_post_warp_actions.remove(&ball_id);
         if clear_pending_finished {
             self.pending_warp_finished.remove(&ball_id);
         }

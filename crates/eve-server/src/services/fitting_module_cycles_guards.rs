@@ -97,20 +97,20 @@ pub(crate) async fn check_space_module_cloak_and_warp_readonly(
     mod_type: &eve_sde::InvType,
 ) -> Result<(), BridgeRpcError> {
     if let Ok(Some((_, ship_ball))) = sys.get_ball_snapshot(ship_id).await {
-        if let eve_destiny::MovementMode::Warp { phase, .. } = ship_ball.mode {
-            let kind = crate::services::nav_warp_interdiction::warp_phase_kind(phase);
-            if kind.blocks_active_warp_actions() {
-                // Interdiction Nullifiers (`4117`) preserve their dedicated `CannotActivateInWarp` check;
-                // Covert Ops Cloaks (`330` warp-safe) are allowed in warp.
-                if mod_type.group_id != 4117 && !is_warp_safe_cloak_module(ctx, mod_type) {
-                    return Err(BridgeRpcError::cant_activate_in_warp_for_phase(
-                        Some(ship_id),
-                        &mod_type.name,
-                        kind,
-                        "Cannot activate modules while in warp",
-                    ));
-                }
-            }
+        // Interdiction Nullifiers (`4117`) validate hull eligibility first and then evaluate `ActivateNullifier`.
+        if mod_type.group_id != 4117 {
+            let warp_cmd = if is_warp_safe_cloak_module(ctx, mod_type) {
+                eve_proto::WarpCommand::ActivateWarpSafeCloak
+            } else {
+                eve_proto::WarpCommand::ActivateModule
+            };
+            crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+                Some(sys),
+                &ship_ball,
+                warp_cmd,
+                &mod_type.name,
+                true,
+            )?;
         }
     }
 
@@ -307,17 +307,13 @@ pub(crate) async fn check_space_action_cloak_and_warp_readonly(
     action_label: &str,
 ) -> Result<(), BridgeRpcError> {
     if let Ok(Some((_, ship_ball))) = sys.get_ball_snapshot(ship_id).await {
-        if let eve_destiny::MovementMode::Warp { phase, .. } = ship_ball.mode {
-            let kind = crate::services::nav_warp_interdiction::warp_phase_kind(phase);
-            if kind.blocks_active_warp_actions() {
-                return Err(BridgeRpcError::cant_activate_in_warp_for_phase(
-                    Some(ship_id),
-                    action_label,
-                    kind,
-                    format!("Cannot {action_label} while in warp"),
-                ));
-            }
-        }
+        crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+            Some(sys),
+            &ship_ball,
+            eve_proto::WarpCommand::ActivateModule,
+            action_label,
+            true,
+        )?;
     }
 
     if is_ship_actively_cloaked(ctx, sys, ship_id).await {
@@ -516,23 +512,14 @@ pub(crate) fn map_atomic_cycle_activation_error_with_ctx(
             eve_proto::ClientError::user(eve_proto::UserErrorKey::WarpScrambled),
         );
     }
-    if err.contains("CantActivateInWarp") {
-        if let Some(kind) = err_ctx.warp_phase {
-            if kind.blocks_active_warp_actions() {
-                return BridgeRpcError::cant_activate_in_warp_for_phase(
-                    ship_id_opt,
-                    "Activate",
-                    kind,
-                    err,
-                );
-            }
-        }
-        return BridgeRpcError::cant_activate_in_warp(
-            ship_id_opt,
-            "Activate",
-            err_ctx.warp_phase.map(|k| k.as_str().to_owned()),
-            err,
-        );
+    if let Some(warp_err) = crate::services::nav_warp_interdiction::map_actor_warp_rejection(
+        eve_proto::WarpCommand::ActivateModule,
+        ship_id_opt,
+        "Activate",
+        err_ctx.warp_phase,
+        &err,
+    ) {
+        return warp_err;
     }
     if err.contains("capacitor") || err.contains("Capacitor") {
         let mod_name = ctx
