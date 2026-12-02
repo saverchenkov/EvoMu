@@ -60,19 +60,21 @@ fn create_base_sde_schema(conn: &Connection, include_rand_mats_col: bool) {
 
 #[test]
 fn open_missing_directory_and_invalid_schema_errors() {
-    let dir = std::env::temp_dir();
     assert!(matches!(
-        SdeRegistry::open(dir.join("evomu_no_such_sde_file.sqlite")),
+        SdeRegistry::open(crate::test_temp::unique_temp_path(
+            "sqlite_loader_no_such_file",
+            "sqlite",
+        )),
         Err(SdeError::MissingDatabase(_))
     ));
     // Directory instead of file -> MissingDatabase
+    let dir = crate::test_temp::TempTestDir::new("sqlite_loader_dir_err");
     assert!(matches!(
         SdeRegistry::open(&dir),
         Err(SdeError::MissingDatabase(_))
     ));
 
-    let bad_path = dir.join(format!("evomu_bad_schema_{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&bad_path);
+    let bad_path = crate::test_temp::TempTestFile::new("sqlite_loader_bad_schema", "sqlite");
     {
         let conn = Connection::open(&bad_path).unwrap();
         conn.execute_batch("CREATE TABLE dummy (x INTEGER);")
@@ -95,16 +97,11 @@ fn open_missing_directory_and_invalid_schema_errors() {
         SdeRegistry::open(&bad_path),
         Err(SdeError::InvalidSchema(_))
     ));
-    let _ = std::fs::remove_file(&bad_path);
 }
 
 #[test]
 fn load_uncached_populates_all_domain_tables_and_handles_edge_cases() {
-    let db_path = std::env::temp_dir().join(format!(
-        "evomu_full_synthetic_sde_{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&db_path);
+    let db_path = crate::test_temp::TempTestFile::new("sqlite_loader_full_synth", "sqlite");
     {
         let conn = Connection::open(&db_path).unwrap();
         create_base_sde_schema(&conn, true);
@@ -264,14 +261,10 @@ fn load_uncached_populates_all_domain_tables_and_handles_edge_cases() {
     assert_eq!(sde.epic_arcs[&1].missions_count, 0);
     assert_eq!(sde.node_graphs[&10].node_count, 0);
 
-    let _ = std::fs::remove_file(&db_path);
+    drop(db_path);
 
     // Fallback when randomized_materials_json column is absent + dbuff / fighter ability error cases
-    let legacy_path = std::env::temp_dir().join(format!(
-        "evomu_legacy_sde_{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&legacy_path);
+    let legacy_path = crate::test_temp::TempTestFile::new("sqlite_loader_legacy", "sqlite");
     {
         let conn = Connection::open(&legacy_path).unwrap();
         create_base_sde_schema(&conn, false);
@@ -280,18 +273,14 @@ fn load_uncached_populates_all_domain_tables_and_handles_edge_cases() {
         )
         .unwrap();
     }
-    let sde_leg = SdeRegistry::load_uncached(legacy_path.clone()).expect("legacy type_materials");
+    let sde_leg =
+        SdeRegistry::load_uncached(legacy_path.path().to_path_buf()).expect("legacy type_materials");
     assert!(sde_leg.type_materials.contains_key(&34));
-    let _ = std::fs::remove_file(&legacy_path);
 }
 
 #[test]
 fn load_uncached_reads_belt_asteroid_tables_from_sqlite_without_resfiles() {
-    let db_path = std::env::temp_dir().join(format!(
-        "evomu_belt_sqlite_only_{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&db_path);
+    let db_path = crate::test_temp::TempTestFile::new("sqlite_loader_belt_only", "sqlite");
     {
         let conn = Connection::open(&db_path).unwrap();
         create_base_sde_schema(&conn, true);
@@ -312,7 +301,8 @@ fn load_uncached_reads_belt_asteroid_tables_from_sqlite_without_resfiles() {
         .unwrap();
     }
 
-    let sde = SdeRegistry::load_uncached(db_path.clone()).expect("sqlite-only belt tables must load");
+    let sde = SdeRegistry::load_uncached(db_path.path().to_path_buf())
+        .expect("sqlite-only belt tables must load");
     assert_eq!(sde.type_isis_group_id(1230), Some(8));
     assert_eq!(sde.type_isis_group_id(1228), None);
     assert_eq!(sde.type_isis_group_id(1229), None);
@@ -330,11 +320,7 @@ fn load_uncached_reads_belt_asteroid_tables_from_sqlite_without_resfiles() {
     assert_eq!(belt_ores, vec![1230, 1228]);
 
     // Empty SQLite tables should gracefully keep empty maps when ResFiles also do not exist
-    let empty_db = std::env::temp_dir().join(format!(
-        "evomu_belt_sqlite_empty_{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&empty_db);
+    let empty_db = crate::test_temp::TempTestFile::new("sqlite_loader_belt_empty", "sqlite");
     {
         let conn = Connection::open(&empty_db).unwrap();
         create_base_sde_schema(&conn, true);
@@ -344,12 +330,10 @@ fn load_uncached_reads_belt_asteroid_tables_from_sqlite_without_resfiles() {
         )
         .unwrap();
     }
-    let sde_empty = SdeRegistry::load_uncached(empty_db.clone()).expect("empty tables fallback");
+    let sde_empty = SdeRegistry::load_uncached(empty_db.path().to_path_buf())
+        .expect("empty tables fallback");
     assert!(sde_empty.asteroid_counts_by_belt.is_empty());
     assert!(sde_empty.asteroid_types_by_system.is_empty());
-
-    let _ = std::fs::remove_file(&db_path);
-    let _ = std::fs::remove_file(&empty_db);
 }
 
 #[test]
@@ -392,16 +376,9 @@ fn load_belt_and_system_asteroid_tables_sqlite_fallback_and_sanitization() {
 
 #[test]
 fn load_uncached_reads_npc_corporation_ceo_id_when_present_and_filters_non_positive() {
-    let legacy_path = std::env::temp_dir().join(format!(
-        "evomu_npc_ceo_legacy_{}.sqlite",
-        std::process::id()
-    ));
-    let with_ceo_path = std::env::temp_dir().join(format!(
-        "evomu_npc_ceo_present_{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&legacy_path);
-    let _ = std::fs::remove_file(&with_ceo_path);
+    let legacy_path = crate::test_temp::TempTestFile::new("sqlite_loader_npc_ceo_legacy", "sqlite");
+    let with_ceo_path =
+        crate::test_temp::TempTestFile::new("sqlite_loader_npc_ceo_present", "sqlite");
 
     {
         let conn = Connection::open(&legacy_path).unwrap();
@@ -412,7 +389,8 @@ fn load_uncached_reads_npc_corporation_ceo_id_when_present_and_filters_non_posit
         )
         .unwrap();
     }
-    let sde_legacy = SdeRegistry::load_uncached(legacy_path.clone()).expect("legacy npc corps");
+    let sde_legacy =
+        SdeRegistry::load_uncached(legacy_path.path().to_path_buf()).expect("legacy npc corps");
     assert_eq!(sde_legacy.npc_corporations[&1_000_035].ceo_id, None);
 
     {
@@ -426,13 +404,11 @@ fn load_uncached_reads_npc_corporation_ceo_id_when_present_and_filters_non_posit
         )
         .unwrap();
     }
-    let sde_ceo = SdeRegistry::load_uncached(with_ceo_path.clone()).expect("npc corps with ceo_id");
+    let sde_ceo =
+        SdeRegistry::load_uncached(with_ceo_path.path().to_path_buf()).expect("npc corps with ceo_id");
     assert_eq!(sde_ceo.npc_corporations[&1_000_035].ceo_id, Some(3_004_069));
     assert_eq!(sde_ceo.npc_corporations[&1_000_173].ceo_id, None);
     assert_eq!(sde_ceo.npc_corporations[&1_000_999].ceo_id, None);
-
-    let _ = std::fs::remove_file(&legacy_path);
-    let _ = std::fs::remove_file(&with_ceo_path);
 }
 
 #[test]
@@ -479,32 +455,24 @@ fn load_uncached_rejects_every_missing_required_table() {
         "sde_node_graphs",
         "sde_fighter_abilities_by_type",
     ];
-    let db_path = std::env::temp_dir().join(format!(
-        "evomu_missing_tbl_{}.sqlite",
-        std::process::id()
-    ));
     for tbl in tables {
-        let _ = std::fs::remove_file(&db_path);
+        let db_path =
+            crate::test_temp::TempTestFile::new(&format!("sqlite_loader_missing_{tbl}"), "sqlite");
         {
             let conn = Connection::open(&db_path).unwrap();
             create_base_sde_schema(&conn, true);
             conn.execute(&format!("DROP TABLE {tbl}"), []).unwrap();
         }
         assert!(
-            SdeRegistry::load_uncached(db_path.clone()).is_err(),
+            SdeRegistry::load_uncached(db_path.path().to_path_buf()).is_err(),
             "expected error when {tbl} is dropped"
         );
     }
-    let _ = std::fs::remove_file(&db_path);
 }
 
 #[test]
 fn load_uncached_rejects_bad_column_types_in_early_tables() {
-    let db_path = std::env::temp_dir().join(format!(
-        "evomu_bad_cols_sde_{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&db_path);
+    let db_path = crate::test_temp::TempTestFile::new("sqlite_loader_bad_cols", "sqlite");
     {
         let conn = Connection::open(&db_path).unwrap();
         create_base_sde_schema(&conn, true);
@@ -562,9 +530,8 @@ fn load_uncached_rejects_bad_column_types_in_early_tables() {
             conn.execute_batch(ins).unwrap();
         }
         assert!(
-            SdeRegistry::load_uncached(db_path.clone()).is_err(),
+            SdeRegistry::load_uncached(db_path.path().to_path_buf()).is_err(),
             "expected error for {ins}"
         );
     }
-    let _ = std::fs::remove_file(&db_path);
 }

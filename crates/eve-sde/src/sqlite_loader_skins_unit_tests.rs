@@ -86,11 +86,7 @@ fn skin_tables_and_on_demand_sqlite_celestial_queries() {
     assert_eq!(mats[&6].display_name_id, None);
 
     // Temp SQLite file for celestials_in_system, all_stars, location_solar_system, factions_owning_solar_systems
-    let tmp_path = std::env::temp_dir().join(format!(
-        "evomu_test_skins_celestials_{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&tmp_path);
+    let tmp_path = crate::test_temp::TempTestFile::new("skins_celestials", "sqlite");
     {
         let disk_conn = Connection::open(&tmp_path).unwrap();
         disk_conn
@@ -196,7 +192,7 @@ fn skin_tables_and_on_demand_sqlite_celestial_queries() {
         "res:/temp_sqlite".to_string(),
         SdeResourceInfo {
             res_path: "res:/temp_sqlite".to_string(),
-            cdn_relative_path: tmp_path.display().to_string(),
+            cdn_relative_path: tmp_path.path().display().to_string(),
             md5: String::new(),
             byte_size: 0,
             format: String::new(),
@@ -204,9 +200,10 @@ fn skin_tables_and_on_demand_sqlite_celestial_queries() {
             spot: String::new(),
         },
     );
-    assert_eq!(sde.cdn_resource_path("res:/temp_sqlite").unwrap(), tmp_path);
-
-    let _ = std::fs::remove_file(&tmp_path);
+    assert_eq!(
+        sde.cdn_resource_path("res:/temp_sqlite").unwrap(),
+        tmp_path.path()
+    );
 }
 
 #[test]
@@ -467,7 +464,10 @@ fn skin_tables_and_celestial_queries_handle_missing_tables_and_bad_dbs() {
 
     // On-demand SQLite queries with nonexistent file path
     let mut sde = SdeRegistry::default();
-    sde.db_path = Some(std::env::temp_dir().join("evomu_no_such_skins_db.sqlite"));
+    sde.db_path = Some(crate::test_temp::unique_temp_path(
+        "skins_no_such_db",
+        "sqlite",
+    ));
     assert!(sde.celestials_in_system(30000142).is_empty());
     assert!(sde.all_stars().is_empty());
     assert_eq!(sde.location_solar_system(40000001), None);
@@ -475,22 +475,18 @@ fn skin_tables_and_celestial_queries_handle_missing_tables_and_bad_dbs() {
     assert!(sde.factions_owning_solar_systems().is_empty());
 
     // On-demand SQLite queries with valid SQLite file missing sde_celestials & sde_solar_systems
-    let empty_db_path = std::env::temp_dir().join(format!(
-        "evomu_empty_skins_tables_{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&empty_db_path);
+    let empty_db_path = crate::test_temp::TempTestFile::new("skins_empty_tables", "sqlite");
     {
         let c = Connection::open(&empty_db_path).unwrap();
         c.execute_batch("CREATE TABLE dummy (x INTEGER);").unwrap();
     }
-    sde.db_path = Some(empty_db_path.clone());
+    sde.db_path = Some(empty_db_path.path().to_path_buf());
     assert!(sde.celestials_in_system(30000142).is_empty());
     assert!(sde.all_stars().is_empty());
     assert_eq!(sde.location_solar_system(40000001), None);
     assert!(sde.location_solar_system_map().is_empty());
     assert!(sde.factions_owning_solar_systems().is_empty());
-    let _ = std::fs::remove_file(&empty_db_path);
+    drop(empty_db_path);
 
     // Corrupt row column types across skin_licenses, skin_materials, skins, celestials & solar_systems
     let bad_conn = Connection::open_in_memory().unwrap();
@@ -545,11 +541,7 @@ fn skin_tables_and_celestial_queries_handle_missing_tables_and_bad_dbs() {
         .unwrap();
     assert!(load_skin_tables(&missing_skin_cols_conn).is_err());
 
-    let bad_cel_path = std::env::temp_dir().join(format!(
-        "evomu_bad_cel_types_{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&bad_cel_path);
+    let bad_cel_path = crate::test_temp::TempTestFile::new("skins_bad_cel_types", "sqlite");
     {
         let c = Connection::open(&bad_cel_path).unwrap();
         c.execute_batch(
@@ -571,13 +563,12 @@ fn skin_tables_and_celestial_queries_handle_missing_tables_and_bad_dbs() {
         )
         .unwrap();
     }
-    sde.db_path = Some(bad_cel_path.clone());
+    sde.db_path = Some(bad_cel_path.path().to_path_buf());
     assert!(sde.celestials_in_system(30000142).is_empty());
     assert_eq!(sde.all_stars().len(), 0);
     assert_eq!(sde.location_solar_system(40000001), None);
     assert_eq!(sde.location_solar_system_map().len(), 0);
     assert!(sde.factions_owning_solar_systems().is_empty());
-    let _ = std::fs::remove_file(&bad_cel_path);
 }
 
 #[test]

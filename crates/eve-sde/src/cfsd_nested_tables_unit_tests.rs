@@ -166,16 +166,16 @@ fn item_trader_new_activities_wrappers_and_starter_shipcaster_systems() {
     sc_buf[rec1_abs + 464..rec1_abs + 472].copy_from_slice(&0u64.to_le_bytes());
     sc_buf[rec1_abs + 472..rec1_abs + 476].copy_from_slice(&6000u32.to_le_bytes());
 
-    let sc_tmp = std::env::temp_dir().join(format!(
-        "evomu_item_trader_{}.fsdbinary",
-        std::process::id()
-    ));
-    std::fs::write(&sc_tmp, &sc_buf).unwrap();
+    let sc_tmp = crate::test_temp::TempTestFile::with_bytes(
+        "nested_tables_item_trader",
+        "fsdbinary",
+        &sc_buf,
+    );
     sde.resources.insert(
         "res:/staticdata/spacecomponentsbytype.fsdbinary".to_string(),
         SdeResourceInfo {
             res_path: "res:/staticdata/spacecomponentsbytype.fsdbinary".to_string(),
-            cdn_relative_path: sc_tmp.display().to_string(),
+            cdn_relative_path: sc_tmp.path().display().to_string(),
             md5: String::new(),
             byte_size: sc_buf.len() as u64,
             format: "cfsd".to_string(),
@@ -277,16 +277,16 @@ fn item_trader_new_activities_wrappers_and_starter_shipcaster_systems() {
     na_buf[na_abs..na_abs + 8].copy_from_slice(&10i64.to_le_bytes());
     na_buf[na_abs + 88..na_abs + 96].copy_from_slice(&20i64.to_le_bytes());
 
-    let na_tmp = std::env::temp_dir().join(format!(
-        "evomu_new_activities_{}.fsdbinary",
-        std::process::id()
-    ));
-    std::fs::write(&na_tmp, &na_buf).unwrap();
+    let na_tmp = crate::test_temp::TempTestFile::with_bytes(
+        "nested_tables_new_activities",
+        "fsdbinary",
+        &na_buf,
+    );
     sde.resources.insert(
         "res:/staticdata/newactivities.fsdbinary".to_string(),
         SdeResourceInfo {
             res_path: "res:/staticdata/newactivities.fsdbinary".to_string(),
-            cdn_relative_path: na_tmp.display().to_string(),
+            cdn_relative_path: na_tmp.path().display().to_string(),
             md5: String::new(),
             byte_size: na_buf.len() as u64,
             format: "cfsd".to_string(),
@@ -432,11 +432,7 @@ fn item_trader_new_activities_wrappers_and_starter_shipcaster_systems() {
         );
     }
 
-    let db_tmp = std::env::temp_dir().join(format!(
-        "evomu_shipcaster_starter_{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&db_tmp);
+    let db_tmp = crate::test_temp::TempTestFile::new("nested_tables_shipcaster_starter", "sqlite");
     {
         let conn = Connection::open(&db_tmp).unwrap();
         conn.execute_batch(
@@ -456,7 +452,7 @@ fn item_trader_new_activities_wrappers_and_starter_shipcaster_systems() {
         sde.school_career_agents = Arc::new(aux.school_career_agents);
         sde.solar_system_factions = Arc::new(aux.solar_system_factions);
     }
-    let _ = std::fs::remove_file(&db_tmp);
+    drop(db_tmp);
     sde.db_path = None;
 
     let by_race = sde.starter_shipcaster_systems_by_race();
@@ -472,9 +468,6 @@ fn item_trader_new_activities_wrappers_and_starter_shipcaster_systems() {
     assert!(!by_race.contains_key(&30_000_105));
     assert!(!by_race.contains_key(&30_000_106));
     assert!(!by_race.contains_key(&30_000_999));
-
-    let _ = std::fs::remove_file(&sc_tmp);
-    let _ = std::fs::remove_file(&na_tmp);
 }
 
 #[test]
@@ -497,16 +490,16 @@ fn load_cfsd_nested_errors_empty_buckets_and_starter_fallbacks() {
     nested_raw[40..48].copy_from_slice(&99u64.to_le_bytes()); // header count = 99
     nested_raw[48..56].copy_from_slice(&1u64.to_le_bytes()); // 1 bucket
     // bucket 0 = 0 (0 records)
-    let tmp = std::env::temp_dir().join(format!(
-        "evomu_nested_err_{}.fsdbinary",
-        std::process::id()
-    ));
-    std::fs::write(&tmp, &nested_raw).unwrap();
+    let tmp = crate::test_temp::TempTestFile::with_bytes(
+        "nested_tables_nested_err",
+        "fsdbinary",
+        &nested_raw,
+    );
     sde.resources.insert(
         res_path.to_string(),
         SdeResourceInfo {
             res_path: res_path.to_string(),
-            cdn_relative_path: tmp.display().to_string(),
+            cdn_relative_path: tmp.path().display().to_string(),
             md5: String::new(),
             byte_size: (nested_raw.len() + 1) as u64,
             format: "cfsd".to_string(),
@@ -520,17 +513,16 @@ fn load_cfsd_nested_errors_empty_buckets_and_starter_fallbacks() {
     let err = sde.load_cfsd_nested(res_path).unwrap_err();
     assert!(err.to_string().contains("header says 99"), "unexpected: {err}");
     let _ = lay;
-    let _ = std::fs::remove_file(&tmp);
+    drop(tmp);
 
     // 3. starter_shipcaster_systems_by_race when db_path is missing or has empty schema / invalid JSON
-    sde.db_path = Some(std::env::temp_dir().join("evomu_nonexistent_starter.sqlite"));
+    sde.db_path = Some(crate::test_temp::unique_temp_path(
+        "nested_tables_nonexistent_starter",
+        "sqlite",
+    ));
     assert!(sde.starter_shipcaster_systems_by_race().is_empty());
 
-    let empty_db = std::env::temp_dir().join(format!(
-        "evomu_starter_empty_{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&empty_db);
+    let empty_db = crate::test_temp::TempTestFile::new("nested_tables_starter_empty", "sqlite");
     {
         let conn = Connection::open(&empty_db).unwrap();
         conn.execute_batch(
@@ -541,7 +533,7 @@ fn load_cfsd_nested_errors_empty_buckets_and_starter_fallbacks() {
         )
         .unwrap();
     }
-    sde.db_path = Some(empty_db.clone());
+    sde.db_path = Some(empty_db.path().to_path_buf());
     sde.solar_systems.insert(
         30_000_142,
         SolarSystem {
@@ -576,5 +568,4 @@ fn load_cfsd_nested_errors_empty_buckets_and_starter_fallbacks() {
     Arc::make_mut(&mut sde.solar_system_factions).insert(30_000_142, 500_001);
     let res = sde.starter_shipcaster_systems_by_race();
     assert_eq!(res.get(&30_000_142), Some(&(1, Some(60_003_760))));
-    let _ = std::fs::remove_file(&empty_db);
 }

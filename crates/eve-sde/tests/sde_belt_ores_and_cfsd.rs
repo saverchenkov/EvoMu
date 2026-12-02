@@ -285,26 +285,56 @@ fn test_real_sde_cfsd_nested_flat_localization_and_queries() {
     }
 
     // SQLite open error paths (missing path, directory path, missing sde_meta, bad schema_version)
-    assert!(SdeRegistry::open("/tmp/nonexistent_evomu_sde_test_12345.sqlite").is_err());
-    assert!(SdeRegistry::open("/tmp").is_err());
-    let tmp_bad_meta = std::env::temp_dir().join(format!("evomu_bad_meta_{}.sqlite", std::process::id()));
-    std::fs::write(&tmp_bad_meta, b"not a valid sqlite database").unwrap();
-    let res_bad = SdeRegistry::open(&tmp_bad_meta);
-    let _ = std::fs::remove_file(&tmp_bad_meta);
+    static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let next_temp = |tag: &str, ext: &str| {
+        let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = if ext.is_empty() {
+            format!("evomu_{tag}_{}_{}", std::process::id(), seq)
+        } else {
+            format!("evomu_{tag}_{}_{}.{ext}", std::process::id(), seq)
+        };
+        std::env::temp_dir().join(name)
+    };
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let s = self.0.to_string_lossy();
+            for suffix in ["-journal", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{s}{suffix}"));
+            }
+        }
+    }
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    assert!(SdeRegistry::open(next_temp("belt_ores_missing", "sqlite")).is_err());
+    let dir_err = TempDirGuard(next_temp("belt_ores_dir", ""));
+    std::fs::create_dir_all(&dir_err.0).unwrap();
+    assert!(SdeRegistry::open(&dir_err.0).is_err());
+
+    let tmp_bad_meta = TempFileGuard(next_temp("belt_ores_bad_meta", "sqlite"));
+    std::fs::write(&tmp_bad_meta.0, b"not a valid sqlite database").unwrap();
+    let res_bad = SdeRegistry::open(&tmp_bad_meta.0);
+    drop(tmp_bad_meta);
     assert!(res_bad.is_err());
 
-    let tmp_empty_db = std::env::temp_dir().join(format!("evomu_empty_meta_{}.sqlite", std::process::id()));
+    let tmp_empty_db = TempFileGuard(next_temp("belt_ores_empty_meta", "sqlite"));
     {
-        let conn = rusqlite::Connection::open(&tmp_empty_db).unwrap();
+        let conn = rusqlite::Connection::open(&tmp_empty_db.0).unwrap();
         conn.execute("CREATE TABLE dummy (id INTEGER)", []).unwrap();
     }
-    let res_missing_meta = SdeRegistry::open(&tmp_empty_db);
-    let _ = std::fs::remove_file(&tmp_empty_db);
+    let res_missing_meta = SdeRegistry::open(&tmp_empty_db.0);
+    drop(tmp_empty_db);
     assert!(res_missing_meta.is_err());
 
-    let tmp_bad_ver = std::env::temp_dir().join(format!("evomu_bad_ver_{}.sqlite", std::process::id()));
+    let tmp_bad_ver = TempFileGuard(next_temp("belt_ores_bad_ver", "sqlite"));
     {
-        let conn = rusqlite::Connection::open(&tmp_bad_ver).unwrap();
+        let conn = rusqlite::Connection::open(&tmp_bad_ver.0).unwrap();
         conn.execute(
             "CREATE TABLE sde_meta (key TEXT PRIMARY KEY, value TEXT)",
             [],
@@ -316,8 +346,8 @@ fn test_real_sde_cfsd_nested_flat_localization_and_queries() {
         )
         .unwrap();
     }
-    let res_bad_ver = SdeRegistry::open(&tmp_bad_ver);
-    let _ = std::fs::remove_file(&tmp_bad_ver);
+    let res_bad_ver = SdeRegistry::open(&tmp_bad_ver.0);
+    drop(tmp_bad_ver);
     assert!(res_bad_ver.is_err());
 
     let _ = sde.types_in_market_group(4);

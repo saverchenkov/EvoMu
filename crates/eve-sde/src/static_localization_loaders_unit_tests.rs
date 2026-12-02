@@ -86,20 +86,19 @@ sss.";
 #[test]
 fn sde_registry_localization_loaders_and_fallbacks() {
     let mut sde = SdeRegistry::default();
-    let main_path = std::env::temp_dir().join(format!("evomu_loc_main_{}.pickle", std::process::id()));
-    let en_path = std::env::temp_dir().join(format!("evomu_loc_en_{}.pickle", std::process::id()));
-    std::fs::write(
-        &main_path,
+    let main_path = crate::test_temp::TempTestFile::with_bytes(
+        "loc_main",
+        "pickle",
         b"(dp0\nS'languages'\n(l\nS'en-us'\nasS'labels'\n(d\ns.",
-    )
-    .unwrap();
-    std::fs::write(&en_path, b"(dp1\nI500\n(VRifter\ns.").unwrap();
+    );
+    let en_path =
+        crate::test_temp::TempTestFile::with_bytes("loc_en", "pickle", b"(dp1\nI500\n(VRifter\ns.");
 
     sde.resources.insert(
         "res:/localizationfsd/localization_fsd_main.pickle".to_string(),
         SdeResourceInfo {
             res_path: "res:/localizationfsd/localization_fsd_main.pickle".to_string(),
-            cdn_relative_path: main_path.display().to_string(),
+            cdn_relative_path: main_path.path().display().to_string(),
             md5: String::new(),
             byte_size: 32,
             format: String::new(),
@@ -111,7 +110,7 @@ fn sde_registry_localization_loaders_and_fallbacks() {
         "res:/localizationfsd/localization_fsd_en-us.pickle".to_string(),
         SdeResourceInfo {
             res_path: "res:/localizationfsd/localization_fsd_en-us.pickle".to_string(),
-            cdn_relative_path: en_path.display().to_string(),
+            cdn_relative_path: en_path.path().display().to_string(),
             md5: String::new(),
             byte_size: 32,
             format: String::new(),
@@ -139,13 +138,16 @@ fn sde_registry_localization_loaders_and_fallbacks() {
     assert_eq!(en_sub.get(&500).map(String::as_str), Some("Rifter"));
 
     // Test localized_message cache + localized_type_description fallback via self.types[tid].description_id
-    let it_path = std::env::temp_dir().join(format!("evomu_loc_it_{}.pickle", std::process::id()));
-    std::fs::write(&it_path, b"(dp1\nI500\n(VDescrizione\ns.").unwrap();
+    let it_path = crate::test_temp::TempTestFile::with_bytes(
+        "loc_it",
+        "pickle",
+        b"(dp1\nI500\n(VDescrizione\ns.",
+    );
     sde.resources.insert(
         "res:/localizationfsd/localization_fsd_it.pickle".to_string(),
         SdeResourceInfo {
             res_path: "res:/localizationfsd/localization_fsd_it.pickle".to_string(),
-            cdn_relative_path: it_path.display().to_string(),
+            cdn_relative_path: it_path.path().display().to_string(),
             md5: String::new(),
             byte_size: 32,
             format: String::new(),
@@ -198,10 +200,6 @@ fn sde_registry_localization_loaders_and_fallbacks() {
     assert_eq!(sde.localized_category_name("it", 999999), None);
     assert_eq!(sde.localized_market_group_name("it", 999999), None);
     assert_eq!(sde.localized_market_group_description("it", 999999), None);
-
-    let _ = std::fs::remove_file(main_path);
-    let _ = std::fs::remove_file(en_path);
-    let _ = std::fs::remove_file(it_path);
 }
 
 #[test]
@@ -255,7 +253,9 @@ ss.";
         "res:/localizationfsd/localization_fsd_de.pickle".to_string(),
         SdeResourceInfo {
             res_path: "res:/localizationfsd/localization_fsd_de.pickle".to_string(),
-            cdn_relative_path: "/nonexistent/evomu_missing_de.pickle".to_string(),
+            cdn_relative_path: crate::test_temp::unique_temp_path("loc_missing_de", "pickle")
+                .display()
+                .to_string(),
             md5: String::new(),
             byte_size: 0,
             format: String::new(),
@@ -269,10 +269,7 @@ ss.";
     ));
 
     // load_market_group_descriptions + localized_type_name from CFSD blob
-    let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("evomu_loc_edge_{pid}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_temp::TempTestDir::new("loc_edge");
 
     // Build minimal CFSD blob using the 72-byte CFSD header expected by `cfsd_records`:
     // header: [40..48] record_count, [48..56] bucket_count=2, [56..64] bucket0=0, [64..72] bucket1=boff,
@@ -315,9 +312,9 @@ ss.";
     t1[132..136].copy_from_slice(&103u32.to_le_bytes()); // type_name_id
     t1[148..152].copy_from_slice(&8u32.to_le_bytes()); // has description_id bit (1 << 3)
 
-    let mg_path = dir.join("mg.bin");
-    let ty_path = dir.join("types.bin");
-    let en_path = dir.join("en.pickle");
+    let mg_path = dir.path().join("mg.bin");
+    let ty_path = dir.path().join("types.bin");
+    let en_path = dir.path().join("en.pickle");
     std::fs::write(&mg_path, build_cfsd(&[&mg1, &mg2, &mg3])).unwrap();
     std::fs::write(&ty_path, build_cfsd(&[&t1])).unwrap();
     std::fs::write(&en_path, b"(dp0\nI101\n(VGood Desc\nsI102\n(V\nsI103\n(VRifter\ns.").unwrap();
@@ -351,6 +348,4 @@ ss.";
         sde.localized_type_description("en", 587).as_deref(),
         Some("Good Desc")
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -2,26 +2,16 @@
 //! and `static_domain_loaders` (`fsd_dict_entries`).
 
 use crate::static_domain_loaders::fsd_dict_entries;
+use crate::test_temp::TempTestDir;
 use crate::{SdeError, SdeRegistry, SdeResourceInfo};
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn make_temp_sde_with_resource(res_path: &str, bytes: &[u8]) -> (PathBuf, SdeRegistry) {
-    let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "evomu_sde_cfsd_edge_test_{}_{}",
-        std::process::id(),
-        seq
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp sde test dir");
-    let db_path = dir.join("evomu_sde.sqlite");
+fn make_temp_sde_with_resource(res_path: &str, bytes: &[u8]) -> (TempTestDir, SdeRegistry) {
+    let dir = TempTestDir::new("sde_cfsd_edge_test");
+    let db_path = dir.path().join("evomu_sde.sqlite");
     fs::write(&db_path, b"").expect("create marker db file");
-    let blob_path = dir.join("test_blob.fsdbinary");
+    let blob_path = dir.path().join("test_blob.fsdbinary");
     fs::write(&blob_path, bytes).expect("write test fsdbinary blob");
 
     let mut resources = HashMap::new();
@@ -53,7 +43,7 @@ fn cfsd_records_validates_header_stride_bucket_bounds_and_record_offsets() {
     let (dir1, sde1) = make_temp_sde_with_resource(res, &[0u8; 55]);
     let (_, recs1) = sde1.read_cfsd_bytes(res, 8).expect("short buffer");
     assert!(recs1.is_empty());
-    let _ = fs::remove_dir_all(&dir1);
+    drop(dir1);
 
     // 2. Valid >= 64-byte CFSD buffer with stride == 0 must return empty rather than pushing duplicate offsets.
     let mut buf_zero_stride = vec![0u8; 80];
@@ -63,7 +53,7 @@ fn cfsd_records_validates_header_stride_bucket_bounds_and_record_offsets() {
     let (dir2, sde2) = make_temp_sde_with_resource(res, &buf_zero_stride);
     let (_, recs2) = sde2.read_cfsd_bytes(res, 0).expect("zero stride");
     assert!(recs2.is_empty());
-    let _ = fs::remove_dir_all(&dir2);
+    drop(dir2);
 
     // 3. Bucket count in header exceeding `(raw.len() - 56) / 8` must be clamped to `max_buckets`.
     //    With `raw.len() == 64`, `max_buckets = (64 - 56) / 8 = 1` (whereas `* 8` would allow 2 and OOB).
@@ -73,7 +63,7 @@ fn cfsd_records_validates_header_stride_bucket_bounds_and_record_offsets() {
     let (dir3, sde3) = make_temp_sde_with_resource(res, &buf_clamped_buckets);
     let (_, recs3) = sde3.read_cfsd_bytes(res, 8).expect("clamped bucket count");
     assert!(recs3.is_empty());
-    let _ = fs::remove_dir_all(&dir3);
+    drop(dir3);
 
     // 4. Bucket whose `cnt_pos + 8 == raw.len() + 1` (73 > 72) must be skipped cleanly without OOB panic.
     let mut buf_cnt_oob = vec![0u8; 72];
@@ -82,7 +72,7 @@ fn cfsd_records_validates_header_stride_bucket_bounds_and_record_offsets() {
     let (dir4, sde4) = make_temp_sde_with_resource(res, &buf_cnt_oob);
     let (_, recs4) = sde4.read_cfsd_bytes(res, 8).expect("cnt_pos OOB");
     assert!(recs4.is_empty());
-    let _ = fs::remove_dir_all(&dir4);
+    drop(dir4);
 
     // 5. Multi-bucket CFSD buffer with empty bucket + populated bucket + trailing partial record.
     let mut buf_valid = vec![0u8; 92];
@@ -93,7 +83,7 @@ fn cfsd_records_validates_header_stride_bucket_bounds_and_record_offsets() {
     let (dir5, sde5) = make_temp_sde_with_resource(res, &buf_valid);
     let (_, recs5) = sde5.read_cfsd_bytes(res, 6).expect("valid multi-bucket");
     assert_eq!(recs5, vec![80, 86]);
-    let _ = fs::remove_dir_all(&dir5);
+    drop(dir5);
 
     // 6. Missing resource path returns `Err(SdeError::InvalidSchema(_))`.
     assert!(matches!(
@@ -151,14 +141,7 @@ fn build_cfsd_blob(records: &[&[u8]]) -> Vec<u8> {
 
 #[test]
 fn localized_group_category_and_market_group_cfsd_id_lookups() {
-    let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "evomu_sde_loc_ids_test_{}_{}",
-        std::process::id(),
-        seq
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp loc dir");
+    let dir = TempTestDir::new("sde_loc_ids_test");
 
     let mut grp_rec = [0u8; 32];
     grp_rec[0..4].copy_from_slice(&25u32.to_le_bytes());
@@ -213,7 +196,7 @@ fn localized_group_category_and_market_group_cfsd_id_lookups() {
 
     let mut resources = HashMap::new();
     for (res_path, fname, data) in entries {
-        let fpath = dir.join(fname);
+        let fpath = dir.path().join(fname);
         fs::write(&fpath, data).expect("write test fixture");
         resources.insert(
             (*res_path).to_string(),
@@ -254,25 +237,16 @@ fn localized_group_category_and_market_group_cfsd_id_lookups() {
     assert_eq!(sde.localized_market_group_description("en", 10), None);
     assert_eq!(sde.localized_market_group_name("en", 11).as_deref(), Some("Zero Desc Group"));
     assert_eq!(sde.localized_market_group_description("en", 11), None);
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
-fn make_temp_sde_with_files(entries: &[(&str, &str, Vec<u8>)]) -> (PathBuf, SdeRegistry) {
-    let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "evomu_sde_loader_edges_{}_{}",
-        std::process::id(),
-        seq
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp sde edge dir");
-    let db_path = dir.join("evomu_sde.sqlite");
+fn make_temp_sde_with_files(entries: &[(&str, &str, Vec<u8>)]) -> (TempTestDir, SdeRegistry) {
+    let dir = TempTestDir::new("sde_loader_edges");
+    let db_path = dir.path().join("evomu_sde.sqlite");
     fs::write(&db_path, b"").expect("create marker db");
 
     let mut resources = HashMap::new();
     for (res_path, fname, data) in entries {
-        let fpath = dir.join(fname);
+        let fpath = dir.path().join(fname);
         fs::write(&fpath, data).expect("write fixture");
         resources.insert(
             (*res_path).to_string(),
@@ -361,7 +335,7 @@ fn fsd_and_cfsd_overflow_truncation_and_domain_loader_error_branches() {
     let units = sde_du.load_dogma_units().expect("load_dogma_units overflow");
     assert_eq!(units[&1].name, "");
     assert_eq!(units[&2].name, "");
-    let _ = fs::remove_dir_all(&dir_du);
+    drop(dir_du);
 
     // 3. load_brackets: fsd_str past EOF returns "" cleanly (static_domain_loaders.rs L232)
     let mut bracket_rec = vec![0u8; 20];
@@ -372,7 +346,7 @@ fn fsd_and_cfsd_overflow_truncation_and_domain_loader_error_branches() {
         make_temp_sde_with_files(&[("res:/staticdata/brackets.static", "brackets.static", br_blob)]);
     let brackets = sde_br.load_brackets().expect("load_brackets truncated string");
     assert_eq!(brackets[&1].name, "");
-    let _ = fs::remove_dir_all(&dir_br);
+    drop(dir_br);
 
     // 4. load_certificates_and_masteries: has_recommended == false branch (static_domain_loaders.rs L734)
     let empty_fsd_dict = build_fsd_single_dict_body(&[]);
@@ -402,7 +376,7 @@ fn fsd_and_cfsd_overflow_truncation_and_domain_loader_error_branches() {
         .load_certificates_and_masteries()
         .expect("load_certificates_and_masteries mask=0");
     assert!(certs_bundle.certificates[&1].recommended_for.is_empty());
-    let _ = fs::remove_dir_all(&dir_cert);
+    drop(dir_cert);
 
     // 5. load_achievements: L782 (< 14 bytes), L792 (< var_base), L798 (absent opt), L841 (cond < 20 bytes)
     let mut inner_cond_dict = build_fsd_single_dict_body(&[(7, &[])]);
@@ -448,7 +422,7 @@ fn fsd_and_cfsd_overflow_truncation_and_domain_loader_error_branches() {
         if let Some(a) = res.get(&3) {
             assert!(a.conditions.is_empty());
         }
-        let _ = fs::remove_dir_all(&dir_a);
+        drop(dir_a);
     }
 
     // 6. load_raw_fighter_abilities_static: corrupt/non-sqlite file returns Err (static_domain_loaders.rs L1164)
@@ -458,7 +432,7 @@ fn fsd_and_cfsd_overflow_truncation_and_domain_loader_error_branches() {
         b"not a sqlite file".to_vec(),
     )]);
     assert!(sde_fa.load_raw_fighter_abilities_static().is_err());
-    let _ = fs::remove_dir_all(&dir_fa);
+    drop(dir_fa);
 
     // 7. load_secondary_suns: L1226 (< fixed_end + 8) and L1238 (spos + 36 > raw.len())
     let make_sys_fsd = |data: &[u8], rel_off: u32| -> Vec<u8> {
@@ -487,7 +461,7 @@ fn fsd_and_cfsd_overflow_truncation_and_domain_loader_error_branches() {
             sblob,
         )]);
         assert!(sde_s.load_secondary_suns().expect("load_secondary_suns edge").is_empty());
-        let _ = fs::remove_dir_all(&dir_s);
+        drop(dir_s);
     }
 
     // 8. static_localization_loaders: L72 (bad escape), L118 (non-UTF8 id), main pickle ops & malformed types
@@ -514,7 +488,7 @@ fn fsd_and_cfsd_overflow_truncation_and_domain_loader_error_branches() {
     let m1 = sde_l1.load_localization_main().expect("main p1 edge");
     assert!(m1.languages.is_empty());
     assert!(m1.labels.is_empty());
-    let _ = fs::remove_dir_all(&dir_l1);
+    drop(dir_l1);
 
     let (dir_l2, sde_l2) = make_temp_sde_with_files(&[(
         "res:/localizationfsd/localization_fsd_main.pickle",
@@ -524,5 +498,5 @@ fn fsd_and_cfsd_overflow_truncation_and_domain_loader_error_branches() {
     let m2 = sde_l2.load_localization_main().expect("main p2 edge");
     assert_eq!(m2.languages, vec!["en".to_string()]);
     assert_eq!(m2.labels[&42].label, "lbl");
-    let _ = fs::remove_dir_all(&dir_l2);
+    drop(dir_l2);
 }
