@@ -168,7 +168,7 @@ fn schedule_upsert_non_omega_renewal_pagination_and_tx_log_ring_buffer() {
     page1.set(2, DynamicValue::String("0".into()));
     let mut list_req = DynamicQuasarMessage::new("List");
     list_req.set(1, DynamicValue::Message(Box::new(page1)));
-    let bytes_p1 = encode_targeted_offer_list_response(&offers, 10, &list_req);
+    let bytes_p1 = encode_targeted_offer_list_response(&offers, 10, &list_req).unwrap();
     assert!(!bytes_p1.is_empty());
 
     // 4. record_plex_transaction caps plex_tx_logs at 1000 entries
@@ -221,6 +221,7 @@ fn purchase_gift_delivery_fallback_recipient_overflow_and_operation_binary_looku
                         description: "Booster".into(),
                         type_id: 34599,
                         quantity: 2,
+                        ..Default::default()
                     },
                     StoreProduct {
                         id: 302,
@@ -228,6 +229,17 @@ fn purchase_gift_delivery_fallback_recipient_overflow_and_operation_binary_looku
                         description: "Overflow".into(),
                         type_id: 34599,
                         quantity: u32::MAX,
+                        ..Default::default()
+                    },
+                    StoreProduct {
+                        id: 303,
+                        name: "30d Omega License".into(),
+                        description: "Omega".into(),
+                        type_id: 0,
+                        quantity: 1,
+                        entitlement: StoreProductEntitlement::OmegaLicense {
+                            duration_secs: 30 * 86_400,
+                        },
                     },
                 ],
                 offers: vec![
@@ -237,7 +249,7 @@ fn purchase_gift_delivery_fallback_recipient_overflow_and_operation_binary_looku
                         description: "Gift".into(),
                         category_id: 1,
                         price_plex: 500,
-                        product_ids: vec![301],
+                        product_ids: vec![301, 303],
                         targeted: false,
                         price_cents: None,
                         currency: None,
@@ -819,6 +831,7 @@ fn store_purchase_consolidation_qty_overflow_virtual_reject_idempotency_and_on_i
         fast_checkout_mode: false,
         tx_description_mode: StoreTxDescriptionMode::NesOfferNameUpper,
         idempotency_key: Some(&extracted_key),
+        sde: Some(&router.sde),
     };
     let first_outcome = router
         .db
@@ -1269,6 +1282,7 @@ fn store_purchase_consolidation_qty_overflow_virtual_reject_idempotency_and_on_i
             description: "Half A".into(),
             type_id: 34,
             quantity: i32::MAX as u32 - 5,
+            ..Default::default()
         });
         cat.products.push(StoreProduct {
             id: 99522,
@@ -1276,6 +1290,7 @@ fn store_purchase_consolidation_qty_overflow_virtual_reject_idempotency_and_on_i
             description: "Half B".into(),
             type_id: 34,
             quantity: 10,
+            ..Default::default()
         });
         cat.offers.push(StoreOffer {
             id: 9952,
@@ -1310,6 +1325,7 @@ fn store_purchase_consolidation_qty_overflow_virtual_reject_idempotency_and_on_i
                     fast_checkout_mode: false,
                     tx_description_mode: StoreTxDescriptionMode::NesOfferNameUpper,
                     idempotency_key: None,
+                    sde: Some(&router.sde),
                 },
             )
         })

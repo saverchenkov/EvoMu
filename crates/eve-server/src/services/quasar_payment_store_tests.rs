@@ -66,8 +66,24 @@ fn seed_catalog(db: &WorldRepository) {
                 StoreCategory { id: 2, name: "SKINs".into(), description: "Ship SKINs".into() },
             ],
             products: vec![
-                StoreProduct { id: 101, name: "30d Omega".into(), description: "Omega".into(), type_id: 0, quantity: 1 },
-                StoreProduct { id: 102, name: "Test SKIN".into(), description: "SKIN".into(), type_id: 34599, quantity: 2 },
+                StoreProduct {
+                    id: 101,
+                    name: "30d Omega".into(),
+                    description: "Omega".into(),
+                    type_id: 0,
+                    quantity: 1,
+                    entitlement: StoreProductEntitlement::OmegaLicense {
+                        duration_secs: 30 * 86_400,
+                    },
+                },
+                StoreProduct {
+                    id: 102,
+                    name: "Test SKIN".into(),
+                    description: "SKIN".into(),
+                    type_id: 34599,
+                    quantity: 2,
+                    ..Default::default()
+                },
             ],
             offers: vec![
                 StoreOffer {
@@ -733,6 +749,9 @@ fn store_catalog_wire_fields_schedule_token_isolation_and_omega_purchase_edges()
             description: "No type_id".into(),
             type_id: 0,
             quantity: 1,
+            entitlement: StoreProductEntitlement::OmegaLicense {
+                duration_secs: 30 * 86_400,
+            },
         });
         cat.offers.push(StoreOffer {
             id: 1099,
@@ -1207,6 +1226,9 @@ fn targeted_offer_audience_and_non_1001_omega_delivery_parity() {
                     description: "Virtual Omega time".into(),
                     type_id: 0,
                     quantity: 1,
+                    entitlement: StoreProductEntitlement::OmegaLicense {
+                        duration_secs: 30 * 86_400,
+                    },
                 },
                 StoreProduct {
                     id: 202,
@@ -1214,6 +1236,7 @@ fn targeted_offer_audience_and_non_1001_omega_delivery_parity() {
                     description: "Physical SKIN".into(),
                     type_id: 34_599,
                     quantity: 1,
+                    ..Default::default()
                 },
             ],
             offers: vec![
@@ -1521,6 +1544,7 @@ fn targeted_fail_closed_string_offer_id_multi_month_omega_and_item_notifications
                         description: "Targeted SKIN".into(),
                         type_id: 34_599,
                         quantity: 1,
+                        ..Default::default()
                     },
                     StoreProduct {
                         id: 8202,
@@ -1528,6 +1552,9 @@ fn targeted_fail_closed_string_offer_id_multi_month_omega_and_item_notifications
                         description: "90 days Omega".into(),
                         type_id: 0,
                         quantity: 3,
+                        entitlement: StoreProductEntitlement::OmegaLicense {
+                            duration_secs: 3 * 30 * 86_400,
+                        },
                     },
                 ],
                 offers: vec![

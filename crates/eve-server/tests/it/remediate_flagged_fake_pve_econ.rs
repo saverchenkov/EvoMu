@@ -1577,6 +1577,7 @@ async fn fast_checkout_mining_details_and_plex_conservation_lifecycle() {
                 description: "1100 PLEX Vault Pack".into(),
                 type_id: 44_992,
                 quantity: 1100,
+                ..Default::default()
             });
         cat.offers
             .push(eve_db::service_domains::quasar_and_social::StoreOffer {

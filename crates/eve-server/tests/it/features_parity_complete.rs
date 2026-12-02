@@ -3796,8 +3796,11 @@ async fn test_parity_remediation_quasar_payment_schedules_tokens_and_store() {
                     id: 101,
                     name: "30 Days Omega".into(),
                     description: "Omega time".into(),
-                    type_id: 3966,
+                    type_id: 0,
                     quantity: 1,
+                    entitlement: eve_db::StoreProductEntitlement::OmegaLicense {
+                        duration_secs: 30 * 86_400,
+                    },
                 }],
                 offers: vec![StoreOffer {
                     id: 1001,

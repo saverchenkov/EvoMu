@@ -272,6 +272,7 @@ fn buy_offer_payment_tokens_plex_vault_products_omega_and_error_edges() {
                     description: "".into(),
                     type_id: crate::services::market_contracts::PLEX_TYPE_ID,
                     quantity: 100,
+                    ..Default::default()
                 },
                 StoreProduct {
                     id: 2,
@@ -279,6 +280,7 @@ fn buy_offer_payment_tokens_plex_vault_products_omega_and_error_edges() {
                     description: "".into(),
                     type_id: 34,
                     quantity: 10,
+                    ..Default::default()
                 },
             ],
             offers: vec![
@@ -548,4 +550,135 @@ fn buy_offer_payment_tokens_plex_vault_products_omega_and_error_edges() {
         .code,
         "UserNotFound"
     );
+}
+
+#[test]
+fn fast_checkout_eco31_eco34_eco36_and_eco37_regression_guards() {
+    let ctx = test_ctx();
+    let uid = 1_u64;
+    let cid = 90_000_001_i64;
+    let pw = "eco_fc_pw";
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(acc) = snap.accounts.values_mut().find(|a| a.user_id == uid) {
+            acc.password_token = eve_db::WorldRepository::hash_password_token(&acc.username, pw);
+        }
+        snap.account_plex_vault.insert(uid, 500);
+        let cat = eve_db::StoreCatalog {
+            categories: Vec::new(),
+            products: vec![
+                eve_db::StoreProduct {
+                    id: 1,
+                    name: "Tritanium".into(),
+                    description: "".into(),
+                    type_id: 34,
+                    quantity: 5,
+                    ..Default::default()
+                },
+                eve_db::StoreProduct {
+                    id: 2,
+                    name: "100 PLEX".into(),
+                    description: "".into(),
+                    type_id: crate::services::market_contracts::PLEX_TYPE_ID,
+                    quantity: 100,
+                    ..Default::default()
+                },
+            ],
+            offers: vec![
+                eve_db::StoreOffer {
+                    id: 10,
+                    name: "Pure Debit Item".into(),
+                    description: "".into(),
+                    category_id: 1,
+                    price_plex: 80,
+                    product_ids: vec![1],
+                    targeted: false,
+                    price_cents: None,
+                    currency: None,
+                },
+                eve_db::StoreOffer {
+                    id: 11,
+                    name: "Zero Net PLEX Swap".into(),
+                    description: "".into(),
+                    category_id: 1,
+                    price_plex: 100,
+                    product_ids: vec![2],
+                    targeted: false,
+                    price_cents: None,
+                    currency: None,
+                },
+            ],
+        };
+        crate::services::quasar_payment_store_types::save_store_catalog(snap, &cat);
+    });
+    set_user_fast_checkout_enabled(&ctx, uid, true);
+    let sess = auth_session(uid, cid, 98_000_001, 30_000_142);
+    let kw = HashMap::new();
+
+    // ECO-34: GetOffersForUser performs zero DB writes and never stores cached_session_token/cached_offers
+    let epoch_before = ctx.db.state_epoch();
+    let commits_before = ctx.db.tx_commit_count();
+    let _ = handle(&ctx, &sess, "FastCheckoutService", "GetOffersForUser", &[], &kw).unwrap();
+    assert_eq!(ctx.db.state_epoch(), epoch_before);
+    assert_eq!(ctx.db.tx_commit_count(), commits_before);
+    let st = get_user_fast_checkout_state(&ctx, uid);
+    assert!(st.cached_session_token.is_none());
+    assert!(st.cached_offers.is_none());
+
+    // ECO-36: Real offer colliding with offer_id=2 and "plex" tag is NOT synthetic default pack
+    let real_offer_2 = eve_db::FastCheckoutOfferRecord {
+        offer_id: 2,
+        plex_amount: 250,
+        price_cents: 1_249,
+        price_plex: 0,
+        name: "250 PLEX".into(),
+        description: "".into(),
+        tags: vec!["plex".into()],
+        products: Vec::new(),
+        category_id: 0,
+        is_synthetic_default_pack: false,
+    };
+    assert!(!is_synthetic_default_free_pack(&real_offer_2));
+    assert!(is_synthetic_default_free_pack(&default_free_plex_pack_offers()[1]));
+
+    // ECO-37: Malformed non-integer quantity fails InvalidQuantity instead of coercing to 1
+    assert_eq!(
+        handle(
+            &ctx,
+            &sess,
+            "FastCheckoutService",
+            "BuyOffer",
+            &[PyRep::Integer(10), PyRep::String("not-a-qty".into()), PyRep::String(pw.into())],
+            &kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "InvalidQuantity"
+    );
+
+    // ECO-31: Pure PLEX debit emits BalanceChangedNotice; net-zero PLEX swap emits NO balance notice
+    ctx.quasar_gateway.pending_notices.write().unwrap().clear();
+    let _ = handle(
+        &ctx,
+        &sess,
+        "FastCheckoutService",
+        "BuyOffer",
+        &[PyRep::Integer(10), PyRep::Integer(1), PyRep::String(pw.into())],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(ctx.quasar_gateway.pending_notices.read().unwrap().len(), 1);
+    ctx.quasar_gateway.pending_notices.write().unwrap().clear();
+    let _ = handle(
+        &ctx,
+        &sess,
+        "FastCheckoutService",
+        "BuyOffer",
+        &[PyRep::Integer(11), PyRep::Integer(1), PyRep::String(pw.into())],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(ctx.quasar_gateway.pending_notices.read().unwrap().is_empty());
 }

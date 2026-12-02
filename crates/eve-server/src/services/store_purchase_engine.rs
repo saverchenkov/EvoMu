@@ -84,6 +84,7 @@ pub(crate) struct StorePurchaseInput<'a> {
     pub fast_checkout_mode: bool,
     pub tx_description_mode: StoreTxDescriptionMode,
     pub idempotency_key: Option<&'a str>,
+    pub sde: Option<&'a eve_sde::SdeRegistry>,
 }
 
 #[derive(Debug, Clone)]
@@ -478,7 +479,7 @@ fn resolve_store_purchase_offer(
                     .into_iter()
                     .find(|p| p.offer_id >= 0 && p.offer_id as u64 == input.offer_id)
             {
-                let unit_cents = (pack.price_usd * 100.0).round() as u64;
+                let unit_cents = pack.price_cents;
                 let synthetic_offer = StoreOffer {
                     id: pack.offer_id as u32,
                     name: pack.name,
@@ -507,22 +508,27 @@ fn find_quick_pay_token_for_user(
     explicit_token_id: Option<u32>,
 ) -> Result<usize, StorePurchaseError> {
     if let Some(token_id) = explicit_token_id {
-        let tok_idx = snap
+        let Some(tok_idx) = snap
             .quasar_commerce
             .payment_tokens
             .iter()
-            .position(|t| t.id == token_id)
-            .ok_or_else(|| {
-                StorePurchaseError::PaymentTokenNotFound(format!(
-                    "Payment token {token_id} not found"
-                ))
-            })?;
+            .position(|t| t.id == token_id && t.user_id == user_id)
+        else {
+            if snap
+                .quasar_commerce
+                .payment_tokens
+                .iter()
+                .any(|t| t.id == token_id)
+            {
+                return Err(StorePurchaseError::PaymentTokenForbidden(
+                    "Forbidden: token belongs to another user".into(),
+                ));
+            }
+            return Err(StorePurchaseError::PaymentTokenNotFound(format!(
+                "Payment token {token_id} not found"
+            )));
+        };
         let tok = &snap.quasar_commerce.payment_tokens[tok_idx];
-        if tok.user_id != user_id {
-            return Err(StorePurchaseError::PaymentTokenForbidden(
-                "Forbidden: token belongs to another user".into(),
-            ));
-        }
         if tok.consumed {
             return Err(StorePurchaseError::PaymentTokenInvalid(
                 "Payment token already consumed".into(),
@@ -743,21 +749,6 @@ fn collect_store_purchase_delivery(
                 StorePurchaseError::Overflow("Delivery quantity overflow".into())
             })?;
         }
-        for (type_id, total_deliver_qty) in totals_by_type {
-            if let Some(existing) = snap.items.values().find(|it| {
-                it.owner_id == cid
-                    && it.location_id == target_station
-                    && it.flag == eve_db::InventoryFlag::Hangar
-                    && it.type_id == type_id
-                    && !it.singleton
-            }) {
-                if existing.quantity.checked_add(total_deliver_qty).is_none() {
-                    return Err(StorePurchaseError::Overflow(
-                        "Existing hangar stack quantity overflows i32".into(),
-                    ));
-                }
-            }
-        }
     }
 
     Ok((
@@ -842,7 +833,11 @@ fn prepare_store_purchase_in_snapshot(
     }
 
     if let Some(gift_cid) = input.gift_char_id {
-        if !snap.characters.contains_key(&gift_cid) {
+        if !snap
+            .characters
+            .get(&gift_cid)
+            .is_some_and(|ch| ch.user_id > 0)
+        {
             return Err(StorePurchaseError::GiftRecipientNotFound(format!(
                 "Gift recipient character {gift_cid} not found"
             )));
@@ -981,22 +976,20 @@ fn commit_store_purchase_in_snapshot(
     }
 
     let merge_existing = !matches!(input.channel, StorePurchaseChannel::StoreManager);
-    let delivered_mutations =
+    let delivered_items =
         if let Some((cid, target_station, items_to_deliver)) = data.delivery_target {
             deliver_store_hangar_items_in_snapshot(
                 snap,
+                input.sde,
                 cid,
                 target_station,
                 &items_to_deliver,
                 merge_existing,
-            )
+            )?
         } else {
             Vec::new()
         };
-    let delivered_item_id = delivered_mutations
-        .last()
-        .and_then(|(_, _, post)| post.as_ref().map(|r| r.item_id))
-        .unwrap_or(0);
+    let delivered_item_id = delivered_items.last().map(|r| r.item_id).unwrap_or(0);
 
     let mut omega_notice = None;
     let mut schedule_id = None;
@@ -1028,7 +1021,7 @@ fn commit_store_purchase_in_snapshot(
             receipt_id: tx_id,
             user_id: input.buyer_user_id,
             offer_id: data.offer_id.to_string(),
-            amount_in_cents: data.amount_in_cents,
+            amount_in_cents: u64::from(data.amount_in_cents),
             currency: data.currency.clone(),
             timestamp_unix: input.now_unix,
         });

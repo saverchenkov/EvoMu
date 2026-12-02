@@ -52,6 +52,20 @@ pub(crate) fn encode_plex_balance_changed_notice(
     )
 }
 
+pub(crate) fn notice_user_scope(user_id: u64, context: &str) -> Option<NoticeScope> {
+    match i32::try_from(user_id) {
+        Ok(uid) if uid > 0 => Some(NoticeScope::User(uid)),
+        _ => {
+            tracing::warn!(
+                user_id,
+                context,
+                "cannot target Quasar user notice outside positive i32 range"
+            );
+            None
+        }
+    }
+}
+
 pub(crate) fn queue_plex_balance_changed_notice(
     queued_notices: &RwLock<Vec<(NoticeScope, GoogleAny, u64)>>,
     user_id: u64,
@@ -61,13 +75,11 @@ pub(crate) fn queue_plex_balance_changed_notice(
     _description: &str,
     now_unix: u64,
 ) {
+    let Some(scope) = notice_user_scope(user_id, "BalanceChangedNotice") else {
+        return;
+    };
     match try_encode_plex_balance_changed_notice(tx_id, amount, balance_after, now_unix) {
-        Ok(any) => crate::quasar_gateway::queue_notice(
-            queued_notices,
-            NoticeScope::User(user_id as i32),
-            any,
-            now_unix,
-        ),
+        Ok(any) => crate::quasar_gateway::queue_notice(queued_notices, scope, any, now_unix),
         Err(e) => tracing::warn!("failed to encode BalanceChangedNotice for user {user_id}: {e}"),
     }
 }
@@ -81,11 +93,14 @@ pub fn emit_balance_changed_notice(
     _description: &str,
     now_unix: u64,
 ) {
+    let Some(scope) = notice_user_scope(user_id, "BalanceChangedNotice") else {
+        return;
+    };
     match try_encode_plex_balance_changed_notice(tx_id, amount, balance_after, now_unix) {
         Ok(notice) => router_notices
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .push((NoticeScope::User(user_id as i32), notice)),
+            .push((scope, notice)),
         Err(e) => tracing::warn!("failed to encode BalanceChangedNotice for user {user_id}: {e}"),
     }
 }
@@ -100,10 +115,13 @@ pub fn publish_plex_balance_changed_notice(
     balance_after: i64,
     now_unix: u64,
 ) {
+    let Some(scope) = notice_user_scope(user_id, "BalanceChangedNotice") else {
+        return;
+    };
     match try_encode_plex_balance_changed_notice(tx_id, amount, balance_after, now_unix) {
         Ok(notice) => {
             let _ = gateway.publish_notice_isolated(
-                NoticeScope::User(user_id as i32),
+                scope,
                 "quasar_payment_store.plex_balance_changed_notice",
                 notice,
                 now_unix,
@@ -157,16 +175,18 @@ pub fn cancel_user_payment_schedule(
     });
 
     if let Some(sched_type) = removed_type {
-        match pb::message("eve_public.payment.schedule.api.CancelledNotice")
-            .set("schedule.sequential", sched_id)
-            .set("type", sched_type)
-            .to_any()
-        {
-            Ok(notice) => router_notices
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((NoticeScope::User(uid as i32), notice)),
-            Err(e) => tracing::warn!("failed to encode schedule CancelledNotice: {e}"),
+        if let Some(scope) = notice_user_scope(uid, "CancelledNotice") {
+            match pb::message("eve_public.payment.schedule.api.CancelledNotice")
+                .set("schedule.sequential", sched_id)
+                .set("type", sched_type)
+                .to_any()
+            {
+                Ok(notice) => router_notices
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((scope, notice)),
+                Err(e) => tracing::warn!("failed to encode schedule CancelledNotice: {e}"),
+            }
         }
     }
     removed_type.is_some()
@@ -218,10 +238,7 @@ pub fn process_due_payment_schedules(
                     .ok();
                 let offer = numeric_offer_id
                     .and_then(|oid| catalog.offers.iter().find(|o| o.id == oid));
-                let amount_in_cents = offer
-                    .and_then(|o| o.price_cents)
-                    .map(|c| c.min(u64::from(u32::MAX)) as u32)
-                    .unwrap_or(0);
+                let amount_in_cents = offer.and_then(|o| o.price_cents).unwrap_or(0);
                 let currency = offer
                     .and_then(|o| o.currency.clone())
                     .unwrap_or_else(|| "USD".to_string());
@@ -268,11 +285,14 @@ pub fn process_due_payment_schedules(
                     continue;
                 }
             };
+            let Some(scope) = notice_user_scope(uid, "PaymentFailedNotice/CancelledNotice") else {
+                continue;
+            };
             router_notices
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .push((
-                    NoticeScope::User(uid as i32),
+                    scope.clone(),
                     GoogleAny {
                         type_url: format!(
                             "{TYPE_GOOGLEAPIS_PREFIX}eve_public.payment.schedule.api.PaymentFailedNotice"
@@ -284,7 +304,7 @@ pub fn process_due_payment_schedules(
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .push((
-                    NoticeScope::User(uid as i32),
+                    scope.clone(),
                     GoogleAny {
                         type_url: format!(
                             "{TYPE_GOOGLEAPIS_PREFIX}eve_public.payment.schedule.api.CancelledNotice"
@@ -342,6 +362,9 @@ pub fn publish_schedule_set_notice(
     sched_id: u64,
     schedule_type: u32,
 ) {
+    let Some(scope) = notice_user_scope(user_id, "SetNotice") else {
+        return;
+    };
     match pb::message("eve_public.payment.schedule.api.SetNotice")
         .set("schedule.sequential", sched_id)
         .set("type", schedule_type)
@@ -350,7 +373,7 @@ pub fn publish_schedule_set_notice(
         Ok(notice) => pending_notices
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .push((NoticeScope::User(user_id as i32), notice)),
+            .push((scope, notice)),
         Err(e) => tracing::warn!("failed to encode schedule SetNotice: {e}"),
     }
 }
@@ -424,46 +447,52 @@ pub(crate) fn offer_matches_catalog(offer: &StoreOffer, catalog: u32) -> bool {
     }
 }
 
-pub fn is_omega_license_product(product: &StoreProduct) -> bool {
+/// Explicit Omega license duration (in seconds per unit) carried on a `StoreProduct`,
+/// returning `None` for non-Omega, unconfigured, or physical inventory products (`type_id > 0`).
+pub fn omega_license_duration_secs_for_product(product: &StoreProduct) -> Option<u64> {
     if product.type_id != 0 {
-        return false;
+        return None;
     }
-    if product.id == 101 {
-        return true;
+    match product.entitlement {
+        StoreProductEntitlement::OmegaLicense { duration_secs } if duration_secs > 0 => {
+            Some(duration_secs)
+        }
+        _ => None,
     }
-    let lower = product.name.to_ascii_lowercase();
-    lower.contains("omega") && !lower.contains("skill point") && !lower.contains(" sp")
+}
+
+pub fn is_omega_license_product(product: &StoreProduct) -> bool {
+    omega_license_duration_secs_for_product(product).is_some()
+}
+
+/// Explicit weekly free SP grant configured on a virtual `StoreProduct` (`type_id == 0`).
+pub fn weekly_free_sp_amount_for_product(product: &StoreProduct) -> Option<u32> {
+    if product.type_id != 0 {
+        return None;
+    }
+    match product.entitlement {
+        StoreProductEntitlement::WeeklyFreeSkillPoints { sp_amount } if sp_amount > 0 => {
+            Some(sp_amount)
+        }
+        _ => None,
+    }
 }
 
 pub fn is_omega_weekly_sp_offer(
     offer: &StoreOffer,
     catalog: &StoreCatalog,
-    offer_tags: &[String],
+    _offer_tags: &[String],
 ) -> bool {
     if offer.price_plex != 0 || offer.price_cents.is_some_and(|c| c > 0) {
         return false;
     }
-    if !offer_tags.is_empty() {
-        return offer_tags.iter().any(|t| {
-            let lc = t.to_ascii_lowercase();
-            matches!(
-                lc.as_str(),
-                "omega-weekly-free-sp" | "omega-weekly" | "omega_weekly_sp" | "weekly-free-sp"
-            )
-        });
-    }
-    let offer_lc = offer.name.to_ascii_lowercase();
-    if offer_lc.contains("weekly") && (offer_lc.contains("skill point") || offer_lc.contains(" sp")) {
-        return true;
-    }
-    catalog.products.iter().any(|p| {
-        offer.product_ids.contains(&p.id)
-            && p.type_id == 0
-            && p.quantity > 1
-            && {
-                let plc = p.name.to_ascii_lowercase();
-                plc.contains("weekly") && (plc.contains("skill point") || plc.contains(" sp"))
-            }
+    offer.product_ids.iter().any(|pid| {
+        catalog
+            .products
+            .iter()
+            .find(|p| p.id == *pid)
+            .and_then(weekly_free_sp_amount_for_product)
+            .is_some()
     })
 }
 
@@ -497,20 +526,14 @@ pub fn resolve_omega_weekly_free_sp_grant(
     if !is_omega_weekly_sp_offer(offer, &catalog, tags) {
         return None;
     }
-    let sp_from_products: i64 = catalog
-        .products
+    let sp_from_products: i64 = offer
+        .product_ids
         .iter()
-        .filter(|p| offer.product_ids.contains(&p.id) && p.type_id == 0 && p.quantity > 1)
-        .map(|p| i64::from(p.quantity))
+        .filter_map(|pid| catalog.products.iter().find(|p| p.id == *pid))
+        .filter_map(weekly_free_sp_amount_for_product)
+        .map(i64::from)
         .sum();
-    Some(if sp_from_products > 0 { sp_from_products } else { 15_000 })
-}
-
-fn is_omega_product_entry(product: &StoreProduct) -> bool {
-    is_omega_license_product(product) || {
-        let lc = product.name.to_ascii_lowercase();
-        lc.contains("omega") && !lc.contains("skill point") && !lc.contains(" sp")
-    }
+    (sp_from_products > 0).then_some(sp_from_products)
 }
 
 pub fn is_omega_store_offer(
@@ -518,31 +541,14 @@ pub fn is_omega_store_offer(
     catalog: &StoreCatalog,
     offer_tags: &[String],
 ) -> bool {
-    if is_omega_weekly_sp_offer(offer, catalog, offer_tags) {
-        return false;
-    }
-    if offer_tags.iter().any(|t| {
-        let lc = t.to_ascii_lowercase();
-        lc == "omega" || lc == "upsellstarterpack"
-    }) {
-        return true;
-    }
-    if catalog
-        .products
-        .iter()
-        .any(|p| offer.product_ids.contains(&p.id) && is_omega_product_entry(p))
-    {
-        return true;
-    }
-    let offer_lc = offer.name.to_ascii_lowercase();
-    if offer_lc.contains("omega") && !offer_lc.contains("skill point") && !offer_lc.contains(" sp") {
-        return true;
-    }
-    offer.category_id == 1
-        && offer.product_ids.is_empty()
-        && !offer_lc.contains("skin")
-        && !offer_lc.contains("plex")
-        && !offer_lc.contains("skill")
+    !is_omega_weekly_sp_offer(offer, catalog, offer_tags)
+        && offer.product_ids.iter().any(|pid| {
+            catalog
+                .products
+                .iter()
+                .find(|p| p.id == *pid)
+                .is_some_and(is_omega_license_product)
+        })
 }
 
 pub fn compute_omega_license_duration_secs(
@@ -551,21 +557,19 @@ pub fn compute_omega_license_duration_secs(
     offer_tags: &[String],
     purchase_qty: u32,
 ) -> Option<u64> {
-    if !is_omega_store_offer(offer, catalog, offer_tags) {
+    if is_omega_weekly_sp_offer(offer, catalog, offer_tags) {
         return None;
     }
-    let omega_months: u64 = catalog
-        .products
+    let base_secs: u64 = offer
+        .product_ids
         .iter()
-        .filter(|p| offer.product_ids.contains(&p.id) && is_omega_product_entry(p))
-        .map(|p| u64::from(p.quantity.max(1)))
-        .sum();
-    let base_months = if omega_months > 0 { omega_months } else { 1 };
-    Some(
-        base_months
-            .saturating_mul(30 * 86_400)
-            .saturating_mul(u64::from(purchase_qty.max(1))),
-    )
+        .filter_map(|pid| catalog.products.iter().find(|p| p.id == *pid))
+        .filter_map(omega_license_duration_secs_for_product)
+        .fold(0_u64, u64::saturating_add);
+    if base_secs == 0 {
+        return None;
+    }
+    Some(base_secs.saturating_mul(u64::from(purchase_qty.max(1))))
 }
 
 pub(crate) fn find_targeted_offer_record_for_user<'a>(
@@ -635,7 +639,13 @@ pub fn encode_eligible_targeted_offer_list_response(
     uid: u64,
     dyn_msg: &DynamicQuasarMessage,
     now_unix: u64,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, (u32, String)> {
+    let uid_i32 = i32::try_from(uid).map_err(|_| {
+        (
+            STATUS_BAD_REQUEST,
+            format!("User ID {uid} overflows 32-bit Quasar identifier"),
+        )
+    })?;
     let cat = read_store_catalog(snap);
     let eligible: Vec<StoreOffer> = cat
         .offers
@@ -648,24 +658,28 @@ pub fn encode_eligible_targeted_offer_list_response(
     for off in slice {
         out = out.add_with("offer_ids", |entry| {
             entry
-                .set("user_id.sequential", uid as i32)
+                .set("user_id.sequential", uid_i32)
                 .set("catalogue_entry.name", off.id.to_string())
         });
     }
     if let Some(tok) = next_tok {
         out = out.set("next_page.token", tok);
     }
-    out.encode().unwrap_or_else(|e| {
-        tracing::warn!("failed to encode targetaudience ListResponse: {e}");
-        Vec::new()
-    })
+    out.encode()
+        .map_err(|e| (STATUS_INTERNAL_ERROR, format!("Failed to encode targetaudience ListResponse: {e}")))
 }
 
 pub fn encode_targeted_offer_list_response(
     offers: &[StoreOffer],
     uid: u64,
     dyn_msg: &DynamicQuasarMessage,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, (u32, String)> {
+    let uid_i32 = i32::try_from(uid).map_err(|_| {
+        (
+            STATUS_BAD_REQUEST,
+            format!("User ID {uid} overflows 32-bit Quasar identifier"),
+        )
+    })?;
     let (page_size, offset) = parse_page_request(dyn_msg, 1, 50);
     let targeted: Vec<&StoreOffer> = offers.iter().filter(|o| o.targeted).collect();
     let (slice, next_tok) = paginate_slice(&targeted, offset, page_size);
@@ -673,17 +687,15 @@ pub fn encode_targeted_offer_list_response(
     for off in slice {
         out = out.add_with("offer_ids", |entry| {
             entry
-                .set("user_id.sequential", uid as i32)
+                .set("user_id.sequential", uid_i32)
                 .set("catalogue_entry.name", off.id.to_string())
         });
     }
     if let Some(tok) = next_tok {
         out = out.set("next_page.token", tok);
     }
-    out.encode().unwrap_or_else(|e| {
-        tracing::warn!("failed to encode targetaudience ListResponse: {e}");
-        Vec::new()
-    })
+    out.encode()
+        .map_err(|e| (STATUS_INTERNAL_ERROR, format!("Failed to encode targetaudience ListResponse: {e}")))
 }
 
 pub fn publish_quick_pay_added_notice(
@@ -691,6 +703,9 @@ pub fn publish_quick_pay_added_notice(
     user_id: u64,
     token_id: u32,
 ) {
+    let Some(scope) = notice_user_scope(user_id, "QuickPayAddedNotice") else {
+        return;
+    };
     match pb::message("eve_public.payment.token.api.QuickPayAddedNotice")
         .set("token.sequential", token_id)
         .to_any()
@@ -698,7 +713,7 @@ pub fn publish_quick_pay_added_notice(
         Ok(notice) => pending_notices
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .push((NoticeScope::User(user_id as i32), notice)),
+            .push((scope, notice)),
         Err(e) => tracing::warn!("failed to encode QuickPayAddedNotice: {e}"),
     }
 }
@@ -732,16 +747,17 @@ pub fn register_user_payment_token(
         tokens.push(token);
     });
     if is_qp {
+        let Some(scope) = notice_user_scope(uid, "QuickPayAddedNotice") else {
+            return;
+        };
         match pb::message("eve_public.payment.token.api.QuickPayAddedNotice")
             .set("token.sequential", token_id)
             .to_any()
         {
             Ok(notice) => {
-                let _ = ctx.quasar_gateway.publish_notice(
-                    NoticeScope::User(uid as i32),
-                    notice,
-                    ctx.now_unix(),
-                );
+                let _ = ctx
+                    .quasar_gateway
+                    .publish_notice(scope, notice, ctx.now_unix());
             }
             Err(e) => tracing::warn!("failed to encode QuickPayAddedNotice: {e}"),
         }
@@ -750,7 +766,7 @@ pub fn register_user_payment_token(
 
 pub use eve_db::{
     PaymentReceiptRecord, PaymentScheduleRecord, PaymentTokenRecord, PlexTransactionRecord,
-    StoreCatalog, StoreCategory, StoreOffer, StoreProduct,
+    StoreCatalog, StoreCategory, StoreOffer, StoreProduct, StoreProductEntitlement,
 };
 
 pub fn get_plex_transactions(snap: &eve_db::WorldStateSnapshot) -> Vec<PlexTransactionRecord> {
@@ -799,13 +815,20 @@ fn ensure_default_store_offer_metadata(
     snap: &mut eve_db::WorldStateSnapshot,
     cat: &mut StoreCatalog,
 ) {
-    if !cat.products.iter().any(|p| p.id == 105) {
+    if let Some(prod_105) = cat.products.iter_mut().find(|p| p.id == 105) {
+        if prod_105.type_id == 0 && matches!(prod_105.entitlement, StoreProductEntitlement::None) {
+            prod_105.entitlement = StoreProductEntitlement::WeeklyFreeSkillPoints {
+                sp_amount: prod_105.quantity.max(15_000),
+            };
+        }
+    } else {
         cat.products.push(StoreProduct {
             id: 105,
             name: "15,000 Free Skill Points".into(),
             description: "Omega weekly 15,000 free Skill Points".into(),
             type_id: 0,
             quantity: 15_000,
+            entitlement: StoreProductEntitlement::WeeklyFreeSkillPoints { sp_amount: 15_000 },
         });
     }
     if !cat.offers.iter().any(|o| o.id == 1005) {
@@ -841,13 +864,23 @@ fn ensure_default_store_offer_metadata(
         if omega_offer.product_ids.is_empty() {
             omega_offer.product_ids = vec![101];
         }
-        if !cat.products.iter().any(|p| p.id == 101) {
+        if let Some(prod_101) = cat.products.iter_mut().find(|p| p.id == 101) {
+            if prod_101.type_id == 0 && matches!(prod_101.entitlement, StoreProductEntitlement::None)
+            {
+                prod_101.entitlement = StoreProductEntitlement::OmegaLicense {
+                    duration_secs: u64::from(prod_101.quantity.max(1)).saturating_mul(30 * 86_400),
+                };
+            }
+        } else {
             cat.products.push(StoreProduct {
                 id: 101,
                 name: "30 Days Omega Clone State".into(),
                 description: "30 Days Omega clone subscription".into(),
                 type_id: 0,
                 quantity: 1,
+                entitlement: StoreProductEntitlement::OmegaLicense {
+                    duration_secs: 30 * 86_400,
+                },
             });
         }
         for tag in ["UpsellStarterPack", "omega"] {
@@ -886,11 +919,11 @@ pub fn ensure_store_catalog_seeded(
         StoreCategory { id: 4, name: cat_name(30, "Apparel"), description: "Pilot customizations and vanity items".into() },
     ];
     let mut products = vec![
-        StoreProduct { id: 101, name: "30 Days Omega Clone State".into(), description: "30 Days Omega clone subscription".into(), type_id: 0, quantity: 1 },
-        StoreProduct { id: 102, name: type_name(34599, "Multiple Pilot Training Certificate"), description: type_name(34599, "Multiple Pilot Training Certificate"), type_id: 34599, quantity: 1 },
-        StoreProduct { id: 103, name: type_name(40519, "Skill Extractor"), description: type_name(40519, "Skill Extractor"), type_id: 40519, quantity: 1 },
-        StoreProduct { id: 104, name: type_name(3966, "Men's 'Esquire' Coat (black/gold)"), description: type_name(3966, "Men's 'Esquire' Coat (black/gold)"), type_id: 3966, quantity: 1 },
-        StoreProduct { id: 105, name: "15,000 Free Skill Points".into(), description: "Omega weekly 15,000 free Skill Points".into(), type_id: 0, quantity: 15_000 },
+        StoreProduct { id: 101, name: "30 Days Omega Clone State".into(), description: "30 Days Omega clone subscription".into(), type_id: 0, quantity: 1, entitlement: StoreProductEntitlement::OmegaLicense { duration_secs: 30 * 86_400 } },
+        StoreProduct { id: 102, name: type_name(34599, "Multiple Pilot Training Certificate"), description: type_name(34599, "Multiple Pilot Training Certificate"), type_id: 34599, quantity: 1, entitlement: StoreProductEntitlement::None },
+        StoreProduct { id: 103, name: type_name(40519, "Skill Extractor"), description: type_name(40519, "Skill Extractor"), type_id: 40519, quantity: 1, entitlement: StoreProductEntitlement::None },
+        StoreProduct { id: 104, name: type_name(3966, "Men's 'Esquire' Coat (black/gold)"), description: type_name(3966, "Men's 'Esquire' Coat (black/gold)"), type_id: 3966, quantity: 1, entitlement: StoreProductEntitlement::None },
+        StoreProduct { id: 105, name: "15,000 Free Skill Points".into(), description: "Omega weekly 15,000 free Skill Points".into(), type_id: 0, quantity: 15_000, entitlement: StoreProductEntitlement::WeeklyFreeSkillPoints { sp_amount: 15_000 } },
     ];
     let mut offers = vec![
         StoreOffer { id: 1001, name: "30 Days Omega Clone State".into(), description: "30 Days Omega clone subscription".into(), category_id: 1, price_plex: 500, product_ids: vec![101], targeted: false, price_cents: Some(1_999), currency: Some("USD".into()) },
@@ -918,6 +951,7 @@ pub fn ensure_store_catalog_seeded(
                 description: name.clone(),
                 type_id: tid,
                 quantity: 1,
+                entitlement: StoreProductEntitlement::None,
             });
             offers.push(StoreOffer {
                 id: oid,
@@ -961,49 +995,33 @@ pub fn save_store_offer_tags(
 
 pub(crate) fn deliver_store_hangar_items_in_snapshot(
     snap: &mut WorldStateSnapshot,
+    sde: Option<&eve_sde::SdeRegistry>,
     cid: i64,
     target_station: i64,
     items_to_deliver: &[(u32, i32)],
     merge_existing: bool,
-) -> Vec<(
-    i64,
-    Option<eve_db::InventoryItemRecord>,
-    Option<eve_db::InventoryItemRecord>,
-)> {
-    let mut mutations = Vec::with_capacity(items_to_deliver.len());
+) -> Result<Vec<eve_db::InventoryItemRecord>, StorePurchaseError> {
+    let singleton_policy = if sde.is_some() {
+        crate::domain::items::ItemSingletonPolicy::ShipOnlyFromSde
+    } else {
+        crate::domain::items::ItemSingletonPolicy::Fixed(false)
+    };
+    let mut granted = Vec::with_capacity(items_to_deliver.len());
     for &(type_id, deliver_qty) in items_to_deliver {
-        if merge_existing {
-            if let Some(existing) = snap.items.values_mut().find(|it| {
-                it.owner_id == cid
-                    && it.location_id == target_station
-                    && it.flag == eve_db::InventoryFlag::Hangar
-                    && it.type_id == type_id
-                    && !it.singleton
-            }) {
-                let pre = existing.clone();
-                existing.quantity = existing.quantity.saturating_add(deliver_qty);
-                existing.version += 1;
-                mutations.push((cid, Some(pre), Some(existing.clone())));
-                continue;
-            }
-        }
-        snap.next_entity_id += 1;
-        let item_id = snap.next_entity_id;
-        let rec = eve_db::InventoryItemRecord {
-            item_id,
+        let req = crate::domain::items::GrantItemRequest::explicit(
+            cid,
+            target_station,
+            eve_db::InventoryFlag::Hangar,
             type_id,
-            owner_id: cid,
-            location_id: target_station,
-            flag: eve_db::InventoryFlag::Hangar,
-            quantity: deliver_qty,
-            singleton: false,
-            version: 1,
-            ..Default::default()
-        };
-        snap.items.insert(item_id, rec.clone());
-        mutations.push((cid, None, Some(rec)));
+            deliver_qty,
+        )
+        .with_singleton_policy(singleton_policy)
+        .with_merge_existing_stack(merge_existing);
+        let outcome = crate::domain::items::grant_item_in_snap(sde, snap, None, req)
+            .map_err(|e| StorePurchaseError::Overflow(e.message))?;
+        granted.push(outcome.item);
     }
-    mutations
+    Ok(granted)
 }
 
 pub(crate) use super::store_purchase_engine::*;
@@ -1029,13 +1047,12 @@ pub(crate) fn emit_store_purchase_notices(
         );
     }
     if let Some(ref notice) = outcome.omega_notice {
-        pending_notices
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((
-                NoticeScope::User(outcome.omega_target_user_id as i32),
-                notice.clone(),
-            ));
+        if let Some(scope) = notice_user_scope(outcome.omega_target_user_id, "OmegaNotice") {
+            pending_notices
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((scope, notice.clone()));
+        }
     }
     if let Some(sched_id) = outcome.schedule_id {
         publish_schedule_set_notice(pending_notices, outcome.omega_target_user_id, sched_id, 1);
@@ -1050,6 +1067,7 @@ pub fn register_plex_vault_extra_handlers(
     // 1. eve_public.plex.vault.api.PurchaseRequest -> PurchaseResponse
     let pending_purch = Arc::clone(&router.pending_notices);
     let allow_free_plex = free_fast_checkout_plex;
+    let sde_purch = Arc::clone(&router.sde);
     router.register_db_handler(
         "eve_public.plex.vault.api.PurchaseRequest",
         Arc::new(move |ctx, db, any, dyn_msg| {
@@ -1133,6 +1151,7 @@ pub fn register_plex_vault_extra_handlers(
                 fast_checkout_mode: false,
                 tx_description_mode: StoreTxDescriptionMode::NesOfferNameUpper,
                 idempotency_key: idem_key.as_deref(),
+                sde: Some(&sde_purch),
             };
 
             let outcome = db
@@ -1183,8 +1202,14 @@ pub fn register_plex_vault_extra_handlers(
                 return Err((STATUS_FORBIDDEN, "Cannot query another user's PLEX operation".to_string()));
             }
 
+            let user_seq = i32::try_from(tx.user_id).map_err(|_| {
+                (
+                    STATUS_INTERNAL_ERROR,
+                    format!("PLEX operation user ID {} overflows i32", tx.user_id),
+                )
+            })?;
             pb::message("eve.plex.vault.assetholding.operation.api.GetResponse")
-                .set("operation.user.sequential", tx.user_id as i32)
+                .set("operation.user.sequential", user_seq)
                 .set(
                     "operation.balance_change.total_in_cents",
                     tx.amount.abs() * 100,
@@ -1303,6 +1328,23 @@ pub fn register_plex_vault_extra_handlers(
         }),
     );
 
+    fn parse_dyn_positive_u32(v: &DynamicValue) -> Option<u32> {
+        match v {
+            DynamicValue::Uint32(n) if *n > 0 => Some(*n),
+            DynamicValue::Uint64(n) if *n > 0 => u32::try_from(*n).ok(),
+            DynamicValue::Int32(n) if *n > 0 => Some(*n as u32),
+            DynamicValue::Int64(n) if *n > 0 => u32::try_from(*n).ok(),
+            DynamicValue::Message(m) => match m.get(1) {
+                Some(DynamicValue::Uint32(n)) if *n > 0 => Some(*n),
+                Some(DynamicValue::Uint64(n)) if *n > 0 => u32::try_from(*n).ok(),
+                Some(DynamicValue::Int32(n)) if *n > 0 => Some(*n as u32),
+                Some(DynamicValue::Int64(n)) if *n > 0 => u32::try_from(*n).ok(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     router.register_db_handler(
         "eve.store.admin.api.CreateProductRequest",
         Arc::new(move |ctx, db, _any, dyn_msg| {
@@ -1333,31 +1375,52 @@ pub fn register_plex_vault_extra_handlers(
                 },
                 _ => 0,
             };
-            let parse_dyn_u32 = |v: &DynamicValue| -> Option<u32> {
-                match v {
-                    DynamicValue::Uint32(n) => Some(*n),
-                    DynamicValue::Uint64(n) => Some(*n as u32),
-                    DynamicValue::Int32(n) if *n > 0 => Some(*n as u32),
-                    DynamicValue::Int64(n) if *n > 0 => Some(*n as u32),
-                    DynamicValue::Message(m) => match m.get(1) {
-                        Some(DynamicValue::Uint32(n)) => Some(*n),
-                        Some(DynamicValue::Uint64(n)) => Some(*n as u32),
-                        Some(DynamicValue::Int32(n)) if *n > 0 => Some(*n as u32),
-                        Some(DynamicValue::Int64(n)) if *n > 0 => Some(*n as u32),
-                        _ => None,
-                    },
-                    _ => None,
-                }
-            };
             let quantity = attrs
                 .get(2)
                 .and_then(|v| match v {
-                    DynamicValue::Message(item) => item.get(2).and_then(parse_dyn_u32),
+                    DynamicValue::Message(item) => item.get(2).and_then(parse_dyn_positive_u32),
                     _ => None,
                 })
-                .or_else(|| attrs.get(3).and_then(parse_dyn_u32))
-                .filter(|&q| q > 0)
+                .or_else(|| attrs.get(3).and_then(parse_dyn_positive_u32))
                 .unwrap_or(1);
+            let parse_lic_secs = |v: &DynamicValue| -> Option<u64> {
+                match v {
+                    DynamicValue::Uint64(n) if *n > 0 => Some(*n),
+                    DynamicValue::Int64(n) if *n > 0 => Some(*n as u64),
+                    DynamicValue::Uint32(n) if *n > 0 => Some(u64::from(*n)),
+                    DynamicValue::Int32(n) if *n > 0 => Some(u64::from(*n as u32)),
+                    _ => None,
+                }
+            };
+            let entitlement = if type_id == 0 {
+                match attrs.get(6) {
+                    Some(DynamicValue::Message(lic)) => {
+                        let dur_secs = match lic.get(1) {
+                            Some(DynamicValue::Message(dur)) => dur.get(1).and_then(parse_lic_secs),
+                            Some(other) => parse_lic_secs(other),
+                            None => None,
+                        };
+                        let lic_type = match lic.get(2) {
+                            Some(DynamicValue::String(s)) => s.trim(),
+                            _ => "",
+                        };
+                        match dur_secs {
+                            Some(secs)
+                                if lic_type.is_empty()
+                                    || lic_type.eq_ignore_ascii_case("eve_clonestate_omega") =>
+                            {
+                                StoreProductEntitlement::OmegaLicense {
+                                    duration_secs: secs,
+                                }
+                            }
+                            _ => StoreProductEntitlement::None,
+                        }
+                    }
+                    _ => StoreProductEntitlement::None,
+                }
+            } else {
+                StoreProductEntitlement::None
+            };
             let id = db.with_mut_snapshot(|snap| {
                 let mut catalog = read_store_catalog(snap);
                 let next_id = catalog.products.iter().map(|p| p.id).max().unwrap_or(100) + 1;
@@ -1367,6 +1430,7 @@ pub fn register_plex_vault_extra_handlers(
                     description: name,
                     type_id,
                     quantity,
+                    entitlement,
                 });
                 save_store_catalog(snap, &catalog);
                 next_id
@@ -1488,32 +1552,69 @@ pub fn register_plex_vault_extra_handlers(
                 Some(single) => extract_cat_id(single).unwrap_or(1),
                 None => 1,
             };
-            let extract_prod_id = |v: &DynamicValue| -> Option<u32> {
+            let extract_prod_link = |v: &DynamicValue| -> Option<(u32, Option<u32>)> {
                 match v {
-                    DynamicValue::Message(pm) => match pm.get(1) {
-                        Some(DynamicValue::Message(pid)) => match pid.get(1) {
-                            Some(DynamicValue::Uint32(u)) => Some(*u),
-                            Some(DynamicValue::Uint64(u)) => Some(*u as u32),
-                            Some(DynamicValue::Int32(i)) if *i > 0 => Some(*i as u32),
-                            Some(DynamicValue::Int64(i)) if *i > 0 => Some(*i as u32),
+                    DynamicValue::Message(pm) => {
+                        let pid = match pm.get(1) {
+                            Some(DynamicValue::Message(pid)) => match pid.get(1) {
+                                Some(DynamicValue::Uint32(u)) => Some(*u),
+                                Some(DynamicValue::Uint64(u)) => Some(*u as u32),
+                                Some(DynamicValue::Int32(i)) if *i > 0 => Some(*i as u32),
+                                Some(DynamicValue::Int64(i)) if *i > 0 => Some(*i as u32),
+                                _ => None,
+                            },
+                            Some(DynamicValue::String(s)) => parse_proto_varint_field1(s.as_bytes()),
+                            Some(DynamicValue::Bytes(b)) => parse_proto_varint_field1(b),
                             _ => None,
-                        },
-                        Some(DynamicValue::String(s)) => parse_proto_varint_field1(s.as_bytes()),
-                        Some(DynamicValue::Bytes(b)) => parse_proto_varint_field1(b),
-                        _ => None,
-                    },
-                    DynamicValue::String(s) => parse_nested_proto_varint_field1(s.as_bytes()),
-                    DynamicValue::Bytes(b) => parse_nested_proto_varint_field1(b),
+                        }?;
+                        // `eve.store.admin.offer.Attributes.Product.quantity` is field #2 (`int32`).
+                        let link_qty = pm.get(2).and_then(parse_dyn_positive_u32);
+                        Some((pid, link_qty))
+                    }
+                    DynamicValue::String(s) => {
+                        parse_nested_proto_varint_field1(s.as_bytes()).map(|pid| (pid, None))
+                    }
+                    DynamicValue::Bytes(b) => {
+                        parse_nested_proto_varint_field1(b).map(|pid| (pid, None))
+                    }
                     _ => None,
                 }
             };
-            let product_ids: Vec<u32> = match attrs.get(18) {
-                Some(DynamicValue::Repeated(list)) => list.iter().filter_map(extract_prod_id).collect(),
-                Some(single) => extract_prod_id(single).into_iter().collect(),
+            let product_links: Vec<(u32, Option<u32>)> = match attrs.get(18) {
+                Some(DynamicValue::Repeated(list)) => list.iter().filter_map(extract_prod_link).collect(),
+                Some(single) => extract_prod_link(single).into_iter().collect(),
                 None => Vec::new(),
             };
+            let product_ids: Vec<u32> = product_links.iter().map(|&(pid, _)| pid).collect();
+            let is_weekly_sp_tagged = price_plex == 0
+                && price_cents.is_none()
+                && tags.iter().any(|t| {
+                    matches!(
+                        t.to_ascii_lowercase().as_str(),
+                        "omega-weekly-free-sp" | "omega-weekly" | "omega_weekly_sp" | "weekly-free-sp"
+                    )
+                });
             let id = db.with_mut_snapshot(|snap| {
                 let mut catalog = read_store_catalog(snap);
+                for prod in &mut catalog.products {
+                    if let Some(&(_, link_qty)) =
+                        product_links.iter().find(|&&(pid, _)| pid == prod.id)
+                    {
+                        if is_weekly_sp_tagged
+                            && prod.type_id == 0
+                            && matches!(prod.entitlement, StoreProductEntitlement::None)
+                        {
+                            let sp_amount = link_qty.unwrap_or(prod.quantity).max(1);
+                            prod.quantity = sp_amount;
+                            prod.entitlement =
+                                StoreProductEntitlement::WeeklyFreeSkillPoints { sp_amount };
+                        } else if prod.quantity <= 1 {
+                            if let Some(qty) = link_qty.filter(|&q| q > 1) {
+                                prod.quantity = qty;
+                            }
+                        }
+                    }
+                }
                 let next_id = catalog.offers.iter().map(|o| o.id).max().unwrap_or(1000) + 1;
                 catalog.offers.push(StoreOffer {
                     id: next_id,

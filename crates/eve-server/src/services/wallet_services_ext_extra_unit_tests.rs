@@ -148,6 +148,9 @@ fn note_helpers_and_store_manager_targeted_omega_kwargs_and_overflow_branches() 
                     description: "Omega".into(),
                     type_id: 0,
                     quantity: 1,
+                    entitlement: eve_db::StoreProductEntitlement::OmegaLicense {
+                        duration_secs: 30 * 86_400,
+                    },
                 },
                 StoreProduct {
                     id: 202,
@@ -155,6 +158,9 @@ fn note_helpers_and_store_manager_targeted_omega_kwargs_and_overflow_branches() 
                     description: "SP".into(),
                     type_id: 0,
                     quantity: 25_000,
+                    entitlement: eve_db::StoreProductEntitlement::WeeklyFreeSkillPoints {
+                        sp_amount: 25_000,
+                    },
                 },
                 StoreProduct {
                     id: 203,
@@ -162,6 +168,7 @@ fn note_helpers_and_store_manager_targeted_omega_kwargs_and_overflow_branches() 
                     description: "Stack".into(),
                     type_id: 34,
                     quantity: 1_000_000_000,
+                    ..Default::default()
                 },
             ],
             offers: vec![
@@ -343,6 +350,7 @@ fn store_handlers_inventory_fields_and_direct_trade_partial_and_full_item_versio
                 description: "Crate".into(),
                 type_id: 34,
                 quantity: 5,
+                ..Default::default()
             }],
             offers: vec![StoreOffer {
                 id: 7001,
@@ -573,6 +581,7 @@ fn store_manager_consolidated_overflow_virtual_reject_1005_omega_and_idempotency
             description: "Virtual stub".into(),
             type_id: 0,
             quantity: 5,
+            ..Default::default()
         });
         cat.offers.push(StoreOffer {
             id: 7950,
@@ -835,5 +844,43 @@ fn store_manager_consolidated_overflow_virtual_reject_1005_omega_and_idempotency
         assert_eq!(s.unified_plex_balance_for_user(uid), 390);
         assert_eq!(s.unified_plex_balance_for_user(other_uid), 1_000);
         assert!((s.characters[&cid].free_skill_points - pre_sp).abs() < f64::EPSILON);
+    });
+
+    // 6. ECO-51 atomic weekly SP resolution inside write transaction sees live catalog replacement cleanly.
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut cat = crate::services::quasar_payment_store_types::read_store_catalog(snap);
+        cat.products.push(StoreProduct {
+            id: 7961,
+            name: "Replaced Offer Item".into(),
+            description: "Physical item after offer rebind".into(),
+            type_id: 34,
+            quantity: 3,
+            ..Default::default()
+        });
+        if let Some(o) = cat.offers.iter_mut().find(|o| o.id == 1005) {
+            o.price_plex = 10;
+            o.product_ids = vec![7961];
+        }
+        crate::services::quasar_payment_store_types::save_store_catalog(snap, &cat);
+    });
+    let mut owner_sess = SessionState::new(7204);
+    owner_sess.user_id = Some(uid);
+    owner_sess.character_id = Some(cid);
+    owner_sess.station_id = Some(station_id);
+    let bought_replaced = call_wallet_ext(
+        &ctx,
+        &mut owner_sess,
+        "storeManager",
+        "buy_offer",
+        &[PyRep::Integer(1005)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(bought_replaced.dict_get("success"), Some(&PyRep::Bool(true)));
+    assert_eq!(bought_replaced.dict_get("plexSpent"), Some(&PyRep::Integer(10)));
+    ctx.db.with_snapshot(|s| {
+        assert!((s.characters[&cid].free_skill_points - pre_sp).abs() < f64::EPSILON);
+        assert!(s.items.values().any(|i| i.owner_id == cid && i.type_id == 34 && i.quantity == 3));
     });
 }

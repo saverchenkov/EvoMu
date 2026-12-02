@@ -542,3 +542,27 @@ fn provision_gm_account_backfills_missing_skills_for_existing_gm_char_and_active
         assert_eq!(snap.skills[&90_000_192][&3334].level, 5);
     });
 }
+
+#[test]
+fn provision_accounts_record_account_created_unix() {
+    use crate::clock::ServerClock as _;
+    let repo = WorldRepository::with_demo_seed();
+    let vclock = std::sync::Arc::new(crate::clock::VirtualServerClock::with_fixed_base(1_812_345_678));
+    repo.set_clock(std::sync::Arc::clone(&vclock) as std::sync::Arc<dyn crate::clock::ServerClock>);
+    let p_uid = repo.provision_player_account("dated_player", "pw1");
+    repo.provision_gm_account("dated_gm", "pw2", 90_000_250, "Dated GM");
+    let g_uid = repo.find_user_id_by_username("dated_gm").expect("gm uid");
+    vclock.advance_secs(500);
+    // Re-provisioning preserves original creation timestamp.
+    assert_eq!(repo.provision_player_account("dated_player", "pw1"), p_uid);
+    repo.with_snapshot(|snap| {
+        assert_eq!(
+            snap.cluster_and_runtime.account_created_unix.get(&p_uid).copied(),
+            Some(1_812_345_678)
+        );
+        assert_eq!(
+            snap.cluster_and_runtime.account_created_unix.get(&g_uid).copied(),
+            Some(1_812_345_678)
+        );
+    });
+}

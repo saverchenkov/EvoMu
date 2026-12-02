@@ -2715,7 +2715,7 @@ async fn test_parity_fast_checkout_offers_buy_and_mining_output() {
         };
         save_store_catalog(snap, &StoreCatalog {
             categories: vec![StoreCategory { id: 1, name: "PLEX".into(), description: "PLEX Packs".into() }],
-            products: vec![StoreProduct { id: 201, name: "240 PLEX".into(), description: "240 PLEX".into(), type_id: 44_992, quantity: 240 }],
+            products: vec![StoreProduct { id: 201, name: "240 PLEX".into(), description: "240 PLEX".into(), type_id: 44_992, quantity: 240, ..Default::default() }],
             offers: vec![StoreOffer {
                 id: 2001, name: "240 PLEX".into(), description: "240 PLEX Pack".into(), category_id: 1,
                 price_plex: 0, product_ids: vec![201], targeted: false, price_cents: Some(999), currency: Some("USD".into()),

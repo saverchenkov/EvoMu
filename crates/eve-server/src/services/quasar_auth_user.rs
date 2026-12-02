@@ -85,9 +85,18 @@ pub(crate) fn try_activate_user_omega_license_in_snapshot(
         .and_then(|n| serde_json::from_str::<QuasarIdentityStore>(&n.note).ok())
         .unwrap_or_else(default_identity_store);
 
-    let cur = st.omega_subscriptions.get(&user_id).copied().unwrap_or(now_unix);
+    let cur = snap
+        .cluster_and_runtime
+        .omega_subscriptions
+        .get(&user_id)
+        .copied()
+        .or_else(|| st.omega_subscriptions.get(&user_id).copied())
+        .unwrap_or(now_unix);
     let base = if cur > now_unix { cur } else { now_unix };
     let next = base.saturating_add(duration_seconds);
+    snap.cluster_and_runtime
+        .omega_subscriptions
+        .insert(user_id, next);
     st.omega_subscriptions.insert(user_id, next);
     st.omega_license_last_modified
         .insert(user_id, now_unix.max(1));
@@ -158,10 +167,15 @@ pub fn activate_user_omega_license(
     });
 
     if let Some(notice) = notice {
-        router_notices
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((NoticeScope::User(user_id as i32), notice));
+        if let Some(scope) = crate::services::quasar_payment_store_types::notice_user_scope(
+            user_id,
+            "ActivatedNotice",
+        ) {
+            router_notices
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((scope, notice));
+        }
     }
     new_expiry
 }
@@ -178,6 +192,9 @@ pub fn expire_user_omega_license(
             .and_then(|n| serde_json::from_str::<QuasarIdentityStore>(&n.note).ok())
             .unwrap_or_else(default_identity_store);
 
+        snap.cluster_and_runtime
+            .omega_subscriptions
+            .insert(user_id, 0);
         st.omega_subscriptions.insert(user_id, 0);
         st.omega_license_last_modified.insert(user_id, 1);
         if let Some(exp_map) = st.user_entitlement_expiries.get_mut(&user_id) {
@@ -230,10 +247,15 @@ pub fn expire_user_omega_license(
     match encode_omega_license_notice("eve_public.user.license.api.ExpiredNotice", 0, 1)
     {
         Ok(notice) => {
-            router_notices
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((NoticeScope::User(user_id as i32), notice));
+            if let Some(scope) = crate::services::quasar_payment_store_types::notice_user_scope(
+                user_id,
+                "ExpiredNotice",
+            ) {
+                router_notices
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((scope, notice));
+            }
         }
         Err(e) => {
             tracing::warn!(error = %e, user_id, "Failed to encode Omega ExpiredNotice");
@@ -257,8 +279,14 @@ pub fn load_identity_store_from_db(db: &WorldRepository) -> Option<QuasarIdentit
 }
 
 pub fn save_identity_store_to_db(db: &WorldRepository, store: &QuasarIdentityStore) {
-    if let Ok(json) = serde_json::to_string(store) {
-        db.with_mut_snapshot(|snap| {
+    let json = serde_json::to_string(store).ok();
+    db.with_mut_snapshot(|snap| {
+        for (&uid, &exp) in &store.omega_subscriptions {
+            snap.cluster_and_runtime
+                .omega_subscriptions
+                .insert(uid, exp);
+        }
+        if let Some(json) = json {
             snap.owner_notes.insert(
                 QUASAR_IDENTITY_NOTE_ID,
                 eve_db::OwnerNoteRecord {
@@ -270,8 +298,8 @@ pub fn save_identity_store_to_db(db: &WorldRepository, store: &QuasarIdentitySto
                     timestamp_unix: 0,
                 },
             );
-        });
-    }
+        }
+    });
 }
 
 pub fn read_identity_store<R>(
@@ -286,26 +314,48 @@ pub fn with_identity_store<R>(
     db: &WorldRepository,
     f: impl FnOnce(&mut QuasarIdentityStore) -> R,
 ) -> R {
-    let mut state = load_identity_store_from_db(db).unwrap_or_else(default_identity_store);
-    let prev_subs = state.omega_subscriptions.clone();
-    let prev_mods = state.omega_license_last_modified.clone();
-    let out = f(&mut state);
-    for (&uid, &new_exp) in &state.omega_subscriptions {
-        if prev_subs.get(&uid).copied() != Some(new_exp)
-            && state.omega_license_last_modified.get(&uid) == prev_mods.get(&uid)
-        {
-            state.omega_license_last_modified.remove(&uid);
+    db.with_mut_snapshot(|snap| {
+        let mut state = snap
+            .owner_notes
+            .get(&QUASAR_IDENTITY_NOTE_ID)
+            .and_then(|n| serde_json::from_str::<QuasarIdentityStore>(&n.note).ok())
+            .unwrap_or_else(default_identity_store);
+        let prev_subs = state.omega_subscriptions.clone();
+        let prev_mods = state.omega_license_last_modified.clone();
+        let out = f(&mut state);
+        for (&uid, &new_exp) in &state.omega_subscriptions {
+            if prev_subs.get(&uid).copied() != Some(new_exp)
+                && state.omega_license_last_modified.get(&uid) == prev_mods.get(&uid)
+            {
+                state.omega_license_last_modified.remove(&uid);
+            }
+            snap.cluster_and_runtime
+                .omega_subscriptions
+                .insert(uid, new_exp);
         }
-    }
-    for uid in prev_subs.keys() {
-        if !state.omega_subscriptions.contains_key(uid)
-            && state.omega_license_last_modified.get(uid) == prev_mods.get(uid)
-        {
-            state.omega_license_last_modified.remove(uid);
+        for uid in prev_subs.keys() {
+            if !state.omega_subscriptions.contains_key(uid) {
+                if state.omega_license_last_modified.get(uid) == prev_mods.get(uid) {
+                    state.omega_license_last_modified.remove(uid);
+                }
+                snap.cluster_and_runtime.omega_subscriptions.remove(uid);
+            }
         }
-    }
-    save_identity_store_to_db(db, &state);
-    out
+        if let Ok(json) = serde_json::to_string(&state) {
+            snap.owner_notes.insert(
+                QUASAR_IDENTITY_NOTE_ID,
+                eve_db::OwnerNoteRecord {
+                    note_id: QUASAR_IDENTITY_NOTE_ID,
+                    character_id: QUASAR_IDENTITY_NOTE_OWNER_ID,
+                    item_id: 0,
+                    label: "S:QUASAR_IDENTITY_STORE".to_string(),
+                    note: json,
+                    timestamp_unix: 0,
+                },
+            );
+        }
+        out
+    })
 }
 
 pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>) {

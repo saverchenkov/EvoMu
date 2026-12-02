@@ -86,6 +86,7 @@ fn seed_store_catalog(db: &WorldRepository) {
                 description: "Ship SKIN".into(),
                 type_id: 34599,
                 quantity: 2,
+                ..Default::default()
             }],
             offers: vec![
                 StoreOffer {

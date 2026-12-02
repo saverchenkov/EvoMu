@@ -1,7 +1,7 @@
 //! `quasar_payment_store` — Quasar Payment, PLEX, Store & Fulfillment Services (`Q-3`).
 
 use crate::quasar_gateway::{
-    require_admin_role, NoticeScope, PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN,
+    require_admin_role, PublicGatewayRouter, STATUS_BAD_REQUEST, STATUS_FORBIDDEN,
     STATUS_INTERNAL_ERROR, STATUS_NOT_FOUND, STATUS_NOT_IMPLEMENTED, STATUS_UNAUTHORIZED,
 };
 use eve_db::WorldRepository;
@@ -19,50 +19,6 @@ use crate::services::quasar_payment_store_types::{
 pub use crate::services::quasar_payment_store_types::*;
 
 const OMEGA_LICENSE_TYPE: &str = "eve_clonestate_omega";
-
-const SUPPRESS_AUTO_STORE_SEED_SLOT_KEY: &str = "quasar_suppress_auto_store_seed";
-
-#[derive(Default)]
-struct SuppressAutoStoreSeedDepth(std::sync::atomic::AtomicUsize);
-
-struct SuppressAutoStoreSeedGuard(Arc<SuppressAutoStoreSeedDepth>);
-
-impl Drop for SuppressAutoStoreSeedGuard {
-    fn drop(&mut self) {
-        self.0
-            .0
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-/// Runs `f` with automatic boot-time store catalog seeding suppressed for `db`.
-pub(crate) fn suppress_auto_store_seed_for_db<D, R>(
-    db: D,
-    suppress: bool,
-    f: impl FnOnce(D) -> R,
-) -> R
-where
-    D: std::borrow::Borrow<WorldRepository>,
-{
-    let _guard = if suppress {
-        let slot = db.borrow().get_or_init_transient_runtime_slot(
-            SUPPRESS_AUTO_STORE_SEED_SLOT_KEY,
-            SuppressAutoStoreSeedDepth::default,
-        );
-        slot.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Some(SuppressAutoStoreSeedGuard(slot))
-    } else {
-        None
-    };
-    f(db)
-}
-
-/// Returns whether automatic startup store catalog seeding is currently suppressed for `db`.
-pub(crate) fn is_auto_store_seed_suppressed_for(db: &WorldRepository) -> bool {
-    db.get_transient_runtime_slot::<SuppressAutoStoreSeedDepth>(SUPPRESS_AUTO_STORE_SEED_SLOT_KEY)
-        .flatten()
-        .is_some_and(|s| s.0.load(std::sync::atomic::Ordering::Acquire) > 0)
-}
 
 fn primary_offer_catalog_name(offer: &StoreOffer) -> &'static str {
     if matches!(offer.price_cents, Some(c) if c > 0) {
@@ -97,17 +53,17 @@ fn build_store_price(
 }
 
 /// Encodes `eve_public.store.product.api.GetResponse` with `license` attributes for Omega
-/// clone-state products (`type_id == 0`) or `item` attributes for inventory/cosmetic products.
+/// clone-state products (`StoreProductEntitlement::OmegaLicense`) or `item` attributes for
+/// inventory/cosmetic products.
 fn encode_product_get_response(product: &StoreProduct) -> Result<GoogleAny, pb::PbError> {
     let mut msg = pb::message("eve_public.store.product.api.GetResponse")
         .set("attributes.name", &product.name);
-    if is_omega_license_product(product) {
-        let days = i64::from(product.quantity.max(1)) * 30;
+    if let Some(duration_secs) = omega_license_duration_secs_for_product(product) {
         msg = msg
             .set(
                 "attributes.license.duration",
                 GoogleDuration {
-                    seconds: days * 86_400,
+                    seconds: i64::try_from(duration_secs).unwrap_or(i64::MAX),
                     nanos: 0,
                 },
             )
@@ -128,18 +84,13 @@ fn encode_offer_get_response(
     tags: &[String],
 ) -> Result<GoogleAny, pb::PbError> {
     let catalog_name = primary_offer_catalog_name(offer);
-    let total_omega_days: i64 = offer
+    let total_omega_secs: u64 = offer
         .product_ids
         .iter()
         .filter_map(|pid| cat.products.iter().find(|p| p.id == *pid))
-        .filter(|p| is_omega_license_product(p))
-        .map(|p| i64::from(p.quantity.max(1)) * 30)
-        .sum();
-    let is_omega_sub = total_omega_days > 0
-        || offer.category_id == 1
-        || tags.iter().any(|t| {
-            t.eq_ignore_ascii_case("omega") || t.eq_ignore_ascii_case("UpsellStarterPack")
-        });
+        .filter_map(omega_license_duration_secs_for_product)
+        .fold(0_u64, u64::saturating_add);
+    let is_omega_sub = total_omega_secs > 0;
 
     let mut msg = pb::message("eve_public.store.offer.api.GetResponse")
         .set("attributes.name", &offer.name)
@@ -173,8 +124,8 @@ fn encode_offer_get_response(
     }
 
     if is_omega_sub {
-        let billing_days = if total_omega_days > 0 { total_omega_days } else { 30 };
-        let months = (billing_days / 30).max(1);
+        let duration_secs = i64::try_from(total_omega_secs).unwrap_or(i64::MAX);
+        let months = i64::try_from((total_omega_secs / (30 * 86_400)).max(1)).unwrap_or(1);
         let monthly_plex = if offer.price_plex > 0 {
             (offer.price_plex / months).max(1)
         } else {
@@ -185,7 +136,7 @@ fn encode_offer_get_response(
             s.set(
                 "billing_cycle_duration",
                 GoogleDuration {
-                    seconds: billing_days * 86_400,
+                    seconds: duration_secs,
                     nanos: 0,
                 },
             )
@@ -619,7 +570,7 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
             let now_unix = ctx.now_unix();
             let out = db.with_snapshot(|snap| {
                 encode_eligible_targeted_offer_list_response(snap, uid, dyn_msg, now_unix)
-            });
+            })?;
             Ok(GoogleAny {
                 type_url: format!(
                     "{TYPE_GOOGLEAPIS_PREFIX}eve_public.store.targetaudience.offer.api.ListResponse"
@@ -667,16 +618,13 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                         }
                         _ => None,
                     };
-                    let parsed_offer = m.get(1).and_then(&extract_offer_key).or_else(|| {
-                        m.get(2).and_then(|val| match val {
-                            DynamicValue::Message(entry) => entry.get(1).and_then(&extract_offer_key),
-                            _ => None,
-                        })
+                    let parsed_offer = m.get(2).and_then(|val| match val {
+                        DynamicValue::Message(entry) => entry.get(1).and_then(&extract_offer_key),
+                        _ => None,
                     });
                     (parsed_uid, parsed_offer)
                 }
-                Some(other) => (None, extract_offer_key(other)),
-                None => (None, None),
+                _ => (None, None),
             };
             let offer_key = offer_key
                 .ok_or_else(|| (STATUS_BAD_REQUEST, "Missing or invalid targeted offer ID".to_string()))?;
@@ -703,7 +651,6 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
                         let id_str = o.id.to_string();
                         let matches_key = id_str == offer_key
                             || id_str == stripped_key
-                            || o.name == offer_key
                             || find_targeted_offer_record_for_user(snap, o, eval_uid).is_some_and(
                                 |rec| {
                                     rec.catalogue_entry_name == offer_key
@@ -911,10 +858,14 @@ fn register_payment_token_and_purchase_handlers(
                     .set("token.sequential", tid)
                     .to_any()
                 {
-                    Ok(notice) => router_pending_dis
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push((NoticeScope::User(uid as i32), notice)),
+                    Ok(notice) => {
+                        if let Some(scope) = notice_user_scope(uid, "QuickPayRemovedNotice") {
+                            router_pending_dis
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push((scope, notice));
+                        }
+                    }
                     Err(e) => tracing::warn!(
                         user_id = uid,
                         token_id = tid,
@@ -934,6 +885,7 @@ fn register_payment_token_and_purchase_handlers(
     );
 
     // 12. eve.fulfillment.api.DeliverItemRequest -> DeliverItemResponse
+    let sde_deliver = Arc::clone(&router.sde);
     router.register_db_handler(
         "eve.fulfillment.api.DeliverItemRequest",
         Arc::new(move |ctx, db, _any, dyn_msg| {
@@ -980,61 +932,65 @@ fn register_payment_token_and_purchase_handlers(
                     (STATUS_NOT_FOUND, "Target character not found".to_string())
                 })?
             };
-            db
-                .try_with_mut_snapshot(|snap| {
-                    let ch = snap.characters.get(&target_cid).ok_or_else(|| {
-                        format!("{STATUS_NOT_FOUND}:Target character {target_cid} not found")
-                    })?;
-                    let dest_station = ch
-                        .station_id
-                        .or(ch.structure_id)
-                        .or((ch.home_station_id > 0).then_some(ch.home_station_id))
-                        .ok_or_else(|| {
-                            format!("{STATUS_BAD_REQUEST}:Target character {target_cid} has no valid station")
-                        })?;
 
-                    if let Some(existing_id) = snap.items.values().find(|it| {
-                        it.owner_id == target_cid
-                            && it.location_id == dest_station
-                            && it.flag == eve_db::InventoryFlag::Hangar
-                            && it.type_id == type_id
-                            && !it.singleton
-                    }).map(|it| it.item_id) {
-                        let existing = snap.items.get_mut(&existing_id).unwrap();
-                        existing.quantity = existing.quantity.checked_add(qty).ok_or_else(|| {
-                            format!("{STATUS_BAD_REQUEST}:Stack quantity overflow")
-                        })?;
-                        existing.version += 1;
-                    } else {
-                        let mut item_id = snap.alloc_entity_id();
-                        while snap.items.contains_key(&item_id) {
-                            item_id = snap.alloc_entity_id();
-                        }
-                        snap.items.insert(
-                            item_id,
-                            eve_db::InventoryItemRecord {
-                                item_id,
-                                type_id,
-                                owner_id: target_cid,
-                                location_id: dest_station,
-                                flag: eve_db::InventoryFlag::Hangar,
-                                quantity: qty,
-                                singleton: false,
-                                version: 1,
-                                ..Default::default()
-                            },
-                        );
+            enum DeliverItemTxErr {
+                TargetCharNotFound(i64),
+                InvalidInputOrLocation(String),
+                Internal(String),
+            }
+            impl eve_db::FromWalError for DeliverItemTxErr {
+                fn from_wal_error(err: String) -> Self {
+                    Self::Internal(err)
+                }
+            }
+
+            let sde_ref = Arc::clone(&sde_deliver);
+            db.try_with_mut_snapshot(|snap| -> Result<(), DeliverItemTxErr> {
+                let ch = snap
+                    .characters
+                    .get(&target_cid)
+                    .filter(|c| c.user_id > 0)
+                    .ok_or(DeliverItemTxErr::TargetCharNotFound(target_cid))?;
+                let _ = ch;
+                crate::domain::items::grant_item_in_snap(
+                    Some(&sde_ref),
+                    snap,
+                    None,
+                    crate::domain::items::GrantItemRequest {
+                        owner_id: target_cid,
+                        target_char_id: Some(target_cid),
+                        destination: crate::domain::items::GrantItemDestination::CharacterPolicy(
+                            crate::domain::items::ItemDeliveryPolicy::DockedOrHomeHangar,
+                        ),
+                        type_id,
+                        quantity: qty,
+                        singleton_policy:
+                            crate::domain::items::ItemSingletonPolicy::ShipOnlyFromSde,
+                        is_blueprint_copy: false,
+                        blueprint_runs_remaining: None,
+                        merge_existing_stack: true,
+                        require_sde_type: false,
+                    },
+                )
+                .map_err(|err| match err.kind {
+                    crate::domain::DomainErrorKind::NotFound => {
+                        DeliverItemTxErr::TargetCharNotFound(target_cid)
                     }
-                    Ok(())
-                })
-                .map_err(|err_str: String| {
-                    if let Some((code_str, msg)) = err_str.split_once(':') {
-                        if let Ok(code) = code_str.parse::<u32>() {
-                            return (code, msg.to_string());
-                        }
+                    crate::domain::DomainErrorKind::InvalidInput
+                    | crate::domain::DomainErrorKind::PreconditionFailed => {
+                        DeliverItemTxErr::InvalidInputOrLocation(err.message)
                     }
-                    (STATUS_BAD_REQUEST, err_str)
+                    _ => DeliverItemTxErr::Internal(err.message),
                 })?;
+                Ok(())
+            })
+            .map_err(|err| match err {
+                DeliverItemTxErr::TargetCharNotFound(cid) => {
+                    (STATUS_NOT_FOUND, format!("Target character {cid} not found"))
+                }
+                DeliverItemTxErr::InvalidInputOrLocation(msg) => (STATUS_BAD_REQUEST, msg),
+                DeliverItemTxErr::Internal(msg) => (STATUS_INTERNAL_ERROR, msg),
+            })?;
 
             Ok(GoogleAny {
                 type_url: format!("{TYPE_GOOGLEAPIS_PREFIX}eve.fulfillment.api.DeliverItemResponse"),
@@ -1078,7 +1034,12 @@ fn register_payment_token_and_purchase_handlers(
             })?;
             let currency = offer.currency.as_deref().unwrap_or("USD");
 
-            let amount_u32 = amount_in_cents.min(u64::from(u32::MAX)) as u32;
+            let amount_u32 = u32::try_from(amount_in_cents).map_err(|_| {
+                (
+                    STATUS_BAD_REQUEST,
+                    format!("Offer {offer_id} cost {amount_in_cents} cents overflows u32"),
+                )
+            })?;
             pb::message("eve_public.payment.purchase.api.CostResponse")
                 .set("cost.catalog_amount_in_cents", amount_u32)
                 .set("cost.tax_amount_in_cents", 0u32)
@@ -1091,6 +1052,7 @@ fn register_payment_token_and_purchase_handlers(
     );
 
     let router_pending_purchase = Arc::clone(&router.pending_notices);
+    let sde_tok = Arc::clone(&router.sde);
     router.register_db_handler(
         "eve_public.payment.purchase.api.TokenRequest",
         Arc::new(move |ctx, db, any, dyn_msg| {
@@ -1158,6 +1120,7 @@ fn register_payment_token_and_purchase_handlers(
                 fast_checkout_mode: false,
                 tx_description_mode: StoreTxDescriptionMode::NesOfferNameUpper,
                 idempotency_key: idem_key.as_deref(),
+                sde: Some(&sde_tok),
             };
 
             let outcome = db

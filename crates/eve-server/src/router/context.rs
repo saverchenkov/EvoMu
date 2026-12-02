@@ -550,6 +550,23 @@ impl ServerContext {
         quasar_descriptors: Arc<eve_proto::quasar::QuasarDescriptorRegistry>,
         rate_limit_policy: RpcRateLimitPolicy,
     ) -> Self {
+        Self::with_sde_repository_descriptors_and_options(
+            sde,
+            db,
+            quasar_descriptors,
+            rate_limit_policy,
+            true,
+        )
+    }
+
+    /// Initializes a `ServerContext` with explicit startup store-seeding control (`seed_store_catalog`).
+    pub fn with_sde_repository_descriptors_and_options(
+        sde: Arc<SdeRegistry>,
+        db: Arc<WorldRepository>,
+        quasar_descriptors: Arc<eve_proto::quasar::QuasarDescriptorRegistry>,
+        rate_limit_policy: RpcRateLimitPolicy,
+        seed_store_catalog: bool,
+    ) -> Self {
         let _ = world_seeder::seed_dual_anchor_markets(&db, &sde);
         let clock = db.clock();
         let unrebased_clock_offset_secs = Arc::new(AtomicU64::new(
@@ -581,10 +598,11 @@ impl ServerContext {
                 .with_notifications(Arc::clone(&pending_notifications), notify_tx.clone())
                 .with_unrebased_clock_offset_secs(Arc::clone(&unrebased_clock_offset_secs)),
         );
-        let quasar_gateway = Arc::new(crate::quasar_gateway::PublicGatewayRouter::new(
+        let quasar_gateway = Arc::new(crate::quasar_gateway::PublicGatewayRouter::new_with_store_seed(
             quasar_descriptors,
             Arc::clone(&db),
             Arc::clone(&sde),
+            seed_store_catalog,
         ));
         let cluster_misc_arc = Arc::new(RankedMutex::new(
             crate::services::cluster_macho_misc_services::ClusterMiscRuntimeState::from_db(&db),
@@ -1041,9 +1059,12 @@ impl ServerContext {
                 db.provision_gm_account(a.username.trim(), a.password_token.trim(), a.character_id, a.character_name.trim());
             }
         }
-        let ctx = crate::services::quasar_payment_store::suppress_auto_store_seed_for_db(
-            db, !cfg.feature_flags.seed_demo,
-            |db| Self::with_sde_repository_and_descriptors(sde, db, quasar_descriptors),
+        let ctx = Self::with_sde_repository_descriptors_and_options(
+            sde,
+            db,
+            quasar_descriptors,
+            RpcRateLimitPolicy::Default,
+            cfg.feature_flags.seed_demo,
         );
         ctx.systems.set_belt_respawn_interval_secs(cfg.belt_respawn_interval_secs);
         ctx.systems.set_downtime_utc_secs_of_day(cfg.downtime_utc_secs_of_day);

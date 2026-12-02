@@ -255,6 +255,7 @@ fn store_getters_schedules_tokens_and_disable_all_scoping() {
                     description: "D".into(),
                     type_id: 34,
                     quantity: 1,
+                    ..Default::default()
                 }],
                 offers: vec![
                     StoreOffer {
@@ -327,11 +328,38 @@ fn store_getters_schedules_tokens_and_disable_all_scoping() {
         "eve_public.store.category.api.GetRequest",
         "eve_public.store.product.api.GetRequest",
         "eve_public.store.offer.api.GetRequest",
-        "eve_public.store.targetaudience.offer.api.GetRequest",
     ] {
         assert_eq!(handlers[ep](&u1, &any, &msg_with(1, DynamicValue::Uint32(0))).unwrap_err().0, STATUS_BAD_REQUEST);
         assert_eq!(handlers[ep](&u1, &any, &msg_with(1, DynamicValue::Uint32(999_999))).unwrap_err().0, STATUS_NOT_FOUND);
     }
+    let make_ta_id = |entry_name: &str| {
+        let mut ta_id = DynamicQuasarMessage::new("TargetAudienceOfferId");
+        ta_id.fields.insert(1, sub_val(DynamicValue::Sint32(1)));
+        let mut entry = DynamicQuasarMessage::new("CatalogEntry");
+        entry.fields.insert(1, DynamicValue::String(entry_name.into()));
+        ta_id.fields.insert(2, DynamicValue::Message(Box::new(entry)));
+        msg_with(1, DynamicValue::Message(Box::new(ta_id)))
+    };
+    assert_eq!(
+        handlers["eve_public.store.targetaudience.offer.api.GetRequest"](
+            &u1,
+            &any,
+            &msg_with(1, DynamicValue::Uint32(0)),
+        )
+        .unwrap_err()
+        .0,
+        STATUS_BAD_REQUEST
+    );
+    assert_eq!(
+        handlers["eve_public.store.targetaudience.offer.api.GetRequest"](
+            &u1,
+            &any,
+            &make_ta_id("999999"),
+        )
+        .unwrap_err()
+        .0,
+        STATUS_NOT_FOUND
+    );
 
     // Store offer tags appear in GetResponse attributes
     let off_rsp = handlers["eve_public.store.offer.api.GetRequest"](&u1, &any, &msg_with(1, DynamicValue::Uint32(501))).unwrap();
@@ -389,13 +417,26 @@ fn fulfillment_and_purchase_nested_order_omega_and_raw_fallback_edges() {
                     StoreCategory { id: 1, name: "Omega".into(), description: "O".into() },
                     StoreCategory { id: 2, name: "Services".into(), description: "S".into() },
                 ],
-                products: vec![StoreProduct {
-                    id: 101,
-                    name: "Trit".into(),
-                    description: "T".into(),
-                    type_id: 34,
-                    quantity: 2,
-                }],
+                products: vec![
+                    StoreProduct {
+                        id: 101,
+                        name: "30 Days Omega".into(),
+                        description: "Omega".into(),
+                        type_id: 0,
+                        quantity: 1,
+                        entitlement: StoreProductEntitlement::OmegaLicense {
+                            duration_secs: 30 * 86_400,
+                        },
+                    },
+                    StoreProduct {
+                        id: 102,
+                        name: "Trit".into(),
+                        description: "T".into(),
+                        type_id: 34,
+                        quantity: 2,
+                        ..Default::default()
+                    },
+                ],
                 offers: vec![
                     StoreOffer {
                         id: 1001,
@@ -414,7 +455,7 @@ fn fulfillment_and_purchase_nested_order_omega_and_raw_fallback_edges() {
                         description: "Trit".into(),
                         category_id: 2,
                         price_plex: 50,
-                        product_ids: vec![101],
+                        product_ids: vec![102],
                         targeted: false,
                         price_cents: Some(499),
                         currency: Some("USD".into()),
@@ -542,11 +583,20 @@ fn fulfillment_and_purchase_nested_order_omega_and_raw_fallback_edges() {
 fn auto_store_seed_suppression_and_item_notifier_are_isolated_per_repository() {
     let db_a = Arc::new(WorldRepository::with_demo_seed());
     let db_b = Arc::new(WorldRepository::with_demo_seed());
-    suppress_auto_store_seed_for_db(&*db_a, true, |dba| {
-        assert!(is_auto_store_seed_suppressed_for(dba));
-        assert!(!is_auto_store_seed_suppressed_for(&db_b));
-    });
-    assert!(!is_auto_store_seed_suppressed_for(&db_a));
+    let _router_unseeded = PublicGatewayRouter::new_with_store_seed(
+        QuasarDescriptorRegistry::open_default_or_empty(),
+        Arc::clone(&db_a),
+        shared_sde(),
+        false,
+    );
+    assert!(db_a.with_snapshot(|s| s.quasar_commerce.nes_store_catalog.is_none()));
+    let _router_seeded = PublicGatewayRouter::new_with_store_seed(
+        QuasarDescriptorRegistry::open_default_or_empty(),
+        Arc::clone(&db_b),
+        shared_sde(),
+        true,
+    );
+    assert!(db_b.with_snapshot(|s| s.quasar_commerce.nes_store_catalog.is_some()));
 
     let ctx_a = Arc::new(crate::router::ServerContext::new());
     let ctx_b = Arc::new(crate::router::ServerContext::new());
@@ -582,4 +632,361 @@ fn auto_store_seed_suppression_and_item_notifier_are_isolated_per_repository() {
         .iter()
         .any(|n| n.event == "OnItemChange"));
     assert!(ctx_b.drain_notifications_for_char(char_id).is_empty());
+}
+
+#[test]
+fn store_purchase_regression_guards_eco14_through_eco26() {
+    let (router, db) = setup();
+    let now = 1_750_000_000_u64;
+    let uid1 = 1_u64;
+    let uid2 = 2_u64;
+    let uid3 = 3_u64;
+    let cid1 = 90_000_001_i64;
+    let cid2 = 90_000_002_i64;
+    let biomassed_cid = 90_000_099_i64;
+    let station_id = 60_003_760_i64;
+
+    db.with_mut_snapshot(|snap| {
+        snap.account_plex_vault.insert(uid1, 10_000);
+        snap.account_plex_vault.insert(uid2, 10_000);
+        if let Some(ch) = snap.characters.get_mut(&cid1) {
+            ch.station_id = Some(station_id);
+            ch.clone_grade = 1;
+        }
+        let mut ch2 = snap.characters[&cid1].clone();
+        ch2.character_id = cid2;
+        ch2.user_id = uid2;
+        snap.characters.insert(cid2, ch2);
+        let mut bio = snap.characters[&cid1].clone();
+        bio.character_id = biomassed_cid;
+        bio.user_id = 0; // biomassed character retained in snapshot with user_id == 0
+        snap.characters.insert(biomassed_cid, bio);
+
+        // Near-i32::MAX hangar stack (clear any demo-seeded type 35 first) to verify second-stack creation on overflow
+        snap.items.retain(|_, it| !(it.owner_id == cid1 && it.location_id == station_id && it.type_id == 35));
+        let item_id = snap.alloc_entity_id();
+        snap.items.insert(
+            item_id,
+            eve_db::InventoryItemRecord {
+                item_id,
+                type_id: 35,
+                owner_id: cid1,
+                location_id: station_id,
+                flag: eve_db::InventoryFlag::Hangar,
+                quantity: i32::MAX - 5,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+
+        let mut cat = read_store_catalog(snap);
+        cat.products.extend([
+            StoreProduct {
+                id: 9101,
+                name: "Omega SKIN Bundle".into(),
+                description: "Physical SKIN named Omega".into(),
+                type_id: 34_599,
+                quantity: 1,
+                entitlement: StoreProductEntitlement::None,
+            },
+            StoreProduct {
+                id: 9102,
+                name: "Virtual No Entitlement".into(),
+                description: "No entitlement set".into(),
+                type_id: 0,
+                quantity: 5,
+                entitlement: StoreProductEntitlement::None,
+            },
+            StoreProduct {
+                id: 9103,
+                name: "Pyerite 10".into(),
+                description: "Ten Pyerite".into(),
+                type_id: 35,
+                quantity: 10,
+                entitlement: StoreProductEntitlement::None,
+            },
+            StoreProduct {
+                id: 9104,
+                name: "Weekly SP 20k".into(),
+                description: "Explicit weekly SP".into(),
+                type_id: 0,
+                quantity: 20_000,
+                entitlement: StoreProductEntitlement::WeeklyFreeSkillPoints { sp_amount: 20_000 },
+            },
+        ]);
+        cat.offers.extend([
+            StoreOffer {
+                id: 9101,
+                name: "Omega Lookalike Offer".into(),
+                description: "Category 1 SKIN".into(),
+                category_id: 1,
+                price_plex: 100,
+                product_ids: vec![9101],
+                targeted: false,
+                price_cents: None,
+                currency: None,
+            },
+            StoreOffer {
+                id: 9102,
+                name: "Weekly SP Lookalike".into(),
+                description: "Unattributed 0-price offer".into(),
+                category_id: 3,
+                price_plex: 0,
+                product_ids: vec![9102],
+                targeted: false,
+                price_cents: None,
+                currency: None,
+            },
+            StoreOffer {
+                id: 9103,
+                name: "Trit Overflow Offer".into(),
+                description: "Delivers 10 Tritanium".into(),
+                category_id: 2,
+                price_plex: 10,
+                product_ids: vec![9103],
+                targeted: false,
+                price_cents: None,
+                currency: None,
+            },
+            StoreOffer {
+                id: 9104,
+                name: "Display Name Collision".into(),
+                description: "Targeted".into(),
+                category_id: 2,
+                price_plex: 10,
+                product_ids: vec![9103],
+                targeted: true,
+                price_cents: Some(u64::from(u32::MAX) + 50),
+                currency: Some("USD".into()),
+            },
+            StoreOffer {
+                id: 9105,
+                name: "Explicit Weekly 20k".into(),
+                description: "Explicit weekly SP".into(),
+                category_id: 3,
+                price_plex: 0,
+                product_ids: vec![9104],
+                targeted: false,
+                price_cents: None,
+                currency: None,
+            },
+        ]);
+        save_store_catalog(snap, &cat);
+        let mut tags = read_store_offer_tags(snap);
+        tags.insert(9101, vec!["omega".into()]);
+        tags.insert(9102, vec!["omega-weekly-free-sp".into()]);
+        save_store_offer_tags(snap, &tags);
+
+        // Two different users each own a quick-pay token with numeric id == 77
+        snap.quasar_commerce.payment_tokens.extend([
+            PaymentTokenRecord {
+                id: 77,
+                user_id: uid1,
+                token_str: "u1-t77".into(),
+                is_quick_pay: true,
+                consumed: false,
+            },
+            PaymentTokenRecord {
+                id: 77,
+                user_id: uid2,
+                token_str: "u2-t77".into(),
+                is_quick_pay: true,
+                consumed: false,
+            },
+        ]);
+        // Schedule for > u32::MAX offer 9104 to verify u64 receipt persistence
+        snap.quasar_commerce.payment_schedules.push(PaymentScheduleRecord {
+            id: 500,
+            user_id: uid2,
+            schedule_type: 2,
+            next_payment_unix: now - 10,
+            offer_id: "9104".into(),
+            interval_days: 30,
+            created_unix: now - 100,
+        });
+    });
+
+    // ECO-14: Heuristic-only Omega offer 9101 grants item without Omega time; offer 9102 does NOT resolve weekly SP
+    let cat = db.with_snapshot(read_store_catalog);
+    let off_9101 = cat.offers.iter().find(|o| o.id == 9101).unwrap();
+    let off_9102 = cat.offers.iter().find(|o| o.id == 9102).unwrap();
+    let off_9105 = cat.offers.iter().find(|o| o.id == 9105).unwrap();
+    assert!(!is_omega_store_offer(off_9101, &cat, &["omega".into()]));
+    assert!(compute_omega_license_duration_secs(off_9101, &cat, &["omega".into()], 1).is_none());
+    assert!(!is_omega_weekly_sp_offer(off_9102, &cat, &["omega-weekly-free-sp".into()]));
+    assert_eq!(db.with_snapshot(|s| resolve_omega_weekly_free_sp_grant(s, 9102)), None);
+    assert!(is_omega_weekly_sp_offer(off_9105, &cat, &[]));
+    assert_eq!(db.with_snapshot(|s| resolve_omega_weekly_free_sp_grant(s, 9105)), Some(20_000));
+
+    // ECO-14 admin CreateProductRequest parses attributes.license into StoreProductEntitlement::OmegaLicense
+    let gm = auth(Some(1), Some(cid1 as u32), true, now);
+    let handlers = router.handlers.read().unwrap();
+    let any = GoogleAny::default();
+    let mut dur_msg = DynamicQuasarMessage::new("Duration");
+    dur_msg.fields.insert(1, DynamicValue::Int64(60 * 86_400));
+    let mut lic_msg = DynamicQuasarMessage::new("License");
+    lic_msg.fields.insert(1, DynamicValue::Message(Box::new(dur_msg)));
+    lic_msg.fields.insert(2, DynamicValue::String("eve_clonestate_omega".into()));
+    let mut attr_msg = DynamicQuasarMessage::new("ProductAttributes");
+    attr_msg.fields.insert(1, DynamicValue::String("60d Omega License".into()));
+    attr_msg.fields.insert(6, DynamicValue::Message(Box::new(lic_msg)));
+    let mut cp_req = DynamicQuasarMessage::new("CreateProduct");
+    cp_req.fields.insert(1, DynamicValue::Int32(1));
+    cp_req.fields.insert(2, DynamicValue::Message(Box::new(attr_msg)));
+    assert!(handlers["eve.store.admin.api.CreateProductRequest"](&gm, &any, &cp_req).is_ok());
+    db.with_snapshot(|s| {
+        let cat = read_store_catalog(s);
+        let created = cat.products.iter().find(|p| p.name == "60d Omega License").unwrap();
+        assert_eq!(
+            created.entitlement,
+            StoreProductEntitlement::OmegaLicense {
+                duration_secs: 60 * 86_400
+            }
+        );
+    });
+
+    // ECO-15 & ECO-16: PurchaseRequest near i32::MAX stack creates a second stack; DeliverItemRequest uses ship singleton rule
+    let p1 = auth(Some(1), Some(cid1 as u32), false, now);
+    let mut purch_9103 = DynamicQuasarMessage::new("PurchaseReq");
+    let mut off_ref = DynamicQuasarMessage::new("Offer");
+    off_ref.fields.insert(1, DynamicValue::Uint32(9103));
+    purch_9103.fields.insert(1, DynamicValue::Message(Box::new(off_ref)));
+    assert!(handlers["eve_public.plex.vault.api.PurchaseRequest"](&p1, &any, &purch_9103).is_ok());
+    db.with_snapshot(|s| {
+        let mut qtys: Vec<i32> = s
+            .items
+            .values()
+            .filter(|i| i.owner_id == cid1 && i.location_id == station_id && i.type_id == 35)
+            .map(|i| i.quantity)
+            .collect();
+        qtys.sort_unstable();
+        assert_eq!(qtys, vec![10, i32::MAX - 5]);
+    });
+    let mut deliv_ship = DynamicQuasarMessage::new("DeliverItem");
+    deliv_ship.fields.insert(1, DynamicValue::Int64(cid1));
+    deliv_ship.fields.insert(2, sub_val(DynamicValue::Uint32(587)));
+    deliv_ship.fields.insert(3, DynamicValue::Int32(1));
+    assert!(handlers["eve.fulfillment.api.DeliverItemRequest"](&gm, &any, &deliv_ship).is_ok());
+    db.with_snapshot(|s| {
+        assert!(s.items.values().any(|i| i.owner_id == cid1 && i.type_id == 587 && i.singleton));
+    });
+    let mut deliv_bio = DynamicQuasarMessage::new("DeliverItemBio");
+    deliv_bio.fields.insert(1, DynamicValue::Int64(biomassed_cid));
+    assert_eq!(
+        handlers["eve.fulfillment.api.DeliverItemRequest"](&gm, &any, &deliv_bio)
+            .unwrap_err()
+            .0,
+        STATUS_NOT_FOUND
+    );
+
+    // ECO-19: User 2 buying with token_id 77 succeeds using uid2's token while User 3 gets 403 Forbidden
+    let p2 = auth(Some(uid2 as i32), Some(cid2 as u32), false, now);
+    let p3 = auth(Some(uid3 as i32), None, false, now);
+    let mut cat_usd = db.with_snapshot(read_store_catalog);
+    cat_usd.offers.push(StoreOffer {
+        id: 9106,
+        name: "Token Trit".into(),
+        description: "USD".into(),
+        category_id: 2,
+        price_plex: 0,
+        product_ids: vec![9103],
+        targeted: false,
+        price_cents: Some(250),
+        currency: Some("USD".into()),
+    });
+    db.with_mut_snapshot(|s| save_store_catalog(s, &cat_usd));
+    let mut tok_req = DynamicQuasarMessage::new("TokenReq");
+    tok_req.fields.insert(1, DynamicValue::Uint32(9106));
+    tok_req.fields.insert(2, DynamicValue::Uint32(77));
+    assert!(handlers["eve_public.payment.purchase.api.TokenRequest"](&p2, &any, &tok_req).is_ok());
+    assert_eq!(
+        handlers["eve_public.payment.purchase.api.TokenRequest"](&p3, &any, &tok_req)
+            .unwrap_err()
+            .0,
+        STATUS_FORBIDDEN
+    );
+    db.with_snapshot(|s| {
+        assert!(!s.quasar_commerce.payment_tokens.iter().find(|t| t.id == 77 && t.user_id == uid1).unwrap().consumed);
+        assert!(s.quasar_commerce.payment_tokens.iter().find(|t| t.id == 77 && t.user_id == uid2).unwrap().consumed);
+    });
+
+    // ECO-21: Due payment schedule preserves > u32::MAX cents receipt; CostRequest rejects > u32::MAX with 400
+    // Provide an active quick-pay token for uid2 (since token 77 was just consumed by TokenRequest above).
+    db.with_mut_snapshot(|s| {
+        s.quasar_commerce.payment_tokens.push(PaymentTokenRecord {
+            id: 78,
+            user_id: uid2,
+            token_str: "u2-t78".into(),
+            is_quick_pay: true,
+            consumed: false,
+        });
+    });
+    process_due_payment_schedules(&db, &router.pending_notices, now);
+    db.with_snapshot(|s| {
+        assert!(s
+            .quasar_commerce
+            .payment_receipts
+            .iter()
+            .any(|r| r.user_id == uid2 && r.amount_in_cents == u64::from(u32::MAX) + 50));
+    });
+    assert_eq!(
+        handlers["eve_public.payment.purchase.api.CostRequest"](
+            &p1,
+            &any,
+            &msg_with(1, DynamicValue::Uint32(9104)),
+        )
+        .unwrap_err()
+        .0,
+        STATUS_BAD_REQUEST
+    );
+
+    // ECO-22: targetaudience.offer.api.GetRequest rejects offer display-name match when key mismatches offer id/admin entry
+    db.with_mut_snapshot(|s| {
+        s.quasar_commerce.targeted_offers.insert(
+            "1:9104".into(),
+            eve_db::TargetedOfferAdminRecord {
+                user_id: 1,
+                catalogue_entry_name: "9104".into(),
+                promoted: true,
+                retracted: false,
+                earliest_reissue_unix: 0,
+                partner_code: String::new(),
+            },
+        );
+    });
+    let mut name_collision_id = DynamicQuasarMessage::new("TargetAudienceId");
+    name_collision_id.fields.insert(1, sub_val(DynamicValue::Sint32(1)));
+    let mut entry_name = DynamicQuasarMessage::new("CatalogEntry");
+    entry_name.fields.insert(1, DynamicValue::String("Display Name Collision".into()));
+    name_collision_id.fields.insert(2, DynamicValue::Message(Box::new(entry_name)));
+    assert_eq!(
+        handlers["eve_public.store.targetaudience.offer.api.GetRequest"](
+            &p1,
+            &any,
+            &msg_with(1, DynamicValue::Message(Box::new(name_collision_id))),
+        )
+        .unwrap_err()
+        .0,
+        STATUS_NOT_FOUND
+    );
+
+    // ECO-23: notice_user_scope & encode_targeted_offer_list_response guard against u64 -> i32 truncation
+    assert!(notice_user_scope(u64::from(u32::MAX), "test").is_none());
+    assert!(encode_targeted_offer_list_response(&cat_usd.offers, u64::from(u32::MAX), &DynamicQuasarMessage::new("L")).is_err());
+
+    // ECO-26: Gifting to a biomassed character (user_id == 0) fails 404 before charging buyer PLEX
+    let plex_before = db.with_snapshot(|s| s.unified_plex_balance_for_user(uid1));
+    let mut gift_bio = DynamicQuasarMessage::new("GiftReq");
+    gift_bio.fields.insert(1, DynamicValue::Uint32(9103));
+    let mut gm_msg = DynamicQuasarMessage::new("GiftMeta");
+    gm_msg.fields.insert(3, sub_val(DynamicValue::Int64(biomassed_cid)));
+    gift_bio.fields.insert(3, DynamicValue::Message(Box::new(gm_msg)));
+    assert_eq!(
+        handlers["eve_public.plex.vault.api.PurchaseRequest"](&p1, &any, &gift_bio)
+            .unwrap_err()
+            .0,
+        STATUS_NOT_FOUND
+    );
+    assert_eq!(db.with_snapshot(|s| s.unified_plex_balance_for_user(uid1)), plex_before);
 }

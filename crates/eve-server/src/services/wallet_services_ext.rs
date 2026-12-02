@@ -416,26 +416,16 @@ pub fn handle(
             };
 
             let now_unix = ctx.now_unix();
-            match ctx.db.with_snapshot(|snap| {
-                crate::services::quasar_payment_store_types::resolve_eligible_omega_weekly_free_sp_grant(
-                    snap,
-                    user_id as u64,
-                    char_id,
+            if let Some(weekly_res) =
+                super::character_skill_ops::try_handle_store_omega_weekly_free_sp_offer(
+                    ctx,
+                    session,
                     offer_id,
-                    now_unix,
+                    method == "buy_offer",
+                    map_store_err,
                 )
-            }) {
-                Err(e) => return Some(Err(map_store_err(e))),
-                Ok(Some(sp_grant)) => {
-                    return Some(super::character_skill_ops::handle_omega_weekly_free_sp_offer(
-                        ctx,
-                        session,
-                        offer_id,
-                        sp_grant,
-                        method == "buy_offer",
-                    ));
-                }
-                Ok(None) => {}
+            {
+                return Some(weekly_res);
             }
 
             let idem_key =
@@ -456,6 +446,7 @@ pub fn handle(
                 tx_description_mode:
                     crate::services::quasar_payment_store_types::StoreTxDescriptionMode::NesOfferNameLower,
                 idempotency_key: idem_key.as_deref(),
+                sde: Some(&ctx.sde),
             };
 
             if method == "can_purchase_offer" {

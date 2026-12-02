@@ -281,9 +281,14 @@ impl WorldRepository {
             return existing.user_id;
         }
         let hashed_token = Self::hash_password_token(username, password_token);
+        let created_at_unix = self.now_unix_secs();
         let user_id = self.try_with_mut_snapshot(|snap| {
             if let Some(existing) = snap.accounts.get_mut(username) {
                 existing.password_token = hashed_token;
+                snap.cluster_and_runtime
+                    .account_created_unix
+                    .entry(existing.user_id)
+                    .or_insert(created_at_unix);
                 return Ok::<u64, std::convert::Infallible>(existing.user_id);
             }
             let user_id = snap.accounts.values().map(|a| a.user_id).max().unwrap_or(0) + 1;
@@ -298,6 +303,10 @@ impl WorldRepository {
                     ban_reason: None,
                 },
             );
+            snap.cluster_and_runtime
+                .account_created_unix
+                .entry(user_id)
+                .or_insert(created_at_unix);
             Ok::<u64, std::convert::Infallible>(user_id)
         })
         .unwrap();
@@ -367,10 +376,15 @@ impl WorldRepository {
                 ),
             ])
         };
+        let created_at_unix = self.now_unix_secs();
         let _ = self.try_with_mut_snapshot(|snap| {
             let user_id = if let Some(existing) = snap.accounts.get_mut(username) {
                 existing.password_token = hashed_token;
                 existing.role |= service_roles::ROLE_GM_DEFAULT;
+                snap.cluster_and_runtime
+                    .account_created_unix
+                    .entry(existing.user_id)
+                    .or_insert(created_at_unix);
                 existing.user_id
             } else {
                 let uid = snap
@@ -392,6 +406,10 @@ impl WorldRepository {
                         ban_reason: None,
                     },
                 );
+                snap.cluster_and_runtime
+                    .account_created_unix
+                    .entry(uid)
+                    .or_insert(created_at_unix);
                 uid
             };
             if !snap.characters.contains_key(&char_id) {

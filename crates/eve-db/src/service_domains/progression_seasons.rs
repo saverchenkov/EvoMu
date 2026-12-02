@@ -362,12 +362,13 @@ pub struct FastCheckoutProductRecord {
     pub quantity: u32,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FastCheckoutOfferRecord {
     pub offer_id: i64,
     pub plex_amount: i64,
-    pub price_usd: f64,
+    #[serde(default)]
+    pub price_cents: u64,
     #[serde(default)]
     pub price_plex: i64,
     pub name: String,
@@ -377,6 +378,8 @@ pub struct FastCheckoutOfferRecord {
     pub products: Vec<FastCheckoutProductRecord>,
     #[serde(default)]
     pub category_id: u32,
+    #[serde(default)]
+    pub is_synthetic_default_pack: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

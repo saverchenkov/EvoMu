@@ -364,7 +364,6 @@ async fn test_live_skills_omega_weekly_free_sp() {
 
     let (mut item_m, mut prod_a, mut prod_r) = (Vec::new(), Vec::new(), Vec::new());
     encode_bytes_field(1, &encode_seq_id(0), &mut item_m);
-    encode_varint_field(2, 15_000, &mut item_m);
     encode_string_field(1, "15,000 Free Skill Points", &mut prod_a);
     encode_bytes_field(2, &item_m, &mut prod_a);
     encode_varint_field(1, 1, &mut prod_r);
@@ -376,6 +375,7 @@ async fn test_live_skills_omega_weekly_free_sp() {
     let (mut price_m, mut link_m, mut off_a, mut off_r) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     encode_varint_field(1, 0, &mut price_m);
     encode_bytes_field(1, &encode_seq_id(prod_id), &mut link_m);
+    encode_varint_field(2, 15_000, &mut link_m);
     encode_string_field(1, "Omega Weekly 15,000 SP", &mut off_a);
     encode_bytes_field(5, &price_m, &mut off_a);
     encode_string_field(16, "omega-weekly-free-sp", &mut off_a);

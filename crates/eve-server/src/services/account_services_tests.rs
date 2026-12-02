@@ -195,19 +195,9 @@ fn store_allocators_playtime_underage_and_subscription_sync() {
     assert_eq!(exp_fut, now + 3600);
 
     ctx.db.with_mut_snapshot(|snap| {
-        let mut qstore = crate::services::quasar_auth_user::QuasarIdentityStore::default();
-        qstore.omega_subscriptions.insert(uid, now + 7200);
-        snap.owner_notes.insert(
-            -8_500_000_000_000_i64,
-            OwnerNoteRecord {
-                note_id: -8_500_000_000_000_i64,
-                character_id: 0,
-                item_id: 0,
-                label: "quasar".into(),
-                note: serde_json::to_string(&qstore).unwrap(),
-                timestamp_unix: now,
-            },
-        );
+        snap.cluster_and_runtime
+            .omega_subscriptions
+            .insert(uid, now + 7200);
         assert_eq!(subscription_expiry_for_user(snap, uid), Some(now + 7200));
     });
 
@@ -235,6 +225,7 @@ fn store_allocators_playtime_underage_and_subscription_sync() {
     // Default-Omega account with no explicit expiry (exp == 0) gets a future Win32 FILETIME integer
     ctx.db.with_mut_snapshot(|snap| {
         snap.item_custom_names.remove(&ACCOUNT_SERVICES_STORE_KEY);
+        snap.cluster_and_runtime.omega_subscriptions.remove(&uid);
         for ch in snap.characters.values_mut().filter(|c| c.user_id == uid) {
             ch.clone_grade = 2;
         }
@@ -742,6 +733,9 @@ fn subscription_get_subscription_time_is_read_pure_with_quasar_or_lapsed_state()
                 ban_reason: None,
             },
         );
+        snap.cluster_and_runtime
+            .omega_subscriptions
+            .insert(uid, future_exp);
         let mut qstore = crate::services::quasar_auth_user::QuasarIdentityStore::default();
         qstore.omega_subscriptions.insert(uid, future_exp);
         snap.owner_notes.insert(
@@ -811,6 +805,9 @@ fn subscription_get_subscription_time_is_read_pure_with_quasar_or_lapsed_state()
         if let Some(ch) = snap.characters.get_mut(&cid) {
             ch.clone_grade = 2;
         }
+        snap.cluster_and_runtime
+            .omega_subscriptions
+            .insert(uid, past_exp);
         let mut qstore = crate::services::quasar_auth_user::QuasarIdentityStore::default();
         qstore.omega_subscriptions.insert(uid, past_exp);
         snap.owner_notes.insert(
@@ -956,3 +953,49 @@ fn trash_and_reverse_redeem_tokens_precheck_before_mutating_store() {
 #[cfg(test)]
 #[path = "account_services_extra_unit_tests.rs"]
 mod account_services_extra_unit_tests;
+
+#[test]
+fn omega_subscriptions_typed_lookup_migration_and_provisioned_create_date() {
+    let ctx = test_ctx();
+    ctx.set_clock(Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(
+        1_825_000_000,
+    )));
+    let provisioned_uid = ctx.db.provision_player_account("fresh_acct", "secret");
+    let mut fresh_sess = auth_session(provisioned_uid, 0, 0, 0);
+    let kw = HashMap::new();
+
+    // ECO-63: Provisioned account with zero characters and zero logins returns exact creation FILETIME
+    let dt = handle_inner(&ctx, &mut fresh_sess, "userSvc", "GetCreateDate", &[], &kw)
+        .unwrap()
+        .unwrap();
+    let expected_ft = (1_825_000_000_i64 + 11_644_473_600) * 10_000_000;
+    assert_eq!(dt, PyRep::Integer(expected_ft));
+
+    // ECO-62: One-time legacy migration populates typed omega_subscriptions when empty, and hot reads need zero JSON
+    let legacy_exp = 1_826_000_000_u64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.cluster_and_runtime.omega_subscriptions.clear();
+        let mut qstore = crate::services::quasar_auth_user::QuasarIdentityStore::default();
+        qstore.omega_subscriptions.insert(provisioned_uid, legacy_exp);
+        snap.owner_notes.insert(
+            -8_500_000_000_000_i64,
+            OwnerNoteRecord {
+                note_id: -8_500_000_000_000_i64,
+                character_id: 0,
+                item_id: 0,
+                label: "legacy".into(),
+                note: serde_json::to_string(&qstore).unwrap(),
+                timestamp_unix: 1_825_000_000,
+            },
+        );
+    });
+    migrate_legacy_omega_subscriptions_if_needed(&ctx.db);
+    assert_eq!(read_subscription_state(&ctx, provisioned_uid), (2, legacy_exp));
+
+    // Corrupting legacy JSON after migration does not break typed subscription lookups
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.owner_notes.get_mut(&-8_500_000_000_000_i64).unwrap().note = "not-json".into();
+    });
+    assert_eq!(read_subscription_state(&ctx, provisioned_uid), (2, legacy_exp));
+    assert_eq!(sync_subscription(&ctx, provisioned_uid), (2, legacy_exp));
+}

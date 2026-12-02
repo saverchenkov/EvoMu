@@ -13,7 +13,7 @@ use eve_server::quasar_gateway::{
 use eve_server::router::ServerContext;
 use eve_server::services::quasar_payment_store_types::{
     save_store_catalog, PaymentScheduleRecord, PaymentTokenRecord, StoreCatalog, StoreCategory,
-    StoreOffer,
+    StoreOffer, StoreProduct, StoreProductEntitlement,
 };
 
 const PILOT: i64 = 90_000_001;
@@ -184,14 +184,23 @@ async fn test_payment_schedule_lifecycle_from_omega_purchase_and_auth() {
                     name: "Omega".to_string(),
                     description: "Omega Clone State".to_string(),
                 }],
-                products: vec![],
+                products: vec![StoreProduct {
+                    id: 101,
+                    name: "30 Days Omega".to_string(),
+                    description: "30 Days Omega License".to_string(),
+                    type_id: 0,
+                    quantity: 1,
+                    entitlement: StoreProductEntitlement::OmegaLicense {
+                        duration_secs: 30 * 86_400,
+                    },
+                }],
                 offers: vec![StoreOffer {
                     id: 1001,
                     name: "30 Days Omega".to_string(),
                     description: "30 Days Omega Subscription".to_string(),
                     category_id: 1,
                     price_plex: 500,
-                    product_ids: vec![],
+                    product_ids: vec![101],
                     targeted: false,
                     price_cents: Some(1999),
                     currency: Some("USD".to_string()),

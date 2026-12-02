@@ -80,6 +80,7 @@ async fn fast_checkout_default_paid_vs_free_one_click_behavior() {
                 description: "110 PLEX Vault Pack".into(),
                 type_id: crate::services::market_contracts::PLEX_TYPE_ID,
                 quantity: 110,
+                ..Default::default()
             });
         cat.offers
             .push(eve_db::service_domains::quasar_and_social::StoreOffer {
@@ -360,6 +361,7 @@ async fn fast_checkout_consumes_tokens_blocks_negative_vault_and_rejects_unprice
                 description: "110 PLEX Pack".into(),
                 type_id: crate::services::market_contracts::PLEX_TYPE_ID,
                 quantity: 110,
+                ..Default::default()
             });
         cat.offers.push(crate::services::quasar_payment_store_types::StoreOffer {
             id: 1,

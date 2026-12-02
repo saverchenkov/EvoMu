@@ -6480,6 +6480,8 @@ fn target_b_sub_stores_mutated(
             char_cohorts,
             user_cohorts,
             character_locks,
+            omega_subscriptions,
+            account_created_unix,
             omega_downgraded,
             server_runtime_json,
         } = cl;
@@ -6602,6 +6604,8 @@ fn target_b_sub_stores_mutated(
             ),
             (
                 character_locks.get(&CHAR_B_ID).cloned(),
+                omega_subscriptions.get(&USER_B_ID).copied(),
+                account_created_unix.get(&USER_B_ID).copied(),
                 omega_downgraded.contains(&USER_B_ID),
                 [USER_B_ID as i64, CHAR_B_ID]
                     .into_iter()

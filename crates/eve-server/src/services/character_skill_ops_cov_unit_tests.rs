@@ -884,10 +884,12 @@ fn skill_changes_for_isis_7day_cutoff_and_strip_fitting_rigs_structure_variants(
     });
     assert!(handle(&ctx, &mut sess, "storeManager", "can_purchase_offer", &[PyRep::Integer(1005)], &kw).is_none());
 
-    // 2) Offer 1005 with `price_plex == 0` but non-matching tag is rejected (`InvalidOffer`, not weekly SP)
+    // 2) Offer 1005 with `price_plex == 0` and non-SP product entitlement is rejected (`InvalidOffer`, not weekly SP)
     ctx.db.with_mut_snapshot(|snap| {
         let mut cat = crate::services::quasar_payment_store_types::read_store_catalog(snap);
         cat.offers.iter_mut().find(|o| o.id == 1005).unwrap().price_plex = 0;
+        cat.products.iter_mut().find(|p| p.id == 105).unwrap().entitlement =
+            eve_db::service_domains::quasar_and_social::StoreProductEntitlement::None;
         crate::services::quasar_payment_store_types::save_store_catalog(snap, &cat);
         snap.quasar_commerce
             .nes_store_offer_tags
@@ -906,9 +908,15 @@ fn skill_changes_for_isis_7day_cutoff_and_strip_fitting_rigs_structure_variants(
         expected_invalid_offer
     );
 
-    // 3) Offer 1005 with `price_plex == 0` and `"OMEGA-WEEKLY"` tag matches case-insensitively
+    // 3) Restoring explicit `WeeklyFreeSkillPoints` product entitlement enables offer 1005 again
     ctx.advance_secs(604_800);
     ctx.db.with_mut_snapshot(|snap| {
+        let mut cat = crate::services::quasar_payment_store_types::read_store_catalog(snap);
+        cat.products.iter_mut().find(|p| p.id == 105).unwrap().entitlement =
+            eve_db::service_domains::quasar_and_social::StoreProductEntitlement::WeeklyFreeSkillPoints {
+                sp_amount: 15_000,
+            };
+        crate::services::quasar_payment_store_types::save_store_catalog(snap, &cat);
         snap.quasar_commerce
             .nes_store_offer_tags
             .insert(1005, vec!["OMEGA-WEEKLY".into()]);
@@ -951,6 +959,10 @@ fn skill_changes_for_isis_7day_cutoff_and_strip_fitting_rigs_structure_variants(
                 description: "Catalog-driven weekly SP gift".into(),
                 type_id: 0,
                 quantity: 25_000,
+                entitlement:
+                    eve_db::service_domains::quasar_and_social::StoreProductEntitlement::WeeklyFreeSkillPoints {
+                        sp_amount: 25_000,
+                    },
             });
         cat.offers
             .push(eve_db::service_domains::quasar_and_social::StoreOffer {

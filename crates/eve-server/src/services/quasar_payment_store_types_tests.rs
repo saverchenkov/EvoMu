@@ -98,7 +98,17 @@ fn plex_vault_purchase_request_handles_items_gifts_omega_and_errors() {
                     StoreCategory { id: 2, name: "Items".into(), description: "Items".into() },
                 ],
                 products: vec![
-                    StoreProduct { id: 201, name: "SKIN".into(), description: "SKIN".into(), type_id: 34599, quantity: 3 },
+                    StoreProduct { id: 201, name: "SKIN".into(), description: "SKIN".into(), type_id: 34599, quantity: 3, ..Default::default() },
+                    StoreProduct {
+                        id: 202,
+                        name: "30d Omega".into(),
+                        description: "Omega".into(),
+                        type_id: 0,
+                        quantity: 1,
+                        entitlement: StoreProductEntitlement::OmegaLicense {
+                            duration_secs: 30 * 86_400,
+                        },
+                    },
                 ],
                 offers: vec![
                     StoreOffer {
@@ -107,7 +117,7 @@ fn plex_vault_purchase_request_handles_items_gifts_omega_and_errors() {
                         description: "Omega".into(),
                         category_id: 1,
                         price_plex: 500,
-                        product_ids: Vec::new(),
+                        product_ids: vec![202],
                         targeted: false,
                         price_cents: Some(1_999),
                         currency: Some("USD".into()),
@@ -369,7 +379,7 @@ fn due_payment_schedules_renew_with_quick_pay_or_cancel_without_token() {
     page.set(2, DynamicValue::String("5".into())); // offset past end
     let mut req_msg = DynamicQuasarMessage::new("ListRequest");
     req_msg.set(1, DynamicValue::Message(Box::new(page)));
-    assert!(encode_targeted_offer_list_response(&offers, 1, &req_msg).is_empty());
+    assert!(encode_targeted_offer_list_response(&offers, 1, &req_msg).unwrap().is_empty());
 
     // Default seeded catalog includes Omega Weekly 15,000 Free SP offer (1005) and tag.
     let db_seed = Arc::new(WorldRepository::with_demo_seed());
@@ -543,7 +553,7 @@ fn payment_store_types_builders_decode_strictly_with_descriptors() {
     page.set(2, DynamicValue::String("0".into()));
     let mut list_req = DynamicQuasarMessage::new("List");
     list_req.set(1, DynamicValue::Message(Box::new(page)));
-    let list_bytes = encode_targeted_offer_list_response(&offers, 10, &list_req);
+    let list_bytes = encode_targeted_offer_list_response(&offers, 10, &list_req).unwrap();
     let list_dec = reg
         .decode_dynamic("eve_public.store.targetaudience.offer.api.ListResponse", &list_bytes)
         .expect("decode ListResponse");

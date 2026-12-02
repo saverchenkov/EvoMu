@@ -74,9 +74,16 @@ pub fn register_handlers(router: &PublicGatewayRouter, _db: Arc<WorldRepository>
                 ));
             };
             let now_unix = ctx.now_unix();
-            let active_ents: Vec<(String, Option<u64>)> = read_identity_store(db, |st| {
+            let active_ents: Vec<(String, Option<u64>)> = db.with_snapshot(|snap| {
+                let st = crate::services::quasar_auth_user::load_identity_store_from_snap(snap);
                 let expiries = st.user_entitlement_expiries.get(&uid);
-                let omega_exp = st.omega_subscriptions.get(&uid).copied().filter(|&e| e > now_unix);
+                let omega_exp = snap
+                    .cluster_and_runtime
+                    .omega_subscriptions
+                    .get(&uid)
+                    .copied()
+                    .or_else(|| st.omega_subscriptions.get(&uid).copied())
+                    .filter(|&e| e > now_unix);
                 let mut out = Vec::new();
                 if let Some(names) = st.user_entitlements.get(&uid) {
                     for name in names {

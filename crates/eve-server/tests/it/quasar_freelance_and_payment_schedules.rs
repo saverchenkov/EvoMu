@@ -15,7 +15,7 @@ use eve_server::quasar_gateway::{
 use eve_server::router::ServerContext;
 use eve_server::services::quasar_payment_store_types::{
     add_user_quick_pay_token, process_due_payment_schedules, PaymentTokenRecord, StoreCatalog,
-    StoreCategory, StoreOffer, save_store_catalog,
+    StoreCategory, StoreOffer, StoreProduct, StoreProductEntitlement, save_store_catalog,
 };
 use eve_server::services::quasar_social_freelance::QuasarFreelanceState;
 use std::sync::Arc;
@@ -295,14 +295,23 @@ async fn test_quasar_batch2_payment_schedules_and_tokens_e2e() {
                     name: "Omega".into(),
                     description: "Omega".into(),
                 }],
-                products: vec![],
+                products: vec![StoreProduct {
+                    id: 101,
+                    name: "1 Month Omega".into(),
+                    description: "30 Days Omega".into(),
+                    type_id: 0,
+                    quantity: 1,
+                    entitlement: StoreProductEntitlement::OmegaLicense {
+                        duration_secs: 30 * 86_400,
+                    },
+                }],
                 offers: vec![StoreOffer {
                     id: 1001,
                     name: "1 Month Omega".into(),
                     description: "30 Days Omega".into(),
                     category_id: 1,
                     price_plex: 500,
-                    product_ids: vec![],
+                    product_ids: vec![101],
                     targeted: false,
                     price_cents: Some(1_999),
                     currency: Some("USD".into()),

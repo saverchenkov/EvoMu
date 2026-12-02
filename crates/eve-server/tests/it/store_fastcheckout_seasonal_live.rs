@@ -646,6 +646,7 @@ async fn test_fast_checkout_excludes_weekly_sp_and_aligns_dual_price_billing_liv
             description: "100 PLEX USD".into(),
             type_id: PLEX_TYPE_ID,
             quantity: 100,
+            ..Default::default()
         });
         cat.offers.push(StoreOffer {
             id: 7001,

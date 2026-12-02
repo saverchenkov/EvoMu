@@ -1913,6 +1913,7 @@ fn all_17_service_domains_survive_tx_commit_restart_and_scalar_reset() {
             receipt_id: 2,
             user_id: 1,
             offer_id: "offer-1".into(),
+            amount_in_cents: 5_000_000_000,
             ..Default::default()
         }],
         payment_schedules: vec![PaymentScheduleRecord {
@@ -1936,7 +1937,12 @@ fn all_17_service_domains_survive_tx_commit_restart_and_scalar_reset() {
             }],
             products: vec![StoreProduct {
                 id: 2,
-                name: "Skin Pack".into(),
+                name: "Omega Pass".into(),
+                type_id: 0,
+                quantity: 1,
+                entitlement: StoreProductEntitlement::OmegaLicense {
+                    duration_secs: 2_592_000,
+                },
                 ..Default::default()
             }],
             offers: vec![StoreOffer {
@@ -2286,6 +2292,8 @@ fn all_17_service_domains_survive_tx_commit_restart_and_scalar_reset() {
         char_cohorts: HashMap::from([(90_000_001, vec!["alpha".into()])]),
         user_cohorts: HashMap::from([(1, vec!["beta".into()])]),
         character_locks: HashMap::from([(90_000_001, "transfer".into())]),
+        omega_subscriptions: BTreeMap::from([(1, 1_700_086_400)]),
+        account_created_unix: BTreeMap::from([(1, 1_700_000_000)]),
         omega_downgraded: HashSet::from([1]),
         server_runtime_json: Some("{\"cluster_ok\":true}".into()),
     };

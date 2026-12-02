@@ -257,6 +257,21 @@ async fn test_quasar_payment_and_store_catalog_live() {
     assert_eq!(prod_create.status_code, STATUS_OK);
     let prod_id = wire_varint(&wire_field(&prod_create.payload.unwrap().value, 1).unwrap(), 1).expect("prod_id");
 
+    let mut omega_dur = Vec::new();
+    encode_varint_field(1, 30 * 86_400, &mut omega_dur);
+    let mut omega_lic = Vec::new();
+    encode_bytes_field(1, &omega_dur, &mut omega_lic);
+    encode_string_field(2, "eve_clonestate_omega", &mut omega_lic);
+    let mut omega_prod_attr = Vec::new();
+    encode_string_field(1, "30 Days Omega", &mut omega_prod_attr);
+    encode_bytes_field(6, &omega_lic, &mut omega_prod_attr);
+    let mut omega_prod_req = Vec::new();
+    encode_varint_field(1, 1, &mut omega_prod_req);
+    encode_bytes_field(2, &omega_prod_attr, &mut omega_prod_req);
+    let omega_prod_create = quasar_call(&ctx, &mut sess, "eve.store.admin.api.CreateProductRequest", omega_prod_req, true).await;
+    assert_eq!(omega_prod_create.status_code, STATUS_OK);
+    let omega_prod_id = wire_varint(&wire_field(&omega_prod_create.payload.unwrap().value, 1).unwrap(), 1).expect("omega_prod_id");
+
     let mut off_ids = Vec::new();
     for (name, targeted) in [("30 Days Omega", false), ("Targeted Omega", true)] {
         let mut off_attr = Vec::new();
@@ -274,7 +289,7 @@ async fn test_quasar_payment_and_store_catalog_live() {
         encode_string_field(16, "featured", &mut off_attr);
         encode_bytes_field(17, &id_msg(1, 1)[2..], &mut off_attr);
         let mut prod_ref = Vec::new();
-        encode_bytes_field(1, &id_msg(1, prod_id)[2..], &mut prod_ref);
+        encode_bytes_field(1, &id_msg(1, omega_prod_id)[2..], &mut prod_ref);
         encode_bytes_field(18, &prod_ref, &mut off_attr);
         let mut off_req = Vec::new();
         encode_bytes_field(1, &off_attr, &mut off_req);

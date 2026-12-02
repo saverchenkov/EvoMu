@@ -189,6 +189,7 @@ async fn test_payment_purchase_and_store_catalog() {
                 description: "Omega time".into(),
                 type_id: 3966,
                 quantity: 1,
+                ..Default::default()
             }],
             offers: vec![
                 StoreOffer {
