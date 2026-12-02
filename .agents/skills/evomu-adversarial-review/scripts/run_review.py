@@ -367,15 +367,66 @@ def _count_active_cargo_processes(exclude_parent_pids=None):
     return count
 
 
+def _is_linux():
+    return sys.platform.startswith("linux")
+
+
+def _find_sccache(path_env=None):
+    """Locate an executable `sccache` binary across PATH, Homebrew, and cargo bin."""
+    for cand in (
+        shutil.which("sccache", path=path_env),
+        "/opt/homebrew/bin/sccache",
+        os.path.expanduser("~/.cargo/bin/sccache"),
+    ):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _review_build_jobs():
+    """Cargo `-j` / `CARGO_BUILD_JOBS`: preserve macOS Rule 3 (`4`), scale on Linux."""
+    if not _is_linux():
+        return 4
+    raw = (os.environ.get("EVOMU_REVIEW_BUILD_JOBS") or os.environ.get("CARGO_BUILD_JOBS") or "").strip()
+    try:
+        if raw and int(raw) > 0:
+            return int(raw)
+    except ValueError:
+        pass
+    return min(32, os.cpu_count() or 32)
+
+
+def _review_test_threads():
+    """Rust test thread count: preserve macOS 1..=6 (default 4), remove ceiling on Linux."""
+    if not _is_linux():
+        raw = (os.environ.get("EVOMU_REVIEW_TEST_THREADS") or "4").strip()
+        try:
+            return max(1, min(6, int(raw)))
+        except ValueError:
+            return 4
+    raw = (os.environ.get("EVOMU_REVIEW_TEST_THREADS") or os.environ.get("RUST_TEST_THREADS") or "").strip()
+    try:
+        if raw and int(raw) > 0:
+            return int(raw)
+    except ValueError:
+        pass
+    return max(16, (os.cpu_count() or 32) // 2)
+
+
 def _acquire_cargo_test_slot(root):
-    """Acquire one of EVOMU_MAX_CARGO_TEST_SLOTS (default 4) kernel flock slots using a coordinator
-    mutex so concurrent reviews never TOCTOU-overshoot `max_slots` (TT-22), while also accounting
-    for external non-playtester coder `cargo` processes without double-counting held review slots."""
+    """Acquire one of EVOMU_MAX_CARGO_TEST_SLOTS (default 4 on macOS; unlimited on Linux) kernel flock
+    slots using a coordinator mutex so concurrent reviews never TOCTOU-overshoot `max_slots` (TT-22),
+    while also accounting for external non-playtester coder `cargo` processes without double-counting
+    held review slots."""
+    raw_slots = (os.environ.get("EVOMU_MAX_CARGO_TEST_SLOTS") or "").strip().lower()
+    if raw_slots in ("0", "unlimited", "none", "off") or (_is_linux() and not raw_slots):
+        print("[review] cargo test slots: unlimited", flush=True)
+        return None
     try:
         import fcntl
     except ImportError:
         return None
-    max_slots = max(1, int(os.environ.get("EVOMU_MAX_CARGO_TEST_SLOTS", "4")))
+    max_slots = max(1, int(raw_slots or "4"))
     mdir = rl.main_state_dir(root)
     coord_path = os.path.join(mdir, "cargo_test_slot_coord.lock")
     waited_slot = False
@@ -611,7 +662,7 @@ _DEP_STOP_WORDS = frozenset({
 
 
 def _ensure_cargo_j4(cmd):
-    """Ensure every `cargo test` invocation passes `-j 4` (if not already present) per Workspace Rule 3."""
+    """Ensure every `cargo test` invocation passes `-j <jobs>` (if not already present)."""
     out = list(cmd)
     if len(out) >= 2 and out[1] == "test":
         has_jobs = any(
@@ -619,7 +670,7 @@ def _ensure_cargo_j4(cmd):
             for a in out[2:]
         )
         if not has_jobs:
-            out[2:2] = ["-j", "4"]
+            out[2:2] = ["-j", str(_review_build_jobs())]
     return out
 
 
@@ -2324,18 +2375,15 @@ def _review_cargo_env(sdir, attest_dir=None):
     # Isolated from agent artifacts. Disable incremental cache (~7.5 GiB/slot) so concurrent review slots stay lean.
     env["CARGO_TARGET_DIR"] = os.environ.get("EVOMU_REVIEW_TARGET_DIR") or os.path.join(sdir, "target")
     env["CARGO_INCREMENTAL"] = "0"
-    # Strictly enforce Workspace Rule 3 (`-j 4`, `RUST_TEST_THREADS` configurable 1..=6, default 4)
-    # so concurrent review slots never exhaust macOS memory/swap.
-    env["CARGO_BUILD_JOBS"] = "4"
-    raw_threads = (os.environ.get("EVOMU_REVIEW_TEST_THREADS") or "4").strip()
-    try:
-        test_threads = max(1, min(6, int(raw_threads)))
-    except ValueError:
-        test_threads = 4
+    # Enforce Workspace Rule 3 on macOS (`-j 4`, `RUST_TEST_THREADS` 1..=6), uncap on Linux.
+    jobs = _review_build_jobs()
+    test_threads = _review_test_threads()
+    env["CARGO_BUILD_JOBS"] = str(jobs)
     env["RUST_TEST_THREADS"] = str(test_threads)
-    # Reuse sccache for fast compilation when available.
-    if os.path.exists("/opt/homebrew/bin/sccache"):
-        env["RUSTC_WRAPPER"] = "/opt/homebrew/bin/sccache"
+    # Reuse sccache for fast compilation when available on macOS or Linux.
+    scc = _find_sccache(env.get("PATH"))
+    if scc:
+        env["RUSTC_WRAPPER"] = scc
     if attest_dir:
         shutil.rmtree(attest_dir, ignore_errors=True)
         os.makedirs(attest_dir, exist_ok=True)
@@ -2344,7 +2392,7 @@ def _review_cargo_env(sdir, attest_dir=None):
 
 
 def run_compile_precheck(root, sdir, timeout):
-    """Step 0 single-pass compile check (`cargo check -j 4 --workspace --tests`) before launching LLM reviewers.
+    """Step 0 single-pass compile check (`cargo check --workspace --tests`) before launching LLM reviewers.
 
     Reuses the exact same review `CARGO_TARGET_DIR`, `RUSTC_WRAPPER`, `CARGO_INCREMENTAL=0`, cargo-slot throttle,
     and 1-time `target/` `os error 2` infra-race retry as `run_tests` so artifacts are shared and infra races never
@@ -2352,7 +2400,7 @@ def run_compile_precheck(root, sdir, timeout):
     """
     env = _review_cargo_env(sdir)
     cargo = shutil.which("cargo", path=env.get("PATH")) or "/opt/homebrew/bin/cargo"
-    cmd = [cargo, "check", "-j", "4", "--workspace", "--tests"]
+    cmd = [cargo, "check", "-j", str(_review_build_jobs()), "--workspace", "--tests"]
     slot_fh = _acquire_cargo_test_slot(root)
     infra_retried = False
     infra_error = False
@@ -2435,12 +2483,13 @@ def run_compile_precheck(root, sdir, timeout):
 def run_tests(root, sdir, timeout, attest_dir=None, base="main", full_workspace=False, compile_prechecked=False):
     env = _review_cargo_env(sdir, attest_dir=attest_dir)
     cargo = shutil.which("cargo", path=env.get("PATH")) or "/opt/homebrew/bin/cargo"
+    jobs_s = str(_review_build_jobs())
     use_full = full_workspace or os.environ.get("EVOMU_FULL_WORKSPACE_TESTS") == "1"
-    raw_cmds = [[cargo, "test", "-j", "4", "--workspace", "--no-fail-fast"]] if use_full else derive_affected_test_commands(root, base, cargo)
+    raw_cmds = [[cargo, "test", "-j", jobs_s, "--workspace", "--no-fail-fast"]] if use_full else derive_affected_test_commands(root, base, cargo)
     expected_canaries = _expected_sentinel_canaries_for_cmds(raw_cmds, full_workspace=use_full)
     cmds = [_ensure_cargo_j4(c) for c in raw_cmds]
     if not use_full and not compile_prechecked and any(c and os.path.basename(c[0]) == "cargo" and c[-1] in SENTINEL_IT_FILTERS for c in cmds):
-        cmds.insert(0, [cargo, "check", "-j", "4", "--workspace", "--bins"])
+        cmds.insert(0, [cargo, "check", "-j", jobs_s, "--workspace", "--bins"])
     cmds = _coalesce_cargo_test_commands(cmds)
     has_cargo = any(c and os.path.basename(c[0]) == "cargo" for c in cmds)
     slot_fh = _acquire_cargo_test_slot(root) if has_cargo else None
@@ -2562,7 +2611,7 @@ def run_tests(root, sdir, timeout, attest_dir=None, base="main", full_workspace=
             if passed_so_far == 0:
                 if slot_fh is None:
                     slot_fh = _acquire_cargo_test_slot(root)
-                fallback_cmd = _ensure_cargo_j4([cargo, "test", "-j", "4", "-p", "eve-server", "--lib", "config::tests"])
+                fallback_cmd = _ensure_cargo_j4([cargo, "test", "-j", str(_review_build_jobs()), "-p", "eve-server", "--lib", "config::tests"])
                 c_rc = _run_one(fallback_cmd)
                 out = "\n\n".join(outs)
                 if c_rc != 0:
