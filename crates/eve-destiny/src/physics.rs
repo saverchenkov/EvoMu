@@ -148,6 +148,7 @@ impl Ballpark {
         let mut frozen_trolls = Vec::new();
         let non_free_ball_ids = self.non_free_ball_ids.clone();
         let mut warp_align_ticks = std::mem::take(&mut self.warp_align_ticks);
+        let mut warp_accel_entered_tick = std::mem::take(&mut self.warp_accel_entered_tick);
 
         for &ball_id in &dynamic_ids {
             let Some(ball) = self.balls.get_mut(&ball_id) else {
@@ -318,7 +319,10 @@ impl Ballpark {
                     }
                 }
                 if exited {
+                    warp_accel_entered_tick.remove(&ball.id);
                     warp_exit_stops.push(ball.id);
+                } else if was_aligning && phase != WarpPhase::Aligning {
+                    warp_accel_entered_tick.insert(ball.id, current_tick);
                 }
                 continue;
             }
@@ -337,6 +341,14 @@ impl Ballpark {
             )
         });
         self.warp_align_ticks = warp_align_ticks;
+        warp_accel_entered_tick.retain(|id, entered| {
+            current_tick.saturating_sub(*entered) <= 2
+                && matches!(
+                    self.balls.get(id).map(|b| &b.mode),
+                    Some(MovementMode::Warp { phase, .. }) if *phase != WarpPhase::Aligning
+                )
+        });
+        self.warp_accel_entered_tick = warp_accel_entered_tick;
 
         for id in expired_mushrooms {
             let _ = self.remove_ball(id);

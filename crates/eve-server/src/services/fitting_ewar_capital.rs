@@ -645,19 +645,13 @@ async fn validate_interdiction_nullifier(
             client_error: None,
         });
     }
-    if let Ok(Some((_, sb))) = sys.get_ball_snapshot(ship_id).await {
-        if matches!(
-            sb.mode,
-            eve_destiny::MovementMode::Warp { phase, .. }
-                if phase != eve_destiny::WarpPhase::Aligning
-        ) {
-            return Err(BridgeRpcError {
-                code: "CannotActivateInWarp".into(),
-                message: "Interdiction Nullifier must be activated before entering the warp tunnel".into(),
-                client_error: None,
-            });
-        }
-    }
+    crate::services::nav_warp_interdiction::enforce_ship_warp_command_in_system(
+        &sys,
+        ship_id,
+        eve_proto::WarpCommand::ActivateNullifier,
+        "ActivateNullifier",
+    )
+    .await?;
     Ok(())
 }
 

@@ -1462,7 +1462,7 @@ async fn filament_db_fallback_cloak_tether_and_in_warp_errors() {
             .await
             .unwrap_err()
             .code,
-        "ShipNotInSpace"
+        "ShipInWarp"
     );
     assert_eq!(
         ctx.validate_ship_movement(char_id, space_ship, MovementIntent::RandomFilament { from_sys: sys_id })

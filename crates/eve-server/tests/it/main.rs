@@ -570,4 +570,5 @@ mod two_context_isolation;
 mod gm_slash_shadow_parity;
 mod item_delta_recipient_rules;
 mod system_lifecycle_acceptance;
+mod warp_restart_and_policy_matrix;
 mod rpc_catalog_completeness_gate;

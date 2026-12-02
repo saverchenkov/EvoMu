@@ -1643,6 +1643,10 @@ pub struct Ballpark {
     /// Tracks elapsed simulation ticks spent in `WarpPhase::Aligning` per ball (`#1159`).
     #[serde(skip, default)]
     pub(crate) warp_align_ticks: BTreeMap<BallId, u32>,
+    /// Tracks `current_tick` when a ball naturally transitioned from `WarpPhase::Aligning`
+    /// into active warp (`Accelerating` / `Cruising`) so commands can apply 1-tick entry tolerance (`#1454`).
+    #[serde(skip, default)]
+    pub(crate) warp_accel_entered_tick: BTreeMap<BallId, u64>,
     /// Per-target active ECM jam source ownership keyed by target `BallId` (`#1310`).
     #[serde(default)]
     pub ecm_jam_sources: BTreeMap<BallId, EcmJamSources>,

@@ -676,6 +676,29 @@ pub fn encode_set_state_payload_at(
         ])),
     };
 
+    let effect_states: Vec<PyRep> = visible
+        .iter()
+        .filter_map(|ball| match ball.mode {
+            MovementMode::Warp { .. } => Some(PyRep::Tuple(vec![
+                PyRep::Integer(ball.id),
+                PyRep::None,
+                PyRep::None,
+                PyRep::None,
+                PyRep::None,
+                PyRep::String("effects.Warping".into()),
+                PyRep::Bool(false),
+                PyRep::Integer(1),
+                PyRep::Integer(1),
+                PyRep::Integer(-1),
+                PyRep::None,
+                PyRep::None,
+                PyRep::Integer(0),
+                PyRep::None,
+            ])),
+            _ => None,
+        })
+        .collect();
+
     PyRep::keyval([
         ("stamp", PyRep::Integer(stamp as i64)),
         ("state", PyRep::Bytes(state_bytes)),
@@ -683,7 +706,7 @@ pub fn encode_set_state_payload_at(
         ("damageState", PyRep::Dict(damage_dict)),
         ("aggressors", PyRep::Dict(vec![])),
         ("slims", PyRep::List(slims)),
-        ("effectStates", PyRep::List(vec![])),
+        ("effectStates", PyRep::List(effect_states)),
         ("allianceBridges", PyRep::List(vec![])),
         ("droneState", drone_state),
         ("solItem", sol_item),

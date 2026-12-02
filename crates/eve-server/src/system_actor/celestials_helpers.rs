@@ -635,6 +635,7 @@ pub(crate) fn remove_ball_checkpoint_tracking(
     state.ball_space_entry_epochs.remove(&ball_id);
     state.last_checkpointed_balls.remove(&ball_id);
     state.warp_state.clear_ball(ball_id, true);
+    state.pending_post_warp_actions.remove(&ball_id);
     let _ = crate::system_actor::weapon_effects::clear_removed_ball_weapon_effects_in_state(state, ball_id);
 }
 
@@ -706,6 +707,105 @@ pub(crate) fn clear_landed_warp_tracking_from_events(
     }
     for &ball_id in &removed_ids {
         warp_state.clear_ball(ball_id, true);
+    }
+}
+
+/// Executes a single deferred navigation action against `ballpark` once `ball_id` has left warp (`#1454`).
+pub(crate) fn apply_single_post_warp_action(
+    ballpark: &mut Ballpark,
+    ball_id: BallId,
+    action: crate::system_actor::types::PendingPostWarpAction,
+) {
+    use crate::system_actor::types::PendingPostWarpAction;
+    if !ballpark.balls.contains_key(&ball_id)
+        || matches!(
+            ballpark.balls.get(&ball_id).map(|b| &b.mode),
+            Some(eve_destiny::MovementMode::Warp { .. })
+        )
+    {
+        return;
+    }
+    match action {
+        PendingPostWarpAction::Stop => {
+            ballpark.stop_warp_exit_coast(ball_id);
+        }
+        PendingPostWarpAction::GotoPoint { point } => {
+            let _ = ballpark.goto_point(ball_id, point);
+        }
+        PendingPostWarpAction::GotoDirection { direction } => {
+            let _ = ballpark.set_mode(
+                ball_id,
+                eve_destiny::MovementMode::GotoDirection { direction },
+            );
+            let _ = ballpark.set_speed_fraction(ball_id, 1.0);
+        }
+        PendingPostWarpAction::Orbit { target_id, range } => {
+            if ballpark.balls.contains_key(&target_id) {
+                let _ = ballpark.set_mode(
+                    ball_id,
+                    eve_destiny::MovementMode::Orbit { target_id, range },
+                );
+                let _ = ballpark.set_speed_fraction(ball_id, 1.0);
+            }
+        }
+        PendingPostWarpAction::Follow { target_id, range } => {
+            if ballpark.balls.contains_key(&target_id) {
+                let _ = ballpark.set_mode(
+                    ball_id,
+                    eve_destiny::MovementMode::Follow { target_id, range },
+                );
+                let _ = ballpark.set_speed_fraction(ball_id, 1.0);
+            }
+        }
+    }
+}
+
+/// Applies queued post-warp navigation actions for balls that just completed warp during this tick (`#1454`).
+pub(crate) fn apply_pending_post_warp_actions_from_events(
+    ballpark: &mut Ballpark,
+    events: &mut Vec<eve_destiny::DestinyEvent>,
+    pending_actions: &mut std::collections::HashMap<BallId, crate::system_actor::types::PendingPostWarpAction>,
+) {
+    if pending_actions.is_empty() {
+        return;
+    }
+    let mut ended_ids = Vec::new();
+    for ev in events.iter() {
+        match *ev {
+            eve_destiny::DestinyEvent::Stop { ball_id }
+            | eve_destiny::DestinyEvent::OnDeactivatingWarp { ball_id } => {
+                if pending_actions.contains_key(&ball_id)
+                    && !matches!(
+                        ballpark.balls.get(&ball_id).map(|b| &b.mode),
+                        Some(eve_destiny::MovementMode::Warp { .. })
+                    )
+                    && !ended_ids.contains(&ball_id)
+                {
+                    ended_ids.push(ball_id);
+                }
+            }
+            eve_destiny::DestinyEvent::RemoveBall { ball_id } => {
+                pending_actions.remove(&ball_id);
+            }
+            eve_destiny::DestinyEvent::RemoveBalls { ref ball_ids } => {
+                for &ball_id in ball_ids {
+                    pending_actions.remove(&ball_id);
+                }
+            }
+            _ => {}
+        }
+    }
+    if ended_ids.is_empty() {
+        return;
+    }
+    let before_len = ballpark.pending_events.len();
+    for ball_id in ended_ids {
+        if let Some(action) = pending_actions.remove(&ball_id) {
+            apply_single_post_warp_action(ballpark, ball_id, action);
+        }
+    }
+    if ballpark.pending_events.len() > before_len {
+        events.extend(ballpark.pending_events.drain(before_len..));
     }
 }
 

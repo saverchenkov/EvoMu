@@ -931,13 +931,14 @@ async fn light_cyno(
         clear_cyno_claim();
         refund_ship_fuel_items(ctx, char_id, &reserved_fuel, Some(&fuel_guard));
         drop(fuel_guard);
-        if e.contains("CantActivateInWarp") {
-            return Err(BridgeRpcError::cant_activate_in_warp(
-                Some(ship_id),
-                "ActivateCynosuralField",
-                None,
-                e,
-            ));
+        if let Some(warp_err) = crate::services::nav_warp_interdiction::map_actor_warp_rejection(
+            eve_proto::WarpCommand::ActivateModule,
+            Some(ship_id),
+            "ActivateCynosuralField",
+            None,
+            &e,
+        ) {
+            return Err(warp_err);
         }
         if e.contains("not in space") {
             return Err(BridgeRpcError::ship_not_in_space(

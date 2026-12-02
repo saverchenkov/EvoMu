@@ -53,10 +53,15 @@ pub(in crate::system_actor) fn handle_activate_module_cycle_atomic(
     }
 
     if ball_in_space {
+        let allow_warp_with_entry_grace = request.allow_while_warping
+            || (request.cycle.grants_interdiction_nullification
+                && exec_ctx
+                    .ballpark
+                    .entered_warp_tunnel_within_ticks(ship_id, 1));
         validate_activation_warp_and_cloak(
             exec_ctx,
             ship_id,
-            request.allow_while_warping,
+            allow_warp_with_entry_grace,
             request.allow_while_cloaked,
         )?;
     }

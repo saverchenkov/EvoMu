@@ -499,16 +499,23 @@ pub async fn handle(
                     )));
                 }
             };
-            if let MovementMode::Warp { phase, .. } = ball.mode {
-                return Some(Err(BridgeRpcError::ship_already_in_warp(
-                    Some(ship_id),
-                    "CmdGotoBookmark",
-                    Some(format!("{phase:?}")),
-                    "Active ship is already in warp",
-                )));
-            }
             let cur_pos = ball.position;
             let dist = (dest - cur_pos).length();
+            let warp_cmd = if dist >= 150_000.0 {
+                eve_proto::WarpCommand::WarpTo
+            } else {
+                eve_proto::WarpCommand::SubwarpBookmarkGoto
+            };
+            let warp_decision = match crate::services::nav_warp_interdiction::evaluate_warp_command_decision(
+                Some(&handle),
+                &ball,
+                warp_cmd,
+                "CmdGotoBookmark",
+                true,
+            ) {
+                Ok(d) => d,
+                Err(e) => return Some(Err(e)),
+            };
             if dist >= 150_000.0 {
                 if let Err(e) = crate::services::nav_warp_interdiction::execute_agency_content_warp(
                     ctx,
@@ -555,19 +562,39 @@ pub async fn handle(
                 {
                     return Some(Err(e));
                 }
-                let res = handle
-                    .goto_point_breaking_protection(
-                        ship_id,
-                        Some(char_id),
-                        dest,
-                        crate::system_actor::ProtectionBreakReason::SubwarpMovement,
-                        ctx.now_unix(),
-                    )
-                    .await;
-                if let Err(e) = crate::services::space_destiny::space_nav_travel::finish_movement_breaking_protection(
-                    ctx, char_id, ship_id, res,
-                ) {
-                    return Some(Err(e));
+                match warp_decision {
+                    crate::services::nav_warp_interdiction::WarpCommandCheck::Proceed => {
+                        let res = handle
+                            .goto_point_breaking_protection(
+                                ship_id,
+                                Some(char_id),
+                                dest,
+                                crate::system_actor::ProtectionBreakReason::SubwarpMovement,
+                                ctx.now_unix(),
+                            )
+                            .await;
+                        if let Err(e) = crate::services::space_destiny::space_nav_travel::finish_movement_breaking_protection(
+                            ctx, char_id, ship_id, res,
+                        ) {
+                            return Some(Err(e));
+                        }
+                    }
+                    crate::services::nav_warp_interdiction::WarpCommandCheck::DeferredUntilWarpEnd => {
+                        if let Err(e) = crate::services::nav_warp_interdiction::commit_deferred_warp_command(
+                            &handle,
+                            ship_id,
+                            eve_proto::WarpPhaseKind::Decelerating,
+                            "CmdGotoBookmark",
+                            crate::system_actor::PendingPostWarpAction::GotoPoint {
+                                point: dest,
+                            },
+                        )
+                        .await
+                        {
+                            return Some(Err(e));
+                        }
+                    }
+                    crate::services::nav_warp_interdiction::WarpCommandCheck::NoopSuccess => {}
                 }
             }
             Some(Ok(PyRep::None))

@@ -1156,6 +1156,30 @@ pub(crate) fn populate_persisted_space_objects_with_warps(
         });
     }
 
+    // Ensure a freshly booted ballpark's `current_tick` sits strictly ahead of the highest
+    // restored active `elapsed_warp_time` so `WARP_Struct.effectStamp = stamp - elapsed.round()`
+    // never clamps to `0` on reconnect `SetState` (`#1454`).
+    let max_active_elapsed = ballpark
+        .balls
+        .values()
+        .filter_map(|b| match b.mode {
+            MovementMode::Warp {
+                phase,
+                elapsed_warp_time,
+                ..
+            } if phase != WarpPhase::Aligning && elapsed_warp_time.is_finite() => {
+                Some(elapsed_warp_time)
+            }
+            _ => None,
+        })
+        .fold(0.0_f64, f64::max);
+    if max_active_elapsed > 0.0 {
+        let min_tick = (max_active_elapsed.ceil() as u64).saturating_add(2);
+        if ballpark.current_tick < min_tick {
+            ballpark.current_tick = min_tick;
+        }
+    }
+
     pending_disruptors
 }
 

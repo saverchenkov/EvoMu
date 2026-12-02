@@ -552,45 +552,68 @@ pub(in crate::system_actor) fn cancel_nanite_repairs_for_ship_in_ctx(ctx: &mut B
 }
 
 pub(in crate::system_actor) fn mutate_warp_state_in_ctx(ctx: &mut BallOpsCtx<'_>, op: WarpStateMutOp) -> bool {
-    let w = &mut ctx.actor_st.warp_state;
     match op {
         WarpStateMutOp::SetProvenance { ball_id, provenance } => {
-            w.provenance.insert(ball_id, provenance);
+            ctx.actor_st.warp_state.provenance.insert(ball_id, provenance);
             true
         }
-        WarpStateMutOp::ClearProvenance { ball_id } => w.provenance.remove(&ball_id).is_some(),
+        WarpStateMutOp::ClearProvenance { ball_id } => {
+            ctx.actor_st.warp_state.provenance.remove(&ball_id).is_some()
+        }
         WarpStateMutOp::TrackPlayerOrFleet { ball_id, char_id } => {
-            w.track_player_or_fleet_warp(ball_id, char_id);
+            ctx.actor_st.pending_post_warp_actions.remove(&ball_id);
+            ctx.actor_st.warp_state.track_player_or_fleet_warp(ball_id, char_id);
             true
         }
         WarpStateMutOp::TrackReturn { ball_id } => {
-            w.track_return_warp(ball_id);
+            ctx.actor_st.pending_post_warp_actions.remove(&ball_id);
+            ctx.actor_st.warp_state.track_return_warp(ball_id);
             true
         }
         WarpStateMutOp::ClearBall { ball_id } => {
-            w.clear_ball(ball_id, true);
+            ctx.actor_st.pending_post_warp_actions.remove(&ball_id);
+            ctx.actor_st.warp_state.clear_ball(ball_id, true);
             true
         }
         WarpStateMutOp::ClearReturnAndPending { ball_id } => {
-            w.return_warps.remove(&ball_id);
-            w.pending_warp_finished.remove(&ball_id);
+            ctx.actor_st.warp_state.return_warps.remove(&ball_id);
+            ctx.actor_st.warp_state.pending_warp_finished.remove(&ball_id);
             true
         }
-        WarpStateMutOp::ConsumeFinished { ball_id } => w.consume_warp_finished(ball_id),
+        WarpStateMutOp::ConsumeFinished { ball_id } => {
+            ctx.actor_st.warp_state.consume_warp_finished(ball_id)
+        }
         WarpStateMutOp::InsertActiveForTest { ball_id, char_id } => {
-            w.active_warps.insert(ball_id, char_id);
+            ctx.actor_st.warp_state.active_warps.insert(ball_id, char_id);
             true
         }
         WarpStateMutOp::InsertReturnForTest { ball_id } => {
-            w.return_warps.insert(ball_id);
+            ctx.actor_st.warp_state.return_warps.insert(ball_id);
             true
         }
         WarpStateMutOp::ClearAllForTest => {
-            *w = super::types::ActorWarpState::default();
+            ctx.actor_st.warp_state = super::types::ActorWarpState::default();
+            ctx.actor_st.pending_post_warp_actions.clear();
             true
         }
         WarpStateMutOp::RestoreForTest(state) => {
-            *w = *state;
+            ctx.actor_st.warp_state = *state;
+            ctx.actor_st.pending_post_warp_actions.clear();
+            true
+        }
+        WarpStateMutOp::QueuePostWarpAction { ball_id, action } => {
+            if matches!(
+                ctx.ballpark.balls.get(&ball_id).map(|b| &b.mode),
+                Some(MovementMode::Warp { .. })
+            ) {
+                ctx.actor_st.pending_post_warp_actions.insert(ball_id, action);
+            } else {
+                super::apply_single_post_warp_action(
+                    ctx.ballpark,
+                    ball_id,
+                    action,
+                );
+            }
             true
         }
     }
@@ -661,11 +684,16 @@ pub(in crate::system_actor) fn step_manual_in_ctx(
         st.sim_elapsed_secs += dt_sim;
         env.sim_elapsed_secs_bits.store(st.sim_elapsed_secs.to_bits(), Ordering::Release);
     }
-    let events = bp.step(dt_sim);
+    let mut events = bp.step(dt_sim);
     super::collect_landed_warps_for_post_unlock_with_in_flight(
         bp, &events, &st.db_opt, &st.ball_space_entry_epochs, env.has_in_flight_post_unlock, post_unlock_ops,
     );
     super::clear_landed_warp_tracking_from_events(bp, &events, &mut st.warp_state);
+    super::apply_pending_post_warp_actions_from_events(
+        bp,
+        &mut events,
+        &mut st.pending_post_warp_actions,
+    );
     sync_ball_positions(bp, env.ball_positions, env.scrambled_balls);
     protection::sync_all_protection_registry_in_actor(bp, st);
     publish_view_snapshot(env.view_tx, env.tidi_factor_bits, bp, st, env.tidi);
@@ -700,7 +728,7 @@ pub(in crate::system_actor) fn step_full_tick_in_ctx(
         module_reload_sim_remaining, pending_missile_launches, pending_missile_deploy_fx,
         active_guided_missiles, next_missile_ball_id, warp_state, external_active_modules, mining_cycles,
         active_drone_miners, drone_next_ready_unix, next_post_unlock_seq, post_unlock_shadows,
-        broadcast_seq_gate, ..
+        broadcast_seq_gate, pending_post_warp_actions, ..
     } = &mut *st;
     let dt = dt_sim;
     belts::respawn_due_asteroids_collecting(bp, asteroids, asteroid_templates, sde_opt, db_opt, post_unlock_ops);
@@ -713,13 +741,14 @@ pub(in crate::system_actor) fn step_full_tick_in_ctx(
     }
     let pre_tick_caps = cycles::snapshot_player_ship_capacitors(bp, db_opt.as_ref());
     let pre_missile_positions = missiles::snapshot_missile_positions(bp, active_guided_missiles);
-    let events = bp.step(dt);
+    let mut events = bp.step(dt);
     missiles::flush_pending_missile_deploy_fx(bp, pending_missile_deploy_fx);
     super::collect_landed_warps_for_post_unlock_with_in_flight(
         bp, &events, db_opt, ball_space_entry_epochs,
         env.has_in_flight_post_unlock || !post_unlock_ops.is_empty(), post_unlock_ops,
     );
     super::clear_landed_warp_tracking_from_events(bp, &events, warp_state);
+    super::apply_pending_post_warp_actions_from_events(bp, &mut events, pending_post_warp_actions);
     cycles::flush_target_lost_notifications(
         bp, &events, db_opt.as_ref(),
         pending_notifications_opt.as_deref().map(|r| r as &dyn AnyRwLock<_>), notify_tx_opt.as_ref(),

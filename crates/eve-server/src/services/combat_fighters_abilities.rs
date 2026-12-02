@@ -62,17 +62,13 @@ async fn check_fighter_and_parent_operational_state(
 
     if parent_ship_id > 0 {
         if let Ok(Some((_, parent_ball))) = sys_handle.get_ball_snapshot(parent_ship_id).await {
-            if let eve_destiny::MovementMode::Warp { phase, .. } = parent_ball.mode {
-                let kind = crate::services::nav_warp_interdiction::warp_phase_kind(phase);
-                if kind.blocks_active_warp_actions() {
-                    return Err(BridgeRpcError::ship_in_warp_for_phase(
-                        Some(parent_ship_id),
-                        "FighterAbility",
-                        kind,
-                        format!("Carrier {parent_ship_id} cannot command fighter abilities while warping"),
-                    ));
-                }
-            }
+            crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+                Some(&sys_handle),
+                &parent_ball,
+                eve_proto::WarpCommand::ActivateDeployableOrFighter,
+                "FighterAbility",
+                true,
+            )?;
             if crate::services::inventory_fitting::fitting_ship_forcefield::is_pos_forcefield_protected(
                 ctx,
                 sys_id,

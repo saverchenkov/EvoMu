@@ -18,7 +18,7 @@
 
 use crate::router::ServerContext;
 use crate::services::space_warp_jump::SOLAR_SYSTEM_ZARZAKH;
-use eve_destiny::{Ball, CombatState, MovementMode};
+use eve_destiny::{Ball, CombatState};
 use eve_proto::BridgeRpcError;
 use eve_sde::classification::{is_abyssal_system, is_wormhole_system};
 
@@ -534,64 +534,41 @@ impl ServerContext {
             None
         };
 
-        // Reject if already in active warp (or aligning only where allowed).
+        // Reject if already in active warp (or aligning only where prohibited by WARP_COMMAND_PHASE_TABLE).
         if let Some(ref ball) = ball_opt {
-            match &intent {
+            let (warp_cmd, action_label) = match &intent {
                 MovementIntent::BookmarkWarp { .. } => {
-                    if let MovementMode::Warp { phase, .. } = ball.mode {
-                        let kind = crate::services::nav_warp_interdiction::warp_phase_kind(phase);
-                        if kind.blocks_warp_restricted_actions() {
-                            return Err(BridgeRpcError::with_client_error(
-                                "ShipNotInSpace",
-                                "Active ship is already in warp",
-                                eve_proto::ClientError::rejected(
-                                    eve_proto::UserErrorKey::ShipInWarp,
-                                    eve_proto::RejectionFacts::ShipInWarp {
-                                        ship_id: Some(ship_id),
-                                        action: "BookmarkWarp".into(),
-                                        warp_phase: Some(kind.as_str().to_owned()),
-                                    },
-                                ),
-                            ));
-                        }
-                    }
+                    (eve_proto::WarpCommand::BookmarkWarp, "BookmarkWarp")
                 }
                 MovementIntent::Warp { .. }
                 | MovementIntent::AgencyWarp { .. }
                 | MovementIntent::VectorWarp { .. } => {
-                    crate::services::nav_warp_interdiction::ensure_not_in_active_warp(
-                        &ball.mode,
-                    )?;
+                    (eve_proto::WarpCommand::WarpTo, "NavigationCommand")
                 }
-                _ => {
-                    if let MovementMode::Warp { phase, .. } = ball.mode {
-                        if !allow_arriving_warp {
-                            let kind = crate::services::nav_warp_interdiction::warp_phase_kind(phase);
-                            if kind.blocks_warp_restricted_actions() {
-                                if matches!(intent, MovementIntent::RandomFilament { .. }) {
-                                    return Err(BridgeRpcError::with_client_error(
-                                        "CannotActivateFilamentInWarp",
-                                        "Cannot perform movement while ship is in warp",
-                                        eve_proto::ClientError::rejected(
-                                            eve_proto::UserErrorKey::ShipInWarp,
-                                            eve_proto::RejectionFacts::ShipInWarp {
-                                                ship_id: Some(ship_id),
-                                                action: "RandomFilament".into(),
-                                                warp_phase: Some(kind.as_str().to_owned()),
-                                            },
-                                        ),
-                                    ));
-                                }
-                                return Err(BridgeRpcError::ship_in_warp_for_restricted_phase(
-                                    Some(ship_id),
-                                    "ValidateShipMovement",
-                                    kind,
-                                    "Cannot perform movement while ship is in warp",
-                                ));
-                            }
-                        }
-                    }
+                MovementIntent::RandomFilament { .. } => {
+                    (eve_proto::WarpCommand::RandomFilament, "RandomFilament")
                 }
+                MovementIntent::AnsiblexJump { .. } => {
+                    (eve_proto::WarpCommand::AnsiblexJump, "ValidateShipMovement")
+                }
+                _ => (
+                    eve_proto::WarpCommand::RestrictedJumpOrFilament,
+                    "ValidateShipMovement",
+                ),
+            };
+            if !allow_arriving_warp
+                || matches!(
+                    warp_cmd,
+                    eve_proto::WarpCommand::BookmarkWarp | eve_proto::WarpCommand::WarpTo
+                )
+            {
+                crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+                    sys_handle_opt.as_ref(),
+                    ball,
+                    warp_cmd,
+                    action_label,
+                    true,
+                )?;
             }
         }
 

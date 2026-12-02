@@ -9,7 +9,10 @@ use crate::services::cluster_macho_misc_services::{persist_misc_state, with_misc
 use eve_db::InventoryFlag;
 use eve_destiny::MovementMode;
 use eve_machonet::SessionState;
-use eve_proto::{BridgeRpcError, PyRep};
+use eve_proto::{
+    BridgeRpcError, PyRep, WarpCommand, WarpPhaseKind, WarpPhaseOutcome,
+    WarpPhaseToleranceContext, WarpRejectionKind,
+};
 use glam::DVec3;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -202,13 +205,14 @@ pub(crate) async fn commit_warp_with_capacitor(
         )
         .await
         .map_err(|e| {
-            if e.contains("ShipAlreadyInWarp") {
-                return BridgeRpcError::ship_already_in_warp(
-                    Some(ship_id),
-                    "WarpTo",
-                    None,
-                    e,
-                );
+            if let Some(warp_err) = map_actor_warp_rejection(
+                WarpCommand::WarpTo,
+                Some(ship_id),
+                "WarpTo",
+                None,
+                &e,
+            ) {
+                return warp_err;
             }
             let code = if e.contains("WarpScrambled") {
                 "WarpScrambled"
@@ -701,45 +705,265 @@ pub(crate) async fn validate_pre_warp_common(
 /// slightly ahead of the server's 1 Hz `WarpPhase::Decelerating` dropout (`#1439`).
 pub(crate) const WARP_EXIT_APPROACH_HORIZON_SECS: f64 = 4.0;
 
-/// `#1454`: Rejects mid-warp trajectory redirection once a ship has exited `WarpPhase::Aligning`.
-pub(crate) fn ensure_not_in_active_warp(mode: &MovementMode) -> Result<(), BridgeRpcError> {
-    if let MovementMode::Warp { phase, .. } = mode {
-        let kind = warp_phase_kind(*phase);
-        if kind.blocks_active_warp_actions() {
-            return Err(BridgeRpcError::ship_already_in_warp_for_phase(
-                None,
-                "NavigationCommand",
-                kind,
-                format!(
-                    "Cannot initiate or redirect warp while already in warp ({})",
-                    kind.as_str()
+/// Server-side execution decision produced by evaluating [`eve_proto::WARP_COMMAND_PHASE_TABLE`] (`#1454`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WarpCommandCheck {
+    /// Proceed with immediate handler execution (e.g. `Aligning` or not in warp).
+    Proceed,
+    /// Return RPC success without mutating the active warp trajectory (`#1439`).
+    NoopSuccess,
+    /// Deferred onto `SystemActor` to run atomically on the tick warp finishes (`#1207`).
+    DeferredUntilWarpEnd,
+}
+
+/// Extracts [`WarpPhaseKind`] from a [`MovementMode`], returning `None` for non-warp modes.
+pub(crate) const fn warp_phase_of_mode(mode: &MovementMode) -> Option<WarpPhaseKind> {
+    match mode {
+        MovementMode::Warp { phase, .. } => Some(warp_phase_kind(*phase)),
+        _ => None,
+    }
+}
+
+/// Builds a full [`WarpPhaseToleranceContext`] from a live [`eve_destiny::Ball`] snapshot (`#1454`).
+pub(crate) fn warp_phase_context_for_ball(
+    ball: &eve_destiny::Ball,
+    within_align_entry_1_tick: bool,
+    target_at_warp_destination: bool,
+    ship_within_target_perimeter: bool,
+    speed_fraction_nonzero: bool,
+) -> WarpPhaseToleranceContext {
+    let phase = warp_phase_of_mode(&ball.mode);
+    let (within_warp_exit_1_tick, within_warp_exit_decel_lead) =
+        if phase == Some(WarpPhaseKind::Decelerating) {
+            (
+                eve_destiny::physics::is_warp_finishing_within_1s(ball),
+                eve_destiny::physics::is_warp_finishing_within(
+                    ball,
+                    WARP_EXIT_APPROACH_HORIZON_SECS,
                 ),
-            ));
+            )
+        } else {
+            (false, false)
+        };
+    WarpPhaseToleranceContext {
+        phase,
+        within_align_entry_1_tick,
+        within_warp_exit_1_tick,
+        within_warp_exit_decel_lead,
+        target_at_warp_destination,
+        ship_within_target_perimeter,
+        speed_fraction_nonzero,
+    }
+}
+
+/// Maps a raw `SystemActor` / `Ballpark` warp error string through [`eve_proto::WARP_COMMAND_PHASE_TABLE`].
+pub(crate) fn map_actor_warp_rejection(
+    command: WarpCommand,
+    ship_id: Option<i64>,
+    action: &str,
+    phase: Option<WarpPhaseKind>,
+    raw_err: &str,
+) -> Option<BridgeRpcError> {
+    eve_proto::map_actor_warp_rejection_error(command, ship_id, action, phase, raw_err)
+}
+
+/// Converts a rejected [`WarpRejectionKind`] at `phase` into a typed [`BridgeRpcError`].
+fn warp_rejection_error(
+    kind: WarpRejectionKind,
+    ship_id: Option<i64>,
+    action: &str,
+    phase: WarpPhaseKind,
+) -> BridgeRpcError {
+    let msg = format!(
+        "Cannot perform {action} while in warp ({})",
+        phase.as_str()
+    );
+    kind.into_bridge_error(ship_id, action, phase, msg)
+}
+
+/// Evaluates [`eve_proto::WARP_COMMAND_PHASE_TABLE`] against a [`MovementMode`] without actor skew state.
+pub(crate) fn check_mode_warp_command(
+    command: WarpCommand,
+    mode: &MovementMode,
+    ship_id: Option<i64>,
+    action: &str,
+) -> Result<WarpCommandCheck, BridgeRpcError> {
+    let Some(phase) = warp_phase_of_mode(mode) else {
+        return Ok(WarpCommandCheck::Proceed);
+    };
+    let ctx = WarpPhaseToleranceContext {
+        phase: Some(phase),
+        ..Default::default()
+    };
+    match eve_proto::evaluate_warp_command_policy(command, ctx) {
+        WarpPhaseOutcome::Accept => Ok(WarpCommandCheck::Proceed),
+        WarpPhaseOutcome::NoopSuccess => Ok(WarpCommandCheck::NoopSuccess),
+        WarpPhaseOutcome::DeferUntilWarpEnd => Err(warp_rejection_error(
+            WarpRejectionKind::ShipAlreadyInWarp,
+            ship_id,
+            action,
+            phase,
+        )),
+        WarpPhaseOutcome::Reject(kind) => Err(warp_rejection_error(kind, ship_id, action, phase)),
+    }
+}
+
+/// Evaluates [`eve_proto::WARP_COMMAND_PHASE_TABLE`] for `ball` without queuing any deferred
+/// action yet, so callers can complete target/range/immobilization checks before calling
+/// [`commit_deferred_warp_command`] (`#1454`).
+pub(crate) fn evaluate_warp_command_decision(
+    sys_handle: Option<&crate::system_actor::SystemHandle>,
+    ball: &eve_destiny::Ball,
+    command: WarpCommand,
+    action: &str,
+    speed_fraction_nonzero: bool,
+) -> Result<WarpCommandCheck, BridgeRpcError> {
+    let within_entry_1_tick =
+        sys_handle.is_some_and(|h| h.is_warp_tunnel_entry_within_1_tick(ball.id));
+    let ctx = warp_phase_context_for_ball(
+        ball,
+        within_entry_1_tick,
+        false,
+        false,
+        speed_fraction_nonzero,
+    );
+    let Some(phase) = ctx.phase else {
+        return Ok(WarpCommandCheck::Proceed);
+    };
+    match eve_proto::evaluate_warp_command_policy(command, ctx) {
+        WarpPhaseOutcome::Accept => Ok(WarpCommandCheck::Proceed),
+        WarpPhaseOutcome::NoopSuccess => Ok(WarpCommandCheck::NoopSuccess),
+        WarpPhaseOutcome::DeferUntilWarpEnd => Ok(WarpCommandCheck::DeferredUntilWarpEnd),
+        WarpPhaseOutcome::Reject(kind) => {
+            Err(warp_rejection_error(kind, Some(ball.id), action, phase))
         }
+    }
+}
+
+/// Queues a previously checked [`WarpCommandCheck::DeferredUntilWarpEnd`] action on `sys_handle` (`#1454`).
+pub(crate) async fn commit_deferred_warp_command(
+    sys_handle: &crate::system_actor::SystemHandle,
+    ball_id: i64,
+    phase_fallback: WarpPhaseKind,
+    action_label: &str,
+    post_warp_action: crate::system_actor::PendingPostWarpAction,
+) -> Result<(), BridgeRpcError> {
+    if sys_handle.queue_post_warp_action(ball_id, post_warp_action).await {
+        Ok(())
+    } else {
+        Err(warp_rejection_error(
+            WarpRejectionKind::ShipAlreadyInWarp,
+            Some(ball_id),
+            action_label,
+            phase_fallback,
+        ))
+    }
+}
+
+/// Evaluates [`eve_proto::WARP_COMMAND_PHASE_TABLE`] for `ball` with live actor +/- 1 tick
+/// boundary tolerance, queuing `post_warp_action` when the table selects `DeferUntilWarpEnd` (`#1454`).
+pub(crate) async fn evaluate_ball_warp_command(
+    sys_handle: Option<&crate::system_actor::SystemHandle>,
+    ball: &eve_destiny::Ball,
+    command: WarpCommand,
+    action: &str,
+    post_warp_action: Option<crate::system_actor::PendingPostWarpAction>,
+    speed_fraction_nonzero: bool,
+) -> Result<WarpCommandCheck, BridgeRpcError> {
+    match evaluate_warp_command_decision(sys_handle, ball, command, action, speed_fraction_nonzero)? {
+        WarpCommandCheck::Proceed => Ok(WarpCommandCheck::Proceed),
+        WarpCommandCheck::NoopSuccess => Ok(WarpCommandCheck::NoopSuccess),
+        WarpCommandCheck::DeferredUntilWarpEnd => {
+            let phase = warp_phase_of_mode(&ball.mode).unwrap_or(WarpPhaseKind::Decelerating);
+            if let (Some(h), Some(act)) = (sys_handle, post_warp_action) {
+                commit_deferred_warp_command(h, ball.id, phase, action, act).await?;
+                Ok(WarpCommandCheck::DeferredUntilWarpEnd)
+            } else {
+                Err(warp_rejection_error(
+                    WarpRejectionKind::ShipAlreadyInWarp,
+                    Some(ball.id),
+                    action,
+                    phase,
+                ))
+            }
+        }
+    }
+}
+
+/// Enforces a pure reject-or-accept [`WarpCommand`] against a fetched [`eve_destiny::Ball`],
+/// taking +/- 1 tick entry tolerance from `sys_handle` when provided (`#1454`).
+pub(crate) fn enforce_ball_warp_reject_or_accept(
+    sys_handle: Option<&crate::system_actor::SystemHandle>,
+    ball: &eve_destiny::Ball,
+    command: WarpCommand,
+    action: &str,
+    speed_fraction_nonzero: bool,
+) -> Result<(), BridgeRpcError> {
+    match evaluate_warp_command_decision(
+        sys_handle,
+        ball,
+        command,
+        action,
+        speed_fraction_nonzero,
+    )? {
+        WarpCommandCheck::Proceed => Ok(()),
+        WarpCommandCheck::NoopSuccess => Ok(()),
+        WarpCommandCheck::DeferredUntilWarpEnd => Err(warp_rejection_error(
+            WarpRejectionKind::ShipAlreadyInWarp,
+            Some(ball.id),
+            action,
+            warp_phase_of_mode(&ball.mode).unwrap_or(WarpPhaseKind::Decelerating),
+        )),
+    }
+}
+
+/// Fetches `ship_id`'s snapshot in `sys_handle` (if spawned) and enforces `command` against
+/// [`eve_proto::WARP_COMMAND_PHASE_TABLE`]. Fails open when the ship ball is absent (caller handles `ShipNotInSpace`).
+pub(crate) async fn enforce_ship_warp_command_in_system(
+    sys_handle: &crate::system_actor::SystemHandle,
+    ship_id: i64,
+    command: WarpCommand,
+    action: &str,
+) -> Result<(), BridgeRpcError> {
+    if let Ok(Some((_, ship_ball))) = sys_handle.get_ball_snapshot(ship_id).await {
+        enforce_ball_warp_reject_or_accept(Some(sys_handle), &ship_ball, command, action, true)?;
     }
     Ok(())
 }
 
-/// Checks active-warp eligibility for autopilot approach RPCs (`CmdSetSpeedFraction`,
-/// `CmdFollowBall`, `#1439`).
-///
-/// - When `allow_warp_exit_noop` is `true` and `ball` is inside the final `<= 4.0 s` of
-///   `WarpPhase::Decelerating` (`is_warp_finishing_within`), returns `Ok(true)` so the caller
-///   can reply as a pure no-op without mutating active warp state.
-/// - Otherwise delegates to [`ensure_not_in_active_warp`], returning `Ok(false)` when not in
-///   active warp (`Aligning` or any sub-warp mode) or `Err(ShipAlreadyInWarp)` during
-///   `Accelerating`, `Cruising`, or early `Decelerating` (`> 4.0 s` remaining).
+/// Synchronous `SystemView` variant of [`enforce_ship_warp_command_in_system`] for non-async handlers.
+pub(crate) fn enforce_ship_warp_command_sync_in_system(
+    sys_handle: &crate::system_actor::SystemHandle,
+    ship_id: i64,
+    command: WarpCommand,
+    action: &str,
+) -> Result<(), BridgeRpcError> {
+    let view = sys_handle.view();
+    if let Some(ship_ball) = view.balls.get(&ship_id) {
+        enforce_ball_warp_reject_or_accept(Some(sys_handle), ship_ball, command, action, true)?;
+    }
+    Ok(())
+}
+
+/// `#1454`: Rejects mid-warp trajectory redirection once a ship has exited `WarpPhase::Aligning`.
+pub(crate) fn ensure_not_in_active_warp(mode: &MovementMode) -> Result<(), BridgeRpcError> {
+    check_mode_warp_command(WarpCommand::WarpTo, mode, None, "NavigationCommand").map(|_| ())
+}
+
+#[cfg(test)]
 pub(crate) fn check_warp_exit_approach_or_reject(
     ball: &eve_destiny::Ball,
     allow_warp_exit_noop: bool,
 ) -> Result<bool, BridgeRpcError> {
-    if allow_warp_exit_noop
-        && eve_destiny::physics::is_warp_finishing_within(ball, WARP_EXIT_APPROACH_HORIZON_SECS)
-    {
-        return Ok(true);
-    }
-    ensure_not_in_active_warp(&ball.mode)?;
-    Ok(false)
+    let cmd = if allow_warp_exit_noop {
+        WarpCommand::FollowBall
+    } else {
+        WarpCommand::WarpTo
+    };
+    Ok(matches!(
+        evaluate_warp_command_decision(None, ball, cmd, "ApproachOrSpeed", true)?,
+        WarpCommandCheck::NoopSuccess
+    ))
 }
 
 /// Shared warp-initiation side effects: aborts pending safe logoff, halts active non-warp
@@ -890,7 +1114,13 @@ pub(crate) async fn execute_subwarp_goto_point(
         ship_id,
         "steer structure",
     )?;
-    ensure_not_in_active_warp(&current_ball.mode)?;
+    let initial_warp_decision = evaluate_warp_command_decision(
+        Some(sys_handle),
+        current_ball,
+        WarpCommand::SubwarpBookmarkGoto,
+        "SubwarpGotoPoint",
+        true,
+    )?;
     crate::services::tourney_service::check_tourney_move_restricted(ctx, sys_id, char_id)?;
     if crate::services::tactical_modules::has_lance_caster_lock(ctx, ship_id) {
         return Err(nav_err(
@@ -904,9 +1134,17 @@ pub(crate) async fn execute_subwarp_goto_point(
         .ok()
         .flatten()
         .map(|(_, b)| b);
-    if let Some(ref b) = live_ball {
-        ensure_not_in_active_warp(&b.mode)?;
-    }
+    let live_warp_decision = if let Some(ref b) = live_ball {
+        evaluate_warp_command_decision(
+            Some(sys_handle),
+            b,
+            WarpCommand::SubwarpBookmarkGoto,
+            "SubwarpGotoPoint",
+            true,
+        )?
+    } else {
+        initial_warp_decision
+    };
     let live_max_velocity = live_ball
         .as_ref()
         .map(|b| b.max_velocity)
@@ -929,6 +1167,17 @@ pub(crate) async fn execute_subwarp_goto_point(
         sys_handle, ship_id,
     )
     .await?;
+    if matches!(live_warp_decision, WarpCommandCheck::DeferredUntilWarpEnd) {
+        commit_deferred_warp_command(
+            sys_handle,
+            ship_id,
+            WarpPhaseKind::Decelerating,
+            "SubwarpGotoPoint",
+            crate::system_actor::PendingPostWarpAction::GotoPoint { point: dest_pos },
+        )
+        .await?;
+        return Ok(());
+    }
 
     let now = ctx.now_unix();
     let (_tick, protection_events) = sys_handle
@@ -941,11 +1190,14 @@ pub(crate) async fn execute_subwarp_goto_point(
         )
         .await
         .map_err(|e| {
-            if e.starts_with("ShipAlreadyInWarp") {
-                BridgeRpcError::ship_already_in_warp(Some(ship_id), "CmdGotoPoint", None, e)
-            } else {
-                nav_err(ERR_DESTINY_COMMAND_FAILED, e)
-            }
+            map_actor_warp_rejection(
+                WarpCommand::GotoPoint,
+                Some(ship_id),
+                "CmdGotoPoint",
+                None,
+                &e,
+            )
+            .unwrap_or_else(|| nav_err(ERR_DESTINY_COMMAND_FAILED, e))
         })?;
 
     crate::services::space_destiny::emit_protection_break_notifications(

@@ -1666,17 +1666,13 @@ async fn handle_cmd_beacon_jump_fleet(ctx: &ServerContext, session: &mut Session
     {
         return Err(BridgeRpcError { code: "CannotJumpWhileCloaked".into(), message: "Cannot jump while cloaked".into(), client_error: None });
     }
-    if let MovementMode::Warp { phase, .. } = current_ball.mode {
-        let kind = crate::services::nav_warp_interdiction::warp_phase_kind(phase);
-        if kind.blocks_warp_restricted_actions() {
-            return Err(BridgeRpcError::ship_in_warp_for_restricted_phase(
-                Some(ship_id),
-                "BeaconJumpFleet",
-                kind,
-                "Cannot jump while in warp",
-            ));
-        }
-    }
+    crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+        Some(&cur_sys_handle),
+        &current_ball,
+        eve_proto::WarpCommand::RestrictedJumpOrFilament,
+        "BeaconJumpFleet",
+        true,
+    )?;
     if cur_sys_handle.is_ball_scrambled(ship_id).await.unwrap_or(false) {
         return Err(BridgeRpcError { code: "WarpScrambled".into(), message: "Cannot jump while warp scrambled".into(), client_error: None });
     }

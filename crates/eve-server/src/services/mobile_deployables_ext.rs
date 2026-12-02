@@ -514,17 +514,13 @@ pub async fn handle_mmju_activate(
         .map_err(|e| err("DestinyCommandFailed", e))?
         .ok_or_else(|| BridgeRpcError::ship_not_in_space(ship_id, Some(char_id), Some(sys_id), "ActivateMMJU", "Active ship is not spawned in space"))?;
 
-    if let MovementMode::Warp { phase, .. } = ship_ball.mode {
-        let kind = crate::services::nav_warp_interdiction::warp_phase_kind(phase);
-        if kind.blocks_warp_restricted_actions() {
-            return Err(BridgeRpcError::ship_in_warp_for_restricted_phase(
-                Some(ship_id),
-                "ActivateMMJU",
-                kind,
-                "Cannot activate Mobile Micro Jump Unit while in warp",
-            ));
-        }
-    }
+    crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+        Some(&handle),
+        &ship_ball,
+        eve_proto::WarpCommand::ActivateDeployableOrFighter,
+        "ActivateMMJU",
+        true,
+    )?;
 
     let surface_dist = ((ship_ball.position - unit_pos).length() - ship_ball.radius - unit_radius).max(0.0);
     if surface_dist > MMJU_ACTIVATION_RANGE_M {

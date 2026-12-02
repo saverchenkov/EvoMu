@@ -25,6 +25,16 @@ pub enum WarpProvenance {
     ReconnectReturnWarp,
 }
 
+/// Sub-warp navigation action deferred when client/server differ by 1 tick at warp exit (`#1454`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PendingPostWarpAction {
+    Stop,
+    GotoPoint { point: glam::DVec3 },
+    GotoDirection { direction: glam::DVec3 },
+    Orbit { target_id: BallId, range: f64 },
+    Follow { target_id: BallId, range: f64 },
+}
+
 /// Per-system authoritative ship warp tracking owned by `SystemActorState` (`#1541`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActorWarpState {
@@ -944,6 +954,8 @@ pub(crate) struct SystemActorState {
     pub next_missile_ball_id: i64,
     pub(crate) pending_destroyed_balls: PendingDestroyedOutbox,
     pub(crate) warp_state: ActorWarpState,
+    /// Deferred navigation commands queued on the final tick before warp exit (`#1454`).
+    pub(crate) pending_post_warp_actions: HashMap<BallId, PendingPostWarpAction>,
     /// Serializes monotonic `TickBroadcast.broadcast_seq` assignment with `event_tx.send` (`GH #1172`).
     pub(crate) broadcast_seq_gate: Arc<std::sync::Mutex<u64>>,
     pub active_drone_miners: HashMap<BallId, super::DroneMiningState>,

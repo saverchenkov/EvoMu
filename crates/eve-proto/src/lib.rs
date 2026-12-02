@@ -17,6 +17,7 @@ pub mod pb;
 pub mod quasar;
 pub mod quasar_wire;
 pub mod rpc_fault;
+pub mod warp_command_policy;
 
 pub use client_error::{
     round_user_error_real_6dp, ClientError, ClientErrorMapping, IntoUserErrorArg, IskCents,
@@ -29,6 +30,11 @@ pub use client_error_catalogue::{
     V24ClientErrorCatalogue, V24DialogParamSpec, V24ParamKind, V24ParamSpec,
 };
 pub use rpc_fault::{InternalFaultKind, RpcFault};
+pub use warp_command_policy::{
+    evaluate_warp_command_for_tick_skew, evaluate_warp_command_policy,
+    map_actor_warp_rejection_error, warp_command_policy_row, WarpCommand, WarpCommandPolicyRow,
+    WarpPhaseOutcome, WarpPhaseToleranceContext, WarpRejectionKind, WARP_COMMAND_PHASE_TABLE,
+};
 
 pub use dbrow::{
     dbtype_bit_width, decode_rle, encode_rle, extract_dbrow_col_defs,

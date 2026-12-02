@@ -82,12 +82,13 @@ pub(super) async fn validate_in_space_ship_store_allowed(
     }
     for &sid in &warp_check_ids {
         if let Ok(Some((_, b))) = sys.get_ball_snapshot(sid).await {
-            if matches!(b.mode, eve_destiny::MovementMode::Warp { .. }) {
-                return Err(err(
-                    "CantStoreInWarp",
-                    "Cannot store a ship in a Ship Maintenance Bay while in warp",
-                ));
-            }
+            crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+                Some(sys),
+                &b,
+                eve_proto::WarpCommand::StoreShipInBay,
+                "StoreShipInBay",
+                true,
+            )?;
         }
         crate::services::space_destiny::space_nav_travel::ensure_not_mjd_spooling(sys, sid)
             .await?;

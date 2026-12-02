@@ -202,17 +202,13 @@ pub(crate) async fn board_stored_ship(
             let sys_opt = ctx.systems.get_handle(sys_id);
             if let Some(ref sys) = sys_opt {
                 if let Ok(Some((_, cb))) = sys.get_ball_snapshot(cur).await {
-                    if let eve_destiny::MovementMode::Warp { phase, .. } = cb.mode {
-                        let kind = crate::services::nav_warp_interdiction::warp_phase_kind(phase);
-                        if kind.blocks_warp_restricted_actions() {
-                            return Err(BridgeRpcError::ship_in_warp_for_restricted_phase(
-                                Some(cur),
-                                "BoardShipFromBay",
-                                kind,
-                                "Cannot board stored ship while in warp",
-                            ));
-                        }
-                    }
+                    crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+                        Some(sys),
+                        &cb,
+                        eve_proto::WarpCommand::ShipBayTransferOrBoard,
+                        "BoardShipFromBay",
+                        true,
+                    )?;
                 }
                 if sys.is_ball_scrambled(cur).await.unwrap_or(false) {
                     return Err(err("WarpScrambled", "Cannot board stored ship while warp scrambled or inside a warp disruption bubble"));
@@ -502,6 +498,15 @@ pub(crate) async fn ship_jettison(
     if item_ids.is_empty() {
         return Err(err("InvalidArgument", "Jettison requires at least one itemID"));
     }
+    if let Some(ref sys) = ctx.systems.get_handle(sys_id) {
+        crate::services::nav_warp_interdiction::enforce_ship_warp_command_in_system(
+            sys,
+            ship_id,
+            eve_proto::WarpCommand::JettisonCargo,
+            "Jettison",
+        )
+        .await?;
+    }
     let now_unix = ctx.now_unix_secs();
     let note_key = -10_000_018 - char_id;
     let is_crim = ctx.crimewatch.read().unwrap_or_else(|e| e.into_inner()).states.get(&char_id).is_some_and(|st| st.is_criminal(now_unix));
@@ -712,6 +717,15 @@ pub(crate) async fn ship_drop(
         return Err(err("UserError", "Cannot drop item with foreign owner"));
     }
     let sys_opt = ctx.systems.get_handle(sys_id);
+    if let Some(ref sys) = sys_opt {
+        crate::services::nav_warp_interdiction::enforce_ship_warp_command_in_system(
+            sys,
+            ship_id,
+            eve_proto::WarpCommand::DropDeployable,
+            "DropDeployable",
+        )
+        .await?;
+    }
     let ship_pos = resolve_ship_pos_or_zero(ctx, sys_opt.as_ref(), ship_id).await;
     let mut ctor_map: HashMap<i64, Vec<PyRep>> = HashMap::new();
     if let Ok(comps) = ctx.sde.shipcaster_sde_components() {
@@ -724,11 +738,6 @@ pub(crate) async fn ship_drop(
         });
         if !ctor_ids.is_empty() {
             if let Some(ref sys) = sys_opt {
-                if let Some((_, ship_ball)) = sys.get_ball_snapshot(ship_id).await.ok().flatten() {
-                    if matches!(ship_ball.mode, eve_destiny::MovementMode::Warp { .. }) {
-                        return Err(err("CannotLaunchWhileWarping", "Cannot deploy beacon constructor while in warp"));
-                    }
-                }
                 if sys.get_combat_state(ship_id).await.ok().flatten().is_some_and(|cs| cs.is_cloaked) {
                     return Err(err("CannotLaunchWhileCloaked", "Cannot deploy beacon constructor while cloaked"));
                 }

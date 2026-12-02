@@ -579,16 +579,14 @@ pub(crate) async fn handle_ships_mastery_and_fitting_ext(
                         format!("Active ship {old_ship_id} has no live ballpark entity in solar system {sys_id}"),
                     )));
                 };
-                if let eve_destiny::MovementMode::Warp { phase, .. } = cur_b.mode {
-                    let kind = crate::services::nav_warp_interdiction::warp_phase_kind(phase);
-                    if kind.blocks_active_warp_actions() {
-                        return Some(Err(BridgeRpcError::ship_in_warp_for_phase(
-                            Some(old_ship_id),
-                            "Eject",
-                            kind,
-                            "Cannot eject from ship while in active warp",
-                        )));
-                    }
+                if let Err(e) = crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+                    Some(&sys_h),
+                    &cur_b,
+                    eve_proto::WarpCommand::ShipBayTransferOrBoard,
+                    "Eject",
+                    true,
+                ) {
+                    return Some(Err(e));
                 }
                 match crate::services::space_nav_movement_guard::is_ship_module_cloaked_fail_closed(
                     ctx,
@@ -1040,23 +1038,16 @@ pub(crate) async fn handle_ships_mastery_and_fitting_ext(
                     ) {
                         return Some(Err(e));
                     }
-                    let active_warp_kind = |m: &eve_destiny::MovementMode| match m {
-                        eve_destiny::MovementMode::Warp { phase, .. } => {
-                            let kind = crate::services::nav_warp_interdiction::warp_phase_kind(*phase);
-                            kind.blocks_active_warp_actions().then_some(kind)
-                        }
-                        _ => None,
-                    };
-                    if let Some((warping_ship_id, kind)) = active_warp_kind(&cb.mode)
-                        .map(|k| (cur_ship_id, k))
-                        .or_else(|| active_warp_kind(&tb.mode).map(|k| (target_ship_id, k)))
-                    {
-                        return Some(Err(BridgeRpcError::ship_in_warp_for_phase(
-                            Some(warping_ship_id),
+                    for b in [&cb, &tb] {
+                        if let Err(e) = crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+                            Some(&sys_handle),
+                            b,
+                            eve_proto::WarpCommand::ShipBayTransferOrBoard,
                             "BoardShip",
-                            kind,
-                            "Cannot board a ship while either vessel is in active warp",
-                        )));
+                            true,
+                        ) {
+                            return Some(Err(e));
+                        }
                     }
                     let cb_eff =
                         crate::services::space_warp_jump::resolve_ship_ball_for_perimeter(ctx, &cb);

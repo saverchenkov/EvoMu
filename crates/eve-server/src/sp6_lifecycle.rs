@@ -1330,13 +1330,13 @@ pub fn require_ship_ready_for_filament_jump(
         });
     }
     let view = sys_handle.view();
-    if let Some(MovementMode::Warp { phase, .. }) = view.movement_mode(ship_id) {
-        return Err(BridgeRpcError::ship_in_warp_for_restricted_phase(
+    if let Some(mode) = view.movement_mode(ship_id) {
+        crate::services::nav_warp_interdiction::check_mode_warp_command(
+            eve_proto::WarpCommand::RestrictedJumpOrFilament,
+            mode,
             Some(ship_id),
             "filament_activate",
-            crate::services::nav_warp_interdiction::warp_phase_kind(*phase),
-            "Cannot activate filament while ship is mid-warp",
-        ));
+        )?;
     }
     if let Some(cs) = view.combat_state(ship_id) {
         if cs.lance_disrupted_remaining_s > 0.0 {

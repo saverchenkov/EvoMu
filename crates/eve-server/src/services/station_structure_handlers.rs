@@ -404,6 +404,14 @@ pub fn handle_anchor_orbital(
                 "Active ship must be spawned in space to anchor an orbital",
             )
         })?;
+    if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+        crate::services::nav_warp_interdiction::enforce_ship_warp_command_sync_in_system(
+            &sys_handle,
+            ship_id,
+            eve_proto::WarpCommand::AnchorStructureOrOrbital,
+            "AnchorOrbital",
+        )?;
+    }
 
     let planets_in_sys: Vec<_> = ctx
         .sde

@@ -113,6 +113,13 @@ pub async fn handle_anchor(ctx: &ServerContext, session: &mut SessionState, args
             format!("Active ship {ship_id} is not spawned in space in system {sys_id}"),
         ));
     };
+    crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+        sys_handle_opt.as_ref(),
+        &ship_ball,
+        eve_proto::WarpCommand::AnchorStructureOrOrbital,
+        "AnchorStructure",
+        true,
+    )?;
     // Parse both V24 `StructureDeployment.ConfirmDeployment` 10-positional-arg calls
     // `(itemID, x, z, yaw, profileID, structureName, bio, reinforceWeekday, reinforceHour, extraVars)`
     // (`client_expectations.json:101420-101446`, as well as `(..., reinforceWeekday, reinforceHour, name, description, extraVars)`)

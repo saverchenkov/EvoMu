@@ -68,6 +68,7 @@ pub struct SystemView {
     pub active_warps: HashMap<BallId, CharacterId>,
     pub return_warps: HashSet<BallId>,
     pub pending_warp_finished: HashSet<BallId>,
+    pub warp_entry_grace_balls: HashSet<BallId>,
     pub active_drone_miners: HashMap<BallId, super::DroneMiningState>,
     pub drone_next_ready_unix: HashMap<BallId, u64>,
     pub active_drones_in_space: HashMap<BallId, super::DroneSpaceState>,
@@ -141,6 +142,7 @@ impl Default for SystemView {
             active_warps: HashMap::new(),
             return_warps: HashSet::new(),
             pending_warp_finished: HashSet::new(),
+            warp_entry_grace_balls: HashSet::new(),
             active_drone_miners: HashMap::new(),
             drone_next_ready_unix: HashMap::new(),
             active_drones_in_space: HashMap::new(),
@@ -398,6 +400,13 @@ impl SystemView {
             ViewActorSnapshot::default()
         };
 
+        let warp_entry_grace_balls = ballpark
+            .balls
+            .keys()
+            .copied()
+            .filter(|&id| ballpark.entered_warp_tunnel_within_ticks(id, 1))
+            .collect();
+
         Self {
             solar_system_id: ballpark.solar_system_id,
             current_tick: ballpark.current_tick,
@@ -439,6 +448,7 @@ impl SystemView {
             active_warps: actor.active_warps,
             return_warps: actor.return_warps,
             pending_warp_finished: actor.pending_warp_finished,
+            warp_entry_grace_balls,
             active_drone_miners: actor.active_drone_miners,
             drone_next_ready_unix: actor.drone_next_ready_unix,
             active_drones_in_space: actor.active_drones_in_space,

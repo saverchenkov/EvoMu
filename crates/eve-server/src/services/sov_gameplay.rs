@@ -229,6 +229,20 @@ async fn handle_anchor_mercenary_den_rpc_fault(
             },
         )));
     };
+    if let Err(e) = crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+        Some(&sys_handle),
+        &ship_ball,
+        eve_proto::WarpCommand::AnchorStructureOrOrbital,
+        "anchor_mercenary_den",
+        true,
+    ) {
+        return Err(RpcFault::client(
+            e.client_error
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| ClientError::CustomInfo(e.message)),
+        ));
+    }
 
     let first_arg = args.first().and_then(|a| a.as_i64()).unwrap_or(0);
     let notify_item_id = ctx.db.with_snapshot(|snap| {
@@ -1772,6 +1786,20 @@ async fn handle_anchor_sov_hub_rpc_fault(
             },
         )));
     };
+    if let Err(e) = crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+        Some(&sys_handle),
+        &ship_ball,
+        eve_proto::WarpCommand::AnchorStructureOrOrbital,
+        "anchor_sov_hub",
+        true,
+    ) {
+        return Err(RpcFault::client(
+            e.client_error
+                .as_deref()
+                .cloned()
+                .unwrap_or_else(|| ClientError::CustomInfo(e.message)),
+        ));
+    }
     let name = args.iter().filter_map(|a| a.as_str()).map(str::trim).filter(|s| !s.is_empty()).next_back().unwrap_or("Sovereignty Hub").to_string();
     let first_arg = args.first().and_then(|a| a.as_i64()).unwrap_or(0);
     let now = ctx.now_unix();

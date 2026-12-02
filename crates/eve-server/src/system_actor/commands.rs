@@ -1371,6 +1371,10 @@ pub enum WarpStateMutOp {
     },
     ClearAllForTest,
     RestoreForTest(Box<ActorWarpState>),
+    QueuePostWarpAction {
+        ball_id: BallId,
+        action: PendingPostWarpAction,
+    },
 }
 
 /// Output returned by [`SystemCommand::StepFullTick`] so the caller spawns hooks and checks runtime

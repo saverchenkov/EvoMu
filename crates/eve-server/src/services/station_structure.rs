@@ -1227,6 +1227,18 @@ pub async fn handle(
                     client_error: None,
                 }));
             };
+            if let Some(sys_handle) = ctx.systems.get_handle(sys_id) {
+                if let Err(e) = crate::services::nav_warp_interdiction::enforce_ship_warp_command_in_system(
+                    &sys_handle,
+                    ship_id,
+                    eve_proto::WarpCommand::DeployMobileOrPosStructure,
+                    "AnchorStructure",
+                )
+                .await
+                {
+                    return Some(Err(e));
+                }
+            }
             if item.owner_id != char_id {
                 return Some(Err(BridgeRpcError {
                     code: "NotItemOwner".into(),
@@ -1375,6 +1387,15 @@ pub async fn handle(
                     "Active ship is not spawned in space",
                 )));
             };
+            if let Err(e) = crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
+                Some(&sys_handle),
+                &ship_ball,
+                eve_proto::WarpCommand::DeployMobileOrPosStructure,
+                "DeployItem",
+                true,
+            ) {
+                return Some(Err(e));
+            }
 
             let requested_pos = args.get(1).and_then(|p| match p {
                 PyRep::Tuple(coords) | PyRep::List(coords) if coords.len() == 3 => {

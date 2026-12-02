@@ -88,6 +88,7 @@ impl Ballpark {
         if uncloaked {
             self.finish_gate_decloak(ball_id);
         }
+        self.warp_accel_entered_tick.remove(&ball_id);
         let ball = self.balls.get_mut(&ball_id).unwrap();
         if was_aligning_warp {
             clamp_ball_subwarp_velocity(ball);
@@ -272,6 +273,7 @@ impl Ballpark {
         let owner_has_undrained_goto =
             self.has_undrained_goto_for_observer(ball_id, ball_id);
         let sim_tick_accum = self.sim_tick_accum;
+        self.warp_accel_entered_tick.remove(&ball_id);
         let ball = self.balls.get_mut(&ball_id).unwrap();
         if cancelling_align_warp {
             clamp_ball_subwarp_velocity(ball);
@@ -378,6 +380,7 @@ impl Ballpark {
         }
         ball.mode = mode;
         self.warp_align_ticks.remove(&ball_id);
+        self.warp_accel_entered_tick.remove(&ball_id);
         if let Some((_, owner_delivery)) = &goto_event {
             if *owner_delivery != crate::ballpark::OwnerGotoDelivery::Suppress {
                 self.same_tick_owner_goto_tick.insert(ball_id, current_tick);
@@ -472,6 +475,7 @@ impl Ballpark {
         }
         self.same_tick_owner_goto_tick.remove(&ball_id);
         self.warp_align_ticks.remove(&ball_id);
+        self.warp_accel_entered_tick.remove(&ball_id);
         self.emit_event(Some(ball_id), DestinyEvent::Stop { ball_id });
         self.emit_event(
             Some(ball_id),
@@ -484,6 +488,27 @@ impl Ballpark {
             self.emit_event(Some(ball_id), DestinyEvent::SetBallPosition { ball_id, position });
         }
         Ok(())
+    }
+
+    /// Halts any residual sub-warp coasting velocity immediately after warp exit (`#1454`, `#1207`).
+    pub fn stop_warp_exit_coast(&mut self, ball_id: BallId) {
+        let Some(ball) = self.balls.get_mut(&ball_id) else {
+            return;
+        };
+        if matches!(ball.mode, MovementMode::Warp { .. }) {
+            return;
+        }
+        ball.velocity = DVec3::ZERO;
+        ball.speed_fraction = 0.0;
+        ball.mode = MovementMode::Stop;
+        self.emit_event(Some(ball_id), DestinyEvent::Stop { ball_id });
+        self.emit_event(
+            Some(ball_id),
+            DestinyEvent::SetBallVelocity {
+                ball_id,
+                velocity: [0.0, 0.0, 0.0],
+            },
+        );
     }
 }
 
