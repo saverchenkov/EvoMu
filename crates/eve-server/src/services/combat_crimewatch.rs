@@ -486,6 +486,20 @@ pub fn insert_extended_npc(
     insert_extended_npcs(ctx, solar_system_id, std::iter::once(entity));
 }
 
+/// Fallibly inserts or replaces an [`ExtendedNpcEntity`] scoped to `solar_system_id`,
+/// surfacing actor dispatch or command errors to callers that must roll back partial state.
+pub fn try_insert_extended_npc(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    entity: ExtendedNpcEntity,
+) -> Result<(), String> {
+    ctx.systems
+        .try_mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+            let entity = scope_extended_npc_to_system(entity, solar_system_id);
+            part.insert_npc_entity(solar_system_id, entity);
+        })
+}
+
 /// Inserts or replaces a batch of [`ExtendedNpcEntity`] records scoped to `solar_system_id`.
 pub fn insert_extended_npcs(
     ctx: &ServerContext,
