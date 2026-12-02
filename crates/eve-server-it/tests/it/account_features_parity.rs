@@ -288,11 +288,11 @@ async fn test_feat_account_character_resculpt() {
     assert_eq!(no_resculpt_err.code, "UserError");
     assert_eq!(no_resculpt_err.message, "NoResculptCertificateFound");
 
-    // 2. Seed character resculpt token (type 28662) with quantity 2
-    let resculpt_item_id = seed_item(&ctx, 28662, PILOT_1, 2);
+    // 2. Seed character resculpt token (type 34132 Pilot's Body Resculpt Certificate) with quantity 2
+    let resculpt_item_id = seed_item(&ctx, 34132, PILOT_1, 2);
 
-    // 3. First activation: decrements stack from 2 to 1, grants full resculpt
-    let resc1 = rpc(&ctx, &mut sess, "userSvc", "ActivateCharacterReSculpt", &[])
+    // 3. First activation via explicit itemID arg: decrements stack from 2 to 1, grants full resculpt
+    let resc1 = rpc(&ctx, &mut sess, "userSvc", "ActivateCharacterReSculpt", &[PyRep::Integer(resculpt_item_id)])
         .await
         .expect("ActivateCharacterReSculpt #1");
     assert_eq!(resc1, PyRep::Bool(true));
@@ -360,8 +360,8 @@ async fn test_feat_account_character_resculpt() {
     assert_eq!(consumed_err.code, "UserError");
     assert_eq!(consumed_err.message, "NoResculptAvailable");
 
-    // 4. Second activation: consumes remaining token (stack drops to 0, item removed)
-    let resc2 = rpc(&ctx, &mut sess, "userSvc", "ActivateCharacterReSculpt", &[])
+    // 4. Second activation via explicit itemID arg: consumes remaining token (stack drops to 0, item removed)
+    let resc2 = rpc(&ctx, &mut sess, "userSvc", "ActivateCharacterReSculpt", &[PyRep::Integer(resculpt_item_id)])
         .await
         .expect("ActivateCharacterReSculpt #2");
     assert_eq!(resc2, PyRep::Bool(true));

@@ -23,6 +23,17 @@ pub use crate::services::petitioner_ops::{
 /// Private JSON side-store key in `item_custom_names`.
 pub const ACCOUNT_SERVICES_STORE_KEY: i64 = -10_000_004;
 
+/// Canonical V24 SDE type IDs for Pilot's Body Resculpt Certificates (category 5, group 1301 `Services`):
+/// - `34132`: `Pilot's Body Resculpt Certificate`
+/// - `89956`: `Pilot's Body Resculpt Certificate (Untradeable)`
+pub const RESCULPT_CERTIFICATE_TYPE_IDS: [u32; 2] = [34132, 89956];
+
+/// Returns `true` when `type_id` is a canonical V24 Pilot's Body Resculpt Certificate.
+#[inline]
+pub const fn is_resculpt_certificate_type(type_id: u32) -> bool {
+    matches!(type_id, 34132 | 89956)
+}
+
 pub(crate) fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     BridgeRpcError {
         code: code.to_string(),
@@ -1198,6 +1209,21 @@ fn handle_inner(
         ("userSvc", "ActivateCharacterReSculpt") => {
             let uid = ServerContext::require_auth(session)?;
             let (_, char_id) = ServerContext::require_character(session)?;
+            let resculpt_err = || BridgeRpcError {
+                code: "UserError".into(),
+                message: "NoResculptCertificateFound".into(),
+                client_error: None,
+            };
+            let rpc = crate::router::RpcArgs::new(args, kwargs);
+            if rpc.len() > 1 {
+                return Err(resculpt_err());
+            }
+            let explicit_item_id = rpc
+                .opt_positive_i64(0, "itemID")
+                .map_err(|_| resculpt_err())?;
+            if (!args.is_empty() || kwargs.contains_key("itemID")) && explicit_item_id.is_none() {
+                return Err(resculpt_err());
+            }
             let res: Result<(), BridgeRpcError> = ctx.db.try_with_mut_snapshot(|snap| {
                 let ch_opt = snap.characters.get(&char_id);
                 let effective_dock = session
@@ -1216,32 +1242,35 @@ fn handle_inner(
                         eve_db::ItemClassPolicy::ExactBlueprintOrSingleton,
                     )
                 };
-                let cert_id = snap
-                    .items
-                    .values()
-                    .filter(|it| {
-                        (it.type_id == 28662 || it.type_id == 33502)
-                            && snap.is_item_consumable_by(
-                                it,
-                                char_id,
-                                effective_dock,
-                                effective_ship,
-                            )
-                            && snap.validate_item_for_consumption(it, &resculpt_opts).is_ok()
-                    })
-                    .map(|it| it.item_id)
-                    .min()
-                    .ok_or_else(|| BridgeRpcError {
-                        code: "UserError".into(),
-                        message: "NoResculptCertificateFound".into(),
-                        client_error: None,
-                    })?;
+                let is_valid_cert = |it: &eve_db::InventoryItemRecord| {
+                    is_resculpt_certificate_type(it.type_id)
+                        && snap.is_item_consumable_by(
+                            it,
+                            char_id,
+                            effective_dock,
+                            effective_ship,
+                        )
+                        && snap.validate_item_for_consumption(it, &resculpt_opts).is_ok()
+                };
+                let cert_id = match explicit_item_id {
+                    // V24 client sends `ActivateCharacterReSculpt(itemID)`: inspect that exact
+                    // item rather than falling back to another certificate in inventory.
+                    Some(item_id) => snap
+                        .items
+                        .get(&item_id)
+                        .filter(|it| is_valid_cert(it))
+                        .map(|it| it.item_id)
+                        .ok_or_else(resculpt_err)?,
+                    None => snap
+                        .items
+                        .values()
+                        .filter(|it| is_valid_cert(it))
+                        .map(|it| it.item_id)
+                        .min()
+                        .ok_or_else(resculpt_err)?,
+                };
                 snap.consume_exact_item_quantity(cert_id, 1, resculpt_opts)
-                .map_err(|_| BridgeRpcError {
-                    code: "UserError".into(),
-                    message: "NoResculptCertificateFound".into(),
-                    client_error: None,
-                })?;
+                    .map_err(|_| resculpt_err())?;
                 *snap
                     .cluster_and_runtime
                     .account_resculpt_tokens
@@ -1472,7 +1501,7 @@ mod r3_cert_policy_tests {
                 (bpc_mct, 33027_u32, true),
                 (courier_mct, 33027, false),
                 (valid_mct, 33027, false),
-                (bpc_resculpt, 28662, true),
+                (bpc_resculpt, 34132, true),
             ] {
                 snap.items.insert(
                     iid,
@@ -1523,7 +1552,7 @@ mod r3_cert_policy_tests {
                 valid_resculpt,
                 eve_db::InventoryItemRecord {
                     item_id: valid_resculpt,
-                    type_id: 28662,
+                    type_id: 34132,
                     owner_id: char_id,
                     location_id: station_id,
                     flag: InventoryFlag::Hangar,

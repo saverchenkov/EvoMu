@@ -44,10 +44,10 @@ async fn r6_t4_02_certificate_activation_enforces_locks_escrow_trades_location_a
         for rec in [
             cert_item(910_001, 33027, char_id, jita, InventoryFlag::Locked),
             cert_item(910_002, 48582, char_id, jita, InventoryFlag::Hangar),
-            cert_item(910_003, 28662, char_id, jita, InventoryFlag::Hangar),
+            cert_item(910_003, 34132, char_id, jita, InventoryFlag::Hangar),
             cert_item(910_004, 34189, char_id, jita, InventoryFlag::Hangar),
             cert_item(910_005, 33027, char_id, amarr, InventoryFlag::Hangar),
-            cert_item(910_006, 28662, char_id, 910_999, InventoryFlag::Unlocked),
+            cert_item(910_006, 34132, char_id, 910_999, InventoryFlag::Unlocked),
             cert_item(910_007, 33027, corp_id, jita, InventoryFlag::Hangar),
         ] {
             snap.items.insert(rec.item_id, rec);
@@ -118,7 +118,7 @@ async fn r6_t4_02_certificate_activation_enforces_locks_escrow_trades_location_a
     // Unlocked certificates in Jita hangar must still be rejected while undocked in space!
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(910_008, cert_item(910_008, 33027, char_id, jita, InventoryFlag::Hangar));
-        snap.items.insert(910_009, cert_item(910_009, 33502, char_id, jita, InventoryFlag::Hangar));
+        snap.items.insert(910_009, cert_item(910_009, 89956, char_id, jita, InventoryFlag::Hangar));
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.station_id = None;
         }

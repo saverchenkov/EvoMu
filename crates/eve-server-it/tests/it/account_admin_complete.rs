@@ -667,7 +667,7 @@ async fn test_user_svc_profile_logoff_feedback_and_multi_training() {
             ..Default::default()
         });
         snap.items.insert(600_002, eve_db::InventoryItemRecord {
-            item_id: 600_002, type_id: 28662, owner_id: 90_000_001, location_id: 60003760,
+            item_id: 600_002, type_id: 34132, owner_id: 90_000_001, location_id: 60003760,
             flag: eve_db::InventoryFlag::Hangar, quantity: 1, singleton: false, version: 1,
             ..Default::default()
         });
