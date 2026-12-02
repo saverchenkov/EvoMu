@@ -114,6 +114,24 @@ impl Ballpark {
         Ok(())
     }
 
+    /// Clears active gate cloak, undock invulnerability, and warp-exit invulnerability at movement commit (`#1486`).
+    fn clear_movement_entry_protections(&mut self, ball_id: BallId) {
+        let mut uncloaked = false;
+        if let Some(cs) = self.combat_states.get_mut(&ball_id) {
+            cs.undock_invulnerable_remaining_ticks = 0;
+            cs.warp_exit_invulnerable_remaining_ticks = 0;
+            cs.sync_invuln_with_undock_timer = false;
+            if cs.gate_cloak_remaining_ticks > 0 {
+                cs.gate_cloak_remaining_ticks = 0;
+                cs.is_cloaked = false;
+                uncloaked = true;
+            }
+        }
+        if uncloaked {
+            self.finish_gate_decloak(ball_id);
+        }
+    }
+
     pub fn set_mode(&mut self, ball_id: BallId, mode: MovementMode) -> Result<(), String> {
         if !self.balls.contains_key(&ball_id) {
             return Err(format!("Ball {ball_id} not found in ballpark"));
@@ -249,20 +267,7 @@ impl Ballpark {
             }
         }
 
-        let mut uncloaked = false;
-        if let Some(cs) = self.combat_states.get_mut(&ball_id) {
-            cs.undock_invulnerable_remaining_ticks = 0;
-            cs.warp_exit_invulnerable_remaining_ticks = 0;
-            cs.sync_invuln_with_undock_timer = false;
-            if cs.gate_cloak_remaining_ticks > 0 {
-                cs.gate_cloak_remaining_ticks = 0;
-                cs.is_cloaked = false;
-                uncloaked = true;
-            }
-        }
-        if uncloaked {
-            self.finish_gate_decloak(ball_id);
-        }
+        self.clear_movement_entry_protections(ball_id);
 
         let mut goto_event: Option<(DestinyEvent, crate::ballpark::OwnerGotoDelivery)> = None;
         let mut mode_events: Vec<DestinyEvent> = Vec::new();
@@ -490,17 +495,27 @@ impl Ballpark {
         Ok(())
     }
 
-    /// Halts any residual sub-warp coasting velocity immediately after warp exit (`#1454`, `#1207`).
+    /// Halts residual sub-warp coasting velocity strictly during natural warp-exit coast (`#1454`, `#1207`),
+    /// clearing warp-exit/undock invulnerability and gate cloak identically to [`Self::set_mode`].
     pub fn stop_warp_exit_coast(&mut self, ball_id: BallId) {
-        let Some(ball) = self.balls.get_mut(&ball_id) else {
-            return;
-        };
-        if matches!(ball.mode, MovementMode::Warp { .. }) {
+        let can_halt_coast = self.balls.get(&ball_id).is_some_and(|ball| {
+            matches!(ball.mode, MovementMode::Stop) && ball.speed_fraction <= 0.0
+        }) && self
+            .combat_states
+            .get(&ball_id)
+            .is_some_and(|cs| cs.warp_exit_invulnerable_remaining_ticks > 0);
+        if !can_halt_coast {
             return;
         }
-        ball.velocity = DVec3::ZERO;
-        ball.speed_fraction = 0.0;
-        ball.mode = MovementMode::Stop;
+        self.clear_movement_entry_protections(ball_id);
+        self.warp_align_ticks.remove(&ball_id);
+        self.warp_accel_entered_tick.remove(&ball_id);
+        self.same_tick_owner_goto_tick.remove(&ball_id);
+        if let Some(ball) = self.balls.get_mut(&ball_id) {
+            ball.velocity = DVec3::ZERO;
+            ball.speed_fraction = 0.0;
+            ball.mode = MovementMode::Stop;
+        }
         self.emit_event(Some(ball_id), DestinyEvent::Stop { ball_id });
         self.emit_event(
             Some(ball_id),

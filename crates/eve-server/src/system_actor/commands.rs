@@ -1319,6 +1319,13 @@ pub enum SystemCommand {
         recover_on_late_shutdown: bool,
         reply: oneshot::Sender<()>,
     },
+    /// Queues a navigation action to execute atomically at warp exit (or immediately if just landed) (`#1454`).
+    QueuePostWarpAction {
+        ball_id: BallId,
+        action: PendingPostWarpAction,
+        wait_for_post_unlock: bool,
+        reply: oneshot::Sender<bool>,
+    },
     /// Test-only exclusive access to actor `Ballpark` and `SystemActorState` through the mailbox (`#1342`).
     #[cfg(any(test, feature = "testkit"))]
     TestAccess {
@@ -1371,10 +1378,6 @@ pub enum WarpStateMutOp {
     },
     ClearAllForTest,
     RestoreForTest(Box<ActorWarpState>),
-    QueuePostWarpAction {
-        ball_id: BallId,
-        action: PendingPostWarpAction,
-    },
 }
 
 /// Output returned by [`SystemCommand::StepFullTick`] so the caller spawns hooks and checks runtime
@@ -1796,6 +1799,7 @@ impl SystemCommand {
             RemoveGmDeadwarp,
             MutateNpcRuntime,
             ReplaceNpcRuntime,
+            QueuePostWarpAction,
         )
     }
 }

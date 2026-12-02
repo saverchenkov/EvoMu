@@ -1176,13 +1176,13 @@ pub(crate) async fn handle_cmd_set_speed_fraction(
     })? else {
         return Err(BridgeRpcError::ship_not_in_space(ship_id, Some(char_id), Some(sys_id), "CmdSetSpeedFraction", "Active ship is not spawned in Ballpark"));
     };
-    let warp_exit_noop = matches!(
+    let warp_exit_deferred_or_noop = matches!(
         crate::services::nav_warp_interdiction::evaluate_ball_warp_command(
             Some(&handle),
             &current_ball,
             eve_proto::WarpCommand::SetSpeedFraction,
             "CmdSetSpeedFraction",
-            None,
+            (fraction <= 0.0).then_some(crate::system_actor::PendingPostWarpAction::Stop),
             fraction > 0.0,
         )
         .await?,
@@ -1192,8 +1192,8 @@ pub(crate) async fn handle_cmd_set_speed_fraction(
     if fraction > 0.0 {
         ensure_ship_not_immobilized(ctx, &handle, ship_id).await?;
     }
-    if warp_exit_noop {
-        // Pure no-op during final `<= 4.0 s` warp deceleration skew (`#1439`).
+    if warp_exit_deferred_or_noop {
+        // Autopilot `CmdSetSpeedFraction(>0)` is a no-op during decel skew (`#1439`); `0.0` defers within 1 tick of exit.
         return Ok(PyRep::Integer(snap_tick as i64));
     }
     let clamped = fraction.clamp(0.0, 1.0);
@@ -1356,10 +1356,9 @@ pub(crate) async fn handle_cmd_orbit_or_follow(
             return Ok(PyRep::Integer(snap_tick as i64));
         }
         crate::services::nav_warp_interdiction::WarpCommandCheck::DeferredUntilWarpEnd => {
-            let deferred_action = if method == "CmdOrbit" {
-                crate::system_actor::PendingPostWarpAction::Orbit { target_id, range }
-            } else {
-                crate::system_actor::PendingPostWarpAction::Follow { target_id, range }
+            let deferred_action = crate::system_actor::PendingPostWarpAction::Orbit {
+                target_id,
+                range,
             };
             crate::services::nav_warp_interdiction::commit_deferred_warp_command(
                 &handle,
@@ -1512,7 +1511,7 @@ pub(crate) async fn handle_cmd_align_to(
                 ship_id,
                 eve_proto::WarpPhaseKind::Decelerating,
                 "CmdAlignTo",
-                crate::system_actor::PendingPostWarpAction::GotoDirection { direction },
+                crate::system_actor::PendingPostWarpAction::AlignToPoint { target_pos },
             )
             .await?;
             return Ok(PyRep::Integer(snap_tick as i64));

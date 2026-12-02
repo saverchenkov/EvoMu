@@ -65,7 +65,7 @@ async fn check_fighter_and_parent_operational_state(
             crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
                 Some(&sys_handle),
                 &parent_ball,
-                eve_proto::WarpCommand::ActivateDeployableOrFighter,
+                eve_proto::WarpCommand::ActivateFighterAbility,
                 "FighterAbility",
                 true,
             )?;

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::SystemHandle;
-use crate::system_actor::post_unlock;
+use crate::system_actor::{cycles, post_unlock, protection, ActorExecCtx, ProtectionBreakReason};
 use eve_db::lock_rank::{held_lock_ranks, RankedRwLock, RANK_LEAF};
 use eve_destiny::{BallId, Ballpark};
 use eve_sde::SolarSystemId;
@@ -635,7 +635,6 @@ pub(crate) fn remove_ball_checkpoint_tracking(
     state.ball_space_entry_epochs.remove(&ball_id);
     state.last_checkpointed_balls.remove(&ball_id);
     state.warp_state.clear_ball(ball_id, true);
-    state.pending_post_warp_actions.remove(&ball_id);
     let _ = crate::system_actor::weapon_effects::clear_removed_ball_weapon_effects_in_state(state, ball_id);
 }
 
@@ -710,73 +709,244 @@ pub(crate) fn clear_landed_warp_tracking_from_events(
     }
 }
 
-/// Executes a single deferred navigation action against `ballpark` once `ball_id` has left warp (`#1454`).
-pub(crate) fn apply_single_post_warp_action(
-    ballpark: &mut Ballpark,
+fn is_ship_immobilized_for_post_warp_action(
+    pctx: &protection::ActorProtectionMutCtx<'_>,
     ball_id: BallId,
-    action: crate::system_actor::types::PendingPostWarpAction,
-) {
-    use crate::system_actor::types::PendingPostWarpAction;
-    if !ballpark.balls.contains_key(&ball_id)
-        || matches!(
-            ballpark.balls.get(&ball_id).map(|b| &b.mode),
-            Some(eve_destiny::MovementMode::Warp { .. })
-        )
-    {
-        return;
+) -> bool {
+    let Some(ball) = pctx.ballpark.balls.get(&ball_id) else {
+        return true;
+    };
+    if ball.max_velocity <= 1e-9 || pctx.ballpark.is_immobile_structure_or_static(ball_id) {
+        return true;
     }
-    match action {
-        PendingPostWarpAction::Stop => {
-            ballpark.stop_warp_exit_coast(ball_id);
-        }
-        PendingPostWarpAction::GotoPoint { point } => {
-            let _ = ballpark.goto_point(ball_id, point);
-        }
-        PendingPostWarpAction::GotoDirection { direction } => {
-            let _ = ballpark.set_mode(
+    if pctx
+        .actor_st
+        .active_module_cycles
+        .iter()
+        .any(|c| c.ship_id == ball_id && (c.immobilize_self || c.mjd_jump_distance_m.is_some()))
+    {
+        return true;
+    }
+    pctx.ballpark
+        .combat_states
+        .get(&ball_id)
+        .is_some_and(|cs| cs.mjfg_spool_remaining_s > 0.0)
+}
+
+fn resolve_post_warp_char_id(
+    pctx: &protection::ActorProtectionMutCtx<'_>,
+    ball_id: BallId,
+) -> Option<super::CharacterId> {
+    pctx.ballpark
+        .ball_slim_meta
+        .get(&ball_id)
+        .and_then(|m| m.char_id)
+        .filter(|&cid| cid > 0)
+        .or_else(|| pctx.actor_st.warp_state.active_warps.get(&ball_id).copied())
+        .or_else(|| {
+            pctx.actor_st.db_opt.as_deref().and_then(|db| {
+                db.published_snapshot_arc()
+                    .characters
+                    .values()
+                    .find(|c| c.active_ship_id == ball_id)
+                    .map(|c| c.character_id)
+            })
+        })
+}
+
+fn emit_post_warp_action_side_effects(
+    pctx: &mut protection::ActorProtectionMutCtx<'_>,
+    ball_id: BallId,
+    char_id_opt: Option<super::CharacterId>,
+    pre_snap: Option<eve_destiny::CombatProtectionSnapshot>,
+) {
+    let real_now_unix = pctx
+        .actor_st
+        .db_opt
+        .as_ref()
+        .map(|db| db.clock().now_unix_secs())
+        .unwrap_or(0);
+    let prot_events = protection::break_protection_with_ctx(
+        pctx,
+        ball_id,
+        char_id_opt,
+        ProtectionBreakReason::SubwarpMovement,
+        real_now_unix,
+        pre_snap,
+    );
+    sync_ball_positions(pctx.ballpark, pctx.ball_positions, pctx.scrambled_balls);
+    if prot_events.non_gate_cloak_broken && !prot_events.covert_cloak_broken {
+        pctx.post_unlock_ops
+            .push(post_unlock::PostUnlockIntent::ClearShipCloakActivated(
                 ball_id,
-                eve_destiny::MovementMode::GotoDirection { direction },
+            ));
+    }
+    let Some(cid) = char_id_opt.filter(|&c| c > 0) else {
+        return;
+    };
+    let now_ft = pctx
+        .actor_st
+        .db_opt
+        .as_ref()
+        .map(|db| db.clock().now_blueos_filetime_ticks())
+        .unwrap_or(133_500_000_000_000_000);
+    let pending_opt = pctx
+        .actor_st
+        .pending_notifications_opt
+        .as_deref()
+        .map(|r| r as &dyn eve_db::lock_rank::AnyRwLock<_>);
+    if prot_events.should_emit_jump_cloak_cancelled() {
+        if let Some(pending) = pending_opt {
+            cycles::enqueue_cycle_char_notification(
+                pctx.actor_st.db_opt.as_ref(),
+                pending,
+                pctx.actor_st.notify_tx_opt.as_ref(),
+                now_ft,
+                cid,
+                crate::router::notify_registry::OnJumpCloakCancelled { ship_id: ball_id },
             );
-            let _ = ballpark.set_speed_fraction(ball_id, 1.0);
         }
-        PendingPostWarpAction::Orbit { target_id, range } => {
-            if ballpark.balls.contains_key(&target_id) {
-                let _ = ballpark.set_mode(
-                    ball_id,
-                    eve_destiny::MovementMode::Orbit { target_id, range },
-                );
-                let _ = ballpark.set_speed_fraction(ball_id, 1.0);
-            }
+    }
+    if prot_events.invuln_cancelled && ball_id > 0 {
+        if let Some(pending) = pending_opt {
+            cycles::enqueue_cycle_char_notification(
+                pctx.actor_st.db_opt.as_ref(),
+                pending,
+                pctx.actor_st.notify_tx_opt.as_ref(),
+                now_ft,
+                cid,
+                crate::router::notify_registry::OnInvulnCancelled { ship_id: ball_id },
+            );
         }
-        PendingPostWarpAction::Follow { target_id, range } => {
-            if ballpark.balls.contains_key(&target_id) {
-                let _ = ballpark.set_mode(
-                    ball_id,
-                    eve_destiny::MovementMode::Follow { target_id, range },
-                );
-                let _ = ballpark.set_speed_fraction(ball_id, 1.0);
-            }
+    }
+    let has_safe_logoff = pctx.actor_st.db_opt.as_deref().is_some_and(|db| {
+        db.published_snapshot_arc()
+            .sp6_lifecycle
+            .safe_logoffs
+            .get(&cid)
+            .is_some_and(|e| !e.completed)
+    });
+    if has_safe_logoff {
+        pctx.post_unlock_ops
+            .push(post_unlock::PostUnlockIntent::AbortSafeLogoff { char_id: cid });
+        if let Some(pending) = pending_opt {
+            cycles::enqueue_cycle_char_notification(
+                pctx.actor_st.db_opt.as_ref(),
+                pending,
+                pctx.actor_st.notify_tx_opt.as_ref(),
+                now_ft,
+                cid,
+                crate::router::notify_registry::OnSafeLogoffAborted {
+                    reason_code: "SAFE_LOGOFF_ABORT_MOVING".to_string(),
+                },
+            );
         }
     }
 }
 
-/// Applies queued post-warp navigation actions for balls that just completed warp during this tick (`#1454`).
-pub(crate) fn apply_pending_post_warp_actions_from_events(
-    ballpark: &mut Ballpark,
-    events: &mut Vec<eve_destiny::DestinyEvent>,
-    pending_actions: &mut std::collections::HashMap<BallId, crate::system_actor::types::PendingPostWarpAction>,
-) {
-    if pending_actions.is_empty() {
-        return;
+/// Executes a single deferred navigation action inside actor state once `ball_id` has left warp (`#1454`).
+pub(in crate::system_actor) fn apply_single_post_warp_action_in_actor(
+    pctx: &mut protection::ActorProtectionMutCtx<'_>,
+    ball_id: BallId,
+    action: crate::system_actor::types::PendingPostWarpAction,
+    from_warp_exit_event: bool,
+) -> bool {
+    use crate::system_actor::types::PendingPostWarpAction;
+    let Some(ball) = pctx.ballpark.balls.get(&ball_id) else {
+        return false;
+    };
+    if matches!(ball.mode, eve_destiny::MovementMode::Warp { .. }) {
+        return false;
+    }
+    if !matches!(action, PendingPostWarpAction::Stop)
+        && is_ship_immobilized_for_post_warp_action(pctx, ball_id)
+    {
+        return false;
+    }
+    if let PendingPostWarpAction::Orbit { target_id, .. } = action {
+        if !pctx.ballpark.balls.contains_key(&target_id) {
+            return false;
+        }
+    }
+    let char_id_opt = resolve_post_warp_char_id(pctx, ball_id);
+    let pre_snap = pctx
+        .ballpark
+        .combat_states
+        .get(&ball_id)
+        .map(|cs| cs.protection_snapshot());
+    match action {
+        PendingPostWarpAction::Stop => {
+            if from_warp_exit_event || pre_snap.is_some_and(|s| s.has_warp_exit_invuln()) {
+                pctx.ballpark.stop_warp_exit_coast(ball_id);
+            } else {
+                let _ = pctx
+                    .ballpark
+                    .set_mode(ball_id, eve_destiny::MovementMode::Stop);
+            }
+        }
+        PendingPostWarpAction::GotoPoint { point } => {
+            let _ = pctx.ballpark.goto_point(ball_id, point);
+        }
+        PendingPostWarpAction::GotoDirection { direction } => {
+            let _ = pctx.ballpark.set_mode(
+                ball_id,
+                eve_destiny::MovementMode::GotoDirection { direction },
+            );
+            let _ = pctx.ballpark.set_speed_fraction(ball_id, 1.0);
+        }
+        PendingPostWarpAction::AlignToPoint { target_pos } => {
+            let dir = pctx
+                .ballpark
+                .balls
+                .get(&ball_id)
+                .map(|b| (target_pos - b.position).normalize_or_zero())
+                .unwrap_or(DVec3::X);
+            let direction = if dir.length_squared() > 1e-6 {
+                dir
+            } else {
+                DVec3::X
+            };
+            let _ = pctx.ballpark.set_mode(
+                ball_id,
+                eve_destiny::MovementMode::GotoDirection { direction },
+            );
+            let _ = pctx.ballpark.set_speed_fraction(ball_id, 1.0);
+        }
+        PendingPostWarpAction::Orbit { target_id, range } => {
+            let _ = pctx.ballpark.set_mode(
+                ball_id,
+                eve_destiny::MovementMode::Orbit { target_id, range },
+            );
+            let _ = pctx.ballpark.set_speed_fraction(ball_id, 1.0);
+        }
+    }
+    emit_post_warp_action_side_effects(pctx, ball_id, char_id_opt, pre_snap);
+    true
+}
+
+/// Applies queued post-warp navigation actions for balls that completed warp during `step_events` (`#1454`).
+/// Must run before `clear_landed_warp_tracking_from_events` so `warp_state` still retains any `char_id` hint
+/// and cleanup removes unexecuted entries without interfering with post-warp Destiny events.
+pub(in crate::system_actor) fn apply_pending_post_warp_actions_in_step(
+    pctx: &mut protection::ActorProtectionMutCtx<'_>,
+    step_events: &[eve_destiny::DestinyEvent],
+) -> Vec<eve_destiny::DestinyEvent> {
+    if pctx.actor_st.warp_state.pending_post_warp_actions.is_empty() {
+        return Vec::new();
     }
     let mut ended_ids = Vec::new();
-    for ev in events.iter() {
+    let mut removed_ids = Vec::new();
+    for ev in step_events {
         match *ev {
             eve_destiny::DestinyEvent::Stop { ball_id }
             | eve_destiny::DestinyEvent::OnDeactivatingWarp { ball_id } => {
-                if pending_actions.contains_key(&ball_id)
+                if pctx
+                    .actor_st
+                    .warp_state
+                    .pending_post_warp_actions
+                    .contains_key(&ball_id)
                     && !matches!(
-                        ballpark.balls.get(&ball_id).map(|b| &b.mode),
+                        pctx.ballpark.balls.get(&ball_id).map(|b| &b.mode),
                         Some(eve_destiny::MovementMode::Warp { .. })
                     )
                     && !ended_ids.contains(&ball_id)
@@ -784,28 +954,91 @@ pub(crate) fn apply_pending_post_warp_actions_from_events(
                     ended_ids.push(ball_id);
                 }
             }
+            // Only drop deferred actions when the ball was actually despawned from Ballpark;
+            // grid-transition RemoveBall/RemoveBalls events for a still-warping ball must not clear them.
             eve_destiny::DestinyEvent::RemoveBall { ball_id } => {
-                pending_actions.remove(&ball_id);
+                if !pctx.ballpark.balls.contains_key(&ball_id) {
+                    removed_ids.push(ball_id);
+                }
             }
             eve_destiny::DestinyEvent::RemoveBalls { ref ball_ids } => {
                 for &ball_id in ball_ids {
-                    pending_actions.remove(&ball_id);
+                    if !pctx.ballpark.balls.contains_key(&ball_id) {
+                        removed_ids.push(ball_id);
+                    }
                 }
             }
             _ => {}
         }
     }
-    if ended_ids.is_empty() {
-        return;
-    }
-    let before_len = ballpark.pending_events.len();
-    for ball_id in ended_ids {
-        if let Some(action) = pending_actions.remove(&ball_id) {
-            apply_single_post_warp_action(ballpark, ball_id, action);
+    for ball_id in removed_ids {
+        if !ended_ids.contains(&ball_id) {
+            pctx.actor_st
+                .warp_state
+                .pending_post_warp_actions
+                .remove(&ball_id);
         }
     }
-    if ballpark.pending_events.len() > before_len {
-        events.extend(ballpark.pending_events.drain(before_len..));
+    if ended_ids.is_empty() {
+        return Vec::new();
+    }
+    let before_len = pctx.ballpark.pending_events.len();
+    for ball_id in ended_ids {
+        if let Some(action) = pctx
+            .actor_st
+            .warp_state
+            .pending_post_warp_actions
+            .remove(&ball_id)
+        {
+            let _ = apply_single_post_warp_action_in_actor(pctx, ball_id, action, true);
+        }
+    }
+    if pctx.ballpark.pending_events.len() > before_len {
+        pctx.ballpark.pending_events.drain(before_len..).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Validates and queues or immediately executes a warp-exit navigation action inside `SystemActor` (`#1454`).
+pub(in crate::system_actor) fn queue_post_warp_action_in_actor(
+    exec_ctx: &mut ActorExecCtx<'_>,
+    ball_id: BallId,
+    action: crate::system_actor::types::PendingPostWarpAction,
+) -> bool {
+    let mut pctx = protection::ActorProtectionMutCtx::from_exec_ctx(exec_ctx);
+    let Some(ball) = pctx.ballpark.balls.get(&ball_id) else {
+        return false;
+    };
+    if !matches!(action, crate::system_actor::types::PendingPostWarpAction::Stop)
+        && is_ship_immobilized_for_post_warp_action(&pctx, ball_id)
+    {
+        return false;
+    }
+    if let crate::system_actor::types::PendingPostWarpAction::Orbit { target_id, .. } = action {
+        if !pctx.ballpark.balls.contains_key(&target_id) {
+            return false;
+        }
+    }
+    if matches!(ball.mode, eve_destiny::MovementMode::Warp { .. }) {
+        let in_exit_tail = matches!(
+            ball.mode,
+            eve_destiny::MovementMode::Warp {
+                phase: eve_destiny::WarpPhase::Decelerating,
+                ..
+            }
+        ) && eve_destiny::physics::is_warp_finishing_within(ball, 1.0);
+        if in_exit_tail {
+            pctx.actor_st
+                .warp_state
+                .pending_post_warp_actions
+                .insert(ball_id, action);
+            true
+        } else {
+            false
+        }
+    } else {
+        apply_single_post_warp_action_in_actor(&mut pctx, ball_id, action, false)
     }
 }
 

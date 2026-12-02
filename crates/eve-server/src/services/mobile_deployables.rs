@@ -1418,7 +1418,7 @@ pub async fn handle_activate_micro_jump_unit(
     crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
         Some(&sys_handle),
         &ship_ball,
-        eve_proto::WarpCommand::ActivateDeployableOrFighter,
+        eve_proto::WarpCommand::ActivateDeployable,
         "ActivateMMJU",
         true,
     )?;

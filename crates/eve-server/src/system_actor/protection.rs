@@ -116,41 +116,68 @@ fn is_sde_covert_cloak_type(
     }
 }
 
-fn strip_cloak_cycles_for_ship(
-    exec_ctx: &mut ActorExecCtx<'_>,
+/// Minimal actor borrow view for breaking protection/cloak across step, tick, and command paths (`#1454`, `#1486`).
+pub(in crate::system_actor) struct ActorProtectionMutCtx<'a> {
+    pub(in crate::system_actor) solar_system_id: SolarSystemId,
+    pub(in crate::system_actor) ballpark: &'a mut Ballpark,
+    pub(in crate::system_actor) actor_st: &'a mut SystemActorState,
+    pub(in crate::system_actor) ball_positions: &'a Arc<super::BallPositionSyncCache>,
+    pub(in crate::system_actor) scrambled_balls: &'a Arc<RankedRwLock<std::collections::HashSet<BallId>, RANK_LEAF>>,
+    pub(in crate::system_actor) active_module_ships: &'a Arc<RankedRwLock<std::collections::HashSet<BallId>, RANK_LEAF>>,
+    pub(in crate::system_actor) deactivation_sink_hook: &'a Option<ModuleDeactivationHook>,
+    pub(in crate::system_actor) post_unlock_ops: &'a mut post_unlock::PostUnlockOps,
+}
+
+impl<'a> ActorProtectionMutCtx<'a> {
+    pub(in crate::system_actor) fn from_exec_ctx(exec_ctx: &'a mut ActorExecCtx<'_>) -> Self {
+        Self {
+            solar_system_id: exec_ctx.solar_system_id,
+            ballpark: exec_ctx.ballpark,
+            actor_st: exec_ctx.actor_st,
+            ball_positions: exec_ctx.ball_positions_actor,
+            scrambled_balls: exec_ctx.scrambled_balls_actor,
+            active_module_ships: exec_ctx.active_module_ships_actor,
+            deactivation_sink_hook: exec_ctx.deactivation_sink_hook,
+            post_unlock_ops: exec_ctx.post_unlock_ops,
+        }
+    }
+}
+
+fn strip_cloak_cycles_for_ship_with_ctx(
+    pctx: &mut ActorProtectionMutCtx<'_>,
     ship_id: BallId,
     include_covert: bool,
 ) -> Vec<RemovedCloakCycleInfo> {
-    let deact_guard = read_deact_hook(exec_ctx);
+    let deact_guard = pctx.deactivation_sink_hook.clone();
     let mut removed_cycles = Vec::new();
     let mut removed_ids = std::collections::HashSet::new();
     let mut idx = 0;
-    while idx < exec_ctx.actor_st.active_module_cycles.len() {
+    while idx < pctx.actor_st.active_module_cycles.len() {
         let is_target = {
-            let cyc = &exec_ctx.actor_st.active_module_cycles[idx];
+            let cyc = &pctx.actor_st.active_module_cycles[idx];
             cyc.ship_id == ship_id
                 && is_cloak_cycle(cyc)
-                && (include_covert || !is_covert_cloak_cycle(&exec_ctx.actor_st.sde_opt, cyc))
+                && (include_covert || !is_covert_cloak_cycle(&pctx.actor_st.sde_opt, cyc))
         };
         if is_target {
-            let removed = exec_ctx.actor_st.active_module_cycles.remove(idx);
-            let is_covert = is_covert_cloak_cycle(&exec_ctx.actor_st.sde_opt, &removed);
-            exec_ctx
+            let removed = pctx.actor_st.active_module_cycles.remove(idx);
+            let is_covert = is_covert_cloak_cycle(&pctx.actor_st.sde_opt, &removed);
+            pctx
                 .actor_st
                 .weapon_cycle_start_modules
                 .remove(&(ship_id, removed.module_id));
             cycles::cleanup_removed_module_cycle_collecting(
-                exec_ctx.ballpark,
+                pctx.ballpark,
                 &removed,
-                &exec_ctx.actor_st.db_opt,
-                exec_ctx.post_unlock_ops,
+                &pctx.actor_st.db_opt,
+                pctx.post_unlock_ops,
             );
             super::cycles::emit_cycle_deactivation_collecting(
-                exec_ctx.solar_system_id,
+                pctx.solar_system_id,
                 &removed,
-                exec_ctx.ballpark,
+                pctx.ballpark,
                 deact_guard.as_ref().is_some(),
-                exec_ctx.post_unlock_ops,
+                pctx.post_unlock_ops,
             );
             removed_ids.insert(removed.module_id);
             removed_cycles.push(RemovedCloakCycleInfo {
@@ -163,7 +190,7 @@ fn strip_cloak_cycles_for_ship(
             idx += 1;
         }
     }
-    if let Some(db_ref) = exec_ctx.actor_st.db_opt.as_ref() {
+    if let Some(db_ref) = pctx.actor_st.db_opt.as_ref() {
         let orphaned_db_cloaks: Vec<(ItemId, u32, bool)> = db_ref.with_snapshot(|snap| {
             if snap.module_active_states.is_empty() {
                 return Vec::new();
@@ -177,7 +204,7 @@ fn strip_cloak_cycles_for_ship(
                 })
                 .filter_map(|it| {
                     let (is_cloak, is_covert) =
-                        is_sde_covert_cloak_type(&exec_ctx.actor_st.sde_opt, it.type_id)?;
+                        is_sde_covert_cloak_type(&pctx.actor_st.sde_opt, it.type_id)?;
                     (is_cloak && (include_covert || !is_covert)).then_some((
                         it.item_id,
                         it.type_id,
@@ -187,12 +214,12 @@ fn strip_cloak_cycles_for_ship(
                 .collect()
         });
         if !orphaned_db_cloaks.is_empty() {
-            let owner_char_id = exec_ctx
+            let owner_char_id = pctx
                 .ballpark
                 .ball_slim_meta
                 .get(&ship_id)
                 .and_then(|meta| meta.char_id);
-            let fallback_owner = exec_ctx
+            let fallback_owner = pctx
                 .ballpark
                 .ball_slim_meta
                 .get(&ship_id)
@@ -223,17 +250,17 @@ fn strip_cloak_cycles_for_ship(
                     effect_name: effect_name.clone(),
                     ..ActiveModuleCycle::default()
                 };
-                exec_ctx.post_unlock_ops.push(
+                pctx.post_unlock_ops.push(
                     super::post_unlock::PostUnlockIntent::ModuleCycleCleanup(
                         super::post_unlock::ModuleCycleCleanupDbOp::from_cycle(&synth_cycle),
                     ),
                 );
                 if deact_guard.is_some() {
                     if let Some(cid) = snapshot_char_id {
-                        exec_ctx.post_unlock_ops.push(
+                        pctx.post_unlock_ops.push(
                             super::post_unlock::PostUnlockIntent::DeactivationHook(
                                 super::post_unlock::DeferredDeactivationHookOp {
-                                    solar_system_id: exec_ctx.solar_system_id,
+                                    solar_system_id: pctx.solar_system_id,
                                     char_id: Some(cid),
                                     fallback_owner_id: None,
                                     cycle: synth_cycle,
@@ -253,12 +280,16 @@ fn strip_cloak_cycles_for_ship(
     }
     if !removed_cycles.is_empty() {
         cycles_tackle::reconcile_tackle_and_bubbles_collecting(
-            exec_ctx.solar_system_id,
-            exec_ctx.ballpark, &mut exec_ctx.actor_st.active_module_cycles,
-            &exec_ctx.actor_st.base_scramble_strengths, &exec_ctx.actor_st.base_core_strengths,
-            &exec_ctx.actor_st.db_opt, deact_guard.as_ref(), exec_ctx.post_unlock_ops,
+            pctx.solar_system_id,
+            pctx.ballpark, &mut pctx.actor_st.active_module_cycles,
+            &pctx.actor_st.base_scramble_strengths, &pctx.actor_st.base_core_strengths,
+            &pctx.actor_st.db_opt, deact_guard.as_ref(), pctx.post_unlock_ops,
         );
-        sync_active_ships_cache(exec_ctx);
+        sync_active_module_ships_cache(
+            &pctx.actor_st.active_module_cycles,
+            &pctx.actor_st.external_active_modules,
+            pctx.active_module_ships,
+        );
     }
     removed_cycles
 }
@@ -271,6 +302,25 @@ fn clear_slim_cloak_meta(ballpark: &mut Ballpark, ball_id: BallId, deactivated_b
     false
 }
 
+/// Atomically breaks cloak and/or invulnerability protection using [`ActorProtectionMutCtx`] (`#1454`, `#1486`).
+pub(in crate::system_actor) fn break_protection_with_ctx(
+    pctx: &mut ActorProtectionMutCtx<'_>,
+    ball_id: BallId,
+    char_id: Option<CharacterId>,
+    reason: ProtectionBreakReason,
+    _real_now_unix: u64,
+    pre_existing_snapshot: Option<CombatProtectionSnapshot>,
+) -> ProtectionBreakEvents {
+    break_protection_in_actor_impl(
+        pctx,
+        ball_id,
+        char_id,
+        reason,
+        pre_existing_snapshot,
+        false,
+    )
+}
+
 /// Atomically breaks cloak and/or invulnerability protection on `ball_id` according to `reason`,
 /// returning unique structured transition events (`OnInvulnCancelled` at most once) (`#1486`).
 pub(in crate::system_actor) fn break_protection_in_actor(
@@ -281,8 +331,9 @@ pub(in crate::system_actor) fn break_protection_in_actor(
     _real_now_unix: u64,
     pre_existing_snapshot: Option<CombatProtectionSnapshot>,
 ) -> ProtectionBreakEvents {
+    let mut pctx = ActorProtectionMutCtx::from_exec_ctx(exec_ctx);
     break_protection_in_actor_impl(
-        exec_ctx,
+        &mut pctx,
         ball_id,
         char_id,
         reason,
@@ -292,21 +343,21 @@ pub(in crate::system_actor) fn break_protection_in_actor(
 }
 
 fn break_protection_in_actor_impl(
-    exec_ctx: &mut ActorExecCtx<'_>,
+    pctx: &mut ActorProtectionMutCtx<'_>,
     ball_id: BallId,
     char_id: Option<CharacterId>,
     reason: ProtectionBreakReason,
     pre_existing_snapshot: Option<CombatProtectionSnapshot>,
     force_all_cloaks: bool,
 ) -> ProtectionBreakEvents {
-    if !exec_ctx.ballpark.balls.contains_key(&ball_id) {
+    if !pctx.ballpark.balls.contains_key(&ball_id) {
         return ProtectionBreakEvents {
-            sim_elapsed_secs: exec_ctx.actor_st.sim_elapsed_secs,
+            sim_elapsed_secs: pctx.actor_st.sim_elapsed_secs,
             ..Default::default()
         };
     }
     if let Some(explicit_cid) = char_id.filter(|&cid| cid > 0) {
-        if let Some(ball_cid) = exec_ctx
+        if let Some(ball_cid) = pctx
             .ballpark
             .ball_slim_meta
             .get(&ball_id)
@@ -315,7 +366,7 @@ fn break_protection_in_actor_impl(
         {
             if ball_cid != explicit_cid {
                 return ProtectionBreakEvents {
-                    sim_elapsed_secs: exec_ctx.actor_st.sim_elapsed_secs,
+                    sim_elapsed_secs: pctx.actor_st.sim_elapsed_secs,
                     ..Default::default()
                 };
             }
@@ -323,7 +374,7 @@ fn break_protection_in_actor_impl(
     }
 
     let mut events = ProtectionBreakEvents {
-        sim_elapsed_secs: exec_ctx.actor_st.sim_elapsed_secs,
+        sim_elapsed_secs: pctx.actor_st.sim_elapsed_secs,
         ..Default::default()
     };
 
@@ -337,7 +388,7 @@ fn break_protection_in_actor_impl(
         raw_non_covert_cloak,
         raw_undock_invuln,
         raw_warp_exit_invuln,
-    ) = if let Some(cs) = exec_ctx.ballpark.combat_states.get(&ball_id) {
+    ) = if let Some(cs) = pctx.ballpark.combat_states.get(&ball_id) {
         let raw_gate = cs.gate_cloak_remaining_ticks > 0;
         let raw_non_gate = !raw_gate && (cs.is_cloaked || cs.cloak_velocity_multiplier.is_some());
         (
@@ -369,7 +420,7 @@ fn break_protection_in_actor_impl(
         || should_deactivate_non_covert_cloak
         || should_deactivate_covert_cloak
     {
-        let deactivated_by_ballpark = exec_ctx.ballpark.deactivate_cloak(ball_id);
+        let deactivated_by_ballpark = pctx.ballpark.deactivate_cloak(ball_id);
         if should_deactivate_gate_cloak {
             events.gate_cloak_broken = true;
         }
@@ -377,16 +428,16 @@ fn break_protection_in_actor_impl(
             events.non_gate_cloak_broken = had_non_gate_cloak;
             events.covert_cloak_broken = should_deactivate_covert_cloak;
         }
-        if clear_slim_cloak_meta(exec_ctx.ballpark, ball_id, deactivated_by_ballpark) {
+        if clear_slim_cloak_meta(pctx.ballpark, ball_id, deactivated_by_ballpark) {
             events.slim_cloak_cleared = true;
         }
-    } else if strip_all_cloaks && clear_slim_cloak_meta(exec_ctx.ballpark, ball_id, false) {
+    } else if strip_all_cloaks && clear_slim_cloak_meta(pctx.ballpark, ball_id, false) {
         events.slim_cloak_cleared = true;
     }
 
     if strip_all_cloaks || reason.breaks_non_covert_module_cloak() || should_deactivate_non_covert_cloak
     {
-        let removed_cycles = strip_cloak_cycles_for_ship(exec_ctx, ball_id, strip_all_cloaks);
+        let removed_cycles = strip_cloak_cycles_for_ship_with_ctx(pctx, ball_id, strip_all_cloaks);
         if !removed_cycles.is_empty() {
             if removed_cycles.iter().any(|c| c.is_covert) {
                 events.covert_cloak_broken = true;
@@ -397,7 +448,7 @@ fn break_protection_in_actor_impl(
         }
         events.removed_cloak_cycles = removed_cycles;
         if strip_all_cloaks {
-            if let Some(cs) = exec_ctx.ballpark.combat_states.get_mut(&ball_id) {
+            if let Some(cs) = pctx.ballpark.combat_states.get_mut(&ball_id) {
                 let was_gate = cs.gate_cloak_remaining_ticks > 0;
                 let was_non_gate = !was_gate && (cs.is_cloaked || cs.cloak_velocity_multiplier.is_some());
                 let had_residual = cs.is_cloaked
@@ -425,7 +476,7 @@ fn break_protection_in_actor_impl(
             }
         } else if !had_covert_cloak {
             let mut cleared_non_covert_residual = false;
-            if let Some(cs) = exec_ctx.ballpark.combat_states.get_mut(&ball_id) {
+            if let Some(cs) = pctx.ballpark.combat_states.get_mut(&ball_id) {
                 if !cs.is_covert_cloak
                     && cs.gate_cloak_remaining_ticks == 0
                     && (cs.is_cloaked
@@ -441,7 +492,7 @@ fn break_protection_in_actor_impl(
                 }
             }
             if (cleared_non_covert_residual || !events.removed_cloak_cycles.is_empty())
-                && clear_slim_cloak_meta(exec_ctx.ballpark, ball_id, false)
+                && clear_slim_cloak_meta(pctx.ballpark, ball_id, false)
             {
                 events.slim_cloak_cleared = true;
             }
@@ -449,7 +500,7 @@ fn break_protection_in_actor_impl(
     }
 
     if reason.clears_invuln() {
-        if let Some(cs) = exec_ctx.ballpark.combat_states.get_mut(&ball_id) {
+        if let Some(cs) = pctx.ballpark.combat_states.get_mut(&ball_id) {
             let (cs_gate_broken, cs_undock_broken) = cs.clear_action_invuln();
             if cs_gate_broken {
                 events.gate_cloak_broken = true;
@@ -473,14 +524,14 @@ fn break_protection_in_actor_impl(
         }
     }
 
-    if let Some(cs) = exec_ctx.ballpark.combat_states.get(&ball_id) {
+    if let Some(cs) = pctx.ballpark.combat_states.get(&ball_id) {
         events.decloak_targeting_delay_s = cs.decloak_targeting_delay_remaining_s;
     }
 
-    sync_ball_protection_in_actor(exec_ctx.ballpark, exec_ctx.actor_st, ball_id);
+    sync_ball_protection_in_actor(pctx.ballpark, pctx.actor_st, ball_id);
     if events.any_cloak_broken() || events.tether_broken || !events.removed_cloak_cycles.is_empty() {
-        exec_ctx.ballpark.recompute_ball_attributes(ball_id);
-        sync_positions_in_actor(exec_ctx);
+        pctx.ballpark.recompute_ball_attributes(ball_id);
+        sync_ball_positions(pctx.ballpark, pctx.ball_positions, pctx.scrambled_balls);
     }
     events
 }
@@ -495,8 +546,9 @@ pub(in crate::system_actor) fn force_decloak_in_actor(
     reason: ProtectionBreakReason,
     _real_now_unix: u64,
 ) -> ProtectionBreakEvents {
+    let mut pctx = ActorProtectionMutCtx::from_exec_ctx(exec_ctx);
     break_protection_in_actor_impl(
-        exec_ctx,
+        &mut pctx,
         ball_id,
         char_id,
         reason,

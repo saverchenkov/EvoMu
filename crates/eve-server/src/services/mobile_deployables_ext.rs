@@ -517,7 +517,7 @@ pub async fn handle_mmju_activate(
     crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
         Some(&handle),
         &ship_ball,
-        eve_proto::WarpCommand::ActivateDeployableOrFighter,
+        eve_proto::WarpCommand::ActivateDeployable,
         "ActivateMMJU",
         true,
     )?;

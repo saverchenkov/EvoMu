@@ -1435,7 +1435,7 @@ async fn filament_db_fallback_cloak_tether_and_in_warp_errors() {
     );
     sys_handle.try_update_combat_state(space_ship, |cs| cs.is_tethered = false);
 
-    // 3. Active warp mode handling across BookmarkWarp (ShipNotInSpace even in Aligning),
+    // 3. Active warp mode handling across BookmarkWarp (ShipInWarp even in Aligning),
     //    Warp (Aligning ok, Cruising -> ShipAlreadyInWarp), RandomFilament (CannotActivateFilamentInWarp),
     //    and non-warp StargateJump (ShipInWarp).
     sys_handle

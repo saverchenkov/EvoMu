@@ -56,8 +56,10 @@ pub enum WarpCommand {
     ActivateModule,
     /// Mining lasers and ore/ice/gas/moon harvesters (`entity.CmdMineRepeatedly`, `mining_cycle`).
     Mine,
-    /// Deployed Micro Jump Units (`MJU`/`MMJU`) and fighter ability triggers.
-    ActivateDeployableOrFighter,
+    /// Deployed Micro Jump Units (`MJU`/`MMJU`).
+    ActivateDeployable,
+    /// Carrier fighter ability triggers (`FighterAbility`; allowed during pre-warp `Aligning`).
+    ActivateFighterAbility,
     /// Opening fighter tubes while in warp.
     OpenFighterTubes,
 
@@ -72,7 +74,9 @@ pub enum WarpCommand {
     JettisonCargo,
     /// `corp.SetPassword` / `ship.SetPassword` on space container (`CannotDoWhileWarpingOrCloaked`).
     SetContainerPassword,
-    /// `ship.Eject`, `ship.Board`, `ship.BoardStoredShip`, `LaunchFromBay`, `LaunchFromContainer`.
+    /// `ship.Eject`, `ship.Board` (direct pilot eject/board allowed during pre-warp `Aligning`).
+    EjectOrBoardShip,
+    /// `ship.BoardStoredShip` (bay board restricted in all warp phases including `Aligning`).
     ShipBayTransferOrBoard,
     /// Ship Maintenance Bay store (`CantStoreInWarp`).
     StoreShipInBay,
@@ -261,7 +265,7 @@ pub const WARP_COMMAND_PHASE_TABLE: &[WarpCommandPolicyRow] = &[
     ),
     WarpCommandPolicyRow {
         command: WarpCommand::SubwarpBookmarkGoto,
-        aligning: WarpPhaseOutcome::Reject(WarpRejectionKind::ShipAlreadyInWarp),
+        aligning: WarpPhaseOutcome::Accept,
         accelerating: WarpPhaseOutcome::Reject(WarpRejectionKind::ShipAlreadyInWarp),
         cruising: WarpPhaseOutcome::Reject(WarpRejectionKind::ShipAlreadyInWarp),
         decelerating: WarpPhaseOutcome::Reject(WarpRejectionKind::ShipAlreadyInWarp),
@@ -415,7 +419,8 @@ pub const WARP_COMMAND_PHASE_TABLE: &[WarpCommandPolicyRow] = &[
         accelerating: WarpPhaseOutcome::Reject(WarpRejectionKind::CannotActivateNullifierInWarp),
         cruising: WarpPhaseOutcome::Reject(WarpRejectionKind::CannotActivateNullifierInWarp),
         decelerating: WarpPhaseOutcome::Reject(WarpRejectionKind::CannotActivateNullifierInWarp),
-        on_entry_1_tick_grace: Some(WarpPhaseOutcome::Accept),
+        // Bubble interception is locked at Aligning -> Accelerating before tunnel entry; nullifiers must activate before entry.
+        on_entry_1_tick_grace: None,
         on_exit_1_tick_tail: None,
         on_exit_decel_lead: None,
         requires_matching_destination_for_exit: false,
@@ -432,8 +437,13 @@ pub const WARP_COMMAND_PHASE_TABLE: &[WarpCommandPolicyRow] = &[
         WarpPhaseOutcome::Reject(WarpRejectionKind::CannotMineInWarp),
     ),
     row_uniform(
-        WarpCommand::ActivateDeployableOrFighter,
+        WarpCommand::ActivateDeployable,
         WarpPhaseOutcome::Reject(WarpRejectionKind::ShipInWarp),
+        WarpPhaseOutcome::Reject(WarpRejectionKind::ShipInWarp),
+    ),
+    row_uniform(
+        WarpCommand::ActivateFighterAbility,
+        WarpPhaseOutcome::Accept,
         WarpPhaseOutcome::Reject(WarpRejectionKind::ShipInWarp),
     ),
     row_uniform(
@@ -467,6 +477,11 @@ pub const WARP_COMMAND_PHASE_TABLE: &[WarpCommandPolicyRow] = &[
         WarpCommand::SetContainerPassword,
         WarpPhaseOutcome::Reject(WarpRejectionKind::CannotDoWhileWarpingOrCloaked),
         WarpPhaseOutcome::Reject(WarpRejectionKind::CannotDoWhileWarpingOrCloaked),
+    ),
+    row_uniform(
+        WarpCommand::EjectOrBoardShip,
+        WarpPhaseOutcome::Accept,
+        WarpPhaseOutcome::Reject(WarpRejectionKind::ShipInWarp),
     ),
     row_uniform(
         WarpCommand::ShipBayTransferOrBoard,
@@ -530,14 +545,22 @@ pub fn evaluate_warp_command_policy(
     if phase == WarpPhaseKind::Decelerating {
         let dest_ok = !row.requires_matching_destination_for_exit || ctx.target_at_warp_destination;
         if dest_ok {
-            if ctx.within_warp_exit_1_tick {
-                if let Some(outcome) = row.on_exit_1_tick_tail {
-                    return outcome;
+            if command == WarpCommand::SetSpeedFraction && !ctx.speed_fraction_nonzero {
+                // `CmdSetSpeedFraction(0.0)` behaves like `CmdStop` rather than an autopilot throttle no-op:
+                // defer within 1 tick of warp exit to cancel coast, and reject earlier in Decelerating.
+                if ctx.within_warp_exit_1_tick {
+                    return WarpPhaseOutcome::DeferUntilWarpEnd;
                 }
-            }
-            if ctx.within_warp_exit_decel_lead {
-                if let Some(outcome) = row.on_exit_decel_lead {
-                    return outcome;
+            } else {
+                if ctx.within_warp_exit_1_tick {
+                    if let Some(outcome) = row.on_exit_1_tick_tail {
+                        return outcome;
+                    }
+                }
+                if ctx.within_warp_exit_decel_lead {
+                    if let Some(outcome) = row.on_exit_decel_lead {
+                        return outcome;
+                    }
                 }
             }
         }
@@ -619,7 +642,7 @@ mod tests {
             WARP_COMMAND_PHASE_TABLE.len(),
             "WARP_COMMAND_PHASE_TABLE must not contain duplicate WarpCommand rows"
         );
-        // Spot-check all 28 variants resolve cleanly without panicking.
+        // Spot-check all 30 variants resolve cleanly without panicking.
         let all_cmds = [
             WarpCommand::WarpTo,
             WarpCommand::BookmarkWarp,
@@ -640,13 +663,15 @@ mod tests {
             WarpCommand::ActivateNullifier,
             WarpCommand::ActivateModule,
             WarpCommand::Mine,
-            WarpCommand::ActivateDeployableOrFighter,
+            WarpCommand::ActivateDeployable,
+            WarpCommand::ActivateFighterAbility,
             WarpCommand::OpenFighterTubes,
             WarpCommand::AnchorStructureOrOrbital,
             WarpCommand::DeployMobileOrPosStructure,
             WarpCommand::DropDeployable,
             WarpCommand::JettisonCargo,
             WarpCommand::SetContainerPassword,
+            WarpCommand::EjectOrBoardShip,
             WarpCommand::ShipBayTransferOrBoard,
             WarpCommand::StoreShipInBay,
         ];
@@ -726,7 +751,7 @@ mod tests {
         );
 
         // `#1439`: Autopilot CmdSetSpeedFraction(1.0) + CmdFollowBall become NoopSuccess across boundaries,
-        // whereas manual CmdSetSpeedFraction(0.0) in 1-tick entry grace still rejects.
+        // whereas manual CmdSetSpeedFraction(0.0) rejects in entry grace / early decel and defers within 1 tick of exit.
         assert_eq!(
             evaluate_warp_command_for_tick_skew(
                 WarpCommand::SetSpeedFraction,
@@ -749,6 +774,31 @@ mod tests {
             WarpPhaseOutcome::Reject(WarpRejectionKind::ShipAlreadyInWarp)
         );
         assert_eq!(
+            evaluate_warp_command_policy(
+                WarpCommand::SetSpeedFraction,
+                WarpPhaseToleranceContext {
+                    phase: Some(WarpPhaseKind::Decelerating),
+                    within_warp_exit_decel_lead: true,
+                    within_warp_exit_1_tick: false,
+                    speed_fraction_nonzero: false,
+                    ..Default::default()
+                },
+            ),
+            WarpPhaseOutcome::Reject(WarpRejectionKind::ShipAlreadyInWarp)
+        );
+        assert_eq!(
+            evaluate_warp_command_policy(
+                WarpCommand::SetSpeedFraction,
+                WarpPhaseToleranceContext {
+                    phase: Some(WarpPhaseKind::Decelerating),
+                    within_warp_exit_1_tick: true,
+                    speed_fraction_nonzero: false,
+                    ..Default::default()
+                },
+            ),
+            WarpPhaseOutcome::DeferUntilWarpEnd
+        );
+        assert_eq!(
             evaluate_warp_command_for_tick_skew(
                 WarpCommand::FollowBall,
                 WarpPhaseKind::Decelerating,
@@ -756,6 +806,43 @@ mod tests {
                 false,
             ),
             WarpPhaseOutcome::NoopSuccess
+        );
+        // Aligning-allowed commands and ActivateNullifier (rejected once in Accelerating, no entry grace).
+        assert_eq!(
+            evaluate_warp_command_for_tick_skew(
+                WarpCommand::SubwarpBookmarkGoto,
+                WarpPhaseKind::Aligning,
+                0,
+                false,
+            ),
+            WarpPhaseOutcome::Accept
+        );
+        assert_eq!(
+            evaluate_warp_command_for_tick_skew(
+                WarpCommand::ActivateFighterAbility,
+                WarpPhaseKind::Aligning,
+                0,
+                false,
+            ),
+            WarpPhaseOutcome::Accept
+        );
+        assert_eq!(
+            evaluate_warp_command_for_tick_skew(
+                WarpCommand::EjectOrBoardShip,
+                WarpPhaseKind::Aligning,
+                0,
+                false,
+            ),
+            WarpPhaseOutcome::Accept
+        );
+        assert_eq!(
+            evaluate_warp_command_for_tick_skew(
+                WarpCommand::ActivateNullifier,
+                WarpPhaseKind::Accelerating,
+                1,
+                false,
+            ),
+            WarpPhaseOutcome::Reject(WarpRejectionKind::CannotActivateNullifierInWarp)
         );
 
         // Typed error mapping preserves canonical UserErrorKey + RejectionFacts.

@@ -5,7 +5,7 @@
 use super::{
     ActiveModuleCycle, ActiveNaniteRepair, AsteroidState, CharacterId,
     MiningExtractionResult, PendingPostWarpAction, ProtectionBreakEvents, SystemCommand,
-    TickBroadcast, WarpStateMutOp, ACTOR_CMD_TIMEOUT,
+    TickBroadcast, ACTOR_CMD_TIMEOUT,
 };
 use eve_db::lock_rank::{assert_no_locks_held, RankedMutex, RankedRwLock, RANK_LEAF};
 use eve_destiny::{
@@ -1071,10 +1071,13 @@ impl SystemHandle {
         ball_id: BallId,
         action: PendingPostWarpAction,
     ) -> bool {
+        let wait_for_post_unlock = super::post_unlock::caller_can_wait_for_handle(self);
         let (tx, rx) = oneshot::channel();
         if self
-            .send_actor_cmd(SystemCommand::MutateWarpState {
-                op: WarpStateMutOp::QueuePostWarpAction { ball_id, action },
+            .send_actor_cmd(SystemCommand::QueuePostWarpAction {
+                ball_id,
+                action,
+                wait_for_post_unlock,
                 reply: tx,
             })
             .await
@@ -2322,8 +2325,10 @@ impl SystemHandle {
 #[path = "celestials_helpers.rs"]
 mod celestials_helpers;
 pub use celestials_helpers::try_remove_ball_for_db;
+pub(in crate::system_actor) use celestials_helpers::{
+    apply_pending_post_warp_actions_in_step, queue_post_warp_action_in_actor,
+};
 pub(crate) use celestials_helpers::{
-    apply_pending_post_warp_actions_from_events, apply_single_post_warp_action,
     clear_landed_warp_tracking_from_events,
     collect_all_condition_checkpoint_entries, collect_ball_positions_for_post_unlock,
     collect_dirty_condition_checkpoint_entries,

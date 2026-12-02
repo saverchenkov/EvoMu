@@ -173,7 +173,7 @@ async fn mid_warp_clean_restart_reconnect_syncs_warp_fx_prevents_ship_already_in
     let dest_pos: DVec3;
     let origin_pos: DVec3;
 
-    // --- Phase 1: Boot cluster #1, undock Venture, warp 17 AU, advance mid-warp, clean shutdown ---
+    // --- Phase 1: Boot cluster #1, undock Venture, warp 50 AU, advance mid-warp, clean shutdown ---
     {
         let db1 = Arc::new(eve_db::WorldRepository::open_sqlite(&db_path).expect("open_sqlite"));
         let ctx1 = Arc::new(ServerContext::with_sde_and_repository(Arc::clone(&sde), db1));
@@ -184,7 +184,7 @@ async fn mid_warp_clean_restart_reconnect_syncs_warp_fx_prevents_ship_already_in
             gm_pilot_in_space(&ctx1, 91_454, char_id, VENTURE_TYPE_ID, JITA_SYS_ID).await;
         ship_id = pilot.ship_id;
         let beyonce_id = pilot.beyonce;
-        // Grant capacitor & warp skills so Venture completes a 17 AU warp smoothly.
+        // Grant capacitor & warp skills so Venture completes a 50 AU warp smoothly.
         {
             let mut h_slash = borrow_wire_harness(&ctx1, &mut pilot.sess);
             for skill_id in [3413_u32, 3417, 3418, 3419] {
@@ -976,15 +976,87 @@ async fn warp_command_phase_policy_matrix_over_client_wire_with_tick_skew() {
         };
         restore_align(p1.ship_id).await;
 
+        let reseed_exit_tail_ships = |re_pos: DVec3| {
+            let sys_c = sys.clone();
+            async move {
+                let re_total_dist = warp_origin.distance(warp_dest);
+                let re_elapsed = decel_elapsed_for_remaining_dist(
+                    5.0,
+                    re_total_dist,
+                    warp_dest.distance(re_pos),
+                ) + 1.0;
+                for sid in [p1.ship_id, p2.ship_id] {
+                    assert!(sys_c.set_ball_position(sid, re_pos).await);
+                    sys_c
+                        .test_with_ballpark_mut_async(move |bp| {
+                            if let Some(b) = bp.balls.get_mut(&sid) {
+                                b.velocity = DVec3::new(40.0, 0.0, 0.0);
+                                b.speed_fraction = 1.0;
+                                b.mode = MovementMode::Warp {
+                                    origin: warp_origin,
+                                    destination: warp_dest,
+                                    warp_speed_au_s: 5.0,
+                                    total_distance: re_total_dist,
+                                    phase: WarpPhase::Decelerating,
+                                    elapsed_warp_time: re_elapsed,
+                                };
+                            }
+                            if let Some(cs) = bp.combat_states.get_mut(&sid) {
+                                cs.warp_exit_invulnerable_remaining_ticks = 0;
+                                cs.undock_invulnerable_remaining_ticks = 0;
+                            }
+                        })
+                        .await;
+                }
+            }
+        };
+
         // 2. Movement: CmdSetSpeedFraction(1.0) & CmdSetSpeedFraction(0.0) (#1439 & entry skew)
         for frac in [1.0_f64, 0.0] {
-            let cmd_exp = eval_outcome(WarpCommand::SetSpeedFraction, phase_kind, delta, false, frac > 0.0);
+            let cmd_exp = if label == "decel_lead_4s" && frac <= 0.0 {
+                // `decel_lead_4s` is > 1s from landing, so CmdSetSpeedFraction(0.0) rejects like CmdStop.
+                WarpPhaseOutcome::Reject(WarpRejectionKind::ShipAlreadyInWarp)
+            } else {
+                eval_outcome(WarpCommand::SetSpeedFraction, phase_kind, delta, false, frac > 0.0)
+            };
             let res = h1
                 .call("beyonce", Some(b1), "CmdSetSpeedFraction", &[PyRep::Real(frac)], &kw)
                 .await;
             match cmd_exp {
                 WarpPhaseOutcome::Accept | WarpPhaseOutcome::NoopSuccess => {
                     assert!(res.is_ok(), "{label}:CmdSetSpeedFraction({frac}) expected ok, got {res:?}");
+                }
+                WarpPhaseOutcome::DeferUntilWarpEnd => {
+                    assert!(
+                        res.is_ok(),
+                        "{label}:CmdSetSpeedFraction({frac}) expected DeferUntilWarpEnd, got {res:?}"
+                    );
+                    assert!(
+                        sys.view().pending_post_warp_actions.contains_key(&p1.ship_id),
+                        "{label}: CmdSetSpeedFraction(0.0) must queue PendingPostWarpAction"
+                    );
+                    // Exercise the LIVE 1 Hz physics tick loop (`StepManualTickOnly`) to verify production ticker wiring!
+                    eve_server::sp6_lifecycle::step_active_systems_physics_tick(&ctx, 1).await;
+                    let (_, b_post) = sys.get_ball_snapshot(p1.ship_id).await.unwrap().unwrap();
+                    let cs_post = sys.get_combat_state(p1.ship_id).await.unwrap().unwrap();
+                    assert!(
+                        matches!(b_post.mode, MovementMode::Stop) && b_post.velocity.length() < 1e-6,
+                        "{label}: deferred CmdSetSpeedFraction(0.0) on 1 Hz ticker must halt ship velocity, got mode={:?} vel={:?} speed_frac={} invuln={} pending={:?}",
+                        b_post.mode,
+                        b_post.velocity,
+                        b_post.speed_fraction,
+                        cs_post.warp_exit_invulnerable_remaining_ticks,
+                        sys.view().pending_post_warp_actions.get(&p1.ship_id)
+                    );
+                    assert_eq!(
+                        cs_post.warp_exit_invulnerable_remaining_ticks, 0,
+                        "{label}: deferred CmdSetSpeedFraction(0.0) must clear warp-exit invulnerability"
+                    );
+                    assert!(
+                        !sys.view().pending_post_warp_actions.contains_key(&p1.ship_id),
+                        "{label}: pending_post_warp_actions must drain after landing"
+                    );
+                    reseed_exit_tail_ships(custom_pos_opt.unwrap()).await;
                 }
                 WarpPhaseOutcome::Reject(k) => {
                     assert_wire_rejection(
@@ -993,7 +1065,6 @@ async fn warp_command_phase_policy_matrix_over_client_wire_with_tick_skew() {
                         &format!("{label}:CmdSetSpeedFraction({frac})"),
                     );
                 }
-                WarpPhaseOutcome::DeferUntilWarpEnd => unreachable!(),
             }
             restore_align(p1.ship_id).await;
         }
@@ -1034,36 +1105,21 @@ async fn warp_command_phase_policy_matrix_over_client_wire_with_tick_skew() {
             }
             WarpPhaseOutcome::DeferUntilWarpEnd => {
                 assert!(res_stop.is_ok(), "{label}:CmdStop expected DeferUntilWarpEnd, got {res_stop:?}");
-                // Advance 1 tick so deferred Stop executes cleanly on warp completion (#1207)!
+                // Advance 1 tick via `step_manual` (`StepManual`) so deferred Stop executes cleanly on warp completion (#1207)!
                 sys.step_manual(1.0).await.unwrap();
                 let (_, b_post) = sys.get_ball_snapshot(p1.ship_id).await.unwrap().unwrap();
+                let cs_post = sys.get_combat_state(p1.ship_id).await.unwrap().unwrap();
                 assert!(
-                    matches!(b_post.mode, MovementMode::Stop),
-                    "{label}: deferred CmdStop must stop ship on landing tick"
+                    matches!(b_post.mode, MovementMode::Stop) && b_post.velocity.length() < 1e-6,
+                    "{label}: deferred CmdStop must stop ship and halt residual coast velocity on landing tick, got mode={:?} vel={:?}",
+                    b_post.mode,
+                    b_post.velocity
                 );
-                // Re-seed exit_tail_1s on both Pilot 1 and Pilot 2 for remaining checks in this iteration.
-                let re_pos = custom_pos_opt.unwrap();
-                let re_total_dist = warp_origin.distance(warp_dest);
-                let re_elapsed =
-                    decel_elapsed_for_remaining_dist(5.0, re_total_dist, warp_dest.distance(re_pos))
-                        + 1.0;
-                for sid in [p1.ship_id, p2.ship_id] {
-                    assert!(sys.set_ball_position(sid, re_pos).await);
-                    sys.test_with_ballpark_mut_async(move |bp| {
-                        if let Some(b) = bp.balls.get_mut(&sid) {
-                            b.velocity = DVec3::new(40.0, 0.0, 0.0);
-                            b.mode = MovementMode::Warp {
-                                origin: warp_origin,
-                                destination: warp_dest,
-                                warp_speed_au_s: 5.0,
-                                total_distance: re_total_dist,
-                                phase: WarpPhase::Decelerating,
-                                elapsed_warp_time: re_elapsed,
-                            };
-                        }
-                    })
-                    .await;
-                }
+                assert_eq!(
+                    cs_post.warp_exit_invulnerable_remaining_ticks, 0,
+                    "{label}: deferred CmdStop must clear warp-exit invulnerability"
+                );
+                reseed_exit_tail_ships(custom_pos_opt.unwrap()).await;
             }
             WarpPhaseOutcome::Reject(k) => {
                 assert_wire_rejection(&res_stop.expect_err("CmdStop"), k, &format!("{label}:CmdStop"));
@@ -1079,7 +1135,7 @@ async fn warp_command_phase_policy_matrix_over_client_wire_with_tick_skew() {
             _ => (bm_near_id, bm_far_id),
         };
         // 5. Movement: CmdOrbit, CmdAlignTo, CmdGotoDirection, CmdGotoPoint, CmdGotoBookmark(<150km)
-        for (cmd, svc, meth, args) in [
+        for (idx, (cmd, svc, meth, args)) in [
             (
                 WarpCommand::Orbit,
                 "beyonce",
@@ -1114,7 +1170,10 @@ async fn warp_command_phase_policy_matrix_over_client_wire_with_tick_skew() {
                 "CmdGotoBookmark",
                 vec![PyRep::Integer(subwarp_bm_id)],
             ),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let exp_sub = if label == "decel_lead_4s" {
                 WarpPhaseOutcome::Reject(WarpRejectionKind::ShipAlreadyInWarp)
             } else {
@@ -1125,8 +1184,55 @@ async fn warp_command_phase_policy_matrix_over_client_wire_with_tick_skew() {
                 WarpPhaseOutcome::Accept | WarpPhaseOutcome::DeferUntilWarpEnd => {
                     assert!(res.is_ok(), "{label}:{meth} expected ok/defer, got {res:?}");
                     if exp_sub == WarpPhaseOutcome::DeferUntilWarpEnd {
-                        // Clear queued action by resetting to warp state cleanly before next check.
-                        sys.clear_warp_tracking(p1.ship_id);
+                        assert!(
+                            sys.view().pending_post_warp_actions.contains_key(&p1.ship_id),
+                            "{label}:{meth}: deferred action must be queued before landing tick"
+                        );
+                        // Alternate between `step_manual` (`StepManual`) and live 1 Hz `step_active_systems_physics_tick` (`StepManualTickOnly`).
+                        if idx % 2 == 0 {
+                            sys.step_manual(1.0).await.unwrap();
+                        } else {
+                            eve_server::sp6_lifecycle::step_active_systems_physics_tick(&ctx, 1).await;
+                        }
+                        let (_, b_post) = sys.get_ball_snapshot(p1.ship_id).await.unwrap().unwrap();
+                        let cs_post = sys.get_combat_state(p1.ship_id).await.unwrap().unwrap();
+                        match cmd {
+                            WarpCommand::Orbit => {
+                                assert!(
+                                    matches!(b_post.mode, MovementMode::Orbit { target_id, .. } if target_id == far_beacon_id),
+                                    "{label}:{meth}: expected Orbit on landing, got {:?}",
+                                    b_post.mode
+                                );
+                            }
+                            WarpCommand::AlignTo | WarpCommand::GotoDirection => {
+                                assert!(
+                                    matches!(b_post.mode, MovementMode::GotoDirection { .. }),
+                                    "{label}:{meth}: expected GotoDirection on landing, got {:?}",
+                                    b_post.mode
+                                );
+                            }
+                            WarpCommand::GotoPoint | WarpCommand::SubwarpBookmarkGoto => {
+                                assert!(
+                                    matches!(b_post.mode, MovementMode::GotoDirection { .. }),
+                                    "{label}:{meth}: expected GotoDirection on landing, got {:?}",
+                                    b_post.mode
+                                );
+                            }
+                            _ => unreachable!(),
+                        }
+                        assert!(
+                            b_post.velocity.length() > 0.0 && b_post.speed_fraction > 0.0,
+                            "{label}:{meth}: post-warp subwarp movement must engage velocity/throttle"
+                        );
+                        assert_eq!(
+                            cs_post.warp_exit_invulnerable_remaining_ticks, 0,
+                            "{label}:{meth}: post-warp movement must clear warp-exit invulnerability"
+                        );
+                        assert!(
+                            !sys.view().pending_post_warp_actions.contains_key(&p1.ship_id),
+                            "{label}:{meth}: pending_post_warp_actions must be drained after execution"
+                        );
+                        reseed_exit_tail_ships(custom_pos_opt.unwrap()).await;
                     }
                 }
                 WarpPhaseOutcome::Reject(k) => {
@@ -1183,7 +1289,7 @@ async fn warp_command_phase_policy_matrix_over_client_wire_with_tick_skew() {
         .await;
         let _ = sys.stop_non_warp_module_cycles(p1.ship_id).await;
 
-        // Interdiction Nullifier: allowed in Aligning + entry_+1_tick grace, rejected elsewhere!
+        // Interdiction Nullifier: allowed in Aligning only (rejected once in Accelerating, even at entry+1 tick)!
         let exp_nulli = eval_outcome(WarpCommand::ActivateNullifier, phase_kind, delta, false, true);
         let res_nulli = h1
             .call(
@@ -1349,22 +1455,62 @@ async fn warp_command_phase_policy_matrix_over_client_wire_with_tick_skew() {
                 vec![PyRep::List(vec![PyRep::Integer(jettison_trit_id)])],
             ),
             (
-                WarpCommand::ShipBayTransferOrBoard,
-                "ship",
-                "Eject",
-                Vec::new(),
-            ),
-            (
                 WarpCommand::SetContainerPassword,
                 "invbroker",
                 "SetPassword",
                 vec![PyRep::Integer(space_cont_id), PyRep::String("pw".into())],
             ),
+            (
+                WarpCommand::EjectOrBoardShip,
+                "ship",
+                "Eject",
+                Vec::new(),
+            ),
         ] {
             let exp_d = eval_outcome(cmd, phase_kind, delta, false, true);
             let res_d = h1.call(svc, None, meth, &args, &kw).await;
-            if let WarpPhaseOutcome::Reject(k) = exp_d {
-                assert_wire_rejection(&res_d.expect_err(meth), k, &format!("{label}:{svc}.{meth}"));
+            match exp_d {
+                WarpPhaseOutcome::Reject(k) => {
+                    assert_wire_rejection(&res_d.expect_err(meth), k, &format!("{label}:{svc}.{meth}"));
+                }
+                WarpPhaseOutcome::Accept => {
+                    assert!(
+                        res_d.is_ok(),
+                        "{label}:{svc}.{meth} expected Accept, got {res_d:?}"
+                    );
+                    if matches!(cmd, WarpCommand::EjectOrBoardShip) && meth == "Eject" {
+                        let pod_id = h1
+                            .transport()
+                            .session
+                            .ship_id
+                            .expect("ejected pilot must be in a capsule");
+                        assert_ne!(pod_id, p1.ship_id, "{label}: Eject must place pilot in capsule");
+                        // Clear the eject session-change cooldown, put the capsule in Aligning, and
+                        // verify ship.Board (`EjectOrBoardShip`) accepts while Aligning too.
+                        ctx.clock().advance_secs(60);
+                        sys.set_movement_mode(
+                            pod_id,
+                            MovementMode::new_warp(origin_pos, far_pos, 5.0),
+                        )
+                        .await
+                        .unwrap();
+                        let board_res = h1
+                            .call("ship", None, "Board", &[PyRep::Integer(p1.ship_id)], &kw)
+                            .await;
+                        assert!(
+                            board_res.is_ok(),
+                            "{label}:ship.Board while Aligning expected Accept, got {board_res:?}"
+                        );
+                        assert_eq!(
+                            h1.transport().session.ship_id,
+                            Some(p1.ship_id),
+                            "{label}: Board must return pilot to original ship"
+                        );
+                        ctx.clock().advance_secs(60);
+                        restore_align(p1.ship_id).await;
+                    }
+                }
+                _ => unreachable!(),
             }
             let _ = cont_id;
         }
@@ -1378,5 +1524,154 @@ async fn warp_command_phase_policy_matrix_over_client_wire_with_tick_skew() {
     assert_eq!(
         warp_command_policy_row(WarpCommand::Stop).on_exit_1_tick_tail,
         Some(WarpPhaseOutcome::DeferUntilWarpEnd)
+    );
+}
+
+#[tokio::test]
+async fn deferred_post_warp_action_lifecycle_cleanup_and_side_effects() {
+    let ctx = Arc::new(ServerContext::new());
+    pin_clock(&ctx);
+    let _guard = teardown_guard(&ctx);
+    let kw = HashMap::new();
+
+    let pilot = gm_pilot_in_space(&ctx, 91_470, 90_991_470, ANATHEMA_TYPE_ID, JITA_SYS_ID).await;
+    let sys = ctx.systems.get_or_spawn(JITA_SYS_ID);
+    let (_, b0) = sys.get_ball_snapshot(pilot.ship_id).await.unwrap().unwrap();
+    let origin = b0.position;
+    let dest = origin + DVec3::new(10.0 * AU_METERS, 0.0, 0.0);
+    let total_dist = origin.distance(dest);
+    let tail_pos = dest - DVec3::new(80.0, 0.0, 0.0);
+    let tail_elapsed = decel_elapsed_for_remaining_dist(5.0, total_dist, dest.distance(tail_pos)) + 1.0;
+
+    let seed_tail = || {
+        let sys_c = sys.clone();
+        let ship_id = pilot.ship_id;
+        async move {
+            assert!(sys_c.set_ball_position(ship_id, tail_pos).await);
+            sys_c
+                .test_with_ballpark_mut_async(move |bp| {
+                    if let Some(b) = bp.balls.get_mut(&ship_id) {
+                        b.velocity = DVec3::new(40.0, 0.0, 0.0);
+                        b.speed_fraction = 1.0;
+                        b.mode = MovementMode::Warp {
+                            origin,
+                            destination: dest,
+                            warp_speed_au_s: 5.0,
+                            total_distance: total_dist,
+                            phase: WarpPhase::Decelerating,
+                            elapsed_warp_time: tail_elapsed,
+                        };
+                    }
+                })
+                .await;
+        }
+    };
+
+    // 1. Queuing in exit tail + starting a fresh warp clears pending_post_warp_actions; non-tail warp rejects queueing.
+    seed_tail().await;
+    let mut s = pilot.sess.clone();
+    {
+        let mut h = borrow_wire_harness(&ctx, &mut s);
+        h.call_ok("beyonce", Some(pilot.beyonce), "CmdStop", &[], &kw).await;
+    }
+    assert!(sys.view().pending_post_warp_actions.contains_key(&pilot.ship_id));
+    // Transition out of Decelerating into Stop without clearing actor tracking, then initiate
+    // a fresh warp via set_movement_mode and verify stale pending_post_warp_actions are cleared.
+    sys.test_with_ballpark_mut_async(move |bp| {
+        if let Some(b) = bp.balls.get_mut(&pilot.ship_id) {
+            b.mode = MovementMode::Stop;
+        }
+    })
+    .await;
+    sys.set_movement_mode(
+        pilot.ship_id,
+        MovementMode::new_warp(tail_pos, origin, 5.0),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !sys.view().pending_post_warp_actions.contains_key(&pilot.ship_id),
+        "starting a fresh warp must clear stale pending_post_warp_actions"
+    );
+    assert!(
+        !sys.queue_post_warp_action(
+            pilot.ship_id,
+            eve_server::system_actor::PendingPostWarpAction::Stop,
+        )
+        .await,
+        "queue_post_warp_action must reject outside Decelerating <= 1.0s tail"
+    );
+
+    // 2. stop_ball clears pending_post_warp_actions cleanly.
+    seed_tail().await;
+    assert!(
+        sys.queue_post_warp_action(
+            pilot.ship_id,
+            eve_server::system_actor::PendingPostWarpAction::Stop,
+        )
+        .await
+    );
+    sys.try_stop_ball(pilot.ship_id);
+    assert!(!sys.view().pending_post_warp_actions.contains_key(&pilot.ship_id));
+
+    // 3. Safe-logoff countdown is aborted when a deferred exit-tail GotoPoint fires on 1 Hz ticker landing.
+    seed_tail().await;
+    eve_server::sp6_lifecycle::with_mut_sp6_state(&ctx.db, |st| {
+        st.safe_logoffs.insert(
+            pilot.char_id,
+            eve_db::SafeLogoffEntry {
+                char_id: pilot.char_id,
+                ship_id: pilot.ship_id,
+                solar_system_id: JITA_SYS_ID,
+                started_unix: ctx.now_unix(),
+                complete_at_unix: ctx.now_unix() + 30,
+                completed: false,
+            },
+        );
+    });
+    assert!(
+        sys.queue_post_warp_action(
+            pilot.ship_id,
+            eve_server::system_actor::PendingPostWarpAction::GotoPoint {
+                point: origin + DVec3::new(5_000.0, 0.0, 0.0),
+            },
+        )
+        .await
+    );
+    eve_server::sp6_lifecycle::step_active_systems_physics_tick(&ctx, 1).await;
+    let safe_logoff_rem = ctx.db.with_snapshot(|snap| {
+        snap.sp6_lifecycle.safe_logoffs.contains_key(&pilot.char_id)
+    });
+    assert!(
+        !safe_logoff_rem,
+        "deferred post-warp movement on landing must abort active safe-logoff countdown"
+    );
+    let cs_landed = sys.get_combat_state(pilot.ship_id).await.unwrap().unwrap();
+    assert_eq!(cs_landed.warp_exit_invulnerable_remaining_ticks, 0);
+
+    // 4. Deferred GotoPoint on landing also clears active non-covert gate/ship cloak.
+    seed_tail().await;
+    sys.test_with_ballpark_mut_async(move |bp| {
+        if let Some(cs) = bp.combat_states.get_mut(&pilot.ship_id) {
+            cs.is_cloaked = true;
+            cs.gate_cloak_remaining_ticks = 10;
+            cs.is_covert_cloak = false;
+        }
+    })
+    .await;
+    assert!(
+        sys.queue_post_warp_action(
+            pilot.ship_id,
+            eve_server::system_actor::PendingPostWarpAction::GotoPoint {
+                point: origin + DVec3::new(6_000.0, 0.0, 0.0),
+            },
+        )
+        .await
+    );
+    sys.step_manual(1.0).await.unwrap();
+    let cs_decloaked = sys.get_combat_state(pilot.ship_id).await.unwrap().unwrap();
+    assert!(
+        !cs_decloaked.is_cloaked && cs_decloaked.gate_cloak_remaining_ticks == 0,
+        "deferred post-warp movement on non-covert ship must clear active cloak/gate-cloak"
     );
 }

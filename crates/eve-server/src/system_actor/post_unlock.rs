@@ -191,6 +191,8 @@ pub(crate) enum PostUnlockIntent {
     ModuleCycleCleanup(ModuleCycleCleanupDbOp),
     ShipCycleClearAll(BallId),
     RemovedShipBall(BallId),
+    ClearShipCloakActivated(BallId),
+    AbortSafeLogoff { char_id: CharacterId },
     ConditionCheckpoint {
         solar_system_id: SolarSystemId,
         entries: Vec<ConditionCheckpointEntry>,
@@ -1130,6 +1132,14 @@ fn apply_intent_in_snap(
         PostUnlockIntent::ModuleCycleCleanup(cleanup) => apply_module_cycle_cleanup_in_snap(snap, &cleanup),
         PostUnlockIntent::ShipCycleClearAll(ship_id) | PostUnlockIntent::RemovedShipBall(ship_id) => {
             snap.clear_ship_active_module_states(ship_id);
+        }
+        PostUnlockIntent::ClearShipCloakActivated(ship_id) => {
+            crate::services::mobile_deployables::write_deployable_state_snap(snap, |st| {
+                st.cloak_activated_unix.remove(&ship_id);
+            });
+        }
+        PostUnlockIntent::AbortSafeLogoff { char_id } => {
+            snap.sp6_lifecycle.as_inner_mut().safe_logoffs.remove(&char_id);
         }
         PostUnlockIntent::ConditionCheckpoint { solar_system_id, entries, written_out } => {
             let (valid, updates) = crate::sp6_lifecycle::prepare_condition_checkpoint_updates_in_snap(snap, solar_system_id, &entries);

@@ -830,6 +830,7 @@ fn clear_landed_warp_tracking_from_events_emits_warp_finished_for_return_warps_b
         ]),
         return_warps: HashSet::from([ship_return_prov, ship_return_set_only]),
         pending_warp_finished: HashSet::new(),
+        pending_post_warp_actions: HashMap::new(),
     };
 
     let events = vec![
@@ -1002,5 +1003,109 @@ async fn two_world_repositories_isolate_try_remove_ball_for_db() {
         "dropping WorldRepository must free DbBallparkRegistry transient runtime slot"
     );
 }
+
+#[test]
+fn apply_pending_post_warp_actions_preserves_grid_transition_removals_and_drops_despawned() {
+    use crate::system_actor::protection::ActorProtectionMutCtx;
+    use crate::system_actor::types::{PendingPostWarpAction, SystemActorState};
+    use crate::system_actor::post_unlock::PostUnlockOps;
+
+    let ship_coast = 77_001_i64;
+    let ship_align = 77_002_i64;
+    let ship_despawned_batch = 77_003_i64;
+    let ship_despawned_single = 77_004_i64;
+
+    let mut bp = Ballpark::new(30_000_142);
+    let mut coast_ball = make_ship_ball(ship_coast, DVec3::new(1_000.0, 0.0, 0.0), MovementMode::Stop);
+    coast_ball.velocity = DVec3::new(25.0, 0.0, 0.0);
+    coast_ball.speed_fraction = 0.0;
+    bp.add_ball(coast_ball);
+    bp.combat_states.insert(
+        ship_coast,
+        CombatState {
+            warp_exit_invulnerable_remaining_ticks: 10,
+            ..CombatState::default()
+        },
+    );
+
+    let mut align_ball = make_ship_ball(ship_align, DVec3::new(2_000.0, 0.0, 0.0), MovementMode::Stop);
+    align_ball.velocity = DVec3::new(15.0, 0.0, 0.0);
+    align_ball.speed_fraction = 0.0;
+    bp.add_ball(align_ball);
+    bp.combat_states.insert(
+        ship_align,
+        CombatState {
+            warp_exit_invulnerable_remaining_ticks: 10,
+            ..CombatState::default()
+        },
+    );
+
+    let mut st = SystemActorState::default();
+    st.warp_state
+        .pending_post_warp_actions
+        .insert(ship_coast, PendingPostWarpAction::Stop);
+    st.warp_state.pending_post_warp_actions.insert(
+        ship_align,
+        PendingPostWarpAction::AlignToPoint {
+            target_pos: DVec3::new(2_000.0, 10_000.0, 0.0),
+        },
+    );
+    st.warp_state
+        .pending_post_warp_actions
+        .insert(ship_despawned_batch, PendingPostWarpAction::Stop);
+    st.warp_state
+        .pending_post_warp_actions
+        .insert(ship_despawned_single, PendingPostWarpAction::Stop);
+
+    let ball_positions = Arc::new(BallPositionSyncCache::new_standalone());
+    let scrambled_balls = Arc::new(eve_db::lock_rank::RankedRwLock::new(HashSet::new()));
+    let active_module_ships = Arc::new(eve_db::lock_rank::RankedRwLock::new(HashSet::new()));
+    let mut ops = PostUnlockOps::default();
+    let hook = None;
+    let mut pctx = ActorProtectionMutCtx {
+        solar_system_id: 30_000_142,
+        ballpark: &mut bp,
+        actor_st: &mut st,
+        ball_positions: &ball_positions,
+        scrambled_balls: &scrambled_balls,
+        active_module_ships: &active_module_ships,
+        deactivation_sink_hook: &hook,
+        post_unlock_ops: &mut ops,
+    };
+
+    // Simulate grid-transition RemoveBalls/RemoveBall arriving BEFORE Stop/OnDeactivatingWarp.
+    let step_events = vec![
+        DestinyEvent::RemoveBalls {
+            ball_ids: vec![ship_coast, ship_despawned_batch],
+        },
+        DestinyEvent::RemoveBall {
+            ball_id: ship_align,
+        },
+        DestinyEvent::RemoveBall {
+            ball_id: ship_despawned_single,
+        },
+        DestinyEvent::Stop { ball_id: ship_coast },
+        DestinyEvent::OnDeactivatingWarp {
+            ball_id: ship_align,
+        },
+    ];
+    let emitted = apply_pending_post_warp_actions_in_step(&mut pctx, &step_events);
+    assert!(!emitted.is_empty());
+    assert!(st.warp_state.pending_post_warp_actions.is_empty());
+    assert_eq!(bp.balls[&ship_coast].velocity, DVec3::ZERO);
+    assert_eq!(
+        bp.combat_states[&ship_coast].warp_exit_invulnerable_remaining_ticks,
+        0
+    );
+    assert!(matches!(
+        bp.balls[&ship_align].mode,
+        MovementMode::GotoDirection { .. }
+    ));
+    assert_eq!(
+        bp.combat_states[&ship_align].warp_exit_invulnerable_remaining_ticks,
+        0
+    );
+}
+
 
 

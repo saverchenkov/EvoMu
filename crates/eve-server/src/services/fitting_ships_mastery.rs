@@ -582,7 +582,7 @@ pub(crate) async fn handle_ships_mastery_and_fitting_ext(
                 if let Err(e) = crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
                     Some(&sys_h),
                     &cur_b,
-                    eve_proto::WarpCommand::ShipBayTransferOrBoard,
+                    eve_proto::WarpCommand::EjectOrBoardShip,
                     "Eject",
                     true,
                 ) {
@@ -1042,7 +1042,7 @@ pub(crate) async fn handle_ships_mastery_and_fitting_ext(
                         if let Err(e) = crate::services::nav_warp_interdiction::enforce_ball_warp_reject_or_accept(
                             Some(&sys_handle),
                             b,
-                            eve_proto::WarpCommand::ShipBayTransferOrBoard,
+                            eve_proto::WarpCommand::EjectOrBoardShip,
                             "BoardShip",
                             true,
                         ) {

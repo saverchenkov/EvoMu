@@ -804,3 +804,37 @@ async fn test_set_state_mid_warp_populates_effect_states_and_positive_effect_sta
         "mid-warp SetState WARP_Struct.effectStamp must be positive, got {effect_stamp}"
     );
 }
+
+#[test]
+fn test_stop_warp_exit_coast_clears_invuln_and_ignores_subwarp_without_warp_invuln() {
+    let mut park = two_ship_park();
+    park.combat_states.get_mut(&SHIP_A).unwrap().warp_exit_invulnerable_remaining_ticks = 10;
+    park.combat_states.get_mut(&SHIP_A).unwrap().undock_invulnerable_remaining_ticks = 10;
+    park.balls.get_mut(&SHIP_A).unwrap().mode = MovementMode::Stop;
+    park.balls.get_mut(&SHIP_A).unwrap().speed_fraction = 0.0;
+    park.balls.get_mut(&SHIP_A).unwrap().velocity = DVec3::new(35.0, 0.0, 0.0);
+
+    park.stop_warp_exit_coast(SHIP_A);
+    assert_eq!(park.balls[&SHIP_A].velocity, DVec3::ZERO);
+    assert_eq!(
+        park.combat_states[&SHIP_A].warp_exit_invulnerable_remaining_ticks, 0,
+        "stop_warp_exit_coast must clear warp-exit invulnerability"
+    );
+    assert_eq!(
+        park.combat_states[&SHIP_A].undock_invulnerable_remaining_ticks, 0,
+        "stop_warp_exit_coast must clear undock invulnerability"
+    );
+
+    // An ordinary moving sub-warp ship with no active warp-exit coast invulnerability must NOT have
+    // its velocity snapped instantaneously to zero by stop_warp_exit_coast.
+    park.balls.get_mut(&SHIP_B).unwrap().mode = MovementMode::Stop;
+    park.balls.get_mut(&SHIP_B).unwrap().speed_fraction = 0.0;
+    park.balls.get_mut(&SHIP_B).unwrap().velocity = DVec3::new(42.0, 0.0, 0.0);
+    park.combat_states.get_mut(&SHIP_B).unwrap().warp_exit_invulnerable_remaining_ticks = 0;
+    park.stop_warp_exit_coast(SHIP_B);
+    assert_eq!(
+        park.balls[&SHIP_B].velocity,
+        DVec3::new(42.0, 0.0, 0.0),
+        "non-warp-exit sub-warp ship velocity must not be halted instantaneously"
+    );
+}

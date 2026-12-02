@@ -1228,6 +1228,7 @@ fn handle_remaining_actor_command(
                                     ballpark.mark_ball_non_free(ball_id, false);
                                 }
                                 ballpark.add_ball(ball);
+                                warp_state.pending_post_warp_actions.remove(&ball_id);
                                 if was_warping && !is_warp {
                                     warp_state.clear_ball(ball_id, true);
                                 }
