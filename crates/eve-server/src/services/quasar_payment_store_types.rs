@@ -1621,7 +1621,32 @@ pub fn register_plex_vault_extra_handlers(
                 Some(single) => extract_prod_link(single).into_iter().collect(),
                 None => Vec::new(),
             };
-            let product_ids: Vec<u32> = product_links.iter().map(|&(pid, _)| pid).collect();
+            // Deduplicate repeated product links while checked-accumulating their quantities
+            // so `product_ids` and `product_quantities[pid]` stay aligned across all consumers.
+            let mut product_ids: Vec<u32> = Vec::with_capacity(product_links.len());
+            let mut accumulated_quantities: std::collections::BTreeMap<u32, u32> =
+                std::collections::BTreeMap::new();
+            for &(pid, link_qty) in &product_links {
+                let unit_qty = link_qty.unwrap_or(1).max(1);
+                match accumulated_quantities.get_mut(&pid) {
+                    Some(total) => {
+                        *total = total.checked_add(unit_qty).ok_or_else(|| {
+                            (
+                                STATUS_BAD_REQUEST,
+                                format!("Offer product {pid} link quantity overflows u32"),
+                            )
+                        })?;
+                    }
+                    None => {
+                        product_ids.push(pid);
+                        accumulated_quantities.insert(pid, unit_qty);
+                    }
+                }
+            }
+            let product_quantities: std::collections::BTreeMap<u32, u32> = accumulated_quantities
+                .into_iter()
+                .filter(|&(_, qty)| qty > 1)
+                .collect();
             let is_weekly_sp_tagged = price_plex == 0
                 && price_cents.is_none()
                 && tags.iter().any(|t| {
@@ -1643,7 +1668,7 @@ pub fn register_plex_vault_extra_handlers(
                 .try_with_mut_snapshot(|snap| -> Result<u32, CreateOfferTxErr> {
                     let mut catalog = read_store_catalog(snap);
                     if is_weekly_sp_tagged {
-                        for &(pid, _) in &product_links {
+                        for &pid in &product_ids {
                             if let Some(prod) = catalog.products.iter().find(|p| p.id == pid) {
                                 if prod.type_id == 0
                                     && matches!(prod.entitlement, StoreProductEntitlement::None)
@@ -1654,7 +1679,7 @@ pub fn register_plex_vault_extra_handlers(
                             }
                         }
                         for prod in &mut catalog.products {
-                            if product_links.iter().any(|&(pid, _)| pid == prod.id)
+                            if product_ids.contains(&prod.id)
                                 && prod.type_id == 0
                                 && matches!(prod.entitlement, StoreProductEntitlement::None)
                             {
@@ -1663,12 +1688,6 @@ pub fn register_plex_vault_extra_handlers(
                                         sp_amount: prod.quantity.max(1),
                                     };
                             }
-                        }
-                    }
-                    let mut product_quantities = std::collections::BTreeMap::new();
-                    for &(pid, link_qty) in &product_links {
-                        if let Some(qty) = link_qty.filter(|&q| q > 0) {
-                            product_quantities.insert(pid, qty);
                         }
                     }
                     let next_id = catalog.offers.iter().map(|o| o.id).max().unwrap_or(1000) + 1;

@@ -1189,7 +1189,82 @@ fn shared_product_offer_link_quantities_and_u64_token_purchase_receipts() {
         STATUS_BAD_REQUEST
     );
 
-    // 3. TokenRequest with > u32::MAX price_cents and quantity=2 preserves exact u64 receipt amount.
+    // 3. Duplicate product_id links in CreateOfferRequest deduplicate and checked-sum quantities.
+    let mk_multi_link_offer_req = |name: &str, links: &[(u32, Option<i32>)]| -> DynamicQuasarMessage {
+        let mut off_attrs = DynamicQuasarMessage::new("OfferAttrs");
+        off_attrs.fields.insert(1, DynamicValue::String(name.into()));
+        let mut plex_price = DynamicQuasarMessage::new("PlexPrice");
+        plex_price.fields.insert(1, DynamicValue::Int64(100 * 100));
+        off_attrs.fields.insert(5, DynamicValue::Message(Box::new(plex_price)));
+        let link_msgs: Vec<DynamicValue> = links
+            .iter()
+            .map(|&(pid, qty_opt)| {
+                let mut pid_ident = DynamicQuasarMessage::new("ProdIdent");
+                pid_ident.fields.insert(1, DynamicValue::Uint32(pid));
+                let mut link_msg = DynamicQuasarMessage::new("ProdLink");
+                link_msg.fields.insert(1, DynamicValue::Message(Box::new(pid_ident)));
+                if let Some(q) = qty_opt {
+                    link_msg.fields.insert(2, DynamicValue::Int32(q));
+                }
+                DynamicValue::Message(Box::new(link_msg))
+            })
+            .collect();
+        off_attrs.fields.insert(18, DynamicValue::Repeated(link_msgs));
+        let mut req = DynamicQuasarMessage::new("CreateOfferRequest");
+        req.fields.insert(1, DynamicValue::Message(Box::new(off_attrs)));
+        req
+    };
+
+    let dup_explicit_id = parse_offer_id(
+        handlers["eve.store.admin.api.CreateOfferRequest"](
+            &gm,
+            &any,
+            &mk_multi_link_offer_req("Dup 1+5", &[(trit_prod_id, Some(1)), (trit_prod_id, Some(5))]),
+        )
+        .unwrap(),
+    );
+    let dup_omitted_id = parse_offer_id(
+        handlers["eve.store.admin.api.CreateOfferRequest"](
+            &gm,
+            &any,
+            &mk_multi_link_offer_req("Dup 5+None", &[(trit_prod_id, Some(5)), (trit_prod_id, None)]),
+        )
+        .unwrap(),
+    );
+    db.with_snapshot(|s| {
+        let cat = read_store_catalog(s);
+        let o1 = cat.offers.iter().find(|o| o.id == dup_explicit_id).unwrap();
+        let o2 = cat.offers.iter().find(|o| o.id == dup_omitted_id).unwrap();
+        assert_eq!(o1.product_ids, vec![trit_prod_id]);
+        assert_eq!(o1.product_quantities.get(&trit_prod_id).copied(), Some(6));
+        assert_eq!(o2.product_ids, vec![trit_prod_id]);
+        assert_eq!(o2.product_quantities.get(&trit_prod_id).copied(), Some(6));
+    });
+    assert_eq!(
+        handlers["eve.store.admin.api.CreateOfferRequest"](
+            &gm,
+            &any,
+            &mk_multi_link_offer_req(
+                "Dup overflow",
+                &[(trit_prod_id, Some(i32::MAX)), (trit_prod_id, Some(i32::MAX)), (trit_prod_id, Some(2))],
+            ),
+        )
+        .unwrap_err()
+        .0,
+        STATUS_BAD_REQUEST
+    );
+    let mut buy_dup1 = DynamicQuasarMessage::new("PurchaseReq");
+    buy_dup1.fields.insert(1, DynamicValue::Uint32(dup_explicit_id));
+    assert!(handlers["eve_public.plex.vault.api.PurchaseRequest"](&player, &any, &buy_dup1).is_ok());
+    let mut buy_dup2 = DynamicQuasarMessage::new("PurchaseReq");
+    buy_dup2.fields.insert(1, DynamicValue::Uint32(dup_omitted_id));
+    assert!(handlers["eve_public.plex.vault.api.PurchaseRequest"](&player, &any, &buy_dup2).is_ok());
+    let qty_after_dups: i32 = db.with_snapshot(|s| {
+        s.items.values().filter(|i| i.owner_id == cid && i.type_id == 34).map(|i| i.quantity).sum()
+    });
+    assert_eq!(qty_after_dups, 11 + 6 + 6);
+
+    // 4. TokenRequest with > u32::MAX price_cents and quantity=2 preserves exact u64 receipt amount.
     let mut ord = DynamicQuasarMessage::new("Order");
     ord.fields.insert(1, DynamicValue::Uint32(off_10x));
     ord.fields.insert(2, DynamicValue::Int32(2));

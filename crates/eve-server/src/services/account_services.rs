@@ -188,18 +188,6 @@ pub(crate) fn try_with_store<T>(
     })
 }
 
-fn filetime_ticks_to_unix_secs(ticks: i64) -> Option<u64> {
-    let unix_ticks = ticks.checked_sub(
-        eve_db::clock::FILETIME_UNIX_EPOCH_DIFF_SECS * eve_db::clock::FILETIME_TICKS_PER_SEC,
-    )?;
-    if unix_ticks <= 0 {
-        return None;
-    }
-    u64::try_from(unix_ticks / eve_db::clock::FILETIME_TICKS_PER_SEC)
-        .ok()
-        .filter(|&u| u > 0)
-}
-
 /// Called by `authentication.Login`: starts the playtime accrual window for the account.
 pub fn on_login(ctx: &ServerContext, uid: u64) {
     let now = ctx.now_unix();
@@ -208,23 +196,12 @@ pub fn on_login(ctx: &ServerContext, uid: u64) {
         store.user_countries.entry(uid).or_insert_with(|| "US".into());
         // Preserve legacy FILETIME or earliest character timestamp when initializing
         // missing `account_created_unix` so upgraded accounts never jump forward to `now`.
-        let legacy_store_unix = store
-            .account_create_date
-            .get(&uid)
-            .copied()
-            .and_then(filetime_ticks_to_unix_secs);
-        let earliest_char_unix = snap
-            .characters
-            .values()
-            .filter(|c| c.user_id == uid && c.create_date_unix > 0)
-            .map(|c| c.create_date_unix)
-            .min();
-        let initial_created_unix = match (legacy_store_unix, earliest_char_unix) {
-            (Some(s), Some(c)) => s.min(c),
-            (Some(s), None) => s,
-            (None, Some(c)) => c,
-            (None, None) => now,
-        };
+        let initial_created_unix = eve_db::accounts::resolve_legacy_account_created_unix(
+            snap,
+            uid,
+            store.account_create_date.get(&uid).copied(),
+            now,
+        );
         let created_unix = *snap
             .cluster_and_runtime
             .account_created_unix

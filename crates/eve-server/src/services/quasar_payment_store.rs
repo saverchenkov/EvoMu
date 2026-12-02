@@ -93,7 +93,7 @@ fn encode_offer_get_response(
                 .map(|secs| secs.saturating_mul(u64::from(offer.product_link_multiplier(p.id))))
         })
         .fold(0_u64, u64::saturating_add);
-    let is_omega_sub = total_omega_secs > 0;
+    let is_omega_sub = !is_omega_weekly_sp_offer(offer, cat, tags) && total_omega_secs > 0;
 
     let mut msg = pb::message("eve_public.store.offer.api.GetResponse")
         .set("attributes.name", &offer.name)
@@ -117,15 +117,18 @@ fn encode_offer_get_response(
             .products
             .iter()
             .find(|p| p.id == pid)
-            .map_or(1i32, |p| {
-                let mult = offer.product_link_multiplier(p.id);
-                let eff = if !is_omega_license_product(p) && p.type_id > 0 {
-                    p.quantity.saturating_mul(mult)
-                } else {
-                    mult
-                };
-                i32::try_from(eff.max(1)).unwrap_or(i32::MAX)
-            });
+            .map_or_else(
+                || i32::try_from(offer.product_link_multiplier(pid).max(1)).unwrap_or(i32::MAX),
+                |p| {
+                    let mult = offer.product_link_multiplier(p.id);
+                    let eff = if !is_omega_license_product(p) && p.type_id > 0 {
+                        p.quantity.saturating_mul(mult)
+                    } else {
+                        mult
+                    };
+                    i32::try_from(eff.max(1)).unwrap_or(i32::MAX)
+                },
+            );
         msg = msg.add_with("attributes.products", |prod| {
             prod.set("product.sequential", pid)
                 .set("product.catalog", enum_name(catalog_name))
