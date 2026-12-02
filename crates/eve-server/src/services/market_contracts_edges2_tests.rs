@@ -1039,7 +1039,7 @@ fn contract_proxy_page_info_finish_auction_no_winner_and_container_queries() {
         &mut sess,
         "contractProxy",
         "GetItemsInContainer",
-        &[PyRep::Integer(foreign_cont_id)],
+        &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(foreign_cont_id)],
         &kw,
     )
     .unwrap()
@@ -1050,7 +1050,7 @@ fn contract_proxy_page_info_finish_auction_no_winner_and_container_queries() {
         &mut sess,
         "contractProxy",
         "GetItemsInContainer",
-        &[PyRep::Integer(own_cont_id)],
+        &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(own_cont_id)],
         &kw,
     )
     .unwrap()
@@ -1063,10 +1063,13 @@ fn contract_proxy_page_info_finish_auction_no_winner_and_container_queries() {
         &mut sess,
         "contractProxy",
         "GetNumItemsInContainers",
-        &[PyRep::Tuple(vec![
-            PyRep::Integer(own_cont_id),
-            PyRep::Integer(foreign_cont_id),
-        ])],
+        &[
+            PyRep::Integer(JITA_STATION_ID),
+            PyRep::Tuple(vec![
+                PyRep::Integer(own_cont_id),
+                PyRep::Integer(foreign_cont_id),
+            ]),
+        ],
         &kw,
     )
     .unwrap()
@@ -1078,7 +1081,7 @@ fn contract_proxy_page_info_finish_auction_no_winner_and_container_queries() {
         &mut sess,
         "contractProxy",
         "GetNumItemsInContainers",
-        &[PyRep::Integer(own_cont_id)],
+        &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(own_cont_id)],
         &kw,
     )
     .unwrap()

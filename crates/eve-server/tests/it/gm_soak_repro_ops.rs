@@ -823,3 +823,226 @@ async fn gm_sysjunkclear_backintime_spawnwreck_session_and_role_gating() {
         assert_eq!(err.code, "InsufficientRole");
     }
 }
+
+#[tokio::test]
+async fn gm_sysjunkclear_preserves_live_pve_dungeon_exploration_and_homefront_containers() {
+    let ctx = ServerContext::new();
+    pin_clock(&ctx);
+    let _guard = teardown_guard(&ctx);
+    let mut pilot = gm_pilot_in_space(&ctx, 51_004, 90_108_804, 587, JITA_SYS).await;
+    let sys = ctx.systems.get_or_spawn(JITA_SYS);
+
+    // `gm_pilot_in_space` advances 31s in Jita, activating ExplorationSitesContentProvider and
+    // spawning Room 1's `Deadspace Relay Beacon` (`type_id == 23`) in the live ballpark.
+    let relay_beacon_ids: Vec<i64> = ctx.db.with_snapshot(|snap| {
+        snap.dungeon_runtime
+            .instances
+            .values()
+            .filter(|inst| inst.solar_system_id == JITA_SYS && !inst.despawned)
+            .flat_map(|inst| inst.rooms.iter())
+            .flat_map(|r| r.objects.iter())
+            .filter(|o| o.spawned && !o.destroyed && o.type_id == 23 && o.ball_id > 0)
+            .map(|o| o.ball_id)
+            .collect()
+    });
+    assert!(
+        !relay_beacon_ids.is_empty(),
+        "expected ExplorationSitesContentProvider to spawn at least one type_id=23 Deadspace Relay Beacon in Jita"
+    );
+    let relay_check = relay_beacon_ids.clone();
+    let relays_present_before = sys
+        .test_with_ballpark_async(move |bp| relay_check.iter().all(|id| bp.balls.contains_key(id)))
+        .await;
+    assert!(relays_present_before, "Deadspace Relay Beacon must be in ballpark before /sysjunkclear");
+
+    // Seed additional active Homefront Raid crate (`type_id: 23`), Salvage wreck (`type_id: 81438`),
+    // Exploration hackable can (`type_id: 23`), active SpewedLootCan (`type_id: 3293`), plus one
+    // disposable player jetcan (`type_id: 23`) and one disposable spawned wreck (`/spawnwreck 587 1`).
+    let wrecked = slash_cmd(&ctx, &mut pilot.sess, "/spawnwreck 587 1").await;
+    assert_eq!(wrecked.dict_get("count").and_then(PyRep::as_i64), Some(1));
+    let disposable_wreck_id = match wrecked.dict_get("wreckIDs") {
+        Some(PyRep::List(ids)) => ids.first().and_then(PyRep::as_i64).expect("wreck id"),
+        other => panic!("expected wreckIDs list, got {other:?}"),
+    };
+
+    let now = ctx.now_unix();
+    let (hf_crate_id, hf_wreck_id, exp_can_id, spew_can_id, disposable_jetcan_id) =
+        ctx.db.with_mut_snapshot(|snap| {
+            let hf_crate_id = snap.alloc_entity_id();
+            let hf_wreck_id = snap.alloc_entity_id();
+            let exp_can_id = snap.alloc_entity_id();
+            let spew_can_id = snap.alloc_entity_id();
+            let disposable_jetcan_id = snap.alloc_entity_id();
+
+            snap.dungeon_runtime.homefront_runtimes.insert(
+                994_001,
+                eve_db::HomefrontRuntimeRecord {
+                    instance_id: 994_001,
+                    solar_system_id: JITA_SYS,
+                    spawned_ball_ids: vec![hf_crate_id],
+                    progress: eve_db::HomefrontProgressRecord::Raid {
+                        haulers_spawned: 1,
+                        haulers_destroyed: 1,
+                        haulers_escaped: 0,
+                        active_hauler_ball_id: None,
+                        active_hauler_tackled: false,
+                        active_hauler_escape_at_sec: 0,
+                        freighter_ball_id: 994_101,
+                        delivery_depot_ball_id: 994_102,
+                        dropped_crate_ball_ids: vec![hf_crate_id],
+                        dropped_crate_item_ids: Vec::new(),
+                        cargo_dropped: 1,
+                        cargo_delivered: 0,
+                        required_deliveries: 4,
+                    },
+                    ..Default::default()
+                },
+            );
+            snap.dungeon_runtime.homefront_runtimes.insert(
+                994_002,
+                eve_db::HomefrontRuntimeRecord {
+                    instance_id: 994_002,
+                    solar_system_id: JITA_SYS,
+                    spawned_ball_ids: vec![hf_wreck_id],
+                    progress: eve_db::HomefrontProgressRecord::SalvageResearch {
+                        werpost_ball_id: 994_201,
+                        wreck_ball_ids: vec![hf_wreck_id],
+                        wrecks_salvaged: 0,
+                        total_wrecks: 1,
+                        werpost_activated: false,
+                    },
+                    ..Default::default()
+                },
+            );
+
+            let exp_note_id = eve_server::services::pve_exploration::PVE_EXPLORATION_NOTE_ID;
+            let mut exp_reg: eve_server::services::pve_exploration::PveExplorationRegistry = snap
+                .owner_notes
+                .get(&exp_note_id)
+                .and_then(|n| serde_json::from_str(&n.note).ok())
+                .unwrap_or_default();
+            exp_reg.sites_by_system.entry(JITA_SYS).or_default().push(
+                eve_server::services::pve_exploration::PveSiteInstance {
+                    site_id: "DAT-REGRESSION-994".into(),
+                    dungeon_id: 1133,
+                    dungeon_name: "Regression Data Site".into(),
+                    solar_system_id: JITA_SYS,
+                    site_category: "Data".into(),
+                    hackable_can_ids: vec![exp_can_id],
+                    created_unix: now,
+                    lifetime_seconds: 86_400,
+                    ..Default::default()
+                },
+            );
+            exp_reg.spewed_cans.insert(
+                spew_can_id,
+                eve_server::services::pve_exploration::SpewedLootCan {
+                    can_item_id: spew_can_id,
+                    parent_container_id: exp_can_id,
+                    solar_system_id: JITA_SYS,
+                    position: [22_000.0, 0.0, 0.0],
+                    loot_type_id: 34,
+                    loot_quantity: 5,
+                    spawned_at_sec: now,
+                    despawn_at_sec: now + 60,
+                    scooped: false,
+                },
+            );
+            snap.owner_notes.insert(
+                exp_note_id,
+                eve_db::OwnerNoteRecord {
+                    note_id: exp_note_id,
+                    character_id: -82,
+                    item_id: 0,
+                    label: "pve_exploration_registry".into(),
+                    note: serde_json::to_string(&exp_reg).unwrap(),
+                    timestamp_unix: now,
+                },
+            );
+
+            for &(id, tid, is_wreck) in &[
+                (hf_crate_id, 23_u32, false),
+                (hf_wreck_id, 81_438_u32, true),
+                (exp_can_id, 23_u32, false),
+                (spew_can_id, 3_293_u32, false),
+                (disposable_jetcan_id, 23_u32, false),
+            ] {
+                snap.items.insert(
+                    id,
+                    InventoryItemRecord {
+                        item_id: id,
+                        type_id: tid,
+                        owner_id: pilot.char_id,
+                        location_id: i64::from(JITA_SYS),
+                        flag: InventoryFlag::None,
+                        quantity: 1,
+                        singleton: true,
+                        version: 1,
+                        ..Default::default()
+                    },
+                );
+                snap.item_positions.insert(id, [15_000.0, 0.0, 0.0]);
+                record_wreck_or_container_meta_in_snap(snap, id, now, is_wreck);
+            }
+
+            (hf_crate_id, hf_wreck_id, exp_can_id, spew_can_id, disposable_jetcan_id)
+        });
+
+    for (id, tid, gid) in [
+        (hf_crate_id, 23_u32, 12_u32),
+        (hf_wreck_id, 81_438_u32, 186_u32),
+        (exp_can_id, 23_u32, 12_u32),
+        (spew_can_id, 3_293_u32, 12_u32),
+        (disposable_jetcan_id, 23_u32, 12_u32),
+    ] {
+        sys.spawn_ball_with_meta(
+            Ball {
+                id,
+                type_id: tid,
+                position: DVec3::new(15_000.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 0.0,
+                inertia: 1.0,
+                mass: 10_000.0,
+                radius: 25.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            ctx.build_type_combat_state(tid),
+            SlimItemMeta {
+                group_id: gid,
+                category_id: 2,
+                owner_id: pilot.char_id,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn ball");
+    }
+
+    let cleared = slash_cmd(&ctx, &mut pilot.sess, "/sysjunkclear").await;
+    assert_eq!(cleared.dict_get("wrecksPurged").and_then(PyRep::as_i64), Some(1));
+    assert_eq!(cleared.dict_get("jetcansPurged").and_then(PyRep::as_i64), Some(1));
+    assert_eq!(cleared.dict_get("totalPurged").and_then(PyRep::as_i64), Some(2));
+
+    ctx.db.with_snapshot(|snap| {
+        for &id in &[hf_crate_id, hf_wreck_id, exp_can_id, spew_can_id] {
+            assert!(snap.items.contains_key(&id), "live PvE item {id} must survive /sysjunkclear");
+        }
+        assert!(!snap.items.contains_key(&disposable_jetcan_id));
+        assert!(!snap.items.contains_key(&disposable_wreck_id));
+    });
+
+    let mut protected_balls = relay_beacon_ids;
+    protected_balls.extend([hf_crate_id, hf_wreck_id, exp_can_id, spew_can_id]);
+    let (all_pve_balls_survived, junk_removed) = sys
+        .test_with_ballpark_async(move |bp| {
+            let survived = protected_balls.iter().all(|id| bp.balls.contains_key(id));
+            let removed = !bp.balls.contains_key(&disposable_jetcan_id)
+                && !bp.balls.contains_key(&disposable_wreck_id);
+            (survived, removed)
+        })
+        .await;
+    assert!(all_pve_balls_survived, "all live PvE balls (including Deadspace Relay Beacon) must survive /sysjunkclear");
+    assert!(junk_removed, "disposable jetcan and wreck balls must be purged");
+}

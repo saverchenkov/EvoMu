@@ -128,10 +128,8 @@ pub async fn sync_tether(ctx: &ServerContext, char_id: i64, sys_id: u32, ship_id
             })
             .collect();
         let disallow = immobilizing_disallow
-            || snap.items.values().any(|it| {
-                if it.location_id != ship_id
-                    || (!snap.module_active_states.contains(&it.item_id) && !fit_active_ids.contains(&it.item_id))
-                {
+            || snap.items.items_in_location(ship_id).any(|it| {
+                if !snap.module_active_states.contains(&it.item_id) && !fit_active_ids.contains(&it.item_id) {
                     return false;
                 }
                 let Some(ty) = ctx.sde.types.get(&it.type_id) else { return false };
@@ -145,10 +143,10 @@ pub async fn sync_tether(ctx: &ServerContext, char_id: i64, sys_id: u32, ship_id
     let Some(handle) = ctx.systems.get_handle(sys_id) else {
         return;
     };
-    let Some(mut cs) = handle.get_combat_state(ship_id).await.ok().flatten() else {
+    let Some(cs_probe) = handle.get_combat_state(ship_id).await.ok().flatten() else {
         return;
     };
-    if anchors.is_empty() && !cs.is_tethered {
+    if anchors.is_empty() && !cs_probe.is_tethered {
         return;
     }
     let Some((_, ball)) = handle.get_ball_snapshot(ship_id).await.ok().flatten() else {
@@ -180,36 +178,50 @@ pub async fn sync_tether(ctx: &ServerContext, char_id: i64, sys_id: u32, ship_id
     let in_range = anchors
         .iter()
         .any(|(pos, reach)| ball.position.distance(*pos) <= *reach);
-    let should = is_piloted
+    let base_should = is_piloted
         && in_range
         && !weapons_timer
         && !jump_timer
         && !scrambled
-        && cs.lance_disrupted_remaining_s <= 0.0
         && !has_locks
         && !has_fighters
         && !disallow_active
         && !matches!(ball.mode, MovementMode::Warp { .. });
-    let tether_toggled = cs.is_tethered != should;
-    let mut changed = tether_toggled;
-    cs.is_tethered = should;
+    let tether_toggled_arc = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tether_toggled_flag = tether_toggled_arc.clone();
+    let tether_now_arc = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tether_now_flag = tether_now_arc.clone();
+    // Mutate only tether and repair fields atomically inside the actor so concurrent
+    // weapon damage, capacitor changes, or timer ticks are never overwritten.
+    let updated = handle
+        .modify_combat_state(ship_id, move |cs| {
+            let should = base_should && cs.lance_disrupted_remaining_s <= 0.0;
+            if cs.is_tethered != should {
+                tether_toggled_flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            tether_now_flag.store(should, std::sync::atomic::Ordering::Release);
+            cs.is_tethered = should;
+            if should
+                && (cs.shield_hp < cs.max_shield_hp
+                    || cs.armor_hp < cs.max_armor_hp
+                    || cs.structure_hp < cs.max_structure_hp
+                    || cs.capacitor < cs.max_capacitor)
+            {
+                cs.shield_hp = (cs.shield_hp + cs.max_shield_hp * 0.25).min(cs.max_shield_hp);
+                cs.armor_hp = (cs.armor_hp + cs.max_armor_hp * 0.25).min(cs.max_armor_hp);
+                cs.structure_hp =
+                    (cs.structure_hp + cs.max_structure_hp * 0.25).min(cs.max_structure_hp);
+                cs.capacitor = (cs.capacitor + cs.max_capacitor * 0.25).min(cs.max_capacitor);
+            }
+        })
+        .await;
+    if !matches!(updated, Ok(Some(_))) {
+        return;
+    }
+    let should = tether_now_arc.load(std::sync::atomic::Ordering::Acquire);
+    let tether_toggled = tether_toggled_arc.load(std::sync::atomic::Ordering::Acquire);
     if should {
         handle.cancel_ship_nanite_repairs_sync(ship_id, true);
-    }
-    if should
-        && (cs.shield_hp < cs.max_shield_hp
-            || cs.armor_hp < cs.max_armor_hp
-            || cs.structure_hp < cs.max_structure_hp
-            || cs.capacitor < cs.max_capacitor)
-    {
-        cs.shield_hp = (cs.shield_hp + cs.max_shield_hp * 0.25).min(cs.max_shield_hp);
-        cs.armor_hp = (cs.armor_hp + cs.max_armor_hp * 0.25).min(cs.max_armor_hp);
-        cs.structure_hp = (cs.structure_hp + cs.max_structure_hp * 0.25).min(cs.max_structure_hp);
-        cs.capacitor = (cs.capacitor + cs.max_capacitor * 0.25).min(cs.max_capacitor);
-        changed = true;
-    }
-    if changed {
-        let _ = handle.set_combat_state(ship_id, cs).await;
     }
     if tether_toggled {
         let dbuffs = if should {
@@ -312,10 +324,9 @@ pub(crate) async fn emit_cloak_transition(ctx: &ServerContext, sys_id: u32, ship
         let time_ft = ctx.now_system_sim_filetime_ticks(Some(sys_id));
         let module_states: Vec<(i64, i64, u32, i64, f64, f64)> = ctx.db.with_snapshot(|snap| {
             snap.items
-                .values()
+                .items_in_location(ship_id)
                 .filter(|i| {
-                    i.location_id == ship_id
-                        && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.group_id == 330)
+                    ctx.sde.types.get(&i.type_id).is_some_and(|t| t.group_id == 330)
                 })
                 .map(|i| (i.owner_id, i.item_id, 2, time_ft, 1.0, 0.0))
                 .collect()
@@ -444,7 +455,6 @@ pub(crate) async fn handle_cmd_goto_point(
         ));
     };
     crate::services::nav_warp_interdiction::ensure_not_in_active_warp(&current_ball.mode)?;
-    super::sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
     ensure_ship_not_immobilized(ctx, &handle, ship_id).await?;
     ensure_not_mjd_spooling(&handle, ship_id).await?;
     let tick = finish_movement_breaking_protection(
@@ -462,6 +472,7 @@ pub(crate) async fn handle_cmd_goto_point(
             .await,
     )?;
     let res = PyRep::Integer(tick as i64);
+    sync_ship_cloak_and_mjfg_after_movement(ctx, char_id, sys_id, ship_id).await;
     cancel_pending_warp_align_if_needed(&handle, ship_id, &current_ball.mode);
     let _ = crate::services::pve_dungeon_runtime::on_dungeon_approach(
         ctx, char_id, sys_id, ship_id, None,
@@ -535,7 +546,9 @@ pub fn plan_jump_drive(
             format!("Jump drives cannot operate in or into Abyssal Deadspace ({cur_sys} -> {tgt_sys})"),
         ));
     }
-    if cur_sys == 30_100_000 || tgt_sys == 30_100_000 {
+    if cur_sys == crate::services::space_warp_jump::SOLAR_SYSTEM_ZARZAKH
+        || tgt_sys == crate::services::space_warp_jump::SOLAR_SYSTEM_ZARZAKH
+    {
         return Err(err(
             "JumpDriveForbiddenInZarzakh",
             format!("Jump drives cannot operate in or into Zarzakh ({cur_sys} -> {tgt_sys})"),
@@ -603,10 +616,9 @@ fn collect_jump_fuel_ids(
     use eve_db::InventoryFlag;
     let ids: Vec<i64> = snap
         .items
-        .values()
+        .items_in_location(ship_id)
         .filter(|i| {
-            i.location_id == ship_id
-                && i.type_id == plan.fuel_type_id
+            i.type_id == plan.fuel_type_id
                 && matches!(i.flag, InventoryFlag::SpecializedFuelBay | InventoryFlag::Cargo)
         })
         .map(|i| i.item_id)
@@ -944,7 +956,6 @@ pub(crate) async fn handle_cmd_goto_direction(
             }
         }
     }
-    super::sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
     let tick = set_mode_breaking_protection_and_throttle(
         ctx,
         &handle,
@@ -954,6 +965,7 @@ pub(crate) async fn handle_cmd_goto_direction(
         current_ball.speed_fraction <= 0.0,
     )
     .await?;
+    sync_ship_cloak_and_mjfg_after_movement(ctx, char_id, sys_id, ship_id).await;
     cancel_pending_warp_align_if_needed(&handle, ship_id, &current_ball.mode);
     Ok(PyRep::Integer(tick as i64))
 }
@@ -994,7 +1006,6 @@ pub(crate) async fn handle_cmd_stop(
         return Err(BridgeRpcError::ship_not_in_space(ship_id, Some(char_id), Some(sys_id), "CmdStop", "Active ship is not spawned in Ballpark"));
     };
     crate::services::nav_warp_interdiction::ensure_not_in_active_warp(&current_ball.mode)?;
-    super::sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
     let was_stationary_stop = matches!(current_ball.mode, MovementMode::Stop)
         && current_ball.speed_fraction <= 0.0;
     let tick = set_mode_breaking_protection_and_throttle(
@@ -1006,6 +1017,7 @@ pub(crate) async fn handle_cmd_stop(
         false,
     )
     .await?;
+    sync_ship_cloak_and_mjfg_after_movement(ctx, char_id, sys_id, ship_id).await;
     cancel_pending_warp_align_if_needed(&handle, ship_id, &current_ball.mode);
     // Live TCP sessions (`!session.address.is_empty()`) receive `[SetSpeedFraction, Stop, SetBallVelocity]`
     // via `macho_listener` / `main` draining `observer_events` into a single `DoDestinyUpdate`.
@@ -1111,9 +1123,8 @@ pub(crate) async fn handle_cmd_set_speed_fraction(
         // Pure no-op during final `<= 4.0 s` warp deceleration skew (`#1439`).
         return Ok(PyRep::Integer(snap_tick as i64));
     }
-    super::sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
     let clamped = fraction.clamp(0.0, 1.0);
-    if let MovementMode::Warp {
+    let warp_tick = if let MovementMode::Warp {
         destination,
         phase: eve_destiny::WarpPhase::Aligning,
         ..
@@ -1130,7 +1141,7 @@ pub(crate) async fn handle_cmd_set_speed_fraction(
             )
             .await?;
             cancel_pending_warp_align_if_needed(&handle, ship_id, &current_ball.mode);
-            return Ok(PyRep::Integer(tick as i64));
+            Some(tick)
         } else if clamped < 0.75 {
             let dir = (destination - current_ball.position).normalize_or_zero();
             let direction = if dir.length_squared() > 1e-6 { dir } else { DVec3::X };
@@ -1144,27 +1155,36 @@ pub(crate) async fn handle_cmd_set_speed_fraction(
             )
             .await?;
             cancel_pending_warp_align_if_needed(&handle, ship_id, &current_ball.mode);
-            return handle
-                .set_speed_fraction(ship_id, clamped)
-                .await
-                .map(|tick| PyRep::Integer(tick as i64))
-                .map_err(map_destiny_nav_err);
-        }
-    }
-    let tick = finish_movement_breaking_protection(
-        ctx,
-        char_id,
-        ship_id,
-        handle
-            .set_speed_fraction_breaking_protection(
-                ship_id,
-                Some(char_id),
-                clamped,
-                crate::system_actor::ProtectionBreakReason::SubwarpMovement,
-                ctx.now_unix(),
+            Some(
+                handle
+                    .set_speed_fraction(ship_id, clamped)
+                    .await
+                    .map_err(map_destiny_nav_err)?,
             )
-            .await,
-    )?;
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let tick = match warp_tick {
+        Some(t) => t,
+        None => finish_movement_breaking_protection(
+            ctx,
+            char_id,
+            ship_id,
+            handle
+                .set_speed_fraction_breaking_protection(
+                    ship_id,
+                    Some(char_id),
+                    clamped,
+                    crate::system_actor::ProtectionBreakReason::SubwarpMovement,
+                    ctx.now_unix(),
+                )
+                .await,
+        )?,
+    };
+    sync_ship_cloak_and_mjfg_after_movement(ctx, char_id, sys_id, ship_id).await;
     Ok(PyRep::Integer(tick as i64))
 }
 
@@ -1253,7 +1273,6 @@ pub(crate) async fn handle_cmd_orbit_or_follow(
         );
         return Ok(PyRep::Integer(snap_tick as i64));
     }
-    super::sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
     let needs_full_speed =
         !matches!(mode, MovementMode::Follow { .. }) && current_ball.speed_fraction <= 0.0;
     let tick = set_mode_breaking_protection_and_throttle(
@@ -1265,6 +1284,7 @@ pub(crate) async fn handle_cmd_orbit_or_follow(
         needs_full_speed,
     )
     .await?;
+    sync_ship_cloak_and_mjfg_after_movement(ctx, char_id, sys_id, ship_id).await;
     let res = PyRep::Integer(tick as i64);
     let _ = ctx.systems.ensure_stargate_destination_loaded_for_intent(
         sys_id,
@@ -1349,7 +1369,7 @@ pub(crate) async fn handle_cmd_align_to(
                 client_error: None,
             });
         }
-        if sys_id == 30_100_000 {
+        if sys_id == crate::services::space_warp_jump::SOLAR_SYSTEM_ZARZAKH {
             return Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::DunBlacklistCannotWarp));
         }
         ctx.db.with_snapshot(|snap| {
@@ -1373,7 +1393,6 @@ pub(crate) async fn handle_cmd_align_to(
     let direction = if dir.length_squared() > 1e-6 { dir } else { DVec3::X };
     ensure_ship_not_immobilized(ctx, &handle, ship_id).await?;
     ensure_not_mjd_spooling(&handle, ship_id).await?;
-    super::sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
     let tick = set_mode_breaking_protection_and_throttle(
         ctx,
         &handle,
@@ -1383,6 +1402,7 @@ pub(crate) async fn handle_cmd_align_to(
         true,
     )
     .await?;
+    sync_ship_cloak_and_mjfg_after_movement(ctx, char_id, sys_id, ship_id).await;
     let res = PyRep::Integer(tick as i64);
     if target_id > 0 {
         let _ = ctx.systems.ensure_stargate_destination_loaded_for_intent(
@@ -1403,21 +1423,54 @@ pub(crate) async fn handle_cmd_align_to(
     Ok(res)
 }
 
+const TYPE_ID_CAPITAL_MJFG: u32 = 83485;
+
 pub(crate) async fn sync_ship_cloak_and_mjfg_from_fitting(
     ctx: &ServerContext,
     char_id: i64,
     sys_id: u32,
     ship_id: i64,
 ) {
+    sync_ship_cloak_and_mjfg_with_options(ctx, char_id, sys_id, ship_id, false).await;
+}
+
+/// Passive post-movement / warp cloak & MJFG reconciliation that respects an active
+/// proximity/forced actor decloak window (`!cs.is_cloaked && decloak_targeting_delay > 0`
+/// with no fresh cloak cycle velocity multiplier) and cleans up stale `module_active_states`
+/// without interfering with explicit `dogmaIM.Activate` re-cloaking (`F-OWN-1`, `RT-80`).
+pub(crate) async fn sync_ship_cloak_and_mjfg_after_movement(
+    ctx: &ServerContext,
+    char_id: i64,
+    sys_id: u32,
+    ship_id: i64,
+) {
+    sync_ship_cloak_and_mjfg_with_options(ctx, char_id, sys_id, ship_id, true).await;
+}
+
+async fn sync_ship_cloak_and_mjfg_with_options(
+    ctx: &ServerContext,
+    char_id: i64,
+    sys_id: u32,
+    ship_id: i64,
+    respect_actor_decloak_delay: bool,
+) {
+    #[derive(Default)]
+    struct CloakSyncOutcome {
+        cloak_before: bool,
+        cloak_now: bool,
+        new_max_velocity: Option<f64>,
+        record_cloak_db: Option<bool>,
+        clear_stale_cloak_db: bool,
+    }
+
     let (has_cloak_mod, active_cloak, active_cap_mjfg, db_ship_type_id) =
         ctx.db.with_snapshot(|snap| {
             let mut has_cloak = false;
             let mut active_cloak: Option<(i64, u32)> = None;
             let mut cap_mjfg = false;
             let ship_tid = snap.items.get(&ship_id).map(|i| i.type_id);
-            for item in snap.items.values() {
+            for item in snap.items.items_in_location(ship_id) {
                 if item.owner_id == char_id
-                    && item.location_id == ship_id
                     && matches!(item.flag as u16, 11..=34 | 125..=132)
                 {
                     let is_active = snap.module_active_states.contains(&item.item_id);
@@ -1433,7 +1486,7 @@ pub(crate) async fn sync_ship_cloak_and_mjfg_from_fitting(
                             active_cloak = Some((item.item_id, item.type_id));
                         }
                     }
-                    if item.type_id == 83485 && is_active {
+                    if item.type_id == TYPE_ID_CAPITAL_MJFG && is_active {
                         cap_mjfg = true;
                     }
                 }
@@ -1446,145 +1499,184 @@ pub(crate) async fn sync_ship_cloak_and_mjfg_from_fitting(
     let Some(handle) = ctx.systems.get_handle(sys_id) else {
         return;
     };
-    let Some(mut cs) = handle.get_combat_state(ship_id).await.ok().flatten() else {
+    let Some(cs_probe) = handle.get_combat_state(ship_id).await.ok().flatten() else {
         return;
     };
-    if !has_cloak_mod && !active_cap_mjfg && !cs.is_cloaked {
+    if !has_cloak_mod && !active_cap_mjfg && !cs_probe.is_cloaked {
         return;
     }
-    let Some((_, mut ball)) = handle.get_ball_snapshot(ship_id).await.ok().flatten() else {
+    let Some((_, ball)) = handle.get_ball_snapshot(ship_id).await.ok().flatten() else {
         return;
     };
 
-    let mut cs_changed = false;
-    let mut ball_changed = false;
-    let cloak_before = cs.is_cloaked;
     let ship_type_id = db_ship_type_id.unwrap_or(ball.type_id);
-
     let in_abyssal = is_abyssal_system(&ctx.sde, sys_id);
-    if let Some((cloak_item_id, cloak_type_id)) = active_cloak.filter(|_| !in_abyssal) {
-        let is_covert = ctx
-            .sde
-            .types
-            .get(&cloak_type_id)
-            .map(|t| {
-                t.effect_ids.iter().any(|&eid| {
-                    ctx.sde
-                        .effects
-                        .get(&eid)
-                        .is_some_and(|e| e.name == "cloakingWarpSafe" || e.is_warp_safe)
+    let cloak_params = active_cloak
+        .filter(|_| !in_abyssal)
+        .map(|(cloak_item_id, cloak_type_id)| {
+            let is_covert = ctx
+                .sde
+                .types
+                .get(&cloak_type_id)
+                .map(|t| {
+                    t.effect_ids.iter().any(|&eid| {
+                        ctx.sde
+                            .effects
+                            .get(&eid)
+                            .is_some_and(|e| e.name == "cloakingWarpSafe" || e.is_warp_safe)
+                    })
                 })
+                .unwrap_or(false);
+            let vel_attr_id =
+                crate::services::space_navigation_advanced::max_velocity_cloak_attr_id(&ctx.sde);
+            let vel_mult = if is_covert {
+                1.0
+            } else {
+                vel_attr_id
+                    .and_then(|aid| {
+                        ctx.sde
+                            .types
+                            .get(&cloak_type_id)
+                            .and_then(|t| t.default_attributes.get(&aid).copied())
+                    })
+                    .unwrap_or(1.0)
+            };
+            let cloaking_skill = ctx
+                .character_skill_levels(char_id)
+                .get(&11579)
+                .copied()
+                .unwrap_or(0);
+            let targeting_delay_s =
+                crate::services::space_navigation_advanced::compute_decloak_targeting_delay_for_module(
+                    ctx,
+                    char_id,
+                    ship_id,
+                    ship_type_id,
+                    Some(cloak_item_id),
+                    cloak_type_id,
+                    cloaking_skill as u8,
+                );
+            (is_covert, vel_mult, targeting_delay_s)
+        });
+    let cloak_recorded = ctx.db.with_snapshot(|snap| {
+        crate::services::mobile_deployables::read_deployable_state_snap(snap)
+            .cloak_activated_unix
+            .contains_key(&ship_id)
+    });
+
+    let outcome_arc = std::sync::Arc::new(std::sync::Mutex::new(CloakSyncOutcome::default()));
+    let outcome_for_closure = outcome_arc.clone();
+    // Apply only cloak and MJFG mutations inside the actor so concurrent damage,
+    // capacitor drain/recharge, and unrelated timers are never clobbered.
+    let modified = handle
+        .modify_combat_state(ship_id, move |cs| {
+            let mut ball_scratch = ball;
+            let mut ball_changed = false;
+            let mut record_cloak_db = None;
+            let cloak_before = cs.is_cloaked;
+            // Only suppress stale DB cloak state during passive post-movement syncs when
+            // `decloak_targeting_delay_remaining_s > 0` and no active cloak cycle multiplier
+            // has been staged by `dogmaIM.Activate` (`F-OWN-1`, `RT-80`).
+            let actor_recently_decloaked = respect_actor_decloak_delay
+                && !cs.is_cloaked
+                && cs.decloak_targeting_delay_remaining_s > 0.0
+                && cs.cloak_velocity_multiplier.is_none();
+
+            if let Some((is_covert, vel_mult, targeting_delay_s)) =
+                cloak_params.filter(|_| !actor_recently_decloaked)
+            {
+                if !cs.is_cloaked {
+                    cs.capture_missing_baselines(&ball_scratch);
+                    cs.cloak_velocity_multiplier = Some(vel_mult);
+                    cs.recompute_attributes(&mut ball_scratch);
+                    cs.is_cloaked = true;
+                    cs.is_covert_cloak = is_covert;
+                    cs.cloak_stabilization_remaining_s = 900.0;
+                    cs.cloak_configured_targeting_delay_s = targeting_delay_s;
+                    if !cloak_recorded {
+                        record_cloak_db = Some(true);
+                    }
+                    ball_changed = true;
+                } else {
+                    if cs.is_covert_cloak != is_covert {
+                        cs.is_covert_cloak = is_covert;
+                    }
+                    if cs.cloak_stabilization_remaining_s <= 0.0 && !cloak_recorded {
+                        cs.cloak_stabilization_remaining_s = 900.0;
+                    }
+                    if !cloak_recorded {
+                        record_cloak_db = Some(true);
+                    }
+                    if (cs.cloak_configured_targeting_delay_s - targeting_delay_s).abs() > 1e-6 {
+                        cs.cloak_configured_targeting_delay_s = targeting_delay_s;
+                    }
+                }
+            } else if cs.is_cloaked && (cs.gate_cloak_remaining_ticks == 0 || in_abyssal) {
+                cs.is_cloaked = false;
+                cs.is_covert_cloak = false;
+                cs.cloak_stabilization_remaining_s = 0.0;
+                record_cloak_db = Some(false);
+                cs.decloak_targeting_delay_remaining_s = cs
+                    .decloak_targeting_delay_remaining_s
+                    .max(cs.cloak_configured_targeting_delay_s);
+                if cs.cloak_velocity_multiplier.take().is_some() {
+                    cs.recompute_attributes(&mut ball_scratch);
+                    ball_changed = true;
+                }
+            } else if !cs.is_cloaked {
+                if in_abyssal && cs.cloak_velocity_multiplier.take().is_some() {
+                    cs.recompute_attributes(&mut ball_scratch);
+                    ball_changed = true;
+                }
+                if cloak_recorded {
+                    record_cloak_db = Some(false);
+                }
+            }
+
+            if active_cap_mjfg && cs.mjfg_spool_remaining_s <= 0.0 && cs.mjfg_sig_multiplier.is_none() {
+                cs.capture_missing_baselines(&ball_scratch);
+                cs.mjfg_spool_remaining_s = 9.0;
+                cs.mjfg_sig_multiplier = Some(2.5);
+                cs.recompute_attributes(&mut ball_scratch);
+            }
+
+            if let Ok(mut out) = outcome_for_closure.lock() {
+                out.cloak_before = cloak_before;
+                out.cloak_now = cs.is_cloaked;
+                out.new_max_velocity = ball_changed.then_some(ball_scratch.max_velocity);
+                out.record_cloak_db = record_cloak_db;
+                out.clear_stale_cloak_db = actor_recently_decloaked && cloak_params.is_some();
+            }
+        })
+        .await;
+    if !matches!(modified, Ok(Some(_))) {
+        return;
+    }
+
+    let (cloak_before, cloak_now, new_max_velocity, record_cloak_db, clear_stale_cloak_db) =
+        outcome_arc
+            .lock()
+            .map(|out| {
+                (
+                    out.cloak_before,
+                    out.cloak_now,
+                    out.new_max_velocity,
+                    out.record_cloak_db,
+                    out.clear_stale_cloak_db,
+                )
             })
-            .unwrap_or(false);
-        let vel_attr_id =
-            crate::services::space_navigation_advanced::max_velocity_cloak_attr_id(&ctx.sde);
-        let vel_mult = if is_covert {
-            1.0
-        } else {
-            vel_attr_id
-                .and_then(|aid| {
-                    ctx.sde
-                        .types
-                        .get(&cloak_type_id)
-                        .and_then(|t| t.default_attributes.get(&aid).copied())
-                })
-                .unwrap_or(1.0)
-        };
-        let cloaking_skill = ctx
-            .character_skill_levels(char_id)
-            .get(&11579)
-            .copied()
-            .unwrap_or(0);
-        let targeting_delay_s =
-            crate::services::space_navigation_advanced::compute_decloak_targeting_delay_for_module(
-                ctx,
-                char_id,
-                ship_id,
-                ship_type_id,
-                Some(cloak_item_id),
-                cloak_type_id,
-                cloaking_skill as u8,
-            );
-        let cloak_recorded = ctx.db.with_snapshot(|snap| {
-            crate::services::mobile_deployables::read_deployable_state_snap(snap)
-                .cloak_activated_unix
-                .contains_key(&ship_id)
-        });
-        if !cs.is_cloaked {
-            cs.capture_missing_baselines(&ball);
-            cs.cloak_velocity_multiplier = Some(vel_mult);
-            cs.recompute_attributes(&mut ball);
-            cs.is_cloaked = true;
-            cs.is_covert_cloak = is_covert;
-            cs.cloak_stabilization_remaining_s = 900.0;
-            cs.cloak_configured_targeting_delay_s = targeting_delay_s;
-            if !cloak_recorded {
-                crate::services::mobile_deployables_ext::record_ship_cloak_activated(ctx, ship_id);
-            }
-            cs_changed = true;
-            ball_changed = true;
-        } else {
-            if cs.is_covert_cloak != is_covert {
-                cs.is_covert_cloak = is_covert;
-                cs_changed = true;
-            }
-            if cs.cloak_stabilization_remaining_s <= 0.0 && !cloak_recorded {
-                cs.cloak_stabilization_remaining_s = 900.0;
-                cs_changed = true;
-            }
-            if !cloak_recorded {
-                crate::services::mobile_deployables_ext::record_ship_cloak_activated(ctx, ship_id);
-            }
-            if (cs.cloak_configured_targeting_delay_s - targeting_delay_s).abs() > 1e-6 {
-                cs.cloak_configured_targeting_delay_s = targeting_delay_s;
-                cs_changed = true;
-            }
-        }
-    } else if cs.is_cloaked && (cs.gate_cloak_remaining_ticks == 0 || in_abyssal) {
-        cs.is_cloaked = false;
-        cs.is_covert_cloak = false;
-        cs.cloak_stabilization_remaining_s = 0.0;
-        crate::services::mobile_deployables_ext::clear_ship_cloak_activated(ctx, ship_id);
-        cs.decloak_targeting_delay_remaining_s = cs
-            .decloak_targeting_delay_remaining_s
-            .max(cs.cloak_configured_targeting_delay_s);
-        if cs.cloak_velocity_multiplier.take().is_some() {
-            cs.recompute_attributes(&mut ball);
-            ball_changed = true;
-        }
-        cs_changed = true;
-    } else if !cs.is_cloaked {
-        if in_abyssal && cs.cloak_velocity_multiplier.take().is_some() {
-            cs.recompute_attributes(&mut ball);
-            ball_changed = true;
-            cs_changed = true;
-        }
-        let cloak_recorded = ctx.db.with_snapshot(|snap| {
-            crate::services::mobile_deployables::read_deployable_state_snap(snap)
-                .cloak_activated_unix
-                .contains_key(&ship_id)
-        });
-        if cloak_recorded {
-            crate::services::mobile_deployables_ext::clear_ship_cloak_activated(ctx, ship_id);
-        }
+            .unwrap_or((false, false, None, None, false));
+
+    match record_cloak_db {
+        Some(true) => crate::services::mobile_deployables_ext::record_ship_cloak_activated(ctx, ship_id),
+        Some(false) => crate::services::mobile_deployables_ext::clear_ship_cloak_activated(ctx, ship_id),
+        None => {}
     }
 
-    if active_cap_mjfg && cs.mjfg_spool_remaining_s <= 0.0 && cs.mjfg_sig_multiplier.is_none() {
-        cs.capture_missing_baselines(&ball);
-        cs.mjfg_spool_remaining_s = 9.0;
-        cs.mjfg_sig_multiplier = Some(2.5);
-        cs.recompute_attributes(&mut ball);
-        cs_changed = true;
-    }
-
-    let cloak_now = cs.is_cloaked;
-    if ball_changed {
+    if let Some(max_velocity) = new_max_velocity {
         // Update `max_velocity` in-place via `SetMaxSpeed` rather than calling `spawn_ball`,
         // which would remove and re-add the ball, wiping `CombatState` and breaking target locks.
-        let _ = handle.set_ball_max_velocity(ship_id, ball.max_velocity).await;
-    }
-    if cs_changed {
-        let _ = handle.set_combat_state(ship_id, cs).await;
+        let _ = handle.set_ball_max_velocity(ship_id, max_velocity).await;
     }
     if cloak_now != cloak_before {
         emit_cloak_transition(ctx, sys_id, ship_id, cloak_now).await;
@@ -1597,7 +1689,7 @@ pub(crate) async fn sync_ship_cloak_and_mjfg_from_fitting(
             );
         }
     }
-    if in_abyssal {
+    if in_abyssal || clear_stale_cloak_db {
         if let Some((cloak_item_id, _)) = active_cloak {
             let mut removed = false;
             let _: Result<(), ()> = ctx.db.try_with_mut_snapshot(|snap| {

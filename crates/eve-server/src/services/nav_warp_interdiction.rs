@@ -43,20 +43,233 @@ fn nav_err(code: &'static str, message: impl Into<String>) -> BridgeRpcError {
 
 /// Emits canonical `OnJumpCloakCancelled` / `OnInvulnCancelled` transitions produced atomically by
 /// actor movement commands (`#1384`, `#1486`).
-fn emit_movement_protection_events(
+pub(crate) fn emit_movement_protection_events(
     ctx: &ServerContext,
     char_id: i64,
     ship_id: i64,
     is_covert_cloaked: bool,
-    mut events: crate::system_actor::ProtectionBreakEvents,
+    mut protection_events: crate::system_actor::ProtectionBreakEvents,
 ) {
     if is_covert_cloaked {
-        events.gate_cloak_broken = false;
-        events.non_gate_cloak_broken = false;
+        protection_events.gate_cloak_broken = false;
+        protection_events.non_gate_cloak_broken = false;
     }
     crate::services::space_destiny::emit_protection_break_notifications(
-        ctx, char_id, ship_id, &events,
+        ctx,
+        char_id,
+        ship_id,
+        &protection_events,
     );
+}
+
+/// Parameters for shared atomic warp-capacitor debit and warp initiation (`RT-53`, `RT-78`, `RT-85`).
+pub(crate) struct WarpCommitParams {
+    pub char_id: i64,
+    pub ship_id: i64,
+    pub sys_id: u32,
+    pub origin_pos: DVec3,
+    pub raw_dest_pos: DVec3,
+    pub ship_type_id: u32,
+    pub ship_mass: f64,
+    pub is_covert_cloaked: bool,
+    pub cap_module_label: &'static str,
+    pub asteroid_belt_target_id: Option<Option<i64>>,
+}
+
+/// Outcome returned by [`commit_warp_with_capacitor`].
+#[derive(Debug)]
+pub(crate) struct WarpCommitOutcome {
+    pub tick: u64,
+    pub dest_pos: DVec3,
+    pub protection_events: crate::system_actor::ProtectionBreakEvents,
+}
+
+/// Checks warp capacitor eligibility read-only (without a 250 GJ magic refill), commits warp on
+/// `SystemActor`, and debits capacitor against live `CombatState` after warp initiation succeeds
+/// (`RT-53`, `RT-78`, `RT-85`). Note: combining warp validation, live cap debit, and mode
+/// transition into a single `StartWarp` actor message requires out-of-scope `system_actor` work.
+pub(crate) async fn commit_warp_with_capacitor(
+    ctx: &ServerContext,
+    sys_handle: &crate::system_actor::SystemHandle,
+    params: WarpCommitParams,
+) -> Result<WarpCommitOutcome, BridgeRpcError> {
+    const AU_IN_METERS: f64 = 149_597_870_700.0;
+    const ATTR_WARP_CAPACITOR_NEED: u16 = 153;
+    const SKILL_WARP_DRIVE_OPERATION: u32 = 3455;
+
+    let WarpCommitParams {
+        char_id,
+        ship_id,
+        sys_id,
+        origin_pos,
+        raw_dest_pos,
+        ship_type_id,
+        ship_mass,
+        is_covert_cloaked,
+        cap_module_label,
+        asteroid_belt_target_id,
+    } = params;
+
+    let requested_dist_m = origin_pos.distance(raw_dest_pos);
+    let warp_dir = (raw_dest_pos - origin_pos).normalize_or_zero();
+
+    let base_warp_cap_need = ctx
+        .sde
+        .types
+        .get(&ship_type_id)
+        .and_then(|t| t.default_attributes.get(&ATTR_WARP_CAPACITOR_NEED).copied())
+        .unwrap_or(1.24e-6);
+    let wdo_lvl = ctx.db.with_snapshot(|snap| {
+        snap.skills
+            .get(&char_id)
+            .and_then(|m| m.get(&SKILL_WARP_DRIVE_OPERATION))
+            .map(|s| s.level.min(5))
+            .unwrap_or(0)
+    });
+    let eff_warp_cap_need = base_warp_cap_need * (1.0 - 0.10 * (wdo_lvl as f64));
+    let cap_per_m = (eff_warp_cap_need * ship_mass) / AU_IN_METERS;
+    let req_cap = cap_per_m * requested_dist_m;
+
+    let (dest_pos, debit_cap, needs_covert_sync) =
+        if let Ok(Some(cs)) = sys_handle.get_combat_state(ship_id).await {
+            let old_cap = cs.capacitor;
+            let (final_dest_pos, debit) = if old_cap < req_cap {
+                let affordable_dist_m = if cap_per_m > 0.0 {
+                    old_cap / cap_per_m
+                } else {
+                    requested_dist_m
+                };
+                if affordable_dist_m < 150_000.0 {
+                    return Err(BridgeRpcError::not_enough_capacitor(
+                        Some(ship_id),
+                        cap_module_label,
+                        cap_per_m * 150_000.0,
+                        old_cap,
+                        format!(
+                            "Insufficient capacitor ({old_cap:.3} GJ) to initiate minimum 150 km warp (affordable distance {affordable_dist_m:.1} m)"
+                        ),
+                    ));
+                }
+                (origin_pos + warp_dir * affordable_dist_m, old_cap.max(0.0))
+            } else {
+                (raw_dest_pos, req_cap.max(0.0))
+            };
+            let needs_covert = is_covert_cloaked && cs.is_cloaked && !cs.is_covert_cloak;
+            (final_dest_pos, Some(debit), needs_covert)
+        } else {
+            (raw_dest_pos, None, false)
+        };
+
+    if needs_covert_sync {
+        // Ensure a stale `is_covert_cloak = false` flag on `CombatState` does not cause
+        // `ballpark.set_movement_mode` to reject a verified active Covert Ops cloak module.
+        let _ = sys_handle
+            .modify_combat_state(ship_id, |live_cs| {
+                if live_cs.is_cloaked && !live_cs.is_covert_cloak {
+                    live_cs.is_covert_cloak = true;
+                }
+            })
+            .await;
+    }
+
+    if let Some(target_id_opt) = asteroid_belt_target_id {
+        let has_belt = ctx.sde.celestials_in_system(sys_id).into_iter().any(|c| {
+            c.group_id == 9
+                && (target_id_opt.is_some_and(|tid| c.celestial_id == tid)
+                    || c.position.distance(dest_pos) <= 200_000.0)
+        });
+        if has_belt {
+            let _ = sys_handle.populate_asteroid_belt_entities().await;
+        }
+    }
+
+    let warp_speed = crate::services::space_destiny::compute_pilot_warp_speed_au_s(
+        ctx,
+        char_id,
+        sys_id,
+        ship_type_id,
+    );
+    let mode = MovementMode::new_warp(origin_pos, dest_pos, warp_speed);
+    let now = ctx.now_unix();
+    let (tick, protection_events) = sys_handle
+        .set_warp_movement_mode_breaking_protection(
+            ship_id,
+            Some(char_id),
+            mode,
+            crate::system_actor::WarpProvenance::PlayerOrFleetWarp,
+            crate::system_actor::ProtectionBreakReason::WarpInitiation,
+            now,
+        )
+        .await
+        .map_err(|e| {
+            if e.contains("ShipAlreadyInWarp") {
+                return BridgeRpcError::ship_already_in_warp(
+                    Some(ship_id),
+                    "WarpTo",
+                    None,
+                    e,
+                );
+            }
+            let code = if e.contains("WarpScrambled") {
+                "WarpScrambled"
+            } else if e.contains("CloakedCannotWarp") {
+                "CloakedCannotWarp"
+            } else {
+                ERR_DESTINY_COMMAND_FAILED
+            };
+            BridgeRpcError {
+                code: code.into(),
+                message: e,
+                client_error: None,
+            }
+        })?;
+
+    // Debit capacitor only AFTER warp initiation commits, relative to live actor capacitor
+    // (preserving concurrent neutralizer drains and avoiding pre-debit + refund races).
+    if let Some(debit) = debit_cap.filter(|d| *d > 0.0) {
+        match sys_handle.get_combat_state(ship_id).await {
+            Ok(Some(live_cs)) => {
+                let live_old_cap = live_cs.capacitor;
+                let live_new_cap = (live_old_cap - debit).max(0.0);
+                // Use `set_capacitor` rather than `modify_combat_state` so custom ball kinematics
+                // (`inertia`, `mass`) are never overwritten by attribute recomputation.
+                if let Err(err) = sys_handle.set_capacitor(ship_id, live_new_cap).await {
+                    tracing::warn!(
+                        ship_id,
+                        error = %err,
+                        "commit_warp_with_capacitor failed to debit live capacitor after warp commit"
+                    );
+                } else {
+                    let _ = ctx.notify_ship_capacitor_change(
+                        char_id,
+                        ship_id,
+                        live_new_cap,
+                        live_cs.max_capacitor,
+                        Some(live_old_cap),
+                    );
+                }
+            }
+            Ok(None) => {
+                tracing::warn!(
+                    ship_id,
+                    "commit_warp_with_capacitor skipped post-warp debit: missing combat state"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    ship_id,
+                    error = %err,
+                    "commit_warp_with_capacitor failed to read post-warp live capacitor"
+                );
+            }
+        }
+    }
+
+    Ok(WarpCommitOutcome {
+        tick,
+        dest_pos,
+        protection_events,
+    })
 }
 
 /// Mirrors `CharacterRecord.autopilot_waypoints` into `CharacterSettingsSvc` (`"waypoints"`),
@@ -584,10 +797,6 @@ pub(crate) async fn execute_agency_content_warp(
 ) -> Result<(), BridgeRpcError> {
     validate_pre_warp_common(ctx, char_id, ship_id, sys_id, sys_handle).await?;
     ensure_not_in_active_warp(&current_ball.mode)?;
-    crate::services::space_destiny::sync_ship_cloak_and_mjfg_from_fitting(
-        ctx, char_id, sys_id, ship_id,
-    )
-    .await;
 
     let validated = ctx
         .validate_ship_movement(
@@ -619,134 +828,52 @@ pub(crate) async fn execute_agency_content_warp(
         None,
     )?;
 
-    let mut dest_pos = check_warp_interdiction_and_adjust_dest(
+    let dest_pos = check_warp_interdiction_and_adjust_dest(
         sys_handle,
         ship_id,
         current_ball.position,
         raw_dest_pos,
     )?;
-    let requested_dist_m = current_ball.position.distance(dest_pos);
-    let warp_dir = (dest_pos - current_ball.position).normalize_or_zero();
 
-    let (base_warp_cap_need, sde_max_cap) = ctx
-        .sde
-        .types
-        .get(&current_ball.type_id)
-        .map(|t| {
-            let wcn = t.default_attributes.get(&153).copied().unwrap_or(1.24e-6);
-            let cap = t.default_attributes.get(&482).copied().unwrap_or(250.0);
-            (wcn, cap)
-        })
-        .unwrap_or((1.24e-6, 250.0));
-    let wdo_lvl = ctx.db.with_snapshot(|snap| {
-        snap.skills
-            .get(&char_id)
-            .and_then(|m| m.get(&3455))
-            .map(|s| s.level.min(5))
-            .unwrap_or(0)
-    });
-    let eff_warp_cap_need = base_warp_cap_need * (1.0 - 0.10 * (wdo_lvl as f64));
-    let cap_per_m = (eff_warp_cap_need * current_ball.mass) / 149_597_870_700.0;
-    let req_cap = cap_per_m * requested_dist_m;
-
-    let mut cap_debit_update: Option<(f64, f64, f64)> = None;
-    if let Ok(Some(mut cs)) = sys_handle.get_combat_state(ship_id).await {
-        if (cs.max_capacitor - 250.0).abs() < 1e-6
-            && (cs.capacitor - 250.0).abs() < 1e-6
-            && sde_max_cap > 250.0
-        {
-            cs.max_capacitor = sde_max_cap;
-            cs.capacitor = sde_max_cap;
-        }
-        let old_cap = cs.capacitor;
-        if cs.capacitor < req_cap {
-            let affordable_dist_m = if cap_per_m > 0.0 {
-                cs.capacitor / cap_per_m
-            } else {
-                requested_dist_m
-            };
-            if affordable_dist_m < 150_000.0 {
-                return Err(BridgeRpcError::not_enough_capacitor(
-                    Some(ship_id),
-                    "Warp Drive",
-                    cap_per_m * 150_000.0,
-                    cs.capacitor,
-                    format!(
-                        "Insufficient capacitor ({:.3} GJ) to initiate minimum 150 km warp",
-                        cs.capacitor
-                    ),
-                ));
-            }
-            dest_pos = current_ball.position + warp_dir * affordable_dist_m;
-            cs.capacitor = 0.0;
-        } else {
-            cs.capacitor = (cs.capacitor - req_cap).max(0.0);
-        }
-        cap_debit_update = Some((cs.capacitor, cs.max_capacitor, old_cap));
-    }
-
-    let warp_speed = crate::services::space_destiny::compute_pilot_warp_speed_au_s(
+    let outcome = commit_warp_with_capacitor(
         ctx,
-        char_id,
-        sys_id,
-        current_ball.type_id,
-    );
-    let mode = MovementMode::new_warp(current_ball.position, dest_pos, warp_speed);
-    let now = ctx.now_unix();
-    let (_tick, protection_events) = match sys_handle
-        .set_warp_movement_mode_breaking_protection(
-            ship_id,
-            Some(char_id),
-            mode,
-            crate::system_actor::WarpProvenance::PlayerOrFleetWarp,
-            crate::system_actor::ProtectionBreakReason::WarpInitiation,
-            now,
-        )
-        .await
-    {
-        Ok(res) => res,
-        Err(e) => {
-            if e.contains("ShipAlreadyInWarp") {
-                return Err(BridgeRpcError::ship_already_in_warp(
-                    Some(ship_id),
-                    "WarpTo",
-                    None,
-                    e,
-                ));
-            }
-            let code = if e.contains("WarpScrambled") {
-                "WarpScrambled"
-            } else if e.contains("CloakedCannotWarp") {
-                "CloakedCannotWarp"
-            } else {
-                ERR_DESTINY_COMMAND_FAILED
-            };
-            return Err(BridgeRpcError {
-                code: code.into(),
-                message: e,
-                client_error: None,
-            });
-        }
-    };
-    if let Some((new_cap, max_cap, old_cap)) = cap_debit_update {
-        let _ = sys_handle.set_capacitor(ship_id, new_cap).await;
-        let _ = ctx.notify_ship_capacitor_change(
+        sys_handle,
+        WarpCommitParams {
             char_id,
             ship_id,
-            new_cap,
-            max_cap,
-            Some(old_cap),
-        );
-    }
-    emit_movement_protection_events(ctx, char_id, ship_id, is_covert_cloaked, protection_events);
+            sys_id,
+            origin_pos: current_ball.position,
+            raw_dest_pos: dest_pos,
+            ship_type_id: current_ball.type_id,
+            ship_mass: current_ball.mass,
+            is_covert_cloaked,
+            cap_module_label: "Warp Drive",
+            asteroid_belt_target_id: None,
+        },
+    )
+    .await?;
+
+    emit_movement_protection_events(
+        ctx,
+        char_id,
+        ship_id,
+        is_covert_cloaked,
+        outcome.protection_events,
+    );
+    // Sync tether/cloak after warp initiation succeeds so rejected warps cannot mutate
+    // ballpark/cloak state (`RT-79`) and `sync_tether` never grants free repair in `Warp`.
+    crate::services::space_destiny::space_nav_travel::sync_ship_cloak_and_mjfg_after_movement(
+        ctx, char_id, sys_id, ship_id,
+    )
+    .await;
     on_warp_initiated_hooks(ctx, sys_handle, char_id, ship_id, sys_id).await;
     crate::services::space_destiny::track_player_or_fleet_warp(sys_handle, ship_id, char_id);
     Ok(())
 }
 
 /// Validates subwarp navigation guards (active warp, tourney move lock, immobilization, MJD spool),
-/// issues `GotoPoint`, and after movement commits breaks invulnerability and safe-logoff countdown
-/// while preserving covert cloak.
+/// issues `GotoPoint`, and after movement commits syncs fitting state and breaks invulnerability and
+/// safe-logoff countdown while preserving covert cloak.
 pub(crate) async fn execute_subwarp_goto_point(
     ctx: &ServerContext,
     sys_handle: &crate::system_actor::SystemHandle,
@@ -762,10 +889,6 @@ pub(crate) async fn execute_subwarp_goto_point(
         "steer structure",
     )?;
     ensure_not_in_active_warp(&current_ball.mode)?;
-    crate::services::space_destiny::sync_ship_cloak_and_mjfg_from_fitting(
-        ctx, char_id, sys_id, ship_id,
-    )
-    .await;
     crate::services::tourney_service::check_tourney_move_restricted(ctx, sys_id, char_id)?;
     if crate::services::tactical_modules::has_lance_caster_lock(ctx, ship_id) {
         return Err(nav_err(
@@ -773,20 +896,20 @@ pub(crate) async fn execute_subwarp_goto_point(
             "Ship is immobilized while superweapon warmup or 5-minute Lance caster lock is active",
         ));
     }
-    let post_sync_ball = sys_handle
+    let live_ball = sys_handle
         .get_ball_snapshot(ship_id)
         .await
         .ok()
         .flatten()
         .map(|(_, b)| b);
-    if let Some(ref b) = post_sync_ball {
+    if let Some(ref b) = live_ball {
         ensure_not_in_active_warp(&b.mode)?;
     }
-    let post_sync_max_velocity = post_sync_ball
+    let live_max_velocity = live_ball
         .as_ref()
         .map(|b| b.max_velocity)
         .unwrap_or(current_ball.max_velocity);
-    if post_sync_max_velocity <= 1e-9
+    if live_max_velocity <= 1e-9
         && (crate::services::space_navigation_advanced::check_immobilizing_module_active(
             ctx, ship_id, "maneuver",
         )
@@ -835,7 +958,13 @@ pub(crate) async fn execute_subwarp_goto_point(
         "SAFE_LOGOFF_ABORT_MOVING",
     );
 
-    let effective_mode = post_sync_ball
+    // Sync cloak/MJFG/tether only after all checks and the subwarp commit succeed (`RT-79`).
+    crate::services::space_destiny::space_nav_travel::sync_ship_cloak_and_mjfg_after_movement(
+        ctx, char_id, sys_id, ship_id,
+    )
+    .await;
+
+    let effective_mode = live_ball
         .as_ref()
         .map(|b| &b.mode)
         .unwrap_or(&current_ball.mode);

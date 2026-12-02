@@ -607,16 +607,12 @@ fn sweep_expired_order_notifications_and_handle_edge_mutants() {
             flag: InventoryFlag::Cargo, quantity: 99, singleton: false, ..Default::default()
         });
     });
-    let in_cont0 = handle(&ctx, &mut sess, "contractProxy", "GetItemsInContainer", &[PyRep::Integer(955_000)], &kw)
-        .unwrap()
-        .unwrap();
-    match &in_cont0 {
-        PyRep::List(rows) => {
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].dict_get("itemID").and_then(PyRep::as_i64), Some(930_201));
-        }
-        other => panic!("expected List, got {other:?}"),
-    }
+    // Shifted 1-arg shape is rejected (AUTHZ-139); canonical (locationID, containerID) works and ignores foreign items.
+    assert!(
+        handle(&ctx, &mut sess, "contractProxy", "GetItemsInContainer", &[PyRep::Integer(955_000)], &kw)
+            .unwrap()
+            .is_err()
+    );
     let in_cont1 = handle(
         &ctx,
         &mut sess,
@@ -628,7 +624,10 @@ fn sweep_expired_order_notifications_and_handle_edge_mutants() {
     .unwrap()
     .unwrap();
     match &in_cont1 {
-        PyRep::List(rows) => assert_eq!(rows.len(), 1),
+        PyRep::List(rows) => {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].dict_get("itemID").and_then(PyRep::as_i64), Some(930_201));
+        }
         other => panic!("expected List, got {other:?}"),
     }
 
@@ -1373,4 +1372,402 @@ fn place_plex_sell_order_honors_item_id_dict_payload_and_split_hangar_stacks() {
     let n_c = split_notifs.iter().find(|n| n.0 == stack_c).expect("stack_c partial update");
     assert_eq!(n_c.4, 20);
     assert_eq!(n_c.5, vec![(9, 60)]);
+}
+
+#[test]
+fn container_queries_enforce_batch_cap_mixed_divisions_wire_shape_no_oracle_and_depth_limit() {
+    let ctx = test_ctx();
+    let kw = HashMap::new();
+    let corp_id = 98_920_001_i64;
+    let ceo_id = 920_001_i64;
+    let q1_id = 920_002_i64;
+    let stranger_id = 920_003_i64;
+    let box_sag1 = 920_101_i64;
+    let item_sag1 = 920_102_i64;
+    let box_sag2 = 920_103_i64;
+    let item_sag2 = 920_104_i64;
+
+    ctx.db.with_mut_snapshot(|s| {
+        let mut corp = CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.name = "BatchCorp".into();
+        corp.ticker = "BCRP".into();
+        corp.ceo_id = ceo_id;
+        corp.members.extend([ceo_id, q1_id]);
+        corp.member_roles
+            .insert(q1_id, corp_roles::ROLE_HANGAR_CAN_QUERY[0]);
+        s.corporations.insert(corp_id, corp);
+        for (cid, coid) in [(q1_id, corp_id), (stranger_id, 1_000_009)] {
+            s.characters.insert(
+                cid,
+                eve_db::CharacterRecord {
+                    character_id: cid,
+                    corporation_id: coid,
+                    ..Default::default()
+                },
+            );
+        }
+        s.items.insert(
+            box_sag1,
+            InventoryItemRecord {
+                item_id: box_sag1, type_id: 3293, owner_id: corp_id,
+                location_id: JITA_STATION_ID, flag: InventoryFlag::CorpSAG1, quantity: 1, singleton: true, ..Default::default()
+            },
+        );
+        s.items.insert(
+            item_sag1,
+            InventoryItemRecord {
+                item_id: item_sag1, type_id: 34, owner_id: corp_id,
+                location_id: box_sag1, flag: InventoryFlag::Cargo, quantity: 10, ..Default::default()
+            },
+        );
+        s.items.insert(
+            box_sag2,
+            InventoryItemRecord {
+                item_id: box_sag2, type_id: 3293, owner_id: corp_id,
+                location_id: JITA_STATION_ID, flag: InventoryFlag::CorpSAG2, quantity: 1, singleton: true, ..Default::default()
+            },
+        );
+        s.items.insert(
+            item_sag2,
+            InventoryItemRecord {
+                item_id: item_sag2, type_id: 34, owner_id: corp_id,
+                location_id: box_sag2, flag: InventoryFlag::Cargo, quantity: 20, ..Default::default()
+            },
+        );
+    });
+
+    let mut sess_q1 = jita_session(q1_id, corp_id);
+    let mut sess_stranger = jita_session(stranger_id, 1_000_009);
+
+    // 1. Batch length > 256 rejects cleanly; 256 duplicate IDs succeeds and deduplicates.
+    let too_many: Vec<PyRep> = (0..257).map(|_| PyRep::Integer(box_sag1)).collect();
+    assert_eq!(
+        handle(
+            &ctx,
+            &mut sess_q1,
+            "contractProxy",
+            "GetNumItemsInContainers",
+            &[PyRep::Integer(JITA_STATION_ID), PyRep::List(too_many), PyRep::Bool(true)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "InvalidContainer"
+    );
+    let max_batch: Vec<PyRep> = (0..256).map(|_| PyRep::Integer(box_sag1)).collect();
+    let dedup_res = handle(
+        &ctx,
+        &mut sess_q1,
+        "contractProxy",
+        "GetNumItemsInContainers",
+        &[PyRep::Integer(JITA_STATION_ID), PyRep::List(max_batch), PyRep::Bool(true)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(dedup_res, PyRep::Dict(vec![(PyRep::Integer(box_sag1), PyRep::Integer(1))]));
+
+    // 2. Mixed batch omits denied CorpSAG2 container while single denied container (even duplicated) fails with CorpRoleDenied.
+    let mixed = handle(
+        &ctx,
+        &mut sess_q1,
+        "contractProxy",
+        "GetNumItemsInContainers",
+        &[
+            PyRep::Integer(JITA_STATION_ID),
+            PyRep::List(vec![PyRep::Integer(box_sag1), PyRep::Integer(box_sag2)]),
+            PyRep::Bool(true),
+        ],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(mixed, PyRep::Dict(vec![(PyRep::Integer(box_sag1), PyRep::Integer(1))]));
+
+    for single_denied in [
+        vec![PyRep::Integer(box_sag2)],
+        vec![PyRep::Integer(box_sag2), PyRep::Integer(box_sag2)],
+    ] {
+        assert_eq!(
+            handle(
+                &ctx,
+                &mut sess_q1,
+                "contractProxy",
+                "GetNumItemsInContainers",
+                &[PyRep::Integer(JITA_STATION_ID), PyRep::List(single_denied), PyRep::Bool(true)],
+                &kw,
+            )
+            .unwrap()
+            .unwrap_err()
+            .code,
+            "CorpRoleDenied"
+        );
+    }
+
+    // 3. Single canonical V24 wire shape rejects shifted 1-arg calls.
+    assert!(handle(&ctx, &mut sess_q1, "contractProxy", "GetItemsInContainer", &[PyRep::Integer(box_sag1)], &kw).unwrap().is_err());
+    assert!(handle(&ctx, &mut sess_q1, "contractProxy", "GetNumItemsInContainers", &[PyRep::List(vec![PyRep::Integer(box_sag1)])], &kw).unwrap().is_err());
+
+    // 4. Foreign character, player corp, NPC corp, and unknown IDs return uniform empty List/Dict (no oracle).
+    for probe_id in [q1_id, corp_id, 1_000_125_i64, 999_999_888_i64] {
+        assert_eq!(
+            handle(
+                &ctx,
+                &mut sess_stranger,
+                "contractProxy",
+                "GetItemsInContainer",
+                &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(probe_id)],
+                &kw,
+            )
+            .unwrap()
+            .unwrap(),
+            PyRep::List(vec![])
+        );
+        assert_eq!(
+            handle(
+                &ctx,
+                &mut sess_stranger,
+                "contractProxy",
+                "GetNumItemsInContainers",
+                &[PyRep::Integer(JITA_STATION_ID), PyRep::List(vec![PyRep::Integer(probe_id)])],
+                &kw,
+            )
+            .unwrap()
+            .unwrap(),
+            PyRep::Dict(vec![])
+        );
+    }
+
+    // 5. Nesting depth > 8 and container cycles reject with InvalidContainer while depth 8 succeeds.
+    let base = 920_200_i64;
+    ctx.db.with_mut_snapshot(|s| {
+        for depth in 0..9_i64 {
+            let loc = if depth == 0 { JITA_STATION_ID } else { base + depth - 1 };
+            s.items.insert(
+                base + depth,
+                InventoryItemRecord {
+                    item_id: base + depth,
+                    type_id: 3293,
+                    owner_id: corp_id,
+                    location_id: loc,
+                    flag: if depth == 0 { InventoryFlag::CorpSAG1 } else { InventoryFlag::Cargo },
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+        }
+        // Depth 9 is at base + 8; depth 8 is at base + 7. Also add cyclic containers base + 20 <-> base + 21.
+        s.items.insert(
+            base + 20,
+            InventoryItemRecord {
+                item_id: base + 20, type_id: 3293, owner_id: corp_id,
+                location_id: base + 21, flag: InventoryFlag::CorpSAG1, quantity: 1, singleton: true, ..Default::default()
+            },
+        );
+        s.items.insert(
+            base + 21,
+            InventoryItemRecord {
+                item_id: base + 21, type_id: 3293, owner_id: corp_id,
+                location_id: base + 20, flag: InventoryFlag::Cargo, quantity: 1, singleton: true, ..Default::default()
+            },
+        );
+    });
+    assert!(
+        handle(
+            &ctx,
+            &mut sess_q1,
+            "contractProxy",
+            "GetItemsInContainer",
+            &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(base + 7), PyRep::Bool(true)],
+            &kw,
+        )
+        .unwrap()
+        .is_ok()
+    );
+    for invalid_cid in [base + 8, base + 20] {
+        assert_eq!(
+            handle(
+                &ctx,
+                &mut sess_q1,
+                "contractProxy",
+                "GetItemsInContainer",
+                &[PyRep::Integer(JITA_STATION_ID), PyRep::Integer(invalid_cid), PyRep::Bool(true)],
+                &kw,
+            )
+            .unwrap()
+            .unwrap_err()
+            .code,
+            "InvalidContainer"
+        );
+    }
+}
+
+#[test]
+fn startup_check_is_readonly_expiry_guards_overflow_and_market_queries_trust_db_corp() {
+    let ctx = test_ctx();
+    let kw = HashMap::new();
+    let char_id = 90_000_001_i64;
+    let corp_a = 98_930_001_i64;
+    let corp_b = 98_930_002_i64;
+    let expired_at = ctx.now_unix().saturating_sub(100);
+
+    ctx.db.with_mut_snapshot(|s| {
+        s.market_orders.retain(|_, o| !is_permanent_npc_sleeper_buy_order(o));
+        for cid in [corp_a, corp_b] {
+            let mut corp = CorporationRecord::default();
+            corp.corporation_id = cid;
+            corp.name = format!("Corp{cid}");
+            corp.ticker = "T".into();
+            corp.ceo_id = char_id;
+            corp.members.insert(char_id);
+            corp.ensure_wallet_divisions();
+            corp.set_division_balance(1, IskCents(i64::MAX - 10));
+            s.corporations.insert(cid, corp);
+        }
+        s.characters.get_mut(&char_id).unwrap().corporation_id = corp_b;
+        s.characters.get_mut(&char_id).unwrap().balance = IskCents(i64::MAX - 10);
+
+        // 1. Expired personal & corp buy orders that would overflow i64::MAX on refund.
+        for (oid, owner_id) in [(930_801_i64, char_id), (930_802_i64, corp_a)] {
+            s.market_orders.insert(
+                oid,
+                MarketOrderRecord {
+                    order_id: oid, owner_id, station_id: JITA_STATION_ID, region_id: THE_FORGE_REGION_ID,
+                    type_id: 34, is_bid: true, price: IskCents(10_000), vol_entered: 10, vol_remaining: 10,
+                    min_volume: 1, is_npc: false, escrow: IskCents(50_000),
+                },
+            );
+            save_market_order_meta(s, oid, MarketOrderMeta {
+                range: 0, duration: 1, issue_unix: expired_at.saturating_sub(90_000),
+                order_state: None, account_key: Some(1000), final_vol_remaining: None, closed_unix: None,
+            });
+        }
+        // 2. Expired sell order where hangar already holds an i32::MAX stack of Tritanium (type 34).
+        s.items.insert(
+            930_803,
+            InventoryItemRecord {
+                item_id: 930_803, type_id: 34, owner_id: char_id,
+                location_id: JITA_STATION_ID, flag: InventoryFlag::Hangar, quantity: i32::MAX, ..Default::default()
+            },
+        );
+        s.market_orders.insert(
+            930_804,
+            MarketOrderRecord {
+                order_id: 930_804, owner_id: char_id, station_id: JITA_STATION_ID, region_id: THE_FORGE_REGION_ID,
+                type_id: 34, is_bid: false, price: IskCents(500), vol_entered: 500, vol_remaining: 500,
+                min_volume: 1, is_npc: false, escrow: IskCents(0),
+            },
+        );
+        save_market_order_meta(s, 930_804, MarketOrderMeta {
+            range: 32767, duration: 1, issue_unix: expired_at.saturating_sub(90_000),
+            order_state: None, account_key: None, final_vol_remaining: None, closed_unix: None,
+        });
+        // 3. Expired PLEX sell order when PLEX Vault is at i64::MAX - 1.
+        let cur_plex = s.plex_vault_balance(char_id);
+        assert!(s.adjust_plex_vault(char_id, (i64::MAX - 1) - cur_plex).is_some());
+        s.market_orders.insert(
+            930_805,
+            MarketOrderRecord {
+                order_id: 930_805, owner_id: char_id, station_id: JITA_STATION_ID, region_id: THE_FORGE_REGION_ID,
+                type_id: PLEX_TYPE_ID, is_bid: false, price: IskCents(500_000), vol_entered: 5, vol_remaining: 5,
+                min_volume: 1, is_npc: false, escrow: IskCents(0),
+            },
+        );
+        save_market_order_meta(s, 930_805, MarketOrderMeta {
+            range: 32767, duration: 1, issue_unix: expired_at.saturating_sub(90_000),
+            order_state: None, account_key: None, final_vol_remaining: None, closed_unix: None,
+        });
+    });
+
+    // StartupCheck stays strictly read-only with unseeded Sleeper & expired orders present.
+    let mut stale_sess = jita_session(char_id, corp_a);
+    let startup = handle(&ctx, &mut stale_sess, "marketProxy", "StartupCheck", &[], &kw).unwrap().unwrap();
+    assert_eq!(startup.dict_get("sleeperBuyOrdersSeeded"), Some(&PyRep::Bool(false)));
+    assert_eq!(startup.dict_get("expiredOrdersSwept"), Some(&PyRep::Integer(0)));
+    ctx.db.with_snapshot(|s| assert_eq!(s.market_orders[&930_801].vol_remaining, 10));
+
+    // sweep_expired_orders keeps overflowing buy/PLEX orders open while splitting maxed item stack into a second stack.
+    let trit_before: i64 = ctx.db.with_snapshot(|s| {
+        s.items
+            .items_in_location_with_flag(JITA_STATION_ID, InventoryFlag::Hangar)
+            .filter(|i| i.owner_id == char_id && i.type_id == 34)
+            .map(|i| i.quantity as i64)
+            .sum()
+    });
+    let swept = ctx.db.with_mut_snapshot(|s| sweep_expired_orders(s, ctx.now_unix()));
+    assert_eq!(swept.len(), 1);
+    assert_eq!(swept[0].0, 930_804);
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.market_orders[&930_801].vol_remaining, 10);
+        assert_eq!(s.market_orders[&930_802].vol_remaining, 10);
+        assert_eq!(s.market_orders[&930_805].vol_remaining, 5);
+        assert_eq!(s.market_orders[&930_804].vol_remaining, 0);
+        let trit_total: i64 = s
+            .items
+            .items_in_location_with_flag(JITA_STATION_ID, InventoryFlag::Hangar)
+            .filter(|i| i.owner_id == char_id && i.type_id == 34)
+            .map(|i| i.quantity as i64)
+            .sum();
+        assert_eq!(trit_total, trit_before + 500);
+    });
+
+    // Market/Contract corp queries trust DB corporation (corp_b) over stale session (corp_a).
+    assert_eq!(
+        handle(
+            &ctx,
+            &mut stale_sess,
+            "marketProxy",
+            "GetCorporationOrders",
+            &[PyRep::Integer(corp_a)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "AccessDenied"
+    );
+    let bal_rep = handle(
+        &ctx,
+        &mut stale_sess,
+        "account",
+        "GetCashBalance",
+        &[PyRep::Bool(true), PyRep::Integer(1000)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(bal_rep, PyRep::Real(IskCents(i64::MAX - 10).to_wire_f64()));
+
+    // CollectMyPageInfo and FinishAuction also resolve DB corporation (corp_b) over stale session (corp_a).
+    ctx.db.with_mut_snapshot(|s| {
+        s.contracts.insert(
+            930_910,
+            ContractRecord {
+                contract_id: 930_910, issuer_id: char_id + 1, issuer_corp_id: corp_a, for_corp: true,
+                contract_type: "Auction".into(), status: "Outstanding".into(),
+                start_station_id: JITA_STATION_ID, end_station_id: JITA_STATION_ID,
+                expiration_unix: ctx.now_unix().saturating_sub(10), ..Default::default()
+            },
+        );
+        s.contracts.insert(
+            930_911,
+            ContractRecord {
+                contract_id: 930_911, issuer_id: char_id + 1, issuer_corp_id: corp_b, for_corp: true,
+                contract_type: "ItemExchange".into(), status: "Outstanding".into(),
+                start_station_id: JITA_STATION_ID, end_station_id: JITA_STATION_ID, ..Default::default()
+            },
+        );
+    });
+    let page = handle(&ctx, &mut stale_sess, "contractProxy", "CollectMyPageInfo", &[], &kw).unwrap().unwrap();
+    assert_eq!(page.dict_get("numOutstandingContractsForCorp"), Some(&PyRep::Integer(1)));
+    assert_eq!(
+        handle(&ctx, &mut stale_sess, "contractProxy", "FinishAuction", &[PyRep::Integer(930_910)], &kw)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "ContractOwnershipViolation"
+    );
 }

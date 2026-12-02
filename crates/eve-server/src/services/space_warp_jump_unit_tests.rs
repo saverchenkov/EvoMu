@@ -6669,6 +6669,7 @@ async fn stargate_rollback_guard_drop_under_world_lock_defers_atomic_rollback_wi
         true,
         DVec3::new(1_000.0, 0.0, 0.0),
         taken.combat_state.as_ref(),
+        None,
     )
     .expect("commit_stargate_db_transition succeeds");
     guard.record_db_commit(db_rb);
