@@ -108,15 +108,35 @@ pub(crate) fn is_test_only_rel_path(rel_unix: &str) -> bool {
         || file_name.ends_with("_test.rs")
 }
 
-fn is_notification_plumbing_file(rel_unix: &str) -> bool {
-    matches!(
-        rel_unix,
-        "router/cache_notifications.rs"
-            | "router/notify_registry.rs"
-            | "router/session.rs"
-            | "router/dispatch.rs"
-            | "macho_listener.rs"
-    )
+/// Core transport plumbing files exempted from raw-notify scanning, scoped strictly to the
+/// primary `eve-server` crate or designated router/runtime transport crates (including flattened
+/// root paths if extracted out of `router/`).
+fn is_notification_plumbing_file(crate_name: &str, rel_unix: &str) -> bool {
+    if crate_name == crate::workspace_layout::PRIMARY_SERVER_CRATE {
+        matches!(
+            rel_unix,
+            "router/cache_notifications.rs"
+                | "router/notify_registry.rs"
+                | "router/session.rs"
+                | "router/dispatch.rs"
+                | "macho_listener.rs"
+        )
+    } else if crate::workspace_layout::is_router_runtime_crate(crate_name) {
+        matches!(
+            rel_unix,
+            "router/cache_notifications.rs"
+                | "router/notify_registry.rs"
+                | "router/session.rs"
+                | "router/dispatch.rs"
+                | "cache_notifications.rs"
+                | "notify_registry.rs"
+                | "session.rs"
+                | "dispatch.rs"
+                | "macho_listener.rs"
+        )
+    } else {
+        false
+    }
 }
 
 /// Replaces `#[cfg(test)]` items (modules, functions, etc.) in already comment/literal-stripped
@@ -328,7 +348,9 @@ fn scan_raw_notify_calls_in_roots(
         files.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (rel_unix, path) in files {
-            if is_test_only_rel_path(&rel_unix) || is_notification_plumbing_file(&rel_unix) {
+            if is_test_only_rel_path(&rel_unix)
+                || is_notification_plumbing_file(&root.crate_name, &rel_unix)
+            {
                 continue;
             }
             let raw = std::fs::read_to_string(&path)

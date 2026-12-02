@@ -263,7 +263,7 @@ fn dual_path_it_scanners_handle_extracted_crate_legacy_layout_and_missing_dir() 
     assert!(err_leg_disp.contains("found 1"), "got:\n{err_leg_disp}");
 
     // 3. Simultaneous legacy `crates/eve-server/tests/it/` and active `crates/eve-server-it/`
-    // must scan BOTH trees so legacy tests are never shadowed during `#1680` extraction (F-03).
+    // must scan BOTH trees so legacy tests are never shadowed during `#1680` extraction.
     let both_active = TempDirGuard::new("both_active_it");
     seed_clean_multi_crate_workspace(both_active.path());
     write_rel(
@@ -298,7 +298,7 @@ fn dual_path_it_scanners_handle_extracted_crate_legacy_layout_and_missing_dir() 
         "expected violations in both legacy and extracted IT trees, got:\n{err_both_fix}"
     );
 
-    // 4. Explicit directory helpers must fail loudly when given missing directories or empty slices (F-05)
+    // 4. Explicit directory helpers must fail loudly when given missing directories or empty slices
     let missing_tests = legacy.path().join("crates/eve-server/nonexistent_tests");
     let existing_tests = legacy.path().join("crates/eve-server/tests");
     let existing_src = legacy.path().join("crates/eve-server/src");
@@ -450,7 +450,7 @@ fn multi_crate_server_scanners_flag_sibling_crates_and_skip_eve_server_it() {
         .expect("clean cross-crate layer deps pass (including eve-esi/src/router.rs)");
     assert_eq!(clean_layers.production.wrong_direction_total, 0);
 
-    // Exercise F-01 and F-02:
+    // Verify split-crate layer priority:
     // - `eve-server/src/router/mod.rs` (runtime) calling `eve_esi::router::handle("/cdn/maptags/1")`
     //   and `eve_server_economy::services::settle()` must flag `runtime->esi` AND `runtime->economy`
     //   instead of colliding on `"router"` / `services/mod.rs` as `"runtime"`.
@@ -637,7 +637,7 @@ pub fn qty_bug(qty: i64, ctx: &ServerContext, msg: &str) -> i32 {
     );
 
     // Verify extracted `crates/eve-esi/src/router.rs` HTTP `.starts_with("/...")` route
-    // passes `slash_domain_guard` cleanly without false positives (F-04), while `/gm` prefix
+    // passes `slash_domain_guard` cleanly without false positives, while `/gm` prefix
     // parsing inside sibling non-HTTP services and `domain/gm_*.rs` still fail.
     write_rel(
         ws.path(),
@@ -790,4 +790,606 @@ fn live_workspace_single_crate_and_multicrate_layer_and_it_ratchets_agree() {
         crate::test_fixture_ratchet::scan_direct_mission_store_access_counts_in_workspace(&root)
             .unwrap();
     assert_eq!(mission_single, mission_ws);
+}
+
+#[test]
+fn slash_domain_guard_enforces_rules_on_split_slash_registry_crate() {
+    let ws = TempDirGuard::new("split_slash_registry");
+    write_rel(
+        ws.path(),
+        "Cargo.toml",
+        r#"
+[workspace]
+resolver = "2"
+members = [
+    "crates/eve-server",
+    "crates/eve-router",
+    "crates/eve-server-economy",
+]
+"#,
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server/src/domain/items.rs",
+        "pub fn set_attr() {}\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server/src/domain/slash_only.rs",
+        "pub fn run() {}\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server/src/services/gameplay.rs",
+        "pub fn tick() { crate::domain::items::set_attr(); }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-router/src/slash_registry.rs",
+        r#"
+pub struct SlashRouter;
+impl SlashRouter {
+    pub fn parse(cmd: &str) -> Option<&str> {
+        cmd.strip_prefix("/")
+    }
+    pub fn dispatch_gm() {
+        eve_server::domain::items::set_attr();
+        eve_server::domain::slash_only::run();
+    }
+}
+"#,
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-economy/src/lib.rs",
+        "pub fn ok() {}\n",
+    );
+
+    // 1. Split-crate `crates/eve-router/src/slash_registry.rs` must be exempt from Rule 2
+    //    (`slash_parsing_outside_registry`), yet excluded as a non-GM caller in Rule 1 so
+    //    `domain::slash_only` still reports 0 callers.
+    let rep_only_slash =
+        crate::slash_domain_guard::scan_workspace_slash_domain_closure(ws.path())
+            .expect("scan split slash_registry");
+    assert_eq!(rep_only_slash.scanned_slash_files, 1);
+    assert_eq!(
+        rep_only_slash.domain_non_gm_caller_counts.get("items"),
+        Some(&1)
+    );
+    assert_eq!(
+        rep_only_slash.domain_non_gm_caller_counts.get("slash_only"),
+        Some(&0)
+    );
+    assert!(
+        !rep_only_slash
+            .violations
+            .iter()
+            .any(|v| v.rule == "slash_parsing_outside_registry"),
+        "crates/eve-router/src/slash_registry.rs must be exempt from Rule 2, got: {:?}",
+        rep_only_slash.violations
+    );
+    assert!(
+        rep_only_slash
+            .violations
+            .iter()
+            .any(|v| v.rule == "domain_missing_non_gm_caller"
+                && v.file == "domain/slash_only.rs"),
+        "domain::slash_only called only from split slash_registry.rs must fail Rule 1, got: {:?}",
+        rep_only_slash.violations
+    );
+
+    // 2. Adding a real non-GM gameplay caller clears Rule 1 cleanly.
+    write_rel(
+        ws.path(),
+        "crates/eve-server/src/services/gameplay.rs",
+        "pub fn tick() {\n    crate::domain::items::set_attr();\n    crate::domain::slash_only::run();\n}\n",
+    );
+    let clean = crate::slash_domain_guard::verify_workspace_slash_domain_closure(ws.path())
+        .expect("clean split slash_registry with non-GM caller must pass");
+    assert_eq!(clean.scanned_slash_files, 1);
+
+    // 3. Direct mutation inside split `slash_registry.rs` (including inside an `impl` method,
+    //    testing full-file slice collection) must be caught by Rule 3.
+    write_rel(
+        ws.path(),
+        "crates/eve-router/src/slash_registry.rs",
+        r#"
+pub struct SlashRouter;
+impl SlashRouter {
+    pub fn parse(cmd: &str) -> Option<&str> {
+        cmd.strip_prefix("/")
+    }
+    pub fn exec(&self, snap: &mut Snap) {
+        snap.items.insert(1, rec);
+    }
+}
+"#,
+    );
+    let err_rule3 = crate::slash_domain_guard::verify_workspace_slash_domain_closure(ws.path())
+        .expect_err("split slash_registry.rs with .items.insert( must fail Rule 3");
+    assert!(
+        err_rule3.contains("direct_item_mutation")
+            && err_rule3.contains("crates/eve-router/src/slash_registry.rs"),
+        "expected Rule 3 direct_item_mutation on crates/eve-router/src/slash_registry.rs, got:\n{err_rule3}"
+    );
+
+    // 4. Non-router sibling crate naming a file `slash_registry.rs` is NOT exempt from Rule 2.
+    write_rel(
+        ws.path(),
+        "crates/eve-router/src/slash_registry.rs",
+        "pub fn parse(cmd: &str) -> Option<&str> { cmd.strip_prefix(\"/\") }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-economy/src/slash_registry.rs",
+        "pub fn hijack(cmd: &str) -> bool { cmd.starts_with(\"/gm\") }\n",
+    );
+    let err_non_router =
+        crate::slash_domain_guard::verify_workspace_slash_domain_closure(ws.path())
+            .expect_err("non-router crate slash_registry.rs must not bypass Rule 2");
+    assert!(
+        err_non_router.contains("slash_parsing_outside_registry")
+            && err_non_router.contains("crates/eve-server-economy/src/slash_registry.rs"),
+        "expected Rule 2 violation for non-router slash_registry.rs, got:\n{err_non_router}"
+    );
+}
+
+#[test]
+fn arch_debt_ratchet_supports_split_binding_path_include_and_scopes_exemptions() {
+    let ws = TempDirGuard::new("arch_debt_multicrate_scoping");
+    write_rel(
+        ws.path(),
+        "Cargo.toml",
+        r#"
+[workspace]
+resolver = "2"
+members = [
+    "crates/eve-server",
+    "crates/eve-router",
+    "crates/eve-esi",
+    "crates/eve-server-economy",
+    "crates/eve-system-actor",
+]
+"#,
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server/src/router/binding.rs",
+        "pub fn clean() {}\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-router/src/binding.rs",
+        "pub fn allocate_transition_grace_warp_binding() {}\n",
+    );
+    write_rel(ws.path(), "crates/eve-esi/src/lib.rs", "pub fn ok() {}\n");
+    write_rel(
+        ws.path(),
+        "crates/eve-server-economy/src/lib.rs",
+        "pub fn ok() {}\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-system-actor/src/lifecycle.rs",
+        "pub fn ok() {}\n",
+    );
+
+    // 1. Repo-relative `path_include` on `router_binding_grace_helpers` matches split `binding.rs`,
+    //    and legacy `"router/binding.rs"` matches designated router crates without touching `eve-esi`.
+    let mk_rule = |path_inc: Option<&str>, path_exc: Option<&str>, files: &[(&str, usize)]| {
+        crate::arch_debt_ratchet::ArchDebtRule {
+            zero_required: false,
+            owning_issue: Some(1190),
+            strip_literals: None,
+            path_include: path_inc.map(str::to_string),
+            path_exclude_substring: path_exc.map(str::to_string),
+            regex: None,
+            description: None,
+            files: files.iter().map(|(k, v)| ((*k).to_string(), *v)).collect(),
+        }
+    };
+
+    let split_inc_ratchet = crate::arch_debt_ratchet::ArchDebtRatchet {
+        version: 2,
+        description: None,
+        patterns: BTreeMap::from([(
+            "router_binding_grace_helpers".to_string(),
+            mk_rule(Some("crates/eve-router/src/binding.rs"), None, &[]),
+        )]),
+    };
+    let err_grace = split_inc_ratchet
+        .verify_workspace(ws.path())
+        .expect_err("repo-relative path_include must count grace helper in crates/eve-router/src/binding.rs");
+    assert!(
+        err_grace.contains("crates/eve-router/src/binding.rs: observed 1 > max 0"),
+        "expected violation on crates/eve-router/src/binding.rs, got:\n{err_grace}"
+    );
+
+    let split_inc_baselined = crate::arch_debt_ratchet::ArchDebtRatchet {
+        version: 2,
+        description: None,
+        patterns: BTreeMap::from([(
+            "router_binding_grace_helpers".to_string(),
+            mk_rule(
+                Some("crates/eve-router/src/binding.rs"),
+                None,
+                &[("crates/eve-router/src/binding.rs", 1)],
+            ),
+        )]),
+    };
+    let rep_grace = split_inc_baselined
+        .verify_workspace(ws.path())
+        .expect("baselined split binding.rs must pass");
+    assert_eq!(
+        rep_grace.patterns["router_binding_grace_helpers"]
+            .per_file
+            .get("crates/eve-router/src/binding.rs"),
+        Some(&1)
+    );
+
+    // Narrowing `path_include` to `crates/eve-server/src/router/binding.rs` strictly checks `repo_rel`.
+    let server_only_inc = crate::arch_debt_ratchet::ArchDebtRatchet {
+        version: 2,
+        description: None,
+        patterns: BTreeMap::from([(
+            "router_binding_grace_helpers".to_string(),
+            mk_rule(Some("crates/eve-server/src/router/binding.rs"), None, &[]),
+        )]),
+    };
+    let rep_server_only = server_only_inc
+        .verify_workspace(ws.path())
+        .expect("server-scoped path_include excludes split eve-router/src/binding.rs");
+    assert_eq!(
+        rep_server_only.patterns["router_binding_grace_helpers"].occurrences,
+        0
+    );
+
+    // Default workspace scan (`path_include: "router/binding.rs"`) still catches split `eve-router/src/binding.rs`
+    // while ignoring an unrelated `eve-esi/src/binding.rs`.
+    write_rel(
+        ws.path(),
+        "crates/eve-esi/src/binding.rs",
+        "pub fn allocate_transition_grace_ignored_binding() {}\n",
+    );
+    let default_ws_rep = crate::arch_debt_ratchet::scan_arch_debt_in_workspace(ws.path())
+        .expect("default workspace scan");
+    assert_eq!(
+        default_ws_rep.patterns["router_binding_grace_helpers"]
+            .per_file
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec!["crates/eve-router/src/binding.rs".to_string()]
+    );
+
+    // Clean binding.rs before testing zero_required exemption scoping.
+    write_rel(
+        ws.path(),
+        "crates/eve-router/src/binding.rs",
+        "pub fn clean() {}\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-esi/src/binding.rs",
+        "pub fn clean() {}\n",
+    );
+
+    // 2. Legitimate exemptions in `eve-server` and `eve-router` stay exempted under default
+    //    unprefixed exclusions, while sibling crates (`eve-esi`, `eve-server-economy`) must NEVER
+    //    inherit them.
+    write_rel(
+        ws.path(),
+        "crates/eve-server/src/router/delta_projection.rs",
+        "pub fn p(ctx: &Ctx) { ctx.notify_item_mutation(1); ctx.notify_account_change(1); }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server/src/router/session.rs",
+        "pub fn require_undocked_server() {}\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-router/src/delta_projection.rs",
+        "pub fn p(ctx: &Ctx) { ctx.notify_item_mutation(1); ctx.notify_account_change(1); }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-router/src/session.rs",
+        "pub fn require_undocked_router() {}\n",
+    );
+    crate::arch_debt_ratchet::ArchDebtRatchet::load_default()
+        .unwrap()
+        .verify_workspace(ws.path())
+        .expect("legitimate eve-server and eve-router exemptions must pass live ratchet");
+
+    // Verify `system_actor` exclusion on `ballpark_locks_outside_system_actor` and
+    // `actor_state_locks_outside_system_actor` exempts `eve-server/src/system_actor/*` and
+    // `eve-system-actor/*`, but NOT `eve-esi/src/system_actor_helper.rs`.
+    write_rel(
+        ws.path(),
+        "crates/eve-server/src/system_actor/cycles.rs",
+        "pub fn tick(s: &Sys) { let _ = s.ballpark.write(); let _ = s.actor_state.read(); }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-system-actor/src/lifecycle.rs",
+        "pub fn tick(s: &Sys) { let _ = s.ballpark.write(); let _ = s.actor_state.read(); }\n",
+    );
+    let system_actor_lock_rules = |exc: Option<&str>| {
+        BTreeMap::from([
+            (
+                "ballpark_locks_outside_system_actor".to_string(),
+                crate::arch_debt_ratchet::ArchDebtRule {
+                    zero_required: true,
+                    owning_issue: Some(1342),
+                    strip_literals: None,
+                    path_include: None,
+                    path_exclude_substring: exc.map(str::to_string),
+                    regex: None,
+                    description: None,
+                    files: BTreeMap::new(),
+                },
+            ),
+            (
+                "actor_state_locks_outside_system_actor".to_string(),
+                crate::arch_debt_ratchet::ArchDebtRule {
+                    zero_required: true,
+                    owning_issue: Some(1342),
+                    strip_literals: None,
+                    path_include: None,
+                    path_exclude_substring: exc.map(str::to_string),
+                    regex: Some(
+                        r"\bactor_state\s*\.\s*(?:read|write|try_read|try_write|lock)\s*\("
+                            .to_string(),
+                    ),
+                    description: None,
+                    files: BTreeMap::new(),
+                },
+            ),
+        ])
+    };
+    let clean_actor_locks = crate::arch_debt_ratchet::ArchDebtRatchet {
+        version: 2,
+        description: None,
+        patterns: system_actor_lock_rules(Some("system_actor")),
+    };
+    clean_actor_locks
+        .verify_workspace(ws.path())
+        .expect("designated eve-server/system_actor and eve-system-actor pass system_actor exemption");
+
+    // Inject violations in sibling crates using the exact legacy exempt filenames/substrings.
+    write_rel(
+        ws.path(),
+        "crates/eve-esi/src/router/delta_emit.rs",
+        "pub fn bad(ctx: &Ctx) { ctx.notify_item_mutation(1); ctx.notify_account_change(1); }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-esi/src/router/session.rs",
+        "fn require_undocked_esi() {}\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-economy/src/router/session.rs",
+        "fn require_undocked_econ() {}\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-esi/src/system_actor_helper.rs",
+        "pub fn bad(s: &Sys) { let _ = s.ballpark.write(); let _ = s.actor_state.read(); }\n",
+    );
+
+    let err_actor_locks = clean_actor_locks
+        .verify_workspace(ws.path())
+        .expect_err("eve-esi/src/system_actor_helper.rs must not inherit system_actor exemption");
+    assert!(
+        err_actor_locks.contains("crates/eve-esi/src/system_actor_helper.rs: observed 1 > max 0"),
+        "expected eve-esi system_actor_helper violation, got:\n{err_actor_locks}"
+    );
+
+    let live_ratchet = crate::arch_debt_ratchet::ArchDebtRatchet::load_default().unwrap();
+    let err_live = live_ratchet
+        .verify_workspace(ws.path())
+        .expect_err("sibling crates must not inherit legacy path exemptions");
+    assert!(
+        err_live.contains("crates/eve-esi/src/router/delta_emit.rs")
+            || err_live.contains("crates/eve-esi/src/router/session.rs")
+            || err_live.contains("crates/eve-esi/src/system_actor_helper.rs"),
+        "expected sibling crate violation in error, got:\n{err_live}"
+    );
+
+    let ws_rep = crate::arch_debt_ratchet::scan_arch_debt_in_workspace(ws.path()).unwrap();
+    assert_eq!(
+        ws_rep.patterns["handwritten_item_change_emitters"].per_file,
+        BTreeMap::from([("crates/eve-esi/src/router/delta_emit.rs".to_string(), 1)])
+    );
+    assert_eq!(
+        ws_rep.patterns["handwritten_account_change_emitters"].per_file,
+        BTreeMap::from([("crates/eve-esi/src/router/delta_emit.rs".to_string(), 1)])
+    );
+    assert_eq!(
+        ws_rep.patterns["duplicate_require_undocked_helpers"].per_file,
+        BTreeMap::from([
+            ("crates/eve-esi/src/router/session.rs".to_string(), 1),
+            (
+                "crates/eve-server-economy/src/router/session.rs".to_string(),
+                1
+            ),
+        ])
+    );
+    assert_eq!(
+        ws_rep.patterns["ballpark_locks_outside_system_actor"].per_file,
+        BTreeMap::from([("crates/eve-esi/src/system_actor_helper.rs".to_string(), 1)])
+    );
+    assert_eq!(
+        ws_rep.patterns["actor_state_locks_outside_system_actor"].per_file,
+        BTreeMap::from([("crates/eve-esi/src/system_actor_helper.rs".to_string(), 1)])
+    );
+
+    // 3. Explicit `crates/...`-prefixed `path_exclude_substring` narrows exemptions strictly to
+    //    matching `repo_rel`, without fallback overrides inside `count_pattern_in_source`.
+    let narrowed_emitters_ratchet = crate::arch_debt_ratchet::ArchDebtRatchet {
+        version: 2,
+        description: None,
+        patterns: BTreeMap::from([(
+            "handwritten_item_change_emitters".to_string(),
+            crate::arch_debt_ratchet::ArchDebtRule {
+                zero_required: true,
+                owning_issue: Some(931),
+                strip_literals: None,
+                path_include: None,
+                path_exclude_substring: Some("crates/eve-server/src/router/delta_".into()),
+                regex: None,
+                description: None,
+                files: BTreeMap::new(),
+            },
+        )]),
+    };
+    let err_narrowed_emitters = narrowed_emitters_ratchet
+        .verify_workspace(ws.path())
+        .expect_err("narrowed crates/eve-server/src/... exemption must reject sibling and router crates");
+    assert_eq!(
+        err_narrowed_emitters,
+        "Architecture debt 'handwritten_item_change_emitters' per-file ratchet regressed: [crates/eve-esi/src/router/delta_emit.rs: observed 1 > max 0, crates/eve-router/src/delta_projection.rs: observed 1 > max 0]"
+    );
+
+    let narrowed_undocked_ratchet = crate::arch_debt_ratchet::ArchDebtRatchet {
+        version: 2,
+        description: None,
+        patterns: BTreeMap::from([(
+            "duplicate_require_undocked_helpers".to_string(),
+            crate::arch_debt_ratchet::ArchDebtRule {
+                zero_required: true,
+                owning_issue: Some(1194),
+                strip_literals: None,
+                path_include: None,
+                path_exclude_substring: Some("crates/eve-server/src/router/session.rs".into()),
+                regex: None,
+                description: None,
+                files: BTreeMap::new(),
+            },
+        )]),
+    };
+    let err_narrowed_undocked = narrowed_undocked_ratchet
+        .verify_workspace(ws.path())
+        .expect_err("narrowed crates/eve-server/src/router/session.rs exemption must reject non-eve-server crates");
+    assert_eq!(
+        err_narrowed_undocked,
+        "Architecture debt 'duplicate_require_undocked_helpers' per-file ratchet regressed: [crates/eve-esi/src/router/session.rs: observed 1 > max 0, crates/eve-router/src/session.rs: observed 1 > max 0, crates/eve-server-economy/src/router/session.rs: observed 1 > max 0]"
+    );
+
+    let narrowed_locks_ratchet = crate::arch_debt_ratchet::ArchDebtRatchet {
+        version: 2,
+        description: None,
+        patterns: BTreeMap::from([(
+            "ballpark_locks_outside_system_actor".to_string(),
+            crate::arch_debt_ratchet::ArchDebtRule {
+                zero_required: true,
+                owning_issue: Some(1342),
+                strip_literals: None,
+                path_include: None,
+                path_exclude_substring: Some("crates/eve-server/src/system_actor".into()),
+                regex: None,
+                description: None,
+                files: BTreeMap::new(),
+            },
+        )]),
+    };
+    let err_narrowed_locks = narrowed_locks_ratchet
+        .verify_workspace(ws.path())
+        .expect_err("narrowed crates/eve-server/src/system_actor exemption must flag non-eve-server system_actor crates");
+    assert_eq!(
+        err_narrowed_locks,
+        "Architecture debt 'ballpark_locks_outside_system_actor' per-file ratchet regressed: [crates/eve-esi/src/system_actor_helper.rs: observed 1 > max 0, crates/eve-system-actor/src/lifecycle.rs: observed 1 > max 0]"
+    );
+}
+
+#[test]
+fn notify_ratchet_scopes_plumbing_exemptions_to_server_and_router_crates() {
+    let ws = TempDirGuard::new("notify_plumbing_scoping");
+    write_rel(
+        ws.path(),
+        "Cargo.toml",
+        r#"
+[workspace]
+resolver = "2"
+members = [
+    "crates/eve-server",
+    "crates/eve-router",
+    "crates/eve-server-runtime",
+    "crates/eve-esi",
+    "crates/eve-server-economy",
+]
+"#,
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server/src/router/session.rs",
+        "pub fn ok(s: &Session) { s.push_notification(\"OnOk\", vec![]); }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-router/src/session.rs",
+        "pub fn ok(s: &Session) { s.push_notification(\"OnOk\", vec![]); }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-runtime/src/macho_listener.rs",
+        "pub fn ok(s: &Session) { s.push_notification(\"OnOk\", vec![]); }\n",
+    );
+    write_rel(ws.path(), "crates/eve-esi/src/lib.rs", "pub fn ok() {}\n");
+    write_rel(
+        ws.path(),
+        "crates/eve-server-economy/src/lib.rs",
+        "pub fn ok() {}\n",
+    );
+
+    let ratchet = crate::notify_ratchet::RawNotifyRatchet::load_default().unwrap();
+    let clean_report = ratchet
+        .verify_workspace(ws.path())
+        .expect("plumbing files inside eve-server and designated router/runtime crates pass");
+    assert_eq!(clean_report.raw_notify_calls, 0);
+
+    // Sibling crates must NOT inherit transport plumbing exemptions.
+    write_rel(
+        ws.path(),
+        "crates/eve-esi/src/router/session.rs",
+        "pub fn leak(s: &Session) { s.push_notification(\"OnLeak\", vec![]); }\n",
+    );
+    let err_esi = ratchet
+        .verify_workspace(ws.path())
+        .expect_err("push_notification inside crates/eve-esi/src/router/session.rs must fail");
+    assert!(
+        err_esi.contains("found 1 calls across 1 files"),
+        "expected 1 raw notify call in eve-esi/src/router/session.rs, got:\n{err_esi}"
+    );
+    let rep_esi = crate::notify_ratchet::scan_raw_notify_calls_in_workspace(ws.path()).unwrap();
+    assert_eq!(
+        rep_esi.per_file_raw_notify,
+        BTreeMap::from([("crates/eve-esi/src/router/session.rs".to_string(), 1)])
+    );
+
+    write_rel(
+        ws.path(),
+        "crates/eve-server-economy/src/macho_listener.rs",
+        "pub fn leak2(s: &Session) { s.push_notification(\"OnLeak2\", vec![]); }\n",
+    );
+    let err_both = ratchet
+        .verify_workspace(ws.path())
+        .expect_err("push_notification inside crates/eve-server-economy/src/macho_listener.rs must fail");
+    assert!(
+        err_both.contains("found 2 calls across 2 files"),
+        "expected 2 raw notify calls across 2 sibling crates, got:\n{err_both}"
+    );
+    let rep_both = crate::notify_ratchet::scan_raw_notify_calls_in_workspace(ws.path()).unwrap();
+    assert_eq!(
+        rep_both.per_file_raw_notify,
+        BTreeMap::from([
+            ("crates/eve-esi/src/router/session.rs".to_string(), 1),
+            (
+                "crates/eve-server-economy/src/macho_listener.rs".to_string(),
+                1
+            ),
+        ])
+    );
 }

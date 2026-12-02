@@ -98,6 +98,23 @@ pub fn is_non_server_crate(crate_name: &str) -> bool {
     NON_SERVER_CRATES.contains(&crate_name)
 }
 
+/// Returns `true` for designated split router/runtime transport crates (`eve-router`,
+/// `eve-server-router`, `eve-server-runtime`, `eve-runtime`) that may host extracted router or
+/// transport plumbing modules (`slash_registry`, `binding`, `delta_*`, `session`, `dispatch`,
+/// `macho_listener`, `cache_notifications`, `notify_registry`).
+pub(crate) fn is_router_runtime_crate(crate_name: &str) -> bool {
+    matches!(
+        crate_name,
+        "eve-router" | "eve-server-router" | "eve-server-runtime" | "eve-runtime"
+    )
+}
+
+/// Returns `true` for designated split system-actor crates (`eve-system-actor`,
+/// `eve-server-system-actor`).
+pub(crate) fn is_system_actor_crate(crate_name: &str) -> bool {
+    matches!(crate_name, "eve-system-actor" | "eve-server-system-actor")
+}
+
 /// Discovers every server-family crate `src/` root under `workspace_root`.
 ///
 /// When `<workspace_root>/Cargo.toml` is present and defines `[workspace] members`, discovery

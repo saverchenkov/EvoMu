@@ -187,7 +187,7 @@ fn scan_slash_domain_closure_roots(
         let mut caller_count = 0usize;
         for entry in prod_sources.values() {
             if entry.rel_in_src.starts_with("domain/")
-                || slash_file_set.contains(entry.rel_in_src.as_str())
+                || is_monitored_slash_entry(&entry.crate_name, &entry.rel_in_src, &slash_file_set)
                 || entry.rel_in_src.contains("_gm_")
             {
                 continue;
@@ -230,13 +230,18 @@ fn scan_slash_domain_closure_roots(
         }
     }
 
-    // 3. Enforce domain boundary inside slash handlers across the 6 monitored modules.
+    // 3. Enforce domain boundary inside slash handlers across the 6 monitored modules
+    //    (including split-crate `slash_registry.rs` under designated router/runtime crates).
     for (emit_key, entry) in &prod_sources {
-        if !slash_file_set.contains(entry.rel_in_src.as_str()) {
+        if !is_monitored_slash_entry(&entry.crate_name, &entry.rel_in_src, &slash_file_set) {
             continue;
         }
         report.scanned_slash_files += 1;
-        let slices = collect_slash_handler_code_slices(&entry.rel_in_src, &entry.code_only);
+        let slices = collect_slash_handler_code_slices(
+            is_slash_registry_module(&entry.crate_name, &entry.rel_in_src),
+            &entry.rel_in_src,
+            &entry.code_only,
+        );
         for slice in slices {
             let normalized = normalize_code_for_pattern_scan(&slice);
             check_slash_code_patterns(emit_key, &normalized, &mut report.violations);
@@ -246,13 +251,19 @@ fn scan_slash_domain_closure_roots(
     Ok(report)
 }
 
+fn is_monitored_slash_entry(
+    crate_name: &str,
+    rel_unix: &str,
+    slash_file_set: &BTreeSet<&str>,
+) -> bool {
+    slash_file_set.contains(rel_unix) || is_slash_registry_module(crate_name, rel_unix)
+}
+
 fn is_slash_registry_module(crate_name: &str, rel_unix: &str) -> bool {
     (crate_name == crate::workspace_layout::PRIMARY_SERVER_CRATE
         && rel_unix == "router/slash_registry.rs")
-        || (matches!(
-            crate_name,
-            "eve-router" | "eve-server-router" | "eve-server-runtime"
-        ) && (rel_unix == "slash_registry.rs" || rel_unix == "router/slash_registry.rs"))
+        || (crate::workspace_layout::is_router_runtime_crate(crate_name)
+            && (rel_unix == "slash_registry.rs" || rel_unix == "router/slash_registry.rs"))
 }
 
 fn is_http_route_module(crate_name: &str, rel_unix: &str) -> bool {
@@ -365,7 +376,14 @@ fn is_monitored_slash_fn(rel_unix: &str, fn_name: &str) -> bool {
     }
 }
 
-fn collect_slash_handler_code_slices(rel_unix: &str, code_only: &str) -> Vec<String> {
+fn collect_slash_handler_code_slices(
+    is_slash_registry: bool,
+    rel_unix: &str,
+    code_only: &str,
+) -> Vec<String> {
+    if is_slash_registry {
+        return vec![code_only.to_string()];
+    }
     match rel_unix {
         "router/slash_registry.rs"
         | "services/character_gm_helpers.rs"

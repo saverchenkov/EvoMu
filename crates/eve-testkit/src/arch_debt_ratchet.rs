@@ -260,8 +260,8 @@ fn default_all_rules_map() -> BTreeMap<String, ArchDebtRule> {
                     zero_required: false,
                     owning_issue: None,
                     strip_literals: Some(k.default_strip_literals()),
-                    path_include: None,
-                    path_exclude_substring: None,
+                    path_include: k.default_path_include().map(str::to_string),
+                    path_exclude_substring: k.default_path_exclude_substring().map(str::to_string),
                     regex: k.expected_regex().map(str::to_string),
                     description: None,
                     files: BTreeMap::new(),
@@ -325,6 +325,7 @@ fn scan_arch_debt_in_roots_for_rules(
     }
 
     struct PendingScanFile {
+        crate_name: String,
         emit_key: String,
         rel_in_src: String,
         repo_rel: String,
@@ -341,6 +342,7 @@ fn scan_arch_debt_in_roots_for_rules(
                 continue;
             }
             non_test_files.push(PendingScanFile {
+                crate_name: root.crate_name.clone(),
                 emit_key: root.ratchet_key_for_src_rel(&rel_in_src),
                 repo_rel: root.repo_rel_for_src_rel(&rel_in_src),
                 rel_in_src,
@@ -382,25 +384,41 @@ fn scan_arch_debt_in_roots_for_rules(
                     for (rule_idx, (_, kind, keep_literals, rule)) in
                         active_ref.iter().enumerate()
                     {
-                        if let Some(ref inc) = rule.path_include {
-                            if file.rel_in_src != *inc && file.repo_rel != *inc {
+                        let effective_inc = rule
+                            .path_include
+                            .as_deref()
+                            .or_else(|| kind.default_path_include());
+                        if let Some(inc) = effective_inc {
+                            if !matches_rule_path_include(
+                                &file.crate_name,
+                                &file.rel_in_src,
+                                &file.repo_rel,
+                                inc,
+                            ) {
                                 continue;
                             }
                         }
-                        if let Some(ref exc) = rule.path_exclude_substring {
-                            if file.rel_in_src.contains(exc.as_str())
-                                || file.repo_rel.contains(exc.as_str())
-                            {
+                        let effective_exc = rule
+                            .path_exclude_substring
+                            .as_deref()
+                            .or_else(|| kind.default_path_exclude_substring());
+                        if let Some(exc) = effective_exc {
+                            if matches_rule_path_exclude(
+                                &file.crate_name,
+                                &file.rel_in_src,
+                                &file.repo_rel,
+                                exc,
+                            ) {
                                 continue;
                             }
                         }
                         let count = if *keep_literals {
                             match prod_keep_literals.as_deref() {
-                                Some(src) => count_pattern_in_source(*kind, &file.rel_in_src, src),
+                                Some(src) => count_pattern_in_source(*kind, src),
                                 None => 0,
                             }
                         } else {
-                            count_pattern_in_source(*kind, &file.rel_in_src, &prod_stripped)
+                            count_pattern_in_source(*kind, &prod_stripped)
                         };
                         if count > 0 {
                             hits.push((rule_idx, file.emit_key.clone(), count));
@@ -578,6 +596,26 @@ impl PatternKind {
         )
     }
 
+    fn default_path_include(self) -> Option<&'static str> {
+        match self {
+            Self::RouterBindingGraceHelpers => Some("router/binding.rs"),
+            _ => None,
+        }
+    }
+
+    fn default_path_exclude_substring(self) -> Option<&'static str> {
+        match self {
+            Self::BallparkLocksOutsideSystemActor | Self::ActorStateLocksOutsideSystemActor => {
+                Some("system_actor")
+            }
+            Self::HandwrittenItemChangeEmitters | Self::HandwrittenAccountChangeEmitters => {
+                Some("router/delta_")
+            }
+            Self::DuplicateRequireUndockedHelpers => Some("router/session.rs"),
+            _ => None,
+        }
+    }
+
     fn expected_regex(self) -> Option<&'static str> {
         match self {
             Self::MasterWallet => Some(r"\bmaster_wallet\b"),
@@ -660,7 +698,66 @@ impl PatternKind {
     }
 }
 
-fn count_pattern_in_source(kind: PatternKind, rel_key: &str, text: &str) -> usize {
+/// Matches `path_include` against a scanned file:
+/// - `crates/...`-prefixed paths match strictly against `repo_rel`.
+/// - Unprefixed legacy paths match only within `eve-server` (or designated router/runtime crates
+///   for extracted `binding.rs`).
+fn matches_rule_path_include(
+    crate_name: &str,
+    rel_in_src: &str,
+    repo_rel: &str,
+    inc: &str,
+) -> bool {
+    if inc.starts_with("crates/") {
+        return repo_rel == inc;
+    }
+    if crate_name == crate::workspace_layout::PRIMARY_SERVER_CRATE {
+        return rel_in_src == inc;
+    }
+    if inc == "router/binding.rs"
+        && crate::workspace_layout::is_router_runtime_crate(crate_name)
+    {
+        return rel_in_src == "router/binding.rs" || rel_in_src == "binding.rs";
+    }
+    false
+}
+
+/// Matches `path_exclude_substring` against a scanned file without leaking unprefixed legacy
+/// exemptions (`system_actor`, `router/delta_`, `router/session.rs`) to arbitrary sibling crates:
+/// - `crates/...`-prefixed exclusions match strictly against `repo_rel`.
+/// - Unprefixed exclusions apply inside `eve-server` or the designated domain crate for that
+///   exemption.
+fn matches_rule_path_exclude(
+    crate_name: &str,
+    rel_in_src: &str,
+    repo_rel: &str,
+    exc: &str,
+) -> bool {
+    if exc.starts_with("crates/") {
+        return repo_rel.contains(exc);
+    }
+    if crate_name == crate::workspace_layout::PRIMARY_SERVER_CRATE {
+        return rel_in_src.contains(exc);
+    }
+    match exc {
+        "system_actor" => {
+            crate::workspace_layout::is_system_actor_crate(crate_name)
+                || (crate::workspace_layout::is_router_runtime_crate(crate_name)
+                    && rel_in_src.contains("system_actor"))
+        }
+        "router/delta_" => {
+            crate::workspace_layout::is_router_runtime_crate(crate_name)
+                && (rel_in_src.contains("router/delta_") || rel_in_src.starts_with("delta_"))
+        }
+        "router/session.rs" => {
+            crate::workspace_layout::is_router_runtime_crate(crate_name)
+                && (rel_in_src.contains("router/session.rs") || rel_in_src == "session.rs")
+        }
+        _ => false,
+    }
+}
+
+fn count_pattern_in_source(kind: PatternKind, text: &str) -> usize {
     match kind {
         PatternKind::MasterWallet => count_whole_word(text, "master_wallet"),
         PatternKind::DirectMemberRolesGet => {
@@ -681,35 +778,17 @@ fn count_pattern_in_source(kind: PatternKind, rel_key: &str, text: &str) -> usiz
         PatternKind::PositionalRpcArgsIndex => count_positional_rpc_args_index(text),
         PatternKind::StringlyBridgeRpcErrorCode => count_stringly_bridge_rpc_error_code(text),
         PatternKind::SlashCommandPrefixParse => count_slash_command_prefix_parse(text),
-        PatternKind::RouterBindingGraceHelpers => {
-            if rel_key == "router/binding.rs" {
-                count_router_binding_grace_helpers(text)
-            } else {
-                0
-            }
-        }
-        PatternKind::BallparkLocksOutsideSystemActor => {
-            if rel_key.contains("system_actor") {
-                0
-            } else {
-                count_word_dot_method_lparen(
-                    text,
-                    "ballpark",
-                    &[b"read", b"write", b"try_read", b"try_write", b"lock"],
-                )
-            }
-        }
-        PatternKind::ActorStateLocksOutsideSystemActor => {
-            if rel_key.contains("system_actor") {
-                0
-            } else {
-                count_word_dot_method_lparen(
-                    text,
-                    "actor_state",
-                    &[b"read", b"write", b"try_read", b"try_write", b"lock"],
-                )
-            }
-        }
+        PatternKind::RouterBindingGraceHelpers => count_router_binding_grace_helpers(text),
+        PatternKind::BallparkLocksOutsideSystemActor => count_word_dot_method_lparen(
+            text,
+            "ballpark",
+            &[b"read", b"write", b"try_read", b"try_write", b"lock"],
+        ),
+        PatternKind::ActorStateLocksOutsideSystemActor => count_word_dot_method_lparen(
+            text,
+            "actor_state",
+            &[b"read", b"write", b"try_read", b"try_write", b"lock"],
+        ),
         PatternKind::SystemHandleSyncLockHelpers => {
             count_word_dot_method_lparen(
                 text,
@@ -722,18 +801,10 @@ fn count_pattern_in_source(kind: PatternKind, rel_key: &str, text: &str) -> usiz
             )
         }
         PatternKind::HandwrittenItemChangeEmitters => {
-            if rel_key.contains("router/delta_") {
-                0
-            } else {
-                count_handwritten_change_emitters(text, true)
-            }
+            count_handwritten_change_emitters(text, true)
         }
         PatternKind::HandwrittenAccountChangeEmitters => {
-            if rel_key.contains("router/delta_") {
-                0
-            } else {
-                count_handwritten_change_emitters(text, false)
-            }
+            count_handwritten_change_emitters(text, false)
         }
         PatternKind::SystemTimeNowInGameplay => count_system_time_now(text),
         PatternKind::IsWriteLockedByCurrentThread => {
@@ -749,13 +820,7 @@ fn count_pattern_in_source(kind: PatternKind, rel_key: &str, text: &str) -> usiz
                 + count_whole_word(text, "rollback_post_cycle_activation_snapshot")
         }
         PatternKind::ModuleActiveStates => count_whole_word(text, "module_active_states"),
-        PatternKind::DuplicateRequireUndockedHelpers => {
-            if rel_key.contains("router/session.rs") {
-                0
-            } else {
-                count_fn_require_undocked(text)
-            }
-        }
+        PatternKind::DuplicateRequireUndockedHelpers => count_fn_require_undocked(text),
         PatternKind::DuplicateIsNpcCorpHelpers => {
             crate::arch_debt_ratchet_corp_roles::count_fn_is_npc_corp(text)
         }
