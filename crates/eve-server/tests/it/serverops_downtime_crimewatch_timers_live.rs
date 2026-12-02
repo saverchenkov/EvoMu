@@ -190,6 +190,11 @@ async fn test_live_crimewatch_weapons_pvp_and_criminal_timers() {
     let ship_vic = ctx.db.with_snapshot(|s| s.characters[&PILOT_2].active_ship_id);
 
     let jita_handle = ctx.systems.get_or_spawn(JITA_SYSTEM);
+    // `stationSvc.Undock` grants 30 ticks of undock invulnerability; expire on Destiny's sim clock before positioning.
+    jita_handle
+        .step_manual(31.0)
+        .await
+        .expect("expire undock invulnerability");
     let pos_atk = DVec3::new(10_000.0, 0.0, 0.0);
     let pos_vic = DVec3::new(12_000.0, 0.0, 0.0);
     let _ = jita_handle.set_ball_position(ship_atk, pos_atk).await;

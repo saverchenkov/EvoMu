@@ -136,7 +136,7 @@ async fn test_d6_contacts_labels_blocklist_cspa_persist_across_sqlite_restart() 
     };
     assert_eq!(
         blocked_rows,
-        &vec![vec![PyRep::Integer(90_000_003)]],
+        &vec![vec![PyRep::Integer(90_000_003), PyRep::Integer(90_000_003)]],
         "GetContacts blocked must contain blocked owner 90_000_003 after restart"
     );
 

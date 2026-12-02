@@ -34,6 +34,7 @@ fn bound_invbroker(char_id: i64, object_id: i64) -> BoundObjectEntry {
         object_id,
         oid_str: format!("N=1:{object_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     }
 }
 
@@ -6230,6 +6231,275 @@ async fn simulated_stub_and_bound_object_agree_across_all_transition_reasons() {
                 "bound_objects and SimulatedShipStubRegistry diverged for reason={reason}"
             );
             ctx.release_session_bindings(sess.session_id);
+        }
+    }
+}
+
+#[tokio::test]
+async fn real_ship_in_simulated_stub_id_range_permits_writes_while_stubs_stay_read_only() {
+    let ctx = test_ctx();
+    let char_id = 95_631_701_i64;
+    let corp_id = 98_631_701_i64;
+    let station_id = 60_004_423_i64;
+    let sys_id = 30_000_142_u32;
+    let real_ship_id = 86_000_001_i64; // Inside [85_000_000, 90_000_000) synthetic stub range
+    let cargo_a = 86_000_010_i64;
+    let cargo_b = 86_000_011_i64;
+    let cargo_c = 86_000_012_i64;
+
+    assert!(
+        is_simulated_ship_stub_id(real_ship_id),
+        "test ship ID must sit inside legacy numeric stub range"
+    );
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.insert(
+            char_id,
+            eve_db::CharacterRecord {
+                character_id: char_id,
+                user_id: 1,
+                name: "Real Ship Pilot".into(),
+                corporation_id: corp_id,
+                solar_system_id: sys_id,
+                station_id: Some(station_id),
+                active_ship_id: real_ship_id,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            real_ship_id,
+            InventoryItemRecord {
+                item_id: real_ship_id,
+                type_id: 626, // Vexor
+                owner_id: char_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        for (item_id, qty) in [(cargo_a, 10), (cargo_b, 15), (cargo_c, 20)] {
+            snap.items.insert(
+                item_id,
+                InventoryItemRecord {
+                    item_id,
+                    type_id: 34, // Tritanium
+                    owner_id: char_id,
+                    location_id: station_id,
+                    flag: InventoryFlag::Hangar,
+                    quantity: qty,
+                    singleton: false,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let mut sess = SessionState::new(16_701);
+    sess.user_id = Some(1);
+    sess.character_id = Some(char_id);
+    sess.corporation_id = Some(corp_id);
+    sess.solar_system_id = Some(sys_id);
+    sess.station_id = Some(station_id);
+    sess.ship_id = Some(real_ship_id);
+    ctx.db
+        .acquire_online_lock(1, sess.session_id, Some(char_id), true, ctx.now_unix())
+        .expect("acquire online lock");
+
+    // 1. Direct MachoBindObject and GetInventoryFromId for real ship 86_000_001 set is_simulated_stub = false.
+    let direct_bid = ctx
+        .bind_object(&sess, "invbroker", real_ship_id)
+        .expect("bind real ship invbroker");
+    let direct_entry = ctx
+        .verify_bound_object(&sess, direct_bid)
+        .expect("verify direct real ship bound entry");
+    assert!(!direct_entry.is_simulated_stub);
+
+    let st_bind = rpc_invbroker_1631(
+        &ctx,
+        &mut sess,
+        None,
+        "MachoBindObject",
+        &[PyRep::Integer(station_id), PyRep::None],
+    )
+    .await
+    .expect("bind station invbroker");
+    let st_bid = extract_macho_bound_id(&st_bind);
+    let sub_rep = rpc_invbroker_1631(
+        &ctx,
+        &mut sess,
+        Some(st_bid),
+        "GetInventoryFromId",
+        &[PyRep::Integer(real_ship_id), PyRep::Integer(0)],
+    )
+    .await
+    .expect("GetInventoryFromId(86_000_001, 0)");
+    let sub_bid = extract_macho_bound_id(&sub_rep);
+    let sub_entry = ctx
+        .verify_bound_object(&sess, sub_bid)
+        .expect("verify GetInventoryFromId real ship bound entry");
+    assert!(!sub_entry.is_simulated_stub);
+
+    // 2. Normal write RPCs (Add, MultiAdd, StackAll) succeed on real ship 86_000_001.
+    let add_res = rpc_invbroker_1631(
+        &ctx,
+        &mut sess,
+        Some(sub_bid),
+        "Add",
+        &[
+            PyRep::Integer(cargo_a),
+            PyRep::Integer(station_id),
+            PyRep::Integer(InventoryFlag::Cargo as i64),
+        ],
+    )
+    .await
+    .expect("Add into real ship 86_000_001 must succeed");
+    assert_eq!(add_res.dict_get("itemID"), Some(&PyRep::Integer(cargo_a)));
+    assert_eq!(
+        add_res.dict_get("locationID"),
+        Some(&PyRep::Integer(real_ship_id))
+    );
+    let moved_a = ctx.db.get_item(cargo_a).expect("cargo_a exists");
+    assert_eq!(moved_a.location_id, real_ship_id);
+    assert_eq!(moved_a.flag, InventoryFlag::Cargo);
+
+    let multi_res = rpc_invbroker_1631(
+        &ctx,
+        &mut sess,
+        Some(direct_bid),
+        "MultiAdd",
+        &[
+            PyRep::List(vec![PyRep::Integer(cargo_b), PyRep::Integer(cargo_c)]),
+            PyRep::Integer(station_id),
+            PyRep::Integer(InventoryFlag::Cargo as i64),
+        ],
+    )
+    .await
+    .expect("MultiAdd into real ship 86_000_001 must succeed");
+    assert_eq!(multi_res.dict_get("movedCount"), Some(&PyRep::Integer(2)));
+
+    let stack_res = rpc_invbroker_1631(
+        &ctx,
+        &mut sess,
+        Some(sub_bid),
+        "StackAll",
+        &[PyRep::Integer(InventoryFlag::Cargo as i64)],
+    )
+    .await
+    .expect("StackAll on real ship 86_000_001 must succeed");
+    assert_eq!(
+        stack_res.dict_get("locationID"),
+        Some(&PyRep::Integer(real_ship_id))
+    );
+    assert_eq!(
+        stack_res.dict_get("flagID"),
+        Some(&PyRep::Integer(InventoryFlag::Cargo as i64))
+    );
+    let total_trit_in_cargo: i64 = ctx.db.with_snapshot(|snap| {
+        snap.items
+            .values()
+            .filter(|it| it.location_id == real_ship_id && it.flag == InventoryFlag::Cargo && it.type_id == 34)
+            .map(|it| i64::from(it.quantity))
+            .sum()
+    });
+    assert_eq!(total_trit_in_cargo, 45);
+    let remaining_trit_in_hangar: i64 = ctx.db.with_snapshot(|snap| {
+        snap.items
+            .values()
+            .filter(|it| it.location_id == station_id && it.owner_id == char_id && it.type_id == 34)
+            .map(|it| i64::from(it.quantity))
+            .sum()
+    });
+    assert_eq!(remaining_trit_in_hangar, 0);
+
+    // Real ship binding survives same-station board_or_eject rather than being dropped as a missing stub.
+    ctx.invalidate_bound_objects_for_session_transition(
+        char_id,
+        sys_id,
+        Some(station_id),
+        "board_or_eject",
+    );
+    assert!(ctx.verify_bound_object(&sess, sub_bid).is_ok());
+
+    // Unregistered non-stub ID in [85_000_000, 90_000_000) must not be pinned as a simulated stub
+    // in resolve_inv_target_location when moving an item from real_ship_id back to station_id.
+    let non_stub_unregistered = bound_invbroker(char_id, 86_000_999);
+    assert_eq!(
+        resolve_inv_target_location(
+            &ctx,
+            &sess,
+            Some(&non_stub_unregistered),
+            &[PyRep::Integer(cargo_a), PyRep::Integer(station_id), PyRep::Integer(4)],
+            Some(real_ship_id),
+            Some(4),
+            false,
+        ),
+        Some(station_id)
+    );
+
+    // 3. Actual simulated stub (including integer refresh) marks is_simulated_stub = true and stays ReadOnlyInventory.
+    let sim_rep = rpc_invbroker_1631(
+        &ctx,
+        &mut sess,
+        Some(st_bid),
+        "GetInventoryFromId",
+        &[PyRep::String("0_11567_1_None".into()), PyRep::Integer(0)],
+    )
+    .await
+    .expect("bind simulated Avatar stub");
+    let sim_bid = extract_macho_bound_id(&sim_rep);
+    let sim_entry = ctx
+        .verify_bound_object(&sess, sim_bid)
+        .expect("verify simulated stub bound entry");
+    assert!(sim_entry.is_simulated_stub);
+
+    let sim_refresh_rep = rpc_invbroker_1631(
+        &ctx,
+        &mut sess,
+        Some(st_bid),
+        "GetInventoryFromId",
+        &[PyRep::Integer(sim_entry.object_id), PyRep::Integer(0)],
+    )
+    .await
+    .expect("integer refresh on active simulated stub");
+    let sim_refresh_bid = extract_macho_bound_id(&sim_refresh_rep);
+    let sim_refresh_entry = ctx
+        .verify_bound_object(&sess, sim_refresh_bid)
+        .expect("verify refreshed simulated stub entry");
+    assert!(sim_refresh_entry.is_simulated_stub);
+
+    assert_eq!(
+        ctx.bind_object(&sess, "invbroker", sim_entry.object_id)
+            .unwrap_err()
+            .code,
+        "BindAuthorizationDenied" // rpc-lint: allow error code assertion
+    );
+
+    for handle_bid in [sim_bid, sim_refresh_bid] {
+        for (method, args) in [
+            (
+                "Add",
+                vec![
+                    PyRep::Integer(cargo_a),
+                    PyRep::Integer(real_ship_id),
+                    PyRep::Integer(InventoryFlag::Cargo as i64),
+                ],
+            ),
+            (
+                "MultiAdd",
+                vec![
+                    PyRep::List(vec![PyRep::Integer(cargo_a)]),
+                    PyRep::Integer(real_ship_id),
+                    PyRep::Integer(InventoryFlag::Cargo as i64),
+                ],
+            ),
+            ("StackAll", vec![PyRep::Integer(InventoryFlag::Cargo as i64)]),
+        ] {
+            let err = rpc_invbroker_1631(&ctx, &mut sess, Some(handle_bid), method, &args)
+                .await
+                .expect_err("simulated stub must reject writes");
+            assert_eq!(err.code, "ReadOnlyInventory", "method={method}");
         }
     }
 }

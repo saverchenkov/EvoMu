@@ -425,49 +425,53 @@ async fn test_daily_maintenance_jobs_mutate_belts_ice_market_history_sci_sov_mis
     let partial_first = belt_asts.iter().find(|a| a.belt_id == partial_belt_id).unwrap().clone();
     let _ = perim_sys.mine_asteroid(partial_first.asteroid_id, partial_first.initial_units, 0.0).await.unwrap();
 
+    let ice_belt_id = 799_500_000_i64;
     let ice_ast_id = 799_500_001_i64;
-    perim_sys
-        .spawn_asteroid(
-            AsteroidState {
-                asteroid_id: ice_ast_id,
-                belt_id: 0,
-                type_id: 16_265, // White Glaze (Ice, group 465)
-                initial_units: 500,
-                remaining_units: 500,
-                unit_volume: 1_000.0,
-                depleted: false,
-                respawn_at_tick: None,
-            },
-            Ball {
-                id: ice_ast_id,
-                type_id: 16_265,
-                position: DVec3::new(25_000.0, 0.0, 0.0),
-                velocity: DVec3::ZERO,
-                max_velocity: 0.0,
-                inertia: 0.0,
-                mass: 1.0e12,
-                radius: 800.0,
-                speed_fraction: 0.0,
-                mode: MovementMode::Rigid,
-            },
-        )
-        .await
-        .unwrap();
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.asteroids.insert(
-            ice_ast_id,
-            AsteroidRecord {
-                asteroid_id: ice_ast_id,
-                belt_id: 0,
-                type_id: 16_265,
-                solar_system_id: PERIMETER_SYSTEM_ID,
-                position: (25_000.0, 0.0, 0.0),
-                quantity: 500,
-                initial_quantity: 500,
-                radius: 800.0,
-            },
-        );
-    });
+    let ice_sibling_id = 799_500_002_i64;
+    for (aid, x_pos) in [(ice_ast_id, 25_000.0), (ice_sibling_id, 26_500.0)] {
+        perim_sys
+            .spawn_asteroid(
+                AsteroidState {
+                    asteroid_id: aid,
+                    belt_id: ice_belt_id,
+                    type_id: 16_265, // White Glaze (Ice, group 465)
+                    initial_units: 500,
+                    remaining_units: 500,
+                    unit_volume: 1_000.0,
+                    depleted: false,
+                    respawn_at_tick: None,
+                },
+                Ball {
+                    id: aid,
+                    type_id: 16_265,
+                    position: DVec3::new(x_pos, 0.0, 0.0),
+                    velocity: DVec3::ZERO,
+                    max_velocity: 0.0,
+                    inertia: 0.0,
+                    mass: 1.0e12,
+                    radius: 800.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Rigid,
+                },
+            )
+            .await
+            .unwrap();
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.asteroids.insert(
+                aid,
+                AsteroidRecord {
+                    asteroid_id: aid,
+                    belt_id: ice_belt_id,
+                    type_id: 16_265,
+                    solar_system_id: PERIMETER_SYSTEM_ID,
+                    position: (x_pos, 0.0, 0.0),
+                    quantity: 500,
+                    initial_quantity: 500,
+                    radius: 800.0,
+                },
+            );
+        });
+    }
     let ice_mined = perim_sys.mine_asteroid(ice_ast_id, 500, 0.0).await.unwrap();
     assert!(ice_mined.depleted);
 

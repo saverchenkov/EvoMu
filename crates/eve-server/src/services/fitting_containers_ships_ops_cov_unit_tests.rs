@@ -363,6 +363,7 @@ async fn ext_tail_covers_invbroker_item_locking_and_encoded_items() {
         object_id: poco_id,
         oid_str: format!("N=1:{poco_id}"),
         ref_id: 77,
+        is_simulated_stub: false,
     };
     let bal_before = ctx.db.with_snapshot(|s| s.characters[&char_id].balance.0);
     assert_eq!(
@@ -995,6 +996,7 @@ async fn import_export_planet_multi_stack_tax_skill_corp_payout_and_capacity_err
         object_id: poco_id,
         oid_str: format!("N=1:{poco_id}"),
         ref_id: 88,
+        is_simulated_stub: false,
     };
 
     // Error guards: InvalidPinTypeForLaunch, InsufficientCommodityQuantity, ColonyNotInCurrentSystem.

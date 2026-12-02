@@ -334,6 +334,28 @@ async fn test_c3_death_pipeline_explosion_wreck_loot_pod_insurance_killmail() {
         .db
         .with_snapshot(|snap| snap.items.values().filter(|it| it.location_id == victim_ship_id).count());
 
+    // Spawn the victim ship in Ballpark before executing the death pipeline (#1542 requires live space state).
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    sys_handle
+        .spawn_ball_with_meta(
+            Ball {
+                id: victim_ship_id,
+                type_id: 587,
+                position: death_pos,
+                velocity: DVec3::ZERO,
+                max_velocity: 365.0,
+                inertia: 2.5,
+                mass: 1_067_000.0,
+                radius: 38.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            ctx.build_ship_combat_state(char_id, victim_ship_id, 587),
+            ctx.build_ship_slim_meta(char_id, 587),
+        )
+        .await
+        .expect("spawn victim ship ball before death pipeline");
+
     // Execute the canonical death pipeline
     let result = execute_death_pipeline(
         &ctx,
@@ -413,8 +435,11 @@ async fn test_c3_death_pipeline_explosion_wreck_loot_pod_insurance_killmail() {
         assert_eq!(km.ship_type_id, 587);
     });
 
-    // 6. Verify Wreck and Capsule balls spawned in Ballpark
-    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    // 6. Verify Wreck and Capsule balls spawned in Ballpark (and victim ship ball removed)
+    assert!(
+        sys_handle.get_ball_snapshot(victim_ship_id).await.unwrap().is_none(),
+        "victim ship ball should be removed by death pipeline"
+    );
     let wreck_ball = sys_handle
         .get_ball_snapshot(result.wreck_item_id)
         .await
@@ -1138,11 +1163,11 @@ async fn test_c3_pod_death_corpse_implants_and_home_station_respawn() {
         let mut bo = ctx.bound_objects.write().unwrap_or_else(|e| e.into_inner());
         bo.insert(
             777_001,
-            BoundObjectEntry { bound_id: 777_001, session_id: 1, user_id: 1, character_id: victim_id, service: "beyonce".into(), object_id: sys_id as i64, oid_str: "N=888444:777001".into(), ref_id: 133_000_000_000_000_000 },
+            BoundObjectEntry::new(777_001, 1, 1, victim_id, "beyonce".into(), sys_id as i64, "N=888444:777001".into(), 133_000_000_000_000_000),
         );
         bo.insert(
             777_002,
-            BoundObjectEntry { bound_id: 777_002, session_id: 1, user_id: 1, character_id: victim_id, service: "scanMgr".into(), object_id: sys_id as i64, oid_str: "N=888444:777002".into(), ref_id: 133_000_000_000_000_000 },
+            BoundObjectEntry::new(777_002, 1, 1, victim_id, "scanMgr".into(), sys_id as i64, "N=888444:777002".into(), 133_000_000_000_000_000),
         );
     }
 
@@ -2652,13 +2677,33 @@ async fn test_feat_corporation_structure_reinforce_default_e2e() {
     .await
     .expect("damage structure");
 
-    let reinforced_until = ctx.db.with_snapshot(|s| {
-        s.structures.get(&structure_id).unwrap().reinforced_until_unix
+    let (reinforced_until, unjittered_until) = ctx.db.with_snapshot(|s| {
+        let ext = eve_server::services::station_structure::structure_upwell_ops::load_ext_state(s);
+        (
+            s.structures.get(&structure_id).unwrap().reinforced_until_unix,
+            ext.lifecycle
+                .get(&structure_id)
+                .and_then(|l| l.unjittered_reinforce_exit_unix)
+                .expect("unjittered_reinforce_exit_unix recorded for reinforced structure"),
+        )
     });
     assert_eq!(
-        (reinforced_until / 3_600) % 24,
+        (unjittered_until / 3_600) % 24,
         19,
-        "Structure reinforce timer must exit at adopted corp default hour 19 UTC"
+        "Unjittered structure reinforce timer must target adopted corp default hour 19 UTC"
+    );
+    let max_jitter = i128::from(
+        eve_server::services::station_structure::structure_lifecycle::reinforce_jitter_window_secs(
+            eve_server::services::station_structure::structure_lifecycle::HullClass::Medium,
+            true,
+        ),
+    );
+    assert!(
+        (i128::from(reinforced_until) - i128::from(unjittered_until)).abs() <= max_jitter,
+        "Jittered reinforce exit {} must stay within Medium +/-{}s window of {} (19:00 UTC)",
+        reinforced_until,
+        max_jitter,
+        unjittered_until
     );
 }
 }

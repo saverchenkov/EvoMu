@@ -6,8 +6,8 @@
 use crate::combat::npc_ai::{faction_damage_vector, regional_pirate_faction_id_for_sde};
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::{extended_npcs_in_system, ExtendedNpcEntity};
-use crate::services::npc_runtime_store::{self, NpcRuntimeLock};
 use crate::services::wormhole_pve_seeding::is_any_capital_group;
+use crate::system_actor::SystemRegistry;
 use eve_destiny::{
     Ball, Ballpark, CombatState, DamageVector, DestinyEvent, MovementMode, SpecialFxWireMeta,
 };
@@ -1607,19 +1607,21 @@ pub(crate) fn with_extended_npc_weapon_runtime<R>(
     solar_system_id: u32,
     f: impl FnOnce(&ExtendedNpcWeaponRuntimeMap) -> R,
 ) -> R {
-    npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), solar_system_id, |part| {
-        f(&part.extended_npc_weapon_runtime)
-    })
+    ctx.systems
+        .read_npc_runtime_for_system_with(solar_system_id, |part| {
+            f(&part.extended_npc_weapon_runtime)
+        })
 }
 
-pub(crate) fn with_mut_extended_npc_weapon_runtime<R>(
+pub(crate) fn with_mut_extended_npc_weapon_runtime<R: Send + Default + 'static>(
     ctx: &ServerContext,
     solar_system_id: u32,
-    f: impl FnOnce(&mut ExtendedNpcWeaponRuntimeMap) -> R,
+    f: impl FnOnce(&mut ExtendedNpcWeaponRuntimeMap) -> R + Send + 'static,
 ) -> R {
-    npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), solar_system_id, |part| {
-        f(&mut part.extended_npc_weapon_runtime)
-    })
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+            f(&mut part.extended_npc_weapon_runtime)
+        })
 }
 
 pub(crate) fn finalize_system_weapon_runtime_step(
@@ -1629,35 +1631,40 @@ pub(crate) fn finalize_system_weapon_runtime_step(
     destroyed_in_call: &HashSet<i64>,
     attacked_npc_ids: &HashSet<i64>,
 ) {
-    npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), solar_system_id, |part| {
-        for bid in cleared_ids {
-            part.extended_npc_weapon_runtime.remove(bid);
-        }
-        let npc_entities = &part.npc_entities;
-        part.extended_npc_weapon_runtime.retain(|&bid, entry| {
-            npc_entities
-                .get(&bid)
-                .is_some_and(|n| n.type_id == entry.npc_type_id)
-                && !destroyed_in_call.contains(&bid)
-        });
-        for (&bid, entry) in part.extended_npc_weapon_runtime.iter_mut() {
-            if !attacked_npc_ids.contains(&bid) {
-                entry.decay_cooldowns(1.0);
+    let cleared = cleared_ids.to_vec();
+    let destroyed = destroyed_in_call.clone();
+    let attacked = attacked_npc_ids.clone();
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+            for bid in &cleared {
+                part.extended_npc_weapon_runtime.remove(bid);
             }
-        }
-    });
+            let npc_entities = &part.npc_entities;
+            part.extended_npc_weapon_runtime.retain(|&bid, entry| {
+                npc_entities
+                    .get(&bid)
+                    .is_some_and(|n| n.type_id == entry.npc_type_id)
+                    && !destroyed.contains(&bid)
+            });
+            for (&bid, entry) in part.extended_npc_weapon_runtime.iter_mut() {
+                if !attacked.contains(&bid) {
+                    entry.decay_cooldowns(1.0);
+                }
+            }
+        });
 }
 
 pub(crate) fn clear_extended_npc_weapon_runtime_with_rt(
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
     solar_system_id: u32,
     ball_ids: &[i64],
 ) {
     if ball_ids.is_empty() {
         return;
     }
-    npc_runtime_store::mutate_system(npc_runtime, solar_system_id, |part| {
-        for &bid in ball_ids {
+    let ids = ball_ids.to_vec();
+    systems.mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+        for bid in ids {
             part.extended_npc_weapon_runtime.remove(&bid);
         }
     });
@@ -1668,11 +1675,7 @@ pub(crate) fn clear_extended_npc_weapon_runtime(
     solar_system_id: u32,
     ball_ids: &[i64],
 ) {
-    clear_extended_npc_weapon_runtime_with_rt(
-        &ctx.systems.npc_runtime_lock(),
-        solar_system_id,
-        ball_ids,
-    );
+    clear_extended_npc_weapon_runtime_with_rt(&ctx.systems, solar_system_id, ball_ids);
 }
 
 pub(crate) fn take_or_init_extended_npc_weapon_runtime(
@@ -1680,8 +1683,9 @@ pub(crate) fn take_or_init_extended_npc_weapon_runtime(
     solar_system_id: u32,
     npc: &ExtendedNpcEntity,
 ) -> ExtendedNpcWeaponRuntime {
-    let existing = with_mut_extended_npc_weapon_runtime(ctx, solar_system_id, |wrt| {
-        wrt.remove(&npc.ball_id)
+    let npc_ball_id = npc.ball_id;
+    let existing = with_mut_extended_npc_weapon_runtime(ctx, solar_system_id, move |wrt| {
+        wrt.remove(&npc_ball_id)
     });
     let mut rt = match existing {
         Some(cached) if cached.npc_type_id == npc.type_id => cached,
@@ -1723,7 +1727,7 @@ pub(crate) fn store_extended_npc_weapon_runtime(
     ball_id: i64,
     runtime: ExtendedNpcWeaponRuntime,
 ) {
-    with_mut_extended_npc_weapon_runtime(ctx, solar_system_id, |wrt| {
+    with_mut_extended_npc_weapon_runtime(ctx, solar_system_id, move |wrt| {
         wrt.insert(ball_id, runtime);
     });
 }

@@ -117,6 +117,7 @@ async fn corp_hangar_divisions_account_keys_and_delayed_role_grants_kill_mutatio
         object_id: station_id,
         oid_str: "oid-10".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     for div_idx in 0..7u64 {
         let flag = 116 + div_idx as i64;

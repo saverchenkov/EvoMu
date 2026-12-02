@@ -518,6 +518,7 @@ async fn test_live_escalations_and_multi_step_expeditions() {
     ctx.advance_secs(12);
     slash_cmd(&ctx, &mut gm.sess, &format!("/tr {step4_sys}")).await;
     gm.beyonce = bind_oid(&ctx, &mut gm, "beyonce", PyRep::Integer(i64::from(step4_sys))).await;
+    eve_server::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx, step4_sys).await;
     let PyRep::List(more_anoms) = ok(&ctx, &mut gm, "scanSvc", "GetCombatAnomalyInstances", &[]).await else { panic!("more anoms") };
     let a_id = site_id_of(&more_anoms[0]);
     warp_to_stuff_and_clear_site(&ctx, &mut gm, step4_sys, "dungeon", PyRep::String(a_id.clone()), &a_id, &gm_guns, Some(esc_seed)).await;

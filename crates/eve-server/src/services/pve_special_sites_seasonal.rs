@@ -6,7 +6,7 @@
 
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::ExtendedNpcEntity;
-use crate::services::npc_runtime_store::NpcRuntimeLock;
+use crate::system_actor::SystemRegistry;
 use crate::services::pve_incursion_sites::make_site_npc_ball;
 use crate::services::pve_special_sites::SeasonalEventSiteRecord;
 use crate::services::pve_special_sites_combat::{
@@ -352,7 +352,7 @@ fn make_seasonal_exploration_site(
 
 fn expire_and_prepare_seasonal_sites_in_locks(
     db: &WorldRepository,
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
     sys_id: SolarSystemId,
     now_ft: i64,
     now_sec: u64,
@@ -364,215 +364,235 @@ fn expire_and_prepare_seasonal_sites_in_locks(
         expired_relay_balls,
         active_sites,
         details_by_iid,
-        ai_present,
-    ) =
-        crate::services::combat_crimewatch::with_mut_system_extended_npcs(
-            db,
-            npc_runtime,
-            sys_id,
-            |snap, npcs| {
-                let active_season = active_season_in_snapshot(snap, now_ft);
-                let active_season_id = active_season.as_ref().map(|a| a.season_id);
+        defeated_balls,
+        expected_alive_balls,
+    ) = db.with_mut_snapshot(|snap| {
+        let active_season = active_season_in_snapshot(snap, now_ft);
+        let active_season_id = active_season.as_ref().map(|a| a.season_id);
 
-                if snap.pve_special_sites.sim_clock_sec < now_sec {
-                    snap.pve_special_sites.sim_clock_sec = now_sec;
+        if snap.pve_special_sites.sim_clock_sec < now_sec {
+            snap.pve_special_sites.sim_clock_sec = now_sec;
+        }
+        let mut active_anom_created: BTreeMap<String, u64> = BTreeMap::new();
+        if let Some(anoms) = snap.cosmic_anomalies.get(&sys_id) {
+            for a in anoms {
+                if a.anomaly_type == "SeasonalEventSite"
+                    && !a.cleared
+                    && now_sec < a.created_unix.saturating_add(a.lifetime_seconds)
+                {
+                    active_anom_created.insert(a.anomaly_id.clone(), a.created_unix);
                 }
-                let mut active_anom_created: BTreeMap<String, u64> = BTreeMap::new();
-                if let Some(anoms) = snap.cosmic_anomalies.get(&sys_id) {
-                    for a in anoms {
-                        if a.anomaly_type == "SeasonalEventSite"
-                            && !a.cleared
-                            && now_sec < a.created_unix.saturating_add(a.lifetime_seconds)
-                        {
-                            active_anom_created.insert(a.anomaly_id.clone(), a.created_unix);
-                        }
-                    }
-                }
+            }
+        }
 
-                let mut exp_ids = Vec::new();
-                let mut exp_balls = Vec::new();
-                let mut exp_anoms = Vec::new();
-                let mut expired_relay_balls = Vec::new();
-                let mut exp_sites = Vec::new();
+        let mut exp_ids = Vec::new();
+        let mut exp_balls = Vec::new();
+        let mut exp_anoms = Vec::new();
+        let mut expired_relay_balls = Vec::new();
+        let mut exp_sites = Vec::new();
 
-                let prune_candidates: Vec<_> = snap
-                    .pve_special_sites
-                    .seasonal_event_sites
-                    .get(&sys_id)
-                    .into_iter()
-                    .flatten()
-                    .map(|s| {
-                        let valid = seasonal_site_valid_in_snap(
-                            snap,
-                            sys_id,
-                            s,
-                            active_season_id,
-                            now_ft,
-                            now_sec,
-                        );
-                        (s.instance_id, valid)
-                    })
-                    .collect();
-                if let Some(list) = snap.pve_special_sites.seasonal_event_sites.get_mut(&sys_id) {
-                    list.retain(|s| {
-                        let valid = prune_candidates
-                            .iter()
-                            .any(|&(iid, v)| iid == s.instance_id && v);
-                        if !valid {
-                            exp_ids.push(s.instance_id);
-                            exp_balls.push(s.boss_npc_ball_id);
-                            exp_balls.extend_from_slice(&s.escort_ball_ids);
-                            exp_anoms.push(format!("dng-{}-{}", s.dungeon_id, s.instance_id));
-                            exp_sites.push(format!("SHK-{}-{}", s.dungeon_id, s.instance_id));
-                        }
-                        valid
-                    });
-                }
-
-                let mut details_map = load_seasonal_site_details_map(snap);
-                if !exp_ids.is_empty() {
-                    let mut details_changed = false;
-                    for iid in &exp_ids {
-                        if let Some(d) = details_map.remove(iid) {
-                            details_changed = true;
-                            if d.relay_ball_id != 0 {
-                                expired_relay_balls.push(d.relay_ball_id);
-                                snap.transient_items.remove(&d.relay_ball_id);
-                                snap.item_positions.remove(&d.relay_ball_id);
-                            }
-                            if !d.exploration_site_id.is_empty()
-                                && !exp_sites.contains(&d.exploration_site_id)
-                            {
-                                exp_sites.push(d.exploration_site_id);
-                            }
-                        }
-                    }
-                    if details_changed {
-                        save_seasonal_site_details_map(snap, &details_map);
-                    }
-                }
-
-                if !exp_anoms.is_empty() {
-                    if let Some(list) = snap.cosmic_anomalies.get_mut(&sys_id) {
-                        list.retain(|a| !exp_anoms.contains(&a.anomaly_id));
-                    }
-                }
-                for bid in &exp_balls {
-                    npcs.remove(*bid);
-                }
-
-                let active: Vec<_> = snap
-                    .pve_special_sites
-                    .seasonal_event_sites
-                    .get(&sys_id)
-                    .cloned()
-                    .unwrap_or_default();
-
-                let mut active_exp_restore = Vec::new();
-                let mut ai_present = BTreeSet::new();
-                for site in &active {
-                    if let Some(d) = details_map.get(&site.instance_id) {
-                        if d.relay_ball_id != 0 && d.relay_type_id != 0 {
-                            if !snap.transient_items.contains_key(&d.relay_ball_id)
-                                && !snap.items.contains_key(&d.relay_ball_id)
-                            {
-                                snap.insert_transient_item(eve_db::InventoryItemRecord {
-                                    item_id: d.relay_ball_id,
-                                    type_id: d.relay_type_id,
-                                    owner_id: 1,
-                                    location_id: i64::from(sys_id),
-                                    flag: eve_db::InventoryFlag::None,
-                                    quantity: 1,
-                                    singleton: true,
-                                    version: 1,
-                                    ..Default::default()
-                                });
-                            }
-                            snap.item_positions.entry(d.relay_ball_id).or_insert_with(|| {
-                                [
-                                    d.site_position[0],
-                                    d.site_position[1] + 2_200.0,
-                                    d.site_position[2],
-                                ]
-                            });
-                            if !d.exploration_site_id.is_empty() {
-                                let anom_id = format!("dng-{}-{}", site.dungeon_id, site.instance_id);
-                                let created_unix = active_anom_created
-                                    .get(&anom_id)
-                                    .copied()
-                                    .unwrap_or(now_sec);
-                                active_exp_restore.push(make_seasonal_exploration_site(
-                                    d.exploration_site_id.clone(),
-                                    site.dungeon_id,
-                                    site.dungeon_name.clone(),
-                                    sys_id,
-                                    d.site_position,
-                                    d.relay_ball_id,
-                                    created_unix,
-                                ));
-                            }
-                        }
-                        if d.boss_defeated {
-                            npcs.remove(site.boss_npc_ball_id);
-                        } else if npcs.contains(site.boss_npc_ball_id) {
-                            ai_present.insert(site.boss_npc_ball_id);
-                        }
-                        for &ebid in &site.escort_ball_ids {
-                            if d.defeated_escort_ball_ids.contains(&ebid) {
-                                npcs.remove(ebid);
-                            } else if npcs.contains(ebid) {
-                                ai_present.insert(ebid);
-                            }
-                        }
-                    } else {
-                        for &bid in
-                            std::iter::once(&site.boss_npc_ball_id).chain(site.escort_ball_ids.iter())
-                        {
-                            if npcs.contains(bid) {
-                                ai_present.insert(bid);
-                            }
-                        }
-                    }
-                }
-
-                if let Err(err) = remove_seasonal_exploration_sites_in_snap(
+        let prune_candidates: Vec<_> = snap
+            .pve_special_sites
+            .seasonal_event_sites
+            .get(&sys_id)
+            .into_iter()
+            .flatten()
+            .map(|s| {
+                let valid = seasonal_site_valid_in_snap(
                     snap,
                     sys_id,
+                    s,
+                    active_season_id,
+                    now_ft,
                     now_sec,
-                    &exp_sites,
-                    &expired_relay_balls,
-                ) {
-                    tracing::warn!(sys_id, error = %err, "Failed to prune expired exploration sites");
+                );
+                (s.instance_id, valid)
+            })
+            .collect();
+        if let Some(list) = snap.pve_special_sites.seasonal_event_sites.get_mut(&sys_id) {
+            list.retain(|s| {
+                let valid = prune_candidates
+                    .iter()
+                    .any(|&(iid, v)| iid == s.instance_id && v);
+                if !valid {
+                    exp_ids.push(s.instance_id);
+                    exp_balls.push(s.boss_npc_ball_id);
+                    exp_balls.extend_from_slice(&s.escort_ball_ids);
+                    exp_anoms.push(format!("dng-{}-{}", s.dungeon_id, s.instance_id));
+                    exp_sites.push(format!("SHK-{}-{}", s.dungeon_id, s.instance_id));
                 }
-                if !active_exp_restore.is_empty() {
-                    if let Err(err) = mutate_seasonal_exploration_reg_in_snap(snap, now_sec, |reg| {
-                        let mut changed = false;
-                        let sites = reg.sites_by_system.entry(sys_id).or_default();
-                        for entry in active_exp_restore {
-                            if !sites.iter().any(|s| s.site_id == entry.site_id) {
-                                sites.push(entry);
-                                changed = true;
-                            }
-                        }
-                        changed
-                    }) {
-                        tracing::warn!(sys_id, error = %err, "Failed to restore exploration sites during seasonal maintenance");
+                valid
+            });
+        }
+
+        let mut details_map = load_seasonal_site_details_map(snap);
+        if !exp_ids.is_empty() {
+            let mut details_changed = false;
+            for iid in &exp_ids {
+                if let Some(d) = details_map.remove(iid) {
+                    details_changed = true;
+                    if d.relay_ball_id != 0 {
+                        expired_relay_balls.push(d.relay_ball_id);
+                        snap.transient_items.remove(&d.relay_ball_id);
+                        snap.item_positions.remove(&d.relay_ball_id);
+                    }
+                    if !d.exploration_site_id.is_empty()
+                        && !exp_sites.contains(&d.exploration_site_id)
+                    {
+                        exp_sites.push(d.exploration_site_id);
                     }
                 }
+            }
+            if details_changed {
+                save_seasonal_site_details_map(snap, &details_map);
+            }
+        }
 
-                let can_auto_reserve =
-                    should_auto_reserve_seasonal_site(snap, sys_id, now_ft, now_sec);
-                (
-                    active_season,
-                    can_auto_reserve,
-                    exp_balls,
-                    expired_relay_balls,
-                    active,
-                    details_map,
-                    ai_present,
-                )
-            },
-        );
+        if !exp_anoms.is_empty() {
+            if let Some(list) = snap.cosmic_anomalies.get_mut(&sys_id) {
+                list.retain(|a| !exp_anoms.contains(&a.anomaly_id));
+            }
+        }
+
+        let active: Vec<_> = snap
+            .pve_special_sites
+            .seasonal_event_sites
+            .get(&sys_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut active_exp_restore = Vec::new();
+        let mut defeated_balls = Vec::new();
+        let mut expected_alive_balls = Vec::new();
+        for site in &active {
+            if let Some(d) = details_map.get(&site.instance_id) {
+                if d.relay_ball_id != 0 && d.relay_type_id != 0 {
+                    if !snap.transient_items.contains_key(&d.relay_ball_id)
+                        && !snap.items.contains_key(&d.relay_ball_id)
+                    {
+                        snap.insert_transient_item(eve_db::InventoryItemRecord {
+                            item_id: d.relay_ball_id,
+                            type_id: d.relay_type_id,
+                            owner_id: 1,
+                            location_id: i64::from(sys_id),
+                            flag: eve_db::InventoryFlag::None,
+                            quantity: 1,
+                            singleton: true,
+                            version: 1,
+                            ..Default::default()
+                        });
+                    }
+                    snap.item_positions.entry(d.relay_ball_id).or_insert_with(|| {
+                        [
+                            d.site_position[0],
+                            d.site_position[1] + 2_200.0,
+                            d.site_position[2],
+                        ]
+                    });
+                    if !d.exploration_site_id.is_empty() {
+                        let anom_id = format!("dng-{}-{}", site.dungeon_id, site.instance_id);
+                        let created_unix = active_anom_created
+                            .get(&anom_id)
+                            .copied()
+                            .unwrap_or(now_sec);
+                        active_exp_restore.push(make_seasonal_exploration_site(
+                            d.exploration_site_id.clone(),
+                            site.dungeon_id,
+                            site.dungeon_name.clone(),
+                            sys_id,
+                            d.site_position,
+                            d.relay_ball_id,
+                            created_unix,
+                        ));
+                    }
+                }
+                if d.boss_defeated {
+                    defeated_balls.push(site.boss_npc_ball_id);
+                } else {
+                    expected_alive_balls.push(site.boss_npc_ball_id);
+                }
+                for &ebid in &site.escort_ball_ids {
+                    if d.defeated_escort_ball_ids.contains(&ebid) {
+                        defeated_balls.push(ebid);
+                    } else {
+                        expected_alive_balls.push(ebid);
+                    }
+                }
+            } else {
+                expected_alive_balls.push(site.boss_npc_ball_id);
+                expected_alive_balls.extend_from_slice(&site.escort_ball_ids);
+            }
+        }
+
+        if let Err(err) = remove_seasonal_exploration_sites_in_snap(
+            snap,
+            sys_id,
+            now_sec,
+            &exp_sites,
+            &expired_relay_balls,
+        ) {
+            tracing::warn!(sys_id, error = %err, "Failed to prune expired exploration sites");
+        }
+        if !active_exp_restore.is_empty() {
+            if let Err(err) = mutate_seasonal_exploration_reg_in_snap(snap, now_sec, |reg| {
+                let mut changed = false;
+                let sites = reg.sites_by_system.entry(sys_id).or_default();
+                for entry in active_exp_restore {
+                    if !sites.iter().any(|s| s.site_id == entry.site_id) {
+                        sites.push(entry);
+                        changed = true;
+                    }
+                }
+                changed
+            }) {
+                tracing::warn!(sys_id, error = %err, "Failed to restore exploration sites during seasonal maintenance");
+            }
+        }
+
+        let can_auto_reserve = should_auto_reserve_seasonal_site(snap, sys_id, now_ft, now_sec);
+        (
+            active_season,
+            can_auto_reserve,
+            exp_balls,
+            expired_relay_balls,
+            active,
+            details_map,
+            defeated_balls,
+            expected_alive_balls,
+        )
+    });
+
+    let balls_to_remove: Vec<i64> = expired_balls
+        .iter()
+        .copied()
+        .chain(defeated_balls)
+        .collect();
+    let ai_present: BTreeSet<i64> = if balls_to_remove.is_empty() {
+        if expected_alive_balls.is_empty() {
+            BTreeSet::new()
+        } else {
+            systems.read_npc_runtime_for_system_with(sys_id, |part| {
+                expected_alive_balls
+                    .iter()
+                    .copied()
+                    .filter(|bid| part.npc_entities.contains_key(bid))
+                    .collect()
+            })
+        }
+    } else {
+        systems.mutate_npc_runtime_for_system_sync(sys_id, move |part| {
+            for bid in balls_to_remove {
+                part.remove_npc_entity(bid);
+            }
+            let mut present = BTreeSet::new();
+            for bid in expected_alive_balls {
+                if part.npc_entities.contains_key(&bid) {
+                    present.insert(bid);
+                }
+            }
+            present
+        })
+    };
     PreparedSeasonalSites {
         active_season,
         can_auto_reserve,
@@ -758,7 +778,7 @@ fn filter_surviving_seasonal_spawns(
 
 fn reconcile_post_spawn_seasonal_balls_with_locks<F>(
     db: &WorldRepository,
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
     sys_id: SolarSystemId,
     now_override: Option<(i64, u64)>,
     ballpark_has_ball: F,
@@ -769,68 +789,77 @@ where
     F: Fn(i64) -> bool,
 {
     let (now_ft, now_sec) = resolve_seasonal_clock(db, now_override);
-    crate::services::combat_crimewatch::with_mut_system_extended_npcs(
-        db,
-        npc_runtime,
-        sys_id,
-        |snap, npcs| {
-            let active_season_id = active_season_in_snapshot(snap, now_ft).map(|s| s.season_id);
-            let details_map = load_seasonal_site_details_map(snap);
-            let sites = snap.pve_special_sites.seasonal_event_sites.get(&sys_id);
-            let mut stale = Vec::new();
-            for (iid, npc_bid, entity_opt) in npc_entries {
-                let npc_alive = sites
-                    .and_then(|list| list.iter().find(|s| s.instance_id == iid))
-                    .is_some_and(|s| {
-                        seasonal_site_valid_in_snap(
-                            snap, sys_id, s, active_season_id, now_ft, now_sec,
-                        ) && details_map.get(&iid).is_none_or(|d| {
-                            if npc_bid == s.boss_npc_ball_id {
-                                !d.boss_defeated
-                            } else {
-                                s.escort_ball_ids.contains(&npc_bid)
-                                    && !d.defeated_escort_ball_ids.contains(&npc_bid)
-                            }
-                        })
-                    });
-                if !npc_alive {
-                    npcs.remove(npc_bid);
-                    stale.push(npc_bid);
-                } else if ballpark_has_ball(npc_bid) {
-                    if let Some(entity) = entity_opt {
-                        npcs.insert_if_absent(entity);
-                    }
+    let (stale_npc_ids, stale_all, entities_to_insert, valid_sites) = db.with_snapshot(|snap| {
+        let active_season_id = active_season_in_snapshot(snap, now_ft).map(|s| s.season_id);
+        let details_map = load_seasonal_site_details_map(snap);
+        let sites = snap.pve_special_sites.seasonal_event_sites.get(&sys_id);
+        let mut stale_npcs = Vec::new();
+        let mut stale = Vec::new();
+        let mut inserts = Vec::new();
+        for (iid, npc_bid, entity_opt) in npc_entries {
+            let npc_alive = sites
+                .and_then(|list| list.iter().find(|s| s.instance_id == iid))
+                .is_some_and(|s| {
+                    seasonal_site_valid_in_snap(
+                        snap, sys_id, s, active_season_id, now_ft, now_sec,
+                    ) && details_map.get(&iid).is_none_or(|d| {
+                        if npc_bid == s.boss_npc_ball_id {
+                            !d.boss_defeated
+                        } else {
+                            s.escort_ball_ids.contains(&npc_bid)
+                                && !d.defeated_escort_ball_ids.contains(&npc_bid)
+                        }
+                    })
+                });
+            if !npc_alive {
+                stale_npcs.push(npc_bid);
+                stale.push(npc_bid);
+            } else if ballpark_has_ball(npc_bid) {
+                if let Some(entity) = entity_opt {
+                    inserts.push(entity);
                 }
             }
-            for &(iid, relay_bid) in spawned_relays {
-                let relay_valid = sites
-                    .and_then(|list| list.iter().find(|s| s.instance_id == iid))
-                    .is_some_and(|s| {
+        }
+        for &(iid, relay_bid) in spawned_relays {
+            let relay_valid = sites
+                .and_then(|list| list.iter().find(|s| s.instance_id == iid))
+                .is_some_and(|s| {
+                    seasonal_site_valid_in_snap(
+                        snap, sys_id, s, active_season_id, now_ft, now_sec,
+                    ) && details_map
+                        .get(&iid)
+                        .is_some_and(|d| d.relay_ball_id == relay_bid)
+                });
+            if !relay_valid {
+                stale.push(relay_bid);
+            }
+        }
+        let valid_sites = sites
+            .map(|list| {
+                list.iter()
+                    .filter(|s| {
                         seasonal_site_valid_in_snap(
                             snap, sys_id, s, active_season_id, now_ft, now_sec,
-                        ) && details_map
-                            .get(&iid)
-                            .is_some_and(|d| d.relay_ball_id == relay_bid)
-                    });
-                if !relay_valid {
-                    stale.push(relay_bid);
-                }
+                        )
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        (stale_npcs, stale, inserts, valid_sites)
+    });
+    if !stale_npc_ids.is_empty() || !entities_to_insert.is_empty() {
+        systems.mutate_npc_runtime_for_system_sync(sys_id, move |part| {
+            for bid in stale_npc_ids {
+                part.remove_npc_entity(bid);
             }
-            let valid_sites = sites
-                .map(|list| {
-                    list.iter()
-                        .filter(|s| {
-                            seasonal_site_valid_in_snap(
-                                snap, sys_id, s, active_season_id, now_ft, now_sec,
-                            )
-                        })
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            (stale, valid_sites)
-        },
-    )
+            for ent in entities_to_insert {
+                debug_assert_eq!(ent.solar_system_id, sys_id);
+                part.npc_entities.entry(ent.ball_id).or_insert(ent);
+            }
+        });
+    }
+    (stale_all, valid_sites)
 }
 
 #[cfg(any(test, feature = "testkit"))]
@@ -844,7 +873,7 @@ async fn reconcile_post_spawn_seasonal_balls(
     let view = sys_handle.view();
     let (stale_balls, valid_sites) = reconcile_post_spawn_seasonal_balls_with_locks(
         &ctx.db,
-        &ctx.systems.npc_runtime_lock(),
+        &ctx.systems,
         sys_id,
         None,
         |bid| view.balls.contains_key(&bid),
@@ -1087,7 +1116,7 @@ fn should_auto_reserve_seasonal_site(
 
 fn seasonal_system_needs_sync_ro<F>(
     db: &WorldRepository,
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
     sys_id: SolarSystemId,
     now_ft: i64,
     now_sec: u64,
@@ -1173,7 +1202,7 @@ where
         return true;
     }
     crate::services::combat_crimewatch::extended_npc_state_differs(
-        npc_runtime,
+        systems,
         sys_id,
         &surviving_npcs,
         &defeated_npcs,
@@ -1183,7 +1212,7 @@ where
 fn sync_seasonal_event_sites_with_target(
     sde: &eve_sde::SdeRegistry,
     db: &WorldRepository,
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
     mut target: SeasonalBallTarget<'_, '_>,
     sys_id: SolarSystemId,
     now_ft: i64,
@@ -1192,7 +1221,7 @@ fn sync_seasonal_event_sites_with_target(
     let allow_reserve = sde.solar_systems.contains_key(&sys_id);
     if !seasonal_system_needs_sync_ro(
         db,
-        npc_runtime,
+        systems,
         sys_id,
         now_ft,
         now_sec,
@@ -1202,7 +1231,7 @@ fn sync_seasonal_event_sites_with_target(
         return;
     }
     let prepared = expire_and_prepare_seasonal_sites_in_locks(
-        db, npc_runtime, sys_id, now_ft, now_sec,
+        db, systems, sys_id, now_ft, now_sec,
     );
     for bid in prepared
         .expired_balls
@@ -1259,7 +1288,7 @@ fn sync_seasonal_event_sites_with_target(
     if !npc_checks.is_empty() || !spawned_relays.is_empty() {
         let (stale_balls, _) = reconcile_post_spawn_seasonal_balls_with_locks(
             db,
-            npc_runtime,
+            systems,
             sys_id,
             Some((now_ft, now_sec)),
             |bid| target.has_ball(bid),
@@ -1277,7 +1306,7 @@ pub(crate) fn sync_seasonal_event_sites_in_seed_ctx(
     seed_ctx: &mut crate::system_actor::SystemContentSeedContext<'_>,
     sde: &eve_sde::SdeRegistry,
     db: &WorldRepository,
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
 ) {
     if !seed_ctx.db_read_safe || !sde.solar_systems.contains_key(&seed_ctx.solar_system_id) {
         return;
@@ -1288,7 +1317,7 @@ pub(crate) fn sync_seasonal_event_sites_in_seed_ctx(
     sync_seasonal_event_sites_with_target(
         sde,
         db,
-        npc_runtime,
+        systems,
         SeasonalBallTarget::SeedCtx(seed_ctx),
         sys_id,
         now_ft,
@@ -1299,7 +1328,7 @@ pub(crate) fn sync_seasonal_event_sites_in_seed_ctx(
 /// Expires stale or out-of-window seasonal event sites for `sys_id` synchronously (`#1542`).
 pub(crate) fn expire_seasonal_event_sites_for_system_sync(
     db: &WorldRepository,
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
     handle_opt: Option<&crate::system_actor::SystemHandle>,
     sys_id: SolarSystemId,
     now_sec: u64,
@@ -1327,7 +1356,7 @@ pub(crate) fn expire_seasonal_event_sites_for_system_sync(
         return;
     }
     let prepared = expire_and_prepare_seasonal_sites_in_locks(
-        db, npc_runtime, sys_id, now_ft, now_sec,
+        db, systems, sys_id, now_ft, now_sec,
     );
     if let Some(handle) = handle_opt {
         for bid in prepared
@@ -1344,7 +1373,7 @@ pub(crate) fn expire_seasonal_event_sites_for_system_sync(
 pub(crate) fn tick_seasonal_event_sites_for_system_sync(
     sde: &eve_sde::SdeRegistry,
     db: &WorldRepository,
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
     handle: &crate::system_actor::SystemHandle,
     sys_id: SolarSystemId,
     now_sec: u64,
@@ -1364,7 +1393,7 @@ pub(crate) fn tick_seasonal_event_sites_for_system_sync(
     sync_seasonal_event_sites_with_target(
         sde,
         db,
-        npc_runtime,
+        systems,
         SeasonalBallTarget::LiveHandle(handle),
         sys_id,
         now_ft,
@@ -1437,7 +1466,7 @@ async fn ensure_seasonal_event_sites_inner(
     };
 
     let prepared = expire_and_prepare_seasonal_sites_in_locks(
-        &ctx.db, &ctx.systems.npc_runtime_lock(), sys_id, now_ft, now_sec,
+        &ctx.db, &ctx.systems, sys_id, now_ft, now_sec,
     );
 
     if !prepared.expired_balls.is_empty() || !prepared.expired_relay_balls.is_empty() {

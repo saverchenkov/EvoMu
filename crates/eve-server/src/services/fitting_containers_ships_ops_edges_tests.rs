@@ -418,6 +418,7 @@ async fn import_export_with_planet_covers_validations_capacity_tax_and_roundtrip
         object_id: co_id,
         oid_str: co_id.to_string(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
 
     // Empty import & export -> InvalidTransferArguments
@@ -907,6 +908,7 @@ async fn import_by_item_id_multistack_by_type_id_retrieve_pw_or_role_and_clear_c
         object_id: co_id,
         oid_str: co_id.to_string(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
 
     // 1. Import ByItemId into pin already holding 10 units -> 10 + 3 = 13 (kills `+=` -> `-=` / `*=`)
@@ -1170,6 +1172,7 @@ async fn fit_fitting_v24_seven_arg_contract_marshal_rigs_deltas_and_security() {
         object_id: ship_id,
         oid_str: ship_id.to_string(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let wrong_bound = BoundObjectEntry {
         bound_id: 2,
@@ -1180,6 +1183,7 @@ async fn fit_fitting_v24_seven_arg_contract_marshal_rigs_deltas_and_security() {
         object_id: container_id,
         oid_str: container_id.to_string(),
         ref_id: 2,
+        is_simulated_stub: false,
     };
 
     let build_v24_fit_kv = |mods: Vec<(PyRep, PyRep)>| {

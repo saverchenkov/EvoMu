@@ -127,6 +127,7 @@ fn require_bound_system_validates_presence_and_service_name_and_returns_system_i
         object_id: 30_000_142,
         oid_str: "N=1:100".to_string(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
 
     let mismatch_err = ServerContext::require_bound_system(Some(&entry), "bound_svc_a")
@@ -178,6 +179,7 @@ fn is_shutting_down_recovers_poisoned_lock_and_role_service_boundaries() {
         object_id: 30_000_142,
         oid_str: "30000142".to_string(),
         ref_id: 0,
+        is_simulated_stub: false,
     };
     let case_err = ServerContext::require_bound_system(Some(&entry), "BEYONCE").unwrap_err(); // rpc-lint: allow test fixture
     assert_eq!(case_err.code, "InvalidBoundService");

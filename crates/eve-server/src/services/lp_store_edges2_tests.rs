@@ -311,6 +311,7 @@ fn take_offer_overflow_standing_bpc_corp_roles_and_multi_stack_tradein() {
             },
         );
         if let Some(ch) = snap.characters.get_mut(&cid) {
+            ch.station_id = Some(60_000_391);
             ch.loyalty_points.insert(trig_corp, 100);
             ch.standings.insert(trig_corp, -2.0);
         }

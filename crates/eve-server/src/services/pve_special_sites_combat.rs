@@ -6,7 +6,6 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-use crate::services::npc_runtime_store;
 use crate::services::pve_incursion_sites::make_site_npc_ball;
 use crate::services::pve_special_sites::{
     build_special_site_npc_combat_state, deposit_loot_into_ship_or_container_in_snapshot,
@@ -1259,7 +1258,7 @@ pub async fn on_special_site_npc_destroyed_core(
                 .filter(|&bid| bid != npc_ball_id)
                 .collect();
             if !to_remove.is_empty() {
-                npc_runtime_store::mutate_system(&_systems.npc_runtime_lock(), solar_system_id, |part| {
+                _systems.mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
                     let _ = part.remove_npc_entities(to_remove);
                 });
             }

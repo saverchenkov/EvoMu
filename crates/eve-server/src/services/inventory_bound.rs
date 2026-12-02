@@ -261,13 +261,16 @@ pub fn handle(
             // `monolith_task_tracker/client/eventHandler.pyj:38-46` (`OnHighSlotFittingChanged`):
             // calls `sm.GetService('invCache').GetInventoryFromId(shipID).GetAvailableTurretSlots()`
             // and compares `numberOfFreeSlots >= 2`.
-            if resolve_missing_ship_stub_type_id_for_session(
-                ctx,
-                session,
-                char_id,
-                location_id,
-            )
-            .is_some()
+            if bound_entry.is_some_and(|b| b.is_simulated_stub)
+                || resolve_legacy_or_dynamic_ship_stub_type_id(
+                    ctx,
+                    char_id,
+                    location_id,
+                    true,
+                    session.station_id.or(session.structure_id).is_some(),
+                    session.ship_id,
+                )
+                .is_some()
             {
                 return Some(Ok(PyRep::Integer(0)));
             }
@@ -366,8 +369,15 @@ pub fn handle(
                 )
                 .is_some();
             let is_missing_removed_starter_stub = !is_missing_dynamic_ship_stub
-                && resolve_missing_ship_stub_type_id_for_session(ctx, session, char_id, item_id)
-                    .is_some();
+                && resolve_legacy_or_dynamic_ship_stub_type_id(
+                    ctx,
+                    char_id,
+                    item_id,
+                    true,
+                    docked.is_some(),
+                    session.ship_id,
+                )
+                .is_some();
             let is_structure = ctx
                 .db
                 .with_snapshot(|snap| snap.structures.contains_key(&item_id));
@@ -375,14 +385,27 @@ pub fn handle(
             let solar_system_id_opt = u32::try_from(item_id)
                 .ok()
                 .filter(|sid| ctx.sde.solar_systems.contains_key(sid));
+            let snap_item_exists = ctx
+                .db
+                .with_snapshot(|snap| snap.items.contains_key(&item_id));
+            let is_live_simulated_stub = item_id != char_id
+                && !is_storage_auth
+                && !is_missing_dynamic_ship_stub
+                && !is_missing_removed_starter_stub
+                && !is_structure
+                && !is_station
+                && solar_system_id_opt.is_none()
+                && !snap_item_exists
+                && is_live_simulated_ship_stub_for_session(ctx, session, char_id, item_id);
             let item_exists = item_id == char_id
                 || is_storage_auth
                 || is_missing_dynamic_ship_stub
                 || is_missing_removed_starter_stub
+                || is_live_simulated_stub
                 || is_structure
                 || is_station
                 || solar_system_id_opt.is_some()
-                || ctx.db.with_snapshot(|snap| snap.items.contains_key(&item_id));
+                || snap_item_exists;
             if !item_exists {
                 return Some(Err(BridgeRpcError::user_error("FakeItemNotFound")));
             }
@@ -432,6 +455,7 @@ pub fn handle(
                 || is_storage_auth
                 || is_missing_dynamic_ship_stub
                 || (is_missing_removed_starter_stub && at_location)
+                || (is_live_simulated_stub && at_location)
                 || station_accessible
                 || solar_system_accessible
                 || ctx.db.with_snapshot(|snap| {
@@ -519,10 +543,12 @@ pub fn handle(
                     format!("item {item_id} is not an inventory reachable by character {char_id} at {location_id}"),
                 )));
             }
-            Some(
+            let bind_res = if is_live_simulated_stub {
+                ctx.bind_verified_simulated_stub(session, item_id)
+            } else {
                 ctx.bind_verified_sub_object(session, "invbroker", item_id)
-                    .map(|bid| ctx.bound_object_wire_rep(bid)),
-            )
+            };
+            Some(bind_res.map(|bid| ctx.bound_object_wire_rep(bid)))
         }
         _ => {
             let container_id = args.first().and_then(|a| a.as_i64()).unwrap_or(0);
@@ -726,6 +752,57 @@ fn is_foreign_ship_bay_or_nested_container_reachable_in_snap(
     }
 }
 
+fn build_ship_stub_self_inv_row(
+    ctx: &ServerContext,
+    session: &SessionState,
+    header: &DBRowDescriptor,
+    char_id: i64,
+    object_id: i64,
+    stub_type_id: u32,
+) -> Result<PyRep, BridgeRpcError> {
+    let (group_id, category_id, type_name) = ctx
+        .sde
+        .types
+        .get(&stub_type_id)
+        .map(|t| (i64::from(t.group_id), i64::from(t.category_id), t.name.clone()))
+        .unwrap_or((29, 6, String::new()));
+    let loc_id_opt = session
+        .station_id
+        .or(session.structure_id)
+        .or_else(|| session.solar_system_id.map(i64::from))
+        .filter(|&id| id > 0)
+        .or_else(|| {
+            ctx.db.with_snapshot(|snap| {
+                snap.characters.get(&char_id).and_then(|c| {
+                    c.station_id
+                        .or(c.structure_id)
+                        .or_else(|| (c.solar_system_id > 0).then_some(i64::from(c.solar_system_id)))
+                        .filter(|&id| id > 0)
+                })
+            })
+        });
+    let Some(loc_id) = loc_id_opt else {
+        return Err(BridgeRpcError {
+            code: "LocationNotFound".into(),
+            message: format!(
+                "Cannot resolve inventory location for character {char_id} item {object_id}"
+            ),
+            client_error: None,
+        });
+    };
+    Ok(header.build_dbrow(vec![
+        PyRep::Integer(object_id),
+        PyRep::Integer(i64::from(stub_type_id)),
+        PyRep::Integer(char_id),
+        PyRep::Integer(loc_id),
+        PyRep::Integer(0),
+        PyRep::Integer(-1),
+        PyRep::Integer(group_id),
+        PyRep::Integer(category_id),
+        PyRep::String(type_name),
+    ]))
+}
+
 /// The inventory row of the bound inventory's own item, in the `invbroker.List` row layout
 /// (`DBRowDescriptor::inv_item_header`).
 fn self_inv_item(
@@ -735,204 +812,177 @@ fn self_inv_item(
     char_id: i64,
     object_id: i64,
 ) -> Result<PyRep, BridgeRpcError> {
-    let allow_departed_location = bound_entry.is_some_and(|b| {
-        b.object_id == object_id
-            && ctx.authorize_departed_object_late_call(session, "invbroker", b.bound_id, object_id)
-    });
     let header = DBRowDescriptor::inv_item_header();
-    if let Some(item) = ctx.db.get_item(object_id).filter(|i| {
-        i.owner_id == char_id
-            || session
-                .corporation_id
-                .is_some_and(|cid| cid > 0 && i.owner_id == cid)
-    }) {
-        return Ok(header.build_dbrow(item_to_packed_cells(ctx, &item)));
-    }
-    let docked = session.station_id.or(session.structure_id);
-    let foreign_ship_pos_pair = if docked.is_none() {
-        session.solar_system_id.and_then(|sys_id| {
-            let caller_ship = session.ship_id.unwrap_or(0);
-            let ball_target = ctx
-                .db
-                .with_snapshot(|snap| {
-                    resolve_foreign_ship_bay_ball_target_in_snap(ctx, snap, char_id, object_id)
-                })
-                .unwrap_or(object_id);
-            ctx.systems
-                .get_handle(sys_id)
-                .and_then(|sys_handle| {
-                    sys_handle
-                        .get_ball_position_sync(caller_ship)
-                        .zip(sys_handle.get_ball_position_sync(ball_target))
-                })
-        })
+    if bound_entry.is_some_and(|b| b.is_simulated_stub) {
+        if let Some(stub_type_id) =
+            lookup_simulated_ship_stub_type_id_for_session(ctx, session, char_id, object_id)
+        {
+            return build_ship_stub_self_inv_row(ctx, session, &header, char_id, object_id, stub_type_id);
+        }
     } else {
-        None
-    };
-    if let Some(row) = ctx.db.with_snapshot(|snap| {
-        let it = snap.items.get(&object_id)?;
-        let hangar_loc_id = docked.unwrap_or(0);
-        is_foreign_ship_bay_or_nested_container_reachable_in_snap(
-            ctx,
-            snap,
-            session,
-            char_id,
-            it,
-            docked,
-            true,
-            hangar_loc_id,
-            foreign_ship_pos_pair,
-            allow_departed_location,
-        )
-        .then(|| header.build_dbrow(item_to_packed_cells(ctx, it)))
-    }) {
-        return Ok(row);
-    }
-    if object_id == char_id {
+        let allow_departed_location = bound_entry.is_some_and(|b| {
+            b.object_id == object_id
+                && ctx.authorize_departed_object_late_call(session, "invbroker", b.bound_id, object_id)
+        });
+        if let Some(item) = ctx.db.get_item(object_id).filter(|i| {
+            i.owner_id == char_id
+                || session
+                    .corporation_id
+                    .is_some_and(|cid| cid > 0 && i.owner_id == cid)
+        }) {
+            return Ok(header.build_dbrow(item_to_packed_cells(ctx, &item)));
+        }
+        let docked = session.station_id.or(session.structure_id);
+        let foreign_ship_pos_pair = if docked.is_none() {
+            session.solar_system_id.and_then(|sys_id| {
+                let caller_ship = session.ship_id.unwrap_or(0);
+                let ball_target = ctx
+                    .db
+                    .with_snapshot(|snap| {
+                        resolve_foreign_ship_bay_ball_target_in_snap(ctx, snap, char_id, object_id)
+                    })
+                    .unwrap_or(object_id);
+                ctx.systems
+                    .get_handle(sys_id)
+                    .and_then(|sys_handle| {
+                        sys_handle
+                            .get_ball_position_sync(caller_ship)
+                            .zip(sys_handle.get_ball_position_sync(ball_target))
+                    })
+            })
+        } else {
+            None
+        };
         if let Some(row) = ctx.db.with_snapshot(|snap| {
-            snap.characters.get(&object_id).map(|ch| {
-                let loc = ch
-                    .station_id
-                    .or(ch.structure_id)
-                    .unwrap_or(i64::from(ch.solar_system_id));
-                header.build_dbrow(vec![
-                    PyRep::Integer(ch.character_id),
-                    PyRep::Integer(1373),
-                    PyRep::Integer(ch.corporation_id),
-                    PyRep::Integer(loc),
+            let it = snap.items.get(&object_id)?;
+            let hangar_loc_id = docked.unwrap_or(0);
+            is_foreign_ship_bay_or_nested_container_reachable_in_snap(
+                ctx,
+                snap,
+                session,
+                char_id,
+                it,
+                docked,
+                true,
+                hangar_loc_id,
+                foreign_ship_pos_pair,
+                allow_departed_location,
+            )
+            .then(|| header.build_dbrow(item_to_packed_cells(ctx, it)))
+        }) {
+            return Ok(row);
+        }
+        if object_id == char_id {
+            if let Some(row) = ctx.db.with_snapshot(|snap| {
+                snap.characters.get(&object_id).map(|ch| {
+                    let loc = ch
+                        .station_id
+                        .or(ch.structure_id)
+                        .unwrap_or(i64::from(ch.solar_system_id));
+                    header.build_dbrow(vec![
+                        PyRep::Integer(ch.character_id),
+                        PyRep::Integer(1373),
+                        PyRep::Integer(ch.corporation_id),
+                        PyRep::Integer(loc),
+                        PyRep::Integer(0),
+                        PyRep::Integer(-1),
+                        PyRep::Integer(1),
+                        PyRep::Integer(1),
+                        PyRep::String(ch.name.clone()),
+                    ])
+                })
+            }) {
+                return Ok(row);
+            }
+        }
+        if let Some(row) = ctx.db.with_snapshot(|snap| {
+            snap.structures.get(&object_id).and_then(|st| {
+                let same_corp = session
+                    .corporation_id
+                    .is_some_and(|cid| cid > 0 && st.owner_corp_id == cid);
+                if !same_corp && session.structure_id != Some(object_id) && !allow_departed_location {
+                    return None;
+                }
+                let (gid, cid) = ctx
+                    .sde
+                    .types
+                    .get(&st.type_id)
+                    .map(|t| (i64::from(t.group_id), i64::from(t.category_id)))
+                    .unwrap_or((1657, 65));
+                Some(header.build_dbrow(vec![
+                    PyRep::Integer(st.structure_id),
+                    PyRep::Integer(i64::from(st.type_id)),
+                    PyRep::Integer(st.owner_corp_id),
+                    PyRep::Integer(i64::from(st.solar_system_id)),
                     PyRep::Integer(0),
                     PyRep::Integer(-1),
-                    PyRep::Integer(1),
-                    PyRep::Integer(1),
-                    PyRep::String(ch.name.clone()),
-                ])
+                    PyRep::Integer(gid),
+                    PyRep::Integer(cid),
+                    PyRep::String(st.name.clone()),
+                ]))
             })
         }) {
             return Ok(row);
         }
-    }
-    if let Some(row) = ctx.db.with_snapshot(|snap| {
-        snap.structures.get(&object_id).and_then(|st| {
-            let same_corp = session
-                .corporation_id
-                .is_some_and(|cid| cid > 0 && st.owner_corp_id == cid);
-            if !same_corp && session.structure_id != Some(object_id) && !allow_departed_location {
-                return None;
+        if session.station_id == Some(object_id) || allow_departed_location {
+            if let Some(st) = ctx.sde.stations.get(&object_id) {
+                let (group_id, category_id) = ctx
+                    .sde
+                    .types
+                    .get(&st.station_type_id)
+                    .map(|t| (i64::from(t.group_id), i64::from(t.category_id)))
+                    .unwrap_or((0, 0));
+                // DERIVED: NPC stations are not rows in the world DB; the station item is the SDE
+                // station (owner corporation, located in its solar system, flag 0, singleton = -1).
+                return Ok(header.build_dbrow(vec![
+                    PyRep::Integer(st.station_id),
+                    PyRep::Integer(i64::from(st.station_type_id)),
+                    PyRep::Integer(st.owner_corporation_id),
+                    PyRep::Integer(i64::from(st.solar_system_id)),
+                    PyRep::Integer(0),
+                    PyRep::Integer(-1),
+                    PyRep::Integer(group_id),
+                    PyRep::Integer(category_id),
+                    PyRep::String(st.name.clone()),
+                ]));
             }
-            let (gid, cid) = ctx
-                .sde
-                .types
-                .get(&st.type_id)
-                .map(|t| (i64::from(t.group_id), i64::from(t.category_id)))
-                .unwrap_or((1657, 65));
-            Some(header.build_dbrow(vec![
-                PyRep::Integer(st.structure_id),
-                PyRep::Integer(i64::from(st.type_id)),
-                PyRep::Integer(st.owner_corp_id),
-                PyRep::Integer(i64::from(st.solar_system_id)),
-                PyRep::Integer(0),
-                PyRep::Integer(-1),
-                PyRep::Integer(gid),
-                PyRep::Integer(cid),
-                PyRep::String(st.name.clone()),
-            ]))
-        })
-    }) {
-        return Ok(row);
-    }
-    if session.station_id == Some(object_id) || allow_departed_location {
-        if let Some(st) = ctx.sde.stations.get(&object_id) {
-            let (group_id, category_id) = ctx
-                .sde
-                .types
-                .get(&st.station_type_id)
-                .map(|t| (i64::from(t.group_id), i64::from(t.category_id)))
-                .unwrap_or((0, 0));
-            // DERIVED: NPC stations are not rows in the world DB; the station item is the SDE
-            // station (owner corporation, located in its solar system, flag 0, singleton = -1).
-            return Ok(header.build_dbrow(vec![
-                PyRep::Integer(st.station_id),
-                PyRep::Integer(i64::from(st.station_type_id)),
-                PyRep::Integer(st.owner_corporation_id),
-                PyRep::Integer(i64::from(st.solar_system_id)),
-                PyRep::Integer(0),
-                PyRep::Integer(-1),
-                PyRep::Integer(group_id),
-                PyRep::Integer(category_id),
-                PyRep::String(st.name.clone()),
-            ]));
         }
-    }
-    if let Some(sid) = u32::try_from(object_id).ok().filter(|sid| {
-        (session.station_id.is_none() && session.solar_system_id == Some(*sid))
-            || allow_departed_location
-    }) {
-        if let Some(sys) = ctx.sde.solar_systems.get(&sid) {
-            let (group_id, category_id) = ctx
-                .sde
-                .types
-                .get(&5)
-                .map(|t| (i64::from(t.group_id), i64::from(t.category_id)))
-                .unwrap_or((5, 2));
-            // DERIVED: Solar systems are static SDE celestials (`typeID = 5`, `groupID = 5`,
-            // `categoryID = 2`) located in their constellation with `ownerID = 1` (`ownerSystem`).
-            return Ok(header.build_dbrow(vec![
-                PyRep::Integer(i64::from(sys.solar_system_id)),
-                PyRep::Integer(5),
-                PyRep::Integer(1),
-                PyRep::Integer(i64::from(sys.constellation_id)),
-                PyRep::Integer(0),
-                PyRep::Integer(-1),
-                PyRep::Integer(group_id),
-                PyRep::Integer(category_id),
-                PyRep::String(sys.name.clone()),
-            ]));
+        if let Some(sid) = u32::try_from(object_id).ok().filter(|sid| {
+            (session.station_id.is_none() && session.solar_system_id == Some(*sid))
+                || allow_departed_location
+        }) {
+            if let Some(sys) = ctx.sde.solar_systems.get(&sid) {
+                let (group_id, category_id) = ctx
+                    .sde
+                    .types
+                    .get(&5)
+                    .map(|t| (i64::from(t.group_id), i64::from(t.category_id)))
+                    .unwrap_or((5, 2));
+                // DERIVED: Solar systems are static SDE celestials (`typeID = 5`, `groupID = 5`,
+                // `categoryID = 2`) located in their constellation with `ownerID = 1` (`ownerSystem`).
+                return Ok(header.build_dbrow(vec![
+                    PyRep::Integer(i64::from(sys.solar_system_id)),
+                    PyRep::Integer(5),
+                    PyRep::Integer(1),
+                    PyRep::Integer(i64::from(sys.constellation_id)),
+                    PyRep::Integer(0),
+                    PyRep::Integer(-1),
+                    PyRep::Integer(group_id),
+                    PyRep::Integer(category_id),
+                    PyRep::String(sys.name.clone()),
+                ]));
+            }
         }
-    }
-    if let Some(stub_type_id) =
-        resolve_missing_ship_stub_type_id_for_session(ctx, session, char_id, object_id)
-    {
-        let (group_id, category_id, type_name) = ctx
-            .sde
-            .types
-            .get(&stub_type_id)
-            .map(|t| (i64::from(t.group_id), i64::from(t.category_id), t.name.clone()))
-            .unwrap_or((29, 6, String::new()));
-        let loc_id_opt = session
-            .station_id
-            .or(session.structure_id)
-            .or_else(|| session.solar_system_id.map(i64::from))
-            .filter(|&id| id > 0)
-            .or_else(|| {
-                ctx.db.with_snapshot(|snap| {
-                    snap.characters.get(&char_id).and_then(|c| {
-                        c.station_id
-                            .or(c.structure_id)
-                            .or_else(|| (c.solar_system_id > 0).then_some(i64::from(c.solar_system_id)))
-                            .filter(|&id| id > 0)
-                    })
-                })
-            });
-        let Some(loc_id) = loc_id_opt else {
-            return Err(BridgeRpcError {
-                code: "LocationNotFound".into(),
-                message: format!(
-                    "Cannot resolve inventory location for character {char_id} item {object_id}"
-                ),
-                client_error: None,
-            });
-        };
-        return Ok(header.build_dbrow(vec![
-            PyRep::Integer(object_id),
-            PyRep::Integer(i64::from(stub_type_id)),
-            PyRep::Integer(char_id),
-            PyRep::Integer(loc_id),
-            PyRep::Integer(0),
-            PyRep::Integer(-1),
-            PyRep::Integer(group_id),
-            PyRep::Integer(category_id),
-            PyRep::String(type_name),
-        ]));
+        if let Some(stub_type_id) = resolve_legacy_or_dynamic_ship_stub_type_id(
+            ctx,
+            char_id,
+            object_id,
+            session.user_id.is_some() && Some(char_id) == session.character_id,
+            session.station_id.or(session.structure_id).is_some(),
+            session.ship_id,
+        ) {
+            return build_ship_stub_self_inv_row(ctx, session, &header, char_id, object_id, stub_type_id);
+        }
     }
     Err(BridgeRpcError {
         code: "UnimplementedRPC".into(),
@@ -1049,8 +1099,17 @@ fn simulated_ship_stub_registry(ctx: &ServerContext) -> Arc<SimulatedShipStubReg
     )
 }
 
+fn existing_simulated_ship_stub_registry(
+    ctx: &ServerContext,
+) -> Option<Arc<SimulatedShipStubRegistry>> {
+    ctx.db
+        .get_transient_runtime_slot::<SimulatedShipStubRegistry>(SIMULATED_SHIP_STUBS_SLOT_KEY)
+        .flatten()
+}
+
 /// Returns `true` when `item_id` falls within the synthetic simulated ship/structure stub range
 /// `[85_000_000, 90_000_000)` (`GH #1631`).
+#[cfg(test)]
 pub(crate) fn is_simulated_ship_stub_id(item_id: i64) -> bool {
     const SIMULATED_STUB_ID_MAX_EXCLUSIVE: i64 =
         SIMULATED_STUB_ID_MIN + (SIMULATED_STUB_ID_SPAN as i64);
@@ -1223,19 +1282,20 @@ pub(crate) fn simulated_ship_stub_residency(
     char_id: i64,
     item_id: i64,
 ) -> Option<(bool, i64)> {
-    if !is_simulated_ship_stub_id(item_id) {
-        return None;
-    }
+    let reg = existing_simulated_ship_stub_registry(ctx)?;
     let residency_opt = {
-        let reg = simulated_ship_stub_registry(ctx);
         let guard = reg.state.read().unwrap_or_else(|e| e.into_inner());
-        guard.sessions.get(&session_id).and_then(|bucket| {
-            bucket
-                .iter()
-                .rev()
-                .find(|e| e.stub_id == item_id && e.char_id == char_id)
-                .map(|e| (e.is_docked, e.bound_location_id))
-        })
+        if !guard.active_ids.contains(&item_id) {
+            None
+        } else {
+            guard.sessions.get(&session_id).and_then(|bucket| {
+                bucket
+                    .iter()
+                    .rev()
+                    .find(|e| e.stub_id == item_id && e.char_id == char_id)
+                    .map(|e| (e.is_docked, e.bound_location_id))
+            })
+        }
     };
     // Snapshot guard runs only after dropping `reg.state` to avoid nested lock orders.
     residency_opt.filter(|_| {
@@ -1247,7 +1307,9 @@ pub(crate) fn simulated_ship_stub_residency(
 /// Removes all simulated fitting inventory stubs owned by `session_id` (called on disconnect /
 /// session teardown, `GH #1631`).
 pub(crate) fn prune_simulated_ship_stubs_for_session(ctx: &ServerContext, session_id: u64) {
-    let reg = simulated_ship_stub_registry(ctx);
+    let Some(reg) = existing_simulated_ship_stub_registry(ctx) else {
+        return;
+    };
     let mut guard = reg.state.write().unwrap_or_else(|e| e.into_inner());
     let _ = guard.remove_session_bucket(session_id);
 }
@@ -1255,7 +1317,9 @@ pub(crate) fn prune_simulated_ship_stubs_for_session(ctx: &ServerContext, sessio
 /// Removes all simulated fitting inventory stubs owned by `user_id`, even if their `bound_objects`
 /// handles were already released via `OID-` (`GH #1631`).
 pub(crate) fn prune_simulated_ship_stubs_for_user(ctx: &ServerContext, user_id: u64) {
-    let reg = simulated_ship_stub_registry(ctx);
+    let Some(reg) = existing_simulated_ship_stub_registry(ctx) else {
+        return;
+    };
     let mut guard = reg.state.write().unwrap_or_else(|e| e.into_inner());
     guard.prune_where(|e| e.user_id == user_id);
 }
@@ -1275,7 +1339,9 @@ pub(crate) fn prune_simulated_ship_stubs_for_transition(
     {
         return;
     }
-    let reg = simulated_ship_stub_registry(ctx);
+    let Some(reg) = existing_simulated_ship_stub_registry(ctx) else {
+        return;
+    };
     let mut guard = reg.state.write().unwrap_or_else(|e| e.into_inner());
     guard.prune_where(|e| {
         e.char_id == char_id
@@ -1298,7 +1364,9 @@ pub(crate) fn prune_simulated_ship_stubs_for_entries(
     if entries.is_empty() {
         return;
     }
-    let reg = simulated_ship_stub_registry(ctx);
+    let Some(reg) = existing_simulated_ship_stub_registry(ctx) else {
+        return;
+    };
     let mut guard = reg.state.write().unwrap_or_else(|e| e.into_inner());
     guard.remove_entries(entries);
 }
@@ -1378,7 +1446,7 @@ fn handle_simulated_compound_inventory_from_id(
         type_id,
         &key.canonical_key,
     )?;
-    ctx.bind_verified_sub_object(session, "invbroker", stub_id)
+    ctx.bind_verified_simulated_stub(session, stub_id)
         .map(|bid| ctx.bound_object_wire_rep(bid))
 }
 
@@ -1389,29 +1457,30 @@ fn lookup_simulated_ship_stub_type_id(
     is_docked: bool,
     session_loc_filter: Option<(u64, i64)>,
 ) -> Option<u32> {
-    if !is_simulated_ship_stub_id(item_id) {
-        return None;
-    }
+    let reg = existing_simulated_ship_stub_registry(ctx)?;
     let stub_type_opt = {
-        let reg = simulated_ship_stub_registry(ctx);
         let guard = reg.state.read().unwrap_or_else(|e| e.into_inner());
-        let matches_entry = |e: &SimulatedShipStubEntry| {
-            e.stub_id == item_id && e.char_id == char_id && e.is_docked == is_docked
-        };
-        match session_loc_filter {
-            Some((sid, loc)) => guard.sessions.get(&sid).and_then(|bucket| {
-                bucket
-                    .iter()
-                    .rev()
-                    .find(|e| matches_entry(e) && e.bound_location_id == loc)
-                    .map(|e| e.type_id)
-            }),
-            None => guard
-                .sessions
-                .values()
-                .flat_map(|bucket| bucket.iter().rev())
-                .find(|e| matches_entry(e))
-                .map(|e| e.type_id),
+        if !guard.active_ids.contains(&item_id) {
+            None
+        } else {
+            let matches_entry = |e: &SimulatedShipStubEntry| {
+                e.stub_id == item_id && e.char_id == char_id && e.is_docked == is_docked
+            };
+            match session_loc_filter {
+                Some((sid, loc)) => guard.sessions.get(&sid).and_then(|bucket| {
+                    bucket
+                        .iter()
+                        .rev()
+                        .find(|e| matches_entry(e) && e.bound_location_id == loc)
+                        .map(|e| e.type_id)
+                }),
+                None => guard
+                    .sessions
+                    .values()
+                    .flat_map(|bucket| bucket.iter().rev())
+                    .find(|e| matches_entry(e))
+                    .map(|e| e.type_id),
+            }
         }
     };
     // Snapshot guard runs only after dropping `reg.state` to avoid nested lock orders.
@@ -1421,7 +1490,36 @@ fn lookup_simulated_ship_stub_type_id(
     })
 }
 
-fn resolve_legacy_or_dynamic_ship_stub_type_id(
+fn lookup_simulated_ship_stub_type_id_for_session(
+    ctx: &ServerContext,
+    session: &SessionState,
+    char_id: i64,
+    item_id: i64,
+) -> Option<u32> {
+    if session.user_id.is_none() || Some(char_id) != session.character_id {
+        return None;
+    }
+    let effective_loc = current_effective_inventory_location(session)?;
+    let is_docked = session.station_id.or(session.structure_id).is_some();
+    lookup_simulated_ship_stub_type_id(
+        ctx,
+        char_id,
+        item_id,
+        is_docked,
+        Some((session.session_id, effective_loc)),
+    )
+}
+
+pub(crate) fn is_live_simulated_ship_stub_for_session(
+    ctx: &ServerContext,
+    session: &SessionState,
+    char_id: i64,
+    item_id: i64,
+) -> bool {
+    lookup_simulated_ship_stub_type_id_for_session(ctx, session, char_id, item_id).is_some()
+}
+
+pub(crate) fn resolve_legacy_or_dynamic_ship_stub_type_id(
     ctx: &ServerContext,
     char_id: i64,
     item_id: i64,
@@ -1467,6 +1565,7 @@ fn resolve_legacy_or_dynamic_ship_stub_type_id(
 /// enabled, `item_id` does not collide with any live world entity table, and the authenticated
 /// owner is either docked or piloting a different non-capsule hull so non-demo servers and
 /// in-space post-ship-loss capsule checks continue raising `FakeItemNotFound`.
+#[cfg(test)]
 pub(crate) fn resolve_missing_ship_stub_type_id(
     ctx: &ServerContext,
     char_id: i64,
@@ -1493,6 +1592,7 @@ pub(crate) fn resolve_missing_ship_stub_type_id(
 
 /// Session-aware wrapper around [`resolve_missing_ship_stub_type_id`] for bound inventory RPCs
 /// and `invbroker` binding verification.
+#[cfg(test)]
 pub(crate) fn resolve_missing_ship_stub_type_id_for_session(
     ctx: &ServerContext,
     session: &SessionState,
@@ -2854,7 +2954,11 @@ pub(crate) fn resolve_inv_target_location(
                     snap.structures.contains_key(&bid_val),
                 )
             });
-            if bound_is_item || is_simulated_ship_stub_id(bid_val) {
+            let bound_is_live_sim_stub = bound_entry.is_some_and(|b| b.is_simulated_stub)
+                && session.character_id.is_some_and(|char_id| {
+                    is_live_simulated_ship_stub_for_session(ctx, session, char_id, bid_val)
+                });
+            if bound_is_item || bound_is_live_sim_stub {
                 Some(bid_val)
             } else if bound_is_struct {
                 if a1_opt == Some(bid_val)

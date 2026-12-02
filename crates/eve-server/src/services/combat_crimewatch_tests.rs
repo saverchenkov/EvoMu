@@ -699,10 +699,11 @@ fn npc_runtime_mutations_and_sync_preserve_db_owned_crimewatch_fields_no_clobber
         cw.record_destroyed_item_id(1_897_080_999);
     });
 
-    // Mutate runtime fields via `npc_runtime_store` and `sync_runtime_to_db`; none may clobber DB-owned fields.
-    crate::services::npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
-        part.npc_scrambled_ships.insert(ship_id);
-    });
+    // Mutate runtime fields via `SystemRegistry` NPC runtime and `sync_runtime_to_db`; none may clobber DB-owned fields.
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(sys_id, move |part| {
+            part.npc_scrambled_ships.insert(ship_id);
+        });
     crate::services::drone_test_helpers::seed_active_drone(
         &ctx,
         DroneSpaceState {
@@ -733,9 +734,10 @@ fn npc_runtime_mutations_and_sync_preserve_db_owned_crimewatch_fields_no_clobber
             tp_sig_bonus_pct: 0.0,
         },
     );
-    crate::services::npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
-        part.behavior_debugging_active.insert(char_id);
-    });
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(sys_id, move |part| {
+            part.behavior_debugging_active.insert(char_id);
+        });
     ctx.sync_runtime_to_db();
 
     ctx.db.with_snapshot(|snap| {
@@ -820,11 +822,11 @@ fn npc_runtime_mutations_and_sync_preserve_db_owned_crimewatch_fields_no_clobber
         assert!(cw.authorized_shipping_storage.contains(&(900_222, char_id)));
     });
     assert!(crate::services::drone_test_helpers::has_active_drone(&ctx, 77_001));
-    assert!(crate::services::npc_runtime_store::read_system(
-        &ctx.systems.npc_runtime_lock(),
-        sys_id,
-        |part| part.behavior_debugging_active.contains(&char_id),
-    ));
+    assert!(ctx
+        .systems
+        .read_npc_runtime_for_system_with(sys_id, |part| {
+            part.behavior_debugging_active.contains(&char_id)
+        }));
 }
 
 #[test]
@@ -1003,7 +1005,7 @@ fn t4_npc_facade_mutations_perform_zero_world_db_transactions() {
         std::iter::once((ent.ball_id, ent.clone())),
     );
     apply_extended_npc_updates_in_system(
-        &ctx.systems.npc_runtime_lock(),
+        &ctx.systems,
         sys_id,
         [ent.clone()],
         &[],
@@ -1817,7 +1819,8 @@ fn collect_prod_rs_compact_sources(extra_skip: &[&str]) -> Vec<(String, String)>
             .unwrap()
             .to_string_lossy()
             .replace('\\', "/");
-        if rel == "services/npc_runtime_store.rs"
+        if rel == "system_actor.rs"
+            || rel.starts_with("system_actor/")
             || extra_skip.contains(&rel.as_str())
             || rel.ends_with("_tests.rs")
             || rel.ends_with("_test_helpers.rs")
@@ -1831,14 +1834,11 @@ fn collect_prod_rs_compact_sources(extra_skip: &[&str]) -> Vec<(String, String)>
 }
 
 #[test]
-fn t9_no_direct_npc_runtime_lock_calls_outside_npc_runtime_store() {
+fn t9_no_direct_npc_runtime_access_outside_system_actor() {
     let mut violations = Vec::new();
     for (rel, compact) in collect_prod_rs_compact_sources(&[]) {
         for pat in [
-            "npc_runtime_lock().read",
-            "npc_runtime_lock().write",
-            "npc_runtime_lock().try_read",
-            "npc_runtime_lock().try_write",
+            "cold_npc_runtime",
             ".npc_runtime.read",
             ".npc_runtime.write",
             ".npc_runtime.try_read",
@@ -1851,7 +1851,7 @@ fn t9_no_direct_npc_runtime_lock_calls_outside_npc_runtime_store() {
     }
     assert!(
         violations.is_empty(),
-        "production files outside services/npc_runtime_store.rs must not lock npc_runtime directly: {violations:?}"
+        "production files outside system_actor.rs and system_actor/* must not access cold_npc_runtime or lock npc_runtime directly: {violations:?}"
     );
 }
 
@@ -1859,12 +1859,12 @@ fn t9_no_direct_npc_runtime_lock_calls_outside_npc_runtime_store() {
 fn t6_r6_no_unlisted_cross_system_npc_runtime_calls_in_production() {
     const CROSS_SYSTEM_CALLS: &[&str] = &[
         "find_npc_system_id",
-        "mutate_npc_any_system",
-        "remove_npc_any_system",
-        "visit_all_partitions",
-        "replace_all_partitions",
-        "clear_all_partitions",
-        "remove_behavior_debugging_any_system",
+        "mutate_npc_any_system_sync",
+        "remove_npc_any_system_sync",
+        "visit_all_npc_runtime_partitions",
+        "replace_all_npc_runtime_sync",
+        "clear_all_npc_runtime_sync",
+        "remove_behavior_debugging_any_system_sync",
         "all_extended_npcs",
         "extended_npc_ball_ids",
         "extended_npc_count",
@@ -1878,13 +1878,13 @@ fn t6_r6_no_unlisted_cross_system_npc_runtime_calls_in_production() {
     let allowed_for = |rel: &str| -> &[&str] {
         match rel {
             "services/combat_npc_ai.rs" => &["mutate_extended_npc_any_system"],
-            "services/space_entity_ops.rs" => &["remove_behavior_debugging_any_system"],
-            "sp6_lifecycle/cluster_tick.rs" => &["visit_all_partitions"],
+            "services/space_entity_ops.rs" => &["remove_behavior_debugging_any_system_sync"],
+            "sp6_lifecycle/cluster_tick.rs" => &["visit_all_npc_runtime_partitions"],
             "ops_telemetry.rs" => &["extended_npc_ball_ids"],
             "router/context_runtime_persistence.rs" => &[
-                "visit_all_partitions",
-                "replace_all_partitions",
-                "clear_all_partitions",
+                "visit_all_npc_runtime_partitions",
+                "replace_all_npc_runtime_sync",
+                "clear_all_npc_runtime_sync",
             ],
             _ => &[],
         }
@@ -1912,9 +1912,9 @@ fn prod_rs_compact_scanner_strips_cfg_test_items_and_preserves_subsequent_produc
     let persistence = sources
         .get("router/context_runtime_persistence.rs")
         .expect("router/context_runtime_persistence.rs included in prod sources");
-    assert!(persistence.contains("visit_all_partitions"));
-    assert!(persistence.contains("clear_all_partitions"));
-    assert!(persistence.contains("replace_all_partitions"));
+    assert!(persistence.contains("visit_all_npc_runtime_partitions"));
+    assert!(persistence.contains("clear_all_npc_runtime_sync"));
+    assert!(persistence.contains("replace_all_npc_runtime_sync"));
     assert!(!persistence.contains("intern_ewar_kind"));
 
     let special_combat = sources
@@ -1982,7 +1982,7 @@ fn prod_rs_compact_scanner_strips_cfg_test_items_and_preserves_subsequent_produc
                 secret_test_fault_injection();
             }
             let _masked_str = "#[cfg(test)]\nfn fake_in_str() {}";
-            let _masked_call = "npc_runtime_lock().read";
+            let _masked_call = "cold_npc_runtime.read()";
             let _ok = 1;
         }
 
@@ -1991,7 +1991,7 @@ fn prod_rs_compact_scanner_strips_cfg_test_items_and_preserves_subsequent_produc
         #[cfg(test)]
         mod tests {
             fn hidden_bottom_test() {
-                let _ = ctx.npc_runtime_lock().read();
+                let _ = ctx.cold_npc_runtime.read();
             }
         }
     "##;
@@ -2005,7 +2005,7 @@ fn prod_rs_compact_scanner_strips_cfg_test_items_and_preserves_subsequent_produc
     assert!(!compact.contains("secret_test_lock_helper"));
     assert!(!compact.contains("secret_test_fault_injection"));
     assert!(!compact.contains("fake_in_str"));
-    assert!(!compact.contains("npc_runtime_lock"));
+    assert!(!compact.contains("cold_npc_runtime"));
     assert!(!compact.contains("hidden_bottom_test"));
 
     assert!(compact.contains("structProdState{keep_before:u32,keep_after:bool,}"));

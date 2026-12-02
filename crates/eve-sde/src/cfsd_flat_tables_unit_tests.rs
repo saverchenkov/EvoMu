@@ -116,17 +116,16 @@ fn load_cfsd_table_decodes_all_25_flat_layouts_and_validates_errors() {
 
     for (idx, lay) in CFSD_FLAT_LAYOUTS.iter().enumerate() {
         let raw = build_synthetic_flat_table(lay);
-        let tmp = std::env::temp_dir().join(format!(
-            "evomu_flat_{}_{}.fsdbinary",
-            idx,
-            std::process::id()
-        ));
-        std::fs::write(&tmp, &raw).expect("write flat cfsd");
+        let tmp = crate::test_temp::TempTestFile::with_bytes(
+            &format!("flat_{idx}"),
+            "fsdbinary",
+            &raw,
+        );
         sde.resources.insert(
             lay.res_path.to_string(),
             SdeResourceInfo {
                 res_path: lay.res_path.to_string(),
-                cdn_relative_path: tmp.display().to_string(),
+                cdn_relative_path: tmp.path().display().to_string(),
                 md5: String::new(),
                 byte_size: raw.len() as u64,
                 format: "cfsd".to_string(),
@@ -199,7 +198,7 @@ fn load_cfsd_table_decodes_all_25_flat_layouts_and_validates_errors() {
         sde.resources.get_mut(lay.res_path).unwrap().byte_size = bad_count.len() as u64;
         assert!(sde.load_cfsd_table(lay.res_path).is_err());
 
-        let _ = std::fs::remove_file(&tmp);
+        drop(tmp);
     }
 
     // Exercise CfsdFieldKind::I32 and runtime layout() helper directly

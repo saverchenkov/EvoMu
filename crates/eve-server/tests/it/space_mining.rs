@@ -3035,6 +3035,11 @@ async fn test_parity_mining_op_npc_and_hauler_convoy() {
     .await;
 
     let perim_handle = ctx.systems.get_or_spawn(PERIMETER_SYS);
+    // Trigger ResourceSitesContentProvider::tick before snapshotting initial asteroids so
+    // advance_secs(20) below does not spawn new OreAnomaly rocks mid-measurement.
+    ctx.systems
+        .run_content_maintenance_for_active_systems(ctx.now_unix())
+        .expect("run initial Perimeter resource-site maintenance");
     let initial_asts = perim_handle
         .populate_asteroid_belt_entities()
         .await

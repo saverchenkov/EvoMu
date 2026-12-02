@@ -1673,6 +1673,7 @@ async fn test_b36_abyssal_activation_and_deadspace_pocket_rules() {
     sess.ship_id = Some(rifter_id);
 
     let jita_h = ctx.systems.get_or_spawn(jita_sys);
+    eve_server::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx, jita_sys).await;
     let _ = jita_h
         .spawn_ball_with_combat(
             Ball {

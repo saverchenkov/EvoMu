@@ -271,6 +271,7 @@ async fn jettison_structure_fuel_guards_explicit_items_bound_fallback_and_low_po
             object_id: sid,
             oid_str: format!("N=1:{sid}"),
             ref_id: 9_001,
+            is_simulated_stub: false,
         },
     );
     sess.structure_id = None; // Controlling via active_pilot_by_structure + bound_objects resolves sid!

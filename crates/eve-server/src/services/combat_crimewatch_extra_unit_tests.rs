@@ -20,11 +20,11 @@ async fn defaults_ephemeral_accessors_and_signature_radius_shield_recharge_edges
 
     let (mut ctx, _session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
 
-    crate::services::npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
+    ctx.systems.mutate_npc_runtime_for_system_sync(sys_id, |part| {
         part.npc_scrambled_ships.insert(123_456);
     });
     assert_eq!(
-        crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
+        ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
             part.npc_scrambled_ships.clone()
         }),
         std::collections::HashSet::from([123_456])
@@ -1261,24 +1261,21 @@ fn world_and_npc_runtime_mutations_commit_and_aborted_tx_leaves_store_unchanged(
         Some(500_000.0)
     );
 
-    // 1. Combined `with_mut_world_and_npc_runtime` commits both world DB and NPC runtime store atomically.
+    // 1. Sequential DB snapshot mutation followed by NPC runtime mutation commits both stores cleanly.
     let kr_commit = 880_001i64;
-    let claimed = crate::services::npc_runtime_store::with_mut_world_and_system_npc_runtime(
-        &ctx.db,
-        &ctx.systems.npc_runtime_lock(),
-        30_000_199,
-        |snap, part| {
-            part.npc_scrambled_ships.insert(330);
-            snap.combat_crimewatch_state
-                .modified_system_securities
-                .insert(30_000_199, 0.33);
-            create_kill_right_in_snap(snap, kr_commit, char_id, victim_id, 0.0, 9_999_999);
-            let (claimed, _) = claim_player_bounty_on_kill_in_snap(snap, &ctx.sde, char_id, victim_id, 587);
-            claimed
-        },
-    );
+    let claimed = ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .modified_system_securities
+            .insert(30_000_199, 0.33);
+        create_kill_right_in_snap(snap, kr_commit, char_id, victim_id, 0.0, 9_999_999);
+        let (claimed, _) = claim_player_bounty_on_kill_in_snap(snap, &ctx.sde, char_id, victim_id, 587);
+        claimed
+    });
+    ctx.systems.mutate_npc_runtime_for_system_sync(30_000_199, |part| {
+        part.npc_scrambled_ships.insert(330);
+    });
     assert!(claimed > 0.0);
-    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), 30_000_199, |part| {
+    ctx.systems.read_npc_runtime_for_system_with(30_000_199, |part| {
         assert_eq!(part.npc_scrambled_ships, std::collections::HashSet::from([330]));
     });
     ctx.db.with_snapshot(|snap| {
@@ -1307,17 +1304,17 @@ fn world_and_npc_runtime_mutations_commit_and_aborted_tx_leaves_store_unchanged(
     });
     if let Ok(systems) = abort_err {
         for sid in systems {
-            crate::services::npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), sid, |part| {
+            ctx.systems.mutate_npc_runtime_for_system_sync(sid, |part| {
                 part.npc_scrambled_ships.insert(990);
             });
         }
     } else {
         assert_eq!(abort_err, Err("simulated tx abort".to_string()));
     }
-    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), 30_000_199, |part| {
+    ctx.systems.read_npc_runtime_for_system_with(30_000_199, |part| {
         assert_eq!(part.npc_scrambled_ships, std::collections::HashSet::from([330]));
     });
-    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), 30_000_200, |part| {
+    ctx.systems.read_npc_runtime_for_system_with(30_000_200, |part| {
         assert!(part.npc_scrambled_ships.is_empty());
     });
     ctx.db.with_snapshot(|s| {
@@ -1342,7 +1339,7 @@ fn world_and_npc_runtime_mutations_commit_and_aborted_tx_leaves_store_unchanged(
     ctx.db.with_snapshot(|s| {
         assert!(!s.combat_crimewatch_state.modified_system_securities.contains_key(&30_000_201));
     });
-    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), 30_000_201, |part| {
+    ctx.systems.read_npc_runtime_for_system_with(30_000_201, |part| {
         assert!(part.npc_scrambled_ships.is_empty());
     });
 }

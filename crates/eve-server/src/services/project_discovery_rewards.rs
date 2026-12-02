@@ -2,11 +2,13 @@
 //! reward crate spawning, and classification reward execution helpers.
 #![forbid(unsafe_code)]
 
-use super::ops::grade_and_record_classification;
+#[cfg(test)]
+use super::ops::grade_and_record_classification_in_parts;
+use super::ops::{record_graded_submission, GradingReference, PreparedSubmission};
 use crate::services::project_discovery::{
-    load_discovery_store, save_discovery_store, PlayerProjectState, ProjectDiscoveryStore,
-    ACTIVE_PROJECT_ID, ISK_MULTIPLIERS, LOOT_CRATE_TYPE_ID, MIN_SUBMISSION_INTERVAL_SECS,
-    NEEDED_LEVEL_FOR_SUPERIOR_CRATES, SUPERIOR_LOOT_CRATE_TYPE_ID,
+    PlayerProjectState, ProjectDiscoveryStore, ACTIVE_PROJECT_ID, ISK_MULTIPLIERS,
+    LOOT_CRATE_TYPE_ID, MIN_SUBMISSION_INTERVAL_SECS, NEEDED_LEVEL_FOR_SUPERIOR_CRATES,
+    SUPERIOR_LOOT_CRATE_TYPE_ID,
 };
 use eve_db::WorldStateSnapshot;
 use eve_proto::{BridgeRpcError, PyRep};
@@ -14,6 +16,34 @@ use eve_proto::{BridgeRpcError, PyRep};
 /// Default tutorial completion XP reward shared identically across `get_tutorial_xp_reward`
 /// and `give_tutorial_rewards`.
 pub const DEFAULT_TUTORIAL_XP_REWARD: f64 = 500.0;
+
+/// Fallback per-classification rewards used when `ProjectDiscoveryStore` has not been configured
+/// via `/pd config` (`configure_project_discovery_mmos`). Unlike `ISK_MULTIPLIERS` and rank crates,
+/// per-sample XP and Analysis Kredits are server/MMOS-owned (not present in V24 client files).
+pub const DEFAULT_CLASSIFICATION_XP_ACCURATE: f64 = 150.0;
+pub const DEFAULT_CLASSIFICATION_XP_INACCURATE: f64 = 25.0;
+pub const DEFAULT_CLASSIFICATION_AK_REWARD: i64 = 20;
+
+/// Resolve effective `(accurate_xp, inaccurate_xp, ak_reward)` from `ProjectDiscoveryStore`,
+/// falling back to `DEFAULT_CLASSIFICATION_*` when not configured via `/pd config`.
+pub fn effective_classification_rewards(store: &ProjectDiscoveryStore) -> (f64, f64, i64) {
+    let xp_acc = if store.classification_xp_accurate > 0.0 {
+        store.classification_xp_accurate
+    } else {
+        DEFAULT_CLASSIFICATION_XP_ACCURATE
+    };
+    let xp_inacc = if store.mmos_configured {
+        store.classification_xp_inaccurate.max(0.0)
+    } else {
+        DEFAULT_CLASSIFICATION_XP_INACCURATE
+    };
+    let ak = if store.classification_ak_reward > 0 {
+        store.classification_ak_reward
+    } else {
+        DEFAULT_CLASSIFICATION_AK_REWARD
+    };
+    (xp_acc, xp_inacc, ak)
+}
 
 /// Daily bonus sample allowance for Alpha vs Omega clones when no store override is active.
 pub const ALPHA_BONUS_SAMPLES: i64 = 10;
@@ -158,7 +188,7 @@ pub fn format_player_statistics_rep(st: &PlayerProjectState) -> PyRep {
     ])
 }
 
-/// Outcome returned by [`execute_post_classification`] for caller formatting and notifications.
+/// Outcome returned by [`apply_precomputed_post_classification`] for caller formatting and notifications.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PostClassificationOutcome {
     pub rep: PyRep,
@@ -190,15 +220,19 @@ impl Default for PostClassificationOutcome {
     }
 }
 
-/// Process a citizen-science classification submission end-to-end inside a snapshot transaction.
-pub fn execute_post_classification(
-    snap: &mut WorldStateSnapshot,
-    st: &mut PlayerProjectState,
-    char_id: i64,
+/// Precomputed classification grading payload computed outside the global write transaction.
+pub(crate) struct PrecomputedClassification<'a> {
+    pub(crate) prepared: &'a PreparedSubmission,
+    pub(crate) grading_ref: &'a GradingReference,
+    pub(crate) grade: (f64, bool),
+}
+
+/// Validate submission cooldown, active task index match, and duplicate-submit guards.
+pub(crate) fn validate_submission_guards(
+    st: &PlayerProjectState,
     req_task_index: i64,
-    classification_arg: &PyRep,
     now_unix: u64,
-) -> Result<PostClassificationOutcome, BridgeRpcError> {
+) -> Result<(), BridgeRpcError> {
     if st.last_submission_unix > 0
         && (now_unix <= st.last_submission_unix
             || now_unix.saturating_sub(st.last_submission_unix) < MIN_SUBMISSION_INTERVAL_SECS)
@@ -222,39 +256,32 @@ pub fn execute_post_classification(
             client_error: None,
         });
     }
+    Ok(())
+}
 
+fn finalize_post_classification(
+    snap: &mut WorldStateSnapshot,
+    st: &mut PlayerProjectState,
+    char_id: i64,
+    sample_acc: f64,
+    is_accurate: bool,
+    now_unix: u64,
+) -> PostClassificationOutcome {
     let clone_grade = snap
         .characters
         .get(&char_id)
         .map(|c| c.clone_grade)
         .unwrap_or(1);
-    let mut store = load_discovery_store(snap);
-    sync_player_bonus_samples(st, &store, clone_grade, now_unix);
+    let (base_xp_acc, base_xp_inacc, base_ak) = {
+        let store = &snap.seasons_and_campaigns.project_discovery_store;
+        sync_player_bonus_samples(st, store, clone_grade, now_unix);
+        effective_classification_rewards(store)
+    };
 
     let prev_tasks = st.tasks_submitted;
     st.last_submitted_task_index = st.current_task_index;
     st.last_submission_unix = now_unix;
     st.tasks_submitted += 1;
-
-    let (sample_acc, is_accurate) =
-        grade_and_record_classification(snap, &mut store, char_id, req_task_index, classification_arg);
-
-    let base_xp_acc = if store.classification_xp_accurate > 0.0 {
-        store.classification_xp_accurate
-    } else {
-        150.0
-    };
-    let base_xp_inacc = if store.mmos_configured {
-        store.classification_xp_inaccurate.max(0.0)
-    } else {
-        25.0
-    };
-    let base_ak = if store.classification_ak_reward > 0 {
-        store.classification_ak_reward
-    } else {
-        20
-    };
-    save_discovery_store(snap, &store);
 
     st.accuracy = if prev_tasks <= 0 {
         sample_acc
@@ -316,7 +343,11 @@ pub fn execute_post_classification(
         (eve_db::IskCents(0), None)
     };
 
-    let new_rank = compute_rank_for_xp(&store, st.experience, st.rank);
+    let new_rank = compute_rank_for_xp(
+        &snap.seasons_and_campaigns.project_discovery_store,
+        st.experience,
+        st.rank,
+    );
     let mut crates_granted = Vec::new();
     for reached_rank in (prev_rank + 1)..=new_rank {
         let crate_type_id = if reached_rank >= NEEDED_LEVEL_FOR_SUPERIOR_CRATES {
@@ -329,8 +360,13 @@ pub fn execute_post_classification(
     }
     st.rank = new_rank;
 
-    let xp_for_new_rank = total_needed_xp_for_rank(&store, st.rank);
-    let xp_for_next_rank = total_needed_xp_for_rank(&store, st.rank + 1);
+    let (xp_for_new_rank, xp_for_next_rank) = {
+        let store = &snap.seasons_and_campaigns.project_discovery_store;
+        (
+            total_needed_xp_for_rank(store, st.rank),
+            total_needed_xp_for_rank(store, st.rank + 1),
+        )
+    };
     let player_state_rep = PyRep::keyval([
         ("rank", PyRep::Integer(st.rank)),
         ("experience", PyRep::Real(st.experience)),
@@ -361,7 +397,7 @@ pub fn execute_post_classification(
         ("player", PyRep::keyval([("score", PyRep::Real(st.accuracy))])),
         ("rank", PyRep::Integer(st.rank)),
     ]);
-    Ok(PostClassificationOutcome {
+    PostClassificationOutcome {
         rep,
         player_state_rep,
         new_bal,
@@ -372,7 +408,70 @@ pub fn execute_post_classification(
         xp_for_new_rank,
         xp_for_next_rank,
         ak_gain,
-    })
+    }
+}
+
+/// Apply a classification whose polygon geometry and IoU were precomputed outside the write lock.
+pub(crate) fn apply_precomputed_post_classification(
+    snap: &mut WorldStateSnapshot,
+    st: &mut PlayerProjectState,
+    char_id: i64,
+    req_task_index: i64,
+    precomputed: &PrecomputedClassification<'_>,
+    now_unix: u64,
+) -> Result<PostClassificationOutcome, BridgeRpcError> {
+    validate_submission_guards(st, req_task_index, now_unix)?;
+    let (sample_acc, is_accurate) = {
+        let sc = &mut *snap.seasons_and_campaigns;
+        record_graded_submission(
+            &mut sc.project_discovery_votes,
+            &mut sc.project_discovery_store,
+            char_id,
+            req_task_index,
+            precomputed.prepared,
+            precomputed.grading_ref,
+            precomputed.grade,
+        )
+    };
+    Ok(finalize_post_classification(
+        snap,
+        st,
+        char_id,
+        sample_acc,
+        is_accurate,
+        now_unix,
+    ))
+}
+
+/// Process a citizen-science classification submission end-to-end inside a snapshot transaction.
+#[cfg(test)]
+pub fn execute_post_classification(
+    snap: &mut WorldStateSnapshot,
+    st: &mut PlayerProjectState,
+    char_id: i64,
+    req_task_index: i64,
+    classification_arg: &PyRep,
+    now_unix: u64,
+) -> Result<PostClassificationOutcome, BridgeRpcError> {
+    validate_submission_guards(st, req_task_index, now_unix)?;
+    let (sample_acc, is_accurate) = {
+        let sc = &mut *snap.seasons_and_campaigns;
+        grade_and_record_classification_in_parts(
+            &mut sc.project_discovery_votes,
+            &mut sc.project_discovery_store,
+            char_id,
+            req_task_index,
+            classification_arg,
+        )
+    };
+    Ok(finalize_post_classification(
+        snap,
+        st,
+        char_id,
+        sample_acc,
+        is_accurate,
+        now_unix,
+    ))
 }
 
 #[cfg(test)]

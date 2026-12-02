@@ -2609,7 +2609,7 @@ pub mod npc_test_helpers {
     //! Compiled under `#[cfg(any(test, feature = "testkit"))]` so both unit tests (`--lib`) and
     //! integration tests (`--test it`) access NPC runtime state without reaching directly into
     //! `SystemActorState::npc_spawns` (`SystemRegistry::parked_npc_spawns` when Cold) or
-    //! `SystemRegistry::npc_runtime`.
+    //! `SystemActorState::npc_runtime` (`SystemRegistry::cold_npc_runtime` when Cold).
 
     use super::NpcSpawnManager;
     use crate::router::ServerContext;
@@ -2619,7 +2619,6 @@ pub mod npc_test_helpers {
         insert_extended_npc, mutate_extended_npc_any_system, remove_extended_npc_any_system,
         retain_extended_npcs_in_system, ExtendedNpcEntity,
     };
-    use crate::services::npc_runtime_store;
     use crate::services::pve_expeditions::EscalatingPathEntry;
     use eve_sde::{SdeRegistry, SolarSystemId};
     use glam::DVec3;
@@ -2641,10 +2640,10 @@ pub mod npc_test_helpers {
     }
 
     /// Mutates the [`ExtendedNpcEntity`] for `ball_id` in place if present, returning `f`'s output.
-    pub fn update_npc_entity<R>(
+    pub fn update_npc_entity<R: Send + 'static>(
         ctx: &ServerContext,
         ball_id: i64,
-        f: impl FnOnce(&mut ExtendedNpcEntity) -> R,
+        f: impl FnOnce(&mut ExtendedNpcEntity) -> R + Send + 'static,
     ) -> Option<R> {
         mutate_extended_npc_any_system(ctx, ball_id, f)
     }
@@ -2658,18 +2657,9 @@ pub mod npc_test_helpers {
     pub fn remove_npc_entities_in_system_where(
         ctx: &ServerContext,
         solar_system_id: u32,
-        mut pred: impl FnMut(&ExtendedNpcEntity) -> bool,
+        mut pred: impl FnMut(&ExtendedNpcEntity) -> bool + Send + 'static,
     ) -> Vec<i64> {
-        let mut ids = Vec::new();
-        retain_extended_npcs_in_system(ctx, solar_system_id, |&id, n| {
-            if pred(n) {
-                ids.push(id);
-                false
-            } else {
-                true
-            }
-        });
-        ids
+        retain_extended_npcs_in_system(ctx, solar_system_id, move |_id, n| !pred(n))
     }
 
     /// Clears all tracked NPC entities across all systems.
@@ -2819,9 +2809,10 @@ pub mod npc_test_helpers {
         solar_system_id: u32,
         npc_ball_id: i64,
     ) {
-        npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), solar_system_id, |part| {
-            part.behavior_debugging_active.insert(npc_ball_id);
-        });
+        ctx.systems
+            .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+                part.behavior_debugging_active.insert(npc_ball_id);
+            });
     }
 
     /// Inserts or replaces a destroyed-NPC cache entry keyed by `ball_id` in `entity.solar_system_id`.
@@ -2831,15 +2822,16 @@ pub mod npc_test_helpers {
         entity: ExtendedNpcEntity,
     ) {
         let solar_system_id = entity.solar_system_id;
-        npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), solar_system_id, |part| {
-            part.destroyed_npc_cache.insert(ball_id, entity);
-        });
+        ctx.systems
+            .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+                part.destroyed_npc_cache.insert(ball_id, entity);
+            });
     }
 
     /// Returns `true` if `ball_id` is currently present in `destroyed_npc_cache`.
     pub fn has_destroyed_npc_cached(ctx: &ServerContext, ball_id: i64) -> bool {
         let mut found = false;
-        npc_runtime_store::visit_all_partitions(&ctx.systems.npc_runtime_lock(), |_, part| {
+        ctx.systems.visit_all_npc_runtime_partitions(|_, part| {
             if part.destroyed_npc_cache.contains_key(&ball_id) {
                 found = true;
             }
@@ -2854,9 +2846,10 @@ pub mod npc_test_helpers {
         ships: impl IntoIterator<Item = i64>,
     ) {
         let ships: std::collections::HashSet<i64> = ships.into_iter().collect();
-        npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), solar_system_id, |part| {
-            part.npc_scrambled_ships = ships;
-        });
+        ctx.systems
+            .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+                part.npc_scrambled_ships = ships;
+            });
     }
 
     /// Returns `true` if `ship_id` is currently marked as NPC-scrambled in `solar_system_id`.
@@ -2865,9 +2858,10 @@ pub mod npc_test_helpers {
         solar_system_id: u32,
         ship_id: i64,
     ) -> bool {
-        npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), solar_system_id, |part| {
-            part.npc_scrambled_ships.contains(&ship_id)
-        })
+        ctx.systems
+            .read_npc_runtime_for_system_with(solar_system_id, |part| {
+                part.npc_scrambled_ships.contains(&ship_id)
+            })
     }
 
     /// Returns `true` if `solar_system_id` has an entry in `npc_scrambled_ships`.
@@ -2875,9 +2869,10 @@ pub mod npc_test_helpers {
         ctx: &ServerContext,
         solar_system_id: u32,
     ) -> bool {
-        npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), solar_system_id, |part| {
-            !part.npc_scrambled_ships.is_empty()
-        })
+        ctx.systems
+            .read_npc_runtime_for_system_with(solar_system_id, |part| {
+                !part.npc_scrambled_ships.is_empty()
+            })
     }
 
     /// Returns `true` if `solar_system_id` has a recorded Clone Soldier respawn cooldown.
@@ -2928,7 +2923,6 @@ pub mod npc_test_helpers {
             &ctx.systems,
             &ctx.db,
             &ctx.sde,
-            &ctx.systems.npc_runtime_lock(),
             solar_system_id,
             killed_ball_id,
             killer_char_id,
@@ -2953,7 +2947,6 @@ pub mod npc_test_helpers {
             &ctx.db,
             &ctx.sde,
             &ctx.mechanic_rng,
-            &ctx.systems.npc_runtime_lock(),
             solar_system_id,
             npc_ball_id,
             killer_char_id,
@@ -2976,7 +2969,7 @@ pub mod npc_test_helpers {
             &ctx.systems,
             &ctx.db,
             sde,
-            &state_ctx.systems.npc_runtime_lock(),
+            &state_ctx.systems,
             solar_system_id,
             wh_class,
             wave,
@@ -3017,7 +3010,6 @@ pub mod npc_test_helpers {
             &ctx.systems,
             &ctx.db,
             sde,
-            &ctx.systems.npc_runtime_lock(),
             solar_system_id,
             wh_class,
             center,
@@ -3037,7 +3029,6 @@ pub mod npc_test_helpers {
             &ctx.systems,
             &ctx.db,
             &ctx.sde,
-            &ctx.systems.npc_runtime_lock(),
             solar_system_id,
             site_id,
             pos,

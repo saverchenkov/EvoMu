@@ -475,6 +475,7 @@ async fn invbroker_add_splits_starter_and_cargo_stacked_modules_when_qty_one() {
         object_id: ship_id,
         oid_str: format!("N=888444:{ship_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
 
     // 2. Exact V24 TryFit wire payload from station hangar: shipInv.Add(item_id, station_id, qty=1, flag=LoSlot0)

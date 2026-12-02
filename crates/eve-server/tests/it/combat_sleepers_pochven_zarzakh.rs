@@ -2131,6 +2131,7 @@ async fn test_insurance_voiding_and_12_week_expiry() {
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(it) = snap.items.get_mut(&ship_mkt_direct) {
             it.singleton = false;
+            it.insured_payout_isk = 0.0;
         }
     });
     wire_ok(

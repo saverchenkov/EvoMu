@@ -1,32 +1,23 @@
 use super::*;
+use crate::test_temp::{unique_temp_path, TempTestFile};
 use rusqlite::Connection;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TempDb {
-    path: PathBuf,
+    file: TempTestFile,
 }
 
 impl TempDb {
     fn new(tag: &str, init: impl FnOnce(&Connection)) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "evomu_sde_edges_{tag}_{}_{seq}.sqlite",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        let conn = Connection::open(&path).expect("create temp sqlite");
+        let file = TempTestFile::new(&format!("sde_edges_{tag}"), "sqlite");
+        let conn = Connection::open(&file).expect("create temp sqlite");
         create_edges_sde_schema(&conn);
         init(&conn);
         drop(conn);
-        Self { path }
+        Self { file }
     }
-}
 
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+    fn path(&self) -> &Path {
+        self.file.path()
     }
 }
 
@@ -84,7 +75,7 @@ fn create_edges_sde_schema(conn: &Connection) {
 #[test]
 fn open_caching_invalid_schema_and_file_errors() {
     // Non-existent path -> MissingDatabase
-    let missing = std::env::temp_dir().join(format!("evomu_missing_sde_{}.sqlite", std::process::id()));
+    let missing = unique_temp_path("sde_edges_missing", "sqlite");
     assert!(matches!(SdeRegistry::open(&missing), Err(SdeError::MissingDatabase(_))));
 
     // Unsupported schema_version & missing schema_version row.
@@ -93,7 +84,7 @@ fn open_caching_invalid_schema_and_file_errors() {
             .unwrap();
     });
     assert!(matches!(
-        SdeRegistry::open(&db_bad_ver.path),
+        SdeRegistry::open(db_bad_ver.path()),
         Err(SdeError::InvalidSchema(_))
     ));
     let db_no_ver = TempDb::new("no_ver", |c| {
@@ -101,7 +92,7 @@ fn open_caching_invalid_schema_and_file_errors() {
             .unwrap();
     });
     assert!(matches!(
-        SdeRegistry::open(&db_no_ver.path),
+        SdeRegistry::open(db_no_ver.path()),
         Err(SdeError::InvalidSchema(_))
     ));
 
@@ -114,21 +105,21 @@ fn open_caching_invalid_schema_and_file_errors() {
         .unwrap();
     });
     let cache = SdeCache::new();
-    let r1 = cache.open(&db_ok.path).expect("cache open 1");
+    let r1 = cache.open(db_ok.path()).expect("cache open 1");
     assert_eq!(r1.categories[&6].name, "Ship");
     {
-        let conn = Connection::open(&db_ok.path).unwrap();
+        let conn = Connection::open(db_ok.path()).unwrap();
         conn.execute("UPDATE sde_categories SET name = 'Boat' WHERE category_id = 6", [])
             .unwrap();
     }
-    let r_uncached = SdeRegistry::open(&db_ok.path).expect("uncached open reads updated DB");
+    let r_uncached = SdeRegistry::open(db_ok.path()).expect("uncached open reads updated DB");
     assert_eq!(r_uncached.categories[&6].name, "Boat");
-    let r2 = cache.open(&db_ok.path).expect("cache open 2");
+    let r2 = cache.open(db_ok.path()).expect("cache open 2");
     assert_eq!(r2.categories[&6].name, "Ship");
 
     // Rewriting file with a different byte size invalidates SdeCache entry and reloads new data.
     {
-        let conn = Connection::open(&db_ok.path).unwrap();
+        let conn = Connection::open(db_ok.path()).unwrap();
         let big_name = "X".repeat(8_192);
         conn.execute(
             "INSERT INTO sde_categories VALUES (7, ?1, 1)",
@@ -136,7 +127,7 @@ fn open_caching_invalid_schema_and_file_errors() {
         )
         .unwrap();
     }
-    let r3 = cache.open(&db_ok.path).expect("cache open 3 after resize");
+    let r3 = cache.open(db_ok.path()).expect("cache open 3 after resize");
     assert_eq!(r3.categories[&6].name, "Boat");
     assert!(r3.categories.contains_key(&7));
     let _ = r1;
@@ -236,7 +227,7 @@ fn json_column_error_paths_across_tables() {
             c.execute(sql, []).unwrap_or_else(|e| panic!("{tag}: {e}"));
         });
         assert!(
-            SdeRegistry::load_uncached(db.path.clone()).is_err(),
+            SdeRegistry::load_uncached(db.path().to_path_buf()).is_err(),
             "{tag} must return Err on invalid row data"
         );
     }
@@ -312,7 +303,7 @@ fn valid_edge_filtering_fallbacks_and_optional_tables() {
         c.execute("DROP TABLE sde_celestials", []).unwrap();
     });
 
-    let reg = SdeRegistry::load_uncached(db.path.clone()).expect("load with fallbacks");
+    let reg = SdeRegistry::load_uncached(db.path().to_path_buf()).expect("load with fallbacks");
     assert_eq!(reg.celestial_count, 0);
 
     let eff = reg.dogma_effects().get(&10).expect("eff 10");
@@ -386,7 +377,7 @@ fn missing_required_tables_propagate_errors() {
             c.execute(&format!("DROP TABLE {table}"), []).unwrap();
         });
         assert!(
-            SdeRegistry::load_uncached(db.path.clone()).is_err(),
+            SdeRegistry::load_uncached(db.path().to_path_buf()).is_err(),
             "dropping {table} must fail load_uncached"
         );
     }
@@ -416,7 +407,7 @@ fn targeted_sqlite_queries_load_only_requested_domains() {
         .unwrap();
     });
 
-    let skill_sub = SdeRegistry::open_races_and_skill_closure_for_types(&db.path, &[587])
+    let skill_sub = SdeRegistry::open_races_and_skill_closure_for_types(db.path(), &[587])
         .expect("open_races_and_skill_closure_for_types");
     assert!(skill_sub.races.contains_key(&2));
     assert!(skill_sub.types.contains_key(&587));
@@ -426,20 +417,20 @@ fn targeted_sqlite_queries_load_only_requested_domains() {
     assert!(!skill_sub.types.contains_key(&999002));
     assert!(skill_sub.solar_systems.is_empty());
 
-    let ships = SdeRegistry::load_ship_category_type_rows(&db.path).expect("ship rows");
+    let ships = SdeRegistry::load_ship_category_type_rows(db.path()).expect("ship rows");
     assert_eq!(ships.len(), 2);
     assert!(ships.contains(&(999001, 485, 4.0, 1.0)));
 
-    let prices = SdeRegistry::load_type_base_prices(&db.path).expect("base prices");
+    let prices = SdeRegistry::load_type_base_prices(db.path()).expect("base prices");
     assert_eq!(prices.get(&587).copied(), Some(12500.0));
     assert!(!prices.contains_key(&999001));
     assert!(!prices.contains_key(&999002));
 
-    let prog = SdeRegistry::open_progression_resources_only(&db.path).expect("progression resources");
+    let prog = SdeRegistry::open_progression_resources_only(db.path()).expect("progression resources");
     assert!(prog.resources.contains_key("res:/a.fsdbinary"));
     assert!(prog.types.is_empty());
 
-    let wh = SdeRegistry::open_for_wormhole_system(&db.path, 31002580).expect("wormhole sys");
+    let wh = SdeRegistry::open_for_wormhole_system(db.path(), 31002580).expect("wormhole sys");
     assert!(wh.solar_systems.contains_key(&31002580));
     assert!(!wh.solar_systems.contains_key(&30000142));
     assert!(wh.constellations.contains_key(&21000290));

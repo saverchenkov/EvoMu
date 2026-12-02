@@ -498,6 +498,7 @@ async fn repackage_bpo_reset_assemble_stack_repair_all_and_corp_set_label() {
         user_id: 1,
         character_id: char_id,
         ref_id: corp_cont_id,
+        is_simulated_stub: false,
     };
     assert_eq!(
         handle_ships_and_services(&ctx, &mut sess, Some(&bound), "invbroker", "SetLabel", &[PyRep::String("Corp Box".into())], &kw)
@@ -1093,6 +1094,7 @@ async fn ships_services_get_contracts_variants_assemble_version_and_set_label_ro
         object_id: bound_ship,
         oid_str: format!("invbroker:{bound_ship}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let lbl_bound = handle_ships_and_services(
         &ctx,

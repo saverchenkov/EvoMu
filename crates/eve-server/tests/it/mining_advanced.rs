@@ -1103,6 +1103,23 @@ async fn test_action_plan_mn13_to_mn16_moons_metenox_sites_ledgers() {
     assert_eq!((ice_belt.name.as_str(), ice_belt.asteroids.len(), ice_belt.ore_types(), mining_sites::ICE_BELT_RESPAWN_DELAY_SECS), ("Blue Ice Belt", 21, vec![16264], 14_400));
     let (gas_sig_id, gas_pos) = ctx.db.with_snapshot(|snap| snap.cosmic_signatures[&30_002_537].iter().find(|s| s.sig_group == "Gas" && s.type_name == "Saintly Nebula").map(|s| (s.signature_id.clone(), DVec3::from_array(s.position))).expect("Saintly Nebula gas sig"));
     sync_pilot_location(&mut sess, 30_002_537, None, None);
+    // Activate Amamake and spawn the pilot's ship ball before dogmaIM.Activate probe launch.
+    let amamake = ctx.systems.get_or_spawn(30_002_537);
+    amamake
+        .spawn_ball(Ball {
+            id: ship_id,
+            type_id: 32880,
+            position: DVec3::ZERO,
+            velocity: DVec3::ZERO,
+            max_velocity: 330.0,
+            inertia: 3.1,
+            mass: 1_200_000.0,
+            radius: 45.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await
+        .expect("spawn pilot ship ball in Amamake");
     let ls_scan_rows = crate::common::probe_scan(&ctx, &mut sess, gas_pos, 0.25 * 149_597_870_700.0).await;
     assert_eq!(crate::common::scan_row_field(&ls_scan_rows, &gas_sig_id, "signalStrength").as_f64(), Some(1.0), "scanMgr.RequestScans must resolve Saintly Nebula gas signature to 100%");
     assert_eq!(crate::common::scan_row_field(&ls_scan_rows, &gas_sig_id, "type").as_str(), Some("Saintly Nebula"));

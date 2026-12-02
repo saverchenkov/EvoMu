@@ -1,7 +1,6 @@
 //! Daily downtime wreck/mission maintenance (`feat:lifecycle.wreck-downtime`, `feat:lifecycle.mission-downtime-respawn`).
 
 use crate::router::ServerContext;
-use crate::services::npc_runtime_store;
 use glam::DVec3;
 
 /// Daily downtime maintenance: purges stale NPC wrecks (`feat:lifecycle.wreck-downtime`)
@@ -75,11 +74,11 @@ pub fn cleanup_npc_wrecks_and_reset_missions_on_downtime(ctx: &ServerContext) ->
         for &(sys_id, bid) in &removed_mission_npcs {
             by_sys.entry(sys_id).or_default().push(bid);
         }
-        let lock = ctx.systems.npc_runtime_lock();
         for (sys_id, ids) in by_sys {
-            npc_runtime_store::mutate_system(&lock, sys_id, |part| {
-                let _ = part.remove_npc_entities(ids);
-            });
+            ctx.systems
+                .mutate_npc_runtime_for_system_sync(sys_id, move |part| {
+                    let _ = part.remove_npc_entities(ids);
+                });
         }
     }
     for (sys_id, ball_id) in removed_wreck_balls.into_iter().chain(removed_mission_npcs) {

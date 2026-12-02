@@ -748,6 +748,7 @@ async fn test_corp_registry_ops_remaining_branches() {
         object_id: station_id,
         oid_str: String::new(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let err_bound = handle_corp_hangar_invbroker(
         &ctx,

@@ -57,6 +57,7 @@ fn bound_sys(sys_id: u32) -> BoundObjectEntry {
         object_id: sys_id as i64,
         oid_str: format!("N=1:{sys_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     }
 }
 

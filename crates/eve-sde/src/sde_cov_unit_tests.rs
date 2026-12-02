@@ -148,7 +148,7 @@ fn test_cov_empty_and_error_fallbacks_across_sde() {
 
     // Missing SQLite path fallbacks on SdeRegistry queries
     let mut bad_db = SdeRegistry::default();
-    bad_db.db_path = Some(std::path::PathBuf::from("/nonexistent/evomu_missing.sqlite"));
+    bad_db.db_path = Some(crate::test_temp::unique_temp_path("sde_cov_missing", "sqlite"));
     assert!(bad_db.celestials_in_system(30_000_142).is_empty());
     assert!(bad_db.factions_owning_solar_systems().is_empty());
     assert!(bad_db.location_solar_system_map().is_empty());
@@ -358,13 +358,8 @@ fn test_cov_incremental_sqlite_table_errors_dbuff_fighter_and_skin_fallbacks() {
         ddls.insert(name, sql);
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "evomu_sde_inc_schema_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir).expect("create temp inc schema dir");
-    let inc_db = tmp_dir.join("inc.sqlite");
+    let tmp_dir = crate::test_temp::TempTestDir::new("sde_cov_inc_schema");
+    let inc_db = tmp_dir.path().join("inc.sqlite");
 
     {
         let c = rusqlite::Connection::open(&inc_db).expect("create inc sqlite");
@@ -478,7 +473,7 @@ fn test_cov_incremental_sqlite_table_errors_dbuff_fighter_and_skin_fallbacks() {
 
     // Empty SQLite DB missing sde_celestials / sde_solar_systems + missing db path errors
     // covering sqlite_loader_skins.rs L122, L159, L164, L231, L261
-    let empty_only_db = tmp_dir.join("empty_only.sqlite");
+    let empty_only_db = tmp_dir.path().join("empty_only.sqlite");
     {
         let _ = rusqlite::Connection::open(&empty_only_db).expect("create empty db");
     }
@@ -493,7 +488,7 @@ fn test_cov_incremental_sqlite_table_errors_dbuff_fighter_and_skin_fallbacks() {
     assert!(sde_empty_tables.factions_owning_solar_systems().is_empty());
 
     let sde_missing_db = SdeRegistry {
-        db_path: Some(tmp_dir.join("does_not_exist.sqlite")),
+        db_path: Some(tmp_dir.path().join("does_not_exist.sqlite")),
         ..SdeRegistry::default()
     };
     assert!(sde_missing_db.celestials_in_system(30000142).is_empty());
@@ -501,7 +496,5 @@ fn test_cov_incremental_sqlite_table_errors_dbuff_fighter_and_skin_fallbacks() {
     assert_eq!(sde_missing_db.location_solar_system(40000001), None);
     assert!(sde_missing_db.location_solar_system_map().is_empty());
     assert!(sde_missing_db.factions_owning_solar_systems().is_empty());
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 

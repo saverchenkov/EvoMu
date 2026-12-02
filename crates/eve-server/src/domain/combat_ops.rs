@@ -311,16 +311,14 @@ pub async fn despawn_entities_in_ballpark(
         }
     }
     if let Some(sys_id) = clean_npc_runtime_system {
-        crate::services::npc_runtime_store::mutate_system(
-            &ctx.systems.npc_runtime_lock(),
-            sys_id,
-            |part| {
-                for &id in &valid_ids {
+        let ids_to_clean = valid_ids.clone();
+        ctx.systems
+            .mutate_npc_runtime_for_system_sync(sys_id, move |part| {
+                for id in ids_to_clean {
                     part.remove_npc_entity(id);
                     part.destroyed_npc_cache.remove(&id);
                 }
-            },
-        );
+            });
     }
 
     let mut outcomes = Vec::with_capacity(valid_ids.len());
@@ -946,14 +944,12 @@ pub async fn destroy_entity_in_system(
         } else {
             None
         };
-    crate::services::npc_runtime_store::mutate_system(
-        &ctx.systems.npc_runtime_lock(),
-        req.sys_id,
-        |part| {
-            part.remove_npc_entity(req.victim_ship_id);
-            part.destroyed_npc_cache.remove(&req.victim_ship_id);
-        },
-    );
+    let victim_ship_id = req.victim_ship_id;
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(req.sys_id, move |part| {
+            part.remove_npc_entity(victim_ship_id);
+            part.destroyed_npc_cache.remove(&victim_ship_id);
+        });
 
     let (wreck_id, killmail_id) = match tracked_res {
         Some(Ok(npc_out)) => {
@@ -1507,11 +1503,11 @@ mod tests {
             DVec3::new(1_500.0, 0.0, 0.0),
         )
         .await;
-        assert!(crate::services::npc_runtime_store::read_system(
-            &ctx.systems.npc_runtime_lock(),
-            sys_id,
-            |part| part.npc_entities.contains_key(&npc_id),
-        ));
+        assert!(ctx
+            .systems
+            .read_npc_runtime_for_system_with(sys_id, |part| {
+                part.npc_entities.contains_key(&npc_id)
+            }));
 
         let out = destroy_entity_in_system(
             &ctx,
@@ -1528,17 +1524,13 @@ mod tests {
         .expect("untracked /spawnnpc destroy succeeds");
         assert!(out.wreck_id > 0);
 
-        crate::services::npc_runtime_store::read_system(
-            &ctx.systems.npc_runtime_lock(),
-            sys_id,
-            |part| {
-                assert!(!part.npc_entities.contains_key(&npc_id));
-                assert!(
-                    !part.destroyed_npc_cache.contains_key(&npc_id),
-                    "destroy_entity_in_system must clear destroyed_npc_cache entry"
-                );
-            },
-        );
+        ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
+            assert!(!part.npc_entities.contains_key(&npc_id));
+            assert!(
+                !part.destroyed_npc_cache.contains_key(&npc_id),
+                "destroy_entity_in_system must clear destroyed_npc_cache entry"
+            );
+        });
 
         let (items_before, km_before, standings_before) = ctx.db.with_snapshot(|snap| {
             (
@@ -1553,13 +1545,9 @@ mod tests {
             assert_eq!(snap.killmails.len(), km_before);
             assert_eq!(snap.characters[&cid].standings, standings_before);
         });
-        crate::services::npc_runtime_store::read_system(
-            &ctx.systems.npc_runtime_lock(),
-            sys_id,
-            |part| {
-                assert!(!part.destroyed_npc_cache.contains_key(&npc_id));
-            },
-        );
+        ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
+            assert!(!part.destroyed_npc_cache.contains_key(&npc_id));
+        });
     }
 
     #[tokio::test]

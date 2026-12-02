@@ -3795,3 +3795,171 @@ fn minion_cycle_deactivation_suppressed_on_physics_step_and_remove_ball() {
     assert!((bp.combat_states[&target_id].web_velocity_multiplier - 1.0).abs() < 1e-6);
     assert!(!bp.combat_states[&target_id].is_warp_scrambled());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_static_ball_with_meta_inserts_rigid_static_without_combat_state() {
+    let reg = crate::system_actor::SystemRegistry::new();
+    let handle = reg.get_or_spawn(30_000_142);
+
+    // 1. Spawning a static beacon via spawn_static_ball_with_meta inserts it into static_ball_ids
+    //    and ball_slim_meta with NO combat_states entry, even if input velocity/mode was non-Rigid.
+    let beacon_id = 910_001_i64;
+    let observer_id = 910_002_i64;
+    let beacon_meta = SlimItemMeta {
+        group_id: 310,
+        category_id: 2,
+        owner_id: 1,
+        char_id: None,
+        corp_id: 0,
+        alliance_id: -1,
+        security_status: 0.0,
+        is_cloaked: false,
+        ..Default::default()
+    };
+    handle
+        .spawn_static_ball_with_meta(
+            Ball {
+                id: beacon_id,
+                type_id: 2977,
+                position: DVec3::new(-50_000.0, 0.0, 0.0),
+                velocity: DVec3::new(15.0, 0.0, 0.0),
+                max_velocity: 100.0,
+                inertia: 0.0,
+                mass: 1.0e10,
+                radius: 100.0,
+                speed_fraction: 1.0,
+                mode: MovementMode::Stop,
+            },
+            beacon_meta.clone(),
+        )
+        .await
+        .expect("spawn_static_ball_with_meta");
+
+    let view = handle.view();
+    assert!(view.is_static_ball(beacon_id));
+    assert!(view.static_ball_ids.contains(&beacon_id));
+    assert!(matches!(view.movement_mode(beacon_id), Some(MovementMode::Rigid)));
+    assert_eq!(view.ball(beacon_id).unwrap().velocity, DVec3::ZERO);
+    assert_eq!(view.ball(beacon_id).unwrap().max_velocity, 0.0);
+    assert_eq!(view.ball(beacon_id).unwrap().speed_fraction, 0.0);
+    assert_eq!(view.ball_slim_meta.get(&beacon_id), Some(&beacon_meta));
+    assert!(view.combat_state(beacon_id).is_none());
+    assert!(view.combat_states.is_empty());
+    assert!(handle.get_combat_state(beacon_id).await.unwrap().is_none());
+
+    // Direct damage and true damage must return None and leave the static ball untouched.
+    let dmg = DamageVector { em: 1_000.0, thermal: 1_000.0, kinetic: 1_000.0, explosive: 1_000.0 };
+    assert!(handle.apply_damage(beacon_id, dmg).await.unwrap().is_none());
+    assert!(handle.apply_true_damage(beacon_id, 5_000.0).await.unwrap().is_none());
+    assert!(handle.get_ball_snapshot(beacon_id).await.unwrap().is_some());
+
+    // Empty-system fast path: with no dynamic balls or combat_states, Ballpark::step skips physics
+    // after draining the queued AddBall pending event.
+    let (ev_first, ev_second, fast_path_ready) = handle
+        .test_with_ballpark_mut_async(|bp| {
+            let first = bp.step(1.0);
+            let second = bp.step(1.0);
+            let ready = bp.combat_states.is_empty()
+                && bp.grids.is_empty()
+                && bp.balls.keys().all(|&id| bp.is_static_ball(id));
+            (first, second, ready)
+        })
+        .await;
+    assert!(ev_first.iter().any(|e| matches!(e, DestinyEvent::AddBall { ball } if ball.id == beacon_id)));
+    assert!(ev_second.is_empty());
+    assert!(fast_path_ready);
+
+    // 2. Spawning an observer then replacing an existing ball that had CombatState strips stale
+    //    combat_states/protection/tackle and emits AddBalls2 to the existing grid observer.
+    handle
+        .spawn_ball_with_meta(
+            make_tackle_ball(observer_id, 587, DVec3::new(1_000.0, 0.0, 0.0)),
+            CombatState {
+                warp_scramble_strength: 2,
+                warp_core_strength: 3,
+                ..CombatState::default()
+            },
+            SlimItemMeta { group_id: 25, category_id: 6, ..Default::default() },
+        )
+        .await
+        .unwrap();
+    let _ = handle.drain_observer_updates(observer_id).await;
+
+    let replaced_id = 910_003_i64;
+    handle
+        .spawn_ball_with_meta(
+            make_tackle_ball(replaced_id, 587, DVec3::new(2_000.0, 0.0, 0.0)),
+            CombatState {
+                warp_scramble_strength: 2,
+                warp_core_strength: 3,
+                ..CombatState::default()
+            },
+            SlimItemMeta { group_id: 25, category_id: 6, ..Default::default() },
+        )
+        .await
+        .unwrap();
+    let _ = handle.drain_observer_updates(observer_id).await;
+
+    handle
+        .spawn_static_ball_with_meta(
+            Ball {
+                id: replaced_id,
+                type_id: 2977,
+                position: DVec3::new(50_000.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 0.0,
+                inertia: 0.0,
+                mass: 1.0e10,
+                radius: 100.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Rigid,
+            },
+            beacon_meta.clone(),
+        )
+        .await
+        .unwrap();
+    let obs_evs = handle.drain_observer_updates(observer_id).await.unwrap().1;
+    assert!(obs_evs.iter().any(|e| matches!(
+        e,
+        DestinyEvent::AddBalls2 { balls } if balls.iter().any(|b| b.id == replaced_id)
+    )));
+    let (has_cs, has_scram, has_core, has_prot) = handle
+        .test_with_actor_state_async(move |st| {
+            (
+                false,
+                st.base_scramble_strengths.contains_key(&replaced_id),
+                st.base_core_strengths.contains_key(&replaced_id),
+                st.protection_registry.contains_key(&replaced_id),
+            )
+        })
+        .await;
+    let _ = has_cs;
+    assert!(!has_scram && !has_core && !has_prot);
+    assert!(handle.view().combat_state(replaced_id).is_none());
+    assert!(handle.view().is_static_ball(replaced_id));
+
+    // 3. Dropped reply receiver on SpawnStaticBallWithMeta discards spawn before mutation.
+    let cancelled_id = 910_004_i64;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    drop(rx);
+    let cancelled_cmd = SystemCommand::SpawnStaticBallWithMeta {
+        ball: Ball {
+            id: cancelled_id,
+            type_id: 2977,
+            position: DVec3::ZERO,
+            velocity: DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 0.0,
+            mass: 1.0e10,
+            radius: 100.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Rigid,
+        },
+        slim_meta: beacon_meta,
+        reply: tx,
+    };
+    assert!(cancelled_cmd.is_cancelled_spawn_with_meta());
+    handle.cmd_sender().send(cancelled_cmd).await.unwrap();
+    let _ = handle.query_current_tick().await;
+    assert!(handle.get_ball_snapshot(cancelled_id).await.unwrap().is_none());
+}

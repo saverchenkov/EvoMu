@@ -1453,7 +1453,7 @@ pub(crate) fn seed_resource_sites_in_activation(
     target: &mut super::pve_content_providers::ActivationBallSink<'_, '_>,
     sde: &SdeRegistry,
     db: &eve_db::WorldRepository,
-    npc_runtime: &crate::services::npc_runtime_store::NpcRuntimeLock,
+    systems: &crate::system_actor::SystemRegistry,
     _mechanic_rng: &crate::rng::MechanicRng,
 ) {
     if !target.db_read_safe() || !sde.solar_systems.contains_key(&target.solar_system_id()) {
@@ -1559,7 +1559,7 @@ pub(crate) fn seed_resource_sites_in_activation(
 
         let ore_hypnosians: Vec<super::combat_crimewatch::ExtendedNpcEntity> =
             super::combat_crimewatch::extended_npcs_in_system_with_locks(
-                npc_runtime,
+                systems,
                 sys_id,
             )
             .into_iter()
@@ -1588,7 +1588,7 @@ pub(crate) fn seed_resource_sites_in_activation(
         }
         if !stale_ore_ids.is_empty() {
             super::combat_crimewatch::remove_extended_npcs_with_locks(
-                npc_runtime,
+                systems,
                 sys_id,
                 &stale_ore_ids,
             );
@@ -1608,7 +1608,7 @@ pub(crate) fn seed_resource_sites_in_activation(
                     target,
                     sde,
                     db,
-                    npc_runtime,
+                    systems,
                     &specs,
                 );
             }
@@ -1637,7 +1637,7 @@ pub(crate) fn seed_unseeded_resource_sites_for_live_system_sync(
     target: &mut super::pve_content_providers::ActivationBallSink<'_, '_>,
     sde: &SdeRegistry,
     db: &eve_db::WorldRepository,
-    npc_runtime: &crate::services::npc_runtime_store::NpcRuntimeLock,
+    systems: &crate::system_actor::SystemRegistry,
     mechanic_rng: &crate::rng::MechanicRng,
 ) {
     if !target.db_read_safe() || !sde.solar_systems.contains_key(&target.solar_system_id()) {
@@ -1708,7 +1708,7 @@ pub(crate) fn seed_unseeded_resource_sites_for_live_system_sync(
                         target,
                         sde,
                         db,
-                        npc_runtime,
+                        systems,
                         &specs,
                     );
                 }

@@ -414,6 +414,7 @@ fn wars_helpers_sync_notifications_negotiations_and_stat_id() {
             object_id: 777,
             oid_str: "warStatisticMgr:777".into(),
             ref_id: 1,
+            is_simulated_stub: false,
         },
     );
     assert_eq!(resolve_war_stat_id(&ctx, &sess, None, None, 98_200_001), 777);

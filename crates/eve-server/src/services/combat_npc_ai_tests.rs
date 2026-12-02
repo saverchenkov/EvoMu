@@ -2177,11 +2177,10 @@ async fn step_extended_npc_ai_sync_never_holds_db_lock_under_ballpark_write_and_
                 "ctx.db.",
                 "with_snapshot",
                 "with_mut_snapshot",
-                "npc_runtime_store::read",
-                "npc_runtime_store::mutate",
-                "npc_runtime_store::with_mut_world_and_system_npc_runtime",
-                "npc_runtime_lock().read",
-                "npc_runtime_lock().write",
+                "cold_npc_runtime",
+                "read_npc_runtime_for_system_with",
+                "mutate_npc_runtime_for_system_sync",
+                "try_mutate_npc_runtime_for_system_sync",
             ] {
                 assert!(
                     !recent_prefix.contains(forbidden),
@@ -2473,10 +2472,11 @@ async fn extended_npc_weapon_runtime_survives_concurrent_epoch_bumps_and_two_sys
     let tb = tokio::task::spawn_blocking(move || for _ in 0..9 { step_extended_npc_ai_sync(&cb, sys_b); });
     let tc = tokio::task::spawn_blocking(move || {
         for i in 0..30_i64 {
-            crate::services::npc_runtime_store::mutate_system(&cc.systems.npc_runtime_lock(), sys_a, |part| {
-                part.behavior_debugging_active
-                    .insert(i64::from(sys_a) + 100 + i);
-            });
+            cc.systems
+                .mutate_npc_runtime_for_system_sync(sys_a, move |part| {
+                    part.behavior_debugging_active
+                        .insert(i64::from(sys_a) + 100 + i);
+                });
         }
     });
     let td = tokio::task::spawn_blocking(move || {
@@ -2651,7 +2651,7 @@ async fn cold_system_npc_ai_spawners_step_destroy_and_zarzakh_leave_system_cold(
             .is_empty()
     );
     assert!(
-        crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), cold_sys, |part| {
+        ctx.systems.read_npc_runtime_for_system_with(cold_sys, |part| {
             !part.encounter_waves.contains_key(&cold_enc_id)
         }),
         "cold create_custom_encounter_site must not insert EncounterWaveDirector"

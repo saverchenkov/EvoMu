@@ -5,7 +5,7 @@ use super::{
     MiningExtractionResult, PendingAnchoringDisruptor, PendingCycleAction, SystemActorState,
     SystemCommand, TestAccessOp, TickBroadcast, DEFAULT_NODE_LOAD_TIDI_THRESHOLD,
 };
-use crate::system_actor::ScannerProbeMutOp;
+use crate::system_actor::{NpcRuntimeMutOp, ScannerProbeMutOp};
 use glam::DVec3;
 use std::collections::HashSet;
 use tokio::sync::oneshot;
@@ -646,6 +646,9 @@ fn system_command_all_variants_construct_and_match() {
             SystemCommand::UpdateGmLogiSoakNpcIds { .. } => "UpdateGmLogiSoakNpcIds",
             SystemCommand::InsertGmDeadwarp { .. } => "InsertGmDeadwarp",
             SystemCommand::RemoveGmDeadwarp { .. } => "RemoveGmDeadwarp",
+            SystemCommand::MutateNpcRuntime { .. } => "MutateNpcRuntime",
+            SystemCommand::ReplaceNpcRuntime { .. } => "ReplaceNpcRuntime",
+            SystemCommand::SpawnStaticBallWithMeta { .. } => "SpawnStaticBallWithMeta",
             #[cfg(any(test, feature = "testkit"))]
             SystemCommand::TestAccess { .. } => "TestAccess",
         }
@@ -1791,6 +1794,32 @@ fn system_command_all_variants_construct_and_match() {
             char_id: Some(1),
             reply: oneshot::channel().0,
         },
+        SystemCommand::MutateNpcRuntime {
+            op: NpcRuntimeMutOp::new(|_| {}),
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::ReplaceNpcRuntime {
+            state: std::sync::Arc::default(),
+            epoch: 0,
+            recover_on_late_shutdown: false,
+            reply: oneshot::channel().0,
+        },
+        SystemCommand::SpawnStaticBallWithMeta {
+            ball: Ball {
+                id: 99,
+                type_id: 2977,
+                position: DVec3::ZERO,
+                velocity: DVec3::ZERO,
+                max_velocity: 0.0,
+                inertia: 0.0,
+                mass: 1.0e10,
+                radius: 100.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Rigid,
+            },
+            slim_meta: SlimItemMeta::default(),
+            reply: oneshot::channel().0,
+        },
         #[cfg(any(test, feature = "testkit"))]
         SystemCommand::TestAccess {
             op: TestAccessOp::new(|_, _| {}),
@@ -1800,9 +1829,9 @@ fn system_command_all_variants_construct_and_match() {
     ];
     let tags: Vec<&'static str> = cmds.into_iter().map(tag_of).collect();
     if cfg!(any(test, feature = "testkit")) {
-        assert_eq!(tags.len(), 228);
+        assert_eq!(tags.len(), 231);
     } else {
-        assert_eq!(tags.len(), 227);
+        assert_eq!(tags.len(), 230);
     }
     assert_eq!(tags[0], "SpawnBall");
     assert_eq!(tags[69], "FlushPeerObserverUpdates");
@@ -1890,8 +1919,11 @@ fn system_command_all_variants_construct_and_match() {
     assert_eq!(tags[224], "UpdateGmLogiSoakNpcIds");
     assert_eq!(tags[225], "InsertGmDeadwarp");
     assert_eq!(tags[226], "RemoveGmDeadwarp");
+    assert_eq!(tags[227], "MutateNpcRuntime");
+    assert_eq!(tags[228], "ReplaceNpcRuntime");
+    assert_eq!(tags[229], "SpawnStaticBallWithMeta");
     #[cfg(any(test, feature = "testkit"))]
-    assert_eq!(tags[227], "TestAccess");
+    assert_eq!(tags[230], "TestAccess");
 }
 
 #[test]
@@ -2210,6 +2242,18 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
         reply: oneshot::channel().0,
     }
     .may_mutate_system_view());
+    assert!(SystemCommand::MutateNpcRuntime {
+        op: NpcRuntimeMutOp::new(|_| {}),
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::ReplaceNpcRuntime {
+        state: std::sync::Arc::default(),
+        epoch: 0,
+        recover_on_late_shutdown: false,
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
     assert!(SystemCommand::CleanupDestroyedFighter {
         ball_id: 1,
         reply: oneshot::channel().0,
@@ -2252,6 +2296,23 @@ fn system_command_may_mutate_system_view_classifies_reads_vs_writes() {
             mode: MovementMode::Stop,
         },
         combat_state: CombatState::default(),
+        slim_meta: SlimItemMeta::default(),
+        reply: oneshot::channel().0,
+    }
+    .may_mutate_system_view());
+    assert!(SystemCommand::SpawnStaticBallWithMeta {
+        ball: Ball {
+            id: 2,
+            type_id: 2977,
+            position: DVec3::ZERO,
+            velocity: DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 0.0,
+            mass: 1.0e10,
+            radius: 100.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Rigid,
+        },
         slim_meta: SlimItemMeta::default(),
         reply: oneshot::channel().0,
     }

@@ -377,14 +377,16 @@ async fn r4_176_180_181_183_ship_bay_passwords_alsc_locks_and_container_roles() 
     .await
     .expect("SetPassword on ALSC");
 
-    let bound_alsc = BoundObjectEntry {
-        bound_id: 99991,
-        session_id: mate_sess.session_id,
-        user_id: 1,
-        character_id: fleetmate_id,
-        service: "invbroker".into(),
-        object_id: alsc_id, oid_str: "N=888444:99991".into(), ref_id: 133_000_000_000_000_000,
-    };
+    let bound_alsc = BoundObjectEntry::new(
+        99991,
+        mate_sess.session_id,
+        1,
+        fleetmate_id,
+        "invbroker".into(),
+        alsc_id,
+        "N=888444:99991".into(),
+        133_000_000_000_000_000,
+    );
     ctx.bound_objects.write().unwrap().insert(99991, bound_alsc);
     let list_no_pw = ctx
         .dispatch_rpc(&mut mate_sess, "invbroker", Some(99991), "List", &[], &kw, None)

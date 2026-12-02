@@ -1295,8 +1295,8 @@ pub(crate) async fn on_dungeon_npc_killed_impl(
         return;
     }
     let killed_ent_type_id = if missing_meta {
-        deps.npc_runtime()
-            .and_then(|npc_rt| get_extended_npc_with_locks(&npc_rt, sys_id, npc_ball_id).map(|e| e.type_id))
+        deps.npc_runtime_systems()
+            .and_then(|systems| get_extended_npc_with_locks(systems, sys_id, npc_ball_id).map(|e| e.type_id))
     } else {
         None
     };

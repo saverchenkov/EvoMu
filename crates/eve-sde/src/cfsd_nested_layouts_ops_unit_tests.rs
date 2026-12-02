@@ -112,17 +112,16 @@ fn single_helper_and_all_18_ops_layouts_decode_cleanly() {
             buf
         };
 
-        let tmp = std::env::temp_dir().join(format!(
-            "evomu_nested_ops_{}_{}.fsdbinary",
-            idx,
-            std::process::id()
-        ));
-        std::fs::write(&tmp, &raw).expect("write ops cfsd");
+        let tmp = crate::test_temp::TempTestFile::with_bytes(
+            &format!("nested_ops_{idx}"),
+            "fsdbinary",
+            &raw,
+        );
         sde.resources.insert(
             lay.res_path.to_string(),
             SdeResourceInfo {
                 res_path: lay.res_path.to_string(),
-                cdn_relative_path: tmp.display().to_string(),
+                cdn_relative_path: tmp.path().display().to_string(),
                 md5: String::new(),
                 byte_size: raw.len() as u64,
                 format: "cfsd".to_string(),
@@ -156,7 +155,7 @@ fn single_helper_and_all_18_ops_layouts_decode_cleanly() {
                 }
             }
         }
-        let _ = std::fs::remove_file(&tmp);
+        drop(tmp);
     }
 }
 
@@ -317,17 +316,17 @@ fn build_cfsd_with_records(
 }
 
 fn load_synthetic(res_path: &str, raw: &[u8], tag: &str) -> Result<std::collections::BTreeMap<String, serde_json::Value>, crate::SdeError> {
-    let tmp = std::env::temp_dir().join(format!(
-        "evomu_ops_{tag}_{}.fsdbinary",
-        std::process::id()
-    ));
-    std::fs::write(&tmp, raw).expect("write tmp cfsd");
+    let tmp = crate::test_temp::TempTestFile::with_bytes(
+        &format!("nested_ops_{tag}"),
+        "fsdbinary",
+        raw,
+    );
     let mut sde = SdeRegistry::default();
     sde.resources.insert(
         res_path.to_string(),
         SdeResourceInfo {
             res_path: res_path.to_string(),
-            cdn_relative_path: tmp.display().to_string(),
+            cdn_relative_path: tmp.path().display().to_string(),
             md5: String::new(),
             byte_size: raw.len() as u64,
             format: "cfsd".to_string(),
@@ -335,9 +334,7 @@ fn load_synthetic(res_path: &str, raw: &[u8], tag: &str) -> Result<std::collecti
             spot: String::new(),
         },
     );
-    let res = sde.load_cfsd_nested(res_path);
-    let _ = std::fs::remove_file(&tmp);
-    res
+    sde.load_cfsd_nested(res_path)
 }
 
 #[test]

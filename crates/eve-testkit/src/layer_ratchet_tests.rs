@@ -285,25 +285,68 @@ fn same_layer_references_are_not_counted() {
 }
 
 #[test]
-fn unknown_module_falls_back_to_default_layer_without_error() {
-    let tmp = TempDirGuard::new("unknown_default");
+fn unknown_service_module_falls_back_to_default_layer_without_error() {
+    let tmp = TempDirGuard::new("unknown_svc_default");
     write_rel(
         tmp.path(),
         "router.rs",
-        "pub fn call() { crate::brand_new_top::hello(); crate::services::brand_new_svc::hi(); }\n",
+        "pub fn call() { crate::services::brand_new_svc::hi(); crate::router_extra_tests::helper(); }\n",
     );
-    write_rel(tmp.path(), "brand_new_top.rs", "pub fn hello() {}\n");
-    write_rel(tmp.path(), "brand_new_top_tests.rs", "pub fn t() { crate::esi::ping(); }\n");
+    write_rel(tmp.path(), "router_extra_tests.rs", "pub fn helper() {}\n");
     write_rel(tmp.path(), "services/mod.rs", "");
     write_rel(tmp.path(), "services/brand_new_svc.rs", "pub fn hi() {}\n");
+    write_rel(tmp.path(), "services/brand_new_svc_tests.rs", "pub fn t() { crate::esi::ping(); }\n");
     write_rel(tmp.path(), "esi.rs", "pub fn ping() {}\n");
 
-    let report = synthetic_ratchet(false).verify_dir(tmp.path()).expect("unknown modules default cleanly");
-    assert_eq!(file_layer(&report.production, "brand_new_top.rs"), Some("meta"));
+    let report = synthetic_ratchet(false)
+        .verify_dir(tmp.path())
+        .expect("unknown service modules default cleanly to service_default");
     assert_eq!(file_layer(&report.production, "services/brand_new_svc.rs"), Some("meta"));
-    assert_eq!(file_layer(&report.test, "brand_new_top_tests.rs"), Some("meta"));
-    assert_eq!(report.production.count_pair("runtime", "meta"), 2);
+    assert_eq!(file_layer(&report.test, "services/brand_new_svc_tests.rs"), Some("meta"));
+    assert_eq!(file_layer(&report.test, "router_extra_tests.rs"), Some("runtime"));
+    assert_eq!(report.production.count_pair("runtime", "meta"), 1);
     assert_eq!(report.test.count_pair("meta", "esi"), 1);
+}
+
+#[test]
+fn unknown_top_level_module_fails_loudly_instead_of_mapping_to_meta() {
+    // 1. Unknown top-level production `.rs` module fails loudly.
+    let tmp_prod = TempDirGuard::new("unknown_top_prod");
+    write_rel(
+        tmp_prod.path(),
+        "router.rs",
+        "pub fn call() { crate::brand_new_top::hello(); }\n",
+    );
+    write_rel(tmp_prod.path(), "brand_new_top.rs", "pub fn hello() {}\n");
+    let err_prod = synthetic_ratchet(false)
+        .verify_dir(tmp_prod.path())
+        .expect_err("unclassified top-level production module must fail loudly");
+    assert!(
+        err_prod.contains("brand_new_top"),
+        "error must identify unclassified top-level module 'brand_new_top', got:\n{err_prod}"
+    );
+
+    // 2. Unknown top-level module directory outside `services/` fails loudly.
+    let tmp_dir = TempDirGuard::new("unknown_top_dir");
+    write_rel(tmp_dir.path(), "brand_new_dir/mod.rs", "pub fn hi() {}\n");
+    let err_dir = synthetic_ratchet(false)
+        .verify_dir(tmp_dir.path())
+        .expect_err("unclassified top-level directory must fail loudly");
+    assert!(
+        err_dir.contains("brand_new_dir"),
+        "error must identify unclassified top-level directory 'brand_new_dir', got:\n{err_dir}"
+    );
+
+    // 3. Unknown standalone top-level test module fails loudly.
+    let tmp_test = TempDirGuard::new("unknown_top_test");
+    write_rel(tmp_test.path(), "standalone_unknown_tests.rs", "pub fn t() {}\n");
+    let err_test = synthetic_ratchet(false)
+        .verify_dir(tmp_test.path())
+        .expect_err("unclassified standalone top-level test module must fail loudly");
+    assert!(
+        err_test.contains("standalone_unknown_tests"),
+        "error must identify unclassified top-level test file 'standalone_unknown_tests', got:\n{err_test}"
+    );
 }
 
 #[test]

@@ -50,11 +50,14 @@ fn resolve_structure_clone_install_fee_cents_in_snap(
     Ok(jump_clone_install_fee_cents())
 }
 
-/// Builds the V24.01 `paperDollServer.GetPaperDollData` / `GetPaperDollDataBatch` KeyVal (`#1014`).
+/// Builds the V24.01 `paperDollServer.GetMyPaperDollData` / `GetPaperDollData` /
+/// `GetPaperDollDataBatch` KeyVal (`#1014`, `#1684`).
 ///
-/// Both `corpse.GetCorpseColor` (`GetSkinTypeOrToneColorVariation`) and
-/// `Character.AddCharacterToScene -> ApplyDBRowToDoll` require `.modifiers`, `.colors`,
-/// `.sculpts`, and `.appearance` attributes on the returned row.
+/// `corpse.GetCorpseColor` (`GetSkinTypeOrToneColorVariation`),
+/// `Character.AddCharacterToScene -> ApplyDBRowToDoll`, and recustomization in
+/// `characterCreationContainer*.pyj` (`GetMyPaperDollData -> ApplyDBRowToDoll`)
+/// all require `.modifiers`, `.colors`, `.sculpts`, and `.appearance` (including
+/// `.appearance.hairDarkness`) attributes on the returned row.
 fn paperdoll_data_keyval(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
@@ -1091,48 +1094,17 @@ pub fn handle_clones_and_sheet(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let res = ctx.db.with_snapshot(|snap| {
-                snap.characters.get(&char_id).map(|c| {
-                    let (doll, portrait) = snap
-                        .character_doll_info
-                        .get(&char_id)
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            (
-                                format!("bloodline:{}", c.bloodline_id),
-                                format!("portrait:bloodline:{}", c.bloodline_id),
-                            )
-                        });
-                    let mut worn: Vec<u32> = snap
-                        .items
-                        .items_owned_by(char_id)
-                        .filter(|i| {
-                            matches!(i.flag, InventoryFlag::Wardrobe | InventoryFlag::Pilot)
-                                && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.category_id == 30)
-                        })
-                        .map(|i| i.type_id)
-                        .collect();
-                    worn.sort_unstable();
-                    (c.gender, c.bloodline_id, doll, portrait, worn)
-                })
-            });
-            let Some((gender, bloodline_id, doll_dna, portrait_info, worn_apparel)) = res else {
+            let Some(details) = ctx
+                .db
+                .with_snapshot(|snap| paperdoll_data_keyval(ctx, snap, char_id))
+            else {
                 return Some(Err(BridgeRpcError {
                     code: "CharacterNotFound".into(),
                     message: format!("Character {char_id} not found"),
                     client_error: None,
                 }));
             };
-            Some(Ok(PyRep::keyval([
-                ("characterID", PyRep::Integer(char_id)),
-                ("dollDNA", PyRep::String(doll_dna.clone())),
-                ("dollInfo", PyRep::String(doll_dna.clone())),
-                ("paperdollState", PyRep::String(doll_dna)),
-                ("portraitInfo", PyRep::String(portrait_info)),
-                ("gender", PyRep::Integer(gender as i64)),
-                ("bloodlineID", PyRep::Integer(bloodline_id as i64)),
-                ("wornApparel", PyRep::List(worn_apparel.into_iter().map(|t| PyRep::Integer(i64::from(t))).collect())),
-            ])))
+            Some(Ok(details))
         }
 
         ("paperDollServer", "GetPaperDollData") => {

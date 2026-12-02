@@ -1969,7 +1969,7 @@ async fn seasonal_expired_and_out_of_window_npc_kills_prune_without_rewards_or_c
         &ctx,
         sys_1,
         site_1.boss_npc_ball_id,
-        |ent| {
+        move |ent| {
             ent.threat_table.insert(pilot, 100.0);
         },
     );
@@ -2050,7 +2050,7 @@ async fn seasonal_expired_and_out_of_window_npc_kills_prune_without_rewards_or_c
         sys_1,
         site_1.boss_npc_ball_id
     ));
-    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_1, |part| {
+    ctx.systems.read_npc_runtime_for_system_with(sys_1, |part| {
         assert!(!part.destroyed_npc_cache.contains_key(&site_1.boss_npc_ball_id));
     });
 
@@ -2066,7 +2066,7 @@ async fn seasonal_expired_and_out_of_window_npc_kills_prune_without_rewards_or_c
         sys_1,
         site_1.boss_npc_ball_id
     ));
-    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_1, |part| {
+    ctx.systems.read_npc_runtime_for_system_with(sys_1, |part| {
         assert!(
             part.destroyed_npc_cache.contains_key(&site_1.boss_npc_ball_id),
             "handle_npc_destroyed_in_space_with_ctx must preserve destroyed_npc_cache entry after expired seasonal cleanup"
@@ -2086,7 +2086,7 @@ async fn seasonal_expired_and_out_of_window_npc_kills_prune_without_rewards_or_c
         );
     }
     crate::services::combat_npc_encounters::finalize_cycle_destroyed_npcs(&ctx, sys_1).await;
-    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_1, |part| {
+    ctx.systems.read_npc_runtime_for_system_with(sys_1, |part| {
         assert!(!part.destroyed_npc_cache.contains_key(&site_1.boss_npc_ball_id));
     });
     let wreck_count_after = ctx.db.with_snapshot(|snap| {

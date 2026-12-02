@@ -73,18 +73,17 @@ pub(super) fn register_cfsd_resource(
     tag: &str,
     bytes: &[u8],
     record_count: usize,
-) -> PathBuf {
-    let file_path = std::env::temp_dir().join(format!(
-        "evomu_cfsd_dom_{}_{}.fsdbinary",
-        tag,
-        std::process::id()
-    ));
-    std::fs::write(&file_path, bytes).expect("write temp cfsd file");
+) -> crate::test_temp::TempTestFile {
+    let file = crate::test_temp::TempTestFile::with_bytes(
+        &format!("cfsd_dom_{tag}"),
+        "fsdbinary",
+        bytes,
+    );
     sde.resources.insert(
         res_path.to_string(),
         SdeResourceInfo {
             res_path: res_path.to_string(),
-            cdn_relative_path: file_path.display().to_string(),
+            cdn_relative_path: file.path().display().to_string(),
             md5: String::new(),
             byte_size: bytes.len() as u64,
             format: "cfsd".to_string(),
@@ -92,7 +91,7 @@ pub(super) fn register_cfsd_resource(
             spot: String::new(),
         },
     );
-    file_path
+    file
 }
 
 #[test]
@@ -300,10 +299,6 @@ fn agents_npc_characters_corp_activities_divisions_and_contraband() {
             standing_loss: 0.25,
         }
     );
-
-    for f in files {
-        let _ = std::fs::remove_file(f);
-    }
 }
 
 #[test]
@@ -348,7 +343,7 @@ fn control_tower_resources_and_hourly_fuel_requirements() {
     b_ctr.write_u64(r1, 16_214);
     b_ctr.write_u64(r1 + 8, 0);
 
-    let tmp_file = register_cfsd_resource(
+    let _tmp_file = register_cfsd_resource(
         &mut sde,
         "res:/staticdata/controltowerresources.fsdbinary",
         "ctr",
@@ -405,6 +400,4 @@ fn control_tower_resources_and_hourly_fuel_requirements() {
         .control_tower_hourly_fuel_requirements(12_235, 0.8, Some(500_003), 1.0)
         .expect("hisec_reqs");
     assert_eq!(hisec_reqs, vec![(4247, 40), (24_592, 1)]);
-
-    let _ = std::fs::remove_file(tmp_file);
 }

@@ -18,7 +18,6 @@ use eve_proto::{BridgeRpcError, PyRep};
 
 use crate::router::{BoundObjectEntry, ServerContext};
 use crate::services::combat_crimewatch::extended_npcs_in_system;
-use crate::services::npc_runtime_store;
 use crate::services::inventory_fitting::fitting_containers_ships::{self, rpc_err};
 
 fn fleet_of(snap: &eve_db::WorldStateSnapshot, char_id: i64) -> Option<i64> {
@@ -1191,9 +1190,10 @@ fn handle_enable_behavior_debugging(
         .unwrap_or(char_id);
 
     if let Some(sys_id) = resolve_behavior_debugging_system_id(ctx, session, char_id) {
-        npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
-            part.behavior_debugging_active.insert(entity_id);
-        });
+        ctx.systems
+            .mutate_npc_runtime_for_system_sync(sys_id, move |part| {
+                part.behavior_debugging_active.insert(entity_id);
+            });
     }
 
     tracing::info!(
@@ -1231,11 +1231,9 @@ fn handle_disable_behavior_debugging(
         .unwrap_or(char_id);
 
     let caller_sys_id = resolve_behavior_debugging_system_id(ctx, session, char_id);
-    let active_remaining = npc_runtime_store::remove_behavior_debugging_any_system(
-        &ctx.systems.npc_runtime_lock(),
-        entity_id,
-        caller_sys_id,
-    );
+    let active_remaining = ctx
+        .systems
+        .remove_behavior_debugging_any_system_sync(entity_id, caller_sys_id);
 
     tracing::info!(
         target: "ai::behavior",

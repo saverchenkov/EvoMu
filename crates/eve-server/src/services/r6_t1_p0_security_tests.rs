@@ -184,6 +184,7 @@ async fn r6_t1_01_fighter_tube_merge_and_launch_hp_inflation_blocked() {
         object_id: carrier_id,
         oid_str: format!("N=1:{carrier_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let merge_err = handle_stack_ops(
         &ctx,
@@ -611,6 +612,7 @@ async fn r6_t1_05_and_06_scan_state_auth_redaction_and_atomic_probe_expiry() {
     let remote_bound = BoundObjectEntry {
         bound_id: 1, session_id: sess.session_id, user_id: char_id as u64, character_id: char_id,
         service: "scanMgr".into(), object_id: other_sys as i64, oid_str: format!("N=1:{other_sys}"), ref_id: 1,
+        is_simulated_stub: false,
     };
     let cross_err = handle_scan_and_wormhole_extras(&ctx, &mut sess, Some(&remote_bound), "scanMgr", "GetFullState", &[], &kw).await.unwrap();
     assert!(cross_err.is_err(), "cross-system GetFullState must be blocked for non-GM");

@@ -286,6 +286,76 @@ where
     })
 }
 
+#[derive(Debug)]
+enum ClassificationTxError {
+    StaleReference(ops::GradingReference),
+    Rpc(BridgeRpcError),
+}
+
+impl eve_db::FromWalError for ClassificationTxError {
+    fn from_wal_error(err: String) -> Self {
+        Self::Rpc(<BridgeRpcError as eve_db::FromWalError>::from_wal_error(err))
+    }
+}
+
+fn commit_precomputed_classification(
+    ctx: &ServerContext,
+    char_id: i64,
+    req_task_index: i64,
+    precomputed: &rewards::PrecomputedClassification<'_>,
+    now_unix: u64,
+    allow_stale_retry: bool,
+) -> Result<rewards::PostClassificationOutcome, ClassificationTxError> {
+    ctx.db.try_with_mut_snapshot(|snap| {
+        let mut state = snap
+            .seasons_and_campaigns
+            .project_discovery_players
+            .get(&char_id)
+            .cloned()
+            .unwrap_or_default();
+        rewards::validate_submission_guards(&state, req_task_index, now_unix)
+            .map_err(ClassificationTxError::Rpc)?;
+        let current_ref = ops::snapshot_grading_reference(snap, req_task_index);
+        let out = if &current_ref == precomputed.grading_ref {
+            rewards::apply_precomputed_post_classification(
+                snap,
+                &mut state,
+                char_id,
+                req_task_index,
+                precomputed,
+                now_unix,
+            )
+            .map_err(ClassificationTxError::Rpc)?
+        } else if allow_stale_retry {
+            return Err(ClassificationTxError::StaleReference(current_ref));
+        } else {
+            let fallback_grade = ops::evaluate_prepared_against_reference(
+                precomputed.prepared,
+                req_task_index,
+                &current_ref,
+            );
+            let refreshed = rewards::PrecomputedClassification {
+                prepared: precomputed.prepared,
+                grading_ref: &current_ref,
+                grade: fallback_grade,
+            };
+            rewards::apply_precomputed_post_classification(
+                snap,
+                &mut state,
+                char_id,
+                req_task_index,
+                &refreshed,
+                now_unix,
+            )
+            .map_err(ClassificationTxError::Rpc)?
+        };
+        snap.seasons_and_campaigns
+            .project_discovery_players
+            .insert(char_id, state);
+        Ok(out)
+    })
+}
+
 /// Dispatches calls to `ProjectDiscovery`.
 use crate::router::rpc_registry::{rpc_entry, RpcDispatchHandler, RpcEntry};
 
@@ -630,7 +700,6 @@ pub fn handle_project_discovery(
             let Some(parsed_polys) = ops::extract_submission_polygons(classification_arg) else {
                 return Some(Err(invalid_classification_error()));
             };
-            let normalized_classification = ops::polygons_to_pyrep(&parsed_polys);
 
             let task_index = match task_arg {
                 PyRep::Integer(i) => Some(*i),
@@ -651,16 +720,63 @@ pub fn handle_project_discovery(
             };
 
             let now_unix = ctx.now_unix();
-            let res = try_with_player_state(ctx, char_id, |st, snap| {
-                rewards::execute_post_classification(
-                    snap,
-                    st,
+            // Fast read-only guard check & grading reference snapshot before heavy geometry or write lock.
+            let initial_ref: Result<ops::GradingReference, BridgeRpcError> =
+                ctx.db.with_snapshot(|snap| {
+                    if let Some(st) = snap
+                        .seasons_and_campaigns
+                        .project_discovery_players
+                        .get(&char_id)
+                    {
+                        rewards::validate_submission_guards(st, req_task_index, now_unix)?;
+                    } else {
+                        rewards::validate_submission_guards(
+                            &PlayerProjectState::default(),
+                            req_task_index,
+                            now_unix,
+                        )?;
+                    }
+                    Ok(ops::snapshot_grading_reference(snap, req_task_index))
+                });
+            let mut grading_ref = match initial_ref {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e)),
+            };
+
+            // Precompute self-intersection, ear-clipping triangulation, union area, centroid,
+            // and IoU completely outside the global write transaction.
+            let prepared = ops::prepare_submission(parsed_polys);
+
+            const MAX_CONCURRENT_REF_RETRIES: usize = 3;
+            let mut attempt = 0usize;
+            let res = loop {
+                let precomputed_grade = ops::evaluate_prepared_against_reference(
+                    &prepared,
+                    req_task_index,
+                    &grading_ref,
+                );
+                let precomputed = rewards::PrecomputedClassification {
+                    prepared: &prepared,
+                    grading_ref: &grading_ref,
+                    grade: precomputed_grade,
+                };
+                let allow_retry = attempt + 1 < MAX_CONCURRENT_REF_RETRIES;
+                match commit_precomputed_classification(
+                    ctx,
                     char_id,
                     req_task_index,
-                    &normalized_classification,
+                    &precomputed,
                     now_unix,
-                )
-            });
+                    allow_retry,
+                ) {
+                    Ok(out) => break Ok(out),
+                    Err(ClassificationTxError::StaleReference(fresh_ref)) => {
+                        grading_ref = fresh_ref;
+                        attempt += 1;
+                    }
+                    Err(ClassificationTxError::Rpc(e)) => break Err(e),
+                }
+            };
 
             match res {
                 Ok(out) => {

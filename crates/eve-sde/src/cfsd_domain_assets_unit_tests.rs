@@ -405,8 +405,4 @@ fn units_accounting_metagroups_graphics_icons_sounds_and_raw_types() {
     assert_eq!(raw_types[&588].description_id, None);
     assert_eq!(raw_types[&588].isis_group_id, None);
     assert_eq!(raw_types[&588].wreck_type_id, None);
-
-    for f in files {
-        let _ = std::fs::remove_file(f);
-    }
 }
