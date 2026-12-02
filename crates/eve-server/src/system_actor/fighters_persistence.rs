@@ -514,19 +514,6 @@ fn merge_loaded_fighter_state(
     MergeFighterOutcome { state, saw_legacy_fallback, migrated_cluster_keys }
 }
 
-pub(in crate::system_actor) fn prune_migrated_ext_json_in_snap(
-    _snap: &mut WorldStateSnapshot, _migrated_damage_fids: &[i64], _migrated_tube_rearms: &[(i64, usize)],
-) {}
-
-pub(crate) fn collect_legacy_ext_prune_targets(
-    _db: &WorldRepository,
-    _sde: Option<&SdeRegistry>,
-    _solar_system_id: SolarSystemId,
-    _state: &SystemFighterState,
-) -> Option<(Vec<i64>, Vec<(i64, usize)>)> {
-    None
-}
-
 fn load_fighter_rows(db: &WorldRepository, solar_system_id: SolarSystemId, nonblocking: bool) -> Result<(Vec<(String, FighterCheckpointEntry)>, Vec<(String, FighterCheckpointEntry)>), String> {
     let read_pair = |conn: &rusqlite::Connection| -> Result<_, String> {
         Ok((load_system_checkpoints::<FighterCheckpointEntry>(conn, solar_system_id, KIND_FIGHTERS)?, load_system_checkpoints::<FighterCheckpointEntry>(conn, CLUSTER_SYSTEM_ID, KIND_FIGHTERS)?))

@@ -282,11 +282,6 @@ pub(in crate::system_actor) fn mark_intents_retry_needed(intents: &[post_unlock:
 #[derive(Debug, Clone, Default)]
 pub(crate) struct RegistryWeaponEffectsState;
 
-impl RegistryWeaponEffectsState {
-    #[inline]
-    pub(in crate::system_actor) fn touch_on_actor_init(&self) {}
-}
-
 /// Retired command payload marker retained for untouched `system_actor/commands.rs`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LegacyWeaponEffectsPruneKeys;
@@ -496,7 +491,7 @@ pub(in crate::system_actor) fn init_actor_weapon_effects(
     db_read_safe: bool,
     initial_ops: &mut post_unlock::PostUnlockOps,
 ) {
-    registry.weapon_effects_rt_state.touch_on_actor_init();
+    let _ = &registry.weapon_effects_rt_state; // Field on SystemRegistry (`system_actor.rs:581`) is outside amended R6 scope.
     let coord = Arc::new(WeaponEffectsFlushCoord {
         dirty: AtomicBool::new(false),
         needs_hydration: AtomicBool::new(false),

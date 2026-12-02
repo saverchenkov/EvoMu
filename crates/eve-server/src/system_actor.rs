@@ -5226,13 +5226,6 @@ impl SystemRegistry {
         let pending_destroyed_balls = PendingDestroyedOutbox::default();
         let initial_post_unlock_seq = db_opt.as_ref().map(|db| db.published_snapshot_arc().sp6_lifecycle.post_unlock_committed_seq.get(&solar_system_id).copied().unwrap_or(0)).unwrap_or(0);
         let (initial_fighters, initial_fighters_needs_hydration) = self.prepare_initial_fighters_for_activation(solar_system_id, generation, db_read_safe, db_opt.as_ref(), &initial_ballpark, sde_opt.as_deref())?;
-        if !initial_fighters_needs_hydration && db_read_safe {
-            if let Some(ref db) = db_opt {
-                if let Some((damage_fids, tube_rearms)) = fighters_persistence::collect_legacy_ext_prune_targets(db, sde_opt.as_deref(), solar_system_id, &initial_fighters) {
-                    initial_post_unlock_ops.push(post_unlock::PostUnlockIntent::PruneLegacyFighterExtJson { damage_fids, tube_rearms });
-                }
-            }
-        }
         let initial_sim_s = self
             .persisted_system_sim_times_s
             .read()
