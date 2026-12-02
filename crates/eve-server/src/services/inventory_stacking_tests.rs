@@ -6041,3 +6041,116 @@ async fn indexed_unit_list_and_jetcan_despawn_avoid_full_table_walks() {
         assert!(snap.items.contains_key(&jetcan_child));
     });
 }
+
+#[tokio::test]
+async fn multi_add_bound_station_unfits_charged_module_to_hangar_and_orders_flush_1639() {
+    let ctx = test_ctx();
+    let (char_id, corp_id, sys_id, station_id, ship_id) =
+        (95_544_001_i64, 98_544_001_i64, 30_000_142_u32, 60_003_760_i64, 95_544_100_i64);
+    let (launcher_id, loaded_probe_id) = (95_544_201_i64, 95_544_202_i64);
+    ensure_char(&ctx, char_id, corp_id, Some(station_id), sys_id, ship_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        let sk_map = snap.skills.entry(char_id).or_default();
+        for sid in [3300_u32, 3318, 3412, 3413, 3426, 33_275] {
+            sk_map.insert(
+                sid,
+                eve_db::TrainedSkillRecord {
+                    type_id: sid,
+                    level: 5,
+                    skill_points: 256_000.0,
+                },
+            );
+        }
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 32_880, // Venture
+                owner_id: char_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            launcher_id,
+            InventoryItemRecord {
+                item_id: launcher_id,
+                type_id: 17_938, // Core Probe Launcher I
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot1, // slot 28
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(launcher_id, true);
+        snap.items.insert(
+            loaded_probe_id,
+            InventoryItemRecord {
+                item_id: loaded_probe_id,
+                type_id: 30_013, // Core Scanner Probe I
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot1,
+                quantity: 8,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let mut sess = make_session(char_id, corp_id, Some(station_id), Some(sys_id), Some(ship_id));
+    ctx.sync_session(&mut sess);
+    ctx.db
+        .acquire_online_lock(1, sess.session_id, Some(char_id), true, ctx.now_unix())
+        .expect("char online");
+    let hangar_bound = make_bound(station_id, char_id);
+    let mut shadow = eve_testkit::shadow_client::ShadowClient::from_world(
+        char_id,
+        &ctx.db,
+        Some(&ctx.sde),
+    );
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let kw = HashMap::new();
+
+    // 2-arg MultiAdd onto bound station without explicit flag must default to Hangar (4),
+    // relocate probes cleanly, emit sublocation quantity=0 + offline + attr updates, then flush.
+    let rep = handle_multi_add(
+        &ctx,
+        &mut sess,
+        Some(&hangar_bound),
+        &[PyRep::List(vec![PyRep::Integer(launcher_id)]), PyRep::Integer(ship_id)],
+        &kw,
+    )
+    .await
+    .expect("2-arg bound-station MultiAdd charged unfit succeeds");
+    assert_eq!(rep.dict_get("movedCount"), Some(&PyRep::Integer(1)));
+
+    ctx.db.with_snapshot(|snap| {
+        let launcher = &snap.items[&launcher_id];
+        assert_eq!(launcher.location_id, station_id);
+        assert_eq!(launcher.flag, InventoryFlag::Hangar);
+        let probes = &snap.items[&loaded_probe_id];
+        assert_eq!(probes.location_id, station_id);
+        assert_eq!(probes.flag, InventoryFlag::Hangar);
+        assert_eq!(probes.quantity, 8);
+    });
+
+    let notifs = ctx.drain_notifications_for_char(char_id);
+    for n in &notifs {
+        shadow.apply_notification(&n.event, &n.args);
+    }
+    shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+
+    let ic_idx = notifs.iter().position(|n| n.event == "OnItemChange").expect("OnItemChange");
+    let godma_idx = notifs.iter().position(|n| n.event == "OnGodmaShipEffect").expect("OnGodmaShipEffect");
+    let attr_idx = notifs.iter().rposition(|n| n.event == "OnModuleAttributeChanges").expect("OnModuleAttributeChanges");
+    let flush_idx = notifs.iter().position(|n| n.event == "OnGodmaFlushLocationProfile").expect("OnGodmaFlushLocationProfile");
+    assert!(ic_idx < flush_idx && godma_idx < flush_idx && attr_idx < flush_idx);
+}
