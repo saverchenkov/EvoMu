@@ -23,11 +23,12 @@ use std::collections::BTreeMap;
 #[path = "social_wars_helpers.rs"]
 pub(crate) mod social_wars_helpers;
 use social_wars_helpers::{
-    already_at_war, emit_mutual_wars_updated, emit_war_changed, entity_matches_war_owner, err,
-    is_ally_neg_active_at, is_valid_war_hq, is_war_participant_corp, neg_rows_for_caller,
-    opt_unix_to_filetime_py, resolve_entity_alliance_id, resolve_war_stat_id, rpc_err,
-    same_alliance, sync_wars, unix_to_wall_filetime, wall_ft_py, war_crowset, war_eligible,
-    war_row, NEG_COLUMNS, WAR_COLUMNS, WAR_DECLARATION_FEE_ISK, WAR_TIMER_SECS,
+    already_at_war, caller_corp_and_war_director, emit_mutual_wars_updated, emit_war_changed, err,
+    is_ally_neg_active_at, is_valid_war_hq, is_war_participant_corp,
+    killmail_entity_matches_war_owner, neg_rows_for_caller, opt_unix_to_filetime_py,
+    resolve_entity_alliance_id, resolve_war_stat_id, rpc_err, same_alliance, sync_wars,
+    unix_to_wall_filetime, wall_ft_py, war_crowset, war_eligible, war_row, NEG_COLUMNS,
+    WAR_COLUMNS, WAR_DECLARATION_FEE_ISK, WAR_TIMER_SECS,
 };
 
 struct WarKill {
@@ -77,11 +78,13 @@ fn war_kills_in_snap(
             n.war_id == war_id && n.kind == NegKind::Ally && n.status == NegStatus::Accepted
         })
         .collect();
-    let is_agg_side = |cid: i64, all: Option<i64>| entity_matches_war_owner(snap, cid, all, agg);
+    let is_agg_side =
+        |cid: i64, all: Option<i64>| killmail_entity_matches_war_owner(snap, cid, all, agg);
     let is_def_side = |cid: i64, all: Option<i64>, ts: u64| {
-        entity_matches_war_owner(snap, cid, all, def)
+        killmail_entity_matches_war_owner(snap, cid, all, def)
             || accepted_allies.iter().any(|n| {
-                is_ally_neg_active_at(n, ts) && entity_matches_war_owner(snap, cid, all, n.from_corp)
+                is_ally_neg_active_at(n, ts)
+                    && killmail_entity_matches_war_owner(snap, cid, all, n.from_corp)
             })
     };
     let corp_of = |cid: i64, explicit: i64| {
@@ -98,7 +101,11 @@ fn war_kills_in_snap(
     let mut candidate_ids: Vec<i64> = indexed_ids
         .map(|s| s.iter().copied().collect())
         .unwrap_or_default();
-    for raw_id in snap.killmails.raw_war_unindexed() {
+    for raw_id in snap
+        .killmails
+        .zero_corp_ids()
+        .chain(snap.killmails.raw_war_unindexed())
+    {
         if !indexed_ids.is_some_and(|s| s.contains(&raw_id)) {
             candidate_ids.push(raw_id);
         }
@@ -119,11 +126,11 @@ fn war_kills_in_snap(
             let v = corp_of(km.victim_character_id, km.victim_corp_id);
             let a_all = km
                 .attacker_alliance_id
-                .filter(|&id| id > 0 && snap.alliances.contains_key(&id))
+                .filter(|&id| id > 0)
                 .or_else(|| resolve_entity_alliance_id(snap, a));
             let v_all = km
                 .victim_alliance_id
-                .filter(|&id| id > 0 && snap.alliances.contains_key(&id))
+                .filter(|&id| id > 0)
                 .or_else(|| resolve_entity_alliance_id(snap, v));
             let agg_att = is_agg_side(a, a_all);
             let agg_vic = is_agg_side(v, v_all);
@@ -205,22 +212,37 @@ fn handle_war_registry_unbind(
     Some(Ok(PyRep::None))
 }
 
+fn corp_role_denied(msg: &'static str) -> BridgeRpcError {
+    BridgeRpcError {
+        code: "CorpRoleDenied".into(),
+        message: msg.into(),
+        client_error: None,
+    }
+}
+
 fn handle_set_mutual_war_invites_blocked(
     ctx: &ServerContext,
-    _session: &SessionState,
-    has_war_director_role: bool,
-    my_corp: i64,
+    session: &SessionState,
+    char_id: i64,
+    now: u64,
     args: &[PyRep],
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    if !has_war_director_role {
-        return err("CorpRoleDenied", "Changing mutual war invite settings requires CEO or Director role");
-    }
     let blocked = matches!(args.first(), Some(PyRep::Bool(true)) | Some(PyRep::Integer(1)));
-    ctx.db.with_mut_snapshot(|snap| {
+    if let Err(e) = ctx.db.try_with_mut_snapshot(|snap| {
+        let (my_corp, has_war_director_role) =
+            caller_corp_and_war_director(snap, session, char_id, now);
+        if !has_war_director_role {
+            return Err(corp_role_denied(
+                "Changing mutual war invite settings requires CEO or Director role",
+            ));
+        }
         snap.war_state
             .blocked_mutual_invites
             .insert(my_corp, blocked);
-    });
+        Ok(())
+    }) {
+        return Some(Err(e));
+    }
     Some(Ok(PyRep::Bool(true)))
 }
 
@@ -574,18 +596,18 @@ pub(super) fn handle_wars(
     let my_corp = ctx.db.with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.corporation_id)).or(session.corporation_id).unwrap_or(0);
     let now = ctx.now_unix();
     sync_wars(ctx);
-    let has_war_director_role = ctx.db.with_snapshot(|snap| {
-        snap.corporations.get(&my_corp).is_some_and(|_| {
-            let (is_ceo, eff_roles) = snap.effective_corp_roles_at_db(my_corp, char_id, None, now);
-            is_ceo || (eff_roles & eve_db::corp_roles::ROLE_DIRECTOR) != 0
-        })
-    });
 
     match (service, method) {
         ("corpRegistry", "DeclareWarAgainst") | ("warRegistry", "DeclareWarAgainst") => {
             let defender = arg_i64(0).unwrap_or(0);
             let hq_arg = arg_i64(1);
             let res = ctx.db.try_with_mut_snapshot(|snap| {
+                let my_corp = snap
+                    .characters
+                    .get(&char_id)
+                    .map(|c| c.corporation_id)
+                    .or(session.corporation_id)
+                    .unwrap_or(0);
                 let treaty = snap.war_state.peace_treaties.iter().any(|t| {
                     t.expiry_unix > now
                         && ((t.corp_a == my_corp && t.corp_b == defender)
@@ -625,7 +647,7 @@ pub(super) fn handle_wars(
                     )));
                 }
                 let owned_ok = |s: &&eve_db::UpwellStructureRecord| {
-                    is_valid_war_hq(ctx, &snap.corporations, my_corp, s)
+                    is_valid_war_hq(ctx, snap, my_corp, s)
                 };
                 let hq = match hq_arg {
                     Some(id) => snap.structures.get(&id).filter(owned_ok).map(|s| s.structure_id),
@@ -653,9 +675,9 @@ pub(super) fn handle_wars(
                     IskCents::from_isk(WAR_DECLARATION_FEE_ISK),
                 )
                 .map_err(rpc_err)?;
-                Ok((war_id, hq))
+                Ok((war_id, hq, my_corp))
             });
-            let (war_id, hq) = match res {
+            let (war_id, hq, tx_corp) = match res {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -664,13 +686,13 @@ pub(super) fn handle_wars(
                 war_id,
                 vec![
                     ("warID", PyRep::None, PyRep::Integer(war_id)),
-                    ("declaredByID", PyRep::None, PyRep::Integer(my_corp)),
+                    ("declaredByID", PyRep::None, PyRep::Integer(tx_corp)),
                     ("againstID", PyRep::None, PyRep::Integer(defender)),
                 ],
             );
             Some(Ok(PyRep::keyval([
                 ("warID", PyRep::Integer(war_id)),
-                ("declaredByID", PyRep::Integer(my_corp)),
+                ("declaredByID", PyRep::Integer(tx_corp)),
                 ("againstID", PyRep::Integer(defender)),
                 ("warHQ", PyRep::Integer(hq)),
                 ("timeDeclared", wall_ft_py(unix_to_wall_filetime(now))),
@@ -866,9 +888,6 @@ pub(super) fn handle_wars(
         }
 
         ("warsInfoMgr" | "warRegistry", "CreateSurrenderNegotiation" | "CreateWarAllyOffer") => {
-            if !has_war_director_role {
-                return err("CorpRoleDenied", "War negotiations require CEO or Director role");
-            }
             let war_id = arg_i64(0).unwrap_or(0);
             let isk = args.get(1).and_then(|a| a.as_f64()).unwrap_or(0.0);
             let message = args.get(2).and_then(|a| a.as_str()).unwrap_or("").to_string();
@@ -881,7 +900,14 @@ pub(super) fn handle_wars(
                 NegKind::Ally
             };
             let res = ctx.db.try_with_mut_snapshot(|snap| {
-                wars::create_negotiation(
+                let (my_corp, has_war_director_role) =
+                    caller_corp_and_war_director(snap, session, char_id, now);
+                if !has_war_director_role {
+                    return Err(corp_role_denied(
+                        "War negotiations require CEO or Director role",
+                    ));
+                }
+                let id = wars::create_negotiation(
                     snap,
                     war_id,
                     kind,
@@ -890,16 +916,17 @@ pub(super) fn handle_wars(
                     message.clone(),
                     now,
                 )
-                .map_err(rpc_err)
+                .map_err(rpc_err)?;
+                Ok((id, my_corp))
             });
-            let id = match res {
-                Ok(id) => id,
+            let (id, tx_corp) = match res {
+                Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
             Some(Ok(PyRep::keyval([
                 ("negotiationID", PyRep::Integer(id)),
                 ("warID", PyRep::Integer(war_id)),
-                ("ownerID", PyRep::Integer(my_corp)),
+                ("ownerID", PyRep::Integer(tx_corp)),
                 ("iskValue", PyRep::Real(isk)),
                 ("status", PyRep::String(NegStatus::Offered.as_str().into())),
             ])))
@@ -961,9 +988,6 @@ pub(super) fn handle_wars(
         }
 
         ("warsInfoMgr" | "warRegistry", "AcceptSurrender" | "DeclineSurrender") => {
-            if !has_war_director_role {
-                return err("CorpRoleDenied", "Acting on war negotiations requires CEO or Director role");
-            }
             let neg_id = arg_i64(0).unwrap_or(0);
             let accepting = method == "AcceptSurrender";
             let status = if accepting {
@@ -972,6 +996,13 @@ pub(super) fn handle_wars(
                 NegStatus::Declined
             };
             let outcome = match ctx.db.try_with_mut_snapshot(|snap| {
+                let (my_corp, has_war_director_role) =
+                    caller_corp_and_war_director(snap, session, char_id, now);
+                if !has_war_director_role {
+                    return Err(corp_role_denied(
+                        "Acting on war negotiations requires CEO or Director role",
+                    ));
+                }
                 wars::resolve_surrender_negotiation(snap, neg_id, my_corp, accepting, now)
                     .map_err(rpc_err)
             }) {
@@ -1005,9 +1036,6 @@ pub(super) fn handle_wars(
             "warsInfoMgr" | "warRegistry",
             "AcceptAllyNegotiation" | "DeclineAllyOffer" | "RetractWarAllyOffer",
         ) => {
-            if !has_war_director_role {
-                return err("CorpRoleDenied", "Acting on war negotiations requires CEO or Director role");
-            }
             let neg_id = arg_i64(0).unwrap_or(0);
             let action = match method {
                 "AcceptAllyNegotiation" => AllyNegotiationAction::Accept,
@@ -1015,6 +1043,13 @@ pub(super) fn handle_wars(
                 _ => AllyNegotiationAction::Decline,
             };
             let outcome = match ctx.db.try_with_mut_snapshot(|snap| {
+                let (my_corp, has_war_director_role) =
+                    caller_corp_and_war_director(snap, session, char_id, now);
+                if !has_war_director_role {
+                    return Err(corp_role_denied(
+                        "Acting on war negotiations requires CEO or Director role",
+                    ));
+                }
                 wars::resolve_ally_negotiation(snap, neg_id, my_corp, action, now)
                     .map_err(rpc_err)
             }) {
@@ -1039,11 +1074,15 @@ pub(super) fn handle_wars(
         }
 
         ("warsInfoMgr" | "warRegistry", "RetractMutualWar") => {
-            if !has_war_director_role {
-                return err("CorpRoleDenied", "Retracting mutual war requires CEO or Director role");
-            }
             let war_id = arg_i64(0).or(bound_obj_id).unwrap_or(0);
             let finish = match ctx.db.try_with_mut_snapshot(|snap| {
+                let (my_corp, has_war_director_role) =
+                    caller_corp_and_war_director(snap, session, char_id, now);
+                if !has_war_director_role {
+                    return Err(corp_role_denied(
+                        "Retracting mutual war requires CEO or Director role",
+                    ));
+                }
                 wars::retract_mutual_war(snap, war_id, my_corp, now).map_err(rpc_err)
             }) {
                 Ok(f) => f,
@@ -1059,9 +1098,6 @@ pub(super) fn handle_wars(
         }
 
         ("warsInfoMgr" | "warRegistry", "SetOpenForAllies") => {
-            if !has_war_director_role {
-                return err("CorpRoleDenied", "Opening a war for allies requires CEO or Director role");
-            }
             let (war_id, open) = if service == "warRegistry" && args.len() == 1 {
                 (
                     bound_obj_id.unwrap_or(1),
@@ -1074,6 +1110,13 @@ pub(super) fn handle_wars(
                 )
             };
             let prev = match ctx.db.try_with_mut_snapshot(|snap| {
+                let (my_corp, has_war_director_role) =
+                    caller_corp_and_war_director(snap, session, char_id, now);
+                if !has_war_director_role {
+                    return Err(corp_role_denied(
+                        "Opening a war for allies requires CEO or Director role",
+                    ));
+                }
                 wars::set_open_for_allies_checked(snap, war_id, my_corp, open).map_err(rpc_err)
             }) {
                 Ok(v) => v,
@@ -1178,15 +1221,19 @@ pub(super) fn handle_wars(
         }
 
         ("mutualWarInviteMgr", "SetInvitesBlockedByPlayer") => {
-            handle_set_mutual_war_invites_blocked(ctx, session, has_war_director_role, my_corp, args)
+            handle_set_mutual_war_invites_blocked(ctx, session, char_id, now, args)
         }
 
         ("mutualWarInviteMgr", "SendInviteByPlayer") => {
-            if !has_war_director_role {
-                return err("CorpRoleDenied", "Sending mutual war invites requires CEO or Director role");
-            }
             let to_corp = arg_i64(0).unwrap_or(0);
-            if let Err(e) = ctx.db.try_with_mut_snapshot(|snap| {
+            let tx_corp = match ctx.db.try_with_mut_snapshot(|snap| {
+                let (my_corp, has_war_director_role) =
+                    caller_corp_and_war_director(snap, session, char_id, now);
+                if !has_war_director_role {
+                    return Err(corp_role_denied(
+                        "Sending mutual war invites requires CEO or Director role",
+                    ));
+                }
                 let valid = snap.corporations.contains_key(&my_corp)
                     && snap.corporations.contains_key(&to_corp)
                     && to_corp != my_corp
@@ -1218,12 +1265,13 @@ pub(super) fn handle_wars(
                 snap.war_state
                     .mutual_invites
                     .insert((my_corp, to_corp), now);
-                Ok(())
+                Ok(my_corp)
             }) {
-                return Some(Err(e));
-            }
-            emit_mutual_wars_updated(ctx, char_id, my_corp, to_corp);
-            Some(Ok(PyRep::keyval([("fromID", PyRep::Integer(my_corp)), ("toID", PyRep::Integer(to_corp)), ("sentDate", wall_ft_py(unix_to_wall_filetime(now)))])))
+                Ok(c) => c,
+                Err(e) => return Some(Err(e)),
+            };
+            emit_mutual_wars_updated(ctx, char_id, tx_corp, to_corp);
+            Some(Ok(PyRep::keyval([("fromID", PyRep::Integer(tx_corp)), ("toID", PyRep::Integer(to_corp)), ("sentDate", wall_ft_py(unix_to_wall_filetime(now)))])))
         }
 
         ("mutualWarInviteMgr", "GetPendingInvitesForSession") => {
@@ -1245,26 +1293,32 @@ pub(super) fn handle_wars(
         }
 
         ("mutualWarInviteMgr", "WithdrawInviteByPlayer") => {
-            if !has_war_director_role {
-                return err("CorpRoleDenied", "Withdrawing mutual war invites requires CEO or Director role");
-            }
             let to_corp = arg_i64(0).unwrap_or(0);
-            let removed = ctx.db.with_mut_snapshot(|snap| {
-                snap.war_state
+            let (removed, tx_corp) = match ctx.db.try_with_mut_snapshot(|snap| {
+                let (my_corp, has_war_director_role) =
+                    caller_corp_and_war_director(snap, session, char_id, now);
+                if !has_war_director_role {
+                    return Err(corp_role_denied(
+                        "Withdrawing mutual war invites requires CEO or Director role",
+                    ));
+                }
+                let removed = snap
+                    .war_state
                     .mutual_invites
                     .remove(&(my_corp, to_corp))
-                    .is_some()
-            });
+                    .is_some();
+                Ok((removed, my_corp))
+            }) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             if removed {
-                emit_mutual_wars_updated(ctx, char_id, my_corp, to_corp);
+                emit_mutual_wars_updated(ctx, char_id, tx_corp, to_corp);
             }
             Some(Ok(PyRep::Bool(removed)))
         }
 
         ("mutualWarInviteMgr", "RespondToInviteByPlayer") => {
-            if !has_war_director_role {
-                return err("CorpRoleDenied", "Responding to mutual war invites requires CEO or Director role");
-            }
             let from_corp = arg_i64(0).unwrap_or(0);
             let accept = match args.get(1) {
                 Some(PyRep::Bool(b)) => *b,
@@ -1272,6 +1326,13 @@ pub(super) fn handle_wars(
                 _ => false,
             };
             let tx_res = ctx.db.try_with_mut_snapshot(|snap| {
+                let (my_corp, has_war_director_role) =
+                    caller_corp_and_war_director(snap, session, char_id, now);
+                if !has_war_director_role {
+                    return Err(corp_role_denied(
+                        "Responding to mutual war invites requires CEO or Director role",
+                    ));
+                }
                 if !snap.war_state.mutual_invites.contains_key(&(from_corp, my_corp)) {
                     return Err(rpc_err(DomainError::not_found(
                         "MutualWarInviteNotFound",
@@ -1280,39 +1341,39 @@ pub(super) fn handle_wars(
                 }
                 if !accept {
                     snap.war_state.mutual_invites.remove(&(from_corp, my_corp));
-                    return Ok(None);
+                    return Ok((None, my_corp));
                 }
-                wars::accept_mutual_war_invite(snap, from_corp, my_corp, now)
-                    .map(Some)
-                    .map_err(rpc_err)
+                let outcome = wars::accept_mutual_war_invite(snap, from_corp, my_corp, now)
+                    .map_err(rpc_err)?;
+                Ok((Some(outcome), my_corp))
             });
-            let war_id = match tx_res {
-                Ok(None) => {
-                    emit_mutual_wars_updated(ctx, char_id, my_corp, from_corp);
+            let (war_id, tx_corp) = match tx_res {
+                Ok((None, tx_corp)) => {
+                    emit_mutual_wars_updated(ctx, char_id, tx_corp, from_corp);
                     return Some(Ok(PyRep::keyval([("accepted", PyRep::Bool(false)), ("warID", PyRep::None)])));
                 }
-                Ok(Some(MutualWarAcceptOutcome::Started { war_id })) => war_id,
-                Ok(Some(MutualWarAcceptOutcome::RejectedSameAlliance)) => {
-                    emit_mutual_wars_updated(ctx, char_id, my_corp, from_corp);
+                Ok((Some(MutualWarAcceptOutcome::Started { war_id }), tx_corp)) => (war_id, tx_corp),
+                Ok((Some(MutualWarAcceptOutcome::RejectedSameAlliance), tx_corp)) => {
+                    emit_mutual_wars_updated(ctx, char_id, tx_corp, from_corp);
                     return err(
                         "InvalidWarTarget",
                         "Corporations in the same alliance cannot enter a mutual war",
                     );
                 }
-                Ok(Some(MutualWarAcceptOutcome::RejectedAlreadyAtWar)) => {
-                    emit_mutual_wars_updated(ctx, char_id, my_corp, from_corp);
+                Ok((Some(MutualWarAcceptOutcome::RejectedAlreadyAtWar), tx_corp)) => {
+                    emit_mutual_wars_updated(ctx, char_id, tx_corp, from_corp);
                     return err("AlreadyAtWar", "These corporations are already at war");
                 }
                 Err(e) => return Some(Err(e)),
             };
-            emit_mutual_wars_updated(ctx, char_id, my_corp, from_corp);
+            emit_mutual_wars_updated(ctx, char_id, tx_corp, from_corp);
             emit_war_changed(
                 ctx,
                 war_id,
                 vec![
                     ("warID", PyRep::None, PyRep::Integer(war_id)),
                     ("declaredByID", PyRep::None, PyRep::Integer(from_corp)),
-                    ("againstID", PyRep::None, PyRep::Integer(my_corp)),
+                    ("againstID", PyRep::None, PyRep::Integer(tx_corp)),
                     ("mutual", PyRep::None, PyRep::Bool(true)),
                 ],
             );

@@ -1816,3 +1816,96 @@ async fn alliance_contacts_five_arg_bool_signature_extracts_label_mask() {
         assert!(rec.label_ids.is_empty());
     });
 }
+
+#[tokio::test]
+async fn sync_alliance_timers_cross_alliance_move_preserves_new_alliance_and_stale_corp_field_ignored() {
+    let (ctx, mut exec_sess, member_sess) = setup_sandbox();
+    set_clock_unix(&ctx, 1_750_000_000);
+    let aid_a = create_test_alliance(&ctx, &mut exec_sess, "Old Alliance A", "OAA").await;
+    let member_corp = 98_100_002_i64;
+    let exec_corp = 98_100_001_i64;
+    let aid_b = 99_950_002_i64;
+
+    // Schedule pending leave for `member_corp` from `aid_a`, then move `member_corp` into `aid_b`
+    // before the leave timer fires.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.set_corporation_alliance(member_corp, Some(aid_a));
+        snap.alliances.insert(
+            aid_b,
+            eve_db::AllianceRecord {
+                alliance_id: aid_b,
+                name: "New Alliance B".into(),
+                short_name: "NAB".into(),
+                executor_corp_id: member_corp,
+                member_corp_ids: std::collections::HashSet::new(),
+            },
+        );
+        snap.set_corporation_alliance(member_corp, Some(aid_b));
+    });
+    with_alliance_war_state(&ctx, |st| {
+        st.alliances
+            .entry(aid_a)
+            .or_default()
+            .pending_leaves
+            .insert(member_corp, 1_750_000_000);
+    });
+    set_clock_unix(&ctx, 1_750_000_000 + 86_401);
+    assert!(!sync_alliance_timers(&ctx, aid_a));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.alliances.alliance_of_corp(member_corp),
+            Some(aid_b),
+            "expiring leave from aid_a must not strip membership after moving to aid_b"
+        );
+        assert!(snap.alliances[&aid_b].member_corp_ids.contains(&member_corp));
+        assert!(!snap.alliances[&aid_a].member_corp_ids.contains(&member_corp));
+    });
+
+    // Stale `corp.alliance_id` (not backed by `snap.alliances`) must fail closed on DeleteMember
+    // (NotInAlliance) and must not block CreateAlliance.
+    let rogue_corp = 98_950_009_i64;
+    let rogue_char = member_sess.character_id.unwrap();
+    let mut rogue_sess = member_sess.clone();
+    rogue_sess.corporation_id = Some(rogue_corp);
+    rogue_sess.alliance_id = Some(aid_a);
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut c = snap.corporations[&member_corp].clone();
+        c.corporation_id = rogue_corp;
+        c.ceo_id = rogue_char;
+        c.alliance_id = Some(aid_a); // intentionally stale, not in aid_a.member_corp_ids
+        c.members = [rogue_char].into_iter().collect();
+        c.member_roles = [(rogue_char, u64::MAX)].into_iter().collect();
+        c.set_division_balance(1, IskCents::from_isk(5_000_000_000));
+        snap.corporations.insert(rogue_corp, c);
+        snap.characters.get_mut(&rogue_char).unwrap().corporation_id = rogue_corp;
+    });
+    assert_ne!(exec_corp, rogue_corp);
+    let del_err = call_social(
+        &ctx,
+        &mut rogue_sess,
+        "allianceRegistry",
+        "DeleteMember",
+        vec![PyRep::Integer(rogue_corp)],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(del_err.code, "NotInAlliance");
+
+    let created = call_social(
+        &ctx,
+        &mut rogue_sess,
+        "corpRegistry",
+        "CreateAlliance",
+        vec![
+            PyRep::String("Rogue Independent Alliance".into()),
+            PyRep::String("RIA".into()),
+            PyRep::String("Desc".into()),
+            PyRep::String("https://rogue.example".into()),
+        ],
+    )
+    .await
+    .expect("stale corp.alliance_id must not block CreateAlliance");
+    assert!(find_keyval_field(&created, "allianceID")
+        .and_then(|v| v.as_i64())
+        .is_some_and(|id| id > 0));
+}

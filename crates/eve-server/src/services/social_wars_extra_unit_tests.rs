@@ -36,6 +36,9 @@ fn setup_extra_wars_ctx() -> (
     i64,
 ) {
     let (ctx, mut agg_sess, agg_char, _ship_id, sys_id) = make_fighter_ctx_and_session();
+    ctx.set_clock(std::sync::Arc::new(
+        eve_db::clock::VirtualServerClock::with_fixed_base(1_750_000_000),
+    ));
     let agg_corp = 98_500_101i64;
     let def_corp = 98_500_102i64;
     let ally_corp = 98_500_103i64;

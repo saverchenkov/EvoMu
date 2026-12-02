@@ -923,12 +923,14 @@ async fn test_wreck_take_item_add_multiadd_lootall_crimewatch() {
     crate::common::pin_clock(&ctx);
     let kw = HashMap::new();
     let sys_id = 30_000_142u32;
-    let (thief_id, thief_ship, victim_id, victim_ship) = (96_100_050i64, 86_100_500i64, 96_100_051i64, 86_100_501i64);
+    // Keep ship/item fixture IDs outside [85_000_000, 90_000_000), which inventory_bound.rs
+    // treats as read-only simulated ship stubs.
+    let (thief_id, thief_ship, victim_id, victim_ship) = (96_100_050i64, 286_100_500i64, 96_100_051i64, 286_100_501i64);
     let mut thief_sess = setup_pilot_in_space(&ctx, 61050, thief_id, 1_000_009, thief_ship, 587, sys_id, DVec3::ZERO).await;
     let _ = setup_pilot_in_space(&ctx, 61051, victim_id, 1_000_009, victim_ship, 587, sys_id, DVec3::new(500.0, 0.0, 0.0)).await;
 
     let (wreck_id, item_unlocked, item_cargo, item_corp, item_fleet, item_aband, jetcan_id, jetcan_item) = (
-        86_100_510i64, 86_100_511i64, 86_100_512i64, 86_100_513i64, 86_100_514i64, 86_100_515i64, 86_100_520i64, 86_100_521i64,
+        286_100_510i64, 286_100_511i64, 286_100_512i64, 286_100_513i64, 286_100_514i64, 286_100_515i64, 286_100_520i64, 286_100_521i64,
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(wreck_id, item_rec(wreck_id, 26561, victim_id, sys_id as i64, InventoryFlag::None, 1, true));
@@ -1020,12 +1022,12 @@ async fn test_wreck_take_item_add_multiadd_lootall_crimewatch() {
     ctx.db.with_mut_snapshot(|snap| {
         snap.characters.get_mut(&thief_id).unwrap().fleet_id = None;
         snap.characters.get_mut(&victim_id).unwrap().fleet_id = None;
-        snap.items.insert(86_100_516, item_rec(86_100_516, 34, victim_id, wreck_id, InventoryFlag::Cargo, 10, false));
+        snap.items.insert(286_100_516, item_rec(286_100_516, 34, victim_id, wreck_id, InventoryFlag::Cargo, 10, false));
         snap.items.get_mut(&wreck_id).unwrap().owner_id = 0;
     });
     let explicit_aband = ctx.dispatch_rpc(
         &mut thief_sess, "invbroker", Some(ship_inv_bound), "Add",
-        &[PyRep::Integer(86_100_516), PyRep::Integer(wreck_id), PyRep::Integer(InventoryFlag::Cargo as i64)], &kw, None,
+        &[PyRep::Integer(286_100_516), PyRep::Integer(wreck_id), PyRep::Integer(InventoryFlag::Cargo as i64)], &kw, None,
     ).await.expect("Explicitly abandoned wreck (owner_id == 0) take is legal under Safety Green");
     assert_eq!(dict_get(&explicit_aband, "suspectFlagged"), Some(&PyRep::Bool(false)));
     assert_eq!(ctx.crimewatch.read().unwrap().states.get(&thief_id).unwrap().suspect_flag_until_unix, 0);

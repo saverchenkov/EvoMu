@@ -8,7 +8,7 @@
 use crate::router::ServerContext;
 use eve_db::{InventoryFlag, SsoTokenClaims};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// Outcome of dispatching a single ESI OpenAPI operation.
 #[derive(Debug, Clone)]
@@ -1068,37 +1068,23 @@ pub fn dispatch_operation(
                 let Some(w) = snap.wars.get(&war_id) else {
                     return RouteExecutionResult::error(404, format!("War {war_id} not found"));
                 };
+                let (declared_unix, started_unix, finished_unix, open_for_allies, retracted_unix) =
+                    esi_war_timing(snap, war_id, w);
                 let mut aggr_ships_killed = 0i64;
                 let mut aggr_isk_destroyed = 0.0f64;
                 let mut def_ships_killed = 0i64;
                 let mut def_isk_destroyed = 0.0f64;
-                for km in snap.killmails.values() {
-                    let v_corp = snap
-                        .characters
-                        .get(&km.victim_character_id)
-                        .map(|c| c.corporation_id);
-                    let a_corp = snap
-                        .characters
-                        .get(&km.attacker_character_id)
-                        .map(|c| c.corporation_id);
-                    if a_corp == Some(w.aggressor_corp_id) && v_corp == Some(w.defender_corp_id) {
+                for (aggr_killed_def, km) in
+                    esi_war_matching_kills(ctx, snap, war_id, w, started_unix, finished_unix)
+                {
+                    if aggr_killed_def {
                         aggr_ships_killed += 1;
                         aggr_isk_destroyed += km.total_value_isk;
-                    } else if a_corp == Some(w.defender_corp_id)
-                        && v_corp == Some(w.aggressor_corp_id)
-                    {
+                    } else {
                         def_ships_killed += 1;
                         def_isk_destroyed += km.total_value_isk;
                     }
                 }
-                let meta = snap.war_lifecycle_meta.get(&war_id);
-                let declared_unix = meta.and_then(|m| m.declared_unix).unwrap_or(w.started_unix);
-                let started_unix = meta
-                    .and_then(|m| m.started_unix)
-                    .unwrap_or_else(|| crate::domain::wars::war_started_unix(w));
-                let open_for_allies = meta
-                    .and_then(|m| m.open_for_allies)
-                    .unwrap_or(!w.mutual && w.active);
                 let mut allies = ctx
                     .esi_state
                     .war_allies
@@ -1139,10 +1125,10 @@ pub fn dispatch_operation(
                         "isk_destroyed": def_isk_destroyed,
                     },
                 });
-                if let Some(retracted_unix) = meta.and_then(|m| m.retracted_unix) {
+                if let Some(retracted_unix) = retracted_unix {
                     body["retracted"] = json!(format_iso8601_utc(retracted_unix));
                 }
-                if let Some(finished_unix) = meta.and_then(|m| m.finished_unix) {
+                if let Some(finished_unix) = finished_unix {
                     body["finished"] = json!(format_iso8601_utc(finished_unix));
                 }
                 RouteExecutionResult::ok_json(body, 3600)
@@ -1159,61 +1145,12 @@ pub fn dispatch_operation(
                 };
                 // War window: kills from combat `started` (after 24h warmup unless mutual) up to
                 // `finished` (open-ended while running).
-                let meta = snap.war_lifecycle_meta.get(&war_id);
-                let started = meta
-                    .and_then(|m| m.started_unix)
-                    .unwrap_or_else(|| crate::domain::wars::war_started_unix(w));
-                let finished = meta.and_then(|m| m.finished_unix);
-                // Allies fight on the defender's side: active domain war allies at kill time plus
-                // allies accepted at runtime through `/wars/{war_id}` ally state.
-                let extra_allies: Vec<(Option<i64>, Option<i64>)> = ctx
-                    .esi_state
-                    .war_allies
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&war_id)
-                    .map(|extra| {
-                        extra
-                            .iter()
-                            .map(|a| (a["corporation_id"].as_i64(), a["alliance_id"].as_i64()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                // A war party id may name a corporation or an alliance.
-                let is_party = |party: i64, corp: i64, ally: Option<i64>| {
-                    party != 0 && (corp == party || ally == Some(party))
-                };
-                let aggressor_side =
-                    |corp: i64, ally: Option<i64>| is_party(w.aggressor_corp_id, corp, ally);
-                let defender_side_at = |killed_unix: u64, corp: i64, ally: Option<i64>| {
-                    is_party(w.defender_corp_id, corp, ally)
-                        || crate::domain::wars::active_war_ally_records(snap, war_id, killed_unix)
-                            .into_iter()
-                            .map(|a| (a.corporation_id, a.alliance_id))
-                            .chain(extra_allies.iter().copied())
-                            .any(|(ac, aa)| {
-                                ac.is_some_and(|c| c != 0 && c == corp)
-                                    || aa.is_some_and(|a| a != 0 && Some(a) == ally)
-                            })
-                };
-                // Affiliations are those stamped on the killmail at kill time, never the
-                // pilots' current corporations.
-                let mut kms: Vec<_> = snap
-                    .killmails
-                    .values()
-                    .filter(|km| {
-                        let in_window = km.killed_unix != 0
-                            && km.killed_unix >= started
-                            && finished.is_none_or(|f| km.killed_unix <= f);
-                        if !in_window {
-                            return false;
-                        }
-                        let (vc, va) = (km.victim_corp_id, km.victim_alliance_id);
-                        let (ac, aa) = (km.attacker_corp_id, km.attacker_alliance_id);
-                        (aggressor_side(ac, aa) && defender_side_at(km.killed_unix, vc, va))
-                            || (defender_side_at(km.killed_unix, ac, aa) && aggressor_side(vc, va))
-                    })
-                    .collect();
+                let (_, started, finished, _, _) = esi_war_timing(snap, war_id, w);
+                let mut kms: Vec<&eve_db::KillmailRecord> =
+                    esi_war_matching_kills(ctx, snap, war_id, w, started, finished)
+                        .into_iter()
+                        .map(|(_, km)| km)
+                        .collect();
                 kms.sort_by_key(|k| std::cmp::Reverse(k.kill_id));
                 let rows: Vec<Value> = kms
                     .into_iter()
@@ -1263,6 +1200,158 @@ pub fn dispatch_operation(
             )
         }
     }
+}
+
+fn esi_war_timing(
+    snap: &eve_db::WorldStateSnapshot,
+    war_id: i64,
+    w: &eve_db::WarRecord,
+) -> (u64, u64, Option<u64>, bool, Option<u64>) {
+    let meta = snap.war_lifecycle_meta.get(&war_id);
+    let declared_unix = meta.and_then(|m| m.declared_unix).unwrap_or(w.started_unix);
+    let started_unix = meta
+        .and_then(|m| m.started_unix)
+        .unwrap_or_else(|| crate::domain::wars::war_started_unix(w));
+    let finished_unix = meta
+        .and_then(|m| m.finished_unix)
+        .or_else(|| snap.war_state.wars.get(&war_id).and_then(|wm| wm.finish_at_unix));
+    let open_for_allies = meta
+        .and_then(|m| m.open_for_allies)
+        .or_else(|| snap.war_state.wars.get(&war_id).map(|wm| wm.open_for_allies))
+        .unwrap_or(!w.mutual && w.active);
+    let retracted_unix = meta.and_then(|m| m.retracted_unix);
+    (
+        declared_unix,
+        started_unix,
+        finished_unix,
+        open_for_allies,
+        retracted_unix,
+    )
+}
+
+fn esi_war_matching_kills<'a>(
+    ctx: &ServerContext,
+    snap: &'a eve_db::WorldStateSnapshot,
+    war_id: i64,
+    w: &eve_db::WarRecord,
+    started_unix: u64,
+    finished_unix: Option<u64>,
+) -> Vec<(bool, &'a eve_db::KillmailRecord)> {
+    // Allies fight on the defender's side: active domain war allies at kill time plus
+    // allies accepted at runtime through `/wars/{war_id}` ally state.
+    let extra_allies: Vec<(Option<i64>, Option<i64>)> = ctx
+        .esi_state
+        .war_allies
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&war_id)
+        .map(|extra| {
+            extra
+                .iter()
+                .map(|a| (a["corporation_id"].as_i64(), a["alliance_id"].as_i64()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut candidates = BTreeSet::new();
+    if let Some(indexed) = snap.war_kills_index.get(&war_id) {
+        candidates.extend(indexed.iter().copied());
+    }
+    let add_entity_kills = |candidates: &mut BTreeSet<i64>, eid: i64| {
+        if eid > 0 {
+            candidates.extend(snap.killmails.ids_for_entity(eid));
+            if let Some(al) = snap.alliances.get(&eid) {
+                for &member_corp in &al.member_corp_ids {
+                    candidates.extend(snap.killmails.ids_for_entity(member_corp));
+                }
+            }
+        }
+    };
+    add_entity_kills(&mut candidates, w.aggressor_corp_id);
+    add_entity_kills(&mut candidates, w.defender_corp_id);
+    for (ac, aa) in &extra_allies {
+        if let Some(id) = ac {
+            add_entity_kills(&mut candidates, *id);
+        }
+        if let Some(id) = aa {
+            add_entity_kills(&mut candidates, *id);
+        }
+    }
+    for n in &snap.war_state.negotiations {
+        if n.war_id == war_id && n.kind == eve_db::PersistedNegKind::Ally {
+            add_entity_kills(&mut candidates, n.from_corp);
+        }
+    }
+    if let Some(meta) = snap.war_lifecycle_meta.get(&war_id) {
+        for ally in &meta.allies {
+            if let Some(id) = ally.corporation_id {
+                add_entity_kills(&mut candidates, id);
+            }
+            if let Some(id) = ally.alliance_id {
+                add_entity_kills(&mut candidates, id);
+            }
+        }
+    }
+    candidates.extend(snap.killmails.zero_corp_ids());
+    candidates.extend(snap.killmails.raw_war_unindexed());
+
+    // A war party id may name a corporation or an alliance.
+    let is_party = |party: i64, corp: i64, ally: Option<i64>| {
+        party > 0 && (corp == party || ally == Some(party))
+    };
+    let aggressor_side = |corp: i64, ally: Option<i64>| is_party(w.aggressor_corp_id, corp, ally);
+    let defender_side_at = |killed_unix: u64, corp: i64, ally: Option<i64>| {
+        is_party(w.defender_corp_id, corp, ally)
+            || crate::domain::wars::active_war_ally_records(snap, war_id, killed_unix)
+                .into_iter()
+                .map(|a| (a.corporation_id, a.alliance_id))
+                .chain(extra_allies.iter().copied())
+                .any(|(ac, aa)| {
+                    ac.is_some_and(|c| c > 0 && c == corp)
+                        || aa.is_some_and(|a| a > 0 && Some(a) == ally)
+                })
+    };
+
+    candidates
+        .into_iter()
+        .filter_map(|kill_id| {
+            let km = snap.killmails.get(&kill_id)?;
+            let in_window = km.killed_unix != 0
+                && km.killed_unix >= started_unix
+                && finished_unix.is_none_or(|f| km.killed_unix <= f);
+            if !in_window {
+                return None;
+            }
+            // Affiliations are those stamped on the killmail at kill time, never the
+            // pilots' current corporations unless the corp column was left 0.
+            let vc = if km.victim_corp_id > 0 {
+                km.victim_corp_id
+            } else {
+                snap.characters
+                    .get(&km.victim_character_id)
+                    .map(|c| c.corporation_id)
+                    .unwrap_or(0)
+            };
+            let ac = if km.attacker_corp_id > 0 {
+                km.attacker_corp_id
+            } else {
+                snap.characters
+                    .get(&km.attacker_character_id)
+                    .map(|c| c.corporation_id)
+                    .unwrap_or(0)
+            };
+            let (va, aa) = (km.victim_alliance_id, km.attacker_alliance_id);
+            let agg_killed_def = aggressor_side(ac, aa) && defender_side_at(km.killed_unix, vc, va);
+            let def_killed_aggr = defender_side_at(km.killed_unix, ac, aa) && aggressor_side(vc, va);
+            if agg_killed_def && !def_killed_aggr {
+                Some((true, km))
+            } else if def_killed_aggr && !agg_killed_def {
+                Some((false, km))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

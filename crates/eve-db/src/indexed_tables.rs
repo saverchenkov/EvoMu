@@ -1322,10 +1322,11 @@ impl IndexedAllianceTable {
         }
         let indexes = self.ensure_indexes();
         if let Some((pid, old_members)) = self.pending.as_ref() {
-            if self
-                .rows
-                .get(pid)
-                .is_some_and(|al| al.member_corp_ids.contains(&corp_id))
+            if *pid > 0
+                && self
+                    .rows
+                    .get(pid)
+                    .is_some_and(|al| al.member_corp_ids.contains(&corp_id))
             {
                 return Some(*pid);
             }
@@ -1344,6 +1345,9 @@ impl IndexedAllianceTable {
 #[derive(Clone, Default)]
 struct KillmailIndexes {
     by_party_entity: OrdSet<(i64, i64)>,
+    /// Kill IDs with non-positive victim or attacker corp (`<= 0`) whose affiliation resolves
+    /// through character/alliance tables at query time (`BF-03`).
+    zero_corp_kills: OrdSet<i64>,
 }
 
 impl KillmailIndexes {
@@ -1362,31 +1366,40 @@ impl KillmailIndexes {
 }
 
 impl SecondaryIndexState<KillmailRecord> for KillmailIndexes {
-    type Key = [i64; 4];
+    type Key = ([i64; 4], bool);
 
     #[inline]
     fn extract_key(km: &KillmailRecord) -> Self::Key {
-        [
-            km.victim_corp_id,
-            km.victim_alliance_id.unwrap_or(0),
-            km.attacker_corp_id,
-            km.attacker_alliance_id.unwrap_or(0),
-        ]
+        (
+            [
+                km.victim_corp_id,
+                km.victim_alliance_id.unwrap_or(0),
+                km.attacker_corp_id,
+                km.attacker_alliance_id.unwrap_or(0),
+            ],
+            km.victim_corp_id <= 0 || km.attacker_corp_id <= 0,
+        )
     }
 
     #[inline]
-    fn insert_row(&mut self, kill_id: i64, key: Self::Key) {
+    fn insert_row(&mut self, kill_id: i64, (key, has_zero_corp): Self::Key) {
         let (ents, len) = Self::dedup_entities(key);
         for &eid in &ents[..len] {
             self.by_party_entity.insert((eid, kill_id));
         }
+        if has_zero_corp {
+            self.zero_corp_kills.insert(kill_id);
+        }
     }
 
     #[inline]
-    fn remove_row(&mut self, kill_id: i64, key: Self::Key) {
+    fn remove_row(&mut self, kill_id: i64, (key, has_zero_corp): Self::Key) {
         let (ents, len) = Self::dedup_entities(key);
         for &eid in &ents[..len] {
             self.by_party_entity.remove(&(eid, kill_id));
+        }
+        if has_zero_corp {
+            self.zero_corp_kills.remove(&kill_id);
         }
     }
 
@@ -1395,8 +1408,8 @@ impl SecondaryIndexState<KillmailRecord> for KillmailIndexes {
         if old == new {
             return;
         }
-        let (old_ents, old_len) = Self::dedup_entities(old);
-        let (new_ents, new_len) = Self::dedup_entities(new);
+        let (old_ents, old_len) = Self::dedup_entities(old.0);
+        let (new_ents, new_len) = Self::dedup_entities(new.0);
         for &eid in &old_ents[..old_len] {
             if !new_ents[..new_len].contains(&eid) {
                 self.by_party_entity.remove(&(eid, kill_id));
@@ -1406,6 +1419,11 @@ impl SecondaryIndexState<KillmailRecord> for KillmailIndexes {
             if !old_ents[..old_len].contains(&eid) {
                 self.by_party_entity.insert((eid, kill_id));
             }
+        }
+        if old.1 && !new.1 {
+            self.zero_corp_kills.remove(&kill_id);
+        } else if !old.1 && new.1 {
+            self.zero_corp_kills.insert(kill_id);
         }
     }
 }
@@ -1496,7 +1514,17 @@ impl IndexedKillmailTable {
                     .into_iter()
                     .flatten()
             },
-            move |k| entity_id > 0 && k.contains(&entity_id),
+            move |(k, _)| entity_id > 0 && k.contains(&entity_id),
+        )
+    }
+
+    /// Returns an `O(log K + k_zero)` iterator of killmail IDs whose recorded victim or
+    /// attacker corporation ID is `<= 0`, sorted ascending.
+    #[inline]
+    pub fn zero_corp_ids(&self) -> impl Iterator<Item = i64> + '_ {
+        self.inner.overlay_ids(
+            |idx| idx.zero_corp_kills.iter().copied(),
+            |(_, has_zero_corp)| *has_zero_corp,
         )
     }
 

@@ -1147,3 +1147,117 @@ fn sqlite_legacy_mission_instances_upgrade_terminal_and_heraldry() {
     drop(repo2);
     let _ = std::fs::remove_file(&db_path);
 }
+
+#[test]
+fn zero_corp_war_killmail_survives_sqlite_reload_and_war_kill_index_refresh() {
+    let mut snap = build_populated_snapshot();
+    let agg_corp = 98_555_001_i64;
+    let def_corp = 98_555_002_i64;
+    let agg_char = 90_555_001_i64;
+    let def_char = 90_555_002_i64;
+    let war_id = 651_001_i64;
+    let t_start = 1_750_000_000_u64;
+    let t_kill = t_start + crate::WAR_TIMER_SECS + 300;
+
+    snap.characters.insert(
+        agg_char,
+        CharacterRecord {
+            character_id: agg_char,
+            corporation_id: agg_corp,
+            ..Default::default()
+        },
+    );
+    snap.characters.insert(
+        def_char,
+        CharacterRecord {
+            character_id: def_char,
+            corporation_id: def_corp,
+            ..Default::default()
+        },
+    );
+    snap.wars.insert(
+        war_id,
+        WarRecord {
+            war_id,
+            aggressor_corp_id: agg_corp,
+            defender_corp_id: def_corp,
+            started_unix: t_start,
+            mutual: false,
+            active: true,
+        },
+    );
+    // Simulate a legacy/imported killmail row where victim_corp_id == 0 and affiliation comes from victim_character_id.
+    snap.killmails.insert(
+        671_001,
+        KillmailRecord {
+            kill_id: 671_001,
+            victim_character_id: def_char,
+            attacker_character_id: agg_char,
+            solar_system_id: 30_000_142,
+            ship_type_id: 587,
+            total_value_isk: 2_500_000.0,
+            killed_unix: t_kill,
+            victim_corp_id: 0,
+            victim_alliance_id: None,
+            attacker_corp_id: agg_corp,
+            attacker_alliance_id: None,
+        },
+    );
+    // Even if a killmail is against aggressor with attacker_corp_id == 0 (resolved from attacker_character_id):
+    snap.killmails.insert(
+        671_002,
+        KillmailRecord {
+            kill_id: 671_002,
+            victim_character_id: def_char,
+            attacker_character_id: agg_char,
+            solar_system_id: 30_000_142,
+            ship_type_id: 587,
+            total_value_isk: 3_500_000.0,
+            killed_unix: t_kill + 10,
+            victim_corp_id: def_corp,
+            victim_alliance_id: None,
+            attacker_corp_id: 0,
+            attacker_alliance_id: None,
+        },
+    );
+
+    let db_path = std::env::temp_dir().join(format!(
+        "evomu_zero_corp_killmail_{}.sqlite",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&db_path);
+    {
+        let mut conn = Connection::open(&db_path).expect("open temp sqlite");
+        apply_migrations(&conn).expect("apply migrations");
+        replace_sqlite_from_snapshot(&mut conn, &snap).expect("save snapshot");
+    }
+
+    let mut loaded = {
+        let conn = Connection::open(&db_path).expect("reopen temp sqlite");
+        load_snapshot_from_sqlite(&conn).expect("load snapshot from sqlite")
+    };
+    assert_eq!(
+        loaded
+            .killmails
+            .zero_corp_ids()
+            .collect::<Vec<_>>(),
+        vec![671_001, 671_002]
+    );
+    assert_eq!(
+        loaded
+            .war_kills_index
+            .get(&war_id)
+            .map(|s| s.iter().copied().collect::<Vec<_>>()),
+        Some(vec![671_001, 671_002])
+    );
+    loaded.refresh_war_kills_for_war(war_id);
+    assert_eq!(
+        loaded
+            .war_kills_index
+            .get(&war_id)
+            .map(|s| s.iter().copied().collect::<Vec<_>>()),
+        Some(vec![671_001, 671_002]),
+        "refresh_war_kills_for_war must include zero-corp killmails after rebuild_war_kills_index clears raw_war_unindexed"
+    );
+    let _ = std::fs::remove_file(&db_path);
+}

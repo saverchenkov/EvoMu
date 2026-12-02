@@ -4,13 +4,12 @@
 
 #[cfg(test)]
 pub(super) use crate::domain::wars::credit_corp;
-pub(crate) use crate::domain::wars::{
-    entity_matches_war_owner, is_ally_neg_active_at, resolve_entity_alliance_id,
-};
+pub(crate) use crate::domain::wars::{is_ally_neg_active_at, resolve_entity_alliance_id};
 pub(super) use crate::domain::wars::{
     already_at_war, opt_unix_to_wall_filetime, same_alliance, unix_to_wall_filetime,
     WAR_DECLARATION_FEE_ISK, WAR_TIMER_SECS,
 };
+pub(super) use eve_db::killmail_entity_matches_war_owner;
 use eve_db::clock::WallFileTime;
 use crate::router::{cache_notifications::NotificationTarget, ServerContext};
 #[cfg(test)]
@@ -55,18 +54,35 @@ pub(super) fn err(code: &str, message: impl Into<String>) -> Option<Result<PyRep
 }
 
 /// Validates that `s` is an eligible high-sec (`>= 0.45`), dockable non-FLEX, Quantum-Cored,
-/// combat-operational Upwell War HQ owned by `owner_corp_id` (`#506`).
+/// combat-operational Upwell War HQ owned by `owner_corp_id` or a member corp of `owner_corp_id` (`#506`).
+pub(super) fn caller_corp_and_war_director(
+    snap: &WorldStateSnapshot,
+    session: &SessionState,
+    char_id: i64,
+    now_unix: u64,
+) -> (i64, bool) {
+    let my_corp = snap
+        .characters
+        .get(&char_id)
+        .map(|c| c.corporation_id)
+        .or(session.corporation_id)
+        .unwrap_or(0);
+    let has_director_role = snap.corporations.contains_key(&my_corp) && {
+        let (is_ceo, eff_roles) =
+            snap.effective_corp_roles_at_db(my_corp, char_id, None, now_unix);
+        is_ceo || (eff_roles & eve_db::corp_roles::ROLE_DIRECTOR) != 0
+    };
+    (my_corp, has_director_role)
+}
+
 pub(super) fn is_valid_war_hq(
     ctx: &ServerContext,
-    corporations: &std::collections::HashMap<i64, eve_db::CorporationRecord>,
+    snap: &WorldStateSnapshot,
     owner_corp_id: i64,
     s: &UpwellStructureRecord,
 ) -> bool {
     let owns_or_allied = s.owner_corp_id == owner_corp_id
-        || corporations
-            .get(&s.owner_corp_id)
-            .and_then(|c| c.alliance_id)
-            == Some(owner_corp_id);
+        || snap.alliances.alliance_of_corp(s.owner_corp_id) == Some(owner_corp_id);
     if !owns_or_allied || !s.quantum_core_installed {
         return false;
     }
@@ -152,7 +168,7 @@ pub(crate) fn sync_wars(ctx: &ServerContext) {
             let hq_lost = meta.war_hq_id.is_some_and(|hq| {
                 snap.structures
                     .get(&hq)
-                    .is_none_or(|s| !is_valid_war_hq(ctx, &snap.corporations, w.aggressor_corp_id, s))
+                    .is_none_or(|s| !is_valid_war_hq(ctx, snap, w.aggressor_corp_id, s))
             });
             let defender_ineligible = !w.mutual && !war_eligible(snap, w.defender_corp_id);
             finished || hq_lost || defender_ineligible
@@ -174,7 +190,7 @@ pub(crate) fn sync_wars(ctx: &ServerContext) {
                 let hq_lost = meta.war_hq_id.is_some_and(|hq| {
                     snap.structures
                         .get(&hq)
-                        .is_none_or(|s| !is_valid_war_hq(ctx, &snap.corporations, w.aggressor_corp_id, s))
+                        .is_none_or(|s| !is_valid_war_hq(ctx, snap, w.aggressor_corp_id, s))
                 });
                 let defender_ineligible = !w.mutual && !war_eligible(snap, w.defender_corp_id);
                 if finished || hq_lost || defender_ineligible {

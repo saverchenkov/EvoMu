@@ -129,7 +129,11 @@ fn sync_alliance_timers(ctx: &ServerContext, aid: i64) -> bool {
             }
             let mut closed = false;
             for cid in &left {
-                snap.set_corporation_alliance(*cid, None);
+                if snap.alliances.alliance_of_corp(*cid) == Some(aid) {
+                    snap.set_corporation_alliance(*cid, None);
+                } else if let Some(al) = snap.alliances.get_mut(&aid) {
+                    al.member_corp_ids.remove(cid);
+                }
                 if let Some(al) = snap.alliances.get_mut(&aid) {
                     if al.member_corp_ids.is_empty() {
                         closed = true;
@@ -315,13 +319,14 @@ pub async fn handle(
                 if is_npc_corporation(&ctx.sde, corp_id) {
                     return Err(BridgeRpcError { code: "CorpRoleDenied".into(), message: "NPC corporations cannot create alliances".into(), client_error: None });
                 }
+                let already_allied = snap.alliances.alliance_of_corp(corp_id).is_some();
                 let Some(corp) = snap.corporations.get_mut(&corp_id) else {
                     return Err(BridgeRpcError { code: "CorporationNotFound".into(), message: format!("Corporation {corp_id} not found"), client_error: None });
                 };
                 if corp.ceo_id != char_id {
                     return Err(BridgeRpcError { code: "CorpRoleDenied".into(), message: "Only the Corporation CEO can create an alliance".into(), client_error: None });
                 }
-                if corp.alliance_id.is_some() {
+                if already_allied {
                     return Err(BridgeRpcError { code: "AlreadyInAlliance".into(), message: "Corporation is already in an alliance".into(), client_error: None });
                 }
                 let new_bal = corp
@@ -418,9 +423,10 @@ pub async fn handle(
             };
             let now_unix = ctx.now_unix();
             let check = ctx.db.with_snapshot(|snap| {
+                let already_allied = snap.alliances.alliance_of_corp(corp_id).is_some();
                 let Some(corp) = snap.corporations.get(&corp_id) else { return Err(("CorporationNotFound", format!("Corporation {corp_id} not found"))) };
                 if corp.ceo_id != char_id { return Err(("CorpRoleDenied", "Only the CEO can apply to an alliance".to_string())) }
-                if corp.alliance_id.is_some() { return Err(("AlreadyInAlliance", "Leave the current alliance first".to_string())) }
+                if already_allied { return Err(("AlreadyInAlliance", "Leave the current alliance first".to_string())) }
                 if !snap.alliances.contains_key(&aid) { return Err(("AllianceNotFound", format!("Alliance {aid} not found"))) }
                 Ok(())
             });
@@ -675,16 +681,7 @@ pub async fn handle(
                     .map(|c| c.corporation_id)
                     .or(session.corporation_id)
                     .unwrap_or(0);
-                snap.corporations
-                    .get(&ccorp)
-                    .and_then(|c| c.alliance_id)
-                    .or_else(|| {
-                        snap.alliances
-                            .values()
-                            .find(|a| a.member_corp_ids.contains(&ccorp))
-                            .map(|a| a.alliance_id)
-                    })
-                    .unwrap_or(0)
+                snap.alliances.alliance_of_corp(ccorp).unwrap_or(0)
             });
             if pre_aid > 0 {
                 let _ = sync_alliance_timers(ctx, pre_aid);
@@ -735,18 +732,9 @@ pub async fn handle(
             if target_corp != caller_corp {
                 return Some(Err(alliance_rpc_error("CorpRoleDenied", "A corporation can only withdraw itself from the alliance")));
             }
-            let pre_aid = ctx.db.with_snapshot(|snap| {
-                snap.corporations
-                    .get(&caller_corp)
-                    .and_then(|c| c.alliance_id)
-                    .or_else(|| {
-                        snap.alliances
-                            .values()
-                            .find(|a| a.member_corp_ids.contains(&caller_corp))
-                            .map(|a| a.alliance_id)
-                    })
-                    .unwrap_or(0)
-            });
+            let pre_aid = ctx
+                .db
+                .with_snapshot(|snap| snap.alliances.alliance_of_corp(caller_corp).unwrap_or(0));
             if pre_aid <= 0 {
                 return Some(Err(alliance_rpc_error("NotInAlliance", "Your corporation is not in an alliance")));
             }
@@ -1448,16 +1436,7 @@ fn handle_get_alliance_applications(
     let target_aid = args.first().and_then(|a| a.as_i64()).filter(|&id| id > 0);
     let (caller_alliance, mut executor_aids, snap_target_exec, snap_target_exists) =
         ctx.db.with_snapshot(|snap| {
-            let caller_alliance = snap
-                .corporations
-                .get(&caller_corp)
-                .and_then(|c| c.alliance_id)
-                .or_else(|| {
-                    snap.alliances
-                        .values()
-                        .find(|a| a.member_corp_ids.contains(&caller_corp))
-                        .map(|a| a.alliance_id)
-                });
+            let caller_alliance = snap.alliances.alliance_of_corp(caller_corp);
             let executor_aids: std::collections::HashSet<i64> = snap
                 .alliances
                 .values()

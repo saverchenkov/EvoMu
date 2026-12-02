@@ -623,6 +623,8 @@ fn esi_war_and_killmails_support_mutual_start_at_t0_and_exclude_warmup_and_expir
     assert_eq!(w0["declared"], w0["started"]);
     assert_eq!(w0["started"], json!(format_iso8601_utc(t0)));
     assert_eq!(w0["allies"], json!([]));
+    assert_eq!(w0["aggressor"]["ships_killed"], json!(1));
+    assert_eq!(w0["aggressor"]["isk_destroyed"], json!(1_000_000.0));
 
     let kms0: Vec<i64> = dispatch_operation(
         &ctx,
@@ -644,13 +646,16 @@ fn esi_war_and_killmails_support_mutual_start_at_t0_and_exclude_warmup_and_expir
     .collect();
     assert_eq!(kms0, vec![992_001]);
 
-    // After ally effective_unix: `/wars/{war_id}` lists the active ally and `/killmails` includes active ally kill 992_003.
+    // After ally effective_unix: `/wars/{war_id}` lists the active ally, reflects its kill in stats,
+    // and `/killmails` includes active ally kill 992_003 (still excluding warmup kill 992_002).
     clock.advance_secs_and_read_offset(WAR_TIMER_SECS + 10);
     insert_km(992_003, eff + 10, ally_corp);
     let w_act = dispatch_operation(&ctx, eff + 10, "GET", "/wars/{war_id}", &p, &empty_q, None, 1, b"")
         .body
         .unwrap();
     assert_eq!(w_act["allies"], json!([{ "corporation_id": ally_corp }]));
+    assert_eq!(w_act["aggressor"]["ships_killed"], json!(2));
+    assert_eq!(w_act["aggressor"]["isk_destroyed"], json!(2_000_000.0));
     let kms_act: Vec<i64> = dispatch_operation(
         &ctx,
         eff + 10,
@@ -671,13 +676,15 @@ fn esi_war_and_killmails_support_mutual_start_at_t0_and_exclude_warmup_and_expir
     .collect();
     assert_eq!(kms_act, vec![992_003, 992_001]);
 
-    // At ally expiry: `/wars/{war_id}` omits expired ally; post-expiry kill 992_004 remains excluded.
+    // At ally expiry: `/wars/{war_id}` omits expired ally; post-expiry kill 992_004 remains excluded from stats & killmails.
     clock.advance_secs_and_read_offset(3_590);
     insert_km(992_004, ally_exp, ally_corp);
     let w_exp = dispatch_operation(&ctx, ally_exp, "GET", "/wars/{war_id}", &p, &empty_q, None, 1, b"")
         .body
         .unwrap();
     assert_eq!(w_exp["allies"], json!([]));
+    assert_eq!(w_exp["aggressor"]["ships_killed"], json!(2));
+    assert_eq!(w_exp["aggressor"]["isk_destroyed"], json!(2_000_000.0));
     let kms_exp: Vec<i64> = dispatch_operation(
         &ctx,
         ally_exp,
@@ -697,4 +704,78 @@ fn esi_war_and_killmails_support_mutual_start_at_t0_and_exclude_warmup_and_expir
     .filter_map(|k| k["killmail_id"].as_i64())
     .collect();
     assert_eq!(kms_exp, vec![992_003, 992_001]);
+}
+
+#[test]
+fn esi_get_war_enforces_non_mutual_warmup_and_finish_window_on_stats() {
+    use crate::domain::wars::WAR_TIMER_SECS;
+    use eve_db::clock::VirtualServerClock;
+    use std::sync::Arc;
+
+    let (ctx, _token, char_id, corp_id, _planet_id) = seed_full_esi_context();
+    let t0 = 1_760_200_000_u64;
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(t0)));
+
+    let def_corp = 98_778_001_i64;
+    let def_char = 90_778_001_i64;
+    let war_id = 88_201_i64;
+    let started = t0 + WAR_TIMER_SECS;
+    let finished = started + 1_800;
+    let empty_q = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters[&char_id].clone();
+        ch.character_id = def_char;
+        ch.corporation_id = def_corp;
+        snap.characters.insert(def_char, ch);
+
+        snap.wars.insert(
+            war_id,
+            eve_db::WarRecord {
+                war_id,
+                aggressor_corp_id: corp_id,
+                defender_corp_id: def_corp,
+                started_unix: t0,
+                mutual: false,
+                active: true,
+            },
+        );
+        snap.war_state
+            .wars
+            .entry(war_id)
+            .or_default()
+            .finish_at_unix = Some(finished);
+
+        for (kid, ts, isk) in [
+            (993_001, started - 1, 1_000_000.0), // inside 24h warmup -> excluded
+            (993_002, started + 10, 2_500_000.0), // active war kill -> counted
+            (993_003, finished + 1, 4_000_000.0), // after finish_at_unix -> excluded
+        ] {
+            snap.record_killmail(
+                eve_db::KillmailRecord {
+                    kill_id: kid,
+                    victim_character_id: def_char,
+                    attacker_character_id: char_id,
+                    solar_system_id: 30_000_142,
+                    ship_type_id: 587,
+                    total_value_isk: isk,
+                    killed_unix: ts,
+                    victim_corp_id: def_corp,
+                    victim_alliance_id: None,
+                    attacker_corp_id: corp_id,
+                    attacker_alliance_id: None,
+                },
+                ts,
+            );
+        }
+    });
+
+    let p = params(&[("war_id", &war_id.to_string())]);
+    let w_res = dispatch_operation(&ctx, t0, "GET", "/wars/{war_id}", &p, &empty_q, None, 1, b"");
+    assert_eq!(w_res.status_code, 200);
+    let wb = w_res.body.unwrap();
+    assert_eq!(wb["started"], json!(format_iso8601_utc(started)));
+    assert_eq!(wb["finished"], json!(format_iso8601_utc(finished)));
+    assert_eq!(wb["aggressor"]["ships_killed"], json!(1));
+    assert_eq!(wb["aggressor"]["isk_destroyed"], json!(2_500_000.0));
 }

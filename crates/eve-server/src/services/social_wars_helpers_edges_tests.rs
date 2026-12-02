@@ -44,7 +44,7 @@ fn wars_helpers_hq_alliance_participation_and_wallet_branches() {
     assert_eq!(e.message, "msg");
 
     // 2. is_valid_war_hq branches
-    let empty_corps = std::collections::HashMap::new();
+    let empty_snap = eve_db::WorldStateSnapshot::default();
     let base_hq = UpwellStructureRecord {
         structure_id: 1_880_010_001,
         owner_corp_id: 98_000_001,
@@ -54,16 +54,16 @@ fn wars_helpers_hq_alliance_participation_and_wallet_branches() {
         quantum_core_installed: true,
         ..Default::default()
     };
-    assert!(is_valid_war_hq(&ctx, &empty_corps, 98_000_001, &base_hq));
-    assert!(!is_valid_war_hq(&ctx, &empty_corps, 98_000_002, &base_hq)); // wrong owner
+    assert!(is_valid_war_hq(&ctx, &empty_snap, 98_000_001, &base_hq));
+    assert!(!is_valid_war_hq(&ctx, &empty_snap, 98_000_002, &base_hq)); // wrong owner
 
     let mut no_core = base_hq.clone();
     no_core.quantum_core_installed = false;
-    assert!(!is_valid_war_hq(&ctx, &empty_corps, 98_000_001, &no_core));
+    assert!(!is_valid_war_hq(&ctx, &empty_snap, 98_000_001, &no_core));
 
     let mut bad_state = base_hq.clone();
     bad_state.state = "Anchoring".into();
-    assert!(!is_valid_war_hq(&ctx, &empty_corps, 98_000_001, &bad_state));
+    assert!(!is_valid_war_hq(&ctx, &empty_snap, 98_000_001, &bad_state));
 
     for st in [
         "ArmorReinforced",
@@ -73,20 +73,20 @@ fn wars_helpers_hq_alliance_participation_and_wallet_branches() {
     ] {
         let mut s = base_hq.clone();
         s.state = st.into();
-        assert!(is_valid_war_hq(&ctx, &empty_corps, 98_000_001, &s));
+        assert!(is_valid_war_hq(&ctx, &empty_snap, 98_000_001, &s));
     }
 
     let mut wh_hq = base_hq.clone();
     wh_hq.solar_system_id = 31_000_001;
-    assert!(!is_valid_war_hq(&ctx, &empty_corps, 98_000_001, &wh_hq));
+    assert!(!is_valid_war_hq(&ctx, &empty_snap, 98_000_001, &wh_hq));
 
     let mut low_hq = base_hq.clone();
     low_hq.solar_system_id = low_null_sys;
-    assert!(!is_valid_war_hq(&ctx, &empty_corps, 98_000_001, &low_hq));
+    assert!(!is_valid_war_hq(&ctx, &empty_snap, 98_000_001, &low_hq));
 
     let mut flex_hq = base_hq.clone();
     flex_hq.type_id = flex_tid;
-    assert!(!is_valid_war_hq(&ctx, &empty_corps, 98_000_001, &flex_hq));
+    assert!(!is_valid_war_hq(&ctx, &empty_snap, 98_000_001, &flex_hq));
 
     // 3. same_alliance, already_at_war, is_war_participant_corp, war_eligible, debit/credit_corp
     ctx.db.with_mut_snapshot(|snap| {
@@ -480,10 +480,22 @@ fn wars_helpers_allied_hq_ally_effective_time_sync_invalid_hq_and_crowset_rows()
         destroyed_struct.owner_corp_id = outsider_corp;
         destroyed_struct.state = "Destroyed".into();
 
-        // 1. is_valid_war_hq for allied owner vs un-cored allied owner
-        assert!(is_valid_war_hq(&ctx, &snap.corporations, ally_id, &valid_member_hq));
-        assert!(!is_valid_war_hq(&ctx, &snap.corporations, ally_id, &nocore_member_hq));
-        assert!(!is_valid_war_hq(&ctx, &snap.corporations, defender_corp, &valid_member_hq));
+        // 1. is_valid_war_hq for allied owner vs un-cored allied owner; stale corp.alliance_id must not qualify
+        assert!(is_valid_war_hq(&ctx, snap, ally_id, &valid_member_hq));
+        assert!(!is_valid_war_hq(&ctx, snap, ally_id, &nocore_member_hq));
+        assert!(!is_valid_war_hq(&ctx, snap, defender_corp, &valid_member_hq));
+        let mut stale_member_hq = valid_member_hq.clone();
+        stale_member_hq.owner_corp_id = helper_corp;
+        let mut stale_snap = snap.clone();
+        stale_snap
+            .corporations
+            .get_mut(&helper_corp)
+            .unwrap()
+            .alliance_id = Some(ally_id);
+        assert!(
+            !is_valid_war_hq(&ctx, &stale_snap, ally_id, &stale_member_hq),
+            "is_valid_war_hq must resolve membership from snap.alliances, ignoring stale corp.alliance_id"
+        );
 
         snap.structures.insert(valid_member_hq.structure_id, valid_member_hq);
         snap.structures.insert(nocore_member_hq.structure_id, nocore_member_hq);

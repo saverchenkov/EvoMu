@@ -524,15 +524,15 @@ fn test_social_wars_helpers_predicates_sync_notifications_and_resolution() {
     // 2. is_valid_war_hq exhaustive matrix
     ctx.db.with_snapshot(|snap| {
         let base = snap.structures[&agg_hq_id].clone();
-        assert!(is_valid_war_hq(&ctx, &snap.corporations, agg_corp, &base));
+        assert!(is_valid_war_hq(&ctx, snap, agg_corp, &base));
 
         // Wrong owner
-        assert!(!is_valid_war_hq(&ctx, &snap.corporations, def_corp, &base));
+        assert!(!is_valid_war_hq(&ctx, snap, def_corp, &base));
 
         // No quantum core
         let mut no_core = base.clone();
         no_core.quantum_core_installed = false;
-        assert!(!is_valid_war_hq(&ctx, &snap.corporations, agg_corp, &no_core));
+        assert!(!is_valid_war_hq(&ctx, snap, agg_corp, &no_core));
 
         // Allowed vs disallowed states
         for valid_state in [
@@ -544,28 +544,28 @@ fn test_social_wars_helpers_predicates_sync_notifications_and_resolution() {
         ] {
             let mut st = base.clone();
             st.state = valid_state.into();
-            assert!(is_valid_war_hq(&ctx, &snap.corporations, agg_corp, &st), "state {valid_state} should be valid");
+            assert!(is_valid_war_hq(&ctx, snap, agg_corp, &st), "state {valid_state} should be valid");
         }
         for bad_state in ["Anchoring", "Unanchored", "Destroyed"] {
             let mut st = base.clone();
             st.state = bad_state.into();
-            assert!(!is_valid_war_hq(&ctx, &snap.corporations, agg_corp, &st), "state {bad_state} should be invalid");
+            assert!(!is_valid_war_hq(&ctx, snap, agg_corp, &st), "state {bad_state} should be invalid");
         }
 
         // Wormhole solar system >= 31_000_000
         let mut wh = base.clone();
         wh.solar_system_id = 31_000_005;
-        assert!(!is_valid_war_hq(&ctx, &snap.corporations, agg_corp, &wh));
+        assert!(!is_valid_war_hq(&ctx, snap, agg_corp, &wh));
 
         // Low/null-sec solar system (< 0.45)
         let mut low = base.clone();
         low.solar_system_id = lowsec_sys;
-        assert!(!is_valid_war_hq(&ctx, &snap.corporations, agg_corp, &low));
+        assert!(!is_valid_war_hq(&ctx, snap, agg_corp, &low));
 
         // FLEX structure (35841 Ansiblex Jump Gate)
         let mut flex = base.clone();
         flex.type_id = 35841;
-        assert!(!is_valid_war_hq(&ctx, &snap.corporations, agg_corp, &flex));
+        assert!(!is_valid_war_hq(&ctx, snap, agg_corp, &flex));
     });
 
     // 3. same_alliance, already_at_war, war_eligible, debit_corp, credit_corp
@@ -1508,6 +1508,20 @@ fn war_extend_ally_contract_preserves_effective_unix_and_enforces_expiry() {
         }
         other => panic!("expected Rowset, got {other:?}"),
     }
+    assert_eq!(
+        handle_wars(
+            &ctx,
+            &mut ally_sess,
+            "warStatisticMgr",
+            "Bind",
+            &[PyRep::Integer(war_id)],
+            None,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "BindAuthorizationDenied"
+    );
 
     // Re-joining via GMJoinDefender clears stale expires_unix and restores active status.
     assert_eq!(
@@ -1864,6 +1878,20 @@ fn war_gm_ally_corp_vs_alliance_cannot_ally_own_war_and_alliance_ally_stats_and_
             .ally_corp_ids
             .is_empty());
     });
+    assert_eq!(
+        handle_wars(
+            &ctx,
+            &mut def_sess,
+            "warStatisticMgr",
+            "Bind",
+            &[PyRep::Integer(war_corp_vs_corp)],
+            None,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "BindAuthorizationDenied"
+    );
 }
 
 #[test]
@@ -2558,16 +2586,6 @@ fn surrender_negotiation_rejects_non_executor_sister_corps_and_same_side_self_ac
                 short_name: "AGGA".into(),
                 executor_corp_id: agg_corp,
                 member_corp_ids: [agg_corp, agg_sister_corp].into_iter().collect(),
-            },
-        );
-        snap.alliances.insert(
-            agg_alliance,
-            AllianceRecord {
-                alliance_id: agg_alliance,
-                name: "Agg Alliance".into(),
-                short_name: "AGGA".into(),
-                executor_corp_id: agg_corp,
-                member_corp_ids: [agg_corp].into_iter().collect(),
             },
         );
         snap.alliances.insert(
@@ -3756,8 +3774,9 @@ async fn war_statistic_binding_public_reports_vs_private_killmail_and_single_tx_
         );
     });
 
-    // Unauthenticated session cannot bind `warStatisticMgr`, while an unrelated logged-in outsider
-    // can bind and read public war statistics yet is denied private `GetKillMail` without a hash.
+    // Unauthenticated session cannot bind `warStatisticMgr`; authenticated war-bound participants
+    // can inspect killmails while unauthenticated/non-participant binds are denied (`BindAuthorizationDenied`),
+    // and unrelated pilots still cannot access private `GetKillMail` without a killmail hash.
     let mut unauth_sess = SessionState::default();
     let unauth_err = ctx
         .dispatch_rpc(
@@ -4073,4 +4092,212 @@ async fn war_statistic_binding_public_reports_vs_private_killmail_and_single_tx_
     .unwrap()
     .expect_err("ally offer after war end must fail");
     assert_eq!(ended_offer.code, "WarNotActive");
+}
+
+#[tokio::test]
+async fn disbanded_alliance_preserves_get_base_info_get_kills_and_zero_corp_kill_resolution() {
+    use eve_db::clock::VirtualServerClock;
+    use eve_db::AllianceRecord;
+    use std::sync::Arc;
+
+    let (ctx, mut agg_sess, agg_corp, def_sess, def_corp, _ally_sess, _ally_corp, _hq) =
+        setup_wars_ctx();
+    let t0 = 1_760_100_000_u64;
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(t0)));
+
+    let agg_alliance = 99_600_001_i64;
+    let agg_char = agg_sess.character_id.unwrap();
+    let def_char = def_sess.character_id.unwrap();
+    let zero_agg_char = 90_600_099_i64;
+    let war_id = 62_001_i64;
+    let corp_war_id = 62_002_i64;
+    let t_kill = t0 + WAR_TIMER_SECS + 50;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.alliances.insert(
+            agg_alliance,
+            AllianceRecord {
+                alliance_id: agg_alliance,
+                name: "Transient Alliance".into(),
+                short_name: "TRAN".into(),
+                executor_corp_id: agg_corp,
+                member_corp_ids: [agg_corp].into_iter().collect(),
+            },
+        );
+        snap.set_corporation_alliance(agg_corp, Some(agg_alliance));
+        let mut zc = snap.characters[&agg_char].clone();
+        zc.character_id = zero_agg_char;
+        zc.user_id = 6099;
+        zc.corporation_id = agg_corp;
+        zc.alliance_id = Some(agg_alliance);
+        snap.characters.insert(zero_agg_char, zc);
+
+        snap.wars.insert(
+            war_id,
+            WarRecord {
+                war_id,
+                aggressor_corp_id: agg_alliance,
+                defender_corp_id: def_corp,
+                started_unix: t0,
+                mutual: false,
+                active: true,
+            },
+        );
+        snap.wars.insert(
+            corp_war_id,
+            WarRecord {
+                war_id: corp_war_id,
+                aggressor_corp_id: agg_corp,
+                defender_corp_id: def_corp,
+                started_unix: t0,
+                mutual: false,
+                active: true,
+            },
+        );
+        snap.record_killmail(
+            KillmailRecord {
+                kill_id: 920_001,
+                victim_character_id: def_char,
+                attacker_character_id: agg_char,
+                solar_system_id: 30_000_142,
+                ship_type_id: 587,
+                total_value_isk: 2_000_000.0,
+                killed_unix: 0,
+                victim_corp_id: 0,
+                victim_alliance_id: None,
+                attacker_corp_id: 0,
+                attacker_alliance_id: None,
+            },
+            t_kill,
+        );
+        // Seed a corp_id == 0 killmail directly (via `insert` + post-load rebuild) to cover `zero_corp_ids()`
+        // both for disbanded alliance attribution (`920_002`) and pure corp war zero-corp resolution (`920_003`).
+        snap.killmails.insert(
+            920_002,
+            KillmailRecord {
+                kill_id: 920_002,
+                victim_character_id: def_char,
+                attacker_character_id: zero_agg_char,
+                solar_system_id: 30_000_142,
+                ship_type_id: 587,
+                total_value_isk: 3_000_000.0,
+                killed_unix: t_kill + 10,
+                victim_corp_id: def_corp,
+                victim_alliance_id: None,
+                attacker_corp_id: 0,
+                attacker_alliance_id: Some(agg_alliance),
+            },
+        );
+        snap.killmails.insert(
+            920_003,
+            KillmailRecord {
+                kill_id: 920_003,
+                victim_character_id: def_char,
+                attacker_character_id: zero_agg_char,
+                solar_system_id: 30_000_142,
+                ship_type_id: 587,
+                total_value_isk: 1_500_000.0,
+                killed_unix: t_kill + 20,
+                victim_corp_id: def_corp,
+                victim_alliance_id: None,
+                attacker_corp_id: 0,
+                attacker_alliance_id: None,
+            },
+        );
+        snap.rebuild_war_kills_index();
+
+        // Disband `agg_alliance` after both kills occurred.
+        snap.set_corporation_alliance(agg_corp, None);
+        snap.alliances.remove(&agg_alliance);
+        snap.refresh_war_kills_for_war(war_id);
+        snap.refresh_war_kills_for_war(corp_war_id);
+    });
+
+    agg_sess.alliance_id = None;
+    let kw = std::collections::HashMap::new();
+    let PyRep::Tuple(base_parts) = ctx
+        .dispatch_rpc(
+            &mut agg_sess,
+            "warStatisticMgr",
+            None,
+            "GetBaseInfo",
+            &[PyRep::Integer(war_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetBaseInfo on disbanded alliance war")
+    else {
+        panic!("expected Tuple from GetBaseInfo");
+    };
+    assert_eq!(dict_i64(&base_parts[0], "killsForAggressor"), Some(2));
+
+    let kills = ctx
+        .dispatch_rpc(
+            &mut agg_sess,
+            "warStatisticMgr",
+            None,
+            "GetKills",
+            &[PyRep::Integer(war_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetKills on disbanded alliance war");
+    let PyRep::Rowset { rows, .. } = kills else {
+        panic!("expected Rowset from GetKills, got {kills:?}");
+    };
+    let mut kill_ids: Vec<i64> = rows
+        .iter()
+        .filter_map(|r| r.first().and_then(|v| v.as_i64()))
+        .collect();
+    kill_ids.sort_unstable();
+    assert_eq!(kill_ids, vec![920_001, 920_002]);
+
+    let corp_kills = ctx
+        .dispatch_rpc(
+            &mut agg_sess,
+            "warStatisticMgr",
+            None,
+            "GetKills",
+            &[PyRep::Integer(corp_war_id)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("GetKills on corp war with zero_corp_id");
+    let PyRep::Rowset { rows: corp_rows, .. } = corp_kills else {
+        panic!("expected Rowset from GetKills on corp war, got {corp_kills:?}");
+    };
+    let mut corp_kill_ids: Vec<i64> = corp_rows
+        .iter()
+        .filter_map(|r| r.first().and_then(|v| v.as_i64()))
+        .collect();
+    corp_kill_ids.sort_unstable();
+    assert_eq!(corp_kill_ids, vec![920_001, 920_002, 920_003]);
+
+    // DB corp changes supersede stale session.corporation_id inside mutating RPC transactions.
+    let mut stale_sess = agg_sess.clone();
+    stale_sess.corporation_id = Some(agg_corp);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&agg_char).unwrap().corporation_id = def_corp;
+    });
+    assert_eq!(
+        ctx.dispatch_rpc(
+            &mut stale_sess,
+            "mutualWarInviteMgr",
+            None,
+            "SetInvitesBlockedByPlayer",
+            &[PyRep::Bool(true)],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        "CorpRoleDenied"
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.war_state.blocked_mutual_invites.contains_key(&agg_corp));
+    });
 }

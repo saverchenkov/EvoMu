@@ -2072,7 +2072,7 @@ async fn dispatch_rpc_p0_1350_preauth_gm_role_and_moniker_gates() {
         ("keeper", 1),
         ("agentMgr", 999_999_999),
         ("tourneyMgr", tourney_match_id), // rank_char_id is not participant
-        ("warStatisticMgr", 999_999_888), // non-existent war rejected
+        ("warStatisticMgr", war_foreign_id),
         ("officeManager", 98_888_111), // cross-corp officeManager bind denied
     ];
     for (svc, oid) in denied_binds {

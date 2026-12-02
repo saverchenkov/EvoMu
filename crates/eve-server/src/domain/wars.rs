@@ -440,7 +440,9 @@ pub fn resolve_killmail_war_id(
         .min()
 }
 
-fn ally_record_for_entity(snap: &WorldStateSnapshot, ally_id: i64) -> WarAllyRecord {
+/// Builds a [`WarAllyRecord`] for an entity ID, tagging alliances vs corporations against
+/// `snap.alliances` and `snap.corporations`.
+pub fn resolve_ally_record(snap: &WorldStateSnapshot, ally_id: i64) -> WarAllyRecord {
     if !snap.corporations.contains_key(&ally_id) && snap.alliances.contains_key(&ally_id) {
         WarAllyRecord {
             corporation_id: None,
@@ -507,7 +509,7 @@ pub fn active_war_ally_records(
                 .iter()
                 .find(|a| ally_record_matches_id(a, n.from_corp))
                 .cloned()
-                .unwrap_or_else(|| ally_record_for_entity(snap, n.from_corp));
+                .unwrap_or_else(|| resolve_ally_record(snap, n.from_corp));
             if !out.contains(&rec) {
                 out.push(rec);
             }
@@ -618,22 +620,13 @@ pub fn war_ally_record_for_entity(
             format!("Target {ally_id} cannot ally with its own war {}", war.war_id),
         ));
     }
-    if snap.corporations.contains_key(&ally_id) {
-        Ok(WarAllyRecord {
-            corporation_id: Some(ally_id),
-            alliance_id: None,
-        })
-    } else if snap.alliances.contains_key(&ally_id) {
-        Ok(WarAllyRecord {
-            corporation_id: None,
-            alliance_id: Some(ally_id),
-        })
-    } else {
-        Err(DomainError::invalid_input(
+    if !snap.corporations.contains_key(&ally_id) && !snap.alliances.contains_key(&ally_id) {
+        return Err(DomainError::invalid_input(
             "InvalidWarTarget",
             format!("Unknown corporation or alliance allyID {ally_id}"),
-        ))
+        ));
     }
+    Ok(resolve_ally_record(snap, ally_id))
 }
 
 /// Debits `amount` from `corp_id` master wallet division 1.
@@ -1264,7 +1257,7 @@ pub fn resolve_ally_negotiation(
             }
         }
     }
-    let ally_rec = ally_record_for_entity(snap, neg.from_corp);
+    let ally_rec = resolve_ally_record(snap, neg.from_corp);
     ensure_lifecycle_ally(snap, neg.war_id, ally_rec);
     snap.refresh_war_kills_for_war(neg.war_id);
     Ok(AllyNegotiationOutcome {
@@ -1375,7 +1368,7 @@ pub fn gm_activate_defender(
             }
         }
         for aid in reactivated_allies {
-            let rec = ally_record_for_entity(snap, aid);
+            let rec = resolve_ally_record(snap, aid);
             ensure_lifecycle_ally(snap, war_id, rec);
         }
     }
@@ -1500,7 +1493,7 @@ pub fn gm_extend_ally_contract(
             lm.allies.retain(|a| !ally_record_matches_id(a, ally_id));
         }
     } else {
-        let rec = ally_record_for_entity(snap, ally_id);
+        let rec = resolve_ally_record(snap, ally_id);
         ensure_lifecycle_ally(snap, war_id, rec);
     }
     snap.refresh_war_kills_for_war(war_id);

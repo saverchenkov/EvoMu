@@ -1082,3 +1082,107 @@ fn entity_id_allocation_and_reference_check_protect_mission_asteroid_entity_id()
         "alloc_entity_id must skip mission.asteroid_entity_id even before asteroid record exists"
     );
 }
+
+#[test]
+fn disbanded_alliance_preserves_historical_killmail_war_attribution_on_refresh() {
+    let mut snap = WorldStateSnapshot::default();
+    let agg_alliance = 99_110_001_i64;
+    let agg_corp = 98_110_001_i64;
+    let def_corp = 98_110_002_i64;
+    let agg_char = 90_110_001_i64;
+    let def_char = 90_110_002_i64;
+    let war_id = 51_001_i64;
+    let t_start = 1_750_000_000_u64;
+    let t_kill = t_start + WAR_TIMER_SECS + 100;
+
+    snap.alliances.insert(
+        agg_alliance,
+        AllianceRecord {
+            alliance_id: agg_alliance,
+            name: "Dissolved Agg Alliance".into(),
+            short_name: "DAGG".into(),
+            executor_corp_id: agg_corp,
+            member_corp_ids: [agg_corp].into_iter().collect(),
+        },
+    );
+    snap.set_corporation_alliance(agg_corp, Some(agg_alliance));
+    snap.characters.insert(
+        agg_char,
+        CharacterRecord {
+            character_id: agg_char,
+            corporation_id: agg_corp,
+            alliance_id: Some(agg_alliance),
+            ..Default::default()
+        },
+    );
+    snap.characters.insert(
+        def_char,
+        CharacterRecord {
+            character_id: def_char,
+            corporation_id: def_corp,
+            alliance_id: None,
+            ..Default::default()
+        },
+    );
+    snap.wars.insert(
+        war_id,
+        WarRecord {
+            war_id,
+            aggressor_corp_id: agg_alliance,
+            defender_corp_id: def_corp,
+            started_unix: t_start,
+            mutual: false,
+            active: true,
+        },
+    );
+    snap.record_killmail(
+        KillmailRecord {
+            kill_id: 910_001,
+            victim_character_id: def_char,
+            attacker_character_id: agg_char,
+            solar_system_id: 30_000_142,
+            ship_type_id: 587,
+            total_value_isk: 1_500_000.0,
+            killed_unix: 0,
+            victim_corp_id: 0,
+            victim_alliance_id: None,
+            attacker_corp_id: 0,
+            attacker_alliance_id: None,
+        },
+        t_kill,
+    );
+    assert_eq!(
+        snap.killmails[&910_001].attacker_alliance_id,
+        Some(agg_alliance)
+    );
+    assert!(snap
+        .war_kills_index
+        .get(&war_id)
+        .is_some_and(|s| s.contains(&910_001)));
+
+    // Disband the attacker's alliance after the kill was recorded; war_kills_index must still retain the kill on refresh/rebuild.
+    snap.set_corporation_alliance(agg_corp, None);
+    snap.alliances.remove(&agg_alliance);
+    snap.refresh_war_kills_for_war(war_id);
+    assert_eq!(
+        snap.war_kills_index
+            .get(&war_id)
+            .map(|s| s.iter().copied().collect::<Vec<_>>()),
+        Some(vec![910_001]),
+        "refresh_war_kills_for_war must preserve historical killmails stamped before alliance disbandment"
+    );
+    snap.rebuild_war_kills_index();
+    assert_eq!(
+        snap.war_kills_index
+            .get(&war_id)
+            .map(|s| s.iter().copied().collect::<Vec<_>>()),
+        Some(vec![910_001]),
+        "rebuild_war_kills_index must preserve historical killmails stamped before alliance disbandment"
+    );
+    assert!(killmail_entity_matches_war_owner(
+        &snap,
+        agg_corp,
+        Some(agg_alliance),
+        agg_alliance
+    ));
+}
