@@ -197,12 +197,18 @@ fn structure_fees_preconditions_fulcrum_thera_and_structure_to_structure_jump() 
         (uid, cid, corp, cap)
     });
 
-    // 1. Undocked session -> MustBeDocked; invalid clone ID -> InvalidJumpCloneID; missing clone -> JumpCloneNotFound
+    // 1. Undocked DB state -> MustBeDocked; invalid clone ID -> InvalidJumpCloneID; missing clone -> JumpCloneNotFound
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&cid).unwrap().station_id = None;
+    });
     let mut undocked = make_sess(uid, cid, corp_id, hs_sys, None, None, Some(cap_id));
     assert_eq!(
         handle_clone_jump(&ctx, &mut undocked, &[PyRep::Integer(1)]).unwrap().unwrap_err().code,
         "MustBeDocked"
     );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&cid).unwrap().station_id = Some(hs_st);
+    });
 
     let mut sess = make_sess(uid, cid, corp_id, hs_sys, Some(hs_st), None, Some(cap_id));
     assert_eq!(
@@ -1153,7 +1159,8 @@ fn clone_jump_departure_toctou_duplicate_policy_capsule_selection_and_notificati
     assert!(cache_locs.contains(&st1), "departure location cache must be invalidated");
     assert!(cache_locs.contains(&st2), "destination location cache must be invalidated");
 
-    // Same-station swap with combat booster emits OnServerBoostersChanged
+    // ECO-126: unrefreshed session (`station_id == None, structure_id == None`) while DB-docked at `st2`
+    // succeeds on `handle_clone_jump`, and same-station swap with combat booster emits OnServerBoostersChanged.
     let booster_id = 99_301_i64;
     ctx.db.with_mut_snapshot(|snap| {
         snap.jump_clones.get_mut(&cid).unwrap().push(JumpCloneRecord {
@@ -1178,9 +1185,12 @@ fn clone_jump_departure_toctou_duplicate_policy_capsule_selection_and_notificati
     });
     crate::services::space_destiny::clear_session_change_timer(&ctx, cid);
     let _ = ctx.drain_notifications_for_char(cid);
-    let _ = handle_clone_jump(&ctx, &mut sess, &[PyRep::Integer(99_103)])
+    let mut unrefreshed_sess = make_sess(uid, cid, corp_id, sys2, None, None, Some(auroral_cap_id));
+    let swap_ok = handle_clone_jump(&ctx, &mut unrefreshed_sess, &[PyRep::Integer(99_103)])
         .expect("handled")
-        .expect("same-station swap with booster strip ok");
+        .expect("unrefreshed DB-docked same-station swap with booster strip ok");
+    assert_eq!(swap_ok.dict_get("locationID").and_then(PyRep::as_i64), Some(st2));
+    assert_eq!(unrefreshed_sess.station_id, Some(st2));
     let swap_notifs = ctx.drain_notifications_for_char(cid);
     assert!(swap_notifs.iter().any(|n| n.event == "OnServerBoostersChanged"));
     assert!(swap_notifs.iter().any(|n| n.event == "OnServerImplantsChanged"));

@@ -149,13 +149,6 @@ pub fn handle_clone_jump(
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
-    if session.station_id.is_none() && session.structure_id.is_none() {
-        return Some(Err(BridgeRpcError {
-            code: "MustBeDocked".into(),
-            message: "Clone jump requires being docked at a station or structure".into(),
-            client_error: None,
-        }));
-    }
     let (target_jc_id, confirm_destroy_existing) = match args {
         [_, jc, _, confirm, ..] => (
             jc.as_i64().unwrap_or(0),
