@@ -771,8 +771,18 @@ async fn handle_destruction_turret_on_unpiloted_corp_ship_attributes_corp_not_ce
         corp.name = "Target Spool Corp".to_string();
         corp.ticker = "TSCRP".to_string();
         corp.ceo_id = ceo_id;
-        corp.alliance_id = Some(ally_id);
         snap.corporations.insert(corp_id, corp);
+        snap.alliances.insert(
+            ally_id,
+            eve_db::AllianceRecord {
+                alliance_id: ally_id,
+                name: "Target Spool Alliance".to_string(),
+                short_name: "TSA".to_string(),
+                executor_corp_id: corp_id,
+                member_corp_ids: std::collections::HashSet::new(),
+            },
+        );
+        snap.set_corporation_alliance(corp_id, Some(ally_id));
 
         snap.items.insert(
             ceo_ship,
@@ -881,8 +891,18 @@ async fn step_system_entropic_spools_destroys_unpiloted_corp_ship_without_npc_fa
         corp.corporation_id = corp_id;
         corp.name = "Spool Victim Corp".to_string();
         corp.ticker = "SVCRP".to_string();
-        corp.alliance_id = Some(ally_id);
         snap.corporations.insert(corp_id, corp);
+        snap.alliances.insert(
+            ally_id,
+            eve_db::AllianceRecord {
+                alliance_id: ally_id,
+                name: "Spool Victim Alliance".to_string(),
+                short_name: "SVA".to_string(),
+                executor_corp_id: corp_id,
+                member_corp_ids: std::collections::HashSet::new(),
+            },
+        );
+        snap.set_corporation_alliance(corp_id, Some(ally_id));
 
         snap.items.insert(
             corp_ship_id,

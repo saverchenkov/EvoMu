@@ -1437,3 +1437,67 @@ fn record_killmail_normalizes_non_character_corp_alliance_via_alliances_table() 
         Some(vec![913_001])
     );
 }
+
+#[test]
+fn set_corporation_alliance_rejects_missing_or_nonpositive_alliance_without_evicting_current_owner() {
+    let mut snap = WorldStateSnapshot::default();
+    let current_aid = 99_140_001_i64;
+    let missing_aid = 99_140_999_i64;
+    let corp_id = 98_140_001_i64;
+    let member_char_id = 90_140_001_i64;
+    let solo_corp_id = 98_140_002_i64;
+    let solo_char_id = 90_140_002_i64;
+
+    snap.alliances.insert(
+        current_aid,
+        AllianceRecord {
+            alliance_id: current_aid,
+            name: "Current Alliance".into(),
+            short_name: "CURR".into(),
+            executor_corp_id: corp_id,
+            member_corp_ids: std::collections::HashSet::new(),
+        },
+    );
+    for (cid, mid) in [(corp_id, member_char_id), (solo_corp_id, solo_char_id)] {
+        let mut corp = CorporationRecord::default();
+        corp.corporation_id = cid;
+        corp.name = format!("Corp {cid}");
+        corp.ticker = "TST".into();
+        corp.ceo_id = mid;
+        corp.members.insert(mid);
+        snap.corporations.insert(cid, corp);
+        snap.characters.insert(
+            mid,
+            CharacterRecord {
+                character_id: mid,
+                corporation_id: cid,
+                alliance_id: None,
+                ..Default::default()
+            },
+        );
+    }
+
+    snap.set_corporation_alliance(corp_id, Some(current_aid));
+    assert_eq!(snap.alliances.alliance_of_corp(corp_id), Some(current_aid));
+    assert_eq!(snap.corporations[&corp_id].alliance_id, Some(current_aid));
+    assert_eq!(snap.characters[&member_char_id].alliance_id, Some(current_aid));
+
+    for invalid in [Some(missing_aid), Some(0), Some(-42)] {
+        snap.set_corporation_alliance(corp_id, invalid);
+        assert_eq!(snap.alliances.alliance_of_corp(corp_id), Some(current_aid));
+        assert!(snap.alliances[&current_aid].member_corp_ids.contains(&corp_id));
+        assert_eq!(snap.corporations[&corp_id].alliance_id, Some(current_aid));
+        assert_eq!(snap.characters[&member_char_id].alliance_id, Some(current_aid));
+
+        snap.set_corporation_alliance(solo_corp_id, invalid);
+        assert_eq!(snap.alliances.alliance_of_corp(solo_corp_id), None);
+        assert_eq!(snap.corporations[&solo_corp_id].alliance_id, None);
+        assert_eq!(snap.characters[&solo_char_id].alliance_id, None);
+    }
+
+    snap.set_corporation_alliance(corp_id, None);
+    assert_eq!(snap.alliances.alliance_of_corp(corp_id), None);
+    assert!(!snap.alliances[&current_aid].member_corp_ids.contains(&corp_id));
+    assert_eq!(snap.corporations[&corp_id].alliance_id, None);
+    assert_eq!(snap.characters[&member_char_id].alliance_id, None);
+}

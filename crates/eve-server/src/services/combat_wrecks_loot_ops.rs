@@ -466,24 +466,13 @@ pub(crate) fn authorize_killmail_read(
     {
         return Ok(());
     }
-    let caller_ally = if caller_corp > 0 {
-        snap.alliances.alliance_of_corp(caller_corp).or_else(|| {
-            (!snap.corporations.contains_key(&caller_corp))
-                .then(|| {
-                    session
-                        .alliance_id
-                        .filter(|&a| a > 0)
-                        .or_else(|| snap.characters.get(&char_id).and_then(|c| c.alliance_id))
-                })
-                .flatten()
-        })
+    // Derive the caller's active alliance strictly from non-NPC corp membership in snap.alliances;
+    // never trust session.alliance_id or CharacterRecord::alliance_id when the corp has no owner.
+    let caller_ally = if caller_corp > 0 && !is_npc_corp_id_range(caller_corp) {
+        snap.alliances.alliance_of_corp(caller_corp).filter(|&a| a > 0)
     } else {
-        session
-            .alliance_id
-            .filter(|&a| a > 0)
-            .or_else(|| snap.characters.get(&char_id).and_then(|c| c.alliance_id))
-    }
-    .filter(|&a| a > 0);
+        None
+    };
     if let Some(c_ally) = caller_ally {
         let resolve_ally = |explicit_ally: Option<i64>, corp_id: i64| {
             explicit_ally.filter(|&a| a > 0).or_else(|| {

@@ -1909,3 +1909,117 @@ async fn sync_alliance_timers_cross_alliance_move_preserves_new_alliance_and_sta
         .and_then(|v| v.as_i64())
         .is_some_and(|id| id > 0));
 }
+
+#[tokio::test]
+async fn sync_alliance_timers_skips_disbanded_and_cross_alliance_accepted_apps() {
+    let (ctx, mut exec_sess, mut member_sess) = setup_sandbox();
+    set_clock_unix(&ctx, 1_750_000_000);
+    let aid_a = create_test_alliance(&ctx, &mut exec_sess, "Applicant Target A", "ATA").await;
+    let member_corp = 98_100_002_i64;
+    let exec_corp = 98_100_001_i64;
+    let exec_char = 91_000_001_i64;
+    let member_char = 91_000_002_i64;
+    let aid_b = 99_950_012_i64;
+    let war_id = 771_001_i64;
+
+    // 1. Submit & accept an application for `member_corp` into `aid_a` (24h effective timer).
+    call_social(
+        &ctx,
+        &mut member_sess,
+        "corpRegistry",
+        "ApplyToJoinAlliance",
+        vec![PyRep::Integer(aid_a), PyRep::String("Applying to A".into())],
+    )
+    .await
+    .expect("ApplyToJoinAlliance should succeed");
+    call_social(
+        &ctx,
+        &mut exec_sess,
+        "allianceRegistry",
+        "UpdateApplication",
+        vec![PyRep::Integer(member_corp)],
+    )
+    .await
+    .expect("UpdateApplication Accepted should succeed");
+
+    // Before `aid_a`'s join timer matures, move `member_corp` into `aid_b` with an active war.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.alliances.insert(
+            aid_b,
+            eve_db::AllianceRecord {
+                alliance_id: aid_b,
+                name: "Existing Alliance B".into(),
+                short_name: "EXAB".into(),
+                executor_corp_id: member_corp,
+                member_corp_ids: std::collections::HashSet::new(),
+            },
+        );
+        snap.set_corporation_alliance(member_corp, Some(aid_b));
+        snap.wars.insert(
+            war_id,
+            WarRecord {
+                war_id,
+                aggressor_corp_id: aid_b,
+                defender_corp_id: 98_999_001,
+                started_unix: 1_750_000_000,
+                mutual: false,
+                active: true,
+            },
+        );
+    });
+    let _ = ctx.db.acquire_online_lock(exec_char as u64, 801, Some(exec_char), true, 1_750_000_000);
+    let _ = ctx.db.acquire_online_lock(member_char as u64, 802, Some(member_char), true, 1_750_000_000);
+    let _ = ctx.drain_notifications_for_char(exec_char);
+    let _ = ctx.drain_notifications_for_char(member_char);
+
+    // Mature the `aid_a` application timer: must NOT hijack `member_corp` away from `aid_b`,
+    // must NOT mark the application "Joined" or push employment history, and must NOT notify.
+    set_clock_unix(&ctx, 1_750_000_000 + 86_401);
+    assert!(!sync_alliance_timers(&ctx, aid_a));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.alliances.alliance_of_corp(member_corp), Some(aid_b));
+        assert!(snap.alliances[&aid_b].member_corp_ids.contains(&member_corp));
+        assert!(!snap.alliances[&aid_a].member_corp_ids.contains(&member_corp));
+        assert_eq!(snap.corporations[&member_corp].alliance_id, Some(aid_b));
+        assert_eq!(snap.characters[&member_char].alliance_id, Some(aid_b));
+        assert!(snap.wars[&war_id].active);
+        let meta = &snap.alliance_war_state.alliances[&aid_a];
+        assert!(meta.applications.iter().any(|app| app.0 == member_corp && app.3 == "Accepted"));
+        assert!(!meta.applications.iter().any(|app| app.0 == member_corp && app.3 == "Joined"));
+        assert!(!meta.employment_history.iter().any(|r| r.0 == member_corp));
+    });
+    for cid in [exec_char, member_char] {
+        assert!(
+            !ctx.drain_notifications_for_char(cid)
+                .iter()
+                .any(|n| n.event == "OnAllianceMemberChanged"),
+            "conflicting matured Accepted app must not emit OnAllianceMemberChanged"
+        );
+    }
+
+    // 2. Now make `member_corp` solo again, and disband `aid_a` from `snap.alliances` while its
+    //    matured Accepted application still sits in `alliance_war_state`: sync must still skip it.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.set_corporation_alliance(member_corp, None);
+        snap.set_corporation_alliance(exec_corp, None);
+        snap.alliances.remove(&aid_a);
+    });
+    assert!(!sync_alliance_timers(&ctx, aid_a));
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.alliances.contains_key(&aid_a));
+        assert_eq!(snap.alliances.alliance_of_corp(member_corp), None);
+        assert_eq!(snap.corporations[&member_corp].alliance_id, None);
+        let meta = &snap.alliance_war_state.alliances[&aid_a];
+        assert!(meta.applications.iter().any(|app| app.0 == member_corp && app.3 == "Accepted"));
+        assert!(!meta.applications.iter().any(|app| app.0 == member_corp && app.3 == "Joined"));
+        assert!(!meta.employment_history.iter().any(|r| r.0 == member_corp));
+    });
+    for cid in [exec_char, member_char] {
+        assert!(
+            !ctx.drain_notifications_for_char(cid)
+                .iter()
+                .any(|n| n.event == "OnAllianceMemberChanged"),
+            "disbanded alliance matured Accepted app must not emit OnAllianceMemberChanged"
+        );
+    }
+}

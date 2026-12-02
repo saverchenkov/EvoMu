@@ -83,49 +83,88 @@ pub(crate) fn sync_all_alliance_timers(ctx: &ServerContext) {
 
 fn sync_alliance_timers(ctx: &ServerContext, aid: i64) -> bool {
     let now_unix = ctx.now_unix();
-    let has_due = read_alliance_war_state(ctx, |st| {
-        st.alliances.get(&aid).is_some_and(|meta| {
-            meta.applications
-                .iter()
-                .any(|app| app.3 == "Accepted" && app.4.is_some_and(|eff| now_unix >= eff))
+    let has_due = ctx.db.with_snapshot(|snap| {
+        let alliance_exists = snap.alliances.contains_key(&aid);
+        snap.alliance_war_state.alliances.get(&aid).is_some_and(|meta| {
+            (alliance_exists
+                && meta.applications.iter().any(|app| {
+                    app.3 == "Accepted"
+                        && app.4.is_some_and(|eff| now_unix >= eff)
+                        && snap.alliances.alliance_of_corp(app.0).is_none()
+                }))
                 || meta.pending_leaves.values().any(|&eff| now_unix >= eff)
         })
     });
     if !has_due {
         return false;
     }
-    let (mut joined, mut left) = (Vec::new(), Vec::new());
-    with_alliance_war_state(ctx, |st| {
-        if let Some(meta) = st.alliances.get_mut(&aid) {
-            for app in &mut meta.applications {
-                if app.3 == "Accepted" && app.4.is_some_and(|eff| now_unix >= eff) {
-                    app.3 = "Joined".into();
-                    joined.push(app.0);
-                    meta.employment_history.push((app.0, now_unix, None));
-                }
-            }
-            let ready: Vec<i64> = meta
-                .pending_leaves
-                .iter()
-                .filter(|(_, &eff)| now_unix >= eff)
-                .map(|(&cid, _)| cid)
-                .collect();
-            for cid in ready {
-                meta.pending_leaves.remove(&cid);
-                left.push(cid);
-                if let Some(r) = meta.employment_history.iter_mut().rev().find(|r| r.0 == cid && r.2.is_none()) {
-                    r.2 = Some(now_unix);
-                }
-            }
-        }
-    });
-    if joined.is_empty() && left.is_empty() {
-        return false;
-    }
-    let closed = ctx.db
+    // Mutate timer state and authoritative alliance membership in a single snapshot transaction so
+    // disbanded alliances or corps that joined another alliance before maturity never hijack ownership.
+    let (joined, left, closed) = ctx
+        .db
         .try_with_mut_snapshot(|snap| {
-            for cid in &joined {
-                snap.set_corporation_alliance(*cid, Some(aid));
+            let alliance_exists = snap.alliances.contains_key(&aid);
+            let mut joined = Vec::new();
+            let mut left = Vec::new();
+            let (due_joins, due_leaves) = if let Some(meta) = snap.alliance_war_state.alliances.get(&aid) {
+                let joins: Vec<i64> = if alliance_exists {
+                    let mut seen = std::collections::HashSet::new();
+                    meta.applications
+                        .iter()
+                        .filter(|app| {
+                            app.3 == "Accepted"
+                                && app.4.is_some_and(|eff| now_unix >= eff)
+                                && snap.alliances.alliance_of_corp(app.0).is_none()
+                                && seen.insert(app.0)
+                        })
+                        .map(|app| app.0)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let leaves: Vec<i64> = meta
+                    .pending_leaves
+                    .iter()
+                    .filter(|(_, &eff)| now_unix >= eff)
+                    .map(|(&cid, _)| cid)
+                    .collect();
+                (joins, leaves)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            for cid in due_joins {
+                if !snap.alliances.contains_key(&aid)
+                    || snap.alliances.alliance_of_corp(cid).is_some()
+                {
+                    continue;
+                }
+                snap.set_corporation_alliance(cid, Some(aid));
+                if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
+                    for app in &mut meta.applications {
+                        if app.0 == cid
+                            && app.3 == "Accepted"
+                            && app.4.is_some_and(|eff| now_unix >= eff)
+                        {
+                            app.3 = "Joined".into();
+                        }
+                    }
+                    meta.employment_history.push((cid, now_unix, None));
+                }
+                joined.push(cid);
+            }
+            if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
+                for cid in due_leaves {
+                    meta.pending_leaves.remove(&cid);
+                    left.push(cid);
+                    if let Some(r) = meta
+                        .employment_history
+                        .iter_mut()
+                        .rev()
+                        .find(|r| r.0 == cid && r.2.is_none())
+                    {
+                        r.2 = Some(now_unix);
+                    }
+                }
             }
             let mut closed = false;
             for cid in &left {
@@ -145,9 +184,12 @@ fn sync_alliance_timers(ctx: &ServerContext, aid: i64) -> bool {
             if closed {
                 snap.alliances.remove(&aid);
             }
-            Ok::<_, std::convert::Infallible>(closed)
+            Ok::<_, std::convert::Infallible>((joined, left, closed))
         })
-        .unwrap_or(false);
+        .unwrap_or_else(|_| (Vec::new(), Vec::new(), false));
+    if joined.is_empty() && left.is_empty() {
+        return false;
+    }
     for cid in &joined {
         let change = PyRep::Dict(vec![
             (PyRep::String(("allianceID").into()), PyRep::Tuple(vec![PyRep::None, PyRep::Integer(aid)])),

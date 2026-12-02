@@ -1432,7 +1432,11 @@ impl WorldStateSnapshot {
         if corp_id <= 0 {
             return;
         }
-        let target_aid = alliance_id.filter(|&aid| aid > 0 && self.alliances.contains_key(&aid));
+        // Reject invalid or nonexistent target alliances without disturbing the corp's current owner.
+        let target_aid = match alliance_id {
+            Some(aid) if aid <= 0 || !self.alliances.contains_key(&aid) => return,
+            other => other,
+        };
         let prev_aid = self.alliances.alliance_of_corp(corp_id);
         if let Some(old_aid) = prev_aid {
             if Some(old_aid) != target_aid {
