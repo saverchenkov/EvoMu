@@ -374,7 +374,7 @@ async fn test_esi3_dogma_insurance_killmails_sovereignty_routes_and_wars() {
                 aggressor_corp_id: corp_id,
                 defender_corp_id: enemy_corp_id,
                 mutual: false,
-                started_unix: now,
+                started_unix: now.saturating_sub(eve_db::snapshot_ext::WAR_TIMER_SECS + 60),
                 active: true,
             },
         );
