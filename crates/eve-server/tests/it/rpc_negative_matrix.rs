@@ -1268,7 +1268,18 @@ fn capture_combat_runtime_b(fix: &MatrixFixture) -> CombatRuntimeBSig {
         d.owner_char_id == CHAR_B_ID || b_ships.contains(&d.parent_ship_id)
     })
     .len();
-    eve_server::services::npc_runtime_store::read(&fix.ctx.systems.npc_runtime_lock(), |rt| CombatRuntimeBSig {
+    let mut behavior_debug_b = false;
+    eve_server::services::npc_runtime_store::visit_all_partitions(
+        &fix.ctx.systems.npc_runtime_lock(),
+        |_, part| {
+            if b_ships.iter().any(|s| part.behavior_debugging_active.contains(s))
+                || part.behavior_debugging_active.contains(&CHAR_B_ID)
+            {
+                behavior_debug_b = true;
+            }
+        },
+    );
+    CombatRuntimeBSig {
         duel_challenges,
         corp_aggression,
         disapproval_flag,
@@ -1285,8 +1296,7 @@ fn capture_combat_runtime_b(fix: &MatrixFixture) -> CombatRuntimeBSig {
         self_destruct_gens,
         drones_count,
         drone_miners_count,
-        behavior_debug_b: b_ships.iter().any(|s| rt.behavior_debugging_active.contains(s))
-            || rt.behavior_debugging_active.contains(&CHAR_B_ID),
+        behavior_debug_b,
         authorized_storage_b,
         entropic_spools: fix
             .ctx
@@ -1315,7 +1325,7 @@ fn capture_combat_runtime_b(fix: &MatrixFixture) -> CombatRuntimeBSig {
             .into_iter()
             .map(|(k, v)| (k, format!("{v:?}")))
             .collect(),
-    })
+    }
 }
 
 fn capture_target_b_runtime(fix: &MatrixFixture) -> TargetBRuntimeSlice {

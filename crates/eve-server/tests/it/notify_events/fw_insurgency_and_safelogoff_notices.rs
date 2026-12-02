@@ -495,6 +495,9 @@ async fn test_batch6_safelogoff_and_crimewatch() {
     let ship1 = cw_ctx.db.with_snapshot(|s| s.characters[&P1].active_ship_id);
     let ship2 = cw_ctx.db.with_snapshot(|s| s.characters[&P2].active_ship_id);
     let sys_jita = cw_ctx.systems.get_or_spawn(JITA_SYSTEM);
+    // Undock grants 30 ticks of undock invulnerability; step physics past it before positioning & locking.
+    cw_ctx.advance_secs(31);
+    sys_jita.step_manual(31.0).await.unwrap();
     let ship1_pos = sys_jita
         .get_ball_snapshot(ship1)
         .await

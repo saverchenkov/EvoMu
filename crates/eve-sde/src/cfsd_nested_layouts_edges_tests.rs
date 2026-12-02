@@ -164,13 +164,12 @@ fn runtime_constructors_and_layout_metadata_invariants() {
 #[test]
 fn empty_optional_masks_empty_collections_and_multi_entry_decoding() {
     let mut sde = SdeRegistry::default();
-    let dir = std::env::temp_dir().join(format!("evomu_cfsd_edges_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::test_temp::TempTestDir::new("cfsd_nested_layouts_edges");
 
     // 1. Optional fields omitted (mask = 0) & empty strings/lists/dicts (rel = 0)
     for (idx, lay) in CFSD_NESTED_LAYOUTS.iter().enumerate() {
         let raw = encode_empty_record_file(lay);
-        let p = dir.join(format!("empty_{idx}.fsdbinary"));
+        let p = dir.path().join(format!("empty_{idx}.fsdbinary"));
         std::fs::write(&p, &raw).unwrap();
         sde.resources.insert(
             lay.res_path.to_string(),
@@ -227,7 +226,7 @@ fn empty_optional_masks_empty_collections_and_multi_entry_decoding() {
             encode_populated_value(&mut buf, rec_abs + attr.offset, &attr.ty, 100 + a_idx as u32);
         }
 
-        let p = dir.join(format!("multi_{idx}.fsdbinary"));
+        let p = dir.path().join(format!("multi_{idx}.fsdbinary"));
         std::fs::write(&p, &buf).unwrap();
         sde.resources.insert(
             lay.res_path.to_string(),
@@ -254,7 +253,7 @@ fn empty_optional_masks_empty_collections_and_multi_entry_decoding() {
     ));
 
     // Truncated file / byte_size mismatch / invalid UTF-8 string
-    let p_bad = dir.join("bad.fsdbinary");
+    let p_bad = dir.path().join("bad.fsdbinary");
     std::fs::write(&p_bad, &[0u8; 10]).unwrap();
     sde.resources.insert(
         "res:/staticdata/globaltypes.fsdbinary".into(),
@@ -272,6 +271,4 @@ fn empty_optional_masks_empty_collections_and_multi_entry_decoding() {
         sde.load_cfsd_nested("res:/staticdata/globaltypes.fsdbinary"),
         Err(SdeError::InvalidSchema(_))
     ));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

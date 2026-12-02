@@ -247,7 +247,10 @@ async fn test_live_target_multievent_and_in_space_kill_notification() {
     let ship_b = s2.ship_id.expect("PILOT_2 starter ship");
     rpc(&ctx, &mut s1, "stationSvc", "Undock", &[]).await.unwrap();
     rpc(&ctx, &mut s2, "stationSvc", "Undock", &[]).await.unwrap();
-    ctx.clock().advance_secs(11);
+    let jita_h = ctx.systems.get_or_spawn(JITA_SYS);
+    // Undock grants 30 ticks of undock invulnerability; step physics past it so AddTarget can lock.
+    ctx.advance_secs(31);
+    jita_h.step_manual(31.0).await.unwrap();
     let _ = (drain_events(&ctx, &mut s1, PILOT_1), drain_events(&ctx, &mut s2, PILOT_2));
 
     // Extracts the `('OnTarget', sub, id, '')` entries carried by standalone `OnMultiEvent` payloads.

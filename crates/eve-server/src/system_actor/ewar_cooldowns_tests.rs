@@ -190,9 +190,11 @@ async fn tidi_crash_recovery_unrebased_sim_clock_scales_and_advances_after_boot(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn boot_db_pending_merge_handle_view_same_key_no_resurrection_and_cold_epoch_safety() {
-    let (reg, db, _sde) = test_registry_with_db();
+    // Pin `db.clock()` to a fixed virtual clock so boot remaining-time merges cannot observe a
+    // wall-clock whole-second boundary between sampling `now` and `persist_cooldown_payload`.
+    let (reg, db, clock) = test_tidi_reg(1_750_350_000, None);
     let jita = 30_000_142_u32;
-    let now = db.clock().now_unix_secs() as f64;
+    let now = clock.now_unix_secs() as f64;
     let (k_rm, k_db, k_un) = (
         (520_001_i64, 620_001_i64, 11_370_u32),
         (520_002_i64, 620_002_i64, 11_370_u32),
@@ -221,13 +223,19 @@ async fn boot_db_pending_merge_handle_view_same_key_no_resurrection_and_cold_epo
 
     let view = h.view();
     assert!(!view.module_cooldowns.boot_db_pending_merge);
-    assert!((view.module_cooldowns.reactivation_cooldowns[&k_rm].delay_s - 5.0).abs() < 1e-6);
-    assert!((view.module_cooldowns.reactivation_cooldowns[&k_db].delay_s - 30.0).abs() < 1e-6);
-    assert!((view.module_cooldowns.reactivation_cooldowns[&k_un].delay_s - 25.0).abs() < 1e-6);
+    let (k_rm_d, k_db_d, k_un_d) = (
+        view.module_cooldowns.reactivation_cooldowns[&k_rm].delay_s,
+        view.module_cooldowns.reactivation_cooldowns[&k_db].delay_s,
+        view.module_cooldowns.reactivation_cooldowns[&k_un].delay_s,
+    );
+    assert!((k_rm_d - 5.0).abs() < 1e-6, "expected k_rm view delay_s 5.0, got {k_rm_d}");
+    assert!((k_db_d - 30.0).abs() < 1e-6, "expected k_db view delay_s 30.0, got {k_db_d}");
+    assert!((k_un_d - 25.0).abs() < 1e-6, "expected k_un view delay_s 25.0, got {k_un_d}");
     let db_after = load_cold_system_module_cooldowns_from_db(&db, jita);
-    assert!((db_after[&k_rm].delay_s - 5.0).abs() < 1e-6);
-    assert!((db_after[&k_db].delay_s - 30.0).abs() < 1e-6);
-    assert!((db_after[&k_un].delay_s - 25.0).abs() < 1e-6);
+    let (db_rm_d, db_db_d, db_un_d) = (db_after[&k_rm].delay_s, db_after[&k_db].delay_s, db_after[&k_un].delay_s);
+    assert!((db_rm_d - 5.0).abs() < 1e-6, "expected k_rm db delay_s 5.0, got {db_rm_d}");
+    assert!((db_db_d - 30.0).abs() < 1e-6, "expected k_db db delay_s 30.0, got {db_db_d}");
+    assert!((db_un_d - 25.0).abs() < 1e-6, "expected k_un db delay_s 25.0, got {db_un_d}");
 
     h.clear_all_module_cooldowns_sync().unwrap();
     assert!(!h.test_with_actor_state_async(|st| st.module_cooldowns.pending_db_clear_all).await);

@@ -1747,8 +1747,8 @@ async fn apply_primary_weapon_damage_and_finalize(
     } else {
         let is_invuln = crate::services::insurgency_services::is_insurgency_stronghold_invulnerable(ctx, sys_id, target_ball_id);
         let is_capsuleer_or_corp_ship =
-            super::combat_missiles_aoe::active_ship_victim_char_id(ctx, target_ball_id).is_some()
-                || super::combat_missiles_aoe::is_corp_owned_ship_ball(ctx, target_ball_id);
+            super::combat_missiles_aoe::active_ship_victim_char_id(ctx, sys_id, target_ball_id).is_some()
+                || super::combat_missiles_aoe::is_corp_owned_ship_ball(ctx, sys_id, target_ball_id);
         let attacker_for_npc_hook = (!is_capsuleer_or_corp_ship).then_some(char_id);
         let (app, dest) = if !is_invuln && final_dmg.total() > 0.0 {
             sys_handle.apply_damage_with_attacker(target_ball_id, final_dmg, attacker_for_npc_hook).await

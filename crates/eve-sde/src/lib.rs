@@ -1998,6 +1998,104 @@ pub use shared_map::SharedMap;
 pub use sqlite_queries::SdeCache;
 pub use static_domain_loaders::*;
 #[cfg(test)]
+pub(crate) mod test_temp {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    /// Returns a process- and thread-unique path under `std::env::temp_dir()`,
+    /// combining `tag`, the current process ID, and a monotonic atomic counter
+    /// so parallel test threads never collide on shared filenames.
+    pub(crate) fn unique_temp_path(tag: &str, ext: &str) -> PathBuf {
+        let seq = TEST_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let file_name = if ext.is_empty() {
+            format!("evomu_{tag}_{pid}_{seq}")
+        } else {
+            format!("evomu_{tag}_{pid}_{seq}.{ext}")
+        };
+        std::env::temp_dir().join(file_name)
+    }
+
+    /// RAII guard for a unique temporary file that removes the file and any
+    /// SQLite sidecar files (`-journal`, `-wal`, `-shm`) when dropped.
+    pub(crate) struct TempTestFile {
+        path: PathBuf,
+    }
+
+    impl TempTestFile {
+        /// Allocates a unique temporary file path without creating the file on disk.
+        pub(crate) fn new(tag: &str, ext: &str) -> Self {
+            let path = unique_temp_path(tag, ext);
+            let _ = std::fs::remove_file(&path);
+            Self { path }
+        }
+
+        /// Allocates a unique temporary file and writes `bytes` to it.
+        pub(crate) fn with_bytes(tag: &str, ext: &str, bytes: &[u8]) -> Self {
+            let file = Self::new(tag, ext);
+            std::fs::write(&file.path, bytes).expect("write temp test file");
+            file
+        }
+
+        /// Returns the underlying temporary file path.
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TempTestFile {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempTestFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+            let s = self.path.to_string_lossy();
+            for suffix in ["-journal", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{s}{suffix}"));
+            }
+        }
+    }
+
+    /// RAII guard for a unique temporary directory that creates the directory on
+    /// construction and deletes its entire tree when dropped.
+    pub(crate) struct TempTestDir {
+        path: PathBuf,
+    }
+
+    impl TempTestDir {
+        /// Allocates and creates a strictly unique temporary directory.
+        pub(crate) fn new(tag: &str) -> Self {
+            let path = unique_temp_path(tag, "");
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+
+        /// Returns the underlying temporary directory path.
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TempTestDir {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2005,7 +2103,7 @@ mod tests {
     fn test_real_sde_sqlite_open_and_counts() {
         // parity: plan:D-2, plan:S-11, feat:serverops.static-data, sde:res:/staticdata/types.fsdbinary
         // 1. Missing database path must fail clearly with SdeError::MissingDatabase (D-2)
-        let missing = SdeRegistry::open("/tmp/nonexistent_evomu_sde_db_999999.sqlite");
+        let missing = SdeRegistry::open(test_temp::unique_temp_path("lib_missing_sde", "sqlite"));
         assert!(
             matches!(missing, Err(SdeError::MissingDatabase(_))),
             "Expected MissingDatabase error on missing path, got {missing:?}"

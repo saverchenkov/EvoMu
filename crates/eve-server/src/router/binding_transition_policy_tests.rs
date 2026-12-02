@@ -993,9 +993,10 @@ fn transition_grace_store_lock_order_matches_world_snapshot_under_concurrency() 
         ctx.db.with_mut_snapshot(|_| {
             assert_eq!(ctx.reconnect_hold_session(char_id), Some(sid));
         });
-        crate::services::npc_runtime_store::with_mut_world_and_npc_runtime(
+        crate::services::npc_runtime_store::with_mut_world_and_system_npc_runtime(
             &ctx.db,
             &ctx.systems.npc_runtime_lock(),
+            jita_sys,
             |_snap, _rt| {
                 assert_eq!(ctx.reconnect_hold_session(char_id), Some(sid));
             },
@@ -1020,9 +1021,10 @@ fn transition_grace_store_lock_order_matches_world_snapshot_under_concurrency() 
                 ctx_a.db.with_mut_snapshot(|_| {
                     let _ = ctx_a.reconnect_hold_session(char_id);
                 });
-                crate::services::npc_runtime_store::with_mut_world_and_npc_runtime(
+                crate::services::npc_runtime_store::with_mut_world_and_system_npc_runtime(
                     &ctx_a.db,
                     &ctx_a.systems.npc_runtime_lock(),
+                    jita_sys,
                     |_snap, _rt| {
                         let _ = ctx_a.reconnect_hold_session(char_id);
                     },

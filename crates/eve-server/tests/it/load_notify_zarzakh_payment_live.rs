@@ -298,6 +298,7 @@ async fn test_analysis_kredits_and_expedition_dungeon_instance_notifications_liv
     rpc(&ctx, &mut sess_obs, "scanSvc", "GetCombatAnomalyInstances", &[]).await.expect("obs scan");
     let _ = ctx.drain_notifications_for_char(PILOT_B);
 
+    eve_server::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx, SYS_JITA).await;
     let anoms = rpc(&ctx, &mut sess_a, "scanSvc", "GetCombatAnomalyInstances", &[]).await.expect("jita anoms");
     let first_site_id = match anoms {
         PyRep::List(items) => items.into_iter().find_map(|it| it.dict_get("siteID").and_then(PyRep::as_str).map(str::to_string)).expect("siteID"),

@@ -1186,3 +1186,191 @@ fn issue_1630_undocked_place_plex_sell_order_ignores_jita_hangar_and_uses_vault(
     assert!(drain_balance_changed_notices(&mut notice_rx).is_empty());
     assert!(parse_item_change_notifications(&ctx.drain_notifications_for_char(char_id)).is_empty());
 }
+
+#[test]
+fn place_plex_sell_order_honors_item_id_dict_payload_and_split_hangar_stacks() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let corp_id = ctx.db.with_snapshot(|s| s.characters[&char_id].corporation_id);
+    let mut sess = jita_session(char_id, corp_id);
+    let kw = HashMap::new();
+    let now = ctx.now_unix();
+
+    let (stack_a, stack_b) = (961_701_i64, 961_702_i64);
+    let uid = ctx.db.with_mut_snapshot(|s| {
+        s.market_orders.clear();
+        s.items.retain(|_, i| i.type_id != PLEX_TYPE_ID);
+        s.quasar_commerce.plex_tx_logs.clear();
+        let cur = s.plex_vault_balance(char_id);
+        let _ = s.adjust_plex_vault(char_id, 500 - cur);
+        if let Some(ch) = s.characters.get_mut(&char_id) {
+            ch.balance = IskCents::from_isk(1_000_000_000);
+        }
+        for (iid, qty) in [(stack_a, 100), (stack_b, 100)] {
+            s.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: PLEX_TYPE_ID,
+                    owner_id: char_id,
+                    location_id: JITA_STATION_ID,
+                    flag: InventoryFlag::Hangar,
+                    quantity: qty,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        s.characters[&char_id].user_id
+    });
+    ctx.db
+        .acquire_online_lock(uid, sess.session_id, Some(char_id), true, now)
+        .expect("online lock");
+    let mut notice_rx = ctx.quasar_gateway.subscribe_session(&sess, vec![], now);
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    // 1. Explicit itemID in V24 4-arg KeyVal consumes stack_b instead of lower-id stack_a, leaving Vault untouched.
+    let item_kv = PyRep::keyval([
+        ("stationID", PyRep::Integer(JITA_STATION_ID)),
+        ("typeID", PyRep::Integer(i64::from(PLEX_TYPE_ID))),
+        ("itemID", PyRep::Integer(stack_b)),
+        ("price", PyRep::Real(5_000_000.0)),
+        ("quantity", PyRep::Integer(100)),
+    ]);
+    let res_targeted = handle(
+        &ctx,
+        &mut sess,
+        "marketProxy",
+        "PlacePlexSellOrder",
+        &[item_kv, PyRep::Bool(false), PyRep::Integer(90), PyRep::Real(0.0)],
+        &kw,
+    )
+    .unwrap()
+    .expect("targeted itemID KeyVal PlacePlexSellOrder");
+    assert_eq!(
+        res_targeted.dict_get("plexRemainingVault"),
+        Some(&PyRep::Integer(500))
+    );
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.items[&stack_a].quantity, 100);
+        assert!(!s.items.contains_key(&stack_b));
+        assert_eq!(s.plex_vault_balance(char_id), 500);
+        assert!(s.quasar_commerce.plex_tx_logs.is_empty());
+    });
+    assert!(drain_balance_changed_notices(&mut notice_rx).is_empty());
+    let notifs_b = parse_item_change_notifications(&ctx.drain_notifications_for_char(char_id));
+    assert_eq!(notifs_b.len(), 1);
+    assert_eq!(notifs_b[0].0, stack_b);
+    assert_eq!(notifs_b[0].2, 6);
+
+    // 2. Non-PLEX typeID in Dict payload rejects cleanly without touching stack_a or Vault.
+    let bad_dict = PyRep::Dict(vec![
+        (PyRep::String("stationID".into()), PyRep::Integer(JITA_STATION_ID)),
+        (PyRep::String("typeID".into()), PyRep::Integer(34)),
+        (PyRep::String("price".into()), PyRep::Real(5_000_000.0)),
+        (PyRep::String("quantity".into()), PyRep::Integer(10)),
+    ]);
+    let bad_err = handle(
+        &ctx,
+        &mut sess,
+        "marketProxy",
+        "PlacePlexSellOrder",
+        &[bad_dict, PyRep::Bool(false), PyRep::Integer(90)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(bad_err.code, "InvalidMarketOrder");
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.items[&stack_a].quantity, 100);
+        assert_eq!(s.plex_vault_balance(char_id), 500);
+    });
+
+    // 3. Docked at Jita with explicit remote stationID (Amarr 60008494) must NOT consume Jita hangar stack_a.
+    let remote_dict = PyRep::Dict(vec![
+        (PyRep::String("stationID".into()), PyRep::Integer(60_008_494)),
+        (PyRep::String("typeID".into()), PyRep::Integer(i64::from(PLEX_TYPE_ID))),
+        (PyRep::String("price".into()), PyRep::Real(5_000_000.0)),
+        (PyRep::String("quantity".into()), PyRep::Integer(25)),
+    ]);
+    let res_remote = handle(
+        &ctx,
+        &mut sess,
+        "marketProxy",
+        "PlacePlexSellOrder",
+        &[remote_dict, PyRep::Bool(false), PyRep::Integer(90)],
+        &kw,
+    )
+    .unwrap()
+    .expect("remote stationID falls back to Vault");
+    assert_eq!(res_remote.dict_get("plexRemainingVault"), Some(&PyRep::Integer(475)));
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.items[&stack_a].quantity, 100);
+        assert_eq!(s.plex_vault_balance(char_id), 475);
+        assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 1);
+    });
+    assert_eq!(drain_balance_changed_notices(&mut notice_rx).len(), 1);
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    // 4. Split hangar stacks (60 in stack_a + 60 in stack_c) cover order for 100 PLEX with zero Vault
+    //    deduction, zero full-table walks, tombstone for stack_a, and ixStackSize update for stack_c.
+    let stack_c = 961_703_i64;
+    ctx.db.with_mut_snapshot(|s| {
+        s.items.get_mut(&stack_a).unwrap().quantity = 60;
+        s.items.insert(
+            stack_c,
+            InventoryItemRecord {
+                item_id: stack_c,
+                type_id: PLEX_TYPE_ID,
+                owner_id: char_id,
+                location_id: JITA_STATION_ID,
+                flag: InventoryFlag::Hangar,
+                quantity: 60,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let _ = ctx.drain_notifications_for_char(char_id);
+    ctx.db.with_snapshot(|s| s.reset_full_table_walk_counts());
+
+    let split_kv = PyRep::keyval([
+        ("stationID", PyRep::Integer(JITA_STATION_ID)),
+        ("typeID", PyRep::Integer(i64::from(PLEX_TYPE_ID))),
+        ("itemID", PyRep::Integer(0)),
+        ("price", PyRep::Real(5_000_000.0)),
+        ("quantity", PyRep::Integer(100)),
+    ]);
+    let res_split = handle(
+        &ctx,
+        &mut sess,
+        "marketProxy",
+        "PlacePlexSellOrder",
+        &[split_kv, PyRep::Bool(false), PyRep::Integer(90)],
+        &kw,
+    )
+    .unwrap()
+    .expect("split hangar stacks cover 100 PLEX order");
+    assert_eq!(res_split.dict_get("plexRemainingVault"), Some(&PyRep::Integer(475)));
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.full_table_walk_counts()),
+        (0, 0),
+        "PlacePlexSellOrder hangar resolution must avoid full-table walks"
+    );
+    ctx.db.with_snapshot(|s| {
+        assert!(!s.items.contains_key(&stack_a));
+        assert_eq!(s.items[&stack_c].quantity, 20);
+        assert_eq!(s.plex_vault_balance(char_id), 475);
+        assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 1);
+    });
+    assert!(drain_balance_changed_notices(&mut notice_rx).is_empty());
+    let split_notifs = parse_item_change_notifications(&ctx.drain_notifications_for_char(char_id));
+    assert_eq!(split_notifs.len(), 2, "expected 2 OnItemChange notifications: {split_notifs:?}");
+    let n_a = split_notifs.iter().find(|n| n.0 == stack_a).expect("stack_a tombstone");
+    assert_eq!(n_a.2, 6);
+    let n_c = split_notifs.iter().find(|n| n.0 == stack_c).expect("stack_c partial update");
+    assert_eq!(n_c.4, 20);
+    assert_eq!(n_c.5, vec![(9, 60)]);
+}

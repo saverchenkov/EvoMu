@@ -4255,6 +4255,7 @@ async fn test_batch3_dungeon_instance_added_and_removed() {
         })
         .expect("escalation seed");
 
+    eve_server::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx, SYS_JITA).await;
     let anoms = rpc(&ctx, &mut sess_a, "scanSvc", "GetCombatAnomalyInstances", &[])
         .await
         .unwrap();
@@ -4582,6 +4583,7 @@ async fn test_batch3_incursion_influence_update() {
     )
     .await;
 
+    eve_server::services::pve_special_sites::ensure_special_sites_initialized(&ctx);
     eve_server::services::pve_special_sites::advance_pve_special_clock(&ctx, 1);
     let (inc_sys, site_id, boss_id) = eve_server::services::pve_special_sites::with_pve_special_reg(&ctx, |reg| {
         reg.incursions.values().next().and_then(|inc| {

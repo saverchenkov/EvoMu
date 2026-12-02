@@ -149,7 +149,7 @@ fn classification_isk_tiers_loot_crates_task_eviction_url_fallbacks_and_slash_er
             "InvalidClassification"
         );
     }
-    let valid_poly_json = "{\"gates\":[[[0.52,0.24],[0.76,0.24],[0.76,0.48],[0.52,0.48]]]}";
+    let valid_poly_json = "{\"polygons\":[[[0.52,0.24],[0.76,0.24],[0.76,0.48],[0.52,0.48]]]}";
     for bad_tid in [PyRep::String("not_a_number".into()), PyRep::Bool(true)] {
         assert_eq!(
             call_pd(&ctx, &mut sess, "submit", &[bad_tid, PyRep::String(valid_poly_json.into())])
@@ -258,7 +258,7 @@ fn project_discovery_ema_accuracy_avoids_binary64_drift() {
     let ctx = test_ctx();
     let mut sess = auth_session(1, 90_000_888, 98_000_001, 30_000_142);
 
-    let valid_poly = PyRep::String("{\"gates\":[[[0.52,0.24],[0.76,0.24],[0.76,0.48],[0.52,0.48]]]}".into());
+    let valid_poly = PyRep::String("{\"polygons\":[[[0.52,0.24],[0.76,0.24],[0.76,0.48],[0.52,0.48]]]}".into());
     // Task 1: accurate -> 1.0
     execute_pd_slash(&ctx, "consensus 1 true").unwrap();
     call_pd(&ctx, &mut sess, "get_new_task", &[]).unwrap();
@@ -467,7 +467,7 @@ fn ops_crowd_consensus_control_grading_payload_centroids_omega_bonus_and_url_fal
     let concordant_json_obj = PyRep::Object {
         type_name: "Classification".into(),
         args: Box::new(PyRep::String(format!(
-            "{{\"gates\":[[[{:.4},{:.4}],[{:.4},{:.4}],[{:.4},{:.4}],[{:.4},{:.4}]]]}}",
+            "{{\"polygons\":[[[{:.4},{:.4}],[{:.4},{:.4}],[{:.4},{:.4}],[{:.4},{:.4}]]]}}",
             target_1[0] - 0.12,
             target_1[1] - 0.12,
             target_1[0] + 0.12,
@@ -499,7 +499,8 @@ fn ops_crowd_consensus_control_grading_payload_centroids_omega_bonus_and_url_fal
         "TaskAlreadySubmitted"
     );
 
-    // Pilot B joins task 1 concordantly in pixel space -> confirms crowd consensus in ProjectDiscoveryStore
+    // Pilot B joins task 1: unnormalized pixel coords are rejected (PVE-163), then authentic V24
+    // normalized `{'skip': False, 'polygons': [{'vertices': [...]}]}` confirms crowd consensus.
     call_pd(&ctx, &mut sess_b, "get_new_task", &[]).unwrap(); // task 1
     let px0 = ((target_1[0] - 0.12) * 512.0).round();
     let px1 = ((target_1[0] + 0.12) * 512.0).round();
@@ -511,9 +512,30 @@ fn ops_crowd_consensus_control_grading_payload_centroids_omega_bonus_and_url_fal
         PyRep::Tuple(vec![PyRep::Real(px1), PyRep::Integer(py1)]),
         PyRep::Tuple(vec![PyRep::Real(px0), PyRep::Integer(py1)]),
     ])]);
-    let sub_b1 = call_pd(&ctx, &mut sess_b, "submit", &[PyRep::Integer(1), pixel_tuple]).unwrap();
+    assert_eq!(
+        call_pd(&ctx, &mut sess_b, "submit", &[PyRep::Integer(1), pixel_tuple])
+            .unwrap_err()
+            .code,
+        "InvalidClassification"
+    );
+    let v24_concordant = PyRep::Dict(vec![
+        (PyRep::String("skip".into()), PyRep::Bool(false)),
+        (
+            PyRep::String("polygons".into()),
+            PyRep::List(vec![PyRep::Dict(vec![(
+                PyRep::String("vertices".into()),
+                PyRep::List(vec![
+                    PyRep::List(vec![PyRep::Real(target_1[0] - 0.12), PyRep::Real(target_1[1] - 0.12)]),
+                    PyRep::List(vec![PyRep::Real(target_1[0] + 0.12), PyRep::Real(target_1[1] - 0.12)]),
+                    PyRep::List(vec![PyRep::Real(target_1[0] + 0.12), PyRep::Real(target_1[1] + 0.12)]),
+                    PyRep::List(vec![PyRep::Real(target_1[0] - 0.12), PyRep::Real(target_1[1] + 0.12)]),
+                ]),
+            )])]),
+        ),
+    ]);
+    let sub_b1 = call_pd(&ctx, &mut sess_b, "submit", &[PyRep::Integer(1), v24_concordant]).unwrap();
     let b1_acc = sub_b1.dict_get("accuracy").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    assert!(b1_acc >= 0.99 && b1_acc <= 1.0, "expected pixel polygon IoU ~1.0, got {b1_acc}");
+    assert!(b1_acc >= 0.99 && b1_acc <= 1.0, "expected V24 polygon IoU ~1.0, got {b1_acc}");
     assert_eq!(sub_b1.dict_get("AK_Reward").and_then(|v| v.as_i64()), Some(20));
 
     // Pilot C submits discordant polygon to task 2 after Pilot A establishes crowd consensus polygon
@@ -547,7 +569,7 @@ fn ops_crowd_consensus_control_grading_payload_centroids_omega_bonus_and_url_fal
     let kv_spoof_far = PyRep::keyval([
         ("consensus", PyRep::Bool(true)),
         ("accurate", PyRep::Bool(true)),
-        ("gates", far_poly_for(4)),
+        ("polygons", far_poly_for(4)),
     ]);
     let sub_c4 = call_pd(&ctx, &mut sess_c, "submit", &[PyRep::Integer(4), kv_spoof_far]).unwrap();
     assert_eq!(sub_c4.dict_get("AK_Reward").and_then(|v| v.as_i64()), Some(0));

@@ -249,7 +249,16 @@ async fn deep_on_incursion_boss_destroyed_sec_status_gain_and_incursion_tale_rpc
             .unwrap()
             .boss_destroyed = false;
     });
-    let _ = ctx.systems.get_or_spawn(stg_sys);
+    // Remove the hydrated boss ball from the system ballpark before invoking `on_incursion_boss_destroyed`,
+    // matching live combat death where the NPC ball is destroyed in space before completion payout runs.
+    assert!(
+        ctx.systems
+            .get_or_spawn(stg_sys)
+            .remove_ball(stg_boss_bid)
+            .await
+            .is_some(),
+        "hydrated incursion boss ball should be removed from ballpark before completion"
+    );
     let boss_out = on_incursion_boss_destroyed(&ctx, stg_sys, stg_boss_bid, Some(char_id))
         .await
         .expect("boss kill triggers completion")

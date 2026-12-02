@@ -222,3 +222,28 @@ fn execute_post_classification_exercises_guards_rewards_tiers_crates_and_mmos() 
         assert_eq!(out.new_bal, Some(IskCents::from_isk(2_000)));
     });
 }
+
+#[test]
+fn effective_classification_rewards_uses_named_defaults_and_honors_mmos_overrides() {
+    let default_store = ProjectDiscoveryStore::default();
+    assert_eq!(
+        effective_classification_rewards(&default_store),
+        (
+            DEFAULT_CLASSIFICATION_XP_ACCURATE,
+            DEFAULT_CLASSIFICATION_XP_INACCURATE,
+            DEFAULT_CLASSIFICATION_AK_REWARD,
+        )
+    );
+
+    let configured_store = ProjectDiscoveryStore {
+        mmos_configured: true,
+        classification_xp_accurate: 225.0,
+        classification_xp_inaccurate: 0.0,
+        classification_ak_reward: 35,
+        ..Default::default()
+    };
+    assert_eq!(
+        effective_classification_rewards(&configured_store),
+        (225.0, 0.0, 35)
+    );
+}

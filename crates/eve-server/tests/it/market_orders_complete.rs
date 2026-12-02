@@ -1549,3 +1549,278 @@ async fn get_orders_dbrow_descriptor_types() {
     .unwrap_err();
     assert_eq!(no_region_err.code, "InvalidState");
 }
+
+#[tokio::test]
+async fn test_v24_withdraw_plex_then_place_plex_sell_and_multisell_prefer_hangar_over_vault() {
+    let ctx = ServerContext::new();
+    common::pin_clock(&ctx);
+    let char_id = 90_000_001_i64;
+    let buyer_char_id = 90_000_002_i64;
+    let buyer_corp_id = 1_000_125_i64;
+    let now = ctx.now_unix();
+
+    let uid = ctx.db.with_mut_snapshot(|s| {
+        s.market_orders.clear();
+        s.items.retain(|_, i| i.type_id != PLEX_TYPE_ID);
+        s.quasar_commerce.plex_tx_logs.clear();
+        let cur = s.plex_vault_balance(char_id);
+        s.adjust_plex_vault(char_id, 50_000 - cur).expect("seed 50k PLEX vault");
+        if let Some(ch) = s.characters.get_mut(&char_id) {
+            ch.balance = IskCents::from_isk(1_000_000_000);
+        }
+        if let Some(ch2) = s.characters.get_mut(&buyer_char_id) {
+            ch2.corporation_id = buyer_corp_id;
+            ch2.balance = IskCents::from_isk(1_000_000_000);
+        }
+        let mut corp = CorporationRecord::new(buyer_corp_id, "PLEX Buyer Corp", "PBUY", buyer_char_id);
+        corp.set_division_balance(1, IskCents::from_isk(1_000_000_000));
+        s.corporations.insert(buyer_corp_id, corp);
+        s.characters[&char_id].user_id
+    });
+
+    let mut buyer_sess = setup_pilot(&ctx, 16_300, "other", "other-secret", buyer_char_id).await;
+    let buy_res = rpc(
+        &ctx,
+        &mut buyer_sess,
+        "marketProxy",
+        "PlaceBuyOrder",
+        &[
+            PyRep::Integer(JITA_STATION_ID),
+            PyRep::Integer(i64::from(PLEX_TYPE_ID)),
+            PyRep::Real(4_700_000.0),
+            PyRep::Integer(100),
+            PyRep::Integer(32_767),
+            PyRep::Integer(1),
+            PyRep::Integer(90),
+            PyRep::Bool(true),
+        ],
+    )
+    .await
+    .expect("seed corp PLEX buy order");
+    assert_eq!(buy_res.dict_get("filledImmediately"), Some(&PyRep::Bool(false)));
+
+    let mut sess = setup_pilot(&ctx, 16_301, "demo", "demo-secret", char_id).await;
+    let mut notice_rx = ctx.quasar_gateway.subscribe_session(&sess, vec![], now);
+    let _ = ctx.drain_notifications_for_char(char_id);
+
+    // 1. Live V24 flow: WithdrawPlexFromVault(100, 60003760, 'VaultToMarket', 4) -> PlacePlexSellOrder(100)
+    let wd_100 = rpc(
+        &ctx,
+        &mut sess,
+        "invbroker",
+        "WithdrawPlexFromVault",
+        &[
+            PyRep::Integer(100),
+            PyRep::Integer(JITA_STATION_ID),
+            PyRep::String("VaultToMarket".into()),
+            PyRep::Integer(4),
+        ],
+    )
+    .await
+    .expect("WithdrawPlexFromVault 100");
+    let wd_100_ref = wd_100.as_i64().expect("withdraw tx reference");
+    let wd_notifs = ctx.drain_notifications_for_char(char_id);
+    let withdrawn_item_id = wd_notifs
+        .iter()
+        .find(|n| n.event == "OnPlexItemAddedToInventory")
+        .and_then(|n| {
+            assert_eq!(n.args.get(1).and_then(PyRep::as_i64), Some(wd_100_ref));
+            n.args.first().and_then(PyRep::as_i64)
+        })
+        .expect("OnPlexItemAddedToInventory item_id");
+
+    let item_kv = PyRep::keyval([
+        ("stationID", PyRep::Integer(JITA_STATION_ID)),
+        ("typeID", PyRep::Integer(i64::from(PLEX_TYPE_ID))),
+        ("itemID", PyRep::Integer(withdrawn_item_id)),
+        ("price", PyRep::Real(4_700_000.0)),
+        ("quantity", PyRep::Integer(100)),
+    ]);
+    let sell_res = rpc(
+        &ctx,
+        &mut sess,
+        "marketProxy",
+        "PlacePlexSellOrder",
+        &[item_kv, PyRep::Bool(false), PyRep::Integer(90), PyRep::Real(0.0)],
+    )
+    .await
+    .expect("PlacePlexSellOrder consuming withdrawn hangar stack");
+    assert_eq!(sell_res.dict_get("filledImmediately"), Some(&PyRep::Bool(true)));
+    assert_eq!(sell_res.dict_get("plexRemainingVault"), Some(&PyRep::Integer(49_900)));
+
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(
+            s.plex_vault_balance(char_id),
+            49_900,
+            "Vault must remain 49,900 (no double-deduction)"
+        );
+        assert!(
+            !s.items.contains_key(&withdrawn_item_id),
+            "Withdrawn hangar PLEX stack must be consumed"
+        );
+        assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 1);
+        assert!(s.items.values().any(|i| {
+            i.owner_id == buyer_corp_id
+                && i.type_id == PLEX_TYPE_ID
+                && i.location_id == JITA_STATION_ID
+                && i.flag == InventoryFlag::Deliveries
+                && i.quantity == 100
+        }));
+        s.items.assert_indexes_consistent();
+    });
+    let sell_notifs = ctx.drain_notifications_for_char(char_id);
+    let tomb = sell_notifs
+        .iter()
+        .find(|n| {
+            n.event == "OnItemChange"
+                && n.args.first().and_then(|r| r.dbrow_get("itemID")).and_then(PyRep::as_i64)
+                    == Some(withdrawn_item_id)
+        })
+        .expect("OnItemChange tombstone for consumed hangar PLEX");
+    assert_eq!(
+        tomb.args[0].dbrow_get("locationID").and_then(PyRep::as_i64),
+        Some(6)
+    );
+    assert!(sell_notifs
+        .iter()
+        .any(|n| n.event == "OnAccountChange" && n.args.first().and_then(PyRep::as_str) == Some("cash")));
+    assert!(!sell_notifs
+        .iter()
+        .any(|n| n.event == "OnAccountChange" && n.args.first().and_then(PyRep::as_str) == Some("plex")));
+    while let Ok(notice) = notice_rx.try_recv() {
+        assert!(
+            !notice
+                .payload
+                .as_ref()
+                .is_some_and(|p| p.type_url.ends_with("BalanceChangedNotice")),
+            "Hangar PLEX sale must not emit BalanceChangedNotice"
+        );
+    }
+
+    // 2. Partial hangar consume via PlacePlexSellOrder (150 withdrawn -> sell 50), then PlaceMultiSellOrder (100, itemID=0)
+    let wd_150 = rpc(
+        &ctx,
+        &mut sess,
+        "invbroker",
+        "WithdrawPlexFromVault",
+        &[
+            PyRep::Integer(150),
+            PyRep::Integer(JITA_STATION_ID),
+            PyRep::String("VaultToMarket".into()),
+            PyRep::Integer(4),
+        ],
+    )
+    .await
+    .expect("WithdrawPlexFromVault 150");
+    let wd_150_ref = wd_150.as_i64().expect("withdraw 150 tx reference");
+    assert!(wd_150_ref > wd_100_ref);
+    let part_item_id = ctx
+        .drain_notifications_for_char(char_id)
+        .iter()
+        .find(|n| n.event == "OnPlexItemAddedToInventory")
+        .and_then(|n| {
+            assert_eq!(n.args.get(1).and_then(PyRep::as_i64), Some(wd_150_ref));
+            n.args.first().and_then(PyRep::as_i64)
+        })
+        .expect("partial OnPlexItemAddedToInventory");
+
+    let part_kv = PyRep::keyval([
+        ("stationID", PyRep::Integer(JITA_STATION_ID)),
+        ("typeID", PyRep::Integer(i64::from(PLEX_TYPE_ID))),
+        ("itemID", PyRep::Integer(part_item_id)),
+        ("price", PyRep::Real(5_000_000.0)),
+        ("quantity", PyRep::Integer(50)),
+    ]);
+    let part_res = rpc(
+        &ctx,
+        &mut sess,
+        "marketProxy",
+        "PlacePlexSellOrder",
+        &[part_kv, PyRep::Bool(false), PyRep::Integer(90), PyRep::Real(0.0)],
+    )
+    .await
+    .expect("PlacePlexSellOrder partial hangar consume");
+    assert_eq!(part_res.dict_get("plexRemainingVault"), Some(&PyRep::Integer(49_750)));
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.plex_vault_balance(char_id), 49_750);
+        assert_eq!(s.items[&part_item_id].quantity, 100);
+        assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 2);
+    });
+    let part_notifs = ctx.drain_notifications_for_char(char_id);
+    let part_ic = part_notifs
+        .iter()
+        .find(|n| n.event == "OnItemChange")
+        .expect("partial OnItemChange");
+    assert_eq!(
+        part_ic.args[0].dbrow_get("quantity").and_then(PyRep::as_i64),
+        Some(100)
+    );
+    assert!(part_notifs.iter().any(|n| n.event == "OnOwnOrdersChanged"));
+
+    let multi_entry = PyRep::keyval([
+        ("stationID", PyRep::Integer(JITA_STATION_ID)),
+        ("typeID", PyRep::Integer(i64::from(PLEX_TYPE_ID))),
+        ("itemID", PyRep::Integer(0)),
+        ("price", PyRep::Real(5_100_000.0)),
+        ("quantity", PyRep::Integer(100)),
+    ]);
+    let multi_res = rpc(
+        &ctx,
+        &mut sess,
+        "marketProxy",
+        "PlaceMultiSellOrder",
+        &[PyRep::List(vec![multi_entry]), PyRep::Bool(false), PyRep::Integer(90)],
+    )
+    .await
+    .expect("PlaceMultiSellOrder consumes remaining hangar PLEX");
+    assert_eq!(multi_res.dict_get("filledImmediately"), Some(&PyRep::Bool(false)));
+    ctx.db.with_snapshot(|s| {
+        assert!(!s.items.contains_key(&part_item_id));
+        assert_eq!(s.plex_vault_balance(char_id), 49_750);
+        assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 2);
+    });
+    let multi_notifs = ctx.drain_notifications_for_char(char_id);
+    assert!(multi_notifs.iter().any(|n| {
+        n.event == "OnItemChange"
+            && n.args.first().and_then(|r| r.dbrow_get("itemID")).and_then(PyRep::as_i64)
+                == Some(part_item_id)
+            && n.args.first().and_then(|r| r.dbrow_get("locationID")).and_then(PyRep::as_i64)
+                == Some(6)
+    }));
+
+    // 3. Direct Vault fallback with 0 hangar PLEX deducts Vault once, logs tx, and emits BalanceChangedNotice.
+    let vault_res = rpc(
+        &ctx,
+        &mut sess,
+        "marketProxy",
+        "PlacePlexSellOrder",
+        &[PyRep::Real(5_200_000.0), PyRep::Integer(50), PyRep::Integer(90)],
+    )
+    .await
+    .expect("direct Vault fallback via dispatch_rpc");
+    assert_eq!(vault_res.dict_get("plexRemainingVault"), Some(&PyRep::Integer(49_700)));
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(s.plex_vault_balance(char_id), 49_700);
+        assert_eq!(s.quasar_commerce.plex_tx_logs.len(), 3);
+        let log = &s.quasar_commerce.plex_tx_logs[2];
+        assert_eq!(log.user_id, uid);
+        assert_eq!(log.amount, -50);
+        assert_eq!(log.balance_after, 49_700);
+        s.items.assert_indexes_consistent();
+    });
+    let mut saw_balance_notice = false;
+    while let Ok(notice) = notice_rx.try_recv() {
+        if notice
+            .payload
+            .as_ref()
+            .is_some_and(|p| p.type_url.ends_with("BalanceChangedNotice"))
+        {
+            saw_balance_notice = true;
+        }
+    }
+    assert!(saw_balance_notice, "direct Vault fallback must emit BalanceChangedNotice");
+    let vault_notifs = ctx.drain_notifications_for_char(char_id);
+    assert!(vault_notifs
+        .iter()
+        .any(|n| n.event == "OnAccountChange" && n.args.first().and_then(PyRep::as_str) == Some("plex")));
+}

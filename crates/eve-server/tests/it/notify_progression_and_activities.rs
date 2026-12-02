@@ -1903,6 +1903,7 @@ async fn batch10_ess_fw_hacking_security_dbs_and_mining() {
     let mut sess_jita = setup_pilot_in_space(&ctx, PILOT_A, 700_570, 587, SYS_JITA, false).await;
     let mut sess_obs = setup_pilot_in_space(&ctx, PILOT_B, 700_571, 587, SYS_JITA, false).await;
     let jita_sys = ctx.systems.get_or_spawn(SYS_JITA);
+    eve_server::services::pve_exploration::ensure_system_pve_sites_seeded(&ctx, SYS_JITA).await;
     let _ = rpc(&ctx, &mut sess_jita, "scanSvc", "GetCombatAnomalyInstances", &[]).await;
     let (can_id, site_pos) = eve_server::services::pve_exploration::with_pve_exploration_reg(&ctx, |reg| {
         reg.sites_by_system
