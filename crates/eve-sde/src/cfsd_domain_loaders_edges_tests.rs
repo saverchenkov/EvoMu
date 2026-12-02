@@ -1,27 +1,27 @@
 //! Edge-case, malformed buffer, and error-path tests for `cfsd_domain_loaders`.
 
 use super::*;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static NEXT_DOM_ID: AtomicU64 = AtomicU64::new(1);
 
 fn temp_dom_path(tag: &str) -> PathBuf {
-    let seq = NEXT_DOM_ID.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!(
-        "evomu_dom_edge_{tag}_{}_{}.fsdbinary",
-        std::process::id(),
-        seq
-    ))
+    crate::test_temp::unique_temp_path(&format!("dom_edge_{tag}"), "fsdbinary")
 }
 
-fn reg_bytes(sde: &mut SdeRegistry, res_path: &str, tag: &str, bytes: &[u8]) -> PathBuf {
-    let path = temp_dom_path(tag);
-    std::fs::write(&path, bytes).expect("write temp cfsd");
+fn reg_bytes(
+    sde: &mut SdeRegistry,
+    res_path: &str,
+    tag: &str,
+    bytes: &[u8],
+) -> crate::test_temp::TempTestFile {
+    let file = crate::test_temp::TempTestFile::with_bytes(
+        &format!("dom_edge_{tag}"),
+        "fsdbinary",
+        bytes,
+    );
     sde.resources.insert(
         res_path.to_string(),
         SdeResourceInfo {
             res_path: res_path.to_string(),
-            cdn_relative_path: path.display().to_string(),
+            cdn_relative_path: file.path().display().to_string(),
             md5: String::new(),
             byte_size: bytes.len() as u64,
             format: "cfsd".to_string(),
@@ -29,7 +29,7 @@ fn reg_bytes(sde: &mut SdeRegistry, res_path: &str, tag: &str, bytes: &[u8]) -> 
             spot: String::new(),
         },
     );
-    path
+    file
 }
 
 #[test]
@@ -318,8 +318,4 @@ fn domain_loaders_handle_empty_contraband_optional_nones_and_negative_clamps() {
     let (_, raw_types) = sde.load_raw_types_fsdbinary().expect("raw_types");
     assert_eq!(raw_types[&1234].portion_size, 1);
     assert_eq!(raw_types[&1234].meta_level, Some(-2));
-
-    for f in files {
-        let _ = std::fs::remove_file(f);
-    }
 }

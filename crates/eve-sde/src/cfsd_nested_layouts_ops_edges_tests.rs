@@ -1,10 +1,8 @@
 use super::*;
+use crate::test_temp::TempTestFile;
 use crate::{CfsdAttr, SdeError, SdeRegistry, SdeResourceInfo};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct CfsdBuilder {
     buf: Vec<u8>,
@@ -191,24 +189,18 @@ impl CfsdBuilder {
 }
 
 struct TempCfsdFile {
-    path: std::path::PathBuf,
+    file: TempTestFile,
 }
 
 impl TempCfsdFile {
     fn write(tag: &str, bytes: &[u8]) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "evomu_cfsd_edges_{tag}_{}_{seq}.fsdbinary",
-            std::process::id()
-        ));
-        std::fs::write(&path, bytes).expect("write temp cfsd");
-        Self { path }
+        Self {
+            file: TempTestFile::with_bytes(&format!("cfsd_ops_edges_{tag}"), "fsdbinary", bytes),
+        }
     }
-}
 
-impl Drop for TempCfsdFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+    fn path(&self) -> &std::path::Path {
+        self.file.path()
     }
 }
 
@@ -239,7 +231,7 @@ fn load_all_ops_layouts_with_optionals_empty_containers_and_all_union_tags() {
         // 1) All optional fields enabled + populated lists/dicts + all union variants.
         let raw_full = CfsdBuilder::build_layout(lay, rec_count, true, false);
         let f_full = TempCfsdFile::write("full", &raw_full);
-        let reg_full = registry_for_file(lay.res_path, &f_full.path, raw_full.len() as u64);
+        let reg_full = registry_for_file(lay.res_path, f_full.path(), raw_full.len() as u64);
         let decoded_full = reg_full
             .load_cfsd_nested(lay.res_path)
             .unwrap_or_else(|e| panic!("full load {}: {e}", lay.res_path));
@@ -252,7 +244,7 @@ fn load_all_ops_layouts_with_optionals_empty_containers_and_all_union_tags() {
         // 2) Optional mask = 0 (all optional fields omitted) + empty lists/dicts.
         let raw_min = CfsdBuilder::build_layout(lay, if lay.single { 1 } else { 1 }, false, true);
         let f_min = TempCfsdFile::write("min", &raw_min);
-        let reg_min = registry_for_file(lay.res_path, &f_min.path, raw_min.len() as u64);
+        let reg_min = registry_for_file(lay.res_path, f_min.path(), raw_min.len() as u64);
         let decoded_min = reg_min
             .load_cfsd_nested(lay.res_path)
             .unwrap_or_else(|e| panic!("min load {}: {e}", lay.res_path));
@@ -268,7 +260,7 @@ fn load_all_ops_layouts_with_optionals_empty_containers_and_all_union_tags() {
         .expect("dict layout");
     let raw_empty = CfsdBuilder::build_layout(dict_lay, 0, false, true);
     let f_empty = TempCfsdFile::write("empty", &raw_empty);
-    let reg_empty = registry_for_file(dict_lay.res_path, &f_empty.path, raw_empty.len() as u64);
+    let reg_empty = registry_for_file(dict_lay.res_path, f_empty.path(), raw_empty.len() as u64);
     assert!(reg_empty.load_cfsd_nested(dict_lay.res_path).unwrap().is_empty());
 }
 
@@ -297,7 +289,7 @@ fn single_helper_and_cfsd_error_paths() {
         .unwrap();
     let raw = CfsdBuilder::build_layout(lay, 1, false, true);
     let f = TempCfsdFile::write("err_size", &raw);
-    let reg_bad_size = registry_for_file(lay.res_path, &f.path, (raw.len() + 1) as u64);
+    let reg_bad_size = registry_for_file(lay.res_path, f.path(), (raw.len() + 1) as u64);
     assert!(matches!(
         reg_bad_size.load_cfsd_nested(lay.res_path),
         Err(SdeError::InvalidSchema(_))
@@ -307,7 +299,7 @@ fn single_helper_and_cfsd_error_paths() {
     let mut bad_count = raw.clone();
     bad_count[40..48].copy_from_slice(&99u64.to_le_bytes());
     let f_cnt = TempCfsdFile::write("err_cnt", &bad_count);
-    let reg_cnt = registry_for_file(lay.res_path, &f_cnt.path, bad_count.len() as u64);
+    let reg_cnt = registry_for_file(lay.res_path, f_cnt.path(), bad_count.len() as u64);
     assert!(matches!(
         reg_cnt.load_cfsd_nested(lay.res_path),
         Err(SdeError::InvalidSchema(_))
@@ -316,7 +308,7 @@ fn single_helper_and_cfsd_error_paths() {
     // 3) Truncated buffer returns error.
     let truncated = vec![0u8; 44];
     let f_trunc = TempCfsdFile::write("err_trunc", &truncated);
-    let reg_trunc = registry_for_file(lay.res_path, &f_trunc.path, truncated.len() as u64);
+    let reg_trunc = registry_for_file(lay.res_path, f_trunc.path(), truncated.len() as u64);
     assert!(reg_trunc.load_cfsd_nested(lay.res_path).is_err());
 
     // 4) Unknown union tag in CHAIN_VALUE (operations.fsdbinary has CHAIN_VALUE or ATOM_VALUE).
@@ -346,7 +338,7 @@ fn single_helper_and_cfsd_error_paths() {
                 let tag_pos = rec0 + atom_attr.offset + sz;
                 raw_u[tag_pos..tag_pos + 8].copy_from_slice(&999_999u64.to_le_bytes());
                 let f_tag = TempCfsdFile::write("bad_tag", &raw_u);
-                let reg_tag = registry_for_file(atom_lay.res_path, &f_tag.path, raw_u.len() as u64);
+                let reg_tag = registry_for_file(atom_lay.res_path, f_tag.path(), raw_u.len() as u64);
                 assert!(matches!(
                     reg_tag.load_cfsd_nested(atom_lay.res_path),
                     Err(SdeError::InvalidSchema(_))
@@ -369,7 +361,7 @@ fn single_helper_and_cfsd_error_paths() {
         b.buf[s_abs + 1] = 0xFE;
         b.put_u64(rec + str_attr.offset, s_rel);
         let f_utf8 = TempCfsdFile::write("bad_utf8", &b.buf);
-        let reg_utf8 = registry_for_file(lay.res_path, &f_utf8.path, b.buf.len() as u64);
+        let reg_utf8 = registry_for_file(lay.res_path, f_utf8.path(), b.buf.len() as u64);
         assert!(reg_utf8.load_cfsd_nested(lay.res_path).is_err());
     }
     let _ = union_lay;

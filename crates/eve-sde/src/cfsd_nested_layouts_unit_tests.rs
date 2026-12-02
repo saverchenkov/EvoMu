@@ -129,17 +129,16 @@ fn const_constructors_and_all_23_nested_layouts_decode_cleanly() {
         assert!(!found.single);
 
         let raw = build_synthetic_nested_file(lay);
-        let tmp = std::env::temp_dir().join(format!(
-            "evomu_nested_lay_{}_{}.fsdbinary",
-            idx,
-            std::process::id()
-        ));
-        std::fs::write(&tmp, &raw).expect("write nested cfsd");
+        let tmp = crate::test_temp::TempTestFile::with_bytes(
+            &format!("nested_lay_{idx}"),
+            "fsdbinary",
+            &raw,
+        );
         sde.resources.insert(
             lay.res_path.to_string(),
             SdeResourceInfo {
                 res_path: lay.res_path.to_string(),
-                cdn_relative_path: tmp.display().to_string(),
+                cdn_relative_path: tmp.path().display().to_string(),
                 md5: String::new(),
                 byte_size: raw.len() as u64,
                 format: "cfsd".to_string(),
@@ -166,7 +165,7 @@ fn const_constructors_and_all_23_nested_layouts_decode_cleanly() {
                 );
             }
         }
-        let _ = std::fs::remove_file(&tmp);
+        drop(tmp);
     }
 }
 
@@ -199,18 +198,14 @@ fn cfsd_nested_empty_bucket_masked_attrs_pin_mismatch_count_error_and_starter_sy
     // Clear optional mask after populate_cfsd_obj so all non-zero-bit attrs are masked out (L224)
     buf[rec_abs + mask_off..rec_abs + mask_off + 4].copy_from_slice(&0u32.to_le_bytes());
 
-    let tmp = std::env::temp_dir().join(format!(
-        "evomu_nested_edge_{}.fsdbinary",
-        std::process::id()
-    ));
-    std::fs::write(&tmp, &buf).expect("write nested edge blob");
+    let tmp = crate::test_temp::TempTestFile::with_bytes("nested_layouts_edge", "fsdbinary", &buf);
 
     let mut sde = SdeRegistry::default();
     sde.resources.insert(
         masked_lay.res_path.to_string(),
         SdeResourceInfo {
             res_path: masked_lay.res_path.to_string(),
-            cdn_relative_path: tmp.display().to_string(),
+            cdn_relative_path: tmp.path().display().to_string(),
             md5: String::new(),
             byte_size: buf.len() as u64,
             format: "cfsd".to_string(),
@@ -246,35 +241,28 @@ fn cfsd_nested_empty_bucket_masked_attrs_pin_mismatch_count_error_and_starter_sy
         sde.load_cfsd_nested(masked_lay.res_path),
         Err(crate::SdeError::InvalidSchema(msg)) if msg.contains("header says 99")
     ));
-    let _ = std::fs::remove_file(&tmp);
+    drop(tmp);
 
     // 2. starter_shipcaster_systems_by_race branches (cfsd_nested_tables.rs L540, L547, L549, L551-552, L575-578)
     let sde_no_db = SdeRegistry::default();
     assert!(sde_no_db.starter_shipcaster_systems_by_race().is_empty());
     let sde_missing_db = SdeRegistry {
-        db_path: Some(std::env::temp_dir().join(format!(
-            "evomu_starter_nonexistent_{}.sqlite",
-            std::process::id()
-        ))),
+        db_path: Some(crate::test_temp::unique_temp_path(
+            "nested_layouts_starter_nonexistent",
+            "sqlite",
+        )),
         ..SdeRegistry::default()
     };
     assert!(sde_missing_db.starter_shipcaster_systems_by_race().is_empty());
 
-    let empty_db = std::env::temp_dir().join(format!(
-        "evomu_starter_empty_{}.sqlite",
-        std::process::id()
-    ));
-    let schools_db = std::env::temp_dir().join(format!(
-        "evomu_starter_schools_{}.sqlite",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_file(&empty_db);
-    let _ = std::fs::remove_file(&schools_db);
+    let empty_db = crate::test_temp::TempTestFile::new("nested_layouts_starter_empty", "sqlite");
+    let schools_db =
+        crate::test_temp::TempTestFile::new("nested_layouts_starter_schools", "sqlite");
     {
         let _c = rusqlite::Connection::open(&empty_db).expect("create empty db");
     }
     let sde_empty_db = SdeRegistry {
-        db_path: Some(empty_db.clone()),
+        db_path: Some(empty_db.path().to_path_buf()),
         ..SdeRegistry::default()
     };
     assert!(sde_empty_db.starter_shipcaster_systems_by_race().is_empty());
@@ -295,7 +283,7 @@ fn cfsd_nested_empty_bucket_masked_attrs_pin_mismatch_count_error_and_starter_sy
         .expect("populate starter db");
     }
     let mut sde_sc = SdeRegistry {
-        db_path: Some(schools_db.clone()),
+        db_path: Some(schools_db.path().to_path_buf()),
         ..SdeRegistry::default()
     };
     std::sync::Arc::make_mut(&mut sde_sc.school_starting_stations)
@@ -384,6 +372,4 @@ fn cfsd_nested_empty_bucket_masked_attrs_pin_mismatch_count_error_and_starter_sy
     assert_eq!(starters.get(&30009103), Some(&(4, None)));
     assert_eq!(starters.get(&30009104), Some(&(8, None)));
     assert!(!starters.contains_key(&30009105));
-    let _ = std::fs::remove_file(&empty_db);
-    let _ = std::fs::remove_file(&schools_db);
 }

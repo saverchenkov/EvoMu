@@ -2,11 +2,43 @@
 //! resolution in `SdeRegistry::cdn_resource_path`.
 
 use eve_sde::{SdeRegistry, SdeResourceInfo};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempTestDir {
+    path: PathBuf,
+}
+
+impl TempTestDir {
+    fn new(tag: &str) -> Self {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "evomu_{tag}_{}_{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 #[test]
 fn cdn_resource_path_respects_resfiles_and_shared_cache_env_vars() {
-    let base = std::env::temp_dir().join(format!("evomu_resfiles_env_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
+    let base_dir = TempTestDir::new("resfiles_env_cov");
+    let base = base_dir.path();
     let sub_res = base.join("ResFiles");
     std::fs::create_dir_all(&sub_res).unwrap();
     let direct_file = base.join("direct.fsdbinary");
@@ -147,5 +179,4 @@ fn cdn_resource_path_respects_resfiles_and_shared_cache_env_vars() {
     );
     assert!(sde.load_new_activity_ids().is_err());
     std::env::remove_var("EVOMU_RESFILES_DIR");
-    let _ = std::fs::remove_dir_all(&base);
 }
