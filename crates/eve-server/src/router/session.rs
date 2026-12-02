@@ -300,6 +300,38 @@ impl ServerContext {
         })?;
         Ok((char_id, sys_id, ship_id))
     }
+
+    /// Resolves a character's active solar system ID from `session.solar_system_id`, falling back
+    /// to the persisted character row when the session lacks a cached solar system ID.
+    /// Filters out `0` (unset) solar system IDs so unhydrated defaults fail closed.
+    pub fn resolve_character_solar_system_id(
+        &self,
+        session: &SessionState,
+        char_id: i64,
+    ) -> Option<SolarSystemId> {
+        session.solar_system_id.filter(|&sid| sid > 0).or_else(|| {
+            self.db.with_snapshot(|snap| {
+                snap.characters
+                    .get(&char_id)
+                    .map(|c| c.solar_system_id)
+                    .filter(|&sid| sid > 0)
+            })
+        })
+    }
+
+    /// Resolves the session's active solar system ID from `session.solar_system_id` or the
+    /// selected character's persisted DB row, failing closed with `NotInSpace` when absent.
+    pub fn resolve_session_solar_system_id(
+        &self,
+        session: &SessionState,
+    ) -> Result<SolarSystemId, BridgeRpcError> {
+        if let Some(cid) = session.character_id {
+            self.resolve_character_solar_system_id(session, cid)
+        } else {
+            session.solar_system_id.filter(|&sid| sid > 0)
+        }
+        .ok_or_else(Self::not_in_space_error)
+    }
 }
 
 #[cfg(test)]
