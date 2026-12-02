@@ -84,75 +84,78 @@ pub(crate) fn sync_all_alliance_timers(ctx: &ServerContext) {
 fn sync_alliance_timers(ctx: &ServerContext, aid: i64) -> bool {
     let now_unix = ctx.now_unix();
     let has_due = ctx.db.with_snapshot(|snap| {
-        let alliance_exists = snap.alliances.contains_key(&aid);
         snap.alliance_war_state.alliances.get(&aid).is_some_and(|meta| {
-            (alliance_exists
-                && meta.applications.iter().any(|app| {
-                    app.3 == "Accepted"
-                        && app.4.is_some_and(|eff| now_unix >= eff)
-                        && snap.alliances.alliance_of_corp(app.0).is_none()
-                }))
+            meta.applications
+                .iter()
+                .any(|app| app.3 == "Accepted" && app.4.is_some_and(|eff| now_unix >= eff))
                 || meta.pending_leaves.values().any(|&eff| now_unix >= eff)
         })
     });
     if !has_due {
         return false;
     }
-    // Mutate timer state and authoritative alliance membership in a single snapshot transaction so
-    // disbanded alliances or corps that joined another alliance before maturity never hijack ownership.
+    // Resolve matured applications and due leaves atomically in one snapshot transaction so
+    // disbanded or conflicted applications retire immediately out of "Accepted" and cannot
+    // re-admit kicked GM-accepted or former cross-alliance corps on follow-up reads.
     let (joined, left, closed) = ctx
         .db
         .try_with_mut_snapshot(|snap| {
-            let alliance_exists = snap.alliances.contains_key(&aid);
             let mut joined = Vec::new();
             let mut left = Vec::new();
-            let (due_joins, due_leaves) = if let Some(meta) = snap.alliance_war_state.alliances.get(&aid) {
-                let joins: Vec<i64> = if alliance_exists {
-                    let mut seen = std::collections::HashSet::new();
+            let due_apps: Vec<(usize, i64)> = snap
+                .alliance_war_state
+                .alliances
+                .get(&aid)
+                .map(|meta| {
                     meta.applications
                         .iter()
-                        .filter(|app| {
-                            app.3 == "Accepted"
-                                && app.4.is_some_and(|eff| now_unix >= eff)
-                                && snap.alliances.alliance_of_corp(app.0).is_none()
-                                && seen.insert(app.0)
+                        .enumerate()
+                        .filter(|(_, app)| {
+                            app.3 == "Accepted" && app.4.is_some_and(|eff| now_unix >= eff)
                         })
-                        .map(|app| app.0)
+                        .map(|(idx, app)| (idx, app.0))
                         .collect()
+                })
+                .unwrap_or_default();
+            for (idx, cid) in due_apps {
+                let alliance_exists = snap.alliances.contains_key(&aid);
+                let current_owner = snap.alliances.alliance_of_corp(cid);
+                if !alliance_exists || matches!(current_owner, Some(other) if other != aid) {
+                    if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
+                        if let Some(app) = meta.applications.get_mut(idx) {
+                            app.3 = "Cancelled".into();
+                        }
+                    }
+                } else if current_owner == Some(aid) {
+                    if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
+                        if let Some(app) = meta.applications.get_mut(idx) {
+                            app.3 = "Joined".into();
+                        }
+                    }
                 } else {
-                    Vec::new()
-                };
-                let leaves: Vec<i64> = meta
+                    snap.set_corporation_alliance(cid, Some(aid));
+                    if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
+                        if let Some(app) = meta.applications.get_mut(idx) {
+                            app.3 = "Joined".into();
+                        }
+                        if !meta
+                            .employment_history
+                            .iter()
+                            .any(|e| e.0 == cid && e.2.is_none())
+                        {
+                            meta.employment_history.push((cid, now_unix, None));
+                        }
+                    }
+                    joined.push(cid);
+                }
+            }
+            if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
+                let due_leaves: Vec<i64> = meta
                     .pending_leaves
                     .iter()
                     .filter(|(_, &eff)| now_unix >= eff)
                     .map(|(&cid, _)| cid)
                     .collect();
-                (joins, leaves)
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            for cid in due_joins {
-                if !snap.alliances.contains_key(&aid)
-                    || snap.alliances.alliance_of_corp(cid).is_some()
-                {
-                    continue;
-                }
-                snap.set_corporation_alliance(cid, Some(aid));
-                if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
-                    for app in &mut meta.applications {
-                        if app.0 == cid
-                            && app.3 == "Accepted"
-                            && app.4.is_some_and(|eff| now_unix >= eff)
-                        {
-                            app.3 = "Joined".into();
-                        }
-                    }
-                    meta.employment_history.push((cid, now_unix, None));
-                }
-                joined.push(cid);
-            }
-            if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
                 for cid in due_leaves {
                     meta.pending_leaves.remove(&cid);
                     left.push(cid);
@@ -163,6 +166,11 @@ fn sync_alliance_timers(ctx: &ServerContext, aid: i64) -> bool {
                         .find(|r| r.0 == cid && r.2.is_none())
                     {
                         r.2 = Some(now_unix);
+                    }
+                    for app in &mut meta.applications {
+                        if app.0 == cid && app.3 == "Accepted" {
+                            app.3 = "Cancelled".into();
+                        }
                     }
                 }
             }

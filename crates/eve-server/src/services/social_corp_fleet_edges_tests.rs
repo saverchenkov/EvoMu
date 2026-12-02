@@ -1973,7 +1973,7 @@ async fn sync_alliance_timers_skips_disbanded_and_cross_alliance_accepted_apps()
     let _ = ctx.drain_notifications_for_char(member_char);
 
     // Mature the `aid_a` application timer: must NOT hijack `member_corp` away from `aid_b`,
-    // must NOT mark the application "Joined" or push employment history, and must NOT notify.
+    // must retire the conflicting app as "Cancelled" without pushing history or notifying.
     set_clock_unix(&ctx, 1_750_000_000 + 86_401);
     assert!(!sync_alliance_timers(&ctx, aid_a));
     ctx.db.with_snapshot(|snap| {
@@ -1984,8 +1984,8 @@ async fn sync_alliance_timers_skips_disbanded_and_cross_alliance_accepted_apps()
         assert_eq!(snap.characters[&member_char].alliance_id, Some(aid_b));
         assert!(snap.wars[&war_id].active);
         let meta = &snap.alliance_war_state.alliances[&aid_a];
-        assert!(meta.applications.iter().any(|app| app.0 == member_corp && app.3 == "Accepted"));
-        assert!(!meta.applications.iter().any(|app| app.0 == member_corp && app.3 == "Joined"));
+        assert!(meta.applications.iter().any(|app| app.0 == member_corp && app.3 == "Cancelled"));
+        assert!(!meta.applications.iter().any(|app| app.0 == member_corp && (app.3 == "Accepted" || app.3 == "Joined")));
         assert!(!meta.employment_history.iter().any(|r| r.0 == member_corp));
     });
     for cid in [exec_char, member_char] {
@@ -1997,21 +1997,59 @@ async fn sync_alliance_timers_skips_disbanded_and_cross_alliance_accepted_apps()
         );
     }
 
-    // 2. Now make `member_corp` solo again, and disband `aid_a` from `snap.alliances` while its
-    //    matured Accepted application still sits in `alliance_war_state`: sync must still skip it.
+    // Even after `member_corp` later leaves `aid_b` while `aid_a` remains alive, follow-up reads
+    // and timer sweeps on `aid_a` must NOT abduct the now-solo corp into `aid_a`.
     ctx.db.with_mut_snapshot(|snap| {
         snap.set_corporation_alliance(member_corp, None);
-        snap.set_corporation_alliance(exec_corp, None);
-        snap.alliances.remove(&aid_a);
     });
+    let _ = call_social(
+        &ctx,
+        &mut exec_sess,
+        "allianceRegistry",
+        "GetAllianceMembers",
+        vec![PyRep::Integer(aid_a)],
+    )
+    .await
+    .expect("GetAllianceMembers should succeed");
+    sync_all_alliance_timers(&ctx);
     assert!(!sync_alliance_timers(&ctx, aid_a));
     ctx.db.with_snapshot(|snap| {
-        assert!(!snap.alliances.contains_key(&aid_a));
         assert_eq!(snap.alliances.alliance_of_corp(member_corp), None);
         assert_eq!(snap.corporations[&member_corp].alliance_id, None);
+        assert!(!snap.alliances[&aid_a].member_corp_ids.contains(&member_corp));
         let meta = &snap.alliance_war_state.alliances[&aid_a];
-        assert!(meta.applications.iter().any(|app| app.0 == member_corp && app.3 == "Accepted"));
-        assert!(!meta.applications.iter().any(|app| app.0 == member_corp && app.3 == "Joined"));
+        assert!(meta.applications.iter().any(|app| app.0 == member_corp && app.3 == "Cancelled"));
+        assert!(!meta.employment_history.iter().any(|r| r.0 == member_corp));
+    });
+    for cid in [exec_char, member_char] {
+        assert!(
+            !ctx.drain_notifications_for_char(cid)
+                .iter()
+                .any(|n| n.event == "OnAllianceMemberChanged"),
+            "subsequent solo read/sweep on live aid_a must not emit OnAllianceMemberChanged"
+        );
+    }
+
+    // 2. Disbanded alliance (`aid_disband` missing from `snap.alliances`) with a matured Accepted app
+    //    must retire it to "Cancelled" without mutating solo membership or notifying.
+    let aid_disband = 99_950_013_i64;
+    with_alliance_war_state(&ctx, |st| {
+        st.alliances.entry(aid_disband).or_default().applications.push((
+            member_corp,
+            "Disbanded target".into(),
+            1_750_000_000,
+            "Accepted".into(),
+            Some(1_750_000_000 + 86_400),
+        ));
+    });
+    assert!(!sync_alliance_timers(&ctx, aid_disband));
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.alliances.contains_key(&aid_disband));
+        assert_eq!(snap.alliances.alliance_of_corp(member_corp), None);
+        assert_eq!(snap.corporations[&member_corp].alliance_id, None);
+        let meta = &snap.alliance_war_state.alliances[&aid_disband];
+        assert!(meta.applications.iter().any(|app| app.0 == member_corp && app.3 == "Cancelled"));
+        assert!(!meta.applications.iter().any(|app| app.0 == member_corp && (app.3 == "Accepted" || app.3 == "Joined")));
         assert!(!meta.employment_history.iter().any(|r| r.0 == member_corp));
     });
     for cid in [exec_char, member_char] {
@@ -2020,6 +2058,187 @@ async fn sync_alliance_timers_skips_disbanded_and_cross_alliance_accepted_apps()
                 .iter()
                 .any(|n| n.event == "OnAllianceMemberChanged"),
             "disbanded alliance matured Accepted app must not emit OnAllianceMemberChanged"
+        );
+    }
+    let _ = exec_corp;
+}
+
+#[tokio::test]
+async fn gm_force_accept_application_kick_and_delete_member_stay_solo_across_reads() {
+    let (ctx, mut exec_sess, mut member_sess) = setup_sandbox();
+    exec_sess.role |= eve_machonet::service_roles::ROLE_GMH;
+    set_clock_unix(&ctx, 1_750_100_000);
+    let aid = create_test_alliance(&ctx, &mut exec_sess, "GM Force Target", "GMFT").await;
+    let member_corp = 98_100_002_i64;
+    let exec_corp = 98_100_001_i64;
+    let exec_char = 91_000_001_i64;
+    let member_char = 91_000_002_i64;
+
+    let _ = ctx.db.acquire_online_lock(exec_char as u64, 811, Some(exec_char), true, 1_750_100_000);
+    let _ = ctx.db.acquire_online_lock(member_char as u64, 812, Some(member_char), true, 1_750_100_000);
+
+    // 1. GMForceAcceptApplication -> KickMember -> follow-up GetAlliance / GetAllianceMembers / sweep.
+    call_social(
+        &ctx,
+        &mut member_sess,
+        "corpRegistry",
+        "ApplyToJoinAlliance",
+        vec![PyRep::Integer(aid), PyRep::String("GM fast join".into())],
+    )
+    .await
+    .expect("ApplyToJoinAlliance succeeds");
+    call_social(
+        &ctx,
+        &mut exec_sess,
+        "allianceRegistry",
+        "GMForceAcceptApplication",
+        vec![PyRep::Integer(member_corp)],
+    )
+    .await
+    .expect("GMForceAcceptApplication succeeds");
+    let _ = ctx.drain_notifications_for_char(exec_char);
+    let _ = ctx.drain_notifications_for_char(member_char);
+
+    let kicked = call_social(
+        &ctx,
+        &mut exec_sess,
+        "allianceRegistry",
+        "KickMember",
+        vec![PyRep::Integer(member_corp)],
+    )
+    .await
+    .expect("KickMember succeeds");
+    assert_eq!(find_keyval_field(&kicked, "removed"), Some(&PyRep::Bool(true)));
+    assert_eq!(find_keyval_field(&kicked, "allianceClosed"), Some(&PyRep::Bool(false)));
+    let _ = ctx.drain_notifications_for_char(exec_char);
+    let _ = ctx.drain_notifications_for_char(member_char);
+
+    // Subsequent read-only RPCs and full sweeps must keep `member_corp` solo.
+    set_clock_unix(&ctx, 1_750_100_000 + 5);
+    let _ = call_social(
+        &ctx,
+        &mut exec_sess,
+        "allianceRegistry",
+        "GetAlliance",
+        vec![PyRep::Integer(aid)],
+    )
+    .await
+    .expect("GetAlliance succeeds");
+    let members_rs = call_social(
+        &ctx,
+        &mut exec_sess,
+        "allianceRegistry",
+        "GetAllianceMembers",
+        vec![PyRep::Integer(aid)],
+    )
+    .await
+    .expect("GetAllianceMembers succeeds");
+    let member_ids: Vec<i64> = rs_rows(&members_rs)
+        .into_iter()
+        .filter_map(|r| r.first().and_then(|v| v.as_i64()))
+        .collect();
+    assert_eq!(member_ids, vec![exec_corp]);
+    sync_all_alliance_timers(&ctx);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.alliances.alliance_of_corp(member_corp), None);
+        assert!(!snap.alliances[&aid].member_corp_ids.contains(&member_corp));
+        assert_eq!(snap.corporations[&member_corp].alliance_id, None);
+        let meta = &snap.alliance_war_state.alliances[&aid];
+        assert!(!meta.applications.iter().any(|app| app.0 == member_corp && app.3 == "Accepted"));
+        assert!(meta.applications.iter().any(|app| app.0 == member_corp && app.3 == "Joined"));
+        assert_eq!(
+            meta.employment_history.iter().filter(|r| r.0 == member_corp).count(),
+            1
+        );
+        assert!(meta
+            .employment_history
+            .iter()
+            .any(|r| r.0 == member_corp && r.2.is_some()));
+    });
+    for cid in [exec_char, member_char] {
+        assert!(
+            !ctx.drain_notifications_for_char(cid)
+                .iter()
+                .any(|n| n.event == "OnAllianceMemberChanged"),
+            "follow-up reads after kicking GM-accepted corp must not re-admit or notify"
+        );
+    }
+
+    // 2. GMForceAcceptApplication -> DeleteMember (24h pending leave) -> expiry + follow-up reads.
+    call_social(
+        &ctx,
+        &mut member_sess,
+        "corpRegistry",
+        "ApplyToJoinAlliance",
+        vec![PyRep::Integer(aid), PyRep::String("GM fast join 2".into())],
+    )
+    .await
+    .expect("re-apply succeeds");
+    call_social(
+        &ctx,
+        &mut exec_sess,
+        "allianceRegistry",
+        "GMForceAcceptApplication",
+        vec![PyRep::Integer(member_corp)],
+    )
+    .await
+    .expect("second GMForceAcceptApplication succeeds");
+    call_social(
+        &ctx,
+        &mut member_sess,
+        "allianceRegistry",
+        "DeleteMember",
+        vec![PyRep::Integer(member_corp)],
+    )
+    .await
+    .expect("DeleteMember succeeds");
+
+    set_clock_unix(&ctx, 1_750_100_000 + 86_410);
+    let _ = call_social(
+        &ctx,
+        &mut exec_sess,
+        "allianceRegistry",
+        "GetAllianceMembers",
+        vec![PyRep::Integer(aid)],
+    )
+    .await
+    .expect("GetAllianceMembers matures DeleteMember");
+    let _ = ctx.drain_notifications_for_char(exec_char);
+    let _ = ctx.drain_notifications_for_char(member_char);
+
+    // Extra read + sweep after leave: must stay solo with no re-admission.
+    let members_after = call_social(
+        &ctx,
+        &mut exec_sess,
+        "allianceRegistry",
+        "GetAllianceMembers",
+        vec![PyRep::Integer(aid)],
+    )
+    .await
+    .expect("GetAllianceMembers follow-up succeeds");
+    let after_ids: Vec<i64> = rs_rows(&members_after)
+        .into_iter()
+        .filter_map(|r| r.first().and_then(|v| v.as_i64()))
+        .collect();
+    assert_eq!(after_ids, vec![exec_corp]);
+    sync_all_alliance_timers(&ctx);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.alliances.alliance_of_corp(member_corp), None);
+        assert!(!snap.alliances[&aid].member_corp_ids.contains(&member_corp));
+        assert_eq!(snap.corporations[&member_corp].alliance_id, None);
+        let meta = &snap.alliance_war_state.alliances[&aid];
+        assert!(!meta.applications.iter().any(|app| app.0 == member_corp && app.3 == "Accepted"));
+        assert_eq!(
+            meta.employment_history.iter().filter(|r| r.0 == member_corp && r.2.is_none()).count(),
+            0
+        );
+    });
+    for cid in [exec_char, member_char] {
+        assert!(
+            !ctx.drain_notifications_for_char(cid)
+                .iter()
+                .any(|n| n.event == "OnAllianceMemberChanged"),
+            "follow-up reads after DeleteMember expiry on GM-accepted corp must not re-admit"
         );
     }
 }
