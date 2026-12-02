@@ -553,6 +553,12 @@ fn standing_mgr_and_paper_doll_server_handle_queries_and_apparel() {
     .expect("handled")
     .expect("GetMyPaperDollData ok");
     assert_eq!(kv_get(&my_doll, "characterID").and_then(PyRep::as_i64), Some(char_id));
+    assert_eq!(kv_get(&my_doll, "modifiers"), Some(&PyRep::List(Vec::new())));
+    assert_eq!(kv_get(&my_doll, "colors"), Some(&PyRep::List(Vec::new())));
+    assert_eq!(kv_get(&my_doll, "sculpts"), Some(&PyRep::List(Vec::new())));
+    let my_app = kv_get(&my_doll, "appearance").expect("GetMyPaperDollData appearance KeyVal");
+    assert_eq!(kv_get(my_app, "hairDarkness"), Some(&PyRep::Real(0.0)));
+    assert_eq!(kv_get(my_app, "lastUpdate"), Some(&PyRep::Integer(0)));
 
     let doll_data = handle_clones_and_sheet(
         &ctx,
@@ -1837,6 +1843,250 @@ fn indexed_paperdoll_and_list_stations_zero_full_walks() {
         assert_eq!(old_worn.location_id, station_id);
         assert_eq!(old_worn.flag, InventoryFlag::Hangar);
     });
+}
+
+#[test]
+fn get_my_paper_doll_data_returns_apply_db_row_to_doll_fields_and_errors() {
+    let mut ctx = test_ctx();
+    let kw = HashMap::new();
+    let station_id = 60_003_760_i64;
+    let boot_tid = 99_941_u32;
+    let coat_tid = 99_942_u32;
+    let hangar_hat_tid = 99_943_u32;
+    let ship_tid = 670_u32;
+    clone_type_with(&mut ctx.sde, 34, boot_tid, 1085, 30);
+    clone_type_with(&mut ctx.sde, 34, coat_tid, 1086, 30);
+    clone_type_with(&mut ctx.sde, 34, hangar_hat_tid, 1087, 30);
+    clone_type_with(&mut ctx.sde, 34, ship_tid, 29, 6);
+
+    let (user_id, female_cid, female_bloodline, male_cid, male_bloodline) =
+        ctx.db.with_mut_snapshot(|snap| {
+            let mut cids: Vec<i64> = snap.characters.keys().copied().collect();
+            cids.sort_unstable();
+            let fem_cid = cids[0];
+            let mal_cid = if cids.len() > 1 {
+                cids[1]
+            } else {
+                let mut cloned = snap.characters[&fem_cid].clone();
+                let new_id = fem_cid + 1;
+                cloned.character_id = new_id;
+                snap.characters.insert(new_id, cloned);
+                new_id
+            };
+            let uid = snap.characters[&fem_cid].user_id;
+            let f_bl = {
+                let ch = snap.characters.get_mut(&fem_cid).unwrap();
+                ch.gender = 0;
+                ch.station_id = Some(station_id);
+                ch.bloodline_id
+            };
+            let m_bl = {
+                let ch = snap.characters.get_mut(&mal_cid).unwrap();
+                ch.gender = 1;
+                ch.user_id = uid;
+                ch.station_id = Some(station_id);
+                ch.bloodline_id
+            };
+            snap.character_doll_info.remove(&fem_cid);
+            snap.character_doll_info.remove(&mal_cid);
+            (uid, fem_cid, f_bl, mal_cid, m_bl)
+        });
+
+    // 1. Auth/character error paths
+    let mut unauth_sess = SessionState::new(790);
+    let unauth_err = handle_clones_and_sheet(
+        &ctx,
+        &mut unauth_sess,
+        "paperDollServer",
+        "GetMyPaperDollData",
+        &[],
+        &kw,
+    )
+    .expect("handled")
+    .expect_err("unauthenticated session must fail");
+    assert_eq!(unauth_err.code, "Unauthorized");
+
+    let mut no_char_sess = SessionState::new(791);
+    no_char_sess.user_id = Some(user_id);
+    let no_char_err = handle_clones_and_sheet(
+        &ctx,
+        &mut no_char_sess,
+        "paperDollServer",
+        "GetMyPaperDollData",
+        &[],
+        &kw,
+    )
+    .expect("handled")
+    .expect_err("session without character must fail");
+    assert_eq!(no_char_err.code, "CharacterNotSelected");
+
+    let mut missing_sess = make_session(user_id, 999_888_777, 98_000_001, Some(station_id), None);
+    let missing_err = handle_clones_and_sheet(
+        &ctx,
+        &mut missing_sess,
+        "paperDollServer",
+        "GetMyPaperDollData",
+        &[],
+        &kw,
+    )
+    .expect("handled")
+    .expect_err("missing character record must return CharacterNotFound");
+    assert_eq!(missing_err.code, "CharacterNotFound");
+
+    // 2. Default bloodline fallback + V24 ApplyDBRowToDoll fields for female and male characters
+    for (cid, expected_gender, expected_label, expected_bl) in [
+        (female_cid, 0_i64, "female", female_bloodline),
+        (male_cid, 1_i64, "male", male_bloodline),
+    ] {
+        let mut sess = make_session(user_id, cid, 98_000_001, Some(station_id), None);
+        let my_doll = handle_clones_and_sheet(
+            &ctx,
+            &mut sess,
+            "paperDollServer",
+            "GetMyPaperDollData",
+            &[],
+            &kw,
+        )
+        .expect("handled")
+        .expect("GetMyPaperDollData default ok");
+        let public_doll = handle_clones_and_sheet(
+            &ctx,
+            &mut sess,
+            "paperDollServer",
+            "GetPaperDollData",
+            &[PyRep::Integer(cid)],
+            &kw,
+        )
+        .expect("handled")
+        .expect("GetPaperDollData default ok");
+        assert_eq!(my_doll, public_doll);
+
+        let expected_dna = format!("bloodline:{expected_bl}");
+        let expected_portrait = format!("portrait:bloodline:{expected_bl}");
+        assert_eq!(kv_get(&my_doll, "characterID"), Some(&PyRep::Integer(cid)));
+        assert_eq!(
+            kv_get(&my_doll, "dollDNA").and_then(PyRep::as_str),
+            Some(expected_dna.as_str())
+        );
+        assert_eq!(
+            kv_get(&my_doll, "dollInfo").and_then(PyRep::as_str),
+            Some(expected_dna.as_str())
+        );
+        assert_eq!(
+            kv_get(&my_doll, "paperdollState").and_then(PyRep::as_str),
+            Some(expected_dna.as_str())
+        );
+        assert_eq!(
+            kv_get(&my_doll, "portraitInfo").and_then(PyRep::as_str),
+            Some(expected_portrait.as_str())
+        );
+        assert_eq!(kv_get(&my_doll, "gender"), Some(&PyRep::Integer(expected_gender)));
+        assert_eq!(
+            kv_get(&my_doll, "genderLabel").and_then(PyRep::as_str),
+            Some(expected_label)
+        );
+        assert_eq!(
+            kv_get(&my_doll, "bloodlineID"),
+            Some(&PyRep::Integer(i64::from(expected_bl)))
+        );
+        assert_eq!(kv_get(&my_doll, "wornApparel"), Some(&PyRep::List(Vec::new())));
+        let appearance = kv_get(&my_doll, "appearance").expect("appearance KeyVal");
+        assert_eq!(kv_get(appearance, "hairDarkness"), Some(&PyRep::Real(0.0)));
+        assert_eq!(kv_get(appearance, "lastUpdate"), Some(&PyRep::Integer(0)));
+        assert_eq!(kv_get(&my_doll, "sculpts"), Some(&PyRep::List(Vec::new())));
+        assert_eq!(kv_get(&my_doll, "colors"), Some(&PyRep::List(Vec::new())));
+        assert_eq!(kv_get(&my_doll, "modifiers"), Some(&PyRep::List(Vec::new())));
+    }
+
+    // 3. Updated dollInfo, portraitInfo, and sorted Wardrobe/Pilot apparel preserve ApplyDBRowToDoll shape
+    let coat_item_id = ctx.db.with_mut_snapshot(|snap| {
+        let coat_id = put_item(snap, coat_tid, female_cid, station_id, InventoryFlag::Hangar, 1, true);
+        let _unworn_hat = put_item(
+            snap,
+            hangar_hat_tid,
+            female_cid,
+            station_id,
+            InventoryFlag::Hangar,
+            1,
+            true,
+        );
+        let _capsule = put_item(snap, ship_tid, female_cid, 30_000_142, InventoryFlag::Pilot, 1, true);
+        coat_id
+    });
+
+    let mut fem_sess = make_session(user_id, female_cid, 98_000_001, Some(station_id), None);
+    let doll_update = PyRep::keyval([
+        ("hairDarkness", PyRep::Real(0.75)),
+        ("apparel", PyRep::List(vec![PyRep::Integer(coat_item_id)])),
+    ]);
+    let portrait_update = PyRep::keyval([("backgroundID", PyRep::Integer(10))]);
+    let upd = handle_clones_and_sheet(
+        &ctx,
+        &mut fem_sess,
+        "paperDollServer",
+        "UpdateExistingCharacterLimited",
+        &[PyRep::Integer(female_cid), doll_update, portrait_update],
+        &kw,
+    )
+    .expect("handled")
+    .expect("UpdateExistingCharacterLimited ok");
+    assert_eq!(kv_get(&upd, "updated"), Some(&PyRep::Bool(true)));
+
+    ctx.db.with_mut_snapshot(|snap| {
+        // Also verify Pilot-flagged category-30 apparel is collected and sorted alongside Wardrobe
+        let _boot_id = put_item(snap, boot_tid, female_cid, female_cid, InventoryFlag::Pilot, 1, true);
+    });
+
+    ctx.db.with_snapshot(|snap| snap.reset_full_table_walk_counts());
+    let updated_my_doll = handle_clones_and_sheet(
+        &ctx,
+        &mut fem_sess,
+        "paperDollServer",
+        "GetMyPaperDollData",
+        &[],
+        &kw,
+    )
+    .expect("handled")
+    .expect("GetMyPaperDollData updated ok");
+    assert_eq!(
+        ctx.db.with_snapshot(|snap| snap.full_table_walk_counts()),
+        (0, 0),
+        "GetMyPaperDollData must not incur full table walks"
+    );
+    let updated_public_doll = handle_clones_and_sheet(
+        &ctx,
+        &mut fem_sess,
+        "paperDollServer",
+        "GetPaperDollData",
+        &[PyRep::Integer(female_cid)],
+        &kw,
+    )
+    .expect("handled")
+    .expect("GetPaperDollData updated ok");
+    assert_eq!(updated_my_doll, updated_public_doll);
+    assert!(
+        kv_get(&updated_my_doll, "dollDNA")
+            .and_then(PyRep::as_str)
+            .is_some_and(|s| s.contains("hairDarkness=0.75"))
+    );
+    assert!(
+        kv_get(&updated_my_doll, "portraitInfo")
+            .and_then(PyRep::as_str)
+            .is_some_and(|s| s.contains("backgroundID=10"))
+    );
+    assert_eq!(
+        kv_get(&updated_my_doll, "wornApparel"),
+        Some(&PyRep::List(vec![
+            PyRep::Integer(i64::from(boot_tid)),
+            PyRep::Integer(i64::from(coat_tid)),
+        ]))
+    );
+    let updated_app = kv_get(&updated_my_doll, "appearance").expect("appearance KeyVal");
+    assert_eq!(kv_get(updated_app, "hairDarkness"), Some(&PyRep::Real(0.0)));
+    assert_eq!(kv_get(updated_app, "lastUpdate"), Some(&PyRep::Integer(0)));
+    assert_eq!(kv_get(&updated_my_doll, "sculpts"), Some(&PyRep::List(Vec::new())));
+    assert_eq!(kv_get(&updated_my_doll, "colors"), Some(&PyRep::List(Vec::new())));
+    assert_eq!(kv_get(&updated_my_doll, "modifiers"), Some(&PyRep::List(Vec::new())));
 }
 
 #[cfg(test)]
