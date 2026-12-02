@@ -1,17 +1,17 @@
 use crate::classification::{
     cat_ids, classify_location, classify_npc_group, classify_npc_type, classify_owner,
-    classify_slot_flag, classify_system, is_abyssal_system, is_abyssal_system_id_range,
-    is_alliance, is_attackable_npc_group, is_attackable_npc_type, is_character, is_cloak_group,
-    is_cloak_type, is_container_group, is_faction, is_fitted_slot_flag_id, is_high_sec_system,
-    is_kspace_system, is_low_sec_system, is_mining_module_group, is_mining_module_type,
-    is_non_void_solar_system_id_range, is_npc_corp_id_range, is_npc_corporation,
-    is_npc_station_id_range, is_null_sec_system, is_player_corp_id_range, is_player_corporation,
-    is_pochven_system, is_solar_system_id, is_solar_system_id_range, is_station_id,
-    is_structure_id, is_unknown_space_system_id_range, is_void_system, is_weapon_group,
-    is_weapon_type, is_wormhole_system, is_wormhole_system_id_range, is_zarzakh_system,
-    LocationKind, NpcKind, OwnerKind, SdeGroupSets, SlotKind, SystemClass,
-    ABYSSAL_SYSTEM_ID_RANGE, POCHVEN_REGION_ID, SOLAR_SYSTEM_ID_MIN, STATION_ID_MIN,
-    ZARZAKH_SYSTEM_ID,
+    classify_slot_flag, classify_system, group_ids, is_abyssal_system, is_abyssal_system_id_range,
+    is_alliance, is_anomic_burner_restricted_ship, is_attackable_npc_group,
+    is_attackable_npc_type, is_character, is_cloak_group, is_cloak_type, is_container_group,
+    is_faction, is_fitted_slot_flag_id, is_high_sec_system, is_kspace_system, is_low_sec_system,
+    is_mining_module_group, is_mining_module_type, is_non_void_solar_system_id_range,
+    is_npc_corp_id_range, is_npc_corporation, is_npc_station_id_range, is_null_sec_system,
+    is_player_corp_id_range, is_player_corporation, is_pochven_system, is_solar_system_id,
+    is_solar_system_id_range, is_station_id, is_structure_id, is_unknown_space_system_id_range,
+    is_void_system, is_weapon_group, is_weapon_type, is_wormhole_system,
+    is_wormhole_system_id_range, is_zarzakh_system, LocationKind, NpcKind, OwnerKind,
+    SdeGroupSets, SlotKind, SystemClass, ABYSSAL_SYSTEM_ID_RANGE, POCHVEN_REGION_ID,
+    SOLAR_SYSTEM_ID_MIN, STATION_ID_MIN, ZARZAKH_SYSTEM_ID,
 };
 use crate::{
     AgentInfo, CategoryId, ConstellationInfo, DogmaEffectType, FactionInfo, GroupId, GroupInfo,
@@ -715,4 +715,13 @@ fn real_v24_sde_classifications_and_group_sets_cover_all_rows_cleanly() {
             );
         }
     }
+
+    assert!(SlotKind::Low.is_module_slot());
+    assert!(SlotKind::Med.is_module_slot());
+    assert!(SlotKind::High.is_module_slot());
+    assert!(!SlotKind::Rig.is_module_slot());
+    assert!(!SlotKind::Subsystem.is_module_slot());
+    assert!(is_anomic_burner_restricted_ship(group_ids::BATTLESHIP, 10_000_000.0));
+    assert!(is_anomic_burner_restricted_ship(25, 50_000_000.0));
+    assert!(!is_anomic_burner_restricted_ship(25, 1_000_000.0));
 }

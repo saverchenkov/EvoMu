@@ -10,7 +10,8 @@ use eve_db::InventoryFlag;
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, DBRowDescriptor, PyRep};
 use eve_sde::classification::{
-    is_player_corporation, is_solar_system_id, is_station_id, is_structure_id,
+    cat_ids, classify_slot_flag, is_player_corporation, is_solar_system_id, is_station_id,
+    is_structure_id, SlotKind,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -266,19 +267,19 @@ pub(crate) async fn handle_multi_add(
             old_loc,
             item_id,
         )?;
-        if (125..=132).contains(&old_flag) {
+        if classify_slot_flag(old_flag) == SlotKind::Subsystem {
             let has_remaining_fitted_modules = ctx.db.with_snapshot(|snap| {
                 snap.items.items_in_location(old_loc).any(|other| {
                     other.item_id != item_id
                         && !fitted_unfit_ids
                             .iter()
                             .any(|&(_, unf_id, _)| unf_id == other.item_id)
-                        && (11..=34).contains(&(other.flag as u16))
+                        && classify_slot_flag(other.flag as u16).is_module_slot()
                         && ctx
                             .sde
                             .types
                             .get(&other.type_id)
-                            .is_none_or(|t| t.category_id != 8)
+                            .is_none_or(|t| t.category_id != cat_ids::CHARGE)
                 })
             });
             if has_remaining_fitted_modules {
@@ -290,7 +291,7 @@ pub(crate) async fn handle_multi_add(
             }
             if let Ok(mut check_fit) = ctx.get_or_rebuild_ship_fitting(char_id, old_loc) {
                 for &(_, other_id, other_flag) in &fitted_unfit_ids {
-                    if other_id != item_id && (11..=34).contains(&other_flag) {
+                    if other_id != item_id && classify_slot_flag(other_flag).is_module_slot() {
                         let _ = check_fit.modules.remove(&other_id);
                     }
                 }
@@ -490,8 +491,10 @@ pub(crate) async fn handle_multi_add(
                 .get(&it_tid)
                 .map(|t| t.category_id)
                 .unwrap_or(0);
+            let old_slot = classify_slot_flag(old_flag_u16);
             let old_is_fitted_module =
-                matches!(old_flag_u16, 11..=34 | 125..=132) && it_cat != 8;
+                (old_slot.is_module_slot() || old_slot == SlotKind::Subsystem)
+                    && it_cat != cat_ids::CHARGE;
             let mut spec = eve_db::TransferItemSpec::move_whole(
                 if bypass_take { None } else { Some(char_id) },
                 if bypass_take { Some(it_snapshot.owner_id) } else { None },
@@ -2334,7 +2337,11 @@ fn validate_multi_add_in_snap(
                 client_error: None,
             });
         }
-        if matches!(item.flag as u16, 11..=34 | 125..=132) || matches!(flag_u16, 11..=34 | 125..=132) {
+        let item_slot = classify_slot_flag(item.flag as u16);
+        let dest_slot = classify_slot_flag(flag_u16);
+        if (item_slot.is_module_slot() || item_slot == SlotKind::Subsystem)
+            || (dest_slot.is_module_slot() || dest_slot == SlotKind::Subsystem)
+        {
             if ch_dock > 0 {
                 crate::services::structure_acl_defense_rules::validate_docked_ship_fitting_facility_in_snap(
                     ctx, snap, ch_dock,
@@ -2344,12 +2351,12 @@ fn validate_multi_add_in_snap(
                 .sde
                 .types
                 .get(&item.type_id)
-                .is_some_and(|t| t.category_id == 8);
-            if is_charge && matches!(item.flag as u16, 11..=34) {
+                .is_some_and(|t| t.category_id == cat_ids::CHARGE);
+            if is_charge && item_slot.is_module_slot() {
                 if item.location_id != new_loc || (item.flag as u16) != flag_u16 {
                     charge_unfit_ship_ids.push(item.location_id);
                 }
-            } else if matches!(item.flag as u16, 11..=34 | 125..=132) && !is_charge {
+            } else if (item_slot.is_module_slot() || item_slot == SlotKind::Subsystem) && !is_charge {
                 fitted_unfit_ids.push((item.location_id, item_id, item.flag as u16));
             }
         }
@@ -2405,15 +2412,23 @@ fn validate_multi_add_in_snap(
         }
         batch_vol += fitting_containers_ships::effective_item_unit_volume(&ctx.sde, item)
             * (item.quantity.max(1) as f64);
-        if (11..=34).contains(&(item.flag as u16))
-            && ctx.sde.types.get(&item.type_id).is_none_or(|t| t.category_id != 8)
+        if item_slot.is_module_slot()
+            && ctx
+                .sde
+                .types
+                .get(&item.type_id)
+                .is_none_or(|t| t.category_id != cat_ids::CHARGE)
             && (item.location_id != new_loc || (item.flag as u16) != flag_u16)
         {
             for charge in snap.items.items_in_location(item.location_id) {
                 if charge.flag == item.flag
                     && charge.item_id != item_id
                     && !item_ids.contains(&charge.item_id)
-                    && ctx.sde.types.get(&charge.type_id).is_some_and(|t| t.category_id == 8)
+                    && ctx
+                        .sde
+                        .types
+                        .get(&charge.type_id)
+                        .is_some_and(|t| t.category_id == cat_ids::CHARGE)
                 {
                     batch_vol += fitting_containers_ships::effective_item_unit_volume(&ctx.sde, charge)
                         * (charge.quantity.max(1) as f64);

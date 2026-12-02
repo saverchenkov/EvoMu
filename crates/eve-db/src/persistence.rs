@@ -577,6 +577,8 @@ pub(crate) struct WorldRepositoryInner {
         HashMap<&'static str, Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>>,
         RANK_LEAF,
     >,
+    #[cfg(any(test, feature = "testkit"))]
+    pub(crate) writer_waiters: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(any(test, feature = "legacy-json-snapshot"))]
@@ -707,6 +709,8 @@ impl WorldRepository {
                 next_notification_seq_id: std::sync::atomic::AtomicU64::new(1),
                 host_wiki_pve_catalog_autoload: std::sync::atomic::AtomicBool::new(false),
                 transient_runtime_slots: RankedRwLock::new(HashMap::new()),
+                #[cfg(any(test, feature = "testkit"))]
+                writer_waiters: std::sync::atomic::AtomicUsize::new(0),
             }),
             dispatch_scope: None,
         }
@@ -1576,7 +1580,23 @@ impl WorldRepository {
             ))));
         }
 
+        #[cfg(any(test, feature = "testkit"))]
+        struct WriterWaiterGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        #[cfg(any(test, feature = "testkit"))]
+        impl Drop for WriterWaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
+        }
+        #[cfg(any(test, feature = "testkit"))]
+        self.inner
+            .writer_waiters
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        #[cfg(any(test, feature = "testkit"))]
+        let writer_waiter_guard = WriterWaiterGuard(&self.inner.writer_waiters);
         let mut writer_guard = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(any(test, feature = "testkit"))]
+        drop(writer_waiter_guard);
         let writer: &mut WorldWriter = &mut *writer_guard;
         let _write_depth_guard = DbWriteLockDepthGuard::enter();
 
@@ -2040,6 +2060,14 @@ impl WorldRepository {
         &self,
     ) -> std::sync::RwLockWriteGuard<'_, std::sync::Arc<WorldStateSnapshot>> {
         self.inner.published.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Returns the number of callers currently blocked waiting to acquire `WorldRepository::writer` in `tx()`.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn writer_waiter_count_for_test(&self) -> usize {
+        self.inner
+            .writer_waiters
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 }
 

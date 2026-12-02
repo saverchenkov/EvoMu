@@ -836,7 +836,8 @@ async fn cold_system_read_predicates_and_lookups_do_not_wake_system() {
     .is_ok());
     assert!(!ctx.systems.is_system_loaded(cold_null_sys));
 
-    // 6. is_agent_colocated preserves fallthrough `true` on cold systems for in-space agents.
+    // 6. is_agent_colocated fails closed on cold systems for in-space agents and honors
+    //    station docking for station agents without waking the solar system.
     let in_space_agent = eve_sde::AgentInfo {
         agent_id: 3_019_999,
         name: "Cold Space Agent".into(),
@@ -849,7 +850,17 @@ async fn cold_system_read_predicates_and_lookups_do_not_wake_system() {
         is_locator: false,
         research_skills: Vec::new(),
     };
-    assert!(is_agent_colocated(&ctx, &session, cold_sys_id, &in_space_agent).await);
+    assert!(!is_agent_colocated(&ctx, &session, cold_sys_id, &in_space_agent).await);
+    assert!(!ctx.systems.is_system_loaded(cold_sys_id));
+
+    let cold_station_id = 60_003_760_i64;
+    let station_agent = eve_sde::AgentInfo {
+        station_id: Some(cold_station_id),
+        ..in_space_agent
+    };
+    let mut docked_session = session.clone();
+    docked_session.station_id = Some(cold_station_id);
+    assert!(is_agent_colocated(&ctx, &docked_session, cold_sys_id, &station_agent).await);
     assert!(!ctx.systems.is_system_loaded(cold_sys_id));
 
     // 7. validate_ship_movement_with_warp_arrival preserves both requires_ball_in_space branches.
