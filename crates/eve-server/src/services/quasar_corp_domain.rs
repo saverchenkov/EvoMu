@@ -798,10 +798,14 @@ pub fn register(router: &PublicGatewayRouter, _db: Arc<WorldRepository>) {
                     if ch.corporation_id == corpid && !members.contains(&ch.character_id) { members.push(ch.character_id); }
                 }
                 members.sort_unstable();
-                let has_corp = s.corporations.contains_key(&corpid);
                 members.into_iter().map(|cid| {
-                    let mask = if has_corp {
-                        s.effective_corp_roles_at_db(corpid, cid, None, 0).1
+                    let mask = if s
+                        .corporations
+                        .get(&corpid)
+                        .is_some_and(|c| !eve_db::is_excluded_corp_member(c, cid))
+                    {
+                        let (is_ceo, eff) = s.effective_corp_roles_at_db(corpid, cid, None, 0);
+                        eve_db::wire_session_corp_role(is_ceo, eff)
                     } else {
                         0
                     };

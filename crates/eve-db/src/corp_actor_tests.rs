@@ -284,12 +284,31 @@ fn add_corp_to_alliance_skips_excluded_members_and_transfer_ceo_clears_scoped_ro
     assert_eq!(snap.characters[&old_ceo].alliance_id, Some(alliance_id));
     assert_eq!(snap.characters[&active_member].alliance_id, Some(alliance_id));
     assert_eq!(snap.characters[&excluded_char].alliance_id, None);
+    assert_eq!(resolve_char_corp_and_alliance(&snap, None, active_member), (Some(corp_id), Some(alliance_id)));
+    assert_eq!(resolve_char_corp_and_alliance(&snap, None, excluded_char), (None, None));
+
+    // Switching directly to a second alliance scrubs stale `ch.alliance_id == Some(old_aid)` on excluded members too.
+    let second_alliance = 99_444_002_i64;
+    snap.alliances.insert(second_alliance, AllianceRecord {
+        alliance_id: second_alliance,
+        executor_corp_id: corp_id,
+        ..Default::default()
+    });
+    snap.characters.get_mut(&excluded_char).unwrap().alliance_id = Some(alliance_id);
+    snap.set_corporation_alliance(corp_id, Some(second_alliance));
+    assert_eq!(snap.alliances.alliance_of_corp(corp_id), Some(second_alliance));
+    assert_eq!(snap.characters[&excluded_char].alliance_id, None);
 
     // Removing the corporation still scrubs stale `alliance_id` across every matching row.
-    snap.characters.get_mut(&excluded_char).unwrap().alliance_id = Some(alliance_id);
+    snap.characters.get_mut(&excluded_char).unwrap().alliance_id = Some(second_alliance);
     snap.set_corporation_alliance(corp_id, None);
     assert_eq!(snap.alliances.alliance_of_corp(corp_id), None);
     assert_eq!(snap.characters[&excluded_char].alliance_id, None);
+    assert_eq!(esi_corp_role_mask(true, 0), u64::MAX);
+    assert_eq!(
+        esi_corp_role_mask(true, crate::corp_roles::ROLE_AUDITOR),
+        crate::corp_roles::ROLE_DIRECTOR | crate::corp_roles::ROLE_AUDITOR
+    );
 
     // CEO transfer clears stale `char_scoped_roles` for both outgoing and incoming CEOs.
     snap.char_scoped_roles.insert(old_ceo, crate::CharacterScopedRolesRecord {

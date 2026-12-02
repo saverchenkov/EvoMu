@@ -92,7 +92,7 @@ pub use sqlite_store::{
     parse_cli_quarantine_unreadable, set_quarantine_unreadable, QuarantinedRow,
 };
 pub use corp_actor::{
-    corp_role_breakdown, corp_role_breakdown_at, effective_corp_roles_at_db,
+    corp_role_breakdown, corp_role_breakdown_at, effective_corp_roles_at_db, esi_corp_role_mask,
     is_excluded_corp_member, is_npc_corporation, wire_session_corp_role, CorpActor,
     CorpActorDenied, CorpRoleBreakdown,
 };

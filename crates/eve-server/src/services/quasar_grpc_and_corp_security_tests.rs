@@ -729,6 +729,19 @@ fn domain_market_acl_contract_visibility_party_and_region_resolution() {
         ch.alliance_id = ally;
         snap.characters.insert(cid, ch);
     }
+    let mut issuer_corp_rec = eve_db::CorporationRecord::new(issuer_corp, "IssuerCorp", "ISRC", issuer);
+    issuer_corp_rec.alliance_id = Some(ally_id);
+    issuer_corp_rec.members = [issuer, corp_peer].into_iter().collect();
+    snap.corporations.insert(issuer_corp, issuer_corp_rec);
+    let mut other_corp_rec = eve_db::CorporationRecord::new(other_corp, "OtherCorp", "OTHC", other_char);
+    other_corp_rec.alliance_id = Some(ally_id);
+    other_corp_rec.members = [other_char].into_iter().collect();
+    snap.corporations.insert(other_corp, other_corp_rec);
+    let mut ally_rec = eve_db::AllianceRecord::default();
+    ally_rec.alliance_id = ally_id;
+    ally_rec.executor_corp_id = issuer_corp;
+    ally_rec.member_corp_ids = [issuer_corp, other_corp].into_iter().collect();
+    snap.alliances.insert(ally_id, ally_rec);
 
     let base = ContractRecord {
         contract_id: 1,

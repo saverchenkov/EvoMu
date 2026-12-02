@@ -291,7 +291,17 @@ fn update_members_covers_row_shapes_director_toggles_base_removal_and_session_no
     .unwrap();
     let PyRep::KeyVal(kv_self) = r_self else { panic!() };
     assert_eq!(kv_self.get("characterID").and_then(|v| v.as_i64()), Some(90_000_001));
-    assert_eq!(ceo_sess.corp_role, corp_roles::ROLE_AUDITOR);
+    assert_eq!(ceo_sess.corp_role, u64::MAX);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.corporations[&corp_id].member_roles.get(&90_000_001).copied(),
+            Some(corp_roles::ROLE_AUDITOR)
+        );
+        assert!(snap.char_scoped_roles[&90_000_001]
+            .roles
+            .iter()
+            .any(|r| r == "Director"));
+    });
 
     // 4. Direct emit_corp_role_session_changed no-op when nothing changed vs emits OnSessionChanged when changed
     ctx.db.with_mut_snapshot(|s| s.characters.get_mut(&target_id).unwrap().user_id = 1);

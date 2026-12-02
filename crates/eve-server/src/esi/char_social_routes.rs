@@ -583,10 +583,25 @@ pub fn dispatch_char_social_route_with_claims(
                         format!("Character {char_id} not found"),
                     );
                 };
+                let eff = eve_db::corp_role_breakdown(
+                    snap,
+                    ch.corporation_id,
+                    char_id,
+                    now,
+                );
                 if let Some(scoped) = snap.char_scoped_roles.get(&char_id) {
+                    let mut roles = scoped.roles.clone();
+                    if eff.is_ceo && !roles.iter().any(|r| r == "Director") {
+                        roles = super::corp_governance_routes::decode_corp_roles(
+                            eve_db::esi_corp_role_mask(true, eff.roles),
+                        )
+                        .into_iter()
+                        .map(String::from)
+                        .collect();
+                    }
                     return RouteExecutionResult::ok_json(
                         json!({
-                            "roles": scoped.roles,
+                            "roles": roles,
                             "roles_at_hq": scoped.roles_at_hq,
                             "roles_at_base": scoped.roles_at_base,
                             "roles_at_other": scoped.roles_at_other,
@@ -594,14 +609,8 @@ pub fn dispatch_char_social_route_with_claims(
                         3600,
                     );
                 }
-                let eff = eve_db::corp_role_breakdown(
-                    snap,
-                    ch.corporation_id,
-                    char_id,
-                    now,
-                );
                 let roles = super::corp_governance_routes::decode_corp_roles(
-                    eve_db::wire_session_corp_role(eff.is_ceo, eff.roles),
+                    eve_db::esi_corp_role_mask(eff.is_ceo, eff.roles),
                 );
                 let roles_at_hq =
                     super::corp_governance_routes::decode_corp_roles(eff.roles_at_hq);

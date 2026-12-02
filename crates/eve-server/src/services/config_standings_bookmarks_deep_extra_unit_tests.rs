@@ -328,16 +328,20 @@ fn bookmarks_acl_folders_subfolders_known_folders_and_batch_copy_move() {
     let corp_id = 98_000_001i64;
 
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(c1) = snap.characters.get_mut(&ceo_id) {
+            c1.corporation_id = corp_id;
+        }
         let mut m2 = snap.characters[&ceo_id].clone();
         m2.character_id = member_id;
         m2.user_id = member_id as u64;
         m2.corporation_id = corp_id;
         snap.characters.insert(member_id, m2);
-        if let Some(corp) = snap.corporations.get_mut(&corp_id) {
-            corp.ceo_id = ceo_id;
-            corp.members.insert(ceo_id);
-            corp.members.insert(member_id);
-        }
+        let corp = snap.corporations.entry(corp_id).or_insert_with(|| {
+            eve_db::CorporationRecord::new(corp_id, "BookmarkCorp", "BMKC", ceo_id)
+        });
+        corp.ceo_id = ceo_id;
+        corp.members.insert(ceo_id);
+        corp.members.insert(member_id);
     });
 
     let mut ceo_sess = make_sess(ceo_id, corp_id, corp_roles::ROLE_DIRECTOR);

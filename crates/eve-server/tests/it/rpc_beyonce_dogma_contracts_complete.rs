@@ -577,7 +577,7 @@ async fn test_rpc_industry_insurance_market_reprocessing_and_orbitals() {
             __corp.ceo_id = C1;
             __corp.alliance_id = None;
             __corp.tax_rate = 0.05;
-            __corp.members = Default::default();
+            __corp.members = [C1, C2].into_iter().collect();
             __corp.member_roles = Default::default();
             __corp.applications = Default::default();
             __corp.description = String::new();

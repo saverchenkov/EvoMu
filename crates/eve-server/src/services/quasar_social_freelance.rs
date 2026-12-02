@@ -248,11 +248,14 @@ fn check_corp_admin_role(
             let cid_i64 = cid as i64;
             let corp_i64 = corpid as i64;
             let in_corp = match snap.characters.get(&cid_i64) {
-                Some(ch) if ch.corporation_id == corp_i64 => true,
+                Some(ch) if ch.corporation_id == corp_i64 => snap
+                    .corporations
+                    .get(&corp_i64)
+                    .is_some_and(|c| !eve_db::is_excluded_corp_member(c, cid_i64)),
                 Some(ch) if is_npc_corp_id_range(ch.corporation_id) => snap
                     .corporations
                     .get(&corp_i64)
-                    .is_some_and(|c| c.ceo_id == cid_i64 || c.members.contains(&cid_i64)),
+                    .is_some_and(|c| !eve_db::is_excluded_corp_member(c, cid_i64)),
                 Some(_) | None => false,
             };
             if !in_corp {
@@ -261,7 +264,7 @@ fn check_corp_admin_role(
             let (ceo, eff) = snap.effective_corp_roles_at_db(corp_i64, cid_i64, None, now_u);
             let acct = snap.corp_governance.get(&corp_i64).and_then(|g| g.member_account_keys.get(&cid_i64).copied()).unwrap_or(1000);
             let div = if (1000..=1006).contains(&acct) { (acct - 999) as u8 } else { 1 };
-            (true, ceo, eff, div)
+            (true, ceo, eve_db::wire_session_corp_role(ceo, eff), div)
         })
     });
     if !member_ok {

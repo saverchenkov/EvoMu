@@ -585,6 +585,7 @@ fn biomass_prepare_blocked_when_ship_keyed_self_destruct_active() {
         corp.name = "RoleCheckCorp".into();
         corp.ticker = "RLCK".into();
         corp.ceo_id = ceo_id;
+        corp.members = [ceo_id, dir_id, pm_id].into_iter().collect();
         corp.member_roles
             .insert(dir_id, eve_db::corp_roles::ROLE_DIRECTOR);
         snap.corporations.insert(test_corp_id, corp);

@@ -103,6 +103,7 @@ fn setattr_industry_corp_division_roles_skills_and_fleet_emitters_kill_mutations
             { let mut __corp = CorporationRecord::default();
                 __corp.corporation_id = corp_id;
                 __corp.ceo_id = 90_000_999;
+                __corp.members = [char_id].into_iter().collect();
                 __corp.name = "IndyCorp".into();
                 __corp.ticker = "INDY".into();
                 __corp },

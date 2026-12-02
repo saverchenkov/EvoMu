@@ -88,15 +88,22 @@ pub(crate) async fn setup_player_alliance(
     .await;
     let alliance_id = ctx.db.with_mut_snapshot(|s| {
         let aid = s
-            .corporations
-            .get(&corp_id)
-            .and_then(|c| c.alliance_id)
+            .alliances
+            .alliance_of_corp(corp_id)
+            .or_else(|| s.corporations.get(&corp_id).and_then(|c| c.alliance_id))
             .unwrap_or_else(|| {
                 s.next_entity_id += 1;
                 99_100_000 + s.next_entity_id
             });
-        s.corporations.get_mut(&corp_id).unwrap().alliance_id = Some(aid);
-        s.characters.get_mut(&pilot.char_id).unwrap().alliance_id = Some(aid);
+        s.alliances.entry(aid).or_insert_with(|| eve_db::AllianceRecord {
+            alliance_id: aid,
+            name: alliance_name.into(),
+            short_name: alliance_short.into(),
+            executor_corp_id: corp_id,
+            member_corp_ids: [corp_id].into_iter().collect(),
+            ..Default::default()
+        });
+        s.set_corporation_alliance(corp_id, Some(aid));
         aid
     });
     pilot.corp_id = corp_id;

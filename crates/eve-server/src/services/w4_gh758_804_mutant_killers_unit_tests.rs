@@ -658,14 +658,54 @@ async fn peace_treaties_expiry_alliance_and_client_compat_boundaries() {
         PyRep::Tuple(vec![PyRep::List(vec![]), PyRep::List(vec![])])
     );
 
-    // 2. session.alliance_id == Some(my_ally) matches war 2 (outgoing) and war 3 (incoming)
+    // 2. Forged `session.alliance_id == Some(my_ally)` without DB alliance membership returns empty;
+    //    real DB membership (`CorpActor::resolve`) matches war 2 (outgoing) and war 3 (incoming).
     let mut sess_ally = SessionState {
         alliance_id: Some(my_ally),
         ..sess_zero_ally.clone()
     };
-    let res_ally = crate::services::social_corp_fleet::handle(
+    let forged_ally = crate::services::social_corp_fleet::handle(
         &ctx,
         &mut sess_ally,
+        "peaceTreatyMgr",
+        "GetPeaceTreatiesForSession",
+        &[],
+        &HashMap::new(),
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        forged_ally,
+        PyRep::Tuple(vec![PyRep::List(vec![]), PyRep::List(vec![])])
+    );
+
+    let real_corp_id = 98_758_001_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = real_corp_id;
+            ch.alliance_id = Some(my_ally);
+        }
+        snap.corporations.insert(
+            real_corp_id,
+            eve_db::CorporationRecord::new(real_corp_id, "PeaceCorp", "PEACE", char_id),
+        );
+        snap.alliances.insert(
+            my_ally,
+            eve_db::AllianceRecord {
+                alliance_id: my_ally,
+                name: "PeaceAlly".into(),
+                short_name: "PALLY".into(),
+                executor_corp_id: real_corp_id,
+                member_corp_ids: [real_corp_id].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+    });
+    let res_ally = crate::services::social_corp_fleet::handle(
+        &ctx,
+        &mut sess_zero_ally,
         "peaceTreatyMgr",
         "GetPeaceTreatiesForSession",
         &[],
@@ -694,6 +734,14 @@ async fn peace_treaties_expiry_alliance_and_client_compat_boundaries() {
         in_list[0].dict_get("otherOwnerID"),
         Some(&PyRep::Integer(peer_corp_2))
     );
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.set_corporation_alliance(real_corp_id, None);
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = my_corp;
+            ch.alliance_id = None;
+        }
+    });
 
     // 3. Router dispatch with live-client caller_trace preserves the 2-tuple directly from the handler
     let zero_macho = ctx

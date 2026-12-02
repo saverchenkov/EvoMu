@@ -106,6 +106,7 @@ async fn test_char_mgr_cohorts_homestation_and_corp_roles() {
             __corp.name = "Test Corp".into();
             __corp.ticker = "TC".into();
             __corp.ceo_id = 90_000_999;
+            __corp.members = std::collections::HashSet::from([90_000_001]);
             __corp };
         corp.member_roles.insert(90_000_001, expected_director_mask);
         snap.corporations.insert(corp_id, corp);

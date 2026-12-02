@@ -204,6 +204,7 @@ fn create_request_validation_parameter_extraction_and_budget_branches() {
         c.set_division_balance(1, IskCents::from_isk(100_000_000));
         c.set_division_balance(3, IskCents::from_isk(100_000_000));
         for id in [dir_cid as i64, pm_cid as i64] {
+            c.members.insert(id);
             if let Some(ch) = snap.characters.get_mut(&id) {
                 ch.corporation_id = corp_id as i64;
             }
@@ -358,6 +359,7 @@ fn query_admin_kick_and_redeem_reward_error_and_success_branches() {
         c.set_division_balance(1, IskCents::from_isk(50_000_000));
         c.set_division_balance(1, IskCents::from_isk(50_000_000));
         for id in [dir_cid as i64, worker_cid as i64] {
+            c.members.insert(id);
             if let Some(ch) = snap.characters.get_mut(&id) {
                 ch.corporation_id = corp_id as i64;
             }

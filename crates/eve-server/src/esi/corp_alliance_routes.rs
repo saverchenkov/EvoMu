@@ -441,7 +441,7 @@ pub fn dispatch_corp_alliance_route(
                         snap, corp_id, cid, now,
                     );
                     let roles = super::corp_governance_routes::decode_corp_roles(
-                        eve_db::wire_session_corp_role(eff.is_ceo, eff.roles),
+                        eve_db::esi_corp_role_mask(eff.is_ceo, eff.roles),
                     );
                     let grantable = super::corp_governance_routes::decode_corp_roles(
                         eff.grantable_roles & !eff.unmatured_mask,

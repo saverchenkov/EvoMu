@@ -108,17 +108,31 @@ pub(crate) fn fold_due_pending_corp_grants_in_snap(
         &promoted,
         &promoted_scoped,
     );
+    let ceo_id = snap.corporations.get(&corp_id).map_or(0, |c| c.ceo_id);
     grants
         .into_iter()
         .map(|g| {
-            let sc = snap.char_scoped_roles.entry(g.character_id).or_default();
-            if g.direct_promoted {
-                sc.roles = dec(g.new_assigned_roles);
-            }
-            if g.scoped_promoted {
-                sc.roles_at_hq = dec(g.new_roles_at_hq);
-                sc.roles_at_base = dec(g.new_roles_at_base);
-                sc.roles_at_other = dec(g.new_roles_at_other);
+            let is_ceo = ceo_id > 0 && g.character_id == ceo_id;
+            let esi_roles = eve_db::esi_corp_role_mask(is_ceo, g.new_roles | g.new_assigned_roles);
+            let mut inserted_new = false;
+            let sc = snap.char_scoped_roles.entry(g.character_id).or_insert_with(|| {
+                inserted_new = true;
+                eve_db::snapshot_ext::CharacterScopedRolesRecord {
+                    roles: dec(esi_roles),
+                    roles_at_hq: dec(g.new_roles_at_hq),
+                    roles_at_base: dec(g.new_roles_at_base),
+                    roles_at_other: dec(g.new_roles_at_other),
+                }
+            });
+            if !inserted_new {
+                if g.direct_promoted || (is_ceo && !sc.roles.iter().any(|r| r == "Director")) {
+                    sc.roles = dec(esi_roles);
+                }
+                if g.scoped_promoted {
+                    sc.roles_at_hq = dec(g.new_roles_at_hq);
+                    sc.roles_at_base = dec(g.new_roles_at_base);
+                    sc.roles_at_other = dec(g.new_roles_at_other);
+                }
             }
             MaturedCorpGrant {
                 character_id: g.character_id,

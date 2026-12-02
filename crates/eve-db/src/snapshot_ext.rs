@@ -1488,14 +1488,21 @@ impl WorldStateSnapshot {
                 }
             }
         }
-        if target_aid.is_none() {
-            // Leaving/disbanding an alliance also scrubs stale `ch.alliance_id == Some(old_aid)`
-            // left on excluded characters who claim `corp_id` without roster membership (`F-05`).
+        if prev_aid != target_aid {
+            // Leaving, disbanding, or switching alliances also scrubs stale
+            // `ch.alliance_id == Some(old_aid)` left on excluded characters who claim `corp_id`
+            // without roster membership.
             if let Some(old_aid) = prev_aid {
                 let corp_cids: Vec<i64> = self.characters.ids_by_corporation(corp_id).collect();
                 for cid in corp_cids {
                     if let Some(ch) = self.characters.get_mut(&cid) {
-                        if ch.alliance_id == Some(old_aid) {
+                        if ch.alliance_id == Some(old_aid)
+                            && (target_aid.is_none()
+                                || self
+                                    .corporations
+                                    .get(&corp_id)
+                                    .is_some_and(|corp| crate::is_excluded_corp_member(corp, cid)))
+                        {
                             ch.alliance_id = None;
                         }
                     }

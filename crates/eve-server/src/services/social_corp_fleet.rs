@@ -16,8 +16,6 @@ use crate::services::corp_gov_delegation::{
     handle_set_capital_system, handle_set_prime_hour, require_corp_director_in_snap,
     require_executor_in_snap, resolve_alliance_id_in_snap,
 };
-#[cfg(test)]
-use eve_db::PersistedAllianceWarState as AllianceWarState;
 use eve_db::{
     AllianceRecord, FleetMemberRecord, FleetRecord, FleetRole, FleetSquadRecord, FleetWingRecord,
     InventoryFlag, IskCents, PersistedAllianceMeta as AllianceMeta,
@@ -30,23 +28,6 @@ use std::collections::{HashMap, HashSet};
 pub mod social_corp_projects;
 #[path = "social_wars.rs"]
 pub mod social_wars;
-
-#[cfg(test)]
-pub(super) fn with_alliance_war_state<R>(
-    ctx: &ServerContext,
-    f: impl FnOnce(&mut AllianceWarState) -> R,
-) -> R {
-    ctx.db
-        .with_mut_snapshot(|snap| f(&mut snap.alliance_war_state))
-}
-
-#[cfg(test)]
-pub(super) fn read_alliance_war_state<R>(
-    ctx: &ServerContext,
-    f: impl FnOnce(&AllianceWarState) -> R,
-) -> R {
-    ctx.db.with_snapshot(|snap| f(&snap.alliance_war_state))
-}
 
 fn label_ids_from_mask(mask: u64) -> Vec<i64> {
     (0..63)
@@ -517,16 +498,6 @@ pub(crate) fn sync_all_alliance_timers(ctx: &ServerContext) {
     for ev in events {
         emit_synced_alliance_membership(ctx, ev, now_unix);
     }
-}
-
-#[cfg(test)]
-pub(crate) fn sync_alliance_timers(ctx: &ServerContext, aid: i64) -> bool {
-    let now_unix = ctx.now_unix();
-    let (closed, ev_opt) = ctx.db.with_mut_snapshot(|snap| sync_alliance_timers_in_snap(snap, aid, now_unix));
-    if let Some(ev) = ev_opt {
-        emit_synced_alliance_membership(ctx, ev, now_unix);
-    }
-    closed
 }
 
 pub async fn handle(
@@ -2481,6 +2452,36 @@ pub(crate) const RPCS: &[RpcEntry] = &[
     rpc_entry("allianceRegistry", "GMForceAcceptApplication", RpcDispatchHandler::BoundAsync(dispatch_rpc)),
     rpc_entry("allianceRegistry", "UpdateBulletinOrder", RpcDispatchHandler::BoundAsync(dispatch_rpc)),
 ];
+
+#[cfg(test)]
+use eve_db::PersistedAllianceWarState as AllianceWarState;
+
+#[cfg(test)]
+pub(super) fn with_alliance_war_state<R>(
+    ctx: &ServerContext,
+    f: impl FnOnce(&mut AllianceWarState) -> R,
+) -> R {
+    ctx.db
+        .with_mut_snapshot(|snap| f(&mut snap.alliance_war_state))
+}
+
+#[cfg(test)]
+pub(super) fn read_alliance_war_state<R>(
+    ctx: &ServerContext,
+    f: impl FnOnce(&AllianceWarState) -> R,
+) -> R {
+    ctx.db.with_snapshot(|snap| f(&snap.alliance_war_state))
+}
+
+#[cfg(test)]
+pub(crate) fn sync_alliance_timers(ctx: &ServerContext, aid: i64) -> bool {
+    let now_unix = ctx.now_unix();
+    let (closed, ev_opt) = ctx.db.with_mut_snapshot(|snap| sync_alliance_timers_in_snap(snap, aid, now_unix));
+    if let Some(ev) = ev_opt {
+        emit_synced_alliance_membership(ctx, ev, now_unix);
+    }
+    closed
+}
 
 #[cfg(test)]
 #[path = "social_corp_fleet_tests.rs"]

@@ -538,7 +538,9 @@ pub fn handle(
                     let dec = |m: u64| -> Vec<String> {
                         crate::esi::corp_governance_routes::decode_corp_roles(m).into_iter().map(String::from).collect()
                     };
-                    let corp_ally = snap.corporations.get(&corp_id).and_then(|c| c.alliance_id);
+                    let corp_ally = eve_db::corp_actor::resolve_corp_alliance_id(
+                        snap, &ctx.sde, corp_id, None,
+                    );
                     let mut parsed_actions = Vec::with_capacity(remote_actions.len());
                     for act in &remote_actions {
                         let (PyRep::Tuple(t) | PyRep::List(t)) = act else {
@@ -582,7 +584,7 @@ pub fn handle(
                             value,
                         });
                     }
-                    let mut changed_members: Vec<(i64, u64, u64, u64, (u64, u64, u64, u64, u64, u64))> =
+                    let mut changed_members: Vec<(i64, u64, u64, u64, u64, (u64, u64, u64, u64, u64, u64))> =
                         Vec::new();
                     for &tid in &target_ids {
                         let outcome = eve_db::corp_actor::apply_corp_member_role_actions_in_snap(
@@ -626,10 +628,17 @@ pub fn handle(
                             base_touched,
                             other_touched,
                         } = outcome;
+                        let is_target_ceo = snap
+                            .corporations
+                            .get(&corp_id)
+                            .is_some_and(|c| c.ceo_id == tid);
+                        let wire_old_role = eve_db::wire_session_corp_role(is_target_ceo, old_role);
+                        let wire_effective_role =
+                            eve_db::wire_session_corp_role(is_target_ceo, effective_role);
                         snap.char_scoped_roles.insert(
                             tid,
                             eve_db::snapshot_ext::CharacterScopedRolesRecord {
-                                roles: dec(effective_role),
+                                roles: dec(eve_db::esi_corp_role_mask(is_target_ceo, effective_role)),
                                 roles_at_hq: dec(eff_hq),
                                 roles_at_base: dec(eff_base),
                                 roles_at_other: dec(eff_other),
@@ -660,7 +669,8 @@ pub fn handle(
                             tid,
                             old_role,
                             new_role,
-                            effective_role,
+                            wire_old_role,
+                            wire_effective_role,
                             (old_hq, eff_hq, old_base, eff_base, old_other, eff_other),
                         ));
                     }
@@ -683,6 +693,7 @@ pub fn handle(
                             tid,
                             old_role,
                             new_role,
+                            wire_old_role,
                             effective_role,
                             (old_hq, eff_hq, old_base, eff_base, old_other, eff_other),
                         ) in changed_members
@@ -713,7 +724,7 @@ pub fn handle(
                                 ctx,
                                 corp_id,
                                 tid,
-                                old_role,
+                                wire_old_role,
                                 effective_role,
                                 old_hq,
                                 eff_hq,
@@ -773,10 +784,13 @@ pub fn handle(
                 let matured_grants = crate::services::fleet_social::fleet_social_corps::fold_due_pending_corp_grants_in_snap(
                     snap, corp_id, now_unix,
                 );
-                let (corp_ally, members_set, member_roles_map) = snap
+                let corp_ally = eve_db::corp_actor::resolve_corp_alliance_id(
+                    snap, &ctx.sde, corp_id, None,
+                );
+                let (members_set, member_roles_map) = snap
                     .corporations
                     .get(&corp_id)
-                    .map(|c| (c.alliance_id, c.members.clone(), c.member_roles.clone()))
+                    .map(|c| (c.members.clone(), c.member_roles.clone()))
                     .unwrap_or_default();
                 const HANGAR_DIV_MASK: u64 = eve_db::corp_roles::CORP_DELAYED_DIVISION_ROLE_MASK;
                 let mut notices: Vec<LegacyNotice> = Vec::new();
@@ -804,8 +818,13 @@ pub fn handle(
                                         if mask < 0 || !members_set.contains(&target) {
                                             return Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::CrpAccessDenied));
                                         }
-                                        let (_, old_eff_roles) = snap.effective_corp_roles_at_db(
-                                            corp_id, target, None, now_unix,
+                                        let (target_is_ceo, old_eff_roles) =
+                                            snap.effective_corp_roles_at_db(
+                                                corp_id, target, None, now_unix,
+                                            );
+                                        let wire_old_eff_roles = eve_db::wire_session_corp_role(
+                                            target_is_ceo,
+                                            old_eff_roles,
                                         );
                                         let next_t = mask as u64;
                                         let cur_t = {
@@ -863,16 +882,23 @@ pub fn handle(
                                             state.member_titles.insert(target, next_t);
                                             cur_t
                                         };
-                                        let (_, new_eff_roles) = snap.effective_corp_roles_at_db(
-                                            corp_id, target, None, now_unix,
+                                        let (target_is_ceo_after, new_eff_roles) =
+                                            snap.effective_corp_roles_at_db(
+                                                corp_id, target, None, now_unix,
+                                            );
+                                        let wire_new_eff_roles = eve_db::wire_session_corp_role(
+                                            target_is_ceo_after,
+                                            new_eff_roles,
                                         );
-                                        if cur_t != next_t || old_eff_roles != new_eff_roles {
+                                        if cur_t != next_t
+                                            || wire_old_eff_roles != wire_new_eff_roles
+                                        {
                                             notices.push(LegacyNotice::Title {
                                                 tid: target,
                                                 old_mask: cur_t,
                                                 new_mask: next_t,
-                                                old_roles: old_eff_roles,
-                                                new_roles: new_eff_roles,
+                                                old_roles: wire_old_eff_roles,
+                                                new_roles: wire_new_eff_roles,
                                             });
                                         }
                                     }

@@ -62,8 +62,8 @@ pub fn resolve_corp_alliance_id(
 }
 
 /// Resolves `(corp_id, alliance_id)` strictly from DB character/corporation/alliance records,
-/// returning `None` for alliance membership when the corporation is NPC, absent, unallied, or
-/// excludes `char_id`.
+/// returning `(None, None)` when an excluded player-corporation member fails DB membership checks
+/// and `None` for alliance membership when the corporation is NPC, absent, or unallied.
 pub fn resolve_char_corp_and_alliance(
     snap: &WorldStateSnapshot,
     sde: Option<&SdeRegistry>,
@@ -72,20 +72,21 @@ pub fn resolve_char_corp_and_alliance(
     let Some(ch) = snap.characters.get(&char_id) else {
         return (None, None);
     };
-    let corp_id = (ch.corporation_id > 0).then_some(ch.corporation_id);
-    let alliance_id = corp_id.and_then(|cid| {
-        let is_npc = (1_000_000..2_000_000).contains(&cid)
-            || sde.is_some_and(|reg| reg.npc_corporations.contains_key(&cid));
-        if is_npc {
-            return None;
-        }
-        let corp = snap.corporations.get(&cid)?;
+    let Some(cid) = (ch.corporation_id > 0).then_some(ch.corporation_id) else {
+        return (None, None);
+    };
+    let is_npc = (1_000_000..2_000_000).contains(&cid)
+        || sde.is_some_and(|reg| reg.npc_corporations.contains_key(&cid));
+    if is_npc {
+        return (Some(cid), None);
+    }
+    if let Some(corp) = snap.corporations.get(&cid) {
         if is_excluded_corp_member(corp, char_id) {
-            return None;
+            return (None, None);
         }
-        snap.alliances.alliance_of_corp(cid)
-    });
-    (corp_id, alliance_id)
+        return (Some(cid), snap.alliances.alliance_of_corp(cid));
+    }
+    (Some(cid), None)
 }
 
 fn resolve_loc_station_id(
@@ -347,6 +348,21 @@ pub fn wire_session_corp_role(is_ceo: bool, effective_roles: u64) -> u64 {
         u64::MAX
     } else {
         effective_roles
+    }
+}
+
+/// Maps `(is_ceo, effective_roles)` to the ESI-facing corporation role bitmask.
+/// When a CEO has no explicit subset stored (`effective_roles == 0`), it expands to `u64::MAX`
+/// (all 54 V24 ESI role strings); when an explicit mask is configured, `ROLE_DIRECTOR` is
+/// preserved without inflating the explicitly configured roles.
+#[inline]
+pub const fn esi_corp_role_mask(is_ceo: bool, effective_roles: u64) -> u64 {
+    if !is_ceo {
+        effective_roles
+    } else if effective_roles == 0 {
+        u64::MAX
+    } else {
+        effective_roles | corp_roles::ROLE_DIRECTOR
     }
 }
 

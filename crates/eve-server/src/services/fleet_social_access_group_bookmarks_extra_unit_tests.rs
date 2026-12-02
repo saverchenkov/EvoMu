@@ -817,6 +817,11 @@ async fn coverage_sweep_effective_corp_folder_subfolder_known_info_and_search() 
             corp_id,
             { let mut __corp = eve_db::CorporationRecord::default(); __corp.corporation_id = corp_id; __corp.name = "TestCorp".into(); __corp.ticker = "TCRP".into(); __corp.ceo_id = ceo_id; __corp.alliance_id = Some(alliance_id); __corp.members = [ceo_id].into_iter().collect(); __corp.ensure_wallet_divisions(); __corp },
         );
+        let mut ally = eve_db::AllianceRecord::default();
+        ally.alliance_id = alliance_id;
+        ally.executor_corp_id = corp_id;
+        ally.member_corp_ids.insert(corp_id);
+        snap.alliances.insert(alliance_id, ally);
     });
     // Outsider in NPC corp -> session player corp (not member/ceo) must NOT override
     let mut sess_outsider = make_session(outsider_id, corp_id, 1);

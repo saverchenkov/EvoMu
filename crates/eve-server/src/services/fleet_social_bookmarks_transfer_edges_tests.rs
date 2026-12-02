@@ -69,10 +69,11 @@ fn transfer_bookmarks_validation_acl_capacity_and_subfolder_errors() {
             let c = clone_char_with(snap, cid, name, co, 30_000_142, 100_000_000 + cid);
             snap.characters.insert(cid, c);
         }
-        snap.corporations
-            .entry(corp_id)
-            .or_default()
-            .member_roles
+        let corp = snap.corporations.entry(corp_id).or_default();
+        corp.corporation_id = corp_id;
+        corp.ceo_id = admin_id;
+        corp.members = [owner_id, peer_id, admin_id].into_iter().collect();
+        corp.member_roles
             .insert(admin_id, corp_roles::ROLE_DIRECTOR);
 
         snap.access_groups.insert(901, vec![owner_id, peer_id]); // View

@@ -780,4 +780,30 @@ fn esi_corp_and_character_roles_include_director_after_ceo_transfer_with_empty_m
             .any(|v| v == "Director"),
         "outgoing CEO with cleared roles must not retain stale Director in ESI char roles"
     );
+
+    // Even if `char_scoped_roles` exists with empty `roles`, ESI `/characters/{id}/roles` preserves CEO Director.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.char_scoped_roles.insert(
+            new_ceo_id,
+            eve_db::CharacterScopedRolesRecord::default(),
+        );
+    });
+    let scoped_ceo_res = crate::esi::char_social_routes::dispatch_char_social_route(
+        &ctx,
+        "GET",
+        "/characters/{character_id}/roles",
+        &p_char,
+        &empty_q,
+        &[],
+    )
+    .expect("matched char roles route");
+    assert_eq!(scoped_ceo_res.status_code, 200);
+    assert!(
+        body(&scoped_ceo_res)["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "Director"),
+        "CEO must keep Director even if char_scoped_roles has empty roles"
+    );
 }

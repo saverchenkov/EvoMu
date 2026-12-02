@@ -3032,13 +3032,31 @@ mod market_acl_tests {
         let target_ally_char = 94_020_013i64;
         let other_ally_char = 94_020_014i64;
         let hist_bidder = 94_020_015i64;
+        let excluded_corp_char = 94_020_016i64;
+        let corp_target_ally = 98_302_004i64;
 
         seed_char(&mut snap, make_char(zero_corp_char, 1, 0, Some(0), 0));
         seed_char(&mut snap, make_char(target_corp_char, 2, corp_target, None, 0));
         seed_char(&mut snap, make_char(issuer_corp_char, 3, corp_issuer, None, 0));
-        seed_char(&mut snap, make_char(target_ally_char, 4, corp_other, Some(ally_target), 0));
+        seed_char(&mut snap, make_char(target_ally_char, 4, corp_target_ally, Some(ally_target), 0));
         seed_char(&mut snap, make_char(other_ally_char, 5, corp_other, Some(ally_other), 0));
         seed_char(&mut snap, make_char(hist_bidder, 6, corp_other, None, 0));
+        seed_char(&mut snap, make_char(excluded_corp_char, 7, corp_issuer, Some(ally_target), 0));
+
+        snap.corporations.insert(corp_issuer, make_corp(corp_issuer, issuer_corp_char, None, &[issuer, issuer_corp_char]));
+        snap.corporations.insert(corp_target, make_corp(corp_target, target_corp_char, None, &[target_corp_char]));
+        snap.corporations.insert(corp_target_ally, make_corp(corp_target_ally, target_ally_char, Some(ally_target), &[target_ally_char]));
+        snap.corporations.insert(corp_other, make_corp(corp_other, other_ally_char, Some(ally_other), &[other_ally_char, hist_bidder]));
+        for (aid, exec, mem) in [
+            (ally_target, corp_target_ally, corp_target_ally),
+            (ally_other, corp_other, corp_other),
+        ] {
+            let mut al = eve_db::AllianceRecord::default();
+            al.alliance_id = aid;
+            al.executor_corp_id = exec;
+            al.member_corp_ids.insert(mem);
+            snap.alliances.insert(aid, al);
+        }
 
         let rich_c = ContractRecord {
             contract_id: 500,
@@ -3093,6 +3111,14 @@ mod market_acl_tests {
         };
         assert!(is_character_party_to_contract(&snap, issuer_corp_char, &corp_avail_c));
         assert!(!is_character_party_to_contract(&snap, target_corp_char, &corp_avail_c));
+        assert!(!is_character_party_to_contract(&snap, excluded_corp_char, &corp_avail_c));
+        assert!(!crate::domain::market_acl::is_contract_visible_to_character_in_snap(
+            &snap,
+            &corp_avail_c,
+            excluded_corp_char,
+            corp_issuer,
+            None,
+        ));
 
         let ally_assignee_c = ContractRecord {
             contract_id: 504,

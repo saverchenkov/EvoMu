@@ -584,21 +584,36 @@ fn domain_market_acl_visibility_contracts_and_region_resolution() {
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(c) = snap.corporations.get_mut(&owner_corp) {
             c.alliance_id = Some(shared_alliance);
+            c.members.insert(same_corp_char);
         }
         let mut corp_tpl = snap.corporations[&owner_corp].clone();
         corp_tpl.corporation_id = ally_corp;
+        corp_tpl.ceo_id = ally_char;
+        corp_tpl.members = [ally_char].into_iter().collect();
         corp_tpl.alliance_id = Some(shared_alliance);
         snap.corporations.insert(ally_corp, corp_tpl.clone());
 
         corp_tpl.corporation_id = enemy_corp;
+        corp_tpl.ceo_id = war_char;
+        corp_tpl.members = [war_char].into_iter().collect();
         corp_tpl.alliance_id = None;
         snap.corporations.insert(enemy_corp, corp_tpl.clone());
 
         corp_tpl.corporation_id = neutral_corp;
+        corp_tpl.ceo_id = neutral_char;
+        corp_tpl.members = [both_none_char, neutral_char, neg_standing_char].into_iter().collect();
         snap.corporations.insert(neutral_corp, corp_tpl.clone());
 
         corp_tpl.corporation_id = no_alliance_corp;
+        corp_tpl.ceo_id = 0;
+        corp_tpl.members.clear();
         snap.corporations.insert(no_alliance_corp, corp_tpl);
+
+        let mut ally_rec = eve_db::AllianceRecord::default();
+        ally_rec.alliance_id = shared_alliance;
+        ally_rec.executor_corp_id = owner_corp;
+        ally_rec.member_corp_ids = [owner_corp, ally_corp].into_iter().collect();
+        snap.alliances.insert(shared_alliance, ally_rec);
 
         let mut ch_tpl = snap.characters[&same_corp_char].clone();
         ch_tpl.character_id = ally_char;

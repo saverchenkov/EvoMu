@@ -1546,6 +1546,17 @@ async fn sov_gameplay_weapon_damage_loot_drop_and_anchor_hub_validation_matrix()
         corp.alliance_id = Some(ally_id);
         corp.ceo_id = other_char_id;
         snap.corporations.insert(corp_id, corp);
+        snap.alliances.insert(
+            ally_id,
+            eve_db::AllianceRecord {
+                alliance_id: ally_id,
+                name: "EntosisCovAlly".into(),
+                short_name: "ECA".into(),
+                executor_corp_id: corp_id,
+                member_corp_ids: [corp_id].into_iter().collect(),
+                ..Default::default()
+            },
+        );
 
         let mk_den_struct = |id, state: &str, shield: f64, hull: f64| UpwellStructureRecord {
             structure_id: id,

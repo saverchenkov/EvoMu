@@ -263,6 +263,7 @@ async fn sov_hub_data_hack_skyhook_tax_and_sov_hub_anchoring() {
                 name: "SovHubTestAlliance".into(),
                 short_name: "SHTA".into(),
                 executor_corp_id: cid,
+                member_corp_ids: [cid].into_iter().collect(),
                 ..Default::default()
             },
         );
@@ -466,7 +467,18 @@ async fn sov_gameplay_mercden_repair_dispatch_hack_and_anchor_error_guards() {
             ch2.character_id = other_char;
             ch2.corporation_id = cid;
             snap.characters.insert(other_char, ch2);
-            snap.corporations.insert(cid, { let mut __corp = eve_db::CorporationRecord::default(); __corp.corporation_id = cid; __corp.ceo_id = char_id; __corp.alliance_id = Some(aid); __corp.name = "SovEdgeCorp".into(); __corp.ticker = "SEC".into(); __corp.ensure_wallet_divisions(); __corp });
+            snap.corporations.insert(cid, { let mut __corp = eve_db::CorporationRecord::default(); __corp.corporation_id = cid; __corp.ceo_id = char_id; __corp.alliance_id = Some(aid); __corp.members = [char_id, other_char].into_iter().collect(); __corp.name = "SovEdgeCorp".into(); __corp.ticker = "SEC".into(); __corp.ensure_wallet_divisions(); __corp });
+            snap.alliances.insert(
+                aid,
+                eve_db::AllianceRecord {
+                    alliance_id: aid,
+                    name: "SovEdgeAlly".into(),
+                    short_name: "SEA".into(),
+                    executor_corp_id: cid,
+                    member_corp_ids: [cid].into_iter().collect(),
+                    ..Default::default()
+                },
+            );
             snap.items.insert(ship_id, InventoryItemRecord {
                 item_id: ship_id,
                 type_id: 648,

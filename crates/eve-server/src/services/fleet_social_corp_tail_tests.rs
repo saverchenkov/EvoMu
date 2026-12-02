@@ -651,3 +651,103 @@ fn issue_886_closing_player_corp_liquidates_wallets_orders_and_office_items() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+#[tokio::test]
+async fn ceo_wire_role_and_director_preserved_across_updates_and_matured_grants() {
+    let now = 1_800_040_000_u64;
+    let ctx = test_ctx_with_clock(now);
+    let (mut ceo_sess, mut mem_sess) = seed_player_corps(&ctx);
+    let corp_id = 98_000_001_i64;
+    let ceo_id = ceo_sess.character_id.unwrap();
+    let dir_id = mem_sess.character_id.unwrap();
+
+    // Non-CEO Director cannot update CEO non-role metadata via `UpdateMembers`.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.corporations
+            .get_mut(&corp_id)
+            .unwrap()
+            .member_roles
+            .insert(dir_id, corp_roles::ROLE_DIRECTOR);
+    });
+    mem_sess.corp_role = corp_roles::ROLE_DIRECTOR;
+    let deny_meta = handle_update_members(
+        &ctx,
+        &mut mem_sess,
+        "UpdateMembers",
+        &[PyRep::List(vec![PyRep::keyval([
+            ("characterID", PyRep::Integer(ceo_id)),
+            ("baseID", PyRep::Integer(60_003_760)),
+        ])])],
+    )
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(deny_meta.code, "CrpAccessDenied");
+
+    // CEO self-update via `UpdateMembers` and `ExecuteActions("UpdateMember")` keeps `u64::MAX`
+    // session role and `"Director"` in `char_scoped_roles` without persisting `u64::MAX`.
+    assert!(handle_update_members(
+        &ctx,
+        &mut ceo_sess,
+        "UpdateMembers",
+        &[PyRep::Integer(ceo_id), PyRep::Integer(0)],
+    )
+    .unwrap()
+    .is_ok());
+    assert_eq!(ceo_sess.corp_role, u64::MAX);
+    ctx.db.with_snapshot(|snap| {
+        assert_ne!(snap.corporations[&corp_id].member_roles.get(&ceo_id).copied(), Some(u64::MAX));
+        assert!(
+            snap.char_scoped_roles
+                .get(&ceo_id)
+                .is_some_and(|sc| sc.roles.iter().any(|r| r == "Director")),
+            "CEO char_scoped_roles must retain Director after UpdateMembers"
+        );
+    });
+
+    let kw = std::collections::HashMap::new();
+    ctx.dispatch_rpc(
+        &mut ceo_sess,
+        "corpRegistry",
+        None,
+        "ExecuteActions",
+        &[
+            PyRep::Integer(ceo_id),
+            PyRep::List(vec![PyRep::Tuple(vec![
+                PyRep::String("set".into()),
+                PyRep::String("roles".into()),
+                PyRep::Integer(0),
+            ])]),
+        ],
+        &kw,
+        None,
+    )
+    .await
+    .expect("CEO ExecuteActions self-update");
+    assert_eq!(ceo_sess.corp_role, u64::MAX);
+    ctx.db.with_snapshot(|snap| {
+        assert_ne!(snap.corporations[&corp_id].member_roles.get(&ceo_id).copied(), Some(u64::MAX));
+        assert!(
+            snap.char_scoped_roles
+                .get(&ceo_id)
+                .is_some_and(|sc| sc.roles.iter().any(|r| r == "Director")),
+            "CEO char_scoped_roles must retain Director after ExecuteActions"
+        );
+    });
+
+    // Pending 24h grant that matures after `transfer_ceo_in_snap` preserves `"Director"`.
+    let hangar_bit = corp_roles::CORP_DELAYED_DIVISION_ROLE_MASK.trailing_zeros();
+    let hangar_mask = 1u64 << hangar_bit;
+    ctx.db.with_mut_snapshot(|snap| {
+        let state = snap.corp_governance.entry(corp_id).or_default();
+        state.pending_role_grants.insert(dir_id, (hangar_mask, now + 86_400));
+        eve_db::corp_actor::transfer_ceo_in_snap(snap, corp_id, ceo_id, dir_id, true);
+        let grants = fold_due_pending_corp_grants_in_snap(snap, corp_id, now + 86_405);
+        assert_eq!(grants.len(), 1);
+        assert!(
+            snap.char_scoped_roles
+                .get(&dir_id)
+                .is_some_and(|sc| sc.roles.iter().any(|r| r == "Director")),
+            "Transferred CEO char_scoped_roles must retain Director when matured grant folds"
+        );
+    });
+}
+
