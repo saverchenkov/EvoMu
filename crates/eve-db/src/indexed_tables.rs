@@ -1303,7 +1303,7 @@ impl SecondaryIndexState<AllianceRecord> for AllianceIndexes {
             }
         }
         for corp_id in new {
-            if !old.contains(&corp_id) || self.by_member_corp.get(&corp_id) != Some(&alliance_id) {
+            if !old.contains(&corp_id) {
                 self.by_member_corp.insert(corp_id, alliance_id);
             }
         }
@@ -1333,6 +1333,8 @@ impl IndexedAllianceTable {
                     .rows
                     .get(pid)
                     .is_some_and(|al| al.member_corp_ids.contains(&corp_id))
+                && (!old_members.contains(&corp_id)
+                    || indexes.by_member_corp.get(&corp_id) == Some(pid))
             {
                 return Some(*pid);
             }

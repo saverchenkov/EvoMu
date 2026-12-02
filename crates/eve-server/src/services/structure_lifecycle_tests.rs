@@ -1359,3 +1359,85 @@ async fn combat_skyhook_hub_and_mercden_destruction_cleans_dens_tax_balls_notifs
         .flatten()
         .any(|n| n.event == "OnMyMercenaryDenRemoved"));
 }
+
+#[test]
+fn destroy_structure_stamps_victim_alliance_from_alliances_table_over_drifted_corp_field() {
+    let mut ctx = test_ctx();
+    let (med_tid, _, _core_tid) = seed_structure_types(&mut ctx);
+    let sys_id = 30_000_142_u32;
+    let now = 1_760_500_000_u64;
+    let allied_corp = 98_881_001_i64;
+    let solo_corp = 98_881_002_i64;
+    let attacker_corp = 98_881_003_i64;
+    let attacker_char = 90_881_003_i64;
+    let actual_alliance = 99_881_001_i64;
+    let stale_alliance = 99_881_999_i64;
+    let sid_allied = 1_000_881_001_i64;
+    let sid_solo = 1_000_881_002_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.alliances.insert(
+            actual_alliance,
+            eve_db::AllianceRecord {
+                alliance_id: actual_alliance,
+                name: "Structure Alliance".into(),
+                short_name: "STAL".into(),
+                executor_corp_id: allied_corp,
+                member_corp_ids: [allied_corp].into_iter().collect(),
+            },
+        );
+        for (cid, drifted) in [
+            (allied_corp, None),
+            (solo_corp, Some(stale_alliance)),
+            (attacker_corp, None),
+        ] {
+            let mut c = CorporationRecord::default();
+            c.corporation_id = cid;
+            c.alliance_id = drifted;
+            snap.corporations.insert(cid, c);
+        }
+        let mut att = snap.characters.values().next().cloned().unwrap();
+        att.character_id = attacker_char;
+        att.corporation_id = attacker_corp;
+        att.alliance_id = None;
+        snap.characters.insert(attacker_char, att);
+
+        for (sid, owner) in [(sid_allied, allied_corp), (sid_solo, solo_corp)] {
+            snap.structures.insert(
+                sid,
+                UpwellStructureRecord {
+                    structure_id: sid,
+                    type_id: med_tid,
+                    owner_corp_id: owner,
+                    solar_system_id: sys_id,
+                    position: [1_000.0, 0.0, 0.0],
+                    state: STATE_HULL_VULNERABLE.into(),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let (allied_km_id, solo_km_id) = ctx.db.with_mut_snapshot(|snap| {
+        let mut ext = load_ext_state(snap);
+        let out_allied = destroy_structure(&ctx, snap, &mut ext, sid_allied, attacker_char, now);
+        let out_solo = destroy_structure(&ctx, snap, &mut ext, sid_solo, attacker_char, now + 1);
+        save_ext_state(snap, &ext);
+        (
+            out_allied.killmail_id.expect("allied structure killmail"),
+            out_solo.killmail_id.expect("solo structure killmail"),
+        )
+    });
+
+    ctx.db.with_snapshot(|snap| {
+        let km_allied = &snap.killmails[&allied_km_id];
+        assert!(km_allied.affiliations_stamped);
+        assert_eq!(km_allied.victim_corp_id, allied_corp);
+        assert_eq!(km_allied.victim_alliance_id, Some(actual_alliance));
+
+        let km_solo = &snap.killmails[&solo_km_id];
+        assert!(km_solo.affiliations_stamped);
+        assert_eq!(km_solo.victim_corp_id, solo_corp);
+        assert_eq!(km_solo.victim_alliance_id, None);
+    });
+}

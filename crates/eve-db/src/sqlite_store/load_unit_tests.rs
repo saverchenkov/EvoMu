@@ -1283,3 +1283,195 @@ fn zero_corp_war_killmail_survives_sqlite_reload_and_war_kill_index_refresh() {
     );
     let _ = std::fs::remove_file(&db_path);
 }
+
+#[test]
+fn solo_corp_stamped_kill_remains_excluded_across_sqlite_reload_and_alliance_join() {
+    let mut snap = build_populated_snapshot();
+    let agg_alliance = 99_556_001_i64;
+    let agg_exec_corp = 98_556_001_i64;
+    let solo_corp = 98_556_003_i64;
+    let def_corp = 98_556_002_i64;
+    let agg_exec_char = 90_556_001_i64;
+    let solo_char = 90_556_003_i64;
+    let def_char = 90_556_002_i64;
+    let war_id = 652_001_i64;
+    let t_start = 1_750_000_000_u64;
+    let t_kill = t_start + crate::WAR_TIMER_SECS + 300;
+
+    snap.alliances.insert(
+        agg_alliance,
+        AllianceRecord {
+            alliance_id: agg_alliance,
+            name: "Reload Agg Alliance".into(),
+            short_name: "RLDA".into(),
+            executor_corp_id: agg_exec_corp,
+            member_corp_ids: [agg_exec_corp].into_iter().collect(),
+        },
+    );
+    for (cid, aid) in [
+        (agg_exec_corp, Some(agg_alliance)),
+        (solo_corp, None),
+        (def_corp, None),
+    ] {
+        let mut corp = CorporationRecord::default();
+        corp.corporation_id = cid;
+        corp.alliance_id = aid;
+        snap.corporations.insert(cid, corp);
+    }
+    for (chid, cid, aid) in [
+        (agg_exec_char, agg_exec_corp, Some(agg_alliance)),
+        (solo_char, solo_corp, None),
+        (def_char, def_corp, None),
+    ] {
+        snap.characters.insert(
+            chid,
+            CharacterRecord {
+                character_id: chid,
+                corporation_id: cid,
+                alliance_id: aid,
+                ..Default::default()
+            },
+        );
+    }
+    snap.wars.insert(
+        war_id,
+        WarRecord {
+            war_id,
+            aggressor_corp_id: agg_alliance,
+            defender_corp_id: def_corp,
+            started_unix: t_start,
+            mutual: false,
+            active: true,
+        },
+    );
+
+    // 1. Stamped kill by `solo_corp` prior to joining `agg_alliance` (`affiliations_stamped = true`, `attacker_alliance_id = None`).
+    snap.record_killmail(
+        KillmailRecord {
+            kill_id: 672_001,
+            victim_character_id: def_char,
+            attacker_character_id: solo_char,
+            solar_system_id: 30_000_142,
+            ship_type_id: 587,
+            total_value_isk: 2_000_000.0,
+            killed_unix: 0,
+            victim_corp_id: 0,
+            victim_alliance_id: None,
+            attacker_corp_id: 0,
+            attacker_alliance_id: None,
+            affiliations_stamped: false,
+        },
+        t_kill,
+    );
+    // 2. Unstamped legacy kill by `solo_corp` (`affiliations_stamped = false`, `attacker_alliance_id = None`).
+    snap.killmails.insert(
+        672_002,
+        KillmailRecord {
+            kill_id: 672_002,
+            victim_character_id: def_char,
+            attacker_character_id: solo_char,
+            solar_system_id: 30_000_142,
+            ship_type_id: 587,
+            total_value_isk: 3_000_000.0,
+            killed_unix: t_kill + 10,
+            victim_corp_id: def_corp,
+            victim_alliance_id: None,
+            attacker_corp_id: solo_corp,
+            attacker_alliance_id: None,
+            affiliations_stamped: false,
+        },
+    );
+    // 3. Stamped kill by `agg_exec_corp` while in `agg_alliance` (`attacker_alliance_id = Some(agg_alliance)`).
+    snap.record_killmail(
+        KillmailRecord {
+            kill_id: 672_003,
+            victim_character_id: def_char,
+            attacker_character_id: agg_exec_char,
+            solar_system_id: 30_000_142,
+            ship_type_id: 587,
+            total_value_isk: 4_000_000.0,
+            killed_unix: 0,
+            victim_corp_id: 0,
+            victim_alliance_id: None,
+            attacker_corp_id: 0,
+            attacker_alliance_id: None,
+            affiliations_stamped: false,
+        },
+        t_kill + 20,
+    );
+
+    let db_path = std::env::temp_dir().join(format!(
+        "evomu_solo_corp_stamped_reload_{}.sqlite",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&db_path);
+    {
+        let mut conn = Connection::open(&db_path).expect("open temp sqlite");
+        apply_migrations(&conn).expect("apply migrations");
+        replace_sqlite_from_snapshot(&mut conn, &snap).expect("save pre-join snapshot");
+    }
+
+    let mut pre_join_loaded = {
+        let conn = Connection::open(&db_path).expect("reopen pre-join sqlite");
+        load_snapshot_from_sqlite(&conn).expect("load pre-join snapshot")
+    };
+    assert!(pre_join_loaded.killmails[&672_001].affiliations_stamped);
+    assert!(!pre_join_loaded.killmails[&672_002].affiliations_stamped);
+    assert!(pre_join_loaded.killmails[&672_003].affiliations_stamped);
+    assert_eq!(
+        pre_join_loaded
+            .war_kills_index
+            .get(&war_id)
+            .map(|s| s.iter().copied().collect::<Vec<_>>()),
+        Some(vec![672_003])
+    );
+
+    // `solo_corp` joins `agg_alliance`, and `agg_exec_corp` leaves `agg_alliance`; persist and reload SQLite.
+    pre_join_loaded.set_corporation_alliance(solo_corp, Some(agg_alliance));
+    pre_join_loaded.set_corporation_alliance(agg_exec_corp, None);
+    {
+        let mut conn = Connection::open(&db_path).expect("reopen sqlite for post-join save");
+        replace_sqlite_from_snapshot(&mut conn, &pre_join_loaded).expect("save post-join snapshot");
+    }
+    let mut post_join_loaded = {
+        let conn = Connection::open(&db_path).expect("reopen sqlite for post-join load");
+        load_snapshot_from_sqlite(&conn).expect("load post-join snapshot")
+    };
+
+    assert!(post_join_loaded.killmails[&672_001].affiliations_stamped);
+    assert!(!post_join_loaded.killmails[&672_002].affiliations_stamped);
+    assert!(post_join_loaded.killmails[&672_003].affiliations_stamped);
+    assert!(!post_join_loaded.war_matches_killmail_record(
+        war_id,
+        &post_join_loaded.wars[&war_id],
+        &post_join_loaded.killmails[&672_001],
+    ));
+    assert!(post_join_loaded.war_matches_killmail_record(
+        war_id,
+        &post_join_loaded.wars[&war_id],
+        &post_join_loaded.killmails[&672_002],
+    ));
+    assert!(post_join_loaded.war_matches_killmail_record(
+        war_id,
+        &post_join_loaded.wars[&war_id],
+        &post_join_loaded.killmails[&672_003],
+    ));
+    assert_eq!(
+        post_join_loaded
+            .war_kills_index
+            .get(&war_id)
+            .map(|s| s.iter().copied().collect::<Vec<_>>()),
+        Some(vec![672_002, 672_003]),
+        "SQLite reload after alliance join must keep stamped solo kill 672_001 excluded while preserving unstamped 672_002 and pre-leave stamped 672_003"
+    );
+    post_join_loaded.refresh_war_kills_for_war(war_id);
+    assert_eq!(
+        post_join_loaded
+            .war_kills_index
+            .get(&war_id)
+            .map(|s| s.iter().copied().collect::<Vec<_>>()),
+        Some(vec![672_002, 672_003])
+    );
+
+    let _ = std::fs::remove_file(&db_path);
+}

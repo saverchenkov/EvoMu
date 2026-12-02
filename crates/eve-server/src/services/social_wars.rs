@@ -1514,9 +1514,10 @@ pub(super) fn handle_wars(
                     kill_id,
                     km.victim_character_id,
                     km.victim_corp_id,
-                    None,
-                    &[(km.attacker_character_id, km.attacker_corp_id, None)],
+                    km.victim_alliance_id,
+                    &[(km.attacker_character_id, km.attacker_corp_id, km.attacker_alliance_id)],
                     km.killed_unix,
+                    !km.affiliations_stamped,
                 )?;
                 Ok(km)
             }) {

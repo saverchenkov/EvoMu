@@ -14,7 +14,8 @@ use eve_db::clock::WallFileTime;
 use eve_db::snapshot_ext::WarAllyRecord;
 pub use eve_db::snapshot_ext::{
     entity_matches_war_owner, is_ally_neg_active_at, is_ally_window_active_at,
-    resolve_entity_alliance_id, war_matches_killmail, war_started_unix, WAR_TIMER_SECS,
+    resolve_entity_alliance_id, war_matches_killmail, war_matches_killmail_with_fallback,
+    war_started_unix, WAR_TIMER_SECS,
 };
 use eve_db::{
     IskCents, PersistedNegKind, PersistedNegStatus, PersistedPeaceTreaty, PersistedWarMeta,
@@ -376,8 +377,10 @@ fn is_war_defender_or_ally_for_killmail(
 /// killmail (`victim` vs `attackers`) at `kill_time_unix` via an active or historical war.
 ///
 /// Honors known kill time (`> 0`), 24h warmup (`war_started_unix`), finish timestamps, and
-/// ally `[effective_unix, expires_unix)` windows.
-pub fn is_war_killmail_authorized(
+/// ally `[effective_unix, expires_unix)` windows. When `allow_alliance_fallback` is `false`
+/// (definitively stamped kill-time affiliations), `None` party alliances never fall back to
+/// current `snap.alliances`.
+pub fn is_war_killmail_authorized_with_fallback(
     snap: &WorldStateSnapshot,
     caller_corp: i64,
     caller_alliance: Option<i64>,
@@ -385,12 +388,13 @@ pub fn is_war_killmail_authorized(
     vic_alliance: Option<i64>,
     attackers: &[(i64, Option<i64>)],
     kill_time_unix: u64,
+    allow_alliance_fallback: bool,
 ) -> bool {
     if caller_corp <= 0 || is_npc_corp_id_range(caller_corp) {
         return false;
     }
     snap.wars.iter().any(|(&war_id, w)| {
-        war_matches_killmail(
+        war_matches_killmail_with_fallback(
             snap,
             war_id,
             w,
@@ -398,6 +402,7 @@ pub fn is_war_killmail_authorized(
             vic_alliance,
             attackers,
             kill_time_unix,
+            allow_alliance_fallback,
         ) && (entity_matches_war_owner(snap, caller_corp, caller_alliance, w.aggressor_corp_id)
             || is_war_defender_or_ally_for_killmail(
                 snap,
@@ -408,6 +413,28 @@ pub fn is_war_killmail_authorized(
                 kill_time_unix,
             ))
     })
+}
+
+/// Backward-compatible wrapper allowing current-alliance fallback for `None` alliance hints.
+pub fn is_war_killmail_authorized(
+    snap: &WorldStateSnapshot,
+    caller_corp: i64,
+    caller_alliance: Option<i64>,
+    vic_corp: i64,
+    vic_alliance: Option<i64>,
+    attackers: &[(i64, Option<i64>)],
+    kill_time_unix: u64,
+) -> bool {
+    is_war_killmail_authorized_with_fallback(
+        snap,
+        caller_corp,
+        caller_alliance,
+        vic_corp,
+        vic_alliance,
+        attackers,
+        kill_time_unix,
+        true,
+    )
 }
 
 /// Resolves the lowest matching `war_id` for a killmail (`victim` vs `attackers`) at
@@ -1635,6 +1662,99 @@ mod tests {
             None,
             &[(ally, None)],
             exp
+        ));
+
+        // Stamped solo-corp kills before joining an alliance must never authorize war allies
+        // under `allow_alliance_fallback = false`, while stamped alliance kills remain readable
+        // by allies even after the alliance disbands.
+        let agg_all = 99_120_001_i64;
+        let exec_corp = 98_120_010_i64;
+        let solo_corp = 98_120_011_i64;
+        let war_all_id = 55_100_i64;
+        for cid in [exec_corp, solo_corp] {
+            let mut c = eve_db::CorporationRecord::default();
+            c.corporation_id = cid;
+            snap.corporations.insert(cid, c);
+        }
+        snap.alliances.insert(
+            agg_all,
+            eve_db::AllianceRecord {
+                alliance_id: agg_all,
+                executor_corp_id: exec_corp,
+                member_corp_ids: [exec_corp, solo_corp].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        snap.set_corporation_alliance(exec_corp, Some(agg_all));
+        snap.set_corporation_alliance(solo_corp, Some(agg_all));
+        snap.wars.insert(
+            war_all_id,
+            WarRecord {
+                war_id: war_all_id,
+                aggressor_corp_id: agg_all,
+                defender_corp_id: def,
+                started_unix: t0,
+                mutual: false,
+                active: true,
+            },
+        );
+        snap.war_state.negotiations.push(PersistedWarNegotiation {
+            id: 9_101,
+            war_id: war_all_id,
+            kind: PersistedNegKind::Ally,
+            from_corp: ally,
+            isk: IskCents(0),
+            message: String::new(),
+            status: PersistedNegStatus::Accepted,
+            effective_unix: Some(eff),
+            expires_unix: None,
+        });
+        // Solo corp had `attacker_alliance = None` at kill time (`allow_alliance_fallback = false`):
+        // neither defender ally nor alliance mate `exec_corp` gets war ACL after `solo_corp` joins.
+        assert!(!is_war_killmail_authorized_with_fallback(
+            &snap,
+            ally,
+            None,
+            def,
+            None,
+            &[(solo_corp, None)],
+            eff + 10,
+            false,
+        ));
+        assert!(!is_war_killmail_authorized_with_fallback(
+            &snap,
+            exec_corp,
+            Some(agg_all),
+            def,
+            None,
+            &[(solo_corp, None)],
+            eff + 10,
+            false,
+        ));
+        // Unstamped fallback (`true`) grants war ACL after join.
+        assert!(is_war_killmail_authorized_with_fallback(
+            &snap,
+            ally,
+            None,
+            def,
+            None,
+            &[(solo_corp, None)],
+            eff + 10,
+            true,
+        ));
+        // Stamped alliance kill (`Some(agg_all)`) stays authorized for `ally` after `agg_all` disbands.
+        snap.set_corporation_alliance(exec_corp, None);
+        snap.set_corporation_alliance(solo_corp, None);
+        snap.alliances.remove(&agg_all);
+        assert!(is_war_killmail_authorized_with_fallback(
+            &snap,
+            ally,
+            None,
+            def,
+            None,
+            &[(exec_corp, Some(agg_all))],
+            eff + 10,
+            false,
         ));
 
         // Deactivation keeps wars, war_state, and war_lifecycle_meta synchronized.

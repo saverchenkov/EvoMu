@@ -2761,3 +2761,66 @@ fn indexed_alliance_table_pending_stale_duplicate_removal_preserves_active_owner
     alliances.settle_and_ensure_index();
     assert_eq!(alliances.alliance_of_corp(corp_c), Some(aid_b));
 }
+
+#[test]
+fn unrelated_alliance_edit_with_stale_duplicate_member_preserves_active_owner() {
+    use crate::types::AllianceRecord;
+
+    let mut alliances = IndexedAllianceTable::new();
+    let aid_a = 99_300_101_i64;
+    let aid_b = 99_300_102_i64;
+    let corp_c = 98_300_101_i64;
+    let corp_d = 98_300_102_i64;
+
+    // Seed `aid_a` first with `corp_c`, then `aid_b` claims `corp_c` in `by_member_corp` while
+    // `corp_c` remains as a stale duplicate in `aid_a.member_corp_ids`.
+    alliances.insert(
+        aid_a,
+        AllianceRecord {
+            alliance_id: aid_a,
+            name: "Alliance A".into(),
+            short_name: "ALLA".into(),
+            executor_corp_id: 98_300_110,
+            member_corp_ids: [corp_c].into_iter().collect(),
+        },
+    );
+    alliances.insert(
+        aid_b,
+        AllianceRecord {
+            alliance_id: aid_b,
+            name: "Alliance B".into(),
+            short_name: "ALLB".into(),
+            executor_corp_id: corp_c,
+            member_corp_ids: [corp_c].into_iter().collect(),
+        },
+    );
+    alliances.settle_and_ensure_index();
+    assert_eq!(alliances.alliance_of_corp(corp_c), Some(aid_b));
+
+    // Unrelated mutable edit on `aid_a` (renaming and adding `corp_d`) while stale `corp_c`
+    // stays in `aid_a.member_corp_ids` must preserve `Some(aid_b)` for `corp_c` while pending
+    // and after settle, while registering newly added `corp_d` under `aid_a`.
+    {
+        let al_a = alliances.get_mut(&aid_a).unwrap();
+        al_a.name = "Alliance A Renamed".into();
+        al_a.member_corp_ids.insert(corp_d);
+    }
+    assert!(!alliances.is_settled_with_index());
+    assert_eq!(alliances.alliance_of_corp(corp_c), Some(aid_b));
+    assert_eq!(alliances.alliance_of_corp(corp_d), Some(aid_a));
+    alliances.settle_and_ensure_index();
+    assert!(alliances.is_settled_with_index());
+    assert_eq!(alliances.alliance_of_corp(corp_c), Some(aid_b));
+    assert_eq!(alliances.alliance_of_corp(corp_d), Some(aid_a));
+
+    // If `aid_b` later drops `corp_c`, an unrelated edit on `aid_a` must not resurrect the
+    // stale duplicate into active ownership.
+    alliances.get_mut(&aid_b).unwrap().member_corp_ids.remove(&corp_c);
+    alliances.settle_and_ensure_index();
+    assert_eq!(alliances.alliance_of_corp(corp_c), None);
+
+    alliances.get_mut(&aid_a).unwrap().short_name = "AL2A".into();
+    assert_eq!(alliances.alliance_of_corp(corp_c), None);
+    alliances.settle_and_ensure_index();
+    assert_eq!(alliances.alliance_of_corp(corp_c), None);
+}

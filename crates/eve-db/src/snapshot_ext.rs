@@ -1607,20 +1607,46 @@ impl WorldStateSnapshot {
         self.killmails.clear_raw_war_unindexed();
     }
 
+    fn resolve_party_affiliation_for_stamp(
+        &self,
+        char_id: i64,
+        corp_id: i64,
+        existing_alliance_id: Option<i64>,
+    ) -> (i64, Option<i64>) {
+        if let Some(c) = self.characters.get(&char_id) {
+            return (c.corporation_id, self.alliances.alliance_of_corp(c.corporation_id));
+        }
+        let indexed_alliance = (corp_id > 0)
+            .then(|| self.alliances.alliance_of_corp(corp_id))
+            .flatten();
+        if corp_id > 0 && (self.corporations.contains_key(&corp_id) || indexed_alliance.is_some()) {
+            return (corp_id, indexed_alliance);
+        }
+        (corp_id, existing_alliance_id)
+    }
+
     /// Persists a killmail stamped with the kill time and the victim's and final-blow attacker's
-    /// corporation/alliance as they are at the moment of the kill. Affiliations already set on
-    /// `km` (e.g. a structure's owning corporation) are kept when the id is not a known pilot.
+    /// corporation/alliance as they are at the moment of the kill. For non-character parties
+    /// (e.g., Upwell structures or unpiloted corp ships), corporations known to `self.corporations`
+    /// or indexed in `self.alliances` normalize their alliance via `self.alliances.alliance_of_corp`,
+    /// while synthetic pre-populated affiliations on unknown corps are preserved.
     pub fn record_killmail(&mut self, mut km: KillmailRecord, killed_unix: u64) {
         km.killed_unix = killed_unix;
         km.affiliations_stamped = true;
-        if let Some(c) = self.characters.get(&km.victim_character_id) {
-            km.victim_corp_id = c.corporation_id;
-            km.victim_alliance_id = self.alliances.alliance_of_corp(c.corporation_id);
-        }
-        if let Some(c) = self.characters.get(&km.attacker_character_id) {
-            km.attacker_corp_id = c.corporation_id;
-            km.attacker_alliance_id = self.alliances.alliance_of_corp(c.corporation_id);
-        }
+        let (vc, va) = self.resolve_party_affiliation_for_stamp(
+            km.victim_character_id,
+            km.victim_corp_id,
+            km.victim_alliance_id,
+        );
+        km.victim_corp_id = vc;
+        km.victim_alliance_id = va;
+        let (ac, aa) = self.resolve_party_affiliation_for_stamp(
+            km.attacker_character_id,
+            km.attacker_corp_id,
+            km.attacker_alliance_id,
+        );
+        km.attacker_corp_id = ac;
+        km.attacker_alliance_id = aa;
         let kill_id = km.kill_id;
         let matching_wars = self.collect_matching_war_ids_for_killmail(&km);
         self.killmails.insert_war_indexed(kill_id, km);
