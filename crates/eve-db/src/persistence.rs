@@ -1216,11 +1216,27 @@ impl WorldRepository {
         )?;
         sqlite_store::save_jwt_secret(&writer.conn, &auth_rt.jwt_signing_secret)?;
         sqlite_store::replace_auth_runtime_in_sqlite(&mut writer.conn, &auth_rt)?;
-        if !audit_entries.is_empty() {
+        {
             let tx = writer
                 .conn
                 .transaction()
                 .map_err(|e| format!("gm_audit_log save transaction failed: {e}"))?;
+            tx.execute("DELETE FROM gm_audit_log", [])
+                .map_err(|e| format!("gm_audit_log clear failed: {e}"))?;
+            let seq_exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence')",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("sqlite_sequence lookup failed: {e}"))?;
+            if seq_exists {
+                tx.execute(
+                    "DELETE FROM sqlite_sequence WHERE name = 'gm_audit_log'",
+                    [],
+                )
+                .map_err(|e| format!("gm_audit_log sequence clear failed: {e}"))?;
+            }
             for entry in &audit_entries {
                 tx.execute(
                     "INSERT INTO gm_audit_log (id, char_id, cmd, ts_unix, ok) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -2299,6 +2315,54 @@ mod r4_persistence_tests {
         assert_eq!(reloaded[319].ok, false);
         drop(reopened);
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn test_save_to_sqlite_gm_audit_log_repeat_save_and_empty_overwrite() {
+        let pid = std::process::id();
+        let src_path = std::env::temp_dir().join(format!("evomu_gm_audit_save_src_{pid}.sqlite"));
+        let dst_path = std::env::temp_dir().join(format!("evomu_gm_audit_save_dst_{pid}.sqlite"));
+        let _ = std::fs::remove_file(&src_path);
+        let _ = std::fs::remove_file(&dst_path);
+
+        let src_repo = WorldRepository::open_sqlite(&src_path).expect("open src sqlite");
+        src_repo
+            .append_gm_audit_entry(90_000_001, "/heal", 1_700_000_010, true)
+            .expect("append 1");
+        src_repo
+            .append_gm_audit_entry(90_000_001, "/giveisk 500", 1_700_000_020, true)
+            .expect("append 2");
+
+        // Saving twice to the same destination must succeed without UNIQUE constraint violations.
+        src_repo.save_to_sqlite(&dst_path).expect("first save_to_sqlite");
+        src_repo.save_to_sqlite(&dst_path).expect("repeat save_to_sqlite");
+
+        {
+            let dst_repo = WorldRepository::open_sqlite(&dst_path).expect("open dst after repeat save");
+            let entries = dst_repo.list_gm_audit_log().expect("list dst entries");
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].cmd, "/heal");
+            assert_eq!(entries[1].cmd, "/giveisk 500");
+        }
+
+        // Overwriting the populated destination from a repo with an empty audit log must clear stale rows.
+        let empty_repo = WorldRepository::new_empty();
+        empty_repo
+            .save_to_sqlite(&dst_path)
+            .expect("empty save_to_sqlite overwrite");
+        {
+            let dst_repo = WorldRepository::open_sqlite(&dst_path).expect("open dst after empty save");
+            let entries = dst_repo.list_gm_audit_log().expect("list cleared dst entries");
+            assert!(entries.is_empty(), "stale gm_audit_log rows must be cleared on empty save");
+            let next_id = dst_repo
+                .append_gm_audit_entry(90_000_002, "/online", 1_700_000_030, true)
+                .expect("append after empty overwrite");
+            assert_eq!(next_id, 1, "sqlite_sequence should reset cleanly after empty overwrite");
+        }
+
+        drop(src_repo);
+        let _ = std::fs::remove_file(&src_path);
+        let _ = std::fs::remove_file(&dst_path);
     }
 }
 #[cfg(test)] #[path = "persistence_unit_tests.rs"] mod persistence_unit_tests;

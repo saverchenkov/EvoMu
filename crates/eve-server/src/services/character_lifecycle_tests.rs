@@ -1442,3 +1442,305 @@ fn indexed_biomass_lock_chain_and_delete_character_zero_item_walks() {
     });
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delete_character_preserves_live_ship_ball_when_transaction_aborts() {
+    let ctx = test_ctx();
+    let uid = 1_u64;
+    let gm_cid = 90_000_001_i64;
+    let corp_id = 98_890_001_i64;
+    let sys_id = 30_000_142_u32;
+    let station_id = 60_003_760_i64;
+    let undocked_cid = 90_890_001_i64;
+    let undocked_ship = 91_890_001_i64;
+    let overflow_cid = 90_890_002_i64;
+    let overflow_ship = 91_890_002_i64;
+    let kw = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = snap.corporations.values().next().unwrap().clone();
+        corp.corporation_id = corp_id;
+        corp.name = "Biomass Rollback Corp".into();
+        corp.ticker = "BRBK".into();
+        corp.ceo_id = gm_cid;
+        corp.members = [gm_cid, overflow_cid].into_iter().collect();
+        corp.ensure_wallet_divisions();
+        corp.set_division_balance(1, IskCents(i64::MAX - 10));
+        snap.corporations.insert(corp_id, corp);
+
+        for (cid, ship_id, name, st_opt, bal, c_id) in [
+            (undocked_cid, undocked_ship, "UndockedBiomass", None, IskCents(0), 1_000_006),
+            (
+                overflow_cid,
+                overflow_ship,
+                "OverflowBiomass",
+                Some(station_id),
+                IskCents(1_000_00),
+                corp_id,
+            ),
+        ] {
+            let mut ch = snap.characters.get(&gm_cid).unwrap().clone();
+            ch.character_id = cid;
+            ch.user_id = uid;
+            ch.name = name.into();
+            ch.corporation_id = c_id;
+            ch.solar_system_id = sys_id;
+            ch.station_id = st_opt;
+            ch.structure_id = None;
+            ch.home_station_id = station_id;
+            ch.active_ship_id = ship_id;
+            ch.balance = bal;
+            snap.characters.insert(cid, ch);
+            snap.items.insert(
+                ship_id,
+                InventoryItemRecord {
+                    item_id: ship_id,
+                    type_id: 587,
+                    owner_id: cid,
+                    location_id: i64::from(sys_id),
+                    flag: InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+            let mut st = load_store(snap);
+            st.delete_prepared_unix.insert(cid, 1);
+            save_store(snap, &st);
+        }
+    });
+
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    for ship_id in [undocked_ship, overflow_ship] {
+        sys.spawn_ball_with_combat(
+            eve_destiny::Ball {
+                id: ship_id,
+                type_id: 587,
+                position: glam::DVec3::ZERO,
+                velocity: glam::DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 2.0,
+                mass: 1_000_000.0,
+                radius: 40.0,
+                speed_fraction: 1.0,
+                mode: eve_destiny::MovementMode::Stop,
+            },
+            eve_destiny::CombatState::default(),
+        )
+        .await
+        .expect("spawn test ship ball");
+    }
+
+    // 1. Non-GM DeleteCharacter when character is undocked in DB fails with CharacterMustBeDocked
+    // and leaves the live ship ball in space intact (no pre-commit remove_ball_sync).
+    let mut player_sess = SessionState {
+        session_id: 88_901,
+        user_id: Some(uid),
+        character_id: Some(undocked_cid),
+        corporation_id: Some(1_000_006),
+        solar_system_id: Some(sys_id),
+        role: eve_machonet::service_roles::ROLE_PLAYER_DEFAULT,
+        ..Default::default()
+    };
+    let undocked_err = handle(
+        &ctx,
+        &mut player_sess,
+        "charUnboundMgr",
+        "DeleteCharacter",
+        &[PyRep::Integer(undocked_cid)],
+        &kw,
+    )
+    .unwrap()
+    .expect_err("undocked DeleteCharacter must fail");
+    assert_eq!(undocked_err.code, "CharacterMustBeDocked");
+    assert!(sys.view().contains_ball(undocked_ship));
+    assert!(sys.view().combat_states.contains_key(&undocked_ship));
+
+    // 2. GM forced DeleteCharacter whose DB transaction aborts (WalletOverflow on corp inheritance)
+    // must leave the live ship ball in SystemActor intact.
+    let mut gm_sess = auth_session(uid, gm_cid, corp_id, sys_id);
+    gm_sess.role = eve_machonet::service_roles::ROLE_GML;
+    let overflow_err = handle(
+        &ctx,
+        &mut gm_sess,
+        "charUnboundMgr",
+        "DeleteCharacter",
+        &[PyRep::Integer(overflow_cid)],
+        &kw,
+    )
+    .unwrap()
+    .expect_err("WalletOverflow must abort forced DeleteCharacter");
+    assert_eq!(overflow_err.code, "WalletOverflow");
+    assert!(sys.view().contains_ball(overflow_ship));
+    assert!(sys.view().combat_states.contains_key(&overflow_ship));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters.get(&overflow_cid).unwrap().user_id, uid);
+    });
+}
+
+#[test]
+fn delete_character_destroys_plastic_wrap_preserves_asset_safety_wrap_and_clears_clone_names() {
+    use eve_sde::classification::type_ids;
+
+    let ctx = test_ctx();
+    let uid = 1_u64;
+    let ceo_cid = 90_000_001_i64;
+    let sac_cid = 90_890_101_i64;
+    let corp_id = 98_890_101_i64;
+    let station_id = 60_003_760_i64;
+    let wrap_id = 91_890_101_i64;
+    let wrapped_item_id = 91_890_102_i64;
+    let plastic_wrap_id = 91_890_103_i64;
+    let clone_id = 777_890_i64;
+    let kw = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = snap.corporations.values().next().unwrap().clone();
+        corp.corporation_id = corp_id;
+        corp.name = "Asset Safety Inherit Corp".into();
+        corp.ticker = "ASIC".into();
+        corp.ceo_id = ceo_cid;
+        corp.members = [ceo_cid, sac_cid].into_iter().collect();
+        snap.corporations.insert(corp_id, corp);
+
+        let mut ch = snap.characters.get(&ceo_cid).unwrap().clone();
+        ch.character_id = sac_cid;
+        ch.user_id = uid;
+        ch.name = "WrapOwner".into();
+        ch.corporation_id = corp_id;
+        ch.station_id = Some(station_id);
+        ch.structure_id = None;
+        ch.home_station_id = station_id;
+        ch.balance = IskCents(0);
+        snap.characters.insert(sac_cid, ch);
+
+        snap.items.insert(
+            91_890_100,
+            InventoryItemRecord {
+                item_id: 91_890_100,
+                type_id: type_ids::OFFICE,
+                owner_id: corp_id,
+                location_id: station_id,
+                flag: InventoryFlag::CorpSAG1,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            wrap_id,
+            InventoryItemRecord {
+                item_id: wrap_id,
+                type_id: type_ids::ASSET_SAFETY_WRAP,
+                owner_id: sac_cid,
+                location_id: station_id,
+                flag: InventoryFlag::Locked,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            wrapped_item_id,
+            InventoryItemRecord {
+                item_id: wrapped_item_id,
+                type_id: 34,
+                owner_id: sac_cid,
+                location_id: wrap_id,
+                flag: InventoryFlag::Locked,
+                quantity: 500,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            plastic_wrap_id,
+            InventoryItemRecord {
+                item_id: plastic_wrap_id,
+                type_id: type_ids::PLASTIC_WRAP,
+                owner_id: sac_cid,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+
+        let mut ext =
+            crate::services::station_structure::structure_upwell_ops::load_ext_state(snap);
+        ext.asset_safety_wraps.insert(
+            wrap_id,
+            crate::services::station_structure::structure_upwell_ops::AssetSafetyWrapRecord {
+                wrap_id,
+                owner_id: sac_cid,
+                is_corp: false,
+                source_structure_id: 1_000_000_000_999,
+                source_structure_name: "Test Astrahus".into(),
+                solar_system_id: 30_000_142,
+                created_unix: 100,
+                deliverable_after_unix: 200,
+                delivered_to_id: Some(station_id),
+                item_ids: vec![wrapped_item_id],
+                estimated_value_isk: 1_000.0,
+                nearest_npc_station_id: Some(station_id),
+                auto_delivered: false,
+                retrieval_fee_paid: true,
+            },
+        );
+        crate::services::station_structure::structure_upwell_ops::save_ext_state(snap, &ext);
+
+        snap.jump_clones.insert(
+            sac_cid,
+            vec![eve_db::JumpCloneRecord {
+                jump_clone_id: clone_id,
+                character_id: sac_cid,
+                location_id: station_id,
+                implants: Vec::new(),
+            }],
+        );
+        snap.item_custom_names.insert(
+            crate::services::jump_clone_names::JUMP_CLONE_NAMES_STORE_KEY,
+            serde_json::json!({ clone_id.to_string(): "PvP Clone" }).to_string(),
+        );
+
+        let mut st = load_store(snap);
+        st.delete_prepared_unix.insert(sac_cid, 1);
+        save_store(snap, &st);
+    });
+
+    let mut gm_sess = auth_session(uid, ceo_cid, corp_id, 30_000_142);
+    let rep = handle(
+        &ctx,
+        &mut gm_sess,
+        "charUnboundMgr",
+        "DeleteCharacter",
+        &[PyRep::Integer(sac_cid)],
+        &kw,
+    )
+    .unwrap()
+    .expect("DeleteCharacter ok");
+    assert_eq!(rep.dict_get("deleted"), Some(&PyRep::Bool(true)));
+
+    ctx.db.with_snapshot(|snap| {
+        assert!(
+            !snap.items.contains_key(&plastic_wrap_id),
+            "ephemeral Plastic Wrap (3468) must be removed on biomass"
+        );
+        let inherited_wrap = snap
+            .items
+            .get(&wrap_id)
+            .expect("Asset Safety Wrap (60) must be inherited by player corp with office");
+        assert_eq!(inherited_wrap.owner_id, corp_id);
+        let inherited_child = snap
+            .items
+            .get(&wrapped_item_id)
+            .expect("wrapped item must be inherited by player corp");
+        assert_eq!(inherited_child.owner_id, corp_id);
+        assert_eq!(inherited_child.location_id, wrap_id);
+        assert!(
+            crate::services::jump_clone_names::name_of(snap, clone_id).is_empty(),
+            "custom jump clone name must be cleared on biomass"
+        );
+    });
+}
+

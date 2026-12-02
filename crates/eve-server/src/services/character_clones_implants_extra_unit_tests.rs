@@ -116,7 +116,8 @@ fn jump_clone_station_standing_fulcrum_skills_funds_and_structure_errors() {
     let (user_id, char_id, corp_id) = ctx.db.with_mut_snapshot(|snap| {
         let ch = snap.characters.values_mut().next().unwrap();
         ch.clone_grade = 2;
-        ch.station_id = Some(60_015_187);
+        ch.station_id = None;
+        ch.structure_id = None;
         ch.war_faction_id = None;
         ch.balance = IskCents::from_isk(5_000_000);
         let uid = ch.user_id;
@@ -150,6 +151,9 @@ fn jump_clone_station_standing_fulcrum_skills_funds_and_structure_errors() {
     }
 
     // 2. Fulcrum station without pirate militia enlistment -> FulcrumCloneRequiresPirateEnlistment
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().station_id = Some(60_015_187);
+    });
     sess.station_id = Some(60_015_187);
     assert_eq!(
         handle_clones_and_sheet(&ctx, &mut sess, "jumpCloneSvc", "InstallCloneInStation", &[], &kw)

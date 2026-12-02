@@ -65,18 +65,14 @@ pub fn handle_clones_and_sheet(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            if session.station_id.is_none() {
-                return Some(Err(BridgeRpcError::new(
-                    "MustBeDocked",
-                    "InstallCloneInStation requires being docked at an NPC station",
-                )));
-            }
             let res = ctx.db.try_with_mut_snapshot(|snap| {
+                // Read docked station solely from authoritative DB snapshot inside the write
+                // transaction so an undock race or stale session.station_id cannot remotely
+                // install a jump clone, and a newly docked char with stale session succeeds (`ECO-126`).
                 let station_id = snap
                     .characters
                     .get(&char_id)
                     .and_then(|c| c.station_id)
-                    .or(session.station_id)
                     .ok_or_else(|| {
                         BridgeRpcError::new(
                             "MustBeDocked",

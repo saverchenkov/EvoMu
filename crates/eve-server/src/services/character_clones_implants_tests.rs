@@ -2089,6 +2089,76 @@ fn get_my_paper_doll_data_returns_apply_db_row_to_doll_fields_and_errors() {
     assert_eq!(kv_get(&updated_my_doll, "modifiers"), Some(&PyRep::List(Vec::new())));
 }
 
+#[test]
+fn install_clone_in_station_rejects_stale_session_station_and_uses_db_dock_state() {
+    let ctx = test_ctx();
+    let empty_kw = HashMap::new();
+    let station_id = 60_003_760_i64;
+    let char_id = 90_000_001_i64;
+
+    let (user_id, corp_id) = ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).expect("demo char");
+        let uid = ch.user_id;
+        let corp = ch.corporation_id;
+        ch.station_id = None;
+        ch.structure_id = None;
+        ch.balance = IskCents::from_isk(10_000_000);
+        snap.jump_clones.remove(&char_id);
+        snap.skills.entry(char_id).or_default().insert(
+            24_242,
+            TrainedSkillRecord {
+                type_id: 24_242,
+                level: 1,
+                skill_points: 250.0,
+            },
+        );
+        (uid, corp)
+    });
+
+    // TOCTOU: session carries stale station_id while DB character is undocked (`station_id == None`).
+    let mut stale_sess = make_session(user_id, char_id, corp_id, Some(station_id), None);
+    let balance_before = ctx
+        .db
+        .with_snapshot(|snap| snap.characters.get(&char_id).unwrap().balance);
+    let err = handle_clones_and_sheet(
+        &ctx,
+        &mut stale_sess,
+        "jumpCloneSvc",
+        "InstallCloneInStation",
+        &[],
+        &empty_kw,
+    )
+    .expect("handled")
+    .expect_err("stale session.station_id must not bypass DB docked check");
+    assert_eq!(err.code, "MustBeDocked");
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.jump_clones.get(&char_id).is_none_or(Vec::is_empty));
+        assert_eq!(snap.characters.get(&char_id).unwrap().balance, balance_before);
+    });
+
+    // Unrefreshed session (`station_id == None`) while DB character is docked at `station_id` succeeds.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().station_id = Some(station_id);
+    });
+    let mut unrefreshed_sess = make_session(user_id, char_id, corp_id, None, None);
+    let ok = handle_clones_and_sheet(
+        &ctx,
+        &mut unrefreshed_sess,
+        "jumpCloneSvc",
+        "InstallCloneInStation",
+        &[],
+        &empty_kw,
+    )
+    .expect("handled")
+    .expect("DB-docked InstallCloneInStation must succeed even with unrefreshed session");
+    assert_eq!(kv_get(&ok, "locationID").and_then(PyRep::as_i64), Some(station_id));
+    ctx.db.with_snapshot(|snap| {
+        let clones = snap.jump_clones.get(&char_id).expect("installed jump clone");
+        assert_eq!(clones.len(), 1);
+        assert_eq!(clones[0].location_id, station_id);
+    });
+}
+
 #[cfg(test)]
 #[path = "character_clones_implants_extra_unit_tests.rs"]
 mod character_clones_implants_extra_unit_tests;

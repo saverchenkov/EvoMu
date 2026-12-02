@@ -593,6 +593,87 @@ fn is_item_or_ancestor_locked_for_biomass(
     false
 }
 
+fn probe_system_actor_ball_sync(
+    registry: &crate::system_actor::SystemRegistry,
+    handle: &crate::system_actor::SystemHandle,
+    ball_id: i64,
+) -> Result<(), BridgeRpcError> {
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let map_err = |e: String| {
+        BridgeRpcError::with_client_error(
+            "DestinyQueryFailed",
+            e.clone(),
+            eve_proto::ClientError::CustomInfo(e),
+        )
+    };
+    let res: Result<Option<(u64, eve_destiny::Ball)>, String> = match tokio::runtime::Handle::try_current() {
+        Ok(cur_rt) if cur_rt.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread => {
+            tokio::task::block_in_place(|| {
+                cur_rt.block_on(async {
+                    tokio::time::timeout(PROBE_TIMEOUT, handle.get_ball_snapshot(ball_id))
+                        .await
+                        .map_err(|_| {
+                            format!(
+                                "system {} actor timed out awaiting GetBallSnapshot",
+                                handle.solar_system_id
+                            )
+                        })?
+                })
+            })
+        }
+        Ok(cur_rt) => {
+            if let Some(actor_rt) = registry
+                .runtime_handle()
+                .filter(|r| r.id() != cur_rt.id())
+            {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let cloned_handle = handle.clone();
+                actor_rt.spawn(async move {
+                    let r = tokio::time::timeout(
+                        PROBE_TIMEOUT,
+                        cloned_handle.get_ball_snapshot(ball_id),
+                    )
+                    .await;
+                    let _ = tx.send(r);
+                });
+                match rx.recv_timeout(PROBE_TIMEOUT.saturating_add(std::time::Duration::from_secs(1))) {
+                    Ok(Ok(inner)) => inner,
+                    Ok(Err(_)) => Err(format!(
+                        "system {} actor timed out awaiting GetBallSnapshot",
+                        handle.solar_system_id
+                    )),
+                    Err(_) => Err(format!(
+                        "system {} actor probe reply channel closed",
+                        handle.solar_system_id
+                    )),
+                }
+            } else {
+                Err(format!(
+                    "system {} actor runtime unavailable on current_thread",
+                    handle.solar_system_id
+                ))
+            }
+        }
+        Err(_) => match tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+        {
+            Ok(rt) => rt.block_on(async {
+                tokio::time::timeout(PROBE_TIMEOUT, handle.get_ball_snapshot(ball_id))
+                    .await
+                    .map_err(|_| {
+                        format!(
+                            "system {} actor timed out awaiting GetBallSnapshot",
+                            handle.solar_system_id
+                        )
+                    })?
+            }),
+            Err(e) => Err(format!("failed to build transient runtime: {e}")),
+        },
+    };
+    res.map(|_| ()).map_err(map_err)
+}
+
 fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user_id: u64, args: &[PyRep]) -> Result<PyRep, BridgeRpcError> {
     use eve_sde::classification::type_ids;
 
@@ -606,8 +687,8 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
     } else {
         has_active_combat_timer(ctx, char_id, now)
     };
-    // Read-only precondition check first so live space-ball removal only runs when biomass is valid,
-    // preserving actor failure abort semantics without mutating durable state beforehand.
+    // Read-only precondition and actor-liveness probe first so an unreachable SystemActor aborts
+    // before DB commit without mutating or removing any live space ball prior to transaction commit.
     let (_, pre_ship_id) = ctx.db.with_snapshot(|snap| {
         check_delete_preconditions(ctx, session, snap, char_id, now, has_combat_timer, is_forced)
     })?;
@@ -615,13 +696,7 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
         for (_, h) in ctx.systems.active_system_handles() {
             let view = h.view();
             if view.contains_ball(pre_ship_id) || view.combat_states.contains_key(&pre_ship_id) {
-                h.remove_ball_sync(pre_ship_id).map_err(|e| {
-                    BridgeRpcError::with_client_error(
-                        "DestinyQueryFailed",
-                        e.clone(),
-                        eve_proto::ClientError::CustomInfo(e),
-                    )
-                })?;
+                probe_system_actor_ball_sync(&ctx.systems, &h, pre_ship_id)?;
             }
         }
     }
@@ -754,7 +829,16 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
         }
         snap.corp_role_assignments.remove(&(old_corp_id, char_id));
         snap.corp_member_titles.remove(&(old_corp_id, char_id));
-        snap.jump_clones.remove(&char_id);
+        if let Some(removed_clones) = snap.jump_clones.remove(&char_id) {
+            let removed_ids: Vec<i64> = removed_clones
+                .into_iter()
+                .map(|c| c.jump_clone_id)
+                .collect();
+            crate::services::jump_clone_names::remove_jump_clone_names_in_snap(
+                snap,
+                &removed_ids,
+            );
+        }
         snap.active_implants.remove(&char_id);
 
         let ephemeral_char_items: Vec<i64> = snap
@@ -769,7 +853,7 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
                 ) || (i.location_id == char_id
                     && !type_ids::is_capsule(i.type_id)
                     && i.flag != eve_db::InventoryFlag::Capsule)
-                    || i.type_id == type_ids::ASSET_SAFETY_WRAP
+                    || i.type_id == type_ids::PLASTIC_WRAP
             })
             .map(|i| i.item_id)
             .collect();
@@ -973,16 +1057,28 @@ fn handle_delete_character(ctx: &ServerContext, session: &mut SessionState, user
         Ok((ch_sys_id, ch_ship_id, order_ids))
     })?;
 
-    if ch_ship_id > 0
-        && ctx.systems.active_systems_count() > 0
-        && tokio::runtime::Handle::try_current().is_ok()
-    {
-        crate::sp6_lifecycle::abandon_drones_and_fighters_for_ship_sync(
-            ctx, char_id, ch_ship_id, ch_sys_id,
-        );
-        crate::services::inventory_fitting::fitting_cyno_portal::on_cyno_ship_destroyed(
-            ctx, ch_ship_id,
-        );
+    if ch_ship_id > 0 && ctx.systems.active_systems_count() > 0 {
+        for (_, h) in ctx.systems.active_system_handles() {
+            let view = h.view();
+            if view.contains_ball(ch_ship_id) || view.combat_states.contains_key(&ch_ship_id) {
+                if let Err(err) = h.remove_ball_sync(ch_ship_id) {
+                    tracing::warn!(
+                        char_id,
+                        ship_id = ch_ship_id,
+                        error = %err,
+                        "post-commit DeleteCharacter ship ball removal failed"
+                    );
+                }
+            }
+        }
+        if tokio::runtime::Handle::try_current().is_ok() {
+            crate::sp6_lifecycle::abandon_drones_and_fighters_for_ship_sync(
+                ctx, char_id, ch_ship_id, ch_sys_id,
+            );
+            crate::services::inventory_fitting::fitting_cyno_portal::on_cyno_ship_destroyed(
+                ctx, ch_ship_id,
+            );
+        }
     }
 
     // Remove character from all fleets and chat channels (`feat:lifecycle.character-biomass-cleanup`),
