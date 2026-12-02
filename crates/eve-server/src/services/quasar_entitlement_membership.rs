@@ -82,14 +82,17 @@ pub fn register_handlers(router: &PublicGatewayRouter, _db: Arc<WorldRepository>
                     .omega_subscriptions
                     .get(&uid)
                     .copied()
-                    .or_else(|| st.omega_subscriptions.get(&uid).copied())
                     .filter(|&e| e > now_unix);
                 let mut out = Vec::new();
                 if let Some(names) = st.user_entitlements.get(&uid) {
                     for name in names {
-                        let exp = expiries
-                            .and_then(|m| m.get(name).copied())
-                            .or_else(|| if name.eq_ignore_ascii_case("omega") { omega_exp } else { None });
+                        if name.eq_ignore_ascii_case("omega") {
+                            if let Some(exp) = omega_exp {
+                                out.push((name.clone(), Some(exp)));
+                            }
+                            continue;
+                        }
+                        let exp = expiries.and_then(|m| m.get(name).copied());
                         if exp.is_some_and(|e| e <= now_unix) {
                             continue;
                         }

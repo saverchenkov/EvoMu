@@ -88,7 +88,10 @@ fn encode_offer_get_response(
         .product_ids
         .iter()
         .filter_map(|pid| cat.products.iter().find(|p| p.id == *pid))
-        .filter_map(omega_license_duration_secs_for_product)
+        .filter_map(|p| {
+            omega_license_duration_secs_for_product(p)
+                .map(|secs| secs.saturating_mul(u64::from(offer.product_link_multiplier(p.id))))
+        })
         .fold(0_u64, u64::saturating_add);
     let is_omega_sub = total_omega_secs > 0;
 
@@ -114,8 +117,15 @@ fn encode_offer_get_response(
             .products
             .iter()
             .find(|p| p.id == pid)
-            .filter(|p| !is_omega_license_product(p) && p.type_id > 0 && p.quantity > 1)
-            .map_or(1i32, |p| i32::try_from(p.quantity).unwrap_or(i32::MAX));
+            .map_or(1i32, |p| {
+                let mult = offer.product_link_multiplier(p.id);
+                let eff = if !is_omega_license_product(p) && p.type_id > 0 {
+                    p.quantity.saturating_mul(mult)
+                } else {
+                    mult
+                };
+                i32::try_from(eff.max(1)).unwrap_or(i32::MAX)
+            });
         msg = msg.add_with("attributes.products", |prod| {
             prod.set("product.sequential", pid)
                 .set("product.catalog", enum_name(catalog_name))

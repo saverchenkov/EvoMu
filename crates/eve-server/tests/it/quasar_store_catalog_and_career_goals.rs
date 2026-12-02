@@ -202,6 +202,7 @@ async fn test_payment_purchase_and_store_catalog() {
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 5002,
@@ -213,6 +214,7 @@ async fn test_payment_purchase_and_store_catalog() {
                     targeted: true,
                     price_cents: Some(1_999),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 },
             ],
         };

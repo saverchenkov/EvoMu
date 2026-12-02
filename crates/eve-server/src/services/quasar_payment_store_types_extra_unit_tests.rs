@@ -139,6 +139,7 @@ fn schedule_upsert_non_omega_renewal_pagination_and_tx_log_ring_buffer() {
             targeted: true,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         },
         StoreOffer {
             id: 11,
@@ -150,6 +151,7 @@ fn schedule_upsert_non_omega_renewal_pagination_and_tx_log_ring_buffer() {
             targeted: false,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         },
         StoreOffer {
             id: 12,
@@ -161,6 +163,7 @@ fn schedule_upsert_non_omega_renewal_pagination_and_tx_log_ring_buffer() {
             targeted: true,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         },
     ];
     let mut page1 = DynamicQuasarMessage::new("Page");
@@ -253,6 +256,7 @@ fn purchase_gift_delivery_fallback_recipient_overflow_and_operation_binary_looku
                         targeted: false,
                         price_cents: None,
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 3002,
@@ -264,6 +268,7 @@ fn purchase_gift_delivery_fallback_recipient_overflow_and_operation_binary_looku
                         targeted: false,
                         price_cents: None,
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                 ],
             },
@@ -513,6 +518,7 @@ fn store_purchase_consolidation_qty_overflow_virtual_reject_idempotency_and_on_i
             targeted: false,
             price_cents: Some(799),
             currency: Some("USD".into()),
+            product_quantities: Default::default(),
         });
         save_store_catalog(snap, &cat);
 
@@ -1302,6 +1308,7 @@ fn store_purchase_consolidation_qty_overflow_virtual_reject_idempotency_and_on_i
             targeted: false,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         save_store_catalog(snap, &cat);
     });

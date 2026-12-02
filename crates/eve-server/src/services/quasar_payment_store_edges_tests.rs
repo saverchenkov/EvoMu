@@ -268,6 +268,7 @@ fn store_getters_schedules_tokens_and_disable_all_scoping() {
                         targeted: false,
                         price_cents: Some(1_000),
                         currency: Some("EUR".into()),
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 502,
@@ -279,6 +280,7 @@ fn store_getters_schedules_tokens_and_disable_all_scoping() {
                         targeted: false,
                         price_cents: None,
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                 ],
             },
@@ -448,6 +450,7 @@ fn fulfillment_and_purchase_nested_order_omega_and_raw_fallback_edges() {
                         targeted: false,
                         price_cents: Some(1999),
                         currency: Some("USD".into()),
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 2001,
@@ -459,6 +462,7 @@ fn fulfillment_and_purchase_nested_order_omega_and_raw_fallback_edges() {
                         targeted: false,
                         price_cents: Some(499),
                         currency: Some("USD".into()),
+                        product_quantities: Default::default(),
                     },
                 ],
             },
@@ -726,6 +730,7 @@ fn store_purchase_regression_guards_eco14_through_eco26() {
                 targeted: false,
                 price_cents: None,
                 currency: None,
+                product_quantities: Default::default(),
             },
             StoreOffer {
                 id: 9102,
@@ -737,6 +742,7 @@ fn store_purchase_regression_guards_eco14_through_eco26() {
                 targeted: false,
                 price_cents: None,
                 currency: None,
+                product_quantities: Default::default(),
             },
             StoreOffer {
                 id: 9103,
@@ -748,6 +754,7 @@ fn store_purchase_regression_guards_eco14_through_eco26() {
                 targeted: false,
                 price_cents: None,
                 currency: None,
+                product_quantities: Default::default(),
             },
             StoreOffer {
                 id: 9104,
@@ -759,6 +766,7 @@ fn store_purchase_regression_guards_eco14_through_eco26() {
                 targeted: true,
                 price_cents: Some(u64::from(u32::MAX) + 50),
                 currency: Some("USD".into()),
+                product_quantities: Default::default(),
             },
             StoreOffer {
                 id: 9105,
@@ -770,6 +778,7 @@ fn store_purchase_regression_guards_eco14_through_eco26() {
                 targeted: false,
                 price_cents: None,
                 currency: None,
+                product_quantities: Default::default(),
             },
         ]);
         save_store_catalog(snap, &cat);
@@ -894,6 +903,7 @@ fn store_purchase_regression_guards_eco14_through_eco26() {
         targeted: false,
         price_cents: Some(250),
         currency: Some("USD".into()),
+        product_quantities: Default::default(),
     });
     db.with_mut_snapshot(|s| save_store_catalog(s, &cat_usd));
     let mut tok_req = DynamicQuasarMessage::new("TokenReq");
@@ -989,4 +999,213 @@ fn store_purchase_regression_guards_eco14_through_eco26() {
         STATUS_NOT_FOUND
     );
     assert_eq!(db.with_snapshot(|s| s.unified_plex_balance_for_user(uid1)), plex_before);
+}
+
+#[test]
+fn shared_product_offer_link_quantities_and_u64_token_purchase_receipts() {
+    let (router, db) = setup();
+    let handlers = router.handlers.read().unwrap();
+    let now = 1_760_000_000_u64;
+    let uid = 1_u64;
+    let cid = 90_000_001_i64;
+    let station_id = 60_003_760_i64;
+
+    db.with_mut_snapshot(|s| {
+        s.items.retain(|_, item| {
+            !(item.owner_id == cid && item.location_id == station_id && item.type_id == 34)
+        });
+        s.account_plex_vault.insert(uid, 50_000);
+        s.quasar_commerce.payment_tokens.push(PaymentTokenRecord {
+            id: 91,
+            user_id: uid,
+            token_str: "tok-91".into(),
+            is_quick_pay: true,
+            consumed: false,
+        });
+    });
+
+    let gm = auth(Some(uid as i32), Some(cid as u32), true, now);
+    let player = auth(Some(uid as i32), Some(cid as u32), false, now);
+    let any = GoogleAny::default();
+
+    // 1. Shared physical StoreProduct (1x Tritanium) linked into 1x Offer A and 10x Offer B without mutating product.
+    let mut tid_msg = DynamicQuasarMessage::new("Tid");
+    tid_msg.fields.insert(1, DynamicValue::Uint32(34));
+    let mut item_msg = DynamicQuasarMessage::new("EveItem");
+    item_msg.fields.insert(1, DynamicValue::Message(Box::new(tid_msg)));
+    let mut prod_attrs = DynamicQuasarMessage::new("ProdAttrs");
+    prod_attrs.fields.insert(1, DynamicValue::String("Tritanium Unit".into()));
+    prod_attrs.fields.insert(2, DynamicValue::Message(Box::new(item_msg)));
+    let mut prod_req = DynamicQuasarMessage::new("CreateProductRequest");
+    prod_req.fields.insert(1, DynamicValue::Int32(1));
+    prod_req.fields.insert(2, DynamicValue::Message(Box::new(prod_attrs)));
+    let prod_resp = handlers["eve.store.admin.api.CreateProductRequest"](&gm, &any, &prod_req).unwrap();
+    let prod_dyn = router
+        .descriptors
+        .decode_dynamic("eve.store.admin.api.CreateProductResponse", &prod_resp.value)
+        .unwrap();
+    let Some(DynamicValue::Message(p_id_msg)) = prod_dyn.get(1) else { panic!("prod id"); };
+    let Some(&DynamicValue::Uint32(trit_prod_id)) = p_id_msg.get(1) else { panic!("prod seq"); };
+
+    let mk_offer_req = |name: &str, pid: u32, link_qty: u32, price_plex: i64, cents: Option<u64>, tag: Option<&str>| {
+        let mut off_attrs = DynamicQuasarMessage::new("OfferAttrs");
+        off_attrs.fields.insert(1, DynamicValue::String(name.into()));
+        let mut plex_price = DynamicQuasarMessage::new("PlexPrice");
+        plex_price.fields.insert(1, DynamicValue::Int64(price_plex * 100));
+        off_attrs.fields.insert(5, DynamicValue::Message(Box::new(plex_price)));
+        if let Some(c) = cents {
+            let mut cp = DynamicQuasarMessage::new("CurrencyPrice");
+            cp.fields.insert(1, DynamicValue::String("USD".into()));
+            cp.fields.insert(2, DynamicValue::Int64(c as i64));
+            off_attrs.fields.insert(3, DynamicValue::Repeated(vec![DynamicValue::Message(Box::new(cp))]));
+        }
+        if let Some(t) = tag {
+            off_attrs.fields.insert(16, DynamicValue::Repeated(vec![DynamicValue::String(t.into())]));
+        }
+        let mut pid_ident = DynamicQuasarMessage::new("ProdIdent");
+        pid_ident.fields.insert(1, DynamicValue::Uint32(pid));
+        let mut link_msg = DynamicQuasarMessage::new("ProdLink");
+        link_msg.fields.insert(1, DynamicValue::Message(Box::new(pid_ident)));
+        link_msg.fields.insert(2, DynamicValue::Int32(link_qty as i32));
+        off_attrs.fields.insert(18, DynamicValue::Repeated(vec![DynamicValue::Message(Box::new(link_msg))]));
+        let mut req = DynamicQuasarMessage::new("CreateOfferRequest");
+        req.fields.insert(1, DynamicValue::Message(Box::new(off_attrs)));
+        req
+    };
+
+    let parse_offer_id = |any_resp: GoogleAny| -> u32 {
+        let d = router
+            .descriptors
+            .decode_dynamic("eve.store.admin.api.CreateOfferResponse", &any_resp.value)
+            .unwrap();
+        let Some(DynamicValue::Message(m)) = d.get(1) else { panic!("offer ident"); };
+        let Some(DynamicValue::String(s)) = m.get(1) else { panic!("offer id str"); };
+        s.parse::<u32>().unwrap()
+    };
+
+    let off_1x = parse_offer_id(handlers["eve.store.admin.api.CreateOfferRequest"](
+        &gm,
+        &any,
+        &mk_offer_req("Trit 1x", trit_prod_id, 1, 10, None, None),
+    ).unwrap());
+    let off_10x = parse_offer_id(handlers["eve.store.admin.api.CreateOfferRequest"](
+        &gm,
+        &any,
+        &mk_offer_req("Trit 10x", trit_prod_id, 10, 80, Some(u64::from(u32::MAX) + 50), None),
+    ).unwrap());
+
+    // Product record itself must stay unmutated (quantity == 1).
+    db.with_snapshot(|s| {
+        let cat = read_store_catalog(s);
+        let p = cat.products.iter().find(|p| p.id == trit_prod_id).unwrap();
+        assert_eq!(p.quantity, 1);
+    });
+
+    // Purchase 1x and 10x separately and assert hangar stacks reflect each offer's own link quantity.
+    let mut buy_1x = DynamicQuasarMessage::new("PurchaseReq");
+    buy_1x.fields.insert(1, DynamicValue::Uint32(off_1x));
+    assert!(handlers["eve_public.plex.vault.api.PurchaseRequest"](&player, &any, &buy_1x).is_ok());
+    let qty_after_1x: i32 = db.with_snapshot(|s| {
+        s.items.values().filter(|i| i.owner_id == cid && i.type_id == 34).map(|i| i.quantity).sum()
+    });
+    assert_eq!(qty_after_1x, 1);
+
+    let mut buy_10x = DynamicQuasarMessage::new("PurchaseReq");
+    buy_10x.fields.insert(1, DynamicValue::Uint32(off_10x));
+    assert!(handlers["eve_public.plex.vault.api.PurchaseRequest"](&player, &any, &buy_10x).is_ok());
+    let qty_after_10x: i32 = db.with_snapshot(|s| {
+        s.items.values().filter(|i| i.owner_id == cid && i.type_id == 34).map(|i| i.quantity).sum()
+    });
+    assert_eq!(qty_after_10x, 11);
+
+    // 2. Shared Omega product (30d) linked into 1x (30d) and 3x (90d) offers computes per-offer durations.
+    let mut dur_msg = DynamicQuasarMessage::new("Duration");
+    dur_msg.fields.insert(1, DynamicValue::Int64(30 * 86_400));
+    let mut lic_msg = DynamicQuasarMessage::new("License");
+    lic_msg.fields.insert(1, DynamicValue::Message(Box::new(dur_msg)));
+    lic_msg.fields.insert(2, DynamicValue::String("eve_clonestate_omega".into()));
+    let mut op_attrs = DynamicQuasarMessage::new("ProdAttrs");
+    op_attrs.fields.insert(1, DynamicValue::String("Omega Unit".into()));
+    op_attrs.fields.insert(6, DynamicValue::Message(Box::new(lic_msg)));
+    let mut op_req = DynamicQuasarMessage::new("CreateProductRequest");
+    op_req.fields.insert(1, DynamicValue::Int32(1));
+    op_req.fields.insert(2, DynamicValue::Message(Box::new(op_attrs)));
+    let op_dyn = router
+        .descriptors
+        .decode_dynamic(
+            "eve.store.admin.api.CreateProductResponse",
+            &handlers["eve.store.admin.api.CreateProductRequest"](&gm, &any, &op_req).unwrap().value,
+        )
+        .unwrap();
+    let Some(DynamicValue::Message(op_id_msg)) = op_dyn.get(1) else { panic!("omega prod"); };
+    let Some(&DynamicValue::Uint32(omega_prod_id)) = op_id_msg.get(1) else { panic!("omega seq"); };
+
+    let off_omega_1x = parse_offer_id(handlers["eve.store.admin.api.CreateOfferRequest"](
+        &gm,
+        &any,
+        &mk_offer_req("Omega 1x", omega_prod_id, 1, 500, None, None),
+    ).unwrap());
+    let off_omega_3x = parse_offer_id(handlers["eve.store.admin.api.CreateOfferRequest"](
+        &gm,
+        &any,
+        &mk_offer_req("Omega 3x", omega_prod_id, 3, 1_400, None, None),
+    ).unwrap());
+    db.with_snapshot(|s| {
+        let cat = read_store_catalog(s);
+        let o1 = cat.offers.iter().find(|o| o.id == off_omega_1x).unwrap();
+        let o3 = cat.offers.iter().find(|o| o.id == off_omega_3x).unwrap();
+        assert_eq!(compute_omega_license_duration_secs(o1, &cat, &[], 1), Some(30 * 86_400));
+        assert_eq!(compute_omega_license_duration_secs(o3, &cat, &[], 1), Some(90 * 86_400));
+    });
+
+    // Reject CreateOfferRequest attempting to convert an already-shared None product into WeeklyFreeSkillPoints.
+    let mut virt_attrs = DynamicQuasarMessage::new("ProdAttrs");
+    virt_attrs.fields.insert(1, DynamicValue::String("Shared Virtual".into()));
+    let mut virt_req = DynamicQuasarMessage::new("CreateProductRequest");
+    virt_req.fields.insert(1, DynamicValue::Int32(1));
+    virt_req.fields.insert(2, DynamicValue::Message(Box::new(virt_attrs)));
+    let virt_dyn = router
+        .descriptors
+        .decode_dynamic(
+            "eve.store.admin.api.CreateProductResponse",
+            &handlers["eve.store.admin.api.CreateProductRequest"](&gm, &any, &virt_req).unwrap().value,
+        )
+        .unwrap();
+    let Some(DynamicValue::Message(v_id_msg)) = virt_dyn.get(1) else { panic!("virt id"); };
+    let Some(&DynamicValue::Uint32(virt_pid)) = v_id_msg.get(1) else { panic!("virt seq"); };
+    assert!(handlers["eve.store.admin.api.CreateOfferRequest"](
+        &gm,
+        &any,
+        &mk_offer_req("Existing Offer", virt_pid, 1, 10, None, None),
+    ).is_ok());
+    assert_eq!(
+        handlers["eve.store.admin.api.CreateOfferRequest"](
+            &gm,
+            &any,
+            &mk_offer_req("Hijack Weekly SP", virt_pid, 5_000, 0, None, Some("omega-weekly-free-sp")),
+        )
+        .unwrap_err()
+        .0,
+        STATUS_BAD_REQUEST
+    );
+
+    // 3. TokenRequest with > u32::MAX price_cents and quantity=2 preserves exact u64 receipt amount.
+    let mut ord = DynamicQuasarMessage::new("Order");
+    ord.fields.insert(1, DynamicValue::Uint32(off_10x));
+    ord.fields.insert(2, DynamicValue::Int32(2));
+    let mut tok_req = DynamicQuasarMessage::new("TokenPurchase");
+    tok_req.fields.insert(1, DynamicValue::Message(Box::new(ord)));
+    tok_req.fields.insert(2, DynamicValue::Uint32(91));
+    assert!(handlers["eve_public.payment.purchase.api.TokenRequest"](&player, &any, &tok_req).is_ok());
+    let expected_cents = (u64::from(u32::MAX) + 50) * 2;
+    db.with_snapshot(|s| {
+        assert!(
+            s.quasar_commerce
+                .payment_receipts
+                .iter()
+                .any(|r| r.user_id == uid && r.amount_in_cents == expected_cents),
+            "expected u64 receipt {expected_cents} in {:?}",
+            s.quasar_commerce.payment_receipts
+        );
+    });
 }

@@ -121,6 +121,7 @@ fn plex_vault_purchase_request_handles_items_gifts_omega_and_errors() {
                         targeted: false,
                         price_cents: Some(1_999),
                         currency: Some("USD".into()),
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 2002,
@@ -132,6 +133,7 @@ fn plex_vault_purchase_request_handles_items_gifts_omega_and_errors() {
                         targeted: false,
                         price_cents: None,
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 2003,
@@ -143,6 +145,7 @@ fn plex_vault_purchase_request_handles_items_gifts_omega_and_errors() {
                         targeted: false,
                         price_cents: None,
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                 ],
             },
@@ -323,6 +326,7 @@ fn due_payment_schedules_renew_with_quick_pay_or_cancel_without_token() {
                     targeted: false,
                     price_cents: Some(1_999),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 }],
             },
         );
@@ -371,8 +375,8 @@ fn due_payment_schedules_renew_with_quick_pay_or_cancel_without_token() {
 
     // Verify encode_targeted_offer_list_response pagination helper directly.
     let offers = vec![
-        StoreOffer { id: 1, name: "A".into(), description: "".into(), category_id: 1, price_plex: 10, product_ids: vec![], targeted: true, price_cents: None, currency: None },
-        StoreOffer { id: 2, name: "B".into(), description: "".into(), category_id: 1, price_plex: 10, product_ids: vec![], targeted: true, price_cents: None, currency: None },
+        StoreOffer { id: 1, name: "A".into(), description: "".into(), category_id: 1, price_plex: 10, product_ids: vec![], targeted: true, price_cents: None, currency: None, product_quantities: Default::default() },
+        StoreOffer { id: 2, name: "B".into(), description: "".into(), category_id: 1, price_plex: 10, product_ids: vec![], targeted: true, price_cents: None, currency: None, product_quantities: Default::default() },
     ];
     let mut page = DynamicQuasarMessage::new("Page");
     page.set(1, DynamicValue::Uint32(1));
@@ -423,6 +427,7 @@ fn due_payment_schedules_renew_with_quick_pay_or_cancel_without_token() {
             targeted: false,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         snap.quasar_commerce.nes_store_catalog = Some(cat);
         ensure_store_catalog_seeded(snap, &sde_seed);
@@ -535,6 +540,7 @@ fn payment_store_types_builders_decode_strictly_with_descriptors() {
             targeted: true,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         },
         StoreOffer {
             id: 2,
@@ -546,6 +552,7 @@ fn payment_store_types_builders_decode_strictly_with_descriptors() {
             targeted: true,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         },
     ];
     let mut page = DynamicQuasarMessage::new("Page");
@@ -656,6 +663,7 @@ fn omega_upsell_seed_backfill_and_get_all_by_tag_catalog_filtering() {
             targeted: false,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         cat.offers.push(StoreOffer {
             id: 5002,
@@ -667,6 +675,7 @@ fn omega_upsell_seed_backfill_and_get_all_by_tag_catalog_filtering() {
             targeted: false,
             price_cents: Some(1_499),
             currency: Some("USD".into()),
+            product_quantities: Default::default(),
         });
         cat.offers.push(StoreOffer {
             id: 5003,
@@ -678,6 +687,7 @@ fn omega_upsell_seed_backfill_and_get_all_by_tag_catalog_filtering() {
             targeted: true,
             price_cents: Some(999),
             currency: Some("USD".into()),
+            product_quantities: Default::default(),
         });
         save_store_catalog(snap, &cat);
         snap.quasar_commerce.nes_store_offer_tags.clear();

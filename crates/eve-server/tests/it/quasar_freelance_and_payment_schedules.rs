@@ -315,6 +315,7 @@ async fn test_quasar_batch2_payment_schedules_and_tokens_e2e() {
                     targeted: false,
                     price_cents: Some(1_999),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 }],
             },
         );

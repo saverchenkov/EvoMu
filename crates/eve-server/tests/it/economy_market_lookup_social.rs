@@ -133,6 +133,7 @@ async fn test_nes_store_plex_purchase_delivery_and_negative_cases() {
                     price_cents: None,
                     product_ids: vec![10],
                     targeted: false,
+                    product_quantities: Default::default(),
                 }],
             },
         );

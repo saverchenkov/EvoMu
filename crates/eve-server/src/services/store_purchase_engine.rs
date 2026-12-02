@@ -315,10 +315,11 @@ pub(crate) fn store_offer_has_deliverable_fulfillment(
         return true;
     }
     offer.product_ids.iter().any(|pid| {
-        catalog
-            .products
-            .iter()
-            .any(|p| p.id == *pid && p.quantity > 0 && p.type_id > 0)
+        catalog.products.iter().any(|p| {
+            p.id == *pid
+                && p.type_id > 0
+                && offer.effective_product_quantity_checked(p).is_some_and(|q| q > 0)
+        })
     })
 }
 
@@ -377,7 +378,7 @@ struct PreparedStorePurchaseData {
     total_cost_plex: i64,
     total_plex_credit: i64,
     net_plex_delta: i64,
-    amount_in_cents: u32,
+    amount_in_cents: u64,
     currency: String,
     is_free_mode_settlement: bool,
     consume_token_idx: Option<usize>,
@@ -394,7 +395,7 @@ struct PreparedStorePurchaseData {
 
 struct ResolvedStorePayment {
     total_cost_plex: i64,
-    amount_in_cents: u32,
+    amount_in_cents: u64,
     currency: String,
     is_free_mode_settlement: bool,
     consume_token_idx: Option<usize>,
@@ -414,7 +415,9 @@ fn catalog_has_fast_checkout_plex_offer(
                 catalog.products.iter().any(|p| {
                     p.id == *pid
                         && p.type_id == crate::services::market_contracts::PLEX_TYPE_ID
-                        && p.quantity > 0
+                        && offer
+                            .effective_product_quantity_checked(p)
+                            .is_some_and(|q| q > 0)
                 })
             })
     })
@@ -454,8 +457,15 @@ fn resolve_store_purchase_offer(
                     if prod.type_id == crate::services::market_contracts::PLEX_TYPE_ID
                         && prod.quantity > 0
                     {
+                        let per_unit = offer
+                            .effective_product_quantity_checked(prod)
+                            .ok_or_else(|| {
+                                StorePurchaseError::Overflow(
+                                    "Total PLEX quantity overflows u32".into(),
+                                )
+                            })?;
                         plex_credit_per_unit = plex_credit_per_unit
-                            .checked_add(i64::from(prod.quantity))
+                            .checked_add(i64::from(per_unit))
                             .ok_or_else(|| {
                                 StorePurchaseError::Overflow(
                                     "Total PLEX quantity overflows i64".into(),
@@ -487,6 +497,7 @@ fn resolve_store_purchase_offer(
                     category_id: pack.category_id,
                     price_plex: pack.price_plex,
                     product_ids: Vec::new(),
+                    product_quantities: Default::default(),
                     targeted: false,
                     price_cents: Some(unit_cents),
                     currency: Some("USD".to_string()),
@@ -595,18 +606,17 @@ fn resolve_store_purchase_payment(
             token_id,
             create_omega_schedule,
         } => {
-            let unit_cents_u64 = offer.price_cents.ok_or_else(|| {
+            let unit_cents = offer.price_cents.ok_or_else(|| {
                 StorePurchaseError::PaymentUnavailable(format!(
                     "DATA GAP: Real-money price_cents not configured for store offer {}",
                     offer.id
                 ))
             })?;
-            let unit_cents = u32::try_from(unit_cents_u64).map_err(|_| {
-                StorePurchaseError::Overflow("Payment amount overflows u32".into())
-            })?;
-            let amount = unit_cents.checked_mul(input.quantity).ok_or_else(|| {
-                StorePurchaseError::Overflow("Payment amount overflows u32".into())
-            })?;
+            let amount = unit_cents
+                .checked_mul(u64::from(input.quantity))
+                .ok_or_else(|| {
+                    StorePurchaseError::Overflow("Payment amount overflows u64".into())
+                })?;
             let tok_idx =
                 find_quick_pay_token_for_user(snap, input.buyer_user_id, Some(token_id))?;
             let currency = offer.currency.clone().unwrap_or_else(|| "USD".to_string());
@@ -644,14 +654,11 @@ fn resolve_store_purchase_payment(
                     create_omega_schedule: false,
                 });
             }
-            let unit_cents_u64 = offer.price_cents.filter(|&c| c > 0).ok_or_else(|| {
+            let unit_cents = offer.price_cents.filter(|&c| c > 0).ok_or_else(|| {
                 StorePurchaseError::InvalidOffer(format!(
                     "Offer {} has no valid price",
                     offer.id
                 ))
-            })?;
-            let unit_cents = u32::try_from(unit_cents_u64).map_err(|_| {
-                StorePurchaseError::Overflow("Payment amount overflows u32".into())
             })?;
             if free_fast_checkout_mode {
                 return Ok(ResolvedStorePayment {
@@ -665,9 +672,11 @@ fn resolve_store_purchase_payment(
                     create_omega_schedule: false,
                 });
             }
-            let amount = unit_cents.checked_mul(input.quantity).ok_or_else(|| {
-                StorePurchaseError::Overflow("Payment amount overflows u32".into())
-            })?;
+            let amount = unit_cents
+                .checked_mul(u64::from(input.quantity))
+                .ok_or_else(|| {
+                    StorePurchaseError::Overflow("Payment amount overflows u64".into())
+                })?;
             let tok_idx = find_quick_pay_token_for_user(snap, input.buyer_user_id, None)?;
             let currency = offer.currency.clone().unwrap_or_else(|| "USD".to_string());
             Ok(ResolvedStorePayment {
@@ -699,9 +708,9 @@ fn collect_store_purchase_delivery(
                 && !(input.fast_checkout_mode
                     && prod.type_id == crate::services::market_contracts::PLEX_TYPE_ID)
             {
-                let deliver_qty = prod
-                    .quantity
-                    .checked_mul(input.quantity)
+                let deliver_qty = offer
+                    .effective_product_quantity_checked(prod)
+                    .and_then(|q| q.checked_mul(input.quantity))
                     .and_then(|q| i32::try_from(q).ok())
                     .ok_or_else(|| {
                         StorePurchaseError::Overflow("Delivery quantity overflow".into())
@@ -1021,7 +1030,7 @@ fn commit_store_purchase_in_snapshot(
             receipt_id: tx_id,
             user_id: input.buyer_user_id,
             offer_id: data.offer_id.to_string(),
-            amount_in_cents: u64::from(data.amount_in_cents),
+            amount_in_cents: data.amount_in_cents,
             currency: data.currency.clone(),
             timestamp_unix: input.now_unix,
         });

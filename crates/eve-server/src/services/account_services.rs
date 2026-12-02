@@ -223,16 +223,16 @@ pub fn on_logout(ctx: &ServerContext, uid: u64) {
 /// `-8_500_000_000_000`) into typed `ClusterAndRuntimeStore.omega_subscriptions`.
 /// Performs zero write transactions when already populated or no legacy entries exist.
 pub(crate) fn migrate_legacy_omega_subscriptions_if_needed(db: &eve_db::WorldRepository) {
-    let migrated = db.with_snapshot(|snap| {
-        if !snap.cluster_and_runtime.omega_subscriptions.is_empty() {
-            return None;
-        }
-        let mut merged = std::collections::BTreeMap::<u64, u64>::new();
+    let missing = db.with_snapshot(|snap| {
+        let existing = &snap.cluster_and_runtime.omega_subscriptions;
+        let mut to_insert = std::collections::BTreeMap::<u64, u64>::new();
         for (&uid, &exp) in &load_store(snap).subscription_expiry {
-            merged
-                .entry(uid)
-                .and_modify(|cur| *cur = (*cur).max(exp))
-                .or_insert(exp);
+            if !existing.contains_key(&uid) {
+                to_insert
+                    .entry(uid)
+                    .and_modify(|cur| *cur = (*cur).max(exp))
+                    .or_insert(exp);
+            }
         }
         if let Some(note) = snap.owner_notes.get(&-8_500_000_000_000_i64) {
             if let Ok(qstore) =
@@ -241,19 +241,24 @@ pub(crate) fn migrate_legacy_omega_subscriptions_if_needed(db: &eve_db::WorldRep
                 )
             {
                 for (&uid, &exp) in &qstore.omega_subscriptions {
-                    merged
-                        .entry(uid)
-                        .and_modify(|cur| *cur = (*cur).max(exp))
-                        .or_insert(exp);
+                    if !existing.contains_key(&uid) {
+                        to_insert
+                            .entry(uid)
+                            .and_modify(|cur| *cur = (*cur).max(exp))
+                            .or_insert(exp);
+                    }
                 }
             }
         }
-        (!merged.is_empty()).then_some(merged)
+        (!to_insert.is_empty()).then_some(to_insert)
     });
-    if let Some(merged) = migrated {
+    if let Some(to_insert) = missing {
         db.with_mut_snapshot(|snap| {
-            if snap.cluster_and_runtime.omega_subscriptions.is_empty() {
-                snap.cluster_and_runtime.omega_subscriptions = merged;
+            for (uid, exp) in to_insert {
+                snap.cluster_and_runtime
+                    .omega_subscriptions
+                    .entry(uid)
+                    .or_insert(exp);
             }
         });
     }
@@ -391,7 +396,12 @@ pub(crate) fn dispatch_account_slash(
 
 /// GM tooling (`/setomega <userID> <unixExpiry>`): records the account's Omega expiry and applies it.
 pub fn set_subscription_expiry(ctx: &ServerContext, uid: u64, until: u64) -> (u32, u64) {
-    with_store(ctx, |_, store| {
+    with_store(ctx, |snap, store| {
+        // Write directly to typed storage so reverting `/setomega` back to an earlier admin value
+        // never gets skipped by stale `store.subscription_expiry` diffing after a Quasar purchase.
+        snap.cluster_and_runtime
+            .omega_subscriptions
+            .insert(uid, until);
         store.subscription_expiry.insert(uid, until);
     });
     crate::services::notify_emitters_skills_trade_godma::emit_subscription_time_update_server(ctx, uid, until);

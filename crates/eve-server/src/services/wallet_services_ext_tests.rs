@@ -834,6 +834,7 @@ fn store_manager_enforces_targeted_audience_and_product_omega_without_cat_1() {
             targeted: false,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         cat.offers.push(StoreOffer {
             id: 7002,
@@ -845,6 +846,7 @@ fn store_manager_enforces_targeted_audience_and_product_omega_without_cat_1() {
             targeted: true,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         crate::services::quasar_payment_store_types::save_store_catalog(snap, &cat);
         snap.quasar_commerce.targeted_offers.insert(
@@ -999,6 +1001,7 @@ async fn store_manager_dispatch_rpc_enforces_weekly_sp_eligibility_station_and_o
             targeted: true,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         cat.products.push(StoreProduct {
             id: 7102,
@@ -1020,6 +1023,7 @@ async fn store_manager_dispatch_rpc_enforces_weekly_sp_eligibility_station_and_o
             targeted: false,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         cat.products.push(StoreProduct {
             id: 7103,
@@ -1039,6 +1043,7 @@ async fn store_manager_dispatch_rpc_enforces_weekly_sp_eligibility_station_and_o
             targeted: false,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         crate::services::quasar_payment_store_types::save_store_catalog(snap, &cat);
         snap.quasar_commerce
@@ -1229,6 +1234,7 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
                 targeted: false,
                 price_cents: Some(1_999),
                 currency: Some("USD".into()),
+                product_quantities: Default::default(),
             },
             StoreOffer {
                 id: 7202,
@@ -1240,6 +1246,7 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
                 targeted: false,
                 price_cents: None,
                 currency: None,
+                product_quantities: Default::default(),
             },
             StoreOffer {
                 id: 7203,
@@ -1251,6 +1258,7 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
                 targeted: false,
                 price_cents: Some(499),
                 currency: Some("USD".into()),
+                product_quantities: Default::default(),
             },
             StoreOffer {
                 id: 7204,
@@ -1262,6 +1270,7 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
                 targeted: false,
                 price_cents: None,
                 currency: None,
+                product_quantities: Default::default(),
             },
         ]);
         crate::services::quasar_payment_store_types::save_store_catalog(snap, &cat);

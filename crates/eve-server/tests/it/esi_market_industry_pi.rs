@@ -8411,6 +8411,7 @@ pub(crate) mod esi_corp_blueprints_structures_live {
                         targeted: true,
                         price_cents: Some(1_999),
                         currency: Some("USD".into()),
+                        product_quantities: Default::default(),
                     }],
                 },
             );

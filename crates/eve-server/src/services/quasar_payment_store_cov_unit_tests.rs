@@ -204,7 +204,8 @@ fn vault_deposit_withdraw_variants_and_store_catalog_token_schedule_getters() {
                     product_ids: vec![101],
                     targeted: true,
                     price_cents: Some(999),
-                    currency: None, // exercises `.unwrap_or("USD")`
+                    currency: None, // exercises `.unwrap_or("USD")`,
+                    product_quantities: Default::default(),
                 }],
             },
         );
@@ -469,6 +470,7 @@ fn fulfillment_and_token_purchase_station_fallbacks_stacking_and_error_guards() 
                         targeted: false,
                         price_cents: Some(499),
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 2002,
@@ -480,6 +482,7 @@ fn fulfillment_and_token_purchase_station_fallbacks_stacking_and_error_guards() 
                         targeted: false,
                         price_cents: Some(499),
                         currency: Some("USD".into()),
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 2003,
@@ -491,6 +494,7 @@ fn fulfillment_and_token_purchase_station_fallbacks_stacking_and_error_guards() 
                         targeted: false,
                         price_cents: None,
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 2004,
@@ -502,6 +506,7 @@ fn fulfillment_and_token_purchase_station_fallbacks_stacking_and_error_guards() 
                         targeted: false,
                         price_cents: Some(499),
                         currency: Some("USD".into()),
+                        product_quantities: Default::default(),
                     },
                 ],
             },

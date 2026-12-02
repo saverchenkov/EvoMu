@@ -182,6 +182,7 @@ fn note_helpers_and_store_manager_targeted_omega_kwargs_and_overflow_branches() 
                     targeted: true,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 2002,
@@ -193,6 +194,7 @@ fn note_helpers_and_store_manager_targeted_omega_kwargs_and_overflow_branches() 
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 2003,
@@ -204,6 +206,7 @@ fn note_helpers_and_store_manager_targeted_omega_kwargs_and_overflow_branches() 
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 2004,
@@ -215,6 +218,7 @@ fn note_helpers_and_store_manager_targeted_omega_kwargs_and_overflow_branches() 
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 2005,
@@ -226,6 +230,7 @@ fn note_helpers_and_store_manager_targeted_omega_kwargs_and_overflow_branches() 
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
             ],
         };
@@ -362,6 +367,7 @@ fn store_handlers_inventory_fields_and_direct_trade_partial_and_full_item_versio
                 targeted: false,
                 price_cents: None,
                 currency: None,
+                product_quantities: Default::default(),
             }],
         };
         save_store_catalog(snap, &cat);
@@ -593,6 +599,7 @@ fn store_manager_consolidated_overflow_virtual_reject_1005_omega_and_idempotency
             targeted: false,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         save_store_catalog(snap, &cat);
 

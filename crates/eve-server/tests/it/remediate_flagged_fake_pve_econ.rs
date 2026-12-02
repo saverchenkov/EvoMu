@@ -1590,6 +1590,7 @@ async fn fast_checkout_mining_details_and_plex_conservation_lifecycle() {
                 targeted: false,
                 price_cents: Some(4999),
                 currency: Some("USD".into()),
+                product_quantities: Default::default(),
             });
         eve_server::services::quasar_payment_store_types::save_store_catalog(snap, &cat);
     });

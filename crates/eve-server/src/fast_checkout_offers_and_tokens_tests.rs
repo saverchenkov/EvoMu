@@ -93,6 +93,7 @@ async fn fast_checkout_default_paid_vs_free_one_click_behavior() {
                 targeted: false,
                 price_cents: Some(499),
                 currency: Some("USD".into()),
+                product_quantities: Default::default(),
             });
         crate::services::quasar_payment_store_types::save_store_catalog(snap, &cat);
     });
@@ -373,6 +374,7 @@ async fn fast_checkout_consumes_tokens_blocks_negative_vault_and_rejects_unprice
             targeted: false,
             price_cents: Some(499),
             currency: Some("USD".into()),
+            product_quantities: Default::default(),
         });
         cat.offers.push(crate::services::quasar_payment_store_types::StoreOffer {
             id: 9901,
@@ -384,6 +386,7 @@ async fn fast_checkout_consumes_tokens_blocks_negative_vault_and_rejects_unprice
             targeted: false,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         snap.quasar_commerce.nes_store_catalog = Some(cat);
         snap.quasar_commerce.payment_tokens = vec![PaymentTokenRecord {

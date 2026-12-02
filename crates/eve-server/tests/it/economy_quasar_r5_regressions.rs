@@ -351,6 +351,7 @@ async fn test_r5_239_240_246_247_quasar_transfer_steam_omega_gift_and_entitlemen
             targeted: false,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         eve_server::services::quasar_payment_store_types::save_store_catalog(snap, &catalog);
     });

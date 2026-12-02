@@ -3812,6 +3812,7 @@ async fn test_parity_remediation_quasar_payment_schedules_tokens_and_store() {
                     targeted: true,
                     price_cents: Some(1_999),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 }],
             },
         );

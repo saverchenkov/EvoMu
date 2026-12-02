@@ -276,6 +276,7 @@ fn tuesday_downtime_boundaries_omega_catalog_override_abort_and_respec() {
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 }],
             },
         );
@@ -975,6 +976,7 @@ fn skill_changes_for_isis_7day_cutoff_and_strip_fitting_rigs_structure_variants(
                 targeted: false,
                 price_cents: None,
                 currency: None,
+                product_quantities: Default::default(),
             });
         crate::services::quasar_payment_store_types::save_store_catalog(snap, &cat);
         snap.quasar_commerce

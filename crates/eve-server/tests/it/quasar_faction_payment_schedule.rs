@@ -204,6 +204,7 @@ async fn test_payment_schedule_lifecycle_from_omega_purchase_and_auth() {
                     targeted: false,
                     price_cents: Some(1999),
                     currency: Some("USD".to_string()),
+                    product_quantities: Default::default(),
                 }],
             },
         );

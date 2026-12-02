@@ -150,6 +150,7 @@ async fn test_fast_checkout_offers_and_buy_remediation() {
                         targeted: false,
                         price_cents: Some(1_499),
                         currency: Some("USD".into()),
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 5002,
@@ -161,6 +162,7 @@ async fn test_fast_checkout_offers_and_buy_remediation() {
                         targeted: false,
                         price_cents: None,
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 5003,
@@ -172,6 +174,7 @@ async fn test_fast_checkout_offers_and_buy_remediation() {
                         targeted: false,
                         price_cents: None,
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                 ],
             },

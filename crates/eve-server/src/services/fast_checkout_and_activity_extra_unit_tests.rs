@@ -173,6 +173,7 @@ fn fast_checkout_custom_catalog_offers_and_paid_vs_plex_buy_offer_flows() {
                     targeted: false,
                     price_cents: Some(999),
                     currency: Some("EUR".into()),
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 2002,
@@ -184,6 +185,7 @@ fn fast_checkout_custom_catalog_offers_and_paid_vs_plex_buy_offer_flows() {
                     targeted: false,
                     price_cents: Some(1999),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 2003,
@@ -195,6 +197,7 @@ fn fast_checkout_custom_catalog_offers_and_paid_vs_plex_buy_offer_flows() {
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
             ],
         };
@@ -546,6 +549,7 @@ fn fast_checkout_activity_overflow_pop_keyval_buy_validation_and_free_mode() {
                 targeted: false,
                 price_cents: Some(500),
                 currency: Some("USD".into()),
+                product_quantities: Default::default(),
             }],
         };
         save_store_catalog(snap, &catalog);
@@ -707,6 +711,7 @@ fn fast_checkout_state_tutorial_activity_and_buy_offer_exact_mutants() {
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 4002,
@@ -718,6 +723,7 @@ fn fast_checkout_state_tutorial_activity_and_buy_offer_exact_mutants() {
                     targeted: false,
                     price_cents: Some(500),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 },
             ],
         };

@@ -133,14 +133,13 @@ fn load_catalog_plex_offers(snap: &eve_db::WorldStateSnapshot) -> Vec<FastChecko
             let mut products = Vec::new();
             for pid in &offer.product_ids {
                 if let Some(p) = catalog.products.iter().find(|prod| prod.id == *pid) {
-                    if p.type_id == crate::services::market_contracts::PLEX_TYPE_ID
-                        && p.quantity > 0
-                    {
-                        plex_amount = plex_amount.saturating_add(i64::from(p.quantity));
-                    } else if p.quantity > 0 {
+                    let eff_qty = offer.effective_product_quantity(p);
+                    if p.type_id == crate::services::market_contracts::PLEX_TYPE_ID && eff_qty > 0 {
+                        plex_amount = plex_amount.saturating_add(i64::from(eff_qty));
+                    } else if eff_qty > 0 {
                         products.push(FastCheckoutProductRecord {
                             type_id: p.type_id,
-                            quantity: p.quantity,
+                            quantity: eff_qty,
                         });
                     }
                 }

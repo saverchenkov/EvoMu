@@ -294,6 +294,7 @@ fn buy_offer_payment_tokens_plex_vault_products_omega_and_error_edges() {
                     targeted: false,
                     price_cents: Some(999),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 202,
@@ -305,6 +306,7 @@ fn buy_offer_payment_tokens_plex_vault_products_omega_and_error_edges() {
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 203,
@@ -316,6 +318,7 @@ fn buy_offer_payment_tokens_plex_vault_products_omega_and_error_edges() {
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 204,
@@ -327,6 +330,7 @@ fn buy_offer_payment_tokens_plex_vault_products_omega_and_error_edges() {
                     targeted: false,
                     price_cents: Some(0),
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 205,
@@ -338,6 +342,7 @@ fn buy_offer_payment_tokens_plex_vault_products_omega_and_error_edges() {
                     targeted: false,
                     price_cents: Some(100),
                     currency: None,
+                    product_quantities: Default::default(),
                 },
             ],
         };
@@ -594,6 +599,7 @@ fn fast_checkout_eco31_eco34_eco36_and_eco37_regression_guards() {
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 eve_db::StoreOffer {
                     id: 11,
@@ -605,6 +611,7 @@ fn fast_checkout_eco31_eco34_eco36_and_eco37_regression_guards() {
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
             ],
         };
@@ -656,7 +663,7 @@ fn fast_checkout_eco31_eco34_eco36_and_eco37_regression_guards() {
         "InvalidQuantity"
     );
 
-    // ECO-31: Pure PLEX debit emits BalanceChangedNotice; net-zero PLEX swap emits NO balance notice
+    // ECO-31: Pure PLEX debit emits BalanceChangedNotice with exact net delta; net-zero PLEX swap emits NO balance notice
     ctx.quasar_gateway.pending_notices.write().unwrap().clear();
     let _ = handle(
         &ctx,
@@ -668,7 +675,41 @@ fn fast_checkout_eco31_eco34_eco36_and_eco37_regression_guards() {
     )
     .unwrap()
     .unwrap();
-    assert_eq!(ctx.quasar_gateway.pending_notices.read().unwrap().len(), 1);
+    {
+        let notices = ctx.quasar_gateway.pending_notices.read().unwrap();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].1.type_url.ends_with("BalanceChangedNotice"));
+        let notice_wm = eve_proto::quasar::WireMessage::decode(&notices[0].1.value).unwrap();
+        let attr_bytes = notice_wm
+            .fields
+            .iter()
+            .find(|f| f.field_number == 2)
+            .and_then(|f| f.value.as_bytes())
+            .unwrap();
+        let attr_wm = eve_proto::quasar::WireMessage::decode(attr_bytes).unwrap();
+        let amt_bytes = attr_wm
+            .fields
+            .iter()
+            .find(|f| f.field_number == 2)
+            .and_then(|f| f.value.as_bytes())
+            .unwrap();
+        let amt_wm = eve_proto::quasar::WireMessage::decode(amt_bytes).unwrap();
+        assert_eq!(
+            eve_proto::quasar::decode_zigzag64(amt_wm.fields[0].value.as_varint().unwrap()),
+            -8_000
+        );
+        let bal_bytes = attr_wm
+            .fields
+            .iter()
+            .find(|f| f.field_number == 3)
+            .and_then(|f| f.value.as_bytes())
+            .unwrap();
+        let bal_wm = eve_proto::quasar::WireMessage::decode(bal_bytes).unwrap();
+        assert_eq!(
+            eve_proto::quasar::decode_zigzag64(bal_wm.fields[0].value.as_varint().unwrap()),
+            42_000
+        );
+    }
     ctx.quasar_gateway.pending_notices.write().unwrap().clear();
     let _ = handle(
         &ctx,
@@ -681,4 +722,51 @@ fn fast_checkout_eco31_eco34_eco36_and_eco37_regression_guards() {
     .unwrap()
     .unwrap();
     assert!(ctx.quasar_gateway.pending_notices.read().unwrap().is_empty());
+
+    // ECO-21 + ECO-33: FastCheckout multi-quantity USD purchase overflowing u32::MAX records exact u64 receipt
+    let huge_unit_cents = 3_000_000_000_u64;
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut cat = crate::services::quasar_payment_store_types::read_store_catalog(snap);
+        cat.offers.push(eve_db::StoreOffer {
+            id: 12,
+            name: "Bulk Pack".into(),
+            description: "High-value fiat offer".into(),
+            category_id: 2,
+            price_plex: 0,
+            product_ids: vec![1],
+            product_quantities: Default::default(),
+            targeted: false,
+            price_cents: Some(huge_unit_cents),
+            currency: Some("USD".into()),
+        });
+        crate::services::quasar_payment_store_types::save_store_catalog(snap, &cat);
+        snap.quasar_commerce.payment_tokens.push(crate::services::quasar_payment_store_types::PaymentTokenRecord {
+            id: 502,
+            user_id: uid,
+            token_str: "tok-502".into(),
+            is_quick_pay: true,
+            consumed: false,
+        });
+    });
+    assert_eq!(
+        handle(
+            &ctx,
+            &sess,
+            "FastCheckoutService",
+            "BuyOffer",
+            &[PyRep::Integer(12), PyRep::Integer(2), PyRep::String(pw.into())],
+            &kw,
+        )
+        .unwrap()
+        .unwrap()
+        .dict_get("status"),
+        Some(&PyRep::String("CONFIRMED".into()))
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap
+            .quasar_commerce
+            .payment_receipts
+            .iter()
+            .any(|r| r.user_id == uid && r.offer_id == "12" && r.amount_in_cents == huge_unit_cents * 2));
+    });
 }

@@ -458,6 +458,7 @@ pub fn seed_fast_checkout_plex_offer(ctx: &ServerContext, user_id: u64, offer_id
                     targeted: false,
                     price_cents: Some(price_cents),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 }],
             },
         );

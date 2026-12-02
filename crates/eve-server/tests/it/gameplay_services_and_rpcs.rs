@@ -2719,6 +2719,7 @@ async fn test_parity_fast_checkout_offers_buy_and_mining_output() {
             offers: vec![StoreOffer {
                 id: 2001, name: "240 PLEX".into(), description: "240 PLEX Pack".into(), category_id: 1,
                 price_plex: 0, product_ids: vec![201], targeted: false, price_cents: Some(999), currency: Some("USD".into()),
+                product_quantities: Default::default(),
             }],
         });
         let mut tags = HashMap::new();

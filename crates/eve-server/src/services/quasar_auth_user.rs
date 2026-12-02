@@ -90,7 +90,6 @@ pub(crate) fn try_activate_user_omega_license_in_snapshot(
         .omega_subscriptions
         .get(&user_id)
         .copied()
-        .or_else(|| st.omega_subscriptions.get(&user_id).copied())
         .unwrap_or(now_unix);
     let base = if cur > now_unix { cur } else { now_unix };
     let next = base.saturating_add(duration_seconds);
@@ -281,10 +280,18 @@ pub fn load_identity_store_from_db(db: &WorldRepository) -> Option<QuasarIdentit
 pub fn save_identity_store_to_db(db: &WorldRepository, store: &QuasarIdentityStore) {
     let json = serde_json::to_string(store).ok();
     db.with_mut_snapshot(|snap| {
+        let prev_subs = load_identity_store_from_snap(snap).omega_subscriptions;
         for (&uid, &exp) in &store.omega_subscriptions {
-            snap.cluster_and_runtime
-                .omega_subscriptions
-                .insert(uid, exp);
+            if prev_subs.get(&uid).copied() != Some(exp) {
+                snap.cluster_and_runtime
+                    .omega_subscriptions
+                    .insert(uid, exp);
+            }
+        }
+        for uid in prev_subs.keys() {
+            if !store.omega_subscriptions.contains_key(uid) {
+                snap.cluster_and_runtime.omega_subscriptions.remove(uid);
+            }
         }
         if let Some(json) = json {
             snap.owner_notes.insert(
@@ -324,14 +331,14 @@ pub fn with_identity_store<R>(
         let prev_mods = state.omega_license_last_modified.clone();
         let out = f(&mut state);
         for (&uid, &new_exp) in &state.omega_subscriptions {
-            if prev_subs.get(&uid).copied() != Some(new_exp)
-                && state.omega_license_last_modified.get(&uid) == prev_mods.get(&uid)
-            {
-                state.omega_license_last_modified.remove(&uid);
+            if prev_subs.get(&uid).copied() != Some(new_exp) {
+                if state.omega_license_last_modified.get(&uid) == prev_mods.get(&uid) {
+                    state.omega_license_last_modified.remove(&uid);
+                }
+                snap.cluster_and_runtime
+                    .omega_subscriptions
+                    .insert(uid, new_exp);
             }
-            snap.cluster_and_runtime
-                .omega_subscriptions
-                .insert(uid, new_exp);
         }
         for uid in prev_subs.keys() {
             if !state.omega_subscriptions.contains_key(uid) {
@@ -515,11 +522,18 @@ pub fn register_handlers(router: &PublicGatewayRouter, db: Arc<WorldRepository>)
             }
             let uid = uid_i32 as u64;
             let now = ctx.now_unix();
-            let (expiry, persisted_last_mod) = read_identity_store(db, |guard| {
-                (
-                    guard.omega_subscriptions.get(&uid).copied().unwrap_or(0),
-                    guard.omega_license_last_modified.get(&uid).copied(),
-                )
+            let (expiry, persisted_last_mod) = db.with_snapshot(|snap| {
+                let exp = snap
+                    .cluster_and_runtime
+                    .omega_subscriptions
+                    .get(&uid)
+                    .copied()
+                    .unwrap_or(0);
+                let last_mod = load_identity_store_from_snap(snap)
+                    .omega_license_last_modified
+                    .get(&uid)
+                    .copied();
+                (exp, last_mod)
             });
             let is_active = expiry > now;
             let exp_seconds = if is_active && expiry > 0 {
@@ -1183,11 +1197,10 @@ fn register_federated_and_transfer_handlers(
                                 "Paid character transfer requires 1,000 PLEX transfer fee".into(),
                             ));
                         }
-                        let dest_omega_expiry = snap
-                            .owner_notes
-                            .get(&QUASAR_IDENTITY_NOTE_ID)
-                            .and_then(|n| serde_json::from_str::<QuasarIdentityStore>(&n.note).ok())
-                            .and_then(|st| st.omega_subscriptions.get(&dest_uid).copied())
+                        let dest_omega_expiry =
+                            crate::services::account_services::subscription_expiry_for_user(
+                                snap, dest_uid,
+                            )
                             .unwrap_or(0);
                         if let Some(ch_mut) = snap.characters.get_mut(&char_id) {
                             ch_mut.user_id = dest_uid;

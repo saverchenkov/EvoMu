@@ -61,11 +61,39 @@ pub struct StoreOffer {
     pub category_id: u32,
     pub price_plex: i64,
     pub product_ids: Vec<u32>,
+    #[serde(default)]
+    pub product_quantities: std::collections::BTreeMap<u32, u32>,
     pub targeted: bool,
     #[serde(default)]
     pub price_cents: Option<u64>,
     #[serde(default)]
     pub currency: Option<String>,
+}
+
+impl StoreOffer {
+    /// Per-offer multiplier declared on `Attributes.Product.quantity` when linking `product_id`,
+    /// defaulting to `1` when omitted or unset.
+    pub fn product_link_multiplier(&self, product_id: u32) -> u32 {
+        self.product_quantities
+            .get(&product_id)
+            .copied()
+            .filter(|&q| q > 0)
+            .unwrap_or(1)
+    }
+
+    /// Checked total units of `product` delivered per purchase of this offer (`product.quantity * link_multiplier`).
+    pub fn effective_product_quantity_checked(&self, product: &StoreProduct) -> Option<u32> {
+        product
+            .quantity
+            .checked_mul(self.product_link_multiplier(product.id))
+    }
+
+    /// Saturating total units of `product` displayed for one purchase of this offer.
+    pub fn effective_product_quantity(&self, product: &StoreProduct) -> u32 {
+        product
+            .quantity
+            .saturating_mul(self.product_link_multiplier(product.id))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

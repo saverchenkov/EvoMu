@@ -430,6 +430,7 @@ fn fast_checkout_mining_details_and_paid_omega_buy_offer_paths() {
                 product_ids: vec![901],
                 targeted: false,
                 currency: Some("USD".into()),
+                product_quantities: Default::default(),
             },
             StoreOffer {
                 id: omega_offer_id,
@@ -441,6 +442,7 @@ fn fast_checkout_mining_details_and_paid_omega_buy_offer_paths() {
                 product_ids: vec![901],
                 targeted: false,
                 currency: Some("USD".into()),
+                product_quantities: Default::default(),
             },
             StoreOffer {
                 id: plex_offer_id,
@@ -452,6 +454,7 @@ fn fast_checkout_mining_details_and_paid_omega_buy_offer_paths() {
                 product_ids: vec![901],
                 targeted: false,
                 currency: None,
+                product_quantities: Default::default(),
             },
         ],
     };
@@ -628,9 +631,34 @@ fn fast_checkout_mining_details_and_paid_omega_buy_offer_paths() {
             .code,
         "ArithmeticOverflow"
     );
-    // USD offer with quantity = i64::from(u32::MAX) -> amount_in_cents ArithmeticOverflow
+    // With u64 amount_in_cents, usd_offer_id * u32::MAX does not overflow u64 and reaches quick-pay token check.
     assert_eq!(
         handle(&ctx, &psess, "FastCheckoutService", "BuyOffer", &[PyRep::Integer(usd_offer_id), PyRep::Integer(i64::from(u32::MAX)), PyRep::String("secretpw".into())], &kw)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "PaymentTokenRequired"
+    );
+    // Massive USD offer whose unit_cents * qty overflows u64 -> amount_in_cents ArithmeticOverflow.
+    let huge_usd_offer_id = 88_004_u32;
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut c = crate::services::quasar_payment_store_types::read_store_catalog(snap);
+        c.offers.push(StoreOffer {
+            id: huge_usd_offer_id,
+            name: "Huge USD Offer".into(),
+            description: "Overflow test".into(),
+            price_cents: Some(u64::MAX / 2),
+            price_plex: 0,
+            category_id: 2,
+            product_ids: vec![901],
+            targeted: false,
+            currency: Some("USD".into()),
+            product_quantities: Default::default(),
+        });
+        save_store_catalog(snap, &c);
+    });
+    assert_eq!(
+        handle(&ctx, &psess, "FastCheckoutService", "BuyOffer", &[PyRep::Integer(i64::from(huge_usd_offer_id)), PyRep::Integer(3), PyRep::String("secretpw".into())], &kw)
             .unwrap()
             .unwrap_err()
             .code,
@@ -799,6 +827,7 @@ fn fast_checkout_buy_offer_edge_errors_and_free_plex_delivery() {
                     targeted: false,
                     price_cents: Some(1999),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 5002,
@@ -810,6 +839,7 @@ fn fast_checkout_buy_offer_edge_errors_and_free_plex_delivery() {
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 5003,
@@ -821,6 +851,7 @@ fn fast_checkout_buy_offer_edge_errors_and_free_plex_delivery() {
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 5004,
@@ -832,6 +863,7 @@ fn fast_checkout_buy_offer_edge_errors_and_free_plex_delivery() {
                     targeted: false,
                     price_cents: Some(100),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 },
             ],
         };
@@ -1256,6 +1288,7 @@ fn fast_checkout_no_free_pack_fallback_in_paid_mode_emits_item_change_and_readon
                     targeted: false,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 8102,
@@ -1267,6 +1300,7 @@ fn fast_checkout_no_free_pack_fallback_in_paid_mode_emits_item_change_and_readon
                     targeted: true,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
             ],
         };
@@ -1442,6 +1476,7 @@ fn fast_checkout_no_free_pack_fallback_in_paid_mode_emits_item_change_and_readon
             targeted: false,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         save_store_catalog(snap, &cat);
     });
@@ -1540,6 +1575,7 @@ fn fast_checkout_filters_free_weekly_sp_and_aligns_dual_price_billing() {
             targeted: false,
             price_cents: Some(1499),
             currency: Some("USD".into()),
+            product_quantities: Default::default(),
         });
         save_store_catalog(snap, &cat);
         snap.account_plex_vault.insert(uid, 700);
@@ -1876,6 +1912,7 @@ fn fast_checkout_live_catalog_updates_quantity_overflow_virtual_reject_and_idemp
                         targeted: false,
                         price_cents: None,
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 8802,
@@ -1887,6 +1924,7 @@ fn fast_checkout_live_catalog_updates_quantity_overflow_virtual_reject_and_idemp
                         targeted: false,
                         price_cents: None,
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 8803,
@@ -1898,6 +1936,7 @@ fn fast_checkout_live_catalog_updates_quantity_overflow_virtual_reject_and_idemp
                         targeted: false,
                         price_cents: None,
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 8804,
@@ -1909,6 +1948,7 @@ fn fast_checkout_live_catalog_updates_quantity_overflow_virtual_reject_and_idemp
                         targeted: false,
                         price_cents: Some(499),
                         currency: Some("USD".into()),
+                        product_quantities: Default::default(),
                     },
                 ],
             },
@@ -2160,6 +2200,7 @@ fn fast_checkout_live_catalog_updates_quantity_overflow_virtual_reject_and_idemp
             targeted: true,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         save_store_catalog(snap, &cat);
         let target_key = format!("{uid}:8806");
@@ -2296,6 +2337,7 @@ fn fast_checkout_live_catalog_updates_quantity_overflow_virtual_reject_and_idemp
             targeted: false,
             price_cents: Some(499),
             currency: Some("USD".into()),
+            product_quantities: Default::default(),
         });
         save_store_catalog(snap, &cat);
     });

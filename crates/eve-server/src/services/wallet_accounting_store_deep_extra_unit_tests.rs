@@ -400,8 +400,8 @@ async fn plex_vault_and_nes_store_manager_purchases_kill_mutations() {
                 categories: vec![StoreCategory { id: 1, name: "Omega".into(), description: "Omega".into() }],
                 products: vec![StoreProduct { id: 501, name: "Extractor".into(), description: "SE".into(), type_id: 40519, quantity: 3, ..Default::default() }],
                 offers: vec![
-                    StoreOffer { id: 2001, name: "Omega + SE".into(), description: "Bundle".into(), category_id: 1, price_plex: 50, product_ids: vec![501], targeted: false, price_cents: None, currency: None },
-                    StoreOffer { id: 2002, name: "Targeted Promo".into(), description: "Hidden".into(), category_id: 1, price_plex: 20, product_ids: vec![501], targeted: true, price_cents: None, currency: None },
+                    StoreOffer { id: 2001, name: "Omega + SE".into(), description: "Bundle".into(), category_id: 1, price_plex: 50, product_ids: vec![501], targeted: false, price_cents: None, currency: None, product_quantities: Default::default() },
+                    StoreOffer { id: 2002, name: "Targeted Promo".into(), description: "Hidden".into(), category_id: 1, price_plex: 20, product_ids: vec![501], targeted: true, price_cents: None, currency: None, product_quantities: Default::default() },
                 ],
             },
         );
@@ -510,6 +510,7 @@ async fn fast_checkout_activity_mgr_and_bounties_taxes_kill_mutations() {
                 targeted: false,
                 price_cents: Some(499),
                 currency: Some("USD".into()),
+                product_quantities: Default::default(),
             });
         crate::services::quasar_payment_store_types::save_store_catalog(snap, &cat);
     });

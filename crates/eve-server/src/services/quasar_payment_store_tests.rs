@@ -96,6 +96,7 @@ fn seed_catalog(db: &WorldRepository) {
                     targeted: false,
                     price_cents: Some(1_999),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 1002,
@@ -107,6 +108,7 @@ fn seed_catalog(db: &WorldRepository) {
                     targeted: false,
                     price_cents: Some(499),
                     currency: Some("EUR".into()),
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 1003,
@@ -118,6 +120,7 @@ fn seed_catalog(db: &WorldRepository) {
                     targeted: true,
                     price_cents: None,
                     currency: None,
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 1004,
@@ -129,6 +132,7 @@ fn seed_catalog(db: &WorldRepository) {
                     targeted: true,
                     price_cents: Some(299),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 },
             ],
         };
@@ -763,6 +767,7 @@ fn store_catalog_wire_fields_schedule_token_isolation_and_omega_purchase_edges()
             targeted: false,
             price_cents: Some(2_500),
             currency: Some("GBP".into()),
+            product_quantities: Default::default(),
         });
         save_store_catalog(snap, &cat);
     });
@@ -1091,6 +1096,7 @@ fn v2402_omega_upsell_offer_and_product_proto_attributes() {
                 targeted: false,
                 price_cents: None,
                 currency: None,
+                product_quantities: Default::default(),
             });
             save_store_catalog(snap, &cat);
         }
@@ -1250,6 +1256,7 @@ fn targeted_offer_audience_and_non_1001_omega_delivery_parity() {
                     targeted: false,
                     price_cents: Some(1_499),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 8002,
@@ -1261,6 +1268,7 @@ fn targeted_offer_audience_and_non_1001_omega_delivery_parity() {
                     targeted: true,
                     price_cents: Some(399),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 8003,
@@ -1272,6 +1280,7 @@ fn targeted_offer_audience_and_non_1001_omega_delivery_parity() {
                     targeted: false,
                     price_cents: Some(1_999),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 },
             ],
         };
@@ -1568,6 +1577,7 @@ fn targeted_fail_closed_string_offer_id_multi_month_omega_and_item_notifications
                         targeted: true,
                         price_cents: Some(499),
                         currency: Some("USD".into()),
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 8202,
@@ -1579,6 +1589,7 @@ fn targeted_fail_closed_string_offer_id_multi_month_omega_and_item_notifications
                         targeted: false,
                         price_cents: Some(4_999),
                         currency: Some("USD".into()),
+                        product_quantities: Default::default(),
                     },
                 ],
             },

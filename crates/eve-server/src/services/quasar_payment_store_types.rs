@@ -509,10 +509,7 @@ pub fn is_fast_checkout_catalog_offer(
         return false;
     }
     offer.price_plex > 0
-        || (offer.price_plex == 0
-            && offer
-                .price_cents
-                .is_some_and(|c| c > 0 && u32::try_from(c).is_ok()))
+        || (offer.price_plex == 0 && offer.price_cents.is_some_and(|c| c > 0))
 }
 
 pub fn resolve_omega_weekly_free_sp_grant(
@@ -530,8 +527,10 @@ pub fn resolve_omega_weekly_free_sp_grant(
         .product_ids
         .iter()
         .filter_map(|pid| catalog.products.iter().find(|p| p.id == *pid))
-        .filter_map(weekly_free_sp_amount_for_product)
-        .map(i64::from)
+        .filter_map(|p| {
+            weekly_free_sp_amount_for_product(p)
+                .map(|sp| i64::from(sp).saturating_mul(i64::from(offer.product_link_multiplier(p.id))))
+        })
         .sum();
     (sp_from_products > 0).then_some(sp_from_products)
 }
@@ -564,7 +563,10 @@ pub fn compute_omega_license_duration_secs(
         .product_ids
         .iter()
         .filter_map(|pid| catalog.products.iter().find(|p| p.id == *pid))
-        .filter_map(omega_license_duration_secs_for_product)
+        .filter_map(|p| {
+            omega_license_duration_secs_for_product(p)
+                .map(|secs| secs.saturating_mul(u64::from(offer.product_link_multiplier(p.id))))
+        })
         .fold(0_u64, u64::saturating_add);
     if base_secs == 0 {
         return None;
@@ -815,13 +817,7 @@ fn ensure_default_store_offer_metadata(
     snap: &mut eve_db::WorldStateSnapshot,
     cat: &mut StoreCatalog,
 ) {
-    if let Some(prod_105) = cat.products.iter_mut().find(|p| p.id == 105) {
-        if prod_105.type_id == 0 && matches!(prod_105.entitlement, StoreProductEntitlement::None) {
-            prod_105.entitlement = StoreProductEntitlement::WeeklyFreeSkillPoints {
-                sp_amount: prod_105.quantity.max(15_000),
-            };
-        }
-    } else {
+    if !cat.products.iter().any(|p| p.id == 105) {
         cat.products.push(StoreProduct {
             id: 105,
             name: "15,000 Free Skill Points".into(),
@@ -830,6 +826,18 @@ fn ensure_default_store_offer_metadata(
             quantity: 15_000,
             entitlement: StoreProductEntitlement::WeeklyFreeSkillPoints { sp_amount: 15_000 },
         });
+    } else if cat.offers.iter().any(|o| o.id == 1005) {
+        // Legacy DB upgrade: migrate pre-entitlement default seed product 105 using its own quantity.
+        if let Some(prod_105) = cat.products.iter_mut().find(|p| p.id == 105) {
+            if prod_105.type_id == 0
+                && prod_105.quantity > 0
+                && matches!(prod_105.entitlement, StoreProductEntitlement::None)
+            {
+                prod_105.entitlement = StoreProductEntitlement::WeeklyFreeSkillPoints {
+                    sp_amount: prod_105.quantity,
+                };
+            }
+        }
     }
     if !cat.offers.iter().any(|o| o.id == 1005) {
         cat.offers.push(StoreOffer {
@@ -839,6 +847,7 @@ fn ensure_default_store_offer_metadata(
             category_id: 3,
             price_plex: 0,
             product_ids: vec![105],
+            product_quantities: Default::default(),
             targeted: false,
             price_cents: None,
             currency: None,
@@ -865,10 +874,12 @@ fn ensure_default_store_offer_metadata(
             omega_offer.product_ids = vec![101];
         }
         if let Some(prod_101) = cat.products.iter_mut().find(|p| p.id == 101) {
-            if prod_101.type_id == 0 && matches!(prod_101.entitlement, StoreProductEntitlement::None)
+            if prod_101.type_id == 0
+                && prod_101.quantity > 0
+                && matches!(prod_101.entitlement, StoreProductEntitlement::None)
             {
                 prod_101.entitlement = StoreProductEntitlement::OmegaLicense {
-                    duration_secs: u64::from(prod_101.quantity.max(1)).saturating_mul(30 * 86_400),
+                    duration_secs: u64::from(prod_101.quantity).saturating_mul(30 * 86_400),
                 };
             }
         } else {
@@ -926,11 +937,11 @@ pub fn ensure_store_catalog_seeded(
         StoreProduct { id: 105, name: "15,000 Free Skill Points".into(), description: "Omega weekly 15,000 free Skill Points".into(), type_id: 0, quantity: 15_000, entitlement: StoreProductEntitlement::WeeklyFreeSkillPoints { sp_amount: 15_000 } },
     ];
     let mut offers = vec![
-        StoreOffer { id: 1001, name: "30 Days Omega Clone State".into(), description: "30 Days Omega clone subscription".into(), category_id: 1, price_plex: 500, product_ids: vec![101], targeted: false, price_cents: Some(1_999), currency: Some("USD".into()) },
-        StoreOffer { id: 1002, name: type_name(34599, "Multiple Pilot Training Certificate"), description: type_name(34599, "Multiple Pilot Training Certificate"), category_id: 3, price_plex: 110, product_ids: vec![102], targeted: false, price_cents: Some(499), currency: Some("USD".into()) },
-        StoreOffer { id: 1003, name: type_name(40519, "Skill Extractor"), description: type_name(40519, "Skill Extractor"), category_id: 3, price_plex: 140, product_ids: vec![103], targeted: false, price_cents: Some(699), currency: Some("USD".into()) },
-        StoreOffer { id: 1004, name: type_name(3966, "Men's 'Esquire' Coat (black/gold)"), description: type_name(3966, "Men's 'Esquire' Coat (black/gold)"), category_id: 4, price_plex: 75, product_ids: vec![104], targeted: true, price_cents: Some(399), currency: Some("USD".into()) },
-        StoreOffer { id: 1005, name: "Omega Weekly 15,000 Free SP".into(), description: "Claim 15,000 free Skill Points once per week with active Omega".into(), category_id: 3, price_plex: 0, product_ids: vec![105], targeted: false, price_cents: None, currency: None },
+        StoreOffer { id: 1001, name: "30 Days Omega Clone State".into(), description: "30 Days Omega clone subscription".into(), category_id: 1, price_plex: 500, product_ids: vec![101], targeted: false, price_cents: Some(1_999), currency: Some("USD".into()), ..Default::default() },
+        StoreOffer { id: 1002, name: type_name(34599, "Multiple Pilot Training Certificate"), description: type_name(34599, "Multiple Pilot Training Certificate"), category_id: 3, price_plex: 110, product_ids: vec![102], targeted: false, price_cents: Some(499), currency: Some("USD".into()), ..Default::default() },
+        StoreOffer { id: 1003, name: type_name(40519, "Skill Extractor"), description: type_name(40519, "Skill Extractor"), category_id: 3, price_plex: 140, product_ids: vec![103], targeted: false, price_cents: Some(699), currency: Some("USD".into()), ..Default::default() },
+        StoreOffer { id: 1004, name: type_name(3966, "Men's 'Esquire' Coat (black/gold)"), description: type_name(3966, "Men's 'Esquire' Coat (black/gold)"), category_id: 4, price_plex: 75, product_ids: vec![104], targeted: true, price_cents: Some(399), currency: Some("USD".into()), ..Default::default() },
+        StoreOffer { id: 1005, name: "Omega Weekly 15,000 Free SP".into(), description: "Claim 15,000 free Skill Points once per week with active Omega".into(), category_id: 3, price_plex: 0, product_ids: vec![105], targeted: false, price_cents: None, currency: None, ..Default::default() },
     ];
     if sde.skin_licenses.len() > 20 {
         let mut skin_tids: Vec<u32> = sde
@@ -963,6 +974,7 @@ pub fn ensure_store_catalog_seeded(
                 targeted: idx % 4 == 0,
                 price_cents: None,
                 currency: None,
+                ..Default::default()
             });
         }
     }
@@ -1017,8 +1029,26 @@ pub(crate) fn deliver_store_hangar_items_in_snapshot(
         )
         .with_singleton_policy(singleton_policy)
         .with_merge_existing_stack(merge_existing);
-        let outcome = crate::domain::items::grant_item_in_snap(sde, snap, None, req)
-            .map_err(|e| StorePurchaseError::Overflow(e.message))?;
+        let outcome = crate::domain::items::grant_item_in_snap(sde, snap, None, req).map_err(
+            |e| match e.kind {
+                crate::domain::DomainErrorKind::InvalidInput => {
+                    if e.message.to_ascii_lowercase().contains("overflow") {
+                        StorePurchaseError::Overflow(e.message)
+                    } else if e.message.contains("location_id") {
+                        StorePurchaseError::MissingDeliveryStation(e.message)
+                    } else {
+                        StorePurchaseError::InvalidQuantity(e.message)
+                    }
+                }
+                crate::domain::DomainErrorKind::NotFound => {
+                    StorePurchaseError::TargetCharacterNotFound(e.message)
+                }
+                crate::domain::DomainErrorKind::PreconditionFailed => {
+                    StorePurchaseError::MissingDeliveryStation(e.message)
+                }
+                _ => StorePurchaseError::PersistenceFailure(e.message),
+            },
+        )?;
         granted.push(outcome.item);
     }
     Ok(granted)
@@ -1594,47 +1624,79 @@ pub fn register_plex_vault_extra_handlers(
                         "omega-weekly-free-sp" | "omega-weekly" | "omega_weekly_sp" | "weekly-free-sp"
                     )
                 });
-            let id = db.with_mut_snapshot(|snap| {
-                let mut catalog = read_store_catalog(snap);
-                for prod in &mut catalog.products {
-                    if let Some(&(_, link_qty)) =
-                        product_links.iter().find(|&&(pid, _)| pid == prod.id)
-                    {
-                        if is_weekly_sp_tagged
-                            && prod.type_id == 0
-                            && matches!(prod.entitlement, StoreProductEntitlement::None)
-                        {
-                            let sp_amount = link_qty.unwrap_or(prod.quantity).max(1);
-                            prod.quantity = sp_amount;
-                            prod.entitlement =
-                                StoreProductEntitlement::WeeklyFreeSkillPoints { sp_amount };
-                        } else if prod.quantity <= 1 {
-                            if let Some(qty) = link_qty.filter(|&q| q > 1) {
-                                prod.quantity = qty;
+            enum CreateOfferTxErr {
+                SharedWeeklySpProduct(u32),
+                Wal(String),
+            }
+            impl eve_db::FromWalError for CreateOfferTxErr {
+                fn from_wal_error(err: String) -> Self {
+                    Self::Wal(err)
+                }
+            }
+            let id = db
+                .try_with_mut_snapshot(|snap| -> Result<u32, CreateOfferTxErr> {
+                    let mut catalog = read_store_catalog(snap);
+                    if is_weekly_sp_tagged {
+                        for &(pid, _) in &product_links {
+                            if let Some(prod) = catalog.products.iter().find(|p| p.id == pid) {
+                                if prod.type_id == 0
+                                    && matches!(prod.entitlement, StoreProductEntitlement::None)
+                                    && catalog.offers.iter().any(|o| o.product_ids.contains(&pid))
+                                {
+                                    return Err(CreateOfferTxErr::SharedWeeklySpProduct(pid));
+                                }
+                            }
+                        }
+                        for prod in &mut catalog.products {
+                            if product_links.iter().any(|&(pid, _)| pid == prod.id)
+                                && prod.type_id == 0
+                                && matches!(prod.entitlement, StoreProductEntitlement::None)
+                            {
+                                prod.entitlement =
+                                    StoreProductEntitlement::WeeklyFreeSkillPoints {
+                                        sp_amount: prod.quantity.max(1),
+                                    };
                             }
                         }
                     }
-                }
-                let next_id = catalog.offers.iter().map(|o| o.id).max().unwrap_or(1000) + 1;
-                catalog.offers.push(StoreOffer {
-                    id: next_id,
-                    name: name.clone(),
-                    description: name,
-                    category_id,
-                    price_plex,
-                    product_ids,
-                    targeted,
-                    price_cents,
-                    currency,
-                });
-                save_store_catalog(snap, &catalog);
-                if !tags.is_empty() {
-                    let mut tags_map = read_store_offer_tags(snap);
-                    tags_map.insert(next_id, tags);
-                    save_store_offer_tags(snap, &tags_map);
-                }
-                next_id
-            });
+                    let mut product_quantities = std::collections::BTreeMap::new();
+                    for &(pid, link_qty) in &product_links {
+                        if let Some(qty) = link_qty.filter(|&q| q > 0) {
+                            product_quantities.insert(pid, qty);
+                        }
+                    }
+                    let next_id = catalog.offers.iter().map(|o| o.id).max().unwrap_or(1000) + 1;
+                    catalog.offers.push(StoreOffer {
+                        id: next_id,
+                        name: name.clone(),
+                        description: name,
+                        category_id,
+                        price_plex,
+                        product_ids,
+                        product_quantities,
+                        targeted,
+                        price_cents,
+                        currency,
+                    });
+                    save_store_catalog(snap, &catalog);
+                    if !tags.is_empty() {
+                        let mut tags_map = read_store_offer_tags(snap);
+                        tags_map.insert(next_id, tags);
+                        save_store_offer_tags(snap, &tags_map);
+                    }
+                    Ok(next_id)
+                })
+                .map_err(|e| match e {
+                    CreateOfferTxErr::SharedWeeklySpProduct(pid) => (
+                        STATUS_BAD_REQUEST,
+                        format!(
+                            "Product {pid} is already linked by another offer; declare weekly SP on an unshared product"
+                        ),
+                    ),
+                    CreateOfferTxErr::Wal(msg) => {
+                        (STATUS_INTERNAL_ERROR, msg)
+                    }
+                })?;
             if targeted {
                 let uid = ctx.effective_user_id().unwrap_or(1);
                 match pb::message("eve_public.store.targetaudience.offer.api.PromotedNotice")

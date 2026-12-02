@@ -369,6 +369,7 @@ async fn test_quasar_payment_and_plex_domains_e2e() {
             targeted: false,
             price_cents: Some(1999),
             currency: Some("USD".into()),
+            product_quantities: Default::default(),
         });
         save_store_catalog(snap, &cat);
         let tokens = vec![PaymentTokenRecord {
