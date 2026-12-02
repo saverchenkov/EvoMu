@@ -862,7 +862,14 @@ pub(in crate::system_actor) fn handle_activation_and_movement_command(
                 reason,
                 real_now_unix,
                 |ctx| {
+                    let was_warping = matches!(
+                        ctx.ballpark.balls.get(&ball_id).map(|b| &b.mode),
+                        Some(MovementMode::Warp { .. })
+                    );
                     ctx.ballpark.goto_point(ball_id, point)?;
+                    if was_warping {
+                        ctx.actor_st.warp_state.clear_ball(ball_id, true);
+                    }
                     collect_ball_positions_for_post_unlock(
                         ctx.ballpark,
                         &[ball_id],

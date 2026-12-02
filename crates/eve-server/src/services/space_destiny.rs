@@ -992,7 +992,9 @@ async fn handle_update_state_request_inner(
     )
     .await;
     let mut did_warp_finish = false;
-    if matches!(ship_ball.mode, MovementMode::Stop) {
+    // Deferred exit-tail movement commands (Orbit, AlignTo, GotoDirection, GotoPoint) transition
+    // out of Warp inside the landing tick, so drain pending_warp_finished for any non-warping mode.
+    if !matches!(ship_ball.mode, MovementMode::Warp { .. }) {
         if handle.consume_warp_finished(ship_id) {
             did_warp_finish = true;
             ctx.emit_typed(

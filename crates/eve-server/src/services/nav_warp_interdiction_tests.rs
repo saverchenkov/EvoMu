@@ -1183,11 +1183,7 @@ fn gh1195_t1_warp_phase_table_and_subwarp_rejection_emit_ship_in_warp_facts() {
         (eve_destiny::WarpPhase::Decelerating, eve_proto::WarpPhaseKind::Decelerating, true),
     ] {
         assert_eq!(warp_phase_kind(phase), expected_kind);
-        let cmd = if should_block {
-            eve_proto::WarpCommand::GotoPoint
-        } else {
-            eve_proto::WarpCommand::GotoPoint
-        };
+        let cmd = eve_proto::WarpCommand::GotoPoint;
         assert!(eve_proto::WARP_COMMAND_PHASE_TABLE.iter().any(|row| {
             row.command == cmd
                 && (matches!(row.base_outcome(expected_kind), eve_proto::WarpPhaseOutcome::Reject(_))

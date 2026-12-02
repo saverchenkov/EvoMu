@@ -745,18 +745,23 @@ fn resolve_post_warp_char_id(
         .or_else(|| {
             let db = pctx.actor_st.db_opt.as_deref()?;
             let snap = db.published_snapshot_arc();
-            [
-                slim_opt.map(|m| m.owner_id),
-                snap.items.get(&ball_id).map(|i| i.owner_id),
-            ]
-            .into_iter()
-            .flatten()
-            .filter(|&oid| oid > 0)
-            .find(|&oid| {
-                snap.characters
-                    .get(&oid)
-                    .is_some_and(|c| c.active_ship_id == ball_id)
-            })
+            snap.characters
+                .character_by_active_ship(ball_id)
+                .map(|c| c.character_id)
+                .or_else(|| {
+                    [
+                        slim_opt.map(|m| m.owner_id),
+                        snap.items.get(&ball_id).map(|i| i.owner_id),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&oid| oid > 0)
+                    .find(|&oid| {
+                        snap.characters
+                            .get(&oid)
+                            .is_some_and(|c| c.active_ship_id == ball_id)
+                    })
+                })
         })
         .filter(|&cid| cid > 0)
 }

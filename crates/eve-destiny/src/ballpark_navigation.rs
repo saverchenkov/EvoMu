@@ -71,23 +71,12 @@ impl Ballpark {
                 ..
             }
         );
-        let mut uncloaked = false;
-        if let Some(cs) = self.combat_states.get_mut(&ball_id) {
-            if was_aligning_warp {
+        if was_aligning_warp {
+            if let Some(cs) = self.combat_states.get_mut(&ball_id) {
                 cs.is_emergency_warping = false;
             }
-            cs.undock_invulnerable_remaining_ticks = 0;
-            cs.warp_exit_invulnerable_remaining_ticks = 0;
-            cs.sync_invuln_with_undock_timer = false;
-            if cs.gate_cloak_remaining_ticks > 0 {
-                cs.gate_cloak_remaining_ticks = 0;
-                cs.is_cloaked = false;
-                uncloaked = true;
-            }
         }
-        if uncloaked {
-            self.finish_gate_decloak(ball_id);
-        }
+        self.clear_movement_entry_protections(ball_id);
         self.warp_accel_entered_tick.remove(&ball_id);
         let ball = self.balls.get_mut(&ball_id).unwrap();
         if was_aligning_warp {

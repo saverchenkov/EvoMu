@@ -843,22 +843,25 @@ async fn warp_command_phase_policy_matrix_over_client_wire_with_tick_skew() {
         let warp_origin = origin_pos;
 
         if delta > 0 && phase == WarpPhase::Accelerating {
-            // Real 1-tick Aligning -> Accelerating transition via Ballpark::step!
-            assert!(sys.set_ball_position(p1.ship_id, warp_origin).await);
-            sys.set_movement_mode(p1.ship_id, MovementMode::new_warp(warp_origin, warp_dest, 5.0))
-                .await
-                .unwrap();
+            // Real 1-tick Aligning -> Accelerating transition via Ballpark::step for both p1 and p2!
             let dir = (warp_dest - warp_origin).normalize();
-            let max_v = sys.get_ball_snapshot(p1.ship_id).await.unwrap().unwrap().1.max_velocity;
-            sys.test_with_ballpark_mut_async(move |bp| {
-                if let Some(b) = bp.balls.get_mut(&p1.ship_id) {
-                    b.velocity = dir * max_v;
-                }
-            })
-            .await;
+            for sid in [p1.ship_id, p2.ship_id] {
+                assert!(sys.set_ball_position(sid, warp_origin).await);
+                sys.set_movement_mode(sid, MovementMode::new_warp(warp_origin, warp_dest, 5.0))
+                    .await
+                    .unwrap();
+                let max_v = sys.get_ball_snapshot(sid).await.unwrap().unwrap().1.max_velocity;
+                sys.test_with_ballpark_mut_async(move |bp| {
+                    if let Some(b) = bp.balls.get_mut(&sid) {
+                        b.velocity = dir * max_v;
+                    }
+                })
+                .await;
+            }
             let _ = sys.step_manual(1.0).await.unwrap();
             assert!(
-                sys.is_warp_tunnel_entry_within_1_tick(p1.ship_id),
+                sys.is_warp_tunnel_entry_within_1_tick(p1.ship_id)
+                    && sys.is_warp_tunnel_entry_within_1_tick(p2.ship_id),
                 "{label}: stepped Aligning->Accelerating must arm 1-tick entry grace"
             );
         } else {
@@ -879,18 +882,23 @@ async fn warp_command_phase_policy_matrix_over_client_wire_with_tick_skew() {
             };
             // If a prior stepped phase armed the 1-tick warp-entry grace tick, reset to Stop and
             // advance 2 simulation ticks so `is_warp_tunnel_entry_within_1_tick` expires naturally.
-            if sys.is_warp_tunnel_entry_within_1_tick(p1.ship_id) {
+            if sys.is_warp_tunnel_entry_within_1_tick(p1.ship_id)
+                || sys.is_warp_tunnel_entry_within_1_tick(p2.ship_id)
+            {
                 sys.test_with_ballpark_mut_async(move |bp| {
-                    if let Some(b) = bp.balls.get_mut(&p1.ship_id) {
-                        b.mode = MovementMode::Stop;
-                        b.velocity = DVec3::ZERO;
+                    for sid in [p1.ship_id, p2.ship_id] {
+                        if let Some(b) = bp.balls.get_mut(&sid) {
+                            b.mode = MovementMode::Stop;
+                            b.velocity = DVec3::ZERO;
+                        }
                     }
                 })
                 .await;
                 let _ = sys.step_manual(1.0).await.unwrap();
                 let _ = sys.step_manual(1.0).await.unwrap();
                 assert!(
-                    !sys.is_warp_tunnel_entry_within_1_tick(p1.ship_id),
+                    !sys.is_warp_tunnel_entry_within_1_tick(p1.ship_id)
+                        && !sys.is_warp_tunnel_entry_within_1_tick(p2.ship_id),
                     "{label}: 1-tick warp-entry grace must expire after 2 ticks"
                 );
             }
@@ -1247,8 +1255,18 @@ async fn warp_command_phase_policy_matrix_over_client_wire_with_tick_skew() {
         let res_far_bm = h1
             .call("beyonce", Some(b1), "CmdGotoBookmark", &[PyRep::Integer(warp_bm_id)], &kw)
             .await;
-        if let WarpPhaseOutcome::Reject(k) = exp_far_bm {
-            assert_wire_rejection(&res_far_bm.expect_err("CmdGotoBookmark far"), k, &format!("{label}:CmdGotoBookmark(far)"));
+        match exp_far_bm {
+            WarpPhaseOutcome::Reject(k) => {
+                assert_wire_rejection(&res_far_bm.expect_err("CmdGotoBookmark far"), k, &format!("{label}:CmdGotoBookmark(far)"));
+            }
+            WarpPhaseOutcome::Accept => {
+                assert!(
+                    res_far_bm.is_ok(),
+                    "{label}:CmdGotoBookmark(far) expected Accept, got {res_far_bm:?}"
+                );
+                restore_align(p1.ship_id).await;
+            }
+            _ => unreachable!(),
         }
 
         // 6. Modules: Normal Module (AB), Covert Ops Cloak, Nullifier, Mining, Fighters.
@@ -1673,5 +1691,163 @@ async fn deferred_post_warp_action_lifecycle_cleanup_and_side_effects() {
     assert!(
         !cs_decloaked.is_cloaked && cs_decloaked.gate_cloak_remaining_ticks == 0,
         "deferred post-warp movement on non-covert ship must clear active cloak/gate-cloak"
+    );
+
+    // 5. Deferred non-Stop post-warp action (Orbit) must still deliver OnWarpFinished on UpdateStateRequest
+    // and drain pending_warp_finished without waiting for an unrelated future Stop (F-01).
+    let (far_beacon_id, origin_beacon_id, near_bm_id) = ctx.db.with_mut_snapshot(|snap| {
+        let beacon_id = snap.alloc_entity_id();
+        let orig_id = snap.alloc_entity_id();
+        let bm_id = snap.alloc_entity_id();
+        snap.bookmarks.insert(
+            bm_id,
+            eve_db::BookmarkRecord {
+                bookmark_id: bm_id,
+                owner_id: pilot.char_id,
+                solar_system_id: JITA_SYS_ID,
+                x: dest.x + 5_000.0,
+                y: dest.y,
+                z: dest.z,
+                memo: "subwarp-f02".into(),
+                ..Default::default()
+            },
+        );
+        (beacon_id, orig_id, bm_id)
+    });
+    sys.spawn_ball(Ball {
+        id: far_beacon_id,
+        type_id: 15,
+        position: dest,
+        velocity: DVec3::ZERO,
+        max_velocity: 0.0,
+        inertia: 1.0,
+        mass: 1.0e12,
+        radius: 500.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Rigid,
+    })
+    .await
+    .unwrap();
+    assert!(sys.set_ball_position(pilot.ship_id, origin).await);
+    sys.try_stop_ball(pilot.ship_id);
+    let max_cap = sys.get_combat_state(pilot.ship_id).await.unwrap().unwrap().max_capacitor;
+    sys.set_capacitor(pilot.ship_id, max_cap).await.unwrap();
+    {
+        let mut h = borrow_wire_harness(&ctx, &mut s);
+        h.call_ok(
+            "beyonce",
+            Some(pilot.beyonce),
+            "CmdWarpToStuff",
+            &[
+                PyRep::String("item".into()),
+                PyRep::Integer(far_beacon_id),
+                PyRep::Real(0.0),
+            ],
+            &kw,
+        )
+        .await;
+    }
+    assert!(sys.is_active_warp(pilot.ship_id));
+    seed_tail().await;
+    {
+        let mut h = borrow_wire_harness(&ctx, &mut s);
+        h.call_ok(
+            "beyonce",
+            Some(pilot.beyonce),
+            "CmdOrbit",
+            &[PyRep::Integer(far_beacon_id), PyRep::Real(2_500.0)],
+            &kw,
+        )
+        .await;
+    }
+    eve_server::sp6_lifecycle::step_active_systems_physics_tick(&ctx, 1).await;
+    let (_, b_orbit) = sys.get_ball_snapshot(pilot.ship_id).await.unwrap().unwrap();
+    assert!(
+        matches!(b_orbit.mode, MovementMode::Orbit { target_id, .. } if target_id == far_beacon_id),
+        "ship must land directly into deferred Orbit, got {:?}",
+        b_orbit.mode
+    );
+    let _ = ctx.drain_notifications_for_char(pilot.char_id);
+    let upd_rep = {
+        let mut h = borrow_wire_harness(&ctx, &mut s);
+        h.call_exchange("beyonce", Some(pilot.beyonce), "UpdateStateRequest", &[], &kw)
+            .await
+    };
+    assert_eq!(upd_rep.result, Ok(PyRep::None));
+    assert!(
+        upd_rep.notifications.iter().any(|(ev, _)| ev == "OnWarpFinished")
+            || ctx
+                .drain_notifications_for_char(pilot.char_id)
+                .iter()
+                .any(|n| n.event == "OnWarpFinished"),
+        "OnWarpFinished must fire on UpdateStateRequest when deferred Orbit lands out of Warp: {:?}",
+        upd_rep.notifications
+    );
+    assert!(
+        !sys.consume_warp_finished(pilot.ship_id),
+        "pending_warp_finished must be drained after UpdateStateRequest when ship landed into Orbit"
+    );
+
+    // 6. Cancelling WarpPhase::Aligning via CmdGotoBookmark (< 150 km) clears ActorWarpState
+    // (active_warps + provenance) atomically before any simulation step (F-02).
+    assert!(sys.set_ball_position(pilot.ship_id, dest).await);
+    sys.try_stop_ball(pilot.ship_id);
+    // Align away toward `origin` (`origin_beacon_id`), with `near_bm_id` < 150km at `dest + 5km`.
+    sys.spawn_ball(Ball {
+        id: origin_beacon_id,
+        type_id: 15,
+        position: origin,
+        velocity: DVec3::ZERO,
+        max_velocity: 0.0,
+        inertia: 1.0,
+        mass: 1.0e12,
+        radius: 500.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Rigid,
+    })
+    .await
+    .unwrap();
+    sys.set_capacitor(pilot.ship_id, max_cap).await.unwrap();
+    {
+        let mut h = borrow_wire_harness(&ctx, &mut s);
+        h.call_ok(
+            "beyonce",
+            Some(pilot.beyonce),
+            "CmdWarpToStuff",
+            &[
+                PyRep::String("item".into()),
+                PyRep::Integer(origin_beacon_id),
+                PyRep::Real(0.0),
+            ],
+            &kw,
+        )
+        .await;
+    }
+    assert!(
+        sys.is_active_warp(pilot.ship_id)
+            && sys.warp_provenance(pilot.ship_id)
+                == Some(eve_server::system_actor::WarpProvenance::PlayerOrFleetWarp),
+        "Aligning warp initiated via CmdWarpToStuff must populate active_warps and PlayerOrFleetWarp provenance"
+    );
+    {
+        let mut h = borrow_wire_harness(&ctx, &mut s);
+        h.call_ok(
+            "beyonce",
+            Some(pilot.beyonce),
+            "CmdGotoBookmark",
+            &[PyRep::Integer(near_bm_id)],
+            &kw,
+        )
+        .await;
+    }
+    let (_, b_goto) = sys.get_ball_snapshot(pilot.ship_id).await.unwrap().unwrap();
+    assert!(
+        matches!(b_goto.mode, MovementMode::GotoDirection { .. }),
+        "CmdGotoBookmark (<150km) in Aligning must transition to GotoDirection, got {:?}",
+        b_goto.mode
+    );
+    assert!(
+        !sys.is_active_warp(pilot.ship_id) && sys.warp_provenance(pilot.ship_id).is_none(),
+        "CmdGotoBookmark (<150km) cancelling Aligning must clear active_warps and provenance immediately before stepping"
     );
 }

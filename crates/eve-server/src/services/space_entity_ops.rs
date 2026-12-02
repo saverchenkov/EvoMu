@@ -578,6 +578,19 @@ pub async fn handle(
                         ) {
                             return Some(Err(e));
                         }
+                        let _ = crate::sp6_lifecycle::maybe_abort_safe_logoff_on_action(
+                            ctx,
+                            char_id,
+                            "SAFE_LOGOFF_ABORT_MOVING",
+                        );
+                        crate::services::space_destiny::space_nav_travel::sync_ship_cloak_and_mjfg_after_movement(
+                            ctx, char_id, sys_id, ship_id,
+                        )
+                        .await;
+                        let _ = crate::services::pve_dungeon_runtime::on_dungeon_approach(
+                            ctx, char_id, sys_id, ship_id, None,
+                        )
+                        .await;
                     }
                     crate::services::nav_warp_interdiction::WarpCommandCheck::DeferredUntilWarpEnd => {
                         if let Err(e) = crate::services::nav_warp_interdiction::commit_deferred_warp_command(
