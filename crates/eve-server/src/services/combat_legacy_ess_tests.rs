@@ -163,7 +163,8 @@ async fn legacy_activate_validation_npc_kill_and_concord_highsec_enforcement() {
     });
     session.station_id = None;
 
-    let unlocked_self_err = ctx
+    // Cold solar system fails closed with ShipNotInSpace without waking (#1542)
+    let cold_sys_err = ctx
         .dispatch_rpc(
             &mut session,
             "dogmaIM",
@@ -180,7 +181,7 @@ async fn legacy_activate_validation_npc_kill_and_concord_highsec_enforcement() {
         )
         .await
         .unwrap_err();
-    assert_eq!(unlocked_self_err.code, "TargetNotLocked");
+    assert_eq!(cold_sys_err.code, "ShipNotInSpace");
 
     // Spawn attacker ship and target NPC in space
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
@@ -217,6 +218,24 @@ async fn legacy_activate_validation_npc_kill_and_concord_highsec_enforcement() {
             .await
             .unwrap();
     }
+    let unlocked_self_err = ctx
+        .dispatch_rpc(
+            &mut session,
+            "dogmaIM",
+            None,
+            "Activate",
+            &[
+                PyRep::Integer(wep_id),
+                PyRep::String("projectileFired".into()),
+                PyRep::Integer(ship_id),
+                PyRep::Integer(0),
+            ],
+            &kwargs,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unlocked_self_err.code, "TargetNotLocked");
     sys_handle
         .add_target_lock(
             ship_id,
