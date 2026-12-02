@@ -1187,6 +1187,11 @@ async fn test_so_bookmarks_expiry_copy_move_corp_bookmarks_and_scanning_features
         if let Some(ch) = snap.characters.get_mut(&90_000_001) { ch.solar_system_id = scan_sys_id; }
     });
     let _ = scan_sys.spawn_ball(Ball { id: 800_000_001, type_id: 587, position: DVec3::new(0.0, 5.0e9, 0.0), velocity: DVec3::ZERO, max_velocity: 350.0, inertia: 2.0, mass: 1_000_000.0, radius: 40.0, speed_fraction: 0.0, mode: MovementMode::Stop }).await;
+    // ExplorationSitesContentProvider seeds anomalies during active-system content maintenance when live presence exists.
+    let _scan_tick_rx = scan_sys.subscribe();
+    ctx.systems
+        .run_content_maintenance_for_active_systems(ctx.now_unix())
+        .expect("seed exploration anomalies in scan_sys");
     let _ = ctx.dispatch_rpc(&mut sess1, "scanMgr", None, "GetSignatures", &[PyRep::Integer(i64::from(scan_sys_id))], &kw, None).await.unwrap();
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.insert(990_000_777, eve_db::UpwellStructureRecord {

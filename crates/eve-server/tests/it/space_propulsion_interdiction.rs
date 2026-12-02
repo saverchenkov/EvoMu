@@ -151,11 +151,29 @@ async fn test_sp2_grid_bubble_splitting_interdiction_and_nullifier() {
 
     // 1b. Security-class restrictions in High-Sec (Jita 0.95) and Low-Sec (Tama 30002813, 0.28)
     for (sec_sys_id, _) in [(jita_sys_id, "high-sec"), (30_002_813_u32, "low-sec")] {
+        let sec_handle = ctx.systems.get_or_spawn(sec_sys_id);
         ctx.db.with_mut_snapshot(|snap| {
             snap.characters.get_mut(&char_id).unwrap().solar_system_id = sec_sys_id;
             snap.items.get_mut(&ship_id).unwrap().location_id = sec_sys_id as i64;
         });
         sess.solar_system_id = Some(sec_sys_id);
+        if sec_handle.get_ball_snapshot(ship_id).await.unwrap().is_none() {
+            sec_handle
+                .spawn_ball(Ball {
+                    id: ship_id,
+                    type_id: 22456,
+                    position: DVec3::new(0.0, 0.0, 0.0),
+                    velocity: DVec3::ZERO,
+                    max_velocity: 380.0,
+                    inertia: 2.0,
+                    mass: 1_200_000.0,
+                    radius: 40.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                })
+                .await
+                .unwrap();
+        }
         let probe_err = ctx
             .dispatch_rpc(&mut sess, "dogmaIM", None, "Activate", &[PyRep::Integer(launcher_item_id)], &kw, None)
             .await.unwrap_err();
