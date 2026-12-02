@@ -374,6 +374,7 @@ async fn war_negotiations_decline_retract_mutual_invites_and_statistics_groups()
                 attacker_corp_id: def_corp,
                 attacker_alliance_id: None,
                 total_value_isk: 15_000_000.0,
+                affiliations_stamped: false,
             },
         );
     });
@@ -393,6 +394,7 @@ async fn war_negotiations_decline_retract_mutual_invites_and_statistics_groups()
                 attacker_corp_id: def_corp,
                 attacker_alliance_id: None,
                 total_value_isk: 5_000_000.0,
+                affiliations_stamped: false,
             },
         );
     });

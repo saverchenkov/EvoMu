@@ -1139,13 +1139,13 @@ pub fn load_snapshot_from_sqlite_with_options(
 
     {
         let mut stmt = conn
-            .prepare("SELECT rowid, kill_id, victim_character_id, attacker_character_id, solar_system_id, ship_type_id, total_value_isk, killed_unix, victim_corp_id, victim_alliance_id, attacker_corp_id, attacker_alliance_id FROM killmails")
+            .prepare("SELECT rowid, kill_id, victim_character_id, attacker_character_id, solar_system_id, ship_type_id, total_value_isk, killed_unix, victim_corp_id, victim_alliance_id, attacker_corp_id, attacker_alliance_id, affiliations_stamped FROM killmails")
             .map_err(|e| e.to_string())?;
         let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
         while let Some(r) = rows.next().map_err(|e| e.to_string())? {
             let rowid = r.get::<_, i64>(0).ok();
             let key = row_col_string(r, 1);
-            let payload = row_payload_summary(r, 1, 12);
+            let payload = row_payload_summary(r, 1, 13);
             match (|| -> Result<KillmailRecord, String> {
                 Ok(KillmailRecord {
                     kill_id: r.get(1).map_err(|e| e.to_string())?,
@@ -1160,6 +1160,7 @@ pub fn load_snapshot_from_sqlite_with_options(
                     victim_alliance_id: r.get(9).map_err(|e| e.to_string())?,
                     attacker_corp_id: r.get(10).map_err(|e| e.to_string())?,
                     attacker_alliance_id: r.get(11).map_err(|e| e.to_string())?,
+                    affiliations_stamped: r.get::<_, i64>(12).map_err(|e| e.to_string())? != 0,
                 })
             })() {
                 Ok(km) => {

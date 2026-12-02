@@ -2691,3 +2691,73 @@ fn world_state_snapshot_and_repo_full_table_walk_counter_helpers() {
     .expect("indexed_inside_tx");
     assert_eq!(repo.read_state().full_table_walk_counts(), (0, 0));
 }
+
+#[test]
+fn indexed_alliance_table_pending_stale_duplicate_removal_preserves_active_owner() {
+    use crate::types::AllianceRecord;
+
+    let mut alliances = IndexedAllianceTable::new();
+    let aid_a = 99_300_001_i64;
+    let aid_b = 99_300_002_i64;
+    let corp_c = 98_300_001_i64;
+
+    // Seed `aid_a` first with `corp_c`, then `aid_b` claims `corp_c` in `by_member_corp` while
+    // leaving a stale duplicate `corp_c` inside `aid_a.member_corp_ids`.
+    alliances.insert(
+        aid_a,
+        AllianceRecord {
+            alliance_id: aid_a,
+            name: "Alliance A".into(),
+            short_name: "ALLA".into(),
+            executor_corp_id: 98_300_010,
+            member_corp_ids: [corp_c].into_iter().collect(),
+        },
+    );
+    alliances.insert(
+        aid_b,
+        AllianceRecord {
+            alliance_id: aid_b,
+            name: "Alliance B".into(),
+            short_name: "ALLB".into(),
+            executor_corp_id: corp_c,
+            member_corp_ids: [corp_c].into_iter().collect(),
+        },
+    );
+    alliances.settle_and_ensure_index();
+    assert_eq!(alliances.alliance_of_corp(corp_c), Some(aid_b));
+
+    // Removing the stale duplicate from `aid_a` leaves `aid_a` pending; `alliance_of_corp(corp_c)`
+    // must keep returning `Some(aid_b)` both while pending and after settling.
+    alliances
+        .get_mut(&aid_a)
+        .unwrap()
+        .member_corp_ids
+        .remove(&corp_c);
+    assert!(!alliances.is_settled_with_index());
+    assert_eq!(
+        alliances.alliance_of_corp(corp_c),
+        Some(aid_b),
+        "stale removal from aid_a must not mask active owner aid_b while pending"
+    );
+    alliances.settle_and_ensure_index();
+    assert!(alliances.is_settled_with_index());
+    assert_eq!(alliances.alliance_of_corp(corp_c), Some(aid_b));
+
+    // Non-positive alliance IDs inserted and removed must never enter `by_member_corp` or mask `aid_b`.
+    alliances.insert(
+        0,
+        AllianceRecord {
+            alliance_id: 0,
+            name: "Invalid".into(),
+            short_name: "INV".into(),
+            executor_corp_id: corp_c,
+            member_corp_ids: [corp_c].into_iter().collect(),
+        },
+    );
+    alliances.settle_and_ensure_index();
+    assert_eq!(alliances.alliance_of_corp(corp_c), Some(aid_b));
+    alliances.get_mut(&0).unwrap().member_corp_ids.remove(&corp_c);
+    assert_eq!(alliances.alliance_of_corp(corp_c), Some(aid_b));
+    alliances.settle_and_ensure_index();
+    assert_eq!(alliances.alliance_of_corp(corp_c), Some(aid_b));
+}

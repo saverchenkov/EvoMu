@@ -1494,6 +1494,11 @@ pub struct KillmailRecord {
     pub attacker_corp_id: i64,
     #[serde(default)]
     pub attacker_alliance_id: Option<i64>,
+    /// `true` when `WorldStateSnapshot::record_killmail` definitively stamped kill-time
+    /// affiliations (`*_alliance_id == None` means solo/no alliance at kill time, never later
+    /// alliance membership). `false` for legacy or manually constructed raw records.
+    #[serde(default)]
+    pub affiliations_stamped: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

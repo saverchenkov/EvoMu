@@ -431,6 +431,7 @@ fn sample_routes_inventory_flags_errors_wars_killmails_and_delegates() {
                 victim_alliance_id: None,
                 attacker_corp_id: corp_id,
                 attacker_alliance_id: None,
+                affiliations_stamped: false,
             },
         );
         snap.killmails.insert(
@@ -447,6 +448,7 @@ fn sample_routes_inventory_flags_errors_wars_killmails_and_delegates() {
                 victim_alliance_id: None,
                 attacker_corp_id: def_corp,
                 attacker_alliance_id: None,
+                affiliations_stamped: false,
             },
         );
         snap.killmails.insert(
@@ -463,6 +465,7 @@ fn sample_routes_inventory_flags_errors_wars_killmails_and_delegates() {
                 victim_alliance_id: None,
                 attacker_corp_id: corp_id,
                 attacker_alliance_id: None,
+                affiliations_stamped: false,
             },
         );
     });
@@ -608,6 +611,7 @@ fn esi_war_and_killmails_support_mutual_start_at_t0_and_exclude_warmup_and_expir
                     victim_alliance_id: None,
                     attacker_corp_id: corp_id,
                     attacker_alliance_id: None,
+                    affiliations_stamped: false,
                 },
             );
         });
@@ -764,6 +768,7 @@ fn esi_get_war_enforces_non_mutual_warmup_and_finish_window_on_stats() {
                     victim_alliance_id: None,
                     attacker_corp_id: corp_id,
                     attacker_alliance_id: None,
+                    affiliations_stamped: false,
                 },
                 ts,
             );
@@ -778,4 +783,131 @@ fn esi_get_war_enforces_non_mutual_warmup_and_finish_window_on_stats() {
     assert_eq!(wb["finished"], json!(format_iso8601_utc(finished)));
     assert_eq!(wb["aggressor"]["ships_killed"], json!(1));
     assert_eq!(wb["aggressor"]["isk_destroyed"], json!(2_500_000.0));
+}
+
+#[test]
+fn esi_war_and_killmails_match_war_stats_on_solo_stamped_vs_unstamped_kills_after_alliance_join() {
+    use crate::domain::wars::WAR_TIMER_SECS;
+    use eve_db::clock::VirtualServerClock;
+    use std::sync::Arc;
+
+    let (ctx, _token, char_id, corp_id, _planet_id) = seed_full_esi_context();
+    let t0 = 1_760_250_000_u64;
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(t0)));
+
+    let agg_alliance = 99_779_001_i64;
+    let solo_corp = 98_779_003_i64;
+    let solo_char = 90_779_003_i64;
+    let def_corp = 98_779_002_i64;
+    let def_char = 90_779_002_i64;
+    let war_id = 88_202_i64;
+    let t_kill = t0 + WAR_TIMER_SECS + 50;
+    let empty_q = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.alliances.insert(
+            agg_alliance,
+            eve_db::AllianceRecord {
+                alliance_id: agg_alliance,
+                name: "ESI Agg Alliance".into(),
+                short_name: "EAGG".into(),
+                executor_corp_id: corp_id,
+                member_corp_ids: [corp_id].into_iter().collect(),
+            },
+        );
+        snap.set_corporation_alliance(corp_id, Some(agg_alliance));
+
+        for (cid, coid) in [(solo_char, solo_corp), (def_char, def_corp)] {
+            let mut ch = snap.characters[&char_id].clone();
+            ch.character_id = cid;
+            ch.corporation_id = coid;
+            ch.alliance_id = None;
+            snap.characters.insert(cid, ch);
+
+            let mut corp = eve_db::CorporationRecord::default();
+            corp.corporation_id = coid;
+            corp.ceo_id = cid;
+            corp.ensure_wallet_divisions();
+            snap.corporations.insert(coid, corp);
+        }
+
+        snap.wars.insert(
+            war_id,
+            eve_db::WarRecord {
+                war_id,
+                aggressor_corp_id: agg_alliance,
+                defender_corp_id: def_corp,
+                started_unix: t0,
+                mutual: false,
+                active: true,
+            },
+        );
+
+        // Stamped solo-corp kill (`affiliations_stamped = true`, `attacker_alliance_id = None`).
+        snap.record_killmail(
+            eve_db::KillmailRecord {
+                kill_id: 994_001,
+                victim_character_id: def_char,
+                attacker_character_id: solo_char,
+                solar_system_id: 30_000_142,
+                ship_type_id: 587,
+                total_value_isk: 2_000_000.0,
+                killed_unix: t_kill,
+                victim_corp_id: 0,
+                victim_alliance_id: None,
+                attacker_corp_id: 0,
+                attacker_alliance_id: None,
+                affiliations_stamped: false,
+            },
+            t_kill,
+        );
+        // Unstamped legacy kill (`affiliations_stamped = false`, `attacker_alliance_id = None`).
+        snap.killmails.insert(
+            994_002,
+            eve_db::KillmailRecord {
+                kill_id: 994_002,
+                victim_character_id: def_char,
+                attacker_character_id: solo_char,
+                solar_system_id: 30_000_142,
+                ship_type_id: 587,
+                total_value_isk: 3_500_000.0,
+                killed_unix: t_kill + 10,
+                victim_corp_id: def_corp,
+                victim_alliance_id: None,
+                attacker_corp_id: solo_corp,
+                attacker_alliance_id: None,
+                affiliations_stamped: false,
+            },
+        );
+
+        // Solo corp joins `agg_alliance` after both kills occurred.
+        snap.set_corporation_alliance(solo_corp, Some(agg_alliance));
+    });
+
+    let p = params(&[("war_id", &war_id.to_string())]);
+    let w = dispatch_operation(&ctx, t_kill + 20, "GET", "/wars/{war_id}", &p, &empty_q, None, 1, b"")
+        .body
+        .unwrap();
+    assert_eq!(w["aggressor"]["ships_killed"], json!(1));
+    assert_eq!(w["aggressor"]["isk_destroyed"], json!(3_500_000.0));
+
+    let km_ids: Vec<i64> = dispatch_operation(
+        &ctx,
+        t_kill + 20,
+        "GET",
+        "/wars/{war_id}/killmails",
+        &p,
+        &empty_q,
+        None,
+        1,
+        b"",
+    )
+    .body
+    .unwrap()
+    .as_array()
+    .unwrap()
+    .iter()
+    .filter_map(|k| k["killmail_id"].as_i64())
+    .collect();
+    assert_eq!(km_ids, vec![994_002]);
 }

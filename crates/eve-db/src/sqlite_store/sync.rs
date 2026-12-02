@@ -716,8 +716,8 @@ fn sync_part3_social_corp_tables(
         },
         |tx, &_kid, km| {
             tx.execute(
-                "INSERT OR REPLACE INTO killmails (kill_id, victim_character_id, attacker_character_id, solar_system_id, ship_type_id, total_value_isk, killed_unix, victim_corp_id, victim_alliance_id, attacker_corp_id, attacker_alliance_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                "INSERT OR REPLACE INTO killmails (kill_id, victim_character_id, attacker_character_id, solar_system_id, ship_type_id, total_value_isk, killed_unix, victim_corp_id, victim_alliance_id, attacker_corp_id, attacker_alliance_id, affiliations_stamped)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     km.kill_id,
                     km.victim_character_id,
@@ -730,6 +730,7 @@ fn sync_part3_social_corp_tables(
                     km.victim_alliance_id,
                     km.attacker_corp_id,
                     km.attacker_alliance_id,
+                    i64::from(km.affiliations_stamped),
                 ],
             )
             .map(|_| ())

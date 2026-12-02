@@ -1266,13 +1266,14 @@ pub fn entity_matches_war_owner(
     !snap.corporations.contains_key(&owner_id) && resolved_alliance == Some(owner_id)
 }
 
-/// Returns `true` if a killmail party (`entity_corp`, historical `recorded_alliance`) matches
-/// war owner/ally `owner_id`. Any positive `recorded_alliance` stamped on the killmail at kill
-/// time remains authoritative even after alliance disbandment (`BF-02`).
-pub fn killmail_entity_matches_war_owner(
+/// Matches a killmail party `(entity_corp, recorded_alliance)` against war owner/ally `owner_id`.
+/// When `allow_alliance_fallback` is `false` (stamped kill-time affiliations), `recorded_alliance == None`
+/// means solo / no alliance at kill time and never falls back to current `snap.alliances` (`F-01`).
+pub fn killmail_entity_matches_war_owner_strict(
     snap: &WorldStateSnapshot,
     entity_corp: i64,
     recorded_alliance: Option<i64>,
+    allow_alliance_fallback: bool,
     owner_id: i64,
 ) -> bool {
     if owner_id <= 0 {
@@ -1281,10 +1282,32 @@ pub fn killmail_entity_matches_war_owner(
     if entity_corp > 0 && entity_corp == owner_id {
         return true;
     }
-    let resolved_alliance = recorded_alliance
-        .filter(|&a| a > 0)
-        .or_else(|| resolve_entity_alliance_id(snap, entity_corp));
+    let resolved_alliance = recorded_alliance.filter(|&a| a > 0).or_else(|| {
+        if allow_alliance_fallback {
+            resolve_entity_alliance_id(snap, entity_corp)
+        } else {
+            None
+        }
+    });
     !snap.corporations.contains_key(&owner_id) && resolved_alliance == Some(owner_id)
+}
+
+/// Returns `true` if a killmail party (`entity_corp`, historical `recorded_alliance`) matches
+/// war owner/ally `owner_id`, falling back to `resolve_entity_alliance_id` when `recorded_alliance`
+/// is `None` (legacy/unstamped records).
+pub fn killmail_entity_matches_war_owner(
+    snap: &WorldStateSnapshot,
+    entity_corp: i64,
+    recorded_alliance: Option<i64>,
+    owner_id: i64,
+) -> bool {
+    killmail_entity_matches_war_owner_strict(
+        snap,
+        entity_corp,
+        recorded_alliance,
+        true,
+        owner_id,
+    )
 }
 
 fn is_war_defender_or_ally_for_killmail(
@@ -1294,13 +1317,87 @@ fn is_war_defender_or_ally_for_killmail(
     entity_corp: i64,
     entity_alliance: Option<i64>,
     kill_time_unix: u64,
+    allow_alliance_fallback: bool,
 ) -> bool {
-    killmail_entity_matches_war_owner(snap, entity_corp, entity_alliance, defender_id)
-        || snap.war_state.negotiations.iter().any(|n| {
-            n.war_id == war_id
-                && is_ally_neg_active_at(n, kill_time_unix)
-                && killmail_entity_matches_war_owner(snap, entity_corp, entity_alliance, n.from_corp)
-        })
+    killmail_entity_matches_war_owner_strict(
+        snap,
+        entity_corp,
+        entity_alliance,
+        allow_alliance_fallback,
+        defender_id,
+    ) || snap.war_state.negotiations.iter().any(|n| {
+        n.war_id == war_id
+            && is_ally_neg_active_at(n, kill_time_unix)
+            && killmail_entity_matches_war_owner_strict(
+                snap,
+                entity_corp,
+                entity_alliance,
+                allow_alliance_fallback,
+                n.from_corp,
+            )
+    })
+}
+
+/// Evaluates whether `w` covers a killmail (`victim` vs `attackers`) at `kill_time_unix` with explicit
+/// control over whether `None` recorded alliances may fall back to current `resolve_entity_alliance_id`.
+pub fn war_matches_killmail_with_fallback(
+    snap: &WorldStateSnapshot,
+    war_id: i64,
+    w: &WarRecord,
+    vic_corp: i64,
+    vic_alliance: Option<i64>,
+    attackers: &[(i64, Option<i64>)],
+    kill_time_unix: u64,
+    allow_alliance_fallback: bool,
+) -> bool {
+    if kill_time_unix == 0 || kill_time_unix < war_started_unix(w) {
+        return false;
+    }
+    if snap
+        .war_state
+        .wars
+        .get(&war_id)
+        .and_then(|m| m.finish_at_unix)
+        .is_some_and(|fin| kill_time_unix > fin)
+    {
+        return false;
+    }
+    let vic_is_agg = killmail_entity_matches_war_owner_strict(
+        snap,
+        vic_corp,
+        vic_alliance,
+        allow_alliance_fallback,
+        w.aggressor_corp_id,
+    );
+    let vic_is_def = is_war_defender_or_ally_for_killmail(
+        snap,
+        war_id,
+        w.defender_corp_id,
+        vic_corp,
+        vic_alliance,
+        kill_time_unix,
+        allow_alliance_fallback,
+    );
+    attackers.iter().any(|&(att_corp, att_alliance)| {
+        let att_is_agg = killmail_entity_matches_war_owner_strict(
+            snap,
+            att_corp,
+            att_alliance,
+            allow_alliance_fallback,
+            w.aggressor_corp_id,
+        );
+        let att_is_def = is_war_defender_or_ally_for_killmail(
+            snap,
+            war_id,
+            w.defender_corp_id,
+            att_corp,
+            att_alliance,
+            kill_time_unix,
+            allow_alliance_fallback,
+        );
+        (att_is_agg && !att_is_def && vic_is_def && !vic_is_agg)
+            || (att_is_def && !att_is_agg && vic_is_agg && !vic_is_def)
+    })
 }
 
 /// Returns `true` when `w` covers a killmail (`victim` vs `attackers`) at `kill_time_unix`,
@@ -1315,42 +1412,16 @@ pub fn war_matches_killmail(
     attackers: &[(i64, Option<i64>)],
     kill_time_unix: u64,
 ) -> bool {
-    if kill_time_unix == 0 || kill_time_unix < war_started_unix(w) {
-        return false;
-    }
-    if snap
-        .war_state
-        .wars
-        .get(&war_id)
-        .and_then(|m| m.finish_at_unix)
-        .is_some_and(|fin| kill_time_unix > fin)
-    {
-        return false;
-    }
-    let vic_is_agg =
-        killmail_entity_matches_war_owner(snap, vic_corp, vic_alliance, w.aggressor_corp_id);
-    let vic_is_def = is_war_defender_or_ally_for_killmail(
+    war_matches_killmail_with_fallback(
         snap,
         war_id,
-        w.defender_corp_id,
+        w,
         vic_corp,
         vic_alliance,
+        attackers,
         kill_time_unix,
-    );
-    attackers.iter().any(|&(att_corp, att_alliance)| {
-        let att_is_agg =
-            killmail_entity_matches_war_owner(snap, att_corp, att_alliance, w.aggressor_corp_id);
-        let att_is_def = is_war_defender_or_ally_for_killmail(
-            snap,
-            war_id,
-            w.defender_corp_id,
-            att_corp,
-            att_alliance,
-            kill_time_unix,
-        );
-        (att_is_agg && !att_is_def && vic_is_def && !vic_is_agg)
-            || (att_is_def && !att_is_agg && vic_is_agg && !vic_is_def)
-    })
+        true,
+    )
 }
 
 impl WorldStateSnapshot {
@@ -1362,9 +1433,10 @@ impl WorldStateSnapshot {
             return;
         }
         let target_aid = alliance_id.filter(|&aid| aid > 0 && self.alliances.contains_key(&aid));
-        if let Some(prev_aid) = self.alliances.alliance_of_corp(corp_id) {
-            if Some(prev_aid) != target_aid {
-                if let Some(prev_al) = self.alliances.get_mut(&prev_aid) {
+        let prev_aid = self.alliances.alliance_of_corp(corp_id);
+        if let Some(old_aid) = prev_aid {
+            if Some(old_aid) != target_aid {
+                if let Some(prev_al) = self.alliances.get_mut(&old_aid) {
                     prev_al.member_corp_ids.remove(&corp_id);
                 }
             }
@@ -1384,6 +1456,31 @@ impl WorldStateSnapshot {
                 if ch.corporation_id == corp_id {
                     ch.alliance_id = target_aid;
                 }
+            }
+        }
+        if prev_aid != target_aid {
+            let changed: Vec<i64> = [prev_aid, target_aid].into_iter().flatten().collect();
+            let affected_wars: Vec<i64> = self
+                .wars
+                .iter()
+                .filter(|(&war_id, w)| {
+                    changed.contains(&w.aggressor_corp_id)
+                        || changed.contains(&w.defender_corp_id)
+                        || self.war_state.negotiations.iter().any(|n| {
+                            n.war_id == war_id
+                                && n.kind == PersistedNegKind::Ally
+                                && changed.contains(&n.from_corp)
+                        })
+                        || self.war_lifecycle_meta.get(&war_id).is_some_and(|m| {
+                            m.allies.iter().any(|a| {
+                                a.alliance_id.is_some_and(|aid| changed.contains(&aid))
+                            })
+                        })
+                })
+                .map(|(&war_id, _)| war_id)
+                .collect();
+            for war_id in affected_wars {
+                self.refresh_war_kills_for_war(war_id);
             }
         }
     }
@@ -1409,19 +1506,21 @@ impl WorldStateSnapshot {
                 .map(|c| c.corporation_id)
                 .unwrap_or(0)
         };
+        let allow_fallback = !km.affiliations_stamped;
         let va = km
             .victim_alliance_id
             .filter(|&id| id > 0)
-            .or_else(|| resolve_entity_alliance_id(self, vc));
+            .or_else(|| allow_fallback.then(|| resolve_entity_alliance_id(self, vc)).flatten());
         let aa = km
             .attacker_alliance_id
             .filter(|&id| id > 0)
-            .or_else(|| resolve_entity_alliance_id(self, ac));
+            .or_else(|| allow_fallback.then(|| resolve_entity_alliance_id(self, ac)).flatten());
         ((vc, va), (ac, aa))
     }
 
     /// Evaluates whether a stored `KillmailRecord` matches `war_id` (`w`) using its recorded
-    /// timestamp and sides (falling back to character corp lookup only when `*_corp_id == 0`).
+    /// timestamp and sides (falling back to character corp lookup only when `*_corp_id == 0`,
+    /// and never falling back to current alliance when `km.affiliations_stamped` is `true`).
     pub fn war_matches_killmail_record(
         &self,
         war_id: i64,
@@ -1429,7 +1528,16 @@ impl WorldStateSnapshot {
         km: &KillmailRecord,
     ) -> bool {
         let ((vc, va), (ac, aa)) = self.resolve_killmail_corps_and_alliances(km);
-        war_matches_killmail(self, war_id, w, vc, va, &[(ac, aa)], km.killed_unix)
+        war_matches_killmail_with_fallback(
+            self,
+            war_id,
+            w,
+            vc,
+            va,
+            &[(ac, aa)],
+            km.killed_unix,
+            !km.affiliations_stamped,
+        )
     }
 
     fn collect_matching_war_ids_for_killmail(&self, km: &KillmailRecord) -> Vec<i64> {
@@ -1437,9 +1545,19 @@ impl WorldStateSnapshot {
             return Vec::new();
         }
         let ((vc, va), (ac, aa)) = self.resolve_killmail_corps_and_alliances(km);
+        let allow_fallback = !km.affiliations_stamped;
         let mut out = Vec::new();
         for (&war_id, w) in self.wars.iter() {
-            if war_matches_killmail(self, war_id, w, vc, va, &[(ac, aa)], km.killed_unix) {
+            if war_matches_killmail_with_fallback(
+                self,
+                war_id,
+                w,
+                vc,
+                va,
+                &[(ac, aa)],
+                km.killed_unix,
+                allow_fallback,
+            ) {
                 out.push(war_id);
             }
         }
@@ -1494,6 +1612,7 @@ impl WorldStateSnapshot {
     /// `km` (e.g. a structure's owning corporation) are kept when the id is not a known pilot.
     pub fn record_killmail(&mut self, mut km: KillmailRecord, killed_unix: u64) {
         km.killed_unix = killed_unix;
+        km.affiliations_stamped = true;
         if let Some(c) = self.characters.get(&km.victim_character_id) {
             km.victim_corp_id = c.corporation_id;
             km.victim_alliance_id = self.alliances.alliance_of_corp(c.corporation_id);

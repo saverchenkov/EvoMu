@@ -25,7 +25,7 @@ pub(crate) mod social_wars_helpers;
 use social_wars_helpers::{
     already_at_war, caller_corp_and_war_director, emit_mutual_wars_updated, emit_war_changed, err,
     is_ally_neg_active_at, is_valid_war_hq, is_war_participant_corp,
-    killmail_entity_matches_war_owner, neg_rows_for_caller, opt_unix_to_filetime_py,
+    killmail_entity_matches_war_owner_strict, neg_rows_for_caller, opt_unix_to_filetime_py,
     resolve_entity_alliance_id, resolve_war_stat_id, rpc_err, same_alliance, sync_wars,
     unix_to_wall_filetime, wall_ft_py, war_crowset, war_eligible, war_row, NEG_COLUMNS,
     WAR_COLUMNS, WAR_DECLARATION_FEE_ISK, WAR_TIMER_SECS,
@@ -78,13 +78,20 @@ fn war_kills_in_snap(
             n.war_id == war_id && n.kind == NegKind::Ally && n.status == NegStatus::Accepted
         })
         .collect();
-    let is_agg_side =
-        |cid: i64, all: Option<i64>| killmail_entity_matches_war_owner(snap, cid, all, agg);
-    let is_def_side = |cid: i64, all: Option<i64>, ts: u64| {
-        killmail_entity_matches_war_owner(snap, cid, all, def)
+    let is_agg_side = |cid: i64, all: Option<i64>, allow_fallback: bool| {
+        killmail_entity_matches_war_owner_strict(snap, cid, all, allow_fallback, agg)
+    };
+    let is_def_side = |cid: i64, all: Option<i64>, allow_fallback: bool, ts: u64| {
+        killmail_entity_matches_war_owner_strict(snap, cid, all, allow_fallback, def)
             || accepted_allies.iter().any(|n| {
                 is_ally_neg_active_at(n, ts)
-                    && killmail_entity_matches_war_owner(snap, cid, all, n.from_corp)
+                    && killmail_entity_matches_war_owner_strict(
+                        snap,
+                        cid,
+                        all,
+                        allow_fallback,
+                        n.from_corp,
+                    )
             })
     };
     let corp_of = |cid: i64, explicit: i64| {
@@ -122,20 +129,21 @@ fn war_kills_in_snap(
             {
                 return None;
             }
+            let allow_fallback = !km.affiliations_stamped;
             let a = corp_of(km.attacker_character_id, km.attacker_corp_id);
             let v = corp_of(km.victim_character_id, km.victim_corp_id);
             let a_all = km
                 .attacker_alliance_id
                 .filter(|&id| id > 0)
-                .or_else(|| resolve_entity_alliance_id(snap, a));
+                .or_else(|| allow_fallback.then(|| resolve_entity_alliance_id(snap, a)).flatten());
             let v_all = km
                 .victim_alliance_id
                 .filter(|&id| id > 0)
-                .or_else(|| resolve_entity_alliance_id(snap, v));
-            let agg_att = is_agg_side(a, a_all);
-            let agg_vic = is_agg_side(v, v_all);
-            let def_att = is_def_side(a, a_all, km.killed_unix);
-            let def_vic = is_def_side(v, v_all, km.killed_unix);
+                .or_else(|| allow_fallback.then(|| resolve_entity_alliance_id(snap, v)).flatten());
+            let agg_att = is_agg_side(a, a_all, allow_fallback);
+            let agg_vic = is_agg_side(v, v_all, allow_fallback);
+            let def_att = is_def_side(a, a_all, allow_fallback, km.killed_unix);
+            let def_vic = is_def_side(v, v_all, allow_fallback, km.killed_unix);
             let attacker_is_aggressor = agg_att && !agg_vic && def_vic && !def_att;
             let defender_is_aggressor_killer = def_att && !def_vic && agg_vic && !agg_att;
             (attacker_is_aggressor || defender_is_aggressor_killer).then(|| {

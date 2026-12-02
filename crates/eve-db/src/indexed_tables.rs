@@ -1275,6 +1275,9 @@ impl SecondaryIndexState<AllianceRecord> for AllianceIndexes {
 
     #[inline]
     fn insert_row(&mut self, alliance_id: i64, members: Self::Key) {
+        if alliance_id <= 0 {
+            return;
+        }
         for corp_id in members {
             self.by_member_corp.insert(corp_id, alliance_id);
         }
@@ -1291,6 +1294,9 @@ impl SecondaryIndexState<AllianceRecord> for AllianceIndexes {
 
     #[inline]
     fn update_row(&mut self, alliance_id: i64, old: Self::Key, new: Self::Key) {
+        if alliance_id <= 0 {
+            return;
+        }
         for corp_id in old.iter().copied() {
             if !new.contains(&corp_id) && self.by_member_corp.get(&corp_id) == Some(&alliance_id) {
                 self.by_member_corp.remove(&corp_id);
@@ -1330,7 +1336,9 @@ impl IndexedAllianceTable {
             {
                 return Some(*pid);
             }
-            if old_members.contains(&corp_id) {
+            if old_members.contains(&corp_id)
+                && indexes.by_member_corp.get(&corp_id) == Some(pid)
+            {
                 return None;
             }
         }

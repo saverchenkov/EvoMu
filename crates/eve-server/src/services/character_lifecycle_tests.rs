@@ -1034,6 +1034,7 @@ fn char_mgr_combat_log_matches_alliance_war_and_alliance_ally_windows() {
                     victim_alliance_id: va,
                     attacker_corp_id: ac,
                     attacker_alliance_id: aa,
+                    affiliations_stamped: false,
                 },
             );
         }

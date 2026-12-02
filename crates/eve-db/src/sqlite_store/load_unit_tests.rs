@@ -287,6 +287,7 @@ fn build_populated_snapshot() -> WorldStateSnapshot {
             victim_alliance_id: None,
             attacker_corp_id: 98_000_001,
             attacker_alliance_id: Some(99_000_001),
+            affiliations_stamped: false,
         },
     );
     snap.kill_rights.insert(
@@ -1201,6 +1202,7 @@ fn zero_corp_war_killmail_survives_sqlite_reload_and_war_kill_index_refresh() {
             victim_alliance_id: None,
             attacker_corp_id: agg_corp,
             attacker_alliance_id: None,
+            affiliations_stamped: false,
         },
     );
     // Even if a killmail is against aggressor with attacker_corp_id == 0 (resolved from attacker_character_id):
@@ -1218,7 +1220,25 @@ fn zero_corp_war_killmail_survives_sqlite_reload_and_war_kill_index_refresh() {
             victim_alliance_id: None,
             attacker_corp_id: 0,
             attacker_alliance_id: None,
+            affiliations_stamped: false,
         },
+    );
+    snap.record_killmail(
+        KillmailRecord {
+            kill_id: 671_003,
+            victim_character_id: def_char,
+            attacker_character_id: agg_char,
+            solar_system_id: 30_000_142,
+            ship_type_id: 587,
+            total_value_isk: 4_000_000.0,
+            killed_unix: t_kill + 20,
+            victim_corp_id: 0,
+            victim_alliance_id: None,
+            attacker_corp_id: 0,
+            attacker_alliance_id: None,
+            affiliations_stamped: false,
+        },
+        t_kill + 20,
     );
 
     let db_path = std::env::temp_dir().join(format!(
@@ -1236,6 +1256,8 @@ fn zero_corp_war_killmail_survives_sqlite_reload_and_war_kill_index_refresh() {
         let conn = Connection::open(&db_path).expect("reopen temp sqlite");
         load_snapshot_from_sqlite(&conn).expect("load snapshot from sqlite")
     };
+    assert!(!loaded.killmails[&671_001].affiliations_stamped);
+    assert!(loaded.killmails[&671_003].affiliations_stamped);
     assert_eq!(
         loaded
             .killmails
@@ -1248,7 +1270,7 @@ fn zero_corp_war_killmail_survives_sqlite_reload_and_war_kill_index_refresh() {
             .war_kills_index
             .get(&war_id)
             .map(|s| s.iter().copied().collect::<Vec<_>>()),
-        Some(vec![671_001, 671_002])
+        Some(vec![671_001, 671_002, 671_003])
     );
     loaded.refresh_war_kills_for_war(war_id);
     assert_eq!(
@@ -1256,7 +1278,7 @@ fn zero_corp_war_killmail_survives_sqlite_reload_and_war_kill_index_refresh() {
             .war_kills_index
             .get(&war_id)
             .map(|s| s.iter().copied().collect::<Vec<_>>()),
-        Some(vec![671_001, 671_002]),
+        Some(vec![671_001, 671_002, 671_003]),
         "refresh_war_kills_for_war must include zero-corp killmails after rebuild_war_kills_index clears raw_war_unindexed"
     );
     let _ = std::fs::remove_file(&db_path);

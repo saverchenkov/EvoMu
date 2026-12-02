@@ -472,6 +472,7 @@ async fn test_corp_registry_kills_naming_and_owners() {
                 victim_alliance_id: None,
                 attacker_corp_id: corp_id,
                 attacker_alliance_id: None,
+                affiliations_stamped: false,
             },
         );
         snap.killmails.insert(
@@ -488,6 +489,7 @@ async fn test_corp_registry_kills_naming_and_owners() {
                 victim_alliance_id: None,
                 attacker_corp_id: 98_000_099,
                 attacker_alliance_id: None,
+                affiliations_stamped: false,
             },
         );
         snap.combat_crimewatch_state.detailed_killmails.insert(

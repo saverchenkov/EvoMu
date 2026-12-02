@@ -88,6 +88,7 @@ fn sqlite_full_table_reload_and_snapshot_contract_edges() {
                 victim_alliance_id: None,
                 attacker_corp_id: 3001,
                 attacker_alliance_id: None,
+                affiliations_stamped: false,
             },
         );
         snap.kill_rights.insert(

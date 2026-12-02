@@ -62,6 +62,7 @@ fn test_map_service_visits_jumps_and_all_rpc_handlers() {
                 attacker_corp_id: 1_000_125,
                 attacker_alliance_id: None,
                 total_value_isk: 100_000.0,
+                affiliations_stamped: false,
             },
         );
     });

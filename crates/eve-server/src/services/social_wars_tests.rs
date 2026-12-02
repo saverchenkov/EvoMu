@@ -256,6 +256,7 @@ fn test_declare_war_allies_surrender_peace_treaty_and_statistics() {
                 attacker_corp_id: agg_corp,
                 attacker_alliance_id: None,
                 total_value_isk: 25_000_000.0,
+                affiliations_stamped: false,
             },
         );
     });
@@ -418,6 +419,7 @@ fn war_statistic_get_killmail_denies_uninvolved_without_hash() {
                 ship_type_id: 587,
                 killed_unix,
                 total_value_isk: 500_000.0,
+                affiliations_stamped: false,
             },
         );
     });
@@ -3147,6 +3149,7 @@ fn war_timestamps_use_windows_filetime_for_all_war_ally_neg_invite_and_treaty_fi
                 victim_alliance_id: None,
                 attacker_corp_id: agg_corp,
                 attacker_alliance_id: None,
+                affiliations_stamped: false,
             },
         );
     });
@@ -3450,6 +3453,7 @@ fn war_report_warmup_attacker_ship_ally_expiry_indexed_scan_and_gm_contracts() {
                     victim_alliance_id: None,
                     attacker_corp_id: 88_600_000 + i,
                     attacker_alliance_id: None,
+                    affiliations_stamped: false,
                 },
                 legal_start,
             );
@@ -3475,6 +3479,7 @@ fn war_report_warmup_attacker_ship_ally_expiry_indexed_scan_and_gm_contracts() {
                     victim_alliance_id: None,
                     attacker_corp_id: agg_corp,
                     attacker_alliance_id: None,
+                    affiliations_stamped: false,
                 },
                 ktime,
             );
@@ -3535,6 +3540,7 @@ fn war_report_warmup_attacker_ship_ally_expiry_indexed_scan_and_gm_contracts() {
                 victim_alliance_id: None,
                 attacker_corp_id: mut_agg,
                 attacker_alliance_id: None,
+                affiliations_stamped: false,
             },
             t0,
         );
@@ -3769,6 +3775,7 @@ async fn war_statistic_binding_public_reports_vs_private_killmail_and_single_tx_
                 victim_alliance_id: None,
                 attacker_corp_id: agg_corp,
                 attacker_alliance_id: None,
+                affiliations_stamped: false,
             },
             legal_time,
         );
@@ -4167,6 +4174,7 @@ async fn disbanded_alliance_preserves_get_base_info_get_kills_and_zero_corp_kill
                 victim_alliance_id: None,
                 attacker_corp_id: 0,
                 attacker_alliance_id: None,
+                affiliations_stamped: false,
             },
             t_kill,
         );
@@ -4186,6 +4194,7 @@ async fn disbanded_alliance_preserves_get_base_info_get_kills_and_zero_corp_kill
                 victim_alliance_id: None,
                 attacker_corp_id: 0,
                 attacker_alliance_id: Some(agg_alliance),
+                affiliations_stamped: false,
             },
         );
         snap.killmails.insert(
@@ -4202,6 +4211,7 @@ async fn disbanded_alliance_preserves_get_base_info_get_kills_and_zero_corp_kill
                 victim_alliance_id: None,
                 attacker_corp_id: 0,
                 attacker_alliance_id: None,
+                affiliations_stamped: false,
             },
         );
         snap.rebuild_war_kills_index();
@@ -4300,4 +4310,166 @@ async fn disbanded_alliance_preserves_get_base_info_get_kills_and_zero_corp_kill
     ctx.db.with_snapshot(|snap| {
         assert!(!snap.war_state.blocked_mutual_invites.contains_key(&agg_corp));
     });
+}
+
+#[tokio::test]
+async fn solo_corp_stamped_kill_stays_excluded_across_stats_acl_reload_and_unstamped_stays_consistent() {
+    use eve_db::clock::VirtualServerClock;
+    use eve_db::AllianceRecord;
+    use std::sync::Arc;
+
+    let (ctx, mut agg_sess, agg_corp, def_sess, def_corp, _ally_sess, _ally_corp, _hq) =
+        setup_wars_ctx();
+    let t0 = 1_760_150_000_u64;
+    ctx.set_clock(Arc::new(VirtualServerClock::with_fixed_base(t0)));
+
+    let agg_alliance = 99_610_001_i64;
+    let solo_corp = 98_610_003_i64;
+    let solo_char = 90_610_003_i64;
+    let def_char = def_sess.character_id.unwrap();
+    let war_id = 63_001_i64;
+    let t_kill = t0 + WAR_TIMER_SECS + 100;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.alliances.insert(
+            agg_alliance,
+            AllianceRecord {
+                alliance_id: agg_alliance,
+                name: "Agg Alliance".into(),
+                short_name: "AGGA".into(),
+                executor_corp_id: agg_corp,
+                member_corp_ids: [agg_corp].into_iter().collect(),
+            },
+        );
+        snap.set_corporation_alliance(agg_corp, Some(agg_alliance));
+
+        let mut solo_c = snap.corporations[&agg_corp].clone();
+        solo_c.corporation_id = solo_corp;
+        solo_c.name = "Solo Corp".into();
+        solo_c.ticker = "SOLO".into();
+        solo_c.ceo_id = solo_char;
+        solo_c.alliance_id = None;
+        solo_c.members = [solo_char].into_iter().collect();
+        snap.corporations.insert(solo_corp, solo_c);
+
+        let mut solo_ch = snap.characters[&agg_sess.character_id.unwrap()].clone();
+        solo_ch.character_id = solo_char;
+        solo_ch.user_id = 6103;
+        solo_ch.corporation_id = solo_corp;
+        solo_ch.alliance_id = None;
+        snap.characters.insert(solo_char, solo_ch);
+
+        snap.wars.insert(
+            war_id,
+            WarRecord {
+                war_id,
+                aggressor_corp_id: agg_alliance,
+                defender_corp_id: def_corp,
+                started_unix: t0,
+                mutual: false,
+                active: true,
+            },
+        );
+
+        // Stamped solo-corp kill at kill time (attacker_alliance_id = None, affiliations_stamped = true).
+        snap.record_killmail(
+            KillmailRecord {
+                kill_id: 921_001,
+                victim_character_id: def_char,
+                attacker_character_id: solo_char,
+                solar_system_id: 30_000_142,
+                ship_type_id: 587,
+                total_value_isk: 2_000_000.0,
+                killed_unix: t_kill,
+                victim_corp_id: 0,
+                victim_alliance_id: None,
+                attacker_corp_id: 0,
+                attacker_alliance_id: None,
+                affiliations_stamped: false,
+            },
+            t_kill,
+        );
+        // Legacy unstamped kill (`affiliations_stamped = false`) for consistency comparison.
+        snap.killmails.insert(
+            921_002,
+            KillmailRecord {
+                kill_id: 921_002,
+                victim_character_id: def_char,
+                attacker_character_id: solo_char,
+                solar_system_id: 30_000_142,
+                ship_type_id: 587,
+                total_value_isk: 3_000_000.0,
+                killed_unix: t_kill + 10,
+                victim_corp_id: def_corp,
+                victim_alliance_id: None,
+                attacker_corp_id: solo_corp,
+                attacker_alliance_id: None,
+                affiliations_stamped: false,
+            },
+        );
+    });
+
+    // Solo corp joins `agg_alliance` after both kills happened.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.set_corporation_alliance(solo_corp, Some(agg_alliance));
+    });
+
+    let kw = std::collections::HashMap::new();
+    let assert_war_reports = |label: &str| {
+        ctx.db.with_snapshot(|snap| {
+            assert_eq!(
+                crate::domain::wars::resolve_killmail_war_id_with_fallback(
+                    snap,
+                    def_corp,
+                    None,
+                    &[(solo_corp, None)],
+                    t_kill,
+                    false,
+                ),
+                None,
+                "{label}: stamped solo kill must return None from resolve_killmail_war_id"
+            );
+            assert_eq!(
+                crate::domain::wars::resolve_killmail_war_id_with_fallback(
+                    snap,
+                    def_corp,
+                    None,
+                    &[(solo_corp, None)],
+                    t_kill + 10,
+                    true,
+                ),
+                Some(war_id),
+                "{label}: unstamped kill resolves to war_id"
+            );
+            let summary = war_kills_in_snap(&ctx, snap, war_id).unwrap();
+            assert_eq!(
+                summary.kills.iter().map(|k| k.kill_id).collect::<Vec<_>>(),
+                vec![921_002],
+                "{label}: war_kills_in_snap must include only unstamped 921_002"
+            );
+        });
+    };
+
+    // Live (without explicit rebuild_war_kills_index):
+    assert_war_reports("live");
+    let PyRep::Tuple(live_base) = ctx
+        .dispatch_rpc(
+            &mut agg_sess,
+            "warStatisticMgr",
+            None,
+            "GetBaseInfo",
+            &[PyRep::Integer(war_id)],
+            &kw,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Tuple");
+    };
+    assert_eq!(dict_i64(&live_base[0], "killsForAggressor"), Some(1));
+
+    // After rebuild_war_kills_index (server reload): exact same result.
+    ctx.db.with_mut_snapshot(|snap| snap.rebuild_war_kills_index());
+    assert_war_reports("reloaded");
 }

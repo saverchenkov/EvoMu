@@ -412,13 +412,16 @@ pub fn is_war_killmail_authorized(
 
 /// Resolves the lowest matching `war_id` for a killmail (`victim` vs `attackers`) at
 /// `kill_time_unix`, honoring alliance wars, 24h warmup (`war_started_unix`), finish bounds,
-/// and ally `[effective_unix, expires_unix)` windows.
-pub fn resolve_killmail_war_id(
+/// and ally `[effective_unix, expires_unix)` windows. When `allow_alliance_fallback` is `false`
+/// (definitively stamped kill-time affiliations), `None` alliances never fall back to current
+/// `snap.alliances`.
+pub fn resolve_killmail_war_id_with_fallback(
     snap: &WorldStateSnapshot,
     vic_corp: i64,
     vic_alliance: Option<i64>,
     attackers: &[(i64, Option<i64>)],
     kill_time_unix: u64,
+    allow_alliance_fallback: bool,
 ) -> Option<i64> {
     if kill_time_unix == 0 || (vic_corp <= 0 && vic_alliance.is_none()) || attackers.is_empty() {
         return None;
@@ -426,7 +429,7 @@ pub fn resolve_killmail_war_id(
     snap.wars
         .iter()
         .filter(|(&war_id, w)| {
-            war_matches_killmail(
+            eve_db::snapshot_ext::war_matches_killmail_with_fallback(
                 snap,
                 war_id,
                 w,
@@ -434,10 +437,29 @@ pub fn resolve_killmail_war_id(
                 vic_alliance,
                 attackers,
                 kill_time_unix,
+                allow_alliance_fallback,
             )
         })
         .map(|(&war_id, _)| war_id)
         .min()
+}
+
+/// Backward-compatible wrapper allowing current-alliance fallback for `None` alliance hints.
+pub fn resolve_killmail_war_id(
+    snap: &WorldStateSnapshot,
+    vic_corp: i64,
+    vic_alliance: Option<i64>,
+    attackers: &[(i64, Option<i64>)],
+    kill_time_unix: u64,
+) -> Option<i64> {
+    resolve_killmail_war_id_with_fallback(
+        snap,
+        vic_corp,
+        vic_alliance,
+        attackers,
+        kill_time_unix,
+        true,
+    )
 }
 
 /// Builds a [`WarAllyRecord`] for an entity ID, tagging alliances vs corporations against

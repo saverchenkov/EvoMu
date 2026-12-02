@@ -9,7 +9,7 @@ pub(super) use crate::domain::wars::{
     already_at_war, opt_unix_to_wall_filetime, same_alliance, unix_to_wall_filetime,
     WAR_DECLARATION_FEE_ISK, WAR_TIMER_SECS,
 };
-pub(super) use eve_db::killmail_entity_matches_war_owner;
+pub(super) use eve_db::snapshot_ext::killmail_entity_matches_war_owner_strict;
 use eve_db::clock::WallFileTime;
 use crate::router::{cache_notifications::NotificationTarget, ServerContext};
 #[cfg(test)]
@@ -53,8 +53,8 @@ pub(super) fn err(code: &str, message: impl Into<String>) -> Option<Result<PyRep
     }))
 }
 
-/// Validates that `s` is an eligible high-sec (`>= 0.45`), dockable non-FLEX, Quantum-Cored,
-/// combat-operational Upwell War HQ owned by `owner_corp_id` or a member corp of `owner_corp_id` (`#506`).
+/// Resolves the caller's live DB corporation ID (falling back to session corp if not yet seeded)
+/// and whether the character holds CEO or `ROLE_DIRECTOR` rights in that corporation.
 pub(super) fn caller_corp_and_war_director(
     snap: &WorldStateSnapshot,
     session: &SessionState,
@@ -75,6 +75,8 @@ pub(super) fn caller_corp_and_war_director(
     (my_corp, has_director_role)
 }
 
+/// Validates that `s` is an eligible high-sec (`>= 0.45`), dockable non-FLEX, Quantum-Cored,
+/// combat-operational Upwell War HQ owned by `owner_corp_id` or a member corp of `owner_corp_id` (`#506`).
 pub(super) fn is_valid_war_hq(
     ctx: &ServerContext,
     snap: &WorldStateSnapshot,

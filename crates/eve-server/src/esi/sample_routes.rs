@@ -1296,21 +1296,30 @@ fn esi_war_matching_kills<'a>(
     candidates.extend(snap.killmails.raw_war_unindexed());
 
     // A war party id may name a corporation or an alliance.
-    let is_party = |party: i64, corp: i64, ally: Option<i64>| {
-        party > 0 && (corp == party || ally == Some(party))
+    let is_party = |party: i64, corp: i64, ally: Option<i64>, allow_fallback: bool| {
+        eve_db::snapshot_ext::killmail_entity_matches_war_owner_strict(
+            snap,
+            corp,
+            ally,
+            allow_fallback,
+            party,
+        )
     };
-    let aggressor_side = |corp: i64, ally: Option<i64>| is_party(w.aggressor_corp_id, corp, ally);
-    let defender_side_at = |killed_unix: u64, corp: i64, ally: Option<i64>| {
-        is_party(w.defender_corp_id, corp, ally)
-            || crate::domain::wars::active_war_ally_records(snap, war_id, killed_unix)
-                .into_iter()
-                .map(|a| (a.corporation_id, a.alliance_id))
-                .chain(extra_allies.iter().copied())
-                .any(|(ac, aa)| {
-                    ac.is_some_and(|c| c > 0 && c == corp)
-                        || aa.is_some_and(|a| a > 0 && Some(a) == ally)
-                })
+    let aggressor_side = |corp: i64, ally: Option<i64>, allow_fallback: bool| {
+        is_party(w.aggressor_corp_id, corp, ally, allow_fallback)
     };
+    let defender_side_at =
+        |killed_unix: u64, corp: i64, ally: Option<i64>, allow_fallback: bool| {
+            is_party(w.defender_corp_id, corp, ally, allow_fallback)
+                || crate::domain::wars::active_war_ally_records(snap, war_id, killed_unix)
+                    .into_iter()
+                    .map(|a| (a.corporation_id, a.alliance_id))
+                    .chain(extra_allies.iter().copied())
+                    .any(|(ac, aa)| {
+                        ac.is_some_and(|c| c > 0 && is_party(c, corp, ally, allow_fallback))
+                            || aa.is_some_and(|a| a > 0 && is_party(a, corp, ally, allow_fallback))
+                    })
+        };
 
     candidates
         .into_iter()
@@ -1323,7 +1332,9 @@ fn esi_war_matching_kills<'a>(
                 return None;
             }
             // Affiliations are those stamped on the killmail at kill time, never the
-            // pilots' current corporations unless the corp column was left 0.
+            // pilots' current corporations unless the corp column was left 0. When `affiliations_stamped`
+            // is true, `None` means no alliance at kill time; only legacy unstamped records fall back.
+            let allow_fallback = !km.affiliations_stamped;
             let vc = if km.victim_corp_id > 0 {
                 km.victim_corp_id
             } else {
@@ -1340,9 +1351,20 @@ fn esi_war_matching_kills<'a>(
                     .map(|c| c.corporation_id)
                     .unwrap_or(0)
             };
-            let (va, aa) = (km.victim_alliance_id, km.attacker_alliance_id);
-            let agg_killed_def = aggressor_side(ac, aa) && defender_side_at(km.killed_unix, vc, va);
-            let def_killed_aggr = defender_side_at(km.killed_unix, ac, aa) && aggressor_side(vc, va);
+            let va = km.victim_alliance_id.filter(|&id| id > 0).or_else(|| {
+                allow_fallback
+                    .then(|| eve_db::snapshot_ext::resolve_entity_alliance_id(snap, vc))
+                    .flatten()
+            });
+            let aa = km.attacker_alliance_id.filter(|&id| id > 0).or_else(|| {
+                allow_fallback
+                    .then(|| eve_db::snapshot_ext::resolve_entity_alliance_id(snap, ac))
+                    .flatten()
+            });
+            let agg_killed_def = aggressor_side(ac, aa, allow_fallback)
+                && defender_side_at(km.killed_unix, vc, va, allow_fallback);
+            let def_killed_aggr = defender_side_at(km.killed_unix, ac, aa, allow_fallback)
+                && aggressor_side(vc, va, allow_fallback);
             if agg_killed_def && !def_killed_aggr {
                 Some((true, km))
             } else if def_killed_aggr && !agg_killed_def {
