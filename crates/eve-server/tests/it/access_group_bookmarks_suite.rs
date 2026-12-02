@@ -653,6 +653,14 @@ async fn test_access_group_bookmarks_creation_ops_and_subscriptions() {
     let PyRep::Tuple(uk_exp_parts) = &uk_after_exp else { panic!() };
     let PyRep::List(uk_exp_bms) = &uk_exp_parts[1] else { panic!() };
     assert!(!uk_exp_bms.iter().any(|b| b.dict_get("bookmarkID") == Some(&PyRep::Integer(temp_bm_id))));
+    // Clear RpcSceneClass::InSpace gate on beyonce.CmdWarpToStuff so expired-bookmark validation is exercised.
+    let PyRep::KeyVal(sess2_undock) = rpc(&ctx, &mut sess2, "stationSvc", "Undock", &[]).await else {
+        panic!("expected KeyVal from stationSvc.Undock for PILOT2");
+    };
+    assert!(
+        sess2_undock["beyonceBoundID"].as_i64().unwrap_or(0) > 0,
+        "PILOT2 Undock must bind beyonce before expired bookmark warp check"
+    );
     let warp_err = rpc_err(&ctx, &mut sess2, "beyonce", "CmdWarpToStuff", &[PyRep::String("bookmark".into()), PyRep::Integer(temp_bm_id)]).await;
     assert!(warp_err.code.contains("Expired"));
 

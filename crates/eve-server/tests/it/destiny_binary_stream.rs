@@ -638,6 +638,21 @@ async fn test_warp_scrambler_disruptor_blocking() {
         .expect("Undock tackler");
 
     let jita_handle = ctx.systems.get_or_spawn(30_000_142);
+    // Step past Undock's 30-tick invulnerability window and zero undock drift before positioning ships for AddTarget.
+    for _ in 0..30 {
+        jita_handle
+            .step_manual(1.0)
+            .await
+            .expect("step past undock invulnerability");
+    }
+    jita_handle
+        .set_movement_mode(victim_ship_id, MovementMode::Stop)
+        .await
+        .expect("stop victim undock drift");
+    jita_handle
+        .set_movement_mode(tackler_ship_id, MovementMode::Stop)
+        .await
+        .expect("stop tackler undock drift");
     let dest_x = 50_001_249i64; // Perimeter stargate
 
     // Position victim at (0, 0, 0) and tackler at (22,000, 0, 0) -> within targeting range (27.5km) but out of 20km disruptor range
