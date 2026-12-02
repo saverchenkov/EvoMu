@@ -1037,6 +1037,7 @@ pub async fn handle_wrecks_killmails(
                     require_db_character: true,
                     hydrate_fighters: false,
                     require_uncloaked: false,
+                    check_tourney_drone_restricted: false,
                     docked_reject: DockedRejectKind::CannotSelfDestructWhileDocked,
                     db_mismatch_reject: DbMismatchRejectKind::NoActiveShip,
                     cloak_reject: CloakRejectKind::ShipCloaked,

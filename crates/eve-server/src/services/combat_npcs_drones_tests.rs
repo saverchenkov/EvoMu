@@ -2558,6 +2558,8 @@ async fn drone_mixed_filter_hull_boarding_ownership_and_fleet_assist_guards() {
     let docked_ship = 200_000_782_i64;
     let offgrid_mate = 90_000_783_i64;
     let offgrid_ship = 200_000_783_i64;
+    let unspawned_mate = 90_000_785_i64;
+    let unspawned_ship = 200_000_785_i64;
     let outsider = 90_000_784_i64;
     let outsider_ship = 200_000_784_i64;
     let drone_a = 710_801_i64;
@@ -2568,12 +2570,32 @@ async fn drone_mixed_filter_hull_boarding_ownership_and_fleet_assist_guards() {
     spawn_test_ship_ball(&ctx, sys_id, ship_b).await;
     spawn_test_ship_ball(&ctx, sys_id, outsider_ship).await;
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    // Same-system fleetmate spawned off-grid (> 10,000 km away, beyond BUBBLE_RADIUS_METERS = 8,000 km).
+    sys_handle
+        .spawn_ball_with_combat(
+            Ball {
+                id: offgrid_ship,
+                type_id: 587,
+                position: DVec3::new(15_000_000.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 350.0,
+                inertia: 2.5,
+                mass: 1_350_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState::default(),
+        )
+        .await
+        .unwrap();
 
     ctx.db.with_mut_snapshot(|snap| {
         for (cid, sid, docked, ship_sys) in [
             (char_b, ship_b, None, sys_id),
             (docked_mate, docked_ship, Some(60_003_760_i64), sys_id),
             (offgrid_mate, offgrid_ship, None, sys_id),
+            (unspawned_mate, unspawned_ship, None, sys_id),
             (outsider, outsider_ship, None, sys_id),
         ] {
             let mut ch = snap.characters[&char_a].clone();
@@ -2605,7 +2627,7 @@ async fn drone_mixed_filter_hull_boarding_ownership_and_fleet_assist_guards() {
             eve_db::FleetRecord {
                 fleet_id: 77_781,
                 boss_id: char_a,
-                members: vec![char_a, char_b, docked_mate, offgrid_mate],
+                members: vec![char_a, char_b, docked_mate, offgrid_mate, unspawned_mate],
                 ..Default::default()
             },
         );
@@ -2753,8 +2775,8 @@ async fn drone_mixed_filter_hull_boarding_ownership_and_fleet_assist_guards() {
         snap.characters.get_mut(&char_b).unwrap().active_ship_id = ship_b;
     });
 
-    // 3. CmdAssist/CmdGuard reject non-fleetmate, docked fleetmate, and off-grid fleetmate (`CMB-32`).
-    for bad_target in [outsider, docked_mate, offgrid_mate] {
+    // 3. CmdAssist/CmdGuard reject non-fleetmate, docked fleetmate, off-grid same-system (> 10,000 km), and unspawned fleetmate (`CMB-32`, `REV-04`).
+    for bad_target in [outsider, docked_mate, offgrid_mate, unspawned_mate] {
         for meth in ["CmdAssist", "CmdGuard"] {
             let err = handle_npcs_drones(
                 &ctx,
@@ -2794,4 +2816,153 @@ async fn drone_mixed_filter_hull_boarding_ownership_and_fleet_assist_guards() {
     .unwrap()
     .unwrap_err();
     assert_eq!(err_scoop.code, "DroneOwnedByOther");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scoop_to_drone_bay_cache_cold_over_cpu_ship_and_dogma_zero_capacity() {
+    let (mut ctx, mut sess, char_id, ship_id, sys_id) = make_drone_test_ctx();
+    let over_cpu_mod_type = 99_101_u32;
+    {
+        let mut sde = (*ctx.sde).clone();
+        // Constraining hull CPU output (attr 48) and adding an over-CPU module (attr 50 = 500)
+        // forces `get_or_rebuild_ship_fitting` into `!auto_offlined.is_empty()` -> `with_mut_snapshot`.
+        if let Some(ship_t) = sde.types.get_mut(&587) {
+            ship_t.default_attributes.insert(14, 3.0);
+            ship_t.default_attributes.insert(48, 10.0);
+            ship_t.default_attributes.insert(11, 10.0);
+        }
+        let mut over_cpu_t = make_fighter_type(
+            over_cpu_mod_type,
+            53,
+            7,
+            5.0,
+            vec![(50, 500.0), (30, 1.0)],
+        );
+        over_cpu_t.effect_ids = vec![12];
+        sde.types.insert(over_cpu_mod_type, over_cpu_t);
+        ctx.sde = Arc::new(sde);
+    }
+
+    spawn_test_ship_ball(&ctx, sys_id, ship_id).await;
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let over_cpu_mod_id = 710_950_i64;
+    let drone_id = 710_951_i64;
+    let drone_zero_cap_id = 710_952_i64;
+    let kw = HashMap::new();
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            over_cpu_mod_id,
+            make_fighter_item(
+                over_cpu_mod_id,
+                over_cpu_mod_type,
+                char_id,
+                ship_id,
+                InventoryFlag::HiSlot0,
+                1,
+            ),
+        );
+        snap.module_online_states.insert(over_cpu_mod_id, true);
+        for did in [drone_id, drone_zero_cap_id] {
+            snap.items.insert(
+                did,
+                make_fighter_item(did, 2_456, char_id, sys_id as i64, InventoryFlag::None, 1),
+            );
+            crate::sp6_lifecycle::record_drone_ball_meta_in_snap(snap, did, did);
+        }
+    });
+    for (did, x) in [(drone_id, 500.0), (drone_zero_cap_id, 600.0)] {
+        sys_handle
+            .spawn_ball_with_combat(
+                Ball {
+                    id: did,
+                    type_id: 2_456,
+                    position: DVec3::new(x, 0.0, 0.0),
+                    velocity: DVec3::ZERO,
+                    max_velocity: 2_600.0,
+                    inertia: 1.0,
+                    mass: 1_000.0,
+                    radius: 10.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                },
+                CombatState::default(),
+            )
+            .await
+            .unwrap();
+        crate::services::drone_test_helpers::seed_active_drone(
+            &ctx,
+            DroneSpaceState {
+                ball_id: did,
+                drone_item_id: did,
+                type_id: 2_456,
+                group_id: 100,
+                owner_char_id: char_id,
+                original_owner_char_id: char_id,
+                parent_ship_id: ship_id,
+                solar_system_id: sys_id,
+                target_id: None,
+                activity_state: 0,
+                assist_char_id: None,
+                guard_char_id: None,
+                is_abandoned: false,
+                is_sentry: false,
+                bandwidth_used: 5.0,
+                max_velocity: 2_600.0,
+                optimal_range: 5_000.0,
+                damage_vector: DamageVector::default(),
+                shield_repair_amount: 0.0,
+                armor_repair_amount: 0.0,
+                hull_repair_amount: 0.0,
+                web_speed_factor: 0.0,
+                neut_amount: 0.0,
+                ecm_strength: 0.0,
+                tp_sig_bonus_pct: 0.0,
+            },
+        );
+    }
+
+    // 1. Cold fitting cache + over-CPU module must NOT panic/deadlock via re-entrant WorldRepository writer lock (`REV-02`).
+    ctx.invalidate_ship_fitting(ship_id);
+    handle_npcs_drones(
+        &ctx,
+        &mut sess,
+        "ship",
+        "ScoopToDroneBay",
+        &[PyRep::Integer(drone_id)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect("ScoopToDroneBay must succeed without re-entrant lock panic");
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&drone_id].location_id, ship_id);
+        assert_eq!(snap.items[&drone_id].flag, InventoryFlag::DroneBay);
+        assert_eq!(
+            snap.module_online_states.get(&over_cpu_mod_id),
+            Some(&false),
+            "cache-cold rebuild must auto-offline the over-CPU module cleanly outside scoop write lock"
+        );
+    });
+
+    // 2. Explicit Dogma dynamic_attributes DRONE_CAPACITY = 0.0 overrides SDE default (100.0) and rejects scoop (`REV-02`).
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items
+            .get_mut(&ship_id)
+            .unwrap()
+            .dynamic_attributes
+            .insert(eve_sde::attr_ids::DRONE_CAPACITY, 0.0);
+    });
+    let zero_err = handle_npcs_drones(
+        &ctx,
+        &mut sess,
+        "ship",
+        "ScoopToDroneBay",
+        &[PyRep::Integer(drone_zero_cap_id)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(zero_err.code, "InsufficientDroneBayCapacity");
 }

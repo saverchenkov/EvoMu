@@ -916,6 +916,17 @@ pub(crate) enum DockedRejectKind {
     CannotSelfDestructWhileDocked,
 }
 
+impl DockedRejectKind {
+    fn non_ship_not_in_space_code(self) -> &'static str {
+        match self {
+            Self::ShipDocked => "ShipDocked",
+            Self::CantLaunchDronesWhileDocked => "CantLaunchDronesWhileDocked",
+            Self::CannotSelfDestructWhileDocked => "CannotSelfDestructWhileDocked",
+            Self::ShipNotInSpace => unreachable!(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum DbMismatchRejectKind {
     ShipNotInSpace,
@@ -937,6 +948,7 @@ pub(crate) struct InSpacePilotPolicy {
     pub require_db_character: bool,
     pub hydrate_fighters: bool,
     pub require_uncloaked: bool,
+    pub check_tourney_drone_restricted: bool,
     pub docked_reject: DockedRejectKind,
     pub db_mismatch_reject: DbMismatchRejectKind,
     pub cloak_reject: CloakRejectKind,
@@ -956,6 +968,43 @@ pub(crate) struct InSpacePilot {
 /// Treats actor query failures as errors rather than uncloaked, covers active non-gate Ballpark
 /// cloaking (`is_cloaked` or residual `cloak_velocity_multiplier`), actor protection cycles, and
 /// unsynced DB group-330 cloak module activation.
+async fn is_ship_cloaked_fail_closed_inner(
+    ctx: &ServerContext,
+    sys_handle: &crate::system_actor::SystemHandle,
+    char_id: i64,
+    sys_id: u32,
+    ship_id: i64,
+    include_gate_cloak: bool,
+) -> Result<bool, String> {
+    let cs_opt = sys_handle.get_combat_state(ship_id).await?;
+    let actor_cloaked = cs_opt.as_ref().is_some_and(|cs| {
+        if include_gate_cloak {
+            cs.gate_cloak_remaining_ticks > 0
+                || cs.is_cloaked
+                || cs.cloak_velocity_multiplier.is_some()
+        } else {
+            cs.gate_cloak_remaining_ticks == 0
+                && (cs.is_cloaked || cs.cloak_velocity_multiplier.is_some())
+        }
+    });
+    let protection_cloaked = sys_handle
+        .get_protection_snapshot(ship_id)
+        .await?
+        .is_some_and(|p| {
+            if include_gate_cloak {
+                p.has_any_cloak()
+            } else {
+                p.has_active_non_gate_cloak()
+            }
+        });
+    let fitting_cloaked =
+        crate::services::space_nav_movement_guard::resolve_active_fitting_cloak_read_only(
+            ctx, char_id, sys_id, ship_id,
+        )
+        .is_some();
+    Ok(actor_cloaked || protection_cloaked || fitting_cloaked)
+}
+
 pub(crate) async fn is_ship_cloaked_fail_closed(
     ctx: &ServerContext,
     sys_handle: &crate::system_actor::SystemHandle,
@@ -963,20 +1012,7 @@ pub(crate) async fn is_ship_cloaked_fail_closed(
     sys_id: u32,
     ship_id: i64,
 ) -> Result<bool, String> {
-    let cs_opt = sys_handle.get_combat_state(ship_id).await?;
-    let actor_cloaked = cs_opt.as_ref().is_some_and(|cs| {
-        cs.gate_cloak_remaining_ticks == 0 && (cs.is_cloaked || cs.cloak_velocity_multiplier.is_some())
-    });
-    let protection_cloaked = sys_handle
-        .get_protection_snapshot(ship_id)
-        .await?
-        .is_some_and(|p| p.has_active_non_gate_cloak());
-    let fitting_cloaked =
-        crate::services::space_nav_movement_guard::resolve_active_fitting_cloak_read_only(
-            ctx, char_id, sys_id, ship_id,
-        )
-        .is_some();
-    Ok(actor_cloaked || protection_cloaked || fitting_cloaked)
+    is_ship_cloaked_fail_closed_inner(ctx, sys_handle, char_id, sys_id, ship_id, false).await
 }
 
 impl InSpacePilot {
@@ -1004,12 +1040,50 @@ impl InSpacePilot {
         action_label: &str,
         actor_query_error_code: DroneRpcErrorCode,
     ) -> Result<(), BridgeRpcError> {
-        match is_ship_cloaked_fail_closed(
+        self.ensure_uncloaked_with_gate_policy(
+            ctx,
+            cloak_reject,
+            action_label,
+            actor_query_error_code,
+            false,
+        )
+        .await
+    }
+
+    /// Rejects both active module cloaks and post-jump gate cloak (`gate_cloak_remaining_ticks > 0`)
+    /// so actions that must not break or bypass gate cloak fail closed (`#1511` `REV-03`).
+    pub(crate) async fn ensure_uncloaked_strict(
+        &self,
+        ctx: &ServerContext,
+        cloak_reject: CloakRejectKind,
+        action_label: &str,
+        actor_query_error_code: DroneRpcErrorCode,
+    ) -> Result<(), BridgeRpcError> {
+        self.ensure_uncloaked_with_gate_policy(
+            ctx,
+            cloak_reject,
+            action_label,
+            actor_query_error_code,
+            true,
+        )
+        .await
+    }
+
+    async fn ensure_uncloaked_with_gate_policy(
+        &self,
+        ctx: &ServerContext,
+        cloak_reject: CloakRejectKind,
+        action_label: &str,
+        actor_query_error_code: DroneRpcErrorCode,
+        include_gate_cloak: bool,
+    ) -> Result<(), BridgeRpcError> {
+        match is_ship_cloaked_fail_closed_inner(
             ctx,
             &self.sys_handle,
             self.char_id,
             self.sys_id,
             self.ship_id,
+            include_gate_cloak,
         )
         .await
         {
@@ -1025,31 +1099,35 @@ impl InSpacePilot {
         session: &SessionState,
         policy: InSpacePilotPolicy,
     ) -> Result<Self, BridgeRpcError> {
-        let (docked_code, docked_msg): (&str, String) = match policy.docked_reject {
-            DockedRejectKind::ShipNotInSpace => (
-                "ShipNotInSpace",
-                format!("Cannot {} while docked", policy.action_label),
-            ),
-            DockedRejectKind::ShipDocked => (
-                "ShipDocked",
-                format!("Cannot {} while docked", policy.action_label),
-            ),
-            DockedRejectKind::CantLaunchDronesWhileDocked => (
-                "CantLaunchDronesWhileDocked",
-                "Cannot launch drones while docked".to_string(),
-            ),
-            DockedRejectKind::CannotSelfDestructWhileDocked => (
-                "CannotSelfDestructWhileDocked",
-                "Cannot self-destruct a ship while docked in a station or structure".to_string(),
-            ),
+        let docked_msg = match policy.docked_reject {
+            DockedRejectKind::ShipNotInSpace | DockedRejectKind::ShipDocked => {
+                format!("Cannot {} while docked", policy.action_label)
+            }
+            DockedRejectKind::CantLaunchDronesWhileDocked => {
+                "Cannot launch drones while docked".to_string()
+            }
+            DockedRejectKind::CannotSelfDestructWhileDocked => {
+                "Cannot self-destruct a ship while docked in a station or structure".to_string()
+            }
         };
-        let (char_id, sys_id) = ctx.require_undocked_space_system(
-            session,
-            docked_code,
-            &docked_msg,
-            true,
-            policy.allow_structure_control,
-        )?;
+        let (char_id, sys_id) = match policy.docked_reject {
+            // Pass the `"ShipNotInSpace"` literal directly inside `require_undocked_space_system(...)`
+            // so the crate-wide `#1195` typed-error guard recognizes its safe typed mapping.
+            DockedRejectKind::ShipNotInSpace => ctx.require_undocked_space_system(
+                session,
+                "ShipNotInSpace",
+                &docked_msg,
+                true,
+                policy.allow_structure_control,
+            )?,
+            other => ctx.require_undocked_space_system(
+                session,
+                other.non_ship_not_in_space_code(),
+                &docked_msg,
+                true,
+                policy.allow_structure_control,
+            )?,
+        };
         let db_char = ctx.db.with_snapshot(|s| {
             s.characters
                 .get(&char_id)
@@ -1066,6 +1144,9 @@ impl InSpacePilot {
         let Some(ship_id) = ship_id_opt.filter(|&id| id > 0) else {
             return Err(drone_rpc_err(DroneRpcErrorCode::NoActiveShip, "Session has no active ship"));
         };
+        if policy.check_tourney_drone_restricted {
+            crate::services::tourney_service::check_tourney_drone_restricted(ctx, sys_id, char_id)?;
+        }
         if let Some((db_ship_id, db_sys_id)) = db_char {
             if db_sys_id != sys_id || db_ship_id != ship_id {
                 return Err(match policy.db_mismatch_reject {
@@ -1149,6 +1230,7 @@ pub(crate) fn drone_in_space_policy(
         require_db_character: false,
         hydrate_fighters: false,
         require_uncloaked,
+        check_tourney_drone_restricted: false,
         docked_reject: DockedRejectKind::ShipNotInSpace,
         db_mismatch_reject: DbMismatchRejectKind::ShipNotInSpace,
         cloak_reject: CloakRejectKind::CannotActivateCloaked,
@@ -1482,6 +1564,7 @@ async fn handle_launch_drones(
         ctx,
         session,
         InSpacePilotPolicy {
+            check_tourney_drone_restricted: true,
             docked_reject: DockedRejectKind::CantLaunchDronesWhileDocked,
             ..drone_in_space_policy("launch drones", true, false)
         },
@@ -1494,7 +1577,6 @@ async fn handle_launch_drones(
         pilot.sys_handle.clone(),
         pilot.ship_ball.clone(),
     );
-    crate::services::tourney_service::check_tourney_drone_restricted(ctx, sys_id, char_id)?;
     pilot
         .ensure_uncloaked(
             ctx,
@@ -2124,9 +2206,22 @@ async fn handle_cmd_return_home_or_orbit(
     args: &[PyRep],
     kwargs: &HashMap<String, PyRep>,
 ) -> Result<PyRep, BridgeRpcError> {
-    let (char_id, ship_id, sys_id, sys_handle, ship_ball) =
-        resolve_uncloaked_drone_ship(ctx, session, "command drones").await?;
-    crate::services::tourney_service::check_tourney_drone_restricted(ctx, sys_id, char_id)?;
+    let pilot = InSpacePilot::resolve(
+        ctx,
+        session,
+        InSpacePilotPolicy {
+            check_tourney_drone_restricted: true,
+            ..drone_in_space_policy("command drones", true, true)
+        },
+    )
+    .await?;
+    let (char_id, ship_id, sys_id, sys_handle, ship_ball) = (
+        pilot.char_id,
+        pilot.ship_id,
+        pilot.sys_id,
+        pilot.sys_handle,
+        pilot.ship_ball,
+    );
     let filter = extract_entity_drone_filter_ids(args, kwargs);
     let resolved_ids = match resolve_entity_drone_filter(
         ctx,
@@ -2259,6 +2354,7 @@ async fn handle_cmd_engage(
         ctx,
         session,
         InSpacePilotPolicy {
+            check_tourney_drone_restricted: true,
             docked_reject: DockedRejectKind::ShipDocked,
             ..drone_in_space_policy("engage drones", true, false)
         },
@@ -2271,7 +2367,6 @@ async fn handle_cmd_engage(
         pilot.sys_handle.clone(),
         pilot.ship_ball.clone(),
     );
-    crate::services::tourney_service::check_tourney_drone_restricted(ctx, sys_id, char_id)?;
     let (target_id, drone_filter) = parse_target_and_drone_filter(args, kwargs, "targetID")?;
     pilot
         .ensure_uncloaked(
@@ -2697,6 +2792,7 @@ async fn validate_assist_guard_target(
     sys_handle: &crate::system_actor::SystemHandle,
     char_id: i64,
     sys_id: u32,
+    ship_pos: glam::DVec3,
     target_char_id: i64,
 ) -> Result<(), BridgeRpcError> {
     if target_char_id == char_id {
@@ -2746,7 +2842,10 @@ async fn validate_assist_guard_target(
         .get_ball_snapshot(target_ship_id)
         .await
         .map_err(|e| drone_rpc_err(DroneRpcErrorCode::DestinyCommandFailed, e))?
-        .is_some();
+        .is_some_and(|(_, target_ball)| {
+            let dist = ship_pos.distance(target_ball.position);
+            dist.is_finite() && dist <= eve_destiny::BUBBLE_RADIUS_METERS
+        });
     if !on_grid {
         return Err(BridgeRpcError::invalid_target(
             Some(target_char_id),
@@ -2766,10 +2865,18 @@ async fn handle_cmd_assist_or_guard(
     args: &[PyRep],
     kwargs: &HashMap<String, PyRep>,
 ) -> Result<PyRep, BridgeRpcError> {
-    let (char_id, ship_id, sys_id, sys_handle, _) =
+    let (char_id, ship_id, sys_id, sys_handle, ship_ball) =
         resolve_uncloaked_drone_ship(ctx, session, "command drones").await?;
     let (target_char_id, filter) = parse_target_and_drone_filter(args, kwargs, "targetCharID")?;
-    validate_assist_guard_target(ctx, &sys_handle, char_id, sys_id, target_char_id).await?;
+    validate_assist_guard_target(
+        ctx,
+        &sys_handle,
+        char_id,
+        sys_id,
+        ship_ball.position,
+        target_char_id,
+    )
+    .await?;
     let drone_filter: Option<Vec<i64>> = match filter {
         EntityDroneFilter::All => None,
         EntityDroneFilter::Ids(ids) => Some(ids),

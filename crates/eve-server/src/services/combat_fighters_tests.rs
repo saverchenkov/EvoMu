@@ -2343,3 +2343,75 @@ async fn fighter_movement_selector_recall_meta_clear_and_zero_bay_validation() {
     .unwrap_err();
     assert_eq!(scoop_err.code, "FighterBayFull");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_fighters_rejects_gate_cloak_without_clearing_invulnerability() {
+    let (ctx, mut session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let kw = HashMap::new();
+    let tube_item_id = 640_201_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            tube_item_id,
+            make_fighter_item(tube_item_id, 23_057, char_id, ship_id, InventoryFlag::FighterBay, 9),
+        );
+    });
+    handle_fighters(
+        &ctx,
+        &mut session,
+        "fighterMgr",
+        "LoadFightersToTube",
+        &[PyRep::Integer(0), PyRep::Integer(tube_item_id)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect("LoadFightersToTube succeeds");
+
+    sys_handle
+        .spawn_ball_with_combat(
+            Ball {
+                id: ship_id,
+                type_id: 23_915,
+                position: DVec3::ZERO,
+                velocity: DVec3::ZERO,
+                max_velocity: 120.0,
+                inertia: 1.0,
+                mass: 10_000_000.0,
+                radius: 500.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState {
+                is_cloaked: true,
+                cloak_velocity_multiplier: Some(0.0),
+                gate_cloak_remaining_ticks: 10,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let err = handle_fighters(
+        &ctx,
+        &mut session,
+        "fighterMgr",
+        "LaunchFightersFromTubes",
+        &[PyRep::List(vec![PyRep::Integer(0)])],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err.code, "CannotOpenFighterTubesWhileCloaked");
+
+    let post_cs = sys_handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert_eq!(post_cs.gate_cloak_remaining_ticks, 10);
+    assert!(post_cs.is_cloaked);
+    assert_eq!(
+        fighter_test_helpers::active_fighter_count(&ctx),
+        0,
+        "gate-cloaked launch rejection must not spawn any fighter squadron"
+    );
+}

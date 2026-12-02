@@ -231,6 +231,7 @@ fn fighter_in_space_policy(
         require_db_character: false,
         hydrate_fighters: true,
         require_uncloaked,
+        check_tourney_drone_restricted: false,
         docked_reject: DockedRejectKind::ShipDocked,
         db_mismatch_reject: DbMismatchRejectKind::ShipNotInSpace,
         cloak_reject,
@@ -790,7 +791,7 @@ async fn handle_launch_fighters_from_tubes(
         )));
     }
     if let Err(e) = pilot
-        .ensure_uncloaked(
+        .ensure_uncloaked_strict(
             ctx,
             CloakRejectKind::CannotOpenFighterTubesWhileCloaked,
             "launch fighters",

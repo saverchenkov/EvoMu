@@ -1017,6 +1017,21 @@ pub(crate) async fn handle_scoop_to_drone_bay(
         }
     };
     let mut scoop_guard = crate::system_actor::ScoopClaimGuard::new(&sys_handle, drone_ball_id);
+    // Only resolve/rebuild ship fitting (outside `with_mut_snapshot`) when dynamic_attributes
+    // does not already supply a finite DRONE_CAPACITY, preserving lock ordering
+    // (`Systems -> Ballpark -> Database Snapshot`) and avoiding spurious fitting-cache writes.
+    let has_dyn_drone_cap = ctx.db.with_snapshot(|snap| {
+        snap.items.get(&ship_id).is_some_and(|sh| {
+            sh.dynamic_attributes
+                .get(&eve_sde::attr_ids::DRONE_CAPACITY)
+                .is_some_and(|v| v.is_finite())
+        })
+    });
+    let ship_fit_opt = if has_dyn_drone_cap {
+        None
+    } else {
+        ctx.get_or_rebuild_ship_fitting(char_id, ship_id).ok()
+    };
     if let Some(ref drone_st) = active_drone {
         let item_id = drone_st.drone_item_id;
         if ctx
@@ -1237,15 +1252,16 @@ pub(crate) async fn handle_scoop_to_drone_bay(
                     sh.dynamic_attributes
                         .get(&eve_sde::attr_ids::DRONE_CAPACITY)
                         .copied()
+                        .filter(|v| v.is_finite())
                         .or_else(|| {
-                            ctx.get_or_rebuild_ship_fitting(char_id, ship_id)
-                                .ok()
+                            ship_fit_opt
+                                .as_ref()
                                 .filter(|fit| fit.ship.type_id == sh.type_id)
                                 .map(|fit| {
                                     fit.ship
                                         .get_attribute(eve_sde::attr_ids::DRONE_CAPACITY, &ctx.sde)
                                 })
-                                .filter(|&c| c > 0.0)
+                                .filter(|v| v.is_finite())
                         })
                         .or_else(|| {
                             ctx.sde
@@ -1256,6 +1272,7 @@ pub(crate) async fn handle_scoop_to_drone_bay(
                                         .get(&eve_sde::attr_ids::DRONE_CAPACITY)
                                         .copied()
                                 })
+                                .filter(|v| v.is_finite())
                         })
                 })
                 .unwrap_or(0.0)
@@ -1268,7 +1285,9 @@ pub(crate) async fn handle_scoop_to_drone_bay(
                         * (i.quantity.max(1) as f64)
                 })
                 .sum();
-            let incoming_vol = t.volume * (it.quantity.max(1) as f64);
+            let incoming_vol =
+                crate::services::fitting_containers_ships::effective_item_unit_volume(&ctx.sde, &it)
+                    * (it.quantity.max(1) as f64);
             if ship_drone_cap <= 0.0 || used_vol + incoming_vol > ship_drone_cap + 1e-4 {
                 let msg = format!(
                     "Drone bay capacity exceeded ({:.1} + {:.1} > {:.1} m3)",
