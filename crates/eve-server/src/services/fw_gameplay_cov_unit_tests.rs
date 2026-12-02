@@ -118,8 +118,18 @@ fn fw_tier_tables_militia_corps_and_frontline_status_rules() {
     let z = battlefield_zone_centers_for_system(&ctx, 30002505);
     assert!((z[1][0] - z[0][0] - 15_000.0).abs() < 1e-6);
     assert!((z[2][0] - z[1][0] - 15_000.0).abs() < 1e-6);
-    assert_eq!(pocket_pos_for_complex(-11), DVec3::new(250_000.0, 0.0, 0.0));
-    assert_eq!(pocket_pos_for_complex(2), DVec3::new(258_000.0, 0.0, 0.0));
+    assert_eq!(
+        pocket_pos_for_complex(-1_000_000),
+        DVec3::new(0.0, FW_COMPLEX_POCKET_BASE_OFFSET_METERS, 0.0)
+    );
+    assert_eq!(
+        pocket_pos_for_complex(2),
+        DVec3::new(
+            2.0 * FW_COMPLEX_POCKET_SPACING_METERS,
+            FW_COMPLEX_POCKET_BASE_OFFSET_METERS,
+            0.0,
+        )
+    );
 
     // Seed a 3-system chain A -- B -- C to exercise Frontline, Command, and Rearguard rules.
     let sys_a = 30002505_u32;
