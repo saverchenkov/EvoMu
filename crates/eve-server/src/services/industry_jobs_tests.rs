@@ -2391,6 +2391,357 @@ async fn cancel_job_emits_on_item_change_for_unlocked_bp_and_refunded_materials_
     }
 }
 
+fn assert_canonical_created_item_notifs(
+    notifs: &[crate::router::PendingMachoNotification],
+    item_id: i64,
+    expected_id_type: &str,
+    expected_loc: i64,
+    expected_flag: InventoryFlag,
+    expected_qty: i64,
+    label: &str,
+) {
+    let expected_dict = PyRep::Dict(vec![(PyRep::Integer(3), PyRep::Integer(0))]);
+    let changes = on_item_changes_by(notifs, "itemID", item_id);
+    assert_eq!(changes.len(), 1, "{label}: expected 1 OnItemChange for item {item_id}");
+    assert_eq!(changes[0].id_type, expected_id_type, "{label}: id_type");
+    assert_eq!(changes[0].args.len(), 3, "{label}: OnItemChange args len");
+    assert_eq!(changes[0].args[2], PyRep::None, "{label}: OnItemChange args[2]");
+    assert_eq!(
+        changes[0].args[0].dbrow_get("locationID"),
+        Some(&PyRep::Integer(expected_loc)),
+        "{label}: locationID"
+    );
+    assert_eq!(
+        changes[0].args[0].dbrow_get("flagID"),
+        Some(&PyRep::Integer(expected_flag as i64)),
+        "{label}: flagID"
+    );
+    assert_eq!(
+        changes[0].args[0].dbrow_get("quantity"),
+        Some(&PyRep::Integer(expected_qty)),
+        "{label}: quantity"
+    );
+    assert_eq!(
+        changes[0].args[1], expected_dict,
+        "{label}: created item change dict must be canonical {{3: 0}}, never {{3: 6, 4: 0}} (#1607)"
+    );
+
+    let multi_matches: Vec<_> = notifs
+        .iter()
+        .filter(|n| {
+            n.event == "OnMultipleItemChange"
+                && matches!(
+                    n.args.first(),
+                    Some(PyRep::List(rows))
+                        if rows.iter().any(|r| r.dbrow_get("itemID").and_then(|v| v.as_i64()) == Some(item_id))
+                )
+        })
+        .collect();
+    assert_eq!(multi_matches.len(), 1, "{label}: expected 1 OnMultipleItemChange for {item_id}");
+    assert_eq!(
+        multi_matches[0].args.get(1),
+        Some(&expected_dict),
+        "{label}: OnMultipleItemChange change dict must be canonical {{3: 0}} (#1607)"
+    );
+}
+
+async fn install_personal_test_job(
+    ctx: &ServerContext,
+    sess: &mut SessionState,
+    station_id: i64,
+    bp_id: i64,
+    activity_id: i64,
+    runs: i64,
+) -> i64 {
+    let mut params = vec![
+        ("blueprintID", PyRep::Integer(bp_id)),
+        ("blueprintTypeID", PyRep::Integer(688)),
+        ("facilityID", PyRep::Integer(station_id)),
+        ("activityID", PyRep::Integer(activity_id)),
+        ("runs", PyRep::Integer(runs)),
+    ];
+    if activity_id == 5 {
+        params.push(("licensedRuns", PyRep::Integer(1)));
+    }
+    ctx.dispatch_rpc(
+        sess,
+        "industryManager",
+        None,
+        "InstallJob",
+        &[PyRep::keyval(params)],
+        &HashMap::new(),
+        None,
+    )
+    .await
+    .expect("InstallJob")
+    .dict_get("jobID")
+    .and_then(|v| v.as_i64())
+    .expect("jobID")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn complete_job_and_complete_many_jobs_emit_canonical_created_item_delta_and_converge_shadow_client() {
+    use eve_testkit::shadow_client::ShadowClient;
+
+    let (ctx, char_id, peer_char_id, corp_id, station_id) = make_bp_lock_test_context();
+    let (bpo_id, bpc_id, bpo_many_mfg_id, bpo_many_copy_id, mat_id) =
+        (995_401_i64, 995_402_i64, 995_403_i64, 995_404_i64, 995_405_i64);
+    let (corp_bpo_id, corp_mat_id) = (995_406_i64, 995_407_i64);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items
+            .retain(|_, i| !(i.owner_id == char_id && i.type_id == 34));
+    });
+    seed_bp_lock_item(&ctx, bpo_id, 688, char_id, station_id, InventoryFlag::Hangar, 1, true, None);
+    seed_bp_lock_item(&ctx, bpc_id, 688, char_id, station_id, InventoryFlag::Hangar, 1, true, Some(1));
+    seed_bp_lock_item(&ctx, bpo_many_mfg_id, 688, char_id, station_id, InventoryFlag::Hangar, 1, true, None);
+    seed_bp_lock_item(&ctx, bpo_many_copy_id, 688, char_id, station_id, InventoryFlag::Hangar, 1, true, None);
+    seed_bp_lock_item(&ctx, mat_id, 34, char_id, station_id, InventoryFlag::Hangar, 1_000, false, None);
+    seed_bp_lock_item(&ctx, corp_bpo_id, 688, corp_id, station_id, InventoryFlag::CorpSAG2, 1, true, None);
+    seed_bp_lock_item(&ctx, corp_mat_id, 34, corp_id, station_id, InventoryFlag::CorpSAG1, 500, false, None);
+
+    let mut sess = char_session(char_id, corp_id);
+    sess.session_id = 1602;
+    sess.user_id = Some(ctx.db.with_snapshot(|s| s.characters[&char_id].user_id));
+    let kw = HashMap::new();
+
+    // 1. Personal CompleteJob (1-run BPO manufacturing): unlocks BPO + creates Rifter stack with {3: 0}.
+    let j_bpo = install_personal_test_job(&ctx, &mut sess, station_id, bpo_id, 1, 1).await;
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let mut shadow = ShadowClient::from_world(char_id, &ctx.db, Some(&ctx.sde));
+    shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+
+    ctx.advance_virtual_clock(200);
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let comp_bpo = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "industryManager",
+            None,
+            "CompleteJob",
+            &[PyRep::Integer(j_bpo)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("CompleteJob BPO manufacturing");
+    let rifter_bpo_id = comp_bpo
+        .dict_get("deliveredItemID")
+        .and_then(|v| v.as_i64())
+        .expect("deliveredItemID");
+    let notifs_bpo = ctx.drain_notifications_for_char(char_id);
+    assert_canonical_created_item_notifs(
+        &notifs_bpo,
+        rifter_bpo_id,
+        "charid",
+        station_id,
+        InventoryFlag::Hangar,
+        1,
+        "CompleteJob BPO Rifter",
+    );
+    let bp_unlock = on_item_changes_by(&notifs_bpo, "itemID", bpo_id);
+    assert_eq!(bp_unlock.len(), 1);
+    assert_eq!(
+        bp_unlock[0].args[0].dbrow_get("flagID"),
+        Some(&PyRep::Integer(InventoryFlag::Hangar as i64))
+    );
+    assert!(change_dict_contains(&bp_unlock[0].args[1], 4, InventoryFlag::Locked as i64));
+    assert_single_bp_updated(&notifs_bpo, char_id, "CompleteJob BPO");
+    for n in &notifs_bpo {
+        shadow.apply_notification(&n.event, &n.args);
+    }
+    shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+
+    // 2. Personal CompleteJob (1-run BPC manufacturing): consumes BPC (locJunkyard=6 tombstone) + creates Rifter with {3: 0}.
+    let j_bpc = install_personal_test_job(&ctx, &mut sess, station_id, bpc_id, 1, 1).await;
+    let _ = ctx.drain_notifications_for_char(char_id);
+    shadow = ShadowClient::from_world(char_id, &ctx.db, Some(&ctx.sde));
+    ctx.advance_virtual_clock(200);
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let comp_bpc = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "industryManager",
+            None,
+            "CompleteJob",
+            &[PyRep::Integer(j_bpc)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("CompleteJob 1-run BPC manufacturing");
+    let rifter_bpc_id = comp_bpc
+        .dict_get("deliveredItemID")
+        .and_then(|v| v.as_i64())
+        .expect("deliveredItemID BPC");
+    let notifs_bpc = ctx.drain_notifications_for_char(char_id);
+    assert_canonical_created_item_notifs(
+        &notifs_bpc,
+        rifter_bpc_id,
+        "charid",
+        station_id,
+        InventoryFlag::Hangar,
+        1,
+        "CompleteJob BPC Rifter",
+    );
+    let bpc_tomb = on_item_changes_by(&notifs_bpc, "itemID", bpc_id);
+    assert_eq!(bpc_tomb.len(), 1);
+    assert_eq!(bpc_tomb[0].args[0].dbrow_get("locationID"), Some(&PyRep::Integer(6)));
+    assert_eq!(bpc_tomb[0].args[0].dbrow_get("quantity"), Some(&PyRep::Integer(0)));
+    assert!(change_dict_contains(&bpc_tomb[0].args[1], 3, station_id));
+    assert_single_bp_updated(&notifs_bpc, char_id, "CompleteJob BPC");
+    for n in &notifs_bpc {
+        shadow.apply_notification(&n.event, &n.args);
+    }
+    shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+
+    // 3. CompleteManyJobs (1 manufacturing + 2-run copy): all 3 created items emit canonical {3: 0}.
+    let j_many_mfg = install_personal_test_job(&ctx, &mut sess, station_id, bpo_many_mfg_id, 1, 1).await;
+    let j_many_copy = install_personal_test_job(&ctx, &mut sess, station_id, bpo_many_copy_id, 5, 2).await;
+    let _ = ctx.drain_notifications_for_char(char_id);
+    shadow = ShadowClient::from_world(char_id, &ctx.db, Some(&ctx.sde));
+    let pre_copy_ids: std::collections::HashSet<i64> = ctx.db.with_snapshot(|snap| {
+        snap.items
+            .values()
+            .filter(|i| i.owner_id == char_id && i.is_blueprint_copy)
+            .map(|i| i.item_id)
+            .collect()
+    });
+    ctx.advance_virtual_clock(500);
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let many_rep = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "industryManager",
+            None,
+            "CompleteManyJobs",
+            &[PyRep::List(vec![
+                PyRep::Tuple(vec![PyRep::Integer(j_many_mfg), PyRep::Integer(30_000_142)]),
+                PyRep::Tuple(vec![PyRep::Integer(j_many_copy), PyRep::Integer(30_000_142)]),
+            ])],
+            &kw,
+            None,
+        )
+        .await
+        .expect("CompleteManyJobs manufacturing + copy");
+    let PyRep::List(ref many_items) = many_rep else {
+        panic!("expected List from CompleteManyJobs, got {many_rep:?}");
+    };
+    assert_eq!(many_items.len(), 2);
+    let many_mfg_item_id = many_items[0]
+        .dict_get("deliveredItemID")
+        .and_then(|v| v.as_i64())
+        .expect("many mfg deliveredItemID");
+    let created_copy_ids: Vec<i64> = ctx.db.with_snapshot(|snap| {
+        snap.items
+            .values()
+            .filter(|i| {
+                i.owner_id == char_id
+                    && i.is_blueprint_copy
+                    && !pre_copy_ids.contains(&i.item_id)
+            })
+            .map(|i| i.item_id)
+            .collect()
+    });
+    assert_eq!(created_copy_ids.len(), 2, "2-run copy must create 2 BPC items");
+
+    let notifs_many = ctx.drain_notifications_for_char(char_id);
+    assert_canonical_created_item_notifs(
+        &notifs_many,
+        many_mfg_item_id,
+        "charid",
+        station_id,
+        InventoryFlag::Hangar,
+        1,
+        "CompleteManyJobs Rifter",
+    );
+    for copy_id in created_copy_ids {
+        assert_canonical_created_item_notifs(
+            &notifs_many,
+            copy_id,
+            "charid",
+            station_id,
+            InventoryFlag::Hangar,
+            -2,
+            "CompleteManyJobs copied BPC",
+        );
+    }
+    for n in &notifs_many {
+        shadow.apply_notification(&n.event, &n.args);
+    }
+    shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+
+    // 4. Corp CompleteJob: installer + corp peer receive corpid OnItemChange with {3: 0} for created item.
+    let j_corp = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "industryManager",
+            None,
+            "InstallJob",
+            &[PyRep::keyval([
+                ("blueprintID", PyRep::Integer(corp_bpo_id)),
+                ("blueprintTypeID", PyRep::Integer(688)),
+                ("facilityID", PyRep::Integer(station_id)),
+                ("activityID", PyRep::Integer(1)),
+                ("runs", PyRep::Integer(1)),
+                ("useCorp", PyRep::Bool(true)),
+                ("inputFlag", PyRep::Integer(InventoryFlag::CorpSAG1 as i64)),
+            ])],
+            &kw,
+            None,
+        )
+        .await
+        .expect("corp InstallJob")
+        .dict_get("jobID")
+        .and_then(|v| v.as_i64())
+        .expect("corp jobID");
+    ctx.advance_virtual_clock(200);
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let _ = ctx.drain_notifications_for_char(peer_char_id);
+    let comp_corp = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "industryManager",
+            None,
+            "CompleteJob",
+            &[PyRep::Integer(j_corp)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("corp CompleteJob");
+    let corp_rifter_id = comp_corp
+        .dict_get("deliveredItemID")
+        .and_then(|v| v.as_i64())
+        .expect("corp deliveredItemID");
+    for (who, list) in [
+        ("installer", ctx.drain_notifications_for_char(char_id)),
+        ("peer", ctx.drain_notifications_for_char(peer_char_id)),
+    ] {
+        assert_canonical_created_item_notifs(
+            &list,
+            corp_rifter_id,
+            "corpid",
+            station_id,
+            InventoryFlag::CorpSAG2,
+            1,
+            &format!("{who} corp CompleteJob Rifter"),
+        );
+        let corp_bp_unlock = on_item_changes_by(&list, "itemID", corp_bpo_id);
+        assert_eq!(corp_bp_unlock.len(), 1, "{who} corp BP unlock");
+        assert_eq!(corp_bp_unlock[0].id_type, "corpid");
+        assert_eq!(
+            corp_bp_unlock[0].args[0].dbrow_get("flagID"),
+            Some(&PyRep::Integer(InventoryFlag::CorpSAG2 as i64))
+        );
+        assert!(change_dict_contains(
+            &corp_bp_unlock[0].args[1],
+            4,
+            InventoryFlag::Locked as i64
+        ));
+        assert_single_bp_updated(&list, corp_id, who);
+    }
+}
+
 #[cfg(test)]
 #[path = "industry_jobs_extra_unit_tests.rs"]
 mod extra_unit_tests;
