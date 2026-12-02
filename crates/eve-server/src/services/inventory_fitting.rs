@@ -2341,6 +2341,17 @@ pub(crate) async fn handle_invbroker_add(
                             pre_c.location_id,
                             pre_c.flag as i64,
                         );
+                        if let Some(dst_owner) = dst_ship_bay_foreign_owner {
+                            if dst_owner != char_id {
+                                crate::router::notify_registry::emit_process_inventory_change(
+                                    ctx,
+                                    dst_owner,
+                                    post_c,
+                                    pre_c.location_id,
+                                    pre_c.flag as i64,
+                                );
+                            }
+                        }
                     }
                     if let Some((old_slot_flag, old_slot_qty, remaining_qty)) = direct_unloaded_charge {
                         fitting_module_cycles::emit_charge_sublocation_quantity_change(

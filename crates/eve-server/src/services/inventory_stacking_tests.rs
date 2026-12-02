@@ -6108,7 +6108,7 @@ async fn multi_add_bound_station_unfits_charged_module_to_hangar_and_orders_flus
     let mut sess = make_session(char_id, corp_id, Some(station_id), Some(sys_id), Some(ship_id));
     ctx.sync_session(&mut sess);
     ctx.db
-        .acquire_online_lock(1, sess.session_id, Some(char_id), true, ctx.now_unix())
+        .acquire_online_lock(char_id as u64, sess.session_id, Some(char_id), true, ctx.now_unix())
         .expect("char online");
     let hangar_bound = make_bound(station_id, char_id);
     let mut shadow = eve_testkit::shadow_client::ShadowClient::from_world(
@@ -6148,9 +6148,170 @@ async fn multi_add_bound_station_unfits_charged_module_to_hangar_and_orders_flus
     }
     shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
 
+    let has_subloc_expel = notifs.iter().any(|n| {
+        n.event == "OnModuleAttributeChanges"
+            && matches!(n.args.first(), Some(PyRep::List(entries)) if entries.iter().any(|e| {
+                let (PyRep::Tuple(t) | PyRep::List(t)) = e else { return false };
+                let s = if t.first().and_then(PyRep::as_str) == Some("OnModuleAttributeChange") { &t[1..] } else { t.as_slice() };
+                s.len() >= 6
+                    && s[2].as_i64() == Some(i64::from(eve_sde::attr_ids::QUANTITY))
+                    && s[4].as_f64() == Some(0.0)
+                    && s[5].as_f64() == Some(8.0)
+                    && matches!(&s[1], PyRep::Tuple(sub) if sub.len() == 3 && sub[0].as_i64() == Some(ship_id) && sub[1].as_i64() == Some(28) && sub[2].as_i64() == Some(30_013))
+            }))
+    });
+    assert!(has_subloc_expel, "MultiAdd charged unfit must directly emit attr 805 -> 0.0: {notifs:?}");
+
     let ic_idx = notifs.iter().position(|n| n.event == "OnItemChange").expect("OnItemChange");
     let godma_idx = notifs.iter().position(|n| n.event == "OnGodmaShipEffect").expect("OnGodmaShipEffect");
     let attr_idx = notifs.iter().rposition(|n| n.event == "OnModuleAttributeChanges").expect("OnModuleAttributeChanges");
     let flush_idx = notifs.iter().position(|n| n.event == "OnGodmaFlushLocationProfile").expect("OnGodmaFlushLocationProfile");
     assert!(ic_idx < flush_idx && godma_idx < flush_idx && attr_idx < flush_idx);
+}
+
+#[tokio::test]
+async fn multi_add_direct_charge_unload_to_hangar_invalidates_ship_fit_1639() {
+    let ctx = test_ctx();
+    let (char_id, corp_id, sys_id, station_id, ship_id) =
+        (95_545_001_i64, 98_545_001_i64, 30_000_142_u32, 60_003_760_i64, 95_545_100_i64);
+    let (sebo_id, script_id) = (95_545_201_i64, 95_545_202_i64);
+    ensure_char(&ctx, char_id, corp_id, Some(station_id), sys_id, ship_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        let sk_map = snap.skills.entry(char_id).or_default();
+        for sid in [3300_u32, 3318, 3413, 3426, 3428, 3431, 3432, 3442] {
+            sk_map.insert(
+                sid,
+                eve_db::TrainedSkillRecord {
+                    type_id: sid,
+                    level: 5,
+                    skill_points: 256_000.0,
+                },
+            );
+        }
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 621, // Caracal
+                owner_id: char_id,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            sebo_id,
+            InventoryItemRecord {
+                item_id: sebo_id,
+                type_id: 1952, // Sensor Booster II
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::MedSlot0, // 19
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(sebo_id, true);
+        snap.module_active_states.insert(sebo_id);
+        snap.items.insert(
+            script_id,
+            InventoryItemRecord {
+                item_id: script_id,
+                type_id: 29_011, // Scan Resolution Script
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::MedSlot0,
+                quantity: 1,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    let mut sess = make_session(char_id, corp_id, Some(station_id), Some(sys_id), Some(ship_id));
+    ctx.sync_session(&mut sess);
+    ctx.db
+        .acquire_online_lock(char_id as u64, sess.session_id, Some(char_id), true, ctx.now_unix())
+        .expect("char online");
+    let hangar_bound = make_bound(station_id, char_id);
+
+    let fit_before = ctx.fit(char_id, ship_id).expect("cached fit with loaded script");
+    let scan_before = fit_before
+        .ship
+        .get_attribute(eve_sde::attr_ids::SCAN_RESOLUTION, &ctx.sde);
+    let range_before = fit_before
+        .ship
+        .get_attribute(eve_sde::attr_ids::MAX_TARGET_RANGE, &ctx.sde);
+    let mut shadow = eve_testkit::shadow_client::ShadowClient::from_world(
+        char_id,
+        &ctx.db,
+        Some(&ctx.sde),
+    );
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let kw = HashMap::new();
+
+    // Unload only Scan Resolution Script (29011) directly via MultiAdd into station Hangar (flag 4).
+    let rep = handle_multi_add(
+        &ctx,
+        &mut sess,
+        Some(&hangar_bound),
+        &[PyRep::List(vec![PyRep::Integer(script_id)]), PyRep::Integer(ship_id)],
+        &kw,
+    )
+    .await
+    .expect("direct charge MultiAdd to station hangar succeeds");
+    assert_eq!(rep.dict_get("movedCount"), Some(&PyRep::Integer(1)));
+
+    ctx.db.with_snapshot(|snap| {
+        let sc = &snap.items[&script_id];
+        assert_eq!(sc.location_id, station_id);
+        assert_eq!(sc.flag, InventoryFlag::Hangar);
+        let sebo = &snap.items[&sebo_id];
+        assert_eq!(sebo.location_id, ship_id);
+        assert_eq!(sebo.flag, InventoryFlag::MedSlot0);
+    });
+
+    // Cached fit MUST be invalidated and reflect unscripted Sensor Booster II bonuses.
+    let fit_after = ctx.fit(char_id, ship_id).expect("rebuilt fit without script");
+    let scan_after = fit_after
+        .ship
+        .get_attribute(eve_sde::attr_ids::SCAN_RESOLUTION, &ctx.sde);
+    let range_after = fit_after
+        .ship
+        .get_attribute(eve_sde::attr_ids::MAX_TARGET_RANGE, &ctx.sde);
+    assert!(
+        scan_after < scan_before - 1.0 && range_after > range_before + 1.0,
+        "unloading Scan Resolution Script via MultiAdd must invalidate fit & revert scan ({scan_before} -> {scan_after}) and range ({range_before} -> {range_after})"
+    );
+
+    let notifs = ctx.drain_notifications_for_char(char_id);
+    for n in &notifs {
+        shadow.apply_notification(&n.event, &n.args);
+    }
+    shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+
+    let attr_events_ok = notifs.iter().any(|n| {
+        n.event == "OnModuleAttributeChanges"
+            && matches!(n.args.first(), Some(PyRep::List(entries)) if entries.iter().any(|e| {
+                let (PyRep::Tuple(t) | PyRep::List(t)) = e else { return false };
+                let s = if t.first().and_then(PyRep::as_str) == Some("OnModuleAttributeChange") { &t[1..] } else { t.as_slice() };
+                s.len() >= 6
+                    && s[1].as_i64() == Some(ship_id)
+                    && s[2].as_i64() == Some(i64::from(eve_sde::attr_ids::SCAN_RESOLUTION))
+                    && s[4].as_f64().is_some_and(|v| (v - scan_after).abs() < 1e-4)
+            }))
+    });
+    assert!(
+        attr_events_ok,
+        "direct charge MultiAdd unload must emit ship SCAN_RESOLUTION attribute update: {notifs:?}"
+    );
+    assert!(
+        !notifs.iter().any(|n| n.event == "OnGodmaShipEffect" || n.event == "OnGodmaFlushLocationProfile"),
+        "unloading only a charge must not offline or flush host Sensor Booster II: {notifs:?}"
+    );
 }

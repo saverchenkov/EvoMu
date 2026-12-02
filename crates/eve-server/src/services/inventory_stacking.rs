@@ -213,7 +213,7 @@ pub(crate) async fn handle_multi_add(
     let pre_balls = crate::services::structure_acl_defense_rules::snapshot_system_balls_for_inventory(
         ctx, session, char_id,
     );
-    let (fitted_unfit_ids, _) = ctx.db.with_snapshot(|snap| {
+    let (fitted_unfit_ids, _, charge_unfit_ship_ids) = ctx.db.with_snapshot(|snap| {
         validate_multi_add_in_snap(
             ctx,
             snap,
@@ -351,7 +351,11 @@ pub(crate) async fn handle_multi_add(
     }
     let mut old_ship_attrs: std::collections::HashMap<i64, std::collections::BTreeMap<u16, f64>> =
         std::collections::HashMap::new();
-    for &(old_loc, _, _) in &fitted_unfit_ids {
+    for old_loc in fitted_unfit_ids
+        .iter()
+        .map(|&(old_loc, _, _)| old_loc)
+        .chain(charge_unfit_ship_ids.iter().copied())
+    {
         if !old_ship_attrs.contains_key(&old_loc) {
             if let Some(snap) =
                 crate::services::notify_emitters_skills_trade_godma::snapshot_ship_fitting_attrs_for_ship(
@@ -372,7 +376,7 @@ pub(crate) async fn handle_multi_add(
         unfitted_charges,
         direct_unloaded_charges,
     ) = ctx.db.try_with_mut_snapshot(|snap| {
-        let (_, src_foreign_ship_bay_ids) = validate_multi_add_in_snap(
+        let (_, src_foreign_ship_bay_ids, _) = validate_multi_add_in_snap(
             ctx,
             snap,
             session,
@@ -801,6 +805,17 @@ pub(crate) async fn handle_multi_add(
             pre_c.location_id,
             pre_c.flag as i64,
         );
+        if let Some(dst_owner) = dst_ship_bay_foreign_owner {
+            if dst_owner != char_id {
+                crate::router::notify_registry::emit_process_inventory_change(
+                    ctx,
+                    dst_owner,
+                    post_c,
+                    pre_c.location_id,
+                    pre_c.flag as i64,
+                );
+            }
+        }
     }
     for (old_cont, _item_id, it_tid, _it_qty) in old_containers {
         crate::services::pve_dungeon_runtime::on_dungeon_item_looted(
@@ -845,6 +860,7 @@ pub(crate) async fn handle_multi_add(
         super::inventory_fitting::fitting_module_cycles::emit_charge_sublocation_quantity_change(
             ctx, char_id, old_loc, old_flag, charge_tid, old_qty, 0,
         );
+        source_ships.insert(old_loc);
     }
     for old_ship in source_ships {
         ctx.invalidate_ship_fitting(old_ship);
@@ -2169,9 +2185,10 @@ fn validate_multi_add_in_snap(
     eval_cargo_cap: Option<f64>,
     pre_balls: &HashMap<i64, (glam::DVec3, f64)>,
     supplied_pw: Option<&str>,
-) -> Result<(Vec<(i64, i64, u16)>, HashSet<i64>), BridgeRpcError> {
+) -> Result<(Vec<(i64, i64, u16)>, HashSet<i64>, Vec<i64>), BridgeRpcError> {
     let mut fitted_unfit_ids: Vec<(i64, i64, u16)> = Vec::new();
     let mut src_foreign_ship_bay_ids: HashSet<i64> = HashSet::new();
+    let mut charge_unfit_ship_ids: Vec<i64> = Vec::new();
     let ch = snap.characters.get(&char_id).ok_or_else(|| BridgeRpcError {
         code: "CharacterNotFound".into(),
         message: format!("Character {char_id} not found"),
@@ -2328,7 +2345,11 @@ fn validate_multi_add_in_snap(
                 .types
                 .get(&item.type_id)
                 .is_some_and(|t| t.category_id == 8);
-            if matches!(item.flag as u16, 11..=34 | 125..=132) && !is_charge {
+            if is_charge && matches!(item.flag as u16, 11..=34) {
+                if item.location_id != new_loc || (item.flag as u16) != flag_u16 {
+                    charge_unfit_ship_ids.push(item.location_id);
+                }
+            } else if matches!(item.flag as u16, 11..=34 | 125..=132) && !is_charge {
                 fitted_unfit_ids.push((item.location_id, item_id, item.flag as u16));
             }
         }
@@ -2465,7 +2486,7 @@ fn validate_multi_add_in_snap(
             }
         }
     }
-    Ok((fitted_unfit_ids, src_foreign_ship_bay_ids))
+    Ok((fitted_unfit_ids, src_foreign_ship_bay_ids, charge_unfit_ship_ids))
 }
 
 #[cfg(test)]

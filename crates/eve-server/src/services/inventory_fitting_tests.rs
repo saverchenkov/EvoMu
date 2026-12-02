@@ -3170,20 +3170,37 @@ async fn direct_charged_unfit_charge_merge_reslot_and_failed_unfit_no_flush_1639
         assert!(last_attr_idx < flush_idx);
     }
 
-    // B. Direct charge merge out of fitting slot (invbroker.Add(probe_id, ship_id) onto hangar stack).
+    // B. Direct charge merge out of fitting slot (Merged arm, both partial split and full merge)
+    //    when moving Core Scanner Probe I directly into ship Cargo (flag 5) onto an existing stack.
     {
         let (char_id, station_id, ship_id) = (96_583_001_i64, 60_003_760_i64, 96_583_100_i64);
-        let (launcher_id, loaded_probe_id, hangar_probe_id) =
+        let (launcher_id, loaded_probe_id, cargo_probe_id) =
             (96_583_201_i64, 96_583_202_i64, 96_583_203_i64);
-        let (ctx, mut session, hangar_bound) = setup_charged_venture_1639(
+        let (ctx, mut session, _) = setup_charged_venture_1639(
             char_id,
             station_id,
             ship_id,
             launcher_id,
             loaded_probe_id,
-            Some(hangar_probe_id),
+            None,
         )
         .await;
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.items.insert(
+                cargo_probe_id,
+                InventoryItemRecord {
+                    item_id: cargo_probe_id,
+                    type_id: 30_013, // Core Scanner Probe I
+                    owner_id: char_id,
+                    location_id: ship_id,
+                    flag: InventoryFlag::Cargo,
+                    quantity: 16,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        });
         let mut shadow = eve_testkit::shadow_client::ShadowClient::from_world(
             char_id,
             &ctx.db,
@@ -3191,18 +3208,70 @@ async fn direct_charged_unfit_charge_merge_reslot_and_failed_unfit_no_flush_1639
         );
         let _ = ctx.drain_notifications_for_char(char_id);
 
-        handle(
+        // B1. Partial split-merge (qty=3) into ship Cargo leaves 5 probes in slot 28 and 19 in Cargo.
+        let mut split_kw = HashMap::new();
+        split_kw.insert("qty".into(), PyRep::Integer(3));
+        let partial_rep = handle(
             &ctx,
             &mut session,
-            Some(&hangar_bound),
+            None,
             "invbroker",
             "Add",
-            &[PyRep::Integer(loaded_probe_id), PyRep::Integer(ship_id)],
+            &[
+                PyRep::Integer(loaded_probe_id),
+                PyRep::Integer(ship_id),
+                PyRep::Integer(InventoryFlag::Cargo as i64),
+            ],
+            &split_kw,
+        )
+        .await
+        .expect("handled")
+        .expect("partial split-merge into cargo stack succeeds");
+        assert_eq!(partial_rep.dict_get("itemID"), Some(&PyRep::Integer(cargo_probe_id)));
+        assert_eq!(partial_rep.dict_get("quantity"), Some(&PyRep::Integer(19)));
+        ctx.db.with_snapshot(|snap| {
+            assert_eq!(snap.items[&loaded_probe_id].quantity, 5);
+            assert_eq!(snap.items[&loaded_probe_id].flag, InventoryFlag::HiSlot1);
+            assert_eq!(snap.items[&cargo_probe_id].quantity, 19);
+        });
+
+        let partial_notifs = ctx.drain_notifications_for_char(char_id);
+        for n in &partial_notifs {
+            shadow.apply_notification(&n.event, &n.args);
+        }
+        shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+        assert_eq!(
+            find_module_attr_delta(&partial_notifs, ship_id, Some(28), 30_013, eve_sde::attr_ids::QUANTITY),
+            Some((8.0, 5.0)),
+            "partial Merged charge unload must set sublocation attr 805 -> 5.0"
+        );
+
+        // B2. Full merge of remaining 5 probes into ship Cargo deletes loaded_probe_id and clears slot 28 -> 0.0.
+        let full_rep = handle(
+            &ctx,
+            &mut session,
+            None,
+            "invbroker",
+            "Add",
+            &[
+                PyRep::Integer(loaded_probe_id),
+                PyRep::Integer(ship_id),
+                PyRep::Integer(InventoryFlag::Cargo as i64),
+            ],
             &kw,
         )
         .await
         .expect("handled")
-        .expect("direct charge merge into hangar stack succeeds");
+        .expect("full direct charge merge into cargo stack succeeds");
+        assert_eq!(full_rep.dict_get("itemID"), Some(&PyRep::Integer(cargo_probe_id)));
+        assert_eq!(full_rep.dict_get("quantity"), Some(&PyRep::Integer(24)));
+        ctx.db.with_snapshot(|snap| {
+            assert!(
+                !snap.items.contains_key(&loaded_probe_id),
+                "source stack must be deleted on Merged outcome"
+            );
+            assert_eq!(snap.items[&cargo_probe_id].quantity, 24);
+        });
 
         let notifs = ctx.drain_notifications_for_char(char_id);
         for n in &notifs {
@@ -3211,7 +3280,7 @@ async fn direct_charged_unfit_charge_merge_reslot_and_failed_unfit_no_flush_1639
         shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
         assert_eq!(
             find_module_attr_delta(&notifs, ship_id, Some(28), 30_013, eve_sde::attr_ids::QUANTITY),
-            Some((8.0, 0.0)),
+            Some((5.0, 0.0)),
             "Merged direct charge unload must clear sublocation attr 805 -> 0.0"
         );
         assert!(
@@ -3303,12 +3372,18 @@ async fn direct_charged_unfit_charge_merge_reslot_and_failed_unfit_no_flush_1639
                 },
             );
         });
+        let _sys_handle = ctx.systems.get_or_spawn(30_000_142);
         ctx.record_active_ewar_start_for_test(
             Some(30_000_142),
             ship_id,
             launcher_id,
             96_584_888,
             "warpScrambler",
+        );
+        assert_eq!(
+            ctx.ewar_starts_count_for_test(),
+            1,
+            "active EWAR entry must be recorded in spawned system 30000142"
         );
         let _ = ctx.drain_notifications_for_char(char_id);
 
@@ -3329,6 +3404,11 @@ async fn direct_charged_unfit_charge_merge_reslot_and_failed_unfit_no_flush_1639
         .expect("handled")
         .expect_err("overfull cargo must reject unfit");
         assert_eq!(err.code, "NotEnoughCargoSpace");
+        assert_eq!(
+            ctx.ewar_starts_count_for_test(),
+            1,
+            "rejected unfit must preserve active EWAR entry on spawned system"
+        );
 
         let failed_notifs = ctx.drain_notifications_for_char(char_id);
         assert!(
