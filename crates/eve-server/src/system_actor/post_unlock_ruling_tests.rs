@@ -2210,9 +2210,6 @@ async fn track_4d2_worker_callbacks_succeed_with_full_mailbox_and_biased_priorit
         st.weapon_effects_coord.flushed_seq.store(1, Ordering::Release);
         st.weapon_effects_coord.dirty.store(false, Ordering::Release);
         st.weapon_effects_coord.retry_needed.store(false, Ordering::Release);
-        st.weapon_effects_coord
-            .has_pending_legacy_prune
-            .store(false, Ordering::Release);
     })
     .await;
     assert!(!sys.is_hibernated());

@@ -1081,7 +1081,6 @@ fn system_command_all_variants_construct_and_match() {
         },
         SystemCommand::HydrateActiveDronesFromSqlite {
             drones: Vec::new(),
-            legacy_dirty: false,
             reply: oneshot::channel().0,
         },
         SystemCommand::SnapshotDirtyActiveDrones {
@@ -1259,7 +1258,6 @@ fn system_command_all_variants_construct_and_match() {
             spools: Vec::new(),
             missiles: Vec::new(),
             breachers: Vec::new(),
-            legacy_prune: None,
             reply: oneshot::channel().0,
         },
         SystemCommand::UpsertEntropicSpoolActivation {

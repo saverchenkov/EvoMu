@@ -1,8 +1,7 @@
 //! Per-system entropic disintegrator spools, in-flight missiles, and breacher pod DoTs owned by [`SystemActor`] (`#1541` E1).
 //!
 //! All state lives in [`SystemActorState::weapon_effects`], publishes lock-free via [`SystemView`],
-//! persists per-system through `#1170` `post_unlock_tx` FIFO checkpoints (`KIND_WEAPON_EFFECTS`),
-//! and performs one-time read migration from legacy `extended_runtime_json` on first hydration.
+//! and persists per-system through `#1170` `post_unlock_tx` FIFO checkpoints (`KIND_WEAPON_EFFECTS`).
 
 #![forbid(unsafe_code)]
 
@@ -16,7 +15,7 @@ use eve_db::lock_rank::held_lock_ranks;
 use eve_db::sqlite_store::system_checkpoint::{
     load_system_checkpoints, replace_system_checkpoints_for_kind, KIND_WEAPON_EFFECTS,
 };
-use eve_db::{WorldRepository, WorldStateSnapshot};
+use eve_db::WorldRepository;
 use eve_destiny::{BallId, Ballpark, DamageVector};
 use eve_sde::SolarSystemId;
 use std::collections::{HashMap, HashSet};
@@ -229,13 +228,10 @@ pub(crate) struct WeaponEffectsFlushCoord {
     pub dirty: AtomicBool,
     pub needs_hydration: AtomicBool,
     pub retry_needed: AtomicBool,
-    pub has_pending_legacy_prune: AtomicBool,
     pub seq: AtomicU64,
     pub flushed_seq: AtomicU64,
     pub sqlite_persist_lock: Mutex<u64>,
-    pub pending_legacy_prune: Mutex<Option<LegacyWeaponEffectsPruneKeys>>,
     pub db_opt: Option<Arc<WorldRepository>>,
-    pub migrated_legacy_systems: Option<Arc<Mutex<HashSet<SolarSystemId>>>>,
 }
 
 impl std::fmt::Debug for WeaponEffectsFlushCoord {
@@ -247,10 +243,6 @@ impl std::fmt::Debug for WeaponEffectsFlushCoord {
                 &self.needs_hydration.load(Ordering::Relaxed),
             )
             .field("retry_needed", &self.retry_needed.load(Ordering::Relaxed))
-            .field(
-                "has_pending_legacy_prune",
-                &self.has_pending_legacy_prune.load(Ordering::Relaxed),
-            )
             .field("seq", &self.seq.load(Ordering::Relaxed))
             .field("flushed_seq", &self.flushed_seq.load(Ordering::Relaxed))
             .field("has_db", &self.db_opt.is_some())
@@ -263,7 +255,6 @@ impl WeaponEffectsFlushCoord {
         self.needs_hydration.load(Ordering::Acquire)
             || self.dirty.load(Ordering::Acquire)
             || self.retry_needed.load(Ordering::Acquire)
-            || self.has_pending_legacy_prune.load(Ordering::Acquire)
             || self.flushed_seq.load(Ordering::Acquire) < self.seq.load(Ordering::Acquire)
     }
 }
@@ -286,46 +277,18 @@ pub(in crate::system_actor) fn mark_intents_retry_needed(intents: &[post_unlock:
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct RegistryWeaponEffectsState {
-    pub migrated_legacy_systems: Arc<Mutex<HashSet<SolarSystemId>>>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LegacyWeaponEffectsPruneKeys {
-    pub spool_keys: Vec<(i64, i64)>,
-    pub missile_ids: Vec<i64>,
-    pub breacher_ids: Vec<i64>,
-}
-
-impl LegacyWeaponEffectsPruneKeys {
-    pub fn is_empty(&self) -> bool {
-        self.spool_keys.is_empty() && self.missile_ids.is_empty() && self.breacher_ids.is_empty()
-    }
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct WeaponEffectsCheckpointOp {
     pub solar_system_id: SolarSystemId,
     pub seq: u64,
     pub rows: Vec<(String, WeaponEffectCheckpointEntry)>,
     pub flush_coord: Option<Arc<WeaponEffectsFlushCoord>>,
-    pub legacy_prune: Option<LegacyWeaponEffectsPruneKeys>,
-}
-
-#[derive(Default, serde::Deserialize)]
-#[serde(default)]
-struct LegacyWeaponEffectsExtJson {
-    entropic_spools: Vec<((i64, i64), EntropicSpoolState)>,
-    in_flight_missiles: HashMap<i64, InFlightMissileState>,
-    active_breacher_dots: HashMap<i64, ActiveBreacherDot>,
 }
 
 pub(crate) struct LoadedWeaponEffectsData {
     pub spools: Vec<((i64, i64), EntropicSpoolState)>,
     pub missiles: Vec<(i64, InFlightMissileState)>,
     pub breachers: Vec<(i64, ActiveBreacherDot)>,
-    pub legacy_prune: Option<LegacyWeaponEffectsPruneKeys>,
 }
 
 fn mark_weapon_effects_dirty_fields(
@@ -356,83 +319,12 @@ pub(in crate::system_actor) fn has_unflushed_weapon_effects_in_state(
     state.db_opt.is_some()
         && (state.weapon_effects_needs_sqlite_hydration
             || state.weapon_effects_coord.retry_needed.load(Ordering::Acquire)
-            || state
-                .weapon_effects_coord
-                .has_pending_legacy_prune
-                .load(Ordering::Acquire)
             || (state.weapon_effects_dirty
                 && state
                     .weapon_effects_coord
                     .flushed_seq
                     .load(Ordering::Acquire)
                     < state.weapon_effects_seq))
-}
-
-fn resolve_explicit_breacher_target_system(
-    snap: &WorldStateSnapshot,
-    target_ball_id: i64,
-    solar_system_id: SolarSystemId,
-) -> Option<SolarSystemId> {
-    if let Some(st) = snap.structures.get(&target_ball_id) {
-        return Some(st.solar_system_id);
-    }
-    if let Some(ch) = snap
-        .characters
-        .values()
-        .find(|c| c.active_ship_id == target_ball_id && c.solar_system_id > 0)
-    {
-        return Some(ch.solar_system_id);
-    }
-    if let Some(ch) = snap
-        .characters
-        .get(&target_ball_id)
-        .filter(|c| c.solar_system_id > 0)
-    {
-        return Some(ch.solar_system_id);
-    }
-    if let Some(it) = snap.items.get(&target_ball_id) {
-        if let Some(st) = snap.structures.get(&it.location_id) {
-            return Some(st.solar_system_id);
-        }
-        if it.location_id == i64::from(solar_system_id) {
-            return Some(solar_system_id);
-        }
-        if (30_000_000..40_000_000).contains(&it.location_id)
-            || (snap.item_positions.contains_key(&target_ball_id)
-                && u32::try_from(it.location_id).is_ok()
-                && it.location_id > 0)
-        {
-            return Some(it.location_id as SolarSystemId);
-        }
-    }
-    None
-}
-
-fn resolve_legacy_breacher_system(
-    dot: &ActiveBreacherDot,
-    solar_system_id: SolarSystemId,
-    live_ball_ids: Option<&HashSet<BallId>>,
-    snap: &WorldStateSnapshot,
-) -> bool {
-    if dot.solar_system_id == solar_system_id {
-        return true;
-    }
-    if dot.solar_system_id != 0 {
-        return false;
-    }
-    if live_ball_ids.is_some_and(|ids| ids.contains(&dot.target_ball_id)) {
-        return true;
-    }
-    if let Some(target_sys) =
-        resolve_explicit_breacher_target_system(snap, dot.target_ball_id, solar_system_id)
-    {
-        return target_sys == solar_system_id;
-    }
-    dot.source_char_id > 0
-        && snap
-            .characters
-            .get(&dot.source_char_id)
-            .is_some_and(|c| c.solar_system_id == solar_system_id)
 }
 
 fn load_sqlite_checkpoint_rows(
@@ -458,11 +350,9 @@ fn load_sqlite_checkpoint_rows(
     ))
 }
 
-fn read_sqlite_and_legacy_for_system(
+fn read_sqlite_weapon_effects_for_system(
     db: &WorldRepository,
     solar_system_id: SolarSystemId,
-    live_ball_ids: Option<&HashSet<BallId>>,
-    migrated_systems: Option<&Arc<Mutex<HashSet<SolarSystemId>>>>,
     nonblocking: bool,
 ) -> Result<LoadedWeaponEffectsData, String> {
     let sqlite_rows = load_sqlite_checkpoint_rows(db, solar_system_id, nonblocking)?;
@@ -489,83 +379,10 @@ fn read_sqlite_and_legacy_for_system(
         }
     }
 
-    let already_migrated = migrated_systems.is_some_and(|m| {
-        m.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&solar_system_id)
-    });
-    let mut legacy_prune = LegacyWeaponEffectsPruneKeys::default();
-    if !already_migrated {
-        let raw_ext = if nonblocking {
-            db.try_with_snapshot(|s| s.combat_crimewatch_state.extended_runtime_json.clone())
-                .ok_or_else(|| "world snapshot busy".to_string())?
-        } else {
-            db.with_snapshot(|s| s.combat_crimewatch_state.extended_runtime_json.clone())
-        };
-        if !raw_ext.is_empty() {
-            if let Ok(legacy) = serde_json::from_str::<LegacyWeaponEffectsExtJson>(&raw_ext) {
-                for ((ship_id, mod_id), s) in legacy.entropic_spools {
-                    if s.solar_system_id == solar_system_id {
-                        legacy_prune.spool_keys.push((ship_id, mod_id));
-                        spools
-                            .entry((ship_id, mod_id))
-                            .or_insert_with(|| s.with_solar_system(solar_system_id));
-                    }
-                }
-                for (mid, m) in legacy.in_flight_missiles {
-                    if m.solar_system_id == solar_system_id {
-                        legacy_prune.missile_ids.push(mid);
-                        if !m.is_terminal() {
-                            missiles
-                                .entry(mid)
-                                .or_insert_with(|| m.with_solar_system(solar_system_id));
-                        }
-                    }
-                }
-                if !legacy.active_breacher_dots.is_empty() {
-                    let collect_breachers = |snap: &WorldStateSnapshot| {
-                        let mut matched = Vec::new();
-                        for (tid, d) in &legacy.active_breacher_dots {
-                            if resolve_legacy_breacher_system(
-                                d,
-                                solar_system_id,
-                                live_ball_ids,
-                                snap,
-                            ) {
-                                matched.push((*tid, d.clone()));
-                            }
-                        }
-                        matched
-                    };
-                    let resolved = if nonblocking {
-                        db.try_with_snapshot(collect_breachers)
-                            .ok_or_else(|| "world snapshot busy".to_string())?
-                    } else {
-                        db.with_snapshot(collect_breachers)
-                    };
-                    for (tid, d) in resolved {
-                        legacy_prune.breacher_ids.push(tid);
-                        breachers
-                            .entry(tid)
-                            .or_insert_with(|| d.with_solar_system(solar_system_id));
-                    }
-                }
-            }
-        }
-        if legacy_prune.is_empty() {
-            if let Some(m) = migrated_systems {
-                m.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(solar_system_id);
-            }
-        }
-    }
-
     Ok(LoadedWeaponEffectsData {
         spools: spools.into_iter().collect(),
         missiles: missiles.into_iter().collect(),
         breachers: breachers.into_iter().collect(),
-        legacy_prune: (!legacy_prune.is_empty()).then_some(legacy_prune),
     })
 }
 
@@ -573,7 +390,7 @@ pub(in crate::system_actor) fn merge_loaded_weapon_effects_in_state(
     state: &mut SystemActorState,
     solar_system_id: SolarSystemId,
     loaded: LoadedWeaponEffectsData,
-) -> Option<LegacyWeaponEffectsPruneKeys> {
+) -> bool {
     let mut tombstone_dropped = false;
     for ((ship_id, mod_id), s) in loaded.spools {
         let blocked = state
@@ -634,49 +451,26 @@ pub(in crate::system_actor) fn merge_loaded_weapon_effects_in_state(
         .needs_hydration
         .store(false, Ordering::Release);
     state.weapon_effects_removed_pre_hydration = WeaponEffectsRemovedPreHydration::default();
-    if let Some(ref prune) = loaded.legacy_prune {
-        if !prune.is_empty() {
-            *state
-                .weapon_effects_coord
-                .pending_legacy_prune
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(prune.clone());
-            state
-                .weapon_effects_coord
-                .has_pending_legacy_prune
-                .store(true, Ordering::Release);
-        }
-    }
-    if loaded.legacy_prune.is_some() || tombstone_dropped {
+    if tombstone_dropped {
         mark_weapon_effects_dirty_in_state(state);
     }
-    loaded.legacy_prune
+    tombstone_dropped
 }
 
 pub(in crate::system_actor) fn build_checkpoint_op(
     solar_system_id: SolarSystemId,
     state: &mut SystemActorState,
-    legacy_prune: Option<LegacyWeaponEffectsPruneKeys>,
 ) -> WeaponEffectsCheckpointOp {
     state.weapon_effects_dispatched_seq = state.weapon_effects_seq;
     state
         .weapon_effects_coord
         .retry_needed
         .store(false, Ordering::Release);
-    let effective_prune = legacy_prune.or_else(|| {
-        state
-            .weapon_effects_coord
-            .pending_legacy_prune
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    });
     WeaponEffectsCheckpointOp {
         solar_system_id,
         seq: state.weapon_effects_seq,
         rows: state.weapon_effects.checkpoint_rows(),
         flush_coord: Some(Arc::clone(&state.weapon_effects_coord)),
-        legacy_prune: effective_prune,
     }
 }
 
@@ -684,7 +478,6 @@ pub(in crate::system_actor) fn init_actor_weapon_effects(
     state: &mut SystemActorState,
     registry: &SystemRegistry,
     solar_system_id: SolarSystemId,
-    ballpark: &Ballpark,
     db_read_safe: bool,
     initial_ops: &mut post_unlock::PostUnlockOps,
 ) {
@@ -692,15 +485,10 @@ pub(in crate::system_actor) fn init_actor_weapon_effects(
         dirty: AtomicBool::new(false),
         needs_hydration: AtomicBool::new(false),
         retry_needed: AtomicBool::new(false),
-        has_pending_legacy_prune: AtomicBool::new(false),
         seq: AtomicU64::new(0),
         flushed_seq: AtomicU64::new(0),
         sqlite_persist_lock: Mutex::new(0),
-        pending_legacy_prune: Mutex::new(None),
         db_opt: registry.db.clone(),
-        migrated_legacy_systems: Some(Arc::clone(
-            &registry.weapon_effects_rt_state.migrated_legacy_systems,
-        )),
     });
     state.weapon_effects_coord = Arc::clone(&coord);
     let Some(ref db) = registry.db else {
@@ -711,18 +499,10 @@ pub(in crate::system_actor) fn init_actor_weapon_effects(
         coord.needs_hydration.store(true, Ordering::Release);
         return;
     }
-    let live_ball_ids: HashSet<BallId> = ballpark.balls.keys().copied().collect();
-    match read_sqlite_and_legacy_for_system(
-        db,
-        solar_system_id,
-        Some(&live_ball_ids),
-        coord.migrated_legacy_systems.as_ref(),
-        true,
-    ) {
+    match read_sqlite_weapon_effects_for_system(db, solar_system_id, true) {
         Ok(loaded) => {
-            if let Some(prune) = merge_loaded_weapon_effects_in_state(state, solar_system_id, loaded)
-            {
-                let op = build_checkpoint_op(solar_system_id, state, Some(prune));
+            if merge_loaded_weapon_effects_in_state(state, solar_system_id, loaded) {
+                let op = build_checkpoint_op(solar_system_id, state);
                 initial_ops.push(post_unlock::PostUnlockIntent::WeaponEffectsCheckpoint(
                     Box::new(op),
                 ));
@@ -743,15 +523,7 @@ pub(in crate::system_actor) fn collect_dirty_weapon_effects_post_unlock_op_inner
 ) -> bool {
     let flushed = state.weapon_effects_coord.flushed_seq.load(Ordering::Acquire);
     let retry = state.weapon_effects_coord.retry_needed.load(Ordering::Acquire);
-    let pending_prune = state
-        .weapon_effects_coord
-        .has_pending_legacy_prune
-        .load(Ordering::Acquire);
-    if state.weapon_effects_dirty
-        && !retry
-        && !pending_prune
-        && flushed >= state.weapon_effects_seq
-    {
+    if state.weapon_effects_dirty && !retry && flushed >= state.weapon_effects_seq {
         state.weapon_effects_dirty = false;
         state
             .weapon_effects_coord
@@ -759,7 +531,7 @@ pub(in crate::system_actor) fn collect_dirty_weapon_effects_post_unlock_op_inner
             .store(false, Ordering::Release);
     }
     let still_unflushed =
-        state.weapon_effects_dirty || retry || pending_prune || flushed < state.weapon_effects_seq;
+        state.weapon_effects_dirty || retry || flushed < state.weapon_effects_seq;
     if still_unflushed
         && !state.weapon_effects_needs_sqlite_hydration
         && state.db_opt.is_some()
@@ -767,7 +539,7 @@ pub(in crate::system_actor) fn collect_dirty_weapon_effects_post_unlock_op_inner
             || force_if_unflushed
             || retry)
     {
-        let op = build_checkpoint_op(solar_system_id, state, None);
+        let op = build_checkpoint_op(solar_system_id, state);
         ops.push(post_unlock::PostUnlockIntent::WeaponEffectsCheckpoint(
             Box::new(op),
         ));
@@ -789,7 +561,7 @@ fn persist_checkpoint_op_to_sqlite_inner(
     op: &WeaponEffectsCheckpointOp,
     nonblocking: bool,
 ) -> bool {
-    if op.seq == 0 && op.legacy_prune.is_none() {
+    if op.seq == 0 {
         return true;
     }
     let coord_opt = op.flush_coord.as_ref();
@@ -850,11 +622,7 @@ fn persist_checkpoint_op_to_sqlite_inner(
             }
             if let Some(coord) = coord_opt {
                 coord.flushed_seq.fetch_max(op.seq, Ordering::Release);
-                let has_prune = op.legacy_prune.as_ref().is_some_and(|p| !p.is_empty());
-                if coord.seq.load(Ordering::Acquire) <= op.seq
-                    && !has_prune
-                    && !coord.has_pending_legacy_prune.load(Ordering::Acquire)
-                {
+                if coord.seq.load(Ordering::Acquire) <= op.seq {
                     coord.dirty.store(false, Ordering::Release);
                     coord.retry_needed.store(false, Ordering::Release);
                 }
@@ -882,110 +650,7 @@ pub(in crate::system_actor) fn persist_and_prune_checkpoint_op(
     db: &WorldRepository,
     op: &WeaponEffectsCheckpointOp,
 ) -> bool {
-    if !persist_checkpoint_op_to_sqlite_inner(db, op, false) {
-        return false;
-    }
-    if let Some(ref prune) = op.legacy_prune {
-        if !prune.is_empty() {
-            if !held_lock_ranks().is_empty()
-                || db
-                    .try_with_mut_snapshot(|snap| -> Result<(), String> {
-                        prune_legacy_weapon_effects_ext_json_in_snap(snap, prune);
-                        Ok(())
-                    })
-                    .is_err()
-            {
-                if let Some(ref coord) = op.flush_coord {
-                    coord.retry_needed.store(true, Ordering::Release);
-                }
-                return false;
-            }
-            if let Some(ref coord) = op.flush_coord {
-                *coord
-                    .pending_legacy_prune
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = None;
-                coord
-                    .has_pending_legacy_prune
-                    .store(false, Ordering::Release);
-                if let Some(ref migrated) = coord.migrated_legacy_systems {
-                    migrated
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(op.solar_system_id);
-                }
-                if coord.seq.load(Ordering::Acquire) <= op.seq {
-                    coord.dirty.store(false, Ordering::Release);
-                    coord.retry_needed.store(false, Ordering::Release);
-                }
-            }
-        }
-    }
-    true
-}
-
-pub(in crate::system_actor) fn prune_legacy_weapon_effects_ext_json_in_snap(
-    snap: &mut WorldStateSnapshot,
-    keys: &LegacyWeaponEffectsPruneKeys,
-) {
-    let raw = snap.combat_crimewatch_state.extended_runtime_json.as_str();
-    if keys.is_empty() || raw.is_empty() {
-        return;
-    }
-    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return;
-    };
-    let Some(root) = val.as_object_mut() else {
-        return;
-    };
-    let mut changed = false;
-    if !keys.spool_keys.is_empty() {
-        let spool_set: HashSet<(i64, i64)> = keys.spool_keys.iter().copied().collect();
-        if let Some(serde_json::Value::Array(arr)) = root.get_mut("entropic_spools") {
-            let before = arr.len();
-            arr.retain(|entry| {
-                let parsed = entry
-                    .as_array()
-                    .and_then(|pair| pair.first())
-                    .and_then(|k| k.as_array())
-                    .and_then(|kt| Some((kt.first()?.as_i64()?, kt.get(1)?.as_i64()?)));
-                parsed.is_none_or(|k| !spool_set.contains(&k))
-            });
-            changed |= arr.len() != before;
-            if arr.is_empty() {
-                root.remove("entropic_spools");
-            }
-        }
-    }
-    if !keys.missile_ids.is_empty() {
-        let mset: HashSet<String> = keys.missile_ids.iter().map(|id| id.to_string()).collect();
-        if let Some(serde_json::Value::Object(map)) = root.get_mut("in_flight_missiles") {
-            let before = map.len();
-            map.retain(|k, _| !mset.contains(k));
-            changed |= map.len() != before;
-            if map.is_empty() {
-                root.remove("in_flight_missiles");
-            }
-        }
-    }
-    if !keys.breacher_ids.is_empty() {
-        let bset: HashSet<String> = keys.breacher_ids.iter().map(|id| id.to_string()).collect();
-        if let Some(serde_json::Value::Object(map)) = root.get_mut("active_breacher_dots") {
-            let before = map.len();
-            map.retain(|k, _| !bset.contains(k));
-            changed |= map.len() != before;
-            if map.is_empty() {
-                root.remove("active_breacher_dots");
-            }
-        }
-    }
-    if changed {
-        snap.combat_crimewatch_state.extended_runtime_json = if root.is_empty() {
-            String::new()
-        } else {
-            serde_json::to_string(&val).unwrap_or_default()
-        };
-    }
+    persist_checkpoint_op_to_sqlite_inner(db, op, false)
 }
 
 pub(in crate::system_actor) fn clear_removed_ball_weapon_effects_fields(
@@ -1092,35 +757,23 @@ pub(in crate::system_actor) fn flush_actor_weapon_effects(
     {
         return;
     }
-    let (needs_hyd, dirty_real, migrated_systems) = {
+    let (needs_hyd, dirty_real) = {
         let flushed = actor_state.weapon_effects_coord.flushed_seq.load(Ordering::Acquire);
         let retry = actor_state.weapon_effects_coord.retry_needed.load(Ordering::Acquire);
-        let pending_prune = actor_state
-            .weapon_effects_coord
-            .has_pending_legacy_prune
-            .load(Ordering::Acquire);
         (
             actor_state.weapon_effects_needs_sqlite_hydration,
             actor_state.weapon_effects_dirty
                 || !actor_state.weapon_effects_removed_pre_hydration.is_empty()
                 || retry
-                || pending_prune
                 || flushed < actor_state.weapon_effects_seq,
-            actor_state.weapon_effects_coord.migrated_legacy_systems.clone(),
         )
     };
     if !dirty_real && !needs_hyd {
         return;
     }
     if needs_hyd {
-        let live_ball_ids: HashSet<BallId> = ballpark.balls.keys().copied().collect();
-        let Ok(loaded) = read_sqlite_and_legacy_for_system(
-            db,
-            solar_system_id,
-            Some(&live_ball_ids),
-            migrated_systems.as_ref(),
-            !blocking,
-        ) else {
+        let Ok(loaded) = read_sqlite_weapon_effects_for_system(db, solar_system_id, !blocking)
+        else {
             return;
         };
         if actor_state.weapon_effects_needs_sqlite_hydration {
@@ -1139,11 +792,7 @@ pub(in crate::system_actor) fn flush_actor_weapon_effects(
     } else {
         let flushed = actor_state.weapon_effects_coord.flushed_seq.load(Ordering::Acquire);
         let retry = actor_state.weapon_effects_coord.retry_needed.load(Ordering::Acquire);
-        let pending_prune = actor_state
-            .weapon_effects_coord
-            .has_pending_legacy_prune
-            .load(Ordering::Acquire);
-        if flushed >= actor_state.weapon_effects_seq && !retry && !pending_prune {
+        if flushed >= actor_state.weapon_effects_seq && !retry {
             if actor_state.weapon_effects_dirty {
                 actor_state.weapon_effects_dirty = false;
                 actor_state.weapon_effects_coord.dirty.store(false, Ordering::Release);
@@ -1151,7 +800,7 @@ pub(in crate::system_actor) fn flush_actor_weapon_effects(
             (None, None, true)
         } else if blocking || needs_hyd || retry || actor_state.weapon_effects_dispatched_seq < actor_state.weapon_effects_seq {
             let db_arc = actor_state.db_opt.clone();
-            let op = build_checkpoint_op(solar_system_id, actor_state, None);
+            let op = build_checkpoint_op(solar_system_id, actor_state);
             (Some(op), db_arc, false)
         } else {
             (None, None, false)
@@ -1172,9 +821,7 @@ pub(in crate::system_actor) fn flush_actor_weapon_effects(
     };
     let persisted = if blocking {
         persist_and_prune_checkpoint_op(db, &op)
-    } else if op.legacy_prune.as_ref().is_none_or(|p| p.is_empty())
-        && persist_checkpoint_op_to_sqlite_inner(db, &op, true)
-    {
+    } else if persist_checkpoint_op_to_sqlite_inner(db, &op, true) {
         true
     } else if let Some((tx, in_flight)) = post_unlock_tx {
         // Clear retry_needed BEFORE enqueueing so worker failures after enqueueing stay visible,
@@ -1210,10 +857,6 @@ pub(in crate::system_actor) fn flush_actor_weapon_effects(
         let flushed = actor_state.weapon_effects_coord.flushed_seq.load(Ordering::Acquire);
         if flushed >= actor_state.weapon_effects_seq
             && !actor_state.weapon_effects_coord.retry_needed.load(Ordering::Acquire)
-            && !actor_state
-                .weapon_effects_coord
-                .has_pending_legacy_prune
-                .load(Ordering::Acquire)
         {
             actor_state.weapon_effects_dirty = false;
             actor_state.weapon_effects_coord.dirty.store(false, Ordering::Release);
@@ -1522,7 +1165,6 @@ pub(in crate::system_actor) fn handle_weapon_effects_command(
             spools,
             missiles,
             breachers,
-            legacy_prune,
             reply,
         } => {
             let applied = if exec_ctx.actor_st.weapon_effects_needs_sqlite_hydration {
@@ -1530,18 +1172,13 @@ pub(in crate::system_actor) fn handle_weapon_effects_command(
                     spools,
                     missiles,
                     breachers,
-                    legacy_prune,
                 };
-                if let Some(prune) = merge_loaded_weapon_effects_in_state(
+                if merge_loaded_weapon_effects_in_state(
                     exec_ctx.actor_st,
                     exec_ctx.solar_system_id,
                     data,
                 ) {
-                    let op = build_checkpoint_op(
-                        exec_ctx.solar_system_id,
-                        exec_ctx.actor_st,
-                        Some(prune),
-                    );
+                    let op = build_checkpoint_op(exec_ctx.solar_system_id, exec_ctx.actor_st);
                     exec_ctx.post_unlock_ops.push(
                         post_unlock::PostUnlockIntent::WeaponEffectsCheckpoint(Box::new(op)),
                     );
@@ -1661,18 +1298,16 @@ pub(in crate::system_actor) fn handle_weapon_effects_command(
                 && (dispatched
                     || exec_ctx.actor_st.weapon_effects_dirty
                     || coord.flushed_seq.load(Ordering::Acquire) < target_seq
-                    || coord.retry_needed.load(Ordering::Acquire)
-                    || coord.has_pending_legacy_prune.load(Ordering::Acquire));
+                    || coord.retry_needed.load(Ordering::Acquire));
             if check_persist {
                 exec_ctx.deferred_db_replies.push(Box::new(move || {
                     let flushed = coord.flushed_seq.load(Ordering::Acquire);
                     let retry = coord.retry_needed.load(Ordering::Acquire);
-                    let pending_prune = coord.has_pending_legacy_prune.load(Ordering::Acquire);
-                    if flushed >= target_seq && !retry && !pending_prune {
+                    if flushed >= target_seq && !retry {
                         let _ = reply.send(Ok(true));
                     } else {
                         let _ = reply.send(Err(format!(
-                            "weapon_effects checkpoint flush incomplete (flushed={flushed}, target={target_seq}, retry={retry}, pending_prune={pending_prune})"
+                            "weapon_effects checkpoint flush incomplete (flushed={flushed}, target={target_seq}, retry={retry})"
                         )));
                     }
                 }));
@@ -1737,19 +1372,10 @@ impl SystemHandle {
             return;
         };
         let db_cl = Arc::clone(db);
-        let mig_cl = coord.migrated_legacy_systems.clone();
-        let live_ball_ids: HashSet<BallId> = view.balls.keys().copied().collect();
         let sys_id = self.solar_system_id;
-        let Ok(Ok(loaded)) = tokio::task::spawn_blocking(move || {
-            read_sqlite_and_legacy_for_system(
-                &db_cl,
-                sys_id,
-                Some(&live_ball_ids),
-                mig_cl.as_ref(),
-                false,
-            )
-        })
-        .await
+        let Ok(Ok(loaded)) =
+            tokio::task::spawn_blocking(move || read_sqlite_weapon_effects_for_system(&db_cl, sys_id, false))
+                .await
         else {
             return;
         };
@@ -1761,7 +1387,6 @@ impl SystemHandle {
                 spools: loaded.spools,
                 missiles: loaded.missiles,
                 breachers: loaded.breachers,
-                legacy_prune: loaded.legacy_prune,
                 reply,
             },
         )
@@ -1783,14 +1408,8 @@ impl SystemHandle {
         let Some(ref db) = coord.db_opt else {
             return;
         };
-        let live_ball_ids: HashSet<BallId> = view.balls.keys().copied().collect();
-        let Ok(loaded) = read_sqlite_and_legacy_for_system(
-            db,
-            self.solar_system_id,
-            Some(&live_ball_ids),
-            coord.migrated_legacy_systems.as_ref(),
-            nonblocking,
-        ) else {
+        let Ok(loaded) = read_sqlite_weapon_effects_for_system(db, self.solar_system_id, nonblocking)
+        else {
             return;
         };
         let _ = dispatch_actor_sync_with_deadline(
@@ -1802,25 +1421,20 @@ impl SystemHandle {
                 spools: loaded.spools,
                 missiles: loaded.missiles,
                 breachers: loaded.breachers,
-                legacy_prune: loaded.legacy_prune,
                 reply,
             },
             |ctx: &mut BallOpsCtx<'_>, loaded| {
-                if ctx.actor_st.weapon_effects_needs_sqlite_hydration {
-                    if let Some(prune) = merge_loaded_weapon_effects_in_state(
+                if ctx.actor_st.weapon_effects_needs_sqlite_hydration
+                    && merge_loaded_weapon_effects_in_state(
                         ctx.actor_st,
                         ctx.solar_system_id,
                         loaded,
-                    ) {
-                        let op = build_checkpoint_op(
-                            ctx.solar_system_id,
-                            ctx.actor_st,
-                            Some(prune),
-                        );
-                        ctx.post_unlock_ops.push(
-                            post_unlock::PostUnlockIntent::WeaponEffectsCheckpoint(Box::new(op)),
-                        );
-                    }
+                    )
+                {
+                    let op = build_checkpoint_op(ctx.solar_system_id, ctx.actor_st);
+                    ctx.post_unlock_ops.push(
+                        post_unlock::PostUnlockIntent::WeaponEffectsCheckpoint(Box::new(op)),
+                    );
                 }
                 Ok(true)
             },

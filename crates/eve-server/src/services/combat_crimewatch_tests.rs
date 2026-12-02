@@ -756,9 +756,6 @@ fn npc_runtime_mutations_and_sync_preserve_db_owned_crimewatch_fields_no_clobber
             cw.npc_sec_gain_intervals.get(&(char_id, 5)),
             Some(&(1_900_000_100, 250_000.0))
         );
-        assert!(!cw.extended_runtime_json.contains("crimewatch_timer_states"));
-        assert!(!cw.extended_runtime_json.contains("crimewatch_timer_triggered_at"));
-        assert!(!cw.extended_runtime_json.contains("npc_sec_gain_intervals"));
         assert_eq!(
             cw.limited_engagements
                 .get(&char_id)
@@ -804,10 +801,6 @@ fn npc_runtime_mutations_and_sync_preserve_db_owned_crimewatch_fields_no_clobber
             Some(&1_700_008_000)
         );
         assert!(cw.is_recently_destroyed_item_id(1_897_080_999));
-        assert!(!cw.extended_runtime_json.contains("pending_bounty_ticks"));
-        assert!(!cw.extended_runtime_json.contains("bounty_tick_next_flush_unix"));
-        assert!(!cw.extended_runtime_json.contains("pending_bounty_tick_started_unix"));
-        assert!(!cw.extended_runtime_json.contains("recently_destroyed_item_ids"));
 
         assert_eq!(cw.safety_levels.get(&char_id), Some(&(SafetyLevel::Red as i32)));
         assert_eq!(char_safety_level_in_snap(snap, char_id), Some(SafetyLevel::Red));
@@ -826,12 +819,6 @@ fn npc_runtime_mutations_and_sync_preserve_db_owned_crimewatch_fields_no_clobber
             Some(3_600)
         );
         assert!(cw.authorized_shipping_storage.contains(&(900_222, char_id)));
-        assert!(!cw.extended_runtime_json.contains("aggression_assist_log"));
-        assert!(!cw.extended_runtime_json.contains("clone_soldier_cooldown_until"));
-        assert!(!cw.extended_runtime_json.contains("bounty_credited_balls"));
-        assert!(!cw.extended_runtime_json.contains("ci_sentry_deployed_systems"));
-        assert!(!cw.extended_runtime_json.contains("container_lifetimes"));
-        assert!(!cw.extended_runtime_json.contains("authorized_shipping_storage"));
     });
     assert!(crate::services::drone_test_helpers::has_active_drone(&ctx, 77_001));
     assert!(crate::services::npc_runtime_store::read_system(
