@@ -380,8 +380,12 @@ async fn test_d6_pve_progress_and_abyssal_restart_durable_across_sqlite_restart(
 
         let any_agent = *ctx.sde.agents.keys().next().unwrap();
         call(&ctx, &mut sess_p1, "agentMgr", "DoAction", &[PyRep::Integer(18), PyRep::Integer(any_agent), PyRep::String("Amarr".into())]).await.expect("StartEpicArc");
+        // Co-locate at Jita's agent station (60_015_169) while requesting/declining; Jita 4-4 has no agents.
+        let prev_st = sess_p1.station_id;
+        sess_p1.station_id = Some(60_015_169);
         call(&ctx, &mut sess_p1, "agentMgr", "DoAction", &[PyRep::Integer(2)]).await.expect("OfferMission");
         let dec1 = call(&ctx, &mut sess_p1, "agentMgr", "DoAction", &[PyRep::Integer(9)]).await.expect("DeclineMission 1");
+        sess_p1.station_id = prev_st;
         assert_eq!(eve_server::services::agents_missions::agent_action_info(&dec1).dict_get("standingPenaltyApplied").and_then(|v| v.as_bool()), Some(false));
 
         call(&ctx, &mut sess_p1, "stationSvc", "Undock", &[]).await.expect("Undock P1");
@@ -531,8 +535,11 @@ async fn test_d6_pve_progress_and_abyssal_restart_durable_across_sqlite_restart(
 
         let arcs = call(&ctx, &mut sess_p1, "agentMgr", "GetMyEpicArcStatus", &[]).await.expect("GetMyEpicArcStatus");
         assert!(format!("{arcs:?}").contains("Amarr"));
+        let prev_st = sess_p1.station_id;
+        sess_p1.station_id = Some(60_015_169);
         call(&ctx, &mut sess_p1, "agentMgr", "DoAction", &[PyRep::Integer(2)]).await.expect("OfferMission 2");
         let dec2 = call(&ctx, &mut sess_p1, "agentMgr", "DoAction", &[PyRep::Integer(9)]).await.expect("DeclineMission 2");
+        sess_p1.station_id = prev_st;
         assert_eq!(eve_server::services::agents_missions::agent_action_info(&dec2).dict_get("standingPenaltyApplied").and_then(|v| v.as_bool()), Some(true));
     }
 

@@ -382,29 +382,55 @@ pub(crate) enum AgentWarpError {
     CrossSystemWarp,
     BookmarkExpired,
     BookmarkNotFound,
-    ShipAlreadyInWarp,
-    CantMoveWhileModuleActive,
-    CloakedCannotWarp,
 }
 
 impl AgentWarpError {
     pub(crate) fn into_rpc(self, message: impl Into<String>) -> BridgeRpcError {
         let msg = message.into();
-        let client_error = eve_proto::ClientError::CustomInfo(msg.clone());
+        let custom_info = eve_proto::ClientError::CustomInfo(msg.clone());
         match self {
-            Self::InvalidArgument => BridgeRpcError::with_client_error("InvalidArgument", msg, client_error),
-            Self::InvalidMissionLocation => BridgeRpcError::with_client_error("InvalidMissionLocation", msg, client_error),
-            Self::ShipDocked => BridgeRpcError::with_client_error("ShipDocked", msg, client_error),
-            Self::NoActiveShip => BridgeRpcError::with_client_error("NoActiveShip", msg, client_error),
-            Self::NoSolarSystem => BridgeRpcError::with_client_error("NoSolarSystem", msg, client_error),
-            Self::DestinyQueryFailed => BridgeRpcError::with_client_error("DestinyQueryFailed", msg, client_error),
-            Self::ShipNotInSpace => BridgeRpcError::ship_not_in_space(0, None, None, "AgentMissionWarp", msg),
-            Self::CrossSystemWarp => BridgeRpcError::with_client_error("CrossSystemWarp", msg, client_error),
-            Self::BookmarkExpired => BridgeRpcError::with_client_error("BookmarkExpired", msg, client_error),
-            Self::BookmarkNotFound => BridgeRpcError::with_client_error("BookmarkNotFound", msg, client_error),
-            Self::ShipAlreadyInWarp => BridgeRpcError::ship_already_in_warp(None, "AgentMissionWarp", None, msg),
-            Self::CantMoveWhileModuleActive => BridgeRpcError::with_client_error("CantMoveWhileModuleActive", msg, client_error),
-            Self::CloakedCannotWarp => BridgeRpcError::with_client_error("CloakedCannotWarp", msg, client_error),
+            Self::InvalidArgument => {
+                BridgeRpcError::with_client_error("InvalidArgument", msg, custom_info)
+            }
+            Self::InvalidMissionLocation => BridgeRpcError::with_client_error(
+                "InvalidMissionLocation",
+                msg,
+                eve_proto::ClientError::user(eve_proto::UserErrorKey::WarpDestinationGone),
+            ),
+            Self::ShipDocked => BridgeRpcError::with_client_error(
+                "ShipDocked",
+                msg,
+                eve_proto::ClientError::user(eve_proto::UserErrorKey::CantShipNotPresent),
+            ),
+            Self::NoActiveShip => BridgeRpcError::with_client_error(
+                "NoActiveShip",
+                msg,
+                eve_proto::ClientError::user(eve_proto::UserErrorKey::CantShipNotPresent),
+            ),
+            Self::NoSolarSystem => {
+                BridgeRpcError::with_client_error("NoSolarSystem", msg, custom_info)
+            }
+            Self::DestinyQueryFailed => {
+                BridgeRpcError::with_client_error("DestinyQueryFailed", msg, custom_info)
+            }
+            Self::ShipNotInSpace => {
+                BridgeRpcError::ship_not_in_space(0, None, None, "AgentMissionWarp", msg)
+            }
+            Self::CrossSystemWarp => BridgeRpcError::with_client_error(
+                "CrossSystemWarp",
+                msg,
+                eve_proto::ClientError::user(eve_proto::UserErrorKey::WarpDestinationGone),
+            ),
+            Self::BookmarkExpired => BridgeRpcError::with_client_error(
+                "BookmarkExpired",
+                msg,
+                eve_proto::ClientError::user(eve_proto::UserErrorKey::WarpDestinationGone),
+            ),
+            Self::BookmarkNotFound => BridgeRpcError::with_client_error(
+                "BookmarkNotFound",
+                msg,
+                eve_proto::ClientError::user(eve_proto::UserErrorKey::WarpDestinationGone),
+            ),
         }
     }
 }
@@ -425,32 +451,21 @@ pub(crate) fn can_use_bookmark_in_snap(
         })
 }
 
+/// Returns the bookmarks explicitly linked to `mission` by ID (`mission.bookmark_id`).
+///
+/// Never matches player bookmarks by `memo` text, preventing players from spoofing mission
+/// pocket locations via custom bookmark memos.
 pub(crate) fn mission_journal_bookmarks<'a>(
     snap: &'a WorldStateSnapshot,
     char_id: i64,
     mission: &MissionInstance,
 ) -> Vec<&'a BookmarkRecord> {
-    let active_mission_bms: Vec<(u32, i64)> = snap
-        .missions
-        .iter_by_character(char_id)
-        .filter_map(|om| om.bookmark_id.map(|bid| (om.template_id, bid)))
-        .collect();
-    let mut matching_bms: Vec<&BookmarkRecord> = snap
-        .bookmarks
-        .values()
-        .filter(|b| {
-            let owned_by_other_mission = active_mission_bms
-                .iter()
-                .any(|&(mid, bid)| mid != mission.template_id && bid == b.bookmark_id);
-            b.owner_id == char_id
-                && (mission.bookmark_id == Some(b.bookmark_id)
-                    || (!owned_by_other_mission
-                        && b.solar_system_id == mission.solar_system_id
-                        && b.memo.contains("Mission Pocket")))
-        })
-        .collect();
-    matching_bms.sort_by_key(|b| b.bookmark_id);
-    matching_bms
+    mission
+        .bookmark_id
+        .and_then(|bid| snap.bookmarks.get(&bid))
+        .filter(|b| b.owner_id == char_id)
+        .into_iter()
+        .collect()
 }
 
 /// Typed warp destination resolved by `agentMgr` warp / approach calls.
@@ -847,9 +862,9 @@ async fn agent_homebase_or_space_target(
         return Err(AgentWarpError::InvalidMissionLocation.into_rpc(format!("Agent {agent_id} has no warpable station or space ball"),
         ));
     }
-    // Only treat an uncatalogued ballpark entity as an in-space agent when it is an Agent-in-Space ball (typeID 24).
+    // Only treat an uncatalogued ballpark entity as an in-space agent when it is an Agent-in-Space ball.
     if let Ok(Some((_, ball))) = sys_handle.get_ball_snapshot(agent_id).await {
-        if ball.type_id == 24 {
+        if ball.type_id == super::TYPE_AGENT_IN_SPACE {
             return Ok(WarpTarget::AgentInSpace {
                 agent_id,
                 solar_system_id: current_sys_id,
@@ -989,7 +1004,7 @@ pub(crate) async fn resolve_agent_warp_target(
     if let Some(raw_type) = parsed.loc_type {
         let loc_type = raw_type.trim().to_ascii_lowercase();
         match loc_type.as_str() {
-            "dungeon" | "mission" | "site" | "pocket" | "encounter" => {
+            "dungeon" => {
                 if let Some(sel) = find_accepted_mission_for_warp(
                     ctx,
                     char_id,
@@ -1007,10 +1022,11 @@ pub(crate) async fn resolve_agent_warp_target(
                         sel.bookmark_id,
                     );
                 }
-                return Err(AgentWarpError::InvalidMissionLocation.into_rpc("No active mission dungeon location found",
+                return Err(AgentWarpError::InvalidMissionLocation.into_rpc(
+                    "No active mission dungeon location found",
                 ));
             }
-            "objective.destination" | "destination" | "courier" | "dropoff" => {
+            "objective.destination" => {
                 if let Some(sel) = find_accepted_mission_for_warp(
                     ctx,
                     char_id,
@@ -1070,10 +1086,11 @@ pub(crate) async fn resolve_agent_warp_target(
                     return agent_homebase_or_space_target(ctx, sys_handle, sys_id, m.agent_id)
                         .await;
                 }
-                return Err(AgentWarpError::InvalidMissionLocation.into_rpc("No active mission destination found",
+                return Err(AgentWarpError::InvalidMissionLocation.into_rpc(
+                    "No active mission destination found",
                 ));
             }
-            "agenthomebase" | "station" | "agent" => {
+            "agenthomebase" => {
                 let mission_opt = find_accepted_mission_for_warp(
                     ctx,
                     char_id,
@@ -1207,7 +1224,7 @@ pub(crate) async fn resolve_agent_warp_target(
             }
         }
         if let Ok(Some((_, ball))) = sys_handle.get_ball_snapshot(id).await {
-            if ball.type_id == 24 {
+            if ball.type_id == super::TYPE_AGENT_IN_SPACE {
                 return Ok(WarpTarget::AgentInSpace {
                     agent_id: id,
                     solar_system_id: sys_id,

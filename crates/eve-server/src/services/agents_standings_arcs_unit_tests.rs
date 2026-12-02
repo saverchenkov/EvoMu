@@ -102,24 +102,25 @@ fn make_arc_ctx() -> ServerContext {
 }
 
 #[test]
-fn resolve_v24_epic_arc_for_mission_uses_v24_keys_and_preserves_legacy_agent_ids() {
+fn resolve_v24_epic_arc_for_mission_uses_v24_keys_and_unified_sde_agent_ids() {
     let mut ctx = make_arc_ctx();
 
-    // Spec-mapped V24 mission (14117 -> Arc 29) resolves V24 name despite legacy agent mapping = 4.
-    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_010), (4, 500_003));
+    // Agent and mission both resolve canonical V24 SDE arc IDs (unified ID space).
+    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_010), (29, 500_003));
     assert_eq!(
         resolve_v24_epic_arc_for_mission(&ctx, 3_900_010, 14_117),
         (29, Some("The Blood-Stained Stars".into()))
     );
 
     // Unmapped mission for an Epic Arc faction resolves the faction's V24 epic_arc deterministically.
-    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_011), (3, 500_002));
+    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_011), (52, 500_002));
     assert_eq!(
         resolve_v24_epic_arc_for_mission(&ctx, 3_900_011, 999_001),
         (52, Some("Wildfire".into()))
     );
 
-    // When V24 epic_arcs entry is absent, spec mission still retains V24 arc_id (29, None) instead of 4.
+    // When V24 epic_arcs entry is absent, spec mission still retains V24 arc_id (29, None),
+    // and fallback falls back to the lowest available SDE epic_arc_id (4).
     let mut sparse_sde = (*ctx.sde).clone();
     sparse_sde.epic_arcs.remove(&29);
     ctx.sde = Arc::new(sparse_sde);

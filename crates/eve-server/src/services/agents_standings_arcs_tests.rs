@@ -947,14 +947,18 @@ async fn get_my_epic_arc_status_isolates_regular_missions_coalesces_legacy_ids_a
         .unwrap();
     let PyRep::Dict(isolated_arcs) = isolated else { panic!() };
     assert_eq!(isolated_arcs.len(), 1);
-    let (_, PyRep::Dict(arc2_missions)) = isolated_arcs.iter().find(|(k, _)| k.as_i64() == Some(2)).unwrap() else {
+    let (_, PyRep::Dict(arc40_missions)) = isolated_arcs
+        .iter()
+        .find(|(k, _)| k.as_i64() == Some(40))
+        .expect("legacy Caldari arc 2 coalesces onto V24 arc 40 (Penumbra)")
+    else {
         panic!();
     };
-    assert_eq!(arc2_missions.len(), 1);
-    assert_eq!(arc2_missions[0].0.as_i64(), Some(0));
-    assert_eq!(arc2_missions[0].1.dict_get("nameID").and_then(|v| v.as_i64()), Some(0));
-    assert_eq!(arc2_missions[0].1.dict_get("chosenBranch").and_then(|v| v.as_str()), Some("CaldariBranch"));
-    assert_eq!(arc2_missions[0].1.dict_get("completedDate"), Some(&PyRep::None));
+    assert_eq!(arc40_missions.len(), 1);
+    assert_eq!(arc40_missions[0].0.as_i64(), Some(0));
+    assert_eq!(arc40_missions[0].1.dict_get("nameID").and_then(|v| v.as_i64()), Some(0));
+    assert_eq!(arc40_missions[0].1.dict_get("chosenBranch").and_then(|v| v.as_str()), Some("CaldariBranch"));
+    assert_eq!(arc40_missions[0].1.dict_get("completedDate"), Some(&PyRep::None));
 
     // 2. Legacy faction-mapped `epic_arc_id: 1` with V24 mission 14117 coalesces into Arc 29 alongside active 14118.
     ctx.db.with_mut_snapshot(|snap| {

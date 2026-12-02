@@ -901,25 +901,51 @@ async fn agent_mission_objective_compat_and_aggression_settings_all_combinations
     assert_eq!(dungeons[0].dict_get("completed"), Some(&PyRep::Bool(false)));
 
     let now0 = obj_ctx.now_unix();
-    for (m_state_str, expected_has_cargo, expected_comp) in [
-        ("Offered", false, 0_i64),
-        ("Accepted", true, 0_i64),
-        ("Completed", true, 1_i64),
+    let courier_cargo_iid = 919_880_001_i64;
+    for (m_state_str, seed_cargo, expected_has_cargo, expected_comp) in [
+        ("Offered", false, false, 0_i64),
+        ("Accepted", false, false, 0_i64),
+        ("Accepted", true, true, 0_i64),
+        ("Completed", false, true, 1_i64),
+        ("Failed", false, false, 0_i64),
     ] {
         obj_ctx.db.with_mut_snapshot(|snap| {
-            mission_fixture::insert(
-                snap,
-                MissionFixture::new(obj_char_id, courier_mid, ag.agent_id, obj_sys, m_state_str)
-                    .current_room_id(1)
-                    .offered_at_unix(now0)
-                    .offer_expiry_unix(now0 + 86_400)
-                    .accepted_at_unix((m_state_str != "Offered").then_some(now0))
-                    .accept_expiry_unix((m_state_str != "Offered").then_some(now0 + 86_400))
-                    .origin_station_id(Some(obj_st))
-                    .destination_station_id(Some(dest_st))
-                    .required_delivery_type_id(Some(34))
-                    .required_delivery_qty(10),
-            );
+            snap.items.remove(&courier_cargo_iid);
+            snap.item_custom_names.remove(&courier_cargo_iid);
+            let mut fx = MissionFixture::new(obj_char_id, courier_mid, ag.agent_id, obj_sys, m_state_str)
+                .current_room_id(1)
+                .offered_at_unix(now0)
+                .offer_expiry_unix(now0 + 86_400)
+                .accepted_at_unix((m_state_str != "Offered").then_some(now0))
+                .accept_expiry_unix((m_state_str != "Offered").then_some(now0 + 86_400))
+                .origin_station_id(Some(obj_st))
+                .destination_station_id(Some(dest_st))
+                .required_delivery_type_id(Some(34))
+                .required_delivery_qty(10);
+            if seed_cargo {
+                fx = fx
+                    .granted_courier_item_id(Some(courier_cargo_iid))
+                    .granted_courier_qty(10);
+                snap.items.insert(
+                    courier_cargo_iid,
+                    eve_db::InventoryItemRecord {
+                        item_id: courier_cargo_iid,
+                        type_id: 34,
+                        owner_id: obj_char_id,
+                        location_id: dest_st,
+                        flag: eve_db::InventoryFlag::Hangar,
+                        quantity: 10,
+                        singleton: false,
+                        version: 1,
+                        ..Default::default()
+                    },
+                );
+                snap.item_custom_names.insert(
+                    courier_cargo_iid,
+                    format!("courier_cargo:{obj_char_id}:{courier_mid}"),
+                );
+            }
+            mission_fixture::insert(snap, fx);
         });
         let courier_wire = obj_ctx
             .dispatch_rpc(

@@ -4,13 +4,17 @@
 
 use super::{
     build_mission_briefing_text, compute_character_mission_rewards, compute_effective_agent_standing,
-    is_fw_agent, is_rnd_agent, is_storyline_agent_type, is_unsupported_direct_agent_type,
+    is_agent_colocated, is_fw_agent, is_rnd_agent, is_storyline_agent_type, is_storyline_template,
     load_epic_arc_states, load_rnd_research_entries, mission_bonus_window_secs,
-    mission_matches_agent_pool_with_sde, mission_offer_selection_seed,
+    mission_matches_agent_pool_with_sde, mission_offer_duration_secs, mission_offer_selection_seed,
     resolve_courier_mission_details, resolve_epic_arc_id_for_agent, resolve_fw_warzone_system,
-    resolve_heraldry_mission_details, resolve_mining_mission_details,
-    resolve_security_mission_encounter, resolve_trade_mission_details, rnd_tritanium_required_qty,
-    select_weighted_mission_template, CharacterMissionRewards,
+    resolve_heraldry_mission_details, resolve_initial_encounter_wave,
+    resolve_mining_mission_details, resolve_trade_mission_details, rnd_tritanium_required_qty,
+    select_weighted_mission_template, AgentDialogueAction, CharacterMissionRewards,
+    AGENT_TYPE_AURA, AGENT_TYPE_CAREER, AGENT_TYPE_CONCORD_DATA_CENTER, AGENT_TYPE_EPIC_ARC,
+    AGENT_TYPE_EVENT_COSMOS, AGENT_TYPE_FACTIONAL_WARFARE, AGENT_TYPE_HERALDRY,
+    AGENT_TYPE_STORYLINE, DIVISION_HERALDRY, DIVISION_SECURITY, TYPE_DEFAULT_PIRATE_TAG,
+    TYPE_TRITANIUM,
 };
 use crate::router::notify_registry::{OnAgentMissionChange, OnIncomingTransmission};
 use crate::router::{NotificationTarget, ServerContext};
@@ -35,8 +39,10 @@ pub(super) async fn handle_mission_offer_action(
     _kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
     let supplied_id = if args
-        .first().and_then(|a| a.as_i64())
-        .is_some_and(|v| (1..=19).contains(&v))
+        .first()
+        .and_then(|a| a.as_i64())
+        .and_then(AgentDialogueAction::try_from_i64)
+        .is_some()
     {
         args.get(1).and_then(|a| a.as_i64())
     } else {
@@ -70,9 +76,14 @@ pub(super) async fn handle_mission_offer_action(
             let msg = format!(
                 "Your assignment '{title}' is currently in progress. Return here once your objectives are complete."
             );
-            let mut dlg = vec![super::dialogue_button(6), super::dialogue_button(11)];
+            let mut dlg = vec![
+                super::dialogue_button(AgentDialogueAction::Complete.as_i64()),
+                super::dialogue_button(AgentDialogueAction::Quit.as_i64()),
+            ];
             if agent_info.is_locator {
-                dlg.push(super::dialogue_button(15));
+                dlg.push(super::dialogue_button(
+                    AgentDialogueAction::LocateCharacter.as_i64(),
+                ));
             }
             return Some(Ok(PyRep::keyval([
                 ("missionID", PyRep::Integer(mid as i64)),
@@ -88,20 +99,7 @@ pub(super) async fn handle_mission_offer_action(
         }
     }
 
-    let station_has_local_agents = session.station_id.is_some_and(|sid| {
-        ctx.sde.agents.values().any(|a| {
-            a.solar_system_id == Some(sys_id)
-                && a.station_id == Some(sid)
-                && !is_storyline_agent_type(a.agent_type_id)
-                && !is_unsupported_direct_agent_type(a.agent_type_id)
-        })
-    });
-    if agent_info.solar_system_id != Some(sys_id)
-        || (session.station_id.is_some()
-            && (explicit_agent || station_has_local_agents)
-            && agent_info.station_id.is_some()
-            && agent_info.station_id != session.station_id)
-    {
+    if !is_agent_colocated(ctx, session, sys_id, agent_info).await {
         let sys_label = agent_info
             .solar_system_id
             .map(|sid| {
@@ -143,11 +141,11 @@ pub(super) async fn handle_mission_offer_action(
     // V24 parity (`agents.pyj:OpenDialogueWindow`): `agentTypeAura = 11` rejects tutorial agent
     // dialogue with `NewNPEClickOnTutorialLinkDisabled`; locked as `UnimplementedRPC` by
     // `auth_persistence` and `agents_missions_extra_unit_tests` (#1204).
-    if agent_info.agent_type_id == 11 {
+    if agent_info.agent_type_id == AGENT_TYPE_AURA {
         return Some(Err(BridgeRpcError { code: "UnimplementedRPC".into(), message: format!("Agent {agent_id} (agentType {}) uses Aura node-graph missions which are not yet implemented", agent_info.agent_type_id), client_error: None }));
     }
     let now = ctx.now_unix();
-    if agent_info.agent_type_id == 10 {
+    if agent_info.agent_type_id == AGENT_TYPE_EPIC_ARC {
         let (arc_id, _) = resolve_epic_arc_id_for_agent(ctx, agent_id);
         let on_cd = ctx.db.with_snapshot(|snap| {
             load_epic_arc_states(snap, char_id).iter().any(|a| {
@@ -159,14 +157,17 @@ pub(super) async fn handle_mission_offer_action(
             return Some(Err(BridgeRpcError { code: "EpicArcOnCooldown".into(), message: format!("Epic Arc {arc_id} (agent {agent_id}) is on 90-day repeat cooldown"), client_error: None }));
         }
     }
-    if agent_info.agent_type_id == 9 {
+    if agent_info.agent_type_id == AGENT_TYPE_FACTIONAL_WARFARE {
         let req_fac = ctx.sde.factions.values().find(|f| f.militia_corporation_id == Some(agent_info.corporation_id)).map(|f| f.faction_id as i64);
         let ch_fac = ctx.db.with_snapshot(|snap| snap.characters.get(&char_id).and_then(|c| c.war_faction_id));
         if req_fac.is_some() && ch_fac != req_fac {
             return Some(Err(BridgeRpcError { code: "NotEnlistedInMilitia".into(), message: format!("FW agent {agent_id} requires enlistment in militia faction {req_fac:?} (have {ch_fac:?})"), client_error: None }));
         }
     }
-    if matches!(agent_info.agent_type_id, 5 | 8 | 12) {
+    if matches!(
+        agent_info.agent_type_id,
+        AGENT_TYPE_CONCORD_DATA_CENTER | AGENT_TYPE_EVENT_COSMOS | AGENT_TYPE_CAREER
+    ) {
         let already_done = ctx.db.with_snapshot(|snap| {
             snap.missions
                 .has_history_for_agent_state(char_id, agent_id, MissionState::Completed)
@@ -176,7 +177,10 @@ pub(super) async fn handle_mission_offer_action(
         }
     }
 
-    if matches!(agent_info.agent_type_id, 5 | 8 | 12) {
+    if matches!(
+        agent_info.agent_type_id,
+        AGENT_TYPE_CONCORD_DATA_CENTER | AGENT_TYPE_EVENT_COSMOS | AGENT_TYPE_CAREER
+    ) {
         let cosmos_expired = ctx.db.with_snapshot(|snap| {
             snap.missions
                 .has_history_for_agent_state(char_id, agent_id, MissionState::Expired)
@@ -235,7 +239,11 @@ pub(super) async fn handle_mission_offer_action(
             }
             return Some(Err(BridgeRpcError { code: "InsufficientAgentStanding".into(), message: format!("Agent {agent_id} (level {}) requires agent/corporation/faction standing >= {required_standing:.1}, character has {effective_standing:.2}", agent_info.level), client_error: None }));
         }
-    } else if !matches!(agent_info.agent_type_id, 7 | 12) && effective_standing <= -2.0 {
+    } else if !matches!(
+        agent_info.agent_type_id,
+        AGENT_TYPE_STORYLINE | AGENT_TYPE_CAREER
+    ) && effective_standing <= -2.0
+    {
         if is_implicit_greeting {
             let refusal = format!(
                 "I do not work with pilots whose standing has fallen so low ({effective_standing:.2}). Improve your standing above -2.0 first."
@@ -266,7 +274,12 @@ pub(super) async fn handle_mission_offer_action(
                     ("missionState", PyRep::Integer(0)),
                     ("briefing", PyRep::String(greeting.clone())),
                     ("agentSays", PyRep::String(greeting)),
-                    ("dialogue", PyRep::List(vec![super::dialogue_button(12)])),
+                    (
+                        "dialogue",
+                        PyRep::List(vec![super::dialogue_button(
+                            AgentDialogueAction::StartResearch.as_i64(),
+                        )]),
+                    ),
                 ])));
             }
             return Some(Err(BridgeRpcError {
@@ -277,8 +290,6 @@ pub(super) async fn handle_mission_offer_action(
         }
     }
 
-    let offer_dur = 604_800_u64;
-
     let res = ctx.db.try_with_mut_snapshot(|snap| {
         if let Some(existing_active) = snap
             .missions
@@ -286,7 +297,8 @@ pub(super) async fn handle_mission_offer_action(
             .find(|m| m.agent_id == agent_id && m.state == MissionState::Offered)
         {
             let mid = existing_active.template_id;
-            let title = ctx.sde.missions.get(&mid).map(|t| t.title.clone()).unwrap_or_default();
+            let tmpl_opt = ctx.sde.missions.get(&mid);
+            let title = tmpl_opt.map(|t| t.title.clone()).unwrap_or_default();
             let dest_sid = existing_active.destination_station_id();
             let briefing = build_mission_briefing_text(
                 ctx,
@@ -297,10 +309,19 @@ pub(super) async fn handle_mission_offer_action(
                 Some(existing_active),
             );
             let objectives = super::format_mission_objective_text(ctx, existing_active);
-            return Ok((mid, title, briefing, objectives, dest_sid));
+            let offer_expiry_unix = if existing_active.offer_expiry_unix > 0 {
+                existing_active.offer_expiry_unix
+            } else {
+                now + mission_offer_duration_secs(
+                    existing_active.kind,
+                    tmpl_opt.is_some_and(is_storyline_template),
+                )
+            };
+            return Ok((mid, title, briefing, objectives, dest_sid, offer_expiry_unix));
         }
-        let is_heraldry_agent = agent_info.agent_type_id == 13 || agent_info.division_id == 37;
-        let arc_completed: Vec<u32> = if agent_info.agent_type_id == 10 {
+        let is_heraldry_agent = agent_info.agent_type_id == AGENT_TYPE_HERALDRY
+            || agent_info.division_id == DIVISION_HERALDRY;
+        let arc_completed: Vec<u32> = if agent_info.agent_type_id == AGENT_TYPE_EPIC_ARC {
             let (arc_id, _) = resolve_epic_arc_id_for_agent(ctx, agent_id);
             load_epic_arc_states(snap, char_id)
                 .into_iter()
@@ -359,6 +380,8 @@ pub(super) async fn handle_mission_offer_action(
         let mission_id = tmpl.mission_id;
         let title = tmpl.title.clone();
         let kind = decide_mission_kind(Some(tmpl), Some(agent_info));
+        let offer_dur = mission_offer_duration_secs(kind, is_storyline_template(tmpl));
+        let offer_expiry_unix = now + offer_dur;
 
         let target_sys = if is_fw_agent(agent_info) {
             resolve_fw_warzone_system(agent_info.corporation_id)
@@ -370,7 +393,7 @@ pub(super) async fn handle_mission_offer_action(
                 let qty = rnd_tritanium_required_qty(agent_info.level);
                 (
                     MissionObjective::Delivery(DeliveryObjective {
-                        item_type_id: Some(34),
+                        item_type_id: Some(TYPE_TRITANIUM),
                         quantity: qty,
                     }),
                     agent_info.station_id,
@@ -380,7 +403,7 @@ pub(super) async fn handle_mission_offer_action(
             }
             MissionKind::DataCenterTurnIn => (
                 MissionObjective::Delivery(DeliveryObjective {
-                    item_type_id: Some(17202),
+                    item_type_id: Some(TYPE_DEFAULT_PIRATE_TAG),
                     quantity: 1,
                 }),
                 agent_info.station_id,
@@ -451,24 +474,25 @@ pub(super) async fn handle_mission_offer_action(
                 )
             }
             MissionKind::Encounter => {
-                let enc = resolve_security_mission_encounter(ctx, tmpl, agent_info, target_sys);
+                let (wave_count, wave_tids, objective_text) =
+                    resolve_initial_encounter_wave(ctx, tmpl, agent_info, target_sys);
                 (
                     MissionObjective::Encounter(EncounterObjective {
-                        npcs_remaining: enc.wave_npc_count,
+                        npcs_remaining: wave_count,
                         spawned_npc_ball_ids: Vec::new(),
-                        initial_wave_count: None,
-                        initial_wave_types: Vec::new(),
+                        initial_wave_count: Some(wave_count),
+                        initial_wave_types: wave_tids,
                         awaiting_downtime_respawn: false,
                     }),
                     agent_info.station_id,
                     None,
-                    enc.objective_text,
+                    objective_text,
                 )
             }
         };
 
         let is_burner = title.contains("Anomic")
-            || (agent_info.level >= 4 && agent_info.division_id == 24);
+            || (agent_info.level >= 4 && agent_info.division_id == DIVISION_SECURITY);
         let instance_id = snap.alloc_entity_id();
         let instance = MissionInstance {
             instance_id,
@@ -484,7 +508,7 @@ pub(super) async fn handle_mission_offer_action(
             offered_level: Some(agent_info.level),
             is_anomic_burner: is_burner,
             offered_at_unix: now,
-            offer_expiry_unix: now + offer_dur,
+            offer_expiry_unix,
             accepted_at_unix: None,
             accept_expiry_unix: None,
             bonus_expiry_unix: None,
@@ -504,13 +528,15 @@ pub(super) async fn handle_mission_offer_action(
         snap.missions
             .upsert_by_character_template(instance)
             .map_err(super::mission_store_rpc_err)?;
-        Ok((mission_id, title, briefing, objectives, dest_sid))
+        Ok((mission_id, title, briefing, objectives, dest_sid, offer_expiry_unix))
     });
 
     match res {
-        Ok((mission_id, title, briefing, objectives, dest_sid)) => {
-            let expiry_unix = now + offer_dur;
-            let dialogue = PyRep::List(vec![super::dialogue_button(3), super::dialogue_button(9)]);
+        Ok((mission_id, title, briefing, objectives, dest_sid, expiry_unix)) => {
+            let dialogue = PyRep::List(vec![
+                super::dialogue_button(AgentDialogueAction::Accept.as_i64()),
+                super::dialogue_button(AgentDialogueAction::Decline.as_i64()),
+            ]);
             let CharacterMissionRewards {
                 isk_reward,
                 lp_reward,

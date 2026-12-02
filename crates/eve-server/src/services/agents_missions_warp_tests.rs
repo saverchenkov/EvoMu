@@ -377,12 +377,25 @@ async fn warp_target_enum_replaces_loc_lt_64_heuristics_and_resolves_typed_varia
         );
     });
 
-    // 1. Journal ordinal >= 64 (`65`) resolves cleanly, while out-of-range ordinal (`66`) returns None.
-    let sel_65 = find_accepted_mission_for_warp(&ctx, char_id, None, Some(65), Some(agent.agent_id), &kw)
-        .expect("ordinal 65 must resolve when mission has 66 bookmarks");
-    assert_eq!(sel_65.matched_by, MissionLocationRef::JournalOrdinal { index: 65 });
-    assert_eq!(sel_65.bookmark_id, Some(990_065));
-    assert!(find_accepted_mission_for_warp(&ctx, char_id, None, Some(66), Some(agent.agent_id), &kw).is_none());
+    // 1. Spoofed personal bookmarks whose memo contains "Mission Pocket" must NOT be exposed as
+    //    journal ordinals: only the mission's linked `bookmark_id` (`990_000`) resolves at ordinal 0.
+    let sel_0 = find_accepted_mission_for_warp(&ctx, char_id, None, Some(0), Some(agent.agent_id), &kw)
+        .expect("ordinal 0 must resolve linked mission bookmark");
+    assert_eq!(sel_0.matched_by, MissionLocationRef::JournalOrdinal { index: 0 });
+    assert_eq!(sel_0.bookmark_id, Some(990_000));
+    assert!(
+        find_accepted_mission_for_warp(&ctx, char_id, None, Some(1), Some(agent.agent_id), &kw)
+            .is_none(),
+        "unlinked bookmark with Mission Pocket memo must not match ordinal 1"
+    );
+    assert!(
+        find_accepted_mission_for_warp(&ctx, char_id, None, Some(65), Some(agent.agent_id), &kw)
+            .is_none()
+    );
+    assert!(
+        find_accepted_mission_for_warp(&ctx, char_id, None, Some(66), Some(agent.agent_id), &kw)
+            .is_none()
+    );
 
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
     let sess = SessionState {
@@ -395,10 +408,10 @@ async fn warp_target_enum_replaces_loc_lt_64_heuristics_and_resolves_typed_varia
         ..Default::default()
     };
 
-    // Resolve `WarpTarget::Dungeon` for ordinal 65.
+    // Resolve `WarpTarget::Dungeon` for linked ordinal 0, while unlinked ordinal 65 fails closed.
     let dungeon_args = [
         PyRep::String("dungeon".into()),
-        PyRep::Integer(65),
+        PyRep::Integer(0),
         PyRep::Real(0.0),
         PyRep::Bool(false),
         PyRep::Integer(agent.agent_id),
@@ -412,19 +425,37 @@ async fn warp_target_enum_replaces_loc_lt_64_heuristics_and_resolves_typed_varia
         target_dungeon,
         WarpTarget::Dungeon {
             mission_id,
-            bookmark_id: Some(990_065),
+            bookmark_id: Some(990_000),
             solar_system_id: sys_id,
-            anchor_pos: DVec3::new(20_000_000.0 + 65.0 * 50_000.0, 0.0, 0.0),
+            anchor_pos: DVec3::new(20_000_000.0, 0.0, 0.0),
         }
     );
+    let spoof_args = [
+        PyRep::String("dungeon".into()),
+        PyRep::Integer(65),
+        PyRep::Real(0.0),
+        PyRep::Bool(false),
+        PyRep::Integer(agent.agent_id),
+    ];
+    let parsed_spoof = parse_agent_warp_args("WarpToLocation", &spoof_args, &kw).unwrap();
+    let err_spoof = resolve_agent_warp_target(
+        &ctx,
+        &sess,
+        &sys_handle,
+        char_id,
+        sys_id,
+        None,
+        "WarpToLocation",
+        &parsed_spoof,
+        &kw,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_spoof.code, "InvalidMissionLocation");
 
-    // 2. When mission only has 1 bookmark (`bms.len() == 1`), selector `42` (< 64!) does NOT pretend to be ordinal 42;
-    //    instead it matches `MissionLocationRef::MissionOrAgentId { id: 42 }` cleanly!
-    ctx.db.with_mut_snapshot(|snap| {
-        snap.bookmarks.retain(|bid, _| *bid == 990_000);
-    });
+    // 2. Selector `42` matches `MissionLocationRef::MissionOrAgentId { id: 42 }` cleanly!
     let sel_mid = find_accepted_mission_for_warp(&ctx, char_id, None, Some(42), None, &kw)
-        .expect("mission_id=42 (<64) must match by MissionOrAgentId when bms.len()==1");
+        .expect("mission_id=42 must match by MissionOrAgentId");
     assert_eq!(sel_mid.matched_by, MissionLocationRef::MissionOrAgentId { id: 42 });
 
     // And bare numeric WarpToLocation(42) resolves `WarpTarget::Dungeon` for mission 42.
@@ -533,7 +564,40 @@ async fn warp_target_enum_replaces_loc_lt_64_heuristics_and_resolves_typed_varia
             oid_str: format!("N=1:{}", space_ag.agent_id),
             ref_id: 1,
         };
-        let ag_args = [PyRep::String("agent".into())];
+        // Non-canonical aliases must be rejected with InvalidMissionLocation.
+        for bad_loc_type in [
+            "mission",
+            "site",
+            "pocket",
+            "encounter",
+            "destination",
+            "courier",
+            "dropoff",
+            "station",
+            "agent",
+        ] {
+            let bad_args = [PyRep::String(bad_loc_type.into()), PyRep::Integer(0)];
+            let parsed_bad = parse_agent_warp_args("WarpToLocation", &bad_args, &kw).unwrap();
+            let err_bad = resolve_agent_warp_target(
+                &ctx,
+                &ag_sess,
+                &ag_handle,
+                char_id,
+                ag_sys,
+                Some(&bound),
+                "WarpToLocation",
+                &parsed_bad,
+                &kw,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err_bad.code, "InvalidMissionLocation",
+                "non-V24 locationType {bad_loc_type:?} must be rejected"
+            );
+        }
+
+        let ag_args = [PyRep::String("agenthomebase".into())];
         let parsed_ag = parse_agent_warp_args("WarpToLocation", &ag_args, &kw).unwrap();
         let target_ag = resolve_agent_warp_target(
             &ctx,
@@ -578,4 +642,48 @@ async fn warp_target_enum_replaces_loc_lt_64_heuristics_and_resolves_typed_varia
             WarpTarget::SpacePoint { solar_system_id, .. } if solar_system_id == ag_sys
         ));
     }
+
+    // Typed UserErrorKey mapping on AgentWarpError::into_rpc (no CustomInfo fallback for real keys).
+    assert!(matches!(
+        AgentWarpError::InvalidMissionLocation.into_rpc("gone").client_error,
+        Some(eve_proto::ClientError::UserError {
+            key: eve_proto::UserErrorKey::WarpDestinationGone,
+            ..
+        })
+    ));
+    assert!(matches!(
+        AgentWarpError::NoActiveShip.into_rpc("no ship").client_error,
+        Some(eve_proto::ClientError::UserError {
+            key: eve_proto::UserErrorKey::CantShipNotPresent,
+            ..
+        })
+    ));
+    assert!(matches!(
+        AgentWarpError::ShipDocked.into_rpc("docked").client_error,
+        Some(eve_proto::ClientError::UserError {
+            key: eve_proto::UserErrorKey::CantShipNotPresent,
+            ..
+        })
+    ));
+    assert!(matches!(
+        AgentWarpError::ShipNotInSpace.into_rpc("not in space").client_error,
+        Some(eve_proto::ClientError::UserError {
+            key: eve_proto::UserErrorKey::CantShipNotPresent,
+            ..
+        })
+    ));
+    assert!(matches!(
+        AgentWarpError::CrossSystemWarp.into_rpc("cross").client_error,
+        Some(eve_proto::ClientError::UserError {
+            key: eve_proto::UserErrorKey::WarpDestinationGone,
+            ..
+        })
+    ));
+    assert!(matches!(
+        AgentWarpError::BookmarkExpired.into_rpc("expired").client_error,
+        Some(eve_proto::ClientError::UserError {
+            key: eve_proto::UserErrorKey::WarpDestinationGone,
+            ..
+        })
+    ));
 }

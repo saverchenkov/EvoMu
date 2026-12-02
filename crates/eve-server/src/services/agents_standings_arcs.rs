@@ -148,20 +148,31 @@ fn locator_cooldown_note_id(char_id: i64, agent_id: i64) -> i64 {
 }
 
 pub fn resolve_epic_arc_id_for_agent(ctx: &ServerContext, agent_id: i64) -> (u32, i64) {
-    let corp_id = ctx.sde.agents.get(&agent_id).map_or(1_000_130, |a| a.corporation_id);
-    let faction_id = ctx.sde.npc_corporations
+    let corp_id = ctx
+        .sde
+        .agents
+        .get(&agent_id)
+        .map_or(1_000_130, |a| a.corporation_id);
+    let faction_id = ctx
+        .sde
+        .npc_corporations
         .get(&corp_id)
         .and_then(|c| c.faction_id)
-        .map_or(500_003, |f| f as i64);
-    let arc_id = match faction_id {
-        500_001 => 2,
-        500_002 => 3,
-        500_003 => 4,
-        500_004 => 5,
-        500_010 => 6,
-        500_011 => 7,
-        _ => 1,
-    };
+        .map_or(500_003, i64::from);
+    // Resolve canonical V24 `epic_arc_id` directly from SDE (`sde_epic_arcs`) so stored progress,
+    // cooldowns, and display share a single ID space (never synthesizing legacy `1..=7` IDs).
+    let arc_id = u32::try_from(faction_id)
+        .ok()
+        .and_then(|fid| {
+            ctx.sde
+                .epic_arcs
+                .values()
+                .filter(|ea| ea.faction_id == Some(fid))
+                .map(|ea| ea.epic_arc_id)
+                .min()
+        })
+        .or_else(|| ctx.sde.epic_arcs.keys().copied().min())
+        .unwrap_or(29);
     (arc_id, faction_id)
 }
 
@@ -360,15 +371,7 @@ fn epic_arc_mission_spec(mission_id: u32) -> Option<(u32, i64)> {
         .map(|&(_, arc_id, name_id, _, _)| (arc_id, name_id))
 }
 
-fn is_v24_epic_arc_id(arc_id: u32) -> bool {
-    matches!(
-        arc_id,
-        29 | 40 | 48 | 52 | 53 | 55 | 56 | 64 | 67..=77 | 128 | 132
-    )
-}
-
-/// Resolves the V24 `epic_arc_id` and display name for mission briefing text without altering
-/// `resolve_epic_arc_id_for_agent`'s legacy `1..=7` state IDs.
+/// Resolves the canonical V24 `epic_arc_id` and display name for mission briefing text.
 pub(crate) fn resolve_v24_epic_arc_for_mission(
     ctx: &ServerContext,
     agent_id: i64,
@@ -384,7 +387,7 @@ pub(crate) fn resolve_v24_epic_arc_for_mission(
             .map(String::from);
         return (v24_arc_id, name);
     }
-    let (legacy_arc_id, faction_id) = resolve_epic_arc_id_for_agent(ctx, agent_id);
+    let (arc_id, faction_id) = resolve_epic_arc_id_for_agent(ctx, agent_id);
     if let Some(ea) = u32::try_from(faction_id).ok().and_then(|fid| {
         ctx.sde
             .epic_arcs
@@ -397,26 +400,37 @@ pub(crate) fn resolve_v24_epic_arc_for_mission(
     if let Some(name) = ctx
         .sde
         .epic_arcs
-        .get(&legacy_arc_id)
+        .get(&arc_id)
         .map(|ea| ea.name.as_str())
         .filter(|n| !n.is_empty())
         .map(String::from)
     {
-        return (legacy_arc_id, Some(name));
+        return (arc_id, Some(name));
     }
-    (legacy_arc_id, None)
+    (arc_id, None)
 }
 
-/// Coalesces legacy faction-mapped `epic_arc_id` rows (`1..=7`) written during mission
-/// completion onto the V24 `epicArcID` whenever `completed_missions` holds V24 mission IDs.
-fn resolve_entry_epic_arc_id(entry: &EpicArcStateEntry) -> u32 {
-    if is_v24_epic_arc_id(entry.epic_arc_id) {
+/// Coalesces any pre-existing legacy `1..=7` `EpicArcStateEntry` rows onto the canonical V24
+/// `epic_arc_id` from `ctx.sde.epic_arcs` (read-compatibility for persisted snapshots while all
+/// new writes use canonical SDE arc IDs).
+fn resolve_entry_epic_arc_id(ctx: &ServerContext, entry: &EpicArcStateEntry) -> u32 {
+    if ctx.sde.epic_arcs.contains_key(&entry.epic_arc_id) {
         return entry.epic_arc_id;
     }
     entry
         .completed_missions
         .iter()
         .find_map(|&mid| epic_arc_mission_spec(mid).map(|(arc_id, _)| arc_id))
+        .or_else(|| {
+            u32::try_from(entry.faction_id).ok().and_then(|fid| {
+                ctx.sde
+                    .epic_arcs
+                    .values()
+                    .filter(|ea| ea.faction_id == Some(fid))
+                    .map(|ea| ea.epic_arc_id)
+                    .min()
+            })
+        })
         .unwrap_or(entry.epic_arc_id)
 }
 
@@ -424,7 +438,7 @@ fn is_epic_agent(ctx: &ServerContext, agent_id: i64) -> bool {
     ctx.sde
         .agents
         .get(&agent_id)
-        .is_some_and(|ag| ag.agent_type_id == 10)
+        .is_some_and(|ag| ag.agent_type_id == super::AGENT_TYPE_EPIC_ARC)
 }
 
 fn active_mission_matches_arc(
@@ -593,7 +607,7 @@ impl<'a> EpicArcStatusCollector<'a> {
     }
 
     fn push_recorded_entry(&mut self, a: &EpicArcStateEntry) {
-        let arc_id = resolve_entry_epic_arc_id(a);
+        let arc_id = resolve_entry_epic_arc_id(self.ctx, a);
         let on_cd = a
             .cooldown_until_unix
             .is_some_and(|until| self.now_unix < until);
@@ -2076,9 +2090,11 @@ pub fn handle_special_dialogue_action(
     args: &[PyRep],
     _kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    match action_id {
+    use super::AgentDialogueAction;
+    let action = AgentDialogueAction::try_from_i64(action_id)?;
+    match action {
         // 12 = agentDialogueButtonStartResearch (feat:pve.research-agent-rp-formula; see GAP(sde) below for access-requirements)
-        12 => {
+        AgentDialogueAction::StartResearch => {
             let Some(agent_info) = ctx.sde.agents.get(&agent_id) else {
                 return Some(Err(BridgeRpcError { code: "UnknownAgent".into(), message: format!("Agent {agent_id} does not exist in SDE"), client_error: None }));
             };
@@ -2101,7 +2117,7 @@ pub fn handle_special_dialogue_action(
             let now_unix = ctx.now_unix();
             let res = ctx.db.try_with_mut_snapshot(|snap| {
                 let (req_field_skill, skill_lvl) =
-                    crate::services::pve_ess_reserve_banks::validate_rnd_research_access(
+                    super::agents_missions_helpers::validate_rnd_research_access(
                         ctx,
                         session.station_id,
                         sys_id,
@@ -2110,7 +2126,7 @@ pub fn handle_special_dialogue_action(
                         agent_info,
                         requested_field_skill,
                     )?;
-                let rp_per_day = crate::services::pve_ess_reserve_banks::compute_rnd_rp_per_day(
+                let rp_per_day = super::agents_missions_helpers::compute_rnd_rp_per_day(
                     ctx,
                     snap,
                     char_id,
@@ -2149,7 +2165,7 @@ pub fn handle_special_dialogue_action(
         }
 
         // 13 = agentDialogueButtonCancelResearch
-        13 => {
+        AgentDialogueAction::CancelResearch => {
             let res = ctx.db.try_with_mut_snapshot(|snap| {
                 let mut entries = load_rnd_research_entries(snap, char_id);
                 let before = entries.len();
@@ -2170,13 +2186,17 @@ pub fn handle_special_dialogue_action(
         }
 
         // 14 = agentDialogueButtonBuyDatacores (feat:pve.research-agents)
-        14 => Some(crate::services::notify_emitters_skills_trade_godma::handle_rnd_buy_datacores(
-            ctx, session, char_id, agent_id, sys_id, args,
-        )),
+        AgentDialogueAction::BuyDatacores => Some(
+            crate::services::notify_emitters_skills_trade_godma::handle_rnd_buy_datacores(
+                ctx, session, char_id, agent_id, sys_id, args,
+            ),
+        ),
 
         // 15 | 16 | 17 = Locator Agent service (feat:pve.locator-agents)
-        15..=17 => {
-            if action_id == 17 {
+        AgentDialogueAction::LocateCharacter
+        | AgentDialogueAction::LocateAccept
+        | AgentDialogueAction::LocateReject => {
+            if action == AgentDialogueAction::LocateReject {
                 return Some(Ok(PyRep::keyval([
                     ("agentID", PyRep::Integer(agent_id)),
                     ("locateRejected", PyRep::Bool(true)),
@@ -2191,10 +2211,10 @@ pub fn handle_special_dialogue_action(
             let caller_sys = if sys_id > 0 {
                 sys_id
             } else {
-                session
-                    .solar_system_id
-                    .or_else(|| ctx.db.with_snapshot(|s| s.characters.get(&char_id).map(|c| c.solar_system_id)))
-                    .unwrap_or(0)
+                super::agents_missions_helpers::resolve_character_solar_system_id(
+                    ctx, session, char_id,
+                )
+                .unwrap_or(0)
             };
             if agent_info.solar_system_id != Some(caller_sys)
                 || (session.station_id.is_some()
@@ -2328,13 +2348,13 @@ pub fn handle_special_dialogue_action(
         }
 
         // 18 | 19 = agentDialogueButtonYes / No (Epic Arc choice branching: feat:pve.epic-arcs, feat:pve.storyline-arcs-soe)
-        18 | 19 => {
+        AgentDialogueAction::Yes | AgentDialogueAction::No => {
             let branch_name = args
                 .get(2)
                 .and_then(|a| a.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| {
-                    if action_id == 18 {
+                    if action == AgentDialogueAction::Yes {
                         "Amarr".into()
                     } else {
                         "Minmatar".into()
@@ -2445,7 +2465,8 @@ pub(crate) fn handle_get_plausible_mission_ids(
     let mut plausible: Vec<u32> = Vec::new();
     for aid in agent_ids {
         if let Some(agent) = ctx.sde.agents.get(&aid) {
-            let is_heraldry = agent.agent_type_id == 13 || agent.division_id == 37;
+            let is_heraldry = agent.agent_type_id == super::AGENT_TYPE_HERALDRY
+                || agent.division_id == super::DIVISION_HERALDRY;
             let mut matching: Vec<u32> = ctx
                 .sde
                 .missions
@@ -2515,7 +2536,12 @@ pub(crate) fn handle_agent_has_epic_missions_for_character(
         }));
     };
     let char_id = session_char_id;
-    let Some(agent) = ctx.sde.agents.get(&agent_id).filter(|a| a.agent_type_id == 10) else {
+    let Some(agent) = ctx
+        .sde
+        .agents
+        .get(&agent_id)
+        .filter(|a| a.agent_type_id == super::AGENT_TYPE_EPIC_ARC)
+    else {
         return Some(Ok(PyRep::Bool(false)));
     };
     let has_active = ctx.db.with_snapshot(|snap| {
@@ -2557,13 +2583,13 @@ fn resolve_effective_mission_delivery(
             (td.trade_type_id, td.trade_quantity.max(1))
         }),
         eve_db::MissionKind::ResearchTurnIn => Some((
-            34,
+            super::TYPE_TRITANIUM,
             super::agents_missions_helpers::rnd_tritanium_required_qty(
                 agent_opt.map_or(1, |a| a.level),
             )
             .max(1),
         )),
-        eve_db::MissionKind::DataCenterTurnIn => Some((17202, 1)),
+        eve_db::MissionKind::DataCenterTurnIn => Some((super::TYPE_DEFAULT_PIRATE_TAG, 1)),
         eve_db::MissionKind::Heraldry => tmpl_opt.map(|tmpl| {
             let hd = super::agents_missions_helpers::resolve_heraldry_mission_details(ctx, tmpl);
             (hd.ship_type_id, hd.quantity.max(1))
@@ -2619,7 +2645,10 @@ fn character_has_required_delivery(
                 snap,
                 char_id,
                 req_tid,
-                m.kind == eve_db::MissionKind::Mining,
+                matches!(
+                    m.kind,
+                    eve_db::MissionKind::Mining | eve_db::MissionKind::ResearchTurnIn
+                ),
                 agent_station_id,
                 active_ship_id,
                 m.kind == eve_db::MissionKind::Heraldry,

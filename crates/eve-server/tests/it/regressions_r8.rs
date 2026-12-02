@@ -453,7 +453,7 @@ async fn test_review_r8_regressions() {
     let m2_early_local = ctx.dispatch_rpc(&mut s1, "agentMgr", None, "DoAction", &[PyRep::Integer(6), PyRep::Integer(s1_mids[1])], &kw, None).await;
     assert_eq!(m2_early_local.unwrap_err().code, "AgentNotCoLocated");
     let m2_early = ctx.dispatch_rpc(&mut s1, "agentMgr", None, "DoAction", &[PyRep::Integer(7), PyRep::Integer(s1_mids[1])], &kw, None).await;
-    assert_eq!(m2_early.unwrap_err().code, "MissionIncomplete");
+    assert_eq!(m2_early.unwrap_err().code, "CannotCompleteRemotely");
 
     let mut fw2_destroyed = false;
     if ctx.dispatch_rpc(&mut s1, "beyonce", Some(s1_b_id), "CmdWarpToStuff", &[PyRep::String("bookmark".into()), PyRep::Integer(s1_bms[1])], &kw, None).await.is_ok() {
@@ -517,7 +517,16 @@ async fn test_review_r8_regressions() {
     }
     assert!(fw2_destroyed);
     ctx.dispatch_rpc(&mut s1, "keeper", None, "ActivateAccelerationGate", &[PyRep::Integer(s1_mids[1])], &kw, None).await.unwrap();
-    ctx.dispatch_rpc(&mut s1, "agentMgr", None, "DoAction", &[PyRep::Integer(7), PyRep::Integer(s1_mids[1])], &kw, None).await.unwrap();
+    // Regular L1 encounter is not remote-eligible; dock back at the agent station to turn in via DoAction(6)
+    let m2_remote_err = ctx.dispatch_rpc(&mut s1, "agentMgr", None, "DoAction", &[PyRep::Integer(7), PyRep::Integer(s1_mids[1])], &kw, None).await.unwrap_err();
+    assert_eq!(m2_remote_err.code, "CannotCompleteRemotely");
+    ctx.dispatch_rpc(&mut s1, "beyonce", Some(s1_b_id), "CmdWarpToStuff", &[PyRep::String("item".into()), PyRep::Integer(jita_agent_station)], &kw, None).await.unwrap();
+    for _ in 0..200 {
+        let _ = jita_handle.step_manual(1.0).await.unwrap();
+    }
+    ctx.advance_secs(15);
+    ctx.dispatch_rpc(&mut s1, "stationSvc", None, "Dock", &[PyRep::Integer(jita_agent_station)], &kw, None).await.unwrap();
+    ctx.dispatch_rpc(&mut s1, "agentMgr", None, "DoAction", &[PyRep::Integer(6), PyRep::Integer(s1_mids[1])], &kw, None).await.unwrap();
 
     // s2's mission NPC is still alive and independent; s2 destroys it and completes s2_mid_1
     ctx.db.with_mut_snapshot(|snap| {
@@ -627,17 +636,18 @@ async fn test_review_r8_regressions() {
     });
     ctx.invalidate_ship_fitting(100_000_002);
     ctx.dispatch_rpc(&mut s2, "keeper", None, "ActivateAccelerationGate", &[PyRep::Integer(s2_mid_1)], &kw, None).await.unwrap();
-    ctx.dispatch_rpc(&mut s2, "agentMgr", None, "DoAction", &[PyRep::Integer(7), PyRep::Integer(s2_mid_1)], &kw, None).await.unwrap();
-
-    // Dock back to the Jita agent station so s1 is co-located for accepting/abandoning s1_mid_3
-    ctx.dispatch_rpc(&mut s1, "beyonce", Some(s1_b_id), "CmdWarpToStuff", &[PyRep::String("item".into()), PyRep::Integer(jita_agent_station)], &kw, None).await.unwrap();
+    let s2_remote_err = ctx.dispatch_rpc(&mut s2, "agentMgr", None, "DoAction", &[PyRep::Integer(7), PyRep::Integer(s2_mid_1)], &kw, None).await.unwrap_err();
+    assert_eq!(s2_remote_err.code, "CannotCompleteRemotely");
+    ctx.dispatch_rpc(&mut s2, "beyonce", Some(s2_b_id), "CmdWarpToStuff", &[PyRep::String("item".into()), PyRep::Integer(jita_agent_station)], &kw, None).await.unwrap();
     for _ in 0..200 {
         let _ = jita_handle.step_manual(1.0).await.unwrap();
     }
     ctx.advance_secs(15);
-    ctx.dispatch_rpc(&mut s1, "stationSvc", None, "Dock", &[PyRep::Integer(jita_agent_station)], &kw, None).await.unwrap();
+    ctx.dispatch_rpc(&mut s2, "stationSvc", None, "Dock", &[PyRep::Integer(jita_agent_station)], &kw, None).await.unwrap();
+    ctx.dispatch_rpc(&mut s2, "agentMgr", None, "DoAction", &[PyRep::Integer(6), PyRep::Integer(s2_mid_1)], &kw, None).await.unwrap();
 
-    // Mission abandon/decline via RemoveOfferFromJournal despawns the pocket NPC and clears the journal entry
+    // s1 is already docked at `jita_agent_station` from turning in `s1_mids[1]`.
+    // RemoveOfferFromJournal must reject Accepted missions (`InvalidMissionState`), while DoAction(11) Quit despawns the pocket NPC and clears the journal entry.
     let rm_1003 = ctx.dispatch_rpc(&mut s1, "agentMgr", None, "DoAction", &[PyRep::Integer(2)], &kw, None).await.unwrap();
     let s1_mid_3 = agent_action_info(&rm_1003).dict_get("missionID").unwrap().as_i64().unwrap();
     let am_1003 = ctx.dispatch_rpc(&mut s1, "agentMgr", None, "DoAction", &[PyRep::Integer(3), PyRep::Integer(s1_mid_3)], &kw, None).await.unwrap();
@@ -666,7 +676,10 @@ async fn test_review_r8_regressions() {
     }
     ctx.advance_secs(15);
     ctx.dispatch_rpc(&mut s1, "stationSvc", None, "Dock", &[PyRep::Integer(jita_agent_station)], &kw, None).await.unwrap();
-    ctx.dispatch_rpc(&mut s1, "agentMgr", None, "RemoveOfferFromJournal", &[PyRep::Integer(s1_mid_3)], &kw, None).await.unwrap();
+    let remove_accepted_err = ctx.dispatch_rpc(&mut s1, "agentMgr", None, "RemoveOfferFromJournal", &[PyRep::Integer(s1_mid_3)], &kw, None).await.unwrap_err();
+    assert_eq!(remove_accepted_err.code, "InvalidMissionState");
+    assert!(jita_handle.get_ball_snapshot(npc_1003).await.unwrap().is_some(), "rejected RemoveOfferFromJournal must leave accepted mission NPC intact");
+    ctx.dispatch_rpc(&mut s1, "agentMgr", None, "DoAction", &[PyRep::Integer(11), PyRep::Integer(s1_mid_3)], &kw, None).await.unwrap();
     assert!(jita_handle.get_ball_snapshot(npc_1003).await.unwrap().is_none());
 
     // N1, N2 & R36-P1-7: Cannot abandon an already completed or already quit mission, cannot re-accept either, and client cannot supply mission_id to DoAction(RequestMission)

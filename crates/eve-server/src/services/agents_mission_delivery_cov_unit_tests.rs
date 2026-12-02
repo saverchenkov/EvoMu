@@ -582,6 +582,42 @@ fn non_courier_delivery_excludes_fitted_non_empty_locked_and_handles_trit_and_no
             ..Default::default()
         },
     );
+    // None agent_station_id (in-space agent) must NOT qualify items in arbitrary station hangars;
+    // it requires items in the pilot's active ship Cargo / SpecializedOreHold.
+    let err_no_station = verify_and_consume_mission_delivery_items(
+        &mut snap,
+        char_id,
+        54,
+        2000,
+        5,
+        false,
+        false,
+        None,
+        None,
+        Some(ship_id),
+        None,
+        None,
+        false,
+    )
+    .expect_err("None agent_station_id must not consume items from arbitrary remote hangars");
+    assert_eq!(err_no_station.code, "MissionIncomplete");
+    assert_eq!(snap.items.get(&99_300_021).map(|i| i.quantity), Some(8));
+    assert_eq!(snap.items.get(&99_300_011).map(|i| i.quantity), Some(5)); // locked hangar item still untouched
+
+    // Moving the delivery goods into active ship Cargo satisfies in-space (None station) delivery.
+    snap.items.insert(
+        99_300_022,
+        InventoryItemRecord {
+            item_id: 99_300_022,
+            type_id: 2000,
+            owner_id: char_id,
+            location_id: ship_id,
+            flag: InventoryFlag::Cargo,
+            quantity: 8,
+            singleton: false,
+            ..Default::default()
+        },
+    );
     verify_and_consume_mission_delivery_items(
         &mut snap,
         char_id,
@@ -597,9 +633,42 @@ fn non_courier_delivery_excludes_fitted_non_empty_locked_and_handles_trit_and_no
         None,
         false,
     )
-    .expect("None agent_station_id bypasses station check and consumes Hangar");
-    assert_eq!(snap.items.get(&99_300_021).map(|i| i.quantity), Some(3));
-    assert_eq!(snap.items.get(&99_300_011).map(|i| i.quantity), Some(5)); // locked hangar item still untouched
+    .expect("None agent_station_id consumes from active ship Cargo");
+    assert_eq!(snap.items.get(&99_300_022).map(|i| i.quantity), Some(3));
+
+    // Trade mission (allow_ship_cargo_delivery == false, Some station) requesting Tritanium (34)
+    // must NOT accept Tritanium from active ship Cargo (no hardcoded type_id == 34 bypass).
+    snap.items.insert(
+        99_300_023,
+        InventoryItemRecord {
+            item_id: 99_300_023,
+            type_id: 34,
+            owner_id: char_id,
+            location_id: ship_id,
+            flag: InventoryFlag::Cargo,
+            quantity: 100,
+            singleton: false,
+            ..Default::default()
+        },
+    );
+    let err_trit_cargo = verify_and_consume_mission_delivery_items(
+        &mut snap,
+        char_id,
+        56,
+        34,
+        50,
+        false,
+        false,
+        Some(station_a),
+        Some(station_a),
+        Some(ship_id),
+        None,
+        None,
+        false,
+    )
+    .expect_err("station trade mission must not accept Tritanium from ship Cargo when allow_ship_cargo_delivery is false");
+    assert_eq!(err_trit_cargo.code, "MissionIncomplete");
+    assert_eq!(snap.items.get(&99_300_023).map(|i| i.quantity), Some(100));
 
     verify_and_consume_mission_delivery_items(
         &mut snap,

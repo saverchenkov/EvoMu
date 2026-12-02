@@ -1522,7 +1522,14 @@ async fn agent_warp_guards_reject_docked_cloaked_and_scrambled_without_mutating_
     let _ = sys_handle
         .set_movement_mode(
             ship_id,
-            eve_destiny::MovementMode::new_warp(ship_origin, far_bm_pos, 3.0),
+            eve_destiny::MovementMode::Warp {
+                origin: ship_origin,
+                destination: far_bm_pos,
+                warp_speed_au_s: 3.0,
+                total_distance: (far_bm_pos - ship_origin).length(),
+                phase: eve_destiny::WarpPhase::Cruising,
+                elapsed_warp_time: 10.0,
+            },
         )
         .await;
     let err_in_warp = handle_with_bound(
@@ -2006,7 +2013,8 @@ async fn v24_warp_to_location_ordinal_bookmark_referring_agent_fleet_and_p2_fixe
     sess.ship_id = Some(ship_fc);
     let bound = bound_agent(char_fc, agent.agent_id);
 
-    // 1. GetMyJournalDetails emits ordinal locationNumber 0 and 1 for the two mission bookmarks.
+    // 1. GetMyJournalDetails emits only the mission's linked `bookmark_id` (`bm0_id`) at ordinal 0;
+    //    unlinked personal bookmarks whose memo contains "Mission Pocket" (`bm1_id`) are ignored.
     let journal = handle_with_bound(
         &ctx,
         &mut sess,
@@ -2032,18 +2040,19 @@ async fn v24_warp_to_location_ordinal_bookmark_referring_agent_fleet_and_p2_fixe
     let PyRep::List(bm_rows) = &m_tuple[6] else {
         panic!("expected bookmark list");
     };
-    assert_eq!(bm_rows.len(), 2);
+    assert_eq!(bm_rows.len(), 1);
+    assert_eq!(
+        bm_rows[0].dict_get("bookmarkID").and_then(|v| v.as_i64()),
+        Some(bm0_id)
+    );
     assert_eq!(
         bm_rows[0].dict_get("locationNumber").and_then(|v| v.as_i64()),
         Some(0)
     );
-    assert_eq!(
-        bm_rows[1].dict_get("locationNumber").and_then(|v| v.as_i64()),
-        Some(1)
-    );
 
-    // 2. V24 5-arg WarpToLocation("dungeon", 1, 0.0, false, referringAgentID) resolves ordinal bookmark #1!
-    let res_ref = handle(
+    // 2. V24 5-arg WarpToLocation("dungeon", 1, ...) must reject unlinked memo-spoofed bookmark #1,
+    //    while locationNumber=0 warps to the mission's linked bookmark `bm0_pos`.
+    let err_spoof = handle(
         &ctx,
         &mut sess,
         "agentMgr",
@@ -2059,20 +2068,39 @@ async fn v24_warp_to_location_ordinal_bookmark_referring_agent_fleet_and_p2_fixe
     )
     .await
     .unwrap()
+    .unwrap_err();
+    assert_eq!(err_spoof.code, "InvalidMissionLocation");
+
+    let res_ref = handle(
+        &ctx,
+        &mut sess,
+        "agentMgr",
+        "WarpToLocation",
+        &[
+            PyRep::String(LOC_DUNGEON.into()),
+            PyRep::Integer(0),
+            PyRep::Real(0.0),
+            PyRep::Bool(false),
+            PyRep::Integer(agent.agent_id),
+        ],
+        &kw,
+    )
+    .await
+    .unwrap()
     .unwrap();
     assert_eq!(res_ref, PyRep::Bool(true));
-    let (_, ball1) = sys_handle.get_ball_snapshot(ship_fc).await.unwrap().unwrap();
-    match ball1.mode {
+    let (_, ball0) = sys_handle.get_ball_snapshot(ship_fc).await.unwrap().unwrap();
+    match ball0.mode {
         eve_destiny::MovementMode::Warp { destination, .. } => {
             assert!(
-                destination.distance(bm1_pos) < 1.0,
-                "locationNumber=1 must warp to bm1 ({bm1_pos:?}), got {destination:?}"
+                destination.distance(bm0_pos) < 1.0,
+                "locationNumber=0 must warp to bm0 ({bm0_pos:?}), got {destination:?}"
             );
         }
-        other => panic!("expected Warp to bm1, got {other:?}"),
+        other => panic!("expected Warp to bm0, got {other:?}"),
     }
 
-    // 3. Bound agent moniker with locationNumber=1 also resolves bookmark #1.
+    // 3. Bound agent moniker with locationNumber=0 also resolves linked bookmark #0.
     let _ = sys_handle
         .set_movement_mode(ship_fc, eve_destiny::MovementMode::Stop)
         .await;
@@ -2084,7 +2112,7 @@ async fn v24_warp_to_location_ordinal_bookmark_referring_agent_fleet_and_p2_fixe
         "WarpToLocation",
         &[
             PyRep::String(LOC_DUNGEON.into()),
-            PyRep::Integer(1),
+            PyRep::Integer(0),
             PyRep::Real(0.0),
             PyRep::Bool(false),
         ],
@@ -2944,7 +2972,8 @@ async fn courier_legacy_mission_id_warps_to_destination_station_and_explicit_sec
         other => panic!("expected Warp to dest_st, got {other:?}"),
     }
 
-    // 2. Explicit ordinal 1 selecting a valid station bookmark short-circuits ahead of dest_sid.
+    // 2. Unlinked bookmark with memo "Mission Pocket Secondary" does NOT hijack ordinal 1,
+    //    whereas linking `sec_bm_id` as `m.bookmark_id` makes ordinal 0 warp to `alt_st`.
     let _ = sys_handle
         .set_movement_mode(ship_id, eve_destiny::MovementMode::Stop)
         .await;
@@ -2956,7 +2985,7 @@ async fn courier_legacy_mission_id_warps_to_destination_station_and_explicit_sec
         .await
         .unwrap()
         .unwrap();
-    let res_sec = handle(
+    let err_unlinked_ord1 = handle(
         &ctx,
         &mut sess,
         "agentMgr",
@@ -2964,6 +2993,30 @@ async fn courier_legacy_mission_id_warps_to_destination_station_and_explicit_sec
         &[
             PyRep::String("objective.destination".into()),
             PyRep::Integer(1),
+            PyRep::Real(0.0),
+            PyRep::Bool(false),
+            PyRep::Integer(agent.agent_id),
+        ],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(err_unlinked_ord1.code, "InvalidMissionLocation");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::edit(snap, char_id, mission_id, |m| {
+            m.bookmark_id = Some(sec_bm_id);
+        });
+    });
+    let res_sec = handle(
+        &ctx,
+        &mut sess,
+        "agentMgr",
+        "WarpToLocation",
+        &[
+            PyRep::String("objective.destination".into()),
+            PyRep::Integer(0),
             PyRep::Real(0.0),
             PyRep::Bool(false),
             PyRep::Integer(agent.agent_id),
@@ -2986,7 +3039,7 @@ async fn courier_legacy_mission_id_warps_to_destination_station_and_explicit_sec
         other => panic!("expected Warp to alt_st, got {other:?}"),
     }
 
-    // 3. Non-station secondary bookmark falls through cleanly to dest_st.
+    // 3. Non-station linked bookmark falls through cleanly to dest_st.
     let _ = sys_handle
         .set_movement_mode(ship_id, eve_destiny::MovementMode::Stop)
         .await;
@@ -3008,7 +3061,7 @@ async fn courier_legacy_mission_id_warps_to_destination_station_and_explicit_sec
         "WarpToLocation",
         &[
             PyRep::String("objective.destination".into()),
-            PyRep::Integer(1),
+            PyRep::Integer(0),
             PyRep::Real(0.0),
             PyRep::Bool(false),
             PyRep::Integer(agent.agent_id),
@@ -3027,7 +3080,7 @@ async fn courier_legacy_mission_id_warps_to_destination_station_and_explicit_sec
         other => panic!("expected fallback Warp to dest_st, got {other:?}"),
     }
 
-    // 4. Expired secondary station bookmark also falls through cleanly to dest_st.
+    // 4. Expired linked station bookmark also falls through cleanly to dest_st.
     let _ = sys_handle
         .set_movement_mode(ship_id, eve_destiny::MovementMode::Stop)
         .await;
@@ -3050,7 +3103,7 @@ async fn courier_legacy_mission_id_warps_to_destination_station_and_explicit_sec
         "WarpToLocation",
         &[
             PyRep::String("objective.destination".into()),
-            PyRep::Integer(1),
+            PyRep::Integer(0),
             PyRep::Real(0.0),
             PyRep::Bool(false),
             PyRep::Integer(agent.agent_id),
@@ -3169,8 +3222,9 @@ async fn find_accepted_mission_ordinal_precedes_small_mission_id_under_agent_sel
     sess.ship_id = Some(ship_id);
     let bound = bound_agent(char_id, agent.agent_id);
 
-    // Both unbound referringAgentID and bound agent moniker with mission_id == 1 (< 64) and
-    // loc == 1 must resolve ordinal bookmark #1 (bm1_pos), not m.bookmark_id (bm0_pos).
+    // Unlinked personal bookmark `bm1` with memo "Mission Pocket" must NOT hijack ordinal 1:
+    // both unbound referringAgentID and bound agent moniker with mission_id == 1 and loc == 1
+    // resolve via mission_id to the linked `m.bookmark_id` (`bm0_pos`), ignoring spoofed `bm1_pos`.
     let res_ref = handle(
         &ctx,
         &mut sess,
@@ -3192,9 +3246,9 @@ async fn find_accepted_mission_ordinal_precedes_small_mission_id_under_agent_sel
     let (_, b_ref) = sys_handle.get_ball_snapshot(ship_id).await.unwrap().unwrap();
     match b_ref.mode {
         eve_destiny::MovementMode::Warp { destination, .. } => {
-            assert!(destination.distance(bm1_pos) < 1.0);
+            assert!(destination.distance(bm0_pos) < 1.0);
         }
-        other => panic!("expected Warp to bm1, got {other:?}"),
+        other => panic!("expected Warp to linked bm0, got {other:?}"),
     }
 
     let _ = sys_handle
@@ -3208,7 +3262,7 @@ async fn find_accepted_mission_ordinal_precedes_small_mission_id_under_agent_sel
         "WarpToLocation",
         &[
             PyRep::String("dungeon".into()),
-            PyRep::Integer(1),
+            PyRep::Integer(0),
             PyRep::Real(0.0),
             PyRep::Bool(false),
         ],
@@ -3221,9 +3275,9 @@ async fn find_accepted_mission_ordinal_precedes_small_mission_id_under_agent_sel
     let (_, b_bound) = sys_handle.get_ball_snapshot(ship_id).await.unwrap().unwrap();
     match b_bound.mode {
         eve_destiny::MovementMode::Warp { destination, .. } => {
-            assert!(destination.distance(bm1_pos) < 1.0);
+            assert!(destination.distance(bm0_pos) < 1.0);
         }
-        other => panic!("expected Warp to bm1 via bound agent, got {other:?}"),
+        other => panic!("expected Warp to linked bm0 via bound agent, got {other:?}"),
     }
 }
 

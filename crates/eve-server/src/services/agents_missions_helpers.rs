@@ -3,10 +3,208 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-use eve_db::{MissionState, StandingTransactionRecord};
+use eve_db::{
+    MissionInstanceStore, MissionKind, MissionState, OwnerNoteRecord, SolarSystemId,
+    StandingTransactionRecord, WorldStateSnapshot,
+};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, ClientError, PyRep};
-use std::collections::HashMap;
+use eve_sde::{AgentInfo, MissionTemplate, SdeRegistry, TypeId};
+use glam::DVec3;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+
+/// EVE static type IDs referenced across mission briefings, objectives, and in-space agents.
+pub const TYPE_SOLAR_SYSTEM: i64 = 5;
+pub const TYPE_AGENT_IN_SPACE: u32 = 24;
+pub const TYPE_CREDITS: i64 = 29;
+pub const TYPE_TRITANIUM: TypeId = 34;
+pub const TYPE_DEFAULT_STATION: i64 = 1529;
+pub const TYPE_DEFAULT_PIRATE_TAG: TypeId = 17_202;
+
+/// Canonical V24 EVE `agentTypeID` values (`sde_agents.agent_type_id`).
+pub const AGENT_TYPE_BASIC: u32 = 2;
+pub const AGENT_TYPE_TUTORIAL: u32 = 3;
+pub const AGENT_TYPE_RESEARCH: u32 = 4;
+pub const AGENT_TYPE_CONCORD_DATA_CENTER: u32 = 5;
+pub const AGENT_TYPE_GENERIC_STORYLINE: u32 = 6;
+pub const AGENT_TYPE_STORYLINE: u32 = 7;
+pub const AGENT_TYPE_EVENT_COSMOS: u32 = 8;
+pub const AGENT_TYPE_FACTIONAL_WARFARE: u32 = 9;
+pub const AGENT_TYPE_EPIC_ARC: u32 = 10;
+pub const AGENT_TYPE_AURA: u32 = 11;
+pub const AGENT_TYPE_CAREER: u32 = 12;
+pub const AGENT_TYPE_HERALDRY: u32 = 13;
+
+/// Canonical V24 EVE NPC corporation `divisionID` values (`sde_agents.division_id`).
+pub const DIVISION_RESEARCH: u32 = 18;
+pub const DIVISION_DISTRIBUTION: u32 = 22;
+pub const DIVISION_MINING: u32 = 23;
+pub const DIVISION_SECURITY: u32 = 24;
+pub const DIVISION_HERALDRY: u32 = 37;
+
+/// R&D agent prerequisite and research-point skill type IDs.
+pub const SKILL_SCIENCE: TypeId = 3402;
+pub const SKILL_MECHANICS: TypeId = 3392;
+pub const SKILL_POWER_GRID_MANAGEMENT: TypeId = 3413;
+pub const SKILL_CPU_MANAGEMENT: TypeId = 3426;
+pub const SKILL_RESEARCH_PROJECT_MANAGEMENT: TypeId = 12179;
+pub const SKILL_NEGOTIATION: TypeId = 3356;
+
+/// Default EVE Online mission offer and accepted expiration windows (7 days).
+pub const DEFAULT_MISSION_OFFER_DURATION_SECS: u64 = 7 * 86_400;
+pub const DEFAULT_MISSION_ACCEPT_DURATION_SECS: u64 = 7 * 86_400;
+
+/// Returns the offer expiration window in seconds for a mission offer.
+pub fn mission_offer_duration_secs(_kind: MissionKind, _is_storyline: bool) -> u64 {
+    DEFAULT_MISSION_OFFER_DURATION_SECS
+}
+
+/// Returns the accepted mission completion window in seconds.
+pub fn mission_accept_duration_secs(_kind: MissionKind) -> u64 {
+    DEFAULT_MISSION_ACCEPT_DURATION_SECS
+}
+
+/// Canonical V24 `agentMgr.DoAction` dialogue button / action IDs (`1..=19`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
+pub(crate) enum AgentDialogueAction {
+    ViewMission = 1,
+    RequestMission = 2,
+    Accept = 3,
+    AcceptChoice = 4,
+    AcceptRemotely = 5,
+    Complete = 6,
+    CompleteRemotely = 7,
+    Continue = 8,
+    Decline = 9,
+    Defer = 10,
+    Quit = 11,
+    StartResearch = 12,
+    CancelResearch = 13,
+    BuyDatacores = 14,
+    LocateCharacter = 15,
+    LocateAccept = 16,
+    LocateReject = 17,
+    Yes = 18,
+    No = 19,
+}
+
+impl AgentDialogueAction {
+    pub(crate) const fn try_from_i64(value: i64) -> Option<Self> {
+        match value {
+            1 => Some(Self::ViewMission),
+            2 => Some(Self::RequestMission),
+            3 => Some(Self::Accept),
+            4 => Some(Self::AcceptChoice),
+            5 => Some(Self::AcceptRemotely),
+            6 => Some(Self::Complete),
+            7 => Some(Self::CompleteRemotely),
+            8 => Some(Self::Continue),
+            9 => Some(Self::Decline),
+            10 => Some(Self::Defer),
+            11 => Some(Self::Quit),
+            12 => Some(Self::StartResearch),
+            13 => Some(Self::CancelResearch),
+            14 => Some(Self::BuyDatacores),
+            15 => Some(Self::LocateCharacter),
+            16 => Some(Self::LocateAccept),
+            17 => Some(Self::LocateReject),
+            18 => Some(Self::Yes),
+            19 => Some(Self::No),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn as_i64(self) -> i64 {
+        self as i64
+    }
+
+    pub(crate) const fn is_special(self) -> bool {
+        matches!(
+            self,
+            Self::StartResearch
+                | Self::CancelResearch
+                | Self::BuyDatacores
+                | Self::LocateCharacter
+                | Self::LocateAccept
+                | Self::LocateReject
+                | Self::Yes
+                | Self::No
+        )
+    }
+}
+
+/// Resolves a character's active solar system ID from the session, falling back to the
+/// persisted character row when the session has not cached `solar_system_id`.
+pub(crate) fn resolve_character_solar_system_id(
+    ctx: &ServerContext,
+    session: &SessionState,
+    char_id: i64,
+) -> Option<u32> {
+    session.solar_system_id.or_else(|| {
+        ctx.db
+            .with_snapshot(|snap| snap.characters.get(&char_id).map(|c| c.solar_system_id))
+    })
+}
+
+/// Shared remote accept/completion eligibility rule: storyline missions, Data Center / COSMOS
+/// special agents, and Anomic Burner encounters may be accepted or completed remotely (when no
+/// physical item turn-in is required for completion).
+pub(crate) fn is_mission_remote_eligible(
+    agent_info: &AgentInfo,
+    tmpl: Option<&MissionTemplate>,
+    is_anomic_burner: bool,
+) -> bool {
+    is_storyline_agent_type(agent_info.agent_type_id)
+        || tmpl.is_some_and(is_storyline_template)
+        || matches!(
+            agent_info.agent_type_id,
+            AGENT_TYPE_CONCORD_DATA_CENTER | AGENT_TYPE_EVENT_COSMOS
+        )
+        || is_anomic_burner
+}
+
+/// Resolves the canonical initial encounter wave count, wave NPC type list, and objective text
+/// once at offer time so offer and accept never disagree on wave size or ship pool.
+///
+/// When a Wiki deadspace layout exists for `tmpl.dungeon_id`, `wave_tids` stays empty so
+/// `agents_missions_dungeon` materializes the multi-room Wiki dungeon verbatim while reporting
+/// its exact initial NPC count.
+pub(crate) fn resolve_initial_encounter_wave(
+    ctx: &ServerContext,
+    tmpl: &MissionTemplate,
+    agent_info: &AgentInfo,
+    target_sys: u32,
+) -> (u32, Vec<TypeId>, String) {
+    let enc = resolve_security_mission_encounter(ctx, tmpl, agent_info, target_sys);
+    let wiki_count = tmpl
+        .dungeon_id
+        .filter(|&d| d > 0)
+        .and_then(|sde_did| {
+            super::agents_missions_dungeon::count_wiki_dungeon_initial_npcs(
+                ctx,
+                target_sys,
+                sde_did,
+                &tmpl.title,
+            )
+        });
+    if let Some(wiki_cnt) = wiki_count {
+        return (wiki_cnt.max(1), Vec::new(), enc.objective_text);
+    }
+    let count = enc.wave_npc_count.max(1) as usize;
+    let pool = enc.npc_type_ids.as_slice();
+    let mut wave_tids = Vec::with_capacity(count);
+    for i in 0..count {
+        let tid = if !pool.is_empty() {
+            pool[i % pool.len()]
+        } else {
+            resolve_mission_npc_type(ctx)
+        };
+        wave_tids.push(tid);
+    }
+    (count as u32, wave_tids, enc.objective_text)
+}
 
 /// Maps an internal [`eve_db::MissionInstanceStore`] invariant error into a typed [`BridgeRpcError`].
 pub fn mission_store_rpc_err(err: impl std::fmt::Display) -> BridgeRpcError {
@@ -40,15 +238,18 @@ pub fn is_storyline_template(tmpl: &eve_sde::MissionTemplate) -> bool {
 }
 
 pub fn is_storyline_agent_type(agent_type_id: u32) -> bool {
-    matches!(agent_type_id, 6 | 7)
+    matches!(
+        agent_type_id,
+        AGENT_TYPE_GENERIC_STORYLINE | AGENT_TYPE_STORYLINE
+    )
 }
 
 pub fn is_unsupported_direct_agent_type(agent_type_id: u32) -> bool {
-    matches!(agent_type_id, 11 | 12)
+    matches!(agent_type_id, AGENT_TYPE_AURA | AGENT_TYPE_CAREER)
 }
 
 pub fn is_rnd_agent(agent: &eve_sde::AgentInfo) -> bool {
-    agent.agent_type_id == 4
+    agent.agent_type_id == AGENT_TYPE_RESEARCH
 }
 
 pub fn is_fw_agent(agent: &eve_sde::AgentInfo) -> bool {
@@ -84,7 +285,7 @@ pub fn mission_matches_agent_pool(
         return false;
     }
     let ct = tmpl.content_template.as_deref().unwrap_or_default();
-    if ct.contains("EpicArc") && agent.agent_type_id != 10 {
+    if ct.contains("EpicArc") && agent.agent_type_id != AGENT_TYPE_EPIC_ARC {
         return false;
     }
     let title_lc = tmpl.title.to_lowercase();
@@ -92,20 +293,22 @@ pub fn mission_matches_agent_pool(
         return false;
     }
     match agent.agent_type_id {
-        10 => ct.contains("EpicArc"),
-        4 => ct.contains("Research"),
-        13 => ct.contains("Heraldry") || ct.contains("BasicKill"),
-        12 => ct.contains("BasicKill") || ct.contains("BasicCourier") || ct.contains("BasicMining"),
-        5 | 8 => {
+        AGENT_TYPE_EPIC_ARC => ct.contains("EpicArc"),
+        AGENT_TYPE_RESEARCH => ct.contains("Research"),
+        AGENT_TYPE_HERALDRY => ct.contains("Heraldry") || ct.contains("BasicKill"),
+        AGENT_TYPE_CAREER => {
+            ct.contains("BasicKill") || ct.contains("BasicCourier") || ct.contains("BasicMining")
+        }
+        AGENT_TYPE_CONCORD_DATA_CENTER | AGENT_TYPE_EVENT_COSMOS => {
             ct.contains("BasicKill") || ct.contains("BasicCourier") || ct.contains("BasicTrade")
         }
-        11 => false,
+        AGENT_TYPE_AURA => false,
         _ => match agent.division_id {
-            18 => ct.contains("Research") || tmpl.is_courier,
-            22 => ct.contains("BasicCourier"),
-            23 => ct.contains("BasicMining") || title_lc.contains("mining"),
-            24 => ct.contains("BasicKill"),
-            37 => ct.contains("Heraldry") || ct.contains("BasicKill"),
+            DIVISION_RESEARCH => ct.contains("Research") || tmpl.is_courier,
+            DIVISION_DISTRIBUTION => ct.contains("BasicCourier"),
+            DIVISION_MINING => ct.contains("BasicMining") || title_lc.contains("mining"),
+            DIVISION_SECURITY => ct.contains("BasicKill"),
+            DIVISION_HERALDRY => ct.contains("Heraldry") || ct.contains("BasicKill"),
             _ => ct.contains("BasicKill") || ct.contains("BasicCourier"),
         },
     }
@@ -603,7 +806,8 @@ fn classify_reward_category(
     let ct = tmpl
         .and_then(|t| t.content_template.as_deref())
         .unwrap_or_default();
-    if ct.contains("EpicArc") || agent_info.is_some_and(|a| a.agent_type_id == 10) {
+    if ct.contains("EpicArc") || agent_info.is_some_and(|a| a.agent_type_id == AGENT_TYPE_EPIC_ARC)
+    {
         return MissionRewardCategory::EpicArc;
     }
     if tmpl.is_some_and(is_storyline_template)
@@ -611,13 +815,13 @@ fn classify_reward_category(
     {
         return MissionRewardCategory::Storyline;
     }
-    if agent_info.is_some_and(|a| a.agent_type_id == 12) {
+    if agent_info.is_some_and(|a| a.agent_type_id == AGENT_TYPE_CAREER) {
         return MissionRewardCategory::Career;
     }
-    if agent_info.is_some_and(|a| a.agent_type_id == 5) {
+    if agent_info.is_some_and(|a| a.agent_type_id == AGENT_TYPE_CONCORD_DATA_CENTER) {
         return MissionRewardCategory::DataCenter;
     }
-    if agent_info.is_some_and(|a| a.agent_type_id == 8) {
+    if agent_info.is_some_and(|a| a.agent_type_id == AGENT_TYPE_EVENT_COSMOS) {
         return MissionRewardCategory::Cosmos;
     }
     if ct.contains("Research") || agent_info.is_some_and(is_rnd_agent) {
@@ -625,7 +829,7 @@ fn classify_reward_category(
     }
     if ct.contains("Mining")
         || norm_title.contains("mining")
-        || (!ct.contains("Kill") && agent_info.is_some_and(|a| a.division_id == 23))
+        || (!ct.contains("Kill") && agent_info.is_some_and(|a| a.division_id == DIVISION_MINING))
     {
         return MissionRewardCategory::Mining;
     }
@@ -800,8 +1004,9 @@ pub fn resolve_mission_reward_definition(
         .and_then(|d| d.difficulty)
         .and_then(|d| u8::try_from(d).ok())
         .filter(|&d| (1..=5).contains(&d));
-    let is_storyline_or_epic = agent_info
-        .is_some_and(|a| is_storyline_agent_type(a.agent_type_id) || a.agent_type_id == 10)
+    let is_storyline_or_epic = agent_info.is_some_and(|a| {
+        is_storyline_agent_type(a.agent_type_id) || a.agent_type_id == AGENT_TYPE_EPIC_ARC
+    })
         || tmpl.is_some_and(|t| {
             is_storyline_template(t)
                 || t.content_template
@@ -830,7 +1035,7 @@ pub fn resolve_mission_reward_definition(
         t.content_template
             .as_deref()
             .is_some_and(|ct| ct.contains("Heraldry"))
-    }) || agent_info.is_some_and(|a| a.agent_type_id == 13);
+    }) || agent_info.is_some_and(|a| a.agent_type_id == AGENT_TYPE_HERALDRY);
 
     let mut def = if let Some(wiki_def) =
         wiki_mission_reward_override(mission_id, &norm_title, effective_lvl)
@@ -886,7 +1091,7 @@ pub fn resolve_mission_reward_definition(
         )
     };
 
-    // Data Center (5), COSMOS (8), Epic Arc (10), Tutorial (11), Career (12), R&D, and Storyline agents pay 0 LP.
+    // Data Center, COSMOS, Epic Arc, Aura, Career, R&D, and Storyline agents pay 0 LP.
     let is_rnd_mission = agent_info.is_some_and(is_rnd_agent)
         || tmpl.is_some_and(|t| {
             t.content_template
@@ -896,7 +1101,14 @@ pub fn resolve_mission_reward_definition(
     let no_lp_agent = agent_info.is_some_and(|a| {
         is_rnd_agent(a)
             || is_storyline_agent_type(a.agent_type_id)
-            || matches!(a.agent_type_id, 5 | 8 | 10..=12)
+            || matches!(
+                a.agent_type_id,
+                AGENT_TYPE_CONCORD_DATA_CENTER
+                    | AGENT_TYPE_EVENT_COSMOS
+                    | AGENT_TYPE_EPIC_ARC
+                    | AGENT_TYPE_AURA
+                    | AGENT_TYPE_CAREER
+            )
     });
     let no_lp_tmpl = tmpl.is_some_and(|t| {
         is_storyline_template(t)
@@ -1297,6 +1509,19 @@ pub async fn abandon_or_decline_mission(
     char_id: i64,
     mission_id: u32,
 ) -> Result<(String, bool, bool), BridgeRpcError> {
+    abandon_or_decline_mission_with_expected_state(ctx, session, char_id, mission_id, None).await
+}
+
+/// Abandons an accepted mission (`Quit`) or declines an offered mission (`Declined`), optionally
+/// enforcing `expected_state` so `RemoveOfferFromJournal` can only remove `Offered` missions
+/// without ever quitting an `Accepted` mission.
+pub async fn abandon_or_decline_mission_with_expected_state(
+    ctx: &ServerContext,
+    session: &SessionState,
+    char_id: i64,
+    mission_id: u32,
+    expected_state: Option<MissionState>,
+) -> Result<(String, bool, bool), BridgeRpcError> {
     let (m_sys_id, ball_ids, ast_id, st_changes, new_state, penalty_applied, was_accepted) =
         ctx.db.try_with_mut_snapshot(|snap| {
             let Some(existing) = snap.missions.get_by_character_template(char_id, mission_id)
@@ -1318,6 +1543,20 @@ pub async fn abandon_or_decline_mission(
                     ),
                     client_error: None,
                 });
+            }
+            if let Some(required) = expected_state {
+                if existing.state != required {
+                    let msg = format!(
+                        "Mission {mission_id} is in state '{}', expected '{}'",
+                        existing.state.as_str(),
+                        required.as_str()
+                    );
+                    return Err(BridgeRpcError::with_client_error(
+                        "InvalidMissionState",
+                        msg.clone(),
+                        ClientError::CustomInfo(msg),
+                    ));
+                }
             }
             let was_accepted = existing.state == MissionState::Accepted;
             let m_sys_id = existing.solar_system_id;
@@ -1403,12 +1642,6 @@ pub async fn abandon_or_decline_mission(
                 }
                 if let Some(bmid) = m_bmid {
                     snap.bookmarks.remove(&bmid);
-                } else {
-                    snap.bookmarks.retain(|_, b| {
-                        !(b.owner_id == char_id
-                            && b.solar_system_id == m_sys_id
-                            && b.memo == "Mission Pocket Destination")
-                    });
                 }
             } else if !is_rnd {
                 // R&D agent mission decline has no standing penalty and does not stop research
@@ -2299,6 +2532,576 @@ pub fn hydrate_mission_from_history_entry(
         }
     }
     inst
+}
+
+/// Returns `true` only for regular Security/Distribution/Mining (`2`), R&D (`4`), and Epic Arc (`10`, `11`)
+/// agents that increment the 16-mission Storyline counter (`feat:pve.storyline-offer-counter`),
+/// excluding Tutorial (`3`), Data Center (`5`), Storyline (`6`, `7`), CONCORD/COSMOS (`8`), FW (`9`), and Career (`12`).
+pub fn is_storyline_qualifying_agent_type(agent_type_id: u32) -> bool {
+    matches!(
+        agent_type_id,
+        AGENT_TYPE_BASIC | AGENT_TYPE_RESEARCH | AGENT_TYPE_EPIC_ARC | AGENT_TYPE_AURA
+    )
+}
+
+fn rnd_skill_level(snap: &WorldStateSnapshot, char_id: i64, type_id: TypeId) -> u8 {
+    snap.skills
+        .get(&char_id)
+        .and_then(|m| m.get(&type_id))
+        .map(|s| s.level)
+        .unwrap_or(0)
+}
+
+fn agent_mission_history_note_id(char_id: i64) -> i64 {
+    -(8_300_000_000_000_i64.saturating_add(char_id.abs()))
+}
+
+pub fn record_agent_mission_completed(
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    agent_id: i64,
+) {
+    let nid = agent_mission_history_note_id(char_id);
+    let mut completed: Vec<i64> = snap
+        .owner_notes
+        .get(&nid)
+        .and_then(|n| serde_json::from_str(&n.note).ok())
+        .unwrap_or_default();
+    if !completed.contains(&agent_id) {
+        completed.push(agent_id);
+        if let Ok(note) = serde_json::to_string(&completed) {
+            snap.owner_notes.insert(
+                nid,
+                OwnerNoteRecord {
+                    note_id: nid,
+                    character_id: -5,
+                    item_id: char_id,
+                    label: format!("agent_completed:{char_id}"),
+                    note,
+                    timestamp_unix: 0,
+                },
+            );
+        }
+    }
+}
+
+pub fn has_completed_mission_with_agent(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    agent_id: i64,
+) -> bool {
+    if snap
+        .missions
+        .has_history_for_agent_state(char_id, agent_id, MissionState::Completed)
+    {
+        return true;
+    }
+    let nid = agent_mission_history_note_id(char_id);
+    snap.owner_notes
+        .get(&nid)
+        .and_then(|n| serde_json::from_str::<Vec<i64>>(&n.note).ok())
+        .is_some_and(|v| v.contains(&agent_id))
+}
+
+/// Resolves the group-333 Datacore `TypeId` matching a group-270 R&D science field skill via SDE
+/// dogma attribute `182` (`requiredSkill1`). Returns `None` for non-research skills and for science
+/// skills that have no corresponding Datacore in the V24 SDE (`feat:pve.datacore-purchase`).
+pub fn resolve_datacore_for_research_skill(
+    sde: &SdeRegistry,
+    research_type_id: TypeId,
+) -> Option<TypeId> {
+    if research_type_id == SKILL_SCIENCE || research_type_id == SKILL_RESEARCH_PROJECT_MANAGEMENT {
+        return None;
+    }
+    if !sde
+        .types
+        .get(&research_type_id)
+        .is_some_and(|t| t.group_id == 270)
+    {
+        return None;
+    }
+    sde.types
+        .values()
+        .filter(|t| {
+            t.group_id == 333
+                && t.published
+                && t.default_attributes
+                    .get(&182)
+                    .is_some_and(|&req_sk| req_sk as u32 == research_type_id)
+        })
+        .min_by_key(|t| t.type_id)
+        .map(|t| t.type_id)
+}
+
+/// Validates all R&D agent access requirements (`feat:pve.research-agent-access-requirements`):
+/// - Docked in the agent's station
+/// - Requested science field skill is offered by this R&D agent (`agent_info.research_skills`) and maps to a valid SDE Datacore
+/// - Science V
+/// - Mechanics V, Power Grid Management V, or CPU Management V
+/// - Agent's field skill >= 1
+/// - Concurrent R&D agents <= 1 + Research Project Management level (max 6)
+/// - Normal effective standing for agent level toward agent, corp, or faction (5.0 for level 4)
+/// - Effective corporation standing >= (required standing - 2.0) (3.0 for level 4)
+pub fn validate_rnd_research_access(
+    ctx: &ServerContext,
+    station_id_opt: Option<i64>,
+    sys_id: SolarSystemId,
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    agent_info: &AgentInfo,
+    requested_field_skill: Option<TypeId>,
+) -> Result<(TypeId, u8), BridgeRpcError> {
+    if station_id_opt.is_none()
+        || agent_info.solar_system_id.is_some_and(|asys| asys != sys_id)
+        || agent_info
+            .station_id
+            .is_some_and(|ast| Some(ast) != station_id_opt)
+    {
+        let msg = format!(
+            "Must be docked in R&D agent {}'s station to start research",
+            agent_info.agent_id
+        );
+        return Err(BridgeRpcError::with_client_error(
+            "AgentNotCoLocated",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+
+    let req_field_skill = match requested_field_skill {
+        Some(sk) => {
+            if resolve_datacore_for_research_skill(&ctx.sde, sk).is_none() {
+                let msg = format!(
+                    "Type {sk} is not a valid Datacore-producing R&D science field skill"
+                );
+                return Err(BridgeRpcError::with_client_error(
+                    "InvalidResearchSkill",
+                    msg.clone(),
+                    ClientError::CustomInfo(msg),
+                ));
+            }
+            if !agent_info.research_skills.is_empty() && !agent_info.research_skills.contains(&sk) {
+                let msg = format!(
+                    "R&D agent {} does not offer research in skill {sk}",
+                    agent_info.agent_id
+                );
+                return Err(BridgeRpcError::with_client_error(
+                    "InvalidResearchSkill",
+                    msg.clone(),
+                    ClientError::CustomInfo(msg),
+                ));
+            }
+            sk
+        }
+        None => agent_info
+            .research_skills
+            .iter()
+            .copied()
+            .find(|&sk| resolve_datacore_for_research_skill(&ctx.sde, sk).is_some())
+            .ok_or_else(|| {
+                let msg = format!(
+                    "R&D agent {} has no Datacore-producing research field skills",
+                    agent_info.agent_id
+                );
+                BridgeRpcError::with_client_error(
+                    "InvalidResearchSkill",
+                    msg.clone(),
+                    ClientError::CustomInfo(msg),
+                )
+            })?,
+    };
+
+    if rnd_skill_level(snap, char_id, SKILL_SCIENCE) < 5 {
+        let msg = "Starting R&D research requires Science V".to_string();
+        return Err(BridgeRpcError::with_client_error(
+            "ErrorNoRelevantResearchSkills",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+
+    let has_eng_5 = rnd_skill_level(snap, char_id, SKILL_MECHANICS) >= 5
+        || rnd_skill_level(snap, char_id, SKILL_POWER_GRID_MANAGEMENT) >= 5
+        || rnd_skill_level(snap, char_id, SKILL_CPU_MANAGEMENT) >= 5;
+    if !has_eng_5 {
+        let msg = "Starting R&D research requires Mechanics V, Power Grid Management V, or CPU Management V".to_string();
+        return Err(BridgeRpcError::with_client_error(
+            "ErrorNoRelevantResearchSkills",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+
+    let field_lvl = rnd_skill_level(snap, char_id, req_field_skill);
+    if field_lvl < 1 {
+        let msg = format!(
+            "Starting R&D research with agent {} requires field skill {req_field_skill} >= 1",
+            agent_info.agent_id
+        );
+        return Err(BridgeRpcError::with_client_error(
+            "ErrorNoRelevantResearchSkills",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+
+    let entries = super::agents_standings_arcs::load_rnd_research_entries(snap, char_id);
+    let already_active = entries.iter().any(|e| e.agent_id == agent_info.agent_id);
+    if !already_active {
+        let rpm_lvl = rnd_skill_level(snap, char_id, SKILL_RESEARCH_PROJECT_MANAGEMENT).min(5);
+        let max_agents = (1 + rpm_lvl as usize).min(6);
+        if entries.len() >= max_agents {
+            let msg = format!(
+                "Character already has {} active R&D agents (maximum {max_agents} with Research Project Management {rpm_lvl})",
+                entries.len()
+            );
+            return Err(BridgeRpcError::with_client_error(
+                "MaxResearchAgentsReached",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            ));
+        }
+    }
+
+    let req_st = match agent_info.level {
+        1 => -1.99,
+        2 => 1.0,
+        3 => 3.0,
+        4 => 5.0,
+        _ => 7.0,
+    };
+    let fac_id = ctx
+        .sde
+        .npc_corporations
+        .get(&agent_info.corporation_id)
+        .and_then(|c| c.faction_id)
+        .map(i64::from);
+    let eff_any = super::agents_standings_arcs::compute_effective_agent_standing(
+        ctx,
+        snap,
+        char_id,
+        agent_info.agent_id,
+        agent_info.corporation_id,
+        fac_id,
+    );
+    if eff_any < req_st {
+        let msg = format!(
+            "R&D agent {} (level {}) requires effective standing >= {req_st:.1} (have {eff_any:.2})",
+            agent_info.agent_id, agent_info.level
+        );
+        return Err(BridgeRpcError::with_client_error(
+            "InsufficientAgentStanding",
+            msg.clone(),
+            ClientError::CustomInfo(msg),
+        ));
+    }
+    if agent_info.level > 1 {
+        let eff_corp = super::agents_standings_arcs::compute_effective_agent_standing(
+            ctx,
+            snap,
+            char_id,
+            0,
+            agent_info.corporation_id,
+            None,
+        );
+        let min_corp_st = req_st - 2.0;
+        if eff_corp < min_corp_st {
+            let msg = format!(
+                "R&D agent {} (level {}) requires effective corporation standing >= {min_corp_st:.1} (have {eff_corp:.2})",
+                agent_info.agent_id, agent_info.level
+            );
+            return Err(BridgeRpcError::with_client_error(
+                "InsufficientAgentStanding",
+                msg.clone(),
+                ClientError::CustomInfo(msg),
+            ));
+        }
+    }
+
+    Ok((req_field_skill, field_lvl))
+}
+
+/// Computes R&D RP/day (`feat:pve.research-agent-rp-formula`):
+/// `RP/day = (1 + (20 + 5*Negotiation + agentStanding)/100) * (fieldSkill + agentLevel)^2`
+/// where `agentStanding` is personal standing with the agent, modified by Connections only after
+/// at least one mission has been completed for that agent (and by Diplomacy when negative).
+pub fn compute_rnd_rp_per_day(
+    ctx: &ServerContext,
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+    agent_id: i64,
+    agent_level: u8,
+    field_skill_lvl: u8,
+) -> f64 {
+    let neg_lvl = rnd_skill_level(snap, char_id, SKILL_NEGOTIATION).min(5) as f64;
+    let raw_agent_st = snap
+        .characters
+        .get(&char_id)
+        .and_then(|c| c.standings.get(&agent_id))
+        .copied()
+        .unwrap_or(0.0);
+    let agent_st =
+        if has_completed_mission_with_agent(snap, char_id, agent_id) || raw_agent_st < 0.0 {
+            super::agents_standings_arcs::compute_effective_standing_breakdown(
+                ctx,
+                snap,
+                char_id,
+                agent_id,
+                raw_agent_st,
+                true,
+            )
+            .0
+        } else {
+            raw_agent_st.clamp(-10.0, 10.0)
+        };
+    let mult = 1.0 + (20.0 + 5.0 * neg_lvl + agent_st) / 100.0;
+    let base = (field_skill_lvl.min(5) as f64) + (agent_level as f64);
+    mult * base.powi(2)
+}
+
+pub fn max_affordable_datacores(total_rp: f64) -> i32 {
+    if total_rp <= 0.0 {
+        0
+    } else {
+        (total_rp / 100.0).floor() as i32
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct StorylineCounterState {
+    counts: HashMap<String, u32>,
+}
+
+fn storyline_counter_note_id(char_id: i64) -> i64 {
+    -(8_400_000_000_000_i64.saturating_add(char_id.abs()))
+}
+
+/// Identifies InterBus and all Factional Warfare militia corporations purely from SDE faction and
+/// NPC corporation records (`feat:pve.storyline-offer-counter`).
+pub fn is_interbus_or_militia_corp(sde: &SdeRegistry, corp_id: i64) -> bool {
+    if sde
+        .factions
+        .values()
+        .any(|f| f.militia_corporation_id == Some(corp_id))
+    {
+        return true;
+    }
+    let Some(corp) = sde.npc_corporations.get(&corp_id) else {
+        return false;
+    };
+    if corp.name.eq_ignore_ascii_case("InterBus") {
+        return true;
+    }
+    corp.faction_id
+        .and_then(|fid| sde.factions.get(&fid))
+        .is_some_and(|f| f.name.eq_ignore_ascii_case("InterBus"))
+}
+
+fn stargate_jump_distances(sde: &SdeRegistry, origin: SolarSystemId) -> HashMap<SolarSystemId, u32> {
+    let mut adj: HashMap<SolarSystemId, Vec<SolarSystemId>> = HashMap::new();
+    for j in sde.jumps.values() {
+        adj.entry(j.from_solar_system_id)
+            .or_default()
+            .push(j.to_solar_system_id);
+    }
+    let mut dist = HashMap::new();
+    let mut q = VecDeque::new();
+    dist.insert(origin, 0);
+    q.push_back(origin);
+    for _ in 0..sde.solar_systems.len().max(1) {
+        let Some(cur) = q.pop_front() else {
+            break;
+        };
+        let next_d = dist[&cur] + 1;
+        if let Some(neighbors) = adj.get(&cur) {
+            for &nb in neighbors {
+                if !dist.contains_key(&nb) {
+                    dist.insert(nb, next_d);
+                    q.push_back(nb);
+                }
+            }
+        }
+    }
+    dist
+}
+
+/// Increments the `(faction_id, level)` mission counter and, on every 16th completion,
+/// selects the nearest qualifying Storyline agent and returns `(storyline_agent_id, level)`
+/// (`feat:pve.storyline-offer-counter`).
+pub fn record_mission_completion_and_resolve_storyline(
+    ctx: &ServerContext,
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    completed_agent: &AgentInfo,
+) -> Option<(i64, u8)> {
+    record_agent_mission_completed(snap, char_id, completed_agent.agent_id);
+    if !is_storyline_qualifying_agent_type(completed_agent.agent_type_id)
+        || is_interbus_or_militia_corp(&ctx.sde, completed_agent.corporation_id)
+    {
+        return None;
+    }
+    let faction_id = ctx
+        .sde
+        .npc_corporations
+        .get(&completed_agent.corporation_id)
+        .and_then(|c| c.faction_id)?;
+    let origin_sys_id = completed_agent.solar_system_id?;
+    let level = completed_agent.level.clamp(1, 5);
+
+    let nid = storyline_counter_note_id(char_id);
+    let legacy_seed = if snap.owner_notes.contains_key(&nid) {
+        0
+    } else {
+        snap.mission_tally.get(&char_id).copied().unwrap_or(0)
+    };
+    let mut state: StorylineCounterState = snap
+        .owner_notes
+        .get(&nid)
+        .and_then(|n| serde_json::from_str(&n.note).ok())
+        .unwrap_or_default();
+    let key = format!("{faction_id}:{level}");
+    let entry = state.counts.entry(key).or_insert(legacy_seed);
+    *entry += 1;
+    let count = *entry;
+    if let Ok(note) = serde_json::to_string(&state) {
+        snap.owner_notes.insert(
+            nid,
+            OwnerNoteRecord {
+                note_id: nid,
+                character_id: -5,
+                item_id: char_id,
+                label: format!("storyline_counter:{char_id}"),
+                note,
+                timestamp_unix: 0,
+            },
+        );
+    }
+    if count % 16 != 0 {
+        return None;
+    }
+
+    let origin_sys = ctx.sde.solar_systems.get(&origin_sys_id)?;
+    let require_highsec = origin_sys.security_status >= 0.45;
+    let origin_pos = DVec3::from_array(origin_sys.galactic_pos_ly);
+    let jump_dists = stargate_jump_distances(&ctx.sde, origin_sys_id);
+
+    let eligible: Vec<&AgentInfo> = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| is_storyline_agent_type(a.agent_type_id))
+        .filter(|a| !is_interbus_or_militia_corp(&ctx.sde, a.corporation_id))
+        .filter(|a| {
+            ctx.sde
+                .npc_corporations
+                .get(&a.corporation_id)
+                .and_then(|c| c.faction_id)
+                == Some(faction_id)
+        })
+        .filter(|a| {
+            let Some(sid) = a.solar_system_id else {
+                return false;
+            };
+            let Some(sys) = ctx.sde.solar_systems.get(&sid) else {
+                return false;
+            };
+            !require_highsec || sys.security_status >= 0.45
+        })
+        .collect();
+
+    let has_exact_level = eligible.iter().any(|a| a.level == level);
+    let mut candidates: Vec<(&AgentInfo, u32, f64)> = eligible
+        .into_iter()
+        .filter(|a| {
+            if has_exact_level {
+                a.level == level
+            } else {
+                a.agent_type_id == AGENT_TYPE_GENERIC_STORYLINE || a.level == level
+            }
+        })
+        .map(|a| {
+            let sid = a.solar_system_id.unwrap_or(origin_sys_id);
+            let jumps = jump_dists.get(&sid).copied().unwrap_or(u32::MAX);
+            let ly = ctx
+                .sde
+                .solar_systems
+                .get(&sid)
+                .map(|s| DVec3::from_array(s.galactic_pos_ly).distance(origin_pos))
+                .unwrap_or(f64::MAX);
+            (a, jumps, ly)
+        })
+        .collect();
+
+    candidates.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| a.2.total_cmp(&b.2))
+            .then_with(|| a.0.agent_id.cmp(&b.0.agent_id))
+    });
+
+    let has_pending_offer = |agent_id: i64| -> bool {
+        snap.missions
+            .iter_by_character(char_id)
+            .any(|m| m.agent_id == agent_id && m.state.is_active())
+    };
+
+    candidates
+        .iter()
+        .find(|(a, _, _)| !has_pending_offer(a.agent_id))
+        .or_else(|| candidates.first())
+        .map(|(a, _, _)| (a.agent_id, level))
+}
+
+/// Selects a repeatable Storyline `MissionTemplate` matching `level` (`1..=5`) via SDE dungeon
+/// difficulty and seeded recency weighting across archived storyline history.
+pub fn select_storyline_mission_for_level<'a>(
+    sde: &'a SdeRegistry,
+    missions: &MissionInstanceStore,
+    char_id: i64,
+    level: u8,
+) -> Option<&'a MissionTemplate> {
+    let target_diff = u32::from(level.clamp(1, 5));
+    let mut storyline_hist: Vec<&eve_db::MissionHistoryEntry> = missions
+        .iter_history_by_character(char_id)
+        .filter(|e| {
+            sde.missions
+                .get(&e.template_id)
+                .is_some_and(is_storyline_template)
+        })
+        .collect();
+    storyline_hist.sort_by(|a, b| {
+        (b.ended_at_unix, b.instance_id).cmp(&(a.ended_at_unix, a.instance_id))
+    });
+    let recent_templates: Vec<u32> = storyline_hist.iter().take(3).map(|e| e.template_id).collect();
+    let seed = mission_offer_selection_seed(
+        char_id,
+        i64::from(target_diff),
+        storyline_hist.len() as u64,
+    );
+
+    let level_candidates: Vec<&'a MissionTemplate> = sde
+        .missions
+        .values()
+        .filter(|sm| {
+            is_storyline_template(sm)
+                && !missions.contains_character_template(char_id, sm.mission_id)
+                && sm
+                    .dungeon_id
+                    .and_then(|did| sde.dungeons.get(&did))
+                    .and_then(|d| d.difficulty)
+                    == Some(target_diff)
+        })
+        .collect();
+    select_weighted_mission_template(&level_candidates, &recent_templates, seed).or_else(|| {
+        let all_candidates: Vec<&'a MissionTemplate> = sde
+            .missions
+            .values()
+            .filter(|sm| {
+                is_storyline_template(sm)
+                    && !missions.contains_character_template(char_id, sm.mission_id)
+            })
+            .collect();
+        select_weighted_mission_template(&all_candidates, &recent_templates, seed)
+    })
 }
 
 #[cfg(test)]
