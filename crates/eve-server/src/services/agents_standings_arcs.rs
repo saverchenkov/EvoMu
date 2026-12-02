@@ -431,7 +431,93 @@ pub(crate) fn resolve_entry_epic_arc_id(ctx: &ServerContext, entry: &EpicArcStat
                     .min()
             })
         })
-        .unwrap_or(entry.epic_arc_id)
+        .or_else(|| {
+            (entry.agent_id > 0)
+                .then(|| ctx.sde.agents.get(&entry.agent_id).map(|ag| ag.corporation_id))
+                .flatten()
+                .and_then(|cid| ctx.sde.npc_corporations.get(&cid))
+                .and_then(|corp| corp.faction_id)
+                .and_then(|fid| {
+                    ctx.sde
+                        .epic_arcs
+                        .values()
+                        .filter(|ea| ea.faction_id == Some(fid))
+                        .map(|ea| ea.epic_arc_id)
+                        .min()
+                })
+        })
+        .unwrap_or_else(|| ctx.sde.epic_arcs.keys().copied().min().unwrap_or(29))
+}
+
+fn merge_epic_arc_group(
+    canonical_arc_id: u32,
+    mut group: Vec<EpicArcStateEntry>,
+    now_unix: u64,
+) -> EpicArcStateEntry {
+    // When an in-progress canonical run coexists with a superseded legacy run whose cooldown has
+    // already elapsed, drop the stale legacy row so its old completions/timestamps cannot pollute
+    // the restarted arc.
+    let has_active_canonical = group
+        .iter()
+        .any(|e| e.epic_arc_id == canonical_arc_id && e.completed_at_unix.is_none());
+    if has_active_canonical {
+        group.retain(|e| {
+            !(e.epic_arc_id != canonical_arc_id
+                && e.completed_at_unix.is_some()
+                && e.cooldown_until_unix.is_none_or(|cd| cd <= now_unix))
+        });
+    }
+    // Prefer canonical-ID entries before legacy rows so canonical metadata wins on merge.
+    group.sort_by_key(|e| u8::from(e.epic_arc_id != canonical_arc_id));
+    let mut iter = group.into_iter();
+    let mut merged = iter.next().expect("non-empty epic arc group");
+    merged.epic_arc_id = canonical_arc_id;
+    for other in iter {
+        if merged.agent_id <= 0 && other.agent_id > 0 {
+            merged.agent_id = other.agent_id;
+        }
+        if merged.faction_id <= 0 && other.faction_id > 0 {
+            merged.faction_id = other.faction_id;
+        }
+        merged.chapter = merged.chapter.max(other.chapter);
+        for mid in other.completed_missions {
+            if !merged.completed_missions.contains(&mid) {
+                merged.completed_missions.push(mid);
+            }
+        }
+        if merged.chosen_branch.is_none() {
+            merged.chosen_branch = other.chosen_branch;
+        }
+        merged.completed_at_unix = match (merged.completed_at_unix, other.completed_at_unix) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        merged.cooldown_until_unix =
+            match (merged.cooldown_until_unix, other.cooldown_until_unix) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+    }
+    merged
+}
+
+/// Loads persisted `EpicArcStateEntry` rows and coalesces all legacy `1..=7` and canonical
+/// sibling entries onto one deduplicated canonical `epic_arc_id` record per arc.
+pub(crate) fn load_coalesced_epic_arc_states(
+    ctx: &ServerContext,
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    now_unix: u64,
+) -> Vec<EpicArcStateEntry> {
+    let mut by_arc: BTreeMap<u32, Vec<EpicArcStateEntry>> = BTreeMap::new();
+    for entry in load_epic_arc_states(snap, char_id) {
+        let arc_id = resolve_entry_epic_arc_id(ctx, &entry);
+        by_arc.entry(arc_id).or_default().push(entry);
+    }
+    by_arc
+        .into_iter()
+        .map(|(arc_id, group)| merge_epic_arc_group(arc_id, group, now_unix))
+        .collect()
 }
 
 fn is_epic_agent(ctx: &ServerContext, agent_id: i64) -> bool {
@@ -749,7 +835,7 @@ fn build_epic_arc_status_dict(
     now_unix: u64,
 ) -> Vec<(PyRep, PyRep)> {
     let mut collector = EpicArcStatusCollector::new(ctx, snap, char_id, now_unix);
-    for entry in load_epic_arc_states(snap, char_id) {
+    for entry in load_coalesced_epic_arc_states(ctx, snap, char_id, now_unix) {
         collector.push_recorded_entry(&entry);
     }
     collector.finish()
@@ -2361,12 +2447,10 @@ pub fn handle_special_dialogue_action(
                     }
                 });
             let (arc_id, faction_id) = resolve_epic_arc_id_for_agent(ctx, agent_id);
+            let now_unix = ctx.now_unix();
             ctx.db.with_mut_snapshot(|snap| {
-                let mut arcs = load_epic_arc_states(snap, char_id);
-                if let Some(arc) = arcs
-                    .iter_mut()
-                    .find(|a| resolve_entry_epic_arc_id(ctx, a) == arc_id)
-                {
+                let mut arcs = load_coalesced_epic_arc_states(ctx, snap, char_id, now_unix);
+                if let Some(arc) = arcs.iter_mut().find(|a| a.epic_arc_id == arc_id) {
                     arc.epic_arc_id = arc_id;
                     arc.chosen_branch = Some(branch_name.clone());
                     arc.chapter = arc.chapter.max(2);
@@ -2561,9 +2645,9 @@ pub(crate) fn handle_agent_has_epic_missions_for_character(
     let available = ctx.db.with_snapshot(|snap| {
         let eff = compute_effective_agent_standing(ctx, snap, char_id, agent_id, agent.corporation_id, Some(faction_id));
         eff > -2.0
-            && !load_epic_arc_states(snap, char_id)
+            && !load_coalesced_epic_arc_states(ctx, snap, char_id, now_unix)
                 .iter()
-                .any(|a| resolve_entry_epic_arc_id(ctx, a) == arc_id && a.cooldown_until_unix.is_some_and(|until| now_unix < until))
+                .any(|a| a.epic_arc_id == arc_id && a.cooldown_until_unix.is_some_and(|until| now_unix < until))
     });
     Some(Ok(PyRep::Bool(available)))
 }

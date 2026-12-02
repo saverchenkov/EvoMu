@@ -7,10 +7,10 @@ use super::{
     compute_character_mission_rewards, compute_rnd_rp_per_day, epic_arc_required_missions,
     finalize_mission_state_cleanup, is_agent_colocated, is_fw_agent, is_interbus_or_militia_corp,
     is_mission_remote_eligible, is_rnd_agent, is_storyline_qualifying_agent_type,
-    is_storyline_template, load_epic_arc_states, load_rnd_research_entries,
+    is_storyline_template, load_coalesced_epic_arc_states, load_rnd_research_entries,
     mission_offer_duration_secs, notify_standing_changes, record_agent_mission_completed,
     record_mission_completion_and_resolve_storyline, resolve_agent_and_corp_for_system,
-    resolve_courier_mission_details, resolve_entry_epic_arc_id, resolve_epic_arc_id_for_agent,
+    resolve_courier_mission_details, resolve_epic_arc_id_for_agent,
     resolve_heraldry_mission_details, resolve_initial_encounter_wave,
     resolve_mining_mission_details, resolve_mission_npc_type, resolve_target_mission_id,
     resolve_trade_mission_details, rnd_tritanium_required_qty, save_epic_arc_states,
@@ -357,14 +357,12 @@ pub(super) async fn handle_mission_complete_action(
         {
             let (arc_id, fac_id) = resolve_epic_arc_id_for_agent(ctx, m_agent_id);
             let required_missions = epic_arc_required_missions(ctx, fac_id);
-            let mut arcs = load_epic_arc_states(snap, char_id);
-            if let Some(arc) = arcs
-                .iter_mut()
-                .find(|a| resolve_entry_epic_arc_id(ctx, a) == arc_id)
-            {
+            let mut arcs = load_coalesced_epic_arc_states(ctx, snap, char_id, now);
+            if let Some(arc) = arcs.iter_mut().find(|a| a.epic_arc_id == arc_id) {
                 arc.epic_arc_id = arc_id;
                 if arc.completed_at_unix.is_some() {
                     arc.completed_missions.clear();
+                    arc.chosen_branch = None;
                     arc.completed_at_unix = None;
                     arc.cooldown_until_unix = None;
                     arc.chapter = 1;

@@ -4540,3 +4540,451 @@ async fn l4_security_vs_anomic_burner_ship_restrictions_and_remote_completion() 
     assert!(burner_restricted_list.contains(&PyRep::Integer(638)));
     assert!(!burner_restricted_list.contains(&PyRep::Integer(587)));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn epic_arc_dual_legacy_and_canonical_coalescing_across_completion_restart_branching_and_status() {
+    use crate::services::agents_missions::agents_standings_arcs::{
+        handle_extended, load_epic_arc_states, resolve_entry_epic_arc_id,
+        resolve_epic_arc_id_for_agent, save_epic_arc_states, EpicArcStateEntry,
+    };
+
+    let mut ctx = test_ctx();
+    ctx.set_clock(std::sync::Arc::new(
+        eve_db::clock::VirtualServerClock::with_fixed_base(1_800_000_000),
+    ));
+    let char_id = 90_000_001_i64;
+    let kw = HashMap::new();
+    let now = ctx.now_unix();
+
+    let arc_ag = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| {
+            a.agent_type_id == AGENT_TYPE_EPIC_ARC
+                && a.solar_system_id.is_some()
+                && a.station_id.is_some()
+                && ctx
+                    .sde
+                    .npc_corporations
+                    .get(&a.corporation_id)
+                    .and_then(|c| c.faction_id)
+                    == Some(500_001)
+        })
+        .min_by_key(|a| a.agent_id)
+        .cloned()
+        .expect("Caldari Epic Arc agent in SDE");
+    let sys_id = arc_ag.solar_system_id.unwrap();
+    let st_id = arc_ag.station_id.unwrap();
+    let (arc_id, _) = resolve_epic_arc_id_for_agent(&ctx, arc_ag.agent_id);
+    assert_eq!(arc_id, 40);
+
+    let mut sde = (*ctx.sde).clone();
+    sde.missions.clear();
+    for (mid, title) in [(14_603_u32, "Meet Sinas"), (14_616_u32, "Meet Sinas (Followup)")] {
+        sde.missions.insert(
+            mid,
+            eve_sde::MissionTemplate {
+                mission_id: mid,
+                title: title.into(),
+                is_courier: false,
+                lp_alpha: 0,
+                lp_omega: 0,
+                has_standing_rewards: true,
+                content_template: Some(
+                    "agent.missionTemplatizedContent_EpicArcTalkToAgentMission".into(),
+                ),
+                dungeon_id: None,
+            },
+        );
+    }
+    let unmapped_corp_id = 1_999_500_i64;
+    let unmapped_ag_id = 3_999_500_i64;
+    sde.npc_corporations.insert(
+        unmapped_corp_id,
+        eve_sde::NpcCorporationInfo {
+            corporation_id: unmapped_corp_id,
+            name: "Unmapped Epic Corp".into(),
+            ticker_name: "UEC".into(),
+            faction_id: Some(500_999),
+            solar_system_id: Some(sys_id),
+            station_id: Some(st_id),
+            tax_rate: 0.1,
+            ceo_id: None,
+        },
+    );
+    sde.agents.insert(
+        unmapped_ag_id,
+        eve_sde::AgentInfo {
+            agent_id: unmapped_ag_id,
+            name: "Unmapped Epic Agent".into(),
+            corporation_id: unmapped_corp_id,
+            division_id: 24,
+            level: 1,
+            station_id: Some(st_id),
+            solar_system_id: Some(sys_id),
+            agent_type_id: AGENT_TYPE_EPIC_ARC,
+            is_locator: false,
+            research_skills: vec![],
+        },
+    );
+    ctx.sde = std::sync::Arc::new(sde);
+
+    // Unmapped-faction fallback on empty legacy entry matches resolve_epic_arc_id_for_agent.
+    let (expected_fallback_arc, _) = resolve_epic_arc_id_for_agent(&ctx, unmapped_ag_id);
+    let empty_unmapped_entry = EpicArcStateEntry {
+        epic_arc_id: 2,
+        agent_id: unmapped_ag_id,
+        faction_id: 500_999,
+        chapter: 1,
+        completed_missions: Vec::new(),
+        chosen_branch: None,
+        completed_at_unix: None,
+        cooldown_until_unix: None,
+    };
+    assert_eq!(
+        resolve_entry_epic_arc_id(&ctx, &empty_unmapped_entry),
+        expected_fallback_arc
+    );
+
+    let req_count = ctx
+        .sde
+        .epic_arcs
+        .get(&arc_id)
+        .and_then(|e| (e.missions_count > 0).then_some(e.missions_count as usize))
+        .unwrap_or(3)
+        .max(2);
+    let split = req_count / 2;
+    let mut legacy_done = vec![14_603_u32];
+    for offset in 1..split {
+        legacy_done.push(90_100 + offset as u32);
+    }
+    let canon_needed = (req_count - 1).saturating_sub(legacy_done.len());
+    let canon_done: Vec<u32> = (0..canon_needed).map(|offset| 90_200 + offset as u32).collect();
+    assert_eq!(legacy_done.len() + canon_done.len(), req_count - 1);
+
+    let mut sess = char_session(char_id, Some(sys_id), Some(st_id));
+
+    // A. Split completions across legacy (2) + canonical (40) entries coalesce on DoAction(6),
+    //    complete the arc cleanly without soft-locking, and enforce the 90-day cooldown.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.standings.insert(arc_ag.corporation_id, 6.0);
+            ch.standings.insert(500_001, 6.0);
+        }
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 1,
+                    completed_missions: legacy_done.clone(),
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: arc_id,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 2,
+                    completed_missions: canon_done.clone(),
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+            ],
+        );
+        mission_fixture::insert(
+            snap,
+            make_timed_mission(
+                14_616,
+                char_id,
+                arc_ag.agent_id,
+                sys_id,
+                "Accepted",
+                None,
+                now + 86_400,
+                Some(now + 86_400),
+            )
+            .origin_station_id(Some(st_id)),
+        );
+    });
+    let comp_rep = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[
+            PyRep::Integer(6),
+            PyRep::Integer(arc_ag.agent_id),
+            PyRep::Integer(14_616),
+        ],
+        &kw,
+    )
+    .await
+    .expect("dual-row Epic Arc final completion succeeds");
+    assert_eq!(
+        agent_action_info(&comp_rep).dict_get("state"),
+        Some(&PyRep::String("Completed".into()))
+    );
+    ctx.db.with_snapshot(|snap| {
+        let states = load_epic_arc_states(snap, char_id);
+        assert_eq!(
+            states.len(),
+            1,
+            "DoAction(6) must coalesce duplicate legacy+canonical rows into 1 entry"
+        );
+        assert_eq!(states[0].epic_arc_id, arc_id);
+        assert_eq!(states[0].completed_missions.len(), req_count);
+        assert!(states[0].completed_at_unix.is_some());
+        assert!(states[0].cooldown_until_unix.is_some());
+    });
+    let has_epic_cd = handle_extended(
+        &ctx,
+        &mut sess,
+        "epicArcStatus",
+        "AgentHasEpicMissionsForCharacter",
+        &[PyRep::Integer(arc_ag.agent_id)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(has_epic_cd, PyRep::Bool(false));
+    let cd_offer_err = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(1), PyRep::Integer(arc_ag.agent_id)],
+        &kw,
+    )
+    .await
+    .expect_err("completed coalesced Epic Arc must enforce 90-day cooldown");
+    assert_eq!(cd_offer_err.code, "EpicArcOnCooldown");
+
+    // B. Post-cooldown restart clears BOTH legacy and canonical rows so stale cooldowns/missions
+    //    cannot linger in unmerged sibling entries.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_603],
+                    chosen_branch: Some("LegacyBranch".into()),
+                    completed_at_unix: Some(now - 8_000_000),
+                    cooldown_until_unix: Some(now - 100),
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: arc_id,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_616],
+                    chosen_branch: Some("CanonicalBranch".into()),
+                    completed_at_unix: Some(now - 7_900_000),
+                    cooldown_until_unix: Some(now - 50),
+                },
+            ],
+        );
+        mission_fixture::insert(
+            snap,
+            make_timed_mission(
+                14_603,
+                char_id,
+                arc_ag.agent_id,
+                sys_id,
+                "Accepted",
+                None,
+                now + 86_400,
+                Some(now + 86_400),
+            )
+            .origin_station_id(Some(st_id)),
+        );
+    });
+    let has_epic_ready = handle_extended(
+        &ctx,
+        &mut sess,
+        "epicArcStatus",
+        "AgentHasEpicMissionsForCharacter",
+        &[PyRep::Integer(arc_ag.agent_id)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(has_epic_ready, PyRep::Bool(true));
+    let restart_comp = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[
+            PyRep::Integer(6),
+            PyRep::Integer(arc_ag.agent_id),
+            PyRep::Integer(14_603),
+        ],
+        &kw,
+    )
+    .await
+    .expect("post-cooldown restart mission 1 completes");
+    assert_eq!(
+        agent_action_info(&restart_comp).dict_get("state"),
+        Some(&PyRep::String("Completed".into()))
+    );
+    ctx.db.with_snapshot(|snap| {
+        let states = load_epic_arc_states(snap, char_id);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].epic_arc_id, arc_id);
+        assert_eq!(states[0].completed_missions, vec![14_603]);
+        assert_eq!(states[0].completed_at_unix, None);
+        assert_eq!(states[0].cooldown_until_unix, None);
+        assert_eq!(states[0].chosen_branch, None);
+        assert_eq!(states[0].chapter, 1);
+    });
+    let next_offer = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(1), PyRep::Integer(arc_ag.agent_id)],
+        &kw,
+    )
+    .await
+    .expect("restarted Epic Arc remains offerable after clearing stale sibling rows");
+    assert_eq!(
+        agent_action_info(&next_offer).dict_get("missionID"),
+        Some(&PyRep::Integer(14_616))
+    );
+
+    // C. DoAction(18/19) branching merges dual entries into one canonical row without duplicates.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 1,
+                    completed_missions: vec![14_603],
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: arc_id,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 2,
+                    completed_missions: vec![14_616],
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+            ],
+        );
+    });
+    let branch_rep = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[
+            PyRep::Integer(18),
+            PyRep::Integer(arc_ag.agent_id),
+            PyRep::String("Caldari".into()),
+        ],
+        &kw,
+    )
+    .await
+    .expect("Epic Arc Yes/No branching succeeds on dual entries");
+    assert_eq!(
+        branch_rep.dict_get("chosenBranch").and_then(PyRep::as_str),
+        Some("Caldari")
+    );
+    ctx.db.with_snapshot(|snap| {
+        let states = load_epic_arc_states(snap, char_id);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].epic_arc_id, arc_id);
+        assert_eq!(states[0].chosen_branch.as_deref(), Some("Caldari"));
+        assert!(states[0].completed_missions.contains(&14_603));
+        assert!(states[0].completed_missions.contains(&14_616));
+    });
+
+    // D. GetMyEpicArcStatus merges an empty legacy row + populated canonical row without emitting
+    //    a synthetic mission_id=0 placeholder entry alongside real missions.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 1,
+                    completed_missions: Vec::new(),
+                    chosen_branch: Some("LegacyBranchChoice".into()),
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: arc_id,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 2,
+                    completed_missions: vec![14_603],
+                    chosen_branch: None,
+                    completed_at_unix: None,
+                    cooldown_until_unix: None,
+                },
+            ],
+        );
+    });
+    let status_rep = handle_extended(
+        &ctx,
+        &mut sess,
+        "agentMgr",
+        "GetMyEpicArcStatus",
+        &[],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let PyRep::Dict(status_arcs) = status_rep else {
+        panic!("expected Dict from GetMyEpicArcStatus");
+    };
+    assert_eq!(status_arcs.len(), 1);
+    let (_, PyRep::Dict(status_missions)) = status_arcs
+        .iter()
+        .find(|(k, _)| k.as_i64() == Some(i64::from(arc_id)))
+        .expect("coalesced canonical arc key in GetMyEpicArcStatus")
+    else {
+        panic!("expected mission Dict under canonical arc key");
+    };
+    assert_eq!(
+        status_missions.len(),
+        1,
+        "must not emit synthetic mission_id=0 placeholder alongside completed 14_603: {status_missions:?}"
+    );
+    assert_eq!(status_missions[0].0.as_i64(), Some(14_603));
+    assert_eq!(
+        status_missions[0]
+            .1
+            .dict_get("chosenBranch")
+            .and_then(PyRep::as_str),
+        Some("LegacyBranchChoice")
+    );
+    assert_eq!(status_missions[0].1.dict_get("chapter"), Some(&PyRep::Integer(2)));
+}

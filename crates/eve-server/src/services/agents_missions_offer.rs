@@ -5,9 +5,9 @@
 use super::{
     build_mission_briefing_text, compute_character_mission_rewards, compute_effective_agent_standing,
     is_agent_colocated, is_anomic_burner_title, is_fw_agent, is_rnd_agent, is_storyline_agent_type,
-    is_storyline_template, load_epic_arc_states, load_rnd_research_entries,
+    is_storyline_template, load_coalesced_epic_arc_states, load_rnd_research_entries,
     mission_bonus_window_secs, mission_matches_agent_pool_with_sde, mission_offer_duration_secs,
-    mission_offer_selection_seed, resolve_courier_mission_details, resolve_entry_epic_arc_id,
+    mission_offer_selection_seed, resolve_courier_mission_details,
     resolve_epic_arc_id_for_agent, resolve_fw_warzone_system, resolve_heraldry_mission_details,
     resolve_initial_encounter_wave, resolve_mining_mission_details, resolve_trade_mission_details,
     rnd_tritanium_required_qty, select_weighted_mission_template, AgentDialogueAction,
@@ -147,10 +147,9 @@ pub(super) async fn handle_mission_offer_action(
     if agent_info.agent_type_id == AGENT_TYPE_EPIC_ARC {
         let (arc_id, _) = resolve_epic_arc_id_for_agent(ctx, agent_id);
         let on_cd = ctx.db.with_snapshot(|snap| {
-            load_epic_arc_states(snap, char_id).iter().any(|a| {
-                resolve_entry_epic_arc_id(ctx, a) == arc_id
-                    && a.cooldown_until_unix.is_some_and(|until| now < until)
-            })
+            load_coalesced_epic_arc_states(ctx, snap, char_id, now)
+                .iter()
+                .any(|a| a.epic_arc_id == arc_id && a.cooldown_until_unix.is_some_and(|until| now < until))
         });
         if on_cd {
             return Some(Err(BridgeRpcError { code: "EpicArcOnCooldown".into(), message: format!("Epic Arc {arc_id} (agent {agent_id}) is on 90-day repeat cooldown"), client_error: None }));
@@ -322,13 +321,11 @@ pub(super) async fn handle_mission_offer_action(
             || agent_info.division_id == DIVISION_HERALDRY;
         let arc_completed: Vec<u32> = if agent_info.agent_type_id == AGENT_TYPE_EPIC_ARC {
             let (arc_id, _) = resolve_epic_arc_id_for_agent(ctx, agent_id);
-            load_epic_arc_states(snap, char_id)
+            load_coalesced_epic_arc_states(ctx, snap, char_id, now)
                 .into_iter()
-                .filter(|a| {
-                    resolve_entry_epic_arc_id(ctx, a) == arc_id && a.completed_at_unix.is_none()
-                })
-                .flat_map(|a| a.completed_missions)
-                .collect()
+                .find(|a| a.epic_arc_id == arc_id && a.completed_at_unix.is_none())
+                .map(|a| a.completed_missions)
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
