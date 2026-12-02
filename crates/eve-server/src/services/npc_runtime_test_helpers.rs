@@ -3,7 +3,7 @@
 //!
 //! Compiled under `#[cfg(any(test, feature = "testkit"))]` so both unit tests (`--lib`) and
 //! integration tests (`--test it`) access per-entity ephemeral state via value-based helpers
-//! without touching `NpcRuntimeState` directly, allowing Track N2 to re-point this single
+//! without touching `SystemNpcRuntime` directly, allowing Track N2 to re-point this single
 //! module to `SystemActor` / `SystemRegistry`.
 
 #![forbid(unsafe_code)]

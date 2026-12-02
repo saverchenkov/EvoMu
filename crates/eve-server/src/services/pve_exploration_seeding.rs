@@ -8,10 +8,10 @@ use crate::services::combat_crimewatch::{
     extended_npcs_in_system_with_locks, insert_extended_npcs, insert_extended_npcs_with_locks,
     ExtendedNpcEntity,
 };
-use crate::services::npc_runtime_store::NpcRuntimeLock;
 use crate::services::pve_content_providers::{
     build_default_slim_meta_from_sde, spawn_npc_entity_ball_in_sink, ActivationBallSink,
 };
+use crate::system_actor::SystemRegistry;
 use crate::services::pve_exploration::{
     is_site_expired_in_reg, read_pve_exploration_reg, read_pve_exploration_reg_db,
     with_pve_exploration_reg_snap_db, wormhole_class_for_system, ExplorationSiteId, ItemId,
@@ -1452,7 +1452,7 @@ fn seed_pochven_hypnosian_sites_in_activation_locked(
     target: &mut ActivationBallSink<'_, '_>,
     sde: &Arc<SdeRegistry>,
     db: &Arc<WorldRepository>,
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
 ) {
     let solar_system_id = target.solar_system_id();
     let now = target.now_unix_secs();
@@ -1483,7 +1483,7 @@ fn seed_pochven_hypnosian_sites_in_activation_locked(
             crate::services::combat_crimewatch::combat_npc_ai::spawn_specialized_npc_batch_in_seed_ctx_with_start_id(
                 target,
                 sde.as_ref(),
-                npc_runtime,
+                systems,
                 &npc_specs,
                 start_ball_id,
             );
@@ -1497,7 +1497,7 @@ pub(crate) fn seed_pochven_hypnosian_sites_in_activation(
     target: &mut ActivationBallSink<'_, '_>,
     sde: &Arc<SdeRegistry>,
     db: &Arc<WorldRepository>,
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
 ) {
     if !target.db_read_safe() {
         return;
@@ -1505,7 +1505,7 @@ pub(crate) fn seed_pochven_hypnosian_sites_in_activation(
     let Some(_guard) = try_claim_exploration_seed(db.as_ref(), target.solar_system_id()) else {
         return;
     };
-    seed_pochven_hypnosian_sites_in_activation_locked(target, sde, db, npc_runtime);
+    seed_pochven_hypnosian_sites_in_activation_locked(target, sde, db, systems);
 }
 
 /// Read-pure rehydration of already-persisted exploration/wormhole/Pochven balls on
@@ -1514,7 +1514,7 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
     target: &mut ActivationBallSink<'_, '_>,
     sde: &SdeRegistry,
     db: &Arc<WorldRepository>,
-    npc_runtime: &Arc<NpcRuntimeLock>,
+    systems: &SystemRegistry,
 ) {
     if !target.db_read_safe() {
         return;
@@ -1833,8 +1833,7 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
         Vec<ExtendedNpcEntity>,
         HashSet<i64>,
     ) = {
-        let sys_entities =
-            extended_npcs_in_system_with_locks(npc_runtime.as_ref(), sys_id);
+        let sys_entities = extended_npcs_in_system_with_locks(systems, sys_id);
         let by_id: HashMap<i64, ExtendedNpcEntity> = sys_entities
             .into_iter()
             .map(|e| (e.ball_id, e))
@@ -1975,10 +1974,9 @@ pub(crate) fn rehydrate_exploration_sites_in_activation(
         }
     }
     if !entities_to_register.is_empty() || !stale_hyp_ids.is_empty() {
-        let npc_runtime_cl = Arc::clone(npc_runtime);
-        target.stage_post_commit(move || {
+        target.stage_post_commit_with_handle(move |_handle, registry| {
             crate::services::pve_content_providers::update_extended_npc_entities(
-                npc_runtime_cl.as_ref(),
+                registry,
                 sys_id,
                 entities_to_register,
                 &stale_hyp_ids,
@@ -1993,7 +1991,7 @@ pub(crate) fn seed_exploration_sites_in_activation(
     target: &mut ActivationBallSink<'_, '_>,
     sde: &Arc<SdeRegistry>,
     db: &Arc<WorldRepository>,
-    npc_runtime: &Arc<NpcRuntimeLock>,
+    systems: &SystemRegistry,
     mechanic_rng: &Arc<MechanicRng>,
 ) {
     if !target.db_read_safe() {
@@ -2013,7 +2011,7 @@ pub(crate) fn seed_exploration_sites_in_activation(
         target,
         sde,
         db,
-        npc_runtime.as_ref(),
+        systems,
     ) {
         return;
     }
@@ -2022,7 +2020,7 @@ pub(crate) fn seed_exploration_sites_in_activation(
             target,
             sde,
             db,
-            npc_runtime.as_ref(),
+            systems,
         );
         return;
     }
@@ -2043,7 +2041,7 @@ pub(crate) fn seed_exploration_sites_in_activation(
     }
     crate::services::pve_exploration_sites::spawn_prepared_sleeper_waves_in_activation(
         target,
-        npc_runtime.as_ref(),
+        systems,
         committed.sleeper_waves,
     );
     spawn_dungeon_gate_and_object_balls(target, sde, committed.dsg_gates, committed.dsg_objs);
@@ -2058,10 +2056,9 @@ pub(crate) fn seed_exploration_sites_in_activation(
             }
             built_entities.push((ball_id, entity));
         }
-        let npc_runtime_cl = Arc::clone(npc_runtime);
-        target.stage_post_commit(move || {
+        target.stage_post_commit_with_handle(move |_handle, registry| {
             insert_extended_npcs_with_locks(
-                npc_runtime_cl.as_ref(),
+                registry,
                 solar_system_id,
                 built_entities.into_iter().map(|(_, ent)| ent),
             );

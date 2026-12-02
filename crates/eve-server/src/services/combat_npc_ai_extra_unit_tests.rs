@@ -558,12 +558,12 @@ mod w4_ops_pve_mut_extra_tests {
         let mut missing = make_test_npc_entity(missing_ball_npc, 940_101, sys_id, "Sleeper");
         missing.spawn_group_id = 99;
         seed_npc_entity(&ctx, missing);
-        update_npc_entity(&ctx, warp_npc, |w| {
+        update_npc_entity(&ctx, warp_npc, move |w| {
             w.target_id = Some(ship_id);
         })
         .unwrap();
 
-        update_npc_entity(&ctx, sle_healer, |h| {
+        update_npc_entity(&ctx, sle_healer, move |h| {
             h.remote_armor_rep = 200.0;
             h.remote_rep_range = 20_000.0;
             h.sleeper_wh_class = 3;
@@ -845,18 +845,18 @@ mod w4_ops_pve_mut_extra_tests {
         let trig_npc = spawn_specialized_npc_entity(&ctx, sys_id, 940_205, "Triglavian", 7, DVec3::new(1_000.0, 0.0, 0.0)).await;
         let gate_gun = spawn_specialized_npc_entity(&ctx, sys_id, 940_204, "ZarzakhGateGun", 8, DVec3::new(1_000.0, 0.0, 0.0)).await;
         let drifter_shielded = spawn_specialized_npc_entity(&ctx, sys_id, 37_473, "Drifter", 9, DVec3::new(1_000.0, 0.0, 0.0)).await;
-        update_npc_entity(&ctx, trig_npc, |t| {
+        update_npc_entity(&ctx, trig_npc, move |t| {
             t.target_id = Some(ship_id);
             t.threat_table.insert(ship_id, 500.0);
             t.entropic_cycles = 0;
         })
         .unwrap();
-        update_npc_entity(&ctx, gate_gun, |gg| {
+        update_npc_entity(&ctx, gate_gun, move |gg| {
             gg.target_id = Some(ship_id);
             gg.threat_table.insert(ship_id, 500.0);
         })
         .unwrap();
-        update_npc_entity(&ctx, drifter_shielded, |ds| {
+        update_npc_entity(&ctx, drifter_shielded, move |ds| {
             ds.target_id = Some(ship_id);
             ds.threat_table.insert(ship_id, 500.0);
             ds.drifter_overshield_hp = 5_000.0;
@@ -1134,7 +1134,7 @@ mod w4_ops_pve_mut_extra_tests {
             (pol, "FactionPolice", 500_003),
             (sen_close, "SleeperSentry", 500_021),
         ] {
-            update_npc_entity(&ctx, id, |n| {
+            update_npc_entity(&ctx, id, move |n| {
                 n.archetype = arch.into();
                 n.faction_id = fac;
                 if arch == "SleeperSentry" {
@@ -1142,7 +1142,7 @@ mod w4_ops_pve_mut_extra_tests {
                 }
             });
         }
-        update_npc_entity(&ctx, killer, |k| {
+        update_npc_entity(&ctx, killer, move |k| {
             k.target_id = Some(ship_fragile);
             k.threat_table.insert(ship_fragile, 99_999.0);
             k.damage_vector = DamageVector::new(1_000.0, 1_000.0, 1_000.0, 1_000.0);

@@ -163,7 +163,6 @@ impl std::error::Error for SystemActivationError {}
 
 /// Context passed to [`SystemContentProvider::seed`] during the `Cold -> Loading -> Live`
 pub(in crate::system_actor) enum StagedPostCommitCallback {
-    Plain(Box<dyn FnOnce() + Send>),
     WithHandle(Box<dyn FnOnce(&super::SystemHandle, &super::SystemRegistry) + Send>),
 }
 
@@ -519,17 +518,6 @@ impl SystemContentSeedContext<'_> {
             return false;
         }
         self.staged_wh_ore_anomalies.insert(anomaly_id.to_string())
-    }
-
-    /// Defers a closure until after `Loading -> Live` activation commits (`BF-05`).
-    ///
-    /// Dropped without executing if activation aborts or rolls back prior to publishing live.
-    pub(crate) fn stage_post_commit<F>(&mut self, cb: F)
-    where
-        F: FnOnce() + Send + 'static,
-    {
-        self.staged_post_commit_callbacks
-            .push(StagedPostCommitCallback::Plain(Box::new(cb)));
     }
 
     /// Defers a closure taking the newly published [`super::SystemHandle`] and

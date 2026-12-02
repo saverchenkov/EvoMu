@@ -1,5 +1,5 @@
 //! Targeted persistence, cold-restart, and rollback rehydration tests for `#592`:
-//! `ServerContext`, `NpcRuntimeState`, and `PublicGatewayRouter` (`QuasarGateway`)
+//! `ServerContext`, `SystemNpcRuntime`, and `PublicGatewayRouter` (`QuasarGateway`)
 //! runtime state backed by durable SQLite snapshots (`service_state_blobs`,
 //! `combat_crimewatch_state`, `quasar_state_blobs`, `system_checkpoint`).
 
@@ -549,7 +549,7 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
     let ship_id = 100_000_888i64;
     let sys_id = 30_000_142u32;
 
-    // 1. Commit clean baseline across ServerContext, NpcRuntimeState, and QuasarGateway
+    // 1. Commit clean baseline across ServerContext, SystemNpcRuntime, and QuasarGateway
     crate::probe_test_helpers::seed_probe(
         &ctx,
         ActiveScannerProbe {
@@ -606,7 +606,8 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
                 }],
             );
     });
-    crate::services::npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), sys_id, |rt| {
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(sys_id, move |rt| {
         let mut ent = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
             880_001,
             10_001,
@@ -672,8 +673,9 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
             warp_end_ft: None,
         },
     );
-    crate::services::npc_runtime_store::clear_all_partitions(&ctx.systems.npc_runtime_lock());
-    crate::services::npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), sys_id, |rt| {
+    ctx.systems.clear_all_npc_runtime_sync();
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(sys_id, move |rt| {
         let dirty_ent = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
             880_999,
             10_001,
@@ -726,7 +728,7 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
         "aborted tx must not advance WorldRepository::tx_commit_count"
     );
 
-    // 3. Explicit rehydration restores persisted DB state across NpcRuntimeState, PublicGatewayRouter & ServerContext
+    // 3. Explicit rehydration restores persisted DB state across SystemNpcRuntime, PublicGatewayRouter & ServerContext
     ctx.quasar_gateway.rehydrate_all_from_db();
     ctx.rehydrate_runtime_from_db();
     assert_eq!(char_safety_level(&ctx, cid), Some(SafetyLevel::Yellow));
@@ -767,7 +769,7 @@ fn rollback_reverts_dirty_runtime_state_across_all_caches_and_rehydrates_from_sq
             Some(1)
         );
     });
-    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_id, |st| {
+    ctx.systems.read_npc_runtime_for_system_with(sys_id, |st| {
         assert!(st.npc_entities.contains_key(&880_001));
         assert!(!st.npc_entities.contains_key(&880_999));
         assert!(st.encounter_waves.contains_key(&880_002));
@@ -2585,12 +2587,14 @@ fn t1_npc_runtime_restart_roundtrip_preserves_npcs_and_encounters_and_clears_tra
         let ctx1 = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db1));
         crate::services::combat_crimewatch::insert_extended_npc(&ctx1, sys_a, ent_a.clone());
         crate::services::combat_crimewatch::insert_extended_npc(&ctx1, sys_b, ent_b.clone());
-        crate::services::npc_runtime_store::mutate_system(&ctx1.systems.npc_runtime_lock(), sys_a, |rt| {
-            rt.encounter_waves.insert(enc.encounter_id, enc.clone());
-            rt.behavior_debugging_active.insert(90_000_001);
-            rt.destroyed_npc_cache.insert(981_099, ent_a.clone());
-            rt.npc_scrambled_ships.insert(100_000_001);
-        });
+        let (enc_c, ent_a_c) = (enc.clone(), ent_a.clone());
+        ctx1.systems
+            .mutate_npc_runtime_for_system_sync(sys_a, move |rt| {
+                rt.encounter_waves.insert(enc_c.encounter_id, enc_c);
+                rt.behavior_debugging_active.insert(90_000_001);
+                rt.destroyed_npc_cache.insert(981_099, ent_a_c);
+                rt.npc_scrambled_ships.insert(100_000_001);
+            });
         let wrt = crate::combat::npc_ai_weapons_loot::take_or_init_extended_npc_weapon_runtime(
             &ctx1,
             sys_a,
@@ -2607,7 +2611,7 @@ fn t1_npc_runtime_restart_roundtrip_preserves_npcs_and_encounters_and_clears_tra
 
     let db2 = Arc::new(WorldRepository::open_sqlite(&db_path).expect("open sqlite 2"));
     let ctx2 = ServerContext::with_sde_and_repository(sde, db2);
-    crate::services::npc_runtime_store::read_system(&ctx2.systems.npc_runtime_lock(), sys_a, |rt| {
+    ctx2.systems.read_npc_runtime_for_system_with(sys_a, |rt| {
         assert_eq!(rt.npc_entities.len(), 1);
         assert_eq!(rt.npc_entities.get(&981_001), Some(&ent_a));
         assert_eq!(rt.encounter_waves.len(), 1);
@@ -2617,7 +2621,7 @@ fn t1_npc_runtime_restart_roundtrip_preserves_npcs_and_encounters_and_clears_tra
         assert!(rt.npc_scrambled_ships.is_empty());
         assert!(rt.extended_npc_weapon_runtime.is_empty());
     });
-    crate::services::npc_runtime_store::read_system(&ctx2.systems.npc_runtime_lock(), sys_b, |rt| {
+    ctx2.systems.read_npc_runtime_for_system_with(sys_b, |rt| {
         assert_eq!(rt.npc_entities.len(), 1);
         assert_eq!(rt.npc_entities.get(&981_002), Some(&ent_b));
         assert!(rt.encounter_waves.is_empty());
@@ -2730,17 +2734,14 @@ async fn t1_retired_extended_runtime_json_nov25_24_key_and_invalid_json_matches_
             assert_eq!(s.crimewatch_states, expected_cw_timers, "{tag} crimewatch_states must match fresh");
         });
         let mut loaded_parts = 0usize;
-        crate::services::npc_runtime_store::visit_all_partitions(
-            &ctx.systems.npc_runtime_lock(),
-            |_, _| {
-                loaded_parts += 1;
-            },
-        );
+        ctx.systems.visit_all_npc_runtime_partitions(|_, _| {
+            loaded_parts += 1;
+        });
         assert_eq!(
             loaded_parts, 0,
             "{tag} retired runtime JSON must not populate any partition"
         );
-        crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_id, |rt| {
+        ctx.systems.read_npc_runtime_for_system_with(sys_id, |rt| {
             assert!(rt.npc_entities.is_empty());
             assert!(rt.encounter_waves.is_empty());
             assert!(rt.behavior_debugging_active.is_empty());
@@ -2825,23 +2826,25 @@ fn t3_empty_checkpoint_clears_store_and_corrupt_row_skips_with_warning() {
     let wrt = crate::combat::npc_ai_weapons_loot::take_or_init_extended_npc_weapon_runtime(
         &ctx, sys_id, &ent,
     );
-    crate::services::npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), sys_id, |rt| {
-        rt.npc_entities.insert(ent.ball_id, ent.clone());
-        rt.encounter_waves.insert(enc.encounter_id, enc.clone());
-        rt.behavior_debugging_active.insert(1);
-        rt.destroyed_npc_cache.insert(ent.ball_id, ent.clone());
-        rt.npc_scrambled_ships.insert(2);
-        rt.extended_npc_weapon_runtime.insert(ent.ball_id, wrt);
-    });
+    let (ent_c, enc_c) = (ent.clone(), enc.clone());
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(sys_id, move |rt| {
+            rt.npc_entities.insert(ent_c.ball_id, ent_c.clone());
+            rt.encounter_waves.insert(enc_c.encounter_id, enc_c);
+            rt.behavior_debugging_active.insert(1);
+            rt.destroyed_npc_cache.insert(ent_c.ball_id, ent_c.clone());
+            rt.npc_scrambled_ships.insert(2);
+            rt.extended_npc_weapon_runtime.insert(ent_c.ball_id, wrt);
+        });
 
     // DB has zero checkpoint rows -> hydrate returns Empty and clears all 6 maps.
     ctx.rehydrate_runtime_from_db();
     let mut part_count_after_clear = 0usize;
-    crate::services::npc_runtime_store::visit_all_partitions(&ctx.systems.npc_runtime_lock(), |_, _| {
+    ctx.systems.visit_all_npc_runtime_partitions(|_, _| {
         part_count_after_clear += 1;
     });
     assert_eq!(part_count_after_clear, 0);
-    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_id, |rt| {
+    ctx.systems.read_npc_runtime_for_system_with(sys_id, |rt| {
         assert!(rt.npc_entities.is_empty());
         assert!(rt.encounter_waves.is_empty());
         assert!(rt.behavior_debugging_active.is_empty());
@@ -2878,7 +2881,7 @@ fn t3_empty_checkpoint_clears_store_and_corrupt_row_skips_with_warning() {
     }).expect("seed valid + corrupt checkpoint rows");
 
     ctx.rehydrate_runtime_from_db();
-    crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_id, |rt| {
+    ctx.systems.read_npc_runtime_for_system_with(sys_id, |rt| {
         assert_eq!(rt.npc_entities.len(), 1);
         assert_eq!(rt.npc_entities.get(&ent.ball_id), Some(&ent));
         assert_eq!(rt.encounter_waves.len(), 1);
@@ -2986,42 +2989,41 @@ fn t2_npc_runtime_sqlite_checkpoint_disk_format_roundtrips_per_system() {
         .expect("seed raw system_checkpoint rows");
 
         // Seed transient/unsaved parts first to verify load replaces them cleanly.
-        crate::services::npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), sys_a, |part| {
-            part.behavior_debugging_active.insert(90_000_001);
-            part.destroyed_npc_cache.insert(999, make_npc(999, sys_a, 10_001));
-            part.npc_scrambled_ships.insert(200_000_001);
-            part.extended_npc_weapon_runtime.insert(
-                710_001,
-                ExtendedNpcWeaponRuntime {
-                    npc_type_id: 10_001,
-                    profile: NpcCombatProfile {
-                        bounty_isk: 0.0,
-                        max_velocity: 0.0,
-                        cruise_velocity: 0.0,
-                        orbit_range: 0.0,
-                        engagement_optimal_range: 0.0,
-                        total_nominal_dps: 0.0,
-                        nominal_damage_vector: eve_destiny::DamageVector::default(),
-                        turret: None,
-                        missile: None,
-                        is_synthetic_fallback: true,
+        let dummy_destroyed = make_npc(999, sys_a, 10_001);
+        ctx.systems
+            .mutate_npc_runtime_for_system_sync(sys_a, move |part| {
+                part.behavior_debugging_active.insert(90_000_001);
+                part.destroyed_npc_cache.insert(999, dummy_destroyed);
+                part.npc_scrambled_ships.insert(200_000_001);
+                part.extended_npc_weapon_runtime.insert(
+                    710_001,
+                    ExtendedNpcWeaponRuntime {
+                        npc_type_id: 10_001,
+                        profile: NpcCombatProfile {
+                            bounty_isk: 0.0,
+                            max_velocity: 0.0,
+                            cruise_velocity: 0.0,
+                            orbit_range: 0.0,
+                            engagement_optimal_range: 0.0,
+                            total_nominal_dps: 0.0,
+                            nominal_damage_vector: eve_destiny::DamageVector::default(),
+                            turret: None,
+                            missile: None,
+                            is_synthetic_fallback: true,
+                        },
+                        uses_synthetic_legacy: true,
+                        baseline_damage_vector: eve_destiny::DamageVector::default(),
+                        baseline_optimal_range: 0.0,
+                        turret_cooldown_s: 3.0,
+                        missile_cooldown_s: 0.0,
                     },
-                    uses_synthetic_legacy: true,
-                    baseline_damage_vector: eve_destiny::DamageVector::default(),
-                    baseline_optimal_range: 0.0,
-                    turret_cooldown_s: 3.0,
-                    missile_cooldown_s: 0.0,
-                },
-            );
-        });
+                );
+            });
 
         ctx.rehydrate_runtime_from_db();
-        assert_eq!(
-            crate::services::npc_runtime_store::partition_count(&ctx.systems.npc_runtime_lock()),
-            2
-        );
+        assert_eq!(ctx.systems.npc_runtime_partition_count(), 2);
         for (sys_id, exp_npc, exp_enc) in [(sys_a, &npc_a, &enc_a), (sys_b, &npc_b, &enc_b)] {
-            crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
+            ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
                 assert_eq!(part.npc_entities.len(), 1);
                 assert_eq!(part.npc_entities.get(&exp_npc.ball_id), Some(exp_npc));
                 assert_eq!(part.encounter_waves.len(), 1);
@@ -3050,15 +3052,12 @@ fn t2_npc_runtime_sqlite_checkpoint_disk_format_roundtrips_per_system() {
 
     let ctx2 = ServerContext::with_sde_and_repository(Arc::clone(&sde), Arc::clone(&db2));
     ctx2.rehydrate_runtime_from_db();
-    assert_eq!(
-        crate::services::npc_runtime_store::partition_count(&ctx2.systems.npc_runtime_lock()),
-        2
-    );
-    crate::services::npc_runtime_store::read_system(&ctx2.systems.npc_runtime_lock(), sys_a, |part| {
+    assert_eq!(ctx2.systems.npc_runtime_partition_count(), 2);
+    ctx2.systems.read_npc_runtime_for_system_with(sys_a, |part| {
         assert_eq!(part.npc_entities.get(&npc_a.ball_id), Some(&npc_a));
         assert_eq!(part.encounter_waves.get(&enc_a.encounter_id), Some(&enc_a));
     });
-    crate::services::npc_runtime_store::read_system(&ctx2.systems.npc_runtime_lock(), sys_b, |part| {
+    ctx2.systems.read_npc_runtime_for_system_with(sys_b, |part| {
         assert_eq!(part.npc_entities.get(&npc_b.ball_id), Some(&npc_b));
         assert_eq!(part.encounter_waves.get(&enc_b.encounter_id), Some(&enc_b));
     });

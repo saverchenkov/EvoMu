@@ -986,28 +986,24 @@ fn transition_grace_store_lock_order_matches_world_snapshot_under_concurrency() 
     sess.character_id = Some(char_id);
     sess.solar_system_id = Some(jita_sys);
 
-    // 1. Direct lock-rank check: holding WorldRepository::inner (40), npc_runtime (60),
+    // 1. Direct lock-rank check: holding WorldRepository::inner (40), cold_npc_runtime (60),
     //    or bound_objects (60) while reading `transition_grace_store` must not violate rank order.
     {
         let _guard = ReconnectHoldGuard::acquire(&ctx, char_id, sid);
         ctx.db.with_mut_snapshot(|_| {
             assert_eq!(ctx.reconnect_hold_session(char_id), Some(sid));
         });
-        crate::services::npc_runtime_store::with_mut_world_and_system_npc_runtime(
-            &ctx.db,
-            &ctx.systems.npc_runtime_lock(),
-            jita_sys,
-            |_snap, _rt| {
-                assert_eq!(ctx.reconnect_hold_session(char_id), Some(sid));
-            },
-        );
+        let ctx_cb = Arc::clone(&ctx);
+        ctx.systems.mutate_npc_runtime_for_system_sync(jita_sys, move |_rt| {
+            assert_eq!(ctx_cb.reconnect_hold_session(char_id), Some(sid));
+        });
         let _bounds = ctx.bound_objects.read().unwrap();
         assert_eq!(ctx.reconnect_hold_session(char_id), Some(sid));
     }
 
     // 2. Two-thread AB-BA stress test:
-    //    Thread A replicates `cluster_tick` / `disconnect_hold`: WorldRepository::inner (plus
-    //    `npc_runtime`) -> `reconnect_hold_session`.
+    //    Thread A replicates `cluster_tick` / `disconnect_hold`: WorldRepository::inner (and
+    //    `cold_npc_runtime`) -> `reconnect_hold_session`.
     //    Thread B replicates transition grace recording on non-station/Upwell/system bindings
     //    that hit `departed_location_kind_for_entry` -> `WorldRepository::inner`.
     let barrier = Arc::new(std::sync::Barrier::new(2));
@@ -1021,14 +1017,10 @@ fn transition_grace_store_lock_order_matches_world_snapshot_under_concurrency() 
                 ctx_a.db.with_mut_snapshot(|_| {
                     let _ = ctx_a.reconnect_hold_session(char_id);
                 });
-                crate::services::npc_runtime_store::with_mut_world_and_system_npc_runtime(
-                    &ctx_a.db,
-                    &ctx_a.systems.npc_runtime_lock(),
-                    jita_sys,
-                    |_snap, _rt| {
-                        let _ = ctx_a.reconnect_hold_session(char_id);
-                    },
-                );
+                let ctx_a_cb = Arc::clone(&ctx_a);
+                ctx_a.systems.mutate_npc_runtime_for_system_sync(jita_sys, move |_rt| {
+                    let _ = ctx_a_cb.reconnect_hold_session(char_id);
+                });
             }
         });
 

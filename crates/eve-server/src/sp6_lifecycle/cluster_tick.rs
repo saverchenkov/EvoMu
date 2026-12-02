@@ -2517,9 +2517,7 @@ async fn tick_background_cluster_with_step_inner(ctx: &ServerContext, explicit_s
             let mut cs_alive = std::collections::HashSet::new();
             let mut mordu_alive = std::collections::HashSet::new();
             let mut officer_alive = std::collections::HashSet::new();
-            crate::services::npc_runtime_store::visit_all_partitions(
-                &ctx.systems.npc_runtime_lock(),
-                |sys_id, part| {
+            ctx.systems.visit_all_npc_runtime_partitions(|sys_id, part| {
                     if !active_sys_set.contains(&sys_id) {
                         return;
                     }

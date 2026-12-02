@@ -1269,16 +1269,13 @@ fn capture_combat_runtime_b(fix: &MatrixFixture) -> CombatRuntimeBSig {
     })
     .len();
     let mut behavior_debug_b = false;
-    eve_server::services::npc_runtime_store::visit_all_partitions(
-        &fix.ctx.systems.npc_runtime_lock(),
-        |_, part| {
-            if b_ships.iter().any(|s| part.behavior_debugging_active.contains(s))
-                || part.behavior_debugging_active.contains(&CHAR_B_ID)
-            {
-                behavior_debug_b = true;
-            }
-        },
-    );
+    fix.ctx.systems.visit_all_npc_runtime_partitions(|_, part| {
+        if b_ships.iter().any(|s| part.behavior_debugging_active.contains(s))
+            || part.behavior_debugging_active.contains(&CHAR_B_ID)
+        {
+            behavior_debug_b = true;
+        }
+    });
     CombatRuntimeBSig {
         duel_challenges,
         corp_aggression,

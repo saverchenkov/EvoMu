@@ -16,7 +16,6 @@ use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};
 use eve_proto::BridgeRpcError;
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::ExtendedNpcEntity;
-use crate::services::npc_runtime_store::NpcRuntimeLock;
 use crate::services::pve_content_providers::ActivationBallSink;
 use crate::services::space_destiny::wormhole_item_id_for_signature;
 use super::space_docking_cloaking::{make_wh_sig, pick_system_celestial_position, wormhole_exit_item_id_for_signature};
@@ -538,7 +537,6 @@ pub(crate) fn hydrate_pochven_wormholes_in_activation(
     target: &mut ActivationBallSink<'_, '_>,
     sde: &Arc<SdeRegistry>,
     db: &Arc<WorldRepository>,
-    npc_runtime: &Arc<NpcRuntimeLock>,
 ) {
     if !target.db_read_safe() {
         return;
@@ -626,10 +624,9 @@ pub(crate) fn hydrate_pochven_wormholes_in_activation(
     if candidate_entities.is_empty() {
         return;
     }
-    let npc_runtime_cl = Arc::clone(npc_runtime);
-    target.stage_post_commit(move || {
+    target.stage_post_commit_with_handle(move |_handle, registry| {
         crate::services::pve_content_providers::update_extended_npc_entities(
-            npc_runtime_cl.as_ref(),
+            registry,
             sys_id,
             candidate_entities,
             &[],

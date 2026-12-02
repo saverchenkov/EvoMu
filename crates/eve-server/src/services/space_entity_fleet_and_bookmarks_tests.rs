@@ -594,7 +594,7 @@ async fn option_c_b_c_d_behavior_debugging_session_move_multi_entity_and_none_sy
         kv_field(&en_b, "behaviorDebuggingEnabled").and_then(|v| v.as_bool()),
         Some(true)
     );
-    assert!(npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_a, |p| {
+    assert!(ctx.systems.read_npc_runtime_for_system_with(sys_a, |p| {
         p.behavior_debugging_active.contains(&8101)
     }));
 
@@ -618,8 +618,8 @@ async fn option_c_b_c_d_behavior_debugging_session_move_multi_entity_and_none_sy
         kv_field(&dis_b, "behaviorDebuggingEnabled").and_then(|v| v.as_bool()),
         Some(false)
     );
-    assert!(!npc_runtime_store::has_partition(&ctx.systems.npc_runtime_lock(), sys_a));
-    assert!(!npc_runtime_store::has_partition(&ctx.systems.npc_runtime_lock(), sys_b));
+    assert!(!ctx.systems.has_npc_runtime_partition(sys_a));
+    assert!(!ctx.systems.has_npc_runtime_partition(sys_b));
 
     // (c) Two entities debugged in A, Disable one -> reply behaviorDebuggingEnabled == true;
     //     Disable second -> reply behaviorDebuggingEnabled == false and partition pruned.
@@ -648,7 +648,7 @@ async fn option_c_b_c_d_behavior_debugging_session_move_multi_entity_and_none_sy
         kv_field(&dis_one, "behaviorDebuggingEnabled").and_then(|v| v.as_bool()),
         Some(true)
     );
-    assert!(npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_a, |p| {
+    assert!(ctx.systems.read_npc_runtime_for_system_with(sys_a, |p| {
         !p.behavior_debugging_active.contains(&8201) && p.behavior_debugging_active.contains(&8202)
     }));
     let dis_two = handle(
@@ -667,7 +667,7 @@ async fn option_c_b_c_d_behavior_debugging_session_move_multi_entity_and_none_sy
         kv_field(&dis_two, "behaviorDebuggingEnabled").and_then(|v| v.as_bool()),
         Some(false)
     );
-    assert!(!npc_runtime_store::has_partition(&ctx.systems.npc_runtime_lock(), sys_a));
+    assert!(!ctx.systems.has_npc_runtime_partition(sys_a));
 
     // (d1) No solar_system_id on session AND missing character in DB -> Enable is a no-op, Disable returns false.
     let missing_char_id = 99_888_777_i64;
@@ -693,7 +693,7 @@ async fn option_c_b_c_d_behavior_debugging_session_move_multi_entity_and_none_sy
         kv_field(&en_missing, "targetEntityID").and_then(|v| v.as_i64()),
         Some(8301)
     );
-    assert_eq!(npc_runtime_store::partition_count(&ctx.systems.npc_runtime_lock()), 0);
+    assert_eq!(ctx.systems.npc_runtime_partition_count(), 0);
     let dis_missing = handle(
         &ctx,
         &mut gm_missing,
@@ -710,7 +710,7 @@ async fn option_c_b_c_d_behavior_debugging_session_move_multi_entity_and_none_sy
         kv_field(&dis_missing, "behaviorDebuggingEnabled").and_then(|v| v.as_bool()),
         Some(false)
     );
-    assert_eq!(npc_runtime_store::partition_count(&ctx.systems.npc_runtime_lock()), 0);
+    assert_eq!(ctx.systems.npc_runtime_partition_count(), 0);
 
     // (d2) No solar_system_id on session AND DB character solar_system_id == 0 -> Enable is a no-op (no partition 0),
     //      and Disable removes everywhere and returns false.
@@ -734,15 +734,15 @@ async fn option_c_b_c_d_behavior_debugging_session_move_multi_entity_and_none_sy
         kv_field(&en_zero, "behaviorDebuggingEnabled").and_then(|v| v.as_bool()),
         Some(true)
     );
-    assert_eq!(npc_runtime_store::partition_count(&ctx.systems.npc_runtime_lock()), 0);
-    assert!(!npc_runtime_store::has_partition(&ctx.systems.npc_runtime_lock(), 0));
+    assert_eq!(ctx.systems.npc_runtime_partition_count(), 0);
+    assert!(!ctx.systems.has_npc_runtime_partition(0));
 
     // Seed 8302 in sys_a to confirm Disable from unlocated session still cleans all partitions while returning false.
     let _ = handle(&ctx, &mut gm, None, "entity", "EnableBehaviorDebugging", &[PyRep::Integer(8302)], &HashMap::new())
         .await
         .unwrap()
         .unwrap();
-    assert!(npc_runtime_store::has_partition(&ctx.systems.npc_runtime_lock(), sys_a));
+    assert!(ctx.systems.has_npc_runtime_partition(sys_a));
     let dis_zero = handle(
         &ctx,
         &mut gm_zero,
@@ -759,6 +759,6 @@ async fn option_c_b_c_d_behavior_debugging_session_move_multi_entity_and_none_sy
         kv_field(&dis_zero, "behaviorDebuggingEnabled").and_then(|v| v.as_bool()),
         Some(false)
     );
-    assert!(!npc_runtime_store::has_partition(&ctx.systems.npc_runtime_lock(), sys_a));
-    assert!(!npc_runtime_store::has_partition(&ctx.systems.npc_runtime_lock(), 0));
+    assert!(!ctx.systems.has_npc_runtime_partition(sys_a));
+    assert!(!ctx.systems.has_npc_runtime_partition(0));
 }
