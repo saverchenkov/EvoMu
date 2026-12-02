@@ -8395,8 +8395,11 @@ pub(crate) mod esi_corp_blueprints_structures_live {
                         id: 101,
                         name: "30 Days Omega".into(),
                         description: "Omega time".into(),
-                        type_id: 3966,
+                        type_id: 0,
                         quantity: 1,
+                        entitlement: eve_db::StoreProductEntitlement::OmegaLicense {
+                            duration_secs: 30 * 86_400,
+                        },
                     }],
                     offers: vec![StoreOffer {
                         id: 1001,
@@ -8408,6 +8411,7 @@ pub(crate) mod esi_corp_blueprints_structures_live {
                         targeted: true,
                         price_cents: Some(1_999),
                         currency: Some("USD".into()),
+                        product_quantities: Default::default(),
                     }],
                 },
             );

@@ -28,6 +28,18 @@ pub struct StoreCategory {
     pub description: String,
 }
 
+/// Explicit entitlement semantics carried by a [`StoreProduct`] instead of string/name heuristics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StoreProductEntitlement {
+    /// Physical or PLEX item product (`type_id > 0`) or non-entitlement virtual product.
+    #[default]
+    None,
+    /// Grants Omega clone state (`duration_secs` seconds per unit; e.g. 30 days = `2_592_000`).
+    OmegaLicense { duration_secs: u64 },
+    /// Grants `sp_amount` free Skill Points via the weekly Omega free SP offer flow.
+    WeeklyFreeSkillPoints { sp_amount: u32 },
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StoreProduct {
@@ -36,6 +48,8 @@ pub struct StoreProduct {
     pub description: String,
     pub type_id: u32,
     pub quantity: u32,
+    #[serde(default)]
+    pub entitlement: StoreProductEntitlement,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,11 +61,39 @@ pub struct StoreOffer {
     pub category_id: u32,
     pub price_plex: i64,
     pub product_ids: Vec<u32>,
+    #[serde(default)]
+    pub product_quantities: std::collections::BTreeMap<u32, u32>,
     pub targeted: bool,
     #[serde(default)]
     pub price_cents: Option<u64>,
     #[serde(default)]
     pub currency: Option<String>,
+}
+
+impl StoreOffer {
+    /// Per-offer multiplier declared on `Attributes.Product.quantity` when linking `product_id`,
+    /// defaulting to `1` when omitted or unset.
+    pub fn product_link_multiplier(&self, product_id: u32) -> u32 {
+        self.product_quantities
+            .get(&product_id)
+            .copied()
+            .filter(|&q| q > 0)
+            .unwrap_or(1)
+    }
+
+    /// Checked total units of `product` delivered per purchase of this offer (`product.quantity * link_multiplier`).
+    pub fn effective_product_quantity_checked(&self, product: &StoreProduct) -> Option<u32> {
+        product
+            .quantity
+            .checked_mul(self.product_link_multiplier(product.id))
+    }
+
+    /// Saturating total units of `product` displayed for one purchase of this offer.
+    pub fn effective_product_quantity(&self, product: &StoreProduct) -> u32 {
+        product
+            .quantity
+            .saturating_mul(self.product_link_multiplier(product.id))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,7 +133,7 @@ pub struct PaymentReceiptRecord {
     pub receipt_id: u64,
     pub user_id: u64,
     pub offer_id: String,
-    pub amount_in_cents: u32,
+    pub amount_in_cents: u64,
     pub currency: String,
     pub timestamp_unix: u64,
 }
@@ -806,6 +848,12 @@ pub struct ClusterAndRuntimeStore {
     pub character_locks: HashMap<i64, String>,
     #[serde(default, with = "crate::durable_domain_types::sorted_set_serde")]
     pub omega_downgraded: HashSet<u64>,
+    /// Typed user_id -> Omega subscription expiry (unix seconds) so sync/reads avoid JSON note parsing.
+    #[serde(default)]
+    pub omega_subscriptions: BTreeMap<u64, u64>,
+    /// Typed user_id -> account provisioning timestamp (unix seconds) for `userSvc.GetCreateDate`.
+    #[serde(default)]
+    pub account_created_unix: BTreeMap<u64, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_runtime_json: Option<String>,
 }

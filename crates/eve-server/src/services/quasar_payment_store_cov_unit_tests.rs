@@ -193,6 +193,7 @@ fn vault_deposit_withdraw_variants_and_store_catalog_token_schedule_getters() {
                     description: "Desc".into(),
                     type_id: 34,
                     quantity: 2,
+                    ..Default::default()
                 }],
                 offers: vec![StoreOffer {
                     id: 1001,
@@ -203,7 +204,8 @@ fn vault_deposit_withdraw_variants_and_store_catalog_token_schedule_getters() {
                     product_ids: vec![101],
                     targeted: true,
                     price_cents: Some(999),
-                    currency: None, // exercises `.unwrap_or("USD")`
+                    currency: None, // exercises `.unwrap_or("USD")`,
+                    product_quantities: Default::default(),
                 }],
             },
         );
@@ -308,7 +310,22 @@ fn vault_deposit_withdraw_variants_and_store_catalog_token_schedule_getters() {
     }
     // Unpromoted targeted offer 1001 fails closed on targetaudience GetRequest while regular GetRequest succeeds.
     assert!(handlers["eve_public.store.offer.api.GetRequest"](&gm, &any, &msg_with(1, DynamicValue::Uint32(1001))).is_ok());
-    assert!(handlers["eve_public.store.targetaudience.offer.api.GetRequest"](&gm, &any, &msg_with(1, DynamicValue::Uint32(1001))).is_err());
+    let make_ta_get = |uid_opt: Option<u32>, entry_name: DynamicValue| {
+        let mut ta_id = DynamicQuasarMessage::new("TargetAudienceOfferId");
+        if let Some(uid) = uid_opt {
+            ta_id.fields.insert(1, sub_val(DynamicValue::Sint32(uid as i32)));
+        }
+        let mut entry = DynamicQuasarMessage::new("CatalogEntry");
+        entry.fields.insert(1, entry_name);
+        ta_id.fields.insert(2, DynamicValue::Message(Box::new(entry)));
+        msg_with(1, DynamicValue::Message(Box::new(ta_id)))
+    };
+    assert!(handlers["eve_public.store.targetaudience.offer.api.GetRequest"](
+        &gm,
+        &any,
+        &make_ta_get(Some(1), DynamicValue::String("1001".into())),
+    )
+    .is_err());
 
     db.with_mut_snapshot(|snap| {
         snap.quasar_commerce.targeted_offers.insert(
@@ -330,18 +347,32 @@ fn vault_deposit_withdraw_variants_and_store_catalog_token_schedule_getters() {
         DynamicValue::String("1001".into()),
         sub_val(DynamicValue::Uint32(1001)),
     ] {
-        assert!(handlers["eve_public.store.offer.api.GetRequest"](&gm, &any, &msg_with(1, v.clone())).is_ok());
-        assert!(handlers["eve_public.store.targetaudience.offer.api.GetRequest"](&gm, &any, &msg_with(1, v)).is_ok());
+        assert!(handlers["eve_public.store.offer.api.GetRequest"](&gm, &any, &msg_with(1, v)).is_ok());
     }
-    // Nested field 2 -> Message(field 1 -> String("1001")) on targetaudience.offer.api.GetRequest
-    let mut outer_ta = DynamicQuasarMessage::new("Outer");
-    outer_ta.fields.insert(2, sub_val(DynamicValue::String("1001".into())));
+    // Canonical eve_public.store.targetaudience.offer.Identifier { user_id.sequential, catalogue_entry.name }
     assert!(handlers["eve_public.store.targetaudience.offer.api.GetRequest"](
         &gm,
         &any,
-        &msg_with(1, DynamicValue::Message(Box::new(outer_ta))),
+        &make_ta_get(Some(1), DynamicValue::String("1001".into())),
     )
     .is_ok());
+    assert!(handlers["eve_public.store.targetaudience.offer.api.GetRequest"](
+        &gm,
+        &any,
+        &make_ta_get(None, DynamicValue::String("VEVC-1001".into())),
+    )
+    .is_ok());
+    // Scalar offer_id (missing message structure) must fail 400 BAD_REQUEST instead of guessing field shape
+    assert_eq!(
+        handlers["eve_public.store.targetaudience.offer.api.GetRequest"](
+            &gm,
+            &any,
+            &msg_with(1, DynamicValue::Uint32(1001)),
+        )
+        .unwrap_err()
+        .0,
+        STATUS_BAD_REQUEST
+    );
 
     // GetActiveByTypeRequest: default field 1 (1 -> 404) vs Enum(2) -> 200 OK
     assert_eq!(
@@ -417,6 +448,7 @@ fn fulfillment_and_token_purchase_station_fallbacks_stacking_and_error_guards() 
                         description: "Pack".into(),
                         type_id: 34,
                         quantity: 5,
+                        ..Default::default()
                     },
                     StoreProduct {
                         id: 202,
@@ -424,6 +456,7 @@ fn fulfillment_and_token_purchase_station_fallbacks_stacking_and_error_guards() 
                         description: "Overflow".into(),
                         type_id: 34,
                         quantity: u32::MAX,
+                        ..Default::default()
                     },
                 ],
                 offers: vec![
@@ -437,6 +470,7 @@ fn fulfillment_and_token_purchase_station_fallbacks_stacking_and_error_guards() 
                         targeted: false,
                         price_cents: Some(499),
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 2002,
@@ -448,6 +482,7 @@ fn fulfillment_and_token_purchase_station_fallbacks_stacking_and_error_guards() 
                         targeted: false,
                         price_cents: Some(499),
                         currency: Some("USD".into()),
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 2003,
@@ -459,6 +494,7 @@ fn fulfillment_and_token_purchase_station_fallbacks_stacking_and_error_guards() 
                         targeted: false,
                         price_cents: None,
                         currency: None,
+                        product_quantities: Default::default(),
                     },
                     StoreOffer {
                         id: 2004,
@@ -470,6 +506,7 @@ fn fulfillment_and_token_purchase_station_fallbacks_stacking_and_error_guards() 
                         targeted: false,
                         price_cents: Some(499),
                         currency: Some("USD".into()),
+                        product_quantities: Default::default(),
                     },
                 ],
             },

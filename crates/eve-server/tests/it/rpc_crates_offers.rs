@@ -577,7 +577,7 @@ async fn test_fast_checkout_service_configuration_and_disablement() {
         .expect("IsFastCheckoutEnabledForUser enabled");
     assert_eq!(is_enabled_after, PyRep::Bool(true));
 
-    // 3. GetOffersForUser returns catalog-backed PLEX offers and caches session
+    // 3. GetOffersForUser returns catalog-backed PLEX offers without writing cached session state
     let offers_rep = rpc(&ctx, &mut sess, "FastCheckoutService", "GetOffersForUser", &[])
         .await
         .expect("GetOffersForUser enabled");
@@ -589,9 +589,12 @@ async fn test_fast_checkout_service_configuration_and_disablement() {
     assert!(!plex_offers.is_empty(), "Must return catalog-backed PLEX offers");
 
     let cached_token = eve_server::services::fast_checkout_and_activity::get_user_fast_checkout_state(&ctx, user_id).cached_session_token;
-    assert!(cached_token.is_some(), "Active checkout session must be cached");
+    assert!(cached_token.is_none(), "GetOffersForUser must not persist cached session token");
 
-    // 4. ClearFastCheckoutCacheForUser clears cached session state
+    // 4. ClearFastCheckoutCacheForUser clears pre-existing cached session state
+    let mut seeded_state = eve_server::services::fast_checkout_and_activity::get_user_fast_checkout_state(&ctx, user_id);
+    seeded_state.cached_session_token = Some("legacy-cached-token".into());
+    eve_server::services::fast_checkout_and_activity::save_user_fast_checkout_state(&ctx, user_id, &seeded_state);
     let clear_rep = rpc(&ctx, &mut sess, "FastCheckoutService", "ClearFastCheckoutCacheForUser", &[])
         .await
         .expect("ClearFastCheckoutCacheForUser");

@@ -446,6 +446,7 @@ pub fn seed_fast_checkout_plex_offer(ctx: &ServerContext, user_id: u64, offer_id
                     description: format!("{plex_qty} PLEX"),
                     type_id: 44_992,
                     quantity: plex_qty,
+                    ..Default::default()
                 }],
                 offers: vec![StoreOffer {
                     id: offer_id,
@@ -457,6 +458,7 @@ pub fn seed_fast_checkout_plex_offer(ctx: &ServerContext, user_id: u64, offer_id
                     targeted: false,
                     price_cents: Some(price_cents),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 }],
             },
         );

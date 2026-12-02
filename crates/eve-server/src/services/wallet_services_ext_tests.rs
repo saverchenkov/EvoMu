@@ -812,6 +812,9 @@ fn store_manager_enforces_targeted_audience_and_product_omega_without_cat_1() {
             description: "Omega license via non-cat-1 offer".into(),
             type_id: 0,
             quantity: 1,
+            entitlement: eve_db::StoreProductEntitlement::OmegaLicense {
+                duration_secs: 30 * 86_400,
+            },
         });
         cat.products.push(StoreProduct {
             id: 7002,
@@ -819,6 +822,7 @@ fn store_manager_enforces_targeted_audience_and_product_omega_without_cat_1() {
             description: "Bonus SKIN item".into(),
             type_id: 34_599,
             quantity: 1,
+            ..Default::default()
         });
         cat.offers.push(StoreOffer {
             id: 7001,
@@ -830,6 +834,7 @@ fn store_manager_enforces_targeted_audience_and_product_omega_without_cat_1() {
             targeted: false,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         cat.offers.push(StoreOffer {
             id: 7002,
@@ -841,6 +846,7 @@ fn store_manager_enforces_targeted_audience_and_product_omega_without_cat_1() {
             targeted: true,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         crate::services::quasar_payment_store_types::save_store_catalog(snap, &cat);
         snap.quasar_commerce.targeted_offers.insert(
@@ -981,6 +987,9 @@ async fn store_manager_dispatch_rpc_enforces_weekly_sp_eligibility_station_and_o
             description: "Targeted weekly SP reward".into(),
             type_id: 0,
             quantity: 15_000,
+            entitlement: eve_db::StoreProductEntitlement::WeeklyFreeSkillPoints {
+                sp_amount: 15_000,
+            },
         });
         cat.offers.push(StoreOffer {
             id: 7101,
@@ -992,6 +1001,7 @@ async fn store_manager_dispatch_rpc_enforces_weekly_sp_eligibility_station_and_o
             targeted: true,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         cat.products.push(StoreProduct {
             id: 7102,
@@ -999,6 +1009,9 @@ async fn store_manager_dispatch_rpc_enforces_weekly_sp_eligibility_station_and_o
             description: "3-month pack via quantity=3".into(),
             type_id: 0,
             quantity: 3,
+            entitlement: eve_db::StoreProductEntitlement::OmegaLicense {
+                duration_secs: 3 * 30 * 86_400,
+            },
         });
         cat.offers.push(StoreOffer {
             id: 7102,
@@ -1010,6 +1023,7 @@ async fn store_manager_dispatch_rpc_enforces_weekly_sp_eligibility_station_and_o
             targeted: false,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         cat.products.push(StoreProduct {
             id: 7103,
@@ -1017,6 +1031,7 @@ async fn store_manager_dispatch_rpc_enforces_weekly_sp_eligibility_station_and_o
             description: "Physical hangar item".into(),
             type_id: 40_519,
             quantity: 1,
+            ..Default::default()
         });
         cat.offers.push(StoreOffer {
             id: 7103,
@@ -1028,6 +1043,7 @@ async fn store_manager_dispatch_rpc_enforces_weekly_sp_eligibility_station_and_o
             targeted: false,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         crate::services::quasar_payment_store_types::save_store_catalog(snap, &cat);
         snap.quasar_commerce
@@ -1180,6 +1196,7 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
                 description: "Real-money SP pack".into(),
                 type_id: 0,
                 quantity: 250_000,
+                ..Default::default()
             },
             StoreProduct {
                 id: 7202,
@@ -1187,6 +1204,7 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
                 description: "Unpriced untagged SP offer".into(),
                 type_id: 0,
                 quantity: 250_000,
+                ..Default::default()
             },
             StoreProduct {
                 id: 7203,
@@ -1194,6 +1212,7 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
                 description: "Real-money SP offer with weekly tag".into(),
                 type_id: 0,
                 quantity: 15_000,
+                ..Default::default()
             },
             StoreProduct {
                 id: 7204,
@@ -1201,6 +1220,7 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
                 description: "Regular PLEX offer".into(),
                 type_id: 34_599,
                 quantity: 1,
+                ..Default::default()
             },
         ]);
         cat.offers.extend([
@@ -1214,6 +1234,7 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
                 targeted: false,
                 price_cents: Some(1_999),
                 currency: Some("USD".into()),
+                product_quantities: Default::default(),
             },
             StoreOffer {
                 id: 7202,
@@ -1225,6 +1246,7 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
                 targeted: false,
                 price_cents: None,
                 currency: None,
+                product_quantities: Default::default(),
             },
             StoreOffer {
                 id: 7203,
@@ -1236,6 +1258,7 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
                 targeted: false,
                 price_cents: Some(499),
                 currency: Some("USD".into()),
+                product_quantities: Default::default(),
             },
             StoreOffer {
                 id: 7204,
@@ -1247,6 +1270,19 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
                 targeted: false,
                 price_cents: None,
                 currency: None,
+                product_quantities: Default::default(),
+            },
+            StoreOffer {
+                id: 7205,
+                name: "Public PLEX SKIN 10x".into(),
+                description: "10x per-offer link multiplier sharing product 7204".into(),
+                category_id: 2,
+                price_plex: 990,
+                product_ids: vec![7204],
+                targeted: false,
+                price_cents: None,
+                currency: None,
+                product_quantities: std::collections::BTreeMap::from([(7204, 10)]),
             },
         ]);
         crate::services::quasar_payment_store_types::save_store_catalog(snap, &cat);
@@ -1255,7 +1291,8 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
             .insert(7203, vec!["omega-weekly-free-sp".into()]);
     });
 
-    // 1. storeManager.get_offers must exclude price_cents > 0 / price_plex == 0 offers while keeping PLEX offers.
+    // 1. storeManager.get_offers must exclude price_cents > 0 / price_plex == 0 offers while keeping PLEX offers
+    // and applying per-offer StoreOffer.product_quantities multipliers.
     let offers_rep = ctx
         .dispatch_rpc(&mut session, "storeManager", None, "get_offers", &[], &kw, None)
         .await
@@ -1271,8 +1308,21 @@ async fn store_manager_rejects_real_money_and_untagged_sp_and_hides_cash_offers_
         })
         .collect();
     assert!(offer_ids.contains(&7204), "expected PLEX offer 7204 in get_offers: {offer_ids:?}");
+    assert!(offer_ids.contains(&7205), "expected 10x offer 7205 in get_offers: {offer_ids:?}");
     assert!(!offer_ids.contains(&7201), "real-money offer 7201 leaked into get_offers: {offer_ids:?}");
     assert!(!offer_ids.contains(&7203), "real-money weekly offer 7203 leaked into get_offers: {offer_ids:?}");
+    let advertised_first_qty = |oid: i64| -> Option<i64> {
+        let products = offers
+            .iter()
+            .find(|o| o.dict_get("id") == Some(&PyRep::Integer(oid)))?
+            .dict_get("products")?;
+        let PyRep::List(prods) = products else {
+            return None;
+        };
+        prods.first()?.dict_get("quantity")?.as_i64()
+    };
+    assert_eq!(advertised_first_qty(7204), Some(1));
+    assert_eq!(advertised_first_qty(7205), Some(10));
 
     // 2. can_purchase_offer & buy_offer must reject real-money and unpriced untagged SP offers without granting SP.
     for oid in [7201_i64, 7202, 7203] {

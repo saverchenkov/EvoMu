@@ -349,6 +349,164 @@ fn current_tuesday_downtime_week_id(now_unix: u64) -> u64 {
     now_unix.saturating_add(604_800 - 471_600) / 604_800
 }
 
+fn can_claim_omega_weekly_free_sp_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    user_id: u64,
+    char_id: i64,
+    now_unix: u64,
+) -> bool {
+    let Some(ch) = snap.characters.get(&char_id) else {
+        return false;
+    };
+    let exp_opt = super::account_services::subscription_expiry_for_user(snap, ch.user_id);
+    let is_omega = ch.clone_grade >= 2 && exp_opt.map(|u| u > now_unix).unwrap_or(true);
+    if !is_omega {
+        return false;
+    }
+    let week_id = current_tuesday_downtime_week_id(now_unix);
+    let uid_i64 = user_id as i64;
+    let blob_key = format!("omega_weekly_sp_claim:{user_id}");
+    let last_week = snap
+        .kv(eve_db::Ns::OmegaWeeklySpClaim)
+        .get::<u64>(uid_i64, "")
+        .or_else(|| {
+            snap.service_state_blobs
+                .get(&blob_key)
+                .and_then(|s| s.parse::<u64>().ok())
+        });
+    last_week != Some(week_id)
+}
+
+fn claim_omega_weekly_free_sp_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    user_id: u64,
+    char_id: i64,
+    grant: i64,
+    now_unix: u64,
+) -> Result<f64, BridgeRpcError> {
+    let exp_opt = super::account_services::subscription_expiry_for_user(snap, user_id);
+    let clone_grade = snap
+        .characters
+        .get(&char_id)
+        .ok_or_else(|| BridgeRpcError {
+            code: "CharacterNotFound".into(),
+            message: format!("Character {char_id} not found"),
+            client_error: None,
+        })?
+        .clone_grade;
+    let is_omega = clone_grade >= 2 && exp_opt.map(|u| u > now_unix).unwrap_or(true);
+    if !is_omega {
+        return Err(BridgeRpcError {
+            code: "OmegaRequired".into(),
+            message: "Omega clone state is required to claim the weekly free SP offer".into(),
+            client_error: None,
+        });
+    }
+    let week_id = current_tuesday_downtime_week_id(now_unix);
+    let uid_i64 = user_id as i64;
+    let blob_key = format!("omega_weekly_sp_claim:{user_id}");
+    let last_week = snap
+        .kv(eve_db::Ns::OmegaWeeklySpClaim)
+        .get::<u64>(uid_i64, "")
+        .or_else(|| {
+            snap.service_state_blobs
+                .get(&blob_key)
+                .and_then(|s| s.parse::<u64>().ok())
+        });
+    if last_week == Some(week_id) {
+        return Err(BridgeRpcError {
+            code: "WeeklyOfferAlreadyClaimed".into(),
+            message: "Weekly free SP offer has already been claimed this week".into(),
+            client_error: None,
+        });
+    }
+    snap.service_state_blobs.remove(&blob_key);
+    snap.kv_mut(eve_db::Ns::OmegaWeeklySpClaim)
+        .set_with_unix(uid_i64, "", &week_id, now_unix)
+        .map_err(|e| BridgeRpcError {
+            code: "ServiceStateLimitExceeded".into(),
+            message: e,
+            client_error: None,
+        })?;
+    let ch = snap.characters.get_mut(&char_id).unwrap();
+    ch.free_skill_points += grant as f64;
+    Ok(ch.free_skill_points)
+}
+
+/// Atomically resolves weekly free SP offer eligibility and either checks claimability
+/// (`is_buy == false`) or commits the grant (`is_buy == true`) in a single snapshot transaction.
+/// Returns `Ok(None)` if `offer_id` is not a weekly free SP offer so callers can fall through
+/// cleanly to standard store purchase handling without TOCTOU between read and commit snapshots.
+pub(crate) fn try_handle_store_omega_weekly_free_sp_offer(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    offer_id: i64,
+    is_buy: bool,
+    map_store_err: impl Fn(crate::services::quasar_payment_store_types::StorePurchaseError) -> BridgeRpcError,
+) -> Option<Result<PyRep, BridgeRpcError>> {
+    let (user_id, char_id) = match ServerContext::require_character(session) {
+        Ok(ids) => ids,
+        Err(e) => return Some(Err(e)),
+    };
+    let now_unix = ctx.now_unix();
+    if !is_buy {
+        return match ctx.db.with_snapshot(|snap| {
+            let Some(_sp_grant) =
+                crate::services::quasar_payment_store_types::resolve_eligible_omega_weekly_free_sp_grant(
+                    snap, user_id, char_id, offer_id, now_unix,
+                )
+                .map_err(&map_store_err)?
+            else {
+                return Ok(None);
+            };
+            Ok(Some(PyRep::Bool(can_claim_omega_weekly_free_sp_in_snap(
+                snap, user_id, char_id, now_unix,
+            ))))
+        }) {
+            Ok(Some(rep)) => Some(Ok(rep)),
+            Ok(None) => None,
+            Err(e) => Some(Err(e)),
+        };
+    }
+
+    enum WeeklyClaimOutcome {
+        NotWeeklyOffer,
+        Granted { grant: i64, new_free_sp: f64 },
+    }
+    let res = ctx.db.try_with_mut_snapshot(|snap| {
+        let Some(sp_grant) =
+            crate::services::quasar_payment_store_types::resolve_eligible_omega_weekly_free_sp_grant(
+                snap, user_id, char_id, offer_id, now_unix,
+            )
+            .map_err(&map_store_err)?
+        else {
+            return Ok(WeeklyClaimOutcome::NotWeeklyOffer);
+        };
+        let grant = sp_grant.max(1);
+        let new_free_sp =
+            claim_omega_weekly_free_sp_in_snap(snap, user_id, char_id, grant, now_unix)?;
+        Ok(WeeklyClaimOutcome::Granted { grant, new_free_sp })
+    });
+    match res {
+        Ok(WeeklyClaimOutcome::NotWeeklyOffer) => None,
+        Ok(WeeklyClaimOutcome::Granted { grant, new_free_sp }) => {
+            ctx.emit_typed(
+                NotificationTarget::Character(char_id),
+                crate::router::notify_registry::OnFreeSkillPointsChanged {
+                    new_free_skill_points: new_free_sp,
+                },
+            );
+            Some(Ok(PyRep::keyval([
+                ("offerID", PyRep::Integer(offer_id)),
+                ("freeSkillPointsGranted", PyRep::Integer(grant)),
+                ("freeSkillPoints", PyRep::Real(new_free_sp)),
+            ])))
+        }
+        Err(e) => Some(Err(e)),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn handle_omega_weekly_free_sp_offer(
     ctx: &ServerContext,
     session: &mut SessionState,
@@ -358,80 +516,17 @@ pub(crate) fn handle_omega_weekly_free_sp_offer(
 ) -> Result<PyRep, BridgeRpcError> {
     let (user_id, char_id) = ServerContext::require_character(session)?;
     let now_unix = ctx.now_unix();
-    let week_id = current_tuesday_downtime_week_id(now_unix);
-    let uid_i64 = user_id as i64;
-    let blob_key = format!("omega_weekly_sp_claim:{user_id}");
 
     if !is_buy {
-        let can_claim = ctx.db.with_snapshot(|snap| {
-            let Some(ch) = snap.characters.get(&char_id) else {
-                return false;
-            };
-            let exp_opt = super::account_services::subscription_expiry_for_user(snap, ch.user_id);
-            let is_omega = ch.clone_grade >= 2 && exp_opt.map(|u| u > now_unix).unwrap_or(true);
-            if !is_omega {
-                return false;
-            }
-            let last_week = snap
-                .kv(eve_db::Ns::OmegaWeeklySpClaim)
-                .get::<u64>(uid_i64, "")
-                .or_else(|| {
-                    snap.service_state_blobs
-                        .get(&blob_key)
-                        .and_then(|s| s.parse::<u64>().ok())
-                });
-            last_week != Some(week_id)
-        });
+        let can_claim = ctx
+            .db
+            .with_snapshot(|snap| can_claim_omega_weekly_free_sp_in_snap(snap, user_id, char_id, now_unix));
         return Ok(PyRep::Bool(can_claim));
     }
 
     let grant = sp_grant.max(1);
     let new_free_sp = ctx.db.try_with_mut_snapshot(|snap| {
-        let exp_opt = super::account_services::subscription_expiry_for_user(snap, user_id);
-        let clone_grade = snap
-            .characters
-            .get(&char_id)
-            .ok_or_else(|| BridgeRpcError {
-                code: "CharacterNotFound".into(),
-                message: format!("Character {char_id} not found"),
-                client_error: None,
-            })?
-            .clone_grade;
-        let is_omega = clone_grade >= 2 && exp_opt.map(|u| u > now_unix).unwrap_or(true);
-        if !is_omega {
-            return Err(BridgeRpcError {
-                code: "OmegaRequired".into(),
-                message: "Omega clone state is required to claim the weekly free SP offer".into(),
-                client_error: None,
-            });
-        }
-        let last_week = snap
-            .kv(eve_db::Ns::OmegaWeeklySpClaim)
-            .get::<u64>(uid_i64, "")
-            .or_else(|| {
-                snap.service_state_blobs
-                    .get(&blob_key)
-                    .and_then(|s| s.parse::<u64>().ok())
-            });
-        if last_week == Some(week_id) {
-            return Err(BridgeRpcError {
-                code: "WeeklyOfferAlreadyClaimed".into(),
-                message: "Weekly free SP offer has already been claimed this week".into(),
-                client_error: None,
-            });
-        }
-        snap.service_state_blobs.remove(&blob_key);
-        snap.kv_mut(eve_db::Ns::OmegaWeeklySpClaim)
-            .set_with_unix(uid_i64, "", &week_id, now_unix)
-            .map_err(|e| BridgeRpcError {
-                code: "ServiceStateLimitExceeded".into(),
-                message: e,
-                client_error: None,
-            })?;
-        let ch = snap.characters.get_mut(&char_id).unwrap();
-        ch.free_skill_points += grant as f64;
-        let updated_sp = ch.free_skill_points;
-        Ok(updated_sp)
+        claim_omega_weekly_free_sp_in_snap(snap, user_id, char_id, grant, now_unix)
     })?;
 
     ctx.emit_typed(

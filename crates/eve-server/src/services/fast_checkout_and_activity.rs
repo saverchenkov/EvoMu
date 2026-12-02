@@ -44,11 +44,11 @@ pub use eve_db::{
     UserFastCheckoutState,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FastCheckoutBilling {
     Free,
     Plex { plex_cost: i64 },
-    FiatUsd { price_usd: f64 },
+    FiatUsd { price_cents: u64 },
 }
 
 impl FastCheckoutBilling {
@@ -56,7 +56,7 @@ impl FastCheckoutBilling {
         match self {
             Self::Free => 0.0,
             Self::Plex { plex_cost } => plex_cost as f64,
-            Self::FiatUsd { price_usd, .. } => price_usd,
+            Self::FiatUsd { price_cents } => (price_cents as f64) / 100.0,
         }
     }
 
@@ -86,27 +86,12 @@ fn resolve_fast_checkout_billing(
             offer.offer_id
         )));
     }
-    if !offer.price_usd.is_finite() || offer.price_usd < 0.0 {
-        return Err(invalid_offer(format!(
-            "Offer {} has invalid USD price",
-            offer.offer_id
-        )));
-    }
     if offer.price_plex > 0 {
         return Ok(FastCheckoutBilling::Plex {
             plex_cost: offer.price_plex,
         });
     }
-    let rounded_cents = (offer.price_usd * 100.0).round();
-    if rounded_cents > f64::from(u32::MAX) {
-        return Err(BridgeRpcError {
-            code: "ArithmeticOverflow".into(),
-            message: "Payment amount overflows u32".into(),
-            client_error: None,
-        });
-    }
-    let unit_cents = rounded_cents as u32;
-    if unit_cents == 0 {
+    if offer.price_cents == 0 {
         return Err(invalid_offer(format!(
             "Offer {} has no valid price",
             offer.offer_id
@@ -116,7 +101,7 @@ fn resolve_fast_checkout_billing(
         Ok(FastCheckoutBilling::Free)
     } else {
         Ok(FastCheckoutBilling::FiatUsd {
-            price_usd: f64::from(unit_cents) / 100.0,
+            price_cents: offer.price_cents,
         })
     }
 }
@@ -141,14 +126,13 @@ fn load_catalog_plex_offers(snap: &eve_db::WorldStateSnapshot) -> Vec<FastChecko
             let mut products = Vec::new();
             for pid in &offer.product_ids {
                 if let Some(p) = catalog.products.iter().find(|prod| prod.id == *pid) {
-                    if p.type_id == crate::services::market_contracts::PLEX_TYPE_ID
-                        && p.quantity > 0
-                    {
-                        plex_amount = plex_amount.saturating_add(i64::from(p.quantity));
-                    } else if p.quantity > 0 {
+                    let eff_qty = offer.effective_product_quantity(p);
+                    if p.type_id == crate::services::market_contracts::PLEX_TYPE_ID && eff_qty > 0 {
+                        plex_amount = plex_amount.saturating_add(i64::from(eff_qty));
+                    } else if eff_qty > 0 {
                         products.push(FastCheckoutProductRecord {
                             type_id: p.type_id,
-                            quantity: p.quantity,
+                            quantity: eff_qty,
                         });
                     }
                 }
@@ -156,13 +140,14 @@ fn load_catalog_plex_offers(snap: &eve_db::WorldStateSnapshot) -> Vec<FastChecko
             Some(FastCheckoutOfferRecord {
                 offer_id: i64::from(offer.id),
                 plex_amount,
-                price_usd: (cents as f64) / 100.0,
+                price_cents: cents,
                 price_plex: offer.price_plex,
                 name: offer.name.clone(),
                 description: offer.description.clone(),
                 tags,
                 products,
                 category_id: offer.category_id,
+                is_synthetic_default_pack: false,
             })
         })
         .collect()
@@ -173,46 +158,50 @@ pub(crate) fn default_free_plex_pack_offers() -> Vec<FastCheckoutOfferRecord> {
         FastCheckoutOfferRecord {
             offer_id: 1,
             plex_amount: 100,
-            price_usd: 4.99,
+            price_cents: 499,
             price_plex: 0,
             name: "100 PLEX".into(),
             description: "100 PLEX Vault Pack".into(),
             tags: vec!["plex".into(), "popular".into()],
             products: Vec::new(),
             category_id: 0,
+            is_synthetic_default_pack: true,
         },
         FastCheckoutOfferRecord {
             offer_id: 2,
             plex_amount: 250,
-            price_usd: 12.49,
+            price_cents: 1_249,
             price_plex: 0,
             name: "250 PLEX".into(),
             description: "250 PLEX Vault Pack".into(),
             tags: vec!["plex".into()],
             products: Vec::new(),
             category_id: 0,
+            is_synthetic_default_pack: true,
         },
         FastCheckoutOfferRecord {
             offer_id: 3,
             plex_amount: 500,
-            price_usd: 24.99,
+            price_cents: 2_499,
             price_plex: 0,
             name: "500 PLEX".into(),
             description: "500 PLEX Vault Pack".into(),
             tags: vec!["plex".into(), "bestseller".into()],
             products: Vec::new(),
             category_id: 0,
+            is_synthetic_default_pack: true,
         },
         FastCheckoutOfferRecord {
             offer_id: 4,
             plex_amount: 1100,
-            price_usd: 49.99,
+            price_cents: 4_999,
             price_plex: 0,
             name: "1100 PLEX".into(),
             description: "1100 PLEX Vault Pack".into(),
             tags: vec!["plex".into()],
             products: Vec::new(),
             category_id: 0,
+            is_synthetic_default_pack: true,
         },
     ]
 }
@@ -226,10 +215,7 @@ fn fc_err(code: &str, message: impl Into<String>) -> BridgeRpcError {
 }
 
 fn is_synthetic_default_free_pack(o: &FastCheckoutOfferRecord) -> bool {
-    (1..=4).contains(&o.offer_id)
-        && o.price_plex == 0
-        && o.products.is_empty()
-        && o.tags.iter().any(|t| t == "plex")
+    o.is_synthetic_default_pack
 }
 
 fn load_fast_checkout_offers_for_ctx(
@@ -948,17 +934,23 @@ fn handle_get_offers_for_user(
         return Ok(PyRep::List(Vec::new()));
     }
     let free_plex_mode = ctx.feature_flags_snapshot().free_fast_checkout_plex;
-    let mut st = get_user_fast_checkout_state(ctx, user_id);
     let offers = resolve_fast_checkout_offers_for_user(ctx, user_id, free_plex_mode);
-    let session_token = format!("fc_token_{}_{}", user_id, ctx.now_unix());
-    st.cached_session_token = Some(session_token);
-    st.cached_offers = (!offers.is_empty()).then(|| offers.clone());
-    save_user_fast_checkout_state(ctx, user_id, &st);
 
     let plex_offers: Vec<PyRep> = offers
         .into_iter()
         .filter_map(|o| {
-            let billing = resolve_fast_checkout_billing(&o, free_plex_mode).ok()?;
+            let billing = match resolve_fast_checkout_billing(&o, free_plex_mode) {
+                Ok(billing) => billing,
+                Err(err) => {
+                    tracing::warn!(
+                        user_id,
+                        offer_id = o.offer_id,
+                        error = %err.message,
+                        "skipping invalid FastCheckout offer during GetOffersForUser"
+                    );
+                    return None;
+                }
+            };
             let base_qty = if o.plex_amount > 0 {
                 o.plex_amount
             } else {
@@ -1037,6 +1029,140 @@ fn extract_offer_id(rep: &PyRep) -> Option<i64> {
     None
 }
 
+fn parse_fast_checkout_buy_offer_args<'a>(
+    args: &'a [PyRep],
+    kwargs: &'a HashMap<String, PyRep>,
+) -> Result<(i64, u32, Option<&'a str>), BridgeRpcError> {
+    let rpc = crate::router::RpcArgs::new(args, kwargs);
+    let raw_offer_id = rpc
+        .get_raw_any(0, &["offer", "offerID", "offer_id", "id"])
+        .and_then(extract_offer_id);
+
+    let offer_id = match raw_offer_id {
+        Some(id) if id > 0 => id,
+        Some(_) => {
+            return Err(BridgeRpcError {
+                code: "OfferNotFound".into(),
+                message: "UserError: OfferNotFound: invalid offerID".into(),
+                client_error: None,
+            });
+        }
+        None => {
+            return Err(BridgeRpcError {
+                code: "InvalidArgument".into(),
+                message: "BuyOffer requires offerID".into(),
+                client_error: None,
+            });
+        }
+    };
+
+    let parse_qty_rep = |rep: &PyRep| -> Result<u32, BridgeRpcError> {
+        use crate::services::quasar_payment_store_types::StorePurchaseError as E;
+        let err = match rep.as_i64() {
+            None => E::InvalidQuantity("Quantity must be an integer".into()),
+            Some(q) if q <= 0 => E::InvalidQuantity("Quantity must be positive".into()),
+            Some(q) => match u32::try_from(q) {
+                Ok(qty) => return Ok(qty),
+                Err(_) => E::Overflow("Purchase quantity overflows u32".into()),
+            },
+        };
+        Err(map_fast_checkout_purchase_err(err))
+    };
+
+    let (quantity, password_opt) = if args.len() >= 3 {
+        let q = parse_qty_rep(&args[1])?;
+        let p = args[2].as_str().or_else(|| kwargs.get("password").and_then(|v| v.as_str()));
+        (q, p)
+    } else if args.len() == 2 {
+        if let Some(p) = args[1].as_str() {
+            let q = match kwargs.get("quantity") {
+                Some(rep) => parse_qty_rep(rep)?,
+                None => 1,
+            };
+            (q, Some(p))
+        } else {
+            let q = parse_qty_rep(&args[1])?;
+            (q, kwargs.get("password").and_then(|v| v.as_str()))
+        }
+    } else {
+        let q = match kwargs.get("quantity") {
+            Some(rep) => parse_qty_rep(rep)?,
+            None => 1,
+        };
+        (q, kwargs.get("password").and_then(|v| v.as_str()))
+    };
+
+    Ok((offer_id, quantity, password_opt))
+}
+
+fn map_fast_checkout_purchase_err(
+    err: crate::services::quasar_payment_store_types::StorePurchaseError,
+) -> BridgeRpcError {
+    use crate::services::quasar_payment_store_types::StorePurchaseError as E;
+    match err {
+        E::OfferNotFound(message) | E::TargetedNotEligible(message) => BridgeRpcError {
+            code: "OfferNotFound".into(),
+            message,
+            client_error: None,
+        },
+        E::InvalidOffer(message)
+        | E::UnfulfillableVirtualOffer(message)
+        | E::TargetCharacterForbidden(message)
+        | E::PaymentUnavailable(message) => BridgeRpcError {
+            code: "InvalidOffer".into(),
+            message,
+            client_error: None,
+        },
+        E::InvalidQuantity(message) => BridgeRpcError {
+            code: "InvalidQuantity".into(),
+            message,
+            client_error: None,
+        },
+        E::Overflow(message) => BridgeRpcError {
+            code: "ArithmeticOverflow".into(),
+            message,
+            client_error: None,
+        },
+        E::GiftRecipientNotFound(message)
+        | E::NoDeliveryCharacter(message)
+        | E::TargetCharacterNotFound(message) => BridgeRpcError {
+            code: "CharacterNotFound".into(),
+            message,
+            client_error: None,
+        },
+        E::MissingDeliveryStation(message) => BridgeRpcError {
+            code: "InvalidLocation".into(),
+            message,
+            client_error: None,
+        },
+        E::PaymentTokenRequired(message)
+        | E::PaymentTokenNotFound(message)
+        | E::PaymentTokenForbidden(message)
+        | E::PaymentTokenInvalid(message) => BridgeRpcError {
+            code: "PaymentTokenRequired".into(),
+            message,
+            client_error: None,
+        },
+        E::InsufficientPlex { required, available } => BridgeRpcError {
+            code: "UserError".into(),
+            message: format!(
+                "UserError: Insufficient balance: need {required} PLEX, have {available}"
+            ),
+            client_error: None,
+        },
+        E::IdempotencyConflict(message) => BridgeRpcError {
+            code: "IdempotencyConflict".into(),
+            message,
+            client_error: None,
+        },
+        E::PersistenceFailure(message) => BridgeRpcError {
+            code: "PersistenceFailure".into(),
+            message,
+            client_error: None,
+        },
+    }
+}
+
 fn handle_buy_offer(
     ctx: &ServerContext,
     session: &SessionState,
@@ -1052,58 +1178,10 @@ fn handle_buy_offer(
         });
     }
 
-    let raw_offer_id = args
-        .first()
-        .and_then(extract_offer_id)
-        .or_else(|| kwargs.get("offer").and_then(extract_offer_id))
-        .or_else(|| kwargs.get("offerID").and_then(extract_offer_id))
-        .or_else(|| kwargs.get("offer_id").and_then(extract_offer_id))
-        .or_else(|| kwargs.get("id").and_then(extract_offer_id));
-
-    let offer_id = match raw_offer_id {
-        Some(id) if id > 0 => id,
-        Some(id) if id <= 0 => {
-            return Err(BridgeRpcError {
-                code: "OfferNotFound".into(),
-                message: "UserError: OfferNotFound: invalid offerID".into(),
-                client_error: None,
-            });
-        }
-        _ => {
-            return Err(BridgeRpcError {
-                code: "InvalidArgument".into(),
-                message: "BuyOffer requires offerID".into(),
-                client_error: None,
-            });
-        }
-    };
-
-    let (quantity_i64, password_opt) = if args.len() >= 3 {
-        let q = args[1].as_i64().unwrap_or(1);
-        let p = args[2].as_str();
-        (q, p)
-    } else if args.len() == 2 {
-        if let Some(p) = args[1].as_str() {
-            (1, Some(p))
-        } else {
-            let q = args[1].as_i64().unwrap_or(1);
-            (q, None)
-        }
-    } else {
-        let q = kwargs.get("quantity").and_then(|a| a.as_i64()).unwrap_or(1);
-        (q, None)
-    };
-
-    if quantity_i64 <= 0 {
-        return Err(fc_err("InvalidQuantity", "Quantity must be positive"));
-    }
-    let quantity = u32::try_from(quantity_i64)
-        .map_err(|_| fc_err("ArithmeticOverflow", "Purchase quantity overflows u32"))?;
+    let (offer_id, quantity, password_opt) = parse_fast_checkout_buy_offer_args(args, kwargs)?;
 
     let free_plex_mode = ctx.feature_flags_snapshot().free_fast_checkout_plex;
-    let password = password_opt
-        .or_else(|| kwargs.get("password").and_then(|a| a.as_str()))
-        .unwrap_or("");
+    let password = password_opt.unwrap_or("");
     if !free_plex_mode && password.is_empty() {
         return Err(fc_err(
             "InvalidPassword",
@@ -1145,72 +1223,7 @@ fn handle_buy_offer(
         tx_description_mode:
             crate::services::quasar_payment_store_types::StoreTxDescriptionMode::FastCheckoutFixed,
         idempotency_key: idem_key.as_deref(),
-    };
-
-    let map_fc_purchase_err = |err: crate::services::quasar_payment_store_types::StorePurchaseError| {
-        use crate::services::quasar_payment_store_types::StorePurchaseError as E;
-        match err {
-            E::OfferNotFound(message) | E::TargetedNotEligible(message) => BridgeRpcError {
-                code: "OfferNotFound".into(),
-                message,
-                client_error: None,
-            },
-            E::InvalidOffer(message)
-            | E::UnfulfillableVirtualOffer(message)
-            | E::TargetCharacterForbidden(message)
-            | E::PaymentUnavailable(message) => BridgeRpcError {
-                code: "InvalidOffer".into(),
-                message,
-                client_error: None,
-            },
-            E::InvalidQuantity(message) => BridgeRpcError {
-                code: "InvalidQuantity".into(),
-                message,
-                client_error: None,
-            },
-            E::Overflow(message) => BridgeRpcError {
-                code: "ArithmeticOverflow".into(),
-                message,
-                client_error: None,
-            },
-            E::GiftRecipientNotFound(message)
-            | E::NoDeliveryCharacter(message)
-            | E::TargetCharacterNotFound(message) => BridgeRpcError {
-                code: "CharacterNotFound".into(),
-                message,
-                client_error: None,
-            },
-            E::MissingDeliveryStation(message) => BridgeRpcError {
-                code: "InvalidLocation".into(),
-                message,
-                client_error: None,
-            },
-            E::PaymentTokenRequired(message)
-            | E::PaymentTokenNotFound(message)
-            | E::PaymentTokenForbidden(message)
-            | E::PaymentTokenInvalid(message) => BridgeRpcError {
-                code: "PaymentTokenRequired".into(),
-                message,
-                client_error: None,
-            },
-            E::InsufficientPlex { required, available } => BridgeRpcError {
-                code: "UserError".into(),
-                message: format!(
-                    "UserError: Insufficient balance: need {required} PLEX, have {available}"
-                ),
-                client_error: None,
-            },
-            E::IdempotencyConflict(message) => BridgeRpcError {
-                code: "IdempotencyConflict".into(),
-                message,
-                client_error: None,
-            },
-            E::PersistenceFailure(message) => BridgeRpcError {
-                code: "PersistenceFailure".into(),
-                message,
-                client_error: None,
-            },
-        }
+        sde: Some(&ctx.sde),
     };
 
     ctx.db
@@ -1219,7 +1232,7 @@ fn handle_buy_offer(
                 snap, &input,
             )
         })
-        .map_err(map_fc_purchase_err)?;
+        .map_err(map_fast_checkout_purchase_err)?;
 
     if (!free_plex_mode || !password.is_empty())
         && ctx
@@ -1240,9 +1253,9 @@ fn handle_buy_offer(
                 snap, &input,
             )
         })
-        .map_err(map_fc_purchase_err)?;
+        .map_err(map_fast_checkout_purchase_err)?;
 
-    let emit_balance = outcome.plex_credited > 0 || outcome.plex_spent > 0;
+    let emit_balance = outcome.net_plex_delta != 0;
     crate::services::quasar_payment_store_types::emit_store_purchase_notices(
         &ctx.quasar_gateway.pending_notices,
         &outcome,

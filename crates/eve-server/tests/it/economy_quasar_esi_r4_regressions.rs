@@ -336,6 +336,7 @@ async fn test_r4_190_plex_store_validates_recipient_before_deducting_plex_and_al
                 description: "Crate".into(),
                 type_id: 34,
                 quantity: 10,
+                ..Default::default()
             },
         );
         catalog.offers.push(
@@ -349,6 +350,7 @@ async fn test_r4_190_plex_store_validates_recipient_before_deducting_plex_and_al
                 targeted: false,
                 price_cents: None,
                 currency: None,
+                product_quantities: Default::default(),
             },
         );
         catalog.offers.push(
@@ -362,6 +364,7 @@ async fn test_r4_190_plex_store_validates_recipient_before_deducting_plex_and_al
                 targeted: false,
                 price_cents: None,
                 currency: None,
+                product_quantities: Default::default(),
             },
         );
         eve_server::services::quasar_payment_store_types::save_store_catalog(snap, &catalog);

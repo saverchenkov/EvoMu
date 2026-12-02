@@ -195,19 +195,9 @@ fn store_allocators_playtime_underage_and_subscription_sync() {
     assert_eq!(exp_fut, now + 3600);
 
     ctx.db.with_mut_snapshot(|snap| {
-        let mut qstore = crate::services::quasar_auth_user::QuasarIdentityStore::default();
-        qstore.omega_subscriptions.insert(uid, now + 7200);
-        snap.owner_notes.insert(
-            -8_500_000_000_000_i64,
-            OwnerNoteRecord {
-                note_id: -8_500_000_000_000_i64,
-                character_id: 0,
-                item_id: 0,
-                label: "quasar".into(),
-                note: serde_json::to_string(&qstore).unwrap(),
-                timestamp_unix: now,
-            },
-        );
+        snap.cluster_and_runtime
+            .omega_subscriptions
+            .insert(uid, now + 7200);
         assert_eq!(subscription_expiry_for_user(snap, uid), Some(now + 7200));
     });
 
@@ -235,6 +225,7 @@ fn store_allocators_playtime_underage_and_subscription_sync() {
     // Default-Omega account with no explicit expiry (exp == 0) gets a future Win32 FILETIME integer
     ctx.db.with_mut_snapshot(|snap| {
         snap.item_custom_names.remove(&ACCOUNT_SERVICES_STORE_KEY);
+        snap.cluster_and_runtime.omega_subscriptions.remove(&uid);
         for ch in snap.characters.values_mut().filter(|c| c.user_id == uid) {
             ch.clone_grade = 2;
         }
@@ -742,6 +733,9 @@ fn subscription_get_subscription_time_is_read_pure_with_quasar_or_lapsed_state()
                 ban_reason: None,
             },
         );
+        snap.cluster_and_runtime
+            .omega_subscriptions
+            .insert(uid, future_exp);
         let mut qstore = crate::services::quasar_auth_user::QuasarIdentityStore::default();
         qstore.omega_subscriptions.insert(uid, future_exp);
         snap.owner_notes.insert(
@@ -811,6 +805,9 @@ fn subscription_get_subscription_time_is_read_pure_with_quasar_or_lapsed_state()
         if let Some(ch) = snap.characters.get_mut(&cid) {
             ch.clone_grade = 2;
         }
+        snap.cluster_and_runtime
+            .omega_subscriptions
+            .insert(uid, past_exp);
         let mut qstore = crate::services::quasar_auth_user::QuasarIdentityStore::default();
         qstore.omega_subscriptions.insert(uid, past_exp);
         snap.owner_notes.insert(
@@ -956,3 +953,285 @@ fn trash_and_reverse_redeem_tokens_precheck_before_mutating_store() {
 #[cfg(test)]
 #[path = "account_services_extra_unit_tests.rs"]
 mod account_services_extra_unit_tests;
+
+#[test]
+fn omega_subscriptions_typed_lookup_migration_and_provisioned_create_date() {
+    let ctx = test_ctx();
+    ctx.set_clock(Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(
+        1_825_000_000,
+    )));
+    let provisioned_uid = ctx.db.provision_player_account("fresh_acct", "secret");
+    let mut fresh_sess = auth_session(provisioned_uid, 0, 0, 0);
+    let kw = HashMap::new();
+
+    // ECO-63: Provisioned account with zero characters and zero logins returns exact creation FILETIME
+    let dt = handle_inner(&ctx, &mut fresh_sess, "userSvc", "GetCreateDate", &[], &kw)
+        .unwrap()
+        .unwrap();
+    let expected_ft = (1_825_000_000_i64 + 11_644_473_600) * 10_000_000;
+    assert_eq!(dt, PyRep::Integer(expected_ft));
+
+    // ECO-62: One-time legacy migration populates typed omega_subscriptions when empty, and hot reads need zero JSON
+    let legacy_exp = 1_826_000_000_u64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.cluster_and_runtime.omega_subscriptions.clear();
+        let mut qstore = crate::services::quasar_auth_user::QuasarIdentityStore::default();
+        qstore.omega_subscriptions.insert(provisioned_uid, legacy_exp);
+        snap.owner_notes.insert(
+            -8_500_000_000_000_i64,
+            OwnerNoteRecord {
+                note_id: -8_500_000_000_000_i64,
+                character_id: 0,
+                item_id: 0,
+                label: "legacy".into(),
+                note: serde_json::to_string(&qstore).unwrap(),
+                timestamp_unix: 1_825_000_000,
+            },
+        );
+    });
+    migrate_legacy_omega_subscriptions_if_needed(&ctx.db);
+    assert_eq!(read_subscription_state(&ctx, provisioned_uid), (2, legacy_exp));
+
+    // Corrupting legacy JSON after migration does not break typed subscription lookups
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.owner_notes.get_mut(&-8_500_000_000_000_i64).unwrap().note = "not-json".into();
+    });
+    assert_eq!(read_subscription_state(&ctx, provisioned_uid), (2, legacy_exp));
+    assert_eq!(sync_subscription(&ctx, provisioned_uid), (2, legacy_exp));
+
+    // Legacy accounts preserve historical FILETIME / character timestamps across on_login & re-provisioning
+    let legacy_uid = 42_001_u64;
+    let legacy_ts = 1_650_000_000_u64;
+    let legacy_ft = eve_db::clock::WallFileTime::from_unix_secs_saturating(legacy_ts).as_ticks();
+    with_store(&ctx, |snap, store| {
+        snap.cluster_and_runtime.account_created_unix.remove(&legacy_uid);
+        store.account_create_date.insert(legacy_uid, legacy_ft);
+    });
+    on_login(&ctx, legacy_uid);
+    let mut legacy_sess = auth_session(legacy_uid, 0, 0, 0);
+    let legacy_dt = handle_inner(&ctx, &mut legacy_sess, "userSvc", "GetCreateDate", &[], &kw)
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy_dt, PyRep::Integer(legacy_ft));
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.cluster_and_runtime.account_created_unix.get(&legacy_uid).copied()),
+        Some(legacy_ts)
+    );
+
+    // Character-only legacy account preserves earliest character create_date_unix on login & provision_player_account
+    let char_legacy_ts = 1_660_000_000_u64;
+    let char_legacy_ft = eve_db::clock::WallFileTime::from_unix_secs_saturating(char_legacy_ts).as_ticks();
+    let char_uid = ctx.db.provision_player_account("legacy_char_acct", "pw1");
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.cluster_and_runtime.account_created_unix.remove(&char_uid);
+        snap.characters.insert(
+            90_420_002,
+            eve_db::CharacterRecord {
+                character_id: 90_420_002,
+                user_id: char_uid,
+                name: "LegacyPilot".into(),
+                create_date_unix: char_legacy_ts,
+                ..eve_db::CharacterRecord::default()
+            },
+        );
+    });
+    on_login(&ctx, char_uid);
+    let mut char_sess = auth_session(char_uid, 90_420_002, 0, 0);
+    let char_dt = handle_inner(&ctx, &mut char_sess, "userSvc", "GetCreateDate", &[], &kw)
+        .unwrap()
+        .unwrap();
+    assert_eq!(char_dt, PyRep::Integer(char_legacy_ft));
+
+    let char_uid_reprov = ctx.db.provision_player_account("legacy_char_reprov", "pw1");
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.cluster_and_runtime.account_created_unix.remove(&char_uid_reprov);
+        snap.characters.insert(
+            90_420_003,
+            eve_db::CharacterRecord {
+                character_id: 90_420_003,
+                user_id: char_uid_reprov,
+                name: "ReprovPilot".into(),
+                create_date_unix: char_legacy_ts,
+                ..eve_db::CharacterRecord::default()
+            },
+        );
+    });
+    let _ = ctx.db.provision_player_account("legacy_char_reprov", "pw2");
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.cluster_and_runtime.account_created_unix.get(&char_uid_reprov).copied()),
+        Some(char_legacy_ts)
+    );
+}
+
+#[test]
+fn omega_subscriptions_typed_isolation_across_identity_store_and_setomega_revert() {
+    use eve_proto::quasar::{AuthoritativeContext, DynamicQuasarMessage, DynamicValue, GoogleAny};
+
+    let ctx = test_ctx();
+    let now = 1_830_000_000_u64;
+    ctx.set_clock(Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(now)));
+
+    let uid_a = ctx.db.provision_player_account("omega_iso_a", "secret");
+    let uid_b = ctx.db.provision_player_account("omega_iso_b", "secret");
+    let uid_c = ctx.db.provision_player_account("omega_iso_c", "secret");
+    let char_a = 95_001_001_i64;
+    let char_c = 95_001_003_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        let tpl = snap.characters.values().next().unwrap().clone();
+        for (uid, cid) in [(uid_a, char_a), (uid_c, char_c)] {
+            let mut ch = tpl.clone();
+            ch.character_id = cid;
+            ch.user_id = uid;
+            ch.clone_grade = 1;
+            ch.corporation_id = 1_000_009;
+            snap.characters.insert(cid, ch);
+        }
+        assert_eq!(snap.adjust_unified_plex(char_c, 1_500), Some(1_500));
+        let _ = snap
+            .kv_mut(eve_db::Ns::CharTransferConsentToken)
+            .set(uid_a as i64, "", &"xfer_tok");
+    });
+
+    // 1. Admin /setomega -> Quasar store Omega activation -> /setomega revert back to admin t0.
+    let admin_t0 = now + 10 * 86_400;
+    assert_eq!(set_subscription_expiry(&ctx, uid_a, admin_t0), (2, admin_t0));
+    ctx.db.with_mut_snapshot(|snap| {
+        let _ = crate::services::quasar_auth_user::try_activate_user_omega_license_in_snapshot(
+            snap,
+            uid_a,
+            30 * 86_400,
+            now,
+        );
+    });
+    assert_eq!(read_subscription_state(&ctx, uid_a), (2, admin_t0 + 30 * 86_400));
+    assert_eq!(set_subscription_expiry(&ctx, uid_a, admin_t0), (2, admin_t0));
+
+    // 2. Unrelated user B mutates identity store -> must NOT clobber uid_a's reverted expiry or revoke.
+    crate::services::quasar_auth_user::with_identity_store(&ctx.db, |st| {
+        st.accepted_agreements.insert(uid_b, vec!["2026-12-01".into()]);
+    });
+    assert_eq!(read_subscription_state(&ctx, uid_a), (2, admin_t0));
+
+    // Revoke via /setomega(0) then another unrelated with_identity_store by uid_b must NOT resurrect uid_a.
+    assert_eq!(set_subscription_expiry(&ctx, uid_a, 0), (1, 0));
+    crate::services::quasar_auth_user::with_identity_store(&ctx.db, |st| {
+        st.accepted_agreements.insert(uid_b, vec!["2026-12-02".into()]);
+    });
+    assert_eq!(sync_subscription(&ctx, uid_a), (1, 0));
+
+    // 3. user.license.api.GetRequest, entitlement.user.api.GetRequest, and character transfer QueueRequest
+    // read typed omega_subscriptions rather than stale owner_notes JSON.
+    let handlers = ctx.quasar_gateway.handlers.read().unwrap();
+    let reg = &ctx.quasar_gateway.descriptors;
+    let auth_a = AuthoritativeContext::for_session(
+        Some(uid_a as i32),
+        Some(char_a as u32),
+        Some(1_000_009),
+        0,
+        "tranquility",
+        vec![],
+    );
+    let any = GoogleAny::default();
+
+    let lic_lapsed = handlers["eve_public.user.license.api.GetRequest"](
+        &auth_a,
+        &any,
+        &DynamicQuasarMessage::new("GetRequest"),
+    )
+    .expect("license GetRequest when revoked");
+    let lic_lapsed_dyn = reg
+        .decode_dynamic("eve_public.user.license.api.GetResponse", &lic_lapsed.value)
+        .unwrap();
+    assert!(!format!("{lic_lapsed_dyn:?}").contains(&admin_t0.to_string()));
+
+    let ent_lapsed = handlers["eve_public.entitlement.user.api.GetRequest"](
+        &auth_a,
+        &any,
+        &DynamicQuasarMessage::new("GetRequest"),
+    )
+    .expect("entitlement GetRequest when revoked");
+    assert!(ent_lapsed.value.is_empty());
+
+    // Extend uid_a directly in typed storage (leaving stale 0 in owner_notes JSON) and verify transfer & getters see t2.
+    let t2 = now + 90 * 86_400;
+    assert_eq!(set_subscription_expiry(&ctx, uid_a, t2), (2, t2));
+    crate::services::quasar_auth_user::with_identity_store(&ctx.db, |st| {
+        st.accepted_agreements.insert(uid_b, vec!["2026-12-03".into()]);
+    });
+    assert_eq!(read_subscription_state(&ctx, uid_a), (2, t2));
+
+    let lic_active = handlers["eve_public.user.license.api.GetRequest"](
+        &auth_a,
+        &any,
+        &DynamicQuasarMessage::new("GetRequest"),
+    )
+    .expect("license GetRequest active");
+    let lic_active_dyn = reg
+        .decode_dynamic("eve_public.user.license.api.GetResponse", &lic_active.value)
+        .unwrap();
+    assert!(format!("{lic_active_dyn:?}").contains(&t2.to_string()));
+
+    let ent_active = handlers["eve_public.entitlement.user.api.GetRequest"](
+        &auth_a,
+        &any,
+        &DynamicQuasarMessage::new("GetRequest"),
+    )
+    .expect("entitlement GetRequest active");
+    assert!(!ent_active.value.is_empty());
+
+    // Stale owner_notes JSON still says 0 for uid_a; QueueRequest must still promote char_c to grade 2.
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut stale = crate::services::quasar_auth_user::load_identity_store_from_snap(snap);
+        stale.omega_subscriptions.insert(uid_a, 0);
+        snap.owner_notes.insert(
+            -8_500_000_000_000_i64,
+            OwnerNoteRecord {
+                note_id: -8_500_000_000_000_i64,
+                character_id: 0,
+                item_id: 0,
+                label: "S:QUASAR_IDENTITY_STORE".into(),
+                note: serde_json::to_string(&stale).unwrap(),
+                timestamp_unix: 0,
+            },
+        );
+    });
+    let auth_c = AuthoritativeContext::for_session(
+        Some(uid_c as i32),
+        Some(char_c as u32),
+        Some(1_000_009),
+        0,
+        "tranquility",
+        vec![],
+    );
+    let mut xfer = DynamicQuasarMessage::new("QueueXfer");
+    xfer.fields.insert(1, DynamicValue::Uint64(char_c as u64));
+    xfer.fields.insert(2, DynamicValue::Uint64(uid_a));
+    xfer.fields.insert(3, DynamicValue::String("xfer_tok".into()));
+    assert!(handlers["eve.user.character.transfer.QueueRequest"](&auth_c, &any, &xfer).is_ok());
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters[&char_c].user_id, uid_a);
+        assert_eq!(snap.characters[&char_c].clone_grade, 2);
+    });
+
+    // 4. Partial legacy migration: fills missing uid_b from legacy note even when uid_a already exists in typed map.
+    let legacy_b_exp = now + 45 * 86_400;
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut qstore = crate::services::quasar_auth_user::load_identity_store_from_snap(snap);
+        qstore.omega_subscriptions.insert(uid_b, legacy_b_exp);
+        qstore.omega_subscriptions.insert(uid_a, 123); // stale legacy must NOT overwrite typed t2
+        snap.owner_notes.insert(
+            -8_500_000_000_000_i64,
+            OwnerNoteRecord {
+                note_id: -8_500_000_000_000_i64,
+                character_id: 0,
+                item_id: 0,
+                label: "S:QUASAR_IDENTITY_STORE".into(),
+                note: serde_json::to_string(&qstore).unwrap(),
+                timestamp_unix: 0,
+            },
+        );
+    });
+    migrate_legacy_omega_subscriptions_if_needed(&ctx.db);
+    assert_eq!(read_subscription_state(&ctx, uid_b), (2, legacy_b_exp));
+    assert_eq!(read_subscription_state(&ctx, uid_a), (2, t2));
+}

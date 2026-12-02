@@ -331,16 +331,27 @@ async fn test_r5_239_240_246_247_quasar_transfer_steam_omega_gift_and_entitlemen
     // valid Omega gift PurchaseRequest activates Omega on recipient User 2 and debits buyer User 1.
     ctx.db.with_mut_snapshot(|snap| {
         let mut catalog = eve_server::services::quasar_payment_store_types::read_store_catalog(snap);
+        catalog.products.push(eve_server::services::quasar_payment_store_types::StoreProduct {
+            id: 92460,
+            name: "1 Month Omega".into(),
+            description: "Omega time".into(),
+            type_id: 0,
+            quantity: 1,
+            entitlement: eve_server::services::quasar_payment_store_types::StoreProductEntitlement::OmegaLicense {
+                duration_secs: 30 * 86_400,
+            },
+        });
         catalog.offers.push(eve_server::services::quasar_payment_store_types::StoreOffer {
             id: 9246,
             name: "1 Month Omega".into(),
             description: "Omega time".into(),
             category_id: 1,
             price_plex: 500,
-            product_ids: vec![],
+            product_ids: vec![92460],
             targeted: false,
             price_cents: None,
             currency: None,
+            product_quantities: Default::default(),
         });
         eve_server::services::quasar_payment_store_types::save_store_catalog(snap, &catalog);
     });

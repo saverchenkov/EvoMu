@@ -134,7 +134,7 @@ fn test_load_register_seed_fallback_and_skin_tier_blob_fallback() {
     assert!(unseeded_state.data.read().unwrap().component_listings.is_empty());
 
     // Running gateway startup seeding populates component listings once, and reload observes them.
-    crate::router::startup_seeds::seed_gateway_startup_globals(&db, &sde);
+    crate::router::startup_seeds::seed_gateway_startup_globals(&db, &sde, true);
     let state = CosmeticsMarketState::load(Arc::clone(&db), Arc::clone(&sde), Arc::clone(&skinr));
     let seeded_len = state.data.read().unwrap().component_listings.len();
     assert!(seeded_len == 4 || seeded_len >= 1_000, "unexpected seeded component_listings len: {seeded_len}");

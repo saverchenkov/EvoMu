@@ -750,6 +750,15 @@ impl PublicGatewayRouter {
         db: Arc<WorldRepository>,
         sde: Arc<eve_sde::SdeRegistry>,
     ) -> Self {
+        Self::new_with_store_seed(descriptors, db, sde, true)
+    }
+
+    pub fn new_with_store_seed(
+        descriptors: Arc<QuasarDescriptorRegistry>,
+        db: Arc<WorldRepository>,
+        sde: Arc<eve_sde::SdeRegistry>,
+        seed_store_catalog: bool,
+    ) -> Self {
         let progression = crate::services::quasar_progression::new_progression_managers(Arc::clone(&db), Arc::clone(&sde));
         let chat_moderation = Arc::new(crate::services::quasar_social_chat::ChatModerationState::new(&db));
         // CoW snapshots are never published before SQLite commit (#915).
@@ -788,7 +797,7 @@ impl PublicGatewayRouter {
             tap_state: Arc::new(std::sync::Mutex::new(QuasarTapState::default())),
         };
         router.hydrate_meta_from_db();
-        crate::router::startup_seeds::seed_gateway_startup_globals(&db, &sde);
+        crate::router::startup_seeds::seed_gateway_startup_globals(&db, &sde, seed_store_catalog);
         router.register_builtin_core_handlers(Arc::clone(&db), Arc::clone(&sde));
         crate::services::quasar_social::register_social_services(&router, Arc::clone(&db));
         let desc = &router.descriptors;

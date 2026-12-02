@@ -349,16 +349,27 @@ async fn test_quasar_payment_and_plex_domains_e2e() {
     let now = ctx.now_unix();
     ctx.db.with_mut_snapshot(|snap| {
         let mut cat = read_store_catalog(snap);
+        cat.products.push(eve_server::services::quasar_payment_store_types::StoreProduct {
+            id: 77010,
+            name: "Omega 30 Days".into(),
+            description: "30 days Omega".into(),
+            type_id: 0,
+            quantity: 1,
+            entitlement: eve_server::services::quasar_payment_store_types::StoreProductEntitlement::OmegaLicense {
+                duration_secs: 30 * 86_400,
+            },
+        });
         cat.offers.push(StoreOffer {
             id: 7701,
             name: "Omega 30 Days".into(),
             description: "30 days Omega".into(),
             category_id: 1,
             price_plex: 500,
-            product_ids: Vec::new(),
+            product_ids: vec![77010],
             targeted: false,
             price_cents: Some(1999),
             currency: Some("USD".into()),
+            product_quantities: Default::default(),
         });
         save_store_catalog(snap, &cat);
         let tokens = vec![PaymentTokenRecord {

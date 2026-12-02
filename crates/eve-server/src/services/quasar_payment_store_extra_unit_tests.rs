@@ -86,6 +86,7 @@ fn seed_store_catalog(db: &WorldRepository) {
                 description: "Ship SKIN".into(),
                 type_id: 34599,
                 quantity: 2,
+                ..Default::default()
             }],
             offers: vec![
                 StoreOffer {
@@ -98,6 +99,7 @@ fn seed_store_catalog(db: &WorldRepository) {
                     targeted: true,
                     price_cents: Some(499),
                     currency: Some("EUR".into()),
+                    product_quantities: Default::default(),
                 },
                 StoreOffer {
                     id: 1009,
@@ -109,6 +111,7 @@ fn seed_store_catalog(db: &WorldRepository) {
                     targeted: false,
                     price_cents: Some(499),
                     currency: Some("USD".into()),
+                    product_quantities: Default::default(),
                 },
             ],
         };

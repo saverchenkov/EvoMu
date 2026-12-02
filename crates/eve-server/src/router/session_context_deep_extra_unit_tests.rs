@@ -354,6 +354,9 @@ async fn context_advance_secs_and_skill_queues_omega_lapse_alpha_caps_and_partia
             ch1.structure_id = None;
             ch1.solar_system_id = sys_id;
             let uid = ch1.user_id;
+            snap.cluster_and_runtime
+                .omega_subscriptions
+                .insert(uid, base + 60);
             let mut qstore = crate::services::quasar_auth_user::QuasarIdentityStore::default();
             qstore.omega_subscriptions.insert(uid, base + 60);
             snap.owner_notes.insert(

@@ -185,6 +185,51 @@ pub mod service_roles {
     pub const ROLE_GM_DEFAULT: u64 = ROLE_PLAYER_DEFAULT | ROLE_GM_MASK;
 }
 
+fn legacy_account_create_date_unix(snap: &WorldStateSnapshot, uid: u64) -> Option<u64> {
+    #[derive(serde::Deserialize, Default)]
+    struct LegacyAccountCreateDateStore {
+        #[serde(default)]
+        account_create_date: HashMap<u64, i64>,
+    }
+    let json = snap.item_custom_names.get(&-10_000_004)?;
+    let parsed: LegacyAccountCreateDateStore = serde_json::from_str(json).ok()?;
+    let ticks = parsed.account_create_date.get(&uid).copied()?;
+    crate::clock::WallFileTime::from_ticks(ticks)
+        .to_unix_secs_floor()
+        .filter(|&u| u > 0)
+}
+
+/// Resolves the initial `account_created_unix` timestamp for an account lacking a typed entry,
+/// taking the earlier of any legacy `AccountServicesStore.account_create_date` FILETIME (passed
+/// explicitly or parsed from `item_custom_names[-10_000_004]`) and the earliest positive
+/// `character.create_date_unix`, falling back to `now_unix` only when neither exists.
+pub fn resolve_legacy_account_created_unix(
+    snap: &WorldStateSnapshot,
+    uid: u64,
+    legacy_store_ticks_override: Option<i64>,
+    now_unix: u64,
+) -> u64 {
+    let legacy_store_unix = legacy_store_ticks_override
+        .and_then(|ticks| {
+            crate::clock::WallFileTime::from_ticks(ticks)
+                .to_unix_secs_floor()
+                .filter(|&u| u > 0)
+        })
+        .or_else(|| legacy_account_create_date_unix(snap, uid));
+    let earliest_char_unix = snap
+        .characters
+        .values()
+        .filter(|c| c.user_id == uid && c.create_date_unix > 0)
+        .map(|c| c.create_date_unix)
+        .min();
+    match (legacy_store_unix, earliest_char_unix) {
+        (Some(s), Some(c)) => s.min(c),
+        (Some(s), None) => s,
+        (None, Some(c)) => c,
+        (None, None) => now_unix,
+    }
+}
+
 impl WorldRepository {
     /// Generates a 32-byte (256-bit) cryptographically random secret from OS CSPRNG (cross-platform),
     /// or from `EVOMU_SSO_JWT_SECRET` when explicitly configured with at least 32 bytes (`R34-P0-1`).
@@ -281,10 +326,22 @@ impl WorldRepository {
             return existing.user_id;
         }
         let hashed_token = Self::hash_password_token(username, password_token);
+        let created_at_unix = self.now_unix_secs();
         let user_id = self.try_with_mut_snapshot(|snap| {
             if let Some(existing) = snap.accounts.get_mut(username) {
                 existing.password_token = hashed_token;
-                return Ok::<u64, std::convert::Infallible>(existing.user_id);
+                let existing_uid = existing.user_id;
+                let fallback_created = resolve_legacy_account_created_unix(
+                    snap,
+                    existing_uid,
+                    None,
+                    created_at_unix,
+                );
+                snap.cluster_and_runtime
+                    .account_created_unix
+                    .entry(existing_uid)
+                    .or_insert(fallback_created);
+                return Ok::<u64, std::convert::Infallible>(existing_uid);
             }
             let user_id = snap.accounts.values().map(|a| a.user_id).max().unwrap_or(0) + 1;
             snap.accounts.insert(
@@ -298,6 +355,10 @@ impl WorldRepository {
                     ban_reason: None,
                 },
             );
+            snap.cluster_and_runtime
+                .account_created_unix
+                .entry(user_id)
+                .or_insert(created_at_unix);
             Ok::<u64, std::convert::Infallible>(user_id)
         })
         .unwrap();
@@ -367,11 +428,23 @@ impl WorldRepository {
                 ),
             ])
         };
+        let created_at_unix = self.now_unix_secs();
         let _ = self.try_with_mut_snapshot(|snap| {
             let user_id = if let Some(existing) = snap.accounts.get_mut(username) {
                 existing.password_token = hashed_token;
                 existing.role |= service_roles::ROLE_GM_DEFAULT;
-                existing.user_id
+                let existing_uid = existing.user_id;
+                let fallback_created = resolve_legacy_account_created_unix(
+                    snap,
+                    existing_uid,
+                    None,
+                    created_at_unix,
+                );
+                snap.cluster_and_runtime
+                    .account_created_unix
+                    .entry(existing_uid)
+                    .or_insert(fallback_created);
+                existing_uid
             } else {
                 let uid = snap
                     .accounts
@@ -392,6 +465,10 @@ impl WorldRepository {
                         ban_reason: None,
                     },
                 );
+                snap.cluster_and_runtime
+                    .account_created_unix
+                    .entry(uid)
+                    .or_insert(created_at_unix);
                 uid
             };
             if !snap.characters.contains_key(&char_id) {
