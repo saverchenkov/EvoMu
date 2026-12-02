@@ -515,15 +515,16 @@ impl LayerRatchet {
         is_test: bool,
         index: &ScanIndex,
     ) -> Result<String, String> {
-        // In split server crates (e.g. `eve-esi`, `eve-server-economy`), `lib.rs` (and its
-        // test submodules) and `services/mod.rs` belong to that crate's own layer rather than
-        // `eve-server`'s `runtime` entrypoint layer.
+        // For non-primary split crates that map to a crate-level layer (e.g. `eve-esi`,
+        // `eve-server-economy`), only per-service submodules under `services/` (excluding
+        // `services/mod.rs`) consult `service_*`; non-service files (e.g. `eve-esi/src/router.rs`)
+        // classify under that split crate's own layer first so names never collide with `eve-server`'s
+        // `top_level` map.
         if crate_name != crate::workspace_layout::PRIMARY_SERVER_CRATE {
-            let is_split_crate_root_or_services_mod = rel_in_src == "services/mod.rs"
-                || rel_in_src
-                    .strip_suffix(".rs")
-                    .is_some_and(|s| s == "lib" || s.starts_with("lib_"));
-            if is_split_crate_root_or_services_mod {
+            let is_service_submodule = rel_in_src.starts_with("services/")
+                && rel_in_src != "services/mod.rs"
+                && !rel_in_src.starts_with("services/mod_");
+            if !is_service_submodule {
                 if let Some(layer) = self.resolve_crate_fallback_layer(crate_name) {
                     return Ok(layer);
                 }
@@ -541,6 +542,15 @@ impl LayerRatchet {
                 Err(err)
             }
         }
+    }
+
+    fn services_mod_layer_for_crate(&self, crate_name: &str) -> Result<String, String> {
+        if crate_name != crate::workspace_layout::PRIMARY_SERVER_CRATE {
+            if let Some(layer) = self.resolve_crate_fallback_layer(crate_name) {
+                return Ok(layer);
+            }
+        }
+        self.services_mod_layer()
     }
 
     fn services_mod_layer(&self) -> Result<String, String> {
@@ -655,41 +665,50 @@ impl LayerRatchet {
             let Some(&top) = segments.get(1) else {
                 return Ok(None);
             };
+            let ref_crate = if first == "eve_server" {
+                crate::workspace_layout::PRIMARY_SERVER_CRATE
+            } else {
+                from_crate
+            };
             if top == "services" {
                 if segments.len() == 2 {
                     return if in_use {
-                        self.services_mod_layer().map(Some)
+                        self.services_mod_layer_for_crate(ref_crate).map(Some)
                     } else {
                         Ok(None)
                     };
                 }
                 return match self.resolve_service_segments(&segments[2..], index) {
                     Some(layer) => Ok(Some(layer)),
-                    None => self.services_mod_layer().map(Some),
+                    None => self.services_mod_layer_for_crate(ref_crate).map(Some),
                 };
             }
-            if let Some(layer) = self.resolve_top_level_ref(rel_unix, top, index)? {
-                return Ok(Some(layer));
+            if ref_crate != crate::workspace_layout::PRIMARY_SERVER_CRATE {
+                if let Some(layer) = self.resolve_crate_fallback_layer(ref_crate) {
+                    return Ok(Some(layer));
+                }
             }
-            if first == "crate" && from_crate != crate::workspace_layout::PRIMARY_SERVER_CRATE {
-                return Ok(self.resolve_crate_fallback_layer(from_crate));
-            }
-            return Ok(None);
+            return self.resolve_top_level_ref(rel_unix, top, index);
         }
         if let Some(target_crate) = index.server_crate_idents.get(first) {
             if let Some(&top) = segments.get(1) {
                 if top == "services" {
                     if segments.len() == 2 {
                         return if in_use {
-                            self.services_mod_layer().map(Some)
+                            self.services_mod_layer_for_crate(target_crate).map(Some)
                         } else {
                             Ok(None)
                         };
                     }
                     return match self.resolve_service_segments(&segments[2..], index) {
                         Some(layer) => Ok(Some(layer)),
-                        None => self.services_mod_layer().map(Some),
+                        None => self.services_mod_layer_for_crate(target_crate).map(Some),
                     };
+                }
+                if target_crate != crate::workspace_layout::PRIMARY_SERVER_CRATE {
+                    if let Some(layer) = self.resolve_crate_fallback_layer(target_crate) {
+                        return Ok(Some(layer));
+                    }
                 }
                 if let Some(layer) = self.resolve_top_level_ref(rel_unix, top, index)? {
                     return Ok(Some(layer));
@@ -700,12 +719,16 @@ impl LayerRatchet {
         if first == "services" && segments.len() >= 2 {
             return match self.resolve_service_segments(&segments[1..], index) {
                 Some(layer) => Ok(Some(layer)),
-                None => self.services_mod_layer().map(Some),
+                None => self.services_mod_layer_for_crate(from_crate).map(Some),
             };
         }
         if is_crate_root && first != "services" && (segments.len() >= 2 || in_use) {
-            if let Some(layer) = self.resolve_top_level_ref(rel_unix, first, index)? {
-                return Ok(Some(layer));
+            let has_split_crate_layer = from_crate != crate::workspace_layout::PRIMARY_SERVER_CRATE
+                && self.resolve_crate_fallback_layer(from_crate).is_some();
+            if !has_split_crate_layer {
+                if let Some(layer) = self.resolve_top_level_ref(rel_unix, first, index)? {
+                    return Ok(Some(layer));
+                }
             }
         }
         if in_services {

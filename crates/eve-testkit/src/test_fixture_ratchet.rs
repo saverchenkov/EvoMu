@@ -473,6 +473,9 @@ pub fn scan_it_fixture_counts(it_dir: &Path) -> Result<(BTreeMap<String, usize>,
 pub fn scan_it_fixture_counts_in_dirs(
     it_dirs: &[PathBuf],
 ) -> Result<(BTreeMap<String, usize>, BTreeMap<String, usize>), String> {
+    if it_dirs.is_empty() {
+        return Err("scan_it_fixture_counts_in_dirs requires at least one directory".to_string());
+    }
     let (mut sessions, mut discards) = (BTreeMap::new(), BTreeMap::new());
     for it_dir in it_dirs {
         let mut files = Vec::new();
@@ -503,49 +506,45 @@ fn scan_mission_store_in_tests_and_src(
     observed: &mut BTreeMap<String, usize>,
 ) -> Result<(), String> {
     if let Some(tests_dir) = tests_dir {
-        if tests_dir.is_dir() {
-            let mut test_files = Vec::new();
-            collect_rs_files_recursive(tests_dir, tests_dir, &mut test_files)?;
-            test_files.sort_by(|a, b| a.0.cmp(&b.0));
-            for (rel, abs) in test_files {
-                let raw = std::fs::read_to_string(&abs)
-                    .map_err(|e| format!("failed reading {}: {e}", abs.display()))?;
-                let count = count_direct_mission_store_access(&raw);
-                if count > 0 {
-                    observed.insert(format!("{tests_repo_prefix}/{rel}"), count);
-                }
+        let mut test_files = Vec::new();
+        collect_rs_files_recursive(tests_dir, tests_dir, &mut test_files)?;
+        test_files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, abs) in test_files {
+            let raw = std::fs::read_to_string(&abs)
+                .map_err(|e| format!("failed reading {}: {e}", abs.display()))?;
+            let count = count_direct_mission_store_access(&raw);
+            if count > 0 {
+                observed.insert(format!("{tests_repo_prefix}/{rel}"), count);
             }
         }
     }
 
     if let Some(src_dir) = src_dir {
-        if src_dir.is_dir() {
-            let mut src_files = Vec::new();
-            collect_rs_files_recursive(src_dir, src_dir, &mut src_files)?;
-            src_files.sort_by(|a, b| a.0.cmp(&b.0));
-            for (rel, abs) in src_files {
-                let Some(fname) = abs.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if fname == "mission_fixture.rs" {
-                    continue;
-                }
-                let raw = std::fs::read_to_string(&abs)
-                    .map_err(|e| format!("failed reading {}: {e}", abs.display()))?;
-                let is_test_file = is_test_only_rel_path(&rel) || fname.contains("test");
-                let count = if is_test_file {
-                    count_direct_mission_store_access(&raw)
+        let mut src_files = Vec::new();
+        collect_rs_files_recursive(src_dir, src_dir, &mut src_files)?;
+        src_files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, abs) in src_files {
+            let Some(fname) = abs.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if fname == "mission_fixture.rs" {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&abs)
+                .map_err(|e| format!("failed reading {}: {e}", abs.display()))?;
+            let is_test_file = is_test_only_rel_path(&rel) || fname.contains("test");
+            let count = if is_test_file {
+                count_direct_mission_store_access(&raw)
+            } else {
+                let inline_tests = extract_cfg_test_only_src(&raw);
+                if inline_tests.is_empty() {
+                    0
                 } else {
-                    let inline_tests = extract_cfg_test_only_src(&raw);
-                    if inline_tests.is_empty() {
-                        0
-                    } else {
-                        count_direct_mission_store_access(&inline_tests)
-                    }
-                };
-                if count > 0 {
-                    observed.insert(format!("{src_repo_prefix}/{rel}"), count);
+                    count_direct_mission_store_access(&inline_tests)
                 }
+            };
+            if count > 0 {
+                observed.insert(format!("{src_repo_prefix}/{rel}"), count);
             }
         }
     }
@@ -593,6 +592,11 @@ pub fn scan_direct_mission_store_access_counts_in_workspace(
         collect_rs_files_recursive(&it_crate, &it_crate, &mut it_files)?;
         it_files.sort_by(|a, b| a.0.cmp(&b.0));
         for (rel, abs) in it_files {
+            if rel.starts_with("src/")
+                && abs.file_name().and_then(|s| s.to_str()) == Some("mission_fixture.rs")
+            {
+                continue;
+            }
             let raw = std::fs::read_to_string(&abs)
                 .map_err(|e| format!("failed reading {}: {e}", abs.display()))?;
             let count = count_direct_mission_store_access(&raw);

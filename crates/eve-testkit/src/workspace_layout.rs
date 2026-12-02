@@ -115,35 +115,15 @@ pub fn server_source_roots(workspace_root: &Path) -> Result<Vec<CrateSourceRoot>
         ));
     }
 
-    let cargo_toml_path = workspace_root.join("Cargo.toml");
-    let candidate_names: BTreeSet<String> = if cargo_toml_path.is_file() {
-        let raw = std::fs::read_to_string(&cargo_toml_path)
-            .map_err(|e| format!("failed to read {}: {e}", cargo_toml_path.display()))?;
-        let members = parse_workspace_members(&raw)?;
-        if members.is_empty() {
-            return Err(format!(
-                "{} has no [workspace] members entries",
-                cargo_toml_path.display()
-            ));
-        }
-        let mut names = BTreeSet::new();
-        for member in members {
-            let norm = member.replace('\\', "/");
-            let trimmed = norm.trim_start_matches("./").trim_end_matches('/');
-            if trimmed == "crates/*" {
+    let candidate_names: BTreeSet<String> =
+        match workspace_member_crate_names(workspace_root, &crates_dir)? {
+            Some(names) => names,
+            None => {
+                let mut names = BTreeSet::new();
                 collect_crate_dir_names(&crates_dir, &mut names)?;
-            } else if let Some(crate_name) = trimmed.strip_prefix("crates/") {
-                if !crate_name.is_empty() && !crate_name.contains('/') {
-                    names.insert(crate_name.to_string());
-                }
+                names
             }
-        }
-        names
-    } else {
-        let mut names = BTreeSet::new();
-        collect_crate_dir_names(&crates_dir, &mut names)?;
-        names
-    };
+        };
 
     let mut roots = Vec::new();
     for crate_name in candidate_names {
@@ -187,13 +167,20 @@ pub fn default_server_src_dir() -> Result<PathBuf, String> {
 }
 
 /// Resolves the integration-test directory using dual-path auto-detection:
-/// 1. `crates/eve-server-it/tests/it` (`#1680` test-target layout)
-/// 2. `crates/eve-server-it/src` (`#1680` library/src layout)
+/// 1. `crates/eve-server-it/tests/it` (`#1680` test-target layout, when active in `Cargo.toml`)
+/// 2. `crates/eve-server-it/src` (`#1680` library/src layout, when active in `Cargo.toml`)
 /// 3. `crates/eve-server/tests/it` (legacy in-crate layout)
 ///
-/// Fails loudly with every checked candidate path if none exist.
+/// When `<workspace_root>/Cargo.toml` defines `[workspace].members`, `crates/eve-server-it` is
+/// only considered active when listed as a workspace member, preventing untracked/stale dirs from
+/// shadowing `crates/eve-server/tests/it`. Fails loudly with every checked candidate path if none exist.
 pub fn resolve_it_tests_dir(workspace_root: &Path) -> Result<PathBuf, String> {
-    let candidates = it_candidate_paths(workspace_root);
+    let it_active = is_extracted_it_crate_active(workspace_root)?;
+    let candidates: Vec<PathBuf> = if it_active {
+        it_candidate_paths(workspace_root).into_iter().collect()
+    } else {
+        vec![workspace_root.join("crates/eve-server/tests/it")]
+    };
     for candidate in &candidates {
         if candidate.is_dir() {
             return Ok(candidate.clone());
@@ -202,43 +189,99 @@ pub fn resolve_it_tests_dir(workspace_root: &Path) -> Result<PathBuf, String> {
     Err(format_missing_it_err(&candidates))
 }
 
-/// Resolves all integration-test source directories for `workspace_root`.
+/// Resolves all existing integration-test source directories for `workspace_root`.
 ///
-/// If the extracted `crates/eve-server-it` layout is active (`tests/it` and/or `src`), returns
-/// every existing directory among `[crates/eve-server-it/tests/it, crates/eve-server-it/src]`
-/// so shared IT helpers moved to `src/` and suites in `tests/it/` are both scanned. Otherwise
-/// falls back to `[crates/eve-server/tests/it]`. Fails loudly if none exist.
+/// Collects every present directory across:
+/// - `crates/eve-server-it/tests/it` (when `eve-server-it` is active in `[workspace].members` or no `Cargo.toml` exists),
+/// - `crates/eve-server/tests/it` (never skipped if both legacy and extracted suites co-exist during `#1680`),
+/// - `crates/eve-server-it/src` (when `eve-server-it` is active).
+///
+/// Fails loudly with checked candidate paths if none exist.
 pub fn resolve_it_scan_roots(workspace_root: &Path) -> Result<Vec<PathBuf>, String> {
+    let it_active = is_extracted_it_crate_active(workspace_root)?;
     let extracted_it = workspace_root.join("crates/eve-server-it/tests/it");
     let extracted_src = workspace_root.join("crates/eve-server-it/src");
-    let mut extracted = Vec::new();
-    if extracted_it.is_dir() {
-        extracted.push(extracted_it);
-    }
-    if extracted_src.is_dir() {
-        extracted.push(extracted_src);
-    }
-    if !extracted.is_empty() {
-        return Ok(extracted);
-    }
-
     let legacy_it = workspace_root.join("crates/eve-server/tests/it");
+
+    let mut roots = Vec::new();
+    if it_active && extracted_it.is_dir() {
+        roots.push(extracted_it);
+    }
     if legacy_it.is_dir() {
-        return Ok(vec![legacy_it]);
+        roots.push(legacy_it);
+    }
+    if it_active && extracted_src.is_dir() {
+        roots.push(extracted_src);
+    }
+    if !roots.is_empty() {
+        return Ok(roots);
     }
 
-    Err(format_missing_it_err(&it_candidate_paths(workspace_root)))
+    let checked: Vec<PathBuf> = if it_active {
+        it_candidate_paths(workspace_root).into_iter().collect()
+    } else {
+        vec![workspace_root.join("crates/eve-server/tests/it")]
+    };
+    Err(format_missing_it_err(&checked))
 }
 
 /// Returns `Some(<workspace_root>/crates/eve-server-it)` when the `#1680` extracted IT crate is
-/// active (`tests/it` or `src` directory exists inside it), or `None` under the legacy layout.
+/// active (`Cargo.toml` member or absent `Cargo.toml`, and `tests/it` or `src` directory exists),
+/// or `None` under the legacy layout.
 pub fn resolve_it_crate_dir(workspace_root: &Path) -> Option<PathBuf> {
+    if !is_extracted_it_crate_active(workspace_root).unwrap_or(false) {
+        return None;
+    }
     let it_crate = workspace_root.join("crates").join(EXTRACTED_IT_CRATE);
     if it_crate.join("tests/it").is_dir() || it_crate.join("src").is_dir() {
         Some(it_crate)
     } else {
         None
     }
+}
+
+fn is_extracted_it_crate_active(workspace_root: &Path) -> Result<bool, String> {
+    let crates_dir = workspace_root.join("crates");
+    Ok(
+        match workspace_member_crate_names(workspace_root, &crates_dir)? {
+            Some(members) => members.contains(EXTRACTED_IT_CRATE),
+            None => true,
+        },
+    )
+}
+
+fn workspace_member_crate_names(
+    workspace_root: &Path,
+    crates_dir: &Path,
+) -> Result<Option<BTreeSet<String>>, String> {
+    let cargo_toml_path = workspace_root.join("Cargo.toml");
+    if !cargo_toml_path.is_file() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&cargo_toml_path)
+        .map_err(|e| format!("failed to read {}: {e}", cargo_toml_path.display()))?;
+    let members = parse_workspace_members(&raw)?;
+    if members.is_empty() {
+        return Err(format!(
+            "{} has no [workspace] members entries",
+            cargo_toml_path.display()
+        ));
+    }
+    let mut names = BTreeSet::new();
+    for member in members {
+        let norm = member.replace('\\', "/");
+        let trimmed = norm.trim_start_matches("./").trim_end_matches('/');
+        if trimmed == "crates/*" {
+            if crates_dir.is_dir() {
+                collect_crate_dir_names(crates_dir, &mut names)?;
+            }
+        } else if let Some(crate_name) = trimmed.strip_prefix("crates/") {
+            if !crate_name.is_empty() && !crate_name.contains('/') {
+                names.insert(crate_name.to_string());
+            }
+        }
+    }
+    Ok(Some(names))
 }
 
 /// Resolves the live workspace's integration-test directory via [`resolve_it_tests_dir`].
@@ -257,18 +300,13 @@ pub fn repo_rel_prefix_for_dir(dir: &Path, fallback: &str) -> String {
         })
         .collect();
 
-    // Prefer the last `"crates"` segment followed by an `"eve-"` crate name so checkouts located
-    // under a parent directory accidentally named `crates/` still format the repo subpath cleanly.
+    // Only match `"crates/<eve-*>/..."` so synthetic temp dirs located under an unrelated
+    // `/.../crates/` ancestor directory safely fall back to `fallback`.
     if let Some(pos) = comps
         .windows(2)
         .rposition(|w| w[0] == "crates" && w[1].starts_with("eve-"))
     {
         return comps[pos..].join("/");
-    }
-    if let Some(pos) = comps.iter().rposition(|c| c == "crates") {
-        if pos + 1 < comps.len() {
-            return comps[pos..].join("/");
-        }
     }
     fallback.trim_end_matches('/').to_string()
 }
@@ -578,7 +616,47 @@ mod tests {
             vec![extracted_src.0.join("crates/eve-server-it/src")]
         );
 
-        // 4. Neither exists -> loud error naming all checked candidates
+        // 4. Incremental #1680 extraction: BOTH legacy `crates/eve-server/tests/it` and active
+        // `crates/eve-server-it` exist -> include all roots so legacy tests are never shadowed.
+        let both = TempDirGuard::new("it_both_active");
+        std::fs::write(
+            both.0.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/eve-server\", \"crates/eve-server-it\"]\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(both.0.join("crates/eve-server/tests/it")).unwrap();
+        std::fs::create_dir_all(both.0.join("crates/eve-server-it/tests/it")).unwrap();
+        std::fs::create_dir_all(both.0.join("crates/eve-server-it/src")).unwrap();
+        assert_eq!(
+            resolve_it_scan_roots(&both.0).expect("both active IT dirs"),
+            vec![
+                both.0.join("crates/eve-server-it/tests/it"),
+                both.0.join("crates/eve-server/tests/it"),
+                both.0.join("crates/eve-server-it/src"),
+            ]
+        );
+
+        // 5. Stale untracked `crates/eve-server-it/src` on disk while `Cargo.toml` omits it ->
+        // ignored cleanly so `crates/eve-server/tests/it` stays resolved and untracked dir isn't picked.
+        let stale_untracked = TempDirGuard::new("it_stale_untracked");
+        std::fs::write(
+            stale_untracked.0.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/eve-server\"]\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(stale_untracked.0.join("crates/eve-server/tests/it")).unwrap();
+        std::fs::create_dir_all(stale_untracked.0.join("crates/eve-server-it/src")).unwrap();
+        assert_eq!(
+            resolve_it_tests_dir(&stale_untracked.0).expect("ignores unlisted eve-server-it"),
+            stale_untracked.0.join("crates/eve-server/tests/it")
+        );
+        assert_eq!(
+            resolve_it_scan_roots(&stale_untracked.0).expect("scan roots ignore unlisted dir"),
+            vec![stale_untracked.0.join("crates/eve-server/tests/it")]
+        );
+        assert!(resolve_it_crate_dir(&stale_untracked.0).is_none());
+
+        // 6. Neither exists -> loud error naming all checked candidates
         let missing = TempDirGuard::new("it_missing");
         std::fs::create_dir_all(missing.0.join("crates/eve-server/src")).unwrap();
         let err = resolve_it_tests_dir(&missing.0).expect_err("missing IT dir must fail loudly");
@@ -589,6 +667,36 @@ mod tests {
         let scan_err =
             resolve_it_scan_roots(&missing.0).expect_err("missing IT scan roots must fail loudly");
         assert!(scan_err.contains("eve-server-it") && scan_err.contains("eve-server"));
+    }
+
+    #[test]
+    fn lookup_baseline_count_bridges_legacy_and_repo_rel_without_leaking_to_siblings() {
+        let mut baseline = std::collections::BTreeMap::new();
+        baseline.insert("services/foo.rs".to_string(), 3usize);
+        baseline.insert("crates/eve-server/src/services/bar.rs".to_string(), 5usize);
+        baseline.insert("crates/eve-esi/src/baz.rs".to_string(), 2usize);
+
+        let prefix = Some("crates/eve-server/src/");
+        // Direct hit & reverse repo-rel lookup for eve-server
+        assert_eq!(lookup_baseline_count(&baseline, "services/foo.rs", prefix), Some(3));
+        assert_eq!(
+            lookup_baseline_count(&baseline, "crates/eve-server/src/services/foo.rs", prefix),
+            Some(3)
+        );
+        assert_eq!(lookup_baseline_count(&baseline, "services/bar.rs", prefix), Some(5));
+        assert_eq!(
+            lookup_baseline_count(&baseline, "crates/eve-server/src/services/bar.rs", prefix),
+            Some(5)
+        );
+        // Sibling crate never inherits eve-server crate-relative baseline
+        assert_eq!(
+            lookup_baseline_count(&baseline, "crates/eve-esi/src/services/foo.rs", prefix),
+            None
+        );
+        assert_eq!(
+            lookup_baseline_count(&baseline, "crates/eve-esi/src/baz.rs", prefix),
+            Some(2)
+        );
     }
 
     #[test]
@@ -642,9 +750,9 @@ members = [
             repo_rel_prefix_for_dir(&nested, "fallback"),
             "crates/eve-server-it/tests/it"
         );
-        let bare = PathBuf::from("/tmp/synth/it");
+        let ancestor_crates = PathBuf::from("/tmp/crates/synth/it");
         assert_eq!(
-            repo_rel_prefix_for_dir(&bare, "crates/eve-server/tests/it"),
+            repo_rel_prefix_for_dir(&ancestor_crates, "crates/eve-server/tests/it"),
             "crates/eve-server/tests/it"
         );
     }

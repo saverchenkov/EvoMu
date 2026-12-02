@@ -122,6 +122,7 @@ fn scan_slash_domain_closure_roots(
     roots: &[CrateSourceRoot],
 ) -> Result<SlashDomainGuardReport, String> {
     struct ProdSourceEntry {
+        crate_name: String,
         rel_in_src: String,
         raw: String,
         code_only: String,
@@ -144,6 +145,7 @@ fn scan_slash_domain_closure_roots(
             prod_sources.insert(
                 emit_key,
                 ProdSourceEntry {
+                    crate_name: root.crate_name.clone(),
                     rel_in_src,
                     raw,
                     code_only,
@@ -210,7 +212,8 @@ fn scan_slash_domain_closure_roots(
 
     // 2. Ban slash-command prefix parsing outside `router/slash_registry.rs` (and HTTP routes).
     for (emit_key, entry) in &prod_sources {
-        if entry.rel_in_src == "router/slash_registry.rs" || is_http_route_module(&entry.rel_in_src)
+        if is_slash_registry_module(&entry.crate_name, &entry.rel_in_src)
+            || is_http_route_module(&entry.crate_name, &entry.rel_in_src)
         {
             continue;
         }
@@ -243,8 +246,27 @@ fn scan_slash_domain_closure_roots(
     Ok(report)
 }
 
-fn is_http_route_module(rel_unix: &str) -> bool {
-    rel_unix == "sso.rs" || rel_unix == "bug_reporting.rs" || rel_unix.starts_with("esi/")
+fn is_slash_registry_module(crate_name: &str, rel_unix: &str) -> bool {
+    (crate_name == crate::workspace_layout::PRIMARY_SERVER_CRATE
+        && rel_unix == "router/slash_registry.rs")
+        || (matches!(
+            crate_name,
+            "eve-router" | "eve-server-router" | "eve-server-runtime"
+        ) && (rel_unix == "slash_registry.rs" || rel_unix == "router/slash_registry.rs"))
+}
+
+fn is_http_route_module(crate_name: &str, rel_unix: &str) -> bool {
+    matches!(
+        crate_name,
+        "eve-esi"
+            | "eve-server-esi"
+            | "eve-sso"
+            | "eve-server-sso"
+            | "eve-bug-reporting"
+            | "eve-server-bug-reporting"
+    ) || rel_unix == "sso.rs"
+        || rel_unix == "bug_reporting.rs"
+        || rel_unix.starts_with("esi/")
 }
 
 fn contains_domain_module_reference(code_only: &str, module_name: &str) -> bool {

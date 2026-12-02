@@ -1085,19 +1085,21 @@ pub fn scan_raw_dispatch_calls_in_dirs(dirs: &[PathBuf]) -> Result<RawDispatchSc
         return Err("scan_raw_dispatch_calls_in_dirs requires at least one directory".to_string());
     }
     let mut files = Vec::new();
-    for dir in dirs {
+    for (dir_idx, dir) in dirs.iter().enumerate() {
         let mut dir_files = Vec::new();
         crate::notify_ratchet::collect_rs_files_recursive(dir, dir, &mut dir_files)?;
         for (rel_key, path) in dir_files {
-            files.push((dir.clone(), rel_key, path));
+            files.push((dir_idx, dir.clone(), rel_key, path));
         }
     }
-    files.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+    // Order by `(rel_key, dir_idx, path)` so `tests/it/` roots always precede `eve-server-it/src/`
+    // when both contain identically named files against legacy bare allowlist entries.
+    files.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)).then_with(|| a.3.cmp(&b.3)));
 
     let mut report = RawDispatchScanReport::default();
     let needle = ".dispatch_rpc";
 
-    for (root_dir, rel_key, path) in files {
+    for (_dir_idx, root_dir, rel_key, path) in files {
         let prefix = crate::workspace_layout::repo_rel_prefix_for_dir(
             &root_dir,
             "crates/eve-server/tests/it",

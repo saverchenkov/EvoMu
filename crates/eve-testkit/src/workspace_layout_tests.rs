@@ -86,33 +86,28 @@ members = [
     write_rel(
         root,
         "crates/eve-esi/src/lib.rs",
-        "pub mod routes;\npub fn boot() {\n    crate::routes::ping();\n    eve_server::domain::init();\n}\n",
+        "use router::handle;\npub mod router;\npub mod routes;\npub fn boot() {\n    crate::routes::ping();\n    let _ = crate::router::handle(\"/cdn/maptags/1\");\n    eve_server::domain::init();\n}\n",
+    );
+    write_rel(
+        root,
+        "crates/eve-esi/src/router.rs",
+        "pub fn handle(_p: &str) -> bool {\n    crate::routes::ping();\n    true\n}\n",
     );
     write_rel(root, "crates/eve-esi/src/routes.rs", "pub fn ping() {}\n");
     write_rel(
         root,
         "crates/eve-server-economy/src/lib.rs",
-        "pub mod domain;\npub mod services;\n",
-    );
-    write_rel(
-        root,
-        "crates/eve-server-economy/src/domain/mod.rs",
-        "pub mod ledger;\n",
-    );
-    write_rel(
-        root,
-        "crates/eve-server-economy/src/domain/ledger.rs",
-        "pub fn post() {}\n",
+        "pub mod services;\n",
     );
     write_rel(
         root,
         "crates/eve-server-economy/src/services/mod.rs",
-        "pub mod wallet;\n",
+        "pub mod wallet;\npub use wallet::settle;\n",
     );
     write_rel(
         root,
         "crates/eve-server-economy/src/services/wallet.rs",
-        "pub fn settle() {\n    crate::domain::ledger::post();\n}\n",
+        "pub fn settle() {\n    eve_server::domain::init();\n}\n",
     );
 }
 
@@ -267,7 +262,69 @@ fn dual_path_it_scanners_handle_extracted_crate_legacy_layout_and_missing_dir() 
     .expect_err("legacy raw dispatch violation must fail");
     assert!(err_leg_disp.contains("found 1"), "got:\n{err_leg_disp}");
 
-    // 3. Missing IT dir must fail loudly with zero silent skips across all IT verifiers
+    // 3. Simultaneous legacy `crates/eve-server/tests/it/` and active `crates/eve-server-it/`
+    // must scan BOTH trees so legacy tests are never shadowed during `#1680` extraction (F-03).
+    let both_active = TempDirGuard::new("both_active_it");
+    seed_clean_multi_crate_workspace(both_active.path());
+    write_rel(
+        both_active.path(),
+        "crates/eve-server/tests/it/legacy_bad.rs",
+        "pub fn leg(client: &Client) {\n    let _ = client.call_ok(\"x\", vec![]);\n    ctx.dispatch_rpc(\"svc\", \"m\", None);\n}\n",
+    );
+    write_rel(
+        both_active.path(),
+        "crates/eve-server-it/tests/it/extracted_bad.rs",
+        "pub fn ext(client: &Client) {\n    let _ = client.call_ok(\"y\", vec![]);\n    ctx.dispatch_rpc(\"svc\", \"m\", None);\n}\n",
+    );
+    let err_both_raw = crate::client_harness::RawDispatchRatchet {
+        version: 1,
+        max_raw_dispatch_calls: 0,
+        max_files_with_raw_dispatch: 0,
+    }
+    .verify_workspace(both_active.path())
+    .expect_err("simultaneous IT dirs must detect raw None calls in both trees");
+    assert!(
+        err_both_raw.contains("found 2 calls") || err_both_raw.contains("found 2"),
+        "expected 2 raw None calls across both legacy and extracted IT dirs, got:\n{err_both_raw}"
+    );
+    let err_both_fix = crate::test_fixture_ratchet::check_test_fixture_ratchet_in_workspace(
+        &fixture_ratchet_path,
+        both_active.path(),
+    )
+    .expect_err("simultaneous IT dirs must catch fixture issues in both trees");
+    assert!(
+        err_both_fix.contains("crates/eve-server/tests/it/legacy_bad.rs")
+            && err_both_fix.contains("crates/eve-server-it/tests/it/extracted_bad.rs"),
+        "expected violations in both legacy and extracted IT trees, got:\n{err_both_fix}"
+    );
+
+    // 4. Explicit directory helpers must fail loudly when given missing directories or empty slices (F-05)
+    let missing_tests = legacy.path().join("crates/eve-server/nonexistent_tests");
+    let existing_tests = legacy.path().join("crates/eve-server/tests");
+    let existing_src = legacy.path().join("crates/eve-server/src");
+    let missing_src = legacy.path().join("crates/eve-server/nonexistent_src");
+    assert!(
+        crate::test_fixture_ratchet::scan_direct_mission_store_access_counts(
+            &missing_tests,
+            &existing_src,
+        )
+        .is_err(),
+        "missing explicit tests_dir must return Err, never Ok(empty)"
+    );
+    assert!(
+        crate::test_fixture_ratchet::scan_direct_mission_store_access_counts(
+            &existing_tests,
+            &missing_src,
+        )
+        .is_err(),
+        "missing explicit src_dir must return Err, never Ok(empty)"
+    );
+    assert!(
+        crate::test_fixture_ratchet::scan_it_fixture_counts_in_dirs(&[]).is_err(),
+        "scan_it_fixture_counts_in_dirs(&[]) must fail loudly"
+    );
+
+    // 5. Missing IT dir must fail loudly with zero silent skips across all IT verifiers
     let missing = TempDirGuard::new("missing_it");
     seed_clean_multi_crate_workspace(missing.path());
     for err in [
@@ -382,6 +439,7 @@ fn multi_crate_server_scanners_flag_sibling_crates_and_skip_eve_server_it() {
         service_prefix: BTreeMap::from([
             ("market".into(), "economy".into()),
             ("wallet".into(), "economy".into()),
+            ("foundation".into(), "foundation".into()),
         ]),
         service_default: "meta".into(),
         service_aliases: BTreeMap::new(),
@@ -389,28 +447,60 @@ fn multi_crate_server_scanners_flag_sibling_crates_and_skip_eve_server_it() {
     };
     let clean_layers = layer_ratchet
         .verify_workspace(ws.path())
-        .expect("clean cross-crate layer deps pass");
+        .expect("clean cross-crate layer deps pass (including eve-esi/src/router.rs)");
     assert_eq!(clean_layers.production.wrong_direction_total, 0);
 
+    // Exercise F-01 and F-02:
+    // - `eve-server/src/router/mod.rs` (runtime) calling `eve_esi::router::handle("/cdn/maptags/1")`
+    //   and `eve_server_economy::services::settle()` must flag `runtime->esi` AND `runtime->economy`
+    //   instead of colliding on `"router"` / `services/mod.rs` as `"runtime"`.
+    // - `eve-server/src/domain/mod.rs` (foundation) calling `eve_server_economy::services::settle()`
+    //   AND `eve-server-economy/src/services/foundation_hook.rs` (foundation) calling `crate::services::settle()`
+    //   must flag `foundation->economy` (2 edges), NOT resolve `services/mod.rs` to `"runtime"`.
     write_rel(
         ws.path(),
         "crates/eve-server/src/router/mod.rs",
-        "pub fn route() { eve_esi::routes::ping(); }\n",
+        "pub fn route() {\n    let _ = eve_esi::router::handle(\"/cdn/maptags/1\");\n    eve_server_economy::services::settle();\n}\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server/src/domain/mod.rs",
+        "pub fn init() {}\npub fn bad_foundation() { eve_server_economy::services::settle(); }\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-economy/src/services/mod.rs",
+        "pub mod wallet;\npub mod foundation_hook;\npub use wallet::settle;\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-economy/src/services/foundation_hook.rs",
+        "pub fn bad_upcall() { crate::services::settle(); }\n",
     );
     let err_layer = layer_ratchet
         .verify_workspace(ws.path())
-        .expect_err("runtime -> esi cross-crate reference must fail over 0 budget");
+        .expect_err("cross-crate runtime->esi, runtime->economy, foundation->economy must fail over 0 budget");
     assert!(
-        err_layer.contains("production runtime->esi: observed 1 > budget 0"),
-        "expected cross-crate runtime->esi violation, got:\n{err_layer}"
+        err_layer.contains("production runtime->esi: observed 1 > budget 0")
+            && err_layer.contains("production runtime->economy: observed 1 > budget 0")
+            && err_layer.contains("production foundation->economy: observed 2 > budget 0"),
+        "expected cross-crate runtime->esi, runtime->economy, and foundation->economy violations, got:\n{err_layer}"
     );
     layer_ratchet
         .budgets
         .production
         .insert("runtime->esi".into(), 1);
     layer_ratchet
+        .budgets
+        .production
+        .insert("runtime->economy".into(), 1);
+    layer_ratchet
+        .budgets
+        .production
+        .insert("foundation->economy".into(), 2);
+    layer_ratchet
         .verify_workspace(ws.path())
-        .expect("budgeted cross-crate runtime->esi passes");
+        .expect("budgeted cross-crate dependencies pass");
 
     // Inject violations across sibling server crates (`crates/eve-esi` and `crates/eve-server-economy`)
     write_rel(
@@ -439,8 +529,9 @@ pub fn naughty(
         ws.path(),
         "crates/eve-server-economy/src/services/bad_svc.rs",
         r#"
-pub fn qty_bug(qty: i64, ctx: &ServerContext) -> i32 {
+pub fn qty_bug(qty: i64, ctx: &ServerContext, msg: &str) -> i32 {
     ensure_sde_initialized();
+    let _gm = msg.starts_with("/gm");
     if ctx.caller_trace == CallerTrace::Direct {
         return 0;
     }
@@ -545,11 +636,40 @@ pub fn qty_bug(qty: i64, ctx: &ServerContext) -> i32 {
         "client_compat must cite sibling service path, got:\n{err_compat}"
     );
 
+    // Verify extracted `crates/eve-esi/src/router.rs` HTTP `.starts_with("/...")` route
+    // passes `slash_domain_guard` cleanly without false positives (F-04), while `/gm` prefix
+    // parsing inside sibling non-HTTP services and `domain/gm_*.rs` still fail.
+    write_rel(
+        ws.path(),
+        "crates/eve-esi/src/router.rs",
+        "pub fn handle(p: &str) -> bool {\n    crate::routes::ping();\n    p.starts_with(\"/cdn/maptags/\")\n}\n",
+    );
+    let _ = std::fs::remove_file(ws.path().join("crates/eve-esi/src/domain/gm_evil.rs"));
+    write_rel(
+        ws.path(),
+        "crates/eve-server-economy/src/services/bad_svc.rs",
+        "pub fn clean_svc() {}\n",
+    );
+    crate::slash_domain_guard::verify_workspace_slash_domain_closure(ws.path())
+        .expect("HTTP route .starts_with(\"/...\") in crates/eve-esi/src/router.rs must pass slash_domain_guard");
+    write_rel(
+        ws.path(),
+        "crates/eve-esi/src/domain/gm_evil.rs",
+        "pub fn cheat() {}\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-server-economy/src/services/bad_svc.rs",
+        "pub fn bad_slash(msg: &str) -> bool {\n    msg.starts_with(\"/gm\")\n}\n",
+    );
+
     let err_slash = crate::slash_domain_guard::verify_workspace_slash_domain_closure(ws.path())
-        .expect_err("slash_domain_guard must catch domain/gm_evil.rs in eve-esi");
+        .expect_err("slash_domain_guard must catch domain/gm_evil.rs and /gm prefix parse");
     assert!(
-        err_slash.contains("crates/eve-esi/src/domain/gm_evil.rs"),
-        "slash_domain_guard must cite sibling gm_evil.rs path, got:\n{err_slash}"
+        err_slash.contains("crates/eve-esi/src/domain/gm_evil.rs")
+            && err_slash.contains("crates/eve-server-economy/src/services/bad_svc.rs")
+            && !err_slash.contains("crates/eve-esi/src/router.rs"),
+        "slash_domain_guard must flag gm_evil.rs + bad_svc.rs while allowing eve-esi/src/router.rs, got:\n{err_slash}"
     );
 }
 
