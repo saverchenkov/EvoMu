@@ -1215,7 +1215,10 @@ fn handle_inner(
                 client_error: None,
             };
             let rpc = crate::router::RpcArgs::new(args, kwargs);
-            if rpc.len() > 1 {
+            if rpc.len() > 1
+                || kwargs.keys().any(|k| k != "itemID")
+                || (!args.is_empty() && !kwargs.is_empty())
+            {
                 return Err(resculpt_err());
             }
             let explicit_item_id = rpc
@@ -1263,7 +1266,7 @@ fn handle_inner(
                         .ok_or_else(resculpt_err)?,
                     None => snap
                         .items
-                        .values()
+                        .items_owned_by(char_id)
                         .filter(|it| is_valid_cert(it))
                         .map(|it| it.item_id)
                         .min()

@@ -1246,15 +1246,38 @@ async fn activate_character_resculpt_v24_certificates_and_item_id_validation() {
     let kw = HashMap::new();
 
     if !ctx.sde.types.is_empty() {
-        for tid in RESCULPT_CERTIFICATE_TYPE_IDS {
+        let expected_names = [
+            (34132_u32, "Pilot's Body Resculpt Certificate"),
+            (89956_u32, "Pilot's Body Resculpt Certificate (Untradeable)"),
+        ];
+        for (tid, expected_name) in expected_names {
             let ty = ctx
                 .sde
                 .types
                 .get(&tid)
                 .unwrap_or_else(|| panic!("V24 SDE missing resculpt cert type_id={tid}"));
+            assert_eq!(ty.name, expected_name);
             assert!(ty.published, "resculpt cert {tid} should be published");
             assert_eq!(ty.group_id, 1301, "resculpt cert {tid} belongs to Services group 1301");
             assert_eq!(ty.category_id, 5, "resculpt cert {tid} belongs to Accessories category 5");
+        }
+        assert_eq!(
+            ctx.sde.types.get(&28662).map(|t| t.name.as_str()),
+            Some("Kronos Blueprint")
+        );
+        assert_eq!(
+            ctx.sde.types.get(&33502).map(|t| t.name.as_str()),
+            Some("Guristas Sentry")
+        );
+        for ty in ctx.sde.types.values().filter(|t| t.group_id == 1301) {
+            if ty.name.to_ascii_lowercase().contains("resculpt") {
+                assert!(
+                    is_resculpt_certificate_type(ty.type_id),
+                    "unhandled Services resculpt type {} ({})",
+                    ty.type_id,
+                    ty.name
+                );
+            }
         }
     }
     assert!(!is_resculpt_certificate_type(28662));
@@ -1357,6 +1380,7 @@ async fn activate_character_resculpt_v24_certificates_and_item_id_validation() {
     for bad_args in [
         vec![PyRep::Integer(kronos_bp_id)],
         vec![PyRep::Integer(guristas_sentry_id)],
+        vec![PyRep::Integer(mct_cert_id)],
         vec![PyRep::Integer(other_char_cert_id)],
         vec![PyRep::Integer(999_888_777)],
         vec![PyRep::Integer(0)],
@@ -1369,6 +1393,25 @@ async fn activate_character_resculpt_v24_certificates_and_item_id_validation() {
             .await
             .expect("handled")
             .expect_err("explicit invalid arg must not fallback");
+        assert_eq!(err.message, "NoResculptCertificateFound");
+    }
+    for (bad_args, bad_kw_key, bad_kw_val) in [
+        (vec![], "itemID", PyRep::None),
+        (vec![], "itemID", PyRep::Integer(0)),
+        (vec![], "itemID", PyRep::Integer(-1)),
+        (vec![], "itemID", PyRep::String("bad".into())),
+        (vec![], "itemID", PyRep::Integer(kronos_bp_id)),
+        (vec![], "item_id", PyRep::Integer(cert_untradeable_id)),
+        (vec![PyRep::None], "itemID", PyRep::Integer(cert_untradeable_id)),
+        (vec![PyRep::Integer(cert_tradeable_id)], "itemID", PyRep::String("bad".into())),
+        (vec![PyRep::Integer(cert_tradeable_id)], "itemID", PyRep::Integer(cert_tradeable_id)),
+    ] {
+        let mut bad_kw = HashMap::new();
+        bad_kw.insert(bad_kw_key.to_string(), bad_kw_val);
+        let err = handle(&ctx, &mut sess, "userSvc", "ActivateCharacterReSculpt", &bad_args, &bad_kw)
+            .await
+            .expect("handled")
+            .expect_err("malformed/mixed kwargs must fail without fallback");
         assert_eq!(err.message, "NoResculptCertificateFound");
     }
     ctx.db.with_snapshot(|snap| {
