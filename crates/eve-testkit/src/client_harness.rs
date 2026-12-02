@@ -7,7 +7,8 @@
 //! 2. Every RPC reply and emitted notification passing through [`ClientHarness`] is automatically
 //!    validated against the strict `#912` (`C-1`) expectations in [`crate::client_contract`]; an
 //!    unratcheted wrong reply or notification shape fails the calling test immediately.
-//! 3. Raw `ctx.dispatch_rpc(..., None)` call sites in `crates/eve-server/tests/it/` are tracked on
+//! 3. Raw `ctx.dispatch_rpc(..., None)` call sites in the integration-test suite
+//!    (`crates/eve-server/tests/it/` or `crates/eve-server-it/`) are tracked on
 //!    a strictly falling ratchet ([`RawDispatchRatchet`]).
 
 use crate::client_contract::{
@@ -824,6 +825,7 @@ pub struct RawDispatchScanReport {
     pub macho_net_calls: usize,
     pub per_file_raw_none: HashMap<String, usize>,
     pub files_with_dispatch_rpc: BTreeSet<String>,
+    pub dispatch_rpc_repo_paths: BTreeMap<String, String>,
 }
 
 /// Falling ratchet limiting RPCs whose execution commits more than one database transaction
@@ -883,7 +885,7 @@ impl MultiCommitRpcRatchet {
 }
 
 /// Falling ratchet limiting direct unrewritten `ctx.dispatch_rpc(..., None)` calls under
-/// `crates/eve-server/tests/it/` (`C-2`, `#926`).
+/// the integration-test directories (`crates/eve-server/tests/it/` or `crates/eve-server-it/`, `C-2`, `#926`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RawDispatchRatchet {
     pub version: u32,
@@ -899,9 +901,9 @@ impl RawDispatchRatchet {
             .join("raw_dispatch_ratchet.json")
     }
 
-    /// Returns the repository path to `crates/eve-server/tests/it`.
+    /// Returns the live workspace integration-test directory via dual-path discovery.
     pub fn default_it_tests_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../eve-server/tests/it")
+        crate::workspace_layout::default_it_tests_dir().unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Loads `raw_dispatch_ratchet.json` from its default path.
@@ -917,10 +919,17 @@ impl RawDispatchRatchet {
             .map_err(|e| format!("failed to parse {}: {e}", path.display()))
     }
 
-    /// Scans `crates/eve-server/tests/it` and asserts that raw `None` calls have not grown above
-    /// the ratchet ceiling.
+    /// Scans the live workspace integration-test suite and asserts raw `None` calls have not
+    /// grown above the ratchet ceiling.
     pub fn verify_default(&self) -> Result<RawDispatchScanReport, String> {
-        let report = scan_raw_dispatch_calls_in_dir(&Self::default_it_tests_dir())?;
+        self.verify_workspace(&crate::workspace_layout::default_workspace_root())
+    }
+
+    /// Scans all integration-test source directories under `workspace_root` (dual-path) and
+    /// asserts that raw `None` calls have not grown above the ratchet ceiling.
+    pub fn verify_workspace(&self, workspace_root: &Path) -> Result<RawDispatchScanReport, String> {
+        let dirs = crate::workspace_layout::resolve_it_scan_roots(workspace_root)?;
+        let report = scan_raw_dispatch_calls_in_dirs(&dirs)?;
         self.assert_ratchet(&report)?;
         Ok(report)
     }
@@ -1066,14 +1075,41 @@ pub(crate) fn strip_rust_comments_and_literals(src: &str) -> String {
 
 /// Recursively scans `.rs` files in `dir` for `.dispatch_rpc(..., <caller_trace>)` invocations.
 pub fn scan_raw_dispatch_calls_in_dir(dir: &Path) -> Result<RawDispatchScanReport, String> {
+    scan_raw_dispatch_calls_in_dirs(&[dir.to_path_buf()])
+}
+
+/// Recursively scans `.rs` files across all integration-test `dirs` for
+/// `.dispatch_rpc(..., <caller_trace>)` invocations.
+pub fn scan_raw_dispatch_calls_in_dirs(dirs: &[PathBuf]) -> Result<RawDispatchScanReport, String> {
+    if dirs.is_empty() {
+        return Err("scan_raw_dispatch_calls_in_dirs requires at least one directory".to_string());
+    }
     let mut files = Vec::new();
-    crate::notify_ratchet::collect_rs_files_recursive(dir, dir, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for dir in dirs {
+        let mut dir_files = Vec::new();
+        crate::notify_ratchet::collect_rs_files_recursive(dir, dir, &mut dir_files)?;
+        for (rel_key, path) in dir_files {
+            files.push((dir.clone(), rel_key, path));
+        }
+    }
+    files.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
 
     let mut report = RawDispatchScanReport::default();
     let needle = ".dispatch_rpc";
 
-    for (rel_key, path) in files {
+    for (root_dir, rel_key, path) in files {
+        let prefix = crate::workspace_layout::repo_rel_prefix_for_dir(
+            &root_dir,
+            "crates/eve-server/tests/it",
+        );
+        let repo_rel = format!("{prefix}/{rel_key}");
+        let key = if report.per_file_raw_none.contains_key(&rel_key)
+            || report.files_with_dispatch_rpc.contains(&rel_key)
+        {
+            repo_rel.clone()
+        } else {
+            rel_key
+        };
         let raw = std::fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let clean = strip_rust_comments_and_literals(&raw);
@@ -1131,11 +1167,14 @@ pub fn scan_raw_dispatch_calls_in_dir(dir: &Path) -> Result<RawDispatchScanRepor
         }
 
         if file_dispatch > 0 {
-            report.files_with_dispatch_rpc.insert(rel_key.clone());
+            report.files_with_dispatch_rpc.insert(key.clone());
+            report
+                .dispatch_rpc_repo_paths
+                .insert(key.clone(), repo_rel);
         }
         if file_none > 0 {
             report.files_with_raw_none += 1;
-            report.per_file_raw_none.insert(rel_key, file_none);
+            report.per_file_raw_none.insert(key, file_none);
         }
     }
 

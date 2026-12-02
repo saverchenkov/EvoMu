@@ -6,7 +6,7 @@
 //! `allowed_service_caller_trace_files`, `allowed_it_dispatch_rpc_files`) under schema version 2
 //! so deletions/reductions never fail while `service_caller_trace_comparisons` remains strictly
 //! pinned at `0` across all files and introducing `ctx.dispatch_rpc(` into new
-//! `crates/eve-server/tests/it/*.rs` files is forbidden.
+//! `crates/eve-server/tests/it/*.rs` or `crates/eve-server-it/*.rs` files is forbidden.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -15,10 +15,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::arch_debt_ratchet::{validate_per_file_baseline, validate_per_file_counts};
 use crate::client_harness::{
-    is_ident_byte, scan_raw_dispatch_calls_in_dir, strip_rust_comments_and_literals,
+    is_ident_byte, scan_raw_dispatch_calls_in_dirs, strip_rust_comments_and_literals,
 };
 use crate::notify_ratchet::{
     collect_rs_files_recursive, is_fn_def_header, is_test_only_rel_path, strip_cfg_test_items,
+};
+use crate::workspace_layout::{
+    default_workspace_root, resolve_it_crate_dir, resolve_it_scan_roots, server_source_roots,
+    CrateSourceRoot,
 };
 
 const DIRECT_LAYER_FNS: &[&str] = &[
@@ -43,7 +47,7 @@ pub const CLIENT_COMPAT_COUNTER_KEYS: [&str; 10] = [
     "sequencer_set_state_rewrites",
 ];
 
-/// Static scan summary for `crates/eve-server` and `crates/eve-server/tests/it`.
+/// Static scan summary across server-family crates and the integration-test directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClientCompatScanReport {
     pub rpc_rules: usize,
@@ -60,6 +64,7 @@ pub struct ClientCompatScanReport {
     pub known_rules: BTreeSet<String>,
     pub service_caller_trace_files: BTreeSet<String>,
     pub it_dispatch_rpc_files: BTreeSet<String>,
+    pub it_dispatch_rpc_repo_paths: BTreeMap<String, String>,
 }
 
 /// Falling v2 per-file ratchet stored in `crates/eve-testkit/ratchets/client_compat_ratchet.json`.
@@ -86,14 +91,14 @@ impl ClientCompatRatchet {
             .join("client_compat_ratchet.json")
     }
 
-    /// Returns the repository path to `crates/eve-server`.
+    /// Returns the repository path to the primary `crates/eve-server` crate.
     pub fn default_server_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../eve-server")
+        default_workspace_root().join("crates/eve-server")
     }
 
-    /// Returns the repository path to `crates/eve-server/tests/it`.
+    /// Returns the live workspace integration-test directory via dual-path discovery.
     pub fn default_it_tests_dir() -> PathBuf {
-        Self::default_server_dir().join("tests/it")
+        crate::workspace_layout::default_it_tests_dir().unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Loads `client_compat_ratchet.json` from its default repository path.
@@ -119,10 +124,18 @@ impl ClientCompatRatchet {
             .unwrap_or(0)
     }
 
-    /// Scans `crates/eve-server` and `crates/eve-server/tests/it` and validates all caps
-    /// and rule/file allowlists.
+    /// Scans all server-family crates and the integration-test directory in the live workspace
+    /// and validates all caps and rule/file allowlists.
     pub fn verify_default(&self) -> Result<ClientCompatScanReport, String> {
-        self.verify_dirs(&Self::default_server_dir(), &Self::default_it_tests_dir())
+        self.verify_workspace(&default_workspace_root())
+    }
+
+    /// Scans all server-family crates and integration-test roots under `workspace_root` and
+    /// asserts [`ClientCompatRatchet::assert_ratchet`].
+    pub fn verify_workspace(&self, workspace_root: &Path) -> Result<ClientCompatScanReport, String> {
+        let report = scan_client_compat_in_workspace(workspace_root)?;
+        self.assert_ratchet(&report)?;
+        Ok(report)
     }
 
     /// Scans `server_dir` and `it_dir` and asserts [`ClientCompatRatchet::assert_ratchet`].
@@ -203,16 +216,49 @@ impl ClientCompatRatchet {
         assert_allowlist_subset(
             &report.service_caller_trace_files,
             &self.allowed_service_caller_trace_files,
-            "New caller_trace usage appeared in crates/eve-server/src/services/",
+            "New caller_trace usage appeared in server services/",
         )?;
-        assert_allowlist_subset(
+        assert_it_dispatch_allowlist_subset(
             &report.it_dispatch_rpc_files,
+            &report.it_dispatch_rpc_repo_paths,
             &self.allowed_it_dispatch_rpc_files,
-            "Integration test files outside allowed_it_dispatch_rpc_files contain .dispatch_rpc( (use ClientHarness instead)",
         )?;
 
         Ok(())
     }
+}
+
+fn assert_it_dispatch_allowlist_subset(
+    observed: &BTreeSet<String>,
+    repo_paths: &BTreeMap<String, String>,
+    allowed: &[String],
+) -> Result<(), String> {
+    let allowed_set: BTreeSet<String> = allowed.iter().cloned().collect();
+    let unexpected: Vec<&String> = observed
+        .iter()
+        .filter(|entry| {
+            if allowed_set.contains(entry.as_str()) {
+                return false;
+            }
+            if let Some(repo_rel) = repo_paths.get(entry.as_str()) {
+                return !allowed_set.contains(repo_rel);
+            }
+            // Fallback for synthetic reports constructed without repo_paths: match canonical IT prefixes.
+            ![
+                format!("crates/eve-server/tests/it/{entry}"),
+                format!("crates/eve-server-it/tests/it/{entry}"),
+                format!("crates/eve-server-it/src/{entry}"),
+            ]
+            .into_iter()
+            .any(|cand| allowed_set.contains(&cand))
+        })
+        .collect();
+    if !unexpected.is_empty() {
+        return Err(format!(
+            "Integration test files outside allowed_it_dispatch_rpc_files contain .dispatch_rpc( (use ClientHarness instead): {unexpected:?}"
+        ));
+    }
+    Ok(())
 }
 
 fn is_zero_required_compat_counter(key: &str) -> bool {
@@ -256,119 +302,183 @@ fn assert_sorted_unique(field: &str, items: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Scans `server_dir` (`crates/eve-server`) and `it_dir` (`crates/eve-server/tests/it`)
-/// and builds a [`ClientCompatScanReport`].
+/// Scans `server_dir` (`crates/eve-server`) and `it_dir` (e.g. `crates/eve-server/tests/it`
+/// or `crates/eve-server-it/...`) and builds a [`ClientCompatScanReport`].
 pub fn scan_client_compat_in_dirs(
     server_dir: &Path,
     it_dir: &Path,
+) -> Result<ClientCompatScanReport, String> {
+    let server_root = CrateSourceRoot {
+        crate_name: crate::workspace_layout::PRIMARY_SERVER_CRATE.to_string(),
+        crate_dir: server_dir.to_path_buf(),
+        src_dir: server_dir.join("src"),
+    };
+    let it_crate = if it_dir.starts_with(server_dir) {
+        None
+    } else {
+        Some((
+            crate::workspace_layout::repo_rel_prefix_for_dir(it_dir, "crates/eve-server-it"),
+            it_dir.to_path_buf(),
+        ))
+    };
+    scan_client_compat_roots(&[server_root], &[it_dir.to_path_buf()], it_crate.as_ref())
+}
+
+/// Scans all server-family crates and dual-path integration-test roots under `workspace_root`
+/// and builds a [`ClientCompatScanReport`].
+pub fn scan_client_compat_in_workspace(
+    workspace_root: &Path,
+) -> Result<ClientCompatScanReport, String> {
+    let server_roots = server_source_roots(workspace_root)?;
+    let it_dirs = resolve_it_scan_roots(workspace_root)?;
+    let extra_it_crate = resolve_it_crate_dir(workspace_root).map(|dir| {
+        (
+            format!("crates/{}", crate::workspace_layout::EXTRACTED_IT_CRATE),
+            dir,
+        )
+    });
+    scan_client_compat_roots(&server_roots, &it_dirs, extra_it_crate.as_ref())
+}
+
+fn scan_client_compat_roots(
+    server_roots: &[CrateSourceRoot],
+    it_dirs: &[PathBuf],
+    extra_it_crate: Option<&(String, PathBuf)>,
 ) -> Result<ClientCompatScanReport, String> {
     let mut report = ClientCompatScanReport::default();
     for key in CLIENT_COMPAT_COUNTER_KEYS {
         report.counters.insert(key.to_string(), BTreeMap::new());
     }
 
-    let compat_path = server_dir.join("src/router/client_compat.rs");
-    if compat_path.is_file() {
-        let compat_raw = std::fs::read_to_string(&compat_path)
-            .map_err(|e| format!("failed to read {}: {e}", compat_path.display()))?;
-        scan_client_compat_source(&compat_raw, &mut report)?;
+    for root in server_roots {
+        let compat_path = root.src_dir.join("router/client_compat.rs");
+        if compat_path.is_file() {
+            let compat_raw = std::fs::read_to_string(&compat_path)
+                .map_err(|e| format!("failed to read {}: {e}", compat_path.display()))?;
+            let mut single_compat = ClientCompatScanReport::default();
+            scan_client_compat_source(&compat_raw, &mut single_compat)?;
+            report.rpc_rules += single_compat.rpc_rules;
+            report.suppress_rules += single_compat.suppress_rules;
+            report.notify_arms += single_compat.notify_arms;
+            report.destiny_rewrites += single_compat.destiny_rewrites;
+            report.production_lines += single_compat.production_lines;
+            report.known_rules.extend(single_compat.known_rules);
 
-        let compat_rel = "crates/eve-server/src/router/client_compat.rs";
-        for (key, val) in [
-            ("rpc_rules", report.rpc_rules),
-            ("suppress_rules", report.suppress_rules),
-            ("notify_arms", report.notify_arms),
-            ("destiny_rewrites", report.destiny_rewrites),
-            ("production_lines", report.production_lines),
-        ] {
-            if val > 0 {
-                report
-                    .counters
-                    .get_mut(key)
-                    .expect("initialized counter")
-                    .insert(compat_rel.to_string(), val);
+            let compat_rel = root.repo_rel_for_src_rel("router/client_compat.rs");
+            for (key, val) in [
+                ("rpc_rules", single_compat.rpc_rules),
+                ("suppress_rules", single_compat.suppress_rules),
+                ("notify_arms", single_compat.notify_arms),
+                ("destiny_rewrites", single_compat.destiny_rewrites),
+                ("production_lines", single_compat.production_lines),
+            ] {
+                if val > 0 {
+                    report
+                        .counters
+                        .get_mut(key)
+                        .expect("initialized counter")
+                        .insert(compat_rel.clone(), val);
+                }
             }
         }
-    }
 
-    let sequencer_path = server_dir.join("src/outbound_sequencer.rs");
-    if sequencer_path.is_file() {
-        let sequencer_raw = std::fs::read_to_string(&sequencer_path)
-            .map_err(|e| format!("failed to read {}: {e}", sequencer_path.display()))?;
-        let sequencer_clean = strip_rust_comments_and_literals(&sequencer_raw);
-        let sequencer_prod = strip_cfg_test_items(&sequencer_clean);
-        let seq_count = count_sequencer_set_state_rewrites(&sequencer_prod);
-        report.sequencer_set_state_rewrites = seq_count;
-        if seq_count > 0 {
-            report
-                .counters
-                .get_mut("sequencer_set_state_rewrites")
-                .expect("initialized counter")
-                .insert(
-                    "crates/eve-server/src/outbound_sequencer.rs".to_string(),
-                    seq_count,
-                );
-        }
-    }
-
-    let src_dir = server_dir.join("src");
-    let mut src_files = Vec::new();
-    collect_rs_files_recursive(&src_dir, &src_dir, &mut src_files)?;
-    src_files.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (rel_in_src, path) in src_files {
-        if is_test_only_rel_path(&rel_in_src) {
-            continue;
-        }
-        let raw = std::fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        let clean = strip_rust_comments_and_literals(&raw);
-        let prod = strip_cfg_test_items(&clean);
-
-        let full_rel = format!("crates/eve-server/src/{rel_in_src}");
-        let cmp = count_caller_trace_comparisons(&prod);
-        if cmp > 0 {
-            report.transport_conditionals += cmp;
-            report
-                .counters
-                .get_mut("transport_conditionals")
-                .expect("initialized counter")
-                .insert(full_rel.clone(), cmp);
-        }
-
-        if rel_in_src.starts_with("services/") {
-            let params = count_caller_trace_params(&prod);
-            if cmp > 0 {
-                report.service_caller_trace_comparisons += cmp;
+        let sequencer_path = root.src_dir.join("outbound_sequencer.rs");
+        if sequencer_path.is_file() {
+            let sequencer_raw = std::fs::read_to_string(&sequencer_path)
+                .map_err(|e| format!("failed to read {}: {e}", sequencer_path.display()))?;
+            let sequencer_clean = strip_rust_comments_and_literals(&sequencer_raw);
+            let sequencer_prod = strip_cfg_test_items(&sequencer_clean);
+            let seq_count = count_sequencer_set_state_rewrites(&sequencer_prod);
+            report.sequencer_set_state_rewrites += seq_count;
+            if seq_count > 0 {
                 report
                     .counters
-                    .get_mut("service_caller_trace_comparisons")
+                    .get_mut("sequencer_set_state_rewrites")
+                    .expect("initialized counter")
+                    .insert(root.repo_rel_for_src_rel("outbound_sequencer.rs"), seq_count);
+            }
+        }
+
+        let mut src_files = Vec::new();
+        collect_rs_files_recursive(&root.src_dir, &root.src_dir, &mut src_files)?;
+        src_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (rel_in_src, path) in src_files {
+            if is_test_only_rel_path(&rel_in_src) {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            let clean = strip_rust_comments_and_literals(&raw);
+            let prod = strip_cfg_test_items(&clean);
+
+            let full_rel = root.repo_rel_for_src_rel(&rel_in_src);
+            let cmp = count_caller_trace_comparisons(&prod);
+            if cmp > 0 {
+                report.transport_conditionals += cmp;
+                report
+                    .counters
+                    .get_mut("transport_conditionals")
                     .expect("initialized counter")
                     .insert(full_rel.clone(), cmp);
             }
-            if params > 0 {
-                report.service_caller_trace_params += params;
-                report
-                    .counters
-                    .get_mut("service_caller_trace_params")
-                    .expect("initialized counter")
-                    .insert(full_rel.clone(), params);
-            }
-            if cmp > 0 || params > 0 {
-                report.service_caller_trace_files.insert(full_rel);
+
+            if rel_in_src.starts_with("services/") {
+                let params = count_caller_trace_params(&prod);
+                if cmp > 0 {
+                    report.service_caller_trace_comparisons += cmp;
+                    report
+                        .counters
+                        .get_mut("service_caller_trace_comparisons")
+                        .expect("initialized counter")
+                        .insert(full_rel.clone(), cmp);
+                }
+                if params > 0 {
+                    report.service_caller_trace_params += params;
+                    report
+                        .counters
+                        .get_mut("service_caller_trace_params")
+                        .expect("initialized counter")
+                        .insert(full_rel.clone(), params);
+                }
+                if cmp > 0 || params > 0 {
+                    report.service_caller_trace_files.insert(full_rel);
+                }
             }
         }
+
+        scan_direct_layer_calls_in_crate(&root.crate_dir, &format!("crates/{}", root.crate_name), false, &mut report)?;
     }
 
-    let mut server_files = Vec::new();
-    collect_rs_files_recursive(server_dir, server_dir, &mut server_files)?;
-    server_files.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some((it_prefix, it_crate_dir)) = extra_it_crate {
+        // When IT suites live in extracted `crates/eve-server-it/`, scan every file in that crate
+        // (both `src/` helpers and `tests/`) as test code so `direct_layer_test_calls` cannot
+        // bypass enforcement after `#1680`.
+        scan_direct_layer_calls_in_crate(it_crate_dir, it_prefix, true, &mut report)?;
+    }
 
-    for (rel_in_server, path) in server_files {
+    let dispatch_report = scan_raw_dispatch_calls_in_dirs(it_dirs)?;
+    report.it_dispatch_rpc_files = dispatch_report.files_with_dispatch_rpc;
+    report.it_dispatch_rpc_repo_paths = dispatch_report.dispatch_rpc_repo_paths;
+
+    Ok(report)
+}
+
+fn scan_direct_layer_calls_in_crate(
+    crate_dir: &Path,
+    crate_repo_prefix: &str,
+    all_files_are_tests: bool,
+    report: &mut ClientCompatScanReport,
+) -> Result<(), String> {
+    let mut crate_files = Vec::new();
+    collect_rs_files_recursive(crate_dir, crate_dir, &mut crate_files)?;
+    crate_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (rel_in_crate, path) in crate_files {
         let raw = std::fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let clean = strip_rust_comments_and_literals(&raw);
-        let dl = if is_test_only_rel_path(&rel_in_server) {
+        let dl = if all_files_are_tests || is_test_only_rel_path(&rel_in_crate) {
             count_direct_layer_calls(&clean)
         } else {
             let prod = strip_cfg_test_items(&clean);
@@ -382,14 +492,10 @@ pub fn scan_client_compat_in_dirs(
                 .counters
                 .get_mut("direct_layer_test_calls")
                 .expect("initialized counter")
-                .insert(format!("crates/eve-server/{rel_in_server}"), dl);
+                .insert(format!("{crate_repo_prefix}/{rel_in_crate}"), dl);
         }
     }
-
-    let dispatch_report = scan_raw_dispatch_calls_in_dir(it_dir)?;
-    report.it_dispatch_rpc_files = dispatch_report.files_with_dispatch_rpc;
-
-    Ok(report)
+    Ok(())
 }
 
 fn scan_client_compat_source(
@@ -1337,11 +1443,8 @@ mod tests {{
     #[test]
     fn assert_ratchet_enforces_per_file_caps_subset_allowlists_and_zero_pins() {
         let ratchet = ClientCompatRatchet::load_default().expect("load client_compat_ratchet.json");
-        let base_report = scan_client_compat_in_dirs(
-            &ClientCompatRatchet::default_server_dir(),
-            &ClientCompatRatchet::default_it_tests_dir(),
-        )
-        .expect("scan default dirs");
+        let base_report = scan_client_compat_in_workspace(&default_workspace_root())
+            .expect("scan live workspace");
         ratchet.assert_ratchet(&base_report).expect("baseline ok");
 
         // Regression on each existing baselined file fails naming the counter and file.

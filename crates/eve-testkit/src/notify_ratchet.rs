@@ -12,6 +12,7 @@ use eve_proto::PyRep;
 use serde::{Deserialize, Serialize};
 
 use crate::client_harness::{strip_rust_comments_and_literals, ClientWireFrame, ClientWireFrameKind};
+use crate::workspace_layout::{default_workspace_root, server_source_roots, CrateSourceRoot};
 
 /// Scan summary produced by [`scan_raw_notify_calls_in_dir`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -39,7 +40,7 @@ impl RawNotifyRatchet {
 
     /// Returns the repository path to `crates/eve-server/src`.
     pub fn default_server_src_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../eve-server/src")
+        crate::workspace_layout::default_server_src_dir().unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Loads `raw_notify_ratchet.json` from its default path.
@@ -55,9 +56,16 @@ impl RawNotifyRatchet {
             .map_err(|e| format!("failed to parse {}: {e}", path.display()))
     }
 
-    /// Scans `crates/eve-server/src` and asserts raw notify counts remain within the ratchet.
+    /// Scans all server-family crate `src/` directories in the live workspace and asserts raw
+    /// notify counts remain within the ratchet.
     pub fn verify_default(&self) -> Result<RawNotifyScanReport, String> {
-        let report = scan_raw_notify_calls_in_dir(&Self::default_server_src_dir())?;
+        self.verify_workspace(&default_workspace_root())
+    }
+
+    /// Scans all server-family crate `src/` directories under `workspace_root` and asserts raw
+    /// notify counts remain within the ratchet.
+    pub fn verify_workspace(&self, workspace_root: &Path) -> Result<RawNotifyScanReport, String> {
+        let report = scan_raw_notify_calls_in_workspace(workspace_root)?;
         self.assert_ratchet(&report)?;
         Ok(report)
     }
@@ -292,24 +300,49 @@ pub(crate) fn collect_rs_files_recursive(base: &Path, dir: &Path, out: &mut Vec<
 /// Recursively scans production `.rs` files under `dir` (typically `crates/eve-server/src`)
 /// for raw untyped notification calls.
 pub fn scan_raw_notify_calls_in_dir(dir: &Path) -> Result<RawNotifyScanReport, String> {
-    let mut files = Vec::new();
-    collect_rs_files_recursive(dir, dir, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let single = CrateSourceRoot {
+        crate_name: crate::workspace_layout::PRIMARY_SERVER_CRATE.to_string(),
+        crate_dir: dir.parent().unwrap_or(dir).to_path_buf(),
+        src_dir: dir.to_path_buf(),
+    };
+    scan_raw_notify_calls_in_roots(&[single])
+}
 
+/// Recursively scans production `.rs` files across all server-family crates under `workspace_root`
+/// for raw untyped notification calls.
+pub fn scan_raw_notify_calls_in_workspace(
+    workspace_root: &Path,
+) -> Result<RawNotifyScanReport, String> {
+    let roots = server_source_roots(workspace_root)?;
+    scan_raw_notify_calls_in_roots(&roots)
+}
+
+fn scan_raw_notify_calls_in_roots(
+    roots: &[CrateSourceRoot],
+) -> Result<RawNotifyScanReport, String> {
     let mut report = RawNotifyScanReport::default();
-    for (rel_unix, path) in files {
-        if is_test_only_rel_path(&rel_unix) || is_notification_plumbing_file(&rel_unix) {
-            continue;
-        }
-        let raw = std::fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-        let no_lit = strip_rust_comments_and_literals(&raw);
-        let prod_only = strip_cfg_test_items(&no_lit);
-        let count = count_raw_notify_calls_in_clean_src(&prod_only);
-        if count > 0 {
-            report.raw_notify_calls += count;
-            report.files_with_raw_notify += 1;
-            report.per_file_raw_notify.insert(rel_unix, count);
+
+    for root in roots {
+        let mut files = Vec::new();
+        collect_rs_files_recursive(&root.src_dir, &root.src_dir, &mut files)?;
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (rel_unix, path) in files {
+            if is_test_only_rel_path(&rel_unix) || is_notification_plumbing_file(&rel_unix) {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            let no_lit = strip_rust_comments_and_literals(&raw);
+            let prod_only = strip_cfg_test_items(&no_lit);
+            let count = count_raw_notify_calls_in_clean_src(&prod_only);
+            if count > 0 {
+                report.raw_notify_calls += count;
+                report.files_with_raw_notify += 1;
+                report
+                    .per_file_raw_notify
+                    .insert(root.ratchet_key_for_src_rel(&rel_unix), count);
+            }
         }
     }
 

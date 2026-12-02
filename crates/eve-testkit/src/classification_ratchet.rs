@@ -7,12 +7,17 @@
 
 #![forbid(unsafe_code)]
 
-use crate::arch_debt_ratchet::{validate_per_file_baseline, validate_per_file_counts};
+use crate::arch_debt_ratchet::{
+    validate_per_file_baseline, validate_per_file_counts_with_prefix,
+};
 use crate::client_harness::{is_ident_byte, strip_rust_comments_and_literals};
 use crate::notify_ratchet::{
     collect_rs_files_recursive, find_cfg_test_attr_end, is_test_only_rel_path,
 };
 use crate::process_global_ratchet::cfg_test_item_ranges;
+use crate::workspace_layout::{
+    default_workspace_root, lookup_baseline_count, server_source_roots, CrateSourceRoot,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -95,10 +100,7 @@ pub fn default_ratchet_path() -> PathBuf {
 
 /// Returns the default workspace `crates/eve-server/src` directory path.
 pub fn default_server_src_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("eve-server")
-        .join("src")
+    crate::workspace_layout::default_server_src_dir().unwrap_or_else(|e| panic!("{e}"))
 }
 
 impl ClassificationRatchet {
@@ -162,17 +164,30 @@ impl ClassificationRatchet {
         Ok(())
     }
 
-    /// Verifies `crates/eve-server/src` (default workspace path) against the ratchet baseline.
+    /// Verifies all server-family crate `src/` trees in the live workspace against the ratchet baseline.
     pub fn verify_default(&self) -> Result<ClassificationScanReport, String> {
-        self.verify_dir(&default_server_src_dir())
+        self.verify_workspace(&default_workspace_root())
+    }
+
+    /// Verifies all server-family crate `src/` directories under `workspace_root` against the ratchet baseline.
+    pub fn verify_workspace(&self, workspace_root: &Path) -> Result<ClassificationScanReport, String> {
+        self.validate_schema()?;
+        let report = scan_workspace(workspace_root)?;
+        self.assert_report(&report)?;
+        Ok(report)
     }
 
     /// Verifies every rule against non-test Rust files under `server_src_dir`, enforcing
     /// shrink-only bounds (`observed <= baseline`, shrinkage permitted per `#1538`) and failing
-    /// with actionable `crates/eve-server/src/<file>:<line>` locations on regressions.
+    /// with actionable `crates/<crate>/src/<file>:<line>` locations on regressions.
     pub fn verify_dir(&self, server_src_dir: &Path) -> Result<ClassificationScanReport, String> {
         self.validate_schema()?;
         let report = scan_server_src_dir(server_src_dir)?;
+        self.assert_report(&report)?;
+        Ok(report)
+    }
+
+    fn assert_report(&self, report: &ClassificationScanReport) -> Result<(), String> {
         let empty = BTreeMap::new();
         let mut errors = Vec::new();
 
@@ -182,19 +197,30 @@ impl ClassificationRatchet {
                 .get(rule_key)
                 .ok_or_else(|| format!("Missing rule spec '{rule_key}'"))?;
             let observed = report.per_rule_files.get(rule_key).unwrap_or(&empty);
-            if let Err(err) = validate_per_file_counts(
+            if let Err(err) = validate_per_file_counts_with_prefix(
                 &format!("classification_ratchet.{rule_key} (#{})", spec.owning_issue),
                 spec.zero_required,
                 &spec.files,
                 observed,
+                Some("crates/eve-server/src/"),
             ) {
                 let mut detail = err;
                 let mut locations = Vec::new();
                 for (rel_file, &obs_count) in observed {
-                    let allowed = spec.files.get(rel_file).copied().unwrap_or(0);
+                    let allowed = if spec.zero_required {
+                        0
+                    } else {
+                        lookup_baseline_count(&spec.files, rel_file, Some("crates/eve-server/src/"))
+                            .unwrap_or(0)
+                    };
                     if obs_count > allowed {
                         for &line in report.lines_for(rule_key, rel_file) {
-                            locations.push(format!("crates/eve-server/src/{rel_file}:{line}"));
+                            let loc_path = if rel_file.starts_with("crates/") {
+                                rel_file.clone()
+                            } else {
+                                format!("crates/eve-server/src/{rel_file}")
+                            };
+                            locations.push(format!("{loc_path}:{line}"));
                         }
                     }
                 }
@@ -207,22 +233,22 @@ impl ClassificationRatchet {
         }
 
         if errors.is_empty() {
-            Ok(report)
+            Ok(())
         } else {
             Err(errors.join("\n\n"))
         }
     }
 }
 
-/// Loads `classification_ratchet.json`, verifies live `crates/eve-server/src` against its
-/// shrink-only baseline, and returns the scan report (panicking with diagnostics on failure).
+/// Loads `classification_ratchet.json`, verifies all server-family crates in the live workspace
+/// against its shrink-only baseline, and returns the scan report (panicking on failure).
 pub fn verify_repo_ratchet() -> ClassificationScanReport {
     let ratchet =
         ClassificationRatchet::load_default().expect("load classification_ratchet.json");
     assert_eq!(ratchet.version, 2);
     let report = ratchet
         .verify_default()
-        .expect("live crates/eve-server/src must match classification_ratchet.json");
+        .expect("live server crates must match classification_ratchet.json");
     assert!(report.files_scanned > 50);
     report
 }
@@ -235,39 +261,57 @@ pub fn assert_ratchet() {
 
 /// Scans all non-test production `.rs` files under `server_src_dir` for all 9 classification rules.
 pub fn scan_server_src_dir(server_src_dir: &Path) -> Result<ClassificationScanReport, String> {
-    let mut files = Vec::new();
-    collect_rs_files_recursive(server_src_dir, server_src_dir, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let single = CrateSourceRoot {
+        crate_name: crate::workspace_layout::PRIMARY_SERVER_CRATE.to_string(),
+        crate_dir: server_src_dir.parent().unwrap_or(server_src_dir).to_path_buf(),
+        src_dir: server_src_dir.to_path_buf(),
+    };
+    scan_classification_roots(&[single])
+}
 
-    let mut raw_by_rel = BTreeMap::<String, String>::new();
-    let mut cfg_test_targets = BTreeSet::<String>::new();
-    for (rel_unix, path) in &files {
-        let raw = std::fs::read_to_string(path)
-            .map_err(|err| format!("Failed to read '{}': {err}", path.display()))?;
-        collect_cfg_test_module_targets(rel_unix, &raw, &mut cfg_test_targets);
-        raw_by_rel.insert(rel_unix.clone(), raw);
-    }
+/// Scans all non-test production `.rs` files across all server-family crates under `workspace_root`.
+pub fn scan_workspace(workspace_root: &Path) -> Result<ClassificationScanReport, String> {
+    let roots = server_source_roots(workspace_root)?;
+    scan_classification_roots(&roots)
+}
 
+fn scan_classification_roots(roots: &[CrateSourceRoot]) -> Result<ClassificationScanReport, String> {
     let mut report = ClassificationScanReport::default();
     for key in CLASSIFICATION_RATCHET_RULE_KEYS {
         report.per_rule_files.insert(key.to_string(), BTreeMap::new());
     }
 
-    for (rel_unix, raw) in &raw_by_rel {
-        if is_excluded_rel_path(rel_unix, &cfg_test_targets) {
-            continue;
+    for root in roots {
+        let mut files = Vec::new();
+        collect_rs_files_recursive(&root.src_dir, &root.src_dir, &mut files)?;
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut raw_by_rel = BTreeMap::<String, String>::new();
+        let mut cfg_test_targets = BTreeSet::<String>::new();
+        for (rel_unix, path) in &files {
+            let raw = std::fs::read_to_string(path)
+                .map_err(|err| format!("Failed to read '{}': {err}", path.display()))?;
+            collect_cfg_test_module_targets(rel_unix, &raw, &mut cfg_test_targets);
+            raw_by_rel.insert(rel_unix.clone(), raw);
         }
-        report.files_scanned += 1;
-        let clean = clean_non_test_source(raw);
-        let hits = scan_clean_source(&clean);
-        for (rule_key, lines) in hits {
-            if !lines.is_empty() {
-                if let Some(map) = report.per_rule_files.get_mut(rule_key) {
-                    map.insert(rel_unix.clone(), lines.len());
+
+        for (rel_unix, raw) in &raw_by_rel {
+            if is_excluded_rel_path(rel_unix, &cfg_test_targets) {
+                continue;
+            }
+            report.files_scanned += 1;
+            let emit_key = root.ratchet_key_for_src_rel(rel_unix);
+            let clean = clean_non_test_source(raw);
+            let hits = scan_clean_source(&clean);
+            for (rule_key, lines) in hits {
+                if !lines.is_empty() {
+                    if let Some(map) = report.per_rule_files.get_mut(rule_key) {
+                        map.insert(emit_key.clone(), lines.len());
+                    }
+                    report
+                        .lines_by_rule_file
+                        .insert((rule_key.to_string(), emit_key.clone()), lines);
                 }
-                report
-                    .lines_by_rule_file
-                    .insert((rule_key.to_string(), rel_unix.clone()), lines);
             }
         }
     }

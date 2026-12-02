@@ -18,6 +18,7 @@ use crate::client_harness::{is_ident_byte, strip_rust_comments_and_literals};
 use crate::notify_ratchet::{
     collect_rs_files_recursive, find_cfg_test_attr_end, is_test_only_rel_path,
 };
+use crate::workspace_layout::{default_workspace_root, server_source_roots, CrateSourceRoot};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -171,7 +172,7 @@ pub fn default_ratchet_path() -> PathBuf {
 
 /// Returns the default workspace `crates/eve-server/src` directory path.
 pub fn default_server_src_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("eve-server").join("src")
+    crate::workspace_layout::default_server_src_dir().unwrap_or_else(|e| panic!("{e}"))
 }
 
 #[derive(Debug, Default)]
@@ -181,10 +182,11 @@ struct ScanIndex {
     non_service_test_stems: BTreeSet<String>,
     service_prod_stems: BTreeSet<String>,
     service_file_is_test: BTreeMap<String, bool>,
+    server_crate_idents: BTreeMap<String, String>,
 }
 
 struct FileScanOutcome {
-    rel_unix: String,
+    emit_key: String,
     is_test: bool,
     from_layer: String,
     from_rank: usize,
@@ -241,53 +243,91 @@ impl LayerRatchet {
         validate_budget_map("budgets.test", &self.budgets.test, &rank_map)
     }
 
-    /// Scans the default `crates/eve-server/src` directory without enforcing budgets.
+    /// Scans all server-family crate `src/` directories in the live workspace without enforcing budgets.
     pub fn scan_default(&self) -> Result<LayerScanReport, String> {
-        self.scan(&default_server_src_dir())
+        self.scan_workspace(&default_workspace_root())
+    }
+
+    /// Scans all server-family crate `src/` directories under `workspace_root` without enforcing budgets.
+    pub fn scan_workspace(&self, workspace_root: &Path) -> Result<LayerScanReport, String> {
+        let roots = server_source_roots(workspace_root)?;
+        self.scan_roots(&roots)
     }
 
     /// Scans every `.rs` file under `server_src_dir` and returns separate production and test
     /// dependency matrices, wrong-direction totals, and per-file counts.
     pub fn scan(&self, server_src_dir: &Path) -> Result<LayerScanReport, String> {
-        self.validate_schema()?;
-        let mut files = Vec::new();
-        collect_rs_files_recursive(server_src_dir, server_src_dir, &mut files)?;
-        files.sort_by(|a, b| a.0.cmp(&b.0));
+        let single = CrateSourceRoot {
+            crate_name: crate::workspace_layout::PRIMARY_SERVER_CRATE.to_string(),
+            crate_dir: server_src_dir.parent().unwrap_or(server_src_dir).to_path_buf(),
+            src_dir: server_src_dir.to_path_buf(),
+        };
+        self.scan_roots(&[single])
+    }
 
-        let mut raw_by_rel = BTreeMap::<String, String>::new();
-        let mut cfg_test_targets = BTreeSet::<String>::new();
-        for (rel_unix, path) in &files {
-            let raw = std::fs::read_to_string(path)
-                .map_err(|err| format!("Failed to read '{}': {err}", path.display()))?;
-            collect_cfg_test_module_targets(rel_unix, &raw, &mut cfg_test_targets);
-            raw_by_rel.insert(rel_unix.clone(), raw);
+    fn scan_roots(&self, roots: &[CrateSourceRoot]) -> Result<LayerScanReport, String> {
+        self.validate_schema()?;
+
+        struct FileWorkEntry {
+            crate_name: String,
+            emit_key: String,
+            rel_in_src: String,
+            raw: String,
+            is_test: bool,
         }
 
         let mut index = ScanIndex::default();
         for top in self.top_level.keys().filter(|k| !k.contains('/')) {
             index.known_top_modules.insert(top.clone());
         }
-        let mut file_entries = Vec::with_capacity(raw_by_rel.len());
-        for (rel_unix, raw) in raw_by_rel {
-            let is_test = is_test_only_file(&rel_unix, &cfg_test_targets);
-            if let Some(stem) = direct_service_file_stem(&rel_unix) {
-                index.service_file_is_test.insert(stem.to_string(), is_test);
-                if !is_test {
-                    index.service_prod_stems.insert(stem.to_string());
-                }
-            } else if !rel_unix.starts_with("services/") {
-                if let Some(slash) = rel_unix.find('/') {
-                    index.known_top_modules.insert(rel_unix[..slash].to_string());
-                } else if let Some(stem) = rel_unix.strip_suffix(".rs") {
-                    index.known_top_modules.insert(stem.to_string());
-                    if is_test {
-                        index.non_service_test_stems.insert(stem.to_string());
-                    } else {
-                        index.non_service_prod_stems.insert(stem.to_string());
+
+        let mut file_entries = Vec::new();
+        for root in roots {
+            index
+                .server_crate_idents
+                .insert(root.crate_name.replace('-', "_"), root.crate_name.clone());
+
+            let mut files = Vec::new();
+            collect_rs_files_recursive(&root.src_dir, &root.src_dir, &mut files)?;
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let mut raw_by_rel = BTreeMap::<String, String>::new();
+            let mut cfg_test_targets = BTreeSet::<String>::new();
+            for (rel_unix, path) in &files {
+                let raw = std::fs::read_to_string(path)
+                    .map_err(|err| format!("Failed to read '{}': {err}", path.display()))?;
+                collect_cfg_test_module_targets(rel_unix, &raw, &mut cfg_test_targets);
+                raw_by_rel.insert(rel_unix.clone(), raw);
+            }
+
+            for (rel_unix, raw) in raw_by_rel {
+                let is_test = is_test_only_file(&rel_unix, &cfg_test_targets);
+                if let Some(stem) = direct_service_file_stem(&rel_unix) {
+                    index.service_file_is_test.insert(stem.to_string(), is_test);
+                    if !is_test {
+                        index.service_prod_stems.insert(stem.to_string());
+                    }
+                } else if !rel_unix.starts_with("services/") && root.is_primary_server() {
+                    if let Some(slash) = rel_unix.find('/') {
+                        index.known_top_modules.insert(rel_unix[..slash].to_string());
+                    } else if let Some(stem) = rel_unix.strip_suffix(".rs") {
+                        index.known_top_modules.insert(stem.to_string());
+                        if is_test {
+                            index.non_service_test_stems.insert(stem.to_string());
+                        } else {
+                            index.non_service_prod_stems.insert(stem.to_string());
+                        }
                     }
                 }
+                let emit_key = root.ratchet_key_for_src_rel(&rel_unix);
+                file_entries.push(FileWorkEntry {
+                    crate_name: root.crate_name.clone(),
+                    emit_key,
+                    rel_in_src: rel_unix,
+                    raw,
+                    is_test,
+                });
             }
-            file_entries.push((rel_unix, raw, is_test));
         }
 
         let rank_map: HashMap<&str, usize> =
@@ -304,7 +344,20 @@ impl LayerRatchet {
                 .map(|chunk| {
                     let (idx_ref, rank_ref) = (&index, &rank_map);
                     scope.spawn(move || {
-                        chunk.iter().map(|(r, raw, t)| self.scan_single_file(r, raw, *t, idx_ref, rank_ref)).collect::<Vec<_>>()
+                        chunk
+                            .iter()
+                            .map(|entry| {
+                                self.scan_single_file(
+                                    &entry.crate_name,
+                                    &entry.emit_key,
+                                    &entry.rel_in_src,
+                                    &entry.raw,
+                                    entry.is_test,
+                                    idx_ref,
+                                    rank_ref,
+                                )
+                            })
+                            .collect::<Vec<_>>()
                     })
                 })
                 .collect();
@@ -327,7 +380,7 @@ impl LayerRatchet {
             };
             let scope = if out.is_test { &mut report.test } else { &mut report.production };
             scope.files_scanned += 1;
-            scope.file_layers.insert(out.rel_unix.clone(), out.from_layer.clone());
+            scope.file_layers.insert(out.emit_key.clone(), out.from_layer.clone());
             let (mut file_total, mut file_wrong) = (0usize, 0usize);
             for (to_layer, to_rank) in out.targets {
                 if to_layer == out.from_layer {
@@ -342,24 +395,33 @@ impl LayerRatchet {
                 }
             }
             if file_total > 0 {
-                scope.per_file_total.insert(out.rel_unix.clone(), file_total);
+                scope.per_file_total.insert(out.emit_key.clone(), file_total);
             }
             if file_wrong > 0 {
-                scope.per_file_wrong_direction.insert(out.rel_unix, file_wrong);
+                scope.per_file_wrong_direction.insert(out.emit_key, file_wrong);
             }
         }
         if !errors.is_empty() {
             return Err(format!(
-                "Unclassified top-level module(s) under crates/eve-server/src/ (#1679 §8.6):\n  - {}",
+                "Unclassified top-level module(s) under server source root(s) (#1679 §8.6):\n  - {}",
                 errors.join("\n  - ")
             ));
         }
         Ok(report)
     }
 
-    /// Scans `crates/eve-server/src` and verifies the ratchet (enforcing budgets only when `self.enforce`).
+    /// Scans all server-family crates in the live workspace and verifies the ratchet
+    /// (enforcing budgets only when `self.enforce`).
     pub fn verify_default(&self) -> Result<LayerScanReport, String> {
-        self.verify_dir(&default_server_src_dir())
+        self.verify_workspace(&default_workspace_root())
+    }
+
+    /// Scans all server-family crate `src/` trees under `workspace_root` and verifies schema
+    /// invariants and (when `self.enforce`) shrink-only budgets.
+    pub fn verify_workspace(&self, workspace_root: &Path) -> Result<LayerScanReport, String> {
+        let report = self.scan_workspace(workspace_root)?;
+        self.assert_ratchet(&report)?;
+        Ok(report)
     }
 
     /// Scans `server_src_dir` and verifies schema invariants and (when `self.enforce`) shrink-only budgets.
@@ -408,22 +470,77 @@ impl LayerRatchet {
 
     fn scan_single_file(
         &self,
-        rel_unix: &str,
+        crate_name: &str,
+        emit_key: &str,
+        rel_in_src: &str,
         raw: &str,
         is_test: bool,
         index: &ScanIndex,
         rank_map: &HashMap<&str, usize>,
     ) -> Result<FileScanOutcome, String> {
-        let from_layer = self.resolve_file_layer(rel_unix, is_test, index)?;
+        let from_layer = self.resolve_crate_file_layer(crate_name, emit_key, rel_in_src, is_test, index)?;
         let from_rank = rank_map.get(from_layer.as_str()).copied().unwrap_or(0);
         let cleaned = if is_test { strip_rust_comments_and_literals(raw) } else { clean_non_test_source(raw) };
         let tokens = tokenize_rust(&cleaned);
         let mut targets = Vec::new();
-        self.scan_tokens(&tokens, rel_unix, rel_unix.starts_with("services/"), rel_unix == "lib.rs", index, |target_layer| {
+        self.scan_tokens(&tokens, crate_name, emit_key, rel_in_src.starts_with("services/"), rel_in_src == "lib.rs", index, |target_layer| {
             let target_rank = rank_map.get(target_layer.as_str()).copied().unwrap_or(0);
             targets.push((target_layer, target_rank));
         })?;
-        Ok(FileScanOutcome { rel_unix: rel_unix.to_string(), is_test, from_layer, from_rank, targets })
+        Ok(FileScanOutcome { emit_key: emit_key.to_string(), is_test, from_layer, from_rank, targets })
+    }
+
+    fn resolve_crate_fallback_layer(&self, crate_name: &str) -> Option<String> {
+        if crate_name == "eve-server-bin" {
+            return self.top_level.get("main").cloned();
+        }
+        let suffix = crate_name
+            .strip_prefix("eve-server-")
+            .or_else(|| crate_name.strip_prefix("eve-"))?;
+        let mod_name = suffix.replace('-', "_");
+        if let Some(layer) = self.top_level.get(&mod_name) {
+            return Some(layer.clone());
+        }
+        if self.layers.iter().any(|l| l == &mod_name) {
+            return Some(mod_name);
+        }
+        None
+    }
+
+    fn resolve_crate_file_layer(
+        &self,
+        crate_name: &str,
+        emit_key: &str,
+        rel_in_src: &str,
+        is_test: bool,
+        index: &ScanIndex,
+    ) -> Result<String, String> {
+        // In split server crates (e.g. `eve-esi`, `eve-server-economy`), `lib.rs` (and its
+        // test submodules) and `services/mod.rs` belong to that crate's own layer rather than
+        // `eve-server`'s `runtime` entrypoint layer.
+        if crate_name != crate::workspace_layout::PRIMARY_SERVER_CRATE {
+            let is_split_crate_root_or_services_mod = rel_in_src == "services/mod.rs"
+                || rel_in_src
+                    .strip_suffix(".rs")
+                    .is_some_and(|s| s == "lib" || s.starts_with("lib_"));
+            if is_split_crate_root_or_services_mod {
+                if let Some(layer) = self.resolve_crate_fallback_layer(crate_name) {
+                    return Ok(layer);
+                }
+            }
+        }
+        match self.resolve_file_layer(rel_in_src, is_test, index) {
+            Ok(layer) => Ok(layer),
+            Err(err) => {
+                if crate_name != crate::workspace_layout::PRIMARY_SERVER_CRATE {
+                    if let Some(layer) = self.resolve_crate_fallback_layer(crate_name) {
+                        return Ok(layer);
+                    }
+                    return Err(format!("{err} (file '{emit_key}')"));
+                }
+                Err(err)
+            }
+        }
     }
 
     fn services_mod_layer(&self) -> Result<String, String> {
@@ -523,6 +640,7 @@ impl LayerRatchet {
 
     fn resolve_path(
         &self,
+        from_crate: &str,
         rel_unix: &str,
         segments: &[&str],
         in_services: bool,
@@ -550,7 +668,34 @@ impl LayerRatchet {
                     None => self.services_mod_layer().map(Some),
                 };
             }
-            return self.resolve_top_level_ref(rel_unix, top, index);
+            if let Some(layer) = self.resolve_top_level_ref(rel_unix, top, index)? {
+                return Ok(Some(layer));
+            }
+            if first == "crate" && from_crate != crate::workspace_layout::PRIMARY_SERVER_CRATE {
+                return Ok(self.resolve_crate_fallback_layer(from_crate));
+            }
+            return Ok(None);
+        }
+        if let Some(target_crate) = index.server_crate_idents.get(first) {
+            if let Some(&top) = segments.get(1) {
+                if top == "services" {
+                    if segments.len() == 2 {
+                        return if in_use {
+                            self.services_mod_layer().map(Some)
+                        } else {
+                            Ok(None)
+                        };
+                    }
+                    return match self.resolve_service_segments(&segments[2..], index) {
+                        Some(layer) => Ok(Some(layer)),
+                        None => self.services_mod_layer().map(Some),
+                    };
+                }
+                if let Some(layer) = self.resolve_top_level_ref(rel_unix, top, index)? {
+                    return Ok(Some(layer));
+                }
+            }
+            return Ok(self.resolve_crate_fallback_layer(target_crate));
         }
         if first == "services" && segments.len() >= 2 {
             return match self.resolve_service_segments(&segments[1..], index) {
@@ -577,7 +722,7 @@ impl LayerRatchet {
         Ok(None)
     }
 
-    fn scan_tokens<'a, F>(&self, tokens: &[Token<'a>], rel_unix: &str, in_services: bool, is_crate_root: bool, index: &ScanIndex, mut on_ref: F) -> Result<(), String>
+    fn scan_tokens<'a, F>(&self, tokens: &[Token<'a>], from_crate: &str, rel_unix: &str, in_services: bool, is_crate_root: bool, index: &ScanIndex, mut on_ref: F) -> Result<(), String>
     where
         F: FnMut(String),
     {
@@ -591,7 +736,7 @@ impl LayerRatchet {
                     if let Some(end_pos) = parse_use_tree(tokens, j, &mut prefix, &mut leaves, 0) {
                         if tokens.get(end_pos) == Some(&Token::Semi) {
                             for leaf in leaves {
-                                if let Some(layer) = self.resolve_path(rel_unix, &leaf, in_services, is_crate_root, true, index)? {
+                                if let Some(layer) = self.resolve_path(from_crate, rel_unix, &leaf, in_services, is_crate_root, true, index)? {
                                     on_ref(layer);
                                 }
                             }
@@ -612,7 +757,7 @@ impl LayerRatchet {
                         }
                     }
                     if segs.len() >= 2 {
-                        if let Some(layer) = self.resolve_path(rel_unix, &segs, in_services, is_crate_root, false, index)? {
+                        if let Some(layer) = self.resolve_path(from_crate, rel_unix, &segs, in_services, is_crate_root, false, index)? {
                             on_ref(layer);
                         }
                         i = j;

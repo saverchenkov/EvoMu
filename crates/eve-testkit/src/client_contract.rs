@@ -1,6 +1,6 @@
 //! Strict V24.01 Client RPC & Notification Contract Validator (`C-1`, `#912`).
 //!
-//! Extracted from `crates/eve-server/tests/it/rpc_client_contracts.rs` into `eve-testkit` so unit
+//! Extracted from the integration-test harness (`rpc_client_contracts`) into `eve-testkit` so unit
 //! tests and integration suites share the exact same validation logic:
 //! - **Strict `None` policy:** `PyRep::None` at any path the client dereferences (`unpack:N`,
 //!   `attr:<field>`, `method:<name>`, `rowset_index`, `rowset_filter`, `iter` with `[]`,
@@ -17,7 +17,10 @@
 //! - **Expectations version & SHA-256 hash lock:** Verifies `client_expectations.json` version and
 //!   SHA-256 digest against [`ClientContractRatchet`].
 
-use crate::arch_debt_ratchet::{validate_per_file_baseline, validate_per_file_counts};
+use crate::arch_debt_ratchet::{
+    validate_per_file_baseline, validate_per_file_counts_with_prefix,
+};
+use crate::workspace_layout::{default_workspace_root, server_source_roots, CrateSourceRoot};
 use eve_db::WorldRepository;
 use eve_proto::quasar::sha256_hex;
 use eve_proto::PyRep;
@@ -2554,12 +2557,27 @@ impl UntypedUserErrorRatchet {
     /// Enforces `observed[file] <= self.files.get(file).unwrap_or(0)` across all files.
     pub fn assert_ratchet(&self, observed: &BTreeMap<String, usize>) -> Result<(), String> {
         self.validate_schema()?;
-        validate_per_file_counts(
+        validate_per_file_counts_with_prefix(
             "untyped_user_error (BridgeRpcError::user_error; use ClientError::User / from_user_key / user_error_with_args, #929)",
             false,
             &self.files,
             observed,
+            Some("crates/eve-server/src/"),
         )
+    }
+
+    /// Scans all server-family crate `src/` directories in the live workspace and validates
+    /// per-file ceilings.
+    pub fn verify_default(&self) -> Result<usize, String> {
+        self.verify_workspace(&default_workspace_root())
+    }
+
+    /// Scans all server-family crate `src/` directories under `workspace_root`, validates
+    /// per-file ceilings, and returns total remaining sites.
+    pub fn verify_workspace(&self, workspace_root: &Path) -> Result<usize, String> {
+        let observed = scan_untyped_user_error_in_workspace(workspace_root)?;
+        self.assert_ratchet(&observed)?;
+        Ok(observed.values().sum())
     }
 
     /// Scans `eve_server_src_dir`, validates per-file ceilings, and returns total remaining sites.
@@ -2570,14 +2588,11 @@ impl UntypedUserErrorRatchet {
     }
 }
 
-/// Scans non-test `.rs` files under `eve_server_src_dir` for raw `BridgeRpcError::user_error(`
-/// call sites and returns positive per-file counts keyed relative to `eve_server_src_dir` with `/`
-/// separators.
-pub fn scan_untyped_user_error_per_file(
-    eve_server_src_dir: &Path,
+fn scan_untyped_user_error_roots(
+    roots: &[CrateSourceRoot],
 ) -> Result<BTreeMap<String, usize>, String> {
     fn walk_dir(
-        base: &Path,
+        root: &CrateSourceRoot,
         dir: &Path,
         out: &mut BTreeMap<String, usize>,
     ) -> Result<(), String> {
@@ -2587,7 +2602,7 @@ pub fn scan_untyped_user_error_per_file(
             let entry = entry.map_err(|e| format!("dir entry in {}: {e}", dir.display()))?;
             let path = entry.path();
             if path.is_dir() {
-                walk_dir(base, &path, out)?;
+                walk_dir(root, &path, out)?;
             } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
                 let fname = path
                     .file_name()
@@ -2601,17 +2616,46 @@ pub fn scan_untyped_user_error_per_file(
                 let count = src.matches("BridgeRpcError::user_error(").count();
                 if count > 0 {
                     let rel = path
-                        .strip_prefix(base)
+                        .strip_prefix(&root.src_dir)
                         .map_err(|e| format!("strip_prefix {}: {e}", path.display()))?;
-                    out.insert(rel.to_string_lossy().replace('\\', "/"), count);
+                    let rel_unix = rel.to_string_lossy().replace('\\', "/");
+                    out.insert(root.ratchet_key_for_src_rel(&rel_unix), count);
                 }
             }
         }
         Ok(())
     }
     let mut per_file = BTreeMap::new();
-    walk_dir(eve_server_src_dir, eve_server_src_dir, &mut per_file)?;
+    for root in roots {
+        walk_dir(root, &root.src_dir, &mut per_file)?;
+    }
     Ok(per_file)
+}
+
+/// Scans non-test `.rs` files under `eve_server_src_dir` for raw `BridgeRpcError::user_error(`
+/// call sites and returns positive per-file counts keyed relative to `eve_server_src_dir` with `/`
+/// separators.
+pub fn scan_untyped_user_error_per_file(
+    eve_server_src_dir: &Path,
+) -> Result<BTreeMap<String, usize>, String> {
+    let single = CrateSourceRoot {
+        crate_name: crate::workspace_layout::PRIMARY_SERVER_CRATE.to_string(),
+        crate_dir: eve_server_src_dir
+            .parent()
+            .unwrap_or(eve_server_src_dir)
+            .to_path_buf(),
+        src_dir: eve_server_src_dir.to_path_buf(),
+    };
+    scan_untyped_user_error_roots(&[single])
+}
+
+/// Scans non-test `.rs` files across all server-family crates under `workspace_root` for raw
+/// `BridgeRpcError::user_error(` call sites.
+pub fn scan_untyped_user_error_in_workspace(
+    workspace_root: &Path,
+) -> Result<BTreeMap<String, usize>, String> {
+    let roots = server_source_roots(workspace_root)?;
+    scan_untyped_user_error_roots(&roots)
 }
 
 /// Counts non-test `BridgeRpcError::user_error(` call sites under `eve_server_src_dir`.
@@ -2625,6 +2669,13 @@ pub fn count_untyped_user_error_call_sites(eve_server_src_dir: &Path) -> Result<
 /// (`C-5`, `#929`, `#1538`).
 pub fn check_untyped_user_error_ratchet(eve_server_src_dir: &Path) -> Result<usize, String> {
     UntypedUserErrorRatchet::load_default()?.verify_dir(eve_server_src_dir)
+}
+
+/// Enforces the v2 per-file falling ratchet across all server-family crates under `workspace_root`.
+pub fn check_untyped_user_error_ratchet_in_workspace(
+    workspace_root: &Path,
+) -> Result<usize, String> {
+    UntypedUserErrorRatchet::load_default()?.verify_workspace(workspace_root)
 }
 
 #[cfg(test)]
@@ -3067,28 +3118,29 @@ mod tests {
             .expect("all UserErrorKey variants must match V24.01 dialogs.static or programmatic catalogue");
         assert!(checked >= 95, "expected >= 95 catalogued UserErrorKey variants, got {checked}");
 
-        let crates_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .to_path_buf();
+        let workspace_root = default_workspace_root();
+        let crates_dir = workspace_root.join("crates");
         let labels_checked = validate_user_error_labels(&sde, &crates_dir)
             .expect("all V24_USER_ERROR_LABELS and UserErrorArg::Label paths must exist in localization_fsd_main.pickle");
         assert!(labels_checked >= 1, "expected at least one validated localization label");
 
-        let server_src = crates_dir.join("eve-server/src");
         let ratchet = UntypedUserErrorRatchet::load_default()
             .expect("load untyped_user_error_ratchet.json");
         assert_eq!(ratchet.version, 2);
         let count = ratchet
-            .verify_dir(&server_src)
+            .verify_default()
             .expect("untyped BridgeRpcError::user_error per-file ratchet must hold");
         assert_eq!(
             count,
-            count_untyped_user_error_call_sites(&server_src).expect("count sites")
+            scan_untyped_user_error_in_workspace(&workspace_root)
+                .expect("count workspace sites")
+                .values()
+                .sum::<usize>()
         );
         assert_eq!(
             count,
-            check_untyped_user_error_ratchet(&server_src).expect("default ratchet check")
+            check_untyped_user_error_ratchet_in_workspace(&workspace_root)
+                .expect("default workspace ratchet check")
         );
     }
 
