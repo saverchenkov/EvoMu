@@ -178,6 +178,7 @@ pub fn default_server_src_dir() -> PathBuf {
 struct ScanIndex {
     known_top_modules: BTreeSet<String>,
     non_service_prod_stems: BTreeSet<String>,
+    non_service_test_stems: BTreeSet<String>,
     service_prod_stems: BTreeSet<String>,
     service_file_is_test: BTreeMap<String, bool>,
 }
@@ -279,7 +280,9 @@ impl LayerRatchet {
                     index.known_top_modules.insert(rel_unix[..slash].to_string());
                 } else if let Some(stem) = rel_unix.strip_suffix(".rs") {
                     index.known_top_modules.insert(stem.to_string());
-                    if !is_test {
+                    if is_test {
+                        index.non_service_test_stems.insert(stem.to_string());
+                    } else {
                         index.non_service_prod_stems.insert(stem.to_string());
                     }
                 }
@@ -295,7 +298,7 @@ impl LayerRatchet {
             1
         };
         let chunk_size = file_entries.len().div_ceil(workers).max(1);
-        let outcomes: Vec<FileScanOutcome> = std::thread::scope(|scope| {
+        let outcomes: Vec<Result<FileScanOutcome, String>> = std::thread::scope(|scope| {
             let handles: Vec<_> = file_entries
                 .chunks(chunk_size)
                 .map(|chunk| {
@@ -308,12 +311,20 @@ impl LayerRatchet {
             handles.into_iter().flat_map(|h| h.join().expect("layer_ratchet worker panicked")).collect()
         });
 
+        let mut errors = Vec::new();
         let mut report = LayerScanReport {
             layers: self.layers.clone(),
             production: new_scope_report(&self.layers),
             test: new_scope_report(&self.layers),
         };
-        for out in outcomes {
+        for outcome_res in outcomes {
+            let out = match outcome_res {
+                Ok(out) => out,
+                Err(err) => {
+                    errors.push(err);
+                    continue;
+                }
+            };
             let scope = if out.is_test { &mut report.test } else { &mut report.production };
             scope.files_scanned += 1;
             scope.file_layers.insert(out.rel_unix.clone(), out.from_layer.clone());
@@ -336,6 +347,12 @@ impl LayerRatchet {
             if file_wrong > 0 {
                 scope.per_file_wrong_direction.insert(out.rel_unix, file_wrong);
             }
+        }
+        if !errors.is_empty() {
+            return Err(format!(
+                "Unclassified top-level module(s) under crates/eve-server/src/ (#1679 §8.6):\n  - {}",
+                errors.join("\n  - ")
+            ));
         }
         Ok(report)
     }
@@ -396,36 +413,29 @@ impl LayerRatchet {
         is_test: bool,
         index: &ScanIndex,
         rank_map: &HashMap<&str, usize>,
-    ) -> FileScanOutcome {
-        let from_layer = self.resolve_file_layer(rel_unix, is_test, index);
+    ) -> Result<FileScanOutcome, String> {
+        let from_layer = self.resolve_file_layer(rel_unix, is_test, index)?;
         let from_rank = rank_map.get(from_layer.as_str()).copied().unwrap_or(0);
         let cleaned = if is_test { strip_rust_comments_and_literals(raw) } else { clean_non_test_source(raw) };
         let tokens = tokenize_rust(&cleaned);
         let mut targets = Vec::new();
-        self.scan_tokens(&tokens, rel_unix.starts_with("services/"), rel_unix == "lib.rs", index, |target_layer| {
+        self.scan_tokens(&tokens, rel_unix, rel_unix.starts_with("services/"), rel_unix == "lib.rs", index, |target_layer| {
             let target_rank = rank_map.get(target_layer.as_str()).copied().unwrap_or(0);
             targets.push((target_layer, target_rank));
-        });
-        FileScanOutcome { rel_unix: rel_unix.to_string(), is_test, from_layer, from_rank, targets }
+        })?;
+        Ok(FileScanOutcome { rel_unix: rel_unix.to_string(), is_test, from_layer, from_rank, targets })
     }
 
-    fn services_mod_layer(&self) -> String {
-        self.top_level.get("services/mod.rs").cloned().unwrap_or_else(|| self.service_default.clone())
+    fn services_mod_layer(&self) -> Result<String, String> {
+        self.top_level
+            .get("services/mod.rs")
+            .cloned()
+            .ok_or_else(|| {
+                "layer_ratchet.json `top_level` is missing required 'services/mod.rs' classification".to_string()
+            })
     }
 
-    fn resolve_file_layer(&self, rel_unix: &str, is_test: bool, index: &ScanIndex) -> String {
-        if rel_unix == "services/mod.rs" {
-            return self.services_mod_layer();
-        }
-        if let Some(rest) = rel_unix.strip_prefix("services/") {
-            let stem_part = rest.split('/').next().unwrap_or(rest);
-            let stem = stem_part.strip_suffix(".rs").unwrap_or(stem_part);
-            return self.resolve_service_stem_layer(stem, is_test, index);
-        }
-        if let Some(slash) = rel_unix.find('/') {
-            return self.top_level.get(&rel_unix[..slash]).cloned().unwrap_or_else(|| self.service_default.clone());
-        }
-        let raw_stem = rel_unix.strip_suffix(".rs").unwrap_or(rel_unix);
+    fn resolve_root_stem_layer(&self, raw_stem: &str, is_test: bool, index: &ScanIndex) -> Option<String> {
         let effective_stem = if is_test {
             let cands = self
                 .top_level
@@ -437,7 +447,32 @@ impl LayerRatchet {
         } else {
             raw_stem
         };
-        self.top_level.get(effective_stem).cloned().unwrap_or_else(|| self.service_default.clone())
+        self.top_level.get(effective_stem).cloned()
+    }
+
+    fn resolve_file_layer(&self, rel_unix: &str, is_test: bool, index: &ScanIndex) -> Result<String, String> {
+        if rel_unix == "services/mod.rs" {
+            return self.services_mod_layer();
+        }
+        if let Some(rest) = rel_unix.strip_prefix("services/") {
+            let stem_part = rest.split('/').next().unwrap_or(rest);
+            let stem = stem_part.strip_suffix(".rs").unwrap_or(stem_part);
+            return Ok(self.resolve_service_stem_layer(stem, is_test, index));
+        }
+        if let Some(slash) = rel_unix.find('/') {
+            let top_mod = &rel_unix[..slash];
+            return self.top_level.get(top_mod).cloned().ok_or_else(|| {
+                format!(
+                    "Unclassified top-level module directory '{top_mod}' (file '{rel_unix}'): add '{top_mod}' to layer_ratchet.json `top_level`"
+                )
+            });
+        }
+        let raw_stem = rel_unix.strip_suffix(".rs").unwrap_or(rel_unix);
+        self.resolve_root_stem_layer(raw_stem, is_test, index).ok_or_else(|| {
+            format!(
+                "Unclassified top-level module/file '{rel_unix}' (stem '{raw_stem}'): add it to layer_ratchet.json `top_level`"
+            )
+        })
     }
 
     fn resolve_service_stem_layer(&self, stem: &str, is_test: bool, index: &ScanIndex) -> String {
@@ -469,49 +504,80 @@ impl LayerRatchet {
         last_layer
     }
 
+    fn resolve_top_level_ref(&self, rel_unix: &str, name: &str, index: &ScanIndex) -> Result<Option<String>, String> {
+        if let Some(layer) = self.top_level.get(name) {
+            return Ok(Some(layer.clone()));
+        }
+        if index.non_service_test_stems.contains(name) {
+            if let Some(layer) = self.resolve_root_stem_layer(name, true, index) {
+                return Ok(Some(layer));
+            }
+        }
+        if index.known_top_modules.contains(name) {
+            return Err(format!(
+                "Unclassified top-level module '{name}' referenced in '{rel_unix}': add '{name}' to layer_ratchet.json `top_level`"
+            ));
+        }
+        Ok(None)
+    }
+
     fn resolve_path(
         &self,
+        rel_unix: &str,
         segments: &[&str],
         in_services: bool,
         is_crate_root: bool,
         in_use: bool,
         index: &ScanIndex,
-    ) -> Option<String> {
-        let &first = segments.first()?;
+    ) -> Result<Option<String>, String> {
+        let Some(&first) = segments.first() else {
+            return Ok(None);
+        };
         if first == "crate" || first == "eve_server" {
-            let &top = segments.get(1)?;
+            let Some(&top) = segments.get(1) else {
+                return Ok(None);
+            };
             if top == "services" {
                 if segments.len() == 2 {
-                    return in_use.then(|| self.services_mod_layer());
+                    return if in_use {
+                        self.services_mod_layer().map(Some)
+                    } else {
+                        Ok(None)
+                    };
                 }
-                return Some(self.resolve_service_segments(&segments[2..], index).unwrap_or_else(|| self.services_mod_layer()));
+                return match self.resolve_service_segments(&segments[2..], index) {
+                    Some(layer) => Ok(Some(layer)),
+                    None => self.services_mod_layer().map(Some),
+                };
             }
-            if self.top_level.contains_key(top) || index.known_top_modules.contains(top) {
-                return Some(self.top_level.get(top).cloned().unwrap_or_else(|| self.service_default.clone()));
-            }
-            return None;
+            return self.resolve_top_level_ref(rel_unix, top, index);
         }
         if first == "services" && segments.len() >= 2 {
-            return Some(self.resolve_service_segments(&segments[1..], index).unwrap_or_else(|| self.services_mod_layer()));
+            return match self.resolve_service_segments(&segments[1..], index) {
+                Some(layer) => Ok(Some(layer)),
+                None => self.services_mod_layer().map(Some),
+            };
         }
         if is_crate_root && first != "services" && (segments.len() >= 2 || in_use) {
-            if self.top_level.contains_key(first) || index.known_top_modules.contains(first) {
-                return Some(self.top_level.get(first).cloned().unwrap_or_else(|| self.service_default.clone()));
+            if let Some(layer) = self.resolve_top_level_ref(rel_unix, first, index)? {
+                return Ok(Some(layer));
             }
         }
         if in_services {
             if first == "super" || first == "self" {
-                return (segments.len() >= 2).then(|| self.resolve_service_segments(&segments[1..], index)).flatten();
+                return Ok((segments.len() >= 2)
+                    .then(|| self.resolve_service_segments(&segments[1..], index))
+                    .flatten());
             }
             let mapped = self.service_aliases.get(first).map(String::as_str).unwrap_or(first);
             if index.service_file_is_test.contains_key(mapped) && (segments.len() >= 2 || in_use) {
-                return self.resolve_service_segments(segments, index);
+                return Ok(self.resolve_service_segments(segments, index));
             }
         }
-        None
+        Ok(None)
     }
 
-    fn scan_tokens<'a, F>(&self, tokens: &[Token<'a>], in_services: bool, is_crate_root: bool, index: &ScanIndex, mut on_ref: F)
+    fn scan_tokens<'a, F>(&self, tokens: &[Token<'a>], rel_unix: &str, in_services: bool, is_crate_root: bool, index: &ScanIndex, mut on_ref: F) -> Result<(), String>
     where
         F: FnMut(String),
     {
@@ -525,7 +591,7 @@ impl LayerRatchet {
                     if let Some(end_pos) = parse_use_tree(tokens, j, &mut prefix, &mut leaves, 0) {
                         if tokens.get(end_pos) == Some(&Token::Semi) {
                             for leaf in leaves {
-                                if let Some(layer) = self.resolve_path(&leaf, in_services, is_crate_root, true, index) {
+                                if let Some(layer) = self.resolve_path(rel_unix, &leaf, in_services, is_crate_root, true, index)? {
                                     on_ref(layer);
                                 }
                             }
@@ -546,7 +612,7 @@ impl LayerRatchet {
                         }
                     }
                     if segs.len() >= 2 {
-                        if let Some(layer) = self.resolve_path(&segs, in_services, is_crate_root, false, index) {
+                        if let Some(layer) = self.resolve_path(rel_unix, &segs, in_services, is_crate_root, false, index)? {
                             on_ref(layer);
                         }
                         i = j;
@@ -556,6 +622,7 @@ impl LayerRatchet {
             }
             i += 1;
         }
+        Ok(())
     }
 }
 
@@ -882,26 +949,48 @@ fn join_rel_unix(base: &str, sub: &str) -> String {
     parts.join("/")
 }
 
+/// Loads `layer_ratchet.json`, scans `crates/eve-server/src`, validates schema/layer
+/// assignments and (when `enforce == true`) wrong-direction budgets, and returns
+/// `(ratchet, report)` (panicking on failure).
+pub fn verify_repo_ratchet() -> (LayerRatchet, LayerScanReport) {
+    let ratchet = LayerRatchet::load_default().expect("load layer_ratchet.json");
+    assert_eq!(ratchet.version, 1);
+    let report = ratchet
+        .verify_default()
+        .expect("scan and verify crates/eve-server/src");
+    let valid_layers: BTreeSet<&str> = ratchet.layers.iter().map(String::as_str).collect();
+    assert!(report.production.files_scanned > 0);
+    assert!(report.test.files_scanned > 0);
+    assert!(report.production.wrong_direction_total > 0);
+    assert!(report.test.wrong_direction_total > 0);
+    for (scope_name, scope) in [("production", &report.production), ("test", &report.test)] {
+        for (file, layer) in &scope.file_layers {
+            assert!(
+                valid_layers.contains(layer.as_str()),
+                "{scope_name} file '{file}' unknown layer '{layer}'"
+            );
+        }
+    }
+    (ratchet, report)
+}
+
+/// Loads `layer_ratchet.json` and panics if any top-level module is unclassified or (when
+/// `enforce == true`) any wrong-direction budget is exceeded.
+pub fn assert_ratchet() {
+    let _ = verify_repo_ratchet();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn live_eve_server_layer_scan_and_ratchet_report() {
-        let ratchet = LayerRatchet::load_default().expect("load layer_ratchet.json");
-        assert_eq!(ratchet.version, 1);
-        assert!(!ratchet.enforce, "Phase 0 Track 1 layer_ratchet.json must land report-only (`enforce: false`)");
-        let report = ratchet.verify_default().expect("scan and verify crates/eve-server/src");
+        let (ratchet, report) = verify_repo_ratchet();
+        assert!(
+            !ratchet.enforce,
+            "Phase 0 Track 1 layer_ratchet.json must land report-only (`enforce: false`)"
+        );
         println!("{}", report.format_matrix_report());
-        let valid_layers: BTreeSet<&str> = ratchet.layers.iter().map(String::as_str).collect();
-        assert!(report.production.files_scanned > 0);
-        assert!(report.test.files_scanned > 0);
-        assert!(report.production.wrong_direction_total > 0);
-        assert!(report.test.wrong_direction_total > 0);
-        for (scope_name, scope) in [("production", &report.production), ("test", &report.test)] {
-            for (file, layer) in &scope.file_layers {
-                assert!(valid_layers.contains(layer.as_str()), "{scope_name} file '{file}' unknown layer '{layer}'");
-            }
-        }
     }
 }

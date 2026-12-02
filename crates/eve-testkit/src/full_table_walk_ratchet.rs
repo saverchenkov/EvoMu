@@ -293,14 +293,29 @@ impl FullTableWalkRatchet {
     }
 }
 
+/// Loads `full_table_walk_ratchet.json`, verifies live `crates/eve-server/src` against its
+/// shrink-only baseline, and returns the scan report (panicking with diagnostics on failure).
+pub fn verify_repo_ratchet() -> FullTableWalkScanReport {
+    let ratchet = FullTableWalkRatchet::load_default()
+        .expect("load full_table_walk_ratchet.json");
+    assert_eq!(ratchet.version, 1);
+    let report = ratchet
+        .verify_default()
+        .expect("live crates/eve-server/src must satisfy full_table_walk_ratchet.json");
+    assert!(report.files_scanned > 50);
+    let item_baseline: usize = ratchet.rules[RULE_ITEM_TABLE_WALKS].files.values().sum();
+    let char_baseline: usize = ratchet.rules[RULE_CHARACTER_TABLE_WALKS].files.values().sum();
+    assert!(item_baseline > 0);
+    assert!(char_baseline > 0);
+    assert!(report.total_for_rule(RULE_ITEM_TABLE_WALKS) <= item_baseline);
+    assert!(report.total_for_rule(RULE_CHARACTER_TABLE_WALKS) <= char_baseline);
+    report
+}
+
 /// Loads `full_table_walk_ratchet.json` and panics with diagnostics if any file regresses above
 /// its shrink-only baseline.
 pub fn assert_ratchet() {
-    let ratchet =
-        FullTableWalkRatchet::load_default().expect("load full_table_walk_ratchet.json");
-    if let Err(err) = ratchet.verify_default() {
-        panic!("Full-table-walk ratchet failed (#1543):\n{err}");
-    }
+    let _ = verify_repo_ratchet();
 }
 
 /// Scans all non-test production `.rs` files under `server_src_dir` for both full-table-walk rules.
@@ -1000,18 +1015,6 @@ mod inline_tests {
 
     #[test]
     fn repo_full_table_walk_ratchet_matches_live_eve_server_src() {
-        let ratchet = FullTableWalkRatchet::load_default()
-            .expect("load full_table_walk_ratchet.json");
-        assert_eq!(ratchet.version, 1);
-        let report = ratchet
-            .verify_default()
-            .expect("live crates/eve-server/src must satisfy full_table_walk_ratchet.json");
-        assert!(report.files_scanned > 50);
-        let item_baseline: usize = ratchet.rules[RULE_ITEM_TABLE_WALKS].files.values().sum();
-        let char_baseline: usize = ratchet.rules[RULE_CHARACTER_TABLE_WALKS].files.values().sum();
-        assert!(item_baseline > 0);
-        assert!(char_baseline > 0);
-        assert!(report.total_for_rule(RULE_ITEM_TABLE_WALKS) <= item_baseline);
-        assert!(report.total_for_rule(RULE_CHARACTER_TABLE_WALKS) <= char_baseline);
+        let _report = verify_repo_ratchet();
     }
 }

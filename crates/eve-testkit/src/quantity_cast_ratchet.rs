@@ -225,6 +225,43 @@ impl QuantityCastRatchet {
     }
 }
 
+/// Loads `quantity_cast_ratchet.json`, verifies live `crates/eve-server/src/services` against
+/// its falling baseline, and returns the verified summary (panicking with diagnostics on failure).
+pub fn verify_repo_ratchet() -> QuantityCastVerifiedSummary {
+    let ratchet =
+        QuantityCastRatchet::load_default().expect("load quantity_cast_ratchet.json");
+    assert_eq!(ratchet.version, 2);
+    let summary = ratchet
+        .verify_default()
+        .expect("live crates/eve-server/src/services must satisfy quantity_cast_ratchet.json");
+    assert!(summary.scanned_files >= 100);
+    assert!(
+        ratchet.rules[RULE_DIRECT_QUANTITY_CASTS].zero_required,
+        "direct_quantity_casts must remain locked with zero_required = true"
+    );
+    assert_eq!(
+        summary.rules[RULE_DIRECT_QUANTITY_CASTS].observed_total,
+        0,
+        "direct_quantity_casts observed_total must be 0 across live services"
+    );
+    for name in [RULE_DIRECT_QUANTITY_CASTS, RULE_CLAMPED_QUANTITY_CASTS] {
+        let rule_report = &summary.rules[name];
+        assert!(
+            rule_report.observed_total <= rule_report.baseline_total,
+            "rule '{name}' total regressed ({} > {})",
+            rule_report.observed_total,
+            rule_report.baseline_total
+        );
+    }
+    summary
+}
+
+/// Loads `quantity_cast_ratchet.json` and panics with diagnostics if any service regresses above
+/// its falling baseline.
+pub fn assert_ratchet() {
+    let _ = verify_repo_ratchet();
+}
+
 /// Scans all non-test `.rs` files in `services_dir` for quantity-narrowing `as i32` / `as u32` casts.
 pub fn scan_services_dir_for_quantity_casts(
     services_dir: &Path,
@@ -900,31 +937,7 @@ mod tests {
 
     #[test]
     fn quantity_cast_ratchet_holds_against_live_services() {
-        let ratchet =
-            QuantityCastRatchet::load_default().expect("load quantity_cast_ratchet.json");
-        assert_eq!(ratchet.version, 2);
-        let summary = ratchet
-            .verify_default()
-            .expect("live crates/eve-server/src/services must satisfy quantity_cast_ratchet.json");
-        assert!(summary.scanned_files >= 100);
-        assert!(
-            ratchet.rules[RULE_DIRECT_QUANTITY_CASTS].zero_required,
-            "direct_quantity_casts must remain locked with zero_required = true"
-        );
-        assert_eq!(
-            summary.rules[RULE_DIRECT_QUANTITY_CASTS].observed_total,
-            0,
-            "direct_quantity_casts observed_total must be 0 across live services"
-        );
-        for name in [RULE_DIRECT_QUANTITY_CASTS, RULE_CLAMPED_QUANTITY_CASTS] {
-            let rule_report = &summary.rules[name];
-            assert!(
-                rule_report.observed_total <= rule_report.baseline_total,
-                "rule '{name}' total regressed ({} > {})",
-                rule_report.observed_total,
-                rule_report.baseline_total
-            );
-        }
+        let _summary = verify_repo_ratchet();
     }
 
     #[test]
