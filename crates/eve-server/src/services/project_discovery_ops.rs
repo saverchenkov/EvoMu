@@ -20,12 +20,13 @@ const V24_TRAINING_SAMPLE_UUIDS: [&str; 5] = [
 
 pub use eve_db::TaskVoteBucket;
 
-fn load_vote_map(snap: &WorldStateSnapshot) -> HashMap<i64, TaskVoteBucket> {
-    snap.seasons_and_campaigns.project_discovery_votes.clone()
-}
+/// Control task cadence: every 5th sample (`task_idx % CONTROL_TASK_INTERVAL == 0`) is graded
+/// against deterministic `control_solution_polygon(task_idx)` rather than crowd consensus.
+pub const CONTROL_TASK_INTERVAL: i64 = 5;
 
-fn save_vote_map(snap: &mut WorldStateSnapshot, votes: &HashMap<i64, TaskVoteBucket>) {
-    snap.seasons_and_campaigns.project_discovery_votes = votes.clone();
+/// Returns `true` when `task_idx` is a control task graded against ground truth.
+pub fn is_control_task(task_idx: i64) -> bool {
+    task_idx % CONTROL_TASK_INTERVAL == 0
 }
 
 /// Deterministic UUID-v4 style identifier for flow cytometry sample indices.
@@ -52,13 +53,17 @@ pub fn build_sample_task(
     project_id: &str,
     samples: i64,
 ) -> ProjectDiscoveryTaskData {
-    let task_type = if task_idx % 5 == 0 { "control" } else { "standard" };
+    let task_type = if is_control_task(task_idx) {
+        "control"
+    } else {
+        "standard"
+    };
     let sample_uuid = sample_uuid_for_index(task_idx);
     let [nx, ny] = sample_target_center_norm(task_idx);
-    let c1_x = (nx * 512.0).round();
-    let c1_y = (ny * 512.0).round();
-    let c2_x = (((nx + 0.28).min(0.88)) * 512.0).round();
-    let c2_y = (((ny + 0.24).min(0.88)) * 512.0).round();
+    let c1_x = (nx * SAMPLE_IMAGE_PIXEL_EXTENT).round();
+    let c1_y = (ny * SAMPLE_IMAGE_PIXEL_EXTENT).round();
+    let c2_x = (((nx + 0.28).min(0.88)) * SAMPLE_IMAGE_PIXEL_EXTENT).round();
+    let c2_y = (((ny + 0.24).min(0.88)) * SAMPLE_IMAGE_PIXEL_EXTENT).round();
     let url = format!("https://projectdiscovery.eveonline.com/{project_id}/tasks/{task_idx}");
 
     let mut payload = serde_json::json!({
@@ -146,7 +151,7 @@ pub fn build_training_task_response(task_num: i64, current_level: i64) -> PyRep 
 
 /// Minimum 2D polygon IoU required to consider a classification accurate.
 pub const CONTROL_IOU_ACCURACY_THRESHOLD: f64 = 0.35;
-const PIXEL_CANVAS_EXTENT: f64 = 512.0;
+const SAMPLE_IMAGE_PIXEL_EXTENT: f64 = 512.0;
 const CONTROL_HALF_EXTENT: f64 = 0.12;
 const MIN_POLYGON_AREA_NORM: f64 = 1e-7;
 const MAX_SUBMITTED_COORD_ABS: f64 = 1e6;
@@ -156,6 +161,7 @@ const MAX_TOTAL_VERTICES_PER_SUBMISSION: usize = 512;
 const MAX_JSON_CLASSIFICATION_BYTES: usize = 65_536;
 const MAX_PAYLOAD_DEPTH: usize = 8;
 pub(crate) const MAX_CACHED_TASKS: usize = 64;
+pub(crate) const MAX_VOTE_SUBMISSIONS_PER_TASK: usize = 64;
 const CENTROID_GRID_SAMPLES: usize = 64;
 const FIRST_RESPONDER_MIN_AREA_NORM: f64 = 5e-4;
 const FIRST_RESPONDER_MAX_AREA_NORM: f64 = 0.50;
@@ -163,15 +169,12 @@ const FIRST_RESPONDER_MAX_CENTER_DIST: f64 = 0.65;
 const CANVAS_BOUNDS_MIN: f64 = -0.05;
 const CANVAS_BOUNDS_MAX: f64 = 1.05;
 const PIP_GRID_SAMPLES: usize = 160;
-const POLYGON_CONTAINER_KEYS: [&str; 7] = [
-    "polygons",
-    "gates",
-    "classification",
-    "points",
-    "vertices",
-    "shapes",
-    "selections",
-];
+/// Canonical V24 `projectdiscovery/client/projects/covid/gameplaymodes/covidproject.pyj`
+/// top-level classification container key (`{'skip': False, 'polygons': [...]}`).
+const POLYGON_CONTAINER_KEY: &str = "polygons";
+/// Canonical V24 `drawingpolygon/polygon.pyj::get_data` per-polygon dictionary key
+/// (`{'vertices': [[x, y], ...]}`).
+const POLYGON_VERTICES_KEY: &str = "vertices";
 const CROWD_CONSENSUS_POLYGONS_KEY: &str = "crowd_consensus_polygons";
 
 /// Canonical normalized `[0.0..=1.0]` ground-truth gate square for sample `task_idx`.
@@ -295,96 +298,96 @@ fn parse_pyrep_point_list(items: &[PyRep]) -> Option<Vec<[f64; 2]>> {
     Some(pts)
 }
 
-fn parse_single_polygon_item(rep: &PyRep, depth: usize) -> Option<Vec<[f64; 2]>> {
-    if depth > MAX_PAYLOAD_DEPTH {
-        return None;
-    }
+fn parse_single_polygon_item(rep: &PyRep) -> Option<Vec<[f64; 2]>> {
     match rep {
         PyRep::List(items) | PyRep::Tuple(items) => parse_pyrep_point_list(items),
         PyRep::Dict(entries) => {
-            for key in ["points", "vertices"] {
-                if let Some(sub) = lookup_dict_field(entries, key) {
-                    return parse_single_polygon_item(sub, depth + 1);
-                }
+            let sub = lookup_dict_field(entries, POLYGON_VERTICES_KEY)?;
+            match sub {
+                PyRep::List(items) | PyRep::Tuple(items) => parse_pyrep_point_list(items),
+                _ => None,
             }
-            None
         }
         PyRep::KeyVal(entries) => {
-            for key in ["points", "vertices"] {
-                if let Some(sub) = entries.get(key) {
-                    return parse_single_polygon_item(sub, depth + 1);
-                }
+            let sub = entries.get(POLYGON_VERTICES_KEY)?;
+            match sub {
+                PyRep::List(items) | PyRep::Tuple(items) => parse_pyrep_point_list(items),
+                _ => None,
             }
-            None
         }
         _ => None,
     }
 }
 
-fn parse_raw_polygons_from_pyrep(rep: &PyRep, depth: usize) -> Option<Vec<Vec<[f64; 2]>>> {
-    if depth > MAX_PAYLOAD_DEPTH {
+fn parse_polygon_sequence(items: &[PyRep]) -> Option<Vec<Vec<[f64; 2]>>> {
+    if let Some(pts) = parse_pyrep_point_list(items) {
+        return Some(vec![pts]);
+    }
+    if items.is_empty() || items.len() > MAX_POLYGONS_PER_SUBMISSION {
         return None;
     }
+    let mut polys = Vec::with_capacity(items.len());
+    let mut total_verts = 0usize;
+    for item in items {
+        let poly = parse_single_polygon_item(item)?;
+        total_verts += poly.len();
+        if total_verts > MAX_TOTAL_VERTICES_PER_SUBMISSION {
+            return None;
+        }
+        polys.push(poly);
+    }
+    Some(polys)
+}
+
+fn parse_polygon_list_rep(rep: &PyRep) -> Option<Vec<Vec<[f64; 2]>>> {
     match rep {
-        PyRep::Object { args, .. } => parse_raw_polygons_from_pyrep(args, depth + 1),
-        PyRep::String(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || trimmed.len() > MAX_JSON_CLASSIFICATION_BYTES
-                || !(trimmed.starts_with('{') || trimmed.starts_with('['))
-            {
-                return None;
-            }
-            let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
-            let py = json_value_to_pyrep(&val, 0)?;
-            parse_raw_polygons_from_pyrep(&py, depth + 1)
-        }
-        PyRep::Dict(entries) => {
-            for key in POLYGON_CONTAINER_KEYS {
-                if let Some(sub) = lookup_dict_field(entries, key) {
-                    return parse_raw_polygons_from_pyrep(sub, depth + 1);
-                }
-            }
-            None
-        }
-        PyRep::KeyVal(entries) => {
-            for key in POLYGON_CONTAINER_KEYS {
-                if let Some(sub) = entries.get(key) {
-                    return parse_raw_polygons_from_pyrep(sub, depth + 1);
-                }
-            }
-            None
-        }
-        PyRep::List(items) | PyRep::Tuple(items) => {
-            if let Some(pts) = parse_pyrep_point_list(items) {
-                return Some(vec![pts]);
-            }
-            if items.is_empty() || items.len() > MAX_POLYGONS_PER_SUBMISSION {
-                return None;
-            }
-            let mut polys = Vec::with_capacity(items.len());
-            let mut total_verts = 0usize;
-            for item in items {
-                let poly = parse_single_polygon_item(item, depth + 1)?;
-                total_verts += poly.len();
-                if total_verts > MAX_TOTAL_VERTICES_PER_SUBMISSION {
-                    return None;
-                }
-                polys.push(poly);
-            }
-            Some(polys)
-        }
+        PyRep::List(items) | PyRep::Tuple(items) => parse_polygon_sequence(items),
         _ => None,
     }
 }
 
-fn clean_single_polygon(pts: &[[f64; 2]], scale: f64) -> Option<Vec<[f64; 2]>> {
+fn parse_classification_container(rep: &PyRep) -> Option<Vec<Vec<[f64; 2]>>> {
+    match rep {
+        PyRep::Dict(entries) => {
+            let sub = lookup_dict_field(entries, POLYGON_CONTAINER_KEY)?;
+            parse_polygon_list_rep(sub)
+        }
+        PyRep::KeyVal(entries) => {
+            let sub = entries.get(POLYGON_CONTAINER_KEY)?;
+            parse_polygon_list_rep(sub)
+        }
+        PyRep::List(items) | PyRep::Tuple(items) => parse_polygon_sequence(items),
+        _ => None,
+    }
+}
+
+fn parse_raw_polygons_from_pyrep(rep: &PyRep) -> Option<Vec<Vec<[f64; 2]>>> {
+    let unwrapped = match rep {
+        PyRep::Object { args, .. } => args.as_ref(),
+        other => other,
+    };
+    if let PyRep::String(raw) = unwrapped {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_JSON_CLASSIFICATION_BYTES
+            || !(trimmed.starts_with('{') || trimmed.starts_with('['))
+        {
+            return None;
+        }
+        let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+        let py = json_value_to_pyrep(&val, 0)?;
+        return parse_classification_container(&py);
+    }
+    parse_classification_container(unwrapped)
+}
+
+fn clean_single_polygon(pts: &[[f64; 2]]) -> Option<Vec<[f64; 2]>> {
     if pts.len() < 3 || pts.len() > MAX_VERTICES_PER_POLYGON {
         return None;
     }
     let mut dedup: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
-    for &[rx, ry] in pts {
-        let p = [rx * scale, ry * scale];
+    for &[x, y] in pts {
+        let p = [x, y];
         if !p[0].is_finite()
             || !p[1].is_finite()
             || !(CANVAS_BOUNDS_MIN..=CANVAS_BOUNDS_MAX).contains(&p[0])
@@ -432,33 +435,25 @@ fn clean_single_polygon(pts: &[[f64; 2]], scale: f64) -> Option<Vec<[f64; 2]>> {
     Some(cleaned)
 }
 
-/// Extract and normalize (`[0.0..=1.0]` canvas or `512px`-scaled) non-degenerate 2D gate polygons
-/// (`>= 3` finite vertices per polygon) from a client classification payload.
+/// Extract and validate normalized (`[-0.05..=1.05]`) non-degenerate 2D gate polygons
+/// (`>= 3` finite vertices per polygon) from a V24 client classification payload
+/// (`{"polygons": [{"vertices": [[x, y], ...]}]}` or direct polygon list).
+/// Per V24 `drawingpolygon/drawingarea.pyj::transform_coordinates_to_proportions`, coordinates
+/// are strictly normalized; unnormalized pixel coordinates are rejected instead of rescaled.
 /// Never reads or honors client-supplied accuracy override keys (`accurate`, `is_accurate`, `consensus`).
 pub(crate) fn extract_submission_polygons(rep: &PyRep) -> Option<Vec<Vec<[f64; 2]>>> {
-    let raw_polys = parse_raw_polygons_from_pyrep(rep, 0)?;
+    let raw_polys = parse_raw_polygons_from_pyrep(rep)?;
     if raw_polys.is_empty() {
         return None;
     }
-    let max_coord = raw_polys
-        .iter()
-        .flat_map(|poly| poly.iter())
-        .fold(0.0_f64, |acc, &[x, y]| acc.max(x.abs()).max(y.abs()));
-    if !max_coord.is_finite() {
-        return None;
-    }
-    let scale = if max_coord > 1.5 {
-        1.0 / PIXEL_CANVAS_EXTENT
-    } else {
-        1.0
-    };
     let mut out = Vec::with_capacity(raw_polys.len());
     for poly in &raw_polys {
-        out.push(clean_single_polygon(poly, scale)?);
+        out.push(clean_single_polygon(poly)?);
     }
     Some(out)
 }
 
+#[cfg(test)]
 pub(crate) fn polygons_to_pyrep(polys: &[Vec<[f64; 2]>]) -> PyRep {
     PyRep::List(
         polys
@@ -554,7 +549,7 @@ fn polygon_has_self_intersection(poly: &[[f64; 2]]) -> bool {
     false
 }
 
-fn ear_clip_triangulate(poly: &[[f64; 2]]) -> Option<Vec<[[f64; 2]; 3]>> {
+fn ear_clip_triangulate_simple(poly: &[[f64; 2]]) -> Option<Vec<[[f64; 2]; 3]>> {
     if poly.len() < 3 {
         return None;
     }
@@ -571,9 +566,6 @@ fn ear_clip_triangulate(poly: &[[f64; 2]]) -> Option<Vec<[[f64; 2]; 3]>> {
     };
     if poly_ccw.len() == 3 {
         return Some(vec![[poly_ccw[0], poly_ccw[1], poly_ccw[2]]]);
-    }
-    if polygon_has_self_intersection(poly_ccw) {
-        return None;
     }
     let poly_area = signed_area.abs();
     let mut rem: Vec<usize> = (0..poly_ccw.len()).collect();
@@ -621,6 +613,14 @@ fn ear_clip_triangulate(poly: &[[f64; 2]]) -> Option<Vec<[[f64; 2]; 3]>> {
     Some(tris)
 }
 
+#[cfg(test)]
+fn ear_clip_triangulate(poly: &[[f64; 2]]) -> Option<Vec<[[f64; 2]; 3]>> {
+    if poly.len() > 3 && polygon_has_self_intersection(poly) {
+        return None;
+    }
+    ear_clip_triangulate_simple(poly)
+}
+
 fn bbox_of_points(pts: &[[f64; 2]]) -> [f64; 4] {
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
@@ -635,10 +635,14 @@ fn bbox_of_points(pts: &[[f64; 2]]) -> [f64; 4] {
     [min_x, min_y, max_x, max_y]
 }
 
+fn bboxes_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+    !(a[2] <= b[0] || b[2] <= a[0] || a[3] <= b[1] || b[3] <= a[1])
+}
+
 fn sutherland_hodgman_triangle_inter_area(subj: [[f64; 2]; 3], clip_ccw: [[f64; 2]; 3]) -> f64 {
     let sb = bbox_of_points(&subj);
     let cb = bbox_of_points(&clip_ccw);
-    if sb[2] <= cb[0] || cb[2] <= sb[0] || sb[3] <= cb[1] || cb[3] <= sb[1] {
+    if !bboxes_overlap(sb, cb) {
         return 0.0;
     }
     let mut output: Vec<[f64; 2]> = subj.to_vec();
@@ -682,17 +686,22 @@ fn sutherland_hodgman_triangle_inter_area(subj: [[f64; 2]; 3], clip_ccw: [[f64; 
     signed_polygon_area(&output).abs()
 }
 
-fn triangulate_disjoint_set(polys: &[Vec<[f64; 2]>]) -> Option<(Vec<[[f64; 2]; 3]>, f64)> {
+fn triangulate_disjoint_set_simple(polys: &[Vec<[f64; 2]>]) -> Option<(Vec<[[f64; 2]; 3]>, f64)> {
     let mut per_poly = Vec::with_capacity(polys.len());
+    let mut poly_bboxes = Vec::with_capacity(polys.len());
     let mut all_tris = Vec::new();
     let mut total_area = 0.0;
     for poly in polys {
-        let tris = ear_clip_triangulate(poly)?;
+        let tris = ear_clip_triangulate_simple(poly)?;
         total_area += tris.iter().map(|&t| triangle_area(t)).sum::<f64>();
         per_poly.push(tris);
+        poly_bboxes.push(bbox_of_points(poly));
     }
     for i in 0..per_poly.len() {
         for j in (i + 1)..per_poly.len() {
+            if !bboxes_overlap(poly_bboxes[i], poly_bboxes[j]) {
+                continue;
+            }
             for &ta in &per_poly[i] {
                 for &tb in &per_poly[j] {
                     if sutherland_hodgman_triangle_inter_area(ta, tb) > 1e-9 {
@@ -706,6 +715,13 @@ fn triangulate_disjoint_set(polys: &[Vec<[f64; 2]>]) -> Option<(Vec<[[f64; 2]; 3
         all_tris.extend(tris);
     }
     Some((all_tris, total_area))
+}
+
+fn triangulate_disjoint_set(polys: &[Vec<[f64; 2]>]) -> Option<(Vec<[[f64; 2]; 3]>, f64)> {
+    if polys.iter().any(|poly| poly.len() > 3 && polygon_has_self_intersection(poly)) {
+        return None;
+    }
+    triangulate_disjoint_set_simple(polys)
 }
 
 fn point_in_polygon_even_odd(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
@@ -804,6 +820,27 @@ fn compute_polygons_iou_grid(sub_polys: &[Vec<[f64; 2]>], ref_polys: &[Vec<[f64;
     }
 }
 
+fn compute_triangulated_iou(
+    tris_a: &[[[f64; 2]; 3]],
+    area_a: f64,
+    tris_b: &[[[f64; 2]; 3]],
+    area_b: f64,
+) -> f64 {
+    let mut inter_area = 0.0;
+    for &ta in tris_a {
+        for &tb in tris_b {
+            inter_area += sutherland_hodgman_triangle_inter_area(ta, tb);
+        }
+    }
+    let inter_clamped = inter_area.min(area_a).min(area_b);
+    let union = (area_a + area_b - inter_clamped).max(0.0);
+    if union <= 1e-12 {
+        0.0
+    } else {
+        (inter_clamped / union).clamp(0.0, 1.0)
+    }
+}
+
 /// Compute exact 2D Intersection-over-Union (`[0.0..=1.0]`) between submitted gate polygons and
 /// reference gate polygons using ear-clipping triangulation + Sutherland-Hodgman clipping +
 /// shoelace area, falling back to even-odd point-in-polygon grid integration for overlapping or
@@ -812,29 +849,42 @@ pub fn compute_polygons_iou(sub_polys: &[Vec<[f64; 2]>], ref_polys: &[Vec<[f64; 
     if sub_polys.is_empty() || ref_polys.is_empty() {
         return 0.0;
     }
+    let (Some(sb), Some(rb)) = (polygons_bbox(sub_polys), polygons_bbox(ref_polys)) else {
+        return 0.0;
+    };
+    if !bboxes_overlap(sb, rb) {
+        return 0.0;
+    }
     if let (Some((tris_a, area_a)), Some((tris_b, area_b))) = (
         triangulate_disjoint_set(sub_polys),
         triangulate_disjoint_set(ref_polys),
     ) {
-        let mut inter_area = 0.0;
-        for &ta in &tris_a {
-            for &tb in &tris_b {
-                inter_area += sutherland_hodgman_triangle_inter_area(ta, tb);
-            }
-        }
-        let inter_clamped = inter_area.min(area_a).min(area_b);
-        let union = (area_a + area_b - inter_clamped).max(0.0);
-        return if union <= 1e-12 {
-            0.0
-        } else {
-            (inter_clamped / union).clamp(0.0, 1.0)
-        };
+        return compute_triangulated_iou(&tris_a, area_a, &tris_b, area_b);
     }
     compute_polygons_iou_grid(sub_polys, ref_polys)
 }
 
-fn single_polygon_area_centroid(poly: &[[f64; 2]]) -> Option<(f64, [f64; 2])> {
-    if poly.len() < 3 || polygon_has_self_intersection(poly) {
+fn compute_prepared_iou(sub: &PreparedSubmission, ref_polys: &[Vec<[f64; 2]>]) -> f64 {
+    if sub.polys.is_empty() || ref_polys.is_empty() {
+        return 0.0;
+    }
+    let (Some(sb), Some(rb)) = (polygons_bbox(&sub.polys), polygons_bbox(ref_polys)) else {
+        return 0.0;
+    };
+    if !bboxes_overlap(sb, rb) {
+        return 0.0;
+    }
+    if let (Some((tris_a, area_a)), Some((tris_b, area_b))) = (
+        sub.disjoint_triangulation.as_ref(),
+        triangulate_disjoint_set(ref_polys),
+    ) {
+        return compute_triangulated_iou(tris_a, *area_a, &tris_b, area_b);
+    }
+    compute_polygons_iou_grid(&sub.polys, ref_polys)
+}
+
+fn single_polygon_area_centroid_simple(poly: &[[f64; 2]]) -> Option<(f64, [f64; 2])> {
+    if poly.len() < 3 {
         return None;
     }
     let mut twice_area = 0.0;
@@ -895,13 +945,16 @@ fn grid_even_odd_centroid(polys: &[Vec<[f64; 2]>]) -> Option<[f64; 2]> {
     }
 }
 
-fn polygons_centroid(polys: &[Vec<[f64; 2]>]) -> [f64; 2] {
-    if !polys.iter().any(|poly| polygon_has_self_intersection(poly)) {
+fn polygons_centroid_with_intersection_flag(
+    polys: &[Vec<[f64; 2]>],
+    any_self_intersection: bool,
+) -> [f64; 2] {
+    if !any_self_intersection {
         let mut weight_sum = 0.0;
         let mut wx = 0.0;
         let mut wy = 0.0;
         for poly in polys {
-            if let Some((area, [cx, cy])) = single_polygon_area_centroid(poly) {
+            if let Some((area, [cx, cy])) = single_polygon_area_centroid_simple(poly) {
                 weight_sum += area;
                 wx += area * cx;
                 wy += area * cy;
@@ -931,35 +984,78 @@ fn polygons_centroid(polys: &[Vec<[f64; 2]>]) -> [f64; 2] {
     }
 }
 
-fn total_submission_area(polys: &[Vec<[f64; 2]>]) -> f64 {
-    if let Some((_, a)) = triangulate_disjoint_set(polys) {
-        a
-    } else if let Some(bb) = polygons_bbox(polys) {
-        grid_union_area(polys, bb)
+#[cfg(test)]
+fn polygons_centroid(polys: &[Vec<[f64; 2]>]) -> [f64; 2] {
+    let any_self_intersection = polys.iter().any(|poly| polygon_has_self_intersection(poly));
+    polygons_centroid_with_intersection_flag(polys, any_self_intersection)
+}
+
+/// Precomputed geometric properties of a cleaned submission so self-intersection checks,
+/// ear-clipping triangulation, union area, and centroid are computed once outside any DB lock.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedSubmission {
+    pub(crate) polys: Vec<Vec<[f64; 2]>>,
+    pub(crate) disjoint_triangulation: Option<(Vec<[[f64; 2]; 3]>, f64)>,
+    pub(crate) any_self_intersection: bool,
+    pub(crate) total_area: f64,
+    pub(crate) centroid: [f64; 2],
+}
+
+/// Precompute submission geometry once before acquiring the global write transaction.
+pub(crate) fn prepare_submission(polys: Vec<Vec<[f64; 2]>>) -> PreparedSubmission {
+    let any_self_intersection = polys.iter().any(|poly| polygon_has_self_intersection(poly));
+    let disjoint_triangulation = if any_self_intersection {
+        None
+    } else {
+        triangulate_disjoint_set_simple(&polys)
+    };
+    let total_area = if let Some((_, area)) = disjoint_triangulation.as_ref() {
+        *area
+    } else if let Some(bb) = polygons_bbox(&polys) {
+        grid_union_area(&polys, bb)
     } else {
         0.0
+    };
+    let centroid = polygons_centroid_with_intersection_flag(&polys, any_self_intersection);
+    PreparedSubmission {
+        polys,
+        disjoint_triangulation,
+        any_self_intersection,
+        total_area,
+        centroid,
     }
 }
 
-fn is_plausible_first_responder(polys: &[Vec<[f64; 2]>], task_idx: i64) -> bool {
-    let all_in_canvas = polys.iter().flatten().all(|&[x, y]| {
-        (CANVAS_BOUNDS_MIN..=CANVAS_BOUNDS_MAX).contains(&x)
-            && (CANVAS_BOUNDS_MIN..=CANVAS_BOUNDS_MAX).contains(&y)
-    });
-    if !all_in_canvas {
+fn is_plausible_first_responder_prepared(sub: &PreparedSubmission, task_idx: i64) -> bool {
+    if sub.any_self_intersection {
         return false;
     }
-    if polys.iter().any(|poly| polygon_has_self_intersection(poly)) {
+    if !(FIRST_RESPONDER_MIN_AREA_NORM..=FIRST_RESPONDER_MAX_AREA_NORM).contains(&sub.total_area) {
         return false;
     }
-    let area = total_submission_area(polys);
-    if !(FIRST_RESPONDER_MIN_AREA_NORM..=FIRST_RESPONDER_MAX_AREA_NORM).contains(&area) {
-        return false;
-    }
-    let [sx, sy] = polygons_centroid(polys);
+    let [sx, sy] = sub.centroid;
     let [tx, ty] = sample_target_center_norm(task_idx);
     let dist_target = ((sx - tx).powi(2) + (sy - ty).powi(2)).sqrt();
     dist_target <= FIRST_RESPONDER_MAX_CENTER_DIST
+}
+
+#[cfg(test)]
+fn is_plausible_first_responder(polys: &[Vec<[f64; 2]>], task_idx: i64) -> bool {
+    let prepared = prepare_submission(polys.to_vec());
+    is_plausible_first_responder_prepared(&prepared, task_idx)
+}
+
+/// Snapshot of the reference state used to grade a task outside the global write lock.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum GradingReference {
+    /// Explicit admin `/pd consensus <idx> <bool>` override (`false`, or `true` with no votes yet).
+    ExplicitOverride(bool),
+    /// Deterministic control task (`is_control_task(idx)`).
+    Control,
+    /// Standard task with existing crowd consensus polygons (or centroid-square fallback).
+    CrowdReference(Vec<Vec<[f64; 2]>>),
+    /// Standard task with no established crowd consensus yet (first responder candidate).
+    FirstResponder,
 }
 
 fn load_crowd_consensus_polygons(
@@ -971,9 +1067,17 @@ fn load_crowd_consensus_polygons(
         if let Some(ref raw_json) = task.payload_json {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) {
                 if let Some(poly_val) = val.get(CROWD_CONSENSUS_POLYGONS_KEY) {
-                    if let Some(py) = json_value_to_pyrep(poly_val, 0) {
-                        if let Some(polys) = extract_submission_polygons(&py) {
-                            return Some(polys);
+                    if let Ok(raw_polys) =
+                        serde_json::from_value::<Vec<Vec<[f64; 2]>>>(poly_val.clone())
+                    {
+                        if !raw_polys.is_empty() && raw_polys.len() <= MAX_POLYGONS_PER_SUBMISSION {
+                            let cleaned: Option<Vec<Vec<[f64; 2]>>> = raw_polys
+                                .iter()
+                                .map(|poly| clean_single_polygon(poly))
+                                .collect();
+                            if let Some(polys) = cleaned {
+                                return Some(polys);
+                            }
                         }
                     }
                 }
@@ -992,22 +1096,34 @@ fn task_has_crowd_consensus(task: &ProjectDiscoveryTaskData) -> bool {
         .is_some_and(|v| v.get(CROWD_CONSENSUS_POLYGONS_KEY).is_some())
 }
 
-pub(crate) fn ensure_store_task_capacity(store: &mut ProjectDiscoveryStore, keep_idx: i64) {
+fn ensure_store_task_capacity(
+    store: &mut ProjectDiscoveryStore,
+    keep_idx: i64,
+    allow_evicting_consensus: bool,
+) -> bool {
     while store.tasks.len() >= MAX_CACHED_TASKS && !store.tasks.contains_key(&keep_idx) {
-        let evict_idx = store
+        let mut evict_idx = store
             .tasks
             .iter()
             .filter(|(&idx, task)| idx != keep_idx && !task_has_crowd_consensus(task))
             .map(|(&idx, _)| idx)
-            .min()
-            .or_else(|| store.tasks.keys().copied().filter(|&idx| idx != keep_idx).min());
+            .min();
+        if evict_idx.is_none() && allow_evicting_consensus {
+            evict_idx = store
+                .tasks
+                .keys()
+                .copied()
+                .filter(|&idx| idx != keep_idx)
+                .min();
+        }
         match evict_idx {
             Some(idx) => {
                 store.tasks.remove(&idx);
             }
-            None => break,
+            None => return false,
         }
     }
+    true
 }
 
 pub(crate) fn insert_bounded_store_task_if_absent(
@@ -1018,7 +1134,11 @@ pub(crate) fn insert_bounded_store_task_if_absent(
     if store.tasks.contains_key(&task_idx) {
         return;
     }
-    ensure_store_task_capacity(store, task_idx);
+    // Never evict an entry holding crowd consensus polygons merely to cache an un-voted task.
+    let allow_evicting_consensus = task_has_crowd_consensus(&task);
+    if !ensure_store_task_capacity(store, task_idx, allow_evicting_consensus) {
+        return;
+    }
     store.tasks.insert(task_idx, task);
 }
 
@@ -1027,7 +1147,7 @@ fn save_crowd_consensus_polygons(
     req_task_index: i64,
     polys: &[Vec<[f64; 2]>],
 ) {
-    ensure_store_task_capacity(store, req_task_index);
+    ensure_store_task_capacity(store, req_task_index, true);
     let task = store
         .tasks
         .entry(req_task_index)
@@ -1043,6 +1163,185 @@ fn save_crowd_consensus_polygons(
     }
 }
 
+/// Record a vote in `bucket` with per-character deduplication and a bounded history cap
+/// (`MAX_VOTE_SUBMISSIONS_PER_TASK`), evicting the oldest inaccurate entry before accurate ones.
+/// Returns `true` when this vote adds a newly accurate character contribution to the bucket.
+fn record_bucket_vote(
+    bucket: &mut TaskVoteBucket,
+    char_id: i64,
+    centroid: [f64; 2],
+    accurate: bool,
+) -> bool {
+    if let Some(existing) = bucket.submissions.iter_mut().find(|s| s.0 == char_id) {
+        let was_accurate = existing.2;
+        *existing = (char_id, centroid, accurate);
+        return !was_accurate && accurate;
+    }
+    if bucket.submissions.len() >= MAX_VOTE_SUBMISSIONS_PER_TASK {
+        let evict_pos = bucket
+            .submissions
+            .iter()
+            .position(|s| !s.2)
+            .unwrap_or(0);
+        bucket.submissions.remove(evict_pos);
+    }
+    bucket.submissions.push((char_id, centroid, accurate));
+    accurate
+}
+
+pub(crate) fn snapshot_grading_reference_parts(
+    store: &ProjectDiscoveryStore,
+    votes: &HashMap<i64, TaskVoteBucket>,
+    req_task_index: i64,
+) -> GradingReference {
+    if let Some(&consensus) = store.task_consensus_by_index.get(&req_task_index) {
+        let explicit_override = !consensus || !votes.contains_key(&req_task_index);
+        if explicit_override {
+            return GradingReference::ExplicitOverride(consensus);
+        }
+    }
+    if is_control_task(req_task_index) {
+        return GradingReference::Control;
+    }
+    if let Some(ref_polys) = votes
+        .get(&req_task_index)
+        .and_then(|b| load_crowd_consensus_polygons(store, b, req_task_index))
+    {
+        return GradingReference::CrowdReference(ref_polys);
+    }
+    GradingReference::FirstResponder
+}
+
+pub(crate) fn snapshot_grading_reference(
+    snap: &WorldStateSnapshot,
+    req_task_index: i64,
+) -> GradingReference {
+    snapshot_grading_reference_parts(
+        &snap.seasons_and_campaigns.project_discovery_store,
+        &snap.seasons_and_campaigns.project_discovery_votes,
+        req_task_index,
+    )
+}
+
+/// Evaluate a precomputed submission against `grading_ref` without touching or locking DB state.
+pub(crate) fn evaluate_prepared_against_reference(
+    sub: &PreparedSubmission,
+    req_task_index: i64,
+    grading_ref: &GradingReference,
+) -> (f64, bool) {
+    match grading_ref {
+        GradingReference::ExplicitOverride(consensus) => {
+            let sample_acc = if *consensus { 1.0 } else { 0.0 };
+            (sample_acc, *consensus)
+        }
+        GradingReference::Control => {
+            let ref_polys = vec![control_solution_polygon(req_task_index)];
+            let iou = compute_prepared_iou(sub, &ref_polys);
+            let accurate = iou >= CONTROL_IOU_ACCURACY_THRESHOLD;
+            (iou, accurate)
+        }
+        GradingReference::CrowdReference(ref_polys) => {
+            let iou = compute_prepared_iou(sub, ref_polys);
+            let accurate = iou >= CONTROL_IOU_ACCURACY_THRESHOLD;
+            (iou, accurate)
+        }
+        GradingReference::FirstResponder => {
+            if is_plausible_first_responder_prepared(sub, req_task_index) {
+                (1.0, true)
+            } else {
+                (0.0, false)
+            }
+        }
+    }
+}
+
+/// Commit a precomputed grade directly into `votes` and `store` in place (zero map clones,
+/// zero geometry computation inside the write transaction).
+pub(crate) fn record_graded_submission(
+    votes: &mut HashMap<i64, TaskVoteBucket>,
+    store: &mut ProjectDiscoveryStore,
+    char_id: i64,
+    req_task_index: i64,
+    sub: &PreparedSubmission,
+    grading_ref: &GradingReference,
+    grade: (f64, bool),
+) -> (f64, bool) {
+    match grading_ref {
+        GradingReference::ExplicitOverride(consensus) => {
+            let sample_acc = if *consensus { 1.0 } else { 0.0 };
+            (sample_acc, *consensus)
+        }
+        GradingReference::Control => {
+            let (iou, accurate) = grade;
+            let bucket = votes.entry(req_task_index).or_default();
+            record_bucket_vote(bucket, char_id, sub.centroid, accurate);
+            (iou, accurate)
+        }
+        GradingReference::CrowdReference(_) => {
+            let (iou, accurate) = grade;
+            let bucket = votes.entry(req_task_index).or_default();
+            let newly_accurate = record_bucket_vote(bucket, char_id, sub.centroid, accurate);
+            if accurate {
+                let acc_count = bucket.submissions.iter().filter(|s| s.2).count().max(1) as f64;
+                if newly_accurate {
+                    if let Some([cx, cy]) = bucket.consensus_centroid {
+                        bucket.consensus_centroid = Some([
+                            (cx * (acc_count - 1.0) + sub.centroid[0]) / acc_count,
+                            (cy * (acc_count - 1.0) + sub.centroid[1]) / acc_count,
+                        ]);
+                    } else {
+                        bucket.consensus_centroid = Some(sub.centroid);
+                    }
+                }
+                if acc_count >= 2.0 {
+                    store.task_consensus_by_index.insert(req_task_index, true);
+                }
+            }
+            (iou, accurate)
+        }
+        GradingReference::FirstResponder => {
+            let (_, plausible) = grade;
+            let bucket = votes.entry(req_task_index).or_default();
+            record_bucket_vote(bucket, char_id, sub.centroid, plausible);
+            if plausible {
+                bucket.consensus_centroid = Some(sub.centroid);
+                save_crowd_consensus_polygons(store, req_task_index, &sub.polys);
+                (1.0, true)
+            } else {
+                (0.0, false)
+            }
+        }
+    }
+}
+
+pub(crate) fn grade_and_record_classification_in_parts(
+    votes: &mut HashMap<i64, TaskVoteBucket>,
+    store: &mut ProjectDiscoveryStore,
+    char_id: i64,
+    req_task_index: i64,
+    classification_arg: &PyRep,
+) -> (f64, bool) {
+    let grading_ref = snapshot_grading_reference_parts(store, votes, req_task_index);
+    if let GradingReference::ExplicitOverride(consensus) = grading_ref {
+        let sample_acc = if consensus { 1.0 } else { 0.0 };
+        return (sample_acc, consensus);
+    }
+    let Some(submitted_polys) = extract_submission_polygons(classification_arg) else {
+        return (0.0, false);
+    };
+    let prepared = prepare_submission(submitted_polys);
+    let grade = evaluate_prepared_against_reference(&prepared, req_task_index, &grading_ref);
+    record_graded_submission(
+        votes,
+        store,
+        char_id,
+        req_task_index,
+        &prepared,
+        &grading_ref,
+        grade,
+    )
+}
+
 /// Evaluate accuracy of a player's gate polygon submission via 2D polygon IoU against
 /// `control_solution` (for control tasks) or persisted multi-player crowd consensus polygons
 /// (for standard tasks). Coordinate-free/malformed inputs return `(0.0, false)` unless an
@@ -1054,71 +1353,13 @@ pub fn grade_and_record_classification(
     req_task_index: i64,
     classification_arg: &PyRep,
 ) -> (f64, bool) {
-    let parsed_polys = extract_submission_polygons(classification_arg);
-    let mut votes = load_vote_map(snap);
-
-    if let Some(&consensus) = store.task_consensus_by_index.get(&req_task_index) {
-        let explicit_override = !consensus
-            || parsed_polys.is_none()
-            || !votes.contains_key(&req_task_index);
-        if explicit_override {
-            let sample_acc = if consensus { 1.0 } else { 0.0 };
-            return (sample_acc, consensus);
-        }
-    }
-
-    let Some(submitted_polys) = parsed_polys else {
-        return (0.0, false);
-    };
-    let centroid = polygons_centroid(&submitted_polys);
-    let is_control = req_task_index % 5 == 0;
-
-    let (sample_acc, is_accurate) = if is_control {
-        let ref_polys = vec![control_solution_polygon(req_task_index)];
-        let iou = compute_polygons_iou(&submitted_polys, &ref_polys);
-        let accurate = iou >= CONTROL_IOU_ACCURACY_THRESHOLD;
-        let bucket = votes.entry(req_task_index).or_default();
-        bucket.submissions.push((char_id, centroid, accurate));
-        (iou, accurate)
-    } else {
-        let existing_consensus = votes
-            .get(&req_task_index)
-            .and_then(|b| load_crowd_consensus_polygons(store, b, req_task_index));
-        let bucket = votes.entry(req_task_index).or_default();
-        if let Some(ref_polys) = existing_consensus {
-            let iou = compute_polygons_iou(&submitted_polys, &ref_polys);
-            let accurate = iou >= CONTROL_IOU_ACCURACY_THRESHOLD;
-            bucket.submissions.push((char_id, centroid, accurate));
-            if accurate {
-                let acc_count = bucket.submissions.iter().filter(|s| s.2).count().max(1) as f64;
-                if let Some([cx, cy]) = bucket.consensus_centroid {
-                    bucket.consensus_centroid = Some([
-                        (cx * (acc_count - 1.0) + centroid[0]) / acc_count,
-                        (cy * (acc_count - 1.0) + centroid[1]) / acc_count,
-                    ]);
-                } else {
-                    bucket.consensus_centroid = Some(centroid);
-                }
-                if acc_count >= 2.0 {
-                    store.task_consensus_by_index.insert(req_task_index, true);
-                }
-            }
-            (iou, accurate)
-        } else {
-            let plausible = is_plausible_first_responder(&submitted_polys, req_task_index);
-            bucket.submissions.push((char_id, centroid, plausible));
-            if plausible {
-                bucket.consensus_centroid = Some(centroid);
-                save_crowd_consensus_polygons(store, req_task_index, &submitted_polys);
-                (1.0, true)
-            } else {
-                (0.0, false)
-            }
-        }
-    };
-
-    save_vote_map(snap, &votes);
-    (sample_acc, is_accurate)
+    grade_and_record_classification_in_parts(
+        &mut snap.seasons_and_campaigns.project_discovery_votes,
+        store,
+        char_id,
+        req_task_index,
+        classification_arg,
+    )
 }
 
 #[cfg(test)]

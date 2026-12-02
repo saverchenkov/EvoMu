@@ -174,7 +174,7 @@ fn test_project_discovery_tasks_tutorials_classifications_and_slash() {
         &[
             PyRep::String("task_1".into()),
             PyRep::String(
-                "{\"gates\":[[[0.52,0.24],[0.76,0.24],[0.76,0.48],[0.52,0.48]]]}".into(),
+                "{\"polygons\":[[[0.52,0.24],[0.76,0.24],[0.76,0.48],[0.52,0.48]]]}".into(),
             ),
         ],
         &kw,
@@ -193,7 +193,7 @@ fn test_project_discovery_tasks_tutorials_classifications_and_slash() {
         &[
             PyRep::Integer(1),
             PyRep::String(
-                "{\"gates\":[[[0.52,0.24],[0.76,0.24],[0.76,0.48],[0.52,0.48]]]}".into(),
+                "{\"polygons\":[[[0.52,0.24],[0.76,0.24],[0.76,0.48],[0.52,0.48]]]}".into(),
             ),
         ],
         &kw
