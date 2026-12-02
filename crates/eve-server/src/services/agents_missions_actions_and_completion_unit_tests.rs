@@ -5180,4 +5180,206 @@ async fn epic_arc_dual_legacy_and_canonical_coalescing_across_completion_restart
     .unwrap();
     let expected_ft = (cd_until as i64) * 10_000_000 + 116_444_736_000_000_000;
     assert_eq!(replay_ts, PyRep::Integer(expected_ft));
+
+    // F. Completing an accepted mission while an active 90-day cooldown is present across coalesced
+    //    dual rows (or multi-agent pre-accepted missions) must preserve cooldown_until_unix,
+    //    completed_at_unix, and chosen_branch, reject subsequent offers/branching with
+    //    EpicArcOnCooldown, and prune any older expired completed sibling rows.
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[
+                EpicArcStateEntry {
+                    epic_arc_id: 2,
+                    agent_id: arc_ag.agent_id,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_603],
+                    chosen_branch: Some("ActiveCooldownBranch".into()),
+                    completed_at_unix: Some(now - 10),
+                    cooldown_until_unix: Some(cd_until),
+                },
+                EpicArcStateEntry {
+                    epic_arc_id: arc_id,
+                    agent_id: other_caldari_arc_ag,
+                    faction_id: 500_001,
+                    chapter: 3,
+                    completed_missions: vec![14_616],
+                    chosen_branch: Some("StaleExpiredBranch".into()),
+                    completed_at_unix: Some(now - 8_000_000),
+                    cooldown_until_unix: Some(now - 100),
+                },
+            ],
+        );
+        mission_fixture::insert(
+            snap,
+            make_timed_mission(
+                14_616,
+                char_id,
+                other_caldari_arc_ag,
+                sys_id,
+                "Accepted",
+                None,
+                now + 86_400,
+                Some(now + 86_400),
+            )
+            .origin_station_id(Some(st_id)),
+        );
+    });
+    let mut sess_other = char_session(
+        char_id,
+        ctx.sde.agents[&other_caldari_arc_ag].solar_system_id,
+        ctx.sde.agents[&other_caldari_arc_ag].station_id,
+    );
+    let cd_comp = call_agent_mgr(
+        &ctx,
+        &mut sess_other,
+        "DoAction",
+        &[
+            PyRep::Integer(6),
+            PyRep::Integer(other_caldari_arc_ag),
+            PyRep::Integer(14_616),
+        ],
+        &kw,
+    )
+    .await
+    .expect("completing already-accepted mission during active cooldown succeeds");
+    assert_eq!(
+        agent_action_info(&cd_comp).dict_get("state"),
+        Some(&PyRep::String("Completed".into()))
+    );
+    ctx.db.with_snapshot(|snap| {
+        let states = load_epic_arc_states(snap, char_id);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].epic_arc_id, arc_id);
+        assert_eq!(states[0].completed_at_unix, Some(now - 10));
+        assert_eq!(states[0].cooldown_until_unix, Some(cd_until));
+        assert_eq!(
+            states[0].chosen_branch.as_deref(),
+            Some("ActiveCooldownBranch")
+        );
+        assert_eq!(states[0].completed_missions, vec![14_603, 14_616]);
+    });
+    let branch_cd_err = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[
+            PyRep::Integer(18),
+            PyRep::Integer(arc_ag.agent_id),
+            PyRep::String("ShouldNotOverwrite".into()),
+        ],
+        &kw,
+    )
+    .await
+    .expect_err("branching during active cooldown must reject with EpicArcOnCooldown");
+    assert_eq!(branch_cd_err.code, "EpicArcOnCooldown");
+    for offer_action in [1_i64, 2_i64] {
+        let reoffer_cd_err = call_agent_mgr(
+            &ctx,
+            &mut sess,
+            "DoAction",
+            &[PyRep::Integer(offer_action), PyRep::Integer(arc_ag.agent_id)],
+            &kw,
+        )
+        .await
+        .expect_err("DoAction(1/2) must still enforce preserved active cooldown");
+        assert_eq!(reoffer_cd_err.code, "EpicArcOnCooldown");
+    }
+
+    // Multi-agent pre-accepted second mission must not wipe or reset the freshly set 90-day cooldown.
+    let mut multi_legacy = vec![14_603_u32];
+    for offset in 1..req_count.saturating_sub(1) {
+        multi_legacy.push(90_300 + offset as u32);
+    }
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, char_id);
+        save_epic_arc_states(
+            snap,
+            char_id,
+            &[EpicArcStateEntry {
+                epic_arc_id: arc_id,
+                agent_id: arc_ag.agent_id,
+                faction_id: 500_001,
+                chapter: 2,
+                completed_missions: multi_legacy,
+                chosen_branch: Some("MainBranch".into()),
+                completed_at_unix: None,
+                cooldown_until_unix: None,
+            }],
+        );
+        mission_fixture::insert(
+            snap,
+            make_timed_mission(
+                14_616,
+                char_id,
+                arc_ag.agent_id,
+                sys_id,
+                "Accepted",
+                None,
+                now + 86_400,
+                Some(now + 86_400),
+            )
+            .origin_station_id(Some(st_id)),
+        );
+        mission_fixture::insert(
+            snap,
+            make_timed_mission(
+                14_603,
+                char_id,
+                other_caldari_arc_ag,
+                sys_id,
+                "Accepted",
+                None,
+                now + 86_400,
+                Some(now + 86_400),
+            )
+            .origin_station_id(Some(st_id)),
+        );
+    });
+    call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[
+            PyRep::Integer(6),
+            PyRep::Integer(arc_ag.agent_id),
+            PyRep::Integer(14_616),
+        ],
+        &kw,
+    )
+    .await
+    .expect("first agent completes final mission and starts 90-day cooldown");
+    call_agent_mgr(
+        &ctx,
+        &mut sess_other,
+        "DoAction",
+        &[
+            PyRep::Integer(6),
+            PyRep::Integer(other_caldari_arc_ag),
+            PyRep::Integer(14_603),
+        ],
+        &kw,
+    )
+    .await
+    .expect("second agent completes pre-accepted mission");
+    ctx.db.with_snapshot(|snap| {
+        let states = load_epic_arc_states(snap, char_id);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0].completed_at_unix, Some(now));
+        assert_eq!(states[0].cooldown_until_unix, Some(now + 7_776_000));
+        assert_eq!(states[0].chosen_branch.as_deref(), Some("MainBranch"));
+    });
+    let multi_reoffer_err = call_agent_mgr(
+        &ctx,
+        &mut sess,
+        "DoAction",
+        &[PyRep::Integer(1), PyRep::Integer(arc_ag.agent_id)],
+        &kw,
+    )
+    .await
+    .expect_err("multi-agent second completion must not wipe 90-day cooldown");
+    assert_eq!(multi_reoffer_err.code, "EpicArcOnCooldown");
 }

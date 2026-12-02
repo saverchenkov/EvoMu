@@ -360,7 +360,8 @@ pub(super) async fn handle_mission_complete_action(
             let mut arcs = load_coalesced_epic_arc_states(ctx, snap, char_id, now);
             if let Some(arc) = arcs.iter_mut().find(|a| a.epic_arc_id == arc_id) {
                 arc.epic_arc_id = arc_id;
-                if arc.completed_at_unix.is_some() {
+                let on_active_cooldown = arc.cooldown_until_unix.is_some_and(|cd| now < cd);
+                if arc.completed_at_unix.is_some() && !on_active_cooldown {
                     arc.completed_missions.clear();
                     arc.chosen_branch = None;
                     arc.completed_at_unix = None;
@@ -370,13 +371,17 @@ pub(super) async fn handle_mission_complete_action(
                 if !arc.completed_missions.contains(&mission_id) {
                     arc.completed_missions.push(mission_id);
                 }
-                let done = arc.completed_missions.len();
-                let computed_chapter = ((done * 3).saturating_add(required_missions - 1) / required_missions).clamp(1, 3) as u32;
-                arc.chapter = arc.chapter.max(computed_chapter);
-                if done >= required_missions {
-                    arc.completed_at_unix = Some(now);
-                    arc.cooldown_until_unix = Some(now + 7_776_000);
-                    arc_completed_now = true;
+                if !on_active_cooldown {
+                    let done = arc.completed_missions.len();
+                    let computed_chapter = ((done * 3).saturating_add(required_missions - 1)
+                        / required_missions)
+                        .clamp(1, 3) as u32;
+                    arc.chapter = arc.chapter.max(computed_chapter);
+                    if done >= required_missions {
+                        arc.completed_at_unix = Some(now);
+                        arc.cooldown_until_unix = Some(now + 7_776_000);
+                        arc_completed_now = true;
+                    }
                 }
             } else {
                 arcs.push(EpicArcStateEntry {
