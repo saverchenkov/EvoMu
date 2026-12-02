@@ -13,9 +13,8 @@ use crate::router::notify_registry::{
     OnGodmaShipEffect, OnModulesDeactivating, OnWeaponBanksChanged, OnWeaponGroupDestroyed,
 };
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{
-    with_mut_combat_runtime_tx_locks, EntropicSpoolState,
-};
+use crate::services::combat_crimewatch::EntropicSpoolState;
+use crate::services::npc_runtime_store;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::InvType;
 
@@ -763,9 +762,9 @@ pub async fn handle_ship_or_npc_destruction(
         if bounty > 0.0 {
             let supp_mult = crate::services::security_mgr::insurgency_suppression_bounty_and_sec_multiplier(ctx, sys_id);
             let eff_bounty = bounty * supp_mult;
-            let bounty_newly_credited = with_mut_combat_runtime_tx_locks(
+            let bounty_newly_credited = npc_runtime_store::with_mut_world_and_npc_runtime(
                 &ctx.db,
-                &*ctx.combat_ephemeral,
+                &ctx.systems.npc_runtime_lock(),
                 |snap, rt| {
                     let _ = rt.destroyed_npc_cache.remove(&target_ball_id);
                     let cw = snap.combat_crimewatch_state.as_inner_mut();

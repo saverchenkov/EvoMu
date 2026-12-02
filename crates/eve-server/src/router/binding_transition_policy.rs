@@ -447,7 +447,7 @@ impl Drop for ReconnectHoldGuard<'_> {
 
 /// Leaf lock rank strictly above `RANK_WORLD_INNER` (40) and `RANK_LEAF` (60) — allowing
 /// callers holding `WorldRepository::inner` + `RANK_LEAF` locks (`cluster_tick` ->
-/// `combat_ephemeral`) to read `reconnect_hold_session` without same-rank inversion — and
+/// `npc_runtime`) to read `reconnect_hold_session` without same-rank inversion — and
 /// strictly below `RANK_CLOCK` (70), with zero inner locks acquired while held (`#1190`).
 
 fn current_scene_target_object_id(session: &SessionState, service: &str) -> Option<i64> {
@@ -1001,7 +1001,10 @@ impl ServerContext {
     ) -> Vec<PreparedDepartedBinding> {
         let mut prepared = Vec::new();
         for entry in entries {
-            if entry.session_id == 0 {
+            if entry.session_id == 0
+                || (entry.service == "invbroker"
+                    && crate::services::inventory_bound::is_simulated_ship_stub_id(entry.object_id))
+            {
                 continue;
             }
             let retain_entry = policy_retains_departed_binding(&entry.service);
@@ -1677,6 +1680,151 @@ impl ServerContext {
         self.retain_bound_objects(|_, e| {
             !(e.session_id == session_id && e.character_id == char_id && e.service == "skillMgr2")
         });
+    }
+}
+
+/// Returns `true` when `reason` never invalidates any bound object or simulated fitting stub.
+pub(crate) fn is_non_invalidating_transition_reason(reason: &str) -> bool {
+    matches!(reason, "set_account_key" | "login")
+}
+
+/// Returns `true` when `reason` represents a cross-system / space-jump transition.
+pub(crate) fn is_space_jump_transition_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "stargate_jump"
+            | "wormhole_jump"
+            | "jump_drive"
+            | "cyno_jump"
+            | "filamentJump"
+            | "filament_jump"
+            | "abyssal_entry"
+            | "abyssal_exit"
+            | "void_entry"
+            | "void_exit"
+            | "pvp_arena_entry"
+            | "pvp_arena_exit"
+            | "jump_bridge"
+            | "shipcaster"
+            | "tourney_teleport"
+    )
+}
+
+/// Single shared keep/drop policy outcome for `invbroker` bindings and simulated fitting stubs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InvbrokerTransitionDecision {
+    KeepAlways,
+    DropAlways,
+    KeepIfLocationMatches,
+}
+
+/// Classifies how a session-transition `reason` treats `invbroker` bindings and simulated stubs.
+pub(crate) fn classify_invbroker_transition(reason: &str) -> InvbrokerTransitionDecision {
+    if matches!(
+        reason,
+        "set_account_key" | "login" | "corp_change" | "fleet_change"
+    ) {
+        return InvbrokerTransitionDecision::KeepAlways;
+    }
+    if is_space_jump_transition_reason(reason)
+        || matches!(
+            reason,
+            "logout"
+                | "clone_jump"
+                | "podding"
+                | "self_destruct_clone"
+                | "ship_loss"
+                | "clone_swap"
+                | "teleport"
+                | "slash_teleport"
+                | "death_respawn"
+                | "respawn"
+                | "moveme"
+        )
+    {
+        return InvbrokerTransitionDecision::DropAlways;
+    }
+    InvbrokerTransitionDecision::KeepIfLocationMatches
+}
+
+/// Returns `true` when a simulated stub entry at `(entry_is_docked, entry_bound_location_id)` must
+/// be invalidated by transition `(system_id, active_dock_id, reason)`.
+pub(crate) fn should_invalidate_simulated_stub_on_transition(
+    entry_is_docked: bool,
+    entry_bound_location_id: i64,
+    system_id: u32,
+    active_dock_id: Option<i64>,
+    reason: &str,
+) -> bool {
+    match classify_invbroker_transition(reason) {
+        InvbrokerTransitionDecision::KeepAlways => false,
+        InvbrokerTransitionDecision::DropAlways => true,
+        InvbrokerTransitionDecision::KeepIfLocationMatches => {
+            entry_is_docked != active_dock_id.is_some()
+                || entry_bound_location_id != active_dock_id.unwrap_or_else(|| i64::from(system_id))
+        }
+    }
+}
+
+/// Returns `true` when a bound simulated stub (`GH #1631`) owned by `(session_id, char_id)` must be
+/// invalidated across `(system_id, active_dock_id, reason)`.
+pub(crate) fn should_invalidate_simulated_stub_binding(
+    ctx: &ServerContext,
+    session_id: u64,
+    char_id: i64,
+    item_id: i64,
+    system_id: u32,
+    active_dock_id: Option<i64>,
+    reason: &str,
+) -> bool {
+    match classify_invbroker_transition(reason) {
+        InvbrokerTransitionDecision::KeepAlways => false,
+        InvbrokerTransitionDecision::DropAlways => true,
+        InvbrokerTransitionDecision::KeepIfLocationMatches => {
+            match crate::services::inventory_bound::simulated_ship_stub_residency(
+                ctx,
+                session_id,
+                char_id,
+                item_id,
+            ) {
+                None => true,
+                Some((is_docked, bound_loc)) => should_invalidate_simulated_stub_on_transition(
+                    is_docked,
+                    bound_loc,
+                    system_id,
+                    active_dock_id,
+                    reason,
+                ),
+            }
+        }
+    }
+}
+
+/// Unified invalidation predicate for both regular `invbroker` bindings and simulated fitting
+/// stubs across session transitions (`GH #1631`).
+pub(crate) fn should_invalidate_invbroker_bound_object(
+    ctx: &ServerContext,
+    entry: &BoundObjectEntry,
+    system_id: u32,
+    active_dock_id: Option<i64>,
+    reason: &str,
+    regular_inv_in_ctx: bool,
+) -> bool {
+    if crate::services::inventory_bound::is_simulated_ship_stub_id(entry.object_id) {
+        return should_invalidate_simulated_stub_binding(
+            ctx,
+            entry.session_id,
+            entry.character_id,
+            entry.object_id,
+            system_id,
+            active_dock_id,
+            reason,
+        );
+    }
+    match classify_invbroker_transition(reason) {
+        InvbrokerTransitionDecision::KeepAlways => false,
+        InvbrokerTransitionDecision::DropAlways
+        | InvbrokerTransitionDecision::KeepIfLocationMatches => !regular_inv_in_ctx,
     }
 }
 

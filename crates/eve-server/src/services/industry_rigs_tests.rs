@@ -1065,6 +1065,121 @@ fn two_sde_registries_isolate_adjusted_price_overrides_and_base_prices() {
     });
 }
 
+#[test]
+fn industry_rigs_indexed_facility_office_and_shipyard_lookups_avoid_full_table_walks() {
+    let ctx = make_test_context();
+    let corp_id = 98_500_001_i64;
+    let corp_char_id = 90_500_001_i64;
+    let unknown_owner_id = 88_888_001_i64;
+    let station_id = 60_003_760_i64;
+    let sov_sys_id = 30_004_759_u32;
+    let structure_id = 555_100_i64;
+    let corp_fac_item_id = 77_001_i64;
+    let fallback_fac_item_id = 77_002_i64;
+    let office_item_id = 77_003_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap
+            .characters
+            .range(..)
+            .next()
+            .map(|(_, c)| c.clone())
+            .expect("demo character");
+        ch.character_id = corp_char_id;
+        ch.user_id = corp_char_id as u64;
+        ch.corporation_id = corp_id;
+        ch.solar_system_id = 30_000_142;
+        snap.characters.insert(corp_char_id, ch);
+
+        snap.system_states.insert(
+            sov_sys_id,
+            SystemDynamicState {
+                solar_system_id: sov_sys_id,
+                sov_alliance_id: Some(99_000_001),
+                ..Default::default()
+            },
+        );
+        snap.structures.insert(
+            structure_id,
+            UpwellStructureRecord {
+                structure_id,
+                type_id: 35_827,
+                owner_corp_id: corp_id,
+                solar_system_id: sov_sys_id,
+                state: "ShieldVulnerable".into(),
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            corp_fac_item_id,
+            make_item(corp_fac_item_id, 35_827, corp_id, 99_999_001, InventoryFlag::None),
+        );
+        snap.items.insert(
+            fallback_fac_item_id,
+            make_item(fallback_fac_item_id, 35_827, unknown_owner_id, 99_999_002, InventoryFlag::None),
+        );
+        snap.items.insert(
+            office_item_id,
+            make_item(office_item_id, 27, corp_id, station_id, InventoryFlag::Hangar),
+        );
+        snap.items.insert(
+            9_101,
+            make_item(9_101, 2009, corp_id, structure_id, InventoryFlag::ServiceSlot0),
+        );
+        snap.items.insert(
+            9_102,
+            make_item(9_102, 35_877, corp_id, structure_id, InventoryFlag::ServiceSlot1),
+        );
+        snap.items.insert(
+            9_103,
+            make_item(9_103, 43_704, corp_id, structure_id, InventoryFlag::RigSlot0),
+        );
+    });
+
+    let titan_bp = BlueprintInfo {
+        blueprint_type_id: 11_568,
+        product_type_id: 11_567,
+        product_quantity: 1,
+        max_production_limit: 1,
+        manufacturing_time_sec: 1000,
+        research_me_time_sec: 100,
+        research_te_time_sec: 100,
+        copy_time_sec: 100,
+        invention_time_sec: 0,
+        invention_base_probability: 0.0,
+        materials: Vec::new(),
+        activities: HashMap::new(),
+    };
+    let dread_bp = BlueprintInfo {
+        blueprint_type_id: 19_721,
+        product_type_id: 19_720,
+        ..titan_bp.clone()
+    };
+
+    ctx.db.with_snapshot(|s| s.reset_full_table_walk_counts());
+
+    ctx.db.with_snapshot(|snap| {
+        let _rigs = resolve_structure_rig_bonuses_full(&ctx, snap, structure_id, sov_sys_id);
+        let corp_fac = resolve_facility_modifiers_and_system_for_job(&ctx, snap, corp_fac_item_id, None, None)
+            .expect("corp-resolved structure item");
+        assert_eq!(corp_fac.solar_system_id, 30_000_142);
+        assert!(resolve_facility_modifiers_and_system_for_job(&ctx, snap, fallback_fac_item_id, None, None).is_some());
+        assert_eq!(
+            resolve_corp_office_at_facility(snap, true, corp_id, station_id),
+            Some(office_item_id)
+        );
+        assert!(validate_capital_construction_restrictions(
+            &ctx, snap, &titan_bp, 1, sov_sys_id, 35_827, structure_id
+        )
+        .is_ok());
+        assert!(validate_capital_construction_restrictions(
+            &ctx, snap, &dread_bp, 1, sov_sys_id, 35_827, structure_id
+        )
+        .is_ok());
+        assert_eq!(snap.full_table_walk_counts(), (0, 0));
+    });
+}
+
 #[cfg(test)]
 #[path = "industry_rigs_extra_unit_tests.rs"]
 mod extra_unit_tests;

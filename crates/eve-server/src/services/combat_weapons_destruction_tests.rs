@@ -38,9 +38,19 @@ async fn handle_destruction_non_ship_npc_bounty_and_battleship_with_escape_bay()
     assert_eq!(res_ns.corpse_id, 0);
     assert!(res_ns.killmail_hash.is_empty());
 
-    // 2. NPC pirate destruction credits pending bounty, updates sec status, and records killmail
+    // 2. NPC pirate destruction credits pending bounty, updates sec status, records killmail,
+    //    and clears destroyed_npc_cache in the same world+NPC transaction.
     let npc_id = 1_895_000_123i64;
     let npc_ball = spawn_spool_ball(&ctx, sys_id, npc_id, 500_001, DVec3::new(1_000.0, 0.0, 0.0), 0.0, 0.0, 10.0, 0.0).await;
+    let cached_npc = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
+        npc_id,
+        500_001,
+        sys_id,
+        "Pirate",
+    );
+    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+        rt.destroyed_npc_cache.insert(npc_id, cached_npc);
+    });
     let before_sec = ctx.db.with_snapshot(|s| s.characters.get(&attacker_id).map(|c| c.security_status).unwrap());
     let ShipOrNpcDestructionResult {
         kill_id: npc_km,
@@ -63,8 +73,20 @@ async fn handle_destruction_non_ship_npc_bounty_and_battleship_with_escape_bay()
     )
     .await;
     assert!(npc_km > 0 && npc_wreck > 0 && npc_corpse == 0 && !npc_hash.is_empty());
-    let after_sec = ctx.db.with_snapshot(|s| s.characters.get(&attacker_id).map(|c| c.security_status).unwrap());
+    let (after_sec, bounty_credited, pending_bounty) = ctx.db.with_snapshot(|s| {
+        let cw = &s.combat_crimewatch_state;
+        (
+            s.characters.get(&attacker_id).map(|c| c.security_status).unwrap(),
+            cw.bounty_credited_balls.contains(&npc_id),
+            cw.pending_bounty_ticks.get(&(sys_id, attacker_id)).copied(),
+        )
+    });
     assert!(after_sec >= before_sec);
+    assert!(bounty_credited);
+    assert!(pending_bounty.is_some_and(|v| v > 0.0));
+    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+        assert!(!rt.destroyed_npc_cache.contains_key(&npc_id));
+    });
 
     // 3. Player Battleship (24690) with Frigate Escape Bay (11393), fitted module, gift wrap (3468), and courier contract
     let victim_id = 90_000_002i64;

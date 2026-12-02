@@ -225,11 +225,9 @@ pub(crate) async fn handle_mine(
     if drone_ids.is_empty() {
         drone_ids = ctx.db.with_snapshot(|snap| {
             snap.items
-                .values()
+                .items_in_location_with_flag(sys_id as i64, InventoryFlag::None)
                 .filter(|i| {
                     i.owner_id == char_id
-                        && i.location_id == sys_id as i64
-                        && i.flag == InventoryFlag::None
                         && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.group_id == 101)
                 })
                 .map(|i| i.item_id)
@@ -315,10 +313,9 @@ pub(crate) async fn handle_mine(
             .db
             .with_snapshot(|snap| {
                 snap.items
-                    .values()
+                    .items_in_location(ship_id)
                     .find(|it| {
-                        it.location_id == ship_id
-                            && (27..=34).contains(&(it.flag as u16))
+                        (27..=34).contains(&(it.flag as u16))
                             && ctx.sde.types.get(&it.type_id).is_some_and(|t| t.group_id == 515)
                             && snap.module_active_states.contains(&it.item_id)
                     })
@@ -415,8 +412,8 @@ pub(crate) async fn handle_mine(
                 // Drone Mining Augmentor rigs (`group_id == 778`, attr `434` miningUpgradeAmount)
                 let mut rig_bonuses: Vec<f64> = snap
                     .items
-                    .values()
-                    .filter(|i| i.location_id == ship_id && (92..=94).contains(&(i.flag as u16)))
+                    .items_in_location(ship_id)
+                    .filter(|i| (92..=94).contains(&(i.flag as u16)))
                     .filter_map(|i| ctx.sde.types.get(&i.type_id))
                     .filter(|t| t.group_id == 778)
                     .filter_map(|t| t.default_attributes.get(&434).copied())
@@ -652,8 +649,9 @@ pub(crate) async fn handle_mine(
             181 => st.and_then(|t| t.default_attributes.get(&3136)).copied().unwrap_or(0.0),
             _ => st.map(|t| t.capacity).unwrap_or(1000.0),
         };
-        let used: f64 = snap.items.values()
-            .filter(|i| i.location_id == ship_id && i.flag == target_flag)
+        let used: f64 = snap
+            .items
+            .items_in_location_with_flag(ship_id, target_flag)
             .map(|i| ctx.sde.types.get(&i.type_id).map(|t| t.volume).unwrap_or(0.1) * (i.quantity as f64))
             .sum();
         (cap, used)
@@ -1125,8 +1123,8 @@ fn find_corp_office_at_station(
         return None;
     }
     snap.items
-        .values()
-        .find(|it| it.type_id == 27 && it.owner_id == corp_id && it.location_id == station_id)
+        .items_in_location(station_id)
+        .find(|it| it.type_id == 27 && it.owner_id == corp_id)
         .map(|it| it.item_id)
         .or_else(|| {
             snap.corp_governance
@@ -1376,9 +1374,8 @@ fn resolve_ship_hold_dest(
             sde,
         )
         .with_character_skills(char_skills.clone());
-        for it in snap.items.values() {
-            if it.location_id == dest_item.item_id
-                && matches!(it.flag as u16, 11..=34 | 92..=94 | 125..=132)
+        for it in snap.items.items_in_location(dest_item.item_id) {
+            if matches!(it.flag as u16, 11..=34 | 92..=94 | 125..=132)
                 && sde.types.get(&it.type_id).is_none_or(|t| t.category_id != 8)
             {
                 let online = snap
@@ -1841,9 +1838,7 @@ fn validate_planned_reprocess_capacities(
     for ((ship_id, flag), acc) in ship_holds {
         let existing_used = sum_items_volume_m3(
             sde,
-            snap.items
-                .values()
-                .filter(|it| it.location_id == ship_id && it.flag == flag),
+            snap.items.items_in_location_with_flag(ship_id, flag),
         );
         let net_used = (existing_used - acc.freed_m3).max(0.0);
         if acc.cap_m3 <= 0.0 || net_used + acc.added_m3 > acc.cap_m3 + 1e-4 {
@@ -1859,7 +1854,7 @@ fn validate_planned_reprocess_capacities(
     for (cont_id, acc) in containers {
         let existing_used = sum_items_volume_m3(
             sde,
-            snap.items.values().filter(|it| it.location_id == cont_id),
+            snap.items.items_in_location(cont_id),
         );
         let net_used = (existing_used - acc.freed_m3).max(0.0);
         if acc.cap_m3 <= 0.0 || net_used + acc.added_m3 > acc.cap_m3 + 1e-4 {
@@ -2047,7 +2042,7 @@ pub async fn handle(
                         });
                     }
                     if item.singleton
-                        || snap.items.values().any(|child| child.location_id == item_id)
+                        || snap.items.ids_in_location(item_id).next().is_some()
                     {
                         return Err(BridgeRpcError {
                             code: "ItemMustBeRepackaged".into(),

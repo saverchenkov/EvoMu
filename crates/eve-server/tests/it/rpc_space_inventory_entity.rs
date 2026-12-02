@@ -18,9 +18,8 @@ use eve_proto::{BridgeRpcError, PyRep};
 use super::common;
 use eve_server::combat::npc_ai::npc_test_helpers::seed_npc_entity;
 use eve_server::router::ServerContext;
-use eve_server::services::combat_crimewatch::{
-    with_combat_runtime, ExtendedNpcEntity,
-};
+use eve_server::services::combat_crimewatch::ExtendedNpcEntity;
+use eve_server::services::npc_runtime_store;
 
 const SYS_JITA: u32 = 30_000_142;
 const STATION_JITA_4_4: i64 = 60_003_760;
@@ -939,7 +938,9 @@ async fn test_entity_grid_ai_behavior_and_shipping() {
         dict_get(&enable_dbg, "targetEntityID"),
         Some(&PyRep::Integer(char_id))
     );
-    assert!(with_combat_runtime(&ctx, |rt| rt.behavior_debugging_active.contains(&char_id)));
+    assert!(npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+        rt.behavior_debugging_active.contains(&char_id)
+    }));
 
     let disable_dbg = rpc_call(&ctx, &mut sess, "entity", "DisableBehaviorDebugging", &[], &kw)
         .await
@@ -948,7 +949,9 @@ async fn test_entity_grid_ai_behavior_and_shipping() {
         dict_get(&disable_dbg, "behaviorDebuggingEnabled"),
         Some(&PyRep::Bool(false))
     );
-    assert!(!with_combat_runtime(&ctx, |rt| rt.behavior_debugging_active.contains(&char_id)));
+    assert!(!npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+        rt.behavior_debugging_active.contains(&char_id)
+    }));
 
     // 2. Spawn NPC entities in space for AI Behavior Tree & Enemy Cluster queries
     let npc_1_id = 940_501;

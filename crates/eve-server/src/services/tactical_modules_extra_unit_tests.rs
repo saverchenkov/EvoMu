@@ -1644,7 +1644,7 @@ async fn lance_locks_and_debuffs_survive_sqlite_restart_including_titan_aoe_doom
         });
         spawn_ship_ball_with_cs(&ctx, null_sys_id, titan_ship, titan_tid, titan_char, 1_000_125, DVec3::new(0.0, 500_000.0, 0.0), 100_000.0).await;
 
-        // 1. Titan AoE Doomsday writes onto PersistedCombatCrimewatchState (fixing instance_id vs db_ptr_key split-brain)
+        // 1. Titan AoE Doomsday writes onto PersistedCombatCrimewatchState (fixing instance_id vs database-identity split-brain)
         crate::services::doomsday_aoe_ops::activate_cone_doomsday(
             &ctx,
             titan_char,

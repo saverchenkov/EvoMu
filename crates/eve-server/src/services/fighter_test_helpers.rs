@@ -2,7 +2,7 @@
 //!
 //! Compiled under `#[cfg(any(test, feature = "testkit"))]` so both unit tests (`--lib`) and
 //! integration tests (`--test it`) access per-system fighter state without touching `ServerContext`
-//! or `CombatRuntimeState`, routing seamlessly across live `SystemActor`s and cold SQLite
+//! directly, routing seamlessly across live `SystemActor`s and cold SQLite
 //! `KIND_FIGHTERS` checkpoints without calling `get_or_spawn`.
 
 #![forbid(unsafe_code)]

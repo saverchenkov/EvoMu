@@ -672,6 +672,7 @@ async fn restart_rehydration_syncs_combat_runtime_persists_dsg_and_rebuilds_ai_e
             });
         });
         assert!(ctx1.systems.stop_system(sys_id).await);
+        ctx1.sync_runtime_to_db();
         (db, dsg_npcs, fb_k, fb_wh)
     };
 
@@ -708,10 +709,6 @@ async fn restart_rehydration_syncs_combat_runtime_persists_dsg_and_rebuilds_ai_e
         .wake_for_session_arrival_async(sys_id, crate::system_actor::SessionArrivalWakeReason::Jump)
         .await.expect("restart rehydration wake");
     assert_eq!((ctx2.db.state_epoch(), ctx2.db.tx_commit_count()), (e_restart, c_restart), "rehydrate must perform 0 DB writes");
-    {
-        let rt = ctx2.combat_ephemeral.read().unwrap();
-        assert!(rt.is_synced_with_db(ctx2.db.combat_state_epoch(), ctx2.db.combat_runtime_epoch()));
-    }
     for &bid in &dsg_npc_ids {
         assert!(
             crate::services::combat_crimewatch::has_extended_npc(&ctx2, sys_id, bid)

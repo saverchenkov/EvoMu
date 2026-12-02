@@ -5983,3 +5983,61 @@ async fn gh1545_rig_autofit_and_invbroker_add_unfit_sync_capacity() {
         "invbroker.Add unfit Medium Cargohold Optimization I",
     );
 }
+
+#[tokio::test]
+async fn indexed_unit_list_and_jetcan_despawn_avoid_full_table_walks() {
+    let ctx = test_ctx();
+    let char_id = 95_543_001_i64;
+    let corp_id = 98_543_001_i64;
+    let sys_id = 30_000_142_u32;
+    let loc_id = 60_543_001_i64;
+    let ship_id = 910_543_000_i64;
+    let hangar_item = 910_543_001_i64;
+    let cargo_item = 910_543_002_i64;
+    let empty_jetcan = 910_543_010_i64;
+    let full_jetcan = 910_543_011_i64;
+    let jetcan_child = 910_543_012_i64;
+
+    ensure_char(&ctx, char_id, corp_id, Some(loc_id), sys_id, ship_id);
+    insert_item(&ctx, hangar_item, 34, char_id, loc_id, InventoryFlag::Hangar, 10, false);
+    insert_item(&ctx, cargo_item, 34, char_id, loc_id, InventoryFlag::Cargo, 5, false);
+    insert_item(&ctx, empty_jetcan, 23, char_id, i64::from(sys_id), InventoryFlag::None, 1, true);
+    insert_item(&ctx, full_jetcan, 23, char_id, i64::from(sys_id), InventoryFlag::None, 1, true);
+    insert_item(&ctx, jetcan_child, 34, char_id, full_jetcan, InventoryFlag::None, 3, false);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for offset in 0..250_i64 {
+            let iid = 910_600_000 + offset;
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: 34,
+                    owner_id: char_id,
+                    location_id: 60_600_000 + offset,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    ctx.db.with_snapshot(|s| s.reset_full_table_walk_counts());
+    let rows = ctx.db.with_snapshot(|snap| {
+        collect_unit_list_rows(&ctx, snap, loc_id, Some(&[InventoryFlag::Hangar as i64]))
+    });
+    assert_eq!(rows.len(), 1);
+    assert!(!despawn_empty_jetcan_if_needed(&ctx, Some(sys_id), full_jetcan).await);
+    assert!(despawn_empty_jetcan_if_needed(&ctx, Some(sys_id), empty_jetcan).await);
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.full_table_walk_counts()),
+        (0, 0),
+        "collect_unit_list_rows and despawn_empty_jetcan_if_needed must make zero full-table walks"
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&empty_jetcan));
+        assert!(snap.items.contains_key(&full_jetcan));
+        assert!(snap.items.contains_key(&jetcan_child));
+    });
+}

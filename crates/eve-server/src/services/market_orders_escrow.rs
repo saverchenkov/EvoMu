@@ -79,6 +79,25 @@ pub(crate) fn resolve_multi_sell_entry_source(
     .map_err(RpcFault::into_bridge_rpc_error)
 }
 
+fn has_positive_contents(snap: &eve_db::WorldStateSnapshot, container_id: i64) -> bool {
+    snap.items
+        .items_in_location(container_id)
+        .any(|other| other.item_id != container_id && other.quantity > 0)
+}
+
+fn sellable_owner_candidates(
+    snap: &eve_db::WorldStateSnapshot,
+    char_id: i64,
+    caller_corp_id: i64,
+    use_corp: bool,
+) -> impl Iterator<Item = &InventoryItemRecord> {
+    let extra = (use_corp && caller_corp_id > 0 && caller_corp_id != char_id)
+        .then(|| snap.items.items_owned_by(caller_corp_id))
+        .into_iter()
+        .flatten();
+    snap.items.items_owned_by(char_id).chain(extra)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_multi_sell_entry_source_fault(
     ctx: &ServerContext,
@@ -119,18 +138,14 @@ pub(crate) fn resolve_multi_sell_entry_source_fault(
     let item_id = if raw_item_id > 0 {
         raw_item_id
     } else {
-        let found_id = snap
-            .items
-            .values()
+        let found_id = sellable_owner_candidates(snap, char_id, caller_corp_id, use_corp)
             .filter(|i| {
                 i.type_id == type_id
                     && effective_qty(i) >= quantity_i32
                     && !i.singleton
                     && is_sellable_item(i)
                     && !is_courier_item(i.item_id)
-                    && !snap.items.values().any(|other| {
-                        other.item_id != i.item_id && other.location_id == i.item_id && other.quantity > 0
-                    })
+                    && !has_positive_contents(snap, i.item_id)
             })
             // Prefer station-hangar stacks deterministically before ship cargo when both exist.
             .min_by_key(|i| {
@@ -153,17 +168,14 @@ pub(crate) fn resolve_multi_sell_entry_source_fault(
             if let Some(pool_map) = sim_expired_pool.as_deref_mut() {
                 let target_owner = if use_corp { caller_corp_id } else { char_id };
                 let target_flag = if use_corp { InventoryFlag::Deliveries } else { InventoryFlag::Hangar };
-                let merge_stack = snap.items.values().find(|i| {
+                let merge_stack = snap.items.items_owned_by(target_owner).find(|i| {
                     i.type_id == type_id
-                        && i.owner_id == target_owner
                         && i.location_id == station_id
                         && i.flag == target_flag
                         && !i.singleton
                         && is_sellable_item(i)
                         && !is_courier_item(i.item_id)
-                        && !snap.items.values().any(|other| {
-                            other.item_id != i.item_id && other.location_id == i.item_id && other.quantity > 0
-                        })
+                        && !has_positive_contents(snap, i.item_id)
                 });
                 let stack_avail = merge_stack.map(effective_qty).unwrap_or(0);
                 let pool_avail = pool_map.get(&(station_id, type_id)).copied().unwrap_or(0);
@@ -181,31 +193,26 @@ pub(crate) fn resolve_multi_sell_entry_source_fault(
                     return Ok(None);
                 }
             }
-            if let Some(courier) = snap
-                .items
-                .values()
-                .find(|i| i.type_id == type_id && is_sellable_item(i) && is_courier_item(i.item_id))
+            if let Some(courier) = sellable_owner_candidates(snap, char_id, caller_corp_id, use_corp)
+                .filter(|i| i.type_id == type_id && is_sellable_item(i) && is_courier_item(i.item_id))
+                .min_by_key(|i| i.item_id)
             {
                 return Err(RpcFault::client(ClientError::user_with_args(
                     UserErrorKey::ItemLocked,
                     [("item", UserErrorArg::Str(format!("Courier package {}", courier.item_id)))],
                 )));
             }
-            if snap.items.values().any(|i| {
+            if sellable_owner_candidates(snap, char_id, caller_corp_id, use_corp).any(|i| {
                 i.type_id == type_id
                     && is_sellable_ignoring_contents(i)
-                    && snap.items.values().any(|other| {
-                        other.item_id != i.item_id && other.location_id == i.item_id && other.quantity > 0
-                    })
+                    && has_positive_contents(snap, i.item_id)
             }) {
                 return Err(RpcFault::internal(
                     InternalFaultKind::InvalidState,
                     format!("Cannot sell ship or container of type {type_id} while it contains fitted modules, rigs, or cargo"),
                 ));
             }
-            if snap
-                .items
-                .values()
+            if sellable_owner_candidates(snap, char_id, caller_corp_id, use_corp)
                 .any(|i| i.type_id == type_id && i.singleton && is_sellable_item(i))
             {
                 return Err(RpcFault::client(ClientError::user_with_args(
@@ -215,8 +222,8 @@ pub(crate) fn resolve_multi_sell_entry_source_fault(
             }
             if let Some(cand) = snap
                 .items
-                .values()
-                .find(|i| i.type_id == type_id && i.owner_id == char_id && is_container_item(ctx, snap, i))
+                .items_owned_by(char_id)
+                .find(|i| i.type_id == type_id && is_container_item(ctx, snap, i))
             {
                 return Err(RpcFault::internal(
                     InternalFaultKind::InvalidState,
@@ -255,9 +262,7 @@ pub(crate) fn resolve_multi_sell_entry_source_fault(
             format!("Item {item_id} (type {type_id}) is not reachable in station {station_id} hangar"),
         ));
     }
-    if snap.items.values().any(|other| {
-        other.item_id != item_id && other.location_id == item_id && other.quantity > 0
-    }) {
+    if has_positive_contents(snap, item_id) {
         return Err(RpcFault::internal(
             InternalFaultKind::InvalidState,
             format!("Cannot sell container/ship {item_id} while it contains items"),
@@ -279,10 +284,9 @@ pub(crate) fn resolve_multi_sell_entry_source_fault(
                 && item.flag == target_flag
                 && snap
                     .items
-                    .values()
+                    .items_owned_by(target_owner)
                     .filter(|i| {
-                        i.owner_id == target_owner
-                            && i.location_id == station_id
+                        i.location_id == station_id
                             && i.flag == target_flag
                             && i.type_id == type_id
                             && !i.singleton
@@ -1527,10 +1531,9 @@ pub(crate) fn handle_orders_escrow_fault(
                         let target_flag = if is_corp_order { InventoryFlag::Deliveries } else { InventoryFlag::Hangar };
                         let existing_item = snap
                             .items
-                            .values()
+                            .items_owned_by(order.owner_id)
                             .find(|i| {
-                                i.owner_id == order.owner_id
-                                    && i.location_id == order.station_id
+                                i.location_id == order.station_id
                                     && i.flag == target_flag
                                     && i.type_id == order.type_id
                                     && !i.singleton

@@ -6,7 +6,7 @@ use super::*;
 use crate::services::fleet_social::fleet_social_fleet_ops::fleet_social_fleet_ops_tests::{
     clone_char_with, test_ctx_with_clock,
 };
-use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::{
+use crate::services::npc_runtime_test_helpers::{
     contains_self_destruct, seed_self_destruct,
 };
 use eve_db::{CorporationRecord, InventoryItemRecord, SystemDynamicState, UpwellStructureRecord};

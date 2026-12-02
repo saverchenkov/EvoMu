@@ -240,10 +240,9 @@ fn validate_clear_charges_in_snap(
     }
     let charges: Vec<(i64, InventoryFlag, f64, i32, bool)> = snap
         .items
-        .values()
+        .items_in_location(ship_id)
         .filter(|it| {
             it.owner_id == char_id
-                && it.location_id == ship_id
                 && matches!(it.flag as u16, 11..=34)
                 && ctx.sde.types.get(&it.type_id).is_some_and(|t| t.category_id == 8)
         })
@@ -271,10 +270,9 @@ fn validate_clear_charges_in_snap(
 
     let mod_ids: Vec<i64> = snap
         .items
-        .values()
+        .items_in_location(ship_id)
         .filter(|it| {
-            it.location_id == ship_id
-                && occupied_flags.contains(&it.flag)
+            occupied_flags.contains(&it.flag)
                 && ctx.sde.types.get(&it.type_id).is_none_or(|t| t.category_id != 8)
         })
         .map(|it| it.item_id)
@@ -292,9 +290,8 @@ fn validate_clear_charges_in_snap(
 
     let mut engine = eve_dogma::ShipFittingEngine::from_sde(ship_id, ship.type_id, &ctx.sde)
         .with_character_skills(char_skills.clone());
-    for it in snap.items.values() {
-        if it.location_id == ship_id
-            && matches!(it.flag as u16, 11..=34 | 92..=94 | 125..=132)
+    for it in snap.items.items_in_location(ship_id) {
+        if matches!(it.flag as u16, 11..=34 | 92..=94 | 125..=132)
             && ctx.sde.types.get(&it.type_id).is_none_or(|t| t.category_id != 8)
         {
             let online = snap.module_online_states.get(&it.item_id).copied().unwrap_or(true);
@@ -308,8 +305,7 @@ fn validate_clear_charges_in_snap(
         .max(0.0);
     let existing_cargo_vol: f64 = snap
         .items
-        .values()
-        .filter(|i| i.location_id == ship_id && i.flag == InventoryFlag::Cargo)
+        .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
         .map(|i| {
             ctx.sde.types.get(&i.type_id).map(|t| t.volume).unwrap_or(0.0)
                 * (i.quantity.max(0) as f64)
@@ -443,8 +439,7 @@ pub(crate) async fn handle_ext_tail(
             };
             let (asset_worth, plex_worth) = ctx.db.with_snapshot(|snap| {
                 snap.items
-                    .values()
-                    .filter(|it| it.owner_id == char_id)
+                    .items_owned_by(char_id)
                     .fold((0.0, 0.0), |(assets, plex), it| {
                         let val = ctx
                             .sde
@@ -579,7 +574,11 @@ pub(crate) async fn handle_ext_tail(
             let corp_id = session.corporation_id.unwrap_or(0);
             let locs: Vec<PyRep> = ctx.db.with_snapshot(|snap| {
                 let mut set = std::collections::BTreeSet::new();
-                for item in snap.items.values() {
+                let corp_items = (corp_id > 0 && corp_id != char_id)
+                    .then(|| snap.items.items_owned_by(corp_id))
+                    .into_iter()
+                    .flatten();
+                for item in snap.items.items_owned_by(char_id).chain(corp_items) {
                     let in_job = snap.industry_jobs.values().any(|j| j.status == "Active" && j.blueprint_item_id == item.item_id);
                     let vote_locked = corp_id > 0 && item.owner_id == corp_id && item.flag == InventoryFlag::Locked && !in_job;
                     let container_or_escrow = (item.owner_id == char_id || (corp_id > 0 && item.owner_id == corp_id))
@@ -598,12 +597,24 @@ pub(crate) async fn handle_ext_tail(
             let corp_id = session.corporation_id.unwrap_or(0);
             let loc_id = args.first().and_then(|a| a.as_i64());
             let locked_entries: Vec<(PyRep, PyRep)> = ctx.db.with_snapshot(|snap| {
-                snap.items
-                    .values()
+                let candidate_items: Vec<&eve_db::InventoryItemRecord> = if let Some(l) = loc_id {
+                    snap.items.items_in_location(l).collect()
+                } else {
+                    let corp_items = (corp_id > 0 && corp_id != char_id)
+                        .then(|| snap.items.items_owned_by(corp_id))
+                        .into_iter()
+                        .flatten();
+                    let mut owned: Vec<&eve_db::InventoryItemRecord> = snap
+                        .items
+                        .items_owned_by(char_id)
+                        .chain(corp_items)
+                        .collect();
+                    owned.sort_by_key(|it| it.item_id);
+                    owned
+                };
+                candidate_items
+                    .into_iter()
                     .filter(|item| {
-                        if !loc_id.map(|l| item.location_id == l).unwrap_or(true) {
-                            return false;
-                        }
                         let in_job = snap.industry_jobs.values().any(|j| j.status == "Active" && j.blueprint_item_id == item.item_id);
                         let vote_locked = corp_id > 0 && item.owner_id == corp_id && item.flag == InventoryFlag::Locked && !in_job;
                         let container_or_escrow = (item.owner_id == char_id || (corp_id > 0 && item.owner_id == corp_id))
@@ -864,9 +875,8 @@ fn plan_poco_import_transfers(
             let mut matching_ids: Vec<i64> = Vec::new();
             let mut first_locked_id: Option<i64> = None;
             let mut first_invalid_state_err: Option<String> = None;
-            for it in snap.items.values() {
-                if it.owner_id != char_id
-                    || it.type_id != tid
+            for it in snap.items.items_owned_by(char_id) {
+                if it.type_id != tid
                     || it.quantity <= 0
                     || !is_in_poco_or_ship_import_location(
                         it,
@@ -1234,21 +1244,32 @@ fn handle_import_export_with_planet(
             });
         }
         if export_vol_m3 > 0.0 {
-            let co_cur_vol: f64 = snap
-                .items
-                .values()
-                .filter(|it| {
-                    it.owner_id == char_id
-                        && (it.location_id == customs_office_loc_id
-                            || it.location_id == planet_id
-                            || orbital_id_opt.is_some_and(|oid| it.location_id == oid))
-                        && it.flag == InventoryFlag::Hangar
-                })
-                .map(|it| {
-                    let v = ctx.sde.types.get(&it.type_id).map(|t| t.volume).unwrap_or(0.38);
-                    v * (it.quantity.max(0) as f64)
-                })
-                .sum();
+            let mut co_locs = vec![customs_office_loc_id];
+            if planet_id != customs_office_loc_id {
+                co_locs.push(planet_id);
+            }
+            if let Some(oid) = orbital_id_opt {
+                if oid != customs_office_loc_id && oid != planet_id {
+                    co_locs.push(oid);
+                }
+            }
+            let mut co_cur_vol = 0.0_f64;
+            for loc in co_locs {
+                for it in snap
+                    .items
+                    .items_in_location_with_flag(loc, InventoryFlag::Hangar)
+                {
+                    if it.owner_id == char_id {
+                        let v = ctx
+                            .sde
+                            .types
+                            .get(&it.type_id)
+                            .map(|t| t.volume)
+                            .unwrap_or(0.38);
+                        co_cur_vol += v * (it.quantity.max(0) as f64);
+                    }
+                }
+            }
             const CUSTOMS_OFFICE_CAPACITY_M3: f64 = 35_000.0;
             if (co_cur_vol - import_vol_m3).max(0.0) + export_vol_m3 > CUSTOMS_OFFICE_CAPACITY_M3 + 1e-6 {
                 return Err(BridgeRpcError {
@@ -1302,11 +1323,9 @@ fn handle_import_export_with_planet(
             }
             let existing_id = snap
                 .items
-                .values()
+                .items_in_location_with_flag(customs_office_loc_id, InventoryFlag::Hangar)
                 .filter(|it| {
                     it.owner_id == char_id
-                        && it.location_id == customs_office_loc_id
-                        && it.flag == InventoryFlag::Hangar
                         && it.type_id == tid
                         && snap.is_clean_stackable_item(it)
                         && it.quantity.checked_add(qty_i32).is_some()

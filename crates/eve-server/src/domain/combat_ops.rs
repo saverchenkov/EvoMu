@@ -311,9 +311,9 @@ pub async fn despawn_entities_in_ballpark(
         }
     }
     if clean_npc_runtime_system.is_some() {
-        crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
+        crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
             for &id in &valid_ids {
-                rt.npc_entities.remove(&id);
+                rt.remove_npc_entity(id);
                 rt.destroyed_npc_cache.remove(&id);
             }
         });
@@ -942,8 +942,8 @@ pub async fn destroy_entity_in_system(
         } else {
             None
         };
-    crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-        rt.npc_entities.remove(&req.victim_ship_id);
+    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+        rt.remove_npc_entity(req.victim_ship_id);
         rt.destroyed_npc_cache.remove(&req.victim_ship_id);
     });
 
@@ -1499,9 +1499,10 @@ mod tests {
             DVec3::new(1_500.0, 0.0, 0.0),
         )
         .await;
-        assert!(crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-            rt.npc_entities.contains_key(&npc_id)
-        }));
+        assert!(crate::services::npc_runtime_store::read(
+            &ctx.systems.npc_runtime_lock(),
+            |rt| rt.npc_entities.contains_key(&npc_id),
+        ));
 
         let out = destroy_entity_in_system(
             &ctx,
@@ -1518,7 +1519,7 @@ mod tests {
         .expect("untracked /spawnnpc destroy succeeds");
         assert!(out.wreck_id > 0);
 
-        crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
+        crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
             assert!(!rt.npc_entities.contains_key(&npc_id));
             assert!(
                 !rt.destroyed_npc_cache.contains_key(&npc_id),
@@ -1539,7 +1540,7 @@ mod tests {
             assert_eq!(snap.killmails.len(), km_before);
             assert_eq!(snap.characters[&cid].standings, standings_before);
         });
-        crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
+        crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
             assert!(!rt.destroyed_npc_cache.contains_key(&npc_id));
         });
     }

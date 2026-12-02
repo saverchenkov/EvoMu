@@ -330,8 +330,7 @@ where
 pub(crate) fn spawn_specialized_npc_batch_in_seed_ctx_with_start_id(
     target: &mut crate::services::pve_content_providers::ActivationBallSink<'_, '_>,
     sde: &eve_sde::SdeRegistry,
-    db: &eve_db::WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+    npc_runtime: &crate::services::npc_runtime_store::NpcRuntimeLock,
     specs: &[(u32, &str, u32, DVec3)],
     start_ball_id: i64,
 ) -> Vec<i64> {
@@ -361,13 +360,12 @@ pub(crate) fn spawn_specialized_npc_batch_in_seed_ctx_with_start_id(
         spawned_ids.push(ball_id);
     }
     crate::combat::npc_ai_weapons_loot::clear_extended_npc_weapon_runtime_with_rt(
-        combat_ephemeral,
+        npc_runtime,
         solar_system_id,
         &spawned_ids,
     );
     insert_extended_npcs_with_locks(
-        db,
-        combat_ephemeral,
+        npc_runtime,
         solar_system_id,
         built.into_iter().map(|(_, entity)| entity),
     );
@@ -379,7 +377,7 @@ pub(crate) fn spawn_specialized_npc_batch_in_seed_ctx(
     target: &mut crate::services::pve_content_providers::ActivationBallSink<'_, '_>,
     sde: &eve_sde::SdeRegistry,
     db: &eve_db::WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+    npc_runtime: &crate::services::npc_runtime_store::NpcRuntimeLock,
     specs: &[(u32, &str, u32, DVec3)],
 ) -> Vec<i64> {
     if specs.is_empty() {
@@ -394,15 +392,14 @@ pub(crate) fn spawn_specialized_npc_batch_in_seed_ctx(
     spawn_specialized_npc_batch_in_seed_ctx_with_start_id(
         target,
         sde,
-        db,
-        combat_ephemeral,
+        npc_runtime,
         specs,
         start_ball_id,
     )
 }
 
 /// Spawns multiple specialized NPC combat entities using a caller-supplied starting ball ID,
-/// appending `(ball_id, entity)` to `out_entities` without committing to `db` or `combat_ephemeral`.
+/// appending `(ball_id, entity)` to `out_entities` without committing to `db` or `npc_runtime`.
 pub(crate) async fn spawn_specialized_npc_batch_with_start_id<F>(
     ctx: &ServerContext,
     solar_system_id: u32,
@@ -451,7 +448,7 @@ where
 }
 
 /// Spawns multiple specialized NPC combat entities in one `next_entity_id` allocation and one
-/// batched `with_mut_combat_ephemeral` persistence commit.
+/// batched `npc_runtime_store` persistence commit.
 pub async fn spawn_specialized_npc_batch<F>(
     ctx: &ServerContext,
     solar_system_id: u32,
@@ -650,14 +647,14 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
         solar_system_id,
     );
     let mut npcs_in_sys = extended_npcs_in_system(ctx, solar_system_id);
-    let (has_scram, prev_npc_scram_targets, is_debugged) = {
-        let guard = ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
-        let scram_opt = guard.npc_scrambled_ships.get(&solar_system_id);
-        let has_scram = scram_opt.is_some_and(|s| !s.is_empty());
-        let prev_scram = scram_opt.cloned().unwrap_or_default();
-        let debugged = !guard.behavior_debugging_active.is_empty();
-        (has_scram, prev_scram, debugged)
-    };
+    let (has_scram, prev_npc_scram_targets, is_debugged) =
+        crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+            let scram_opt = rt.npc_scrambled_ships.get(&solar_system_id);
+            let has_scram = scram_opt.is_some_and(|s| !s.is_empty());
+            let prev_scram = scram_opt.cloned().unwrap_or_default();
+            let debugged = !rt.behavior_debugging_active.is_empty();
+            (has_scram, prev_scram, debugged)
+        });
     let has_system_weapon_runtime =
         crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(ctx, |wrt| {
             wrt.keys().any(|&(sid, _)| sid == solar_system_id)
@@ -671,18 +668,21 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
             &HashSet::new(),
         );
     }
-    let active_sentry_checks: Vec<(i64, DVec3)> =
-        crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-            rt.sentry_gun_aggression
+    let active_sentry_checks: Vec<(i64, DVec3)> = ctx
+        .systems
+        .get_handle(solar_system_id)
+        .map(|h| {
+            h.view()
+                .sentry_gun_aggression
                 .iter()
-                .filter(|(&(sid, key_ship), st)| {
-                    sid == solar_system_id
-                        && st.active_on_grid
+                .filter(|(&key_ship, st)| {
+                    st.active_on_grid
                         && (st.offender_ship_id <= 0 || st.offender_ship_id == key_ship)
                 })
-                .map(|(&(_, ship_id), st)| (ship_id, st.sentry_origin))
+                .map(|(&ship_id, st)| (ship_id, st.sentry_origin))
                 .collect()
-        });
+        })
+        .unwrap_or_default();
     if npcs_in_sys.is_empty() && !has_scram && active_sentry_checks.is_empty() {
         return;
     }
@@ -836,13 +836,7 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
         }
     };
     if !stale_sentry_ships.is_empty() {
-        crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-            for ship_id in stale_sentry_ships {
-                if let Some(st) = rt.sentry_gun_aggression.get_mut(&(solar_system_id, ship_id)) {
-                    st.active_on_grid = false;
-                }
-            }
-        });
+        let _ = sys_handle.deactivate_sentry_gun_aggression_sync(Some(stale_sentry_ships));
     }
     if npcs_in_sys.is_empty() && !has_scram {
         return;
@@ -1089,19 +1083,16 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
         let active_sentry_origins: HashMap<i64, (i64, DVec3)> = if owner_cids.is_empty() {
             HashMap::new()
         } else {
-            crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-                rt.sentry_gun_aggression
-                    .iter()
-                    .filter(|(&(sid, key_ship), st)| {
-                        sid == solar_system_id
-                            && st.active_on_grid
-                            && (st.offender_ship_id <= 0 || st.offender_ship_id == key_ship)
-                    })
-                    .map(|(&(_, key_ship), st)| {
-                        (key_ship, (st.offender_char_id, st.sentry_origin))
-                    })
-                    .collect()
-            })
+            sys_handle
+                .view()
+                .sentry_gun_aggression
+                .iter()
+                .filter(|(&key_ship, st)| {
+                    st.active_on_grid
+                        && (st.offender_ship_id <= 0 || st.offender_ship_id == key_ship)
+                })
+                .map(|(&key_ship, st)| (key_ship, (st.offender_char_id, st.sentry_origin)))
+                .collect()
         };
 
         let campaign_pirate_cids: HashMap<i64, bool> = owner_cids
@@ -1744,7 +1735,7 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
         );
     }
     if need_scram_write {
-        with_mut_combat_ephemeral(ctx, |rt| {
+        crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
             if !active_npc_scram_targets.is_empty() {
                 rt.npc_scrambled_ships
                     .insert(solar_system_id, active_npc_scram_targets);
@@ -1905,7 +1896,9 @@ async fn destroy_specialized_npc_with_hint_inner(
     crate::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(ctx, npc_ball_id);
 
     let npc_opt = remove_extended_npc(ctx, solar_system_id, npc_ball_id).or_else(|| {
-        with_mut_combat_ephemeral(ctx, |rt| rt.destroyed_npc_cache.remove(&npc_ball_id))
+        crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+            rt.destroyed_npc_cache.remove(&npc_ball_id)
+        })
     });
     crate::combat::npc_ai_weapons_loot::clear_extended_npc_weapon_runtime(
         ctx,

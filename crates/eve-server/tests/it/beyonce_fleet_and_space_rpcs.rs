@@ -14,7 +14,7 @@ use eve_machonet::SessionState;
 use eve_proto::PyRep;
 use eve_server::router::ServerContext;
 use eve_server::services::combat_crimewatch::ContainerLifetimeEntry;
-use eve_server::services::gm_soak_commands::combat_ephemeral_test_helpers::seed_container_lifetime;
+use eve_server::services::npc_runtime_test_helpers::seed_container_lifetime;
 use eve_server::services::tactical_modules::tactical_test_helpers::{
     clear_lance_caster_lock, set_lance_caster_lock_until_for_scope, TacticalKeyScope,
 };

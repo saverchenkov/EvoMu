@@ -130,8 +130,8 @@ pub(super) async fn validate_in_space_ship_store_allowed(
         let has_active_cycles = sys.has_any_active_module_cycle(sid);
         let has_active_mod_state = ctx.db.with_snapshot(|snap| {
             snap.items
-                .values()
-                .any(|it| it.location_id == sid && snap.module_active_states.contains(&it.item_id))
+                .ids_in_location(sid)
+                .any(|item_id| snap.module_active_states.contains(&item_id))
         });
         if has_active_cycles || has_active_mod_state {
             return Err(err(
@@ -211,8 +211,8 @@ pub(super) async fn handle_store_vessel(
                 || snap.is_structure_controller_saved_ship(target_ship_id)
                 || snap
                     .characters
-                    .values()
-                    .any(|c| c.active_ship_id == target_ship_id)
+                    .character_by_active_ship(target_ship_id)
+                    .is_some()
             {
                 return Err(err("UserError", "CannotStoreActiveShip"));
             }
@@ -470,12 +470,11 @@ pub(super) async fn handle_store_vessel(
             )?;
             let existing_cap = snap
                 .items
-                .values()
+                .items_in_location(sys_id as i64)
                 .find(|it| {
                     it.type_id == 670
                         && it.owner_id == char_id
-                        && it.location_id == sys_id as i64
-                        && !snap.characters.values().any(|c| c.active_ship_id == it.item_id)
+                        && snap.characters.character_by_active_ship(it.item_id).is_none()
                 })
                 .map(|it| it.item_id);
             let cap_id = if let Some(cid) = existing_cap {
@@ -640,8 +639,8 @@ fn ship_has_non_charge_cargo(
     snap: &eve_db::WorldStateSnapshot,
     ship_id: i64,
 ) -> bool {
-    snap.items.values().any(|child| {
-        if child.location_id != ship_id || child.quantity <= 0 {
+    snap.items.items_in_location(ship_id).any(|child| {
+        if child.quantity <= 0 {
             return false;
         }
         let cf = child.flag as u16;
@@ -688,10 +687,8 @@ fn select_and_validate_bay_dest_flag(
         if !is_frigate {
             return Err(err("InvalidFrigateGroup", "Frigate Escape Bay only accepts frigates"));
         }
-        let existing_feb = snap.items.values().any(|i| {
-            i.location_id == host_ship_id
-                && matches!(i.flag as u16, 177 | 179)
-                && i.item_id != target_ship_id
+        let existing_feb = snap.items.items_in_location(host_ship_id).any(|i| {
+            matches!(i.flag as u16, 177 | 179) && i.item_id != target_ship_id
         });
         if existing_feb {
             return Err(err(
@@ -705,12 +702,8 @@ fn select_and_validate_bay_dest_flag(
             * (target.quantity as f64);
         let used_sma: f64 = snap
             .items
-            .values()
-            .filter(|i| {
-                i.location_id == host_ship_id
-                    && matches!(i.flag as u16, 90 | 138)
-                    && i.item_id != target_ship_id
-            })
+            .items_in_location(host_ship_id)
+            .filter(|i| matches!(i.flag as u16, 90 | 138) && i.item_id != target_ship_id)
             .map(|i| {
                 fitting_containers_ships::effective_item_unit_volume(&ctx.sde, i)
                     * (i.quantity as f64)
@@ -754,7 +747,7 @@ fn validate_and_select_in_space_store_snap(
     }
     if !is_active_ship
         && (snap.is_structure_controller_saved_ship(target_ship_id)
-            || snap.characters.values().any(|c| c.active_ship_id == target_ship_id))
+            || snap.characters.character_by_active_ship(target_ship_id).is_some())
     {
         return Err(err("ShipPiloted", "Cannot store a piloted ship"));
     }

@@ -1364,3 +1364,189 @@ async fn upwell_office_does_not_conflate_reprocessing_setting_3_with_domain_20()
         .unwrap();
     assert_eq!(rented.dict_get("cost").and_then(|v| v.as_f64()), Some(42_000.0));
 }
+
+#[tokio::test]
+async fn indexed_office_manager_lifecycle_respects_920m_ids_and_impound() {
+    let (ctx, _clock) = test_ctx_and_clock(1_700_000_000);
+    let char_id = 90_000_001_i64;
+    let corp_id = 98_000_001_i64;
+    let other_corp_id = 98_000_777_i64;
+    let mut stations = ctx.sde.stations.keys().copied().filter(|&id| id != 60_015_187);
+    let station_id = stations.next().unwrap_or(60_003_760);
+    let other_station_id = stations.find(|&id| id != station_id).unwrap_or(60_008_494);
+
+    let corp_sag1_id = 778_001_i64;
+    let corp_sag7_id = 778_002_i64;
+    let other_corp_sag1_id = 778_003_i64;
+    let other_station_sag1_id = 778_004_i64;
+    let other_station_impounded_id = 778_005_i64;
+    let sentinel_high_id = 920_000_042_i64;
+
+    let expected_office_id = ctx.db.with_mut_snapshot(|snap| {
+        let mut corp = eve_db::CorporationRecord::default();
+        corp.corporation_id = corp_id;
+        corp.name = "Indexed Corp".into();
+        corp.ticker = "IDX".into();
+        corp.ceo_id = char_id;
+        corp.hq_station_id = Some(station_id);
+        corp.tax_rate = 0.05;
+        corp.set_division_balance(1, IskCents::from_isk(10_000_000));
+        corp.ensure_wallet_divisions();
+        snap.corporations.insert(corp_id, corp);
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.corporation_id = corp_id;
+            ch.station_id = Some(station_id);
+        }
+
+        // Background items and a sentinel ID >= 920_000_000 in another location.
+        for idx in 0..400_i64 {
+            snap.items.insert(
+                778_500_000 + idx,
+                InventoryItemRecord {
+                    item_id: 778_500_000 + idx,
+                    type_id: if idx % 10 == 0 { 27 } else { 34 },
+                    owner_id: other_corp_id + (idx % 5) + 1,
+                    location_id: other_station_id + 10_000 + (idx % 3),
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    singleton: idx % 10 == 0,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        snap.items.insert(
+            sentinel_high_id,
+            InventoryItemRecord {
+                item_id: sentinel_high_id,
+                type_id: 34,
+                owner_id: other_corp_id,
+                location_id: other_station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 1,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+
+        for (iid, owner, loc, flag) in [
+            (corp_sag1_id, corp_id, station_id, InventoryFlag::CorpSAG1),
+            (corp_sag7_id, corp_id, station_id, InventoryFlag::CorpSAG7),
+            (other_corp_sag1_id, other_corp_id, station_id, InventoryFlag::CorpSAG1),
+            (other_station_sag1_id, corp_id, other_station_id, InventoryFlag::CorpSAG1),
+            (other_station_impounded_id, corp_id, other_station_id, InventoryFlag::Impounded),
+        ] {
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: 34,
+                    owner_id: owner,
+                    location_id: loc,
+                    flag,
+                    quantity: 10,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+
+        snap.items
+            .range(920_000_000..)
+            .next_back()
+            .map(|(&id, _)| id)
+            .unwrap_or(920_000_000)
+            + 1
+    });
+
+    let mut session = make_session(char_id, corp_id, Some(station_id));
+    let kw = HashMap::new();
+
+    assert_eq!(
+        handle(&ctx, &mut session, "officeManager", "HasCorpImpoundedItems", &[PyRep::Integer(station_id)], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::Bool(false)
+    );
+    assert_eq!(
+        handle(&ctx, &mut session, "officeManager", "HasCorpImpoundedItems", &[PyRep::Integer(other_station_id)], &kw)
+            .await
+            .unwrap()
+            .unwrap(),
+        PyRep::Bool(true)
+    );
+
+    let quote = handle(&ctx, &mut session, "officeManager", "GetPriceQuote", &[PyRep::Integer(station_id)], &kw)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(quote.as_f64(), Some(10_000.0));
+
+    let empty_before = handle(&ctx, &mut session, "officeManager", "GetEmptyOfficeCount", &[PyRep::Integer(station_id)], &kw)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(empty_before.as_i64(), Some(24));
+
+    let rent = handle(&ctx, &mut session, "officeManager", "RentOffice", &[PyRep::Integer(station_id)], &kw)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        rent.dict_get("officeID").and_then(|v| v.as_i64()),
+        Some(expected_office_id)
+    );
+    assert!(expected_office_id > sentinel_high_id);
+
+    let my_office = handle(&ctx, &mut session, "officeManager", "GetMyCorporationsOffice", &[PyRep::Integer(station_id)], &kw)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(my_office.dict_get("officeID").and_then(|v| v.as_i64()), Some(expected_office_id));
+
+    let my_offices = handle(&ctx, &mut session, "officeManager", "GetMyCorporationsOffices", &[], &kw)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!matches!(my_offices, PyRep::None));
+
+    let PyRep::List(corps_with) = handle(
+        &ctx,
+        &mut session,
+        "officeManager",
+        "GetCorporationsWithOffices",
+        &[PyRep::Integer(station_id)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap() else {
+        panic!("expected List from GetCorporationsWithOffices");
+    };
+    assert!(corps_with.contains(&PyRep::Integer(corp_id)));
+
+    let unrent = handle(&ctx, &mut session, "officeManager", "UnrentOffice", &[PyRep::Integer(station_id)], &kw)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unrent.dict_get("unrented").and_then(|v| v.as_bool()), Some(true));
+
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&expected_office_id));
+        assert_eq!(snap.items.get(&corp_sag1_id).map(|i| i.flag), Some(InventoryFlag::Deliveries));
+        assert_eq!(snap.items.get(&corp_sag7_id).map(|i| i.flag), Some(InventoryFlag::Deliveries));
+        assert_eq!(snap.items.get(&other_corp_sag1_id).map(|i| i.flag), Some(InventoryFlag::CorpSAG1));
+        assert_eq!(snap.items.get(&other_station_sag1_id).map(|i| i.flag), Some(InventoryFlag::CorpSAG1));
+
+        let deliveries_ids: Vec<i64> = snap
+            .items
+            .ids_in_location_with_flag(station_id, InventoryFlag::Deliveries)
+            .collect();
+        assert!(deliveries_ids.contains(&corp_sag1_id));
+        assert!(deliveries_ids.contains(&corp_sag7_id));
+        snap.items.assert_indexes_consistent();
+    });
+}

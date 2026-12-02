@@ -12,10 +12,10 @@
 
 use super::{
     celestials, defer_barrier_cmd_reply, defer_cmd_reply, defer_reply, protection, ActorExecCtx,
-    CharacterId, CooldownPersistGate, ExplicitUpdateStateGuard, ExtendedNpcAttackActorInput,
+    CooldownPersistGate, ExplicitUpdateStateGuard, ExtendedNpcAttackActorInput,
     ExtendedNpcAttackActorOutput, LogiSoakCycleActorInput, ModuleDeactivationHook,
-    ReconnectLiveShipRequest, SpawnReconnectedShipRequest, SystemActorState, SystemCommand,
-    SystemHandle, WarpProvenance,
+    ReconnectLiveShipRequest, SpawnReconnectedShipRequest, StepDeadwarpsActorInput,
+    StepDeadwarpsActorOutput, SystemActorState, SystemCommand, SystemHandle, WarpProvenance,
 };
 use eve_db::lock_rank::{RankedMutex, RankedRwLock, RANK_LEAF};
 use eve_destiny::{Ball, BallId, Ballpark, CombatState, DestinyEvent, MovementMode, SlimItemMeta};
@@ -1219,32 +1219,87 @@ fn emit_logi_soak_stop_fx_in_actor(
     Ok(())
 }
 
-fn launch_deadwarp_returns_in_actor(
+fn step_deadwarps_in_actor(
     ctx: &mut BallOpsCtx<'_>,
-    returns: Vec<(BallId, CharacterId, DVec3, DVec3, f64)>,
-) -> Result<(Vec<BallId>, Vec<BallId>), String> {
-    let mut returned_ok = Vec::new();
-    let mut failed = Vec::new();
-    for (ship_id, char_id, curr_pos, origin, warp_speed) in returns {
+    input: StepDeadwarpsActorInput,
+) -> Result<StepDeadwarpsActorOutput, String> {
+    use crate::services::gm_soak_commands::DeadwarpPhase;
+
+    let mut out = StepDeadwarpsActorOutput::default();
+
+    for (ship_id, expected_id, ts) in input.to_delay {
+        let Some(st) = ctx.actor_st.gm_deadwarps.get_mut(&ship_id) else {
+            continue;
+        };
+        if st.deadwarp_id != expected_id || st.phase != DeadwarpPhase::Outbound {
+            continue;
+        }
+        st.phase = DeadwarpPhase::AtAnchorDelay;
+        st.reached_anchor_unix = Some(ts);
+        out.applied = true;
+    }
+
+    for (ship_id, expected_id, char_id, curr_pos, origin, warp_speed) in input.launch_returns {
+        let Some(st) = ctx.actor_st.gm_deadwarps.get(&ship_id) else {
+            continue;
+        };
+        if st.deadwarp_id != expected_id || st.phase != DeadwarpPhase::AtAnchorDelay {
+            continue;
+        }
         let mode = MovementMode::new_warp(curr_pos, origin, warp_speed);
         if ctx.ballpark.set_mode(ship_id, mode).is_ok() {
             ctx.actor_st
                 .warp_state
                 .track_player_or_fleet_warp(ship_id, char_id);
-            returned_ok.push(ship_id);
+            if let Some(st) = ctx.actor_st.gm_deadwarps.get_mut(&ship_id) {
+                st.phase = DeadwarpPhase::Returning;
+            }
+            out.returned_ok.push(ship_id);
+            out.applied = true;
         } else {
             ctx.actor_st.warp_state.clear_ball(ship_id, true);
-            failed.push(ship_id);
+            ctx.actor_st.gm_deadwarps.remove(&ship_id);
+            out.failed_returns.push(ship_id);
+            out.applied = true;
         }
     }
+
+    for (ship_id, expected_id, expected_phase, arrived_pos_opt) in input.to_remove {
+        let Some(st) = ctx.actor_st.gm_deadwarps.get(&ship_id) else {
+            continue;
+        };
+        if st.deadwarp_id != expected_id || st.phase != expected_phase {
+            continue;
+        }
+        if let Some(fallback_pos) = arrived_pos_opt {
+            let final_pos = ctx
+                .ballpark
+                .balls
+                .get(&ship_id)
+                .map(|b| b.position.to_array())
+                .unwrap_or(fallback_pos);
+            out.committed_arrivals.push((ship_id, final_pos));
+        }
+        ctx.actor_st.warp_state.clear_ball(ship_id, true);
+        ctx.actor_st.gm_deadwarps.remove(&ship_id);
+        out.applied = true;
+    }
+
     super::sync_ball_positions(ctx.ballpark, ctx.ball_positions, ctx.scrambled_balls);
-    Ok((returned_ok, failed))
+    Ok(out)
 }
 
 fn step_logi_soak_cycle_in_actor(
     ctx: &mut BallOpsCtx<'_>,
     input: LogiSoakCycleActorInput,
-) -> Result<(f64, f64), String> {
+) -> Result<Option<(f64, f64)>, String> {
+    let Some(cur_soak) = ctx.actor_st.gm_logi_soak.as_ref() else {
+        return Ok(None);
+    };
+    if cur_soak.soak_id != input.expected_soak_id {
+        return Ok(None);
+    }
+
     for &nid in &input.eligible_npcs {
         if let Some(b) = ctx.ballpark.balls.get(&nid) {
             if matches!(b.mode, MovementMode::Stop) {
@@ -1290,6 +1345,9 @@ fn step_logi_soak_cycle_in_actor(
     }
 
     for &nid in &input.eligible_npcs {
+        if !ctx.ballpark.balls.contains_key(&nid) {
+            continue;
+        }
         crate::services::gm_soak_commands::emit_logi_soak_fx_for_npc(
             ctx.ballpark,
             input.mod_type_ids,
@@ -1302,8 +1360,16 @@ fn step_logi_soak_cycle_in_actor(
     }
     ctx.ballpark
         .update_dbuffs(input.target_ship_id, input.wire_dbuffs);
+    if let Some(cur) = ctx.actor_st.gm_logi_soak.as_mut() {
+        cur.npc_ids = input.live_ids;
+        cur.cycle_count = cur.cycle_count.saturating_add(1);
+        cur.last_cycle_tick = input.cycle_tick;
+        cur.last_cycle_unix = input.cycle_unix;
+        cur.total_shield_repaired += actual_shield_repaired;
+        cur.total_armor_repaired += actual_armor_repaired;
+    }
     super::sync_ball_positions(ctx.ballpark, ctx.ball_positions, ctx.scrambled_balls);
-    Ok((actual_shield_repaired, actual_armor_repaired))
+    Ok(Some((actual_shield_repaired, actual_armor_repaired)))
 }
 
 pub(in crate::system_actor) fn handle_ball_ops_command(
@@ -1669,9 +1735,9 @@ pub(in crate::system_actor) fn handle_ball_ops_command(
             defer_reply(exec_ctx.deferred_replies, reply, res);
             None
         }
-        SystemCommand::LaunchDeadwarpReturns { returns, reply } => {
+        SystemCommand::StepDeadwarps { input, reply } => {
             let mut ctx = BallOpsCtx::from_exec_ctx(exec_ctx);
-            let res = launch_deadwarp_returns_in_actor(&mut ctx, returns);
+            let res = step_deadwarps_in_actor(&mut ctx, *input);
             defer_reply(exec_ctx.deferred_replies, reply, res);
             None
         }
@@ -2059,18 +2125,22 @@ impl SystemHandle {
         .await
     }
 
-    /// Transitions due `/deadwarp` ships into return warps via the system actor (`#1342`).
-    pub fn launch_deadwarp_returns_sync(
+    /// Atomically validates `deadwarp_id` + phase and applies `/deadwarp` transitions, return-warp
+    /// launches, warp-tracking cleanup, and completions inside the actor (`G3s-2b`, `#1541`).
+    pub(crate) fn step_deadwarps_sync(
         &self,
-        returns: Vec<(BallId, CharacterId, DVec3, DVec3, f64)>,
-    ) -> Result<(Vec<BallId>, Vec<BallId>), String> {
+        input: StepDeadwarpsActorInput,
+    ) -> Result<StepDeadwarpsActorOutput, String> {
         dispatch_actor_sync_with_deadline(
             self,
-            "LaunchDeadwarpReturns",
+            "StepDeadwarps",
             ACTOR_CMD_TIMEOUT,
-            returns,
-            |returns, reply| SystemCommand::LaunchDeadwarpReturns { returns, reply },
-            launch_deadwarp_returns_in_actor,
+            input,
+            |input, reply| SystemCommand::StepDeadwarps {
+                input: Box::new(input),
+                reply,
+            },
+            |ctx, input| step_deadwarps_in_actor(ctx, input),
         )
     }
 }
@@ -2204,11 +2274,12 @@ impl SystemHandle {
         )
     }
 
-    /// Executes one `/soak logi` repair, combat FX, and dbuff update cycle via the actor (`#1342`).
+    /// Executes one `/soak logi` repair, combat FX, dbuff update, and `GmLogiSoakState` step
+    /// atomically via the actor when `expected_soak_id` matches (`#1342`, `G3s-2b`).
     pub fn step_logi_soak_cycle_sync(
         &self,
         input: LogiSoakCycleActorInput,
-    ) -> Result<(f64, f64), String> {
+    ) -> Result<Option<(f64, f64)>, String> {
         dispatch_actor_sync_with_deadline(
             self,
             "StepLogiSoakCycle",
@@ -2462,12 +2533,18 @@ mod tests {
             .expect_err("closed actor must fail emit_logi_soak_stop_fx")
             .contains("closed"));
         assert!(handle
-            .launch_deadwarp_returns_sync(vec![(1, 90_001, DVec3::X, DVec3::ZERO, 3.0)])
-            .expect_err("closed actor must fail launch_deadwarp_returns_sync")
+            .step_deadwarps_sync(StepDeadwarpsActorInput {
+                to_delay: Vec::new(),
+                launch_returns: vec![(1, 1, 90_001, DVec3::X, DVec3::ZERO, 3.0)],
+                to_remove: Vec::new(),
+            })
+            .expect_err("closed actor must fail step_deadwarps_sync")
             .contains("closed"));
         assert!(handle
             .step_logi_soak_cycle_sync(LogiSoakCycleActorInput {
+                expected_soak_id: 1,
                 eligible_npcs: vec![2],
+                live_ids: vec![2],
                 target_ship_id: 1,
                 orbit_range_m: 12_000.0,
                 shield_total: 100.0,
@@ -2476,6 +2553,8 @@ mod tests {
                 fx_duration_ms: 2_000.0,
                 fx_parity: 0,
                 wire_dbuffs: vec![],
+                cycle_tick: 1,
+                cycle_unix: 1,
             })
             .expect_err("closed actor must fail step_logi_soak_cycle_sync")
             .contains("closed"));

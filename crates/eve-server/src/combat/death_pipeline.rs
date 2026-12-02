@@ -4,6 +4,7 @@
 
 use crate::router::notify_registry::{BallparkScene, OnDroneControlLost, OnDroneStateChange};
 use crate::router::{NotificationTarget, ServerContext};
+use crate::services::npc_runtime_store;
 use eve_db::{InventoryFlag, InventoryItemRecord, KillmailRecord};
 use eve_destiny::{Ball, MovementMode, SlimItemMeta};
 use glam::DVec3;
@@ -348,26 +349,15 @@ enum LiveSelfDestructCheck {
 
 fn check_live_self_destruct_guard_in_snap(
     snap: &eve_db::WorldStateSnapshot,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<
-        crate::services::combat_crimewatch::CombatRuntimeState,
-    >,
     victim_ship_id: i64,
     ship: Option<&InventoryItemRecord>,
     guard: LiveSelfDestructGuard,
 ) -> LiveSelfDestructCheck {
     if guard.require_active_countdown {
-        let mut persisted_rt = crate::services::combat_crimewatch::CombatRuntimeState::default();
-        persisted_rt.sync_from_persisted(&snap.combat_crimewatch_state);
-        let (ram_gen, ram_cd) = {
-            let rt = combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
-            (
-                rt.self_destruct_generation(victim_ship_id),
-                rt.self_destruct_countdowns.get(&victim_ship_id).cloned(),
-            )
-        };
-        let current_gen = persisted_rt
-            .self_destruct_generation(victim_ship_id)
-            .max(ram_gen);
+        let current_gen = crate::services::combat_crimewatch::self_destruct_generation_in_snap(
+            snap,
+            victim_ship_id,
+        );
         if let Some(exp_gen) = guard.expected_generation {
             if current_gen != exp_gen {
                 return LiveSelfDestructCheck::AbortNoTouch;
@@ -380,13 +370,6 @@ fn check_live_self_destruct_guard_in_snap(
             || sp6_cd.solar_system_id != guard.sys_id
             || guard.now_unix < sp6_cd.detonate_at_unix
         {
-            return LiveSelfDestructCheck::AbortNoTouch;
-        }
-        if ram_cd.as_ref().is_some_and(|rcd| {
-            rcd.char_id != guard.char_id
-                || rcd.solar_system_id != guard.sys_id
-                || guard.now_unix < rcd.detonate_at_unix
-        }) {
             return LiveSelfDestructCheck::AbortNoTouch;
         }
     }
@@ -414,26 +397,12 @@ fn check_live_self_destruct_guard_in_snap(
 fn prune_orphaned_self_destruct_in_snap(
     snap: &mut eve_db::WorldStateSnapshot,
     victim_ship_id: i64,
-) -> u64 {
-    snap.sp6_lifecycle.self_destructs.remove(&victim_ship_id);
-    crate::services::combat_crimewatch::with_mut_combat_runtime_in_snap(snap, |rt| {
-        rt.self_destruct_countdowns.remove(&victim_ship_id);
-        rt.self_destruct_sim_remaining_secs.remove(&victim_ship_id);
-        rt.bump_self_destruct_generation(victim_ship_id)
-    })
-}
-
-fn cleanup_self_destruct_runtime_if_not_restarted(
-    ctx: &ServerContext,
-    victim_ship_id: i64,
-    tx_sd_gen: u64,
 ) {
-    crate::services::combat_crimewatch::with_mut_combat_runtime(ctx, |rt| {
-        if rt.self_destruct_generation(victim_ship_id) <= tx_sd_gen {
-            rt.self_destruct_countdowns.remove(&victim_ship_id);
-            rt.self_destruct_sim_remaining_secs.remove(&victim_ship_id);
-        }
-    });
+    snap.sp6_lifecycle.self_destructs.remove(&victim_ship_id);
+    let _ = crate::services::combat_crimewatch::bump_self_destruct_generation_in_snap(
+        snap,
+        victim_ship_id,
+    );
 }
 
 pub fn execute_death_pipeline_sync_inner(
@@ -487,7 +456,6 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
         if let Some(guard) = live_sd_guard {
             match check_live_self_destruct_guard_in_snap(
                 snap,
-                &*ctx.combat_ephemeral,
                 victim_ship_id,
                 ship_opt,
                 guard,
@@ -577,27 +545,23 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
             Ok(v) => v,
             Err(DeathPrecheckErr::CancelledNoDestruct) => return Ok(None),
             Err(DeathPrecheckErr::PruneOrphanedOnly(guard)) => {
-                let pruned_gen = ctx
-                    .db
+                ctx.db
                     .tx("prune_orphaned_self_destruct", |wtx| {
                         let ship_opt = wtx.snap.items.get(&victim_ship_id).cloned();
-                        match check_live_self_destruct_guard_in_snap(
-                            wtx.snap,
-                            &*ctx.combat_ephemeral,
-                            victim_ship_id,
-                            ship_opt.as_ref(),
-                            guard,
-                        ) {
-                            LiveSelfDestructCheck::PruneOrphanedCountdown => Ok::<_, eve_db::TxError>(
-                                Some(prune_orphaned_self_destruct_in_snap(wtx.snap, victim_ship_id)),
+                        if matches!(
+                            check_live_self_destruct_guard_in_snap(
+                                wtx.snap,
+                                victim_ship_id,
+                                ship_opt.as_ref(),
+                                guard,
                             ),
-                            _ => Ok(None),
+                            LiveSelfDestructCheck::PruneOrphanedCountdown
+                        ) {
+                            prune_orphaned_self_destruct_in_snap(wtx.snap, victim_ship_id);
                         }
+                        Ok::<_, eve_db::TxError>(())
                     })
                     .map_err(|e| format!("orphaned self-destruct prune tx failed: {e:?}"))?;
-                if let Some(g) = pruned_gen {
-                    cleanup_self_destruct_runtime_if_not_restarted(ctx, victim_ship_id, g);
-                }
                 return Ok(None);
             }
             Err(DeathPrecheckErr::User(e)) => return Err(e),
@@ -670,8 +634,8 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
         .collect();
 
     enum DeathTxOutcome<T> {
-        Committed { payload: T, sd_gen: u64 },
-        OrphanedPruned(u64),
+        Committed(T),
+        OrphanedPruned,
     }
     enum DeathTxErr {
         User(String),
@@ -697,7 +661,6 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
             if let Some(guard) = live_sd_guard {
                 match check_live_self_destruct_guard_in_snap(
                     snap,
-                    &*ctx.combat_ephemeral,
                     victim_ship_id,
                     ship_opt.as_ref(),
                     guard,
@@ -707,8 +670,8 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
                         return Err(DeathTxErr::CancelledNoDestruct);
                     }
                     LiveSelfDestructCheck::PruneOrphanedCountdown => {
-                        let pruned_gen = prune_orphaned_self_destruct_in_snap(snap, victim_ship_id);
-                        return Ok(DeathTxOutcome::OrphanedPruned(pruned_gen));
+                        prune_orphaned_self_destruct_in_snap(snap, victim_ship_id);
+                        return Ok(DeathTxOutcome::OrphanedPruned);
                     }
                 }
             }
@@ -990,12 +953,10 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
         snap.sp6_lifecycle.space_object_meta.remove(&victim_ship_id);
         snap.sp6_lifecycle.ship_combat_hp.remove(&victim_ship_id);
         snap.sp6_lifecycle.self_destructs.remove(&victim_ship_id);
-        let committed_sd_gen =
-            crate::services::combat_crimewatch::with_mut_combat_runtime_in_snap(snap, |rt| {
-                rt.self_destruct_countdowns.remove(&victim_ship_id);
-                rt.self_destruct_sim_remaining_secs.remove(&victim_ship_id);
-                rt.bump_self_destruct_generation(victim_ship_id)
-            });
+        let _ = crate::services::combat_crimewatch::bump_self_destruct_generation_in_snap(
+            snap,
+            victim_ship_id,
+        );
 
         let (cap_id, respawn_outcome) = if !is_pod && victim_piloting_ship {
             let cid = if let Some(esc_id) = escape_frigate_id {
@@ -1171,30 +1132,27 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
         snap.combat_crimewatch_state
             .record_destroyed_item_id(victim_ship_id);
         wtx.effects.on_commit(|_| {});
-        Ok::<_, DeathTxErr>(DeathTxOutcome::Committed {
-            payload: (
-                wreck_id,
-                dropped,
-                destroyed,
-                dropped_km,
-                destroyed_km,
-                total_val,
-                cap_id,
-                kid,
-                vic_c,
-                vic_a,
-                att_c,
-                att_a,
-                att_stid,
-                ins_settlement.payout_isk,
-                ins_notify,
-                victim_piloting_ship,
-                nested_ship_ids,
-                respawn_outcome,
-                cleanup_capture,
-            ),
-            sd_gen: committed_sd_gen,
-        })
+        Ok::<_, DeathTxErr>(DeathTxOutcome::Committed((
+            wreck_id,
+            dropped,
+            destroyed,
+            dropped_km,
+            destroyed_km,
+            total_val,
+            cap_id,
+            kid,
+            vic_c,
+            vic_a,
+            att_c,
+            att_a,
+            att_stid,
+            ins_settlement.payout_isk,
+            ins_notify,
+            victim_piloting_ship,
+            nested_ship_ids,
+            respawn_outcome,
+            cleanup_capture,
+        )))
     });
     let (
         wreck_item_id,
@@ -1216,23 +1174,14 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
         nested_ship_ids,
         respawn_outcome,
         cleanup_capture,
-        committed_sd_gen,
     ) = match tx_outcome {
-        Ok(DeathTxOutcome::Committed { payload, sd_gen }) => (
-            payload.0, payload.1, payload.2, payload.3, payload.4, payload.5, payload.6,
-            payload.7, payload.8, payload.9, payload.10, payload.11, payload.12, payload.13,
-            payload.14, payload.15, payload.16, payload.17, payload.18, sd_gen,
-        ),
-        Ok(DeathTxOutcome::OrphanedPruned(pruned_gen)) => {
-            cleanup_self_destruct_runtime_if_not_restarted(ctx, victim_ship_id, pruned_gen);
-            return Ok(None);
-        }
+        Ok(DeathTxOutcome::Committed(payload)) => payload,
+        Ok(DeathTxOutcome::OrphanedPruned) => return Ok(None),
         Err(DeathTxErr::CancelledNoDestruct) => return Ok(None),
         Err(DeathTxErr::User(msg)) => return Err(msg),
         Err(DeathTxErr::Tx(tx)) => return Err(format!("death transaction failed: {tx:?}")),
     };
 
-    cleanup_self_destruct_runtime_if_not_restarted(ctx, victim_ship_id, committed_sd_gen);
     {
         let mut fittings = ctx
             .ship_fittings
@@ -1785,23 +1734,22 @@ pub fn on_ball_destroyed_sync(
     }
 
     // 2. Extended NPC entity
-    let removed_ext_npc = if crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-        rt.npc_entities.contains_key(&ball_id)
-    }) {
-        crate::services::combat_crimewatch::with_mut_combat_runtime_tx_locks(
-            &ctx.db,
-            &*ctx.combat_ephemeral,
-            |snap, rt| {
-                let removed = rt.npc_entities.remove(&ball_id);
-                if removed.is_some() {
-                    snap.combat_crimewatch_state.record_destroyed_item_id(ball_id);
-                }
-                removed
-            },
-        )
-    } else {
-        None
-    };
+    let removed_ext_npc =
+        if crate::services::combat_crimewatch::has_extended_npc_any_system(ctx, ball_id) {
+            npc_runtime_store::with_mut_world_and_npc_runtime(
+                &ctx.db,
+                &ctx.systems.npc_runtime_lock(),
+                |snap, rt| {
+                    let removed = rt.remove_npc_entity(ball_id);
+                    if removed.is_some() {
+                        snap.combat_crimewatch_state.record_destroyed_item_id(ball_id);
+                    }
+                    removed
+                },
+            )
+        } else {
+            None
+        };
     crate::combat::npc_ai_weapons_loot::clear_extended_npc_weapon_runtime(ctx, sys_id, &[ball_id]);
     if let Some(ref ext_npc) = removed_ext_npc {
         if ext_npc.solar_system_id != sys_id {
@@ -1867,9 +1815,7 @@ pub fn on_ball_destroyed_sync(
         let now_unix = ctx.now_unix();
         let direct_player_killer = resolved_killer_opt.filter(|&k| {
             k >= 90_000_000
-                && !crate::services::combat_crimewatch::with_combat_runtime(ctx, |rt| {
-                    rt.npc_entities.contains_key(&k)
-                })
+                && !crate::services::combat_crimewatch::has_extended_npc_any_system(ctx, k)
         });
         let final_blow_id = direct_player_killer.unwrap_or_else(|| {
             ctx.db

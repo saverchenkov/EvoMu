@@ -29,7 +29,7 @@ struct ActiveFuelReserveEntry {
 #[derive(Debug, Default)]
 struct ActiveFuelReserveMap {
     next_exposed_seq: u64,
-    by_item: HashMap<(usize, i64), ActiveFuelReserveEntry>,
+    by_item: HashMap<i64, ActiveFuelReserveEntry>,
 }
 
 /// Leaf lock rank strictly above `RANK_WORLD_INNER` (40), `RANK_LEAF` (60), and
@@ -59,7 +59,6 @@ impl Default for ActiveFuelReserveTracker {
 /// RAII guard for one active silent fuel reservation across pre-commit async awaits and rollback.
 pub struct ActiveFuelReserveGuard {
     tracker: Arc<ActiveFuelReserveTracker>,
-    db_key: usize,
     item_seqs: Vec<(i64, u64)>,
 }
 
@@ -81,7 +80,6 @@ fn item_row_id(row: &PyRep) -> Option<i64> {
 impl ActiveFuelReserveTracker {
     pub fn begin_reserve(
         self: &Arc<Self>,
-        db_key: usize,
         item_ids: impl IntoIterator<Item = i64>,
     ) -> ActiveFuelReserveGuard {
         let mut unique_ids: Vec<i64> = item_ids.into_iter().collect();
@@ -90,7 +88,6 @@ impl ActiveFuelReserveTracker {
         if unique_ids.is_empty() {
             return ActiveFuelReserveGuard {
                 tracker: Arc::clone(self),
-                db_key,
                 item_seqs: Vec::new(),
             };
         }
@@ -98,7 +95,7 @@ impl ActiveFuelReserveTracker {
         {
             let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             for item_id in unique_ids {
-                let entry = map.by_item.entry((db_key, item_id)).or_default();
+                let entry = map.by_item.entry(item_id).or_default();
                 entry.in_flight_reserves += 1;
                 item_seqs.push((item_id, entry.exposed_seq));
             }
@@ -107,13 +104,12 @@ impl ActiveFuelReserveTracker {
         }
         ActiveFuelReserveGuard {
             tracker: Arc::clone(self),
-            db_key,
             item_seqs,
         }
     }
 
-    fn bump_item(map: &mut ActiveFuelReserveMap, db_key: usize, item_id: i64) {
-        let Some(entry) = map.by_item.get_mut(&(db_key, item_id)) else {
+    fn bump_item(map: &mut ActiveFuelReserveMap, item_id: i64) {
+        let Some(entry) = map.by_item.get_mut(&item_id) else {
             return;
         };
         map.next_exposed_seq = map.next_exposed_seq.saturating_add(1);
@@ -122,7 +118,7 @@ impl ActiveFuelReserveTracker {
 
     /// Bumps `exposed_seq` for any currently tracked active-reservation item IDs present in
     /// `"OnItemChange"` / `"OnMultipleItemChange"` BEFORE notification dispatch/staging.
-    pub fn observe_pre_emit_event(&self, db_key: usize, event: &str, payload_args: &[PyRep]) {
+    pub fn observe_pre_emit_event(&self, event: &str, payload_args: &[PyRep]) {
         if self.active_reserve_count.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -137,7 +133,7 @@ impl ActiveFuelReserveTracker {
             "OnItemChange" => {
                 if let [row, ..] = payload_args {
                     if let Some(id) = item_row_id(row) {
-                        Self::bump_item(&mut map, db_key, id);
+                        Self::bump_item(&mut map, id);
                     }
                 }
             }
@@ -155,7 +151,7 @@ impl ActiveFuelReserveTracker {
                             other => item_row_id(other),
                         };
                         if let Some(id) = id_opt {
-                            Self::bump_item(&mut map, db_key, id);
+                            Self::bump_item(&mut map, id);
                         }
                     }
                 }
@@ -170,18 +166,18 @@ impl ActiveFuelReserveTracker {
         };
         let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         map.by_item
-            .get(&(guard.db_key, item_id))
+            .get(&item_id)
             .is_some_and(|entry| entry.exposed_seq > reserve_seq)
     }
 
-    /// Returns `true` when `(db_key, item_id)` currently holds at least one active fuel reserve guard.
-    pub fn is_item_reserved(&self, db_key: usize, item_id: i64) -> bool {
+    /// Returns `true` when `item_id` currently holds at least one active fuel reserve guard.
+    pub fn is_item_reserved(&self, item_id: i64) -> bool {
         if self.active_reserve_count.load(Ordering::Acquire) == 0 {
             return false;
         }
         let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         map.by_item
-            .get(&(db_key, item_id))
+            .get(&item_id)
             .is_some_and(|entry| entry.in_flight_reserves > 0)
     }
 
@@ -203,7 +199,7 @@ impl Drop for ActiveFuelReserveGuard {
         let mut decremented = 0usize;
         for &(item_id, _) in &self.item_seqs {
             if let std::collections::hash_map::Entry::Occupied(mut occ) =
-                map.by_item.entry((self.db_key, item_id))
+                map.by_item.entry(item_id)
             {
                 decremented += 1;
                 let entry = occ.get_mut();
@@ -262,9 +258,6 @@ pub fn is_clone_vat_bay_active_at(ctx: &ServerContext, ship_id: i64, now_unix: u
 pub fn is_clone_vat_bay_active_required(ctx: &ServerContext, ship_id: i64) -> bool {
     is_clone_vat_bay_active_at(ctx, ship_id, ctx.now_unix())
 }
-
-fn db_key_of(ctx: &ServerContext) -> usize { db_ptr_key(&ctx.db) }
-pub(crate) fn db_ptr_key(db: &Arc<eve_db::WorldRepository>) -> usize { db.identity_ptr() }
 
 /// Returns the latest Unix expiry timestamp of any active navigation-locking effect or link on `ship_id`.
 pub fn ship_navigation_lock_expiry_unix(ctx: &ServerContext, ship_id: i64) -> u64 {
@@ -584,8 +577,8 @@ pub fn apply_tactical_module_ship_attributes(ctx: &ServerContext, ship_id: i64, 
         };
         let mut act = Vec::new();
         let mut onl = Vec::new();
-        for item in snap.items.values() {
-            if item.location_id == ship_id && matches!(item.flag as u16, 11..=34 | 92..=94) {
+        for item in snap.items.items_in_location(ship_id) {
+            if matches!(item.flag as u16, 11..=34 | 92..=94) {
                 if snap.module_online_states.get(&item.item_id).copied().unwrap_or(true) {
                     onl.push(item.type_id);
                     if snap.module_active_states.contains(&item.item_id) {
@@ -746,7 +739,11 @@ pub fn apply_projected_rtc_to_module_attrs(ctx: &ServerContext, ship_id: i64, mo
         return;
     }
     let active_mod_tids: Vec<u32> = ctx.db.with_snapshot(|snap| {
-        snap.items.values().filter(|i| i.location_id == ship_id && snap.module_active_states.contains(&i.item_id)).map(|i| i.type_id).collect()
+        snap.items
+            .items_in_location(ship_id)
+            .filter(|i| snap.module_active_states.contains(&i.item_id))
+            .map(|i| i.type_id)
+            .collect()
     });
     let assist_mult = if active_mod_tids.contains(&33400) {
         0.05
@@ -961,8 +958,8 @@ pub async fn prepare_ship_for_wormhole_jump(
 
     let blocking_mod = ctx.db.with_snapshot(|snap| {
         let mut blocking = None;
-        for item in snap.items.values() {
-            if item.location_id == ship_id && snap.module_active_states.contains(&item.item_id) {
+        for item in snap.items.items_in_location(ship_id) {
+            if snap.module_active_states.contains(&item.item_id) {
                 if matches!(item.type_id, 33400 | 20280 | 4292 | 27951 | 4294 | 28583 | 42890 | 58945 | 58950 | 62590 | 62591 | 34593 | 34595) {
                     blocking = Some(item.type_id);
                     break;
@@ -1011,10 +1008,9 @@ pub async fn handle_entosis_link_activation(
         };
         let stront_id = snap
             .items
-            .values()
+            .items_in_location(ship_id)
             .filter(|i| {
-                i.location_id == ship_id
-                    && i.type_id == 16275
+                i.type_id == 16275
                     && i.quantity >= 1
                     && snap.validate_item_for_consumption(i, &stront_opts).is_ok()
             })
@@ -1184,7 +1180,11 @@ pub async fn activate_command_burst(
         let s_tid = snap.items.get(&ship_id).map(|s| s.type_id).unwrap_or(0);
         let s_grp = ctx.sde.types.get(&s_tid).map(|t| t.group_id).unwrap_or(0);
         let (mut act_bursts, mut rig_bonus, mut ind_core) = (0usize, 0usize, None);
-        for item in snap.items.values().filter(|i| i.location_id == ship_id && snap.module_online_states.get(&i.item_id).copied().unwrap_or(true)) {
+        for item in snap
+            .items
+            .items_in_location(ship_id)
+            .filter(|i| snap.module_online_states.get(&i.item_id).copied().unwrap_or(true))
+        {
             if let Some(t) = ctx.sde.types.get(&item.type_id) {
                 if t.effect_ids.contains(&6766) { rig_bonus += t.default_attributes.get(&2542).copied().unwrap_or(1.0).round() as usize; }
                 if snap.module_active_states.contains(&item.item_id) {
@@ -1229,22 +1229,34 @@ pub async fn activate_command_burst(
         };
         // Prefer an exact match with `charge_tid_opt`, falling back to any compatible burst charge
         // physically loaded in the module's slot if `charge_tid_opt` held a stale cached type ID.
-        if let Some(found) = snap
-            .items
-            .values()
-            .filter(|i| is_slot_burst_charge(i) && charge_tid_opt.is_none_or(|req| i.type_id == req))
-            .min_by_key(|i| i.item_id)
-            .or_else(|| snap.items.values().filter(|i| is_slot_burst_charge(i)).min_by_key(|i| i.item_id))
-        {
-            (Some(found.type_id), Some(found.item_id))
+        if let Some(mf) = mod_flag {
+            if let Some(found) = snap
+                .items
+                .items_in_location_with_flag(ship_id, mf)
+                .filter(|i| is_slot_burst_charge(i) && charge_tid_opt.is_none_or(|req| i.type_id == req))
+                .min_by_key(|i| i.item_id)
+                .or_else(|| {
+                    snap.items
+                        .items_in_location_with_flag(ship_id, mf)
+                        .filter(|i| is_slot_burst_charge(i))
+                        .min_by_key(|i| i.item_id)
+                })
+            {
+                (Some(found.type_id), Some(found.item_id))
+            } else {
+                (None, None)
+            }
         } else {
             (None, None)
         }
     });
     let Some(c_tid) = charge_tid else {
         let has_wrong_group_in_slot = ctx.db.with_snapshot(|snap| {
-            let mod_flag = snap.items.get(&module_id).map(|i| i.flag);
-            snap.items.values().any(|i| i.location_id == ship_id && i.item_id != module_id && Some(i.flag) == mod_flag && i.quantity > 0)
+            snap.items.get(&module_id).map(|i| i.flag).is_some_and(|mf| {
+                snap.items
+                    .items_in_location_with_flag(ship_id, mf)
+                    .any(|i| i.item_id != module_id && i.quantity > 0)
+            })
         });
         if has_wrong_group_in_slot {
             return Err(BridgeRpcError { code: "InvalidChargeGroup".into(), message: format!("Loaded charge is incompatible with {}", mod_type.name), client_error: None });
@@ -1476,17 +1488,11 @@ pub mod tactical_test_helpers {
 
     use super::*;
 
-    /// Key scope used by persistence re-key tests (`tag 1` = `instance_id`, `tag 0` = `db_ptr_key`).
+    /// Key scope used by persistence re-key tests (`tag 1` = `instance_id`, `tag 0` = database identity (legacy tag 0)).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum TacticalKeyScope {
         Instance,
         Db,
-    }
-
-    /// Returns `true` when two contexts have distinct database identity keys (`db_ptr_key`).
-    #[cfg(test)]
-    pub(crate) fn ctx_db_keys_differ(a: &ServerContext, b: &ServerContext) -> bool {
-        db_key_of(a) != db_key_of(b)
     }
 
     /// Sets the Disruptive Lance caster navigation lock expiry timestamp for `ship_id` under `scope`.
@@ -1791,8 +1797,7 @@ pub mod tactical_test_helpers {
         ctx: &ServerContext,
         item_ids: impl IntoIterator<Item = i64>,
     ) -> ActiveFuelReserveGuard {
-        ctx.active_fuel_reserves
-            .begin_reserve(db_key_of(ctx), item_ids)
+        ctx.active_fuel_reserves.begin_reserve(item_ids)
     }
 
     /// Returns the number of distinct item stacks currently holding active fuel reserves.

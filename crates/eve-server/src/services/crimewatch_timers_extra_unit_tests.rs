@@ -512,3 +512,203 @@ async fn handle_crimewatch_kill_rights_aggression_mgr_duels_and_pvp_branches() {
         "CantDoInCurrentSafetyLevel"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3s2b_sentry_gun_aggression_atomic_transitions_prevent_resurrection_and_missing_insert() {
+    use crate::services::combat_crimewatch::SentryAggressionState;
+    use crate::services::npc_runtime_test_helpers::{
+        get_sentry_gun_aggression, seed_sentry_gun_aggression, sentry_gun_aggression_count,
+    };
+
+    let (ctx, _sess, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
+    let other_char_id = 90_000_099_i64;
+    let missing_ship_id = 100_000_888_i64;
+    let sentry_origin = DVec3::ZERO;
+
+    let sys_handle = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_g3s2b_sentry_atomicity")
+        .await
+        .expect("wake sys_id");
+
+    for sid in [ship_id, missing_ship_id] {
+        sys_handle
+            .spawn_ball_with_combat(
+                Ball {
+                    id: sid,
+                    type_id: 600,
+                    position: DVec3::new(10_000.0, 0.0, 0.0),
+                    velocity: DVec3::ZERO,
+                    max_velocity: 300.0,
+                    inertia: 1.0,
+                    mass: 1_000_000.0,
+                    radius: 50.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                },
+                CombatState::new(),
+            )
+            .await
+            .expect("spawn sentry test ship");
+    }
+
+    // (b) `!new_sec_loss_act` on a ship with no existing entry must NOT insert an entry
+    // (both on-grid and off-grid).
+    let (engaged_missing_on, dmg_missing_on) = step_sentry_gun_grid_aggression(
+        &ctx,
+        sys_id,
+        char_id,
+        missing_ship_id,
+        sentry_origin,
+        false,
+    )
+    .await;
+    assert!(!engaged_missing_on);
+    assert_eq!(dmg_missing_on, 0.0);
+    assert!(get_sentry_gun_aggression(&ctx, sys_id, missing_ship_id).is_none());
+    assert_eq!(sentry_gun_aggression_count(&ctx), 0);
+
+    let (engaged_missing_off, dmg_missing_off) = step_sentry_gun_grid_aggression(
+        &ctx,
+        sys_id,
+        char_id,
+        missing_ship_id,
+        DVec3::new(1_000_000.0, 0.0, 0.0),
+        false,
+    )
+    .await;
+    assert!(!engaged_missing_off);
+    assert_eq!(dmg_missing_off, 0.0);
+    assert!(get_sentry_gun_aggression(&ctx, sys_id, missing_ship_id).is_none());
+
+    // `new_sec_loss_act && !on_grid` on a missing ship also must NOT insert an inactive entry.
+    let (engaged_off_miss, _) = step_sentry_gun_grid_aggression(
+        &ctx,
+        sys_id,
+        char_id,
+        missing_ship_id,
+        DVec3::new(1_000_000.0, 0.0, 0.0),
+        true,
+    )
+    .await;
+    assert!(!engaged_off_miss);
+    assert!(get_sentry_gun_aggression(&ctx, sys_id, missing_ship_id).is_none());
+
+    // (a) Concurrent `deactivate_sentry_gun_aggression_sync` during `step_sentry_gun_grid_aggression`
+    // (`!new_sec_loss_act && on_grid`) must NOT resurrect `active_on_grid = true` and must NOT
+    // add volley damage after deactivation.
+    seed_sentry_gun_aggression(
+        &ctx,
+        sys_id,
+        ship_id,
+        SentryAggressionState {
+            solar_system_id: sys_id,
+            offender_char_id: char_id,
+            offender_ship_id: ship_id,
+            sentry_origin,
+            active_on_grid: true,
+            total_sentry_damage_dealt: 10.0,
+        },
+    );
+
+    let view_before = sys_handle.view();
+    let cs_before = view_before
+        .combat_state(ship_id)
+        .expect("ship combat state before sentry step");
+    let hp_before = (
+        cs_before.shield_hp,
+        cs_before.armor_hp,
+        cs_before.structure_hp,
+    );
+
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    let ctx_step = ctx.clone();
+    let step_task = tokio::spawn(async move {
+        super::super::step_sentry_gun_grid_aggression_with_hook(
+            &ctx_step,
+            sys_id,
+            char_id,
+            ship_id,
+            sentry_origin,
+            false,
+            move || {
+                let _ = paused_tx.send(());
+                let _ = resume_rx.recv();
+            },
+        )
+        .await
+    });
+    tokio::task::spawn_blocking(move || paused_rx.recv().unwrap())
+        .await
+        .unwrap();
+
+    assert!(sys_handle.deactivate_sentry_gun_aggression_sync(Some(vec![ship_id])));
+    assert!(
+        !sys_handle.view().sentry_gun_aggression[&ship_id].active_on_grid,
+        "deactivation must immediately clear active_on_grid"
+    );
+
+    resume_tx.send(()).unwrap();
+    let (post_engaged, applied) = step_task.await.unwrap();
+    assert!(!post_engaged, "deactivated sentry must stay passive");
+    assert_eq!(
+        applied, 0.0,
+        "deactivated sentry must deal zero volley damage"
+    );
+    let view_after = sys_handle.view();
+    let cs_after = view_after
+        .combat_state(ship_id)
+        .expect("ship combat state after sentry step");
+    let hp_after = (
+        cs_after.shield_hp,
+        cs_after.armor_hp,
+        cs_after.structure_hp,
+    );
+    assert_eq!(
+        hp_after, hp_before,
+        "deactivated sentry must leave ship shield/armor/hull HP untouched"
+    );
+    let st_after = get_sentry_gun_aggression(&ctx, sys_id, ship_id).expect("entry preserved");
+    assert!(
+        !st_after.active_on_grid,
+        "concurrent !new_sec_loss_act step must not resurrect active_on_grid"
+    );
+    assert!(
+        (st_after.total_sentry_damage_dealt - 10.0).abs() < 1e-9,
+        "deactivated sentry must not record post-deactivation volley damage"
+    );
+    assert!(!sys_handle.view().sentry_gun_aggression[&ship_id].active_on_grid);
+
+    // (c) Fresh `new_sec_loss_act` refreshes `offender_char_id` on both on-grid re-engagement and
+    // off-grid existing-entry updates.
+    let (engaged_fresh_on, dmg_fresh_on) = step_sentry_gun_grid_aggression(
+        &ctx,
+        sys_id,
+        other_char_id,
+        ship_id,
+        DVec3::new(50_000.0, 0.0, 0.0),
+        true,
+    )
+    .await;
+    assert!(engaged_fresh_on);
+    assert!(dmg_fresh_on > 0.0);
+    let st_refreshed = get_sentry_gun_aggression(&ctx, sys_id, ship_id).expect("entry refreshed");
+    assert!(st_refreshed.active_on_grid);
+    assert_eq!(st_refreshed.offender_char_id, other_char_id);
+
+    let third_char_id = 90_000_123_i64;
+    let (engaged_fresh_off, _) = step_sentry_gun_grid_aggression(
+        &ctx,
+        sys_id,
+        third_char_id,
+        ship_id,
+        DVec3::new(1_000_000.0, 0.0, 0.0),
+        true,
+    )
+    .await;
+    assert!(!engaged_fresh_off);
+    let st_off = get_sentry_gun_aggression(&ctx, sys_id, ship_id).expect("entry updated off-grid");
+    assert!(!st_off.active_on_grid);
+    assert_eq!(st_off.offender_char_id, third_char_id);
+}

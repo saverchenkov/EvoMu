@@ -4,7 +4,7 @@ use super::*;
 use crate::formulas::compute_insurance_quote;
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::AssistLogEntry;
-use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::{
+use crate::services::npc_runtime_test_helpers::{
     contains_self_destruct, seed_assist_log, seed_self_destruct,
 };
 use eve_db::{
@@ -2041,6 +2041,7 @@ async fn piloted_ship_destruction_clears_modules_runtime_state_and_emits_tombsto
                 solar_system_id: sys_id,
                 started_unix: now,
                 detonate_at_unix: now + 120,
+                sim_remaining_secs: None,
             },
         );
     });
@@ -2345,6 +2346,131 @@ async fn death_pipeline_insurance_payout_rolls_back_atomically_on_tx_err_and_pan
             );
         assert_eq!(dup_via_marker.payout_isk, 0.0);
         assert_eq!(snap.characters[&victim].balance, bal_after_retry);
+    });
+}
+
+#[tokio::test]
+async fn death_tx_failure_preserves_self_destruct_countdown_and_generation() {
+    struct FaultResetGuard;
+    impl Drop for FaultResetGuard {
+        fn drop(&mut self) {
+            set_post_insurance_tx_fault(None);
+        }
+    }
+
+    let _guard = FaultResetGuard;
+    let ctx = test_ctx();
+    let sys_id = 30_002_813;
+    let victim = 90_000_001;
+    let ship_id = 200_991_501_i64;
+    let now = ctx.now_unix();
+
+    spawn_ship(&ctx, sys_id, ship_id, victim, 587, DVec3::ZERO, 0.0);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&victim) {
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        snap.insurance_contracts.insert(
+            ship_id,
+            eve_db::PersistedInsuranceContractRecord {
+                ship_id,
+                ship_type_id: 587,
+                owner_id: victim,
+                level_name: "Platinum".into(),
+                level_fraction: 1.0,
+                cost_isk: 100_000.0,
+                payout_isk: 400_000.0,
+                start_unix: now.saturating_sub(100),
+                end_unix: now + 3_600,
+            },
+        );
+    });
+
+    crate::sp6_lifecycle::register_self_destruct_countdown(
+        &ctx,
+        ship_id,
+        victim,
+        sys_id,
+        now.saturating_sub(120),
+        now,
+    );
+    let (row_before, gen_before) = ctx.db.with_snapshot(|snap| {
+        (
+            snap.sp6_lifecycle.self_destructs.get(&ship_id).cloned().expect("sd row seeded"),
+            crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, ship_id),
+        )
+    });
+    assert!(gen_before >= 1);
+
+    // 1. Mid-tx Err leaves countdown row and generation unchanged.
+    set_post_insurance_tx_fault(Some(PostInsuranceTxFault::Err));
+    let err_res = execute_guarded_self_destruct_sync(
+        &ctx,
+        sys_id,
+        victim,
+        ship_id,
+        DVec3::ZERO,
+        now,
+        Some(gen_before),
+        true,
+    );
+    assert!(err_res.is_err());
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.sp6_lifecycle.self_destructs.get(&ship_id), Some(&row_before));
+        assert_eq!(
+            crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, ship_id),
+            gen_before
+        );
+        assert!(snap.items.contains_key(&ship_id));
+    });
+
+    // 2. Mid-tx Panic leaves countdown row and generation unchanged.
+    set_post_insurance_tx_fault(Some(PostInsuranceTxFault::Panic));
+    let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute_guarded_self_destruct_sync(
+            &ctx,
+            sys_id,
+            victim,
+            ship_id,
+            DVec3::ZERO,
+            now,
+            Some(gen_before),
+            true,
+        )
+    }));
+    assert!(matches!(&panic_res, Err(_) | Ok(Err(_))));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.sp6_lifecycle.self_destructs.get(&ship_id), Some(&row_before));
+        assert_eq!(
+            crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, ship_id),
+            gen_before
+        );
+        assert!(snap.items.contains_key(&ship_id));
+    });
+
+    // 3. Clean execution succeeds, removes countdown, and bumps generation.
+    let ok_res = execute_guarded_self_destruct_sync(
+        &ctx,
+        sys_id,
+        victim,
+        ship_id,
+        DVec3::ZERO,
+        now,
+        Some(gen_before),
+        true,
+    )
+    .expect("clean self-destruct succeeds")
+    .expect("ship destroyed");
+    assert!(ok_res.ejected_capsule_id.is_some());
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.sp6_lifecycle.self_destructs.contains_key(&ship_id));
+        assert_eq!(
+            crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, ship_id),
+            gen_before + 1
+        );
     });
 }
 
@@ -2975,8 +3101,8 @@ async fn guarded_self_destruct_timer_expiry_emits_immediate_notices_and_aborted_
     assert_eq!(sd_start.dict_get("countdownStarted"), Some(&eve_proto::PyRep::Bool(true)));
     assert_eq!(sd_start.dict_get("remainingSeconds"), Some(&eve_proto::PyRep::Integer(120)));
 
-    let ship_gen = crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-        rt.self_destruct_generation(ship_id)
+    let ship_gen = ctx.db.with_snapshot(|snap| {
+        crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, ship_id)
     });
     let _ = ctx.drain_notifications_for_char(victim);
     let _ = ctx.drain_notifications_for_char(observer);
@@ -3054,8 +3180,8 @@ async fn guarded_self_destruct_timer_expiry_emits_immediate_notices_and_aborted_
     .await
     .unwrap()
     .unwrap();
-    let stale_cap_gen = crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-        rt.self_destruct_generation(cap_id)
+    let stale_cap_gen = ctx.db.with_snapshot(|snap| {
+        crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, cap_id)
     });
     let _ = crate::services::combat_crimewatch::combat_wrecks_killmails::handle_wrecks_killmails(
         &ctx,
@@ -3112,8 +3238,8 @@ async fn guarded_self_destruct_timer_expiry_emits_immediate_notices_and_aborted_
     .await
     .unwrap()
     .unwrap();
-    let active_cap_gen = crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-        rt.self_destruct_generation(cap_id)
+    let active_cap_gen = ctx.db.with_snapshot(|snap| {
+        crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, cap_id)
     });
     vclock.advance_secs(120);
     ctx.db.with_mut_snapshot(|snap| {
@@ -3164,8 +3290,8 @@ async fn guarded_self_destruct_timer_expiry_emits_immediate_notices_and_aborted_
     .await
     .unwrap()
     .unwrap();
-    let fresh_cap_gen = crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-        rt.self_destruct_generation(cap_id)
+    let fresh_cap_gen = ctx.db.with_snapshot(|snap| {
+        crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, cap_id)
     });
     let _ = ctx.drain_notifications_for_char(victim);
     let _ = ctx.drain_notifications_for_char(observer);

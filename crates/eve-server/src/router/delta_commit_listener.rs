@@ -433,7 +433,6 @@ fn dispatch_tx_effects(
     commit_epoch: u64,
     staging_scope_id: Option<u64>,
     active_fuel_reserves: &crate::services::tactical_modules::ActiveFuelReserveTracker,
-    db_key: usize,
 ) -> (EmittedEffectKeys, Vec<ProjectedAccountRecord>) {
     let mut emitted_effects = EmittedEffectKeys::default();
     let mut records = Vec::new();
@@ -449,7 +448,7 @@ fn dispatch_tx_effects(
         if recipients.is_empty() {
             continue;
         }
-        active_fuel_reserves.observe_pre_emit_event(db_key, &effect.event, &effect.args);
+        active_fuel_reserves.observe_pre_emit_event(&effect.event, &effect.args);
         let is_account_change = effect.event == "OnAccountChange";
         let fields_opt = if is_account_change {
             extract_account_change_fields(&effect.args)
@@ -568,7 +567,6 @@ pub(crate) fn install_tx_post_commit_listener(ctx: &ServerContext) {
     let sde = Arc::clone(&ctx.sde);
     let offline_bridge = Arc::downgrade(&bridge);
     let active_fuel_reserves = Arc::clone(&ctx.active_fuel_reserves);
-    let db_key = crate::services::tactical_modules::db_ptr_key(&ctx.db);
 
     ctx.db
         .register_session_offline_listener(Arc::new(move |offline_chars| {
@@ -605,7 +603,6 @@ pub(crate) fn install_tx_post_commit_listener(ctx: &ServerContext) {
                     commit_epoch,
                     staging_scope_id,
                     &active_fuel_reserves,
-                    db_key,
                 )
             };
 
@@ -714,7 +711,6 @@ pub(crate) fn install_tx_post_commit_listener(ctx: &ServerContext) {
                         &sde,
                         &emitted_effects.item_effects,
                         &active_fuel_reserves,
-                        db_key,
                     );
                 if in_dispatch && !newly_transitioned.is_empty() {
                     with_matching_dispatch_transitioned_chars(
@@ -734,7 +730,6 @@ pub(crate) fn install_tx_post_commit_listener(ctx: &ServerContext) {
                             now_unix,
                             now_ft,
                             &active_fuel_reserves,
-                            db_key,
                             || db.next_notification_seq_id(),
                         );
                     if !built.covered_industry_monitors.is_empty() {
@@ -1155,11 +1150,8 @@ impl ServerContext {
         if recipients.is_empty() {
             return;
         }
-        self.active_fuel_reserves.observe_pre_emit_event(
-            crate::services::tactical_modules::db_ptr_key(&self.db),
-            event,
-            payload_args,
-        );
+        self.active_fuel_reserves
+            .observe_pre_emit_event(event, payload_args);
     }
 
     pub(crate) fn should_emit_item_on_exact_rollback(

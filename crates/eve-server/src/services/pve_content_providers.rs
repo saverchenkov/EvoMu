@@ -6,12 +6,13 @@
 
 use crate::rng::MechanicRng;
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{CombatRuntimeState, ExtendedNpcEntity};
+use crate::services::combat_crimewatch::ExtendedNpcEntity;
+use crate::services::npc_runtime_store::NpcRuntimeLock;
 use crate::system_actor::{
     AsteroidState, SystemActivationError, SystemContentMaintenanceContext, SystemContentProvider,
     SystemContentProviderMetadata, SystemContentSeedContext, SystemHandle, SystemRegistry,
 };
-use eve_db::lock_rank::{AnyRwLock, RankedRwLock, RANK_LEAF};
+use eve_db::lock_rank::AnyRwLock;
 use eve_db::WorldRepository;
 use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};
 use eve_sde::{SdeRegistry, SolarSystemId};
@@ -84,18 +85,16 @@ pub(crate) fn spawn_npc_entity_ball_in_sink(
     target.spawn_ball_with_meta(ball, cs, meta);
 }
 
-/// Syncs `combat_ephemeral` with persisted DB state (`0` DB writes) and applies in-memory
-/// extended NPC insertions/removals for read-pure rehydration (`#1541`, `#1542` `BF-05`/`BF-06`).
-pub(crate) fn sync_and_update_ephemeral_npc_entities_no_db_write(
-    db: &WorldRepository,
-    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+/// Applies insert-if-absent and removal mutations on `npc_runtime` for system activation
+/// (`0` DB writes, `#1541`, `#1542`).
+pub(crate) fn update_extended_npc_entities(
+    npc_runtime: &NpcRuntimeLock,
     solar_system_id: SolarSystemId,
     inserts: Vec<(i64, ExtendedNpcEntity)>,
     removals: &[i64],
 ) {
-    super::combat_crimewatch::sync_and_update_extended_npcs_no_db_write(
-        db,
-        combat_ephemeral,
+    super::combat_crimewatch::apply_extended_npc_updates_in_system(
+        npc_runtime,
         solar_system_id,
         inserts.into_iter().map(|(_, ent)| ent),
         removals,
@@ -397,7 +396,7 @@ fn take_deferred_if_uncontended(
 struct SpecialSitesContentProvider {
     sde: Arc<SdeRegistry>,
     db: Arc<WorldRepository>,
-    combat_ephemeral: Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
+    npc_runtime: Arc<NpcRuntimeLock>,
     deferred_seed_systems: Mutex<HashSet<SolarSystemId>>,
 }
 
@@ -424,7 +423,7 @@ impl SystemContentProvider for SpecialSitesContentProvider {
                 &mut sink,
                 &sde,
                 &db,
-                &*self.combat_ephemeral,
+                &*self.npc_runtime,
             );
         });
         Ok(())
@@ -439,7 +438,7 @@ impl SystemContentProvider for SpecialSitesContentProvider {
                 &mut sink,
                 &sde,
                 &db,
-                &*self.combat_ephemeral,
+                &*self.npc_runtime,
             );
         }
         if !is_db_writer_uncontended(&db) {
@@ -448,7 +447,7 @@ impl SystemContentProvider for SpecialSitesContentProvider {
         super::pve_special_sites_seasonal::tick_seasonal_event_sites_for_system_sync(
             sde.as_ref(),
             db.as_ref(),
-            &*self.combat_ephemeral,
+            &*self.npc_runtime,
             ctx.handle,
             ctx.solar_system_id,
             ctx.now_unix_secs,
@@ -463,7 +462,7 @@ impl SystemContentProvider for SpecialSitesContentProvider {
         }
         super::pve_special_sites_seasonal::expire_seasonal_event_sites_for_system_sync(
             db.as_ref(),
-            &*self.combat_ephemeral,
+            &*self.npc_runtime,
             Some(ctx.handle),
             ctx.solar_system_id,
             ctx.now_unix_secs,
@@ -475,7 +474,7 @@ impl SystemContentProvider for SpecialSitesContentProvider {
 struct ResourceSitesContentProvider {
     sde: Arc<SdeRegistry>,
     db: Arc<WorldRepository>,
-    combat_ephemeral: Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
+    npc_runtime: Arc<NpcRuntimeLock>,
     mechanic_rng: Arc<MechanicRng>,
     deferred_seed_systems: Mutex<HashSet<SolarSystemId>>,
 }
@@ -503,7 +502,7 @@ impl SystemContentProvider for ResourceSitesContentProvider {
                 &mut sink,
                 sde.as_ref(),
                 db.as_ref(),
-                &*self.combat_ephemeral,
+                &*self.npc_runtime,
                 &self.mechanic_rng,
             );
         });
@@ -519,7 +518,7 @@ impl SystemContentProvider for ResourceSitesContentProvider {
                 &mut sink,
                 sde.as_ref(),
                 db.as_ref(),
-                &*self.combat_ephemeral,
+                &*self.npc_runtime,
                 &self.mechanic_rng,
             );
         }
@@ -532,7 +531,7 @@ impl SystemContentProvider for ResourceSitesContentProvider {
                 &mut sink,
                 sde.as_ref(),
                 db.as_ref(),
-                &*self.combat_ephemeral,
+                &*self.npc_runtime,
                 &self.mechanic_rng,
             );
         }
@@ -632,7 +631,7 @@ fn seed_or_rehydrate_exploration_on_activation(
     sink: &mut ActivationBallSink<'_, '_>,
     sde: &Arc<SdeRegistry>,
     db: &Arc<WorldRepository>,
-    combat_ephemeral: &Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
+    npc_runtime: &Arc<NpcRuntimeLock>,
 ) {
     let sys_id = sink.solar_system_id();
     let now = sink.now_unix_secs();
@@ -640,7 +639,7 @@ fn seed_or_rehydrate_exploration_on_activation(
         sink,
         sde.as_ref(),
         db,
-        combat_ephemeral,
+        npc_runtime,
     );
     let is_pochven = sde
         .solar_systems
@@ -655,7 +654,7 @@ fn seed_or_rehydrate_exploration_on_activation(
         if !already_seeded {
             let sde_cl = Arc::clone(sde);
             let db_cl = Arc::clone(db);
-            let combat_cl = Arc::clone(combat_ephemeral);
+            let npc_runtime_cl = Arc::clone(npc_runtime);
             sink.stage_post_commit_with_handle(move |handle, registry| {
                 let mut live_sink = ActivationBallSink::from_live_handle_parts(
                     sys_id,
@@ -668,7 +667,7 @@ fn seed_or_rehydrate_exploration_on_activation(
                     &mut live_sink,
                     &sde_cl,
                     &db_cl,
-                    &*combat_cl,
+                    &*npc_runtime_cl,
                 );
             });
         }
@@ -678,7 +677,7 @@ fn seed_or_rehydrate_exploration_on_activation(
 struct ExplorationSitesContentProvider {
     sde: Arc<SdeRegistry>,
     db: Arc<WorldRepository>,
-    combat_ephemeral: Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
+    npc_runtime: Arc<NpcRuntimeLock>,
     mechanic_rng: Arc<MechanicRng>,
     deferred_seed_systems: Mutex<HashSet<SolarSystemId>>,
 }
@@ -706,7 +705,7 @@ impl SystemContentProvider for ExplorationSitesContentProvider {
                 &mut sink,
                 &sde,
                 &db,
-                &self.combat_ephemeral,
+                &self.npc_runtime,
             );
         });
         Ok(())
@@ -721,7 +720,7 @@ impl SystemContentProvider for ExplorationSitesContentProvider {
                 &mut sink,
                 &sde,
                 &db,
-                &self.combat_ephemeral,
+                &self.npc_runtime,
             );
         }
         if !is_db_writer_uncontended(&db)
@@ -745,7 +744,7 @@ impl SystemContentProvider for ExplorationSitesContentProvider {
                 &mut sink,
                 &sde,
                 &db,
-                &self.combat_ephemeral,
+                &self.npc_runtime,
                 &self.mechanic_rng,
             );
         }
@@ -756,7 +755,7 @@ impl SystemContentProvider for ExplorationSitesContentProvider {
 struct WormholeContentProvider {
     sde: Arc<SdeRegistry>,
     db: Arc<WorldRepository>,
-    combat_ephemeral: Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
+    npc_runtime: Arc<NpcRuntimeLock>,
     deferred_seed_systems: Mutex<HashSet<SolarSystemId>>,
 }
 
@@ -783,7 +782,7 @@ impl SystemContentProvider for WormholeContentProvider {
                 &mut sink,
                 &sde,
                 &db,
-                &self.combat_ephemeral,
+                &self.npc_runtime,
             );
         });
         Ok(())
@@ -798,7 +797,7 @@ impl SystemContentProvider for WormholeContentProvider {
                 &mut sink,
                 &sde,
                 &db,
-                &self.combat_ephemeral,
+                &self.npc_runtime,
             );
         }
         Ok(())
@@ -811,20 +810,20 @@ pub(crate) fn register_default_pve_content_providers(
     registry: &SystemRegistry,
     sde: Arc<SdeRegistry>,
     db: Arc<WorldRepository>,
-    combat_ephemeral: Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
+    npc_runtime: Arc<NpcRuntimeLock>,
     mechanic_rng: Arc<MechanicRng>,
 ) -> Result<(), SystemActivationError> {
     let providers: [Arc<dyn SystemContentProvider>; 5] = [
         Arc::new(SpecialSitesContentProvider {
             sde: Arc::clone(&sde),
             db: Arc::clone(&db),
-            combat_ephemeral: Arc::clone(&combat_ephemeral),
+            npc_runtime: Arc::clone(&npc_runtime),
             deferred_seed_systems: Mutex::new(HashSet::new()),
         }),
         Arc::new(ResourceSitesContentProvider {
             sde: Arc::clone(&sde),
             db: Arc::clone(&db),
-            combat_ephemeral: Arc::clone(&combat_ephemeral),
+            npc_runtime: Arc::clone(&npc_runtime),
             mechanic_rng: Arc::clone(&mechanic_rng),
             deferred_seed_systems: Mutex::new(HashSet::new()),
         }),
@@ -836,14 +835,14 @@ pub(crate) fn register_default_pve_content_providers(
         Arc::new(ExplorationSitesContentProvider {
             sde: Arc::clone(&sde),
             db: Arc::clone(&db),
-            combat_ephemeral: Arc::clone(&combat_ephemeral),
+            npc_runtime: Arc::clone(&npc_runtime),
             mechanic_rng,
             deferred_seed_systems: Mutex::new(HashSet::new()),
         }),
         Arc::new(WormholeContentProvider {
             sde,
             db,
-            combat_ephemeral,
+            npc_runtime,
             deferred_seed_systems: Mutex::new(HashSet::new()),
         }),
     ];

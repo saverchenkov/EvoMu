@@ -5,9 +5,9 @@
 use crate::combat::crimewatch_tail_test_helpers::authorize_shipping_storage;
 use crate::router::{BoundObjectEntry, ServerContext};
 use crate::services::inventory_bound::{
-    get_effective_corp_roles, get_effective_corp_roles_at_location, handle, handle_i2_get_item,
-    handle_i2_is_primed, is_inventory_location_colocated, item_to_packed_cells,
-    validate_multiadd_destination, validate_multiadd_structure_fuel_transfers,
+    extract_inventory_item_id, get_effective_corp_roles, get_effective_corp_roles_at_location,
+    handle, handle_i2_get_item, handle_i2_is_primed, is_inventory_location_colocated,
+    item_to_packed_cells, validate_multiadd_destination, validate_multiadd_structure_fuel_transfers,
 };
 use eve_db::clock::VirtualServerClock;
 use eve_db::{
@@ -496,4 +496,91 @@ fn colocation_multiadd_destination_and_structure_fuel_transfer_branches() {
         )
         .unwrap());
     });
+}
+
+#[test]
+fn get_inventory_from_id_compound_string_descriptor_and_extract_item_id_guards() {
+    assert_eq!(extract_inventory_item_id(&PyRep::Integer(42)), Some(42));
+    assert_eq!(
+        extract_inventory_item_id(&PyRep::keyval([("itemID", PyRep::Integer(99))])),
+        Some(99)
+    );
+    assert_eq!(
+        extract_inventory_item_id(&PyRep::String("0_11567_5_None".into())),
+        None
+    );
+    assert_eq!(
+        extract_inventory_item_id(&PyRep::keyval([(
+            "itemID",
+            PyRep::String("0_11567_5_None".into())
+        )])),
+        None
+    );
+
+    let ctx = test_ctx();
+    let char_id = 95_631_901_i64;
+    let station_id = 60_004_423_i64;
+    let sys_id = 30_000_142_u32;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.insert(
+            char_id,
+            eve_db::CharacterRecord {
+                character_id: char_id,
+                user_id: char_id as u64,
+                station_id: Some(station_id),
+                solar_system_id: sys_id,
+                ..Default::default()
+            },
+        );
+    });
+    let sess = SessionState {
+        session_id: 16_390,
+        user_id: Some(char_id as u64),
+        character_id: Some(char_id),
+        corporation_id: Some(98_000_001),
+        solar_system_id: Some(sys_id),
+        station_id: Some(station_id),
+        ..Default::default()
+    };
+    let b_sta = make_bound("invbroker", char_id, station_id);
+
+    assert!(call_invbroker(
+        &ctx,
+        &sess,
+        Some(&b_sta),
+        "GetInventoryFromId",
+        &[
+            PyRep::keyval([("itemID", PyRep::Token("0_11567_5_None".into()))]),
+            PyRep::Integer(0),
+        ],
+    )
+    .unwrap()
+    .is_ok());
+
+    assert_eq!(
+        call_invbroker(
+            &ctx,
+            &sess,
+            Some(&b_sta),
+            "GetInventoryFromId",
+            &[PyRep::String("0_991484_1_None".into()), PyRep::Integer(0)],
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "FakeItemNotFound"
+    );
+    assert_eq!(
+        call_invbroker(
+            &ctx,
+            &sess,
+            Some(&b_sta),
+            "GetInventoryFromId",
+            &[PyRep::String("not_a_compound_key".into()), PyRep::Integer(0)],
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "InvalidArguments"
+    );
 }

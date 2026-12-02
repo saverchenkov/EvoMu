@@ -2274,3 +2274,202 @@ async fn leave_ship_enforces_ownership_for_active_and_explicit_ships() {
     assert_ne!(ej_cap_id, ship_a);
     assert_eq!(ej_sess.ship_id, Some(ej_cap_id));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn indexed_ships_mastery_corvette_eject_board_and_trash_zero_item_walks() {
+    let ctx = ServerContext::with_sde_and_repository(
+        shared_sde(),
+        Arc::new(WorldRepository::with_demo_seed()),
+    );
+    let char_a = 90_000_001_i64;
+    let char_b = 96_500_002_i64;
+    let station_id = 60_003_760_i64;
+    let sys_id = 30_000_142_u32;
+    let ship_a = 96_500_100_i64;
+    let ship_b = 96_500_101_i64;
+    let corvette_id = 96_500_102_i64;
+    let manned_pod = 96_500_103_i64;
+    let free_pod = 96_500_104_i64;
+    let jetcan_id = 96_500_105_i64;
+    let jetcan_item_id = 96_500_106_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch_a = snap.characters.get(&char_a).cloned().expect("seed char_a");
+        ch_a.station_id = Some(station_id);
+        ch_a.structure_id = None;
+        ch_a.solar_system_id = sys_id;
+        ch_a.active_ship_id = ship_a;
+        snap.characters.insert(char_a, ch_a.clone());
+
+        let mut ch_b = ch_a;
+        ch_b.character_id = char_b;
+        ch_b.user_id = 2;
+        ch_b.name = "MannedPodPilot".into();
+        ch_b.active_ship_id = manned_pod;
+        snap.characters.insert(char_b, ch_b);
+
+        for (id, tid, owner, loc, flag, singleton) in [
+            (ship_a, 587_u32, char_a, station_id, InventoryFlag::Hangar, true),
+            (ship_b, 587_u32, char_a, station_id, InventoryFlag::Hangar, true),
+            (corvette_id, 588_u32, char_a, station_id, InventoryFlag::Hangar, true),
+            (manned_pod, 670_u32, char_a, station_id, InventoryFlag::Hangar, true),
+            (free_pod, 670_u32, char_a, station_id, InventoryFlag::Hangar, true),
+            (jetcan_id, 23_u32, char_a, i64::from(sys_id), InventoryFlag::None, true),
+            (jetcan_item_id, 34_u32, char_a, jetcan_id, InventoryFlag::Hangar, false),
+        ] {
+            snap.items.insert(
+                id,
+                InventoryItemRecord {
+                    item_id: id,
+                    type_id: tid,
+                    owner_id: owner,
+                    location_id: loc,
+                    flag,
+                    quantity: 1,
+                    singleton,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    ctx.db.with_snapshot(|snap| snap.reset_full_table_walk_counts());
+    ctx.db.with_snapshot(|snap| {
+        let corv_group = ctx.sde.types.get(&588).map(|t| t.group_id);
+        let found_corv = find_boardable_corvette_in_hangar(
+            &ctx,
+            snap,
+            char_a,
+            station_id,
+            ship_a,
+            corv_group,
+            Some(588),
+        );
+        assert_eq!(found_corv.map(|c| c.item_id), Some(corvette_id));
+        assert_eq!(
+            snap.characters
+                .character_by_active_ship(manned_pod)
+                .map(|c| c.character_id),
+            Some(char_b)
+        );
+        let active_on_manned: Vec<i64> = snap
+            .characters
+            .characters_by_active_ship(manned_pod)
+            .map(|c| c.character_id)
+            .collect();
+        assert_eq!(active_on_manned, vec![char_b]);
+        assert!(snap.characters.character_by_active_ship(free_pod).is_none());
+        assert_eq!(snap.full_table_walk_counts(), (0, 0));
+    });
+
+    let kw = HashMap::new();
+    let mut dock_sess = SessionState::new(3);
+    dock_sess.user_id = Some(1);
+    dock_sess.character_id = Some(char_a);
+    dock_sess.station_id = Some(station_id);
+    dock_sess.solar_system_id = Some(sys_id);
+    dock_sess.ship_id = Some(ship_a);
+
+    // Docked LeaveShip reuses unmanned `free_pod` instead of `manned_pod`
+    let leave_rep = handle_ships_mastery_and_fitting_ext(
+        &ctx,
+        &mut dock_sess,
+        None,
+        "ship",
+        "LeaveShip",
+        &[PyRep::Integer(ship_a)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("LeaveShip ok");
+    assert_eq!(leave_rep.as_i64(), Some(free_pod));
+    assert_eq!(dock_sess.ship_id, Some(free_pod));
+
+    // Docked Board onto `ship_b` destroys `free_pod`
+    crate::services::space_destiny::clear_session_change_timer(&ctx, char_a);
+    let board_rep = handle_ships_mastery_and_fitting_ext(
+        &ctx,
+        &mut dock_sess,
+        None,
+        "ship",
+        "Board",
+        &[PyRep::Integer(ship_b)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("Board ok");
+    assert!(
+        matches!(board_rep, PyRep::Tuple(ref t) if t.len() == 4),
+        "expected 4-tuple ship_state from ship.Board, got {board_rep:?}"
+    );
+    assert_eq!(dock_sess.ship_id, Some(ship_b));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.characters.get(&char_a).expect("char_a").active_ship_id,
+            ship_b
+        );
+        assert!(!snap.items.contains_key(&free_pod));
+    });
+
+    // TrashItems: non-empty jetcan rejected, then trashing inner item cleans up empty jetcan
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_a) {
+            ch.station_id = None;
+            ch.structure_id = None;
+        }
+        if let Some(sh) = snap.items.get_mut(&ship_b) {
+            sh.location_id = i64::from(sys_id);
+            sh.flag = InventoryFlag::None;
+        }
+        snap.item_positions.insert(ship_b, [0.0, 0.0, 0.0]);
+        snap.item_positions.insert(jetcan_id, [100.0, 0.0, 0.0]);
+    });
+    ctx.db.with_snapshot(|snap| snap.reset_full_table_walk_counts());
+    let mut space_sess = SessionState::new(4);
+    space_sess.user_id = Some(1);
+    space_sess.character_id = Some(char_a);
+    space_sess.solar_system_id = Some(sys_id);
+    space_sess.ship_id = Some(ship_b);
+
+    let non_empty_err = handle_ships_mastery_and_fitting_ext(
+        &ctx,
+        &mut space_sess,
+        None,
+        "invbroker",
+        "TrashItems",
+        &[PyRep::List(vec![PyRep::Integer(jetcan_id)])],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("non-empty jetcan cannot be trashed");
+    assert_eq!(non_empty_err.code, "DeleteFailed");
+
+    let trash_ok = handle_ships_mastery_and_fitting_ext(
+        &ctx,
+        &mut space_sess,
+        None,
+        "invbroker",
+        "TrashItems",
+        &[PyRep::List(vec![PyRep::Integer(jetcan_item_id)])],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect("trashing last item in jetcan succeeds");
+    assert_eq!(trash_ok, PyRep::List(vec![]));
+
+    let (item_walks, _) = ctx.db.with_snapshot(|snap| snap.full_table_walk_counts());
+    assert_eq!(
+        item_walks, 0,
+        "TrashItems must incur zero full item-table walks"
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&jetcan_item_id));
+        assert!(!snap.items.contains_key(&jetcan_id));
+    });
+}
+

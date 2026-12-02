@@ -10,8 +10,9 @@
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::{
     insert_extended_npc, insert_extended_npcs, insert_extended_npcs_with_locks,
-    mutate_extended_npc, remove_extended_npcs, CombatRuntimeState, ExtendedNpcEntity,
+    mutate_extended_npc, remove_extended_npcs, ExtendedNpcEntity,
 };
+use crate::services::npc_runtime_store::NpcRuntimeLock;
 use crate::services::pve_exploration::{
     with_pve_exploration_reg, with_pve_exploration_reg_db, ItemId,
 };
@@ -23,7 +24,6 @@ use eve_destiny::{Ball, DamageVector, MovementMode, SlimItemMeta};
 use eve_sde::{SdeRegistry, SolarSystemId, TypeId};
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
-use eve_db::lock_rank::AnyRwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -97,7 +97,7 @@ pub async fn spawn_upgraded_avengers_core(
     systems: &Arc<SystemRegistry>,
     db: &Arc<WorldRepository>,
     sde: &Arc<SdeRegistry>,
-    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    npc_runtime: &NpcRuntimeLock,
     solar_system_id: SolarSystemId,
     wh_class: u8,
     center: DVec3,
@@ -182,7 +182,7 @@ pub async fn spawn_upgraded_avengers_core(
         ids.push(bid);
     }
     if !entities.is_empty() {
-        insert_extended_npcs_with_locks(db, combat_ephemeral, solar_system_id, entities);
+        insert_extended_npcs_with_locks(npc_runtime, solar_system_id, entities);
     }
     ids
 }
@@ -194,7 +194,7 @@ pub async fn spawn_decloaked_transmission_relay_core(
     systems: &Arc<SystemRegistry>,
     db: &Arc<WorldRepository>,
     sde: &Arc<SdeRegistry>,
-    combat_ephemeral: &dyn AnyRwLock<CombatRuntimeState>,
+    npc_runtime: &NpcRuntimeLock,
     solar_system_id: SolarSystemId,
     site_id: &str,
     pos: [f64; 3],
@@ -298,7 +298,7 @@ pub async fn spawn_decloaked_transmission_relay_core(
         sleeper_wh_class: 6,
         custom_cargo_loot: None,
     };
-    insert_extended_npcs_with_locks(db, combat_ephemeral, solar_system_id, [entity]);
+    insert_extended_npcs_with_locks(npc_runtime, solar_system_id, [entity]);
 
     with_pve_exploration_reg_db(db, now_unix, |reg| {
         reg.active_relays.insert(
@@ -741,7 +741,7 @@ pub async fn step_wormhole_pve_system(
             &ctx.systems,
             &ctx.db,
             &ctx.sde,
-            &ctx.combat_ephemeral,
+            &ctx.systems.npc_runtime_lock(),
             solar_system_id,
             wh_c,
             DVec3::from_array(site_pos),
@@ -777,7 +777,7 @@ pub async fn step_wormhole_pve_system(
             &ctx.systems,
             &ctx.db,
             &ctx.sde,
-            &ctx.combat_ephemeral,
+            &ctx.systems.npc_runtime_lock(),
             solar_system_id,
             wh_c,
             1,
@@ -807,7 +807,7 @@ pub async fn step_wormhole_pve_system(
             &ctx.systems,
             &ctx.db,
             &ctx.sde,
-            &ctx.combat_ephemeral,
+            &ctx.systems.npc_runtime_lock(),
             solar_system_id,
             &site_id,
             site_pos,

@@ -7,8 +7,9 @@
 
 use super::*;
 use crate::combat::npc_ai::npc_test_helpers::seed_npc_entity;
-use crate::services::combat_crimewatch::{
-    with_mut_combat_runtime, ExtendedNpcEntity, SentryAggressionState,
+use crate::services::combat_crimewatch::{ExtendedNpcEntity, SentryAggressionState};
+use crate::services::npc_runtime_test_helpers::{
+    get_sentry_gun_aggression, seed_sentry_gun_aggression,
 };
 use crate::services::insurgency_services::FACTION_ANGEL_CARTEL;
 use eve_db::{
@@ -97,35 +98,51 @@ async fn sync_corruption_security_status_change_and_sentries_and_ewar() {
     sync_corruption_security_status_change(&ctx, sys_id, 5, 5);
 
     // Entering stage 5 deactivates sentry_gun_aggression only for sys_id
-    with_mut_combat_runtime(&ctx, |rt| {
-        rt.sentry_gun_aggression.insert(
-            (sys_id, 100),
-            SentryAggressionState {
-                solar_system_id: sys_id,
-                offender_char_id: 90_000_001,
-                offender_ship_id: 1_000_000_001,
-                sentry_origin: DVec3::ZERO,
-                active_on_grid: true,
-                total_sentry_damage_dealt: 0.0,
-            },
-        );
-        rt.sentry_gun_aggression.insert(
-            (other_sys, 200),
-            SentryAggressionState {
-                solar_system_id: other_sys,
-                offender_char_id: 90_000_001,
-                offender_ship_id: 1_000_000_001,
-                sentry_origin: DVec3::ZERO,
-                active_on_grid: true,
-                total_sentry_damage_dealt: 0.0,
-            },
-        );
-    });
+    ctx.systems
+        .wake_for_gm_command_async(sys_id, "test_setup")
+        .await
+        .expect("wake sys_id");
+    ctx.systems
+        .wake_for_gm_command_async(other_sys, "test_setup")
+        .await
+        .expect("wake other_sys");
+    seed_sentry_gun_aggression(
+        &ctx,
+        sys_id,
+        100,
+        SentryAggressionState {
+            solar_system_id: sys_id,
+            offender_char_id: 90_000_001,
+            offender_ship_id: 1_000_000_001,
+            sentry_origin: DVec3::ZERO,
+            active_on_grid: true,
+            total_sentry_damage_dealt: 0.0,
+        },
+    );
+    seed_sentry_gun_aggression(
+        &ctx,
+        other_sys,
+        200,
+        SentryAggressionState {
+            solar_system_id: other_sys,
+            offender_char_id: 90_000_001,
+            offender_ship_id: 1_000_000_001,
+            sentry_origin: DVec3::ZERO,
+            active_on_grid: true,
+            total_sentry_damage_dealt: 0.0,
+        },
+    );
     sync_corruption_security_status_change(&ctx, sys_id, 4, 5);
-    with_combat_runtime(&ctx, |rt| {
-        assert!(!rt.sentry_gun_aggression[&(sys_id, 100)].active_on_grid);
-        assert!(rt.sentry_gun_aggression[&(other_sys, 200)].active_on_grid);
-    });
+    assert!(
+        !get_sentry_gun_aggression(&ctx, sys_id, 100)
+            .expect("sys_id sentry aggression seeded")
+            .active_on_grid
+    );
+    assert!(
+        get_sentry_gun_aggression(&ctx, other_sys, 200)
+            .expect("other_sys sentry aggression seeded")
+            .active_on_grid
+    );
     // Manual override prevents security update emission
     ctx.db.with_mut_snapshot(|snap| {
         snap.combat_crimewatch_state

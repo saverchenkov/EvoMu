@@ -93,7 +93,7 @@ async fn test_npc_navy_zarzakh_sleepers_haulers_live() {
     assert_eq!(ah_c.ship_type_id, 649, "Authentic Amarr industrial hauler");
 
     // 3. feat:npc.zarzakh-gate-guns-patrols
-    // Instead of using with_mut_combat_runtime, we can verify disapproval flags aren't used
+    // Instead of mutating runtime directly, verify disapproval flags aren't used
     // and standard crimewatch penalties apply in Zarzakh by manually calling the aggression hook
     // which triggers the crimewatch timer updates.
     let attacker_char_id = 90_000_001;

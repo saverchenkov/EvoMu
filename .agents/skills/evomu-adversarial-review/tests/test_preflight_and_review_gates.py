@@ -558,10 +558,11 @@ fn t() {
             ],
         )
 
-        # 4. Commands with extra flags (-- --exact, --ignored, --workspace, --no-fail-fast) stay unmerged
+        # 4. Commands with extra flags (-- --exact, -- --skip, --ignored, --workspace, --no-fail-fast) stay unmerged
         specials = [
             ["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", "foo"],
             ["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", "--", "--exact", "exact_fn"],
+            ["cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", "system", "--", "--skip", "test_phase_t_t3_", "--skip", "test_phase_t_t5_"],
             ["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", "--ignored"],
             ["cargo", "test", "-j", "4", "--workspace", "--no-fail-fast"],
             ["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", "bar"],
@@ -571,6 +572,7 @@ fn t() {
             [
                 ["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", "--", "foo", "bar"],
                 ["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", "--", "--exact", "exact_fn"],
+                ["cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", "system", "--", "--skip", "test_phase_t_t3_", "--skip", "test_phase_t_t5_"],
                 ["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", "--ignored"],
                 ["cargo", "test", "-j", "4", "--workspace", "--no-fail-fast"],
             ],
@@ -1325,10 +1327,13 @@ fn t() {
             "test_homefront_drifter_triglavian_and_metaliminal_storms_e2e",
             "esi_server_tcp_roundtrip_chunked_and_error_guards",
             "rpc_negative_matrix",
+            "test_phase_t_t3_",
+            "test_phase_t_t5_",
         ):
             self.assertFalse(any(forbidden in s for s in all_sentinels), "Forbidden sentinel: %s" % forbidden)
+        self.assertNotIn("system", all_sentinels, "Unfiltered `system` IT filter would drag in tooling-dependent t3/t5")
 
-        # 2. Verify all 12 canary test fn names + all T1..T6 test fn names exist in HEAD crates/
+        # 2. Verify all 20 canary test fn names + all T1..T6 test fn names exist in HEAD crates/
         all_named_tests = (
             list(run_review.SENTINEL_IT_CANARY_TESTS)
             + list(run_review.SENTINEL_LIB_CANARY_TESTS)
@@ -1357,12 +1362,64 @@ fn t() {
             with mock.patch.object(run_review, "sh", side_effect=fake_sh):
                 return run_review.derive_affected_test_commands(REPO_ROOT, "origin/main", "cargo", head="FAKE_SHA")
 
-        # 3. Any Rust change emits all 9 IT canaries + all 3 lib canaries
-        basic_cmds = run_for(["crates/eve-server/src/services/market_orders.rs"])
-        for cflt in run_review.SENTINEL_IT_CANARY_TESTS:
-            self.assertIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", cflt], basic_cmds)
-        for cflt in run_review.SENTINEL_LIB_CANARY_TESTS:
-            self.assertIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", cflt], basic_cmds)
+        # 3. Any Rust change emits all 12 IT canaries (incl. S-8 + security_auditor_flags scanners)
+        #    and all 8 lib canaries (incl. 5 crate-wide source scanners), while never emitting
+        #    tooling-dependent `test_phase_t_t3_*` / `test_phase_t_t5_*` or bare `system`.
+        expected_it_scanners = (
+            "system::test_phase_0_s8_transactional_snapshot_mutation_and_no_early_return_err",
+            "security_auditor_flags::test_s10_doc_reconciliation_and_labels",
+            "security_auditor_flags::test_e05_lock_rank_ratchet_has_no_stale_or_line_keyed_entries",
+        )
+        expected_lib_scanners = (
+            "system_actor::system_actor_tests::non_test_eve_server_has_no_poison_dropping_ballpark_or_actor_state_lock_patterns",
+            "services::pve_content_providers::pve_content_providers_tests::no_hidden_lazy_seed_calls_in_production_router_or_services",
+            "router::rpc_fault_policy::rpc_error_facts_services_closure_tests::crate_wide_production_sources_have_zero_raw_amended_live_error_sites",
+            "router::rpc_registry::rpc_registry_tests::compiled_rpc_module_files_match_disk_and_have_non_empty_entries",
+            "router::slash_registry::slash_registry_tests::shrink_only_legacy_slash_prefix_parsing_outside_registry",
+        )
+        for crate_path in (
+            "crates/eve-server/src/services/market_orders.rs",
+            "crates/eve-db/src/world_snapshot.rs",
+        ):
+            basic_cmds = run_for([crate_path])
+            for cflt in run_review.SENTINEL_IT_CANARY_TESTS:
+                self.assertIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", cflt], basic_cmds)
+            for cflt in run_review.SENTINEL_LIB_CANARY_TESTS:
+                self.assertIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", cflt], basic_cmds)
+            for sflt in expected_it_scanners:
+                self.assertIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", sflt], basic_cmds)
+            for sflt in expected_lib_scanners:
+                self.assertIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", sflt], basic_cmds)
+            self.assertNotIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", "system"], basic_cmds)
+            for cmd in basic_cmds:
+                joined = " ".join(cmd)
+                self.assertNotIn("test_phase_t_t3_", joined)
+                self.assertNotIn("test_phase_t_t5_", joined)
+
+        # 3b. When reverse-dep or direct selection picks `it::system`, it MUST emit `-- --skip test_phase_t_t3_
+        #     --skip test_phase_t_t5_` and stay unmerged through coalescing and sharding.
+        expected_sys_skip_cmd = [
+            "cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", "system",
+            "--", "--skip", "test_phase_t_t3_", "--skip", "test_phase_t_t5_",
+        ]
+        revdep_sys_cmds = run_for(
+            ["crates/eve-server/src/services/cosmetics_helper.rs"],
+            diff_u0=(
+                "+++ b/crates/eve-server/src/services/cosmetics_helper.rs\n"
+                "@@ -1 +1 @@\n"
+                '+let _ = ("shipCosmeticsMgr", "GiveSkin", "ApplySkinToShip", "ActivateSkinLicense");\n'
+            ),
+        )
+        direct_sys_cmds = run_for(["crates/eve-server/tests/it/system.rs"])
+        for label, sys_cmds in (("reverse-dep", revdep_sys_cmds), ("direct", direct_sys_cmds)):
+            self.assertIn(expected_sys_skip_cmd, sys_cmds, "%s did not emit skipped system IT cmd" % label)
+            self.assertNotIn(["cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", "system"], sys_cmds)
+            sys_coalesced = run_review._coalesce_cargo_test_commands(sys_cmds)
+            self.assertIn(expected_sys_skip_cmd, sys_coalesced, "%s coalescing dropped/merged system --skip" % label)
+        shard_spec = run_review._parse_eve_server_shard_cmd(expected_sys_skip_cmd)
+        self.assertIsNotNone(shard_spec)
+        self.assertEqual(shard_spec[1], ["--skip", "test_phase_t_t3_", "--skip", "test_phase_t_t5_"])
+        self.assertEqual(shard_spec[2], ["system"])
 
         # 4. T1..T6 path-triggered rules
         # T1 via client_error.rs and via BridgeRpcError diff
@@ -3370,6 +3427,11 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
             p = subprocess.run(["git"] + list(args), cwd=cwd, capture_output=True, text=True, check=True)
             return p.stdout.strip()
 
+        canary_ok_lines = "".join(
+            "test %s ... ok\n" % c
+            for c in (run_review.SENTINEL_IT_CANARY_TESTS + run_review.SENTINEL_LIB_CANARY_TESTS)
+        )
+
         def _make_report(verified_sha, base_sha, **overrides):
             doc = {
                 "host": "Linux build host",
@@ -3381,8 +3443,9 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
                 "stage2": {"no_default_features_rc": 0, "workspace_tests_check_rc": 0, "wall_sec": 120.5},
                 "affected_tests": [
                     "ORCHESTRATOR SUMMARY: exit=0 santa_blocks=0 passed=917 failed=0 scoped=true executed=yes (scoped)\n"
-                    "test services::demo::test_ok ... ok\n"
-                    "test result: ok. 917 passed; 0 failed; 0 ignored; 0 measured\n",
+                    + canary_ok_lines
+                    + "test services::demo::test_ok ... ok\n"
+                    + "test result: ok. 917 passed; 0 failed; 0 ignored; 0 measured\n",
                     {
                         "exit": 0,
                         "santa_blocks": 0,
@@ -3703,9 +3766,10 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
                 base_sha,
                 affected_tests=[
                     "ORCHESTRATOR SUMMARY: exit=101 santa_blocks=0 passed=917 failed=2 scoped=true executed=yes (scoped)\n"
-                    "test services::known_red::test_one ... FAILED\n"
-                    "test services::known_red::test_two ... FAILED\n"
-                    "test result: FAILED. 917 passed; 2 failed; 0 ignored; 0 measured\n",
+                    + canary_ok_lines
+                    + "test services::known_red::test_one ... FAILED\n"
+                    + "test services::known_red::test_two ... FAILED\n"
+                    + "test result: FAILED. 917 passed; 2 failed; 0 ignored; 0 measured\n",
                     {
                         "exit": 101,
                         "santa_blocks": 0,
@@ -3734,10 +3798,11 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
                 base_sha,
                 affected_tests=[
                     "ORCHESTRATOR SUMMARY: exit=101 santa_blocks=0 passed=917 failed=3 scoped=true executed=yes (scoped)\n"
-                    "test services::known_red::test_one ... FAILED\n"
-                    "test services::known_red::test_two ... FAILED\n"
-                    "test services::new_reg::test_broken ... FAILED\n"
-                    "test result: FAILED. 917 passed; 3 failed; 0 ignored; 0 measured\n",
+                    + canary_ok_lines
+                    + "test services::known_red::test_one ... FAILED\n"
+                    + "test services::known_red::test_two ... FAILED\n"
+                    + "test services::new_reg::test_broken ... FAILED\n"
+                    + "test result: FAILED. 917 passed; 3 failed; 0 ignored; 0 measured\n",
                     {
                         "exit": 101,
                         "santa_blocks": 0,
@@ -4007,6 +4072,796 @@ pub fn normalize_macho_notification_with_sde(event: &str) {
             with open(fb_record, encoding="utf-8") as fh:
                 fb_rec = json.load(fh)
             self.assertEqual(fb_rec["script"], os.path.realpath(fb_main_script))
+
+    def test_proc01_subtracted_red_main_exemption_and_guards(self):
+        """PROC-01 rubric enforcement must NOT false-promote a `scope='pre_existing'` P1 citing
+        exclusively a mechanically subtracted known-red-main test, while still strictly FAILing
+        on `existing_test_regression`, `own_diff`, unscoped, P0, empty subtracted set, or any
+        non-subtracted test failure."""
+        import copy
+        import tempfile
+        import run_review
+        import review_lib as rl
+
+        sub_full = "combat_weapons_wrecks::gh1082_weapons_and_death::podded_capsule_removeballs_reaches_observers"
+        sub_tuple = (sub_full,)
+
+        # 1. Exact #1639 r3 P1-PRE-01 payload (includes Ballpark::push_remove_ball_ids & file paths).
+        p1_pre_subtracted = {
+            "id": "P1-PRE-01",
+            "severity": "P1",
+            "scope": "pre_existing",
+            "title": "Pre-existing failing/flaky test `podded_capsule_removeballs_reaches_observers` due to same-tick RemoveBalls deferral",
+            "evidence": (
+                "context/tests.txt:36 reports "
+                "`combat_weapons_wrecks::gh1082_weapons_and_death::podded_capsule_removeballs_reaches_observers ... FAILED` "
+                "at `crates/eve-server/tests/it/combat_weapons_wrecks.rs:2052`. "
+                "`Ballpark::push_remove_ball_ids` defers delivery. Untouched by `inventory_fitting.rs`."
+            ),
+            "fix": "Advance tick in `crates/eve-server/tests/it/combat_weapons_wrecks.rs:2022-2054`.",
+        }
+
+        def _so(*findings):
+            return {
+                "verdict": "PASS_WITH_ISSUES",
+                "summary": "pre-existing only",
+                "claims_assessment": [],
+                "blocking_findings": [copy.deepcopy(f) for f in findings],
+            }
+
+        # 1a. Exempted ONLY when subtracted_red_main_tests contains the cited test -> stays PASS_WITH_ISSUES.
+        v_ok, r_ok = run_review._enforce_verdict_rubric(
+            "PASS_WITH_ISSUES",
+            _so(p1_pre_subtracted),
+            changed_files=["crates/eve-server/src/services/inventory_fitting.rs"],
+            subtracted_red_main_tests=sub_tuple,
+        )
+        self.assertEqual(v_ok, "PASS_WITH_ISSUES", r_ok)
+        self.assertEqual(r_ok, [])
+
+        # 1b. Empty subtracted_red_main_tests -> STILL promoted to FAIL (PROC-01 preserved!).
+        v_empty, r_empty = run_review._enforce_verdict_rubric(
+            "PASS_WITH_ISSUES",
+            _so(p1_pre_subtracted),
+            changed_files=["crates/eve-server/src/services/inventory_fitting.rs"],
+            subtracted_red_main_tests=(),
+        )
+        self.assertEqual(v_empty, "FAIL", r_empty)
+
+        # 1c. scope='pre_existing' P1 citing an UN-subtracted test -> STILL promoted to FAIL.
+        p1_pre_other = {
+            "id": "P1-PRE-OTHER",
+            "severity": "P1",
+            "scope": "pre_existing",
+            "title": "Existing test `other_mod::test_unsubtracted` is now flaky",
+            "evidence": "context/tests.txt reports `other_mod::test_unsubtracted ... FAILED`",
+            "fix": "Stabilize test",
+        }
+        v_other, r_other = run_review._enforce_verdict_rubric(
+            "PASS_WITH_ISSUES",
+            _so(p1_pre_other),
+            changed_files=["crates/eve-server/src/services/inventory_fitting.rs"],
+            subtracted_red_main_tests=sub_tuple,
+        )
+        self.assertEqual(v_other, "FAIL", r_other)
+
+        # 1d. Mixed finding citing BOTH subtracted test AND a non-subtracted failure -> STILL promoted to FAIL.
+        mixed_variants = [
+            dict(p1_pre_subtracted, evidence=p1_pre_subtracted["evidence"] + " Also `services::foo::test_new_break ... FAILED`."),
+            dict(p1_pre_subtracted, title="Pre-existing failing tests `podded_capsule_removeballs_reaches_observers` and `test_other_regression`"),
+            dict(p1_pre_subtracted, fix="Also fix why `other_flaky_fn` is flaky in tests."),
+        ]
+        for idx, mf in enumerate(mixed_variants):
+            vm, rm = run_review._enforce_verdict_rubric(
+                "PASS_WITH_ISSUES",
+                _so(mf),
+                changed_files=["crates/eve-server/src/services/inventory_fitting.rs"],
+                subtracted_red_main_tests=sub_tuple,
+            )
+            self.assertEqual(vm, "FAIL", f"mixed variant {idx} must promote to FAIL: {rm}")
+
+        # 1e. scope='existing_test_regression' citing subtracted test -> MUST STILL FAIL (never bypassed!).
+        v_etr, r_etr = run_review._enforce_verdict_rubric(
+            "PASS_WITH_ISSUES",
+            _so(dict(p1_pre_subtracted, scope="existing_test_regression")),
+            changed_files=["crates/eve-server/src/services/inventory_fitting.rs"],
+            subtracted_red_main_tests=sub_tuple,
+        )
+        self.assertEqual(v_etr, "FAIL", r_etr)
+
+        # 1f. scope='own_diff' P1 -> MUST STILL FAIL.
+        v_own, r_own = run_review._enforce_verdict_rubric(
+            "PASS_WITH_ISSUES",
+            _so(dict(p1_pre_subtracted, scope="own_diff")),
+            changed_files=["crates/eve-server/src/services/inventory_fitting.rs"],
+            subtracted_red_main_tests=sub_tuple,
+        )
+        self.assertEqual(v_own, "FAIL", r_own)
+
+        # 1g. Unscoped P1 or P0 citing subtracted test -> MUST STILL FAIL.
+        v_unscoped, _ = run_review._enforce_verdict_rubric(
+            "PASS_WITH_ISSUES",
+            _so(dict(p1_pre_subtracted, scope="")),
+            changed_files=["crates/eve-server/src/services/inventory_fitting.rs"],
+            subtracted_red_main_tests=sub_tuple,
+        )
+        self.assertEqual(v_unscoped, "FAIL")
+        v_p0, _ = run_review._enforce_verdict_rubric(
+            "PASS_WITH_ISSUES",
+            _so(dict(p1_pre_subtracted, severity="P0")),
+            changed_files=["crates/eve-server/src/services/inventory_fitting.rs"],
+            subtracted_red_main_tests=sub_tuple,
+        )
+        self.assertEqual(v_p0, "FAIL")
+
+        # 2. _extract_subtracted_red_main_tests strictness
+        self.assertEqual(
+            run_review._extract_subtracted_red_main_tests({
+                "red_main_subtracted": True,
+                "preexisting_red_main_tests": [sub_full],
+                "new_failures": [],
+            }),
+            sub_tuple,
+        )
+        self.assertEqual(
+            run_review._extract_subtracted_red_main_tests(json.dumps({
+                "red_main_subtracted": True,
+                "preexisting_red_main_tests": [sub_full],
+                "new_failures": [],
+            })),
+            sub_tuple,
+        )
+        self.assertEqual(
+            run_review._extract_subtracted_red_main_tests({
+                "red_main_subtracted": True,
+                "preexisting_red_main_tests": [sub_full],
+                "new_failures": ["other::test_new"],
+            }),
+            (),
+        )
+        self.assertEqual(
+            run_review._extract_subtracted_red_main_tests({
+                "red_main_subtracted": False,
+                "preexisting_red_main_tests": [sub_full],
+                "new_failures": [],
+            }),
+            (),
+        )
+
+        # 3. End-to-end run_review.main() with --external-test-report + known-red-main subtraction (#1668)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = os.path.realpath(os.path.join(tmp, "repo"))
+            os.makedirs(repo)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+            with open(os.path.join(repo, "lib.rs"), "w", encoding="utf-8") as fh:
+                fh.write("pub fn f() -> i32 { 1 }\n")
+            subprocess.run(["git", "add", "lib.rs"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+            base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            subprocess.run(["git", "update-ref", "refs/remotes/origin/main", base_sha], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "checkout", "-b", "feat/test-proc01"], cwd=repo, check=True, capture_output=True)
+            with open(os.path.join(repo, "lib.rs"), "w", encoding="utf-8") as fh:
+                fh.write("pub fn f() -> i32 { 2 }\n")
+            subprocess.run(["git", "add", "lib.rs"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat: update f"], cwd=repo, check=True, capture_output=True)
+            head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+            red_path = os.path.join(tmp, "hourly_test_suite_state.json")
+            with open(red_path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "status": "FAIL",
+                    "main_sha": base_sha,
+                    "p0_issue": {"number": 1668},
+                    "failed_tests": [sub_full],
+                }, fh)
+
+            def _write_ext_report(fname, failed_names):
+                canary_lines = [
+                    "test %s ... ok" % c
+                    for c in (run_review.SENTINEL_IT_CANARY_TESTS + run_review.SENTINEL_LIB_CANARY_TESTS)
+                ]
+                passed_cnt = len(canary_lines)
+                out_lines = ["running %d tests" % (passed_cnt + len(failed_names))] + canary_lines
+                for nm in failed_names:
+                    out_lines.append("test %s ... FAILED" % nm)
+                out_lines.append(
+                    "test result: FAILED. %d passed; %d failed; 0 ignored; 0 measured; 0 filtered out"
+                    % (passed_cnt, len(failed_names))
+                )
+                raw_text = "\n".join(out_lines) + "\n"
+                meta = {
+                    "exit": 101 if failed_names else 0,
+                    "santa_blocks": 0,
+                    "passed": passed_cnt,
+                    "failed": len(failed_names),
+                    "killed": False,
+                    "scoped": True,
+                    "compile_error": False,
+                    "infra_error": False,
+                    "non_test_failure": False,
+                }
+                doc = {
+                    "host": "Linux build host",
+                    "branch": "feat/test-proc01",
+                    "expected_sha": head_sha,
+                    "verified_sha": head_sha,
+                    "base_sha": base_sha,
+                    "infra_error": False,
+                    "stage2": {"no_default_features_rc": 0, "workspace_tests_check_rc": 0},
+                    "affected_tests": [raw_text, meta],
+                }
+                p = os.path.join(tmp, fname)
+                with open(p, "w", encoding="utf-8") as fh:
+                    json.dump(doc, fh)
+                return p
+
+            def _run_e2e(report_path, reviewer_findings):
+                captured_prompt = {}
+                old_cwd = os.getcwd()
+                try:
+                    os.chdir(repo)
+
+                    def _fake_launch(cmd, *_a, **_kw):
+                        # cmd[2] is the prompt string passed to `agy -p <prompt>`
+                        captured_prompt["text"] = cmd[2]
+                        so_ret = {
+                            "verdict": "PASS_WITH_ISSUES",
+                            "summary": "pre-existing finding only",
+                            "blocking_findings": copy.deepcopy(reviewer_findings),
+                            "claims_assessment": [],
+                            "open_findings_status": [],
+                            "report_markdown": "## Report\n",
+                        }
+                        return "PASS_WITH_ISSUES", so_ret, "conv-proc01", "gemini-pro-next"
+
+                    with mock.patch.object(sys, "argv", [
+                            "run_review.py", "--in-place", "--no-auto-audit",
+                            "--base", base_sha, "--external-test-report", report_path,
+                         ]), \
+                         mock.patch.dict(os.environ, {
+                             "EVOMU_REVIEW_NO_CARRY": "1",
+                             "EVOMU_HOURLY_CI_STATE_PATH": red_path,
+                         }), \
+                         mock.patch.object(run_review, "run_parity", return_value=({"percent_closed": 99.0, "closed_rows": 10, "total_rows": 10, "complete": False}, "# Parity\n")), \
+                         mock.patch.object(run_review, "launch_reviewer", side_effect=_fake_launch), \
+                         mock.patch.object(run_review, "run_compile_precheck", side_effect=AssertionError("no local cargo")), \
+                         mock.patch.object(run_review, "TestRun", side_effect=AssertionError("no local TestRun")), \
+                         mock.patch.object(rl, "archive_review"):
+                        rc = run_review.main()
+                finally:
+                    os.chdir(old_cwd)
+                st = rl.load_state(repo)["reviews"][-1]
+                return rc, st, captured_prompt.get("text", "")
+
+            # 3a. Sole failure is subtracted #1668 + pre_existing P1 citing #1668 -> PASS_WITH_ISSUES (exit 1) & prompt notice!
+            rep_sub = _write_ext_report("ext_sub.json", [sub_full])
+            rc_a, st_a, prompt_a = _run_e2e(rep_sub, [p1_pre_subtracted])
+            self.assertEqual(rc_a, run_review.EXIT["PASS_WITH_ISSUES"], st_a)
+            self.assertEqual(st_a["verdict"], "PASS_WITH_ISSUES")
+            self.assertIn("KNOWN-RED-MAIN SUBTRACTION ACTIVE (#1668)", prompt_a)
+            tsum_a = json.loads(st_a["test_summary"])
+            self.assertTrue(tsum_a.get("red_main_subtracted"))
+            self.assertEqual(tsum_a.get("new_failures"), [])
+
+            # 3b. Sole failure is subtracted #1668, but reviewer cites UN-subtracted test -> FAIL (exit 2)!
+            rc_b, st_b, _ = _run_e2e(rep_sub, [p1_pre_other])
+            self.assertEqual(rc_b, run_review.EXIT["FAIL"], st_b)
+            self.assertEqual(st_b["verdict"], "FAIL")
+
+            # 3c. Sole failure is subtracted #1668, but reviewer marks existing_test_regression -> FAIL (exit 2)!
+            rc_c, st_c, _ = _run_e2e(rep_sub, [dict(p1_pre_subtracted, scope="existing_test_regression")])
+            self.assertEqual(rc_c, run_review.EXIT["FAIL"], st_c)
+            self.assertEqual(st_c["verdict"], "FAIL")
+
+            # 3d. External report has an extra non-red-main failure -> FAIL (exit 2) and NO subtraction prompt notice!
+            rep_new = _write_ext_report("ext_new.json", [sub_full, "services::foo::test_brand_new_failure"])
+            rc_d, st_d, prompt_d = _run_e2e(rep_new, [p1_pre_subtracted])
+            self.assertEqual(rc_d, run_review.EXIT["FAIL"], st_d)
+            self.assertEqual(st_d["verdict"], "FAIL")
+            self.assertNotIn("KNOWN-RED-MAIN SUBTRACTION ACTIVE", prompt_d)
+
+            # 4. code_review_verdict respects mechanically subtracted red-main record on a test-downgraded FAIL
+            #    while rejecting records without red_main_subtracted=True.
+            rdir_sub = os.path.join(tmp, "rev_sub")
+            os.makedirs(rdir_sub)
+            with open(os.path.join(rdir_sub, "result.json"), "w", encoding="utf-8") as fh:
+                json.dump({
+                    "meta": {"test_summary": json.dumps({
+                        "red_main_subtracted": True,
+                        "preexisting_red_main_tests": [sub_full],
+                        "new_failures": [],
+                    })},
+                    "structured": _so(p1_pre_subtracted),
+                }, fh)
+            self.assertEqual(
+                run_review.code_review_verdict({"verdict": "FAIL", "report": os.path.join(rdir_sub, "report.md")}),
+                "PASS_WITH_ISSUES",
+            )
+            rdir_nosub = os.path.join(tmp, "rev_nosub")
+            os.makedirs(rdir_nosub)
+            with open(os.path.join(rdir_nosub, "result.json"), "w", encoding="utf-8") as fh:
+                json.dump({
+                    "meta": {"test_summary": json.dumps({"red_main_subtracted": False})},
+                    "structured": _so(p1_pre_subtracted),
+                }, fh)
+            self.assertIsNone(
+                run_review.code_review_verdict({"verdict": "FAIL", "report": os.path.join(rdir_nosub, "report.md")})
+            )
+
+    def test_sentinel_canary_zero_match_guard_local_sharded_and_external(self):
+        """Any drifted/0-match or ignored always-on SENTINEL_*_CANARY_TESTS entry MUST produce a gate
+        infrastructure error (exit 3 / infra_error, NOT PASS and NOT FAIL) across local coalesced,
+        sharded (--list + --exact), full-workspace, known-red-main-subtracted, and --external-test-report paths."""
+        import review_lib as rl  # noqa: E402
+
+        it_canary = run_review.SENTINEL_IT_CANARY_TESTS[0]
+        lib_canary = run_review.SENTINEL_LIB_CANARY_TESTS[0]
+        all_canaries = list(run_review.SENTINEL_IT_CANARY_TESTS) + list(run_review.SENTINEL_LIB_CANARY_TESTS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = os.path.join(tmp, ".evomu-reviews")
+            ctx = os.path.join(sdir, "ctx")
+            os.makedirs(ctx)
+
+            derived_cmds = [
+                ["cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", "rpc_client_contracts"],
+                ["cargo", "test", "-j", "4", "-p", "eve-server", "--test", "it", it_canary],
+                ["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", "macho_listener"],
+                ["cargo", "test", "-j", "4", "-p", "eve-server", "--lib", lib_canary],
+            ]
+
+            def _run_local(sh_fn, cmds=derived_cmds, full_workspace=False):
+                with mock.patch.object(run_review, "derive_affected_test_commands", return_value=cmds), \
+                     mock.patch.object(run_review, "_acquire_cargo_test_slot", return_value=None), \
+                     mock.patch.object(run_review, "_release_cargo_test_slot"), \
+                     mock.patch.object(run_review, "sh", side_effect=sh_fn):
+                    return run_review.run_tests(
+                        tmp, sdir, 60, base="HEAD", full_workspace=full_workspace, compile_prechecked=True
+                    )
+
+            # 1. Local coalesced run: IT canary matches 0 tests (path drift) -> infra_error + ERROR (exit 3), NOT PASS/FAIL
+            def fake_sh_drifted_it(cmd, cwd, env=None, timeout=None):
+                if "--list" in cmd:
+                    if "--test" in cmd:
+                        return 0, "rpc_client_contracts::t1: test\n\n1 test, 0 benchmarks\n"
+                    return 0, "macho_listener::t1: test\n%s: test\n\n2 tests, 0 benchmarks\n" % lib_canary
+                if "--test" in cmd:
+                    return 0, "test rpc_client_contracts::t1 ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n"
+                return 0, (
+                    "test macho_listener::t1 ... ok\n"
+                    "test %s ... ok\n"
+                    "test result: ok. 2 passed; 0 failed; 0 ignored;\n" % lib_canary
+                )
+
+            txt1, tm1 = _run_local(fake_sh_drifted_it)
+            self.assertTrue(tm1["infra_error"])
+            self.assertEqual(tm1["missing_canaries"], [it_canary])
+            self.assertIn(it_canary, tm1["infra_error_detail"])
+            self.assertIn("GATE INFRA ERROR", txt1)
+            so1 = {"verdict": "PASS", "summary": "ok", "blocking_findings": [], "report_markdown": "body"}
+            v1, _, _ = run_review._evaluate_post_review_test_gate(
+                tmp, "HEAD", "HEAD", ctx, txt1, tm1, "PASS", so1, state_path=""
+            )
+            self.assertEqual(v1, "ERROR")
+            self.assertEqual(run_review.EXIT.get(v1, 3), 3)
+            self.assertEqual(so1["blocking_findings"], [])
+            self.assertIn("Orchestrator Test Infrastructure Error", so1["report_markdown"])
+
+            # 2. Local coalesced run: lib canary is `#[ignore]`d -> NOT counted as executed -> ERROR (exit 3)
+            def fake_sh_ignored_lib(cmd, cwd, env=None, timeout=None):
+                if "--list" in cmd:
+                    if "--test" in cmd:
+                        return 0, "%s: test\n\n1 test, 0 benchmarks\n" % it_canary
+                    return 0, "%s: test\n\n1 test, 0 benchmarks\n" % lib_canary
+                if "--test" in cmd:
+                    return 0, "test %s ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n" % it_canary
+                return 0, (
+                    "test macho_listener::t1 ... ok\n"
+                    "test %s ... ignored\n"
+                    "test result: ok. 1 passed; 0 failed; 1 ignored;\n" % lib_canary
+                )
+
+            txt2, tm2 = _run_local(fake_sh_ignored_lib)
+            self.assertTrue(tm2["infra_error"])
+            self.assertEqual(tm2["missing_canaries"], [lib_canary])
+            so2 = {"verdict": "PASS", "summary": "ok", "blocking_findings": [], "report_markdown": "body"}
+            v2, _, _ = run_review._evaluate_post_review_test_gate(
+                tmp, "HEAD", "HEAD", ctx, txt2, tm2, "PASS", so2, state_path=""
+            )
+            self.assertEqual(v2, "ERROR")
+            self.assertEqual(run_review.EXIT.get(v2, 3), 3)
+
+            # 3. Local sharded (--list + --exact) run: canary missing from --list -> ERROR (exit 3)
+            shard_names = ["rpc_client_contracts::t_%03d" % i for i in range(run_review.EVE_SERVER_IT_SHARD_SIZE + 5)]
+
+            def fake_sh_sharded_drift(cmd, cwd, env=None, timeout=None):
+                if "--list" in cmd:
+                    if "--test" in cmd:
+                        return 0, "\n".join("%s: test" % n for n in shard_names) + "\n\n%d tests, 0 benchmarks\n" % len(shard_names)
+                    return 0, "%s: test\n\n1 test, 0 benchmarks\n" % lib_canary
+                if "--exact" in cmd:
+                    chunk = cmd[cmd.index("--exact") + 1:]
+                    lines = ["test %s ... ok" % n for n in chunk]
+                    lines.append("test result: ok. %d passed; 0 failed; 0 ignored;" % len(chunk))
+                    return 0, "\n".join(lines) + "\n"
+                return 0, "test %s ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n" % lib_canary
+
+            txt3, tm3 = _run_local(fake_sh_sharded_drift)
+            self.assertTrue(tm3["infra_error"])
+            self.assertEqual(tm3["missing_canaries"], [it_canary])
+
+            # 4. Local run where all canaries execute: `ok` -> PASS, and a failing canary -> FAIL (NOT masked as infra_error)
+            def fake_sh_all_ok(cmd, cwd, env=None, timeout=None):
+                if "--list" in cmd:
+                    if "--test" in cmd:
+                        return 0, "%s: test\n\n1 test, 0 benchmarks\n" % it_canary
+                    return 0, "%s: test\n\n1 test, 0 benchmarks\n" % lib_canary
+                if "--test" in cmd:
+                    return 0, "test %s ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n" % it_canary
+                return 0, "test %s ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n" % lib_canary
+
+            txt4, tm4 = _run_local(fake_sh_all_ok)
+            self.assertFalse(tm4["infra_error"])
+            self.assertEqual(tm4["missing_canaries"], [])
+            so4 = {"verdict": "PASS", "summary": "ok", "blocking_findings": [], "report_markdown": "body"}
+            v4, _, _ = run_review._evaluate_post_review_test_gate(
+                tmp, "HEAD", "HEAD", ctx, txt4, tm4, "PASS", so4, state_path=""
+            )
+            self.assertEqual(v4, "PASS")
+
+            def fake_sh_canary_failed(cmd, cwd, env=None, timeout=None):
+                if "--list" in cmd:
+                    if "--test" in cmd:
+                        return 0, "%s: test\n\n1 test, 0 benchmarks\n" % it_canary
+                    return 0, "%s: test\n\n1 test, 0 benchmarks\n" % lib_canary
+                if "--test" in cmd:
+                    return 101, "test %s ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored;\n" % it_canary
+                return 0, "test %s ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n" % lib_canary
+
+            txt5, tm5 = _run_local(fake_sh_canary_failed)
+            self.assertFalse(tm5["infra_error"])
+            self.assertEqual(tm5["missing_canaries"], [])
+            so5 = {"verdict": "PASS", "summary": "ok", "blocking_findings": [], "report_markdown": "body"}
+            v5, _, _ = run_review._evaluate_post_review_test_gate(
+                tmp, "HEAD", "HEAD", ctx, txt5, tm5, "PASS", so5, state_path=""
+            )
+            self.assertEqual(v5, "FAIL")
+
+            # 5. Local full_workspace=True run with a missing canary -> infra_error (ERROR, exit 3)
+            def fake_sh_full_missing(cmd, cwd, env=None, timeout=None):
+                present = [c for c in all_canaries if c != lib_canary]
+                lines = ["test %s ... ok" % c for c in present]
+                lines.append("test result: ok. %d passed; 0 failed; 0 ignored;" % len(present))
+                return 0, "\n".join(lines) + "\n"
+
+            _, tm_full = _run_local(fake_sh_full_missing, full_workspace=True)
+            self.assertTrue(tm_full["infra_error"])
+            self.assertEqual(tm_full["missing_canaries"], [lib_canary])
+
+            # 6. Known-red-main subtraction MUST NOT turn a 0-match canary into PASS -> ERROR (exit 3)
+            repo = os.path.join(tmp, "repo")
+            os.makedirs(repo)
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@evomu.local"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True, capture_output=True)
+            _write(os.path.join(repo, "crates/eve-server/src/services/demo.rs"), "pub fn f() -> i32 { 1 }\n")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+            base_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+            subprocess.run(["git", "update-ref", "refs/remotes/origin/main", base_sha], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "checkout", "-b", "feat/canary-guard", base_sha], cwd=repo, check=True, capture_output=True)
+            _write(os.path.join(repo, "crates/eve-server/src/services/demo.rs"), "pub fn f() -> i32 { 2 }\n")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "feat: touch demo"], cwd=repo, check=True, capture_output=True)
+            head_sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+            red_path = os.path.join(tmp, "hourly_test_suite_state.json")
+            _write(
+                red_path,
+                json.dumps({
+                    "status": "FAIL",
+                    "main_sha": base_sha,
+                    "p0_issue": {"number": 1668},
+                    "failed_tests": ["services::known_red::test_one"],
+                }),
+            )
+
+            def fake_sh_red_plus_drift(cmd, cwd, env=None, timeout=None):
+                if "--list" in cmd:
+                    if "--test" in cmd:
+                        return 0, "services::known_red::test_one: test\n\n1 test, 0 benchmarks\n"
+                    return 0, "%s: test\n\n1 test, 0 benchmarks\n" % lib_canary
+                if "--test" in cmd:
+                    return 101, "test services::known_red::test_one ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored;\n"
+                return 0, "test %s ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n" % lib_canary
+
+            txt6, tm6 = _run_local(fake_sh_red_plus_drift)
+            self.assertEqual(tm6["missing_canaries"], [it_canary])
+            so6 = {"verdict": "PASS", "summary": "ok", "blocking_findings": [], "report_markdown": "body"}
+            v6, _, tm6_eval = run_review._evaluate_post_review_test_gate(
+                repo, base_sha, head_sha, ctx, txt6, tm6, "PASS", so6, state_path=red_path
+            )
+            self.assertEqual(v6, "ERROR")
+            self.assertTrue(tm6_eval["infra_error"])
+            self.assertEqual(run_review.EXIT.get(v6, 3), 3)
+            self.assertEqual(so6["blocking_findings"], [])
+
+            # 7. External Stage 3 report (--external-test-report): direct validator AND end-to-end main()
+            def _write_ext(fname, test_lines, passed, failed=0, extra_meta=None, cmd_prefix="", top_infra_error=False):
+                raw = (
+                    cmd_prefix
+                    + "".join(test_lines)
+                    + ("test result: %s. %d passed; %d failed; 0 ignored; 0 measured\n" % ("FAILED" if failed else "ok", passed, failed))
+                )
+                meta = {
+                    "exit": 101 if failed else 0,
+                    "santa_blocks": 0,
+                    "passed": passed,
+                    "failed": failed,
+                    "killed": False,
+                    "scoped": True,
+                    "compile_error": False,
+                    "infra_error": False,
+                    "non_test_failure": False,
+                }
+                if extra_meta:
+                    meta.update(extra_meta)
+                p = os.path.join(tmp, fname)
+                _write(
+                    p,
+                    json.dumps({
+                        "host": "Linux build host",
+                        "branch": "feat/canary-guard",
+                        "expected_sha": head_sha,
+                        "verified_sha": head_sha,
+                        "base_sha": base_sha,
+                        "infra_error": top_infra_error,
+                        "stage2": {"no_default_features_rc": 0, "workspace_tests_check_rc": 0},
+                        "affected_tests": [raw, meta],
+                    }),
+                )
+                return p
+
+            # 7a. Direct 3-arg validation detects missing IT/lib canary from `$ cargo test -p eve-server ...` headers
+            ext_it_missing = _write_ext(
+                "ext_it_missing.json",
+                ["test %s ... ok\n" % c for c in run_review.SENTINEL_IT_CANARY_TESTS[1:]],
+                passed=len(run_review.SENTINEL_IT_CANARY_TESTS) - 1,
+                cmd_prefix="$ cargo test -j 4 -p eve-server --test it -- rpc_client_contracts\n",
+            )
+            with self.assertRaises(ValueError) as cm_it:
+                run_review._load_and_validate_external_test_report(ext_it_missing, head_sha, base_sha)
+            self.assertIn(it_canary, str(cm_it.exception))
+            self.assertIn("merge origin/main and re-run Stage 3", str(cm_it.exception))
+
+            ext_lib_ignored = _write_ext(
+                "ext_lib_ignored.json",
+                ["test %s ... ignored\n" % lib_canary]
+                + ["test %s ... ok\n" % c for c in run_review.SENTINEL_LIB_CANARY_TESTS[1:]],
+                passed=len(run_review.SENTINEL_LIB_CANARY_TESTS) - 1,
+                cmd_prefix="$ cargo test -j 4 -p eve-server --lib -- macho_listener\n",
+            )
+            with self.assertRaises(ValueError) as cm_lib:
+                run_review._load_and_validate_external_test_report(ext_lib_ignored, head_sha, base_sha)
+            self.assertIn(lib_canary, str(cm_lib.exception))
+            self.assertIn("merge origin/main and re-run Stage 3", str(cm_lib.exception))
+
+            for tag, top_ie, meta_ie in (
+                ("meta-only", False, False),
+                ("meta-infra-error", False, True),
+                ("top-and-meta-infra-error", True, True),
+            ):
+                ext_meta_missing = _write_ext(
+                    "ext_meta_missing_%s.json" % tag,
+                    ["test %s ... ok\n" % c for c in all_canaries],
+                    passed=len(all_canaries),
+                    extra_meta={"infra_error": meta_ie, "missing_canaries": [it_canary]},
+                    top_infra_error=top_ie,
+                )
+                with self.assertRaises(ValueError, msg="Expected missing_canaries error for %s" % tag) as cm_meta:
+                    run_review._load_and_validate_external_test_report(ext_meta_missing, head_sha, base_sha)
+                self.assertIn(it_canary, str(cm_meta.exception))
+                self.assertIn("merge origin/main and re-run Stage 3", str(cm_meta.exception))
+
+            # 7b. End-to-end main() on Rust diff with 1 missing canary -> exit 3 BEFORE LLM, 0 reviews recorded
+            ext_e2e_missing = _write_ext(
+                "ext_e2e_missing.json",
+                ["test %s ... ok\n" % c for c in all_canaries if c != lib_canary],
+                passed=len(all_canaries) - 1,
+            )
+            llm_calls = []
+
+            def _fake_launch(*_a, **_kw):
+                llm_calls.append(1)
+                so = {
+                    "verdict": "PASS",
+                    "summary": "ok",
+                    "blocking_findings": [],
+                    "claims_assessment": [],
+                    "open_findings_status": [],
+                    "report_markdown": "# OK\n",
+                }
+                return "PASS", so, "conv-canary", "gemini-pro-next"
+
+            def _fake_parity(_r, _sd, ctx_dir, assume_tests_pass=False, out_name="parity.json", md_name="parity.md"):
+                pdoc = {"summary": {"percent_closed": 99.0, "closed_rows": 10, "total_rows": 10, "complete": False}, "rows": {}}
+                _write(os.path.join(ctx_dir, out_name), json.dumps(pdoc))
+                _write(os.path.join(ctx_dir, md_name), "# Parity\n")
+                return pdoc["summary"], "# Parity\n"
+
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(repo)
+                with mock.patch.object(sys, "argv", [
+                        "run_review.py", "--in-place", "--no-auto-audit",
+                        "--base", base_sha, "--external-test-report", ext_e2e_missing,
+                     ]), \
+                     mock.patch.dict(os.environ, {"EVOMU_REVIEW_NO_CARRY": "1"}), \
+                     mock.patch.object(run_review, "run_parity", side_effect=_fake_parity), \
+                     mock.patch.object(run_review, "launch_reviewer", side_effect=_fake_launch), \
+                     mock.patch.object(run_review, "run_compile_precheck", side_effect=AssertionError("no local cargo")), \
+                     mock.patch.object(run_review, "TestRun", side_effect=AssertionError("no local TestRun")), \
+                     mock.patch.object(rl, "archive_review"):
+                    rc_ext_miss = run_review.main()
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(rc_ext_miss, 3)
+            self.assertEqual(llm_calls, [])
+            self.assertEqual(rl.load_state(repo).get("reviews", []), [])
+
+            # 7c. End-to-end main() on Rust diff where a canary executes and FAILS -> FAIL (exit 2), NOT masked as exit 3
+            ext_e2e_canary_fail = _write_ext(
+                "ext_e2e_canary_fail.json",
+                ["test %s ... FAILED\n" % lib_canary]
+                + ["test %s ... ok\n" % c for c in all_canaries if c != lib_canary],
+                passed=len(all_canaries) - 1,
+                failed=1,
+            )
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(repo)
+                with mock.patch.object(sys, "argv", [
+                        "run_review.py", "--in-place", "--no-auto-audit",
+                        "--base", base_sha, "--external-test-report", ext_e2e_canary_fail,
+                     ]), \
+                     mock.patch.dict(os.environ, {"EVOMU_REVIEW_NO_CARRY": "1"}), \
+                     mock.patch.object(run_review, "run_parity", side_effect=_fake_parity), \
+                     mock.patch.object(run_review, "launch_reviewer", side_effect=_fake_launch), \
+                     mock.patch.object(run_review, "run_compile_precheck", side_effect=AssertionError("no local cargo")), \
+                     mock.patch.object(run_review, "TestRun", side_effect=AssertionError("no local TestRun")), \
+                     mock.patch.object(rl, "archive_review"):
+                    rc_ext_fail = run_review.main()
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(rc_ext_fail, run_review.EXIT["FAIL"])
+            self.assertEqual(rl.load_state(repo)["reviews"][-1]["verdict"], "FAIL")
+
+            # 8. Shared predicate agreement (`_sentinel_canaries_required_for_paths`) between
+            #    `derive_affected_test_commands` and `main()` (`--external-test-report`) across 3 required
+            #    diff categories (.rs under crates/, non-.rs under crates/, Cargo.lock-only) plus
+            #    `client-bridge/`-only and non-Rust fallback diffs with realistic `eve-server` banners.
+            for case_label, rel_path, content, expect_canaries, extra_prefix in (
+                ("crates-rs", "crates/eve-server/src/services/demo_pred.rs", "pub fn g() -> i32 { 7 }\n", True, ""),
+                ("crates-non-rs-json", "crates/eve-testkit/ratchets/layer_ratchet.json", "{}\n", True, ""),
+                ("crates-non-rs-md", "crates/README.md", "# Crates\n", True, ""),
+                ("cargo-lock-only", "Cargo.lock", "# lock v2\n", True, ""),
+                (
+                    "client-bridge-only",
+                    "client-bridge/evomu_bridge.py",
+                    "# bridge update\n",
+                    False,
+                    "$ cargo test -j 4 -p eve-server --test it rpc_dispatch_and_client_harness_e2e\n"
+                    "     Running tests/it/main.rs (target/debug/deps/it-abc123)\n",
+                ),
+                (
+                    "non-rust-docs",
+                    "docs/notes_only.md",
+                    "# Notes\n",
+                    False,
+                    "$ cargo test -j 4 -p eve-server --lib config::tests\n"
+                    "     Running unittests src/lib.rs (target/debug/deps/eve_server-abc123)\n",
+                ),
+            ):
+                branch_name = "feat/pred-%s" % case_label
+                subprocess.run(["git", "checkout", "-q", "-B", branch_name, base_sha], cwd=repo, check=True)
+                _write(os.path.join(repo, rel_path), content)
+                subprocess.run(["git", "add", rel_path], cwd=repo, check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-q", "-m", "test: %s" % case_label], cwd=repo, check=True)
+                case_head = subprocess.run(
+                    ["git", "rev-parse", "HEAD"], cwd=repo, check=True, capture_output=True, text=True
+                ).stdout.strip()
+
+                self.assertEqual(
+                    run_review._sentinel_canaries_required_for_paths([rel_path]),
+                    expect_canaries,
+                    "Shared predicate mismatch for %s (%s)" % (case_label, rel_path),
+                )
+                derived = run_review.derive_affected_test_commands(repo, base_sha, "cargo", head=case_head)
+                derived_expected = run_review._expected_sentinel_canaries_for_cmds(derived)
+                self.assertEqual(
+                    derived_expected,
+                    all_canaries if expect_canaries else [],
+                    "derive_affected_test_commands canary expectation mismatch for %s" % case_label,
+                )
+
+                # Build an external report with 1 missing canary (or realistic non-sentinel output
+                # for `client-bridge/` and non-Rust fallback diffs) and verify `main()` agrees
+                # identically with `derive_affected_test_commands`.
+                def _write_case_ext(fname, lines, passed_n, prefix=""):
+                    p = os.path.join(tmp, fname)
+                    _write(
+                        p,
+                        json.dumps({
+                            "host": "Linux build host",
+                            "branch": branch_name,
+                            "expected_sha": case_head,
+                            "verified_sha": case_head,
+                            "base_sha": base_sha,
+                            "infra_error": False,
+                            "stage2": {"no_default_features_rc": 0, "workspace_tests_check_rc": 0},
+                            "affected_tests": [
+                                prefix
+                                + "".join(lines)
+                                + ("test result: ok. %d passed; 0 failed; 0 ignored; 0 measured\n" % passed_n),
+                                {
+                                    "exit": 0,
+                                    "santa_blocks": 0,
+                                    "passed": passed_n,
+                                    "failed": 0,
+                                    "killed": False,
+                                    "scoped": True,
+                                    "compile_error": False,
+                                    "infra_error": False,
+                                    "non_test_failure": False,
+                                },
+                            ],
+                        }),
+                    )
+                    return p
+
+                rep_missing = _write_case_ext(
+                    "ext_%s_missing.json" % case_label,
+                    (
+                        ["test %s ... ok\n" % c for c in all_canaries if c != lib_canary]
+                        if expect_canaries
+                        else ["test rpc_dispatch_and_client_harness_e2e::test_ok ... ok\n"]
+                    ),
+                    (len(all_canaries) - 1) if expect_canaries else 1,
+                    prefix=extra_prefix,
+                )
+                rep_full = _write_case_ext(
+                    "ext_%s_full.json" % case_label,
+                    ["test %s ... ok\n" % c for c in all_canaries],
+                    len(all_canaries),
+                    prefix=extra_prefix,
+                )
+                for rep_p, want_rc in (
+                    (rep_missing, 3 if expect_canaries else 0),
+                    (rep_full, 0),
+                ):
+                    old_cwd = os.getcwd()
+                    try:
+                        os.chdir(repo)
+                        with mock.patch.object(sys, "argv", [
+                                "run_review.py", "--in-place", "--no-auto-audit",
+                                "--base", base_sha, "--external-test-report", rep_p,
+                             ]), \
+                             mock.patch.dict(os.environ, {"EVOMU_REVIEW_NO_CARRY": "1"}), \
+                             mock.patch.object(run_review, "run_parity", side_effect=_fake_parity), \
+                             mock.patch.object(run_review, "launch_reviewer", side_effect=_fake_launch), \
+                             mock.patch.object(run_review, "run_compile_precheck", side_effect=AssertionError("no local cargo")), \
+                             mock.patch.object(run_review, "TestRun", side_effect=AssertionError("no local TestRun")), \
+                             mock.patch.object(rl, "archive_review"):
+                            got_rc = run_review.main()
+                    finally:
+                        os.chdir(old_cwd)
+                    self.assertEqual(
+                        got_rc,
+                        want_rc,
+                        "main() --external-test-report exit mismatch for %s (%s)" % (case_label, os.path.basename(rep_p)),
+                    )
 
 
 if __name__ == "__main__":

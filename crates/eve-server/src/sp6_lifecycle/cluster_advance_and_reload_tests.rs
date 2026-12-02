@@ -1,7 +1,7 @@
 //! Semantic unit tests split from `downtime_cleanup_tests`.
 
 use super::*;
-use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::seed_self_destruct;
+use crate::services::npc_runtime_test_helpers::seed_self_destruct;
 use crate::sp6_lifecycle::with_sp6_state;
 use eve_db::{InventoryFlag, InventoryItemRecord};
 use eve_destiny::{Ball, MovementMode};
@@ -89,6 +89,7 @@ async fn cluster_advance_handles_safe_logoff_abort_scrambled_warp_bounty_concord
                 solar_system_id: sys_id,
                 started_unix: base_now,
                 detonate_at_unix: base_now + 60,
+                sim_remaining_secs: None,
             },
         );
         st.safe_logoffs.insert(
@@ -124,7 +125,7 @@ async fn cluster_advance_handles_safe_logoff_abort_scrambled_warp_bounty_concord
     crate::sp6_lifecycle::on_advance_secs(&ctx, base_now, 20);
 
     crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| {
-        assert!(st.safe_logoffs.get(&90_000_001).is_some_and(|e| e.completed));
+        assert!(!st.safe_logoffs.contains_key(&90_000_001));
         assert!(st.disconnected_ships[&90_000_002].emergency_warp_dest.is_none());
     });
 
@@ -308,6 +309,7 @@ async fn reload_space_objects_and_advance_disconnected_warp_expiry_and_self_dest
         st.self_destructs.insert(self_destruct_ship, SelfDestructPersistedEntry {
             ship_id: self_destruct_ship, char_id: 90_000_001, solar_system_id: sys_id,
             started_unix: now.saturating_sub(120), detonate_at_unix: now + 5,
+            sim_remaining_secs: None,
         });
     });
     ctx.db.clock().advance_secs(10);

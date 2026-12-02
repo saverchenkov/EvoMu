@@ -17,7 +17,7 @@ use std::collections::HashMap;
 #[path = "combat_npc_ai_edges_tests.rs"]
 mod combat_npc_ai_edges_tests;
 
-pub(in crate::services) fn make_test_npc_entity(
+pub(crate) fn make_test_npc_entity(
     ball_id: i64,
     type_id: u32,
     solar_system_id: u32,
@@ -1143,19 +1143,19 @@ async fn empire_sentry_faction_resolution_on_grid_aggression_and_stage5_corrupti
 
     // On-grid illegal aggression triggers sentry targeting and damage.
     let now = ctx.now_unix();
-    crate::services::combat_crimewatch::with_mut_combat_runtime(&ctx, |rt| {
-        rt.sentry_gun_aggression.insert(
-            (low_sys_id, ship_id),
-            crate::services::combat_crimewatch::SentryAggressionState {
-                solar_system_id: low_sys_id,
-                offender_char_id: char_id,
-                offender_ship_id: ship_id,
-                sentry_origin: DVec3::new(10_000.0, 0.0, 0.0),
-                active_on_grid: true,
-                total_sentry_damage_dealt: 0.0,
-            },
-        );
-    });
+    crate::services::npc_runtime_test_helpers::seed_sentry_gun_aggression(
+        &ctx,
+        low_sys_id,
+        ship_id,
+        crate::services::combat_crimewatch::SentryAggressionState {
+            solar_system_id: low_sys_id,
+            offender_char_id: char_id,
+            offender_ship_id: ship_id,
+            sentry_origin: DVec3::new(10_000.0, 0.0, 0.0),
+            active_on_grid: true,
+            total_sentry_damage_dealt: 0.0,
+        },
+    );
     {
         let mut cw = ctx.crimewatch.write().unwrap();
         cw.aggression_mgr
@@ -1308,7 +1308,7 @@ async fn empire_sentry_offgrid_belt_cross_gate_reship_and_grid_exit_scoping() {
         .await
         .unwrap();
 
-    // (a) Off-grid belt illegal PvP (> 500 km from gates/stations, so NO `rt.sentry_gun_aggression`
+    // (a) Off-grid belt illegal PvP (> 500 km from gates/stations, so NO `SystemActorState::sentry_gun_aggression`
     // entry exists, only an unexpired `!is_legal` entry in `cw.aggression_mgr.records`) ->
     // warping to Gate A must NOT trigger Gate A `EmpireSentry`.
     let now = ctx.now_unix();
@@ -1331,19 +1331,19 @@ async fn empire_sentry_offgrid_belt_cross_gate_reship_and_grid_exit_scoping() {
     );
 
     // (b1) Gate A illegal aggression (`sentry_origin = Gate A`) triggers ONLY Gate A sentry, NOT Gate B.
-    crate::services::combat_crimewatch::with_mut_combat_runtime(&ctx, |rt| {
-        rt.sentry_gun_aggression.insert(
-            (low_sys_id, ship_id),
-            crate::services::combat_crimewatch::SentryAggressionState {
-                solar_system_id: low_sys_id,
-                offender_char_id: char_id,
-                offender_ship_id: ship_id,
-                sentry_origin: gate_a_origin,
-                active_on_grid: true,
-                total_sentry_damage_dealt: 0.0,
-            },
-        );
-    });
+    crate::services::npc_runtime_test_helpers::seed_sentry_gun_aggression(
+        &ctx,
+        low_sys_id,
+        ship_id,
+        crate::services::combat_crimewatch::SentryAggressionState {
+            solar_system_id: low_sys_id,
+            offender_char_id: char_id,
+            offender_ship_id: ship_id,
+            sentry_origin: gate_a_origin,
+            active_on_grid: true,
+            total_sentry_damage_dealt: 0.0,
+        },
+    );
     step_extended_npc_ai(&ctx, low_sys_id).await;
     assert_eq!(get_npc_entity(&ctx, gate_a_sentry_id).unwrap().target_id, Some(ship_id));
     assert_eq!(get_npc_entity(&ctx, gate_b_sentry_id).unwrap().target_id, None);
@@ -1390,9 +1390,13 @@ async fn empire_sentry_offgrid_belt_cross_gate_reship_and_grid_exit_scoping() {
     let gate_a_ent = get_npc_entity(&ctx, gate_a_sentry_id).unwrap();
     assert_eq!(gate_a_ent.target_id, None);
     assert!(gate_a_ent.aggression_threat.is_empty());
-    assert!(!crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-        rt.sentry_gun_aggression[&(low_sys_id, ship_id)].active_on_grid
-    }));
+    assert!(!crate::services::npc_runtime_test_helpers::get_sentry_gun_aggression(
+        &ctx,
+        low_sys_id,
+        ship_id,
+    )
+    .expect("sentry aggression entry seeded")
+    .active_on_grid);
 
     // Returning to Gate A after moving > 500 km off-grid keeps Gate A sentry passive.
     let _ = sys_handle.set_ball_position(ship_id, gate_a_origin).await;
@@ -1400,12 +1404,14 @@ async fn empire_sentry_offgrid_belt_cross_gate_reship_and_grid_exit_scoping() {
     assert_eq!(get_npc_entity(&ctx, gate_a_sentry_id).unwrap().target_id, None);
 
     // (b4) Entering `MovementMode::Warp` while still < 500 km clears `active_on_grid` so arriving back keeps Gate A passive.
-    crate::services::combat_crimewatch::with_mut_combat_runtime(&ctx, |rt| {
-        rt.sentry_gun_aggression
-            .get_mut(&(low_sys_id, ship_id))
-            .unwrap()
-            .active_on_grid = true;
-    });
+    assert!(
+        crate::services::npc_runtime_test_helpers::mutate_sentry_gun_aggression(
+            &ctx,
+            low_sys_id,
+            ship_id,
+            |entry| entry.active_on_grid = true,
+        )
+    );
     let _ = sys_handle
         .set_movement_mode(
             ship_id,
@@ -1420,25 +1426,35 @@ async fn empire_sentry_offgrid_belt_cross_gate_reship_and_grid_exit_scoping() {
         )
         .await;
     step_extended_npc_ai(&ctx, low_sys_id).await;
-    assert!(!crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-        rt.sentry_gun_aggression[&(low_sys_id, ship_id)].active_on_grid
-    }));
+    assert!(!crate::services::npc_runtime_test_helpers::get_sentry_gun_aggression(
+        &ctx,
+        low_sys_id,
+        ship_id,
+    )
+    .expect("sentry aggression entry seeded")
+    .active_on_grid);
     let _ = sys_handle.set_movement_mode(ship_id, MovementMode::Stop).await;
     step_extended_npc_ai(&ctx, low_sys_id).await;
     assert_eq!(get_npc_entity(&ctx, gate_a_sentry_id).unwrap().target_id, None);
 
     // (b5) Docking / removal from ballpark clears `active_on_grid` as well.
-    crate::services::combat_crimewatch::with_mut_combat_runtime(&ctx, |rt| {
-        rt.sentry_gun_aggression
-            .get_mut(&(low_sys_id, ship_id))
-            .unwrap()
-            .active_on_grid = true;
-    });
+    assert!(
+        crate::services::npc_runtime_test_helpers::mutate_sentry_gun_aggression(
+            &ctx,
+            low_sys_id,
+            ship_id,
+            |entry| entry.active_on_grid = true,
+        )
+    );
     let _ = sys_handle.remove_ball(ship_id).await;
     step_extended_npc_ai(&ctx, low_sys_id).await;
-    assert!(!crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-        rt.sentry_gun_aggression[&(low_sys_id, ship_id)].active_on_grid
-    }));
+    assert!(!crate::services::npc_runtime_test_helpers::get_sentry_gun_aggression(
+        &ctx,
+        low_sys_id,
+        ship_id,
+    )
+    .expect("sentry aggression entry seeded")
+    .active_on_grid);
 }
 
 #[tokio::test]
@@ -2161,10 +2177,11 @@ async fn step_extended_npc_ai_sync_never_holds_db_lock_under_ballpark_write_and_
                 "ctx.db.",
                 "with_snapshot",
                 "with_mut_snapshot",
-                "with_combat_ephemeral",
-                "with_mut_combat_ephemeral",
-                "combat_ephemeral.read",
-                "combat_ephemeral.write",
+                "npc_runtime_store::read",
+                "npc_runtime_store::mutate",
+                "npc_runtime_store::with_mut_world_and_npc_runtime",
+                "npc_runtime_lock().read",
+                "npc_runtime_lock().write",
             ] {
                 assert!(
                     !recent_prefix.contains(forbidden),
@@ -2386,39 +2403,19 @@ async fn extended_npc_weapon_runtime_pruned_on_death_pipeline_empty_system_and_p
         assert!(!wrt.contains_key(&(sys_id, 9_990_002)));
     });
 
-    // 3. Rehydration prunes mismatched/stale entries after dropping combat_ephemeral and retains live ones.
-    let mut persisted = crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| rt.to_persisted());
-    let wrong_sys_id = sys_id + 1;
-    let mut rt_clone = crate::services::combat_crimewatch::CombatRuntimeState::default();
-    {
-        let mut wrt = rt_clone.extended_npc_weapon_runtime.map.write().unwrap_or_else(|e| e.into_inner());
-        wrt.insert((sys_id, npc_b), wrt_b.clone());
-        wrt.insert((sys_id, 9_990_003), sample_wrt.clone());
-        wrt.insert((wrong_sys_id, npc_b), sample_wrt);
-    }
-    rt_clone.rehydrate_from_persisted_epochs(&persisted, 10, true);
-    {
-        let wrt = rt_clone.extended_npc_weapon_runtime.map.read().unwrap_or_else(|e| e.into_inner());
-        assert!(wrt.contains_key(&(sys_id, npc_b)));
-        assert!(!wrt.contains_key(&(sys_id, 9_990_003)));
-        assert!(!wrt.contains_key(&(wrong_sys_id, npc_b)));
-    }
-    if let Some(live) = rt_clone.extended_npc_weapon_runtime.map.write().unwrap().get_mut(&(sys_id, npc_b)) {
-        live.npc_type_id = npc_b_ent.type_id.saturating_add(999);
-    }
-    rt_clone.rehydrate_from_persisted_epochs(&persisted, 11, true);
-    assert!(rt_clone.extended_npc_weapon_runtime.map.read().unwrap().is_empty());
-
-    crate::combat::npc_ai_weapons_loot::store_extended_npc_weapon_runtime(&ctx, sys_id, 9_990_004, wrt_b);
-    crate::services::combat_crimewatch::rehydrate_combat_runtime_from_db_forced(&ctx);
+    // 3. Removing an NPC directly or clearing/checkpoint-reloading prunes weapon runtime for that (sys_id, ball_id).
+    crate::combat::npc_ai_weapons_loot::store_extended_npc_weapon_runtime(&ctx, sys_id, 9_990_004, wrt_b.clone());
+    crate::services::combat_crimewatch::mutate_extended_npc(&ctx, sys_id, npc_b, |_| {});
+    crate::combat::npc_ai_weapons_loot::store_extended_npc_weapon_runtime(&ctx, sys_id, 9_990_005, sample_wrt);
+    assert!(crate::services::combat_crimewatch::remove_extended_npc(&ctx, sys_id, npc_b).is_some());
     crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, |wrt| {
-        assert!(wrt.contains_key(&(sys_id, npc_b)));
-        assert!(!wrt.contains_key(&(sys_id, 9_990_004)));
+        assert!(!wrt.contains_key(&(sys_id, npc_b)));
+        assert!(wrt.contains_key(&(sys_id, 9_990_004)));
     });
-    persisted.extended_runtime_json.clear();
-    ctx.db.with_mut_snapshot(|s| s.combat_crimewatch_state = persisted.into());
-    crate::services::combat_crimewatch::rehydrate_combat_runtime_from_db_forced(&ctx);
-    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, |wrt| assert!(wrt.is_empty()));
+    crate::services::combat_crimewatch::clear_all_extended_npcs(&ctx);
+    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, |wrt| {
+        assert!(wrt.is_empty());
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2476,7 +2473,7 @@ async fn extended_npc_weapon_runtime_survives_concurrent_epoch_bumps_and_two_sys
     let tb = tokio::task::spawn_blocking(move || for _ in 0..9 { step_extended_npc_ai_sync(&cb, sys_b); });
     let tc = tokio::task::spawn_blocking(move || {
         for i in 0..30_i64 {
-            crate::services::combat_crimewatch::with_mut_combat_runtime(&cc, |rt| {
+            crate::services::npc_runtime_store::mutate(&cc.systems.npc_runtime_lock(), |rt| {
                 rt.behavior_debugging_active
                     .insert(i64::from(sys_a) + 100 + i);
             });
@@ -2487,7 +2484,7 @@ async fn extended_npc_weapon_runtime_survives_concurrent_epoch_bumps_and_two_sys
             cd.db.with_mut_snapshot(|s| {
                 s.combat_crimewatch_state.as_inner_mut().kill_right_expires_unix.insert(99_000 + i, (i + 1) as u64);
             });
-            crate::services::combat_crimewatch::rehydrate_combat_runtime_from_db_forced(&cd);
+            cd.sync_runtime_to_db();
         }
     });
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
@@ -2651,7 +2648,7 @@ async fn cold_system_npc_ai_spawners_step_destroy_and_zarzakh_leave_system_cold(
             .is_empty()
     );
     assert!(
-        crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
+        crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
             !rt.encounter_waves.contains_key(&cold_enc_id)
         }),
         "cold create_custom_encounter_site must not insert EncounterWaveDirector"

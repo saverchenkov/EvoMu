@@ -3,7 +3,7 @@
 //! Compiled under `#[cfg(any(test, feature = "testkit"))]` so both unit tests (`--lib`) and
 //! integration tests (`--test it`) seed, mutate, and inspect security status transactions,
 //! disapproval flags, and authorized shipping storage without reaching directly into
-//! `CombatRuntimeState`.
+//! [`eve_db::PersistedCombatCrimewatchState`].
 
 #![forbid(unsafe_code)]
 

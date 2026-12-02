@@ -214,7 +214,7 @@ pub(crate) fn renew_drone_aggression_timers(
     }
 }
 
-/// Checks persisted combat runtime inside an open DB snapshot without nesting `combat_ephemeral` locks.
+/// Checks persisted combat runtime inside an open DB snapshot without nesting `npc_runtime` locks.
 pub(crate) fn is_recently_destroyed_in_persisted(
     persisted: &eve_db::PersistedCombatCrimewatchState,
     ball_id: i64,

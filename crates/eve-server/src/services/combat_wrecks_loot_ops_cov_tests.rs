@@ -7,7 +7,7 @@ use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::
 use crate::services::combat_crimewatch::{
     set_char_safety_level, DetailedKillmail, KillmailAttackerEntry, SafetyLevel,
 };
-use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::seed_container_lifetime;
+use crate::services::npc_runtime_test_helpers::seed_container_lifetime;
 use crate::services::inventory_fitting::fitting_containers_ships::{
     set_alsc_item_locked_snap, set_container_password_snap, set_container_unlocked_snap,
 };

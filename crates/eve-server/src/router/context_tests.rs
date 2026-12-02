@@ -1631,6 +1631,7 @@ fn server_context_lock_guarded_field_ratchet_and_no_warp_maps() {
         "active_probe_scan_contexts:",
         "active_moon_probes:",
         "npc_spawns:",
+        concat!("combat_", "ephemeral:"),
     ] {
         assert!(
             !ctx_body.contains(forbidden),
@@ -1679,8 +1680,8 @@ fn server_context_lock_guarded_field_ratchet_and_no_warp_maps() {
         .filter(|f| f.contains("Mutex<") || f.contains("RwLock<"))
         .count();
     assert!(
-        locked_fields <= 25,
-        "ServerContext lock-guarded field count regressed above 25: {locked_fields} (#1541)"
+        locked_fields <= 24,
+        "ServerContext lock-guarded field count regressed above 24: {locked_fields} (#1541)"
     );
 }
 
@@ -2750,10 +2751,6 @@ fn scoped_server_context_preserves_weak_db_lifetimes_and_identity_ptr() {
     assert_eq!(
         crate::services::pve_exploration::db_pve_key(&scoped.db),
         crate::services::pve_exploration::db_pve_key(&ctx.db)
-    );
-    assert_eq!(
-        crate::services::tactical_modules::db_ptr_key(&scoped.db),
-        crate::services::tactical_modules::db_ptr_key(&ctx.db)
     );
 
     let weak_ctx_from_scoped = scoped.downgrade();

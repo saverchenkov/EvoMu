@@ -75,22 +75,22 @@ async fn wave_creation_spawn_groups_trigger_and_empty_wave_advancement_and_space
     assert_eq!(w1.len(), 2);
     // Non-trigger kill leaves trigger alive -> still wave 1, not completed
     step_encounter_wave_on_kill(&ctx, sys_id, w1[1], DVec3::ZERO).await;
-    with_combat_runtime(&ctx, |rt| {
+    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
         assert_eq!(rt.encounter_waves[&3].current_wave, 1);
         assert!(!rt.encounter_waves[&3].completed);
     });
 
     // Shorten wave_npc_types to 2 entries while max_waves = 3 to test both explicit wave 2 and fallback wave 3!
-    with_mut_combat_runtime(&ctx, |rt| {
+    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
         rt.encounter_waves.get_mut(&3).unwrap().wave_npc_types.truncate(2);
     });
     step_encounter_wave_on_kill(&ctx, sys_id, w1[0], DVec3::ZERO).await;
-    let w2_trigger = with_combat_runtime(&ctx, |rt| {
+    let w2_trigger = crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
         assert_eq!(rt.encounter_waves[&3].current_wave, 2);
         rt.encounter_waves[&3].trigger_ball_id
     });
     step_encounter_wave_on_kill(&ctx, sys_id, w2_trigger, DVec3::ZERO).await;
-    let w3_balls = with_combat_runtime(&ctx, |rt| {
+    let w3_balls = crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
         assert_eq!(rt.encounter_waves[&3].current_wave, 3);
         assert!(!rt.encounter_waves[&3].completed);
         rt.encounter_waves[&3].active_wave_ball_ids.clone()
@@ -98,11 +98,15 @@ async fn wave_creation_spawn_groups_trigger_and_empty_wave_advancement_and_space
     // Final wave: killing trigger while other balls remain does NOT complete until all balls are dead
     assert!(w3_balls.len() >= 2);
     step_encounter_wave_on_kill(&ctx, sys_id, w3_balls[0], DVec3::ZERO).await;
-    with_combat_runtime(&ctx, |rt| assert!(!rt.encounter_waves[&3].completed));
+    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+        assert!(!rt.encounter_waves[&3].completed)
+    });
     for &b in &w3_balls[1..] {
         step_encounter_wave_on_kill(&ctx, sys_id, b, DVec3::ZERO).await;
     }
-    with_combat_runtime(&ctx, |rt| assert!(rt.encounter_waves[&3].completed));
+    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+        assert!(rt.encounter_waves[&3].completed)
+    });
 
     // 2. handle_npc_destroyed_in_space: active Stage-4 suppression (+20% bounty), explicit & zero-dmg wave spawns,
     //    final-wave completion, Drifter sleeper-core drop, sec_status < 5.0 vs >= 5.0, Sleeper & duplicate guards!
@@ -134,7 +138,7 @@ async fn wave_creation_spawn_groups_trigger_and_empty_wave_advancement_and_space
         DVec3::new(4_000.0, 0.0, 0.0),
     )
     .await;
-    with_mut_combat_runtime(&ctx, |rt| {
+    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
         rt.encounter_waves.get_mut(&4).unwrap().max_waves = 3; // wave 3 uses fallback 941_001 (non-zero dmg)
     });
     let mut drifter = make_test_npc_entity(space_w1[0], 941_001, sys_id, "Drifter");
@@ -146,12 +150,23 @@ async fn wave_creation_spawn_groups_trigger_and_empty_wave_advancement_and_space
     handle_npc_destroyed_in_space_for_ctx(&ctx, sys_id, space_w1[0], Some(char_id)).await;
 
     // Stage 4 suppression gives 100,000 * 1.20 = 120,000 pending bounty + sec status gain!
-    let pending = ctx
-        .db
-        .with_snapshot(|snap| snap.combat_crimewatch_state.pending_bounty_ticks[&(sys_id, char_id)]);
+    let (credited, pending) = ctx.db.with_snapshot(|snap| {
+        let cw = &snap.combat_crimewatch_state;
+        (
+            cw.bounty_credited_balls.contains(&space_w1[0]),
+            cw.pending_bounty_ticks[&(sys_id, char_id)],
+        )
+    });
+    assert!(credited);
     assert!((pending - 120_000.0).abs() < 1e-3);
     assert!(!sec_status_txs(&ctx, char_id).is_empty());
-    let space_w2_trigger = with_combat_runtime(&ctx, |rt| rt.encounter_waves[&4].trigger_ball_id);
+    let space_w2_trigger = crate::services::npc_runtime_store::read(
+        &ctx.systems.npc_runtime_lock(),
+        |rt| {
+            assert!(rt.destroyed_npc_cache.contains_key(&space_w1[0]));
+            rt.encounter_waves[&4].trigger_ball_id
+        },
+    );
 
     // Set security_status = 5.0 -> kills wave 2 trigger (spawns fallback wave 3 with 941_001 damage vector), skips sec status gain
     ctx.db.with_mut_snapshot(|snap| {
@@ -167,7 +182,9 @@ async fn wave_creation_spawn_groups_trigger_and_empty_wave_advancement_and_space
     let mut sl = make_test_npc_entity(888_901, 941_001, sys_id, "Sleeper");
     sl.bounty_isk = 999_999.0;
     seed_npc_entity(&ctx, sl);
-    let w3_ids = with_combat_runtime(&ctx, |rt| rt.encounter_waves[&4].active_wave_ball_ids.clone());
+    let w3_ids = crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+        rt.encounter_waves[&4].active_wave_ball_ids.clone()
+    });
     let bounty_before = ctx
         .db
         .with_snapshot(|snap| snap.combat_crimewatch_state.pending_bounty_ticks[&(sys_id, char_id)]);
@@ -181,7 +198,7 @@ async fn wave_creation_spawn_groups_trigger_and_empty_wave_advancement_and_space
             bounty_before
         );
     });
-    with_combat_runtime(&ctx, |rt| {
+    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
         assert!(rt.encounter_waves[&4].completed);
     });
 }
@@ -486,7 +503,7 @@ async fn drops_convoys_spawn_groups_cycle_finalize_and_kill_progression_all_bran
     //    (char_id, ship_id -> owner_id, target_id, unknown -> 0) + SDE/Drifter/Sleeper/default wreck types!
     finalize_cycle_destroyed_npcs(&ctx, sys_id).await;
     let ab_sys = 32_000_001_u32;
-    with_mut_combat_runtime(&ctx, |rt| {
+    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
         let mut ab = make_test_npc_entity(960_030, 945_030, ab_sys, "Triglavian");
         ab.target_id = Some(char_id);
         rt.destroyed_npc_cache.insert(960_030, ab);
@@ -508,7 +525,10 @@ async fn drops_convoys_spawn_groups_cycle_finalize_and_kill_progression_all_bran
     });
     finalize_cycle_destroyed_npcs(&ctx, ab_sys).await;
     finalize_cycle_destroyed_npcs(&ctx, sys_id).await;
-    assert!(with_combat_runtime(&ctx, |rt| rt.destroyed_npc_cache.is_empty()));
+    assert!(crate::services::npc_runtime_store::read(
+        &ctx.systems.npc_runtime_lock(),
+        |rt| rt.destroyed_npc_cache.is_empty(),
+    ));
 
     // 5. record_npc_kill_progression: <= 0 guard + Some(tid) & None
     record_npc_kill_progression(&ctx, 0, Some(945_030));

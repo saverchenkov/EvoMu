@@ -484,12 +484,16 @@ async fn handle_save_fitting(
                 let flag_u16 = u16::try_from(flag_raw).ok();
                 let flag =
                     flag_u16.map(InventoryFlag::from_u16).unwrap_or(InventoryFlag::None);
-                let valid_flag = flag_u16
-                    .map(|f| {
-                        matches!(f, 5 | 11..=34 | 87 | 92..=94 | 125..=132 | 158)
-                            && (flag as u16) == f
-                    })
-                    .unwrap_or(false);
+                let valid_flag = flag_u16.is_some_and(|f| {
+                    (flag as u16) == f
+                        && (crate::domain::fitting::is_ship_fitting_slot_flag(flag)
+                            || matches!(
+                                flag,
+                                InventoryFlag::Cargo
+                                    | InventoryFlag::DroneBay
+                                    | InventoryFlag::FighterBay
+                            ))
+                });
                 if !valid_flag {
                     return Err(BridgeRpcError {
                         code: "InvalidFittingFlag".into(),
@@ -524,7 +528,8 @@ async fn handle_save_fitting(
                             .unwrap_or(false);
                         i.location_id == sid
                             && is_mod_or_drone
-                            && matches!(i.flag as u16, 11..=34 | 87 | 92..=94 | 125..=132)
+                            && (crate::domain::fitting::is_ship_fitting_slot_flag(i.flag)
+                                || i.flag == InventoryFlag::DroneBay)
                     })
                     .map(|i| (i.type_id, i.flag, i.quantity))
                     .collect())
@@ -570,7 +575,7 @@ async fn handle_save_fitting(
                     .with_character_skills(all_skills_lvl5);
             for (idx, &(mod_type_id, flag, qty)) in parsed_items.iter().enumerate() {
                 let flag_u16 = flag as u16;
-                if matches!(flag_u16, 11..=34 | 92..=94 | 125..=132) {
+                if crate::domain::fitting::is_ship_fitting_slot_flag(flag) {
                     if qty != 1 {
                         return Err(BridgeRpcError {
                             code: "InvalidFittingQuantity".into(),

@@ -1629,12 +1629,6 @@ mod tests {
                 .get(&eve_sde::attr_ids::DAMAGE)
                 .is_none());
         });
-        assert!(ctx
-            .combat_ephemeral
-            .read()
-            .unwrap()
-            .self_destruct_countdowns
-            .contains_key(&ship_id));
         assert!(
             !crate::services::drone_test_helpers::active_drone(&ctx, drone_id)
                 .unwrap()

@@ -41,7 +41,7 @@ use crate::services::combat_crimewatch::combat_wrecks_killmails::{
 use crate::services::combat_crimewatch::{
     set_char_safety_level, AssistLogEntry, InFlightMissileState, SafetyLevel,
 };
-use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::seed_assist_log;
+use crate::services::npc_runtime_test_helpers::seed_assist_log;
 use crate::services::fitting_cycles_overheat::{
     check_nanite_repair_overheat_lockout, compute_overload_multiplier,
     handle_active_overload_toggle, has_category5_overload, prepare_ancillary_module,

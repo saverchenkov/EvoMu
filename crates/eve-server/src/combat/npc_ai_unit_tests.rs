@@ -1049,7 +1049,7 @@ async fn npc_ai_chase_idle_ewar_logi_threat_and_ball_destruction_branches() {
             tp_sig_bonus_pct: 0.0,
         },
     );
-    crate::services::gm_soak_commands::combat_ephemeral_test_helpers::push_assist_log(
+    crate::services::npc_runtime_test_helpers::push_assist_log(
         &ctx,
         player_ship,
         crate::services::combat_crimewatch::AssistLogEntry {

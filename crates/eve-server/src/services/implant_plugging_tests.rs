@@ -636,3 +636,220 @@ fn w3_mutant_killers_clone_jump_follows_boundary_already_plugged_and_slot_bounds
         assert!(!snap.items.contains_key(&991_201));
     });
 }
+
+#[test]
+fn indexed_implant_booster_and_injector_queries_ignore_unrelated_items() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let other_char = 90_000_002_i64;
+    let station_id = 60_003_760_i64;
+    let mut sess = auth_session(1, char_id, 98_000_001, 30_000_142);
+    sess.station_id = Some(station_id);
+
+    let implant_tid = ctx
+        .sde
+        .types
+        .values()
+        .find(|t| {
+            t.published
+                && t.default_attributes
+                    .get(&ATTR_IMPLANTNESS)
+                    .is_some_and(|&v| (1.0..=10.0).contains(&v))
+                && !t.default_attributes.contains_key(&182)
+        })
+        .map(|t| t.type_id)
+        .unwrap_or(9899);
+
+    let booster_tid = ctx
+        .sde
+        .types
+        .values()
+        .find(|t| {
+            t.published
+                && t.default_attributes
+                    .get(&ATTR_BOOSTERNESS)
+                    .is_some_and(|&v| v >= 1.0)
+                && t.default_attributes
+                    .get(&ATTR_BOOSTER_DURATION_MS)
+                    .is_some_and(|&d| d > 0.0)
+                && !t.default_attributes.contains_key(&182)
+        })
+        .map(|t| t.type_id)
+        .unwrap_or(9951);
+
+    let char_exp_booster = 999_810_001_i64;
+    let other_exp_booster = 999_810_002_i64;
+    let foreign_loc_booster = 999_810_003_i64;
+    let hangar_booster = 999_810_004_i64;
+    let hangar_implant = 999_810_005_i64;
+    let lsi_a_id = 999_810_006_i64;
+    let lsi_b_id = 999_810_007_i64;
+    let alpha_inj_id = 999_810_008_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        for req_tid in [booster_tid, implant_tid] {
+            for &attr_sk in &[182_u16, 183, 184, 1285, 1289, 1290] {
+                if let Some(&sk_tid) = ctx
+                    .sde
+                    .types
+                    .get(&req_tid)
+                    .and_then(|t| t.default_attributes.get(&attr_sk))
+                {
+                    snap.skills.entry(char_id).or_default().insert(
+                        sk_tid as u32,
+                        eve_db::TrainedSkillRecord {
+                            type_id: sk_tid as u32,
+                            level: 5,
+                            skill_points: 256_000.0,
+                        },
+                    );
+                }
+            }
+        }
+        for idx in 0..400_i64 {
+            let owner = other_char + (idx % 17);
+            snap.items.insert(
+                999_820_000 + idx,
+                InventoryItemRecord {
+                    item_id: 999_820_000 + idx,
+                    type_id: if idx % 3 == 0 {
+                        TYPE_DAILY_ALPHA_INJECTOR
+                    } else if idx % 3 == 1 {
+                        booster_tid
+                    } else {
+                        implant_tid
+                    },
+                    owner_id: owner,
+                    location_id: if idx % 3 == 0 { station_id } else { owner },
+                    flag: match idx % 3 {
+                        0 => InventoryFlag::Hangar,
+                        1 => InventoryFlag::Booster,
+                        _ => InventoryFlag::Implant,
+                    },
+                    quantity: 1,
+                    singleton: idx % 3 != 0,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut exp_a = InventoryItemRecord {
+            item_id: char_exp_booster,
+            type_id: booster_tid,
+            owner_id: char_id,
+            location_id: char_id,
+            flag: InventoryFlag::Booster,
+            quantity: 1,
+            singleton: true,
+            version: 1,
+            ..Default::default()
+        };
+        exp_a.dynamic_attributes.insert(DYN_ATTR_BOOSTER_EXPIRY_UNIX, 1_000.0);
+        snap.items.insert(char_exp_booster, exp_a);
+
+        let mut exp_b = InventoryItemRecord {
+            item_id: other_exp_booster,
+            type_id: booster_tid,
+            owner_id: other_char,
+            location_id: other_char,
+            flag: InventoryFlag::Booster,
+            quantity: 1,
+            singleton: true,
+            version: 1,
+            ..Default::default()
+        };
+        exp_b.dynamic_attributes.insert(DYN_ATTR_BOOSTER_EXPIRY_UNIX, 1_000.0);
+        snap.items.insert(other_exp_booster, exp_b);
+
+        // Foreign-owned booster at `char_id` location must be ignored by owner checks.
+        snap.items.insert(
+            foreign_loc_booster,
+            InventoryItemRecord {
+                item_id: foreign_loc_booster,
+                type_id: booster_tid,
+                owner_id: other_char,
+                location_id: char_id,
+                flag: InventoryFlag::Booster,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+
+        for (iid, tid, qty) in [
+            (hangar_booster, booster_tid, 1),
+            (hangar_implant, implant_tid, 1),
+            (lsi_a_id, TYPE_LARGE_SKILL_INJECTOR, 1),
+            (lsi_b_id, TYPE_LARGE_SKILL_INJECTOR, 1),
+            (alpha_inj_id, TYPE_DAILY_ALPHA_INJECTOR, 2),
+        ] {
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: tid,
+                    owner_id: char_id,
+                    location_id: station_id,
+                    flag: InventoryFlag::Hangar,
+                    quantity: qty,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let (_, removed) =
+            purge_expired_boosters_in_snapshot_with_items(snap, Some(char_id), 2_000);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].1.item_id, char_exp_booster);
+        assert!(!snap.items.contains_key(&char_exp_booster));
+        assert!(snap.items.contains_key(&other_exp_booster));
+    });
+
+    // `use_booster` & `get_boosters` inspect only `char_id`'s Booster flag items.
+    let bst_rep = use_booster(&ctx, &sess, &[PyRep::Integer(hangar_booster)]).unwrap();
+    assert_eq!(bst_rep.dict_get("typeID"), Some(&PyRep::Integer(booster_tid as i64)));
+    let PyRep::Dict(boosters) = get_boosters(&ctx, &sess).unwrap() else {
+        panic!("expected Dict from get_boosters");
+    };
+    assert_eq!(boosters.len(), 1);
+
+    // `inject_implant`, `get_implants`, and `destroy_implant` (by type_id fallback).
+    inject_implant(&ctx, &sess, &[PyRep::Integer(hangar_implant)]).unwrap();
+    let PyRep::Dict(implants) = get_implants(&ctx, &sess).unwrap() else {
+        panic!("expected Dict from get_implants");
+    };
+    assert!(implants
+        .iter()
+        .any(|(_, r)| r.dict_get("typeID") == Some(&PyRep::Integer(implant_tid as i64))));
+    destroy_implant(&ctx, &sess, &[PyRep::Integer(implant_tid as i64)]).unwrap();
+
+    // `inject_skillpoints(&[])` picks lowest owned `item_id` (`lsi_a_id`), leaving `lsi_b_id`.
+    let sp = inject_skillpoints(&ctx, &sess, &[]).unwrap().as_f64().unwrap();
+    assert!(sp > 0.0);
+
+    // Non-diminishing injector count only sums `char_id`'s stack (2), ignoring 400 background items.
+    let PyRep::Dict(inj_counts) = handle_skill_notifications_and_injections(
+        &ctx,
+        &sess,
+        "nonDiminishingInjectionMgr",
+        "GetAvailableNonDiminishingInjections",
+    )
+    .unwrap()
+    .unwrap() else {
+        panic!("expected Dict from GetAvailableNonDiminishingInjections");
+    };
+    assert_eq!(
+        inj_counts.iter().find(|(k, _)| *k == PyRep::Integer(TYPE_DAILY_ALPHA_INJECTOR as i64)).map(|(_, v)| v.clone()),
+        Some(PyRep::Integer(2))
+    );
+
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&lsi_a_id));
+        assert!(snap.items.contains_key(&lsi_b_id));
+        snap.items.assert_indexes_consistent();
+    });
+}

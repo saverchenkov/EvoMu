@@ -2,7 +2,7 @@
 //! victory & contribution LP/ISK payouts.
 //!
 //! Driven 100% through MachoNet RPCs, GM slash commands, live space combat, and cluster ticks.
-//! Zero `with_mut_snapshot`, zero `with_mut_combat_runtime`, zero direct runtime mutations.
+//! Zero `with_mut_snapshot`, zero `npc_runtime_store::mutate`, zero direct runtime mutations.
 
 #![forbid(unsafe_code)]
 

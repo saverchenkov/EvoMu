@@ -28,7 +28,7 @@ pub(crate) fn is_combatant_ship_or_entity_ball(ctx: &ServerContext, ball_id: i64
 /// the active pilot, disconnected pilot, or character hull owner (for unpiloted ships in space, `#835`).
 /// MTO site balls and non-capsuleer/non-ship balls (drones, wrecks, jetcans, corpses, NPCs) return `None`.
 pub(crate) fn active_ship_victim_char_id(ctx: &ServerContext, ball_id: i64) -> Option<i64> {
-    if with_combat_runtime(ctx, |rt| rt.npc_entities.contains_key(&ball_id)) {
+    if has_extended_npc_any_system(ctx, ball_id) {
         return None;
     }
     ctx.db.with_snapshot(|snap| {
@@ -43,7 +43,7 @@ pub(crate) fn active_ship_victim_char_id(ctx: &ServerContext, ball_id: i64) -> O
 /// Returns `true` if `ball_id` is an unpiloted player-corporation ship (`category_id == 6`)
 /// tracked in `snap.items` and owned by a corporation in `snap.corporations`.
 pub(crate) fn is_corp_owned_ship_ball(ctx: &ServerContext, ball_id: i64) -> bool {
-    if with_combat_runtime(ctx, |rt| rt.npc_entities.contains_key(&ball_id)) {
+    if has_extended_npc_any_system(ctx, ball_id) {
         return false;
     }
     ctx.db.with_snapshot(|snap| {
@@ -139,7 +139,7 @@ pub async fn handle_destroyed_ball_from_missile_or_aoe(
             ball_pos,
         )
         .await;
-    } else if with_combat_runtime(ctx, |rt| {
+    } else if crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
         rt.npc_entities.contains_key(&ball_id) || rt.destroyed_npc_cache.contains_key(&ball_id)
     }) || ctx.living_world.get_convoy(ball_id).is_some()
         || ctx
@@ -192,8 +192,8 @@ pub async fn step_system_weapon_effects_from_actor(
         return;
     };
     let view = sys_handle.view();
-    let has_sd = with_combat_runtime(ctx, |rt| {
-        rt.self_destruct_countdowns
+    let has_sd = crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| {
+        st.self_destructs
             .values()
             .any(|sd| sd.solar_system_id == solar_system_id)
     });
@@ -230,8 +230,8 @@ pub async fn step_missiles_and_breachers(
     let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) else {
         return Vec::new();
     };
-    let has_sd = with_combat_runtime(ctx, |rt| {
-        rt.self_destruct_countdowns
+    let has_sd = crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| {
+        st.self_destructs
             .values()
             .any(|sd| sd.solar_system_id == solar_system_id)
     });
@@ -429,21 +429,14 @@ pub async fn step_missiles_and_breachers(
     let tidi = crate::services::serverops_cluster::get_system_tidi_factor(ctx, solar_system_id)
         .clamp(0.10, 1.0);
     let due_countdowns: Vec<crate::sp6_lifecycle::DueSelfDestructEntry> =
-        crate::services::combat_crimewatch::with_mut_combat_runtime_tx_locks(
-            &ctx.db,
-            &*ctx.combat_ephemeral,
-            |snap, rt| {
-                let rt_self_destructs =
-                    step_system_self_destructs_in_rt(rt, solar_system_id, now_unix, tidi, dt);
-                crate::sp6_lifecycle::persist_rt_self_destructs_in_tx(snap, rt, &rt_self_destructs);
-                crate::sp6_lifecycle::collect_due_self_destructs_in_tx(
-                    snap,
-                    rt,
-                    Some(solar_system_id),
-                    now_unix,
-                )
-            },
-        );
+        ctx.db.with_mut_snapshot(|snap| {
+            step_system_self_destructs_in_snap(snap, solar_system_id, now_unix, tidi, dt);
+            crate::sp6_lifecycle::collect_due_self_destructs_in_tx(
+                snap,
+                Some(solar_system_id),
+                now_unix,
+            )
+        });
     for due in due_countdowns {
         let pos = sys_handle
             .get_ball_snapshot(due.entry.ship_id)
@@ -467,81 +460,49 @@ pub async fn step_missiles_and_breachers(
     completed
 }
 
-fn step_system_self_destructs_in_rt(
-    rt: &mut CombatRuntimeState,
+fn step_system_self_destructs_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
     solar_system_id: u32,
     now_unix: u64,
     tidi: f64,
     dt: f64,
-) -> Vec<crate::sp6_lifecycle::SelfDestructRuntimeSnapshotEntry> {
-    let ship_ids: Vec<i64> = rt.self_destruct_countdowns.keys().copied().collect();
-    for ship_id in ship_ids {
-        let Some(cd) = rt.self_destruct_countdowns.get_mut(&ship_id) else {
-            continue;
-        };
+) {
+    if !snap
+        .sp6_lifecycle
+        .self_destructs
+        .values()
+        .any(|cd| cd.solar_system_id == solar_system_id)
+    {
+        return;
+    }
+    for cd in snap
+        .sp6_lifecycle
+        .as_inner_mut()
+        .self_destructs
+        .values_mut()
+    {
         if cd.solar_system_id != solar_system_id {
             continue;
         }
         // Respect deadlines already due (e.g., wall-clock completion or direct test override)
         // instead of pushing `detonate_at_unix` forward into the future.
         if cd.detonate_at_unix <= now_unix {
-            rt.self_destruct_sim_remaining_secs.remove(&ship_id);
+            cd.sim_remaining_secs = None;
         } else if dt > 0.0 {
-            let rem = rt
-                .self_destruct_sim_remaining_secs
-                .entry(ship_id)
-                .or_insert_with(|| {
-                    ((cd.detonate_at_unix.saturating_sub(now_unix) as f64) * tidi)
-                        .min(crate::services::combat_crimewatch::SELF_DESTRUCT_COUNTDOWN_SECS as f64)
-                });
+            let rem = cd.sim_remaining_secs.get_or_insert_with(|| {
+                ((cd.detonate_at_unix.saturating_sub(now_unix) as f64) * tidi)
+                    .min(crate::services::combat_crimewatch::SELF_DESTRUCT_COUNTDOWN_SECS as f64)
+            });
             *rem -= dt;
             if *rem <= 1e-6 {
                 cd.detonate_at_unix = now_unix;
-                rt.self_destruct_sim_remaining_secs.remove(&ship_id);
+                cd.sim_remaining_secs = None;
             } else {
                 cd.detonate_at_unix =
                     now_unix.saturating_add((*rem / tidi).ceil().max(1.0) as u64);
             }
         }
     }
-    crate::sp6_lifecycle::snapshot_rt_self_destructs_in_rt(rt, Some(solar_system_id))
-}
-
-#[cfg(test)]
-pub(crate) fn step_and_snapshot_self_destructs_for_test(
-    ctx: &ServerContext,
-    solar_system_id: u32,
-    dt: f64,
-) -> (Vec<crate::sp6_lifecycle::SelfDestructRuntimeSnapshotEntry>, u64) {
-    let now_unix = ctx.now_unix();
-    let tidi = crate::services::serverops_cluster::get_system_tidi_factor(ctx, solar_system_id)
-        .clamp(0.10, 1.0);
-    let snap = with_mut_combat_runtime(ctx, |rt| {
-        step_system_self_destructs_in_rt(rt, solar_system_id, now_unix, tidi, dt)
-    });
-    (snap, now_unix)
-}
-
-#[cfg(test)]
-pub(crate) fn persist_and_collect_due_self_destructs_for_test(
-    ctx: &ServerContext,
-    snapshot: &[crate::sp6_lifecycle::SelfDestructRuntimeSnapshotEntry],
-    solar_system_id: u32,
-    now_unix: u64,
-) -> Vec<crate::sp6_lifecycle::DueSelfDestructEntry> {
-    crate::services::combat_crimewatch::with_mut_combat_runtime_tx_locks(
-        &ctx.db,
-        &*ctx.combat_ephemeral,
-        |snap, rt| {
-            crate::sp6_lifecycle::persist_rt_self_destructs_in_tx(snap, rt, snapshot);
-            crate::sp6_lifecycle::collect_due_self_destructs_in_tx(
-                snap,
-                rt,
-                Some(solar_system_id),
-                now_unix,
-            )
-        },
-    )
 }
 
 

@@ -9,7 +9,7 @@ use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::
 };
 use crate::services::combat_crimewatch::combat_weapons_spool::*;
 use crate::services::combat_crimewatch::AssistLogEntry;
-use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::seed_assist_log;
+use crate::services::npc_runtime_test_helpers::seed_assist_log;
 use eve_db::InventoryFlag;
 use eve_destiny::{Ball, CombatState, DamageVector, MovementMode, TargetLock};
 use eve_dogma::{FittedModule, ModuleState, ShipFittingEngine};

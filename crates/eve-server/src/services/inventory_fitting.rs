@@ -379,7 +379,20 @@ pub(crate) async fn handle_invbroker_add(
                     return Some(Err(BridgeRpcError { code: "InvalidInventoryFlag".into(), message: "Fighter Bay only accepts fighters".into(), client_error: None }));
                 }
             }
-            let mut flag_u16 = raw_flag_opt.map(|v| v as u16).unwrap_or(InventoryFlag::Cargo as u16);
+            let new_loc_is_station_or_structure = is_station_id(&ctx.sde, new_loc)
+                || is_structure_id(new_loc)
+                || ctx.db.with_snapshot(|snap| snap.structures.contains_key(&new_loc));
+            let mut flag_u16 = match raw_flag_opt {
+                None => {
+                    if new_loc_is_station_or_structure {
+                        InventoryFlag::Hangar as u16
+                    } else {
+                        InventoryFlag::Cargo as u16
+                    }
+                }
+                Some(0) if new_loc_is_station_or_structure => InventoryFlag::Hangar as u16,
+                Some(v) => v as u16,
+            };
             if flag_u16 == 0 {
                 let target_ship_type_id = ctx
                     .db
@@ -1448,7 +1461,7 @@ pub(crate) async fn handle_invbroker_add(
             let was_singleton_before_move = orig_source_snapshot.as_ref().map(|i| i.singleton).unwrap_or(false);
             let unfit_ship_id = orig_source_snapshot
                 .as_ref()
-                .filter(|src| matches!(src.flag as u16, 11..=34 | 92..=94 | 125..=132))
+                .filter(|_| src_is_fitted_module)
                 .map(|src| src.location_id);
             let old_src_ship_attrs = unfit_ship_id
                 .filter(|&sid| sid != new_loc)
@@ -1924,7 +1937,8 @@ pub(crate) async fn handle_invbroker_add(
                 let old_loc_id = orig_item.location_id;
                 let old_flag_id = orig_item.flag as i64;
                 let old_owner_id = orig_item.owner_id;
-                let old_was_fitted = matches!(orig_item.flag as u16, 11..=34 | 92..=94 | 125..=132);
+                let old_was_fitted = src_is_fitted_module
+                    && crate::domain::fitting::is_ship_fitting_slot_flag(orig_item.flag);
 
                 if split_qty_opt.is_some() {
                     if let Some(exp_v) = expected_version {
@@ -2123,7 +2137,11 @@ pub(crate) async fn handle_invbroker_add(
                     if looted_foreign_jetcan {
                         super::inventory_stacking::apply_space_loot_suspect_flag(ctx, session, char_id);
                     }
-                    let affects_fitting = is_fitting_slot || src_is_fitted_module;
+                    let old_was_in_fitting_slot = orig_source_snapshot
+                        .as_ref()
+                        .is_some_and(|src| crate::domain::fitting::is_ship_fitting_slot_flag(src.flag));
+                    let affects_fitting =
+                        is_fitting_slot || src_is_fitted_module || old_was_in_fitting_slot;
                     if let Some(ship_id) = session.ship_id {
                         if affects_fitting {
                             ctx.invalidate_ship_fitting(ship_id);
@@ -2248,7 +2266,11 @@ pub(crate) async fn handle_invbroker_add(
                     if looted_foreign_jetcan {
                         super::inventory_stacking::apply_space_loot_suspect_flag(ctx, session, char_id);
                     }
-                    let affects_fitting = is_fitting_slot || old_was_fitted;
+                    let old_was_in_fitting_slot = crate::domain::fitting::is_ship_fitting_slot_flag(
+                        InventoryFlag::from_u16(old_flag_id as u16),
+                    );
+                    let affects_fitting =
+                        is_fitting_slot || old_was_fitted || old_was_in_fitting_slot;
                     if let Some(ship_id) = session.ship_id {
                         if affects_fitting {
                             ctx.invalidate_ship_fitting(ship_id);

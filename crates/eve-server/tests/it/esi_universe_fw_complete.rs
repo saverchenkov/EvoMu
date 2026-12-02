@@ -1089,7 +1089,6 @@ use eve_server::combat::crimewatch::{
 };
 use eve_server::combat::npc_ai::{NpcAiState, NpcCombatEntity, NpcSpawnManager};
 use eve_server::router::ServerContext;
-use eve_server::services::combat_crimewatch::with_combat_runtime;
 use glam::DVec3;
 use std::collections::HashMap;
 use std::sync::Arc;

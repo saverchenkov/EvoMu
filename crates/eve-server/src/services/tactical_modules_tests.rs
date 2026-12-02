@@ -853,3 +853,156 @@ async fn wire_module_deactivation_hook_flushes_remote_assistance_on_current_thre
         "cold/missing system handle must leave DB limited_engagements unmutated"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn indexed_tactical_wormhole_and_rtc_queries_avoid_full_table_walks() {
+    let ctx = test_ctx_with_custom_types(|sde| {
+        sde.types.insert(
+            999_191,
+            custom_inv_type(
+                sde,
+                999_191,
+                209,
+                7,
+                "Remote Tracking Computer",
+                &[(54, 40_000.0), (2044, 15_000.0), (351, 20.0)],
+            ),
+        );
+    });
+    let char_id = 94_543_001_i64;
+    let logi_char_id = 94_543_002_i64;
+    let sys_id = 30_002_543_u32;
+    let ship_id = 1_000_543_001_i64;
+    let logi_ship_id = 1_000_543_002_i64;
+    let bastion_mod_id = 1_000_543_003_i64;
+    let rtc_mod_id = 1_000_543_004_i64;
+
+    ensure_char(&ctx, char_id, 98_543_001, sys_id, ship_id, 1);
+    ensure_char(&ctx, logi_char_id, 98_543_002, sys_id, logi_ship_id, 1);
+    insert_item(&ctx, ship_id, 587, char_id, i64::from(sys_id), InventoryFlag::None, 1, true);
+    insert_item(&ctx, logi_ship_id, 587, logi_char_id, i64::from(sys_id), InventoryFlag::None, 1, true);
+    insert_item(&ctx, bastion_mod_id, 33400, char_id, ship_id, InventoryFlag::HiSlot0, 1, true);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.module_active_states.insert(bastion_mod_id);
+        for offset in 0..250_i64 {
+            let iid = 1_000_600_000 + offset;
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: 34,
+                    owner_id: char_id,
+                    location_id: 60_600_000 + offset,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    let rtc_type = ctx.sde.types.get(&999_191).expect("custom RTC").clone();
+    let rtc_state = DogmaItemState::from_sde(logi_char_id, 999_191, &ctx.sde);
+    apply_projected_remote_assistance(
+        &ctx,
+        logi_char_id,
+        logi_ship_id,
+        rtc_mod_id,
+        &rtc_type,
+        &rtc_state,
+        Some(ship_id),
+        10_000.0,
+    )
+    .expect("project RTC");
+    let mut ball = Ball {
+        id: ship_id,
+        type_id: 587,
+        position: DVec3::ZERO,
+        velocity: DVec3::ZERO,
+        max_velocity: 500.0,
+        inertia: 1.0,
+        mass: 1_000_000.0,
+        radius: 200.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    };
+
+    ctx.db.with_snapshot(|s| s.reset_full_table_walk_counts());
+    let wh_err = prepare_ship_for_wormhole_jump(&ctx, &sys, char_id, ship_id, &mut ball)
+        .await
+        .unwrap_err();
+    assert_eq!(wh_err.code, "CannotJumpWormholeWhileImmobilized");
+
+    let mut mod_attrs = HashMap::from([(54u16, 10_000.0), (158, 5_000.0), (160, 0.05)]);
+    apply_projected_rtc_to_module_attrs(&ctx, ship_id, &mut mod_attrs);
+    assert!(*mod_attrs.get(&54).unwrap() > 10_050.0);
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.full_table_walk_counts()),
+        (0, 0),
+        "prepare_ship_for_wormhole_jump and apply_projected_rtc_to_module_attrs must make zero full-table walks"
+    );
+
+    remove_projected_remote_assistance(&ctx, logi_ship_id, rtc_mod_id);
+}
+
+#[test]
+fn active_fuel_reserve_tracker_isolates_same_item_id_across_distinct_database_contexts() {
+    let sde = shared_sde();
+    let db_a = Arc::new(WorldRepository::with_demo_seed());
+    let db_b = Arc::new(WorldRepository::with_demo_seed());
+    let ctx_a = ServerContext::with_sde_and_repository(Arc::clone(&sde), db_a);
+    let ctx_b = ServerContext::with_sde_and_repository(Arc::clone(&sde), db_b);
+    assert_ne!(ctx_a.db.identity_ptr(), ctx_b.db.identity_ptr());
+    assert!(!Arc::ptr_eq(&ctx_a.active_fuel_reserves, &ctx_b.active_fuel_reserves));
+
+    let shared_item_id = 100_999_001_i64;
+    assert!(!ctx_a.active_fuel_reserves.is_item_reserved(shared_item_id));
+    assert!(!ctx_b.active_fuel_reserves.is_item_reserved(shared_item_id));
+
+    let guard_a = ctx_a.active_fuel_reserves.begin_reserve([shared_item_id]);
+    assert!(ctx_a.active_fuel_reserves.is_item_reserved(shared_item_id));
+    assert!(!ctx_b.active_fuel_reserves.is_item_reserved(shared_item_id));
+    assert_eq!(ctx_a.active_fuel_reserves.active_item_count(), 1);
+    assert_eq!(ctx_a.active_fuel_reserves.active_reserve_count(), 1);
+    assert_eq!(ctx_b.active_fuel_reserves.active_item_count(), 0);
+    assert_eq!(ctx_b.active_fuel_reserves.active_reserve_count(), 0);
+
+    // Same-DB derived handles (clone, scoped dispatch handle, weak upgrade) share the tracker.
+    let cloned_a = ctx_a.clone();
+    let scope_a = Arc::new(crate::router::cache_notifications::DispatchScope::new(
+        Some(90_000_001),
+        &*ctx_a.pending_notifications,
+        &ctx_a.notify_tx,
+    ));
+    let scoped_a = ctx_a.with_dispatch_scope(scope_a);
+    let upgraded_a = ctx_a
+        .downgrade()
+        .upgrade()
+        .expect("live ServerContextWeak must upgrade");
+    assert_eq!(scoped_a.db.identity_ptr(), ctx_a.db.identity_ptr());
+    assert_eq!(upgraded_a.db.identity_ptr(), ctx_a.db.identity_ptr());
+    assert!(cloned_a.active_fuel_reserves.is_item_reserved(shared_item_id));
+    assert!(scoped_a.active_fuel_reserves.is_item_reserved(shared_item_id));
+    assert!(upgraded_a.active_fuel_reserves.is_item_reserved(shared_item_id));
+
+    // Events observed on ctx_b's tracker must not expose ctx_a's reserved item.
+    let row = eve_proto::PyRep::KeyVal(
+        std::iter::once((
+            "itemID".to_string(),
+            eve_proto::PyRep::Integer(shared_item_id),
+        ))
+        .collect(),
+    );
+    ctx_b
+        .active_fuel_reserves
+        .observe_pre_emit_event("OnItemChange", &[row]);
+    assert!(!ctx_a
+        .active_fuel_reserves
+        .has_exposed_since(&guard_a, shared_item_id));
+
+    drop(guard_a);
+    assert!(!ctx_a.active_fuel_reserves.is_item_reserved(shared_item_id));
+    assert_eq!(ctx_a.active_fuel_reserves.active_item_count(), 0);
+    assert_eq!(ctx_a.active_fuel_reserves.active_reserve_count(), 0);
+}

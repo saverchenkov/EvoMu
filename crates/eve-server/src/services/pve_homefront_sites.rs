@@ -1064,16 +1064,24 @@ pub(super) fn cleanup_homefront_raid_crates_in_snap(
         (*delivery_depot_ball_id, c_balls, c_items)
     };
 
-    let item_ids_to_remove: Vec<i64> = snap
-        .items
-        .values()
-        .filter(|it| {
-            crate_balls.contains(&it.location_id)
-                || (crate_items.contains(&it.item_id)
-                    && (crate_balls.contains(&it.location_id) || it.location_id == depot_id))
-        })
-        .map(|it| it.item_id)
-        .collect();
+    let mut seen_ids = std::collections::BTreeSet::new();
+    let mut item_ids_to_remove = Vec::new();
+    for &ball_id in &crate_balls {
+        for iid in snap.items.ids_in_location(ball_id) {
+            if seen_ids.insert(iid) {
+                item_ids_to_remove.push(iid);
+            }
+        }
+    }
+    for &cid in &crate_items {
+        if let Some(it) = snap.items.get(&cid) {
+            if (crate_balls.contains(&it.location_id) || it.location_id == depot_id)
+                && seen_ids.insert(cid)
+            {
+                item_ids_to_remove.push(cid);
+            }
+        }
+    }
     for iid in item_ids_to_remove {
         snap.remove_system_cleanup_item(iid);
     }
@@ -1086,7 +1094,7 @@ pub(super) fn cleanup_homefront_raid_crates_in_snap(
         }
     }
     if depot_id > 0 {
-        let depot_has_other_items = snap.items.values().any(|it| it.location_id == depot_id);
+        let depot_has_other_items = snap.items.ids_in_location(depot_id).next().is_some();
         if !depot_has_other_items {
             snap.remove_system_cleanup_item(depot_id);
             snap.sp6_lifecycle.space_object_meta.remove(&depot_id);
@@ -1171,9 +1179,8 @@ pub(super) fn count_valid_raid_depot_crates_in_snap(
         .unwrap_or(HOMEFRONT_RAID_CRATE_TYPE_ID);
     let mut total: usize = 0;
     let mut per_owner: BTreeMap<i64, u32> = BTreeMap::new();
-    for it in snap.items.values() {
-        if it.location_id == *delivery_depot_ball_id
-            && it.type_id == loot_tid
+    for it in snap.items.items_in_location(*delivery_depot_ball_id) {
+        if it.type_id == loot_tid
             && it.singleton
             && it.quantity == 1
             && dropped_crate_item_ids.contains(&it.item_id)
@@ -3395,9 +3402,8 @@ fn validate_pilot_mining_capability(
         let Some(ship_id) = active_ship_id_for_pilot(snap, session, char_id) else {
             return false;
         };
-        snap.items.values().any(|item| {
-            item.location_id == ship_id
-                && (27..=34).contains(&(item.flag as u16))
+        snap.items.items_in_location(ship_id).any(|item| {
+            (27..=34).contains(&(item.flag as u16))
                 && snap.module_online_states.get(&item.item_id).copied() != Some(false)
                 && ctx
                     .sde
@@ -3433,10 +3439,9 @@ fn validate_pilot_salvage_capability(
         let ship_id = active_ship_id_for_pilot(snap, session, char_id).unwrap_or(0);
         let mod_bonus = snap
             .items
-            .values()
+            .items_in_location(ship_id)
             .filter(|i| {
-                i.location_id == ship_id
-                    && (11..=34).contains(&(i.flag as u16))
+                (11..=34).contains(&(i.flag as u16))
                     && snap.module_online_states.get(&i.item_id).copied() != Some(false)
             })
             .filter_map(|i| ctx.sde.types.get(&i.type_id))
@@ -3457,13 +3462,12 @@ fn validate_pilot_salvage_capability(
 
         let r_bonus: f64 = snap
             .items
-            .values()
+            .items_in_location(ship_id)
             .filter(|i| {
-                i.location_id == ship_id
-                    && matches!(
-                        i.flag,
-                        InventoryFlag::RigSlot0 | InventoryFlag::RigSlot1 | InventoryFlag::RigSlot2
-                    )
+                matches!(
+                    i.flag,
+                    InventoryFlag::RigSlot0 | InventoryFlag::RigSlot1 | InventoryFlag::RigSlot2
+                )
             })
             .filter_map(|i| ctx.sde.types.get(&i.type_id))
             .filter_map(|t| {
@@ -3515,9 +3519,8 @@ fn validate_fitted_online_data_analyzer(
         let Some(ship_id) = active_ship_id_for_pilot(snap, session, char_id) else {
             return false;
         };
-        snap.items.values().any(|i| {
-            i.location_id == ship_id
-                && (11..=34).contains(&(i.flag as u16))
+        snap.items.items_in_location(ship_id).any(|i| {
+            (11..=34).contains(&(i.flag as u16))
                 && snap.module_online_states.get(&i.item_id).copied() != Some(false)
                 && ctx.sde.types.get(&i.type_id).is_some_and(|t| {
                     let is_relic = t.default_attributes.get(&183) == Some(&13_278.0)

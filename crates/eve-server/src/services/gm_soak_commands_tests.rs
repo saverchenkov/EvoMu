@@ -1,7 +1,7 @@
 //! Unit tests for `gm_soak_commands` (`#1088`).
 
-use super::combat_ephemeral_test_helpers::{
-    get_gm_deadwarp, seed_gm_deadwarp, seed_gm_logi_soak,
+use super::super::npc_runtime_test_helpers::{
+    get_gm_deadwarp, get_gm_logi_soak, seed_gm_deadwarp, seed_gm_logi_soak,
 };
 use super::*;
 use eve_db::WorldRepository;
@@ -409,6 +409,7 @@ async fn test_stop_logi_soak_flushes_stop_fx_before_remove_ball() {
         &ctx,
         sys_id,
         GmLogiSoakState {
+            soak_id: 0,
             solar_system_id: sys_id,
             target_char_id: cid,
             target_ship_id,
@@ -596,6 +597,7 @@ async fn test_deadwarp_return_warp_uses_system_actor_and_updates_warp_state() {
         &ctx,
         ship_id,
         GmDeadwarpState {
+            deadwarp_id: 0,
             char_id: cid,
             solar_system_id: sys_id,
             ship_id,
@@ -622,4 +624,442 @@ async fn test_deadwarp_return_warp_uses_system_actor_and_updates_warp_state() {
         get_gm_deadwarp(&ctx, ship_id).map(|s| s.phase),
         Some(DeadwarpPhase::Returning)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3s2b_deadwarp_status_and_stop_work_across_systems_without_waking_cold_systems() {
+    let (ctx, cid) = make_test_ctx();
+    let tracked_sys = 30_000_142_u32;
+    let caller_sys = 30_000_144_u32;
+    let other_cold_sys = 30_000_145_u32;
+    let tracked_ship = 880_777_101_i64;
+    let caller_other_ship = 880_777_999_i64;
+    let origin = DVec3::ZERO;
+    let anchor = DVec3::new(300_000_000.0, 0.0, 0.0);
+
+    let tracked_handle = ctx
+        .systems
+        .wake_for_gm_command_async(tracked_sys, "test_g3s2b_cross_sys_deadwarp")
+        .await
+        .expect("wake tracked_sys");
+    tracked_handle
+        .spawn_ball_with_meta(
+            Ball {
+                id: tracked_ship,
+                type_id: 587,
+                position: DVec3::new(10_000.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 350.0,
+                inertia: 2.0,
+                mass: 1_000_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::new_warp(DVec3::new(10_000.0, 0.0, 0.0), anchor, 3.0),
+            },
+            eve_destiny::CombatState::default(),
+            SlimItemMeta {
+                group_id: 25,
+                category_id: 6,
+                owner_id: cid,
+                char_id: Some(cid),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn tracked deadwarp ship");
+    seed_gm_deadwarp(
+        &ctx,
+        tracked_ship,
+        GmDeadwarpState {
+            deadwarp_id: 0,
+            char_id: cid,
+            solar_system_id: tracked_sys,
+            ship_id: tracked_ship,
+            origin_pos: origin.to_array(),
+            anchor_pos: anchor.to_array(),
+            warp_speed_au_s: 3.0,
+            phase: DeadwarpPhase::Outbound,
+            started_unix: ctx.now_unix(),
+            reached_anchor_unix: None,
+        },
+    );
+
+    // Caller's character and session now reference a different ship & system (`caller_sys`),
+    // while `caller_sys` and `other_cold_sys` remain completely cold.
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&cid) {
+            ch.solar_system_id = caller_sys;
+            ch.active_ship_id = caller_other_ship;
+        }
+    });
+    let mut sess = SessionState::new(777_091);
+    sess.user_id = Some(1);
+    sess.character_id = Some(cid);
+    sess.solar_system_id = Some(caller_sys);
+    sess.ship_id = Some(caller_other_ship);
+
+    assert!(!ctx.systems.is_system_loaded(caller_sys));
+    assert!(!ctx.systems.is_system_loaded(other_cold_sys));
+
+    let status = handle_gm_soak_slash_cmd(&ctx, &sess, cid, "/deadwarp status")
+        .await
+        .expect("matched")
+        .expect("/deadwarp status must succeed across systems");
+    assert_eq!(status.dict_get("active"), Some(&PyRep::Bool(true)));
+    assert_eq!(
+        status.dict_get("solarSystemID"),
+        Some(&PyRep::Integer(i64::from(tracked_sys)))
+    );
+    assert_eq!(status.dict_get("shipID"), Some(&PyRep::Integer(tracked_ship)));
+    assert!(!ctx.systems.is_system_loaded(caller_sys));
+    assert!(!ctx.systems.is_system_loaded(other_cold_sys));
+    assert!(ctx.systems.get_handle(caller_sys).is_none());
+    assert!(ctx.systems.get_handle(other_cold_sys).is_none());
+
+    let stop = handle_gm_soak_slash_cmd(&ctx, &sess, cid, "/deadwarp stop")
+        .await
+        .expect("matched")
+        .expect("/deadwarp stop must succeed across systems");
+    assert_eq!(stop.dict_get("stopped"), Some(&PyRep::Bool(true)));
+    assert_eq!(
+        stop.dict_get("solarSystemID"),
+        Some(&PyRep::Integer(i64::from(tracked_sys)))
+    );
+    assert_eq!(stop.dict_get("shipID"), Some(&PyRep::Integer(tracked_ship)));
+    assert!(get_gm_deadwarp(&ctx, tracked_ship).is_none());
+    assert!(tracked_handle.view().gm_deadwarps.is_empty());
+    assert!(!ctx.systems.is_system_loaded(caller_sys));
+    assert!(!ctx.systems.is_system_loaded(other_cold_sys));
+    assert!(ctx.systems.get_handle(caller_sys).is_none());
+    assert!(ctx.systems.get_handle(other_cold_sys).is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn g3s2b_r5_concurrent_stop_during_step_does_not_resurrect_soak_or_deadwarp() {
+    let (ctx, cid) = make_test_ctx();
+    let sys_id = 30_000_142_u32;
+    let soak_ship_id = 100_000_071_i64;
+    let npc_id = 900_000_071_i64;
+    let dw_ship_id = 880_777_202_i64;
+    let origin = DVec3::ZERO;
+    let anchor = DVec3::new(300_000_000.0, 0.0, 0.0);
+
+    let sys = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "test_g3s2b_r5")
+        .await
+        .expect("wake sys_id");
+    let target_ball = make_test_ball(soak_ship_id, 587, DVec3::ZERO);
+    let npc_ball = make_test_ball(npc_id, 29_768, DVec3::new(5_000.0, 0.0, 0.0));
+    sys.test_with_ballpark_mut_async(move |bp| {
+        bp.add_ball(target_ball);
+        bp.add_ball(npc_ball);
+        bp.register_observer(soak_ship_id);
+        let _ = bp.drain_observer_events(soak_ship_id);
+    })
+    .await;
+
+    let now_unix = ctx.now_unix();
+    seed_gm_logi_soak(
+        &ctx,
+        sys_id,
+        GmLogiSoakState {
+            soak_id: 0,
+            solar_system_id: sys_id,
+            target_char_id: cid,
+            target_ship_id: soak_ship_id,
+            npc_type_id: 29_768,
+            npc_ids: vec![npc_id],
+            seed: 42,
+            cycle_count: 0,
+            cycle_interval_ticks: 2,
+            last_cycle_tick: 0,
+            started_unix: now_unix,
+            last_cycle_unix: now_unix,
+            total_shield_repaired: 0.0,
+            total_armor_repaired: 0.0,
+        },
+    );
+
+    // Part A: Pause `step_logi_soak_for_system_with_hook` immediately after reading `SystemView`
+    // (before any actor command), stop `/soak logi` concurrently, resume, and verify neither
+    // soak state, DB dbuffs, Ballpark wire dbuffs/events, nor `special_fx_meta` is written.
+    {
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let ctx_step = ctx.clone();
+        let step_task = tokio::task::spawn_blocking(move || {
+            step_logi_soak_for_system_with_hook(&ctx_step, sys_id, move || {
+                let _ = paused_tx.send(());
+                let _ = resume_rx.recv();
+            });
+        });
+        tokio::task::spawn_blocking(move || paused_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        let stopped = stop_logi_soak_in_system(&ctx, sys_id).await;
+        assert!(stopped.is_some(), "logi soak must be active before hook release");
+        assert!(get_gm_logi_soak(&ctx, sys_id).is_none());
+        assert!(sys.view().gm_logi_soak.is_none());
+
+        // Drain observer events produced by stop cleanup so post-resume checks isolate the
+        // stale `StepLogiSoakCycle` attempt.
+        sys.test_with_ballpark_mut_async(move |bp| {
+            bp.pending_events.clear();
+            let _ = bp.drain_observer_events(soak_ship_id);
+        })
+        .await;
+
+        resume_tx.send(()).unwrap();
+        step_task.await.unwrap();
+
+        assert!(
+            get_gm_logi_soak(&ctx, sys_id).is_none(),
+            "R5: soak step must not resurrect stopped /soak logi"
+        );
+        assert!(sys.view().gm_logi_soak.is_none());
+        assert!(ctx
+            .scanners_superweapons
+            .with_ship_dbuffs_mut(|dbuffs| !dbuffs.contains_key(&soak_ship_id)));
+
+        let (fx_meta_empty, has_wire_dbuff_or_fx) = sys
+            .test_with_ballpark_mut_async(move |bp| {
+                let has_pending = bp.pending_events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        eve_destiny::DestinyEvent::OnDbuffUpdated { ball_id, dbuffs }
+                            if *ball_id == soak_ship_id && !dbuffs.is_empty()
+                    ) || matches!(
+                        ev,
+                        eve_destiny::DestinyEvent::OnSpecialFX {
+                            ball_id,
+                            is_active: true,
+                            ..
+                        } if *ball_id == npc_id
+                    )
+                });
+                let has_obs = bp.drain_observer_events(soak_ship_id).iter().any(|ev| {
+                    matches!(
+                        ev,
+                        eve_destiny::DestinyEvent::OnDbuffUpdated { ball_id, dbuffs }
+                            if *ball_id == soak_ship_id && !dbuffs.is_empty()
+                    ) || matches!(
+                        ev,
+                        eve_destiny::DestinyEvent::OnSpecialFX {
+                            ball_id,
+                            is_active: true,
+                            ..
+                        } if *ball_id == npc_id
+                    )
+                });
+                (bp.special_fx_meta.is_empty(), has_pending || has_obs)
+            })
+            .await;
+        assert!(fx_meta_empty, "R5: stopped soak must leave special_fx_meta empty");
+        assert!(
+            !has_wire_dbuff_or_fx,
+            "R5: stopped soak must not emit Ballpark wire dbuffs or active OnSpecialFX"
+        );
+
+        // Also verify `step_logi_soak_cycle_sync` skips `emit_logi_soak_fx_for_npc` for any
+        // `eligible_npcs` entry missing from `Ballpark.balls`.
+        let ghost_npc_id = 900_999_071_i64;
+        let fresh_soak_id = sys
+            .set_gm_logi_soak(GmLogiSoakState {
+                soak_id: 0,
+                solar_system_id: sys_id,
+                target_char_id: cid,
+                target_ship_id: soak_ship_id,
+                npc_type_id: 29_768,
+                npc_ids: vec![ghost_npc_id],
+                seed: 99,
+                cycle_count: 0,
+                cycle_interval_ticks: 2,
+                last_cycle_tick: 0,
+                started_unix: now_unix,
+                last_cycle_unix: 0,
+                total_shield_repaired: 0.0,
+                total_armor_repaired: 0.0,
+            })
+            .await
+            .expect("fresh soak_id");
+        assert!(sys
+            .step_logi_soak_cycle_sync(crate::system_actor::LogiSoakCycleActorInput {
+                expected_soak_id: fresh_soak_id,
+                eligible_npcs: vec![ghost_npc_id],
+                live_ids: vec![],
+                target_ship_id: soak_ship_id,
+                orbit_range_m: SOAK_LOGI_ORBIT_RANGE_M,
+                shield_total: 100.0,
+                armor_total: 100.0,
+                mod_type_ids: logi_soak_fx_module_type_ids(&ctx.sde),
+                fx_duration_ms: 2_000.0,
+                fx_parity: 0,
+                wire_dbuffs: vec![],
+                cycle_tick: 2,
+                cycle_unix: now_unix,
+            })
+            .expect("step_logi_soak_cycle_sync reply")
+            .is_some());
+        let ghost_fx_empty = sys
+            .test_with_ballpark_async(move |bp| bp.special_fx_meta.is_empty())
+            .await;
+        assert!(ghost_fx_empty, "missing NPC ball must skip special_fx_meta insert");
+        assert!(stop_logi_soak_in_system(&ctx, sys_id).await.is_some());
+    }
+
+    // Part B: Pause `step_deadwarps_for_system_with_hook` immediately after reading `SystemView`
+    // (before any actor command), stop `/deadwarp` concurrently, resume, and verify the
+    // deadwarp is not resurrected AND the ship stays stopped with no active warp tracking.
+    {
+        sys.spawn_ball_with_meta(
+            Ball {
+                id: dw_ship_id,
+                type_id: 587,
+                position: anchor,
+                velocity: DVec3::ZERO,
+                max_velocity: 350.0,
+                inertia: 2.0,
+                mass: 1_000_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            eve_destiny::CombatState::default(),
+            SlimItemMeta {
+                group_id: 25,
+                category_id: 6,
+                owner_id: cid,
+                char_id: Some(cid),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn deadwarp ship");
+
+        seed_gm_deadwarp(
+            &ctx,
+            dw_ship_id,
+            GmDeadwarpState {
+                deadwarp_id: 0,
+                char_id: cid,
+                solar_system_id: sys_id,
+                ship_id: dw_ship_id,
+                origin_pos: origin.to_array(),
+                anchor_pos: anchor.to_array(),
+                warp_speed_au_s: 3.0,
+                phase: DeadwarpPhase::AtAnchorDelay,
+                started_unix: now_unix.saturating_sub(10),
+                reached_anchor_unix: Some(now_unix),
+            },
+        );
+
+        let mut sess = SessionState::new(777_092);
+        sess.user_id = Some(1);
+        sess.character_id = Some(cid);
+        sess.solar_system_id = Some(sys_id);
+        sess.ship_id = Some(dw_ship_id);
+
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let ctx_step = ctx.clone();
+        let step_task = tokio::task::spawn_blocking(move || {
+            step_deadwarps_for_system_with_hook(&ctx_step, sys_id, move || {
+                let _ = paused_tx.send(());
+                let _ = resume_rx.recv();
+            });
+        });
+        tokio::task::spawn_blocking(move || paused_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        let stop_res = handle_gm_soak_slash_cmd(&ctx, &sess, cid, "/deadwarp stop")
+            .await
+            .expect("matched")
+            .expect("/deadwarp stop must succeed during step pause");
+        assert_eq!(stop_res.dict_get("stopped"), Some(&PyRep::Bool(true)));
+        assert!(get_gm_deadwarp(&ctx, dw_ship_id).is_none());
+        assert!(sys.view().gm_deadwarps.is_empty());
+
+        resume_tx.send(()).unwrap();
+        step_task.await.unwrap();
+
+        assert!(
+            get_gm_deadwarp(&ctx, dw_ship_id).is_none(),
+            "R5: deadwarp step must not resurrect stopped /deadwarp"
+        );
+        assert!(sys.view().gm_deadwarps.is_empty());
+        assert!(
+            matches!(sys.view().movement_mode(dw_ship_id), Some(MovementMode::Stop)),
+            "R5: stopped deadwarp ship must stay in MovementMode::Stop"
+        );
+        assert!(
+            !sys.is_active_warp(dw_ship_id) && sys.warp_provenance(dw_ship_id).is_none(),
+            "R5: stopped deadwarp ship must have no active warp tracking"
+        );
+
+        // Replacement race: stopping and starting a new deadwarp during step pause assigns a new
+        // `deadwarp_id` and prevents the stale step from launching return warp on the new entry.
+        let new_dw_id = sys
+            .insert_gm_deadwarp(
+                dw_ship_id,
+                GmDeadwarpState {
+                    deadwarp_id: 0,
+                    char_id: cid,
+                    solar_system_id: sys_id,
+                    ship_id: dw_ship_id,
+                    origin_pos: origin.to_array(),
+                    anchor_pos: anchor.to_array(),
+                    warp_speed_au_s: 3.0,
+                    phase: DeadwarpPhase::AtAnchorDelay,
+                    started_unix: now_unix,
+                    reached_anchor_unix: Some(now_unix),
+                },
+            )
+            .await
+            .expect("insert initial deadwarp for replacement race");
+
+        let (paused_tx2, paused_rx2) = std::sync::mpsc::channel::<()>();
+        let (resume_tx2, resume_rx2) = std::sync::mpsc::channel::<()>();
+        let ctx_step2 = ctx.clone();
+        let step_task2 = tokio::task::spawn_blocking(move || {
+            step_deadwarps_for_system_with_hook(&ctx_step2, sys_id, move || {
+                let _ = paused_tx2.send(());
+                let _ = resume_rx2.recv();
+            });
+        });
+        tokio::task::spawn_blocking(move || paused_rx2.recv().unwrap())
+            .await
+            .unwrap();
+
+        assert!(sys.remove_gm_deadwarp(dw_ship_id, None).await.is_some());
+        let replaced_dw_id = sys
+            .insert_gm_deadwarp(
+                dw_ship_id,
+                GmDeadwarpState {
+                    deadwarp_id: 0,
+                    char_id: cid,
+                    solar_system_id: sys_id,
+                    ship_id: dw_ship_id,
+                    origin_pos: origin.to_array(),
+                    anchor_pos: anchor.to_array(),
+                    warp_speed_au_s: 3.0,
+                    phase: DeadwarpPhase::Outbound,
+                    started_unix: now_unix + 1,
+                    reached_anchor_unix: None,
+                },
+            )
+            .await
+            .expect("insert replacement deadwarp");
+        assert!(replaced_dw_id > new_dw_id);
+
+        resume_tx2.send(()).unwrap();
+        step_task2.await.unwrap();
+
+        let live_dw = get_gm_deadwarp(&ctx, dw_ship_id).expect("replacement deadwarp preserved");
+        assert_eq!(live_dw.deadwarp_id, replaced_dw_id);
+        assert_eq!(live_dw.phase, DeadwarpPhase::Outbound);
+        assert!(matches!(sys.view().movement_mode(dw_ship_id), Some(MovementMode::Stop)));
+    }
 }

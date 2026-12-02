@@ -2,7 +2,7 @@ pub(super) use super::super::combat_fighters::combat_fighters_tests::{
     make_fighter_ctx_and_session, make_fighter_item, make_fighter_type,
 };
 use super::*;
-use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::{
+use crate::services::npc_runtime_test_helpers::{
     contains_self_destruct, seed_self_destruct, self_destruct_count,
 };
 use eve_destiny::{Ball, CombatState, DamageVector, MovementMode};
@@ -854,7 +854,7 @@ async fn self_destruct_abort_before_aoe_tick_persist_not_resurrected_gh_1174() {
     )
     .await;
 
-    // 1. Start countdown, step & snapshot as `step_missiles_and_breachers` does, abort, then persist.
+    // 1. Start countdown, step via `step_missiles_and_breachers`, abort, then advance past deadline.
     crate::sp6_lifecycle::register_self_destruct_countdown(
         &ctx,
         target_ship_id,
@@ -863,32 +863,30 @@ async fn self_destruct_abort_before_aoe_tick_persist_not_resurrected_gh_1174() {
         base_now,
         base_now + 120,
     );
-    let (rt_snapshot, snap_now) = step_and_snapshot_self_destructs_for_test(&ctx, sys_id, 1.0);
-    assert_eq!(rt_snapshot.len(), 1);
-    assert_eq!(rt_snapshot[0].entry.ship_id, target_ship_id);
+    let _ = step_missiles_and_breachers(&ctx, sys_id, 1.0).await;
+    let stepped_rem = crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| {
+        st.self_destructs
+            .get(&target_ship_id)
+            .and_then(|e| e.sim_remaining_secs)
+    });
+    assert_eq!(stepped_rem, Some(119.0));
 
     assert!(crate::sp6_lifecycle::abort_self_destruct_for_ship(
         &ctx,
         target_ship_id
     ));
-    let due_after_abort =
-        persist_and_collect_due_self_destructs_for_test(&ctx, &rt_snapshot, sys_id, snap_now);
-    assert_eq!(due_after_abort.len(), 0);
     assert_eq!(
         crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.self_destructs.len()),
         0
     );
-    assert_eq!(
-        self_destruct_count(&ctx),
-        0
-    );
+    assert_eq!(self_destruct_count(&ctx), 0);
 
     // 2. Advance past `detonate_at_unix` and run `step_missiles_and_breachers`: ship survives intact.
     ctx.advance_secs(125);
     let _ = step_missiles_and_breachers(&ctx, sys_id, 1.0).await;
 
-    // 3. Also test snapshot taken while countdown is already due (`detonate_at_unix <= now_unix`)
-    //    followed by abort before AoE persistence/due-collection runs.
+    // 3. Also test already-due countdown (`detonate_at_unix <= now_unix`) aborted before step/completion:
+    //    both `step_missiles_and_breachers` and a completion attempt with the stale pre-abort token destroy nothing.
     let now2 = ctx.now_unix();
     crate::sp6_lifecycle::register_self_destruct_countdown(
         &ctx,
@@ -898,22 +896,27 @@ async fn self_destruct_abort_before_aoe_tick_persist_not_resurrected_gh_1174() {
         now2.saturating_sub(120),
         now2,
     );
-    let (due_rt_snapshot, due_snap_now) =
-        step_and_snapshot_self_destructs_for_test(&ctx, sys_id, 1.0);
-    assert_eq!(due_rt_snapshot.len(), 1);
+    let stale_due_gen = ctx.db.with_snapshot(|snap| {
+        crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, target_ship_id)
+    });
     assert!(crate::sp6_lifecycle::abort_self_destruct_for_ship(
         &ctx,
         target_ship_id
     ));
-    let due_after_due_abort = persist_and_collect_due_self_destructs_for_test(
-        &ctx,
-        &due_rt_snapshot,
-        sys_id,
-        due_snap_now,
-    );
-    assert_eq!(due_after_due_abort.len(), 0);
 
     let _ = step_missiles_and_breachers(&ctx, sys_id, 1.0).await;
+    let stale_res = crate::combat::death_pipeline::execute_guarded_self_destruct_sync(
+        &ctx,
+        sys_id,
+        char_id,
+        target_ship_id,
+        DVec3::new(500.0, 0.0, 0.0),
+        now2,
+        Some(stale_due_gen),
+        true,
+    )
+    .expect("stale pre-abort completion returns Ok");
+    assert!(stale_res.is_none());
 
     let sys_handle = ctx.systems.get_or_spawn(sys_id);
     assert!(sys_handle
@@ -925,10 +928,7 @@ async fn self_destruct_abort_before_aoe_tick_persist_not_resurrected_gh_1174() {
         crate::sp6_lifecycle::with_sp6_state(&ctx.db, |st| st.self_destructs.len()),
         0
     );
-    assert_eq!(
-        self_destruct_count(&ctx),
-        0
-    );
+    assert_eq!(self_destruct_count(&ctx), 0);
     ctx.db.with_snapshot(|snap| {
         assert_eq!(
             snap.items
@@ -941,4 +941,92 @@ async fn self_destruct_abort_before_aoe_tick_persist_not_resurrected_gh_1174() {
         assert_eq!(ch.station_id, None);
         assert_eq!(snap.killmails.len(), km_before);
     });
+}
+
+#[tokio::test]
+async fn self_destruct_tidi_remainder_decreases_by_sim_time_and_updates_detonate_at() {
+    let (ctx, mut session, char_id, ship_id, sys_id) = make_missile_and_aoe_ctx();
+    let base_now = 1_770_000_000u64;
+    ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(base_now)));
+    let ship_type = ctx.db.with_snapshot(|snap| snap.items[&ship_id].type_id);
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    sys_handle
+        .spawn_ball_with_combat(
+            Ball {
+                id: ship_id,
+                type_id: ship_type,
+                position: DVec3::ZERO,
+                velocity: DVec3::ZERO,
+                max_velocity: 250.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState {
+                shield_hp: 500.0,
+                max_shield_hp: 500.0,
+                armor_hp: 500.0,
+                max_armor_hp: 500.0,
+                structure_hp: 500.0,
+                max_structure_hp: 500.0,
+                ..CombatState::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Start under 0.50x TiDi -> 120s sim, detonate_at = base_now + 240.
+    crate::services::serverops_cluster::set_system_tidi_factor(&ctx, sys_id, 0.50);
+    let start_rsp = ctx
+        .dispatch_rpc(&mut session, "ship", None, "SelfDestruct", &[], &HashMap::new(), None)
+        .await
+        .expect("ship.SelfDestruct succeeds");
+    assert_eq!(start_rsp.dict_get("countdownStarted"), Some(&PyRep::Bool(true)));
+    assert_eq!(start_rsp.dict_get("remainingSeconds"), Some(&PyRep::Integer(240)));
+
+    ctx.db.with_snapshot(|snap| {
+        let sd = snap
+            .sp6_lifecycle
+            .self_destructs
+            .get(&ship_id)
+            .expect("self-destruct row created");
+        assert_eq!(sd.detonate_at_unix, base_now + 240);
+        assert_eq!(sd.sim_remaining_secs, Some(120.0));
+    });
+
+    // Step 10s of simulated time -> remainder drops from 120.0 to 110.0, detonate_at moves to now + 220.
+    let _ = step_missiles_and_breachers(&ctx, sys_id, 10.0).await;
+    ctx.db.with_snapshot(|snap| {
+        let sd = snap
+            .sp6_lifecycle
+            .self_destructs
+            .get(&ship_id)
+            .expect("self-destruct still active");
+        assert_eq!(sd.sim_remaining_secs, Some(110.0));
+        assert_eq!(sd.detonate_at_unix, base_now + 220);
+    });
+
+    // Dilate further to 0.25x TiDi and step another 10s sim at +40s wall -> remainder drops to 100.0,
+    // detonate_at moves to now + 400 (100.0 / 0.25).
+    ctx.advance_secs(40);
+    let t_dilated = ctx.now_unix();
+    crate::services::serverops_cluster::set_system_tidi_factor(&ctx, sys_id, 0.25);
+    let _ = step_missiles_and_breachers(&ctx, sys_id, 10.0).await;
+    ctx.db.with_snapshot(|snap| {
+        let sd = snap
+            .sp6_lifecycle
+            .self_destructs
+            .get(&ship_id)
+            .expect("self-destruct still active under 0.25x TiDi");
+        assert_eq!(sd.sim_remaining_secs, Some(100.0));
+        assert_eq!(sd.detonate_at_unix, t_dilated + 400);
+    });
+
+    // Stepping final 100.0s sim triggers detonation at t_dilated even before wall +400s.
+    let _ = step_missiles_and_breachers(&ctx, sys_id, 100.0).await;
+    assert!(!contains_self_destruct(&ctx, ship_id));
+    assert!(sys_handle.get_ball_snapshot(ship_id).await.unwrap().is_none());
+    assert_ne!(ctx.db.get_character(char_id).unwrap().active_ship_id, ship_id);
 }

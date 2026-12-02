@@ -451,3 +451,212 @@ async fn handle_activate_micro_jump_unit_validates_and_spools() {
         .unwrap_err();
     assert_eq!(err_dup.code, "MicroJumpAlreadySpooling");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn indexed_deployable_loot_expiry_and_destruction_preserve_other_items() {
+    let ctx = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()));
+    let sys_id = find_non_starter_lowsec_system(&ctx.sde);
+    let owner_id = 90_000_001_i64;
+    let other_owner_id = 90_000_002_i64;
+    let now_unix = ctx.now_unix();
+
+    let mtu_id = 950_100_001_i64;
+    let mtu_existing_id = 950_100_002_i64;
+    let depot_id = 950_100_003_i64;
+    let depot_cargo_id = 950_100_004_i64;
+    let expired_id = 950_100_005_i64;
+    let expired_child_id = 950_100_006_i64;
+    let wreck_id = 950_100_007_i64;
+    let loot_id = 950_100_008_i64;
+    let actor_loot_id = 950_100_009_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&owner_id) {
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.solar_system_id = sys_id;
+        }
+        for idx in 0..400_i64 {
+            snap.items.insert(
+                950_500_000 + idx,
+                InventoryItemRecord {
+                    item_id: 950_500_000 + idx,
+                    type_id: 34,
+                    owner_id: other_owner_id,
+                    location_id: (sys_id as i64) + 1 + (idx % 5),
+                    flag: InventoryFlag::None,
+                    quantity: 5,
+                    singleton: false,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+
+        for (iid, tid, owner, loc, flag, qty, singleton) in [
+            (mtu_id, TYPE_MTU_STANDARD, owner_id, sys_id as i64, InventoryFlag::None, 1, true),
+            (mtu_existing_id, 34, owner_id, mtu_id, InventoryFlag::Cargo, 10, false),
+            (depot_id, TYPE_MOBILE_DEPOT, owner_id, sys_id as i64, InventoryFlag::None, 1, true),
+            (depot_cargo_id, 34, owner_id, depot_id, InventoryFlag::Cargo, 25, false),
+            (expired_id, TYPE_MOBILE_DEPOT, owner_id, sys_id as i64, InventoryFlag::None, 1, true),
+            (expired_child_id, 34, owner_id, expired_id, InventoryFlag::Cargo, 15, false),
+            (wreck_id, 26557, owner_id, sys_id as i64, InventoryFlag::None, 1, true),
+            (loot_id, 34, owner_id, wreck_id, InventoryFlag::None, 50, false),
+            (actor_loot_id, 34, owner_id, wreck_id, InventoryFlag::None, 20, false),
+        ] {
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: tid,
+                    owner_id: owner,
+                    location_id: loc,
+                    flag,
+                    quantity: qty,
+                    singleton,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        snap.item_positions.insert(mtu_id, [0.0, 0.0, 0.0]);
+        snap.item_positions.insert(depot_id, [80_000.0, 0.0, 0.0]);
+        snap.item_positions.insert(expired_id, [160_000.0, 0.0, 0.0]);
+        snap.item_positions.insert(wreck_id, [1_000.0, 0.0, 0.0]);
+    });
+
+    register_mobile_deployable(&ctx, mtu_id, TYPE_MTU_STANDARD, GROUP_MOBILE_TRACTOR, owner_id, sys_id, 60, DVec3::ZERO);
+    register_mobile_deployable(
+        &ctx,
+        depot_id,
+        TYPE_MOBILE_DEPOT,
+        GROUP_MOBILE_DEPOT,
+        owner_id,
+        sys_id,
+        60,
+        DVec3::new(80_000.0, 0.0, 0.0),
+    );
+    register_mobile_deployable(
+        &ctx,
+        expired_id,
+        TYPE_MOBILE_DEPOT,
+        GROUP_MOBILE_DEPOT,
+        owner_id,
+        sys_id,
+        60,
+        DVec3::new(160_000.0, 0.0, 0.0),
+    );
+
+    // Deployment restrictions against indexed system scan: too close to MTU -> rejected, far -> ok.
+    let mut sess = SessionState::new(1);
+    sess.user_id = Some(1);
+    sess.character_id = Some(owner_id);
+    sess.solar_system_id = Some(sys_id);
+    assert!(
+        check_mobile_deployment_restrictions(
+            &ctx,
+            &sess,
+            950_100_999,
+            TYPE_MTU_STANDARD,
+            GROUP_MOBILE_TRACTOR,
+            sys_id,
+            DVec3::new(100.0, 0.0, 0.0),
+        )
+        .is_err()
+    );
+
+    ctx.db.with_mut_snapshot(|snap| {
+        apply_mobile_deployable_in_snap(
+            snap,
+            Some(&ctx.sde),
+            &MobileDeployableDbOp::LootMtuCargo {
+                mtu_item_id: mtu_id,
+                target_id: wreck_id,
+                mtu_capacity: 50_000.0,
+            },
+        );
+        assert_eq!(snap.items.get(&loot_id).map(|i| i.location_id), Some(mtu_id));
+        assert_eq!(snap.items.get(&actor_loot_id).map(|i| i.location_id), Some(mtu_id));
+
+        apply_mobile_deployable_in_snap(
+            snap,
+            Some(&ctx.sde),
+            &MobileDeployableDbOp::SweepExpired {
+                expired_ids: vec![expired_id],
+            },
+        );
+        assert!(!snap.items.contains_key(&expired_id));
+        assert!(!snap.items.contains_key(&expired_child_id));
+        assert!(snap.items.contains_key(&mtu_existing_id));
+
+        let can_op = apply_mobile_deployable_in_snap(
+            snap,
+            Some(&ctx.sde),
+            &MobileDeployableDbOp::DepotDestroyed {
+                solar_system_id: sys_id,
+                ball_id: depot_id,
+                owner_id,
+                pos_arr: [80_000.0, 0.0, 0.0],
+                now_unix,
+            },
+        );
+        assert!(can_op.is_some());
+        assert!(!snap.items.contains_key(&depot_id));
+        assert!(snap
+            .items
+            .items_in_location(sys_id as i64)
+            .any(|i| i.type_id == 23 && i.owner_id == owner_id));
+        assert!(snap.items.contains_key(&(950_500_000 + 399)));
+        snap.items.assert_indexes_consistent();
+    });
+
+    // Actor MTU step collects remaining newly-placed loot in `wreck_id` amidst background items.
+    let extra_loot_id = 950_100_010_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            extra_loot_id,
+            InventoryItemRecord {
+                item_id: extra_loot_id,
+                type_id: 34,
+                owner_id,
+                location_id: wreck_id,
+                flag: InventoryFlag::None,
+                quantity: 12,
+                singleton: false,
+                version: 1,
+                ..Default::default()
+            },
+        );
+    });
+    ctx.advance_secs(120);
+    let mut ballpark = Ballpark::new(sys_id);
+    ballpark.add_ball(Ball {
+        id: mtu_id,
+        type_id: TYPE_MTU_STANDARD,
+        position: DVec3::ZERO,
+        velocity: DVec3::ZERO,
+        max_velocity: 0.0,
+        inertia: 1.0,
+        mass: 10_000.0,
+        radius: 50.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    });
+    let mut cycles = Vec::new();
+    step_mobile_deployables_in_actor(
+        &mut ballpark,
+        &mut cycles,
+        &ctx.mechanic_rng,
+        None,
+        Some(&ctx.sde),
+        Some(&ctx.db),
+        Some(&ctx.mechanic_rng),
+        sys_id,
+        1.0,
+        ctx.now_unix(),
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items.get(&extra_loot_id).map(|i| i.location_id), Some(mtu_id));
+        snap.items.assert_indexes_consistent();
+    });
+}

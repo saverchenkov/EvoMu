@@ -370,6 +370,7 @@ async fn on_advance_secs_safe_logoff_disconnect_warp_self_destruct_and_abyssal_c
                 solar_system_id: sys_id,
                 started_unix: base_now,
                 detonate_at_unix: base_now + 10,
+                sim_remaining_secs: None,
             },
         );
     });

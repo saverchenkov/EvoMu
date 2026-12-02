@@ -50,6 +50,7 @@ use crate::formulas::{
 };
 use crate::router::{NotificationTarget, ServerContext};
 pub use crate::router::RpcArgs;
+use crate::services::npc_runtime_store::{self, NpcRuntimeLock, NpcRuntimeState};
 use eve_db::{
     InventoryFlag, InventoryItemRecord, IskCents, KillRightRecord, KillmailRecord,
     SystemDynamicState,
@@ -424,908 +425,43 @@ pub struct EncounterWaveDirector {
     pub next_wave_pending: bool,
 }
 
-#[derive(Debug, Default, Clone)]
-pub struct CombatRuntimeState {
-    #[doc(hidden)]
-    pub synced_db_epoch: u64,
-    #[doc(hidden)]
-    pub synced_runtime_epoch: u64,
-    #[doc(hidden)]
-    pub synced_ext_hash: u64,
-    #[doc(hidden)]
-    pub synced_baseline: Option<std::sync::Arc<eve_db::PersistedCombatCrimewatchState>>,
-    pub self_destruct_countdowns: HashMap<i64, SelfDestructCountdown>,
-    pub self_destruct_generations: HashMap<i64, u64>,
-    pub sentry_gun_aggression: HashMap<(u32, i64), SentryAggressionState>,
-    pub npc_entities: HashMap<i64, ExtendedNpcEntity>,
-    pub encounter_waves: HashMap<u32, EncounterWaveDirector>,
-    pub behavior_debugging_active: std::collections::HashSet<i64>,
-    pub destroyed_npc_cache: HashMap<i64, ExtendedNpcEntity>,
-    pub npc_scrambled_ships: HashMap<u32, std::collections::HashSet<i64>>,
-    pub self_destruct_sim_remaining_secs: HashMap<i64, f64>,
-    pub gm_logi_soaks: HashMap<u32, crate::services::gm_soak_commands::GmLogiSoakState>,
-    pub gm_deadwarps: HashMap<i64, crate::services::gm_soak_commands::GmDeadwarpState>,
-    pub(crate) extended_npc_weapon_runtime: crate::combat::npc_ai_weapons_loot::SharedExtendedNpcWeaponRuntime,
-}
-
 pub use crate::system_actor::{
     ActiveBreacherDot, DroneMiningState, DroneSpaceState, EntropicSpoolState, InFlightMissileState,
 };
 
-#[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-struct PersistedCombatExtendedPayload {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    entropic_spools: Vec<((i64, i64), EntropicSpoolState)>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    in_flight_missiles: HashMap<i64, InFlightMissileState>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    active_breacher_dots: HashMap<i64, ActiveBreacherDot>,
-    #[allow(dead_code)]
-    #[serde(default, skip_serializing)]
-    aggression_assist_log: HashMap<i64, Vec<AssistLogEntry>>,
-    #[allow(dead_code)]
-    #[serde(default, skip_serializing)]
-    container_lifetimes: HashMap<i64, ContainerLifetimeEntry>,
-    self_destruct_countdowns: HashMap<i64, SelfDestructCountdown>,
-    #[serde(default)]
-    self_destruct_generations: HashMap<i64, u64>,
-    sentry_gun_aggression: Vec<((u32, i64), SentryAggressionState)>,
-    npc_entities: HashMap<i64, ExtendedNpcEntity>,
-    encounter_waves: HashMap<u32, EncounterWaveDirector>,
-    behavior_debugging_active: std::collections::HashSet<i64>,
-    #[allow(dead_code)]
-    #[serde(default, skip_serializing)]
-    authorized_shipping_storage: Vec<(i64, i64)>,
-    #[allow(dead_code)]
-    #[serde(default, skip_serializing)]
-    clone_soldier_cooldown_until: HashMap<u32, u64>,
-    #[allow(dead_code)]
-    #[serde(default, skip_serializing)]
-    bounty_credited_balls: std::collections::HashSet<i64>,
-    destroyed_npc_cache: HashMap<i64, ExtendedNpcEntity>,
-    #[allow(dead_code)]
-    #[serde(default, skip_serializing)]
-    ci_sentry_deployed_systems: std::collections::HashSet<u32>,
-    npc_scrambled_ships: HashMap<u32, std::collections::HashSet<i64>>,
-    self_destruct_sim_remaining_secs: HashMap<i64, f64>,
+/// Returns the monotonic self-destruct generation counter for `ship_id` (`0` if never set) (`#1174`, `#1541`).
+pub fn self_destruct_generation_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    ship_id: i64,
+) -> u64 {
+    snap.sp6_lifecycle
+        .self_destruct_generations
+        .get(&ship_id)
+        .copied()
+        .unwrap_or(0)
 }
 
-impl PersistedCombatExtendedPayload {
-    fn legacy_weapon_effects_parts(
-        &self,
-    ) -> (
-        Vec<((i64, i64), EntropicSpoolState)>,
-        HashMap<i64, InFlightMissileState>,
-        HashMap<i64, ActiveBreacherDot>,
-    ) {
-        let Self {
-            entropic_spools,
-            in_flight_missiles,
-            active_breacher_dots,
-            ..
-        } = self;
-        (
-            entropic_spools.clone(),
-            in_flight_missiles.clone(),
-            active_breacher_dots.clone(),
-        )
-    }
-}
-
-impl CombatRuntimeState {
-    pub(crate) fn ext_runtime_hash(p: &eve_db::PersistedCombatCrimewatchState) -> u64 {
-        let mut h: u64 = 0xcbf29ce484222325;
-        for &b in p.extended_runtime_json.as_bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        if h == 0 {
-            1
-        } else {
-            h
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn rehydrate_from_persisted_epochs(
-        &mut self,
-        p: &eve_db::PersistedCombatCrimewatchState,
-        combat_epoch: u64,
-        force_full: bool,
-    ) {
-        let ext_hash = Self::ext_runtime_hash(p);
-        if force_full || self.synced_db_epoch == 0 || self.synced_ext_hash != ext_hash {
-            self.sync_from_persisted(p);
-        } else {
-            self.sync_core_from_persisted(p);
-        }
-        self.synced_db_epoch = combat_epoch;
-        self.synced_runtime_epoch = combat_epoch;
-        self.synced_ext_hash = ext_hash;
-        self.synced_baseline = Some(std::sync::Arc::new(p.clone()));
-        crate::combat::npc_ai_weapons_loot::prune_wrt_snap(
-            crate::combat::npc_ai_weapons_loot::capture_wrt_prune(&self.extended_npc_weapon_runtime, &self.npc_entities),
-        );
-    }
-
-    #[inline]
-    pub(crate) fn is_synced_with_db(&self, combat_epoch: u64, runtime_epoch: u64) -> bool {
-        self.synced_db_epoch != 0
-            && if self.synced_runtime_epoch != 0 {
-                self.synced_runtime_epoch == runtime_epoch
-            } else {
-                self.synced_db_epoch == combat_epoch
-            }
-    }
-
-    fn mark_synced_arc(
-        &mut self,
-        arc: &std::sync::Arc<eve_db::PersistedCombatCrimewatchState>,
-        combat_epoch: u64,
-        runtime_epoch: u64,
-    ) {
-        self.synced_db_epoch = combat_epoch;
-        self.synced_runtime_epoch = runtime_epoch;
-        self.synced_ext_hash = Self::ext_runtime_hash(arc);
-        self.synced_baseline = Some(std::sync::Arc::clone(arc));
-    }
-
-    pub(crate) fn reconcile_with_db_persisted(
-        &mut self,
-        db_arc: &std::sync::Arc<eve_db::PersistedCombatCrimewatchState>,
-        combat_epoch: u64,
-        runtime_epoch: u64,
-        force_full: bool,
-    ) {
-        if force_full || self.synced_db_epoch == 0 {
-            self.sync_from_persisted(db_arc);
-            self.mark_synced_arc(db_arc, combat_epoch, runtime_epoch);
-            return;
-        }
-        if self.synced_runtime_epoch != 0 && self.synced_runtime_epoch == runtime_epoch {
-            self.synced_db_epoch = combat_epoch;
-            return;
-        }
-        if let Some(base_arc) = self.synced_baseline.as_ref().map(std::sync::Arc::clone) {
-            if std::sync::Arc::ptr_eq(&base_arc, db_arc) || *base_arc == **db_arc {
-                self.synced_db_epoch = combat_epoch;
-                self.synced_runtime_epoch = runtime_epoch;
-                return;
-            }
-            let ram = self.to_persisted_preserving(&base_arc);
-            if ram == *base_arc {
-                self.sync_from_persisted(db_arc);
-                self.mark_synced_arc(db_arc, combat_epoch, runtime_epoch);
-                return;
-            }
-            let merged = merge_persisted_3way(&base_arc, db_arc, &ram);
-            self.sync_from_persisted(&merged);
-            self.mark_synced_arc(db_arc, combat_epoch, runtime_epoch);
-        } else {
-            let db_ext_hash = Self::ext_runtime_hash(db_arc);
-            if self.synced_ext_hash != 0 && self.synced_ext_hash == db_ext_hash {
-                self.sync_core_from_persisted(db_arc);
-                self.synced_db_epoch = combat_epoch;
-                self.synced_runtime_epoch = runtime_epoch;
-                self.synced_ext_hash = db_ext_hash;
-            } else {
-                let default_base = eve_db::PersistedCombatCrimewatchState::default();
-                let ram = self.to_persisted_preserving(&default_base);
-                let merged = merge_persisted_3way(&default_base, db_arc, &ram);
-                self.sync_from_persisted(&merged);
-                self.mark_synced_arc(db_arc, combat_epoch, runtime_epoch);
-            }
-        }
-    }
-
-    /// Returns the monotonic self-destruct generation counter for `ship_id` (`0` if never set) (`#1174`).
-    pub fn self_destruct_generation(&self, ship_id: i64) -> u64 {
-        self.self_destruct_generations.get(&ship_id).copied().unwrap_or(0)
-    }
-
-    /// Increments and returns the monotonic self-destruct generation counter for `ship_id` (`#1174`).
-    pub fn bump_self_destruct_generation(&mut self, ship_id: i64) -> u64 {
-        let next = self
-            .self_destruct_generations
-            .get(&ship_id)
-            .copied()
-            .unwrap_or(0)
-            .wrapping_add(1)
-            .max(1);
-        self.self_destruct_generations.insert(ship_id, next);
-        next
-    }
-
-    /// Core persisted crimewatch fields live directly on `WorldStateSnapshot`; no-op hook kept for incremental sync.
-    pub fn sync_core_from_persisted(&mut self, _p: &eve_db::PersistedCombatCrimewatchState) {}
-
-    pub fn sync_from_persisted(&mut self, p: &eve_db::PersistedCombatCrimewatchState) {
-        self.sync_core_from_persisted(p);
-
-        if p.extended_runtime_json.is_empty() {
-            self.self_destruct_countdowns.clear();
-            self.self_destruct_generations.clear();
-            self.sentry_gun_aggression.clear();
-            self.npc_entities.clear();
-            self.encounter_waves.clear();
-            self.behavior_debugging_active.clear();
-            self.destroyed_npc_cache.clear();
-            self.npc_scrambled_ships.clear();
-            self.self_destruct_sim_remaining_secs.clear();
-        } else if let Ok(ext) =
-            serde_json::from_str::<PersistedCombatExtendedPayload>(&p.extended_runtime_json)
-        {
-            self.self_destruct_countdowns = ext.self_destruct_countdowns;
-            self.self_destruct_generations = ext.self_destruct_generations;
-            self.sentry_gun_aggression = ext.sentry_gun_aggression.into_iter().collect();
-            self.npc_entities = ext.npc_entities;
-            self.encounter_waves = ext.encounter_waves;
-            self.behavior_debugging_active = ext.behavior_debugging_active;
-            self.destroyed_npc_cache = ext.destroyed_npc_cache;
-            self.npc_scrambled_ships = ext.npc_scrambled_ships;
-            self.self_destruct_sim_remaining_secs = ext.self_destruct_sim_remaining_secs;
-        }
-    }
-
-    fn has_extended_runtime_state(&self) -> bool {
-        !self.self_destruct_countdowns.is_empty()
-            || !self.self_destruct_generations.is_empty()
-            || !self.self_destruct_sim_remaining_secs.is_empty()
-            || !self.sentry_gun_aggression.is_empty()
-            || !self.npc_entities.is_empty()
-            || !self.encounter_waves.is_empty()
-            || !self.behavior_debugging_active.is_empty()
-            || !self.destroyed_npc_cache.is_empty()
-            || !self.npc_scrambled_ships.is_empty()
-    }
-
-    fn encode_extended_runtime_json_preserving(&self, existing_json: &str) -> String {
-        let (legacy_spools, legacy_missiles, legacy_breachers) = if existing_json.is_empty() {
-            (Vec::new(), HashMap::new(), HashMap::new())
-        } else if let Ok(prev) = serde_json::from_str::<PersistedCombatExtendedPayload>(existing_json)
-        {
-            prev.legacy_weapon_effects_parts()
-        } else {
-            (Vec::new(), HashMap::new(), HashMap::new())
-        };
-        if self.has_extended_runtime_state()
-            || !legacy_spools.is_empty()
-            || !legacy_missiles.is_empty()
-            || !legacy_breachers.is_empty()
-        {
-            let mut payload = PersistedCombatExtendedPayload {
-                entropic_spools: legacy_spools,
-                in_flight_missiles: legacy_missiles,
-                active_breacher_dots: legacy_breachers,
-                self_destruct_countdowns: self.self_destruct_countdowns.clone(),
-                self_destruct_generations: self.self_destruct_generations.clone(),
-                sentry_gun_aggression: self
-                    .sentry_gun_aggression
-                    .iter()
-                    .map(|(k, v)| (*k, v.clone()))
-                    .collect(),
-                npc_entities: self.npc_entities.clone(),
-                encounter_waves: self.encounter_waves.clone(),
-                behavior_debugging_active: self.behavior_debugging_active.clone(),
-                destroyed_npc_cache: self.destroyed_npc_cache.clone(),
-                npc_scrambled_ships: self.npc_scrambled_ships.clone(),
-                self_destruct_sim_remaining_secs: self.self_destruct_sim_remaining_secs.clone(),
-                ..Default::default()
-            };
-            payload.sentry_gun_aggression.sort_by_key(|(k, _)| *k);
-            serde_json::to_string(&payload).unwrap_or_default()
-        } else {
-            String::new()
-        }
-    }
-
-    /// Writes only fields still owned by `CombatRuntimeState` onto `dst`, preserving DB-owned fields.
-    pub fn apply_runtime_fields_to_persisted(&self, dst: &mut eve_db::PersistedCombatCrimewatchState) {
-        dst.extended_runtime_json =
-            self.encode_extended_runtime_json_preserving(&dst.extended_runtime_json);
-    }
-
-    /// Serializes runtime-owned fields on top of `current_db` so DB-owned fields are never clobbered.
-    pub fn to_persisted_preserving(
-        &self,
-        current_db: &eve_db::PersistedCombatCrimewatchState,
-    ) -> eve_db::PersistedCombatCrimewatchState {
-        let mut out = current_db.clone();
-        self.apply_runtime_fields_to_persisted(&mut out);
-        out
-    }
-
-    #[cfg(test)]
-    pub fn to_persisted(&self) -> eve_db::PersistedCombatCrimewatchState {
-        self.to_persisted_preserving(&eve_db::PersistedCombatCrimewatchState::default())
-    }
-}
-
-fn merge_map_3way<K, V>(
-    base: &HashMap<K, V>,
-    db: &HashMap<K, V>,
-    ram: &HashMap<K, V>,
-) -> HashMap<K, V>
-where
-    K: Eq + std::hash::Hash + Clone,
-    V: PartialEq + Clone,
-{
-    if db == base {
-        return ram.clone();
-    }
-    if ram == base {
-        return db.clone();
-    }
-    let mut out = db.clone();
-    for (k, ram_v) in ram {
-        if db.get(k) == base.get(k) {
-            out.insert(k.clone(), ram_v.clone());
-        }
-    }
-    for k in base.keys() {
-        if !ram.contains_key(k) && db.get(k) == base.get(k) {
-            out.remove(k);
-        }
-    }
-    out
-}
-
-fn merge_set_3way<T>(
-    base: &std::collections::HashSet<T>,
-    db: &std::collections::HashSet<T>,
-    ram: &std::collections::HashSet<T>,
-) -> std::collections::HashSet<T>
-where
-    T: Eq + std::hash::Hash + Clone,
-{
-    if db == base {
-        return ram.clone();
-    }
-    if ram == base {
-        return db.clone();
-    }
-    let mut out = db.clone();
-    for item in ram {
-        if !base.contains(item) {
-            out.insert(item.clone());
-        }
-    }
-    for item in base {
-        if !ram.contains(item) && db.contains(item) {
-            out.remove(item);
-        }
-    }
-    out
-}
-
-fn merge_pair_vec_3way<K, V>(
-    base: &[(K, V)],
-    db: &[(K, V)],
-    ram: &[(K, V)],
-) -> Vec<(K, V)>
-where
-    K: Eq + Ord + std::hash::Hash + Clone,
-    V: PartialEq + Clone,
-{
-    let base_map: HashMap<K, V> = base.iter().cloned().collect();
-    let db_map: HashMap<K, V> = db.iter().cloned().collect();
-    let ram_map: HashMap<K, V> = ram.iter().cloned().collect();
-    let mut out: Vec<(K, V)> = merge_map_3way(&base_map, &db_map, &ram_map)
-        .into_iter()
-        .collect();
-    out.sort_by(|(a, _), (b, _)| a.cmp(b));
-    out
-}
-
-fn merge_monotonic_u64_map_3way(
-    base: &HashMap<i64, u64>,
-    db: &HashMap<i64, u64>,
-    ram: &HashMap<i64, u64>,
-) -> HashMap<i64, u64> {
-    let mut out = HashMap::new();
-    for map in [base, db, ram] {
-        for (&k, &v) in map {
-            out.entry(k)
-                .and_modify(|cur: &mut u64| {
-                    if v > *cur {
-                        *cur = v;
-                    }
-                })
-                .or_insert(v);
-        }
-    }
-    out
-}
-
-fn merge_self_destruct_map_by_gen_3way<V: PartialEq + Clone>(
-    base_gen: &HashMap<i64, u64>,
-    db_gen: &HashMap<i64, u64>,
-    ram_gen: &HashMap<i64, u64>,
-    base: &HashMap<i64, V>,
-    db: &HashMap<i64, V>,
-    ram: &HashMap<i64, V>,
-) -> HashMap<i64, V> {
-    let mut out = merge_map_3way(base, db, ram);
-    let mut keys: std::collections::HashSet<i64> = db_gen.keys().copied().collect();
-    keys.extend(ram_gen.keys().copied());
-    keys.extend(base_gen.keys().copied());
-    for k in keys {
-        let dg = db_gen.get(&k).copied().unwrap_or(0);
-        let rg = ram_gen.get(&k).copied().unwrap_or(0);
-        if dg > rg {
-            match db.get(&k) {
-                Some(v) => {
-                    out.insert(k, v.clone());
-                }
-                None => {
-                    out.remove(&k);
-                }
-            }
-        } else if rg > dg {
-            match ram.get(&k) {
-                Some(v) => {
-                    out.insert(k, v.clone());
-                }
-                None => {
-                    out.remove(&k);
-                }
-            }
-        }
-    }
-    out
-}
-
-fn merge_extended_payload_3way(
-    base: &PersistedCombatExtendedPayload,
-    db: &PersistedCombatExtendedPayload,
-    ram: &PersistedCombatExtendedPayload,
-) -> PersistedCombatExtendedPayload {
-    let self_destruct_generations = merge_monotonic_u64_map_3way(
-        &base.self_destruct_generations,
-        &db.self_destruct_generations,
-        &ram.self_destruct_generations,
-    );
-    let self_destruct_countdowns = merge_self_destruct_map_by_gen_3way(
-        &base.self_destruct_generations,
-        &db.self_destruct_generations,
-        &ram.self_destruct_generations,
-        &base.self_destruct_countdowns,
-        &db.self_destruct_countdowns,
-        &ram.self_destruct_countdowns,
-    );
-    let self_destruct_sim_remaining_secs = merge_self_destruct_map_by_gen_3way(
-        &base.self_destruct_generations,
-        &db.self_destruct_generations,
-        &ram.self_destruct_generations,
-        &base.self_destruct_sim_remaining_secs,
-        &db.self_destruct_sim_remaining_secs,
-        &ram.self_destruct_sim_remaining_secs,
-    );
-    let (entropic_spools, in_flight_missiles, active_breacher_dots) =
-        db.legacy_weapon_effects_parts();
-    PersistedCombatExtendedPayload {
-        entropic_spools,
-        in_flight_missiles,
-        active_breacher_dots,
-        self_destruct_countdowns,
-        self_destruct_generations,
-        sentry_gun_aggression: merge_pair_vec_3way(&base.sentry_gun_aggression, &db.sentry_gun_aggression, &ram.sentry_gun_aggression),
-        npc_entities: merge_map_3way(&base.npc_entities, &db.npc_entities, &ram.npc_entities),
-        encounter_waves: merge_map_3way(&base.encounter_waves, &db.encounter_waves, &ram.encounter_waves),
-        behavior_debugging_active: merge_set_3way(&base.behavior_debugging_active, &db.behavior_debugging_active, &ram.behavior_debugging_active),
-        destroyed_npc_cache: merge_map_3way(&base.destroyed_npc_cache, &db.destroyed_npc_cache, &ram.destroyed_npc_cache),
-        npc_scrambled_ships: merge_map_3way(&base.npc_scrambled_ships, &db.npc_scrambled_ships, &ram.npc_scrambled_ships),
-        self_destruct_sim_remaining_secs,
-        ..Default::default()
-    }
-}
-
-fn merge_persisted_3way(
-    base: &eve_db::PersistedCombatCrimewatchState,
-    db: &eve_db::PersistedCombatCrimewatchState,
-    ram: &eve_db::PersistedCombatCrimewatchState,
-) -> eve_db::PersistedCombatCrimewatchState {
-    let extended_runtime_json = if db.extended_runtime_json == base.extended_runtime_json {
-        ram.extended_runtime_json.clone()
-    } else if ram.extended_runtime_json == base.extended_runtime_json {
-        db.extended_runtime_json.clone()
-    } else {
-        let parse_ext = |s: &str| -> PersistedCombatExtendedPayload {
-            if s.is_empty() {
-                PersistedCombatExtendedPayload::default()
-            } else {
-                serde_json::from_str(s).unwrap_or_default()
-            }
-        };
-        let merged_ext = merge_extended_payload_3way(
-            &parse_ext(&base.extended_runtime_json),
-            &parse_ext(&db.extended_runtime_json),
-            &parse_ext(&ram.extended_runtime_json),
-        );
-        if merged_ext == PersistedCombatExtendedPayload::default() {
-            String::new()
-        } else {
-            serde_json::to_string(&merged_ext).unwrap_or_default()
-        }
-    };
-
-    eve_db::PersistedCombatCrimewatchState {
-        sec_status_transactions: db.sec_status_transactions.clone(),
-        safety_levels: db.safety_levels.clone(),
-        drone_settings: db.drone_settings.clone(),
-        limited_engagements: db.limited_engagements.clone(),
-        npc_timers: db.npc_timers.clone(),
-        crimewatch_timer_states: db.crimewatch_timer_states.clone(),
-        crimewatch_timer_triggered_at: db.crimewatch_timer_triggered_at.clone(),
-        npc_sec_gain_intervals: db.npc_sec_gain_intervals.clone(),
-        disapproval_flags: db.disapproval_flags.clone(),
-        duel_challenges: db.duel_challenges.clone(),
-        corp_aggression_settings: db.corp_aggression_settings.clone(),
-        player_bounty_pool: db.player_bounty_pool.clone(),
-        bounty_contributions: db.bounty_contributions.clone(),
-        bounty_hunter_claimed: db.bounty_hunter_claimed.clone(),
-        kill_right_expires_unix: db.kill_right_expires_unix.clone(),
-        kill_right_restricted_to: db.kill_right_restricted_to.clone(),
-        detailed_killmails: db.detailed_killmails.clone(),
-        pending_bounty_ticks: db.pending_bounty_ticks.clone(),
-        bounty_tick_next_flush_unix: db.bounty_tick_next_flush_unix.clone(),
-        pending_bounty_tick_started_unix: db.pending_bounty_tick_started_unix.clone(),
-        modified_system_securities: db.modified_system_securities.clone(),
-        ess_reserve_unlocked_until: db.ess_reserve_unlocked_until.clone(),
-        ess_reserve_bank_thefts: db.ess_reserve_bank_thefts.clone(),
-        ess_main_bank_thefts: db.ess_main_bank_thefts.clone(),
-        tsb_self_penalty_until: db.tsb_self_penalty_until.clone(),
-        lance_caster_lock_until: db.lance_caster_lock_until.clone(),
-        lance_victim_debuff_until: db.lance_victim_debuff_until.clone(),
-        aggression_assist_log: db.aggression_assist_log.clone(),
-        clone_soldier_cooldown_until: db.clone_soldier_cooldown_until.clone(),
-        bounty_credited_balls: db.bounty_credited_balls.clone(),
-        ci_sentry_deployed_systems: db.ci_sentry_deployed_systems.clone(),
-        container_lifetimes: db.container_lifetimes.clone(),
-        authorized_shipping_storage: db.authorized_shipping_storage.clone(),
-        recently_destroyed_item_ids: db.recently_destroyed_item_ids.clone(),
-        extended_runtime_json,
-    }
-}
-
-/// Rehydrates [`CombatRuntimeState`] from `ctx.db` whenever `combat_crimewatch_state` changed
-/// (e.g. on startup, database reload, or snapshot replacement) (`#592`, `#1238`).
-pub fn sync_combat_runtime_from_db(ctx: &ServerContext) {
-    let combat_epoch = ctx.db.combat_state_epoch();
-    let runtime_epoch = ctx.db.combat_runtime_epoch();
-    {
-        let guard_read = ctx
-            .combat_ephemeral
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard_read.is_synced_with_db(combat_epoch, runtime_epoch) {
-            return;
-        }
-    }
-    rehydrate_combat_runtime_with_mode(ctx, false);
-}
-
-/// Initializes a fresh [`CombatRuntimeState`] aligned atomically with `db`'s current epochs (`#1238`).
-pub fn init_combat_runtime_state(db: &eve_db::WorldRepository) -> CombatRuntimeState {
-    loop {
-        let cw_before = db.combat_state_epoch();
-        let rt_before = db.combat_runtime_epoch();
-        let persisted_arc = db.with_snapshot(|snap| {
-            std::sync::Arc::clone(snap.combat_crimewatch_state.as_arc())
-        });
-        if db.combat_state_epoch() == cw_before && db.combat_runtime_epoch() == rt_before {
-            let mut rt = CombatRuntimeState::default();
-            rt.sync_from_persisted(&persisted_arc);
-            rt.mark_synced_arc(&persisted_arc, cw_before, rt_before);
-            return rt;
-        }
-    }
-}
-
-/// Unconditionally rehydrates [`CombatRuntimeState`] from the currently published `ctx.db` snapshot.
-pub fn rehydrate_combat_runtime_from_db_forced(ctx: &ServerContext) {
-    rehydrate_combat_runtime_with_mode(ctx, true);
-}
-
-fn rehydrate_combat_runtime_with_mode(ctx: &ServerContext, force_full: bool) {
-    rehydrate_combat_runtime_with_hook(ctx, force_full, || {});
-}
-
-pub(super) fn rehydrate_combat_runtime_with_hook(
-    ctx: &ServerContext,
-    force_full: bool,
-    after_snapshot_hook: impl FnMut(),
-) {
-    rehydrate_combat_runtime_locks_with_hook(&ctx.db, &*ctx.combat_ephemeral, force_full, after_snapshot_hook);
-}
-
-pub(crate) fn rehydrate_combat_runtime_locks_with_hook(
-    db: &eve_db::WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
-    force_full: bool,
-    mut after_snapshot_hook: impl FnMut(),
-) {
-    loop {
-        let cw_before = db.combat_state_epoch();
-        let rt_before = db.combat_runtime_epoch();
-        let persisted_arc = db.with_snapshot(|s| std::sync::Arc::clone(s.combat_crimewatch_state.as_arc()));
-        after_snapshot_hook();
-        if db.combat_state_epoch() != cw_before || db.combat_runtime_epoch() != rt_before {
-            continue;
-        }
-        let prune_snap = {
-            let mut guard = combat_ephemeral.write().unwrap_or_else(|e| e.into_inner());
-            if db.combat_state_epoch() != cw_before || db.combat_runtime_epoch() != rt_before {
-                continue;
-            }
-            if force_full || !guard.is_synced_with_db(cw_before, rt_before) {
-                guard.reconcile_with_db_persisted(&persisted_arc, cw_before, rt_before, force_full);
-                Some(crate::combat::npc_ai_weapons_loot::capture_wrt_prune(&guard.extended_npc_weapon_runtime, &guard.npc_entities))
-            } else { None }
-        };
-        if let Some(snap) = prune_snap { crate::combat::npc_ai_weapons_loot::prune_wrt_snap(snap); }
-        break;
-    }
-}
-
-/// Persists the current in-memory [`CombatRuntimeState`] mirror into `ctx.db` (`#592`).
-pub fn flush_combat_runtime_to_db(ctx: &ServerContext) {
-    flush_combat_runtime_to_db_with_hooks(ctx, || {}, || {});
-}
-
-pub(super) fn flush_combat_runtime_to_db_with_hooks(
-    ctx: &ServerContext,
-    after_read_hook: impl FnMut(),
-    before_stamp_hook: impl FnMut(),
-) {
-    flush_combat_runtime_to_db_locks_with_hooks(
-        &ctx.db,
-        &*ctx.combat_ephemeral,
-        after_read_hook,
-        before_stamp_hook,
-    );
-}
-
-pub(crate) fn flush_combat_runtime_to_db_locks_with_hooks(
-    db: &eve_db::WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
-    mut after_read_hook: impl FnMut(),
-    mut before_stamp_hook: impl FnMut(),
-) {
-    let mut read_hook_ran = false;
-    let mut fast_clean = None;
-    loop {
-        let cw_before = db.combat_state_epoch();
-        let rt_before = db.combat_runtime_epoch();
-        let clean_base = {
-            let guard = combat_ephemeral
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            if guard.is_synced_with_db(cw_before, rt_before) {
-                guard
-                    .synced_baseline
-                    .as_ref()
-                    .filter(|b| guard.to_persisted_preserving(b) == ***b)
-                    .map(std::sync::Arc::clone)
-            } else {
-                None
-            }
-        };
-        let Some(base_arc) = clean_base else {
-            break;
-        };
-        let db_matches = db.with_snapshot(|s| {
-            std::sync::Arc::ptr_eq(s.combat_crimewatch_state.as_arc(), &base_arc)
-                || *s.combat_crimewatch_state == *base_arc
-        });
-        read_hook_ran = true;
-        after_read_hook();
-        if db.combat_state_epoch() != cw_before || db.combat_runtime_epoch() != rt_before {
-            break;
-        }
-        if db_matches {
-            fast_clean = Some((cw_before, rt_before));
-            break;
-        }
-        break;
-    }
-    if let Some((cw_expected, rt_expected)) = fast_clean {
-        before_stamp_hook();
-        if db.combat_state_epoch() == cw_expected && db.combat_runtime_epoch() == rt_expected {
-            return;
-        }
-        rehydrate_combat_runtime_locks_with_hook(db, combat_ephemeral, false, || {});
-        return;
-    }
-    if !read_hook_ran {
-        after_read_hook();
-    }
-
-    let (staged_next, target_cw, target_rt, pre_db, pre_ram_p) = db.with_mut_snapshot(|s| {
-        let pre_cw = db.combat_state_epoch();
-        let pre_rt = db.combat_runtime_epoch();
-        let mut guard_copy = {
-            let guard = combat_ephemeral
-                .write()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.clone()
-        };
-        let pre_db = std::sync::Arc::clone(s.combat_crimewatch_state.as_arc());
-        let pre_ram_p = guard_copy.to_persisted_preserving(&pre_db);
-        guard_copy.reconcile_with_db_persisted(
-            &pre_db,
-            pre_cw,
-            pre_rt,
-            false,
-        );
-        let next_p = guard_copy.to_persisted_preserving(s.combat_crimewatch_state.as_arc());
-        let changed = *pre_db != next_p;
-        let (target_cw, target_rt, next_arc) = if changed {
-            let arc = std::sync::Arc::new(next_p);
-            s.combat_crimewatch_state = eve_db::CowCell::from_arc(std::sync::Arc::clone(&arc));
-            (pre_cw.wrapping_add(1), pre_rt.wrapping_add(1), arc)
-        } else {
-            (
-                pre_cw,
-                pre_rt,
-                std::sync::Arc::clone(s.combat_crimewatch_state.as_arc()),
-            )
-        };
-        guard_copy.mark_synced_arc(&next_arc, target_cw, target_rt);
-        (guard_copy, target_cw, target_rt, pre_db, pre_ram_p)
-    });
-
-    before_stamp_hook();
-    if db.combat_state_epoch() == target_cw && db.combat_runtime_epoch() == target_rt {
-        let mut guard = combat_ephemeral
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if db.combat_state_epoch() == target_cw
-            && db.combat_runtime_epoch() == target_rt
-            && guard.to_persisted_preserving(&pre_db) == pre_ram_p
-        {
-            *guard = staged_next;
-            return;
-        }
-    }
-    rehydrate_combat_runtime_locks_with_hook(db, combat_ephemeral, false, || {});
-}
-
-pub fn with_combat_runtime<R>(
-    ctx: &ServerContext,
-    f: impl FnOnce(&CombatRuntimeState) -> R,
-) -> R {
-    with_combat_runtime_with_locks(&ctx.db, &*ctx.combat_ephemeral, f)
-}
-
-pub fn with_combat_runtime_with_locks<R>(
-    db: &eve_db::WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
-    f: impl FnOnce(&CombatRuntimeState) -> R,
-) -> R {
-    let combat_epoch = db.combat_state_epoch();
-    let runtime_epoch = db.combat_runtime_epoch();
-    {
-        let guard = combat_ephemeral
-            .read()
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.is_synced_with_db(combat_epoch, runtime_epoch) {
-            return f(&guard);
-        }
-    }
-    rehydrate_combat_runtime_locks_with_hook(db, combat_ephemeral, false, || {});
-    let guard = combat_ephemeral
-        .read()
-        .unwrap_or_else(|e| e.into_inner());
-    f(&guard)
-}
-
-/// Mutates persisted combat crimewatch state directly inside an open DB snapshot transaction
-/// (`#1238` EP-12), keeping `ctx.combat_ephemeral` untouched until post-commit rehydration so
-/// aborted or rolled-back transactions never leak partial mutations into runtime memory.
-pub fn with_mut_combat_runtime_in_snap<R>(
+/// Increments and returns the monotonic self-destruct generation counter for `ship_id` (`#1174`, `#1541`).
+pub fn bump_self_destruct_generation_in_snap(
     snap: &mut eve_db::WorldStateSnapshot,
-    f: impl FnOnce(&mut CombatRuntimeState) -> R,
-) -> R {
-    let mut rt = CombatRuntimeState::default();
-    rt.sync_from_persisted(&snap.combat_crimewatch_state);
-    let out = f(&mut rt);
-    rt.apply_runtime_fields_to_persisted(snap.combat_crimewatch_state.as_inner_mut());
-    out
+    ship_id: i64,
+) -> u64 {
+    let gens = &mut snap.sp6_lifecycle.as_inner_mut().self_destruct_generations;
+    let next = gens
+        .get(&ship_id)
+        .copied()
+        .unwrap_or(0)
+        .wrapping_add(1)
+        .max(1);
+    gens.insert(ship_id, next);
+    next
 }
 
-pub fn with_mut_combat_runtime<R>(
-    ctx: &ServerContext,
-    f: impl FnOnce(&mut CombatRuntimeState) -> R,
-) -> R {
-    with_mut_combat_runtime_with_locks(&ctx.db, &*ctx.combat_ephemeral, f)
-}
-
-pub fn with_mut_combat_runtime_with_locks<R>(
-    db: &eve_db::WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
-    f: impl FnOnce(&mut CombatRuntimeState) -> R,
-) -> R {
-    with_mut_combat_runtime_tx_locks(db, combat_ephemeral, |_, rt| f(rt))
-}
-
-pub fn with_mut_combat_runtime_tx_locks<R>(
-    db: &eve_db::WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
-    f: impl FnOnce(&mut eve_db::WorldStateSnapshot, &mut CombatRuntimeState) -> R,
-) -> R {
-    let (out, staged_next, expected_rt, pre_db, pre_ram_p) = db.with_mut_snapshot(|s| {
-        let pre_cw = db.combat_state_epoch();
-        let pre_rt = db.combat_runtime_epoch();
-        let mut guard_copy = {
-            let guard = combat_ephemeral.write().unwrap_or_else(|e| e.into_inner());
-            guard.clone()
-        };
-        let pre_db = std::sync::Arc::clone(s.combat_crimewatch_state.as_arc());
-        let pre_ram_p = guard_copy.to_persisted_preserving(&pre_db);
-        guard_copy.reconcile_with_db_persisted(&pre_db, pre_cw, pre_rt, false);
-        let out = f(s, &mut guard_copy);
-        let persisted = guard_copy.to_persisted_preserving(s.combat_crimewatch_state.as_arc());
-        let rt_changed_db = *s.combat_crimewatch_state != persisted;
-        let db_cw_changed = *pre_db != persisted;
-        let expected_cw = if db_cw_changed { pre_cw.wrapping_add(1) } else { pre_cw };
-        let (expected_rt, next_arc) = if db_cw_changed {
-            if rt_changed_db {
-                let arc = std::sync::Arc::new(persisted);
-                s.combat_crimewatch_state = eve_db::CowCell::from_arc(std::sync::Arc::clone(&arc));
-                (pre_rt.wrapping_add(1), arc)
-            } else {
-                (pre_rt.wrapping_add(1), std::sync::Arc::clone(s.combat_crimewatch_state.as_arc()))
-            }
-        } else {
-            (pre_rt, std::sync::Arc::clone(s.combat_crimewatch_state.as_arc()))
-        };
-        guard_copy.mark_synced_arc(&next_arc, expected_cw, expected_rt);
-        (out, guard_copy, expected_rt, pre_db, pre_ram_p)
-    });
-    if db.combat_runtime_epoch() == expected_rt {
-        let maybe_prune = {
-            let mut guard = combat_ephemeral.write().unwrap_or_else(|e| e.into_inner());
-            if db.combat_runtime_epoch() == expected_rt
-                && guard.to_persisted_preserving(&pre_db) == pre_ram_p
-            {
-                let mut next = staged_next;
-                next.synced_db_epoch = db.combat_state_epoch();
-                let snap = crate::combat::npc_ai_weapons_loot::capture_wrt_prune_if_changed(guard.synced_db_epoch == 0, &guard.npc_entities, &next.npc_entities, &next.extended_npc_weapon_runtime);
-                *guard = next;
-                Some(snap)
-            } else { None }
-        };
-        if let Some(snap_opt) = maybe_prune {
-            if let Some(snap) = snap_opt { crate::combat::npc_ai_weapons_loot::prune_wrt_snap(snap); }
-            return out;
-        }
-    }
-    rehydrate_combat_runtime_locks_with_hook(db, combat_ephemeral, false, || {});
-    out
-}
-
-pub fn with_combat_ephemeral<R>(
-    ctx: &ServerContext,
-    f: impl FnOnce(&CombatRuntimeState) -> R,
-) -> R {
-    with_combat_runtime(ctx, f)
-}
-
-pub fn with_mut_combat_ephemeral<R>(
-    ctx: &ServerContext,
-    f: impl FnOnce(&mut CombatRuntimeState) -> R,
-) -> R {
-    with_mut_combat_runtime(ctx, f)
-}
-
-// System-keyed facade over ExtendedNpcEntity storage (temporarily backed by
-// CombatRuntimeState::npc_entities until G3s-3b flips ownership into SystemActorState).
+// System-keyed facade over `ExtendedNpcEntity` storage in `SystemRegistry::npc_runtime`.
 //
 // Lock-ordering invariant (`#1541`): NEVER call any `*_extended_npc*` facade helper from
-// inside an already-open `with_combat_runtime` or `with_mut_combat_runtime` closure; doing so
-// would re-acquire `combat_ephemeral`'s `RwLock` and deadlock.
+// inside an already-open `npc_runtime_store::{read, mutate, with_mut_world_and_npc_runtime}`
+// closure; doing so would re-acquire `npc_runtime`'s `RwLock` and deadlock.
 
 #[inline]
 fn scope_extended_npc_to_system(
@@ -1348,10 +484,7 @@ pub fn insert_extended_npc(
     solar_system_id: u32,
     entity: ExtendedNpcEntity,
 ) {
-    let entity = scope_extended_npc_to_system(entity, solar_system_id);
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.npc_entities.insert(entity.ball_id, entity);
-    });
+    insert_extended_npcs(ctx, solar_system_id, std::iter::once(entity));
 }
 
 /// Inserts or replaces a batch of [`ExtendedNpcEntity`] records scoped to `solar_system_id`.
@@ -1360,13 +493,12 @@ pub fn insert_extended_npcs(
     solar_system_id: u32,
     entities: impl IntoIterator<Item = ExtendedNpcEntity>,
 ) {
-    insert_extended_npcs_with_locks(&ctx.db, &*ctx.combat_ephemeral, solar_system_id, entities);
+    insert_extended_npcs_with_locks(&ctx.systems.npc_runtime_lock(), solar_system_id, entities);
 }
 
 /// Lock-explicit counterpart to [`insert_extended_npcs`] for callers operating outside `&ServerContext`.
 pub(crate) fn insert_extended_npcs_with_locks(
-    db: &eve_db::WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+    npc_runtime: &NpcRuntimeLock,
     solar_system_id: u32,
     entities: impl IntoIterator<Item = ExtendedNpcEntity>,
 ) {
@@ -1374,7 +506,7 @@ pub(crate) fn insert_extended_npcs_with_locks(
     if iter.peek().is_none() {
         return;
     }
-    with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
+    npc_runtime_store::mutate(npc_runtime, |rt| {
         for entity in iter {
             let entity = scope_extended_npc_to_system(entity, solar_system_id);
             rt.npc_entities.insert(entity.ball_id, entity);
@@ -1388,54 +520,36 @@ pub fn remove_extended_npc(
     solar_system_id: u32,
     ball_id: i64,
 ) -> Option<ExtendedNpcEntity> {
-    remove_extended_npc_with_locks(&ctx.db, &*ctx.combat_ephemeral, solar_system_id, ball_id)
+    remove_extended_npc_with_locks(&ctx.systems.npc_runtime_lock(), solar_system_id, ball_id)
 }
 
 /// Lock-explicit counterpart to [`remove_extended_npc`] for callers operating outside `&ServerContext`.
 pub(crate) fn remove_extended_npc_with_locks(
-    db: &eve_db::WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+    npc_runtime: &NpcRuntimeLock,
     solar_system_id: u32,
     ball_id: i64,
 ) -> Option<ExtendedNpcEntity> {
-    with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
-        if rt
-            .npc_entities
-            .get(&ball_id)
-            .is_some_and(|e| e.solar_system_id == solar_system_id)
-        {
-            rt.npc_entities.remove(&ball_id)
-        } else {
-            None
-        }
+    npc_runtime_store::mutate(npc_runtime, |rt| {
+        rt.remove_npc_entity_in_system(solar_system_id, ball_id)
     })
 }
 
 /// Removes all [`ExtendedNpcEntity`] records matching `ball_ids` in `solar_system_id`.
 pub fn remove_extended_npcs(ctx: &ServerContext, solar_system_id: u32, ball_ids: &[i64]) {
-    remove_extended_npcs_with_locks(&ctx.db, &*ctx.combat_ephemeral, solar_system_id, ball_ids);
+    remove_extended_npcs_with_locks(&ctx.systems.npc_runtime_lock(), solar_system_id, ball_ids);
 }
 
 /// Lock-explicit counterpart to [`remove_extended_npcs`] for callers operating outside `&ServerContext`.
 pub(crate) fn remove_extended_npcs_with_locks(
-    db: &eve_db::WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+    npc_runtime: &NpcRuntimeLock,
     solar_system_id: u32,
     ball_ids: &[i64],
 ) {
     if ball_ids.is_empty() {
         return;
     }
-    with_mut_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
-        for bid in ball_ids {
-            if rt
-                .npc_entities
-                .get(bid)
-                .is_some_and(|e| e.solar_system_id == solar_system_id)
-            {
-                rt.npc_entities.remove(bid);
-            }
-        }
+    npc_runtime_store::mutate(npc_runtime, |rt| {
+        let _ = rt.remove_npc_entities_in_system(solar_system_id, ball_ids.iter().copied());
     });
 }
 
@@ -1445,17 +559,16 @@ pub fn get_extended_npc(
     solar_system_id: u32,
     ball_id: i64,
 ) -> Option<ExtendedNpcEntity> {
-    get_extended_npc_with_locks(&ctx.db, &*ctx.combat_ephemeral, solar_system_id, ball_id)
+    get_extended_npc_with_locks(&ctx.systems.npc_runtime_lock(), solar_system_id, ball_id)
 }
 
 /// Lock-explicit counterpart to [`get_extended_npc`] for callers operating outside `&ServerContext`.
 pub(crate) fn get_extended_npc_with_locks(
-    db: &eve_db::WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+    npc_runtime: &NpcRuntimeLock,
     solar_system_id: u32,
     ball_id: i64,
 ) -> Option<ExtendedNpcEntity> {
-    with_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
+    npc_runtime_store::read(npc_runtime, |rt| {
         rt.npc_entities
             .get(&ball_id)
             .filter(|e| e.solar_system_id == solar_system_id)
@@ -1465,7 +578,7 @@ pub(crate) fn get_extended_npc_with_locks(
 
 /// Returns `true` when an [`ExtendedNpcEntity`] exists for `ball_id` in `solar_system_id`.
 pub fn has_extended_npc(ctx: &ServerContext, solar_system_id: u32, ball_id: i64) -> bool {
-    with_combat_runtime(ctx, |rt| {
+    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
         rt.npc_entities
             .get(&ball_id)
             .is_some_and(|e| e.solar_system_id == solar_system_id)
@@ -1477,16 +590,15 @@ pub fn extended_npcs_in_system(
     ctx: &ServerContext,
     solar_system_id: u32,
 ) -> Vec<ExtendedNpcEntity> {
-    extended_npcs_in_system_with_locks(&ctx.db, &*ctx.combat_ephemeral, solar_system_id)
+    extended_npcs_in_system_with_locks(&ctx.systems.npc_runtime_lock(), solar_system_id)
 }
 
 /// Lock-explicit counterpart to [`extended_npcs_in_system`] for callers operating outside `&ServerContext`.
 pub(crate) fn extended_npcs_in_system_with_locks(
-    db: &eve_db::WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+    npc_runtime: &NpcRuntimeLock,
     solar_system_id: u32,
 ) -> Vec<ExtendedNpcEntity> {
-    with_combat_runtime_with_locks(db, combat_ephemeral, |rt| {
+    npc_runtime_store::read(npc_runtime, |rt| {
         rt.npc_entities
             .values()
             .filter(|e| e.solar_system_id == solar_system_id)
@@ -1502,7 +614,7 @@ pub fn mutate_extended_npc<R>(
     ball_id: i64,
     f: impl FnOnce(&mut ExtendedNpcEntity) -> R,
 ) -> Option<R> {
-    with_mut_combat_runtime(ctx, |rt| {
+    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
         rt.npc_entities
             .get_mut(&ball_id)
             .filter(|e| e.solar_system_id == solar_system_id)
@@ -1515,15 +627,10 @@ pub fn mutate_extended_npc<R>(
 pub fn retain_extended_npcs_in_system(
     ctx: &ServerContext,
     solar_system_id: u32,
-    mut keep: impl FnMut(&i64, &mut ExtendedNpcEntity) -> bool,
+    keep: impl FnMut(&i64, &mut ExtendedNpcEntity) -> bool,
 ) {
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.npc_entities.retain(|bid, npc| {
-            if npc.solar_system_id != solar_system_id {
-                return true;
-            }
-            keep(bid, npc)
-        });
+    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+        rt.retain_npc_entities_in_system(solar_system_id, keep);
     });
 }
 
@@ -1533,7 +640,7 @@ pub fn mutate_extended_npcs_in_system(
     solar_system_id: u32,
     mut f: impl FnMut(&mut ExtendedNpcEntity),
 ) {
-    with_mut_combat_runtime(ctx, |rt| {
+    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
         for npc in rt.npc_entities.values_mut() {
             if npc.solar_system_id == solar_system_id {
                 f(npc);
@@ -1554,16 +661,8 @@ pub fn commit_extended_npc_ai_step(
     if removed_ids.is_empty() && iter.peek().is_none() {
         return;
     }
-    with_mut_combat_runtime(ctx, |rt| {
-        for dead_id in removed_ids {
-            if rt
-                .npc_entities
-                .get(dead_id)
-                .is_some_and(|e| e.solar_system_id == solar_system_id)
-            {
-                rt.npc_entities.remove(dead_id);
-            }
-        }
+    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+        let _ = rt.remove_npc_entities_in_system(solar_system_id, removed_ids.iter().copied());
         for (nid, npc) in iter {
             let npc = scope_extended_npc_to_system(npc, solar_system_id);
             if rt
@@ -1579,27 +678,37 @@ pub fn commit_extended_npc_ai_step(
 
 /// Cluster-wide snapshot of all [`ExtendedNpcEntity`] records (for cross-system telemetry/ticks).
 pub fn all_extended_npcs(ctx: &ServerContext) -> Vec<ExtendedNpcEntity> {
-    with_combat_runtime(ctx, |rt| rt.npc_entities.values().cloned().collect())
+    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+        rt.npc_entities.values().cloned().collect()
+    })
 }
 
 /// Cluster-wide list of all tracked [`ExtendedNpcEntity`] ball IDs.
 pub fn extended_npc_ball_ids(ctx: &ServerContext) -> Vec<i64> {
-    with_combat_runtime(ctx, |rt| rt.npc_entities.keys().copied().collect())
+    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+        rt.npc_entities.keys().copied().collect()
+    })
 }
 
 /// Total number of tracked [`ExtendedNpcEntity`] records across all solar systems.
 pub fn extended_npc_count(ctx: &ServerContext) -> usize {
-    with_combat_runtime(ctx, |rt| rt.npc_entities.len())
+    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+        rt.npc_entities.len()
+    })
 }
 
 /// Returns a cloned [`ExtendedNpcEntity`] for `ball_id` across any solar system (when `solar_system_id` is unavailable).
 pub fn get_extended_npc_any_system(ctx: &ServerContext, ball_id: i64) -> Option<ExtendedNpcEntity> {
-    with_combat_runtime(ctx, |rt| rt.npc_entities.get(&ball_id).cloned())
+    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+        rt.npc_entities.get(&ball_id).cloned()
+    })
 }
 
 /// Returns `true` when an [`ExtendedNpcEntity`] exists for `ball_id` in any solar system.
 pub fn has_extended_npc_any_system(ctx: &ServerContext, ball_id: i64) -> bool {
-    with_combat_runtime(ctx, |rt| rt.npc_entities.contains_key(&ball_id))
+    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+        rt.npc_entities.contains_key(&ball_id)
+    })
 }
 
 /// Removes and returns the [`ExtendedNpcEntity`] for `ball_id` across any solar system, if present.
@@ -1607,7 +716,9 @@ pub fn remove_extended_npc_any_system(
     ctx: &ServerContext,
     ball_id: i64,
 ) -> Option<ExtendedNpcEntity> {
-    with_mut_combat_runtime(ctx, |rt| rt.npc_entities.remove(&ball_id))
+    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+        rt.remove_npc_entity(ball_id)
+    })
 }
 
 /// Mutates the [`ExtendedNpcEntity`] for `ball_id` across any solar system in place if present.
@@ -1616,142 +727,93 @@ pub fn mutate_extended_npc_any_system<R>(
     ball_id: i64,
     f: impl FnOnce(&mut ExtendedNpcEntity) -> R,
 ) -> Option<R> {
-    with_mut_combat_runtime(ctx, |rt| rt.npc_entities.get_mut(&ball_id).map(f))
+    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+        rt.npc_entities.get_mut(&ball_id).map(f)
+    })
 }
 
 /// Clears all tracked [`ExtendedNpcEntity`] records across all solar systems (test/testkit only).
 #[cfg(any(test, feature = "testkit"))]
 pub fn clear_all_extended_npcs(ctx: &ServerContext) {
-    with_mut_combat_runtime(ctx, |rt| {
-        rt.npc_entities.clear();
+    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+        rt.clear_all_npc_entities();
     });
 }
 
-/// Syncs `combat_ephemeral` with persisted DB state (`0` DB writes) and applies in-memory
-/// insert-if-absent / removal mutations scoped to `solar_system_id` (`#1541`, `#1542`).
-pub(crate) fn sync_and_update_extended_npcs_no_db_write(
-    db: &eve_db::WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+/// Applies insert-if-absent and removal mutations to `npc_runtime` scoped to `solar_system_id`
+/// without touching the world repository (`#1541`, `#1542`).
+pub(crate) fn apply_extended_npc_updates_in_system(
+    npc_runtime: &NpcRuntimeLock,
     solar_system_id: u32,
     inserts: impl IntoIterator<Item = ExtendedNpcEntity>,
     removals: &[i64],
 ) {
-    rehydrate_combat_runtime_locks_with_hook(db, combat_ephemeral, false, || {});
     let mut iter = inserts.into_iter().peekable();
     if iter.peek().is_none() && removals.is_empty() {
         return;
     }
-    let mut rt = combat_ephemeral.write().unwrap_or_else(|e| e.into_inner());
-    for ent in iter {
-        let ent = scope_extended_npc_to_system(ent, solar_system_id);
-        rt.npc_entities.entry(ent.ball_id).or_insert(ent);
-    }
-    for bid in removals {
-        if rt
-            .npc_entities
-            .get(bid)
-            .is_some_and(|e| e.solar_system_id == solar_system_id)
-        {
-            rt.npc_entities.remove(bid);
+    npc_runtime_store::mutate(npc_runtime, |rt| {
+        for ent in iter {
+            let ent = scope_extended_npc_to_system(ent, solar_system_id);
+            rt.npc_entities.entry(ent.ball_id).or_insert(ent);
         }
-    }
-}
-
-/// Decodes persisted [`ExtendedNpcEntity`] records for `solar_system_id` from `snap`.
-pub(crate) fn persisted_extended_npcs_in_system_in_snap(
-    snap: &eve_db::WorldStateSnapshot,
-    solar_system_id: u32,
-) -> Vec<ExtendedNpcEntity> {
-    let mut persisted = CombatRuntimeState::default();
-    persisted.sync_from_persisted(&snap.combat_crimewatch_state);
-    persisted
-        .npc_entities
-        .into_values()
-        .filter(|e| e.solar_system_id == solar_system_id)
-        .collect()
-}
-
-/// Removes persisted [`ExtendedNpcEntity`] entries matching `ball_ids` in `solar_system_id`
-/// directly inside an open DB snapshot transaction (`#1541`).
-pub(crate) fn remove_extended_npcs_in_snap(
-    snap: &mut eve_db::WorldStateSnapshot,
-    solar_system_id: u32,
-    ball_ids: &[i64],
-) {
-    if ball_ids.is_empty() {
-        return;
-    }
-    with_mut_combat_runtime_in_snap(snap, |rt| {
-        for bid in ball_ids {
-            if rt
-                .npc_entities
-                .get(bid)
-                .is_some_and(|e| e.solar_system_id == solar_system_id)
-            {
-                rt.npc_entities.remove(bid);
-            }
-        }
+        let _ = rt.remove_npc_entities_in_system(solar_system_id, removals.iter().copied());
     });
 }
 
-/// Read-only presence check against `combat_ephemeral` without rehydrating (`#1541`).
-pub(crate) fn needs_extended_npc_sync_no_rehydrate(
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+/// Read-only presence check against `npc_runtime` (`#1541`).
+pub(crate) fn extended_npc_state_differs(
+    npc_runtime: &NpcRuntimeLock,
     solar_system_id: u32,
     expected_present: &[i64],
     expected_absent: &[i64],
 ) -> bool {
-    let rt = combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
-    let has = |bid: &i64| {
-        rt.npc_entities
-            .get(bid)
-            .is_some_and(|e| e.solar_system_id == solar_system_id)
-    };
-    expected_present.iter().any(|bid| !has(bid)) || expected_absent.iter().any(has)
+    npc_runtime_store::read(npc_runtime, |rt| {
+        let has = |bid: &i64| {
+            rt.npc_entities
+                .get(bid)
+                .is_some_and(|e| e.solar_system_id == solar_system_id)
+        };
+        expected_present.iter().any(|bid| !has(bid)) || expected_absent.iter().any(has)
+    })
 }
 
 /// System-scoped view over extended NPC entries during an atomic DB+runtime transaction (`#1541`).
 pub(crate) struct SystemExtendedNpcsTx<'a> {
     solar_system_id: u32,
-    npc_entities: &'a mut HashMap<i64, ExtendedNpcEntity>,
+    rt: &'a mut NpcRuntimeState,
 }
 
 impl SystemExtendedNpcsTx<'_> {
     pub(crate) fn contains(&self, ball_id: i64) -> bool {
-        self.npc_entities
+        self.rt
+            .npc_entities
             .get(&ball_id)
             .is_some_and(|e| e.solar_system_id == self.solar_system_id)
     }
 
     pub(crate) fn remove(&mut self, ball_id: i64) -> Option<ExtendedNpcEntity> {
-        if self
-            .npc_entities
-            .get(&ball_id)
-            .is_some_and(|e| e.solar_system_id == self.solar_system_id)
-        {
-            self.npc_entities.remove(&ball_id)
-        } else {
-            None
-        }
+        self.rt
+            .remove_npc_entity_in_system(self.solar_system_id, ball_id)
     }
 
     pub(crate) fn insert_if_absent(&mut self, entity: ExtendedNpcEntity) {
         let entity = scope_extended_npc_to_system(entity, self.solar_system_id);
-        self.npc_entities.entry(entity.ball_id).or_insert(entity);
+        self.rt.npc_entities.entry(entity.ball_id).or_insert(entity);
     }
 }
 
 /// Executes `f` atomically against an open DB snapshot transaction and system-scoped extended NPCs.
-pub(crate) fn with_mut_extended_npcs_tx_locks<R>(
+pub(crate) fn with_mut_system_extended_npcs<R>(
     db: &eve_db::WorldRepository,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<CombatRuntimeState>,
+    npc_runtime: &NpcRuntimeLock,
     solar_system_id: u32,
     f: impl FnOnce(&mut eve_db::WorldStateSnapshot, &mut SystemExtendedNpcsTx<'_>) -> R,
 ) -> R {
-    with_mut_combat_runtime_tx_locks(db, combat_ephemeral, |snap, rt| {
+    npc_runtime_store::with_mut_world_and_npc_runtime(db, npc_runtime, |snap, rt| {
         let mut tx = SystemExtendedNpcsTx {
             solar_system_id,
-            npc_entities: &mut rt.npc_entities,
+            rt,
         };
         f(snap, &mut tx)
     })
@@ -2672,9 +1734,10 @@ mod extended_npc_facade_tests {
     }
 
     #[test]
-    fn extended_npc_facade_no_db_write_tx_locks_and_snap_helpers() {
+    fn extended_npc_facade_updates_diff_and_tx_locks() {
         let (ctx, _session, _char_id, _ship_id, sys_a) = make_fighter_ctx_and_session();
         let sys_b = sys_a + 1;
+        let lock = ctx.systems.npc_runtime_lock();
 
         let mut live_a = sample_npc(301, sys_a, 17_001);
         live_a.target_id = Some(777);
@@ -2682,9 +1745,8 @@ mod extended_npc_facade_tests {
         insert_extended_npc(&ctx, sys_b, sample_npc(302, sys_b, 17_002));
 
         let commits_before = ctx.db.tx_commit_count();
-        sync_and_update_extended_npcs_no_db_write(
-            &ctx.db,
-            ctx.combat_ephemeral.as_ref(),
+        apply_extended_npc_updates_in_system(
+            &lock,
             sys_a,
             [sample_npc(301, sys_a, 99_999), sample_npc(303, sys_a, 17_003)],
             &[302],
@@ -2698,20 +1760,20 @@ mod extended_npc_facade_tests {
         assert!(has_extended_npc(&ctx, sys_a, 303));
         assert!(has_extended_npc(&ctx, sys_b, 302));
 
-        assert!(!needs_extended_npc_sync_no_rehydrate(
-            ctx.combat_ephemeral.as_ref(),
+        assert!(!extended_npc_state_differs(
+            &lock,
             sys_a,
             &[301, 303],
             &[302],
         ));
-        assert!(needs_extended_npc_sync_no_rehydrate(
-            ctx.combat_ephemeral.as_ref(),
+        assert!(extended_npc_state_differs(
+            &lock,
             sys_a,
             &[301, 304],
             &[],
         ));
 
-        with_mut_extended_npcs_tx_locks(&ctx.db, ctx.combat_ephemeral.as_ref(), sys_a, |_, tx| {
+        with_mut_system_extended_npcs(&ctx.db, &lock, sys_a, |_, tx| {
             assert!(tx.contains(301));
             assert!(!tx.contains(302));
             assert_eq!(tx.remove(302), None);
@@ -2721,34 +1783,13 @@ mod extended_npc_facade_tests {
         assert!(!has_extended_npc(&ctx, sys_a, 303));
         assert!(has_extended_npc(&ctx, sys_a, 304));
         assert!(has_extended_npc(&ctx, sys_b, 302));
-
-        let snap_ids: Vec<i64> = ctx.db.with_snapshot(|snap| {
-            persisted_extended_npcs_in_system_in_snap(snap, sys_a)
-                .into_iter()
-                .map(|e| e.ball_id)
-                .collect()
-        });
-        assert!(snap_ids.contains(&301) && snap_ids.contains(&304));
-        assert!(!snap_ids.contains(&302));
-
-        ctx.db.with_mut_snapshot(|snap| {
-            remove_extended_npcs_in_snap(snap, sys_a, &[301, 302]);
-        });
-        let snap_after: Vec<i64> = ctx.db.with_snapshot(|snap| {
-            persisted_extended_npcs_in_system_in_snap(snap, sys_a)
-                .into_iter()
-                .map(|e| e.ball_id)
-                .collect()
-        });
-        assert!(!snap_after.contains(&301));
-        assert!(snap_after.contains(&304));
-        assert!(has_extended_npc(&ctx, sys_b, 302));
     }
 
     #[test]
     fn extended_npc_facade_locks_batch_ai_step_and_any_system_helpers() {
         let (ctx, _session, _char_id, _ship_id, sys_a) = make_fighter_ctx_and_session();
         let sys_b = sys_a + 1;
+        let lock = ctx.systems.npc_runtime_lock();
 
         insert_extended_npc(&ctx, sys_a, sample_npc(401, sys_a, 18_001));
         insert_extended_npc(&ctx, sys_a, sample_npc(402, sys_a, 18_002));
@@ -2763,12 +1804,12 @@ mod extended_npc_facade_tests {
 
         // `remove_extended_npc_with_locks` enforces system scoping.
         assert_eq!(
-            remove_extended_npc_with_locks(&ctx.db, ctx.combat_ephemeral.as_ref(), sys_b, 401),
+            remove_extended_npc_with_locks(&lock, sys_b, 401),
             None
         );
         assert!(has_extended_npc(&ctx, sys_a, 401));
         let removed_401 =
-            remove_extended_npc_with_locks(&ctx.db, ctx.combat_ephemeral.as_ref(), sys_a, 401)
+            remove_extended_npc_with_locks(&lock, sys_a, 401)
                 .expect("removed 401 in sys_a");
         assert_eq!(removed_401.ball_id, 401);
         assert!(!has_extended_npc(&ctx, sys_a, 401));

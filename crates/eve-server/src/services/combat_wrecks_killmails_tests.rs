@@ -5,7 +5,7 @@
 mod combat_wrecks_loot_ops_cov_tests;
 
 use super::*;
-use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::{
+use crate::services::npc_runtime_test_helpers::{
     contains_self_destruct, seed_self_destruct, self_destruct_count,
 };
 use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::{
@@ -845,8 +845,9 @@ async fn self_destruct_rpc_cancel_concurrent_with_lifecycle_has_zero_post_cancel
             Some(&PyRep::Bool(true))
         );
 
-        let expected_generation =
-            with_combat_runtime(&ctx, |rt| rt.self_destruct_generation(ship_id));
+        let expected_generation = ctx.db.with_snapshot(|snap| {
+            crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, ship_id)
+        });
         ctx.clock().advance_secs(120);
         let t_due = ctx.now_unix();
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(4));
@@ -1764,4 +1765,374 @@ async fn cloaked_self_destruct_and_docked_abort_reject_without_mutating_db_or_ru
         .unwrap()
         .expect("in-space AbortSelfDestruct must succeed");
     assert_eq!(abort_ok.dict_get("aborted"), Some(&PyRep::Bool(true)));
+}
+
+#[tokio::test]
+async fn self_destruct_try_with_mut_snapshot_rejects_and_rolls_back_atomically() {
+    let (ctx, mut session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
+    let ship_type = ctx.db.with_snapshot(|snap| snap.items[&ship_id].type_id);
+    let sys_h = ctx.systems.get_or_spawn(sys_id);
+    sys_h
+        .spawn_ball_with_combat(
+            Ball {
+                id: ship_id,
+                type_id: ship_type,
+                position: DVec3::ZERO,
+                velocity: DVec3::ZERO,
+                max_velocity: 200.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState::default(),
+        )
+        .await
+        .unwrap();
+
+    let kw = HashMap::new();
+    let (epoch_0, tx_0) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let (sd_0, gens_0) = ctx.db.with_snapshot(|snap| {
+        (
+            snap.sp6_lifecycle.self_destructs.clone(),
+            snap.sp6_lifecycle.self_destruct_generations.clone(),
+        )
+    });
+    assert!(sd_0.is_empty());
+    assert!(gens_0.is_empty());
+
+    // 1. Mismatched pickid rejects with exact InvalidShip error and leaves epoch/maps unchanged.
+    let bad_pick_id = ship_id + 1;
+    let pick_err = handle_wrecks_killmails(
+        &ctx,
+        &mut session,
+        "ship",
+        "SelfDestruct",
+        &[PyRep::Integer(bad_pick_id)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect_err("mismatched SelfDestruct pickid must reject");
+    let expected_pick_msg = format!(
+        "Self-destruct target ship {bad_pick_id} does not match active ship {ship_id}"
+    );
+    assert_eq!(pick_err.code, "InvalidShip");
+    assert_eq!(pick_err.message, expected_pick_msg);
+    assert_eq!(
+        pick_err.client_error,
+        Some(Box::new(eve_proto::ClientError::CustomInfo(format!(
+            "InvalidShip: {expected_pick_msg}"
+        ))))
+    );
+    assert_eq!(ctx.db.state_epoch(), epoch_0);
+    assert_eq!(ctx.db.tx_commit_count(), tx_0);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.sp6_lifecycle.self_destructs, sd_0);
+        assert_eq!(snap.sp6_lifecycle.self_destruct_generations, gens_0);
+        assert_eq!(
+            crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, ship_id),
+            0
+        );
+    });
+
+    // 2. DB-docked character rejects with exact CannotSelfDestructWhileDocked error and also
+    //    verifies try_with_mut_snapshot rolls back partial writes when preconditions fail inside tx.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().station_id = Some(60_003_760);
+    });
+    let (epoch_docked, tx_docked) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let (sd_docked, gens_docked) = ctx.db.with_snapshot(|snap| {
+        (
+            snap.sp6_lifecycle.self_destructs.clone(),
+            snap.sp6_lifecycle.self_destruct_generations.clone(),
+        )
+    });
+
+    let dock_err = handle_wrecks_killmails(&ctx, &mut session, "ship", "SelfDestruct", &[], &kw)
+        .await
+        .unwrap()
+        .expect_err("DB-docked SelfDestruct must reject");
+    assert_eq!(dock_err.code, "CannotSelfDestructWhileDocked");
+    assert_eq!(
+        dock_err.message,
+        "Cannot self-destruct a ship while docked in a station or structure"
+    );
+    assert_eq!(ctx.db.state_epoch(), epoch_docked);
+    assert_eq!(ctx.db.tx_commit_count(), tx_docked);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.sp6_lifecycle.self_destructs, sd_docked);
+        assert_eq!(snap.sp6_lifecycle.self_destruct_generations, gens_docked);
+    });
+
+    let tx_precheck_err: BridgeRpcError = ctx
+        .db
+        .try_with_mut_snapshot(|snap| {
+            crate::services::combat_crimewatch::bump_self_destruct_generation_in_snap(
+                snap, ship_id,
+            );
+            snap.sp6_lifecycle.as_inner_mut().self_destructs.insert(
+                ship_id,
+                eve_db::SelfDestructPersistedEntry {
+                    ship_id,
+                    char_id,
+                    solar_system_id: sys_id,
+                    started_unix: 100,
+                    detonate_at_unix: 220,
+                    sim_remaining_secs: Some(SELF_DESTRUCT_COUNTDOWN_SECS as f64),
+                },
+            );
+            validate_self_destruct_snap_preconditions(snap, char_id, sys_id, ship_id)?;
+            Ok(())
+        })
+        .expect_err("mid-closure precondition failure must roll back self-destruct mutations");
+    assert_eq!(tx_precheck_err.code, "CannotSelfDestructWhileDocked");
+    assert_eq!(
+        tx_precheck_err.message,
+        "Cannot self-destruct a ship while docked in a station or structure"
+    );
+    assert_eq!(ctx.db.state_epoch(), epoch_docked);
+    assert_eq!(ctx.db.tx_commit_count(), tx_docked);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.sp6_lifecycle.self_destructs, sd_docked);
+        assert_eq!(snap.sp6_lifecycle.self_destruct_generations, gens_docked);
+        assert_eq!(
+            crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, ship_id),
+            0
+        );
+    });
+
+    // 3. Undocked SelfDestruct entering try_with_mut_snapshot under a SQLite commit fault
+    //    returns BridgeRpcError instead of panicking and rolls back countdown + generation.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().station_id = None;
+    });
+    drop(ctx.drain_notifications_for_char(char_id));
+    let (epoch_undocked, tx_undocked) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let (sd_undocked, gens_undocked) = ctx.db.with_snapshot(|snap| {
+        (
+            snap.sp6_lifecycle.self_destructs.clone(),
+            snap.sp6_lifecycle.self_destruct_generations.clone(),
+        )
+    });
+    ctx.db.set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
+
+    let commit_err = handle_wrecks_killmails(&ctx, &mut session, "ship", "SelfDestruct", &[], &kw)
+        .await
+        .unwrap()
+        .expect_err("SQLite commit fault inside SelfDestruct try_with_mut_snapshot must return Err");
+    assert_eq!(commit_err.code, "PersistenceFailure");
+    assert!(commit_err.message.contains("injected fault at SQLite COMMIT"));
+    assert_eq!(ctx.db.state_epoch(), epoch_undocked);
+    assert_eq!(ctx.db.tx_commit_count(), tx_undocked);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.sp6_lifecycle.self_destructs, sd_undocked);
+        assert_eq!(snap.sp6_lifecycle.self_destruct_generations, gens_undocked);
+        assert_eq!(
+            crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, ship_id),
+            0
+        );
+    });
+    assert!(ctx
+        .drain_notifications_for_char(char_id)
+        .iter()
+        .all(|n| n.event != "OnRemoteMessage"));
+
+    // 4. Subsequent normal SelfDestruct succeeds cleanly after rollback.
+    let ok = handle_wrecks_killmails(&ctx, &mut session, "ship", "SelfDestruct", &[], &kw)
+        .await
+        .unwrap()
+        .expect("SelfDestruct succeeds after commit fault clears");
+    assert_eq!(ok.dict_get("countdownStarted"), Some(&PyRep::Bool(true)));
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.sp6_lifecycle.self_destructs.contains_key(&ship_id));
+        assert_eq!(
+            crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, ship_id),
+            1
+        );
+    });
+}
+
+#[tokio::test]
+async fn abort_self_destruct_try_with_mut_snapshot_rejects_and_rolls_back_atomically() {
+    let (ctx, mut session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
+    let ship_type = ctx.db.with_snapshot(|snap| snap.items[&ship_id].type_id);
+    let sys_h = ctx.systems.get_or_spawn(sys_id);
+    sys_h
+        .spawn_ball_with_combat(
+            Ball {
+                id: ship_id,
+                type_id: ship_type,
+                position: DVec3::ZERO,
+                velocity: DVec3::ZERO,
+                max_velocity: 200.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState::default(),
+        )
+        .await
+        .unwrap();
+
+    let kw = HashMap::new();
+    let start_res = handle_wrecks_killmails(&ctx, &mut session, "ship", "SelfDestruct", &[], &kw)
+        .await
+        .unwrap()
+        .expect("SelfDestruct start succeeds");
+    assert_eq!(start_res.dict_get("countdownStarted"), Some(&PyRep::Bool(true)));
+    drop(ctx.drain_notifications_for_char(char_id));
+
+    let (epoch_armed, tx_armed) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let (sd_armed, gens_armed) = ctx.db.with_snapshot(|snap| {
+        (
+            snap.sp6_lifecycle.self_destructs.clone(),
+            snap.sp6_lifecycle.self_destruct_generations.clone(),
+        )
+    });
+    assert!(sd_armed.contains_key(&ship_id));
+    assert_eq!(gens_armed.get(&ship_id), Some(&1));
+
+    // 1. Mismatched pickid rejects AbortSelfDestruct with exact InvalidShip error and
+    //    preserves armed countdown, generation map, state_epoch, and tx_commit_count.
+    let bad_pick_id = ship_id + 77;
+    let pick_err = handle_wrecks_killmails(
+        &ctx,
+        &mut session,
+        "ship",
+        "AbortSelfDestruct",
+        &[PyRep::Integer(bad_pick_id)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect_err("mismatched AbortSelfDestruct pickid must reject");
+    let expected_pick_msg = format!(
+        "Self-destruct target ship {bad_pick_id} does not match active ship {ship_id}"
+    );
+    assert_eq!(pick_err.code, "InvalidShip");
+    assert_eq!(pick_err.message, expected_pick_msg);
+    assert_eq!(
+        pick_err.client_error,
+        Some(Box::new(eve_proto::ClientError::CustomInfo(format!(
+            "InvalidShip: {expected_pick_msg}"
+        ))))
+    );
+    assert_eq!(ctx.db.state_epoch(), epoch_armed);
+    assert_eq!(ctx.db.tx_commit_count(), tx_armed);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.sp6_lifecycle.self_destructs, sd_armed);
+        assert_eq!(snap.sp6_lifecycle.self_destruct_generations, gens_armed);
+    });
+
+    // 2. DB-docked character rejects AbortSelfDestruct with exact CannotSelfDestructWhileDocked
+    //    error and preserves armed countdown and generation map.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().station_id = Some(60_003_760);
+    });
+    let (epoch_docked, tx_docked) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let (sd_docked, gens_docked) = ctx.db.with_snapshot(|snap| {
+        (
+            snap.sp6_lifecycle.self_destructs.clone(),
+            snap.sp6_lifecycle.self_destruct_generations.clone(),
+        )
+    });
+    let dock_err =
+        handle_wrecks_killmails(&ctx, &mut session, "ship", "AbortSelfDestruct", &[], &kw)
+            .await
+            .unwrap()
+            .expect_err("DB-docked AbortSelfDestruct must reject");
+    assert_eq!(dock_err.code, "CannotSelfDestructWhileDocked");
+    assert_eq!(
+        dock_err.message,
+        "Cannot self-destruct a ship while docked in a station or structure"
+    );
+    assert_eq!(ctx.db.state_epoch(), epoch_docked);
+    assert_eq!(ctx.db.tx_commit_count(), tx_docked);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.sp6_lifecycle.self_destructs, sd_docked);
+        assert_eq!(snap.sp6_lifecycle.self_destruct_generations, gens_docked);
+    });
+
+    // 3. Undock in DB, then verify mid-closure Err inside try_with_mut_snapshot rolls back both
+    //    countdown removal and generation bump while returning the exact BridgeRpcError.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().station_id = None;
+    });
+    let (epoch_pre_tx, tx_pre_tx) = (ctx.db.state_epoch(), ctx.db.tx_commit_count());
+    let (sd_pre_tx, gens_pre_tx) = ctx.db.with_snapshot(|snap| {
+        (
+            snap.sp6_lifecycle.self_destructs.clone(),
+            snap.sp6_lifecycle.self_destruct_generations.clone(),
+        )
+    });
+    let tx_pick_err: BridgeRpcError = ctx
+        .db
+        .try_with_mut_snapshot(|snap| {
+            drop(
+                snap.sp6_lifecycle
+                    .as_inner_mut()
+                    .self_destructs
+                    .remove(&ship_id),
+            );
+            crate::services::combat_crimewatch::bump_self_destruct_generation_in_snap(
+                snap, ship_id,
+            );
+            validate_optional_self_destruct_pickid(&[PyRep::Integer(bad_pick_id)], &kw, ship_id)?;
+            Ok(())
+        })
+        .expect_err("mid-closure InvalidShip must roll back abort mutations");
+    assert_eq!(tx_pick_err.code, "InvalidShip");
+    assert_eq!(tx_pick_err.message, expected_pick_msg);
+    assert_eq!(ctx.db.state_epoch(), epoch_pre_tx);
+    assert_eq!(ctx.db.tx_commit_count(), tx_pre_tx);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.sp6_lifecycle.self_destructs, sd_pre_tx);
+        assert_eq!(snap.sp6_lifecycle.self_destruct_generations, gens_pre_tx);
+    });
+
+    // 4. Armed AbortSelfDestruct entering try_with_mut_snapshot under a SQLite commit fault
+    //    returns BridgeRpcError instead of panicking and rolls back removal + generation bump.
+    ctx.db.set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
+    let commit_err =
+        handle_wrecks_killmails(&ctx, &mut session, "ship", "AbortSelfDestruct", &[], &kw)
+            .await
+            .unwrap()
+            .expect_err(
+                "SQLite commit fault inside AbortSelfDestruct try_with_mut_snapshot must return Err",
+            );
+    assert_eq!(commit_err.code, "PersistenceFailure");
+    assert!(commit_err.message.contains("injected fault at SQLite COMMIT"));
+    assert_eq!(ctx.db.state_epoch(), epoch_pre_tx);
+    assert_eq!(ctx.db.tx_commit_count(), tx_pre_tx);
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.sp6_lifecycle.self_destructs, sd_pre_tx);
+        assert_eq!(snap.sp6_lifecycle.self_destruct_generations, gens_pre_tx);
+        assert_eq!(
+            crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, ship_id),
+            1
+        );
+    });
+    assert!(ctx
+        .drain_notifications_for_char(char_id)
+        .iter()
+        .all(|n| n.event != "OnRemoteMessage"));
+
+    // 5. Subsequent normal AbortSelfDestruct succeeds cleanly once commit fault clears.
+    let abort_ok =
+        handle_wrecks_killmails(&ctx, &mut session, "ship", "AbortSelfDestruct", &[], &kw)
+            .await
+            .unwrap()
+            .expect("AbortSelfDestruct succeeds after commit fault clears");
+    assert_eq!(abort_ok.dict_get("aborted"), Some(&PyRep::Bool(true)));
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.sp6_lifecycle.self_destructs.contains_key(&ship_id));
+        assert_eq!(
+            crate::services::combat_crimewatch::self_destruct_generation_in_snap(snap, ship_id),
+            2
+        );
+    });
 }

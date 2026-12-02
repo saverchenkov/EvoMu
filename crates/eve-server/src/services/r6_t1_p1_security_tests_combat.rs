@@ -6,7 +6,7 @@ use crate::services::combat_crimewatch::combat_missiles_aoe::step_missiles_and_b
 use crate::services::combat_crimewatch::{
     set_char_safety_level, ActiveBreacherDot, SafetyLevel,
 };
-use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::assist_log_for_ship;
+use crate::services::npc_runtime_test_helpers::assist_log_for_ship;
 use crate::services::space_destiny::space_cyno_filaments;
 use crate::services::tactical_modules::apply_projected_remote_assistance;
 use crate::system_actor::ActiveModuleCycle;

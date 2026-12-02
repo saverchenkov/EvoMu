@@ -12,13 +12,12 @@ use super::context::{
     ActiveFighterSquadron, ActiveMoonSurveyProbe, ActiveScannerProbe, ModuleCooldownEntry,
     ServerContext,
 };
-use crate::services::combat_crimewatch::{
-    flush_combat_runtime_to_db, rehydrate_combat_runtime_from_db_forced,
-};
+use crate::services::combat_crimewatch::{EncounterWaveDirector, ExtendedNpcEntity};
 use crate::services::fleet_social::fleet_social_fleets::{FleetAdvertState, FleetSetupRecord};
 use crate::services::fleet_social::fleet_social_persistence::{
     hydrate_social_state_from_db, persist_social_state,
 };
+use crate::services::npc_runtime_store;
 use crate::services::space_mining_harvest::PhasedAsteroidFieldState;
 use crate::services::tactical_module_mechanics::{ActiveInterdictionProbe, LauncherFireStamp};
 use crate::services::tactical_modules::ProjectedRemoteAssistance;
@@ -26,10 +25,12 @@ use crate::services::tactical_modules_probes::{ActiveWubbleDebuff, PendingWubble
 use eve_db::sqlite_store::domain_rows::{from_checked_domain_json, to_checked_domain_json};
 use eve_db::sqlite_store::system_checkpoint::{
     current_unix_secs, ensure_system_checkpoint_schema, has_any_system_checkpoints,
-    load_all_checkpoints_for_kind, purge_crash_lost_checkpoints, replace_checkpoint_kinds_batch,
-    retire_legacy_server_runtime_blobs, CLUSTER_SYSTEM_ID, KIND_FLEET_EXTRAS, KIND_MOON_PROBES,
-    KIND_PHASED_ASTEROID_FIELDS, KIND_SCAN_PROGRESS, KIND_SCAN_SIGNATURES, KIND_SOCIAL_EXTRAS,
-    KIND_SYSTEM_SIM_TIME, KIND_TACTICAL_DURABLE,
+    load_all_checkpoints_for_kind, load_all_raw_checkpoints_for_kind,
+    purge_crash_lost_checkpoints, replace_checkpoint_kinds_batch,
+    retire_legacy_server_runtime_blobs, CLUSTER_SYSTEM_ID, KIND_ENCOUNTER_WAVES,
+    KIND_EXTENDED_NPCS, KIND_FLEET_EXTRAS, KIND_MOON_PROBES, KIND_PHASED_ASTEROID_FIELDS,
+    KIND_SCAN_PROGRESS, KIND_SCAN_SIGNATURES, KIND_SOCIAL_EXTRAS, KIND_SYSTEM_SIM_TIME,
+    KIND_TACTICAL_DURABLE,
 };
 use eve_db::{FleetRole, SessionChangeTimerRecord};
 
@@ -56,7 +57,7 @@ fn intern_ewar_kind(kind: &str) -> &'static str {
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct PersistedTacticalModulesPayload {
-    /// Tag: `0` => keyed by `db_ptr_key`, `1` => keyed by `instance_id`.
+    /// Tag: `0` => keyed by database identity (legacy tag 0), `1` => keyed by `instance_id`.
     remote_assistance: Vec<((u8, i64), Vec<ProjectedRemoteAssistance>)>,
     lance_caster_lock_until: Vec<((u8, i64), u64)>,
     lance_victim_debuff_until: Vec<((u8, i64), u64)>,
@@ -532,6 +533,12 @@ fn collect_checkpoint_batch_from_ctx(ctx: &ServerContext) -> Vec<(&'static str, 
     let sim_times_raw = ctx.systems.snapshot_system_sim_times_s();
     let fleet_extras = PersistedFleetExtrasPayload::from_ctx(ctx);
     let social_extras = PersistedSocialExtrasRuntimePayload::from_ctx(ctx);
+    let (ext_npcs_raw, enc_waves_raw) =
+        npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+            let npcs: Vec<ExtendedNpcEntity> = rt.npc_entities.values().cloned().collect();
+            let waves: Vec<EncounterWaveDirector> = rt.encounter_waves.values().cloned().collect();
+            (npcs, waves)
+        });
 
     let mut moon_rows = Vec::with_capacity(moon_probes_raw.len());
     for probe in &moon_probes_raw {
@@ -540,6 +547,26 @@ fn collect_checkpoint_batch_from_ctx(ctx: &ServerContext) -> Vec<(&'static str, 
             probe.solar_system_id,
             probe.probe_id.to_string(),
             probe,
+        );
+    }
+
+    let mut ext_npc_rows = Vec::with_capacity(ext_npcs_raw.len());
+    for entity in &ext_npcs_raw {
+        push_checked_row(
+            &mut ext_npc_rows,
+            entity.solar_system_id,
+            entity.ball_id.to_string(),
+            entity,
+        );
+    }
+
+    let mut enc_wave_rows = Vec::with_capacity(enc_waves_raw.len());
+    for wave in &enc_waves_raw {
+        push_checked_row(
+            &mut enc_wave_rows,
+            wave.solar_system_id,
+            wave.encounter_id.to_string(),
+            wave,
         );
     }
 
@@ -572,6 +599,8 @@ fn collect_checkpoint_batch_from_ctx(ctx: &ServerContext) -> Vec<(&'static str, 
 
     vec![
         (KIND_MOON_PROBES, moon_rows),
+        (KIND_EXTENDED_NPCS, ext_npc_rows),
+        (KIND_ENCOUNTER_WAVES, enc_wave_rows),
         (KIND_SYSTEM_SIM_TIME, sim_rows),
         (KIND_TACTICAL_DURABLE, durable_tac_rows),
         (KIND_FLEET_EXTRAS, fleet_rows),
@@ -594,6 +623,8 @@ fn load_checkpoints_into_ctx(ctx: &ServerContext, can_write_db: bool) -> Checkpo
         }
         let moon_probes =
             load_all_checkpoints_for_kind::<ActiveMoonSurveyProbe>(conn, KIND_MOON_PROBES)?;
+        let raw_ext_npcs = load_all_raw_checkpoints_for_kind(conn, KIND_EXTENDED_NPCS)?;
+        let raw_enc_waves = load_all_raw_checkpoints_for_kind(conn, KIND_ENCOUNTER_WAVES)?;
         let sigs =
             load_all_checkpoints_for_kind::<(i64, u32, i64)>(conn, KIND_SCAN_SIGNATURES)?;
         let prog =
@@ -624,6 +655,8 @@ fn load_checkpoints_into_ctx(ctx: &ServerContext, can_write_db: bool) -> Checkpo
         )?;
         Ok(Some((
             moon_probes,
+            raw_ext_npcs,
+            raw_enc_waves,
             sigs,
             prog,
             phased,
@@ -636,6 +669,8 @@ fn load_checkpoints_into_ctx(ctx: &ServerContext, can_write_db: bool) -> Checkpo
 
     let (
         moon_probes,
+        raw_ext_npcs,
+        raw_enc_waves,
         sigs,
         prog,
         phased,
@@ -645,9 +680,71 @@ fn load_checkpoints_into_ctx(ctx: &ServerContext, can_write_db: bool) -> Checkpo
         social_extras,
     ) = match loaded {
         Ok(Some(data)) => data,
-        Ok(None) => return CheckpointLoadOutcome::Empty,
+        Ok(None) => {
+            npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+                *rt = Default::default();
+            });
+            return CheckpointLoadOutcome::Empty;
+        }
         Err(err) => return CheckpointLoadOutcome::Error(err),
     };
+
+    let mut ext_npcs: HashMap<i64, ExtendedNpcEntity> = HashMap::new();
+    for (sys_id, key, raw_json) in raw_ext_npcs {
+        match from_checked_domain_json::<ExtendedNpcEntity>(&raw_json) {
+            Ok(mut entity) => {
+                let ExtendedNpcEntity {
+                    solar_system_id: ref mut entity_sys_id,
+                    ..
+                } = entity;
+                if *entity_sys_id == 0 && sys_id != 0 {
+                    *entity_sys_id = sys_id;
+                }
+                ext_npcs.insert(entity.ball_id, entity);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    system_id = sys_id,
+                    key = %key,
+                    error = %err,
+                    "Skipping malformed extended_npcs checkpoint row"
+                );
+            }
+        }
+    }
+
+    let mut enc_waves: HashMap<u32, EncounterWaveDirector> = HashMap::new();
+    for (sys_id, key, raw_json) in raw_enc_waves {
+        match from_checked_domain_json::<EncounterWaveDirector>(&raw_json) {
+            Ok(mut wave) => {
+                let EncounterWaveDirector {
+                    solar_system_id: ref mut wave_sys_id,
+                    ..
+                } = wave;
+                if *wave_sys_id == 0 && sys_id != 0 {
+                    *wave_sys_id = sys_id;
+                }
+                enc_waves.insert(wave.encounter_id, wave);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    system_id = sys_id,
+                    key = %key,
+                    error = %err,
+                    "Skipping malformed encounter_waves checkpoint row"
+                );
+            }
+        }
+    }
+
+    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+        rt.npc_entities = ext_npcs;
+        rt.encounter_waves = enc_waves;
+        rt.behavior_debugging_active.clear();
+        rt.destroyed_npc_cache.clear();
+        rt.npc_scrambled_ships.clear();
+        rt.extended_npc_weapon_runtime.clear();
+    });
 
     ctx.systems
         .replace_all_moon_probes_sync(moon_probes.into_iter().map(|(_, _, v)| v).collect());
@@ -905,23 +1002,21 @@ impl ServerContext {
         self.retire_legacy_runtime_monolith_in_db();
     }
 
-    /// Flushes all gameplay-affecting runtime state across `ServerContext`, `CombatRuntimeState`,
-    /// social extras, and `QuasarGateway` into SQLite (`#592`).
+    /// Flushes all gameplay-affecting runtime state across `ServerContext`, `NpcRuntimeState`,
+    /// social extras, and `QuasarGateway` into SQLite (`#592`, `#1541`).
     pub fn sync_runtime_to_db(&self) {
         self.systems.flush_all_condition_checkpoints_to_db();
         self.systems.flush_all_fighter_checkpoints_to_db();
         self.persist_server_runtime_to_db();
-        flush_combat_runtime_to_db(self);
         let _ = persist_social_state(self);
         self.quasar_gateway.sync_all_to_db();
     }
 
-    /// Rehydrates all gameplay-affecting runtime state across `ServerContext`, `CombatRuntimeState`,
-    /// social extras, and `QuasarGateway` from SQLite (`#592`).
+    /// Rehydrates all gameplay-affecting runtime state across `ServerContext`, `NpcRuntimeState`,
+    /// social extras, and `QuasarGateway` from SQLite (`#592`, `#1541`).
     pub fn rehydrate_runtime_from_db(&self) {
         hydrate_social_state_from_db(self);
         self.hydrate_server_runtime_from_db();
-        rehydrate_combat_runtime_from_db_forced(self);
         self.quasar_gateway.rehydrate_all_from_db();
     }
 }

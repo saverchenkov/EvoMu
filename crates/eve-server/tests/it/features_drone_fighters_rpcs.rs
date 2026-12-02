@@ -634,7 +634,6 @@ use eve_destiny::{Ball, MovementMode};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_server::router::ServerContext;
-use eve_server::services::combat_crimewatch::with_combat_runtime;
 use eve_server::services::wallet_serverops::run_daily_downtime_and_jobs;
 use glam::DVec3;
 use std::collections::HashMap;
@@ -1197,7 +1196,10 @@ async fn test_b30_space_jetcan_mwd_module_cycles_and_mission_downtime() {
         respawned_types.push(ag_space.get_ball_snapshot(*nid).await.unwrap().unwrap().1.type_id);
     }
     assert_eq!(respawned_types, initial_types[1..]);
-    assert!(with_combat_runtime(&ctx, |rt| respawned_ids.iter().all(|id| rt.npc_entities.contains_key(id))));
+    assert!(eve_server::services::npc_runtime_store::read(
+        &ctx.systems.npc_runtime_lock(),
+        |rt| respawned_ids.iter().all(|id| rt.npc_entities.contains_key(id)),
+    ));
 
     // 4. `mobile_warp_disruptor-lifecycle`: Anchor completion from anchor_start_unix, bubble re-created after restart, removed after 2 days
     let null_sys_id = 30_004_608u32;

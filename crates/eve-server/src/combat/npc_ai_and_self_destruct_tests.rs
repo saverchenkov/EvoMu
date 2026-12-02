@@ -507,7 +507,7 @@ async fn npc_ai_ball_destructions_drone_disconnected_assist_and_sleeper_interval
     use crate::services::combat_crimewatch::{
         AssistLogEntry, DroneSpaceState, ExtendedNpcEntity,
     };
-    use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::seed_assist_log;
+    use crate::services::npc_runtime_test_helpers::seed_assist_log;
     use crate::sp6_lifecycle::{with_mut_sp6_state, DisconnectedShipEntry};
 
     let mut ctx = test_ctx();
@@ -764,7 +764,7 @@ async fn death_pipeline_self_destruct_guards_nested_fittings_and_escape_frigate(
         drain_nested_ship_fittings, execute_live_self_destruct_sync, is_item_descendant_of_in_snap,
     };
     use crate::services::combat_crimewatch::AssistLogEntry;
-    use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::seed_assist_log;
+    use crate::services::npc_runtime_test_helpers::seed_assist_log;
 
     let ctx = test_ctx();
     let sys_id = 30_000_142u32;

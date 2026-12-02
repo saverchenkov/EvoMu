@@ -2,9 +2,6 @@
 
 use super::*;
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{
-    sync_combat_runtime_from_db, with_mut_combat_runtime, CombatRuntimeState,
-};
 use crate::services::combat_crimewatch::combat_missiles_aoe::{
     step_combat_system, step_missiles_and_breachers, step_system_weapon_effects_from_actor,
 };
@@ -234,27 +231,6 @@ async fn legacy_extended_runtime_json_migrates_once_and_never_rewrites() {
     });
 
     let ctx = ServerContext::with_sde_and_repository(sde, Arc::clone(&db));
-    sync_combat_runtime_from_db(&ctx);
-    let persisted_empty = with_mut_combat_runtime(&ctx, |rt| {
-        rt.behavior_debugging_active.insert(55_555);
-        rt.to_persisted()
-    });
-    assert!(
-        !persisted_empty.extended_runtime_json.contains("entropic_spools")
-            && !persisted_empty.extended_runtime_json.contains("in_flight_missiles")
-            && !persisted_empty.extended_runtime_json.contains("active_breacher_dots"),
-        "CombatRuntimeState::to_persisted must never emit migrated E1 maps: {}",
-        persisted_empty.extended_runtime_json
-    );
-
-    let mut rt_legacy = CombatRuntimeState::default();
-    let mut persisted_in = eve_db::PersistedCombatCrimewatchState::default();
-    persisted_in.extended_runtime_json = db.with_snapshot(|s| s.combat_crimewatch_state.extended_runtime_json.clone());
-    rt_legacy.sync_from_persisted(&persisted_in);
-    let legacy_reserialized = rt_legacy.to_persisted();
-    assert!(!legacy_reserialized.extended_runtime_json.contains("entropic_spools"));
-    assert!(!legacy_reserialized.extended_runtime_json.contains("in_flight_missiles"));
-    assert!(!legacy_reserialized.extended_runtime_json.contains("active_breacher_dots"));
 
     assert!(ctx.systems.get_handle(sys_b).is_none());
     let ha = ctx.systems.get_or_spawn(sys_a);
