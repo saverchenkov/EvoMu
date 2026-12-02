@@ -18,11 +18,12 @@ import json
 import re
 import subprocess
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from apply_move_manifest import load_manifest, normalize_repo_rel_path
+from apply_move_manifest import load_manifest, normalize_repo_rel_path, validate_no_cycles
 
 VALID_MECHANICAL_RULES = frozenset({"path_attr", "crate_prefix", "module_header"})
 
@@ -33,19 +34,29 @@ _FIRST_NON_HEADER_ITEM_RE = re.compile(
     r"(?:fn|struct|enum|union|trait|impl|const|static|type|macro_rules!)\b"
     r"|^\s*#\s*\[\s*(?:test|tokio::test|cfg\s*\([^)]*\btest\b)"
 )
+_IDENT_RE = r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*"
+_USE_ITEM_RE = rf"{_IDENT_RE}(?:\s+as\s+{_IDENT_RE})?"
+_USE_PUNCT_RE = r"(?:::|[{}*,])"
+_INNER_ATTR_RE = (
+    r'#!\s*\[(?:[^\[\]\n"]|"(?:\\.|[^"\\\n])*"'
+    r'|\[(?:[^\[\]\n"]|"(?:\\.|[^"\\\n])*")*\])*\]\s*(?://.*)?$'
+)
 _HEADER_LINE_RE = re.compile(
-    r"^\s*(?:"
-    r"$"
-    r"|//!.*"
-    r"|#!\s*\[.*"
-    r"|(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;\s*(?://.*)?$"
-    r"|(?:pub(?:\s*\([^)]*\))?\s+)?use\b.*"
-    r"|(?:pub(?:\s*\([^)]*\))?\s+)?extern\s+crate\b.*"
-    r"|//.*"
-    r")"
+    rf"^\s*(?:"
+    rf"$"
+    rf"|//.*"
+    rf"|{_INNER_ATTR_RE}"
+    rf"|(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+{_IDENT_RE}\s*;\s*(?://.*)?$"
+    rf"|(?:pub(?:\s*\([^)]*\))?\s+)?use\s+(?:{_USE_PUNCT_RE}\s*)*{_USE_ITEM_RE}"
+    rf"(?:(?:\s*{_USE_PUNCT_RE})+\s*{_USE_ITEM_RE})*(?:\s*{_USE_PUNCT_RE})*\s*(?:;\s*)?(?://.*)?$"
+    rf"|(?:pub(?:\s*\([^)]*\))?\s+)?extern\s+crate\s+{_IDENT_RE}(?:\s+as\s+{_IDENT_RE})?\s*;\s*(?://.*)?$"
+    rf")"
 )
 _USE_CONTINUATION_RE = re.compile(
-    r"^\s*(?:[A-Za-z_][A-Za-z0-9_:{}*,\s]*;?\s*(?://.*)?|(?:\}|self)[,;]?\s*(?://.*)?)$"
+    rf"^\s*(?:"
+    rf"(?:{_USE_PUNCT_RE}\s*)*{_USE_ITEM_RE}(?:(?:\s*{_USE_PUNCT_RE})+\s*{_USE_ITEM_RE})*(?:\s*{_USE_PUNCT_RE})*"
+    rf"|{_USE_PUNCT_RE}(?:\s*{_USE_PUNCT_RE})*"
+    rf")?\s*(?:;\s*)?(?://.*)?$"
 )
 
 
@@ -128,7 +139,7 @@ def load_move_specs(
 
     if resolved_fmt == "json":
         payload = json.loads(raw)
-        if isinstance(payload, dict) and "moves" in payload and len(payload) <= 3:
+        if isinstance(payload, dict) and isinstance(payload.get("moves"), (list, dict)):
             payload = payload["moves"]
         if isinstance(payload, list) and all(isinstance(x, dict) for x in payload):
             specs: list[MoveSpec] = []
@@ -174,6 +185,7 @@ def load_move_specs(
                 )
             if not specs and not allow_empty:
                 raise ValueError(f"manifest {manifest_path} contains zero move entries")
+            validate_no_cycles(seen_old, context=f"manifest {manifest_path}")
             return sorted(specs, key=lambda s: s.old_path)
 
     mapping = load_manifest(manifest_path, fmt=resolved_fmt, allow_empty=allow_empty)
@@ -250,41 +262,141 @@ def _normalize_path_attr(line: str) -> str:
 
 
 def _apply_prefix_rewrites(line: str, prefix_rewrites: list[tuple[str, str]]) -> str:
-    out = line
-    for old_pref, new_pref in sorted(prefix_rewrites, key=lambda kv: len(kv[0]), reverse=True):
+    if not prefix_rewrites:
+        return line
+    ordered = sorted(prefix_rewrites, key=lambda kv: len(kv[0]), reverse=True)
+    replacement_map = {old_pref: new_pref for old_pref, new_pref in ordered}
+    parts = []
+    for old_pref, _ in ordered:
         left = r"(?<![A-Za-z0-9_])" if (old_pref[0].isalnum() or old_pref[0] == "_") else ""
         right = r"(?![A-Za-z0-9_])" if (old_pref[-1].isalnum() or old_pref[-1] == "_") else ""
-        pat = re.compile(f"{left}{re.escape(old_pref)}{right}")
-        out = pat.sub(new_pref, out)
-    return out
+        parts.append(f"{left}{re.escape(old_pref)}{right}")
+    pat = re.compile("|".join(parts))
+    return pat.sub(lambda m: replacement_map[m.group(0)], line)
+
+
+def _split_lines_keepends(text: str) -> list[str]:
+    if not text:
+        return []
+    return re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+", text)
+
+
+def _line_eol(line: str) -> str:
+    if line.endswith("\r\n"):
+        return "\r\n"
+    if line.endswith("\n"):
+        return "\n"
+    if line.endswith("\r"):
+        return "\r"
+    return ""
 
 
 def _first_item_line_index(lines: list[str]) -> int:
     for idx, line in enumerate(lines):
-        if _FIRST_NON_HEADER_ITEM_RE.match(line):
+        if _FIRST_NON_HEADER_ITEM_RE.match(line.rstrip("\r\n")):
             return idx
     return len(lines)
 
 
+def _normalize_inner_attr(line: str) -> str | None:
+    stripped = line.strip()
+    if not re.match(r"^#!\s*\[", stripped):
+        return None
+    in_str = False
+    escaped = False
+    depth = 0
+    end_bracket = -1
+    for idx, ch in enumerate(stripped):
+        if escaped:
+            escaped = False
+            continue
+        if in_str:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                end_bracket = idx
+                break
+    if end_bracket < 0:
+        return None
+    trailing = stripped[end_bracket + 1 :].lstrip()
+    if trailing and not trailing.startswith("//"):
+        return None
+    body = stripped[stripped.index("[") + 1 : end_bracket]
+    body = re.sub(r"\s+", " ", body.strip())
+    body = re.sub(r"\s*([(),:\[\]=])\s*", r"\1", body)
+    return body
+
+
+def _check_header_attr_invariants(old_header_lines: list[str], new_header_lines: list[str]) -> str | None:
+    old_attrs = Counter(a for a in (_normalize_inner_attr(ln) for ln in old_header_lines) if a is not None)
+    new_attrs = Counter(a for a in (_normalize_inner_attr(ln) for ln in new_header_lines) if a is not None)
+    if new_attrs.get("forbid(unsafe_code)", 0) < old_attrs.get("forbid(unsafe_code)", 0):
+        return "module_header cannot remove #![forbid(unsafe_code)]"
+    for attr, count in sorted(new_attrs.items()):
+        if count > old_attrs.get(attr, 0):
+            if re.search(r"(?:^|[,(])allow\([^)]*\bunsafe_code\b", attr):
+                return f"module_header cannot add #![{attr}]"
+            if attr.startswith(("cfg(", "cfg_attr(")):
+                return f"module_header cannot add #![{attr}]"
+    return None
+
+
 def _is_header_only_lines(lines: list[str]) -> bool:
     in_multiline_use = False
-    for line in lines:
+    use_brace_depth = 0
+    for raw_line in lines:
+        line = raw_line.rstrip("\r\n")
         if _FIRST_NON_HEADER_ITEM_RE.match(line):
             return False
         stripped = line.strip()
         if not stripped:
             continue
         if in_multiline_use:
+            if stripped.startswith("//"):
+                continue
             if not _USE_CONTINUATION_RE.match(line):
                 return False
-            if ";" in stripped:
+            code = re.sub(r"//.*", "", line).strip()
+            for ch in code:
+                if ch == "{":
+                    use_brace_depth += 1
+                elif ch == "}":
+                    use_brace_depth -= 1
+                    if use_brace_depth < 0:
+                        return False
+            if ";" in code:
+                if use_brace_depth != 0:
+                    return False
                 in_multiline_use = False
             continue
         if not _HEADER_LINE_RE.match(line):
             return False
-        if re.match(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?use\b", line) and ";" not in stripped:
-            in_multiline_use = True
-    return True
+        if re.match(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?use\b", line):
+            code = re.sub(r"//.*", "", line).strip()
+            for ch in code:
+                if ch == "{":
+                    use_brace_depth += 1
+                elif ch == "}":
+                    use_brace_depth -= 1
+                    if use_brace_depth < 0:
+                        return False
+            if ";" in code:
+                if use_brace_depth != 0:
+                    return False
+            else:
+                if use_brace_depth == 0 and not code.endswith("::"):
+                    return False
+                in_multiline_use = True
+    return not in_multiline_use and use_brace_depth == 0
 
 
 def _check_mechanical_diff(
@@ -300,10 +412,13 @@ def _check_mechanical_diff(
     except UnicodeDecodeError as exc:
         return False, [], f"non-UTF-8 file diff cannot be verified as mechanical Rust rewrite ({exc})"
 
-    old_lines = old_text.splitlines()
-    new_lines = new_text.splitlines()
+    old_lines = _split_lines_keepends(old_text)
+    new_lines = _split_lines_keepends(new_text)
     old_item_start = _first_item_line_index(old_lines)
     new_item_start = _first_item_line_index(new_lines)
+
+    old_has_crlf = "\r\n" in old_text
+    old_has_lf = "\n" in old_text.replace("\r\n", "")
 
     sm = difflib.SequenceMatcher(None, old_lines, new_lines)
     matched_rules: list[str] = []
@@ -324,20 +439,23 @@ def _check_mechanical_diff(
                 if o_ln == n_ln:
                     continue
                 cand_o, cand_n = o_ln, n_ln
+                line_rules: set[str] = set()
                 if "path_attr" in rules:
                     norm_o = _normalize_path_attr(cand_o)
                     norm_n = _normalize_path_attr(cand_n)
                     if norm_o != cand_o or norm_n != cand_n:
                         cand_o, cand_n = norm_o, norm_n
+                        line_rules.add("path_attr")
                         if cand_o == cand_n:
-                            used_for_hunk.add("path_attr")
+                            used_for_hunk.update(line_rules)
                             continue
                 if "crate_prefix" in rules and prefix_rewrites:
                     rewritten = _apply_prefix_rewrites(cand_o, prefix_rewrites)
                     if rewritten != cand_o:
                         cand_o = rewritten
+                        line_rules.add("crate_prefix")
                         if cand_o == cand_n:
-                            used_for_hunk.add("crate_prefix")
+                            used_for_hunk.update(line_rules)
                             continue
                 pair_ok = False
                 break
@@ -348,8 +466,19 @@ def _check_mechanical_diff(
                         matched_rules.append(r)
 
         if not hunk_ok and "module_header" in rules:
+            only_eol_diff = (
+                len(old_hunk) == len(new_hunk)
+                and [ln.rstrip("\r\n") for ln in old_hunk] == [ln.rstrip("\r\n") for ln in new_hunk]
+            )
+            eol_mismatch = any(
+                (ln.endswith("\r\n") and not old_has_crlf and old_has_lf)
+                or (ln.endswith("\n") and not ln.endswith("\r\n") and not old_has_lf and old_has_crlf)
+                for ln in new_hunk
+            )
             if (
-                i2 <= old_item_start
+                not only_eol_diff
+                and not eol_mismatch
+                and i2 <= old_item_start
                 and j2 <= new_item_start
                 and _is_header_only_lines(old_hunk)
                 and _is_header_only_lines(new_hunk)
@@ -363,14 +492,21 @@ def _check_mechanical_diff(
                 f"disallowed {tag} at old:{i1 + 1}-{i2} / new:{j1 + 1}-{j2}"
             )
 
-    if not disallowed_hunks and old_text.endswith("\n") != new_text.endswith("\n") and "module_header" not in rules:
+    if "module_header" in matched_rules:
+        attr_err = _check_header_attr_invariants(old_lines[:old_item_start], new_lines[:new_item_start])
+        if attr_err is not None:
+            disallowed_hunks.append(attr_err)
+
+    old_eof_eol = _line_eol(old_text)
+    new_eof_eol = _line_eol(new_text)
+    if not disallowed_hunks and old_eof_eol != new_eof_eol:
         disallowed_hunks.append("trailing newline changed")
 
     diff_preview = "\n".join(
         list(
             difflib.unified_diff(
-                old_lines,
-                new_lines,
+                [ln.rstrip("\r\n") for ln in old_lines],
+                [ln.rstrip("\r\n") for ln in new_lines],
                 fromfile="old",
                 tofile="new",
                 lineterm="",
@@ -439,6 +575,7 @@ def verify_moves(
                 + ", ".join(unlisted[:10])
             )
 
+    dest_paths = {s.new_path for s in specs}
     results: list[FileCheckResult] = []
     for spec in specs:
         old_bytes = _read_git_blob(repo, base, spec.old_path)
@@ -466,7 +603,7 @@ def verify_moves(
             )
             continue
 
-        if not allow_copy and _dest_exists(repo, head, spec.old_path, worktree):
+        if not allow_copy and spec.old_path not in dest_paths and _dest_exists(repo, head, spec.old_path, worktree):
             results.append(
                 FileCheckResult(
                     old_path=spec.old_path,
@@ -546,14 +683,23 @@ def verify_moves(
     return results, track_errors
 
 
-def _parse_range(commit_range: str) -> tuple[str, str]:
+def _parse_range(commit_range: str, repo: Path | None = None) -> tuple[str, str]:
     if "..." in commit_range:
         parts = commit_range.split("...", 1)
+        if not parts[0] or not parts[1] or ".." in parts[0] or ".." in parts[1]:
+            raise ValueError(f"invalid --range: {commit_range!r}")
+        if repo is None:
+            raise ValueError(f"git repository path is required to resolve three-dot range {commit_range!r}")
+        proc = _run_git(repo, ["merge-base", parts[0], parts[1]])
+        merge_base = proc.stdout.decode("utf-8", errors="replace").strip().splitlines()
+        if not merge_base or not merge_base[0].strip():
+            raise RuntimeError(f"git merge-base {parts[0]} {parts[1]} returned empty output")
+        return merge_base[0].strip(), parts[1]
     elif ".." in commit_range:
         parts = commit_range.split("..", 1)
     else:
-        raise ValueError(f"--range must be formatted as <base>..<head>, got {commit_range!r}")
-    if not parts[0] or not parts[1]:
+        raise ValueError(f"--range must be formatted as <base>..<head> or <base>...<head>, got {commit_range!r}")
+    if not parts[0] or not parts[1] or ".." in parts[1]:
         raise ValueError(f"invalid --range: {commit_range!r}")
     return parts[0], parts[1]
 
@@ -574,7 +720,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--repo", type=Path, default=Path("."), help="Git repository root (default: .)")
     ap.add_argument("--base", default=None, help="Base git ref/SHA (required unless --range is used)")
     ap.add_argument("--head", default="HEAD", help="Head git ref/SHA (default: HEAD)")
-    ap.add_argument("--range", dest="commit_range", default=None, help="Git commit range <base>..<head>")
+    ap.add_argument("--range", dest="commit_range", default=None, help="Git commit range <base>..<head> or <base>...<head>")
     ap.add_argument("--worktree", action="store_true", help="Compare --base against current working tree on disk")
     ap.add_argument("--manifest", type=Path, default=None, help="Optional JSON or TSV move manifest")
     ap.add_argument("--format", choices=("auto", "json", "tsv"), default="auto", help="Manifest format (default: auto)")
@@ -611,10 +757,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.commit_range:
             if args.worktree:
                 raise ValueError("--worktree cannot be combined with --range")
-            base, head = _parse_range(args.commit_range)
+            base, head = _parse_range(args.commit_range, repo=args.repo)
         else:
             if not args.base:
-                raise ValueError("must specify --base <ref> or --range <base>..<head>")
+                raise ValueError("must specify --base <ref> or --range <base>..<head> or <base>...<head>")
             base, head = args.base, None if args.worktree else args.head
 
         raw_rules = tuple(r.strip() for r in args.mechanical_rules.split(",") if r.strip())

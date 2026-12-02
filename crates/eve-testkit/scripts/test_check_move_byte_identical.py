@@ -343,6 +343,273 @@ class CheckMoveByteIdenticalTests(unittest.TestCase):
                 1,
             )
 
+    def test_module_header_rejects_code_injection_attr_weakening_and_eol_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base_src = (
+                "#![forbid(unsafe_code)]\n"
+                "\n"
+                "use crate::router::ServerContext;\n"
+                "\n"
+                "pub fn handler(_ctx: &ServerContext) -> i32 {\n"
+                "    42\n"
+                "}\n"
+            )
+            _write(repo / "crates/eve-server/src/mod_sec.rs", base_src)
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            (repo / "crates/eve-server/src/mod_sec.rs").unlink()
+            dst = repo / "crates/eve-esi/src/mod_sec.rs"
+            # Commit a valid move first so git discovers the rename
+            _write(
+                dst,
+                "#![forbid(unsafe_code)]\n"
+                "\n"
+                "use eve_server::router::ServerContext;\n"
+                "\n"
+                "pub fn handler(_ctx: &ServerContext) -> i32 {\n"
+                "    42\n"
+                "}\n",
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-q", "-m", "move")
+
+            def check_worktree_rejected(bad_content: bytes, label: str) -> None:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(bad_content)
+                rc = cmbi.main(
+                    [
+                        "--repo",
+                        str(repo),
+                        "--base",
+                        base_sha,
+                        "--worktree",
+                        "--allow-mechanical",
+                        "crates/eve-esi/src/mod_sec.rs",
+                        "--rewrite-prefix",
+                        "crate::=eve_server::",
+                    ]
+                )
+                self.assertEqual(rc, 1, f"expected rejection for {label}")
+
+            # 1. Trailing statement after `use ...;`
+            check_worktree_rejected(
+                (
+                    "#![forbid(unsafe_code)]\n\n"
+                    "use eve_server::router::ServerContext; pub fn injected() -> i32 { 0 }\n\n"
+                    "pub fn handler(_ctx: &ServerContext) -> i32 {\n    42\n}\n"
+                ).encode("utf-8"),
+                "use trailing statement",
+            )
+            # 2. Trailing statement after `extern crate ...;`
+            check_worktree_rejected(
+                (
+                    "#![forbid(unsafe_code)]\n\n"
+                    "extern crate alloc; pub static X: u8 = 1;\n"
+                    "use eve_server::router::ServerContext;\n\n"
+                    "pub fn handler(_ctx: &ServerContext) -> i32 {\n    42\n}\n"
+                ).encode("utf-8"),
+                "extern crate trailing statement",
+            )
+            # 3. Trailing statement after `#![...]` and unbalanced brackets
+            check_worktree_rejected(
+                (
+                    "#![forbid(unsafe_code)]\n"
+                    "#![allow(dead_code)] pub static X: u8 = 1;\n\n"
+                    "use eve_server::router::ServerContext;\n\n"
+                    "pub fn handler(_ctx: &ServerContext) -> i32 {\n    42\n}\n"
+                ).encode("utf-8"),
+                "inner attr trailing statement",
+            )
+            check_worktree_rejected(
+                (
+                    "#![forbid(unsafe_code)]\n"
+                    "#![allow(dead_code\n\n"
+                    "use eve_server::router::ServerContext;\n\n"
+                    "pub fn handler(_ctx: &ServerContext) -> i32 {\n    42\n}\n"
+                ).encode("utf-8"),
+                "unbalanced inner attr",
+            )
+            # 4. Removing #![forbid(unsafe_code)]
+            check_worktree_rejected(
+                (
+                    "\n"
+                    "use eve_server::router::ServerContext;\n\n"
+                    "pub fn handler(_ctx: &ServerContext) -> i32 {\n    42\n}\n"
+                ).encode("utf-8"),
+                "removed forbid(unsafe_code)",
+            )
+            # 5. Adding #![allow(unsafe_code)]
+            check_worktree_rejected(
+                (
+                    "#![forbid(unsafe_code)]\n"
+                    "#![allow(unsafe_code)]\n\n"
+                    "use eve_server::router::ServerContext;\n\n"
+                    "pub fn handler(_ctx: &ServerContext) -> i32 {\n    42\n}\n"
+                ).encode("utf-8"),
+                "added allow(unsafe_code)",
+            )
+            # 6. Adding #![cfg(never)]
+            check_worktree_rejected(
+                (
+                    "#![forbid(unsafe_code)]\n"
+                    "#![cfg(never)]\n\n"
+                    "use eve_server::router::ServerContext;\n\n"
+                    "pub fn handler(_ctx: &ServerContext) -> i32 {\n    42\n}\n"
+                ).encode("utf-8"),
+                "added cfg(never)",
+            )
+            # 7. CRLF change in function body or header
+            check_worktree_rejected(
+                (
+                    "#![forbid(unsafe_code)]\n\n"
+                    "use eve_server::router::ServerContext;\n\n"
+                    "pub fn handler(_ctx: &ServerContext) -> i32 {\r\n"
+                    "    42\r\n"
+                    "}\n"
+                ).encode("utf-8"),
+                "body CRLF conversion",
+            )
+            check_worktree_rejected(
+                (
+                    "#![forbid(unsafe_code)]\r\n\n"
+                    "use eve_server::router::ServerContext;\n\n"
+                    "pub fn handler(_ctx: &ServerContext) -> i32 {\n"
+                    "    42\n"
+                    "}\n"
+                ).encode("utf-8"),
+                "header CRLF conversion on unchanged line",
+            )
+            check_worktree_rejected(
+                (
+                    "#![forbid(unsafe_code)]\n\n"
+                    "use eve_server::router::ServerContext;\n\n"
+                    "pub fn handler(_ctx: &ServerContext) -> i32 {\n"
+                    "    42\n"
+                    "}"
+                ).encode("utf-8"),
+                "dropped trailing newline",
+            )
+
+            # Confirm valid multiline use + extern crate + comment header passes
+            dst.write_bytes(
+                (
+                    "#![forbid(unsafe_code)]\n"
+                    "//! Moved module.\n"
+                    "extern crate alloc as a; // comment\n"
+                    "use eve_server::router::{\n"
+                    "    ServerContext,\n"
+                    "}; // comment\n\n"
+                    "pub fn handler(_ctx: &ServerContext) -> i32 {\n"
+                    "    42\n"
+                    "}\n"
+                ).encode("utf-8")
+            )
+            self.assertEqual(
+                cmbi.main(
+                    [
+                        "--repo",
+                        str(repo),
+                        "--base",
+                        base_sha,
+                        "--worktree",
+                        "--allow-mechanical",
+                        "crates/eve-esi/src/mod_sec.rs",
+                    ]
+                ),
+                0,
+            )
+
+    def test_three_dot_range_uses_merge_base_with_diverged_main(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            _write(repo / "crates/eve-server/src/shared.rs", "pub fn shared() -> i32 { 1 }\n")
+            _write(repo / "crates/eve-server/src/on_main.rs", "pub fn on_main() -> i32 { 2 }\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "merge base")
+            _git(repo, "branch", "-M", "main")
+
+            # Branch off main and perform a clean byte-identical move
+            _git(repo, "checkout", "-q", "-b", "feat")
+            (repo / "crates/eve-server/src/shared.rs").rename(
+                _write(repo / "crates/eve-esi/src/shared.rs", "")
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-q", "-m", "feat clean move")
+
+            # Advance main independently with an unrelated non-identical move/edit
+            _git(repo, "checkout", "-q", "main")
+            (repo / "crates/eve-server/src/on_main.rs").unlink()
+            _write(repo / "crates/eve-other/src/on_main.rs", "pub fn on_main() -> i32 { 999 }\n")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-q", "-m", "main diverged")
+
+            # Two-dot range main..feat would fail --require-pure-move because main diverged
+            self.assertEqual(
+                cmbi.main(
+                    [
+                        "--repo",
+                        str(repo),
+                        "--range",
+                        "main..feat",
+                        "--require-pure-move",
+                        "--require-moves",
+                    ]
+                ),
+                1,
+            )
+            # Three-dot range main...feat resolves merge-base(main, feat) and passes cleanly
+            self.assertEqual(
+                cmbi.main(
+                    [
+                        "--repo",
+                        str(repo),
+                        "--range",
+                        "main...feat",
+                        "--require-pure-move",
+                        "--require-moves",
+                    ]
+                ),
+                0,
+            )
+
+    def test_load_move_specs_rejects_multi_node_cycles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cycle2 = _write(
+                root / "cycle2.json",
+                json.dumps(
+                    [
+                        {"old_path": "crates/eve-server/src/a.rs", "new_path": "crates/eve-server/src/b.rs"},
+                        {"old_path": "crates/eve-server/src/b.rs", "new_path": "crates/eve-server/src/a.rs"},
+                    ]
+                ),
+            )
+            with self.assertRaisesRegex(ValueError, "cycle"):
+                cmbi.load_move_specs(cycle2)
+
+            cycle3 = _write(
+                root / "cycle3.json",
+                json.dumps(
+                    {
+                        "moves": [
+                            {"old_path": "crates/eve-server/src/a.rs", "new_path": "crates/eve-server/src/b.rs"},
+                            {"old_path": "crates/eve-server/src/b.rs", "new_path": "crates/eve-server/src/c.rs"},
+                            {"old_path": "crates/eve-server/src/c.rs", "new_path": "crates/eve-server/src/a.rs"},
+                        ],
+                        "issue": 1679,
+                        "slot": 1,
+                        "note": "metadata fields >2",
+                    }
+                ),
+            )
+            with self.assertRaisesRegex(ValueError, "cycle"):
+                cmbi.load_move_specs(cycle3)
+
 
 if __name__ == "__main__":
     unittest.main()

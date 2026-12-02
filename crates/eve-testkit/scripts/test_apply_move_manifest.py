@@ -195,14 +195,24 @@ class ApplyMoveManifestTests(unittest.TestCase):
                         "version": 1,
                         "declarations": [
                             {
-                                "crate_name": "eve-server",
-                                "rel_file": "esi/char_social_routes.rs",
-                                "symbol": "CACHE",
-                            },
-                            {
                                 "crate_name": "eve-db",
                                 "rel_file": "cow.rs",
                                 "symbol": "OTHER",
+                            },
+                            {
+                                "crate_name": "eve-machonet",
+                                "rel_file": "lib.rs",
+                                "symbol": "NET",
+                            },
+                            {
+                                "crate_name": "eve-proto",
+                                "rel_file": "quasar/registry.rs",
+                                "symbol": "REG",
+                            },
+                            {
+                                "crate_name": "eve-server",
+                                "rel_file": "esi/char_social_routes.rs",
+                                "symbol": "CACHE",
                             },
                         ],
                     },
@@ -332,9 +342,15 @@ class ApplyMoveManifestTests(unittest.TestCase):
                 ["auth.rs", "crates/eve-it/tests/abyssal_deadspace.rs"],
             )
             pg_obj = json.loads(pg_ratchet.read_text(encoding="utf-8"))
-            self.assertEqual(pg_obj["declarations"][0]["crate_name"], "eve-esi")
-            self.assertEqual(pg_obj["declarations"][0]["rel_file"], "esi/char_social_routes.rs")
-            self.assertEqual(pg_obj["declarations"][1]["crate_name"], "eve-db")
+            self.assertEqual(
+                [(d["crate_name"], d["rel_file"], d["symbol"]) for d in pg_obj["declarations"]],
+                [
+                    ("eve-db", "cow.rs", "OTHER"),
+                    ("eve-esi", "esi/char_social_routes.rs", "CACHE"),
+                    ("eve-machonet", "lib.rs", "NET"),
+                    ("eve-proto", "quasar/registry.rs", "REG"),
+                ],
+            )
 
             tf_obj = json.loads(tf_ratchet.read_text(encoding="utf-8"))
             self.assertEqual(
@@ -433,6 +449,245 @@ class ApplyMoveManifestTests(unittest.TestCase):
             self.assertEqual(
                 json.loads(ratchet.read_text(encoding="utf-8"))["files"],
                 {"crates/eve-server/src/services/b.rs": 1},
+            )
+
+    def test_manifest_rejects_multi_node_cycles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cycle2_json = _write(
+                root / "cycle2.json",
+                json.dumps(
+                    {
+                        "crates/eve-server/src/a.rs": "crates/eve-server/src/b.rs",
+                        "crates/eve-server/src/b.rs": "crates/eve-server/src/a.rs",
+                    }
+                ),
+            )
+            with self.assertRaisesRegex(ValueError, "cycle"):
+                amm.load_manifest(cycle2_json)
+
+            cycle3_tsv = _write(
+                root / "cycle3.tsv",
+                "crates/eve-server/src/a.rs\tcrates/eve-server/src/b.rs\n"
+                "crates/eve-server/src/b.rs\tcrates/eve-server/src/c.rs\n"
+                "crates/eve-server/src/c.rs\tcrates/eve-server/src/a.rs\n",
+            )
+            with self.assertRaisesRegex(ValueError, "cycle"):
+                amm.load_manifest(cycle3_tsv)
+
+    def test_process_global_sorting_tiebreakers_and_duplicate_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = _write(
+                root / "moves.json",
+                json.dumps(
+                    {
+                        "crates/eve-server/src/esi/b.rs": "crates/eve-esi/src/esi/b.rs",
+                        "crates/eve-server/src/esi/a.rs": "crates/eve-esi/src/esi/a.rs",
+                    }
+                ),
+            )
+            pg = _write(
+                root / "crates/eve-testkit/ratchets/process_global_ratchet.json",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "declarations": [
+                            {"crate_name": "eve-machonet", "rel_file": "z.rs", "symbol": "Z"},
+                            {"crate_name": "eve-proto", "rel_file": "a.rs", "symbol": "P"},
+                            {"crate_name": "eve-server", "rel_file": "esi/b.rs", "symbol": "B2"},
+                            {"crate_name": "eve-server", "rel_file": "esi/b.rs", "symbol": "B1"},
+                            {"crate_name": "eve-server", "rel_file": "esi/a.rs", "symbol": "A1"},
+                            {"crate_name": "eve-server", "rel_file": "z_keep.rs", "symbol": "K"},
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            self.assertEqual(amm.main(["--root", str(root), "--manifest", str(manifest)]), 0)
+            decls = json.loads(pg.read_text(encoding="utf-8"))["declarations"]
+            self.assertEqual(
+                [(d["crate_name"], d["rel_file"], d["symbol"]) for d in decls],
+                [
+                    ("eve-esi", "esi/a.rs", "A1"),
+                    ("eve-esi", "esi/b.rs", "B1"),
+                    ("eve-esi", "esi/b.rs", "B2"),
+                    ("eve-machonet", "z.rs", "Z"),
+                    ("eve-proto", "a.rs", "P"),
+                    ("eve-server", "z_keep.rs", "K"),
+                ],
+            )
+
+            # Duplicate (crate_name, rel_file, symbol) after rewrite must fail loudly
+            _write(
+                pg,
+                json.dumps(
+                    {
+                        "version": 1,
+                        "declarations": [
+                            {"crate_name": "eve-esi", "rel_file": "esi/a.rs", "symbol": "DUP"},
+                            {"crate_name": "eve-server", "rel_file": "esi/a.rs", "symbol": "DUP"},
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            self.assertEqual(amm.main(["--root", str(root), "--manifest", str(manifest)]), 2)
+
+    def test_nested_ratchet_paths_caller_trace_and_chained_rewrites(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = _write(
+                root / "chain_moves.json",
+                json.dumps(
+                    {
+                        "moves": [
+                            {
+                                "old_path": "crates/eve-server/tests/it/notify_events/a.rs",
+                                "new_path": "crates/eve-server/tests/it/notify_events/b.rs",
+                            },
+                            {
+                                "old_path": "crates/eve-server/tests/it/notify_events/b.rs",
+                                "new_path": "crates/eve-it/tests/notify_events/b.rs",
+                            },
+                            {
+                                "old_path": "crates/eve-server/tests/it/esi_universe_sov_complete/esi_universe_sov_ext_2.rs",
+                                "new_path": "crates/eve-it/tests/esi_universe_sov_complete/esi_universe_sov_ext_2.rs",
+                            },
+                            {
+                                "old_path": "crates/eve-server/src/services/sub/one.rs",
+                                "new_path": "crates/eve-server/src/services/sub/two.rs",
+                            },
+                            {
+                                "old_path": "crates/eve-server/src/services/sub/two.rs",
+                                "new_path": "crates/eve-econ/src/services/sub/two.rs",
+                            },
+                        ],
+                        "issue": 1679,
+                        "slot": 1,
+                        "extra_meta": "verify >2 metadata fields",
+                    }
+                ),
+            )
+            compat = _write(
+                root / "crates/eve-testkit/ratchets/client_compat_ratchet.json",
+                json.dumps(
+                    {
+                        "version": 2,
+                        "counters": {
+                            "service_caller_trace_params": {
+                                "crates/eve-server/src/services/sub/one.rs": 1,
+                                "crates/eve-server/src/services/sub/two.rs": 2,
+                            }
+                        },
+                        "allowed_service_caller_trace_files": [
+                            "crates/eve-server/src/services/sub/one.rs",
+                            "services/sub/two.rs",
+                        ],
+                        "allowed_it_dispatch_rpc_files": [
+                            "esi_universe_sov_complete/esi_universe_sov_ext_2.rs",
+                            "notify_events/a.rs",
+                            "notify_events/b.rs",
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            qty = _write(
+                root / "crates/eve-testkit/ratchets/quantity_cast_ratchet.json",
+                json.dumps(
+                    {
+                        "version": 2,
+                        "description": "See crates/eve-server/src/services/sub/one.rs",
+                        "rules": {
+                            "clamped_quantity_casts": {
+                                "files": {
+                                    "sub/one.rs": 4,
+                                    "sub/two.rs": 5,
+                                }
+                            }
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            self.assertEqual(amm.main(["--root", str(root), "--manifest", str(manifest)]), 0)
+            compat_obj = json.loads(compat.read_text(encoding="utf-8"))
+            self.assertEqual(
+                compat_obj["allowed_it_dispatch_rpc_files"],
+                [
+                    "crates/eve-it/tests/esi_universe_sov_complete/esi_universe_sov_ext_2.rs",
+                    "crates/eve-it/tests/notify_events/b.rs",
+                    "notify_events/b.rs",
+                ],
+            )
+            self.assertEqual(
+                compat_obj["allowed_service_caller_trace_files"],
+                [
+                    "crates/eve-econ/src/services/sub/two.rs",
+                    "crates/eve-server/src/services/sub/two.rs",
+                ],
+            )
+            self.assertEqual(
+                compat_obj["counters"]["service_caller_trace_params"],
+                {
+                    "crates/eve-econ/src/services/sub/two.rs": 2,
+                    "crates/eve-server/src/services/sub/two.rs": 1,
+                },
+            )
+            qty_obj = json.loads(qty.read_text(encoding="utf-8"))
+            self.assertEqual(
+                qty_obj["rules"]["clamped_quantity_casts"]["files"],
+                {
+                    "crates/eve-econ/src/services/sub/two.rs": 5,
+                    "sub/two.rs": 4,
+                },
+            )
+            self.assertEqual(qty_obj["description"], "See crates/eve-server/src/services/sub/two.rs")
+
+            # Also verify --repo-relative on a fresh chained services_rel file does not double-rewrite
+            _write(
+                qty,
+                json.dumps(
+                    {
+                        "version": 2,
+                        "rules": {
+                            "clamped_quantity_casts": {
+                                "files": {
+                                    "sub/one.rs": 4,
+                                    "sub/two.rs": 5,
+                                }
+                            }
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            self.assertEqual(
+                amm.main(
+                    [
+                        "--root",
+                        str(root),
+                        "--manifest",
+                        str(manifest),
+                        "--targets",
+                        str(qty),
+                        "--repo-relative",
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(
+                json.loads(qty.read_text(encoding="utf-8"))["rules"]["clamped_quantity_casts"]["files"],
+                {
+                    "crates/eve-econ/src/services/sub/two.rs": 5,
+                    "crates/eve-server/src/services/sub/two.rs": 4,
+                },
             )
 
 

@@ -65,6 +65,31 @@ def normalize_repo_rel_path(raw: str) -> str:
     return "/".join(parts)
 
 
+def validate_no_cycles(mapping: dict[str, str], context: str = "manifest") -> None:
+    """Reject directed cycles (`A -> B -> ... -> A`) in a move mapping."""
+    state: dict[str, int] = {}  # 1 = visiting, 2 = done
+    for start in mapping:
+        if state.get(start) == 2:
+            continue
+        path: list[str] = []
+        pos: dict[str, int] = {}
+        cur: str | None = start
+        while cur is not None and cur in mapping:
+            st = state.get(cur)
+            if st == 2:
+                break
+            if st == 1:
+                cycle_start = pos[cur]
+                cycle_str = " -> ".join(path[cycle_start:] + [cur])
+                raise ValueError(f"{context} contains move cycle: {cycle_str}")
+            state[cur] = 1
+            pos[cur] = len(path)
+            path.append(cur)
+            cur = mapping[cur]
+        for node in path:
+            state[node] = 2
+
+
 def load_manifest(manifest_path: Path, fmt: str = "auto", allow_empty: bool = False) -> dict[str, str]:
     """Load and validate an `old_path -> new_path` mapping from JSON or TSV."""
     raw = manifest_path.read_text(encoding="utf-8")
@@ -82,7 +107,7 @@ def load_manifest(manifest_path: Path, fmt: str = "auto", allow_empty: bool = Fa
     pairs: list[tuple[str, str]] = []
     if resolved_fmt == "json":
         payload = json.loads(raw)
-        if isinstance(payload, dict) and "moves" in payload and len(payload) <= 3:
+        if isinstance(payload, dict) and isinstance(payload.get("moves"), (list, dict)):
             payload = payload["moves"]
         if isinstance(payload, dict):
             for k, v in payload.items():
@@ -147,6 +172,7 @@ def load_manifest(manifest_path: Path, fmt: str = "auto", allow_empty: bool = Fa
 
     if not mapping and not allow_empty:
         raise ValueError(f"manifest {manifest_path} contains zero move entries")
+    validate_no_cycles(mapping, context=f"manifest {manifest_path}")
     return dict(sorted(mapping.items()))
 
 
@@ -191,14 +217,14 @@ def _resolve_ratchet_key(
             if not force_repo_relative and full_new.startswith("crates/eve-server/src/"):
                 return full_new[len("crates/eve-server/src/") :], True
             return full_new, True
-    elif mode == "services_rel" and "/" not in key and not key.startswith("crates/"):
+    elif mode == "services_rel" and not key.startswith("crates/"):
         full_old = f"crates/eve-server/src/services/{key}"
         if full_old in mapping:
             full_new = mapping[full_old]
             if not force_repo_relative and full_new.startswith("crates/eve-server/src/services/"):
                 return full_new[len("crates/eve-server/src/services/") :], True
             return full_new, True
-    elif mode == "it_rel" and "/" not in key and not key.startswith("crates/"):
+    elif mode == "it_rel" and not key.startswith("crates/"):
         full_old = f"crates/eve-server/tests/it/{key}"
         if full_old in mapping:
             full_new = mapping[full_old]
@@ -272,6 +298,31 @@ def _rewrite_json_generic(
     return node, 0
 
 
+def _rewrite_dict_excluding(
+    obj: dict[str, Any],
+    excluded_keys: set[str],
+    mapping: dict[str, str],
+    pattern: re.Pattern[str] | None,
+    context_label: str,
+) -> tuple[dict[str, Any], int]:
+    """Run `_rewrite_json_generic` over keys of `obj` not in `excluded_keys`, preserving key order."""
+    total = 0
+    out: dict[str, Any] = {}
+    for k, v in obj.items():
+        if k in excluded_keys:
+            out[k] = v
+            continue
+        new_k = mapping.get(k, k)
+        if new_k != k:
+            total += 1
+        if new_k in out:
+            raise ValueError(f"{context_label}: JSON dict key collision on {new_k!r}")
+        new_v, vc = _rewrite_json_generic(v, mapping, pattern, f"{context_label}.{new_k}")
+        total += vc
+        out[new_k] = new_v
+    return (out, total) if total > 0 else (obj, 0)
+
+
 def rewrite_json_document(
     rel_path: str,
     raw_text: str,
@@ -309,13 +360,39 @@ def rewrite_json_document(
                     continue
             new_decls.append(decl)
         if changes > 0:
+            seen_decl_keys: set[tuple[str, str, str]] = set()
+            for decl in new_decls:
+                if isinstance(decl, dict):
+                    decl_key = (
+                        str(decl.get("crate_name", "")),
+                        str(decl.get("rel_file", "")),
+                        str(decl.get("symbol", "")),
+                    )
+                    if decl_key in seen_decl_keys:
+                        raise ValueError(
+                            f"{rel_path}: duplicate declaration key after rewrite: {decl_key!r}"
+                        )
+                    seen_decl_keys.add(decl_key)
+            new_decls.sort(
+                key=lambda decl: (
+                    str(decl.get("crate_name", "")),
+                    str(decl.get("rel_file", "")),
+                    str(decl.get("symbol", "")),
+                )
+                if isinstance(decl, dict)
+                else ("", "", "")
+            )
             data = dict(data)
             data["declarations"] = new_decls
-        data, extra = _rewrite_json_generic(data, mapping, pattern, rel_path)
+        data, extra = _rewrite_dict_excluding(data, {"declarations"}, mapping, pattern, rel_path)
         changes += extra
     elif isinstance(data, dict) and filename in _CLIENT_COMPAT_RATCHETS:
         data = dict(data)
-        for list_field in ("allowed_it_dispatch_rpc_files", "allowed_service_caller_trace_files"):
+        field_modes = (
+            ("allowed_it_dispatch_rpc_files", "it_rel"),
+            ("allowed_service_caller_trace_files", "server_src_rel"),
+        )
+        for list_field, field_mode in field_modes:
             entries = data.get(list_field)
             if isinstance(entries, list):
                 new_entries: list[str] = []
@@ -323,7 +400,7 @@ def rewrite_json_document(
                 for item in entries:
                     if isinstance(item, str):
                         new_item, item_changed = _resolve_ratchet_key(
-                            item, mapping, "it_rel", force_repo_relative
+                            item, mapping, field_mode, force_repo_relative
                         )
                         if item_changed:
                             list_changed += 1
@@ -338,34 +415,54 @@ def rewrite_json_document(
                 if list_changed > 0:
                     data[list_field] = sorted(new_entries)
                     changes += list_changed
-        data, extra = _rewrite_json_generic(data, mapping, pattern, rel_path)
+        data, extra = _rewrite_dict_excluding(
+            data,
+            {"allowed_it_dispatch_rpc_files", "allowed_service_caller_trace_files"},
+            mapping,
+            pattern,
+            rel_path,
+        )
         changes += extra
     elif isinstance(data, dict) and (
         filename in _SERVER_SRC_REL_RATCHETS or filename in _SERVER_SERVICES_REL_RATCHETS
     ):
         mode = "server_src_rel" if filename in _SERVER_SRC_REL_RATCHETS else "services_rel"
         data = dict(data)
+        excluded_top: set[str] = set()
         for container_key in ("patterns", "rules"):
             container = data.get(container_key)
             if isinstance(container, dict):
+                excluded_top.add(container_key)
                 new_container = dict(container)
                 for bucket_name, bucket_val in container.items():
-                    if isinstance(bucket_val, dict) and isinstance(bucket_val.get("files"), dict):
-                        new_files, c = _rewrite_files_dict(
-                            bucket_val["files"],
+                    if isinstance(bucket_val, dict):
+                        updated_bucket = dict(bucket_val)
+                        bucket_excluded: set[str] = set()
+                        if isinstance(bucket_val.get("files"), dict):
+                            bucket_excluded.add("files")
+                            new_files, c = _rewrite_files_dict(
+                                bucket_val["files"],
+                                mapping,
+                                mode,
+                                force_repo_relative,
+                                f"{rel_path}.{container_key}.{bucket_name}.files",
+                            )
+                            if c > 0:
+                                updated_bucket["files"] = new_files
+                                changes += c
+                                details.append(f"{container_key}.{bucket_name}.files ({c})")
+                        updated_bucket, extra_bucket = _rewrite_dict_excluding(
+                            updated_bucket,
+                            bucket_excluded,
                             mapping,
-                            mode,
-                            force_repo_relative,
-                            f"{rel_path}.{container_key}.{bucket_name}.files",
+                            pattern,
+                            f"{rel_path}.{container_key}.{bucket_name}",
                         )
-                        if c > 0:
-                            updated_bucket = dict(bucket_val)
-                            updated_bucket["files"] = new_files
-                            new_container[bucket_name] = updated_bucket
-                            changes += c
-                            details.append(f"{container_key}.{bucket_name}.files ({c})")
+                        changes += extra_bucket
+                        new_container[bucket_name] = updated_bucket
                 data[container_key] = new_container
         if isinstance(data.get("files"), dict):
+            excluded_top.add("files")
             new_files, c = _rewrite_files_dict(
                 data["files"], mapping, mode, force_repo_relative, f"{rel_path}.files"
             )
@@ -373,7 +470,7 @@ def rewrite_json_document(
                 data["files"] = new_files
                 changes += c
                 details.append(f"files ({c})")
-        data, extra = _rewrite_json_generic(data, mapping, pattern, rel_path)
+        data, extra = _rewrite_dict_excluding(data, excluded_top, mapping, pattern, rel_path)
         changes += extra
     else:
         data, changes = _rewrite_json_generic(data, mapping, pattern, rel_path)

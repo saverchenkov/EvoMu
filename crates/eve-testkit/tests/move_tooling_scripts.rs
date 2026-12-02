@@ -46,11 +46,16 @@ fn move_manifest_and_byte_identical_script_unit_suites_pass() {
         .expect("neither python3 nor python interpreter found in PATH")
         .expect("run python unittest discovery for crates/eve-testkit/scripts");
 
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
         "crates/eve-testkit/scripts Python unit tests failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
         output.status.code(),
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
+        stderr,
+    );
+    assert!(
+        stderr.contains("Ran ") && !stderr.contains("Ran 0 tests"),
+        "expected non-zero Python unit tests discovered in crates/eve-testkit/scripts, got stderr:\n{stderr}",
     );
 }
