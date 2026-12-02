@@ -162,6 +162,12 @@ fn assert_partition_system_invariant(solar_system_id: u32, part: &SystemNpcRunti
             .all(|w| w.solar_system_id == solar_system_id),
         "encounter_waves partition {solar_system_id} contains encounter from another solar system"
     );
+    debug_assert!(
+        part.destroyed_npc_cache
+            .values()
+            .all(|e| e.solar_system_id == solar_system_id),
+        "destroyed_npc_cache partition {solar_system_id} contains destroyed NPC from another solar system"
+    );
 }
 
 /// Executes a read-only closure over `solar_system_id`'s partition under the store read lock.

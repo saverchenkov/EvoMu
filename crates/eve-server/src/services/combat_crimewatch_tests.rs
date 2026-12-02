@@ -1031,6 +1031,778 @@ fn t4_npc_facade_mutations_perform_zero_world_db_transactions() {
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RustTokKind {
+    Ident,
+    Punct(u8),
+    StrOrChar,
+    Lifetime,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RustTok {
+    kind: RustTokKind,
+    start: usize,
+    end: usize,
+}
+
+impl RustTok {
+    fn text<'a>(self, src: &'a str) -> &'a str {
+        &src[self.start..self.end]
+    }
+}
+
+fn next_char_at(src: &str, idx: usize) -> Option<(char, usize)> {
+    src[idx..].chars().next().map(|ch| (ch, idx + ch.len_utf8()))
+}
+
+fn is_ident_start(ch: char) -> bool {
+    ch == '_' || ch.is_alphabetic()
+}
+
+fn is_ident_continue(ch: char) -> bool {
+    ch == '_' || ch.is_alphanumeric()
+}
+
+fn try_scan_raw_str(src: &str, pos: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let prefix_len = if bytes.get(pos) == Some(&b'r') {
+        1
+    } else if bytes[pos..].starts_with(b"br") || bytes[pos..].starts_with(b"cr") {
+        2
+    } else {
+        return None;
+    };
+    let mut k = pos + prefix_len;
+    let mut hashes = 0usize;
+    while bytes.get(k) == Some(&b'#') {
+        hashes += 1;
+        k += 1;
+    }
+    if bytes.get(k) != Some(&b'"') {
+        return None;
+    }
+    let mut j = k + 1;
+    while let Some((_, next)) = next_char_at(src, j) {
+        if bytes[j] == b'"' {
+            let after_quote = j + 1;
+            if bytes
+                .get(after_quote..after_quote + hashes)
+                .is_some_and(|slice| slice.iter().all(|&b| b == b'#'))
+            {
+                return Some(after_quote + hashes);
+            }
+        }
+        j = next;
+    }
+    Some(src.len())
+}
+
+fn try_scan_quoted_str(src: &str, pos: usize, allow_prefix: bool) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let quote_pos = if bytes.get(pos) == Some(&b'"') {
+        pos
+    } else if allow_prefix && (bytes[pos..].starts_with(b"b\"") || bytes[pos..].starts_with(b"c\"")) {
+        pos + 1
+    } else {
+        return None;
+    };
+    let mut j = quote_pos + 1;
+    while let Some((ch, next)) = next_char_at(src, j) {
+        if ch == '\\' {
+            if let Some((_, after_esc)) = next_char_at(src, next) {
+                j = after_esc;
+            } else {
+                return Some(src.len());
+            }
+        } else if ch == '"' {
+            return Some(next);
+        } else {
+            j = next;
+        }
+    }
+    Some(src.len())
+}
+
+fn try_scan_char_literal(src: &str, pos: usize, allow_byte_prefix: bool) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let quote_pos = if bytes.get(pos) == Some(&b'\'') {
+        pos
+    } else if allow_byte_prefix && bytes[pos..].starts_with(b"b'") {
+        pos + 1
+    } else {
+        return None;
+    };
+    let inner = quote_pos + 1;
+    let (first, after_first) = next_char_at(src, inner)?;
+    if first == '\\' {
+        let (_, mut k) = next_char_at(src, after_first)?;
+        for _ in 0..16 {
+            let (ch, next) = next_char_at(src, k)?;
+            if ch == '\'' {
+                return Some(next);
+            }
+            if ch == '\n' || ch == '\r' {
+                return None;
+            }
+            k = next;
+        }
+        None
+    } else if first != '\n'
+        && first != '\r'
+        && first != '\''
+        && bytes.get(after_first) == Some(&b'\'')
+    {
+        Some(after_first + 1)
+    } else {
+        None
+    }
+}
+
+fn tokenize_rust(src: &str) -> Vec<RustTok> {
+    let bytes = src.as_bytes();
+    let mut toks = Vec::new();
+    let mut pos = 0usize;
+    let mut prev_was_ident = false;
+
+    while let Some((ch, next)) = next_char_at(src, pos) {
+        if ch.is_whitespace() {
+            pos = next;
+            prev_was_ident = false;
+            continue;
+        }
+        if bytes[pos..].starts_with(b"//") {
+            pos = match src[pos..].find('\n') {
+                Some(rel) => pos + rel + 1,
+                None => src.len(),
+            };
+            prev_was_ident = false;
+            continue;
+        }
+        if bytes[pos..].starts_with(b"/*") {
+            let mut depth = 1usize;
+            let mut j = pos + 2;
+            while depth > 0 && j < bytes.len() {
+                if bytes[j..].starts_with(b"/*") {
+                    depth += 1;
+                    j += 2;
+                } else if bytes[j..].starts_with(b"*/") {
+                    depth -= 1;
+                    j += 2;
+                } else if let Some((_, nj)) = next_char_at(src, j) {
+                    j = nj;
+                } else {
+                    break;
+                }
+            }
+            pos = j;
+            prev_was_ident = false;
+            continue;
+        }
+        if !prev_was_ident {
+            if let Some(end) = try_scan_raw_str(src, pos) {
+                toks.push(RustTok {
+                    kind: RustTokKind::StrOrChar,
+                    start: pos,
+                    end,
+                });
+                pos = end;
+                prev_was_ident = false;
+                continue;
+            }
+        }
+        if let Some(end) = try_scan_quoted_str(src, pos, !prev_was_ident) {
+            toks.push(RustTok {
+                kind: RustTokKind::StrOrChar,
+                start: pos,
+                end,
+            });
+            pos = end;
+            prev_was_ident = false;
+            continue;
+        }
+        if let Some(end) = try_scan_char_literal(src, pos, !prev_was_ident) {
+            toks.push(RustTok {
+                kind: RustTokKind::StrOrChar,
+                start: pos,
+                end,
+            });
+            pos = end;
+            prev_was_ident = false;
+            continue;
+        }
+        if ch == '\'' {
+            if let Some((ic, mut j)) = next_char_at(src, next) {
+                if is_ident_start(ic) {
+                    while let Some((cc, nj)) = next_char_at(src, j) {
+                        if is_ident_continue(cc) {
+                            j = nj;
+                        } else {
+                            break;
+                        }
+                    }
+                    toks.push(RustTok {
+                        kind: RustTokKind::Lifetime,
+                        start: pos,
+                        end: j,
+                    });
+                    pos = j;
+                    prev_was_ident = false;
+                    continue;
+                }
+            }
+        }
+        if !prev_was_ident && bytes[pos..].starts_with(b"r#") {
+            if let Some((ic, mut j)) = next_char_at(src, pos + 2) {
+                if is_ident_start(ic) {
+                    while let Some((cc, nj)) = next_char_at(src, j) {
+                        if is_ident_continue(cc) {
+                            j = nj;
+                        } else {
+                            break;
+                        }
+                    }
+                    toks.push(RustTok {
+                        kind: RustTokKind::Ident,
+                        start: pos,
+                        end: j,
+                    });
+                    pos = j;
+                    prev_was_ident = true;
+                    continue;
+                }
+            }
+        }
+        if is_ident_start(ch) {
+            let mut j = next;
+            while let Some((cc, nj)) = next_char_at(src, j) {
+                if is_ident_continue(cc) {
+                    j = nj;
+                } else {
+                    break;
+                }
+            }
+            toks.push(RustTok {
+                kind: RustTokKind::Ident,
+                start: pos,
+                end: j,
+            });
+            pos = j;
+            prev_was_ident = true;
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let mut j = next;
+            while let Some((cc, nj)) = next_char_at(src, j) {
+                if cc == '_' || cc.is_alphanumeric() {
+                    j = nj;
+                } else {
+                    break;
+                }
+            }
+            toks.push(RustTok {
+                kind: RustTokKind::Other,
+                start: pos,
+                end: j,
+            });
+            pos = j;
+            prev_was_ident = true;
+            continue;
+        }
+        if bytes[pos].is_ascii_punctuation() {
+            toks.push(RustTok {
+                kind: RustTokKind::Punct(bytes[pos]),
+                start: pos,
+                end: pos + 1,
+            });
+            pos += 1;
+            prev_was_ident = false;
+            continue;
+        }
+        toks.push(RustTok {
+            kind: RustTokKind::Other,
+            start: pos,
+            end: next,
+        });
+        pos = next;
+        prev_was_ident = false;
+    }
+    toks
+}
+
+fn is_punct(tok: Option<&RustTok>, ch: u8) -> bool {
+    matches!(tok, Some(RustTok { kind: RustTokKind::Punct(b), .. }) if *b == ch)
+}
+
+fn is_ident(src: &str, tok: Option<&RustTok>, name: &str) -> bool {
+    matches!(tok, Some(t) if t.kind == RustTokKind::Ident && t.text(src) == name)
+}
+
+fn match_outer_attr(src: &str, toks: &[RustTok], start: usize) -> Option<(usize, bool)> {
+    if !is_punct(toks.get(start), b'#') || !is_punct(toks.get(start + 1), b'[') {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut idx = start + 2;
+    let mut norm = String::new();
+    while idx < toks.len() {
+        let tok = toks[idx];
+        if tok.kind == RustTokKind::Punct(b'[') {
+            depth += 1;
+        } else if tok.kind == RustTokKind::Punct(b']') {
+            depth -= 1;
+            if depth == 0 {
+                let is_test_cfg = matches!(
+                    norm.as_str(),
+                    "cfg(test)"
+                        | "cfg(any(test,feature=\"testkit\"))"
+                        | "cfg(any(test,feature=\"testkit\",))"
+                        | "cfg(any(feature=\"testkit\",test))"
+                        | "cfg(any(feature=\"testkit\",test,))"
+                );
+                return Some((idx + 1, is_test_cfg));
+            }
+        }
+        norm.push_str(tok.text(src));
+        idx += 1;
+    }
+    None
+}
+
+fn skip_balanced_delim(toks: &[RustTok], open_idx: usize, open: u8, close: u8) -> usize {
+    if !is_punct(toks.get(open_idx), open) {
+        return open_idx;
+    }
+    let mut depth = 1usize;
+    let mut idx = open_idx + 1;
+    while idx < toks.len() && depth > 0 {
+        if is_punct(toks.get(idx), open) {
+            depth += 1;
+        } else if is_punct(toks.get(idx), close) {
+            depth -= 1;
+        }
+        idx += 1;
+    }
+    idx
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConstructKind {
+    SemiItem,
+    DeclItem,
+    IfStmt,
+    BraceItem,
+    MacroCall,
+    MemberOrStmt,
+}
+
+fn classify_annotated_construct(src: &str, toks: &[RustTok], start: usize) -> (ConstructKind, usize) {
+    let mut k = start;
+    if matches!(toks.get(k), Some(t) if t.kind == RustTokKind::Lifetime)
+        && is_punct(toks.get(k + 1), b':')
+        && !is_punct(toks.get(k + 2), b':')
+    {
+        k += 2;
+    }
+
+    let mut saw_async_or_unsafe = false;
+    let mut saw_extern = false;
+    while k < toks.len() {
+        if is_ident(src, toks.get(k), "pub") {
+            k += 1;
+            if is_punct(toks.get(k), b'(') {
+                k = skip_balanced_delim(toks, k, b'(', b')');
+            }
+        } else if is_ident(src, toks.get(k), "default") {
+            k += 1;
+        } else if is_ident(src, toks.get(k), "async") || is_ident(src, toks.get(k), "unsafe") {
+            saw_async_or_unsafe = true;
+            k += 1;
+        } else if is_ident(src, toks.get(k), "extern") {
+            saw_extern = true;
+            k += 1;
+            if matches!(toks.get(k), Some(t) if t.kind == RustTokKind::StrOrChar) {
+                k += 1;
+            }
+        } else if is_ident(src, toks.get(k), "const") {
+            let mut la = k + 1;
+            while la < toks.len() {
+                if is_ident(src, toks.get(la), "unsafe") {
+                    la += 1;
+                } else if is_ident(src, toks.get(la), "extern") {
+                    la += 1;
+                    if matches!(toks.get(la), Some(t) if t.kind == RustTokKind::StrOrChar) {
+                        la += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if is_ident(src, toks.get(la), "fn") {
+                return (ConstructKind::DeclItem, la);
+            }
+            if is_punct(toks.get(la), b'{') {
+                return (ConstructKind::BraceItem, la);
+            }
+            return (ConstructKind::SemiItem, k);
+        } else {
+            break;
+        }
+    }
+
+    if is_ident(src, toks.get(k), "use")
+        || is_ident(src, toks.get(k), "type")
+        || is_ident(src, toks.get(k), "static")
+        || is_ident(src, toks.get(k), "let")
+        || (saw_extern && is_ident(src, toks.get(k), "crate"))
+    {
+        return (ConstructKind::SemiItem, k);
+    }
+
+    if is_ident(src, toks.get(k), "fn")
+        || is_ident(src, toks.get(k), "struct")
+        || is_ident(src, toks.get(k), "enum")
+        || is_ident(src, toks.get(k), "union")
+        || is_ident(src, toks.get(k), "trait")
+        || is_ident(src, toks.get(k), "impl")
+        || is_ident(src, toks.get(k), "mod")
+        || is_ident(src, toks.get(k), "macro_rules")
+        || ((saw_extern || saw_async_or_unsafe) && is_punct(toks.get(k), b'{'))
+    {
+        return (ConstructKind::DeclItem, k);
+    }
+
+    if is_ident(src, toks.get(k), "if") {
+        return (ConstructKind::IfStmt, k);
+    }
+
+    if is_ident(src, toks.get(k), "for")
+        || is_ident(src, toks.get(k), "while")
+        || is_ident(src, toks.get(k), "loop")
+        || is_ident(src, toks.get(k), "match")
+        || is_punct(toks.get(k), b'{')
+        || (saw_async_or_unsafe
+            && is_ident(src, toks.get(k), "move")
+            && is_punct(toks.get(k + 1), b'{'))
+    {
+        return (ConstructKind::BraceItem, k);
+    }
+
+    let mut m = k;
+    if is_punct(toks.get(m), b':') && is_punct(toks.get(m + 1), b':') {
+        m += 2;
+    }
+    let mut expecting_ident = true;
+    while m < toks.len() {
+        if expecting_ident && matches!(toks.get(m), Some(t) if t.kind == RustTokKind::Ident) {
+            m += 1;
+            expecting_ident = false;
+        } else if !expecting_ident && is_punct(toks.get(m), b':') && is_punct(toks.get(m + 1), b':')
+        {
+            m += 2;
+            expecting_ident = true;
+        } else {
+            break;
+        }
+    }
+    if !expecting_ident
+        && is_punct(toks.get(m), b'!')
+        && (is_punct(toks.get(m + 1), b'(')
+            || is_punct(toks.get(m + 1), b'[')
+            || is_punct(toks.get(m + 1), b'{'))
+    {
+        return (ConstructKind::MacroCall, m + 1);
+    }
+
+    (ConstructKind::MemberOrStmt, k)
+}
+
+fn skip_annotated_construct(src: &str, toks: &[RustTok], start: usize) -> usize {
+    let (construct_kind, k) = classify_annotated_construct(src, toks, start);
+    if k >= toks.len() {
+        return k;
+    }
+    match construct_kind {
+        ConstructKind::SemiItem => {
+            let mut paren = 0usize;
+            let mut bracket = 0usize;
+            let mut brace = 0usize;
+            let mut idx = k;
+            while idx < toks.len() {
+                if paren == 0 && bracket == 0 && brace == 0 {
+                    if is_punct(toks.get(idx), b';') {
+                        return idx + 1;
+                    }
+                    if is_punct(toks.get(idx), b')')
+                        || is_punct(toks.get(idx), b']')
+                        || is_punct(toks.get(idx), b'}')
+                    {
+                        return idx;
+                    }
+                }
+                match toks[idx].kind {
+                    RustTokKind::Punct(b'(') => paren += 1,
+                    RustTokKind::Punct(b')') => paren = paren.saturating_sub(1),
+                    RustTokKind::Punct(b'[') => bracket += 1,
+                    RustTokKind::Punct(b']') => bracket = bracket.saturating_sub(1),
+                    RustTokKind::Punct(b'{') => brace += 1,
+                    RustTokKind::Punct(b'}') => brace = brace.saturating_sub(1),
+                    _ => {}
+                }
+                idx += 1;
+            }
+            toks.len()
+        }
+        ConstructKind::DeclItem => {
+            let mut paren = 0usize;
+            let mut bracket = 0usize;
+            let mut brace = 0usize;
+            let mut rel_angle = 0usize;
+            let mut prev_punct: Option<u8> = None;
+            let mut idx = k;
+            while idx < toks.len() {
+                let kind = toks[idx].kind;
+                if paren == 0
+                    && bracket == 0
+                    && brace == 0
+                    && rel_angle == 0
+                    && kind == RustTokKind::Punct(b';')
+                {
+                    return idx + 1;
+                }
+                match kind {
+                    RustTokKind::Punct(b'(') => paren += 1,
+                    RustTokKind::Punct(b')') => {
+                        if paren == 0 {
+                            return idx;
+                        }
+                        paren -= 1;
+                    }
+                    RustTokKind::Punct(b'[') => bracket += 1,
+                    RustTokKind::Punct(b']') => {
+                        if bracket == 0 {
+                            return idx;
+                        }
+                        bracket -= 1;
+                    }
+                    RustTokKind::Punct(b'{') => brace += 1,
+                    RustTokKind::Punct(b'}') => {
+                        if brace == 0 {
+                            return idx;
+                        }
+                        brace -= 1;
+                        if paren == 0 && bracket == 0 && brace == 0 && rel_angle == 0 {
+                            return idx + 1;
+                        }
+                    }
+                    RustTokKind::Punct(b'<')
+                        if paren == 0
+                            && bracket == 0
+                            && brace == 0
+                            && !is_punct(toks.get(idx + 1), b'=') =>
+                    {
+                        rel_angle += 1;
+                    }
+                    RustTokKind::Punct(b'>')
+                        if paren == 0
+                            && bracket == 0
+                            && brace == 0
+                            && rel_angle > 0
+                            && prev_punct != Some(b'-')
+                            && prev_punct != Some(b'=')
+                            && !is_punct(toks.get(idx + 1), b'=') =>
+                    {
+                        rel_angle -= 1;
+                    }
+                    _ => {}
+                }
+                prev_punct = match kind {
+                    RustTokKind::Punct(b) => Some(b),
+                    _ => None,
+                };
+                idx += 1;
+            }
+            toks.len()
+        }
+        ConstructKind::IfStmt | ConstructKind::BraceItem => {
+            let allow_else = construct_kind == ConstructKind::IfStmt;
+            let mut paren = 0usize;
+            let mut bracket = 0usize;
+            let mut brace = 0usize;
+            let mut idx = k;
+            while idx < toks.len() {
+                match toks[idx].kind {
+                    RustTokKind::Punct(b'(') => paren += 1,
+                    RustTokKind::Punct(b')') => {
+                        if paren == 0 {
+                            return idx;
+                        }
+                        paren -= 1;
+                    }
+                    RustTokKind::Punct(b'[') => bracket += 1,
+                    RustTokKind::Punct(b']') => {
+                        if bracket == 0 {
+                            return idx;
+                        }
+                        bracket -= 1;
+                    }
+                    RustTokKind::Punct(b'{') => brace += 1,
+                    RustTokKind::Punct(b'}') => {
+                        if brace == 0 {
+                            return idx;
+                        }
+                        brace -= 1;
+                        if paren == 0 && bracket == 0 && brace == 0 {
+                            if allow_else && is_ident(src, toks.get(idx + 1), "else") {
+                                idx += 2;
+                                continue;
+                            }
+                            return idx + 1;
+                        }
+                    }
+                    _ => {}
+                }
+                idx += 1;
+            }
+            toks.len()
+        }
+        ConstructKind::MacroCall => {
+            let (open, close) = match toks[k].kind {
+                RustTokKind::Punct(b'(') => (b'(', b')'),
+                RustTokKind::Punct(b'[') => (b'[', b']'),
+                RustTokKind::Punct(b'{') => (b'{', b'}'),
+                _ => return k,
+            };
+            let after = skip_balanced_delim(toks, k, open, close);
+            if is_punct(toks.get(after), b';') || (open == b'{' && is_punct(toks.get(after), b',')) {
+                after + 1
+            } else {
+                after
+            }
+        }
+        ConstructKind::MemberOrStmt => {
+            let mut paren = 0usize;
+            let mut bracket = 0usize;
+            let mut brace = 0usize;
+            let mut rel_angle = 0usize;
+            let mut saw_fat_arrow = false;
+            let mut arm_block_depth = false;
+            let mut prev_punct: Option<u8> = None;
+            let mut prev_was_fat_arrow = false;
+            let mut idx = k;
+            while idx < toks.len() {
+                let tok_kind = toks[idx].kind;
+                if paren == 0 && bracket == 0 && brace == 0 {
+                    if tok_kind == RustTokKind::Punct(b';') {
+                        return idx + 1;
+                    }
+                    if tok_kind == RustTokKind::Punct(b',') && rel_angle == 0 {
+                        return idx + 1;
+                    }
+                    if matches!(tok_kind, RustTokKind::Punct(b')' | b']' | b'}')) {
+                        return idx;
+                    }
+                }
+                let is_fat_arrow = prev_punct == Some(b'=') && tok_kind == RustTokKind::Punct(b'>');
+                if is_fat_arrow && paren == 0 && bracket == 0 && brace == 0 {
+                    saw_fat_arrow = true;
+                    rel_angle = 0;
+                }
+                match tok_kind {
+                    RustTokKind::Punct(b'(') => paren += 1,
+                    RustTokKind::Punct(b')') => paren = paren.saturating_sub(1),
+                    RustTokKind::Punct(b'[') => bracket += 1,
+                    RustTokKind::Punct(b']') => bracket = bracket.saturating_sub(1),
+                    RustTokKind::Punct(b'{') => {
+                        if paren == 0 && bracket == 0 && brace == 0 && prev_was_fat_arrow {
+                            arm_block_depth = true;
+                        }
+                        brace += 1;
+                    }
+                    RustTokKind::Punct(b'}') => {
+                        if brace > 0 {
+                            brace -= 1;
+                            if arm_block_depth && paren == 0 && bracket == 0 && brace == 0 {
+                                arm_block_depth = false;
+                                if is_punct(toks.get(idx + 1), b',') {
+                                    return idx + 2;
+                                }
+                                if !is_punct(toks.get(idx + 1), b'.')
+                                    && !is_punct(toks.get(idx + 1), b'?')
+                                    && !is_punct(toks.get(idx + 1), b';')
+                                {
+                                    return idx + 1;
+                                }
+                            }
+                        }
+                    }
+                    RustTokKind::Punct(b'<')
+                        if paren == 0
+                            && bracket == 0
+                            && brace == 0
+                            && (!saw_fat_arrow || prev_punct == Some(b':'))
+                            && !is_punct(toks.get(idx + 1), b'=') =>
+                    {
+                        rel_angle += 1;
+                    }
+                    RustTokKind::Punct(b'>')
+                        if paren == 0
+                            && bracket == 0
+                            && brace == 0
+                            && rel_angle > 0
+                            && prev_punct != Some(b'-')
+                            && prev_punct != Some(b'=')
+                            && !is_punct(toks.get(idx + 1), b'=') =>
+                    {
+                        rel_angle -= 1;
+                    }
+                    _ => {}
+                }
+                prev_was_fat_arrow = is_fat_arrow;
+                prev_punct = match tok_kind {
+                    RustTokKind::Punct(b) => Some(b),
+                    _ => None,
+                };
+                idx += 1;
+            }
+            toks.len()
+        }
+    }
+}
+
+fn extract_prod_rs_compact(src: &str) -> String {
+    let toks = tokenize_rust(src);
+    let mut out = String::with_capacity(src.len() / 2);
+    let mut idx = 0usize;
+    while idx < toks.len() {
+        if let Some((first_end, mut is_test_cfg)) = match_outer_attr(src, &toks, idx) {
+            let mut group_end = first_end;
+            while let Some((next_end, next_is_test)) = match_outer_attr(src, &toks, group_end) {
+                is_test_cfg |= next_is_test;
+                group_end = next_end;
+            }
+            if is_test_cfg {
+                idx = skip_annotated_construct(src, &toks, group_end);
+                continue;
+            }
+            for tok in &toks[idx..group_end] {
+                if tok.kind != RustTokKind::StrOrChar {
+                    out.push_str(tok.text(src));
+                }
+            }
+            idx = group_end;
+            continue;
+        }
+        let tok = toks[idx];
+        if tok.kind != RustTokKind::StrOrChar {
+            out.push_str(tok.text(src));
+        }
+        idx += 1;
+    }
+    out
+}
+
 fn collect_prod_rs_compact_sources(extra_skip: &[&str]) -> Vec<(String, String)> {
     fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1067,20 +1839,7 @@ fn collect_prod_rs_compact_sources(extra_skip: &[&str]) -> Vec<(String, String)>
             continue;
         }
         let content = std::fs::read_to_string(&file).expect("read rs file");
-        let prod_part = content
-            .split("\n#[cfg(test)]")
-            .next()
-            .unwrap_or(&content)
-            .split("\n#[cfg(any(test, feature = \"testkit\"))]")
-            .next()
-            .unwrap_or(&content);
-        let stripped: String = prod_part
-            .lines()
-            .map(|l| l.split("//").next().unwrap_or(""))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let compact: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
-        out.push((rel, compact));
+        out.push((rel, extract_prod_rs_compact(&content)));
     }
     out
 }
@@ -1158,4 +1917,113 @@ fn t6_r6_no_unlisted_cross_system_npc_runtime_calls_in_production() {
         violations.is_empty(),
         "production files outside the R4/R6 allowlist must not call cross-system NPC runtime helpers: {violations:?}"
     );
+}
+
+#[test]
+fn prod_rs_compact_scanner_strips_cfg_test_items_and_preserves_subsequent_production_code() {
+    let sources: HashMap<String, String> = collect_prod_rs_compact_sources(&[]).into_iter().collect();
+
+    let persistence = sources
+        .get("router/context_runtime_persistence.rs")
+        .expect("router/context_runtime_persistence.rs included in prod sources");
+    assert!(persistence.contains("visit_all_partitions"));
+    assert!(persistence.contains("clear_all_partitions"));
+    assert!(persistence.contains("replace_all_partitions"));
+    assert!(!persistence.contains("intern_ewar_kind"));
+
+    let special_combat = sources
+        .get("services/pve_special_sites_combat.rs")
+        .expect("services/pve_special_sites_combat.rs included in prod sources");
+    assert!(special_combat.contains("on_special_site_npc_destroyed_core"));
+
+    let special_seasonal = sources
+        .get("services/pve_special_sites_seasonal.rs")
+        .expect("services/pve_special_sites_seasonal.rs included in prod sources");
+    assert!(special_seasonal.contains("active_seasonal_anomaly_instances_readonly"));
+    assert!(!special_seasonal.contains("ensure_seasonal_event_sites_for_system"));
+
+    let warp_jump = sources
+        .get("services/space_warp_jump.rs")
+        .expect("services/space_warp_jump.rs included in prod sources");
+    assert!(warp_jump.contains("physical_radius"));
+    assert!(!warp_jump.contains("set_context_char_hook"));
+
+    let synthetic = r##"
+        #[cfg(test)]
+        use crate::test_only::{alpha_test_helper, beta_test_helper};
+
+        #[cfg(test)]
+        #[allow(dead_code)]
+        /// Doc comment between attributes and item
+        fn stacked_helper<'a>(s: &'a str) -> &'a str {
+            let _brace_str = "}";
+            let _raw = r#"#[cfg(test)] fn raw_fake() {}"#;
+            let _byte_ch = b'}';
+            let _esc_ch = '\'';
+            s
+        }
+
+        #[allow(dead_code)]
+        #[cfg(
+            any(
+                test,
+                feature = "testkit"
+            )
+        )]
+        struct TupleHelper(i32);
+
+        struct ProdState {
+            keep_before: u32,
+            #[cfg(any(test, feature = "testkit"))]
+            test_census: HashMap<u32, Vec<i64>>,
+            keep_after: bool,
+        }
+
+        enum ProdEnum {
+            AlreadyPresent(
+                #[cfg(any(test, feature = "testkit"))]
+                Vec<u64>,
+            ),
+            Empty,
+        }
+
+        /* /* #[cfg(test)] */ */
+        pub fn prod_after_nested_comment() {
+            #[cfg(test)]
+            let _guard = secret_test_lock_helper();
+            #[cfg(test)]
+            if true {
+                secret_test_fault_injection();
+            }
+            let _masked_str = "#[cfg(test)]\nfn fake_in_str() {}";
+            let _masked_call = "npc_runtime_lock().read";
+            let _ok = 1;
+        }
+
+        pub fn prod_after_string() {}
+
+        #[cfg(test)]
+        mod tests {
+            fn hidden_bottom_test() {
+                let _ = ctx.npc_runtime_lock().read();
+            }
+        }
+    "##;
+
+    let compact = extract_prod_rs_compact(synthetic);
+    assert!(!compact.contains("alpha_test_helper"));
+    assert!(!compact.contains("beta_test_helper"));
+    assert!(!compact.contains("stacked_helper"));
+    assert!(!compact.contains("TupleHelper"));
+    assert!(!compact.contains("test_census"));
+    assert!(!compact.contains("secret_test_lock_helper"));
+    assert!(!compact.contains("secret_test_fault_injection"));
+    assert!(!compact.contains("fake_in_str"));
+    assert!(!compact.contains("npc_runtime_lock"));
+    assert!(!compact.contains("hidden_bottom_test"));
+
+    assert!(compact.contains("structProdState{keep_before:u32,keep_after:bool,}"));
+    assert!(compact.contains("enumProdEnum{AlreadyPresent(),Empty,}"));
+    assert!(compact.contains("pubfnprod_after_nested_comment()"));
+    assert!(compact.contains("pubfnprod_after_string(){}"));
 }

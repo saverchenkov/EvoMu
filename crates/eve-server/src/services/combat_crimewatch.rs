@@ -716,7 +716,8 @@ pub fn mutate_extended_npc_any_system<R>(
     npc_runtime_store::mutate_npc_any_system(&ctx.systems.npc_runtime_lock(), ball_id, f)
 }
 
-/// Clears all tracked [`ExtendedNpcEntity`] records across all solar systems (test/testkit only).
+/// Clears all six per-system NPC runtime collections across all solar systems via
+/// `npc_runtime_store::clear_all_partitions` (test/testkit only).
 #[cfg(any(test, feature = "testkit"))]
 pub fn clear_all_extended_npcs(ctx: &ServerContext) {
     npc_runtime_store::clear_all_partitions(&ctx.systems.npc_runtime_lock());
