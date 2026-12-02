@@ -364,14 +364,58 @@ async fn r6_t2_04_issue_373_destroy_skyhooks_guards_and_cleanup() {
 
     let skyhook_list = [PyRep::List(vec![PyRep::Integer(skyhook_id)])];
     let err_heist = crate::services::sov_services::handle(&ctx, &mut s, "sovMgr", "DestroySkyhooks", &skyhook_list, &kw).await.unwrap().unwrap_err();
-    assert_eq!(err_heist.code, "ActiveReagentHeist");
+    let expected_heist_msg =
+        format!("Cannot destroy Skyhook {skyhook_id} while a reagent siphon link is active");
+    assert_eq!(
+        err_heist.code,
+        eve_proto::InternalFaultKind::InvalidState.as_code()
+    );
+    assert_eq!(err_heist.message, expected_heist_msg);
+    let expected_heist_internal = format!("InvalidState: {expected_heist_msg}");
+    assert_eq!(
+        err_heist.client_error.as_deref(),
+        Some(&eve_proto::ClientError::Internal(expected_heist_internal.clone()))
+    );
+    let mapped_heist = err_heist.to_client_error_mapped("sovMgr", "DestroySkyhooks");
+    assert!(
+        !mapped_heist.used_unmapped_custom_info_fallback,
+        "sovMgr.DestroySkyhooks active-siphon fault hit CustomInfo fallback: {mapped_heist:?}"
+    );
+    assert_eq!(
+        mapped_heist.client_error,
+        eve_proto::ClientError::Internal(expected_heist_internal)
+    );
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.sov_runtime.skyhook_silo_links.remove(&skyhook_id);
         snap.structures.get_mut(&skyhook_id).unwrap().state = "Reinforced".into();
     });
     let err_rf = crate::services::sov_services::handle(&ctx, &mut s, "sovMgr", "DestroySkyhooks", &skyhook_list, &kw).await.unwrap().unwrap_err();
-    assert_eq!(err_rf.code, "StructureReinforcedOrDamaged");
+    assert_eq!(
+        err_rf.code,
+        eve_proto::UserErrorKey::SovStructureReinforcedCantPerformOperation.as_str()
+    );
+    assert!(
+        err_rf.client_error.is_some(),
+        "sovMgr.DestroySkyhooks must populate client_error: {err_rf:?}"
+    );
+    let mapped_rf = err_rf.to_client_error_mapped("sovMgr", "DestroySkyhooks");
+    assert!(
+        !mapped_rf.used_unmapped_custom_info_fallback,
+        "sovMgr.DestroySkyhooks hit unmapped CustomInfo fallback: {mapped_rf:?}"
+    );
+    assert_eq!(
+        mapped_rf.client_error.as_user_error(),
+        Some((
+            eve_proto::UserErrorKey::SovStructureReinforcedCantPerformOperation,
+            [("structure".to_string(), PyRep::String("Orbital Skyhook".into()))].as_slice()
+        )),
+        "sovMgr.DestroySkyhooks unexpected typed user error: {mapped_rf:?}"
+    );
+    eve_proto::V24ClientErrorCatalogue::load_embedded()
+        .expect("load embedded V24 catalogue")
+        .validate_client_error(&mapped_rf.client_error)
+        .unwrap_or_else(|v| panic!("sovMgr.DestroySkyhooks failed V24 validation: {v:?}"));
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.get_mut(&skyhook_id).unwrap().state = "ShieldVulnerable".into();
