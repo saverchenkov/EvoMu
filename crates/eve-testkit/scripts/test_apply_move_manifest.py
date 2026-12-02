@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""Unit tests for apply_move_manifest.py using temporary fixture directories."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import apply_move_manifest as amm  # noqa: E402
+
+
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+class ApplyMoveManifestTests(unittest.TestCase):
+    def test_load_manifest_formats_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tsv = _write(
+                root / "moves.tsv",
+                "# comment\n"
+                "\n"
+                "./crates/eve-server/src/esi/mod.rs\tcrates/eve-esi/src/esi/mod.rs\tbyte-identical\n"
+                "crates/eve-server/src/services/a.rs\tcrates/eve-econ/src/services/a.rs\n",
+            )
+            self.assertEqual(
+                amm.load_manifest(tsv),
+                {
+                    "crates/eve-server/src/esi/mod.rs": "crates/eve-esi/src/esi/mod.rs",
+                    "crates/eve-server/src/services/a.rs": "crates/eve-econ/src/services/a.rs",
+                },
+            )
+
+            obj_json = _write(
+                root / "moves_obj.json",
+                json.dumps(
+                    {
+                        "moves": [
+                            {"from": "crates/eve-server/src/a.rs", "to": "crates/eve-esi/src/a.rs"},
+                            {"old_path": "crates/eve-server/src/b.rs", "new_path": "crates/eve-esi/src/b.rs"},
+                        ]
+                    }
+                ),
+            )
+            self.assertEqual(
+                amm.load_manifest(obj_json),
+                {
+                    "crates/eve-server/src/a.rs": "crates/eve-esi/src/a.rs",
+                    "crates/eve-server/src/b.rs": "crates/eve-esi/src/b.rs",
+                },
+            )
+
+            pairs_json = _write(
+                root / "moves_pairs.json",
+                json.dumps([["crates/eve-server/src/x.rs", "crates/eve-esi/src/x.rs"]]),
+            )
+            self.assertEqual(
+                amm.load_manifest(pairs_json),
+                {"crates/eve-server/src/x.rs": "crates/eve-esi/src/x.rs"},
+            )
+
+            bad_abs = _write(root / "bad_abs.tsv", "/tmp/a.rs\tcrates/eve-esi/src/a.rs\n")
+            with self.assertRaises(ValueError):
+                amm.load_manifest(bad_abs)
+
+            bad_dotdot = _write(root / "bad_dotdot.tsv", "../a.rs\tcrates/eve-esi/src/a.rs\n")
+            with self.assertRaises(ValueError):
+                amm.load_manifest(bad_dotdot)
+
+            bad_dup_dst = _write(
+                root / "bad_dup.tsv",
+                "crates/eve-server/src/a.rs\tcrates/eve-esi/src/same.rs\n"
+                "crates/eve-server/src/b.rs\tcrates/eve-esi/src/same.rs\n",
+            )
+            with self.assertRaises(ValueError):
+                amm.load_manifest(bad_dup_dst)
+
+            bad_conflict = _write(
+                root / "bad_conflict.tsv",
+                "crates/eve-server/src/a.rs\tcrates/eve-esi/src/one.rs\n"
+                "crates/eve-server/src/a.rs\tcrates/eve-esi/src/two.rs\n",
+            )
+            with self.assertRaises(ValueError):
+                amm.load_manifest(bad_conflict)
+
+    def test_simultaneous_chain_and_boundary_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = _write(
+                root / "chain.json",
+                json.dumps(
+                    {
+                        "crates/eve-server/src/a.rs": "crates/eve-server/src/b.rs",
+                        "crates/eve-server/src/b.rs": "crates/eve-esi/src/b.rs",
+                    }
+                ),
+            )
+            doc = _write(
+                root / "PLAN.md",
+                "See [a](./crates/eve-server/src/a.rs#L10-L20) and "
+                "`../crates/eve-server/src/b.rs:42` and "
+                "`crates/eve-server/src/a.rs`.\n"
+                "Do not touch `crates/eve-server/src/a.rs.bak` or "
+                "`other/crates/eve-server/src/a.rs`.\n",
+            )
+            rc = amm.main(["--root", str(root), "--manifest", str(manifest)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                doc.read_text(encoding="utf-8"),
+                "See [a](./crates/eve-server/src/b.rs#L10-L20) and "
+                "`../crates/eve-esi/src/b.rs:42` and "
+                "`crates/eve-server/src/b.rs`.\n"
+                "Do not touch `crates/eve-server/src/a.rs.bak` or "
+                "`other/crates/eve-server/src/a.rs`.\n",
+            )
+
+    def test_rewrites_ratchets_catalogues_audit_rows_and_docs_with_check_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = _write(
+                root / "moves.json",
+                json.dumps(
+                    {
+                        "crates/eve-server/src/esi/char_social_routes.rs": "crates/eve-esi/src/esi/char_social_routes.rs",
+                        "crates/eve-server/src/services/market_orders.rs": "crates/eve-economy/src/services/market_orders.rs",
+                        "crates/eve-server/src/services/old_helper.rs": "crates/eve-server/src/services/new_helper.rs",
+                        "crates/eve-server/tests/it/abyssal_deadspace.rs": "crates/eve-it/tests/abyssal_deadspace.rs",
+                    }
+                ),
+            )
+
+            # 1. Legacy server-src-relative + services-relative + client_compat + process_global + test_fixture
+            class_ratchet = _write(
+                root / "crates/eve-testkit/ratchets/classification_ratchet.json",
+                json.dumps(
+                    {
+                        "version": 2,
+                        "rules": {
+                            "group_cmp": {
+                                "files": {
+                                    "esi/char_social_routes.rs": 2,
+                                    "services/old_helper.rs": 1,
+                                    "services/untouched.rs": 4,
+                                }
+                            }
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            qty_ratchet = _write(
+                root / "crates/eve-testkit/ratchets/quantity_cast_ratchet.json",
+                json.dumps(
+                    {
+                        "version": 2,
+                        "rules": {
+                            "clamped_quantity_casts": {
+                                "files": {
+                                    "market_orders.rs": 3,
+                                    "old_helper.rs": 1,
+                                }
+                            }
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            compat_ratchet = _write(
+                root / "crates/eve-testkit/ratchets/client_compat_ratchet.json",
+                json.dumps(
+                    {
+                        "version": 2,
+                        "allowed_it_dispatch_rpc_files": [
+                            "abyssal_deadspace.rs",
+                            "auth.rs",
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            pg_ratchet = _write(
+                root / "crates/eve-testkit/ratchets/process_global_ratchet.json",
+                json.dumps(
+                    {
+                        "version": 1,
+                        "declarations": [
+                            {
+                                "crate_name": "eve-server",
+                                "rel_file": "esi/char_social_routes.rs",
+                                "symbol": "CACHE",
+                            },
+                            {
+                                "crate_name": "eve-db",
+                                "rel_file": "cow.rs",
+                                "symbol": "OTHER",
+                            },
+                        ],
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            tf_ratchet = _write(
+                root / "crates/eve-testkit/ratchets/test_fixture_ratchet.json",
+                json.dumps(
+                    {
+                        "version": 2,
+                        "patterns": {
+                            "discarded_rpc_results": {
+                                "files": {
+                                    "crates/eve-server/tests/it/abyssal_deadspace.rs": 2,
+                                    "crates/eve-server/tests/it/auth.rs": 1,
+                                }
+                            }
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            # Custom-formatted untouched JSON must stay byte-identical
+            untouched_raw = '{\n  "version": 2, "rpcs": {"authentication.Ping": "Public"}\n}\n'
+            untouched_ratchet = _write(
+                root / "crates/eve-testkit/ratchets/rpc_negative_matrix_allowlist.json",
+                untouched_raw,
+            )
+
+            # 2. lock_rank_ratchet.txt
+            lock_rank = _write(
+                root / "crates/eve-db/lock_rank_ratchet.txt",
+                "# header\n"
+                "40\t40\tcrates/eve-server/src/services/market_orders.rs::foo::db\n"
+                "60\t40\tcrates/eve-server/src/esi/char_social_routes.rs::bar::db\n",
+            )
+
+            # 3. Catalogue + audit rows + docs (and .agents/ excluded by default)
+            catalogue = _write(
+                root / "docs/index/module_catalog.json",
+                json.dumps(
+                    {
+                        "entries": [
+                            {"source": "crates/eve-server/src/services/market_orders.rs"},
+                            {"client": "eve/client/script/ui/services/market.pyj"},
+                        ]
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            task_notes = _write(
+                root / "docs/parity/task_notes.json",
+                json.dumps(
+                    {
+                        "crates/eve-server/src/esi/char_social_routes.rs": {"note": "ok"},
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            wiki_doc = _write(
+                root / "docs/wiki/esi.md",
+                "Handler in [`char_social_routes.rs`](../../crates/eve-server/src/esi/char_social_routes.rs#L12-L30).\n",
+            )
+            action_status = _write(
+                root / "docs/ACTION_PLAN_STATUS.md",
+                "Generated path crates/eve-server/src/esi/char_social_routes.rs must stay untouched.\n",
+            )
+            auditor_rows = _write(
+                root / ".agents/skills/evomu-adversarial-review/references/parity/auditor_rows.json",
+                json.dumps(
+                    {
+                        "rows": [
+                            {
+                                "id": "feat:test",
+                                "why_missing": "See crates/eve-server/src/services/market_orders.rs:10",
+                            }
+                        ]
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+
+            # Snapshot initial text before --check / --dry-run
+            before_class = class_ratchet.read_text(encoding="utf-8")
+            before_auditor = auditor_rows.read_text(encoding="utf-8")
+
+            # --check must exit 1 and modify NOTHING on disk
+            self.assertEqual(amm.main(["--root", str(root), "--manifest", str(manifest), "--check"]), 1)
+            self.assertEqual(class_ratchet.read_text(encoding="utf-8"), before_class)
+            # --dry-run must exit 0 and modify NOTHING on disk
+            self.assertEqual(amm.main(["--root", str(root), "--manifest", str(manifest), "--dry-run"]), 0)
+            self.assertEqual(class_ratchet.read_text(encoding="utf-8"), before_class)
+
+            # Apply rewrites (without --include-agents)
+            self.assertEqual(amm.main(["--root", str(root), "--manifest", str(manifest)]), 0)
+
+            # Verify --check now exits 0
+            self.assertEqual(amm.main(["--root", str(root), "--manifest", str(manifest), "--check"]), 0)
+
+            # Verify each rewritten file
+            class_obj = json.loads(class_ratchet.read_text(encoding="utf-8"))
+            self.assertEqual(
+                list(class_obj["rules"]["group_cmp"]["files"].items()),
+                [
+                    ("crates/eve-esi/src/esi/char_social_routes.rs", 2),
+                    ("services/new_helper.rs", 1),
+                    ("services/untouched.rs", 4),
+                ],
+            )
+            qty_obj = json.loads(qty_ratchet.read_text(encoding="utf-8"))
+            self.assertEqual(
+                list(qty_obj["rules"]["clamped_quantity_casts"]["files"].items()),
+                [
+                    ("crates/eve-economy/src/services/market_orders.rs", 3),
+                    ("new_helper.rs", 1),
+                ],
+            )
+            compat_obj = json.loads(compat_ratchet.read_text(encoding="utf-8"))
+            self.assertEqual(
+                compat_obj["allowed_it_dispatch_rpc_files"],
+                ["auth.rs", "crates/eve-it/tests/abyssal_deadspace.rs"],
+            )
+            pg_obj = json.loads(pg_ratchet.read_text(encoding="utf-8"))
+            self.assertEqual(pg_obj["declarations"][0]["crate_name"], "eve-esi")
+            self.assertEqual(pg_obj["declarations"][0]["rel_file"], "esi/char_social_routes.rs")
+            self.assertEqual(pg_obj["declarations"][1]["crate_name"], "eve-db")
+
+            tf_obj = json.loads(tf_ratchet.read_text(encoding="utf-8"))
+            self.assertEqual(
+                tf_obj["patterns"]["discarded_rpc_results"]["files"],
+                {
+                    "crates/eve-it/tests/abyssal_deadspace.rs": 2,
+                    "crates/eve-server/tests/it/auth.rs": 1,
+                },
+            )
+            self.assertEqual(untouched_ratchet.read_text(encoding="utf-8"), untouched_raw)
+            self.assertEqual(
+                lock_rank.read_text(encoding="utf-8"),
+                "# header\n"
+                "40\t40\tcrates/eve-economy/src/services/market_orders.rs::foo::db\n"
+                "60\t40\tcrates/eve-esi/src/esi/char_social_routes.rs::bar::db\n",
+            )
+            self.assertEqual(
+                json.loads(catalogue.read_text(encoding="utf-8")),
+                {
+                    "entries": [
+                        {"source": "crates/eve-economy/src/services/market_orders.rs"},
+                        {"client": "eve/client/script/ui/services/market.pyj"},
+                    ]
+                },
+            )
+            self.assertEqual(
+                json.loads(task_notes.read_text(encoding="utf-8")),
+                {"crates/eve-esi/src/esi/char_social_routes.rs": {"note": "ok"}},
+            )
+            self.assertEqual(
+                wiki_doc.read_text(encoding="utf-8"),
+                "Handler in [`char_social_routes.rs`](../../crates/eve-esi/src/esi/char_social_routes.rs#L12-L30).\n",
+            )
+            # Generated docs/ACTION_PLAN_STATUS.md and .agents/... untouched by default
+            self.assertIn("crates/eve-server/src/esi/char_social_routes.rs", action_status.read_text(encoding="utf-8"))
+            self.assertEqual(auditor_rows.read_text(encoding="utf-8"), before_auditor)
+
+            # With --include-agents, auditor_rows.json is rewritten cleanly
+            self.assertEqual(
+                amm.main(["--root", str(root), "--manifest", str(manifest), "--include-agents", "--check"]),
+                1,
+            )
+            self.assertEqual(
+                amm.main(["--root", str(root), "--manifest", str(manifest), "--include-agents"]),
+                0,
+            )
+            self.assertEqual(
+                json.loads(auditor_rows.read_text(encoding="utf-8")),
+                {
+                    "rows": [
+                        {
+                            "id": "feat:test",
+                            "why_missing": "See crates/eve-economy/src/services/market_orders.rs:10",
+                        }
+                    ]
+                },
+            )
+            self.assertEqual(
+                amm.main(["--root", str(root), "--manifest", str(manifest), "--include-agents", "--check"]),
+                0,
+            )
+
+    def test_collision_and_repo_relative_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = _write(
+                root / "moves.tsv",
+                "crates/eve-server/src/services/a.rs\tcrates/eve-server/src/services/b.rs\n",
+            )
+            ratchet = _write(
+                root / "crates/eve-testkit/ratchets/untyped_user_error_ratchet.json",
+                json.dumps(
+                    {
+                        "version": 2,
+                        "files": {
+                            "services/a.rs": 1,
+                            "services/b.rs": 2,
+                        },
+                    },
+                    indent=2,
+                )
+                + "\n",
+            )
+            # Collision must fail loudly with exit 2
+            self.assertEqual(amm.main(["--root", str(root), "--manifest", str(manifest)]), 2)
+
+            # Non-colliding --repo-relative promotes rewritten key to repo-relative
+            _write(
+                ratchet,
+                json.dumps({"version": 2, "files": {"services/a.rs": 1}}, indent=2) + "\n",
+            )
+            self.assertEqual(
+                amm.main(["--root", str(root), "--manifest", str(manifest), "--repo-relative"]),
+                0,
+            )
+            self.assertEqual(
+                json.loads(ratchet.read_text(encoding="utf-8"))["files"],
+                {"crates/eve-server/src/services/b.rs": 1},
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
