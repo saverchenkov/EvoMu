@@ -575,6 +575,7 @@ fn esi_war_and_killmails_support_mutual_start_at_t0_and_exclude_warmup_and_expir
         else {
             panic!("expected MutualWarAcceptOutcome::Started");
         };
+        crate::domain::wars::set_open_for_allies(snap, war_id, true);
         let neg_id = create_negotiation(
             snap,
             war_id,

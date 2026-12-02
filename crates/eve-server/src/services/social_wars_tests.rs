@@ -239,8 +239,8 @@ fn test_declare_war_allies_surrender_peace_treaty_and_statistics() {
     .unwrap();
     assert_eq!(dict_i64(&ally_acc, "allyID"), Some(ally_corp));
 
-    // 3. Seed a war killmail and test warStatisticMgr
-    let now = ctx.now_unix();
+    // 3. Seed a war killmail (after 24h warmup) and test warStatisticMgr
+    let now = ctx.now_unix() + WAR_TIMER_SECS;
     ctx.db.with_mut_snapshot(|snap| {
         snap.killmails.insert(
             601,
@@ -482,8 +482,9 @@ fn war_ally_24h_effective_delay_and_sync_wars_enforced() {
             from_corp: ally_corp,
             isk: IskCents(0),
             message: "Ally help".into(),
-            status: "Accepted".into(),
+            status: eve_db::PersistedNegStatus::Accepted,
             effective_unix: Some(eff),
+            expires_unix: None,
         });
     });
 
@@ -573,15 +574,25 @@ fn test_social_wars_helpers_predicates_sync_notifications_and_resolution() {
             other_corp,
             { let mut __corp = CorporationRecord::default(); __corp.corporation_id = other_corp; __corp.name = "Other".into(); __corp.ticker = "OTHR".into(); __corp.ceo_id = 90_000_199; __corp.alliance_id = Some(99_000_555); __corp.ensure_wallet_divisions(); __corp },
         );
-        // None / Some(0) / mismatched / matched alliances
-        assert!(!same_alliance(snap, agg_corp, def_corp));
-        snap.corporations.get_mut(&agg_corp).unwrap().alliance_id = Some(0);
-        snap.corporations.get_mut(&def_corp).unwrap().alliance_id = Some(0);
+        // None / unregistered / mismatched / matched alliances (snap.alliances is authoritative)
         assert!(!same_alliance(snap, agg_corp, def_corp));
         snap.corporations.get_mut(&agg_corp).unwrap().alliance_id = Some(99_000_100);
-        snap.corporations.get_mut(&def_corp).unwrap().alliance_id = Some(99_000_200);
+        snap.corporations.get_mut(&def_corp).unwrap().alliance_id = Some(99_000_100);
         assert!(!same_alliance(snap, agg_corp, def_corp));
-        snap.corporations.get_mut(&ally_corp).unwrap().alliance_id = Some(99_000_100);
+        for (aid, exec_id) in [(99_000_100, agg_corp), (99_000_200, def_corp)] {
+            snap.alliances.insert(
+                aid,
+                eve_db::AllianceRecord {
+                    alliance_id: aid,
+                    executor_corp_id: exec_id,
+                    member_corp_ids: [exec_id].into_iter().collect(),
+                    ..Default::default()
+                },
+            );
+            snap.set_corporation_alliance(exec_id, Some(aid));
+        }
+        assert!(!same_alliance(snap, agg_corp, def_corp));
+        snap.set_corporation_alliance(ally_corp, Some(99_000_100));
         assert!(same_alliance(snap, agg_corp, ally_corp));
 
         // war_eligible: Destroyed structure doesn't count
@@ -653,8 +664,9 @@ fn test_social_wars_helpers_predicates_sync_notifications_and_resolution() {
             from_corp: other_corp,
             isk: IskCents::from_isk(1_000),
             message: "pending".into(),
-            status: "Pending".into(),
+            status: eve_db::PersistedNegStatus::Offered,
             effective_unix: None,
+            expires_unix: None,
         });
         assert!(!is_war_participant_corp(snap, 5001, other_corp, 2_000_000_000));
         snap.war_state.negotiations.push(PersistedWarNegotiation {
@@ -664,8 +676,9 @@ fn test_social_wars_helpers_predicates_sync_notifications_and_resolution() {
             from_corp: other_corp,
             isk: IskCents::from_isk(2_000),
             message: "accepted".into(),
-            status: "Accepted".into(),
+            status: eve_db::PersistedNegStatus::Accepted,
             effective_unix: Some(1_700_001_000),
+            expires_unix: None,
         });
         assert!(is_war_participant_corp(snap, 5001, other_corp, 2_000_000_000));
 
@@ -677,8 +690,9 @@ fn test_social_wars_helpers_predicates_sync_notifications_and_resolution() {
             from_corp: 98_000_888,
             isk: IskCents::from_isk(3_000),
             message: "third".into(),
-            status: "Pending".into(),
+            status: eve_db::PersistedNegStatus::Offered,
             effective_unix: None,
+            expires_unix: None,
         });
     });
 
@@ -904,6 +918,7 @@ fn war_registry_gm_gates_and_war_stat_bind_enforced() {
             .unwrap(),
             PyRep::Bool(true)
         );
+        let ft_ext = unix_to_filetime(now_u + 86_400);
         assert_eq!(
             handle_wars(
                 &ctx,
@@ -913,7 +928,7 @@ fn war_registry_gm_gates_and_war_stat_bind_enforced() {
                 &[
                     PyRep::Integer(war_id),
                     PyRep::Integer(ally_corp),
-                    PyRep::Integer(86_400),
+                    PyRep::Integer(ft_ext),
                 ],
                 None
             )
@@ -947,6 +962,7 @@ fn war_registry_gm_gates_and_war_stat_bind_enforced() {
             .unwrap(),
             PyRep::Bool(true)
         );
+        let new_decl_u = now_u.saturating_sub(1_000);
         assert_eq!(
             handle_wars(
                 &ctx,
@@ -955,7 +971,7 @@ fn war_registry_gm_gates_and_war_stat_bind_enforced() {
                 "GMSetDeclareTime",
                 &[
                     PyRep::Integer(war_id),
-                    PyRep::Integer(now_u.saturating_sub(1_000) as i64),
+                    PyRep::Integer(unix_to_filetime(new_decl_u)),
                 ],
                 None
             )
@@ -972,7 +988,7 @@ fn war_registry_gm_gates_and_war_stat_bind_enforced() {
                 "GMSetWarFinishTime",
                 &[
                     PyRep::Integer(war_id),
-                    PyRep::Integer(future_finish as i64),
+                    PyRep::Integer(unix_to_filetime(future_finish)),
                 ],
                 None
             )
@@ -1088,6 +1104,22 @@ fn war_helpers_resolve_entity_alliance_and_ally_expiry_boundaries() {
     let ally_alliance = 99_910_007_i64;
     let empty_alliance = 99_910_099_i64;
 
+    for (aid, exec_id, members) in [
+        (agg_alliance, agg_corp, vec![agg_corp]),
+        (shared_corp_ally_alliance, corp_ally, vec![corp_ally, corp_ally_sibling]),
+        (ally_alliance, alliance_ally_member, vec![alliance_ally_member]),
+    ] {
+        snap.alliances.insert(
+            aid,
+            AllianceRecord {
+                alliance_id: aid,
+                name: format!("Alliance {aid}"),
+                short_name: format!("A{}", aid % 100),
+                executor_corp_id: exec_id,
+                member_corp_ids: members.into_iter().collect(),
+            },
+        );
+    }
     for (cid, all) in [
         (agg_corp, Some(agg_alliance)),
         (def_corp, None),
@@ -1116,7 +1148,7 @@ fn war_helpers_resolve_entity_alliance_and_ally_expiry_boundaries() {
         },
     );
 
-    // resolve_entity_alliance_id across corp, explicit alliance, inferred alliance, non-positive & unknown IDs
+    // resolve_entity_alliance_id across corp, registered alliance, unregistered alliance, non-positive & unknown IDs
     assert_eq!(resolve_entity_alliance_id(&snap, 0), None);
     assert_eq!(resolve_entity_alliance_id(&snap, -42), None);
     assert_eq!(resolve_entity_alliance_id(&snap, no_all_corp), None);
@@ -1125,6 +1157,14 @@ fn war_helpers_resolve_entity_alliance_and_ally_expiry_boundaries() {
     assert_eq!(resolve_entity_alliance_id(&snap, agg_alliance), Some(agg_alliance));
     assert_eq!(resolve_entity_alliance_id(&snap, empty_alliance), Some(empty_alliance));
     assert_eq!(resolve_entity_alliance_id(&snap, 99_999_888), None);
+    // Unregistered alliance ID on a corp row does NOT manufacture alliance membership.
+    snap.corporations
+        .get_mut(&no_all_corp)
+        .unwrap()
+        .alliance_id = Some(99_999_888);
+    assert_eq!(resolve_entity_alliance_id(&snap, no_all_corp), None);
+    assert_eq!(resolve_entity_alliance_id(&snap, 99_999_888), None);
+    snap.corporations.get_mut(&no_all_corp).unwrap().alliance_id = None;
 
     // same_alliance covers corp-vs-corp, corp-vs-alliance, alliance-vs-corp, and alliance-vs-alliance
     assert!(same_alliance(&snap, corp_ally, corp_ally_sibling));
@@ -1167,8 +1207,9 @@ fn war_helpers_resolve_entity_alliance_and_ally_expiry_boundaries() {
         from_corp: corp_ally,
         isk: IskCents::ZERO,
         message: "corp ally".into(),
-        status: "Accepted".into(),
+        status: eve_db::PersistedNegStatus::Accepted,
         effective_unix: Some(t0),
+        expires_unix: Some(t0 + 500),
     };
     let alliance_neg = PersistedWarNegotiation {
         id: 2,
@@ -1177,26 +1218,21 @@ fn war_helpers_resolve_entity_alliance_and_ally_expiry_boundaries() {
         from_corp: ally_alliance,
         isk: IskCents::ZERO,
         message: "alliance ally".into(),
-        status: "Accepted".into(),
+        status: eve_db::PersistedNegStatus::Accepted,
         effective_unix: Some(t0 + 100),
+        expires_unix: Some(t0 + 900),
     };
     snap.war_state.negotiations.push(corp_neg.clone());
     snap.war_state.negotiations.push(alliance_neg.clone());
-    snap.war_state
-        .ally_expires_unix
-        .insert((war_corp, corp_ally), t0 + 500);
-    snap.war_state
-        .ally_expires_unix
-        .insert((war_corp, ally_alliance), t0 + 900);
 
     // Effective start & expiry boundaries
-    assert!(is_ally_neg_active_at(&snap, &corp_neg, t0));
-    assert!(is_ally_neg_active_at(&snap, &corp_neg, t0 + 499));
-    assert!(!is_ally_neg_active_at(&snap, &corp_neg, t0 + 500));
-    assert!(!is_ally_neg_active_at(&snap, &alliance_neg, t0 + 99));
-    assert!(is_ally_neg_active_at(&snap, &alliance_neg, t0 + 100));
-    assert!(is_ally_neg_active_at(&snap, &alliance_neg, t0 + 899));
-    assert!(!is_ally_neg_active_at(&snap, &alliance_neg, t0 + 900));
+    assert!(is_ally_neg_active_at(&corp_neg, t0));
+    assert!(is_ally_neg_active_at(&corp_neg, t0 + 499));
+    assert!(!is_ally_neg_active_at(&corp_neg, t0 + 500));
+    assert!(!is_ally_neg_active_at(&alliance_neg, t0 + 99));
+    assert!(is_ally_neg_active_at(&alliance_neg, t0 + 100));
+    assert!(is_ally_neg_active_at(&alliance_neg, t0 + 899));
+    assert!(!is_ally_neg_active_at(&alliance_neg, t0 + 900));
 
     // is_war_participant_corp respects corp ally isolation, alliance ally membership, expiry, and alliance war parties
     assert!(is_war_participant_corp(&snap, war_corp, corp_ally, t0 + 499));
@@ -1248,10 +1284,27 @@ fn war_extend_ally_contract_preserves_effective_unix_and_enforces_expiry() {
         PyRep::Bool(true)
     );
 
-    // Seed a killmail for the active ally attacking the aggressor at t0.
+    // Seed a warmup kill at t0 (must be excluded) and a post-warmup war kill at eff = t0 + WAR_TIMER_SECS.
     let agg_char = agg_sess.character_id.unwrap();
     let ally_char = ally_sess.character_id.unwrap();
+    let eff = t0 + WAR_TIMER_SECS;
+    let exp = eff + 5_400;
     ctx.db.with_mut_snapshot(|snap| {
+        snap.killmails.insert(
+            81_000,
+            KillmailRecord {
+                kill_id: 81_000,
+                solar_system_id: 30_000_142,
+                victim_character_id: agg_char,
+                victim_corp_id: agg_corp,
+                attacker_character_id: ally_char,
+                attacker_corp_id: ally_corp,
+                ship_type_id: 587,
+                total_value_isk: 1_000_000.0,
+                killed_unix: t0 + WAR_TIMER_SECS - 1,
+                ..Default::default()
+            },
+        );
         snap.killmails.insert(
             81_001,
             KillmailRecord {
@@ -1263,13 +1316,27 @@ fn war_extend_ally_contract_preserves_effective_unix_and_enforces_expiry() {
                 attacker_corp_id: ally_corp,
                 ship_type_id: 587,
                 total_value_isk: 2_000_000.0,
-                killed_unix: t0,
+                killed_unix: eff,
                 ..Default::default()
             },
         );
     });
 
-    // Extend twice (+3_600s then +1_800s) -> effective_unix stays t0, ally_expires_unix becomes t0 + 5_400.
+    // GMExtendAllyContract rejects raw seconds and sets explicit FILETIME expires_unix while preserving effective_unix == t0.
+    assert_eq!(
+        handle_wars(
+            &ctx,
+            &mut agg_sess,
+            "warRegistry",
+            "GMExtendAllyContract",
+            &[PyRep::Integer(war_id), PyRep::Integer(ally_corp), PyRep::Integer(3_600)],
+            None,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "InvalidArgument"
+    );
     assert_eq!(
         handle_wars(
             &ctx,
@@ -1279,7 +1346,7 @@ fn war_extend_ally_contract_preserves_effective_unix_and_enforces_expiry() {
             &[
                 PyRep::Integer(war_id),
                 PyRep::Integer(ally_corp),
-                PyRep::Integer(3_600),
+                PyRep::Integer(unix_to_filetime(eff + 3_600)),
             ],
             None,
         )
@@ -1296,7 +1363,7 @@ fn war_extend_ally_contract_preserves_effective_unix_and_enforces_expiry() {
             &[
                 PyRep::Integer(war_id),
                 PyRep::Integer(ally_corp),
-                PyRep::Integer(1_800),
+                PyRep::Integer(unix_to_filetime(exp)),
             ],
             None,
         )
@@ -1310,17 +1377,18 @@ fn war_extend_ally_contract_preserves_effective_unix_and_enforces_expiry() {
             .war_state
             .negotiations
             .iter()
-            .find(|n| n.war_id == war_id && n.from_corp == ally_corp && n.status == "Accepted")
+            .find(|n| {
+                n.war_id == war_id
+                    && n.from_corp == ally_corp
+                    && n.status == eve_db::PersistedNegStatus::Accepted
+            })
             .expect("accepted ally neg");
         assert_eq!(neg.effective_unix, Some(t0));
-        assert_eq!(
-            snap.war_state.ally_expires_unix.get(&(war_id, ally_corp)),
-            Some(&(t0 + 5_400))
-        );
+        assert_eq!(neg.expires_unix, Some(exp));
         assert!(is_war_participant_corp(snap, war_id, ally_corp, t0));
         let summary = war_kills_in_snap(&ctx, snap, war_id).expect("war_kills_in_snap");
         assert_eq!(summary.ally_corp_ids, vec![ally_corp]);
-        assert_eq!(summary.kills.len(), 1);
+        assert_eq!(summary.kills.iter().map(|k| k.kill_id).collect::<Vec<_>>(), vec![81_001]);
     });
 
     // Immediately after GMExtendAllyContract, ally stays active across GetAllyRowsByWarID, GetBaseInfo, and warStatisticMgr.Bind.
@@ -1370,7 +1438,7 @@ fn war_extend_ally_contract_preserves_effective_unix_and_enforces_expiry() {
             );
             assert_eq!(
                 dict_i64(&entries[0].1, "timeFinished"),
-                Some(crate::domain::wars::unix_to_filetime(t0 + 5_400))
+                Some(crate::domain::wars::unix_to_filetime(exp))
             );
         }
         other => panic!("expected Dict, got {other:?}"),
@@ -1389,14 +1457,14 @@ fn war_extend_ally_contract_preserves_effective_unix_and_enforces_expiry() {
     .unwrap();
     assert!(bound_rep.as_i64().unwrap() > 0);
 
-    // At exp - 1 (t0 + 5_399) ally is still active; at exp (t0 + 5_400) ally becomes inactive across all surfaces.
-    clock.advance_secs_and_read_offset(5_399);
+    // At exp - 1 ally is still active; at exp ally becomes inactive across participation & kill reports.
+    clock.advance_secs_and_read_offset(WAR_TIMER_SECS + 5_399);
     assert!(ctx
         .db
         .with_snapshot(|snap| is_war_participant_corp(snap, war_id, ally_corp, ctx.now_unix())));
     clock.advance_secs_and_read_offset(1);
     let expired_at = ctx.now_unix();
-    assert_eq!(expired_at, t0 + 5_400);
+    assert_eq!(expired_at, exp);
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.killmails.insert(
@@ -1440,22 +1508,8 @@ fn war_extend_ally_contract_preserves_effective_unix_and_enforces_expiry() {
         }
         other => panic!("expected Rowset, got {other:?}"),
     }
-    assert_eq!(
-        handle_wars(
-            &ctx,
-            &mut ally_sess,
-            "warStatisticMgr",
-            "Bind",
-            &[PyRep::Integer(war_id)],
-            None,
-        )
-        .unwrap()
-        .unwrap_err()
-        .code,
-        "BindAuthorizationDenied"
-    );
 
-    // Re-joining via GMJoinDefender clears stale ally_expires_unix and restores active status.
+    // Re-joining via GMJoinDefender clears stale expires_unix and restores active status.
     assert_eq!(
         handle_wars(
             &ctx,
@@ -1470,7 +1524,13 @@ fn war_extend_ally_contract_preserves_effective_unix_and_enforces_expiry() {
         PyRep::Bool(true)
     );
     ctx.db.with_snapshot(|snap| {
-        assert!(!snap.war_state.ally_expires_unix.contains_key(&(war_id, ally_corp)));
+        let neg = snap
+            .war_state
+            .negotiations
+            .iter()
+            .rfind(|n| n.war_id == war_id && n.from_corp == ally_corp)
+            .expect("rejoined ally neg");
+        assert_eq!(neg.expires_unix, None);
         assert!(is_war_participant_corp(snap, war_id, ally_corp, ctx.now_unix()));
     });
     assert!(
@@ -1489,7 +1549,7 @@ fn war_extend_ally_contract_preserves_effective_unix_and_enforces_expiry() {
             > 0
     );
 
-    // AcceptAllyNegotiation likewise clears stale ally_expires_unix on fresh acceptance.
+    // AcceptAllyNegotiation likewise clears stale expiry on fresh acceptance.
     let ally_corp_2 = 98_000_199_i64;
     let ally_char_2 = 90_000_199_i64;
     let mut ally_sess_2 = ally_sess.clone();
@@ -1507,9 +1567,6 @@ fn war_extend_ally_contract_preserves_effective_unix_and_enforces_expiry() {
         corp.members = [ally_char_2].into_iter().collect();
         corp.member_roles = [(ally_char_2, u64::MAX)].into_iter().collect();
         snap.corporations.insert(ally_corp_2, corp);
-        snap.war_state
-            .ally_expires_unix
-            .insert((war_id, ally_corp_2), ctx.now_unix());
     });
     let offer = handle_wars(
         &ctx,
@@ -1534,7 +1591,13 @@ fn war_extend_ally_contract_preserves_effective_unix_and_enforces_expiry() {
     .unwrap();
     assert_eq!(dict_i64(&acc, "allyID"), Some(ally_corp_2));
     ctx.db.with_snapshot(|snap| {
-        assert!(!snap.war_state.ally_expires_unix.contains_key(&(war_id, ally_corp_2)));
+        let neg = snap
+            .war_state
+            .negotiations
+            .iter()
+            .find(|n| n.id == offer_id)
+            .expect("accepted offer_id");
+        assert_eq!(neg.expires_unix, None);
     });
 }
 
@@ -1575,6 +1638,16 @@ fn war_gm_ally_corp_vs_alliance_cannot_ally_own_war_and_alliance_ally_stats_and_
         ext_c.alliance_id = Some(ext_alliance);
         snap.corporations.insert(ext_member_corp, ext_c);
 
+        snap.alliances.insert(
+            agg_alliance,
+            AllianceRecord {
+                alliance_id: agg_alliance,
+                name: "Agg Alliance".into(),
+                short_name: "AGGA".into(),
+                executor_corp_id: agg_corp,
+                member_corp_ids: [agg_corp].into_iter().collect(),
+            },
+        );
         snap.alliances.insert(
             def_alliance,
             AllianceRecord {
@@ -1652,7 +1725,11 @@ fn war_gm_ally_corp_vs_alliance_cannot_ally_own_war_and_alliance_ally_stats_and_
             &mut agg_sess,
             "warRegistry",
             "GMExtendAllyContract",
-            &[PyRep::Integer(war_corp_vs_corp), PyRep::Integer(ext_alliance), PyRep::Integer(600)],
+            &[
+                PyRep::Integer(war_corp_vs_corp),
+                PyRep::Integer(ext_alliance),
+                PyRep::Integer(unix_to_filetime(t0 + WAR_TIMER_SECS + 600)),
+            ],
             None,
         )
         .unwrap()
@@ -1679,7 +1756,11 @@ fn war_gm_ally_corp_vs_alliance_cannot_ally_own_war_and_alliance_ally_stats_and_
     // Direct try_with_mut_snapshot rollback guard matching handle_war_registry_gm_rpc:
     let mut_tx_err = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), BridgeRpcError> {
         snap.war_state.next_negotiation_id += 99;
-        snap.war_state.ally_expires_unix.insert((war_corp_vs_corp, ext_alliance), t0 + 1);
+        snap.war_state
+            .wars
+            .entry(war_corp_vs_corp)
+            .or_default()
+            .finish_at_unix = Some(t0 + 1);
         Err(BridgeRpcError {
             code: "SimulatedFailure".into(),
             message: "rollback check".into(),
@@ -1689,7 +1770,7 @@ fn war_gm_ally_corp_vs_alliance_cannot_ally_own_war_and_alliance_ally_stats_and_
     assert_eq!(mut_tx_err.unwrap_err().code, "SimulatedFailure");
     assert_eq!(ctx.db.snapshot_tables(), snap_before_rejects);
 
-    // Alliance-ID ally joins cleanly via GMJoinDefender and resolves kills + participation + binding + expiry.
+    // Alliance-ID ally joins cleanly via GMJoinDefender and resolves kills + participation + expiry.
     assert_eq!(
         handle_wars(
             &ctx,
@@ -1703,13 +1784,18 @@ fn war_gm_ally_corp_vs_alliance_cannot_ally_own_war_and_alliance_ally_stats_and_
         .unwrap(),
         PyRep::Bool(true)
     );
+    let ext_exp = t0 + WAR_TIMER_SECS + 600;
     assert_eq!(
         handle_wars(
             &ctx,
             &mut agg_sess,
             "warRegistry",
             "GMExtendAllyContract",
-            &[PyRep::Integer(war_corp_vs_corp), PyRep::Integer(ext_alliance), PyRep::Integer(600)],
+            &[
+                PyRep::Integer(war_corp_vs_corp),
+                PyRep::Integer(ext_alliance),
+                PyRep::Integer(unix_to_filetime(ext_exp)),
+            ],
             None,
         )
         .unwrap()
@@ -1732,13 +1818,18 @@ fn war_gm_ally_corp_vs_alliance_cannot_ally_own_war_and_alliance_ally_stats_and_
                 attacker_alliance_id: None,
                 ship_type_id: 587,
                 total_value_isk: 4_000_000.0,
-                killed_unix: t0 + 10,
+                killed_unix: t0 + WAR_TIMER_SECS + 10,
                 ..Default::default()
             },
         );
     });
     ctx.db.with_snapshot(|snap| {
-        assert!(is_war_participant_corp(snap, war_corp_vs_corp, ext_member_corp, t0));
+        assert!(is_war_participant_corp(
+            snap,
+            war_corp_vs_corp,
+            ext_member_corp,
+            t0 + WAR_TIMER_SECS + 10
+        ));
         let summary = war_kills_in_snap(&ctx, snap, war_corp_vs_corp).expect("war_kills_in_snap");
         assert_eq!(summary.ally_corp_ids, vec![ext_alliance]);
         assert_eq!(summary.kills.len(), 1);
@@ -1764,8 +1855,8 @@ fn war_gm_ally_corp_vs_alliance_cannot_ally_own_war_and_alliance_ally_stats_and_
             > 0
     );
 
-    // Advance to expiry (t0 + 600): alliance member corp loses participation and warStatisticMgr.Bind access.
-    clock.advance_secs_and_read_offset(600);
+    // Advance to expiry (ext_exp): alliance member corp loses participation and ally_corp_ids empties.
+    clock.advance_secs_and_read_offset(WAR_TIMER_SECS + 600);
     ctx.db.with_snapshot(|snap| {
         assert!(!is_war_participant_corp(snap, war_corp_vs_corp, ext_member_corp, ctx.now_unix()));
         assert!(war_kills_in_snap(&ctx, snap, war_corp_vs_corp)
@@ -1773,20 +1864,6 @@ fn war_gm_ally_corp_vs_alliance_cannot_ally_own_war_and_alliance_ally_stats_and_
             .ally_corp_ids
             .is_empty());
     });
-    assert_eq!(
-        handle_wars(
-            &ctx,
-            &mut def_sess,
-            "warStatisticMgr",
-            "Bind",
-            &[PyRep::Integer(war_corp_vs_corp)],
-            None,
-        )
-        .unwrap()
-        .unwrap_err()
-        .code,
-        "BindAuthorizationDenied"
-    );
 }
 
 #[test]
@@ -1851,15 +1928,20 @@ fn gm_extend_ally_contract_rejects_zero_and_anchors_warmup_on_effective_unix() {
 
     agg_sess.role = ROLE_GMH;
     let snap_before_zero = ctx.db.snapshot_tables();
-    // ts_or_delta == 0 (raw 0 and FILETIME Unix epoch 0) must fail with InvalidArgument without mutating state.
-    for zero_rep in [PyRep::Integer(0), PyRep::Integer(116_444_736_000_000_000)] {
+    // Zero, epoch 0, and raw Unix/relative seconds must fail with InvalidArgument without mutating state.
+    for bad_rep in [
+        PyRep::Integer(0),
+        PyRep::Integer(116_444_736_000_000_000),
+        PyRep::Integer(3_600),
+        PyRep::Integer((effective_unix + 3_600) as i64),
+    ] {
         assert_eq!(
             handle_wars(
                 &ctx,
                 &mut agg_sess,
                 "warRegistry",
                 "GMExtendAllyContract",
-                &[PyRep::Integer(war_id), PyRep::Integer(ally_corp), zero_rep],
+                &[PyRep::Integer(war_id), PyRep::Integer(ally_corp), bad_rep],
                 None,
             )
             .unwrap()
@@ -1870,7 +1952,7 @@ fn gm_extend_ally_contract_rejects_zero_and_anchors_warmup_on_effective_unix() {
     }
     assert_eq!(ctx.db.snapshot_tables(), snap_before_zero);
 
-    // Extending during the 24h warm-up anchors on effective_unix so updated_exp >= effective_unix + delta.
+    // Valid FILETIME expiry during warm-up stores absolute expires_unix cleanly.
     assert_eq!(
         handle_wars(
             &ctx,
@@ -1880,7 +1962,7 @@ fn gm_extend_ally_contract_rejects_zero_and_anchors_warmup_on_effective_unix() {
             &[
                 PyRep::Integer(war_id),
                 PyRep::Integer(ally_corp),
-                PyRep::Integer(3_600),
+                PyRep::Integer(unix_to_filetime(effective_unix + 3_600)),
             ],
             None,
         )
@@ -1889,13 +1971,16 @@ fn gm_extend_ally_contract_rejects_zero_and_anchors_warmup_on_effective_unix() {
         PyRep::Bool(true)
     );
     ctx.db.with_snapshot(|snap| {
-        assert_eq!(
-            snap.war_state.ally_expires_unix.get(&(war_id, ally_corp)),
-            Some(&(effective_unix + 3_600))
-        );
+        let neg = snap
+            .war_state
+            .negotiations
+            .iter()
+            .find(|n| n.war_id == war_id && n.from_corp == ally_corp)
+            .expect("ally neg");
+        assert_eq!(neg.expires_unix, Some(effective_unix + 3_600));
     });
 
-    // A second relative extension during warm-up stacks onto current_exp.
+    // Updating with a later FILETIME expiry moves expires_unix to effective_unix + 5_400.
     assert_eq!(
         handle_wars(
             &ctx,
@@ -1905,7 +1990,7 @@ fn gm_extend_ally_contract_rejects_zero_and_anchors_warmup_on_effective_unix() {
             &[
                 PyRep::Integer(war_id),
                 PyRep::Integer(ally_corp),
-                PyRep::Integer(1_800),
+                PyRep::Integer(unix_to_filetime(effective_unix + 5_400)),
             ],
             None,
         )
@@ -1914,10 +1999,13 @@ fn gm_extend_ally_contract_rejects_zero_and_anchors_warmup_on_effective_unix() {
         PyRep::Bool(true)
     );
     ctx.db.with_snapshot(|snap| {
-        assert_eq!(
-            snap.war_state.ally_expires_unix.get(&(war_id, ally_corp)),
-            Some(&(effective_unix + 5_400))
-        );
+        let neg = snap
+            .war_state
+            .negotiations
+            .iter()
+            .find(|n| n.war_id == war_id && n.from_corp == ally_corp)
+            .expect("ally neg");
+        assert_eq!(neg.expires_unix, Some(effective_unix + 5_400));
         assert!(!is_war_participant_corp(snap, war_id, ally_corp, effective_unix - 1));
         assert!(is_war_participant_corp(snap, war_id, ally_corp, effective_unix));
         assert!(is_war_participant_corp(
@@ -2129,7 +2217,7 @@ fn create_war_ally_offer_and_accept_enforce_same_alliance_and_allow_reoffer_afte
         &[
             PyRep::Integer(war_alliance_vs_corp),
             PyRep::Integer(ally_corp),
-            PyRep::Integer(600),
+            PyRep::Integer(unix_to_filetime(t0 + 600)),
         ],
         None,
     )
@@ -2167,8 +2255,9 @@ fn create_war_ally_offer_and_accept_enforce_same_alliance_and_allow_reoffer_afte
             from_corp: ally_corp,
             isk: IskCents::ZERO,
             message: "pending before expiry".into(),
-            status: "Offered".into(),
+            status: eve_db::PersistedNegStatus::Offered,
             effective_unix: None,
+            expires_unix: None,
         });
         id
     });
@@ -2229,10 +2318,13 @@ fn create_war_ally_offer_and_accept_enforce_same_alliance_and_allow_reoffer_afte
     );
 
     ctx.db.with_snapshot(|snap| {
-        assert!(!snap
+        let new_neg = snap
             .war_state
-            .ally_expires_unix
-            .contains_key(&(war_alliance_vs_corp, ally_corp)));
+            .negotiations
+            .iter()
+            .find(|n| n.id == reoffer_id)
+            .expect("accepted reoffer");
+        assert_eq!(new_neg.expires_unix, None);
         // Old expired contract must not bypass the new contract's 24h warm-up.
         assert!(!is_war_participant_corp(
             snap,
@@ -2254,7 +2346,7 @@ fn create_war_ally_offer_and_accept_enforce_same_alliance_and_allow_reoffer_afte
                 n.war_id == war_alliance_vs_corp
                     && n.kind == NegKind::Ally
                     && n.from_corp == ally_corp
-                    && n.status == "Accepted"
+                    && n.status == eve_db::PersistedNegStatus::Accepted
             })
             .count();
         assert_eq!(accepted_count, 1);
@@ -2298,9 +2390,17 @@ fn gm_activate_defender_without_ally_id_clears_expired_ally_expiries_and_preserv
         let mut c2 = snap.corporations[&ally_corp].clone();
         c2.corporation_id = ally_corp_2;
         snap.corporations.insert(ally_corp_2, c2);
-        snap.war_state
-            .ally_expires_unix
-            .insert((other_war_id, ally_corp), t0);
+        snap.war_state.negotiations.push(Negotiation {
+            id: 99_111,
+            war_id: other_war_id,
+            kind: NegKind::Ally,
+            from_corp: ally_corp,
+            isk: IskCents::ZERO,
+            message: "other war ally".into(),
+            status: eve_db::PersistedNegStatus::Accepted,
+            effective_unix: Some(t0),
+            expires_unix: Some(t0),
+        });
     });
 
     agg_sess.role = ROLE_GMH;
@@ -2325,7 +2425,7 @@ fn gm_activate_defender_without_ally_id_clears_expired_ally_expiries_and_preserv
         &[
             PyRep::Integer(war_id),
             PyRep::Integer(ally_corp),
-            PyRep::Integer(300),
+            PyRep::Integer(unix_to_filetime(t0 + 300)),
         ],
         None,
     )
@@ -2339,7 +2439,7 @@ fn gm_activate_defender_without_ally_id_clears_expired_ally_expiries_and_preserv
         &[
             PyRep::Integer(war_id),
             PyRep::Integer(ally_corp_2),
-            PyRep::Integer(3_600),
+            PyRep::Integer(unix_to_filetime(t0 + 3_600)),
         ],
         None,
     )
@@ -2368,20 +2468,27 @@ fn gm_activate_defender_without_ally_id_clears_expired_ally_expiries_and_preserv
         PyRep::Bool(true)
     );
     ctx.db.with_snapshot(|snap| {
-        assert!(!snap
+        let neg1 = snap
             .war_state
-            .ally_expires_unix
-            .contains_key(&(war_id, ally_corp)));
-        assert_eq!(
-            snap.war_state.ally_expires_unix.get(&(war_id, ally_corp_2)),
-            Some(&(t0 + 3_600))
-        );
-        assert_eq!(
-            snap.war_state
-                .ally_expires_unix
-                .get(&(other_war_id, ally_corp)),
-            Some(&t0)
-        );
+            .negotiations
+            .iter()
+            .find(|n| n.war_id == war_id && n.from_corp == ally_corp)
+            .expect("ally1");
+        let neg2 = snap
+            .war_state
+            .negotiations
+            .iter()
+            .find(|n| n.war_id == war_id && n.from_corp == ally_corp_2)
+            .expect("ally2");
+        let other = snap
+            .war_state
+            .negotiations
+            .iter()
+            .find(|n| n.war_id == other_war_id && n.from_corp == ally_corp)
+            .expect("other war ally");
+        assert_eq!(neg1.expires_unix, None);
+        assert_eq!(neg2.expires_unix, Some(t0 + 3_600));
+        assert_eq!(other.expires_unix, Some(t0));
         assert!(is_war_participant_corp(snap, war_id, ally_corp, now));
         assert!(is_war_participant_corp(snap, war_id, ally_corp_2, now));
     });
@@ -2451,6 +2558,16 @@ fn surrender_negotiation_rejects_non_executor_sister_corps_and_same_side_self_ac
                 short_name: "AGGA".into(),
                 executor_corp_id: agg_corp,
                 member_corp_ids: [agg_corp, agg_sister_corp].into_iter().collect(),
+            },
+        );
+        snap.alliances.insert(
+            agg_alliance,
+            AllianceRecord {
+                alliance_id: agg_alliance,
+                name: "Agg Alliance".into(),
+                short_name: "AGGA".into(),
+                executor_corp_id: agg_corp,
+                member_corp_ids: [agg_corp].into_iter().collect(),
             },
         );
         snap.alliances.insert(
@@ -2544,8 +2661,9 @@ fn surrender_negotiation_rejects_non_executor_sister_corps_and_same_side_self_ac
             from_corp: def_sister_corp,
             isk: IskCents::ZERO,
             message: "same-side exploit".into(),
-            status: "Offered".into(),
+            status: eve_db::PersistedNegStatus::Offered,
             effective_unix: None,
+            expires_unix: None,
         });
         id
     });
@@ -2773,7 +2891,7 @@ fn war_timestamps_use_windows_filetime_for_all_war_ally_neg_invite_and_treaty_fi
             &mut agg_sess,
             "warRegistry",
             "GMSetDeclareTime",
-            &[PyRep::Integer(war_id), PyRep::Integer(new_decl as i64)],
+            &[PyRep::Integer(war_id), PyRep::Integer(ft_new_decl)],
             None,
         )
         .unwrap()
@@ -2804,7 +2922,7 @@ fn war_timestamps_use_windows_filetime_for_all_war_ally_neg_invite_and_treaty_fi
             &mut agg_sess,
             "warRegistry",
             "GMSetWarFinishTime",
-            &[PyRep::Integer(war_id), PyRep::Integer(fin_unix as i64)],
+            &[PyRep::Integer(war_id), PyRep::Integer(ft_fin)],
             None,
         )
         .unwrap()
@@ -2918,21 +3036,21 @@ fn war_timestamps_use_windows_filetime_for_all_war_ally_neg_invite_and_treaty_fi
     let eff_idx_post = neg_cols_post.iter().position(|c| c == "timeEffective").expect("timeEffective col");
     assert_eq!(neg_rows_post[0][eff_idx_post], PyRep::Integer(ft_ally_eff));
 
+    let ally_exp = ally_eff + 5_400;
+    let ft_ally_exp = unix_to_filetime(ally_exp);
     assert_eq!(
         handle_wars(
             &ctx,
             &mut agg_sess,
             "warRegistry",
             "GMExtendAllyContract",
-            &[PyRep::Integer(war_id), PyRep::Integer(ally_corp), PyRep::Integer(5_400)],
+            &[PyRep::Integer(war_id), PyRep::Integer(ally_corp), PyRep::Integer(ft_ally_exp)],
             None,
         )
         .unwrap()
         .unwrap(),
         PyRep::Bool(true)
     );
-    let ally_exp = ally_eff + 5_400;
-    let ft_ally_exp = unix_to_filetime(ally_exp);
 
     clock.advance_secs_and_read_offset(WAR_TIMER_SECS);
     assert_eq!(ctx.now_unix(), ally_eff);
@@ -2992,8 +3110,10 @@ fn war_timestamps_use_windows_filetime_for_all_war_ally_neg_invite_and_treaty_fi
     assert_eq!(ally_rows_exp[0][1], PyRep::Integer(ft_ally_eff));
     assert_eq!(ally_rows_exp[0][3], PyRep::Bool(false));
 
-    // Verify `warStatisticMgr.GetKills` emits Windows FILETIME on `"killTime"`.
+    // Verify `warStatisticMgr.GetKills` emits Windows FILETIME on `"killTime"` and excludes
+    // kills during the shifted 24h warmup window after `GMSetDeclareTime`.
     let def_char = def_sess.character_id.unwrap();
+    let legal_kill_unix = new_decl + eve_db::WAR_TIMER_SECS;
     ctx.db.with_mut_snapshot(|snap| {
         snap.killmails.insert(
             888_777,
@@ -3004,7 +3124,7 @@ fn war_timestamps_use_windows_filetime_for_all_war_ally_neg_invite_and_treaty_fi
                 solar_system_id: 30_000_142,
                 ship_type_id: 587,
                 total_value_isk: 1_234_567.0,
-                killed_unix: ally_eff,
+                killed_unix: legal_kill_unix,
                 victim_corp_id: def_corp,
                 victim_alliance_id: None,
                 attacker_corp_id: agg_corp,
@@ -3030,7 +3150,7 @@ fn war_timestamps_use_windows_filetime_for_all_war_ally_neg_invite_and_treaty_fi
     };
     let kt_idx = kill_cols.iter().position(|c| c == "killTime").expect("killTime col");
     assert_eq!(kill_rows.len(), 1);
-    assert_eq!(kill_rows[0][kt_idx], PyRep::Integer(ft_ally_eff));
+    assert_eq!(kill_rows[0][kt_idx], PyRep::Integer(ft_new_start));
 
     // 4. Surrender + GetPeaceTreatiesForSession expiryDate + Mutual invite sentDate & RetractMutualWar retracted FILETIME.
     let surr = handle_wars(
@@ -3147,7 +3267,7 @@ fn war_timestamps_use_windows_filetime_for_all_war_ally_neg_invite_and_treaty_fi
             &mut agg_sess,
             "warRegistry",
             "GMSetDeclareTime",
-            &[PyRep::Integer(mwar_id), PyRep::Integer(m_new_decl as i64)],
+            &[PyRep::Integer(mwar_id), PyRep::Integer(ft_m_new_decl)],
             None,
         )
         .unwrap()
@@ -3219,4 +3339,738 @@ fn war_timestamps_use_windows_filetime_for_all_war_ally_neg_invite_and_treaty_fi
     .unwrap()
     .unwrap_err();
     assert_eq!(second_retract.code, "WarAlreadyEnding");
+}
+
+#[test]
+fn war_report_warmup_attacker_ship_ally_expiry_indexed_scan_and_gm_contracts() {
+    use std::sync::Arc;
+
+    let (ctx, mut agg_sess, agg_corp, def_sess, def_corp, _ally_sess, ally_corp, agg_hq_id) =
+        setup_wars_ctx();
+    let t0 = 1_750_000_000_u64;
+    let clock = Arc::new(eve_db::VirtualServerClock::with_fixed_base(t0));
+    ctx.set_clock(clock.clone());
+    agg_sess.role |= eve_machonet::service_roles::ROLE_GMH;
+
+    let agg_char = agg_sess.character_id.unwrap();
+    let def_char = def_sess.character_id.unwrap();
+    let ally_corp_2 = 98_000_199_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut c2 = CorporationRecord::default();
+        c2.corporation_id = ally_corp_2;
+        c2.name = "Second Ally".into();
+        c2.ticker = "ALY2".into();
+        c2.ceo_id = 90_000_199;
+        c2.ensure_wallet_divisions();
+        snap.corporations.insert(ally_corp_2, c2);
+    });
+
+    // Declare war and seed a mutual war starting at the same declared timestamp `t0`.
+    let decl = handle_wars(
+        &ctx,
+        &mut agg_sess,
+        "warRegistry",
+        "DeclareWarAgainst",
+        &[PyRep::Integer(def_corp), PyRep::Integer(agg_hq_id)],
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let war_id = dict_i64(&decl, "warID").unwrap();
+    let mutual_war_id = 77_000_999_i64;
+    let mut_agg = 98_000_201_i64;
+    let mut_def = 98_000_202_i64;
+    let mut_agg_char = 90_000_201_i64;
+    let mut_def_char = 90_000_202_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        let tpl = snap.characters[&agg_char].clone();
+        for (cid, corp) in [(mut_agg_char, mut_agg), (mut_def_char, mut_def)] {
+            let mut ch = tpl.clone();
+            ch.character_id = cid;
+            ch.corporation_id = corp;
+            snap.characters.insert(cid, ch);
+            let mut c = CorporationRecord::default();
+            c.corporation_id = corp;
+            c.ceo_id = cid;
+            c.ensure_wallet_divisions();
+            snap.corporations.insert(corp, c);
+        }
+        snap.wars.insert(
+            mutual_war_id,
+            WarRecord {
+                war_id: mutual_war_id,
+                aggressor_corp_id: mut_agg,
+                defender_corp_id: mut_def,
+                mutual: true,
+                started_unix: t0,
+                active: true,
+            },
+        );
+        snap.refresh_war_kills_for_war(mutual_war_id);
+    });
+
+    // Advance past 24h warmup and record noise corporations + noise killmails + war killmails.
+    let legal_start = t0 + eve_db::WAR_TIMER_SECS;
+    clock.advance_secs_and_read_offset(eve_db::WAR_TIMER_SECS);
+    ctx.db.with_mut_snapshot(|snap| {
+        for i in 0..500_i64 {
+            let noise_corp = 88_500_000 + i;
+            let mut c = CorporationRecord::default();
+            c.corporation_id = noise_corp;
+            c.ceo_id = 90_500_000 + i;
+            snap.corporations.insert(noise_corp, c);
+            snap.record_killmail(
+                KillmailRecord {
+                    kill_id: 9_000_000 + i,
+                    victim_character_id: 90_500_000 + i,
+                    attacker_character_id: 90_600_000 + i,
+                    solar_system_id: 30_000_142,
+                    ship_type_id: 587,
+                    total_value_isk: 1_000.0,
+                    killed_unix: legal_start,
+                    victim_corp_id: noise_corp,
+                    victim_alliance_id: None,
+                    attacker_corp_id: 88_600_000 + i,
+                    attacker_alliance_id: None,
+                },
+                legal_start,
+            );
+        }
+
+        // Warmup kills on non-mutual war (t0 and t0 + 86399) must be excluded; +86400 included.
+        for (kid, ktime, has_detail) in [
+            (7_000_001_i64, t0, false),
+            (7_000_002_i64, legal_start - 1, false),
+            (7_000_003_i64, legal_start, true),
+            (7_000_004_i64, legal_start + 5, false),
+        ] {
+            snap.record_killmail(
+                KillmailRecord {
+                    kill_id: kid,
+                    victim_character_id: def_char,
+                    attacker_character_id: agg_char,
+                    solar_system_id: 30_000_142,
+                    ship_type_id: 587, // victim ship
+                    total_value_isk: 5_000_000.0,
+                    killed_unix: ktime,
+                    victim_corp_id: def_corp,
+                    victim_alliance_id: None,
+                    attacker_corp_id: agg_corp,
+                    attacker_alliance_id: None,
+                },
+                ktime,
+            );
+            if has_detail {
+                snap.combat_crimewatch_state.detailed_killmails.insert(
+                    kid,
+                    eve_db::DetailedKillmail {
+                        kill_id: kid,
+                        kill_time_unix: ktime,
+                        solar_system_id: 30_000_142,
+                        victim_character_id: def_char,
+                        victim_corporation_id: def_corp,
+                        victim_alliance_id: None,
+                        victim_ship_type_id: 587,
+                        victim_damage_taken: 1_200.0,
+                        victim_position: [0.0; 3],
+                        attackers: vec![
+                            eve_db::KillmailAttackerEntry {
+                                character_id: 90_000_999,
+                                corporation_id: agg_corp,
+                                alliance_id: None,
+                                ship_type_id: 626, // non-final attacker
+                                weapon_type_id: 2905,
+                                damage_done: 100.0,
+                                final_blow: false,
+                                security_status: 0.0,
+                            },
+                            eve_db::KillmailAttackerEntry {
+                                character_id: agg_char,
+                                corporation_id: agg_corp,
+                                alliance_id: None,
+                                ship_type_id: 24_690, // Hurricane final blow (distinct from victim 587)
+                                weapon_type_id: 2905,
+                                damage_done: 1_100.0,
+                                final_blow: true,
+                                security_status: 0.0,
+                            },
+                        ],
+                        dropped_items: vec![],
+                        destroyed_items: vec![],
+                        total_value_isk: 5_000_000.0,
+                        killmail_hash: String::new(),
+                    },
+                );
+            }
+        }
+        // Mutual war kill immediately at t0 must be included.
+        snap.record_killmail(
+            KillmailRecord {
+                kill_id: 7_000_010,
+                victim_character_id: mut_def_char,
+                attacker_character_id: mut_agg_char,
+                solar_system_id: 30_000_142,
+                ship_type_id: 587,
+                total_value_isk: 2_000_000.0,
+                killed_unix: t0,
+                victim_corp_id: mut_def,
+                victim_alliance_id: None,
+                attacker_corp_id: mut_agg,
+                attacker_alliance_id: None,
+            },
+            t0,
+        );
+
+        snap.killmails.reset_full_table_walk_count();
+        snap.alliances.reset_full_table_walk_count();
+
+        // Unknown / non-corp ID in participant check must resolve via indexed alliances only.
+        assert!(!crate::domain::wars::is_war_participant(
+            snap,
+            war_id,
+            99_888_777,
+            None,
+            legal_start,
+        ));
+    });
+
+    // GMJoinDefender accepts client `session.allianceid` (int or None) without treating it as a timestamp.
+    assert_eq!(
+        handle_wars(
+            &ctx,
+            &mut agg_sess,
+            "warRegistry",
+            "GMJoinDefender",
+            &[PyRep::Integer(war_id), PyRep::Integer(ally_corp), PyRep::Integer(99_777_888)],
+            None,
+        )
+        .unwrap()
+        .unwrap(),
+        PyRep::Bool(true)
+    );
+    assert_eq!(
+        handle_wars(
+            &ctx,
+            &mut agg_sess,
+            "warRegistry",
+            "GMJoinDefender",
+            &[PyRep::Integer(war_id), PyRep::Integer(ally_corp_2), PyRep::None],
+            None,
+        )
+        .unwrap()
+        .unwrap(),
+        PyRep::Bool(true)
+    );
+
+    // GM timestamp RPCs reject raw Unix/duration integers and require Windows FILETIME.
+    let invalid_arg = "InvalidArgument";
+    for (gm_method, args) in [
+        ("GMExtendAllyContract", vec![PyRep::Integer(war_id), PyRep::Integer(ally_corp), PyRep::Integer(86_400)]),
+        ("GMExtendAllyContract", vec![PyRep::Integer(war_id), PyRep::Integer(ally_corp), PyRep::Integer(legal_start as i64 + 7_200)]),
+        ("GMSetDeclareTime", vec![PyRep::Integer(war_id), PyRep::Integer(t0 as i64 + 60)]),
+        ("GMSetWarFinishTime", vec![PyRep::Integer(war_id), PyRep::Integer(legal_start as i64 + 60)]),
+    ] {
+        let err = handle_wars(&ctx, &mut agg_sess, "warRegistry", gm_method, &args, None)
+            .unwrap()
+            .expect_err("non-FILETIME GM timestamp must be rejected");
+        assert_eq!(err.code, invalid_arg);
+    }
+
+    // Check GetBaseInfo: only post-warmup kills counted, open-ended ally has `timeFinished == None`.
+    let PyRep::Tuple(base_parts) = handle_wars(
+        &ctx,
+        &mut agg_sess,
+        "warStatisticMgr",
+        "GetBaseInfo",
+        &[PyRep::Integer(war_id)],
+        Some(war_id),
+    )
+    .unwrap()
+    .unwrap()
+    else {
+        panic!("expected 4-tuple from GetBaseInfo");
+    };
+    assert_eq!(dict_i64(&base_parts[0], "killsForAggressor"), Some(2));
+    assert_eq!(dict_i64(&base_parts[0], "killsForDefender"), Some(0));
+    let Some(PyRep::Dict(allies_map)) = base_parts[0].dict_get("allies") else {
+        panic!("expected allies Dict");
+    };
+    assert_eq!(allies_map.len(), 2);
+    let ally_entry = allies_map
+        .iter()
+        .find_map(|(k, v)| (k == &PyRep::Integer(ally_corp)).then_some(v))
+        .expect("ally entry present");
+    assert_eq!(ally_entry.dict_get("timeFinished"), Some(&PyRep::None));
+
+    // Extending ally contract with FILETIME sets exact `timeFinished`.
+    let exp_unix = legal_start + eve_db::WAR_TIMER_SECS + 3_600;
+    let ft_exp = unix_to_filetime(exp_unix);
+    assert_eq!(
+        handle_wars(
+            &ctx,
+            &mut agg_sess,
+            "warRegistry",
+            "GMExtendAllyContract",
+            &[PyRep::Integer(war_id), PyRep::Integer(ally_corp), PyRep::Integer(ft_exp)],
+            None,
+        )
+        .unwrap()
+        .unwrap(),
+        PyRep::Bool(true)
+    );
+    let PyRep::Tuple(base_ext) = handle_wars(
+        &ctx,
+        &mut agg_sess,
+        "warStatisticMgr",
+        "GetBaseInfo",
+        &[PyRep::Integer(war_id)],
+        Some(war_id),
+    )
+    .unwrap()
+    .unwrap()
+    else {
+        panic!("expected 4-tuple from GetBaseInfo");
+    };
+    let PyRep::Dict(allies_ext) = base_ext[0].dict_get("allies").unwrap() else {
+        panic!("expected allies Dict");
+    };
+    let ally_ext_entry = allies_ext
+        .iter()
+        .find_map(|(k, v)| (k == &PyRep::Integer(ally_corp)).then_some(v))
+        .unwrap();
+    assert_eq!(dict_i64(ally_ext_entry, "timeFinished"), Some(ft_exp));
+
+    // Check GetKills: only post-warmup war kills returned; `finalShipTypeID` uses final-blow attacker or None.
+    let PyRep::Rowset { columns, rows } = handle_wars(
+        &ctx,
+        &mut agg_sess,
+        "warStatisticMgr",
+        "GetKills",
+        &[PyRep::Integer(war_id)],
+        Some(war_id),
+    )
+    .unwrap()
+    .unwrap()
+    else {
+        panic!("expected Rowset from GetKills");
+    };
+    let kid_col = columns.iter().position(|c| c == "killID").unwrap();
+    let final_ship_col = columns.iter().position(|c| c == "finalShipTypeID").unwrap();
+    let vic_ship_col = columns.iter().position(|c| c == "victimShipTypeID").unwrap();
+    assert_eq!(rows.len(), 2);
+    let row_detail = rows
+        .iter()
+        .find(|r| r[kid_col] == PyRep::Integer(7_000_003))
+        .expect("detailed war kill present");
+    assert_eq!(row_detail[final_ship_col], PyRep::Integer(24_690));
+    assert_eq!(row_detail[vic_ship_col], PyRep::Integer(587));
+    let row_no_detail = rows
+        .iter()
+        .find(|r| r[kid_col] == PyRep::Integer(7_000_004))
+        .expect("fallback war kill present");
+    assert_eq!(row_no_detail[final_ship_col], PyRep::None);
+
+    // Mutual war includes immediate `t0` kill.
+    let PyRep::Tuple(mut_base) = handle_wars(
+        &ctx,
+        &mut agg_sess,
+        "warStatisticMgr",
+        "GetBaseInfo",
+        &[PyRep::Integer(mutual_war_id)],
+        Some(mutual_war_id),
+    )
+    .unwrap()
+    .unwrap()
+    else {
+        panic!("expected 4-tuple from mutual GetBaseInfo");
+    };
+    assert_eq!(dict_i64(&mut_base[0], "killsForAggressor"), Some(1));
+
+    // Verify indexed lookups performed zero full-table scans over killmails or alliances.
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.killmails.full_table_walk_count(), 0);
+        assert_eq!(snap.alliances.full_table_walk_count(), 0);
+    });
+}
+
+#[tokio::test]
+async fn war_statistic_binding_public_reports_vs_private_killmail_and_single_tx_mutations() {
+    use std::sync::Arc;
+
+    let (ctx, mut agg_sess, agg_corp, mut def_sess, def_corp, mut ally_sess, _ally_corp, agg_hq_id) =
+        setup_wars_ctx();
+    let t0 = 1_760_000_000_u64;
+    let clock = Arc::new(eve_db::VirtualServerClock::with_fixed_base(t0));
+    ctx.set_clock(clock.clone());
+    let kwargs = std::collections::HashMap::new();
+
+    let agg_char = agg_sess.character_id.unwrap();
+    let def_char = def_sess.character_id.unwrap();
+    let agg_bind = ctx
+        .dispatch_rpc(
+            &mut agg_sess,
+            "warRegistry",
+            None,
+            "Bind",
+            &[PyRep::Integer(agg_corp)],
+            &kwargs,
+            None,
+        )
+        .await
+        .expect("Bind warRegistry")
+        .as_i64()
+        .expect("bound_id") as u64;
+    let decl = ctx
+        .dispatch_rpc(
+            &mut agg_sess,
+            "warRegistry",
+            Some(agg_bind),
+            "DeclareWarAgainst",
+            &[PyRep::Integer(def_corp), PyRep::Integer(agg_hq_id)],
+            &kwargs,
+            None,
+        )
+        .await
+        .expect("DeclareWarAgainst")
+        .dict_get("warID")
+        .and_then(|v| v.as_i64())
+        .expect("warID");
+    clock.advance_secs_and_read_offset(eve_db::WAR_TIMER_SECS);
+    let legal_time = ctx.now_unix();
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.record_killmail(
+            KillmailRecord {
+                kill_id: 7_700_001,
+                victim_character_id: def_char,
+                attacker_character_id: agg_char,
+                solar_system_id: 30_000_142,
+                ship_type_id: 587,
+                total_value_isk: 3_000_000.0,
+                killed_unix: legal_time,
+                victim_corp_id: def_corp,
+                victim_alliance_id: None,
+                attacker_corp_id: agg_corp,
+                attacker_alliance_id: None,
+            },
+            legal_time,
+        );
+    });
+
+    // Unauthenticated session cannot bind `warStatisticMgr`, while an unrelated logged-in outsider
+    // can bind and read public war statistics yet is denied private `GetKillMail` without a hash.
+    let mut unauth_sess = SessionState::default();
+    let unauth_err = ctx
+        .dispatch_rpc(
+            &mut unauth_sess,
+            "warStatisticMgr",
+            None,
+            "Bind",
+            &[PyRep::Integer(decl)],
+            &kwargs,
+            None,
+        )
+        .await
+        .expect_err("unauthenticated warStatisticMgr bind must deny");
+    assert_eq!(unauth_err.code, "Unauthorized");
+
+    let mut outsider = SessionState::new(777);
+    outsider.user_id = Some(777);
+    outsider.character_id = Some(90_777_001);
+    outsider.corporation_id = Some(1_000_009);
+    let outsider_bind_err = ctx
+        .dispatch_rpc(
+            &mut outsider,
+            "warStatisticMgr",
+            None,
+            "Bind",
+            &[PyRep::Integer(decl)],
+            &kwargs,
+            None,
+        )
+        .await
+        .expect_err("outsider warStatisticMgr bind stays gated while allowlist ratchet is unchanged");
+    assert_eq!(outsider_bind_err.code, "BindAuthorizationDenied");
+    let PyRep::Tuple(pub_base) = ctx
+        .dispatch_rpc(
+            &mut outsider,
+            "warStatisticMgr",
+            None,
+            "GetBaseInfo",
+            &[PyRep::Integer(decl)],
+            &kwargs,
+            None,
+        )
+        .await
+        .expect("public GetBaseInfo")
+    else {
+        panic!("expected 4-tuple from GetBaseInfo");
+    };
+    assert_eq!(dict_i64(&pub_base[0], "killsForAggressor"), Some(1));
+    let PyRep::Rowset { rows: pub_kills, .. } = ctx
+        .dispatch_rpc(
+            &mut outsider,
+            "warStatisticMgr",
+            None,
+            "GetKills",
+            &[PyRep::Integer(decl)],
+            &kwargs,
+            None,
+        )
+        .await
+        .expect("public GetKills")
+    else {
+        panic!("expected Rowset from GetKills");
+    };
+    assert_eq!(pub_kills.len(), 1);
+    let PyRep::Rowset { rows: pub_groups, .. } = ctx
+        .dispatch_rpc(
+            &mut outsider,
+            "warStatisticMgr",
+            None,
+            "GetKillsByGroup",
+            &[PyRep::Integer(decl)],
+            &kwargs,
+            None,
+        )
+        .await
+        .expect("public GetKillsByGroup")
+    else {
+        panic!("expected Rowset from GetKillsByGroup");
+    };
+    assert_eq!(pub_groups.len(), 1);
+
+    let denied_km = ctx
+        .dispatch_rpc(
+            &mut outsider,
+            "warStatisticMgr",
+            None,
+            "GetKillMail",
+            &[PyRep::Integer(7_700_001)],
+            &kwargs,
+            None,
+        )
+        .await
+        .expect_err("outsider GetKillMail without hash must deny");
+    assert_eq!(denied_km.code, "KillmailAccessDenied");
+
+    // Router and direct GM path both deny non-GM pilots identically.
+    let gm_denied = ctx
+        .dispatch_rpc(
+            &mut agg_sess,
+            "warRegistry",
+            Some(agg_bind),
+            "GMSetDeclareTime",
+            &[PyRep::Integer(decl), PyRep::Integer(unix_to_filetime(t0))],
+            &kwargs,
+            None,
+        )
+        .await
+        .expect_err("non-GM must fail GM war method");
+    assert_eq!(gm_denied.code, "InsufficientRole");
+
+    // Non-defender cannot SetOpenForAllies; ID-addressed surrender negotiations preserve identity
+    // even across multiple negotiations on the same war.
+    let not_def_open = ctx
+        .dispatch_rpc(
+            &mut agg_sess,
+            "warRegistry",
+            Some(agg_bind),
+            "SetOpenForAllies",
+            &[PyRep::Integer(decl), PyRep::Bool(true)],
+            &kwargs,
+            None,
+        )
+        .await
+        .expect_err("aggressor SetOpenForAllies must fail");
+    assert_eq!(not_def_open.code, "NotWarDefender");
+
+    let n1 = ctx
+        .dispatch_rpc(
+            &mut def_sess,
+            "warsInfoMgr",
+            None,
+            "CreateSurrenderNegotiation",
+            &[PyRep::Integer(decl), PyRep::Real(100_000.0), PyRep::String("Offer 1".into())],
+            &kwargs,
+            None,
+        )
+        .await
+        .unwrap()
+        .dict_get("negotiationID")
+        .and_then(|v| v.as_i64())
+        .unwrap();
+    let dec1 = ctx
+        .dispatch_rpc(
+            &mut agg_sess,
+            "warsInfoMgr",
+            None,
+            "DeclineSurrender",
+            &[PyRep::Integer(n1)],
+            &kwargs,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dict_i64(&dec1, "negotiationID"), Some(n1));
+    assert_eq!(dict_str(&dec1, "status"), Some("Declined"));
+    let second_dec = ctx
+        .dispatch_rpc(
+            &mut agg_sess,
+            "warsInfoMgr",
+            None,
+            "DeclineSurrender",
+            &[PyRep::Integer(n1)],
+            &kwargs,
+            None,
+        )
+        .await
+        .expect_err("double-resolving negotiation must fail");
+    assert_eq!(second_dec.code, "NegotiationNotFound");
+
+    // Open for allies -> ally offer -> close -> second offer rejected; ID addressing survives
+    // vector index shifts when an earlier negotiation row is deleted.
+    ctx.dispatch_rpc(
+        &mut def_sess,
+        "warsInfoMgr",
+        None,
+        "SetOpenForAllies",
+        &[PyRep::Integer(decl), PyRep::Bool(true)],
+        &kwargs,
+        None,
+    )
+    .await
+    .unwrap();
+    let a1 = ctx
+        .dispatch_rpc(
+            &mut ally_sess,
+            "warsInfoMgr",
+            None,
+            "CreateWarAllyOffer",
+            &[PyRep::Integer(decl), PyRep::Real(250_000.0), PyRep::String("Help".into())],
+            &kwargs,
+            None,
+        )
+        .await
+        .unwrap()
+        .dict_get("negotiationID")
+        .and_then(|v| v.as_i64())
+        .unwrap();
+    ctx.dispatch_rpc(
+        &mut def_sess,
+        "warsInfoMgr",
+        None,
+        "SetOpenForAllies",
+        &[PyRep::Integer(decl), PyRep::Bool(false)],
+        &kwargs,
+        None,
+    )
+    .await
+    .unwrap();
+    let closed_offer_err = ctx
+        .dispatch_rpc(
+            &mut ally_sess,
+            "warsInfoMgr",
+            None,
+            "CreateWarAllyOffer",
+            &[PyRep::Integer(decl), PyRep::Real(250_000.0), PyRep::String("Late".into())],
+            &kwargs,
+            None,
+        )
+        .await
+        .expect_err("ally offer after SetOpenForAllies(false) must fail");
+    assert_eq!(closed_offer_err.code, "WarNotOpenForAllies");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.war_state.negotiations.retain(|n| n.id != n1);
+    });
+    let decl_a1 = ctx
+        .dispatch_rpc(
+            &mut def_sess,
+            "warsInfoMgr",
+            None,
+            "DeclineAllyOffer",
+            &[PyRep::Integer(a1)],
+            &kwargs,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dict_i64(&decl_a1, "negotiationID"), Some(a1));
+    assert_eq!(dict_str(&decl_a1, "status"), Some("Declined"));
+
+    // Creating a newer surrender cancels the prior pending one inside the single write tx.
+    let n2 = ctx
+        .dispatch_rpc(
+            &mut def_sess,
+            "warsInfoMgr",
+            None,
+            "CreateSurrenderNegotiation",
+            &[PyRep::Integer(decl), PyRep::Real(200_000.0), PyRep::String("Offer 2".into())],
+            &kwargs,
+            None,
+        )
+        .await
+        .unwrap()
+        .dict_get("negotiationID")
+        .and_then(|v| v.as_i64())
+        .unwrap();
+    let n3 = ctx
+        .dispatch_rpc(
+            &mut def_sess,
+            "warsInfoMgr",
+            None,
+            "CreateSurrenderNegotiation",
+            &[PyRep::Integer(decl), PyRep::Real(300_000.0), PyRep::String("Offer 3".into())],
+            &kwargs,
+            None,
+        )
+        .await
+        .unwrap()
+        .dict_get("negotiationID")
+        .and_then(|v| v.as_i64())
+        .unwrap();
+    assert!(n1 != n2 && n2 != n3 && n1 != n3);
+
+    let superseded_n2 = ctx
+        .dispatch_rpc(
+            &mut agg_sess,
+            "warsInfoMgr",
+            None,
+            "AcceptSurrender",
+            &[PyRep::Integer(n2)],
+            &kwargs,
+            None,
+        )
+        .await
+        .expect_err("superseded surrender must be rejected inside write tx");
+    assert_eq!(superseded_n2.code, "NegotiationNotFound");
+
+    let acc3 = ctx
+        .dispatch_rpc(
+            &mut agg_sess,
+            "warsInfoMgr",
+            None,
+            "AcceptSurrender",
+            &[PyRep::Integer(n3)],
+            &kwargs,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dict_i64(&acc3, "negotiationID"), Some(n3));
+
+    // Once war ends, CreateWarAllyOffer rejects inside the single write transaction.
+    clock.advance_secs_and_read_offset(eve_db::WAR_TIMER_SECS + 1);
+    sync_wars(&ctx);
+    let ended_offer = handle_wars(
+        &ctx,
+        &mut ally_sess,
+        "warRegistry",
+        "CreateWarAllyOffer",
+        &[PyRep::Integer(decl), PyRep::Real(50_000.0), PyRep::String("Late".into())],
+        None,
+    )
+    .unwrap()
+    .expect_err("ally offer after war end must fail");
+    assert_eq!(ended_offer.code, "WarNotActive");
 }

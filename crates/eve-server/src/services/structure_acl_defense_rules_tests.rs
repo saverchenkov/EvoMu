@@ -1305,8 +1305,9 @@ fn are_corps_at_war_in_snap_honors_ally_expiry_and_alliance_allies() {
             from_corp: corp_ally,
             isk: IskCents::ZERO,
             message: String::new(),
-            status: "Accepted".into(),
+            status: eve_db::PersistedNegStatus::Accepted,
             effective_unix: Some(eff),
+            expires_unix: Some(exp),
         });
         snap.war_state.negotiations.push(PersistedWarNegotiation {
             id: 32,
@@ -1315,13 +1316,10 @@ fn are_corps_at_war_in_snap_honors_ally_expiry_and_alliance_allies() {
             from_corp: ext_alliance,
             isk: IskCents::ZERO,
             message: String::new(),
-            status: "Accepted".into(),
+            status: eve_db::PersistedNegStatus::Accepted,
             effective_unix: Some(eff),
+            expires_unix: Some(exp),
         });
-        snap.war_state.ally_expires_unix.insert((war_id, corp_ally), exp);
-        snap.war_state
-            .ally_expires_unix
-            .insert((war_id, ext_alliance), exp);
     });
 
     // Before effective_unix (eff - 1): neither ally is at war or auto-targeted.

@@ -581,8 +581,9 @@ async fn loot_all_abandoned_fleet_safety_stale_dock_and_war_ally_killmail_mutant
             from_corp: ally_corp,
             isk: eve_db::IskCents(0),
             message: String::new(),
-            status: "Pending".into(),
+            status: eve_db::PersistedNegStatus::Offered,
             effective_unix: Some(2_000_000),
+            expires_unix: None,
         });
     });
 
@@ -609,7 +610,7 @@ async fn loot_all_abandoned_fleet_safety_stale_dock_and_war_ally_killmail_mutant
     });
 
     ctx.db.with_mut_snapshot(|snap| {
-        snap.war_state.negotiations[0].status = "Accepted".into();
+        snap.war_state.negotiations[0].status = eve_db::PersistedNegStatus::Accepted;
     });
     ctx.db.with_snapshot(|snap| {
         // Before ally effective_unix -> denied (kills L460 `&& -> ||` & `>= -> <`)
@@ -646,28 +647,30 @@ async fn loot_all_abandoned_fleet_safety_stale_dock_and_war_ally_killmail_mutant
             2_000_000,
         )
         .unwrap();
-        // kill_time == 0 bypasses effective_unix check when Accepted (kills L460 `|| -> &&`)
-        authorize_killmail_read(
-            &ally_sess,
-            caller_id,
-            snap,
-            "secret",
-            None,
-            700_001,
-            90_000_992,
-            agg_corp,
-            None,
-            &[(90_000_993, def_corp, None)],
-            0,
-        )
-        .unwrap();
+        // Unknown kill timestamp (`kill_time == 0`) must never grant war-ally ACL access.
+        assert_eq!(
+            authorize_killmail_read(
+                &ally_sess,
+                caller_id,
+                snap,
+                "secret",
+                None,
+                700_001,
+                90_000_992,
+                agg_corp,
+                None,
+                &[(90_000_993, def_corp, None)],
+                0,
+            )
+            .unwrap_err()
+            .code,
+            "KillmailAccessDenied"
+        );
     });
 
-    // Expired ally contract (kill_time >= ally_expires_unix) denies read, while exp - 1 allows.
+    // Expired ally contract (kill_time >= expires_unix) denies read, while exp - 1 allows.
     ctx.db.with_mut_snapshot(|snap| {
-        snap.war_state
-            .ally_expires_unix
-            .insert((810_001, ally_corp), 2_005_000);
+        snap.war_state.negotiations[0].expires_unix = Some(2_005_000);
     });
     ctx.db.with_snapshot(|snap| {
         authorize_killmail_read(

@@ -355,7 +355,7 @@ async fn war_negotiations_decline_retract_mutual_invites_and_statistics_groups()
     let _ = call_wars(&ctx, &mut agg_sess, "mutualWarInviteMgr", "WithdrawInviteByPlayer", &[PyRep::Integer(ally_corp)], None).await.unwrap();
 
     // warStatisticMgr: Bind/SetSessionCheck/GetBaseInfo/GetKills/GetKillsByGroup/GetKillMail & defender killmail
-    let now = ctx.now_unix();
+    let now = ctx.now_unix() + crate::domain::wars::WAR_TIMER_SECS;
     ctx.db.with_mut_snapshot(|snap| {
         snap.killmails.insert(
             701,
@@ -371,6 +371,25 @@ async fn war_negotiations_decline_retract_mutual_invites_and_statistics_groups()
                 attacker_corp_id: def_corp,
                 attacker_alliance_id: None,
                 total_value_isk: 15_000_000.0,
+            },
+        );
+    });
+    // Verify `GetKillMail` & `GetKills` on `war_id` (while excluding warmup kills at `now - 1`).
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.killmails.insert(
+            702,
+            KillmailRecord {
+                kill_id: 702,
+                solar_system_id: 30_000_142,
+                killed_unix: now - 1,
+                victim_character_id: 90_000_001,
+                victim_corp_id: agg_corp,
+                victim_alliance_id: None,
+                ship_type_id: 600,
+                attacker_character_id: 90_000_002,
+                attacker_corp_id: def_corp,
+                attacker_alliance_id: None,
+                total_value_isk: 5_000_000.0,
             },
         );
     });
@@ -600,8 +619,13 @@ async fn war_registry_timers_surrender_ally_retract_mutual_and_error_guards() {
     );
     // RespondToInviteByPlayer when later moved into same alliance -> InvalidWarTarget
     ctx.db.with_mut_snapshot(|snap| {
-        snap.corporations.get_mut(&agg_corp).unwrap().alliance_id = Some(99_777_001);
-        snap.corporations.get_mut(&ally_corp).unwrap().alliance_id = Some(99_777_001);
+        let mut al = eve_db::AllianceRecord::default();
+        al.alliance_id = 99_777_001;
+        al.executor_corp_id = agg_corp;
+        al.member_corp_ids = [agg_corp, ally_corp].into_iter().collect();
+        snap.alliances.insert(99_777_001, al);
+        snap.set_corporation_alliance(agg_corp, Some(99_777_001));
+        snap.set_corporation_alliance(ally_corp, Some(99_777_001));
         snap.war_state.mutual_invites.insert((agg_corp, ally_corp), ctx.now_unix());
     });
     assert_eq!(

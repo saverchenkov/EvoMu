@@ -125,38 +125,12 @@ fn sync_alliance_timers(ctx: &ServerContext, aid: i64) -> bool {
     let closed = ctx.db
         .try_with_mut_snapshot(|snap| {
             for cid in &joined {
-                if let Some(al) = snap.alliances.get_mut(&aid) {
-                    al.member_corp_ids.insert(*cid);
-                }
-                let mut members = Vec::new();
-                if let Some(c) = snap.corporations.get_mut(cid) {
-                    c.alliance_id = Some(aid);
-                    members.extend(c.members.iter().copied());
-                }
-                for mid in members {
-                    if let Some(ch) = snap.characters.get_mut(&mid) {
-                        ch.alliance_id = Some(aid);
-                    }
-                }
+                snap.set_corporation_alliance(*cid, Some(aid));
             }
             let mut closed = false;
             for cid in &left {
-                let mut members = Vec::new();
-                if let Some(c) = snap.corporations.get_mut(cid) {
-                    if c.alliance_id == Some(aid) {
-                        c.alliance_id = None;
-                    }
-                    members.extend(c.members.iter().copied());
-                }
-                for mid in members {
-                    if let Some(ch) = snap.characters.get_mut(&mid) {
-                        if ch.alliance_id == Some(aid) {
-                            ch.alliance_id = None;
-                        }
-                    }
-                }
+                snap.set_corporation_alliance(*cid, None);
                 if let Some(al) = snap.alliances.get_mut(&aid) {
-                    al.member_corp_ids.remove(cid);
                     if al.member_corp_ids.is_empty() {
                         closed = true;
                     } else if al.executor_corp_id == *cid {
@@ -374,14 +348,6 @@ pub async fn handle(
                 let members_snapshot: Vec<i64> = corp.members.iter().copied().collect();
                 snap.next_entity_id += 1;
                 let aid = snap.allocate_alliance_id();
-                if let Some(corp) = snap.corporations.get_mut(&corp_id) {
-                    corp.alliance_id = Some(aid);
-                }
-                for mid in &members_snapshot {
-                    if let Some(ch) = snap.characters.get_mut(mid) {
-                        ch.alliance_id = Some(aid);
-                    }
-                }
                 snap.alliances.insert(aid, AllianceRecord {
                     alliance_id: aid,
                     name: name.to_string(),
@@ -389,6 +355,7 @@ pub async fn handle(
                     executor_corp_id: corp_id,
                     member_corp_ids: HashSet::from([corp_id]),
                 });
+                snap.set_corporation_alliance(corp_id, Some(aid));
                 snap.alliance_lifecycle_meta.insert(
                     aid,
                     eve_db::snapshot_ext::AllianceLifecycleMeta {
@@ -1895,19 +1862,7 @@ fn handle_gm_force_accept_application(
         {
             meta.employment_history.push((applicant_corp_id, now_unix, None));
         }
-        if let Some(al) = snap.alliances.get_mut(&aid) {
-            al.member_corp_ids.insert(applicant_corp_id);
-        }
-        let mut members = Vec::new();
-        if let Some(corp) = snap.corporations.get_mut(&applicant_corp_id) {
-            corp.alliance_id = Some(aid);
-            members.extend(corp.members.iter().copied());
-        }
-        for mid in members {
-            if let Some(ch) = snap.characters.get_mut(&mid) {
-                ch.alliance_id = Some(aid);
-            }
-        }
+        snap.set_corporation_alliance(applicant_corp_id, Some(aid));
         Ok(())
     })?;
     let app_change = PyRep::Dict(vec![(

@@ -456,6 +456,51 @@ pub enum PersistedNegKind {
     Ally,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PersistedNegStatus {
+    #[default]
+    #[serde(alias = "offered", alias = "Pending", alias = "pending")]
+    Offered,
+    #[serde(alias = "accepted")]
+    Accepted,
+    #[serde(alias = "declined")]
+    Declined,
+    #[serde(alias = "retracted")]
+    Retracted,
+    #[serde(alias = "cancelled")]
+    Cancelled,
+    #[serde(
+        rename = "GMDeactivated",
+        alias = "gmdeactivated",
+        alias = "gm_deactivated",
+        alias = "GmDeactivated"
+    )]
+    GmDeactivated,
+    #[serde(alias = "expired")]
+    Expired,
+}
+
+impl PersistedNegStatus {
+    /// Canonical EVE wire string for this negotiation status.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Offered => "Offered",
+            Self::Accepted => "Accepted",
+            Self::Declined => "Declined",
+            Self::Retracted => "Retracted",
+            Self::Cancelled => "Cancelled",
+            Self::GmDeactivated => "GMDeactivated",
+            Self::Expired => "Expired",
+        }
+    }
+}
+
+impl std::fmt::Display for PersistedNegStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistedWarNegotiation {
@@ -465,8 +510,10 @@ pub struct PersistedWarNegotiation {
     pub from_corp: i64,
     pub isk: IskCents,
     pub message: String,
-    pub status: String,
+    pub status: PersistedNegStatus,
     pub effective_unix: Option<u64>,
+    #[serde(default)]
+    pub expires_unix: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -493,8 +540,6 @@ pub struct PersistedWarState {
     pub blocked_mutual_invites: HashMap<i64, bool>,
     #[serde(default)]
     pub peace_treaties: Vec<PersistedPeaceTreaty>,
-    #[serde(default, with = "tuple_map_serde")]
-    pub ally_expires_unix: HashMap<(i64, i64), u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

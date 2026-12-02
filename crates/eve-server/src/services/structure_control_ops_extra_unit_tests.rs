@@ -111,6 +111,17 @@ pub(super) fn seed_pilot_and_structure(
         if is_ceo {
             corp.member_roles.insert(char_id, u64::MAX);
         }
+        if let Some(aid) = ally_id {
+            snap.alliances
+                .entry(aid)
+                .or_insert_with(|| eve_db::AllianceRecord {
+                    alliance_id: aid,
+                    executor_corp_id: corp_id,
+                    member_corp_ids: [corp_id].into_iter().collect(),
+                    ..Default::default()
+                });
+            snap.set_corporation_alliance(corp_id, Some(aid));
+        }
         let mut ch = snap.characters.values().next().cloned().expect("demo char");
         ch.character_id = char_id;
         ch.name = format!("Pilot {char_id}");
@@ -1012,6 +1023,17 @@ fn sync_character_session_probe_is_non_destructive_and_tracks_db_alliance() {
         (98_777_901_i64, 90_777_900_i64, 90_777_901_i64, 99_777_901_i64, 99_777_902_i64, 9_800_901_i64, 72_901_i64);
     ctx.db.with_mut_snapshot(|snap| {
         snap.corporations.insert(corp_id, { let mut c = CorporationRecord::default(); (c.corporation_id, c.name, c.ticker, c.ceo_id, c.alliance_id, c.members, c.member_roles) = (corp_id, "AuthzSyncCorp".into(), "AZS".into(), ceo_id, Some(ally_a), HashSet::from([ceo_id, char_id]), HashMap::from([(ceo_id, u64::MAX), (char_id, 0)])); c });
+        for aid in [ally_a, ally_b] {
+            snap.alliances.insert(
+                aid,
+                eve_db::AllianceRecord {
+                    alliance_id: aid,
+                    executor_corp_id: corp_id,
+                    ..Default::default()
+                },
+            );
+        }
+        snap.set_corporation_alliance(corp_id, Some(ally_a));
         let mut ch = snap.characters.values().next().cloned().expect("demo char");
         (ch.character_id, ch.corporation_id, ch.alliance_id, ch.active_ship_id, ch.station_id, ch.structure_id, ch.solar_system_id, ch.war_faction_id) =
             (char_id, corp_id, Some(ally_a), new_ship, Some(60_003_760), None, 30_000_142, None);
@@ -1031,12 +1053,12 @@ fn sync_character_session_probe_is_non_destructive_and_tracks_db_alliance() {
     assert_eq!((real_sess.corp_role, real_sess.alliance_id, real_sess.war_faction_id, real_sess.ship_id), (0, Some(ally_a), Some(500_004), Some(new_ship)));
     // AUTHZ-80: alliance change & clearing propagate even with stale forced_session_corp_sync baseline.
     ctx.db.with_mut_snapshot(|snap| {
-        snap.corporations.get_mut(&corp_id).unwrap().alliance_id = Some(ally_b);
+        snap.set_corporation_alliance(corp_id, Some(ally_b));
         snap.characters.get_mut(&char_id).unwrap().alliance_id = Some(ally_b);
     });
     sync_character_session(&ctx, &mut real_sess);
     assert_eq!(real_sess.alliance_id, Some(ally_b));
-    ctx.db.with_mut_snapshot(|snap| { snap.corporations.get_mut(&corp_id).unwrap().alliance_id = None; });
+    ctx.db.with_mut_snapshot(|snap| { snap.set_corporation_alliance(corp_id, None); });
     sync_character_session(&ctx, &mut real_sess);
     assert_eq!(real_sess.alliance_id, None);
 }

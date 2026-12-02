@@ -8,8 +8,8 @@ pub(crate) use crate::domain::wars::{
     entity_matches_war_owner, is_ally_neg_active_at, resolve_entity_alliance_id,
 };
 pub(super) use crate::domain::wars::{
-    already_at_war, corp_represents_war_side, opt_unix_to_wall_filetime, same_alliance,
-    unix_to_wall_filetime, WAR_DECLARATION_FEE_ISK, WAR_TIMER_SECS,
+    already_at_war, opt_unix_to_wall_filetime, same_alliance, unix_to_wall_filetime,
+    WAR_DECLARATION_FEE_ISK, WAR_TIMER_SECS,
 };
 use eve_db::clock::WallFileTime;
 use crate::router::{cache_notifications::NotificationTarget, ServerContext};
@@ -97,11 +97,22 @@ pub(super) fn is_valid_war_hq(
 }
 
 pub(super) fn rpc_err(err: crate::domain::DomainError) -> BridgeRpcError {
-    BridgeRpcError {
-        code: err.code,
-        message: err.message,
-        client_error: None,
+    if let Some(key) = eve_proto::UserErrorKey::from_code(&err.code) {
+        return BridgeRpcError::with_client_error(
+            err.code,
+            err.message.clone(),
+            eve_proto::ClientError::User {
+                key,
+                args: key.default_args_with_message(&err.message),
+            },
+        );
     }
+    let fallback = format!("{}: {}", err.code, err.message);
+    BridgeRpcError::with_client_error(
+        err.code,
+        err.message,
+        eve_proto::ClientError::CustomInfo(fallback),
+    )
 }
 
 /// Evaluates whether `my_corp` is a party to `war_id` at `now_unix`, delegating to `domain::wars`.
@@ -119,11 +130,7 @@ pub(super) fn war_eligible(snap: &WorldStateSnapshot, corp_id: i64) -> bool {
         crate::services::station_structure::structure_lifecycle::is_in_space_structure_state(
             &s.state,
         ) && (s.owner_corp_id == corp_id
-            || snap
-                .corporations
-                .get(&s.owner_corp_id)
-                .and_then(|c| c.alliance_id)
-                == Some(corp_id))
+            || snap.alliances.alliance_of_corp(s.owner_corp_id) == Some(corp_id))
     })
 }
 
@@ -326,7 +333,7 @@ pub(super) fn neg_rows_for_caller(
                     PyRep::Integer(n.from_corp),
                     PyRep::Real(n.isk.to_wire_f64()),
                     PyRep::String(n.message.clone()),
-                    PyRep::String(n.status.clone()),
+                    PyRep::String(n.status.as_str().to_owned()),
                     opt_unix_to_filetime_py(n.effective_unix),
                 ]
             })

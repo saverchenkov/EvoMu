@@ -936,6 +936,16 @@ fn binding_auth_1350_invbroker_office_war_keeper_agent_tourney_boundaries() {
                 c
             },
         );
+        snap.alliances.insert(
+            alliance_id,
+            eve_db::AllianceRecord {
+                alliance_id,
+                name: "Test Ally".into(),
+                short_name: "TALY".into(),
+                executor_corp_id: corp_id,
+                member_corp_ids: [corp_id, same_ally_corp].into_iter().collect(),
+            },
+        );
         for cid in [accepted_ally_corp, future_ally_corp, unrelated_corp] {
             snap.corporations.insert(
                 cid,
@@ -1019,8 +1029,9 @@ fn binding_auth_1350_invbroker_office_war_keeper_agent_tourney_boundaries() {
             from_corp: accepted_ally_corp,
             isk: Default::default(),
             message: String::new(),
-            status: "Accepted".into(),
+            status: eve_db::PersistedNegStatus::Accepted,
             effective_unix: Some(now_unix.saturating_sub(10)),
+            expires_unix: None,
         });
         snap.war_state.negotiations.push(PersistedWarNegotiation {
             id: 2,
@@ -1029,8 +1040,9 @@ fn binding_auth_1350_invbroker_office_war_keeper_agent_tourney_boundaries() {
             from_corp: future_ally_corp,
             isk: Default::default(),
             message: String::new(),
-            status: "Accepted".into(),
+            status: eve_db::PersistedNegStatus::Accepted,
             effective_unix: Some(now_unix + 3_600),
+            expires_unix: None,
         });
         let mut tm = TourneyMatch::new(
             tourney_match_id,
@@ -1405,6 +1417,26 @@ fn binding_auth_war_stat_resolves_alliance_wars_without_session_alliance_id() {
             c.alliance_id = None;
             c
         });
+        snap.alliances.insert(
+            alliance_id,
+            eve_db::AllianceRecord {
+                alliance_id,
+                name: "Ally 1".into(),
+                short_name: "AL1".into(),
+                executor_corp_id: member_corp,
+                member_corp_ids: [member_corp].into_iter().collect(),
+            },
+        );
+        snap.alliances.insert(
+            enemy_alliance_id,
+            eve_db::AllianceRecord {
+                alliance_id: enemy_alliance_id,
+                name: "Enemy Ally".into(),
+                short_name: "ENMY".into(),
+                executor_corp_id: 98_777_099,
+                member_corp_ids: [98_777_099].into_iter().collect(),
+            },
+        );
         snap.wars.insert(
             alliance_war_id,
             WarRecord {
@@ -1434,8 +1466,9 @@ fn binding_auth_war_stat_resolves_alliance_wars_without_session_alliance_id() {
             from_corp: alliance_id,
             isk: Default::default(),
             message: String::new(),
-            status: "Accepted".into(),
+            status: eve_db::PersistedNegStatus::Accepted,
             effective_unix: Some(now_unix),
+            expires_unix: None,
         });
     });
 
@@ -1984,6 +2017,26 @@ fn binding_auth_war_stat_ally_expiry_and_corp_vs_alliance_boundaries() {
                 member_corp_ids: [alliance_member_corp].into_iter().collect(),
             },
         );
+        snap.alliances.insert(
+            agg_alliance,
+            eve_db::AllianceRecord {
+                alliance_id: agg_alliance,
+                name: "Agg Alliance".into(),
+                short_name: "AGGA".into(),
+                executor_corp_id: agg_corp,
+                member_corp_ids: [agg_corp, agg_alliance_member].into_iter().collect(),
+            },
+        );
+        snap.alliances.insert(
+            corp_ally_shared_alliance,
+            eve_db::AllianceRecord {
+                alliance_id: corp_ally_shared_alliance,
+                name: "Corp Ally Shared".into(),
+                short_name: "CASA".into(),
+                executor_corp_id: corp_ally,
+                member_corp_ids: [corp_ally, corp_ally_sibling].into_iter().collect(),
+            },
+        );
         for (wid, agg, def) in [
             (war_corp_ally, agg_corp, def_corp),
             (war_alliance_ally, agg_corp, def_corp),
@@ -2008,12 +2061,10 @@ fn binding_auth_war_stat_ally_expiry_and_corp_vs_alliance_boundaries() {
             from_corp: corp_ally,
             isk: Default::default(),
             message: String::new(),
-            status: "Accepted".into(),
+            status: eve_db::PersistedNegStatus::Accepted,
             effective_unix: Some(t0),
+            expires_unix: Some(t0 + 3_600),
         });
-        snap.war_state
-            .ally_expires_unix
-            .insert((war_corp_ally, corp_ally), t0 + 3_600);
 
         snap.war_state.negotiations.push(PersistedWarNegotiation {
             id: 91_002,
@@ -2022,12 +2073,10 @@ fn binding_auth_war_stat_ally_expiry_and_corp_vs_alliance_boundaries() {
             from_corp: ally_alliance,
             isk: Default::default(),
             message: String::new(),
-            status: "Accepted".into(),
+            status: eve_db::PersistedNegStatus::Accepted,
             effective_unix: Some(t0),
+            expires_unix: Some(t0 + 7_200),
         });
-        snap.war_state
-            .ally_expires_unix
-            .insert((war_alliance_ally, ally_alliance), t0 + 7_200);
     });
 
     let char_id = 90_000_002_i64;

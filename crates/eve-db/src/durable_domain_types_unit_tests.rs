@@ -98,8 +98,9 @@ fn durable_domain_types_serde_defaults_and_roundtrips() {
             from_corp: 98_000_001,
             isk: IskCents::from_isk(1_000_000),
             message: "Peace".to_string(),
-            status: "Pending".to_string(),
+            status: PersistedNegStatus::Offered,
             effective_unix: None,
+            expires_unix: None,
         }],
         peace_treaties: vec![PersistedPeaceTreaty {
             war_id: 10,
@@ -123,12 +124,6 @@ fn durable_domain_types_serde_defaults_and_roundtrips() {
     war_state
         .mutual_invites
         .insert((98_000_001, 98_000_002), 1_700_000_001);
-    war_state
-        .ally_expires_unix
-        .insert((10, 98_000_004), 1_700_200_000);
-    war_state
-        .ally_expires_unix
-        .insert((10, 98_000_003), 1_700_100_000);
     let war_json = serde_json::to_string(&war_state).expect("serialize PersistedWarState");
     let war_back: PersistedWarState =
         serde_json::from_str(&war_json).expect("deserialize PersistedWarState");
@@ -136,7 +131,7 @@ fn durable_domain_types_serde_defaults_and_roundtrips() {
 
     let empty_war: PersistedWarState =
         serde_json::from_str("{}").expect("empty PersistedWarState");
-    assert!(empty_war.ally_expires_unix.is_empty());
+    assert!(empty_war.negotiations.is_empty());
 
     let sov_hub = PersistedSovHubData {
         hub_id: 1_000_000_000_100,
@@ -407,11 +402,31 @@ fn empty_collections_negative_sorting_and_remaining_durable_domain_roundtrips() 
         from_corp: 98_003,
         isk: IskCents::from_isk(5_000_000),
         message: "Assist".into(),
-        status: "Accepted".into(),
+        status: PersistedNegStatus::Accepted,
         effective_unix: Some(1_700_000_500),
+        expires_unix: Some(1_700_200_000),
     };
     let ally_json = serde_json::to_string(&ally_neg).unwrap();
     assert_eq!(serde_json::from_str::<PersistedWarNegotiation>(&ally_json).unwrap(), ally_neg);
+
+    // Typed PersistedNegStatus handles canonical wire strings and legacy case/aliases cleanly.
+    for (raw, expected) in [
+        ("\"Offered\"", PersistedNegStatus::Offered),
+        ("\"Pending\"", PersistedNegStatus::Offered),
+        ("\"Accepted\"", PersistedNegStatus::Accepted),
+        ("\"accepted\"", PersistedNegStatus::Accepted),
+        ("\"Declined\"", PersistedNegStatus::Declined),
+        ("\"Retracted\"", PersistedNegStatus::Retracted),
+        ("\"Cancelled\"", PersistedNegStatus::Cancelled),
+        ("\"GMDeactivated\"", PersistedNegStatus::GmDeactivated),
+        ("\"Expired\"", PersistedNegStatus::Expired),
+    ] {
+        assert_eq!(
+            serde_json::from_str::<PersistedNegStatus>(raw).unwrap(),
+            expected,
+            "raw status {raw}"
+        );
+    }
 
     let mut combat = PersistedCombatCrimewatchState::default();
     combat.pending_bounty_ticks.insert((30_000_142, 90_001), 125_000.0);
@@ -567,7 +582,7 @@ fn empty_collections_negative_sorting_and_remaining_durable_domain_roundtrips() 
 }
 
 #[test]
-fn persisted_war_state_ally_expires_unix_sqlite_domain_rows_roundtrip() {
+fn persisted_war_negotiation_expires_unix_and_retired_ally_expires_migration() {
     use crate::sqlite_store::corp_crimewatch_store::{
         collect_corp_crimewatch_domain_row_diffs, load_corp_crimewatch_domain_rows,
         sync_corp_crimewatch_domain_rows,
@@ -585,10 +600,17 @@ fn persisted_war_state_ally_expires_unix_sqlite_domain_rows_roundtrip() {
 
     let before = WorldStateSnapshot::default();
     let mut after = before.clone();
-    after
-        .war_state
-        .ally_expires_unix
-        .insert((7001, 98_000_003), 1_700_200_000);
+    after.war_state.negotiations.push(PersistedWarNegotiation {
+        id: 1,
+        war_id: 7001,
+        kind: PersistedNegKind::Ally,
+        from_corp: 98_000_003,
+        isk: IskCents::from_isk(1_000_000),
+        message: "Assist".into(),
+        status: PersistedNegStatus::Accepted,
+        effective_unix: Some(1_700_000_000),
+        expires_unix: Some(1_700_200_000),
+    });
 
     let mut store_diffs = Vec::new();
     collect_corp_crimewatch_domain_row_diffs(&before, &after, &mut store_diffs);
@@ -596,7 +618,7 @@ fn persisted_war_state_ally_expires_unix_sqlite_domain_rows_roundtrip() {
     assert!(matches!(
         &store_diffs[0],
         DomainRowChange::Upsert { domain, key, .. }
-            if *domain == DOMAIN_WARFARE && key.starts_with("war_state.ally_expires_unix/")
+            if *domain == DOMAIN_WARFARE && key == "war_state.negotiations"
     ));
 
     let changes = ChangeSet::diff(1, &before, &after);
@@ -609,23 +631,75 @@ fn persisted_war_state_ally_expires_unix_sqlite_domain_rows_roundtrip() {
     }
 
     let mut loaded = WorldStateSnapshot::default();
-    load_corp_crimewatch_domain_rows(&conn, &mut loaded, &mut LoadContext::new(false))
-        .expect("load_corp_crimewatch_domain_rows");
-    assert_eq!(
-        loaded.war_state.ally_expires_unix.get(&(7001, 98_000_003)),
-        Some(&1_700_200_000)
-    );
+    assert!(!load_corp_crimewatch_domain_rows(&conn, &mut loaded, &mut LoadContext::new(false))
+        .expect("load_corp_crimewatch_domain_rows"));
+    assert_eq!(loaded.war_state.negotiations.len(), 1);
+    assert_eq!(loaded.war_state.negotiations[0].expires_unix, Some(1_700_200_000));
+    assert_eq!(loaded.war_state.negotiations[0].status, PersistedNegStatus::Accepted);
 
-    let mut after_clear = after.clone();
-    after_clear.war_state.ally_expires_unix.remove(&(7001, 98_000_003));
+    // Seed a legacy `war_state.ally_expires_unix/` row for a second negotiation lacking `expires_unix`:
+    // loading migrates the expiry onto the negotiation, and syncing cleans up the retired row.
+    after.war_state.negotiations.push(PersistedWarNegotiation {
+        id: 2,
+        war_id: 7002,
+        kind: PersistedNegKind::Ally,
+        from_corp: 98_000_004,
+        isk: IskCents::ZERO,
+        message: "Legacy".into(),
+        status: PersistedNegStatus::Accepted,
+        effective_unix: Some(1_700_000_000),
+        expires_unix: None,
+    });
     {
         let sql_tx = conn.transaction().expect("begin sync tx");
-        assert!(sync_corp_crimewatch_domain_rows(&sql_tx, &after_clear).expect("sync delete"));
-        assert!(!sync_corp_crimewatch_domain_rows(&sql_tx, &after_clear).expect("sync idempotent"));
-        sql_tx.commit().expect("commit sync");
+        sync_corp_crimewatch_domain_rows(&sql_tx, &after).expect("sync neg 2");
+        sql_tx
+            .execute(
+                "INSERT INTO domain_rows (domain, key, value) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    DOMAIN_WARFARE,
+                    "war_state.ally_expires_unix/7002|98000004",
+                    "1700300000"
+                ],
+            )
+            .expect("insert legacy ally_expires_unix row");
+        sql_tx.commit().expect("commit legacy row");
+    }
+
+    let mut migrated = WorldStateSnapshot::default();
+    let had_retired = load_corp_crimewatch_domain_rows(
+        &conn,
+        &mut migrated,
+        &mut LoadContext::new(false),
+    )
+    .expect("load with legacy ally_expires_unix row");
+    assert!(had_retired, "retired ally_expires_unix row must trigger cleanup");
+    assert_eq!(migrated.war_state.negotiations[1].expires_unix, Some(1_700_300_000));
+
+    {
+        let sql_tx = conn.transaction().expect("begin cleanup tx");
+        assert!(sync_corp_crimewatch_domain_rows(&sql_tx, &migrated).expect("sync cleanup"));
+        assert!(!sync_corp_crimewatch_domain_rows(&sql_tx, &migrated).expect("sync idempotent"));
+        sql_tx.commit().expect("commit cleanup");
+    }
+    let retired_left: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM domain_rows WHERE domain = ?1 AND key LIKE 'war_state.ally_expires_unix/%'",
+            [DOMAIN_WARFARE],
+            |r| r.get(0),
+        )
+        .expect("count retired rows");
+    assert_eq!(retired_left, 0);
+
+    let mut after_clear = migrated.clone();
+    after_clear.war_state.negotiations.clear();
+    {
+        let sql_tx = conn.transaction().expect("begin clear tx");
+        assert!(sync_corp_crimewatch_domain_rows(&sql_tx, &after_clear).expect("sync clear"));
+        sql_tx.commit().expect("commit clear");
     }
     let mut reloaded = WorldStateSnapshot::default();
     load_corp_crimewatch_domain_rows(&conn, &mut reloaded, &mut LoadContext::new(false))
-        .expect("reload after remove");
-    assert!(reloaded.war_state.ally_expires_unix.is_empty());
+        .expect("reload after clear");
+    assert!(reloaded.war_state.negotiations.is_empty());
 }

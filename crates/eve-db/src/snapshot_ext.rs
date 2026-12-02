@@ -2,11 +2,89 @@
 
 pub use crate::cow::*;
 pub use crate::durable_domain_types::*;
-use crate::indexed_tables::{IndexedCharacterTable, IndexedItemTable};
+use crate::indexed_tables::{
+    IndexedAllianceTable, IndexedCharacterTable, IndexedItemTable, IndexedKillmailTable,
+};
 use crate::types::*;
 use eve_sde::{SolarSystemId, TypeId};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+/// 24-hour warm-up / cooldown window (seconds) for war start, surrender, ally entry, and retraction.
+pub const WAR_TIMER_SECS: u64 = 86_400;
+
+/// Derived in-memory `war_id -> sorted kill_ids` index (`AUTHZ-69`).
+///
+/// Maintained at killmail creation (`record_killmail`), war lifecycle edits (`refresh_war_kills_for_war`),
+/// and snapshot load (`rebuild_war_kills_index`). Equality is always `true` because this is strictly a
+/// cache derived from `wars`, `war_state`, `alliances`, and `killmails`.
+#[derive(Debug, Clone, Default)]
+pub struct WarKillIndex(CowCell<HashMap<i64, BTreeSet<i64>>>);
+
+impl PartialEq for WarKillIndex {
+    #[inline]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for WarKillIndex {}
+
+impl WarKillIndex {
+    #[inline]
+    pub fn get(&self, war_id: &i64) -> Option<&BTreeSet<i64>> {
+        self.0.get(war_id)
+    }
+
+    #[inline]
+    pub fn insert(&mut self, war_id: i64, kill_id: i64) {
+        self.0.entry(war_id).or_default().insert(kill_id);
+    }
+
+    #[inline]
+    pub fn replace_war(&mut self, war_id: i64, kills: BTreeSet<i64>) {
+        if kills.is_empty() {
+            self.0.remove(&war_id);
+        } else {
+            self.0.insert(war_id, kills);
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// Returns the combat-start Unix timestamp for `w`: `started_unix` when `w.mutual` is `true`,
+/// otherwise `started_unix + WAR_TIMER_SECS`.
+#[inline]
+pub fn war_started_unix(w: &WarRecord) -> u64 {
+    if w.mutual {
+        w.started_unix
+    } else {
+        w.started_unix.saturating_add(WAR_TIMER_SECS)
+    }
+}
+
+/// Returns `true` when `[effective_unix, expires_unix)` covers `at_unix`.
+#[inline]
+pub fn is_ally_window_active_at(
+    effective_unix: u64,
+    expires_unix: Option<u64>,
+    at_unix: u64,
+) -> bool {
+    at_unix >= effective_unix && expires_unix.is_none_or(|exp| at_unix < exp)
+}
+
+/// Returns `true` when accepted ally negotiation `n` is active at `at_unix`
+/// (`at_unix >= effective_unix` and not past `n.expires_unix`).
+#[inline]
+pub fn is_ally_neg_active_at(n: &PersistedWarNegotiation, at_unix: u64) -> bool {
+    n.kind == PersistedNegKind::Ally
+        && n.status == PersistedNegStatus::Accepted
+        && is_ally_window_active_at(n.effective_unix.unwrap_or(0), n.expires_unix, at_unix)
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -669,11 +747,11 @@ pub struct WorldStateSnapshot {
     #[serde(default)]
     pub quasar_state_blobs: CowCell<HashMap<String, String>>,
     #[serde(default)]
-    pub alliances: CowCell<HashMap<i64, AllianceRecord>>,
+    pub alliances: IndexedAllianceTable,
     #[serde(default)]
     pub wars: CowCell<HashMap<i64, WarRecord>>,
     pub corp_projects: CowCell<HashMap<i64, CorpProjectRecord>>,
-    pub killmails: CowCell<HashMap<i64, KillmailRecord>>,
+    pub killmails: IndexedKillmailTable,
     pub kill_rights: CowCell<HashMap<i64, KillRightRecord>>,
     pub structures: CowMap<i64, UpwellStructureRecord>,
     pub system_states: CowCell<HashMap<SolarSystemId, SystemDynamicState>>,
@@ -958,6 +1036,8 @@ pub struct WorldStateSnapshot {
     >,
     #[serde(default)]
     pub insurance_contracts: CowCell<HashMap<i64, PersistedInsuranceContractRecord>>,
+    #[serde(skip, default)]
+    pub war_kills_index: WarKillIndex,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -1143,7 +1223,249 @@ mod cow_cell_tuple3_map_serde {
     }
 }
 
+/// Resolves the positive alliance ID for an alliance ID (`snap.alliances`) or a member
+/// corporation (`snap.alliances.alliance_of_corp`) using the single authoritative alliance
+/// membership table (`O(log A)`, zero corporation table scans).
+#[inline]
+pub fn resolve_entity_alliance_id(snap: &WorldStateSnapshot, entity_id: i64) -> Option<i64> {
+    if entity_id <= 0 {
+        return None;
+    }
+    if snap.alliances.contains_key(&entity_id) {
+        return Some(entity_id);
+    }
+    snap.alliances.alliance_of_corp(entity_id)
+}
+
+#[inline]
+fn effective_alliance_id(
+    snap: &WorldStateSnapshot,
+    entity_id: i64,
+    alliance_hint: Option<i64>,
+) -> Option<i64> {
+    alliance_hint
+        .filter(|&a| a > 0 && snap.alliances.contains_key(&a))
+        .or_else(|| resolve_entity_alliance_id(snap, entity_id))
+}
+
+/// Returns `true` if `entity_id` matches war owner/ally `owner_id` directly, or belongs to
+/// alliance `owner_id` (when `owner_id` is an alliance entity rather than a corporation).
+pub fn entity_matches_war_owner(
+    snap: &WorldStateSnapshot,
+    entity_id: i64,
+    entity_alliance_hint: Option<i64>,
+    owner_id: i64,
+) -> bool {
+    if owner_id <= 0 {
+        return false;
+    }
+    if entity_id > 0 && entity_id == owner_id {
+        return true;
+    }
+    let resolved_alliance = effective_alliance_id(snap, entity_id, entity_alliance_hint);
+    !snap.corporations.contains_key(&owner_id) && resolved_alliance == Some(owner_id)
+}
+
+fn is_war_defender_or_ally_for_killmail(
+    snap: &WorldStateSnapshot,
+    war_id: i64,
+    defender_id: i64,
+    entity_corp: i64,
+    entity_alliance: Option<i64>,
+    kill_time_unix: u64,
+) -> bool {
+    entity_matches_war_owner(snap, entity_corp, entity_alliance, defender_id)
+        || snap.war_state.negotiations.iter().any(|n| {
+            n.war_id == war_id
+                && is_ally_neg_active_at(n, kill_time_unix)
+                && entity_matches_war_owner(snap, entity_corp, entity_alliance, n.from_corp)
+        })
+}
+
+/// Returns `true` when `w` covers a killmail (`victim` vs `attackers`) at `kill_time_unix`,
+/// enforcing known kill time (`> 0`), 24h warmup (`war_started_unix(w)`), finish time,
+/// alliance wars, and active accepted ally windows.
+pub fn war_matches_killmail(
+    snap: &WorldStateSnapshot,
+    war_id: i64,
+    w: &WarRecord,
+    vic_corp: i64,
+    vic_alliance: Option<i64>,
+    attackers: &[(i64, Option<i64>)],
+    kill_time_unix: u64,
+) -> bool {
+    if kill_time_unix == 0 || kill_time_unix < war_started_unix(w) {
+        return false;
+    }
+    if snap
+        .war_state
+        .wars
+        .get(&war_id)
+        .and_then(|m| m.finish_at_unix)
+        .is_some_and(|fin| kill_time_unix > fin)
+    {
+        return false;
+    }
+    let vic_is_agg = entity_matches_war_owner(snap, vic_corp, vic_alliance, w.aggressor_corp_id);
+    let vic_is_def = is_war_defender_or_ally_for_killmail(
+        snap,
+        war_id,
+        w.defender_corp_id,
+        vic_corp,
+        vic_alliance,
+        kill_time_unix,
+    );
+    attackers.iter().any(|&(att_corp, att_alliance)| {
+        let att_is_agg =
+            entity_matches_war_owner(snap, att_corp, att_alliance, w.aggressor_corp_id);
+        let att_is_def = is_war_defender_or_ally_for_killmail(
+            snap,
+            war_id,
+            w.defender_corp_id,
+            att_corp,
+            att_alliance,
+            kill_time_unix,
+        );
+        (att_is_agg && !att_is_def && vic_is_def && !vic_is_agg)
+            || (att_is_def && !att_is_agg && vic_is_agg && !vic_is_def)
+    })
+}
+
 impl WorldStateSnapshot {
+    /// Updates corporation->alliance membership with `self.alliances` as the single authoritative
+    /// owner (`AllianceRecord::member_corp_ids`), deriving `CorporationRecord::alliance_id` and
+    /// updating listed corporation members' `CharacterRecord::alliance_id` to match.
+    pub fn set_corporation_alliance(&mut self, corp_id: i64, alliance_id: Option<i64>) {
+        if corp_id <= 0 {
+            return;
+        }
+        let target_aid = alliance_id.filter(|&aid| aid > 0 && self.alliances.contains_key(&aid));
+        if let Some(prev_aid) = self.alliances.alliance_of_corp(corp_id) {
+            if Some(prev_aid) != target_aid {
+                if let Some(prev_al) = self.alliances.get_mut(&prev_aid) {
+                    prev_al.member_corp_ids.remove(&corp_id);
+                }
+            }
+        }
+        if let Some(new_aid) = target_aid {
+            if let Some(new_al) = self.alliances.get_mut(&new_aid) {
+                new_al.member_corp_ids.insert(corp_id);
+            }
+        }
+        let mut members = Vec::new();
+        if let Some(corp) = self.corporations.get_mut(&corp_id) {
+            corp.alliance_id = target_aid;
+            members.extend(corp.members.iter().copied());
+        }
+        for mid in members {
+            if let Some(ch) = self.characters.get_mut(&mid) {
+                if ch.corporation_id == corp_id {
+                    ch.alliance_id = target_aid;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn resolve_killmail_corps_and_alliances(
+        &self,
+        km: &KillmailRecord,
+    ) -> ((i64, Option<i64>), (i64, Option<i64>)) {
+        let vc = if km.victim_corp_id > 0 {
+            km.victim_corp_id
+        } else {
+            self.characters
+                .get(&km.victim_character_id)
+                .map(|c| c.corporation_id)
+                .unwrap_or(0)
+        };
+        let ac = if km.attacker_corp_id > 0 {
+            km.attacker_corp_id
+        } else {
+            self.characters
+                .get(&km.attacker_character_id)
+                .map(|c| c.corporation_id)
+                .unwrap_or(0)
+        };
+        let va = km
+            .victim_alliance_id
+            .filter(|&id| id > 0 && self.alliances.contains_key(&id))
+            .or_else(|| resolve_entity_alliance_id(self, vc));
+        let aa = km
+            .attacker_alliance_id
+            .filter(|&id| id > 0 && self.alliances.contains_key(&id))
+            .or_else(|| resolve_entity_alliance_id(self, ac));
+        ((vc, va), (ac, aa))
+    }
+
+    /// Evaluates whether a stored `KillmailRecord` matches `war_id` (`w`) using its recorded
+    /// timestamp and sides (falling back to character corp lookup only when `*_corp_id == 0`).
+    pub fn war_matches_killmail_record(
+        &self,
+        war_id: i64,
+        w: &WarRecord,
+        km: &KillmailRecord,
+    ) -> bool {
+        let ((vc, va), (ac, aa)) = self.resolve_killmail_corps_and_alliances(km);
+        war_matches_killmail(self, war_id, w, vc, va, &[(ac, aa)], km.killed_unix)
+    }
+
+    fn collect_matching_war_ids_for_killmail(&self, km: &KillmailRecord) -> Vec<i64> {
+        if km.killed_unix == 0 {
+            return Vec::new();
+        }
+        let ((vc, va), (ac, aa)) = self.resolve_killmail_corps_and_alliances(km);
+        let mut out = Vec::new();
+        for (&war_id, w) in self.wars.iter() {
+            if war_matches_killmail(self, war_id, w, vc, va, &[(ac, aa)], km.killed_unix) {
+                out.push(war_id);
+            }
+        }
+        out
+    }
+
+    fn candidate_kill_ids_for_aggressor(&self, aggressor_id: i64) -> BTreeSet<i64> {
+        let mut candidates = BTreeSet::new();
+        candidates.extend(self.killmails.ids_for_entity(aggressor_id));
+        if let Some(al) = self.alliances.get(&aggressor_id) {
+            for &member_corp in &al.member_corp_ids {
+                candidates.extend(self.killmails.ids_for_entity(member_corp));
+            }
+        }
+        candidates.extend(self.killmails.raw_war_unindexed());
+        candidates
+    }
+
+    /// Recomputes `war_kills_index` for a single `war_id` from `IndexedKillmailTable` in
+    /// `O(|aggressor_kills| + |raw_unindexed|)` time after war dates or allies change.
+    pub fn refresh_war_kills_for_war(&mut self, war_id: i64) {
+        let Some(w) = self.wars.get(&war_id).cloned() else {
+            self.war_kills_index.replace_war(war_id, BTreeSet::new());
+            return;
+        };
+        let candidates = self.candidate_kill_ids_for_aggressor(w.aggressor_corp_id);
+        let mut matched = BTreeSet::new();
+        for kill_id in candidates {
+            if let Some(km) = self.killmails.get(&kill_id) {
+                if self.war_matches_killmail_record(war_id, &w, km) {
+                    matched.insert(kill_id);
+                }
+            }
+        }
+        self.war_kills_index.replace_war(war_id, matched);
+    }
+
+    /// Rebuilds the entire `war_kills_index` across loaded wars using indexed aggressor lookups
+    /// and clears raw-unindexed killmail markers once all existing killmails are indexed.
+    pub fn rebuild_war_kills_index(&mut self) {
+        self.war_kills_index.clear();
+        let war_ids: Vec<i64> = self.wars.keys().copied().collect();
+        for war_id in war_ids {
+            self.refresh_war_kills_for_war(war_id);
+        }
+        self.killmails.clear_raw_war_unindexed();
+    }
+
     /// Persists a killmail stamped with the kill time and the victim's and final-blow attacker's
     /// corporation/alliance as they are at the moment of the kill. Affiliations already set on
     /// `km` (e.g. a structure's owning corporation) are kept when the id is not a known pilot.
@@ -1151,13 +1473,18 @@ impl WorldStateSnapshot {
         km.killed_unix = killed_unix;
         if let Some(c) = self.characters.get(&km.victim_character_id) {
             km.victim_corp_id = c.corporation_id;
-            km.victim_alliance_id = c.alliance_id;
+            km.victim_alliance_id = self.alliances.alliance_of_corp(c.corporation_id);
         }
         if let Some(c) = self.characters.get(&km.attacker_character_id) {
             km.attacker_corp_id = c.corporation_id;
-            km.attacker_alliance_id = c.alliance_id;
+            km.attacker_alliance_id = self.alliances.alliance_of_corp(c.corporation_id);
         }
-        self.killmails.insert(km.kill_id, km);
+        let kill_id = km.kill_id;
+        let matching_wars = self.collect_matching_war_ids_for_killmail(&km);
+        self.killmails.insert_war_indexed(kill_id, km);
+        for war_id in matching_wars {
+            self.war_kills_index.insert(war_id, kill_id);
+        }
     }
 
     pub fn record_system_jump(
@@ -2241,8 +2568,12 @@ impl WorldStateSnapshot {
     pub(crate) fn settle_secondary_indexes(&mut self) {
         self.items.settle_and_ensure_index();
         self.characters.settle_and_ensure_index();
+        self.alliances.settle_and_ensure_index();
+        self.killmails.settle_and_ensure_index();
         debug_assert!(self.items.is_settled_with_index());
         debug_assert!(self.characters.is_settled_with_index());
+        debug_assert!(self.alliances.is_settled_with_index());
+        debug_assert!(self.killmails.is_settled_with_index());
     }
 
     #[cfg(any(test, debug_assertions))]
@@ -2255,6 +2586,14 @@ impl WorldStateSnapshot {
         debug_assert!(
             self.characters.is_settled_with_index(),
             "published/before WorldStateSnapshot has pending or unindexed characters"
+        );
+        debug_assert!(
+            self.alliances.is_settled_with_index(),
+            "published/before WorldStateSnapshot has pending or unindexed alliances"
+        );
+        debug_assert!(
+            self.killmails.is_settled_with_index(),
+            "published/before WorldStateSnapshot has pending or unindexed killmails"
         );
     }
 

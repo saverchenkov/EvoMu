@@ -1163,7 +1163,7 @@ pub fn load_snapshot_from_sqlite_with_options(
                 })
             })() {
                 Ok(km) => {
-                    snap.killmails.insert(km.kill_id, km);
+                    snap.killmails.insert_war_indexed(km.kill_id, km);
                 }
                 Err(err) => {
                     ctx.record_bad_row("killmails", "killmails", key, payload, err, rowid)?;
@@ -1745,6 +1745,9 @@ pub fn load_snapshot_from_sqlite_with_options(
         )?;
     let had_legacy_service_domains =
         super::service_domains_store::load_service_domains_checked(conn, &mut snap, &mut ctx)?;
+
+    snap.settle_secondary_indexes();
+    snap.rebuild_war_kills_index();
 
     let can_sync_migrations =
         conn.is_autocommit() && !conn.is_readonly(rusqlite::DatabaseName::Main).unwrap_or(false);

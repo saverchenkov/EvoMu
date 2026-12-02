@@ -109,8 +109,20 @@ fn starbase_defaults_market_history_helpers_and_date_formatting() {
 #[test]
 fn record_killmail_system_jump_and_system_kill_retention_boundaries() {
     let mut snap = WorldStateSnapshot::default();
+    snap.alliances.insert(
+        99_001,
+        AllianceRecord {
+            alliance_id: 99_001,
+            executor_corp_id: 98_001,
+            member_corp_ids: [98_001].into_iter().collect(),
+            ..Default::default()
+        },
+    );
     snap.characters.insert(90_001, sample_character(90_001, 1, 98_001, Some(99_001)));
     snap.characters.insert(90_002, sample_character(90_002, 2, 98_002, None));
+    // Unindexed `character.alliance_id` without a `snap.alliances` membership entry must not
+    // synthesize an attacker alliance on killmail capture.
+    snap.characters.insert(90_003, sample_character(90_003, 3, 98_003, Some(99_888)));
 
     let km = KillmailRecord {
         kill_id: 501,
@@ -132,6 +144,23 @@ fn record_killmail_system_jump_and_system_kill_retention_boundaries() {
     assert_eq!(stored.victim_alliance_id, Some(99_001));
     assert_eq!(stored.attacker_corp_id, 98_002);
     assert_eq!(stored.attacker_alliance_id, None);
+
+    let unindexed_att_km = KillmailRecord {
+        kill_id: 503,
+        solar_system_id: 30_000_142,
+        victim_character_id: 90_001,
+        victim_corp_id: 1_000_001,
+        victim_alliance_id: None,
+        ship_type_id: 587,
+        attacker_character_id: 90_003,
+        attacker_corp_id: 1_000_003,
+        attacker_alliance_id: Some(99_888),
+        total_value_isk: 1_000.0,
+        killed_unix: 0,
+    };
+    snap.record_killmail(unindexed_att_km, 1_750_000_124);
+    assert_eq!(snap.killmails[&503].attacker_corp_id, 98_003);
+    assert_eq!(snap.killmails[&503].attacker_alliance_id, None);
 
     // Unknown pilot IDs preserve pre-populated structure/NPC affiliation
     let npc_km = KillmailRecord {

@@ -739,7 +739,7 @@ async fn test_war_targets_mutual_allies_and_retraction_crimewatch() {
         snap.wars.get_mut(&5001).unwrap().started_unix = now.saturating_sub(90_000);
         snap.war_state.negotiations.push(PersistedWarNegotiation {
             id: 1, war_id: 5001, kind: PersistedNegKind::Ally, from_corp: ally_corp,
-            isk: IskCents::from_isk(0), message: String::new(), status: "Accepted".into(), effective_unix: Some(now.saturating_sub(60)),
+            isk: IskCents::from_isk(0), message: String::new(), status: eve_db::PersistedNegStatus::Accepted, effective_unix: Some(now.saturating_sub(60)), expires_unix: None,
         });
     });
     assert!(ctx.db.with_snapshot(|s| is_legal_war_or_suspect_target(s, aggr_char, def_char, now)));

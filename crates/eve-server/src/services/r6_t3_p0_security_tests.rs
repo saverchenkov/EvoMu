@@ -329,7 +329,7 @@ async fn r6_t3_05_war_surrender_cannot_be_reaccepted_to_drain_corp_wallet() {
         for nid in [1i64, 2i64] {
             snap.war_state.negotiations.push(PersistedWarNegotiation {
                 id: nid, war_id, kind: PersistedNegKind::Surrender, from_corp: loser,
-                isk: IskCents(1_000_000_000 * 100), message: "Surrender".into(), status: "Offered".into(), effective_unix: None,
+                isk: IskCents(1_000_000_000 * 100), message: "Surrender".into(), status: eve_db::PersistedNegStatus::Offered, effective_unix: None, expires_unix: None,
             });
         }
         snap.war_state.next_negotiation_id = 2;

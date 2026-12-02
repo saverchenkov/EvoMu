@@ -1093,7 +1093,9 @@ pub fn dispatch_operation(
                 }
                 let meta = snap.war_lifecycle_meta.get(&war_id);
                 let declared_unix = meta.and_then(|m| m.declared_unix).unwrap_or(w.started_unix);
-                let started_unix = meta.and_then(|m| m.started_unix).unwrap_or(w.started_unix);
+                let started_unix = meta
+                    .and_then(|m| m.started_unix)
+                    .unwrap_or_else(|| crate::domain::wars::war_started_unix(w));
                 let open_for_allies = meta
                     .and_then(|m| m.open_for_allies)
                     .unwrap_or(!w.mutual && w.active);
@@ -1155,9 +1157,12 @@ pub fn dispatch_operation(
                 let Some(w) = snap.wars.get(&war_id) else {
                     return RouteExecutionResult::error(404, format!("War {war_id} not found"));
                 };
-                // War window: kills from `started` up to `finished` (open-ended while running).
+                // War window: kills from combat `started` (after 24h warmup unless mutual) up to
+                // `finished` (open-ended while running).
                 let meta = snap.war_lifecycle_meta.get(&war_id);
-                let started = meta.and_then(|m| m.started_unix).unwrap_or(w.started_unix);
+                let started = meta
+                    .and_then(|m| m.started_unix)
+                    .unwrap_or_else(|| crate::domain::wars::war_started_unix(w));
                 let finished = meta.and_then(|m| m.finished_unix);
                 // Allies fight on the defender's side: active domain war allies at kill time plus
                 // allies accepted at runtime through `/wars/{war_id}` ally state.

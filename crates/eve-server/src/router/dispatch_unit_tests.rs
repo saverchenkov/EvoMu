@@ -1783,6 +1783,9 @@ async fn dispatch_rpc_p0_1350_preauth_gm_role_and_moniker_gates() {
     ] {
         sess.role = ok_role;
         let now_u = ctx.now_unix();
+        let ft_ally_exp = crate::domain::wars::unix_to_filetime(now_u + 86_400);
+        let ft_declare = crate::domain::wars::unix_to_filetime(now_u.saturating_sub(1_000));
+        let ft_finish = crate::domain::wars::unix_to_filetime(now_u + 14_400);
         for (method, gm_args) in [
             ("GMJoinDefender", vec![PyRep::Integer(gm_war_id), PyRep::Integer(gm_ally_corp)]),
             (
@@ -1790,7 +1793,7 @@ async fn dispatch_rpc_p0_1350_preauth_gm_role_and_moniker_gates() {
                 vec![
                     PyRep::Integer(gm_war_id),
                     PyRep::Integer(gm_ally_corp),
-                    PyRep::Integer(86_400),
+                    PyRep::Integer(ft_ally_exp),
                 ],
             ),
             ("GMActivateDefender", vec![PyRep::Integer(gm_war_id), PyRep::Integer(gm_ally_corp)]),
@@ -1799,14 +1802,14 @@ async fn dispatch_rpc_p0_1350_preauth_gm_role_and_moniker_gates() {
                 "GMSetDeclareTime",
                 vec![
                     PyRep::Integer(gm_war_id),
-                    PyRep::Integer(now_u.saturating_sub(1_000) as i64),
+                    PyRep::Integer(ft_declare),
                 ],
             ),
             (
                 "GMSetWarFinishTime",
                 vec![
                     PyRep::Integer(gm_war_id),
-                    PyRep::Integer((now_u + 14_400) as i64),
+                    PyRep::Integer(ft_finish),
                 ],
             ),
         ] {
@@ -2069,7 +2072,7 @@ async fn dispatch_rpc_p0_1350_preauth_gm_role_and_moniker_gates() {
         ("keeper", 1),
         ("agentMgr", 999_999_999),
         ("tourneyMgr", tourney_match_id), // rank_char_id is not participant
-        ("warStatisticMgr", war_foreign_id),
+        ("warStatisticMgr", 999_999_888), // non-existent war rejected
         ("officeManager", 98_888_111), // cross-corp officeManager bind denied
     ];
     for (svc, oid) in denied_binds {

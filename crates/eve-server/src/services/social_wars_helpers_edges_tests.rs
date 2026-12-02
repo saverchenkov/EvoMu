@@ -90,6 +90,24 @@ fn wars_helpers_hq_alliance_participation_and_wallet_branches() {
 
     // 3. same_alliance, already_at_war, is_war_participant_corp, war_eligible, debit/credit_corp
     ctx.db.with_mut_snapshot(|snap| {
+        snap.alliances.insert(
+            99_100_001,
+            eve_db::AllianceRecord {
+                alliance_id: 99_100_001,
+                executor_corp_id: 98_100_001,
+                member_corp_ids: [98_100_001, 98_100_002].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        snap.alliances.insert(
+            99_100_002,
+            eve_db::AllianceRecord {
+                alliance_id: 99_100_002,
+                executor_corp_id: 98_100_003,
+                member_corp_ids: [98_100_003].into_iter().collect(),
+                ..Default::default()
+            },
+        );
         snap.corporations.insert(
             98_100_001,
             { let mut __corp = CorporationRecord::default(); __corp.corporation_id = 98_100_001; __corp.alliance_id = Some(99_100_001); __corp.ensure_wallet_divisions(); __corp },
@@ -144,8 +162,9 @@ fn wars_helpers_hq_alliance_participation_and_wallet_branches() {
             from_corp: 98_100_004,
             isk: IskCents::from_isk(1_000),
             message: "help".into(),
-            status: "Accepted".into(),
+            status: eve_db::PersistedNegStatus::Accepted,
             effective_unix: None,
+            expires_unix: None,
         });
 
         assert!(already_at_war(snap, 98_100_001, 98_100_003));
@@ -262,8 +281,9 @@ fn wars_helpers_sync_notifications_negotiations_and_stat_id() {
             from_corp: 98_200_002,
             isk: IskCents::from_isk(5_000),
             message: "peace".into(),
-            status: "Pending".into(),
+            status: eve_db::PersistedNegStatus::Offered,
             effective_unix: Some(1_800_050_000),
+            expires_unix: None,
         });
         snap.war_state.negotiations.push(PersistedWarNegotiation {
             id: 11,
@@ -272,8 +292,9 @@ fn wars_helpers_sync_notifications_negotiations_and_stat_id() {
             from_corp: 98_200_003,
             isk: IskCents::from_isk(2_000),
             message: "ally offer".into(),
-            status: "Pending".into(),
+            status: eve_db::PersistedNegStatus::Offered,
             effective_unix: None,
+            expires_unix: None,
         });
         snap.war_state.negotiations.push(PersistedWarNegotiation {
             id: 12,
@@ -282,8 +303,9 @@ fn wars_helpers_sync_notifications_negotiations_and_stat_id() {
             from_corp: 98_200_004,
             isk: IskCents::from_isk(3_000),
             message: "other ally".into(),
-            status: "Pending".into(),
+            status: eve_db::PersistedNegStatus::Offered,
             effective_unix: None,
+            expires_unix: None,
         });
     });
 
@@ -415,6 +437,15 @@ fn wars_helpers_allied_hq_ally_effective_time_sync_invalid_hq_and_crowset_rows()
     let outsider_corp = 98_300_004_i64;
 
     ctx.db.with_mut_snapshot(|snap| {
+        snap.alliances.insert(
+            ally_id,
+            eve_db::AllianceRecord {
+                alliance_id: ally_id,
+                executor_corp_id: member_corp,
+                member_corp_ids: [member_corp].into_iter().collect(),
+                ..Default::default()
+            },
+        );
         snap.corporations.insert(member_corp, {
             let mut c = CorporationRecord::default();
             c.corporation_id = member_corp;
@@ -511,8 +542,9 @@ fn wars_helpers_allied_hq_ally_effective_time_sync_invalid_hq_and_crowset_rows()
             from_corp: helper_corp,
             isk: IskCents::from_isk(1_234),
             message: "join".into(),
-            status: "Accepted".into(),
+            status: eve_db::PersistedNegStatus::Accepted,
             effective_unix: Some(1_800_001_000),
+            expires_unix: None,
         });
 
         // 4. is_war_participant_corp boundary at effective_unix

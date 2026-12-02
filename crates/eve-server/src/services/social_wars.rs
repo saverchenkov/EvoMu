@@ -7,11 +7,15 @@
 
 #![forbid(unsafe_code)]
 
-use crate::domain::wars::{self, AllyNegotiationAction, MutualWarAcceptOutcome};
 #[cfg(test)]
 use crate::domain::wars::unix_to_filetime;
+use crate::domain::wars::{self, AllyNegotiationAction, MutualWarAcceptOutcome};
+use crate::domain::DomainError;
 use crate::router::ServerContext;
-use eve_db::{IskCents, PersistedNegKind as NegKind, WorldStateSnapshot};
+use eve_db::clock::WallFileTime;
+use eve_db::{
+    IskCents, PersistedNegKind as NegKind, PersistedNegStatus as NegStatus, WorldStateSnapshot,
+};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use std::collections::BTreeMap;
@@ -19,19 +23,22 @@ use std::collections::BTreeMap;
 #[path = "social_wars_helpers.rs"]
 pub(crate) mod social_wars_helpers;
 use social_wars_helpers::{
-    already_at_war, corp_represents_war_side, emit_mutual_wars_updated, emit_war_changed,
-    entity_matches_war_owner, err, is_ally_neg_active_at, is_valid_war_hq, is_war_participant_corp,
-    neg_rows_for_caller, opt_unix_to_filetime_py, resolve_entity_alliance_id, resolve_war_stat_id,
-    rpc_err, same_alliance, sync_wars, unix_to_wall_filetime, wall_ft_py, war_crowset,
-    war_eligible, war_row, NEG_COLUMNS, WAR_COLUMNS, WAR_DECLARATION_FEE_ISK, WAR_TIMER_SECS,
+    already_at_war, emit_mutual_wars_updated, emit_war_changed, entity_matches_war_owner, err,
+    is_ally_neg_active_at, is_valid_war_hq, is_war_participant_corp, neg_rows_for_caller,
+    opt_unix_to_filetime_py, resolve_entity_alliance_id, resolve_war_stat_id, rpc_err,
+    same_alliance, sync_wars, unix_to_wall_filetime, wall_ft_py, war_crowset, war_eligible,
+    war_row, NEG_COLUMNS, WAR_COLUMNS, WAR_DECLARATION_FEE_ISK, WAR_TIMER_SECS,
 };
 
 struct WarKill {
     kill_id: i64,
+    war_attacker_id: i64,
+    war_victim_id: i64,
+    attacker_is_aggressor: bool,
     attacker_char: i64,
     attacker_corp: i64,
     attacker_alliance: Option<i64>,
-    attacker_ship_type_id: u32,
+    attacker_ship_type_id: Option<u32>,
     victim_char: i64,
     victim_corp: i64,
     victim_alliance: Option<i64>,
@@ -48,84 +55,126 @@ struct WarKillsSummary {
     kills: Vec<WarKill>,
 }
 
-/// Per-war kills DERIVED from persisted killmails: a killmail counts towards a war when the
-/// final-blow attacker's corporation and the victim's corporation are on opposite sides of the war
-/// (including accepted defender allies) and the kill timestamp falls within the war window.
-fn war_kills_in_snap(ctx: &ServerContext, snap: &WorldStateSnapshot, war_id: i64) -> Option<WarKillsSummary> {
+/// Per-war kills DERIVED from `war_kills_index` (plus any raw unindexed killmail inserts):
+/// a killmail counts towards a war when its timestamp is nonzero and within `[war_started_unix,
+/// finish_at_unix]` (honoring the 24h non-mutual declaration warmup) and opposite war sides
+/// (including active accepted defender allies) are involved.
+fn war_kills_in_snap(
+    ctx: &ServerContext,
+    snap: &WorldStateSnapshot,
+    war_id: i64,
+) -> Option<WarKillsSummary> {
     let w = snap.wars.get(&war_id)?;
     let (agg, def) = (w.aggressor_corp_id, w.defender_corp_id);
     let now = ctx.now_unix();
-    let meta = snap.war_state.wars.get(&war_id).cloned().unwrap_or_default();
+    let finish_at = snap.war_state.wars.get(&war_id).and_then(|m| m.finish_at_unix);
+    let min_started = wars::war_started_unix(w);
     let accepted_allies: Vec<&eve_db::PersistedWarNegotiation> = snap
         .war_state
         .negotiations
         .iter()
-        .filter(|n| n.war_id == war_id && n.kind == NegKind::Ally && n.status == "Accepted")
+        .filter(|n| {
+            n.war_id == war_id && n.kind == NegKind::Ally && n.status == NegStatus::Accepted
+        })
         .collect();
     let is_agg_side = |cid: i64, all: Option<i64>| entity_matches_war_owner(snap, cid, all, agg);
     let is_def_side = |cid: i64, all: Option<i64>, ts: u64| {
-        let check_at = if ts == 0 { now } else { ts };
         entity_matches_war_owner(snap, cid, all, def)
             || accepted_allies.iter().any(|n| {
-                is_ally_neg_active_at(snap, n, check_at)
-                    && entity_matches_war_owner(snap, cid, all, n.from_corp)
+                is_ally_neg_active_at(n, ts) && entity_matches_war_owner(snap, cid, all, n.from_corp)
             })
     };
     let corp_of = |cid: i64, explicit: i64| {
-        if explicit > 0 { explicit } else { snap.characters.get(&cid).map(|c| c.corporation_id).unwrap_or(0) }
+        if explicit > 0 {
+            explicit
+        } else {
+            snap.characters
+                .get(&cid)
+                .map(|c| c.corporation_id)
+                .unwrap_or(0)
+        }
     };
-    let mut kills: Vec<WarKill> = snap
-        .killmails
-        .values()
-        .filter_map(|km| {
-            if km.killed_unix > 0 {
-                if km.killed_unix < w.started_unix {
-                    return None;
-                }
-                if meta.finish_at_unix.is_some_and(|fin| km.killed_unix > fin) {
-                    return None;
-                }
+    let indexed_ids = snap.war_kills_index.get(&war_id);
+    let mut candidate_ids: Vec<i64> = indexed_ids
+        .map(|s| s.iter().copied().collect())
+        .unwrap_or_default();
+    for raw_id in snap.killmails.raw_war_unindexed() {
+        if !indexed_ids.is_some_and(|s| s.contains(&raw_id)) {
+            candidate_ids.push(raw_id);
+        }
+    }
+    candidate_ids.sort_unstable();
+    candidate_ids.dedup();
+    let kills: Vec<WarKill> = candidate_ids
+        .into_iter()
+        .filter_map(|kill_id| {
+            let km = snap.killmails.get(&kill_id)?;
+            if km.killed_unix == 0
+                || km.killed_unix < min_started
+                || finish_at.is_some_and(|fin| km.killed_unix > fin)
+            {
+                return None;
             }
             let a = corp_of(km.attacker_character_id, km.attacker_corp_id);
             let v = corp_of(km.victim_character_id, km.victim_corp_id);
             let a_all = km
                 .attacker_alliance_id
-                .filter(|&id| id > 0)
+                .filter(|&id| id > 0 && snap.alliances.contains_key(&id))
                 .or_else(|| resolve_entity_alliance_id(snap, a));
             let v_all = km
                 .victim_alliance_id
-                .filter(|&id| id > 0)
+                .filter(|&id| id > 0 && snap.alliances.contains_key(&id))
                 .or_else(|| resolve_entity_alliance_id(snap, v));
             let agg_att = is_agg_side(a, a_all);
             let agg_vic = is_agg_side(v, v_all);
             let def_att = is_def_side(a, a_all, km.killed_unix);
             let def_vic = is_def_side(v, v_all, km.killed_unix);
-            ((agg_att && !agg_vic && def_vic) || (def_att && !def_vic && agg_vic)).then(|| {
-                let att_corp = if agg_att { agg } else { def };
-                let vic_corp = if agg_vic { agg } else { def };
-                let att_all = resolve_entity_alliance_id(snap, att_corp);
-                let vic_all = resolve_entity_alliance_id(snap, vic_corp);
+            let attacker_is_aggressor = agg_att && !agg_vic && def_vic && !def_att;
+            let defender_is_aggressor_killer = def_att && !def_vic && agg_vic && !agg_att;
+            (attacker_is_aggressor || defender_is_aggressor_killer).then(|| {
+                let (war_attacker_id, war_victim_id) =
+                    if attacker_is_aggressor { (agg, def) } else { (def, agg) };
+                let attacker_ship_type_id = snap
+                    .combat_crimewatch_state
+                    .detailed_killmails
+                    .get(&km.kill_id)
+                    .and_then(|detail| {
+                        detail
+                            .attackers
+                            .iter()
+                            .find(|att| att.final_blow)
+                            .or_else(|| detail.attackers.first())
+                            .map(|att| att.ship_type_id)
+                            .filter(|&tid| tid > 0)
+                    });
                 WarKill {
                     kill_id: km.kill_id,
+                    war_attacker_id,
+                    war_victim_id,
+                    attacker_is_aggressor,
                     attacker_char: km.attacker_character_id,
-                    attacker_corp: att_corp,
-                    attacker_alliance: att_all,
-                    attacker_ship_type_id: km.ship_type_id,
+                    attacker_corp: if a > 0 { a } else { war_attacker_id },
+                    attacker_alliance: a_all,
+                    attacker_ship_type_id,
                     victim_char: km.victim_character_id,
-                    victim_corp: vic_corp,
-                    victim_alliance: vic_all,
+                    victim_corp: if v > 0 { v } else { war_victim_id },
+                    victim_alliance: v_all,
                     victim_ship_type_id: km.ship_type_id,
                     kill_time_unix: km.killed_unix,
-                    group_id: ctx.sde.types.get(&km.ship_type_id).map(|t| t.group_id).unwrap_or(0),
+                    group_id: ctx
+                        .sde
+                        .types
+                        .get(&km.ship_type_id)
+                        .map(|t| t.group_id)
+                        .unwrap_or(0),
                     isk: km.total_value_isk,
                 }
             })
         })
         .collect();
-    kills.sort_by_key(|k| k.kill_id);
     let ally_ids = accepted_allies
         .into_iter()
-        .filter(|n| is_ally_neg_active_at(snap, n, now))
+        .filter(|n| is_ally_neg_active_at(n, now))
         .map(|n| n.from_corp)
         .collect();
     Some(WarKillsSummary {
@@ -198,63 +247,169 @@ fn handle_war_stat_set_session_check(
     Some(Ok(PyRep::None))
 }
 
-fn parse_war_unix_timestamp(rep: &PyRep) -> Option<u64> {
+/// Parses a Windows FILETIME scalar argument (rejecting raw Unix-second or sub-epoch values).
+fn parse_war_filetime_unix(rep: &PyRep) -> Option<u64> {
     let raw = rep.as_i64()?;
-    if let Some(secs) = eve_db::clock::WallFileTime::from_ticks(raw).to_unix_secs_floor() {
-        Some(secs)
-    } else {
-        u64::try_from(raw).ok()
+    WallFileTime::from_ticks(raw).to_unix_secs_floor()
+}
+
+/// Validated GM war mutation parsed before acquiring the snapshot write lock.
+enum WarGmOp {
+    JoinDefender {
+        war_id: i64,
+        ally_id: i64,
+    },
+    ActivateDefender {
+        war_id: i64,
+        ally_id: Option<i64>,
+    },
+    DeactivateDefender {
+        war_id: i64,
+        ally_id: Option<i64>,
+    },
+    ExtendAllyContract {
+        war_id: i64,
+        ally_id: i64,
+        expires_unix: u64,
+    },
+    SetDeclareTime {
+        war_id: i64,
+        declared_unix: u64,
+    },
+    SetWarFinishTime {
+        war_id: i64,
+        finish_unix: Option<u64>,
+    },
+}
+
+impl WarGmOp {
+    fn parse(method: &str, params: &[PyRep]) -> Option<Result<Self, BridgeRpcError>> {
+        if !matches!(
+            method,
+            "GMJoinDefender"
+                | "GMActivateDefender"
+                | "GMDeactivateDefender"
+                | "GMExtendAllyContract"
+                | "GMSetDeclareTime"
+                | "GMSetWarFinishTime"
+        ) {
+            return None;
+        }
+        let invalid = |msg: String| rpc_err(DomainError::invalid_input("InvalidArgument", msg));
+        let Some(war_id) = params.first().and_then(|a| a.as_i64()).filter(|&id| id > 0) else {
+            return Some(Err(invalid(format!(
+                "warRegistry.{method} requires positive warID"
+            ))));
+        };
+        let second = params.get(1);
+        let third = params.get(2);
+        let op = match method {
+            "GMJoinDefender" => {
+                // Client passes `(warID, entityID, session.allianceid)`; effective time is always
+                // the server clock `now` rather than interpreting arg 3 as a timestamp.
+                let Some(ally_id) = second.and_then(|a| a.as_i64()).filter(|&id| id > 0) else {
+                    return Some(Err(invalid(
+                        "GMJoinDefender requires positive allyID".to_owned(),
+                    )));
+                };
+                Self::JoinDefender { war_id, ally_id }
+            }
+            "GMActivateDefender" => {
+                let ally_id = match second {
+                    Some(PyRep::None) | None => None,
+                    Some(rep) => match rep.as_i64().filter(|&id| id > 0) {
+                        Some(id) => Some(id),
+                        None => {
+                            return Some(Err(invalid(
+                                "GMActivateDefender allyID must be a positive integer".to_owned(),
+                            )));
+                        }
+                    },
+                };
+                Self::ActivateDefender { war_id, ally_id }
+            }
+            "GMDeactivateDefender" => {
+                let ally_id = match second {
+                    Some(PyRep::None) | None => None,
+                    Some(rep) => match rep.as_i64().filter(|&id| id > 0) {
+                        Some(id) => Some(id),
+                        None => {
+                            return Some(Err(invalid(
+                                "GMDeactivateDefender allyID must be a positive integer".to_owned(),
+                            )));
+                        }
+                    },
+                };
+                Self::DeactivateDefender { war_id, ally_id }
+            }
+            "GMExtendAllyContract" => {
+                let Some(ally_id) = second.and_then(|a| a.as_i64()).filter(|&id| id > 0) else {
+                    return Some(Err(invalid(
+                        "GMExtendAllyContract requires positive allyID".to_owned(),
+                    )));
+                };
+                let Some(expires_unix) = third.and_then(parse_war_filetime_unix).filter(|&v| v > 0)
+                else {
+                    return Some(Err(invalid(
+                        "GMExtendAllyContract requires a positive FILETIME expiry timestamp"
+                            .to_owned(),
+                    )));
+                };
+                Self::ExtendAllyContract {
+                    war_id,
+                    ally_id,
+                    expires_unix,
+                }
+            }
+            "GMSetDeclareTime" => {
+                let Some(declared_unix) = second.and_then(parse_war_filetime_unix) else {
+                    return Some(Err(invalid(
+                        "GMSetDeclareTime requires a valid Windows FILETIME timestamp".to_owned(),
+                    )));
+                };
+                Self::SetDeclareTime {
+                    war_id,
+                    declared_unix,
+                }
+            }
+            "GMSetWarFinishTime" => {
+                let finish_unix = match second {
+                    Some(PyRep::None) => None,
+                    Some(rep) => match parse_war_filetime_unix(rep) {
+                        Some(ts) => Some(ts),
+                        None => {
+                            return Some(Err(invalid(
+                                "GMSetWarFinishTime requires a valid Windows FILETIME timestamp or None"
+                                    .to_owned(),
+                            )));
+                        }
+                    },
+                    None => {
+                        return Some(Err(invalid(
+                            "GMSetWarFinishTime requires timeFinished or None".to_owned(),
+                        )));
+                    }
+                };
+                Self::SetWarFinishTime {
+                    war_id,
+                    finish_unix,
+                }
+            }
+            _ => return None,
+        };
+        Some(Ok(op))
     }
-}
 
-#[derive(Clone, Copy)]
-enum WarGmError {
-    InvalidArgument,
-    WarNotFound,
-}
-
-impl WarGmError {
-    const fn code(self) -> &'static str {
-        match self {
-            Self::InvalidArgument => "InvalidArgument",
-            Self::WarNotFound => "WarNotFound",
+    const fn war_id(&self) -> i64 {
+        match *self {
+            Self::JoinDefender { war_id, .. }
+            | Self::ActivateDefender { war_id, .. }
+            | Self::DeactivateDefender { war_id, .. }
+            | Self::ExtendAllyContract { war_id, .. }
+            | Self::SetDeclareTime { war_id, .. }
+            | Self::SetWarFinishTime { war_id, .. } => war_id,
         }
     }
-
-    fn with_message(self, message: impl Into<String>) -> BridgeRpcError {
-        BridgeRpcError {
-            code: self.code().into(),
-            message: message.into(),
-            client_error: None,
-        }
-    }
-}
-
-struct WarGmCall<'a> {
-    war_id: i64,
-    second: Option<&'a PyRep>,
-    third: Option<&'a PyRep>,
-}
-
-fn parse_war_gm_call<'a>(method: &str, params: &'a [PyRep]) -> Result<WarGmCall<'a>, BridgeRpcError> {
-    let [war_rep, rest @ ..] = params else {
-        return Err(WarGmError::InvalidArgument
-            .with_message(format!("warRegistry.{method} requires positive warID")));
-    };
-    let Some(war_id) = war_rep.as_i64().filter(|&id| id > 0) else {
-        return Err(WarGmError::InvalidArgument
-            .with_message(format!("warRegistry.{method} requires positive warID")));
-    };
-    let (second, third) = match rest {
-        [s, t, ..] => (Some(s), Some(t)),
-        [s] => (Some(s), None),
-        [] => (None, None),
-    };
-    Ok(WarGmCall {
-        war_id,
-        second,
-        third,
-    })
 }
 
 fn handle_war_registry_gm_rpc(
@@ -263,150 +418,104 @@ fn handle_war_registry_gm_rpc(
     method: &str,
     params: &[PyRep],
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    let required_gm_mask = eve_machonet::service_roles::ROLE_GMH
-        | eve_machonet::service_roles::ROLE_GML
-        | eve_machonet::service_roles::ROLE_GMS
-        | eve_machonet::service_roles::ROLE_ADMIN;
-    if (session.role & required_gm_mask) == 0 {
-        return Some(Err(BridgeRpcError::insufficient_role(
-            required_gm_mask,
-            session.role,
-            format!("warRegistry.{method}"),
-            format!("warRegistry.{method} requires ROLE_GMH, ROLE_GML, ROLE_GMS, or ROLE_ADMIN"),
-        )));
+    if let Err(e) = ServerContext::require_senior_gm_role(session, "warRegistry", method) {
+        return Some(Err(e));
     }
-    let call = match parse_war_gm_call(method, params) {
-        Ok(c) => c,
+    let op = match WarGmOp::parse(method, params)? {
+        Ok(op) => op,
         Err(e) => return Some(Err(e)),
     };
-    let war_id = call.war_id;
+    let war_id = op.war_id();
     let now = ctx.now_unix();
-    let res = ctx.db.try_with_mut_snapshot(|snap| -> Result<Vec<(&'static str, PyRep, PyRep)>, BridgeRpcError> {
-        let Some(war) = snap.wars.get(&war_id).cloned() else {
-            return Err(WarGmError::WarNotFound.with_message(format!("War {war_id} not found")));
-        };
-        match method {
-            "GMJoinDefender" => {
-                let Some(ally_id) = call.second.and_then(|a| a.as_i64()).filter(|&id| id > 0) else {
-                    return Err(WarGmError::InvalidArgument
-                        .with_message("GMJoinDefender requires positive allyID"));
-                };
-                let ally_rec = wars::war_ally_record_for_entity(snap, &war, ally_id).map_err(rpc_err)?;
-                let effective = match call.third {
-                    Some(rep) => parse_war_unix_timestamp(rep).ok_or_else(|| {
-                        WarGmError::InvalidArgument.with_message(
-                            "GMJoinDefender effective time must be a valid timestamp",
-                        )
-                    })?,
-                    None => now,
-                };
-                let prev_open = wars::gm_join_defender(snap, war_id, ally_id, ally_rec, effective);
-                Ok(vec![
-                    ("allyID", PyRep::None, PyRep::Integer(ally_id)),
-                    ("openForAllies", PyRep::Bool(prev_open), PyRep::Bool(true)),
-                ])
-            }
-            "GMActivateDefender" => {
-                let ally_target = match call.second {
-                    Some(PyRep::None) | None => None,
-                    Some(rep) => {
-                        let aid = rep.as_i64().filter(|&id| id > 0).ok_or_else(|| {
-                            WarGmError::InvalidArgument
-                                .with_message("GMActivateDefender allyID must be a positive integer")
-                        })?;
-                        Some((aid, wars::war_ally_record_for_entity(snap, &war, aid).map_err(rpc_err)?))
+    let res = ctx.db.try_with_mut_snapshot(
+        |snap| -> Result<Vec<(&'static str, PyRep, PyRep)>, BridgeRpcError> {
+            let Some(war) = snap.wars.get(&war_id).cloned() else {
+                return Err(rpc_err(DomainError::not_found(
+                    "WarNotFound",
+                    format!("War {war_id} not found"),
+                )));
+            };
+            match op {
+                WarGmOp::JoinDefender { ally_id, .. } => {
+                    let ally_rec =
+                        wars::war_ally_record_for_entity(snap, &war, ally_id).map_err(rpc_err)?;
+                    let prev_open = wars::gm_join_defender(snap, war_id, ally_id, ally_rec, now);
+                    Ok(vec![
+                        ("allyID", PyRep::None, PyRep::Integer(ally_id)),
+                        ("openForAllies", PyRep::Bool(prev_open), PyRep::Bool(true)),
+                    ])
+                }
+                WarGmOp::ActivateDefender { ally_id, .. } => {
+                    let ally_target = match ally_id {
+                        None => None,
+                        Some(aid) => Some((
+                            aid,
+                            wars::war_ally_record_for_entity(snap, &war, aid).map_err(rpc_err)?,
+                        )),
+                    };
+                    let (prev_active, prev_open) =
+                        wars::gm_activate_defender(snap, war_id, ally_target, now)
+                            .map_err(rpc_err)?;
+                    Ok(vec![
+                        ("active", PyRep::Bool(prev_active), PyRep::Bool(true)),
+                        ("openForAllies", PyRep::Bool(prev_open), PyRep::Bool(true)),
+                    ])
+                }
+                WarGmOp::DeactivateDefender { ally_id, .. } => {
+                    match wars::gm_deactivate_defender(snap, war_id, ally_id).map_err(rpc_err)? {
+                        None => Ok(vec![(
+                            "allyID",
+                            ally_id.map(PyRep::Integer).unwrap_or(PyRep::None),
+                            PyRep::None,
+                        )]),
+                        Some(prev_open) => Ok(vec![(
+                            "openForAllies",
+                            PyRep::Bool(prev_open),
+                            PyRep::Bool(false),
+                        )]),
                     }
-                };
-                let (prev_active, prev_open) =
-                    wars::gm_activate_defender(snap, war_id, ally_target, now).map_err(rpc_err)?;
-                Ok(vec![
-                    ("active", PyRep::Bool(prev_active), PyRep::Bool(true)),
-                    ("openForAllies", PyRep::Bool(prev_open), PyRep::Bool(true)),
-                ])
-            }
-            "GMDeactivateDefender" => {
-                let ally_id = match call.second {
-                    Some(PyRep::None) | None => None,
-                    Some(rep) => Some(rep.as_i64().filter(|&id| id > 0).ok_or_else(|| {
-                        WarGmError::InvalidArgument
-                            .with_message("GMDeactivateDefender allyID must be a positive integer")
-                    })?),
-                };
-                match wars::gm_deactivate_defender(snap, war_id, ally_id).map_err(rpc_err)? {
-                    None => Ok(vec![(
+                }
+                WarGmOp::ExtendAllyContract {
+                    ally_id,
+                    expires_unix,
+                    ..
+                } => {
+                    wars::gm_extend_ally_contract(snap, war_id, ally_id, expires_unix, now)
+                        .map_err(rpc_err)?;
+                    Ok(vec![(
                         "allyID",
-                        ally_id.map(PyRep::Integer).unwrap_or(PyRep::None),
-                        PyRep::None,
-                    )]),
-                    Some(prev_open) => Ok(vec![(
-                        "openForAllies",
-                        PyRep::Bool(prev_open),
-                        PyRep::Bool(false),
-                    )]),
+                        PyRep::Integer(ally_id),
+                        PyRep::Integer(ally_id),
+                    )])
+                }
+                WarGmOp::SetDeclareTime { declared_unix, .. } => {
+                    let upd =
+                        wars::set_declare_time(snap, war_id, declared_unix).map_err(rpc_err)?;
+                    Ok(vec![
+                        (
+                            "timeDeclared",
+                            wall_ft_py(unix_to_wall_filetime(upd.prev_declared_unix)),
+                            wall_ft_py(unix_to_wall_filetime(declared_unix)),
+                        ),
+                        (
+                            "timeStarted",
+                            wall_ft_py(unix_to_wall_filetime(upd.prev_started_unix)),
+                            wall_ft_py(unix_to_wall_filetime(upd.new_started_unix)),
+                        ),
+                    ])
+                }
+                WarGmOp::SetWarFinishTime { finish_unix, .. } => {
+                    let prev_finish =
+                        wars::set_finish_time(snap, war_id, finish_unix, now).map_err(rpc_err)?;
+                    Ok(vec![(
+                        "timeFinished",
+                        opt_unix_to_filetime_py(prev_finish),
+                        opt_unix_to_filetime_py(finish_unix),
+                    )])
                 }
             }
-            "GMExtendAllyContract" => {
-                let Some(ally_id) = call.second.and_then(|a| a.as_i64()).filter(|&id| id > 0) else {
-                    return Err(WarGmError::InvalidArgument
-                        .with_message("GMExtendAllyContract requires positive allyID"));
-                };
-                let Some(ts_or_delta) = call
-                    .third
-                    .and_then(parse_war_unix_timestamp)
-                    .filter(|&v| v > 0)
-                else {
-                    return Err(WarGmError::InvalidArgument.with_message(
-                        "GMExtendAllyContract requires positive extension duration or timestamp",
-                    ));
-                };
-                wars::gm_extend_ally_contract(snap, war_id, ally_id, ts_or_delta, now)
-                    .map_err(rpc_err)?;
-                Ok(vec![("allyID", PyRep::Integer(ally_id), PyRep::Integer(ally_id))])
-            }
-            "GMSetDeclareTime" => {
-                let Some(declared_unix) = call.second.and_then(parse_war_unix_timestamp) else {
-                    return Err(WarGmError::InvalidArgument
-                        .with_message("GMSetDeclareTime requires a valid timestamp"));
-                };
-                let upd = wars::set_declare_time(snap, war_id, declared_unix).map_err(rpc_err)?;
-                Ok(vec![
-                    (
-                        "timeDeclared",
-                        wall_ft_py(unix_to_wall_filetime(upd.prev_declared_unix)),
-                        wall_ft_py(unix_to_wall_filetime(declared_unix)),
-                    ),
-                    (
-                        "timeStarted",
-                        wall_ft_py(unix_to_wall_filetime(upd.prev_started_unix)),
-                        wall_ft_py(unix_to_wall_filetime(upd.new_started_unix)),
-                    ),
-                ])
-            }
-            "GMSetWarFinishTime" => {
-                let new_finish = match call.second {
-                    Some(PyRep::None) => None,
-                    Some(rep) => Some(parse_war_unix_timestamp(rep).ok_or_else(|| {
-                        WarGmError::InvalidArgument.with_message(
-                            "GMSetWarFinishTime requires a valid timestamp or None",
-                        )
-                    })?),
-                    None => {
-                        return Err(WarGmError::InvalidArgument.with_message(
-                            "GMSetWarFinishTime requires timeFinished or None",
-                        ));
-                    }
-                };
-                let prev_finish =
-                    wars::set_finish_time(snap, war_id, new_finish, now).map_err(rpc_err)?;
-                Ok(vec![(
-                    "timeFinished",
-                    opt_unix_to_filetime_py(prev_finish),
-                    opt_unix_to_filetime_py(new_finish),
-                )])
-            }
-            _ => unreachable!(),
-        }
-    });
+        },
+    );
     match res {
         Ok(changes) => {
             emit_war_changed(ctx, war_id, changes);
@@ -476,28 +585,44 @@ pub(super) fn handle_wars(
         ("corpRegistry", "DeclareWarAgainst") | ("warRegistry", "DeclareWarAgainst") => {
             let defender = arg_i64(0).unwrap_or(0);
             let hq_arg = arg_i64(1);
-            let treaty = ctx.db.with_snapshot(|snap| {
-                snap.war_state.peace_treaties.iter().any(|t| {
+            let res = ctx.db.try_with_mut_snapshot(|snap| {
+                let treaty = snap.war_state.peace_treaties.iter().any(|t| {
                     t.expiry_unix > now
                         && ((t.corp_a == my_corp && t.corp_b == defender)
                             || (t.corp_a == defender && t.corp_b == my_corp))
-                })
-            });
-            if treaty {
-                return err("PeaceTreatyActive", "An active 2-week peace treaty prevents redeclaring war");
-            }
-            let res = ctx.db.try_with_mut_snapshot(|snap| {
+                });
+                if treaty {
+                    return Err(rpc_err(DomainError::conflict(
+                        "PeaceTreatyActive",
+                        "An active 2-week peace treaty prevents redeclaring war",
+                    )));
+                }
                 let Some(agg) = snap.corporations.get(&my_corp) else {
-                    return Err(BridgeRpcError { code: "NpcCorporationCannotDeclareWar".into(), message: "Only player corporations can declare war".into(), client_error: None });
+                    return Err(rpc_err(DomainError::forbidden(
+                        "NpcCorporationCannotDeclareWar",
+                        "Only player corporations can declare war",
+                    )));
                 };
                 if agg.ceo_id != char_id {
-                    return Err(BridgeRpcError { code: "CeoRoleRequired".into(), message: "Only the corporation CEO can declare war".into(), client_error: None });
+                    return Err(rpc_err(DomainError::forbidden(
+                        "CeoRoleRequired",
+                        "Only the corporation CEO can declare war",
+                    )));
                 }
-                if defender == my_corp || !snap.corporations.contains_key(&defender) || same_alliance(snap, my_corp, defender) {
-                    return Err(BridgeRpcError { code: "InvalidWarTarget".into(), message: format!("Corporation {defender} is not a valid war target"), client_error: None });
+                if defender == my_corp
+                    || !snap.corporations.contains_key(&defender)
+                    || same_alliance(snap, my_corp, defender)
+                {
+                    return Err(rpc_err(DomainError::invalid_input(
+                        "InvalidWarTarget",
+                        format!("Corporation {defender} is not a valid war target"),
+                    )));
                 }
                 if already_at_war(snap, my_corp, defender) {
-                    return Err(BridgeRpcError { code: "AlreadyAtWar".into(), message: "These corporations are already at war".into(), client_error: None });
+                    return Err(rpc_err(DomainError::conflict(
+                        "AlreadyAtWar",
+                        "These corporations are already at war",
+                    )));
                 }
                 let owned_ok = |s: &&eve_db::UpwellStructureRecord| {
                     is_valid_war_hq(ctx, &snap.corporations, my_corp, s)
@@ -508,10 +633,16 @@ pub(super) fn handle_wars(
                     None => snap.structures.values().filter(owned_ok).map(|s| s.structure_id).min(),
                 };
                 let Some(hq) = hq else {
-                    return Err(BridgeRpcError { code: "WarHqRequired".into(), message: "Declaring war requires a War HQ structure owned by the attacking corporation".into(), client_error: None });
+                    return Err(rpc_err(DomainError::conflict(
+                        "WarHqRequired",
+                        "Declaring war requires a War HQ structure owned by the attacking corporation",
+                    )));
                 };
                 if !war_eligible(snap, defender) {
-                    return Err(BridgeRpcError { code: "DefenderNotWarEligible".into(), message: format!("Corporation {defender} owns no structures and is not war-eligible"), client_error: None });
+                    return Err(rpc_err(DomainError::conflict(
+                        "DefenderNotWarEligible",
+                        format!("Corporation {defender} owns no structures and is not war-eligible"),
+                    )));
                 }
                 let war_id = wars::declare_war(
                     snap,
@@ -744,58 +875,11 @@ pub(super) fn handle_wars(
             if !isk.is_finite() || isk < 0.0 {
                 return err("InvalidIskValue", "ISK value must be a non-negative number");
             }
-            let (
-                Some(w),
-                open_for_allies,
-                war_already_ending,
-                is_player_corp,
-                can_negotiate_surrender,
-                is_own_war_member,
-            ) = ctx.db.with_snapshot(|snap| {
-                let w_opt = snap.wars.get(&war_id).cloned();
-                let can_negotiate_surrender = w_opt.as_ref().is_some_and(|w| {
-                    corp_represents_war_side(snap, my_corp, w.aggressor_corp_id)
-                        || corp_represents_war_side(snap, my_corp, w.defender_corp_id)
-                });
-                let is_own_war_member = w_opt.as_ref().is_some_and(|w| {
-                    my_corp == w.aggressor_corp_id
-                        || my_corp == w.defender_corp_id
-                        || same_alliance(snap, my_corp, w.aggressor_corp_id)
-                        || same_alliance(snap, my_corp, w.defender_corp_id)
-                });
-                (
-                    w_opt,
-                    snap.war_state.wars.get(&war_id).is_some_and(|m| m.open_for_allies),
-                    snap.war_state.wars.get(&war_id).is_some_and(|m| m.finish_at_unix.is_some()),
-                    snap.corporations.contains_key(&my_corp),
-                    can_negotiate_surrender,
-                    is_own_war_member,
-                )
-            }) else {
-                return err("WarNotFound", format!("War {war_id} not found"));
+            let kind = if method == "CreateSurrenderNegotiation" {
+                NegKind::Surrender
+            } else {
+                NegKind::Ally
             };
-            if !w.active {
-                return err("WarNotActive", format!("War {war_id} has ended"));
-            }
-            let kind = if method == "CreateSurrenderNegotiation" { NegKind::Surrender } else { NegKind::Ally };
-            match kind {
-                NegKind::Surrender if !can_negotiate_surrender => {
-                    return err("NotWarParticipant", "Only war participants can negotiate surrender")
-                }
-                NegKind::Surrender if war_already_ending => {
-                    return err("WarAlreadyEnding", format!("War {war_id} surrender has already been accepted"));
-                }
-                NegKind::Ally if is_own_war_member => {
-                    return err("CannotAllyOwnWar", "War participants cannot offer themselves as allies")
-                }
-                NegKind::Ally if !open_for_allies => {
-                    return err("WarNotOpenForAllies", "The defender has not opened this war for allies")
-                }
-                NegKind::Ally if !is_player_corp => {
-                    return err("NpcCorporationCannotAlly", "Only player corporations can ally in wars")
-                }
-                _ => {}
-            }
             let res = ctx.db.try_with_mut_snapshot(|snap| {
                 wars::create_negotiation(
                     snap,
@@ -817,7 +901,7 @@ pub(super) fn handle_wars(
                 ("warID", PyRep::Integer(war_id)),
                 ("ownerID", PyRep::Integer(my_corp)),
                 ("iskValue", PyRep::Real(isk)),
-                ("status", PyRep::String("Offered".into())),
+                ("status", PyRep::String(NegStatus::Offered.as_str().into())),
             ])))
         }
 
@@ -881,50 +965,12 @@ pub(super) fn handle_wars(
                 return err("CorpRoleDenied", "Acting on war negotiations requires CEO or Director role");
             }
             let neg_id = arg_i64(0).unwrap_or(0);
-            let Some((n, w_opt, allowed)) = ctx.db.with_snapshot(|snap| {
-                let n = snap
-                    .war_state
-                    .negotiations
-                    .iter()
-                    .find(|n| n.id == neg_id && n.status == "Offered")?
-                    .clone();
-                let w = snap.wars.get(&n.war_id).cloned();
-                let allowed = w.as_ref().is_some_and(|w| {
-                    let caller_is_agg = corp_represents_war_side(snap, my_corp, w.aggressor_corp_id);
-                    let caller_is_def = corp_represents_war_side(snap, my_corp, w.defender_corp_id);
-                    let from_is_agg = corp_represents_war_side(snap, n.from_corp, w.aggressor_corp_id);
-                    let from_is_def = corp_represents_war_side(snap, n.from_corp, w.defender_corp_id);
-                    my_corp != n.from_corp
-                        && ((caller_is_agg && from_is_def) || (caller_is_def && from_is_agg))
-                });
-                Some((n, w, allowed))
-            }) else {
-                return err("NegotiationNotFound", format!("No open negotiation {neg_id}"));
-            };
-            let Some(w) = w_opt else {
-                return err("WarNotFound", format!("War {} not found", n.war_id));
-            };
-            if n.kind != NegKind::Surrender {
-                return err("NegotiationNotFound", format!("Negotiation {neg_id} is not of the requested kind"));
-            }
-            if !allowed {
-                return err("NotNegotiationCounterparty", "Your corporation cannot act on this negotiation");
-            }
             let accepting = method == "AcceptSurrender";
-            if accepting && !w.active {
-                return err("WarNotActive", format!("War {} has ended", n.war_id));
-            }
-            if accepting
-                && ctx.db.with_snapshot(|snap| {
-                    snap.war_state
-                        .wars
-                        .get(&n.war_id)
-                        .is_some_and(|wm| wm.finish_at_unix.is_some())
-                })
-            {
-                return err("WarAlreadyEnding", format!("War {} surrender has already been accepted", n.war_id));
-            }
-            let status = if accepting { "Accepted" } else { "Declined" };
+            let status = if accepting {
+                NegStatus::Accepted
+            } else {
+                NegStatus::Declined
+            };
             let outcome = match ctx.db.try_with_mut_snapshot(|snap| {
                 wars::resolve_surrender_negotiation(snap, neg_id, my_corp, accepting, now)
                     .map_err(rpc_err)
@@ -934,15 +980,15 @@ pub(super) fn handle_wars(
             };
             let mut out = vec![
                 ("negotiationID", PyRep::Integer(neg_id)),
-                ("warID", PyRep::Integer(n.war_id)),
-                ("status", PyRep::String(status.into())),
+                ("warID", PyRep::Integer(outcome.war_id)),
+                ("status", PyRep::String(status.as_str().into())),
             ];
-            if let Some((effective, expiry)) = outcome {
+            if let Some((effective, expiry)) = outcome.timing {
                 out.push(("timeFinished", wall_ft_py(unix_to_wall_filetime(effective))));
                 out.push(("peaceTreatyExpiry", wall_ft_py(unix_to_wall_filetime(expiry))));
                 emit_war_changed(
                     ctx,
-                    n.war_id,
+                    outcome.war_id,
                     vec![(
                         "timeFinished",
                         PyRep::None,
@@ -950,7 +996,7 @@ pub(super) fn handle_wars(
                     )],
                 );
             } else {
-                emit_war_changed(ctx, n.war_id, vec![]);
+                emit_war_changed(ctx, outcome.war_id, vec![]);
             }
             Some(Ok(PyRep::keyval(out)))
         }
@@ -1027,15 +1073,12 @@ pub(super) fn handle_wars(
                     matches!(args.get(1), Some(PyRep::Bool(true)) | Some(PyRep::Integer(1))),
                 )
             };
-            let Some(w) = ctx.db.with_snapshot(|snap| snap.wars.get(&war_id).cloned()) else {
-                return err("WarNotFound", format!("War {war_id} not found"));
+            let prev = match ctx.db.try_with_mut_snapshot(|snap| {
+                wars::set_open_for_allies_checked(snap, war_id, my_corp, open).map_err(rpc_err)
+            }) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
             };
-            if my_corp != w.defender_corp_id {
-                return err("NotWarDefender", "Only the defender can open a war for allies");
-            }
-            let prev = ctx
-                .db
-                .with_mut_snapshot(|snap| wars::set_open_for_allies(snap, war_id, open));
             emit_war_changed(
                 ctx,
                 war_id,
@@ -1050,14 +1093,18 @@ pub(super) fn handle_wars(
                 snap.war_state
                     .negotiations
                     .iter()
-                    .filter(|n| n.war_id == war_id && n.kind == NegKind::Ally && n.status == "Accepted")
+                    .filter(|n| {
+                        n.war_id == war_id
+                            && n.kind == NegKind::Ally
+                            && n.status == NegStatus::Accepted
+                    })
                     .map(|n| {
                         let start = n.effective_unix.unwrap_or(now);
                         vec![
                             PyRep::Integer(n.from_corp),
                             wall_ft_py(unix_to_wall_filetime(start)),
                             PyRep::Real(n.isk.to_wire_f64()),
-                            PyRep::Bool(is_ally_neg_active_at(snap, n, now)),
+                            PyRep::Bool(is_ally_neg_active_at(n, now)),
                         ]
                     })
                     .collect()
@@ -1139,34 +1186,42 @@ pub(super) fn handle_wars(
                 return err("CorpRoleDenied", "Sending mutual war invites requires CEO or Director role");
             }
             let to_corp = arg_i64(0).unwrap_or(0);
-            let (valid, at_war, blocked) = ctx.db.with_snapshot(|snap| {
-                (
-                    snap.corporations.contains_key(&my_corp)
-                        && snap.corporations.contains_key(&to_corp)
-                        && to_corp != my_corp
-                        && !same_alliance(snap, my_corp, to_corp),
-                    already_at_war(snap, my_corp, to_corp),
-                    snap.war_state
-                        .blocked_mutual_invites
-                        .get(&to_corp)
-                        .copied()
-                        .unwrap_or(false),
-                )
-            });
-            if !valid {
-                return err("InvalidWarTarget", format!("Corporation {to_corp} cannot be invited to a mutual war"));
-            }
-            if at_war {
-                return err("AlreadyAtWar", "These corporations are already at war");
-            }
-            if blocked {
-                return err("CorpInvitesBlocked", format!("Corporation {to_corp} has blocked mutual war invites"));
-            }
-            ctx.db.with_mut_snapshot(|snap| {
+            if let Err(e) = ctx.db.try_with_mut_snapshot(|snap| {
+                let valid = snap.corporations.contains_key(&my_corp)
+                    && snap.corporations.contains_key(&to_corp)
+                    && to_corp != my_corp
+                    && !same_alliance(snap, my_corp, to_corp);
+                if !valid {
+                    return Err(rpc_err(DomainError::invalid_input(
+                        "InvalidWarTarget",
+                        format!("Corporation {to_corp} cannot be invited to a mutual war"),
+                    )));
+                }
+                if already_at_war(snap, my_corp, to_corp) {
+                    return Err(rpc_err(DomainError::conflict(
+                        "AlreadyAtWar",
+                        "These corporations are already at war",
+                    )));
+                }
+                if snap
+                    .war_state
+                    .blocked_mutual_invites
+                    .get(&to_corp)
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    return Err(rpc_err(DomainError::forbidden(
+                        "CorpInvitesBlocked",
+                        format!("Corporation {to_corp} has blocked mutual war invites"),
+                    )));
+                }
                 snap.war_state
                     .mutual_invites
                     .insert((my_corp, to_corp), now);
-            });
+                Ok(())
+            }) {
+                return Some(Err(e));
+            }
             emit_mutual_wars_updated(ctx, char_id, my_corp, to_corp);
             Some(Ok(PyRep::keyval([("fromID", PyRep::Integer(my_corp)), ("toID", PyRep::Integer(to_corp)), ("sentDate", wall_ft_py(unix_to_wall_filetime(now)))])))
         }
@@ -1216,32 +1271,35 @@ pub(super) fn handle_wars(
                 Some(PyRep::Integer(i)) => *i != 0,
                 _ => false,
             };
-            let had_invite = ctx.db.with_snapshot(|snap| {
-                snap.war_state.mutual_invites.contains_key(&(from_corp, my_corp))
-            });
-            if !had_invite {
-                return err("MutualWarInviteNotFound", format!("No pending mutual war invite from {from_corp}"));
-            }
-            if !accept {
-                ctx.db.with_mut_snapshot(|snap| {
-                    snap.war_state.mutual_invites.remove(&(from_corp, my_corp));
-                });
-                emit_mutual_wars_updated(ctx, char_id, my_corp, from_corp);
-                return Some(Ok(PyRep::keyval([("accepted", PyRep::Bool(false)), ("warID", PyRep::None)])));
-            }
             let tx_res = ctx.db.try_with_mut_snapshot(|snap| {
-                wars::accept_mutual_war_invite(snap, from_corp, my_corp, now).map_err(rpc_err)
+                if !snap.war_state.mutual_invites.contains_key(&(from_corp, my_corp)) {
+                    return Err(rpc_err(DomainError::not_found(
+                        "MutualWarInviteNotFound",
+                        format!("No pending mutual war invite from {from_corp}"),
+                    )));
+                }
+                if !accept {
+                    snap.war_state.mutual_invites.remove(&(from_corp, my_corp));
+                    return Ok(None);
+                }
+                wars::accept_mutual_war_invite(snap, from_corp, my_corp, now)
+                    .map(Some)
+                    .map_err(rpc_err)
             });
             let war_id = match tx_res {
-                Ok(MutualWarAcceptOutcome::Started { war_id }) => war_id,
-                Ok(MutualWarAcceptOutcome::RejectedSameAlliance) => {
+                Ok(None) => {
+                    emit_mutual_wars_updated(ctx, char_id, my_corp, from_corp);
+                    return Some(Ok(PyRep::keyval([("accepted", PyRep::Bool(false)), ("warID", PyRep::None)])));
+                }
+                Ok(Some(MutualWarAcceptOutcome::Started { war_id })) => war_id,
+                Ok(Some(MutualWarAcceptOutcome::RejectedSameAlliance)) => {
                     emit_mutual_wars_updated(ctx, char_id, my_corp, from_corp);
                     return err(
                         "InvalidWarTarget",
                         "Corporations in the same alliance cannot enter a mutual war",
                     );
                 }
-                Ok(MutualWarAcceptOutcome::RejectedAlreadyAtWar) => {
+                Ok(Some(MutualWarAcceptOutcome::RejectedAlreadyAtWar)) => {
                     emit_mutual_wars_updated(ctx, char_id, my_corp, from_corp);
                     return err("AlreadyAtWar", "These corporations are already at war");
                 }
@@ -1287,7 +1345,7 @@ pub(super) fn handle_wars(
                         .war_lifecycle_meta
                         .get(&war_id)
                         .and_then(|lm| lm.retracted_unix);
-                    let windows: Vec<(i64, u64, u64)> = allies
+                    let windows: Vec<(i64, u64, Option<u64>)> = allies
                         .iter()
                         .map(|&aid| {
                             let (started, finished) =
@@ -1305,7 +1363,13 @@ pub(super) fn handle_wars(
                 });
             let (mut k_agg, mut k_def, mut isk_agg, mut isk_def) = (0i64, 0i64, 0.0f64, 0.0f64);
             for k in &kills {
-                if k.attacker_corp == agg_id { k_agg += 1; isk_agg += k.isk; } else { k_def += 1; isk_def += k.isk; }
+                if k.attacker_is_aggressor {
+                    k_agg += 1;
+                    isk_agg += k.isk;
+                } else {
+                    k_def += 1;
+                    isk_def += k.isk;
+                }
             }
             let allies_dict = PyRep::Dict(
                 ally_windows
@@ -1316,7 +1380,7 @@ pub(super) fn handle_wars(
                             PyRep::keyval([
                                 ("allyID", PyRep::Integer(aid)),
                                 ("timeStarted", wall_ft_py(unix_to_wall_filetime(started))),
-                                ("timeFinished", wall_ft_py(unix_to_wall_filetime(finished))),
+                                ("timeFinished", opt_unix_to_filetime_py(finished)),
                             ]),
                         )
                     })
@@ -1431,7 +1495,7 @@ fn handle_get_negotiations(
                     PyRep::Integer(n.from_corp),
                     PyRep::Real(n.isk.to_wire_f64()),
                     PyRep::String(n.message.clone()),
-                    PyRep::String(n.status.clone()),
+                    PyRep::String(n.status.as_str().into()),
                     opt_unix_to_filetime_py(n.effective_unix),
                 ]
             })
@@ -1484,14 +1548,16 @@ fn handle_war_statistic_kills(
             vec![
                 PyRep::Integer(k.kill_id),
                 PyRep::Integer(war_id),
-                PyRep::Integer(k.attacker_corp),
-                PyRep::Integer(k.victim_corp),
+                PyRep::Integer(k.war_attacker_id),
+                PyRep::Integer(k.war_victim_id),
                 PyRep::Integer(k.group_id as i64),
                 PyRep::Real(k.isk),
                 PyRep::Integer(k.attacker_char),
                 PyRep::Integer(k.attacker_corp),
                 k.attacker_alliance.map(PyRep::Integer).unwrap_or(PyRep::None),
-                PyRep::Integer(k.attacker_ship_type_id as i64),
+                k.attacker_ship_type_id
+                    .map(|t| PyRep::Integer(i64::from(t)))
+                    .unwrap_or(PyRep::None),
                 PyRep::Integer(k.victim_char),
                 PyRep::Integer(k.victim_corp),
                 k.victim_alliance.map(PyRep::Integer).unwrap_or(PyRep::None),
