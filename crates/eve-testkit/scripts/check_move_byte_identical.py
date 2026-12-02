@@ -42,15 +42,10 @@ _NON_HEADER_START_RE = re.compile(
 _IDENT_RE = r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*"
 _USE_ITEM_RE = rf"{_IDENT_RE}(?:\s+as\s+{_IDENT_RE})?"
 _USE_PUNCT_RE = r"(?:::|[{}*,])"
-_INNER_ATTR_RE = (
-    r'#!\s*\[(?:[^\[\]\n"]|"(?:\\.|[^"\\\n])*"'
-    r'|\[(?:[^\[\]\n"]|"(?:\\.|[^"\\\n])*")*\])*\]\s*(?://.*)?$'
-)
 _HEADER_LINE_RE = re.compile(
     rf"^\s*(?:"
     rf"$"
     rf"|//.*"
-    rf"|{_INNER_ATTR_RE}"
     rf"|(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+{_IDENT_RE}\s*;\s*(?://.*)?$"
     rf"|(?:pub(?:\s*\([^)]*\))?\s+)?use\s+(?:{_USE_PUNCT_RE}\s*)*{_USE_ITEM_RE}"
     rf"(?:(?:\s*{_USE_PUNCT_RE})+\s*{_USE_ITEM_RE})*(?:\s*{_USE_PUNCT_RE})*\s*(?:;\s*)?(?://.*)?$"
@@ -296,40 +291,129 @@ def _line_eol(line: str) -> str:
     return ""
 
 
+def _scan_string_or_char_literal(text: str, i: int) -> int | None:
+    """If `text[i:]` begins a Rust string/raw-string/char/lifetime literal, return end index or -1 if unclosed."""
+    n = len(text)
+    prev_ident = i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_")
+
+    # Raw string literals: r#*"..."#*, br#*"..."#*, cr#*"..."#*
+    if not prev_ident and (text[i] == "r" or text.startswith(("br", "cr"), i)):
+        raw_start = i + (2 if text[i] in ("b", "c") else 1)
+        j = raw_start
+        while j < n and text[j] == "#":
+            j += 1
+        if j < n and text[j] == '"':
+            close_seq = '"' + "#" * (j - raw_start)
+            close_idx = text.find(close_seq, j + 1)
+            return close_idx + len(close_seq) if close_idx >= 0 else -1
+
+    # Standard / byte / C double-quoted strings: "...", b"...", c"..."
+    if text[i] == '"' or (not prev_ident and text.startswith(('b"', 'c"'), i)):
+        j = i + (2 if text[i] in ("b", "c") else 1)
+        while j < n:
+            c = text[j]
+            if c == "\\":
+                if j + 1 >= n:
+                    return -1
+                j += 2
+            elif c == '"':
+                return j + 1
+            else:
+                j += 1
+        return -1
+
+    # Char / byte literals ('...', b'...') or Rust lifetimes ('ident)
+    if text[i] == "'" or (not prev_ident and text.startswith("b'", i)):
+        q = i + (1 if text[i] == "b" else 0)
+        if q + 1 < n and text[q + 1] == "\\":
+            j = q + 2
+            if j >= n:
+                return -1
+            j += 1
+            while j < n and text[j] != "'":
+                j += 1
+            return j + 1 if j < n else -1
+        if q + 2 < n and text[q + 1] != "'" and text[q + 2] == "'":
+            return q + 3
+        if text[i] == "'":
+            m_lt = re.match(r"^'(?:r#)?[A-Za-z_][A-Za-z0-9_]*", text[i:])
+            if m_lt:
+                return i + len(m_lt.group(0))
+        return -1
+
+    return None
+
+
 def _normalize_inner_attr(line: str) -> str | None:
-    stripped = line.strip()
-    if not re.match(r"^#!\s*\[", stripped):
+    """Parse and normalize a single-line Rust `#![...]` inner attribute, stripping block comments."""
+    m = re.match(r"^\s*#!\s*\[", line)
+    if not m:
         return None
-    in_str = False
-    escaped = False
+    i = m.end() - 1
+    n = len(line)
     depth = 0
+    comment_depth = 0
     end_bracket = -1
-    for idx, ch in enumerate(stripped):
-        if escaped:
-            escaped = False
+    out_chars: list[str] = []
+
+    while i < n:
+        ch = line[i]
+        if comment_depth > 0:
+            if line.startswith("/*", i):
+                comment_depth += 1
+                i += 2
+            elif line.startswith("*/", i):
+                comment_depth -= 1
+                if comment_depth == 0 and end_bracket < 0:
+                    out_chars.append(" ")
+                i += 2
+            else:
+                i += 1
             continue
-        if in_str:
-            if ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_str = False
+
+        if line.startswith("//", i):
+            break
+        if line.startswith("/*", i):
+            comment_depth = 1
+            i += 2
             continue
-        if ch == '"':
-            in_str = True
-        elif ch == "[":
+
+        if end_bracket >= 0:
+            if ch.isspace():
+                i += 1
+                continue
+            return None
+
+        lit_end = _scan_string_or_char_literal(line, i)
+        if lit_end is not None:
+            if lit_end < 0:
+                return None
+            out_chars.append(line[i:lit_end])
+            i = lit_end
+            continue
+
+        if ch == "[":
             depth += 1
+            if depth > 1:
+                out_chars.append(ch)
         elif ch == "]":
             depth -= 1
+            if depth < 0:
+                return None
             if depth == 0:
-                end_bracket = idx
-                break
-    if end_bracket < 0:
+                end_bracket = i
+            else:
+                out_chars.append(ch)
+        else:
+            out_chars.append(ch)
+        i += 1
+
+    if end_bracket < 0 or comment_depth != 0:
         return None
-    trailing = stripped[end_bracket + 1 :].lstrip()
-    if trailing and not trailing.startswith("//"):
+    body = "".join(out_chars).strip()
+    if not body:
         return None
-    body = stripped[stripped.index("[") + 1 : end_bracket]
-    body = re.sub(r"\s+", " ", body.strip())
+    body = re.sub(r"\s+", " ", body)
     body = re.sub(r"\s*([(),:\[\]=])\s*", r"\1", body)
     return body
 
@@ -339,24 +423,19 @@ def _split_top_level_args(args_str: str) -> list[str]:
     cur: list[str] = []
     paren_depth = 0
     bracket_depth = 0
-    in_str = False
-    escaped = False
-    for ch in args_str:
-        if escaped:
-            cur.append(ch)
-            escaped = False
+    i = 0
+    n = len(args_str)
+    while i < n:
+        lit_end = _scan_string_or_char_literal(args_str, i)
+        if lit_end is not None:
+            if lit_end < 0:
+                cur.append(args_str[i:])
+                break
+            cur.append(args_str[i:lit_end])
+            i = lit_end
             continue
-        if in_str:
-            cur.append(ch)
-            if ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_str = False
-            continue
-        if ch == '"':
-            in_str = True
-            cur.append(ch)
-        elif ch == "(":
+        ch = args_str[i]
+        if ch == "(":
             paren_depth += 1
             cur.append(ch)
         elif ch == ")":
@@ -375,10 +454,15 @@ def _split_top_level_args(args_str: str) -> list[str]:
             cur = []
         else:
             cur.append(ch)
+        i += 1
     tail = "".join(cur).strip()
     if tail:
         items.append(tail)
     return items
+
+
+def _strip_raw_ident_segments(ident_path: str) -> str:
+    return "::".join(part.removeprefix("r#") for part in ident_path.split("::"))
 
 
 def _collect_header_lint_state(
@@ -396,19 +480,21 @@ def _collect_header_lint_state(
         attr = _normalize_inner_attr(ln.rstrip("\r\n"))
         if attr is None:
             continue
+        attr = attr.removeprefix("r#")
         if attr.startswith(("cfg(", "cfg_attr(")):
             cfg_attrs[attr] += 1
             continue
-        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\((.*)\)$", attr)
+        m = re.match(r"^(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\((.*)\)$", attr)
         if not m:
             continue
         level, inner = m.group(1), m.group(2)
         if level not in by_level:
             continue
         for arg in _split_top_level_args(inner):
-            if arg.startswith("reason="):
+            norm_arg = _strip_raw_ident_segments(arg)
+            if norm_arg.startswith("reason="):
                 continue
-            by_level[level][arg] += 1
+            by_level[level][norm_arg] += 1
     return by_level, cfg_attrs
 
 
@@ -430,6 +516,9 @@ def _check_header_attr_invariants(old_header_lines: list[str], new_header_lines:
     for attr, count in sorted(new_cfg.items()):
         if count > old_cfg.get(attr, 0):
             return f"module_header cannot add #![{attr}]"
+    for attr, count in sorted(old_cfg.items()):
+        if new_cfg.get(attr, 0) < count:
+            return f"module_header cannot remove #![{attr}]"
     return None
 
 
@@ -459,6 +548,12 @@ def _module_header_end_index(lines: list[str]) -> int:
                     return last_complete
                 in_multiline_use = False
                 last_complete = idx + 1
+            continue
+
+        if re.match(r"^\s*#!\s*\[", line):
+            if _normalize_inner_attr(line) is None:
+                return last_complete
+            last_complete = idx + 1
             continue
 
         if _NON_HEADER_START_RE.match(line) or not _HEADER_LINE_RE.match(line):

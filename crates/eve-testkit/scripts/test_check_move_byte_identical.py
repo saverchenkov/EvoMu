@@ -766,6 +766,114 @@ class CheckMoveByteIdenticalTests(unittest.TestCase):
             ):
                 self.assertEqual(run_worktree(base_src.replace(*bad_replace)), 1, f"failed for {bad_replace}")
 
+    def test_inner_attr_raw_strings_block_comments_and_cfg_removals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base_src = (
+                "#![cfg(feature = \"strict\")]\n"
+                "#![cfg_attr(not(test), forbid(unsafe_code))]\n"
+                "use crate::foo::Bar;\n"
+                "\n"
+                "pub fn f() -> i32 { 1 }\n"
+            )
+            _write(repo / "crates/eve-server/src/attr_sec.rs", base_src)
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            (repo / "crates/eve-server/src/attr_sec.rs").unlink()
+            dst = repo / "crates/eve-esi/src/attr_sec.rs"
+            _write(dst, base_src.replace("use crate::foo::Bar;", "use eve_server::foo::Bar;"))
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-q", "-m", "move")
+
+            def run_worktree(text: str) -> int:
+                _write(dst, text)
+                return cmbi.main(
+                    [
+                        "--repo",
+                        str(repo),
+                        "--base",
+                        base_sha,
+                        "--worktree",
+                        "--allow-mechanical",
+                        "crates/eve-esi/src/attr_sec.rs",
+                    ]
+                )
+
+            # Valid raw-string / char-literal inner attributes without trailing code -> PASS
+            self.assertEqual(
+                run_worktree(
+                    base_src.replace(
+                        "use crate::foo::Bar;",
+                        '#![doc = r#"""#]\n#![my_attr(\'"\')]\nuse eve_server::foo::Bar;',
+                    )
+                ),
+                0,
+            )
+
+            # Raw-string / char-literal quote desync with trailing executable code -> MUST FAIL
+            for bad_attr in (
+                '#![doc = r#"""#] pub fn injected() -> i32 { 0 } // "]',
+                '#![doc = br#"""#] pub fn injected() -> i32 { 0 } // "]',
+                '#![doc = cr#"""#] pub fn injected() -> i32 { 0 } // "]',
+                '#![doc = r##"a"#b"##] pub fn injected() -> i32 { 0 }',
+                "#![my_attr('\"')] pub fn injected() -> i32 { 0 } // \"]",
+                "#![my_attr(b'\"')] pub fn injected() -> i32 { 0 } // \"]",
+                "#![allow(dead_code)] /* ok */ pub fn injected() -> i32 { 0 }",
+                "#![allow(dead_code)] /* unterminated",
+                "#![/* unterminated",
+                "# /* */ ! [allow(warnings)]",
+                "# /* */ [cfg(never)]",
+            ):
+                self.assertEqual(
+                    run_worktree(
+                        base_src.replace(
+                            "use crate::foo::Bar;",
+                            f"{bad_attr}\nuse eve_server::foo::Bar;",
+                        )
+                    ),
+                    1,
+                    f"expected rejection for {bad_attr}",
+                )
+
+            # Block comments, nested block comments, and r# raw identifiers bypassing invariants -> MUST FAIL
+            for bad_lint in (
+                "#![/* */ cfg(never)]",
+                "#![cfg /* */ (never)]",
+                "#![cfg_attr /* */ (all(), allow(warnings))]",
+                "#![/* outer /* nested */ outer */ allow(/* */ warnings)]",
+                "#![allow(unsafe_code /* */)]",
+                "#![warn(/* */ warnings)]",
+                "#![expect(/* */ unsafe_code)]",
+                "#![r#allow(r#warnings)]",
+                "#![allow(r#unsafe_code)]",
+                "#![r#cfg(never)]",
+                "#![r#cfg_attr(all(), allow(warnings))]",
+                '#![allow(warnings, reason = r#"("#)]',
+            ):
+                self.assertEqual(
+                    run_worktree(
+                        base_src.replace(
+                            "use crate::foo::Bar;",
+                            f"{bad_lint}\nuse eve_server::foo::Bar;",
+                        )
+                    ),
+                    1,
+                    f"expected rejection for {bad_lint}",
+                )
+
+            # Deleting existing #![cfg(...)] or #![cfg_attr(...)] -> MUST FAIL
+            self.assertEqual(
+                run_worktree(base_src.replace('#![cfg(feature = "strict")]\n', "")),
+                1,
+            )
+            self.assertEqual(
+                run_worktree(base_src.replace("#![cfg_attr(not(test), forbid(unsafe_code))]\n", "")),
+                1,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
