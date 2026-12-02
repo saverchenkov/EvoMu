@@ -972,6 +972,13 @@ async fn gm_kill_npc_updates_shadow_client_and_invalid_args_reject_over_wire() {
         .filter(|&id| id > 0)
         .expect("positive killmailID from /kill");
 
+    // Same-tick `/spawnnpc` -> `/kill` defers `RemoveBalls([npc_id])` to the next Destiny tick (`#933`).
+    jita_handle
+        .step_manual(1.0)
+        .await
+        .expect("advance 1 tick to flush deferred RemoveBalls");
+    let _ = harness.drain_pending_frames();
+
     harness.assert_shadow_converged();
     let shadow = harness.shadow().unwrap();
     assert!(

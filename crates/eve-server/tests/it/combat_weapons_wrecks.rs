@@ -2034,6 +2034,8 @@ pub(crate) mod gh1082_weapons_and_death {
             .expect("ship death");
         let pod_id = death.ejected_capsule_id.expect("capsule ejected");
         let _ = sys.drain_observer_updates(obs_ship).await.unwrap();
+        // Advance one Destiny tick past capsule `AddBalls2` stamp so pod death emits `RemoveBalls` immediately (`#933`).
+        let _ = sys.step_manual(1.0).await.unwrap();
 
         let _ = execute_death_pipeline(&ctx, SYS_ID, VIC_CHAR, pod_id, ATT_CHAR, DVec3::new(1_500.0, 0.0, 0.0), ctx.now_unix())
             .await
