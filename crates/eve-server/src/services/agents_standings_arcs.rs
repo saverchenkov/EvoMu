@@ -2454,13 +2454,14 @@ pub fn handle_special_dialogue_action(
                     let on_active_cooldown =
                         arc.cooldown_until_unix.is_some_and(|cd| now_unix < cd);
                     if on_active_cooldown {
-                        return Err(BridgeRpcError {
-                            code: "EpicArcOnCooldown".into(),
-                            message: format!(
-                                "Epic Arc {arc_id} (agent {agent_id}) is on 90-day repeat cooldown"
-                            ),
-                            client_error: None,
-                        });
+                        let msg = format!(
+                            "Epic Arc {arc_id} (agent {agent_id}) is on 90-day repeat cooldown"
+                        );
+                        return Err(BridgeRpcError::with_client_error(
+                            "EpicArcOnCooldown",
+                            msg.clone(),
+                            eve_proto::ClientError::CustomInfo(msg),
+                        ));
                     }
                     if arc.completed_at_unix.is_some() {
                         arc.completed_missions.clear();
