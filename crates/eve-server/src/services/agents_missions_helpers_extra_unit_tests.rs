@@ -456,6 +456,7 @@ fn rewards_divisions_alpha_vs_omega_target_resolution_and_security_encounters() 
             object_id: 3_100_004,
             oid_str: "N=1:99".into(),
             ref_id: 1,
+            is_simulated_stub: false,
         },
     );
     assert_eq!(
@@ -879,6 +880,7 @@ fn wave4_agent_location_tiers_and_target_resolution_priority() {
         object_id: 4_111_111,
         oid_str: "N=1:1".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let wrong_service_bound = BoundObjectEntry {
         service: "wallet".into(),

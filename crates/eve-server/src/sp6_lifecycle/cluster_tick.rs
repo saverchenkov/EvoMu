@@ -2517,27 +2517,30 @@ async fn tick_background_cluster_with_step_inner(ctx: &ServerContext, explicit_s
             let mut cs_alive = std::collections::HashSet::new();
             let mut mordu_alive = std::collections::HashSet::new();
             let mut officer_alive = std::collections::HashSet::new();
-            for n in crate::services::combat_crimewatch::all_extended_npcs(ctx) {
-                if !active_sys_set.contains(&n.solar_system_id) {
-                    continue;
-                }
-                if n.archetype == "Navy" || n.archetype.ends_with("Navy") {
-                    navy_present.insert(n.solar_system_id);
-                } else if n.archetype == "Drifter" {
-                    drifter_present.insert(n.solar_system_id);
-                } else if n.archetype == "CloneSoldier" {
-                    cs_alive.insert(n.solar_system_id);
-                } else if n.archetype == "MorduCommander" {
-                    mordu_alive.insert(n.solar_system_id);
-                } else if ctx
-                    .sde
-                    .types
-                    .get(&n.type_id)
-                    .is_some_and(|t| matches!(t.group_id, 553 | 559 | 564 | 569 | 574))
-                {
-                    officer_alive.insert(n.solar_system_id);
-                }
-            }
+            ctx.systems.visit_all_npc_runtime_partitions(|sys_id, part| {
+                    if !active_sys_set.contains(&sys_id) {
+                        return;
+                    }
+                    for n in part.npc_entities.values() {
+                        if n.archetype == "Navy" || n.archetype.ends_with("Navy") {
+                            navy_present.insert(n.solar_system_id);
+                        } else if n.archetype == "Drifter" {
+                            drifter_present.insert(n.solar_system_id);
+                        } else if n.archetype == "CloneSoldier" {
+                            cs_alive.insert(n.solar_system_id);
+                        } else if n.archetype == "MorduCommander" {
+                            mordu_alive.insert(n.solar_system_id);
+                        } else if ctx
+                            .sde
+                            .types
+                            .get(&n.type_id)
+                            .is_some_and(|t| matches!(t.group_id, 553 | 559 | 564 | 569 | 574))
+                        {
+                            officer_alive.insert(n.solar_system_id);
+                        }
+                    }
+                },
+            );
             (
                 navy_present,
                 drifter_present,

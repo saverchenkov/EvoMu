@@ -38,14 +38,18 @@ fn fsd_string_bytes(s: &str) -> Vec<u8> {
     out
 }
 
-fn register_temp_res(sde: &mut SdeRegistry, res_path: &str, name: &str, bytes: &[u8]) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("evomu_sdl_{}_{}", std::process::id(), name));
-    std::fs::write(&path, bytes).unwrap();
+fn register_temp_res(
+    sde: &mut SdeRegistry,
+    res_path: &str,
+    name: &str,
+    bytes: &[u8],
+) -> crate::test_temp::TempTestFile {
+    let file = crate::test_temp::TempTestFile::with_bytes(&format!("sdl_{name}"), "", bytes);
     sde.resources.insert(
         res_path.to_string(),
         SdeResourceInfo {
             res_path: res_path.to_string(),
-            cdn_relative_path: path.display().to_string(),
+            cdn_relative_path: file.path().display().to_string(),
             md5: String::new(),
             byte_size: bytes.len() as u64,
             format: String::new(),
@@ -53,7 +57,7 @@ fn register_temp_res(sde: &mut SdeRegistry, res_path: &str, name: &str, bytes: &
             spot: String::new(),
         },
     );
-    path
+    file
 }
 
 #[test]
@@ -61,9 +65,12 @@ fn sqlite_static_industry_infobubbles_and_fighter_abilities_loaders() {
     let mut sde = SdeRegistry::default();
     let mut temp_files = Vec::new();
 
-    let write_sqlite = |sde: &mut SdeRegistry, res: &str, tag: &str, rows: &[(&str, &str)]| -> PathBuf {
-        let p = std::env::temp_dir().join(format!("evomu_sdl_sq_{}_{}.sqlite", std::process::id(), tag));
-        let _ = std::fs::remove_file(&p);
+    let write_sqlite = |sde: &mut SdeRegistry,
+                        res: &str,
+                        tag: &str,
+                        rows: &[(&str, &str)]|
+     -> crate::test_temp::TempTestFile {
+        let p = crate::test_temp::TempTestFile::new(&format!("sdl_sq_{tag}"), "sqlite");
         let conn = Connection::open(&p).unwrap();
         conn.execute("CREATE TABLE cache (key TEXT, value TEXT)", []).unwrap();
         for &(k, v) in rows {
@@ -73,7 +80,7 @@ fn sqlite_static_industry_infobubbles_and_fighter_abilities_loaders() {
             res.to_string(),
             SdeResourceInfo {
                 res_path: res.to_string(),
-                cdn_relative_path: p.display().to_string(),
+                cdn_relative_path: p.path().display().to_string(),
                 md5: String::new(),
                 byte_size: 1024,
                 format: String::new(),
@@ -156,10 +163,7 @@ fn sqlite_static_industry_infobubbles_and_fighter_abilities_loaders() {
     assert!(fas[&7].disallow_in_high_sec);
     assert!(!fas[&7].disallow_in_low_sec);
     assert_eq!(fas[&7].ability_name_id, Some(22));
-
-    for p in temp_files {
-        let _ = std::fs::remove_file(p);
-    }
+    drop(temp_files);
 }
 
 #[test]
@@ -205,7 +209,6 @@ fn asteroid_pickle_opcodes_and_error_branches() {
         std::fs::write(&p, &bad).unwrap();
         assert!(sde.load_asteroid_types_by_solar_system().is_err());
     }
-    let _ = std::fs::remove_file(p);
 }
 
 #[test]
@@ -397,10 +400,6 @@ fn fsd_binary_domain_loaders_all_tables() {
     ));
     let suns = sde.load_secondary_suns().unwrap();
     assert_eq!(suns[&31000001].effect_beacon_type_id, 30844);
-
-    for p in files {
-        let _ = std::fs::remove_file(p);
-    }
 }
 
 #[test]
@@ -547,10 +546,6 @@ fn certificates_achievements_empire_selection_and_dialogs_loaders() {
         assert_eq!(emps[&rid].named_logo_path, "named.png");
         assert_eq!(emps[&rid].seal_path, "seal.png");
     }
-
-    for p in files {
-        let _ = std::fs::remove_file(p);
-    }
 }
 
 #[test]
@@ -612,7 +607,9 @@ fn domain_loaders_partial_masks_localization_and_error_fallbacks() {
         "res:/staticdata/wrecks.static".to_string(),
         SdeResourceInfo {
             res_path: "res:/staticdata/wrecks.static".to_string(),
-            cdn_relative_path: "/nonexistent/evomu_missing_wrecks.static".to_string(),
+            cdn_relative_path: crate::test_temp::unique_temp_path("sdl_missing_wrecks", "static")
+                .display()
+                .to_string(),
             md5: String::new(),
             byte_size: 0,
             format: String::new(),
@@ -786,8 +783,7 @@ fn domain_loaders_partial_masks_localization_and_error_fallbacks() {
     assert_eq!(suns[&31000003].effect_beacon_type_id, 30845);
 
     // 5. fighterabilities.static with integer key, abilityNameID override, and malformed JSON error
-    let fa_path = std::env::temp_dir().join(format!("evomu_sdl_fa_int_{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&fa_path);
+    let fa_path = crate::test_temp::TempTestFile::new("sdl_fa_int", "sqlite");
     {
         let conn = Connection::open(&fa_path).unwrap();
         conn.execute("CREATE TABLE cache (key INTEGER, value TEXT)", []).unwrap();
@@ -804,7 +800,7 @@ fn domain_loaders_partial_masks_localization_and_error_fallbacks() {
         "res:/staticdata/fighterabilities.static".to_string(),
         SdeResourceInfo {
             res_path: "res:/staticdata/fighterabilities.static".to_string(),
-            cdn_relative_path: fa_path.display().to_string(),
+            cdn_relative_path: fa_path.path().display().to_string(),
             md5: String::new(),
             byte_size: 1024,
             format: String::new(),
@@ -823,11 +819,8 @@ fn domain_loaders_partial_masks_localization_and_error_fallbacks() {
         conn.execute("INSERT INTO cache VALUES (16, 'not-json')", []).unwrap();
     }
     assert!(sde.load_raw_fighter_abilities_static().is_err());
-    let _ = std::fs::remove_file(fa_path);
-
-    for p in files {
-        let _ = std::fs::remove_file(p);
-    }
+    drop(fa_path);
+    drop(files);
 
     // 6. IndustryAssemblyLineInfo::accepts_product & IndustryAssemblyLineCategoryDetail default_multiplier_one
     let cat_detail: IndustryAssemblyLineCategoryDetail =

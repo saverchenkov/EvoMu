@@ -570,3 +570,195 @@ async fn r9_p0_561_cmd_goto_bookmark_enforces_warp_cloak_interdiction_and_subgri
         "StructureCannotNavigate"
     );
 }
+
+#[tokio::test]
+async fn option_c_b_c_d_behavior_debugging_session_move_multi_entity_and_none_system() {
+    let ctx = test_ctx();
+    let (char_id, corp_id, sys_a, sys_b) = (90_000_001_i64, 1_000_009_i64, 30_000_142_u32, 30_000_144_u32);
+
+    // (b) Enable in A, session moves to B, Disable -> entry removed from A and reply false
+    let mut gm = make_session(char_id, corp_id, Some(sys_a), Some(55), service_roles::ROLE_GM_DEFAULT);
+    let en_b = handle(
+        &ctx,
+        &mut gm,
+        None,
+        "entity",
+        "EnableBehaviorDebugging",
+        &[PyRep::Integer(8101)],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        kv_field(&en_b, "behaviorDebuggingEnabled").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert!(ctx.systems.read_npc_runtime_for_system_with(sys_a, |p| {
+        p.behavior_debugging_active.contains(&8101)
+    }));
+
+    gm.solar_system_id = Some(sys_b);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().solar_system_id = sys_b;
+    });
+    let dis_b = handle(
+        &ctx,
+        &mut gm,
+        None,
+        "entity",
+        "DisableBehaviorDebugging",
+        &[PyRep::Integer(8101)],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        kv_field(&dis_b, "behaviorDebuggingEnabled").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert!(!ctx.systems.has_npc_runtime_partition(sys_a));
+    assert!(!ctx.systems.has_npc_runtime_partition(sys_b));
+
+    // (c) Two entities debugged in A, Disable one -> reply behaviorDebuggingEnabled == true;
+    //     Disable second -> reply behaviorDebuggingEnabled == false and partition pruned.
+    gm.solar_system_id = Some(sys_a);
+    let _ = handle(&ctx, &mut gm, None, "entity", "EnableBehaviorDebugging", &[PyRep::Integer(8201)], &HashMap::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = handle(&ctx, &mut gm, None, "entity", "EnableBehaviorDebugging", &[PyRep::Integer(8202)], &HashMap::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let dis_one = handle(
+        &ctx,
+        &mut gm,
+        None,
+        "entity",
+        "DisableBehaviorDebugging",
+        &[PyRep::Integer(8201)],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        kv_field(&dis_one, "behaviorDebuggingEnabled").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert!(ctx.systems.read_npc_runtime_for_system_with(sys_a, |p| {
+        !p.behavior_debugging_active.contains(&8201) && p.behavior_debugging_active.contains(&8202)
+    }));
+    let dis_two = handle(
+        &ctx,
+        &mut gm,
+        None,
+        "entity",
+        "DisableBehaviorDebugging",
+        &[PyRep::Integer(8202)],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        kv_field(&dis_two, "behaviorDebuggingEnabled").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert!(!ctx.systems.has_npc_runtime_partition(sys_a));
+
+    // (d1) No solar_system_id on session AND missing character in DB -> Enable is a no-op, Disable returns false.
+    let missing_char_id = 99_888_777_i64;
+    ctx.db.with_snapshot(|s| assert!(!s.characters.contains_key(&missing_char_id)));
+    let mut gm_missing = make_session(missing_char_id, corp_id, None, None, service_roles::ROLE_GM_DEFAULT);
+    let en_missing = handle(
+        &ctx,
+        &mut gm_missing,
+        None,
+        "entity",
+        "EnableBehaviorDebugging",
+        &[PyRep::Integer(8301)],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        kv_field(&en_missing, "behaviorDebuggingEnabled").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(
+        kv_field(&en_missing, "targetEntityID").and_then(|v| v.as_i64()),
+        Some(8301)
+    );
+    assert_eq!(ctx.systems.npc_runtime_partition_count(), 0);
+    let dis_missing = handle(
+        &ctx,
+        &mut gm_missing,
+        None,
+        "entity",
+        "DisableBehaviorDebugging",
+        &[PyRep::Integer(8301)],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        kv_field(&dis_missing, "behaviorDebuggingEnabled").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert_eq!(ctx.systems.npc_runtime_partition_count(), 0);
+
+    // (d2) No solar_system_id on session AND DB character solar_system_id == 0 -> Enable is a no-op (no partition 0),
+    //      and Disable removes everywhere and returns false.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().solar_system_id = 0;
+    });
+    let mut gm_zero = make_session(char_id, corp_id, None, None, service_roles::ROLE_GM_DEFAULT);
+    let en_zero = handle(
+        &ctx,
+        &mut gm_zero,
+        None,
+        "entity",
+        "EnableBehaviorDebugging",
+        &[PyRep::Integer(8302)],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        kv_field(&en_zero, "behaviorDebuggingEnabled").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert_eq!(ctx.systems.npc_runtime_partition_count(), 0);
+    assert!(!ctx.systems.has_npc_runtime_partition(0));
+
+    // Seed 8302 in sys_a to confirm Disable from unlocated session still cleans all partitions while returning false.
+    let _ = handle(&ctx, &mut gm, None, "entity", "EnableBehaviorDebugging", &[PyRep::Integer(8302)], &HashMap::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ctx.systems.has_npc_runtime_partition(sys_a));
+    let dis_zero = handle(
+        &ctx,
+        &mut gm_zero,
+        None,
+        "entity",
+        "DisableBehaviorDebugging",
+        &[PyRep::Integer(8302)],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        kv_field(&dis_zero, "behaviorDebuggingEnabled").and_then(|v| v.as_bool()),
+        Some(false)
+    );
+    assert!(!ctx.systems.has_npc_runtime_partition(sys_a));
+    assert!(!ctx.systems.has_npc_runtime_partition(0));
+}

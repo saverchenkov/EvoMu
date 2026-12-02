@@ -66,7 +66,7 @@ fn training_tasks_grading_formats_control_and_multiplayer_consensus() {
             ])])
         };
 
-        // Control task (index 10 % 5 == 0): empty -> (0.0, false); close pixel polygon -> accurate; far with spoofed consensus -> inaccurate
+        // Control task (index 10 % 5 == 0): empty -> (0.0, false); pixel coords rejected; authentic V24 polygon -> accurate; far with spoofed consensus -> inaccurate
         let [tx, ty] = sample_target_center_norm(10);
         assert_eq!(
             grade_and_record_classification(snap, &mut store, 90_000_001, 10, &PyRep::List(vec![])),
@@ -90,9 +90,28 @@ fn training_tasks_grading_formats_control_and_multiplayer_consensus() {
                 PyRep::Integer(((ty + 0.12) * 512.0).round() as i64),
             ]),
         ])]);
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 90_000_001, 10, &close_px),
+            (0.0, false)
+        );
+        let v24_close = PyRep::Dict(vec![
+            (PyRep::String("skip".into()), PyRep::Bool(false)),
+            (
+                PyRep::String("polygons".into()),
+                PyRep::List(vec![PyRep::Dict(vec![(
+                    PyRep::String("vertices".into()),
+                    PyRep::List(vec![
+                        PyRep::List(vec![PyRep::Real(tx - 0.12), PyRep::Real(ty - 0.12)]),
+                        PyRep::List(vec![PyRep::Real(tx + 0.12), PyRep::Real(ty - 0.12)]),
+                        PyRep::List(vec![PyRep::Real(tx + 0.12), PyRep::Real(ty + 0.12)]),
+                        PyRep::List(vec![PyRep::Real(tx - 0.12), PyRep::Real(ty + 0.12)]),
+                    ]),
+                )])]),
+            ),
+        ]);
         let (acc_close, ok_close) =
-            grade_and_record_classification(snap, &mut store, 90_000_001, 10, &close_px);
-        assert!(ok_close && acc_close >= 0.90, "got {acc_close}");
+            grade_and_record_classification(snap, &mut store, 90_000_001, 10, &v24_close);
+        assert!(ok_close && (acc_close - 1.0).abs() < 1e-9, "got {acc_close}");
 
         let far_cx = if tx > 0.5 { 0.10 } else { 0.90 };
         let far_cy = if ty > 0.5 { 0.10 } else { 0.90 };
@@ -100,7 +119,7 @@ fn training_tasks_grading_formats_control_and_multiplayer_consensus() {
             type_name: "Gate".into(),
             args: Box::new(PyRep::KeyVal(HashMap::from([
                 ("consensus".into(), PyRep::Bool(true)),
-                ("gates".into(), poly_rep(far_cx, far_cy, 0.08)),
+                ("polygons".into(), poly_rep(far_cx, far_cy, 0.08)),
             ]))),
         };
         let (acc_far, ok_far) =
@@ -110,7 +129,7 @@ fn training_tasks_grading_formats_control_and_multiplayer_consensus() {
         // Standard task (index 11): multi-player crowd consensus via 2D polygon IoU
         let [sx, sy] = sample_target_center_norm(11);
         let first_sub = PyRep::String(format!(
-            r#"{{"gates": [[[{:.4}, {:.4}], [{:.4}, {:.4}], [{:.4}, {:.4}], [{:.4}, {:.4}]]]}}"#,
+            r#"{{"polygons": [[[{:.4}, {:.4}], [{:.4}, {:.4}], [{:.4}, {:.4}], [{:.4}, {:.4}]]]}}"#,
             sx - 0.12,
             sy - 0.12,
             sx + 0.12,

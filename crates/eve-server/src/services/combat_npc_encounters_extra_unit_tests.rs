@@ -13,7 +13,6 @@ use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::
 };
 use crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity;
 use crate::router::ServerContext;
-use crate::services::npc_runtime_store;
 use crate::services::combat_npc_encounters::{
     create_encounter_wave_site, finalize_cycle_destroyed_npcs, flush_npc_bounty_tick,
     populate_npc_wreck_on_turret_kill, record_npc_kill_progression,
@@ -50,8 +49,8 @@ async fn test_handle_npc_destroyed_bounty_sec_status_drifter_and_wave_fallback()
 
     // Non-trigger kill while trigger is still in active_wave_ball_ids does not complete or advance
     step_encounter_wave_on_kill(&ctx, sys_id, w1[1], DVec3::ZERO).await;
-    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        assert!(!rt.encounter_waves[&501].completed);
+    ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
+        assert!(!part.encounter_waves[&501].completed);
     });
 
     // 2. Seed an encounter where wave_npc_types is shorter than max_waves to hit fallback in handle_npc_destroyed_in_space
@@ -63,8 +62,8 @@ async fn test_handle_npc_destroyed_bounty_sec_status_drifter_and_wave_fallback()
         DVec3::new(2_000.0, 0.0, 0.0),
     )
     .await;
-    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        if let Some(enc) = rt.encounter_waves.get_mut(&502) {
+    ctx.systems.mutate_npc_runtime_for_system_sync(sys_id, |part| {
+        if let Some(enc) = part.encounter_waves.get_mut(&502) {
             enc.max_waves = 3; // wave 3 is not in wave_npc_types -> falls back to vec![npc_type_id, npc_type_id]
         }
     });
@@ -92,8 +91,8 @@ async fn test_handle_npc_destroyed_bounty_sec_status_drifter_and_wave_fallback()
         );
     });
     assert!(!sec_status_txs(&ctx, char_id).is_empty());
-    let wave2_trigger = npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.encounter_waves[&502].trigger_ball_id
+    let wave2_trigger = ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
+        part.encounter_waves[&502].trigger_ball_id
     });
     assert!(wave2_trigger > 0);
 
@@ -103,8 +102,8 @@ async fn test_handle_npc_destroyed_bounty_sec_status_drifter_and_wave_fallback()
         snap.characters.get_mut(&char_id).unwrap().security_status = 5.0;
     });
     handle_npc_destroyed_in_space_for_ctx(&ctx, sys_id, wave2_trigger, Some(char_id)).await;
-    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        assert_eq!(rt.encounter_waves[&502].current_wave, 3);
+    ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
+        assert_eq!(part.encounter_waves[&502].current_wave, 3);
     });
 }
 
@@ -273,19 +272,25 @@ async fn test_officer_fallback_faction_prefixes_archetypes_and_abyssal_finalize(
     finalize_cycle_destroyed_npcs(&ctx, sys_id).await;
     // 2) Abyssal solar system (32_000_001) branch & Drifter wreck type (37531) in K-space
     let ab_sys = 32_000_001_u32;
-    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        let mut ab_ent = make_test_npc_entity(952_010, 932_010, ab_sys, "Triglavian");
-        ab_ent.target_id = Some(char_id);
-        rt.destroyed_npc_cache.insert(952_010, ab_ent);
-
-        let mut drifter_ent = make_test_npc_entity(952_011, 932_010, sys_id, "Drifter");
-        drifter_ent.threat_table.insert(char_id, 100.0);
-        rt.destroyed_npc_cache.insert(952_011, drifter_ent);
-    });
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(ab_sys, move |part| {
+            let mut ab_ent = make_test_npc_entity(952_010, 932_010, ab_sys, "Triglavian");
+            ab_ent.target_id = Some(char_id);
+            part.destroyed_npc_cache.insert(952_010, ab_ent);
+        });
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(sys_id, move |part| {
+            let mut drifter_ent = make_test_npc_entity(952_011, 932_010, sys_id, "Drifter");
+            drifter_ent.threat_table.insert(char_id, 100.0);
+            part.destroyed_npc_cache.insert(952_011, drifter_ent);
+        });
     finalize_cycle_destroyed_npcs(&ctx, ab_sys).await;
     finalize_cycle_destroyed_npcs(&ctx, sys_id).await;
-    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        assert!(rt.destroyed_npc_cache.is_empty());
+    ctx.systems.read_npc_runtime_for_system_with(ab_sys, |part| {
+        assert!(part.destroyed_npc_cache.is_empty());
+    });
+    ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
+        assert!(part.destroyed_npc_cache.is_empty());
     });
 
     // record_npc_kill_progression with killer_char_id <= 0 is a safe no-op

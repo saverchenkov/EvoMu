@@ -21,6 +21,10 @@ use flate2::Compression;
 use proptest::prelude::*;
 use std::io::Write;
 
+fn push_size_ex(out: &mut Vec<u8>, len: usize) {
+    write_size_ex(out, len).expect("test write_size_ex");
+}
+
 /// Compresses `raw` as an RFC 1950 `zlib` stream using either the standard 32 KiB window (`0x78`)
 /// or V24.01 `blue.marshal.Save`'s small 8 KiB window header (`0x58 0x09`, `0x5809 % 31 == 0`).
 fn zlib_compress_with_window(raw: &[u8], small_v24_window: bool) -> Vec<u8> {
@@ -51,7 +55,7 @@ fn build_saved_reference_stream(seed: &PyRep, clones: usize) -> Vec<u8> {
     out.push(MARSHAL_HEADER_BYTE);
     out.extend_from_slice(&1u32.to_le_bytes()); // save_count = 1
     out.push(MarshalOpcode::PyTuple as u8);
-    write_size_ex(&mut out, total_items);
+    push_size_ex(&mut out, total_items);
 
     // Emit `seed` with `SAVE_FLAG` set on its root opcode
     out.push(seed_body[0] | SAVE_FLAG);
@@ -84,12 +88,12 @@ fn encode_node_with_zlib_substream(rep: &PyRep, out: &mut Vec<u8>, small_v24_win
             let inner_raw = encode_with_compressed_substreams(inner, small_v24_window);
             let inner_z = zlib_compress_with_window(&inner_raw, small_v24_window);
             out.push(MarshalOpcode::PySubStream as u8);
-            write_size_ex(out, inner_z.len());
+            push_size_ex(out, inner_z.len());
             out.extend_from_slice(&inner_z);
         }
         PyRep::Tuple(items) => {
             out.push(MarshalOpcode::PyTuple as u8);
-            write_size_ex(out, items.len());
+            push_size_ex(out, items.len());
             for it in items {
                 encode_node_with_zlib_substream(it, out, small_v24_window);
             }
@@ -201,7 +205,7 @@ fn test_saved_stream_reference_expansion_rejected_for_keyval_object_rowset_and_d
     wide_packed_bomb.push(MARSHAL_HEADER_BYTE);
     wide_packed_bomb.extend_from_slice(&1u32.to_le_bytes()); // save_count = 1 (the descriptor)
     wide_packed_bomb.push(MarshalOpcode::PyTuple as u8);
-    write_size_ex(&mut wide_packed_bomb, row_repeats);
+    push_size_ex(&mut wide_packed_bomb, row_repeats);
 
     // First PyPackedRow saves the descriptor in slot 1, with 0-byte RLE
     wide_packed_bomb.push(MarshalOpcode::PyPackedRow as u8);
@@ -249,7 +253,7 @@ fn test_initial_decode_charges_byte_weights_on_string_buffer_and_packed_row_opco
 
     // PyWStringUCS2 with 3-byte UTF-8 code units (`0x20AC` '€': 200 chars = 400 UCS2 bytes -> 600 UTF-8 bytes -> 1 + 9 = 10 units)
     let mut ucs2_wire = vec![MARSHAL_HEADER_BYTE, 0, 0, 0, 0, MarshalOpcode::PyWStringUCS2 as u8];
-    write_size_ex(&mut ucs2_wire, 200);
+    push_size_ex(&mut ucs2_wire, 200);
     for _ in 0..200 {
         ucs2_wire.extend_from_slice(&0x20ACu16.to_le_bytes());
     }
@@ -363,7 +367,7 @@ fn test_nested_zlib_substream_decompression_bombs_enforced_by_shared_inflate_bud
     assert!(huge_inner_z.len() < 32 * 1024);
 
     let mut single_sub_bomb = vec![MARSHAL_HEADER_BYTE, 0, 0, 0, 0, MarshalOpcode::PySubStream as u8];
-    write_size_ex(&mut single_sub_bomb, huge_inner_z.len());
+    push_size_ex(&mut single_sub_bomb, huge_inner_z.len());
     single_sub_bomb.extend_from_slice(&huge_inner_z);
     assert!(matches!(
         decode(&single_sub_bomb),
@@ -386,7 +390,7 @@ fn test_nested_zlib_substream_decompression_bombs_enforced_by_shared_inflate_bud
     ];
     for _ in 0..4 {
         cumulative_bomb.push(MarshalOpcode::PySubStream as u8);
-        write_size_ex(&mut cumulative_bomb, chunk_z.len());
+        push_size_ex(&mut cumulative_bomb, chunk_z.len());
         cumulative_bomb.extend_from_slice(&chunk_z);
     }
     assert!(matches!(
@@ -406,7 +410,7 @@ fn test_nested_zlib_substream_decompression_bombs_enforced_by_shared_inflate_bud
     ];
     super::encode_inner(&PyRep::Bytes(vec![0x22; 2_500_000]), &mut outer_plus_inner_raw);
     outer_plus_inner_raw.push(MarshalOpcode::PySubStream as u8);
-    write_size_ex(&mut outer_plus_inner_raw, inner_2m_z.len());
+    push_size_ex(&mut outer_plus_inner_raw, inner_2m_z.len());
     outer_plus_inner_raw.extend_from_slice(&inner_2m_z);
     let outer_plus_inner_z = zlib_compress_with_window(&outer_plus_inner_raw, false);
     assert!(matches!(
@@ -521,7 +525,7 @@ fn save_flag_deep_clone_retention_rejects_amplification() {
     assert_eq!(decode(&dag_payload), Err(ProtoError::NodeBudgetExceeded));
 
     // 3. `util.Row` fast path (`SAVE_FLAG | PyObjectEx2`) also clones into `saved_slots` and must
-    //    charge `val.node_count().saturating_sub(1)` against `remaining_budget`.
+    //    charge both `save_slot_budget_cost(save_count)` and `val.node_count().saturating_sub(1)`.
     let row_rep = PyRep::Object {
         type_name: "util.Row".into(),
         args: Box::new(PyRep::Tuple(vec![PyRep::None; 4])),
@@ -534,16 +538,14 @@ fn save_flag_deep_clone_retention_rejects_amplification() {
     let min_no_save_budget = (1usize..64)
         .find(|&b| decode_with_limits(&no_save_row, MAX_FRAME_SIZE, b).is_ok())
         .expect("row without SAVE_FLAG must decode within 64 nodes");
+    let exact_saved_row_budget =
+        min_no_save_budget + save_slot_budget_cost(1) + row_rep.node_count() - 1;
     assert_eq!(
-        decode_with_limits(&row_payload, MAX_FRAME_SIZE, min_no_save_budget),
+        decode_with_limits(&row_payload, MAX_FRAME_SIZE, exact_saved_row_budget - 1),
         Err(ProtoError::NodeBudgetExceeded)
     );
     assert_eq!(
-        decode_with_limits(
-            &row_payload,
-            MAX_FRAME_SIZE,
-            min_no_save_budget + row_rep.node_count() - 1
-        ),
+        decode_with_limits(&row_payload, MAX_FRAME_SIZE, exact_saved_row_budget),
         Ok(row_rep)
     );
 }
@@ -679,7 +681,7 @@ fn issue_1479_saved_stream_exact_height_boundary_and_mixed_containers() {
     sub_save_frame.extend_from_slice(&1u32.to_le_bytes());
     sub_save_frame.push(MarshalOpcode::PyTwoTuple as u8);
     sub_save_frame.push((MarshalOpcode::PySubStream as u8) | SAVE_FLAG);
-    write_size_ex(&mut sub_save_frame, inner_bytes.len());
+    push_size_ex(&mut sub_save_frame, inner_bytes.len());
     sub_save_frame.extend_from_slice(&inner_bytes);
     sub_save_frame.push(MarshalOpcode::PyOneTuple as u8); // depth 1
     sub_save_frame.push(MarshalOpcode::PySavedStreamElement as u8); // depth 2 + 63 = 65 > 64
@@ -740,7 +742,7 @@ fn issue_1479_saved_stream_exact_height_boundary_and_mixed_containers() {
     packed_payload.push(MarshalOpcode::PyNone as u8); // slot 1 height = 62 (max depth 63 ok)
     packed_payload.push(MarshalOpcode::PyPackedRow as u8); // depth 1
     packed_payload.extend_from_slice(&hdr_bytes);
-    write_size_ex(&mut packed_payload, rle_zero.len());
+    push_size_ex(&mut packed_payload, rle_zero.len());
     packed_payload.extend_from_slice(&rle_zero);
     // 0-bit column value at depth 2 references height 62 => 2 + 62 = 64; wrap once more to get 65:
     packed_payload.push(MarshalOpcode::PyOneTuple as u8); // depth 2
@@ -750,5 +752,160 @@ fn issue_1479_saved_stream_exact_height_boundary_and_mixed_containers() {
     assert_eq!(
         decode(&packed_payload),
         Err(ProtoError::RecursionLimitExceeded)
+    );
+}
+
+#[test]
+fn nested_substream_save_count_amplification_and_partial_header_bounds() {
+    // 1. Seven nested zlib-compressed `PySubStream`s each declaring `save_count = MAX_COLLECTION_LEN`
+    //    (~3.67 MiB inflated <= MAX_FRAME_SIZE, < 8 KiB compressed) hold ~917k save slots live while
+    //    spending only 8 AST node ticks if `save_count` is uncharged; must reject with NodeBudgetExceeded.
+    let save_count = MAX_COLLECTION_LEN;
+    let zero_map = vec![0u8; save_count * 4];
+    let mut inner_stream = Vec::with_capacity(6 + zero_map.len());
+    inner_stream.push(MARSHAL_HEADER_BYTE);
+    inner_stream.extend_from_slice(&(save_count as u32).to_le_bytes());
+    inner_stream.push(MarshalOpcode::PyNone as u8);
+    inner_stream.extend_from_slice(&zero_map);
+
+    let mut current = inner_stream;
+    for _ in 0..6 {
+        let mut outer = Vec::with_capacity(11 + current.len() + zero_map.len());
+        outer.push(MARSHAL_HEADER_BYTE);
+        outer.extend_from_slice(&(save_count as u32).to_le_bytes());
+        outer.push(MarshalOpcode::PySubStream as u8);
+        push_size_ex(&mut outer, current.len());
+        outer.extend_from_slice(&current);
+        outer.extend_from_slice(&zero_map);
+        current = outer;
+    }
+    assert!(current.len() <= MAX_FRAME_SIZE);
+    let compressed_bomb = zlib_compress_with_window(&current, false);
+    assert!(
+        compressed_bomb.len() < 16 * 1024,
+        "expected compact compressed bomb, got {} bytes",
+        compressed_bomb.len()
+    );
+    assert_eq!(decode(&compressed_bomb), Err(ProtoError::NodeBudgetExceeded));
+
+    // Pre-auth node budget (4,096) also rejects a single frame with `save_count = 16_000`.
+    let preauth_save = 16_000usize;
+    let mut preauth_frame = Vec::with_capacity(6 + preauth_save * 4);
+    preauth_frame.push(MARSHAL_HEADER_BYTE);
+    preauth_frame.extend_from_slice(&(preauth_save as u32).to_le_bytes());
+    preauth_frame.push(MarshalOpcode::PyNone as u8);
+    preauth_frame.resize(preauth_frame.len() + preauth_save * 4, 0);
+    assert!(preauth_frame.len() <= 64 * 1024);
+    assert_eq!(
+        decode_with_limits(&preauth_frame, 64 * 1024, 4_096),
+        Err(ProtoError::NodeBudgetExceeded)
+    );
+
+    // 2. `decode_partial_call_header` enforces `input.len() <= capped_inflate` for uncompressed
+    //    frames and validates `save_count = MAX_COLLECTION_LEN` without allocating `vec![None; save_count]`.
+    let source = PyRep::Object {
+        type_name: "carbon.common.script.net.machoNetAddress.MachoAddress".into(),
+        args: Box::new(PyRep::Tuple(vec![
+            PyRep::Integer(2),
+            PyRep::Integer(101),
+            PyRep::Integer(77),
+            PyRep::None,
+        ])),
+    };
+    let dest = PyRep::Object {
+        type_name: "carbon.common.script.net.machoNetAddress.MachoAddress".into(),
+        args: Box::new(PyRep::Tuple(vec![
+            PyRep::Integer(8),
+            PyRep::ascii_bytes("stationSvc"),
+            PyRep::Integer(0),
+        ])),
+    };
+    let call_req = PyRep::Object {
+        type_name: "carbon.common.script.net.machoNetPacket.CallReq".into(),
+        args: Box::new(PyRep::Tuple(vec![
+            PyRep::Integer(6),
+            source.clone(),
+            dest.clone(),
+            PyRep::Integer(9001),
+            PyRep::None,
+            PyRep::Dict(Vec::new()),
+        ])),
+    };
+    let raw_call = encode(&call_req);
+    // Uncompressed payload exceeding `max_inflate_bytes` must be rejected cleanly.
+    assert_eq!(
+        decode_partial_call_header(&raw_call, raw_call.len() - 1, MAX_DECODED_NODES),
+        None
+    );
+
+    // Malformed frame with `save_count = MAX_COLLECTION_LEN`, `SAVE_FLAG` on outer `CallReq` AND
+    // on inner `source` (`BoundedSparse` storage), plus trailing map padded to `MAX_COLLECTION_LEN`
+    // recovers `(6, source)` without pre-allocating a 131,072-entry slot vector.
+    let source_wire = encode(&source);
+    let dest_wire = encode(&dest);
+    let mut big_save_call = Vec::with_capacity(raw_call.len() + MAX_COLLECTION_LEN * 4);
+    big_save_call.push(MARSHAL_HEADER_BYTE);
+    big_save_call.extend_from_slice(&(MAX_COLLECTION_LEN as u32).to_le_bytes());
+    big_save_call.push(raw_call[5] | SAVE_FLAG); // CallReq PyObject with SAVE_FLAG (slot 1)
+    let source_off = raw_call
+        .windows(source_wire.len() - 5)
+        .position(|w| w == &source_wire[5..])
+        .expect("source wire bytes inside encoded CallReq");
+    let dest_off = raw_call
+        .windows(dest_wire.len() - 5)
+        .position(|w| w == &dest_wire[5..])
+        .expect("dest wire bytes inside encoded CallReq");
+    big_save_call.extend_from_slice(&raw_call[6..source_off]);
+    big_save_call.push(source_wire[5] | SAVE_FLAG); // inner `source` PyObject with SAVE_FLAG (slot 2)
+    big_save_call.extend_from_slice(&raw_call[source_off + 1..dest_off]); // truncate packet tail
+    big_save_call.extend_from_slice(&1u32.to_le_bytes()); // outer CallReq slot 1
+    big_save_call.extend_from_slice(&2u32.to_le_bytes()); // inner `source` slot 2
+    big_save_call.resize(big_save_call.len() + (MAX_COLLECTION_LEN - 2) * 4, 0);
+    assert_eq!(
+        decode_partial_call_header(&big_save_call, MAX_FRAME_SIZE, MAX_DECODED_NODES),
+        Some(PyRep::Tuple(vec![PyRep::Integer(6), source.clone()]))
+    );
+
+    // Outer zlib + compressed inner `PySubStream` share `remaining_inflate_budget`: combined
+    // inflated bytes > `max_inflate_bytes` must return `None`, while exact budget succeeds.
+    let inner_payload = vec![b'z'; 512];
+    let inner_raw = encode(&PyRep::Bytes(inner_payload.clone()));
+    let mut inner_z = ZlibEncoder::new(Vec::new(), Compression::default());
+    inner_z.write_all(&inner_raw).unwrap();
+    let inner_z_bytes = inner_z.finish().unwrap();
+
+    let mut sub_call_body = vec![MARSHAL_HEADER_BYTE, 0, 0, 0, 0];
+    sub_call_body.push(MarshalOpcode::PyTwoTuple as u8);
+    sub_call_body.push(MarshalOpcode::PyByte as u8);
+    sub_call_body.push(6);
+    sub_call_body.push(MarshalOpcode::PySubStream as u8);
+    sub_call_body.push(inner_z_bytes.len() as u8);
+    sub_call_body.extend_from_slice(&inner_z_bytes);
+
+    let mut outer_z = ZlibEncoder::new(Vec::new(), Compression::default());
+    outer_z.write_all(&sub_call_body).unwrap();
+    let outer_z_bytes = outer_z.finish().unwrap();
+    let combined_inflate = sub_call_body.len() + inner_raw.len();
+    assert_eq!(
+        decode_partial_call_header(&outer_z_bytes, combined_inflate - 1, MAX_DECODED_NODES),
+        None
+    );
+    assert_eq!(
+        decode_partial_call_header(&outer_z_bytes, combined_inflate, MAX_DECODED_NODES),
+        Some(PyRep::Tuple(vec![
+            PyRep::Integer(6),
+            PyRep::SubStream(Box::new(PyRep::Bytes(inner_payload)))
+        ]))
+    );
+
+    // Out-of-range save map index (`save_count + 1`) on outer CallReq must fail cleanly.
+    let mut bad_idx_call = vec![MARSHAL_HEADER_BYTE];
+    bad_idx_call.extend_from_slice(&1u32.to_le_bytes());
+    bad_idx_call.push(raw_call[5] | SAVE_FLAG);
+    bad_idx_call.extend_from_slice(&raw_call[6..]);
+    bad_idx_call.extend_from_slice(&2u32.to_le_bytes());
+    assert_eq!(
+        decode_partial_call_header(&bad_idx_call, MAX_FRAME_SIZE, MAX_DECODED_NODES),
+        None
     );
 }

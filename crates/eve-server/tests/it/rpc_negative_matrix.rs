@@ -1268,7 +1268,15 @@ fn capture_combat_runtime_b(fix: &MatrixFixture) -> CombatRuntimeBSig {
         d.owner_char_id == CHAR_B_ID || b_ships.contains(&d.parent_ship_id)
     })
     .len();
-    eve_server::services::npc_runtime_store::read(&fix.ctx.systems.npc_runtime_lock(), |rt| CombatRuntimeBSig {
+    let mut behavior_debug_b = false;
+    fix.ctx.systems.visit_all_npc_runtime_partitions(|_, part| {
+        if b_ships.iter().any(|s| part.behavior_debugging_active.contains(s))
+            || part.behavior_debugging_active.contains(&CHAR_B_ID)
+        {
+            behavior_debug_b = true;
+        }
+    });
+    CombatRuntimeBSig {
         duel_challenges,
         corp_aggression,
         disapproval_flag,
@@ -1285,8 +1293,7 @@ fn capture_combat_runtime_b(fix: &MatrixFixture) -> CombatRuntimeBSig {
         self_destruct_gens,
         drones_count,
         drone_miners_count,
-        behavior_debug_b: b_ships.iter().any(|s| rt.behavior_debugging_active.contains(s))
-            || rt.behavior_debugging_active.contains(&CHAR_B_ID),
+        behavior_debug_b,
         authorized_storage_b,
         entropic_spools: fix
             .ctx
@@ -1315,7 +1322,7 @@ fn capture_combat_runtime_b(fix: &MatrixFixture) -> CombatRuntimeBSig {
             .into_iter()
             .map(|(k, v)| (k, format!("{v:?}")))
             .collect(),
-    })
+    }
 }
 
 fn capture_target_b_runtime(fix: &MatrixFixture) -> TargetBRuntimeSlice {
@@ -3033,16 +3040,16 @@ async fn setup_fixture(sde: Arc<SdeRegistry>) -> MatrixFixture {
             synthetic_bid += 1;
             ctx.bound_objects.write().expect("write bound_objects").insert(
                 synthetic_bid,
-                BoundObjectEntry {
-                    bound_id: synthetic_bid,
-                    session_id: sess_b.session_id,
-                    user_id: USER_B_ID,
-                    character_id: CHAR_B_ID,
-                    service: svc.to_string(),
-                    object_id: b_ship_id,
-                    oid_str: format!("N=1:{synthetic_bid}"),
-                    ref_id: synthetic_bid as i64,
-                },
+                BoundObjectEntry::new(
+                    synthetic_bid,
+                    sess_b.session_id,
+                    USER_B_ID,
+                    CHAR_B_ID,
+                    svc.to_string(),
+                    b_ship_id,
+                    format!("N=1:{synthetic_bid}"),
+                    synthetic_bid as i64,
+                ),
             );
             b_bounds.push((svc.to_string(), synthetic_bid));
         }

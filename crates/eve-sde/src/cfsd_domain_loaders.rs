@@ -1132,9 +1132,6 @@ mod cfsd_domain_loaders_edges_tests;
 #[cfg(test)]
 mod dungeon_name_id_tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static NEXT_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
     #[test]
     fn dungeon_name_id_parses_cfsd_table_and_handles_missing_resources() {
@@ -1160,17 +1157,12 @@ mod dungeon_name_id_tests {
             buf[off..off + 4].copy_from_slice(&did.to_le_bytes());
             buf[off + 80..off + 84].copy_from_slice(&nid.to_le_bytes());
         }
-        let path = std::env::temp_dir().join(format!(
-            "evomu_dng_names_{}_{}.fsdbinary",
-            std::process::id(),
-            NEXT_TEST_SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(&path, &buf).expect("write temp dungeons.fsdbinary");
+        let path = crate::test_temp::TempTestFile::with_bytes("dng_names", "fsdbinary", &buf);
         sde.resources.insert(
             "res:/staticdata/dungeons.fsdbinary".to_string(),
             SdeResourceInfo {
                 res_path: "res:/staticdata/dungeons.fsdbinary".to_string(),
-                cdn_relative_path: path.display().to_string(),
+                cdn_relative_path: path.path().display().to_string(),
                 md5: String::new(),
                 byte_size: buf.len() as u64,
                 format: "cfsd".to_string(),
@@ -1188,7 +1180,6 @@ mod dungeon_name_id_tests {
         assert_eq!(sde.dungeon_name_id(1344), Some(112_326));
         assert_eq!(sde.dungeon_name_id(999), None);
         assert_eq!(sde.dungeon_name_id(0), None);
-        let _ = std::fs::remove_file(&path);
     }
 }
 

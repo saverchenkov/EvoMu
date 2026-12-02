@@ -1478,26 +1478,33 @@ pub fn initiate_cluster_downtime_shutdown(ctx: &ServerContext) -> usize {
     disconnected.len()
 }
 
-/// Completes cluster restart following daily downtime maintenance, clearing `shutdown_in_progress`
-/// so pilots can authenticate and enter space on the restarted cluster (`feat:serverops.downtime`).
-pub fn complete_cluster_downtime_restart(ctx: &ServerContext) -> u64 {
-    let now = ctx.now_unix();
+fn clear_cluster_shutdown_flags(ctx: &ServerContext) {
     if let Ok(mut cluster) = ctx.cluster_state.write() {
         cluster.shutdown_in_progress = false;
         cluster.clients_terminated = false;
         cluster.shutdown_reason = None;
         cluster.termination_reason = None;
     }
-    ctx.db.with_mut_snapshot(|snap| {
-        let mut st = load_downtime_state(snap);
-        st.cluster_restart_epoch = st.cluster_restart_epoch.saturating_add(1);
-        st.last_maintenance_unix = now;
-        st.last_shutdown_epoch_day = Some(now / 86_400);
-        st.downtime_until_unix = None;
-        let epoch = st.cluster_restart_epoch;
-        save_downtime_state(snap, &st);
-        epoch
-    })
+}
+
+fn apply_cluster_downtime_restart_in_snap(snap: &mut WorldStateSnapshot, now_unix: u64) -> u64 {
+    let mut st = load_downtime_state(snap);
+    st.cluster_restart_epoch = st.cluster_restart_epoch.saturating_add(1);
+    st.last_maintenance_unix = now_unix;
+    st.last_shutdown_epoch_day = Some(now_unix / 86_400);
+    st.downtime_until_unix = None;
+    let epoch = st.cluster_restart_epoch;
+    save_downtime_state(snap, &st);
+    epoch
+}
+
+/// Completes cluster restart following daily downtime maintenance, clearing `shutdown_in_progress`
+/// so pilots can authenticate and enter space on the restarted cluster (`feat:serverops.downtime`).
+pub fn complete_cluster_downtime_restart(ctx: &ServerContext) -> u64 {
+    let now = ctx.now_unix();
+    clear_cluster_shutdown_flags(ctx);
+    ctx.db
+        .with_mut_snapshot(|snap| apply_cluster_downtime_restart_in_snap(snap, now))
 }
 
 fn resolve_non_void_system_region(sde: &eve_sde::SdeRegistry, location_id: i64) -> Option<u32> {
@@ -1943,19 +1950,32 @@ pub fn start_daily_downtime_window(ctx: &ServerContext) -> HashMap<String, i64> 
 
 /// Completes a scheduled daily downtime window once `now_unix` reaches `downtime_until_unix`.
 pub fn maybe_complete_scheduled_downtime_restart(ctx: &ServerContext, now_unix: u64) -> Option<u64> {
-    if !ctx.is_shutting_down() {
-        return None;
-    }
+    // Do not short-circuit on in-memory `ctx.is_shutting_down()`: if the server restarts against
+    // its existing SQLite DB during the `11:00–11:15 UTC` downtime window, `shutdown_in_progress`
+    // reinitializes to `false` while persisted `downtime_until_unix` remains `Some(until)`, so the
+    // scheduled window must still complete and clear once `now_unix >= until`.
     let due = ctx.db.with_snapshot(|snap| {
         load_downtime_state(snap)
             .downtime_until_unix
             .is_some_and(|until| now_unix >= until)
     });
-    if due {
-        Some(complete_cluster_downtime_restart(ctx))
-    } else {
-        None
+    if !due {
+        return None;
     }
+    let completed_epoch = ctx.db.with_mut_snapshot(|snap| {
+        let still_due = load_downtime_state(snap)
+            .downtime_until_unix
+            .is_some_and(|until| now_unix >= until);
+        if still_due {
+            Some(apply_cluster_downtime_restart_in_snap(snap, now_unix))
+        } else {
+            None
+        }
+    });
+    if completed_epoch.is_some() {
+        clear_cluster_shutdown_flags(ctx);
+    }
+    completed_epoch
 }
 
 /// Executes an atomic 11:00 UTC cluster downtime & restart rollover (`run_daily_downtime_and_jobs`):

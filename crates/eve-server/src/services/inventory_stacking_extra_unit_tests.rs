@@ -82,6 +82,7 @@ fn bound_inv(object_id: i64, char_id: i64) -> BoundObjectEntry {
         object_id,
         oid_str: format!("N=20001:{object_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     }
 }
 

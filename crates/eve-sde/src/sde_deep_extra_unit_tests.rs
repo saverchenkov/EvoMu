@@ -190,15 +190,15 @@ fn test_corrupt_and_missing_sqlite_errors() {
     assert!(!SdeRegistry::default_db_path().as_os_str().is_empty());
 
     // Open nonexistent path -> error
-    assert!(SdeRegistry::open("/tmp/nonexistent_evomu_sde_path_xyz.sqlite").is_err());
+    assert!(SdeRegistry::open(crate::test_temp::unique_temp_path(
+        "sde_deep_nonexistent",
+        "sqlite",
+    ))
+    .is_err());
 
     // Open an empty SQLite file missing sde_resources -> error
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "evomu_sde_err_test_{}",
-        std::process::id()
-    ));
-    let _ = std::fs::create_dir_all(&tmp_dir);
-    let bad_db = tmp_dir.join("empty.sqlite");
+    let tmp_dir = crate::test_temp::TempTestDir::new("sde_deep_err_test");
+    let bad_db = tmp_dir.path().join("empty.sqlite");
     {
         let conn = rusqlite::Connection::open(&bad_db).expect("create empty sqlite");
         conn.execute("CREATE TABLE dummy (id INTEGER PRIMARY KEY)", [])
@@ -230,7 +230,7 @@ fn test_corrupt_and_missing_sqlite_errors() {
     };
 
     let init_db_from_seed = |name: &str| -> std::path::PathBuf {
-        let p = tmp_dir.join(name);
+        let p = tmp_dir.path().join(name);
         let conn = rusqlite::Connection::open(&p).expect("open synth db");
         for ddl in &ddls {
             conn.execute(ddl, []).expect("exec ddl");
@@ -299,8 +299,8 @@ fn test_corrupt_and_missing_sqlite_errors() {
     assert!(SdeRegistry::open(&bad_ability).is_err());
 
     // Synthetic localization pickles using absolute paths in SdeResourceInfo (no env mutation)
-    let main_path = tmp_dir.join("synth_loc_main.pickle");
-    let de_path = tmp_dir.join("synth_loc_de.pickle");
+    let main_path = tmp_dir.path().join("synth_loc_main.pickle");
+    let de_path = tmp_dir.path().join("synth_loc_de.pickle");
     let valid_main = b"(dp0\nI1\nI2\nsS'languages'\n(lp1\nS'en-us'\np2\naS\"de\"\nasS'labels'\n(dp3\nI42\n(dp4\nS'FullPath'\nS'UI/Generic'\nsS'label'\nS'Ok'\nsS'messageID'\nI42\nsI9\nS'k'\nssI99\n(lsS'bad_id'\n(dI1\nS'v'\nss.";
     let valid_de = b"plain\nsI10\n(VAlpha\\u0020\\U0001f63a \\\\u0041 \\\\\\u0042 \\\\uZZZZ \\uD800 \\U00110000\nsI-5\n(VNegId\nsI20\n(VBeta\ns.";
     std::fs::write(&main_path, valid_main).expect("write synth main");
@@ -351,7 +351,7 @@ fn test_corrupt_and_missing_sqlite_errors() {
     }
 
     // Wrong SQLite column types on celestials/solar systems -> graceful fallbacks
-    let weird_db = tmp_dir.join("weird_cols.sqlite");
+    let weird_db = tmp_dir.path().join("weird_cols.sqlite");
     {
         let conn = rusqlite::Connection::open(&weird_db).expect("open weird db");
         conn.execute(
@@ -378,8 +378,6 @@ fn test_corrupt_and_missing_sqlite_errors() {
     assert!(weird_reg.location_solar_system(40009087).is_none());
     assert!(weird_reg.location_solar_system_map().is_empty());
     assert!(weird_reg.factions_owning_solar_systems().is_empty());
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[test]

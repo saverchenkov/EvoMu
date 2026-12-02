@@ -172,7 +172,8 @@ async fn test_pochven_hypnosian_sleepers_live() {
     let sleeper_tid = 56680u32; // Aroused Hypnosian Sleeper
     let sleeper_pos = DVec3::new(10_000.0, 0.0, 0.0);
 
-    // 1. Spawn Pochven Hypnosian Sleeper
+    // 1. Wake Pochven system actor and spawn Pochven Hypnosian Sleeper
+    let sys_handle = ctx.systems.get_or_spawn(pochven_sys);
     let sleeper_ball_id = spawn_specialized_npc_entity(
         &ctx,
         pochven_sys,
@@ -183,8 +184,6 @@ async fn test_pochven_hypnosian_sleepers_live() {
     )
     .await;
     assert!(sleeper_ball_id > 0, "Pochven Sleeper must spawn");
-
-    let sys_handle = ctx.systems.get_or_spawn(pochven_sys);
     let sleeper_cs = sys_handle.get_combat_state(sleeper_ball_id).await.unwrap().unwrap();
     assert!(
         sleeper_cs.max_shield_hp > 0.0 && sleeper_cs.max_armor_hp > 0.0,
@@ -258,7 +257,8 @@ async fn test_zarzakh_gate_guns_and_patrols_live() {
         .or_else(|| ctx.sde.stations.get(&60015187).map(|s| s.position))
         .unwrap_or(DVec3::ZERO);
 
-    // 1. Spawn Zarzakh missile gate gun sentry (type 73815)
+    // 1. Wake Zarzakh system actor and spawn Zarzakh missile gate gun sentry (type 73815)
+    let sys_handle = ctx.systems.get_or_spawn(zarzakh_sys);
     let gate_gun_id = spawn_specialized_npc_entity(
         &ctx,
         zarzakh_sys,
@@ -281,8 +281,6 @@ async fn test_zarzakh_gate_guns_and_patrols_live() {
     )
     .await;
     assert!(patrol_id > 0, "Deathless pirate patrol fleet must spawn in Zarzakh");
-
-    let sys_handle = ctx.systems.get_or_spawn(zarzakh_sys);
 
     // 2. Setup hostile pilot in Zarzakh near the gate gun (suspect flag triggers ZarzakhGateGun ECM retaliation)
     let (mut sess_a, _guns_a) = setup_space_pilot(

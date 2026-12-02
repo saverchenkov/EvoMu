@@ -70,10 +70,9 @@ async fn enter_and_engage(ctx: &ServerContext, sid: u64, sys_id: u32) -> (Vec<ev
     let mut scram = 0;
     for _ in 0..6 {
         eve_server::sp6_lifecycle::tick_background_cluster(ctx).await;
-        let npc_tackled = eve_server::services::npc_runtime_store::read(
-            &ctx.systems.npc_runtime_lock(),
-            |rt| rt.npc_scrambled_ships.get(&sys_id).is_some_and(|s| s.contains(&ship)),
-        );
+        let npc_tackled = ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
+            part.npc_scrambled_ships.contains(&ship)
+        });
         let cs_scram = sys.get_combat_state(ship).await.unwrap().map(|cs| cs.warp_scramble_strength).unwrap_or(0);
         if npc_tackled {
             scram = scram.max(cs_scram.max(1));

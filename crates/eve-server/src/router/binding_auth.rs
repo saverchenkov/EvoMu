@@ -196,7 +196,22 @@ pub(super) fn verify_service_binding_context(
         "invbroker" => {
             entry.object_id > 0
                 && Some(entry.character_id) == session.character_id
-                && authorize_invbroker_binding(ctx, session, entry.character_id, entry.object_id, true)
+                && if entry.is_simulated_stub {
+                    crate::services::inventory_bound::is_live_simulated_ship_stub_for_session(
+                        ctx,
+                        session,
+                        entry.character_id,
+                        entry.object_id,
+                    )
+                } else {
+                    authorize_invbroker_binding(
+                        ctx,
+                        session,
+                        entry.character_id,
+                        entry.object_id,
+                        true,
+                    )
+                }
         }
         "corpRegistry" | "corpmgr" => {
             entry.object_id > 0
@@ -326,8 +341,8 @@ pub(super) fn should_invalidate_bound_object(
         crate::router::binding_transition_policy::is_space_jump_transition_reason(reason);
     if entry.service == "invbroker" {
         let regular_inv_in_ctx = inv_in_ctx
-            || (!crate::services::inventory_bound::is_simulated_ship_stub_id(oid)
-                && crate::services::inventory_bound::resolve_missing_ship_stub_type_id(
+            || (!entry.is_simulated_stub
+                && crate::services::inventory_bound::resolve_legacy_or_dynamic_ship_stub_type_id(
                     ctx,
                     char_id,
                     oid,
@@ -932,8 +947,13 @@ fn authorize_invbroker_binding(
     }
     session.user_id.is_some()
         && Some(char_id) == session.character_id
-        && crate::services::inventory_bound::resolve_missing_ship_stub_type_id_for_session(
-            ctx, session, char_id, object_id,
+        && crate::services::inventory_bound::resolve_legacy_or_dynamic_ship_stub_type_id(
+            ctx,
+            char_id,
+            object_id,
+            true,
+            docked.is_some(),
+            session.ship_id,
         )
         .is_some()
 }

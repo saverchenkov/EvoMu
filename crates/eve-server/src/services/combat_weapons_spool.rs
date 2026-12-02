@@ -14,7 +14,6 @@ use crate::router::notify_registry::{
 };
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::EntropicSpoolState;
-use crate::services::npc_runtime_store;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_sde::InvType;
 
@@ -356,11 +355,13 @@ pub async fn handle_ship_or_npc_destruction(
     let active_ship_vcid =
         crate::services::combat_crimewatch::combat_missiles_aoe::active_ship_victim_char_id(
             ctx,
+            sys_id,
             target_ball_id,
         );
     let is_corp_ship =
         crate::services::combat_crimewatch::combat_missiles_aoe::is_corp_owned_ship_ball(
             ctx,
+            sys_id,
             target_ball_id,
         );
     if target_item_cat_id_opt == Some(6) {
@@ -762,28 +763,26 @@ pub async fn handle_ship_or_npc_destruction(
         if bounty > 0.0 {
             let supp_mult = crate::services::security_mgr::insurgency_suppression_bounty_and_sec_multiplier(ctx, sys_id);
             let eff_bounty = bounty * supp_mult;
-            let bounty_newly_credited = npc_runtime_store::with_mut_world_and_npc_runtime(
-                &ctx.db,
-                &ctx.systems.npc_runtime_lock(),
-                |snap, rt| {
-                    let _ = rt.destroyed_npc_cache.remove(&target_ball_id);
-                    let cw = snap.combat_crimewatch_state.as_inner_mut();
-                    if attacker_char_id > 0 && cw.bounty_credited_balls.insert(target_ball_id) {
-                        cw.pending_bounty_tick_started_unix
-                            .entry((sys_id, attacker_char_id))
-                            .or_insert(now_unix);
-                        *cw.pending_bounty_ticks
-                            .entry((sys_id, attacker_char_id))
-                            .or_insert(0.0) += eff_bounty;
-                        cw.bounty_tick_next_flush_unix
-                            .entry((sys_id, attacker_char_id))
-                            .or_insert_with(|| now_unix.saturating_add(1_200));
-                        true
-                    } else {
-                        false
-                    }
-                },
-            );
+            let bounty_newly_credited = ctx.db.with_mut_snapshot(|snap| {
+                let cw = snap.combat_crimewatch_state.as_inner_mut();
+                if attacker_char_id > 0 && cw.bounty_credited_balls.insert(target_ball_id) {
+                    cw.pending_bounty_tick_started_unix
+                        .entry((sys_id, attacker_char_id))
+                        .or_insert(now_unix);
+                    *cw.pending_bounty_ticks
+                        .entry((sys_id, attacker_char_id))
+                        .or_insert(0.0) += eff_bounty;
+                    cw.bounty_tick_next_flush_unix
+                        .entry((sys_id, attacker_char_id))
+                        .or_insert_with(|| now_unix.saturating_add(1_200));
+                    true
+                } else {
+                    false
+                }
+            });
+            ctx.systems.mutate_npc_runtime_for_system_sync(sys_id, move |part| {
+                let _ = part.destroyed_npc_cache.remove(&target_ball_id);
+            });
             let old_sec = ctx.db.with_snapshot(|snap| {
                 snap.characters
                     .get(&attacker_char_id)

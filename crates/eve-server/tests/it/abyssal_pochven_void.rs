@@ -565,24 +565,27 @@ async fn test_pochven_travel_conduits_filaments_and_gates() {
 
     // 3. Clade Home gate jump requires standing >= 6.0
     // Move ship back near Kino gate in Otela
+    let home_gate = 50_016_520_i64; // Otela -> Kino (30001372)
+    let hpos = ctx.sde.jumps.get(&home_gate).map(|j| j.position).unwrap_or(DVec3::ZERO);
+    let return_pos = hpos + DVec3::new(100.0, 0.0, 0.0);
+    if let Some(nalvula_h) = ctx.systems.get_handle(30_001_445) {
+        let _ = nalvula_h.remove_ball(ship_id).await;
+    }
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.solar_system_id = POCHVEN_SYS_ID;
         }
+        if let Some(sh) = snap.items.get_mut(&ship_id) {
+            sh.location_id = POCHVEN_SYS_ID as i64;
+        }
+        snap.item_positions.insert(ship_id, return_pos.to_array());
     });
     sess.solar_system_id = Some(POCHVEN_SYS_ID);
-    let poch_rebind = common::borrow_wire_harness(&ctx, &mut sess)
-        .call_ok("beyonce", None, "MachoBindObject", &[PyRep::Integer(POCHVEN_SYS_ID as i64), PyRep::None], &kw)
-        .await;
-    let poch_beyonce = extract_bound_id_from_wire_rep(&poch_rebind)
-        .expect("rebind beyonce in Otela after manual return");
-    let home_gate = 50_016_520_i64; // Otela -> Kino (30001372)
-    let hpos = ctx.sde.jumps.get(&home_gate).map(|j| j.position).unwrap_or(DVec3::ZERO);
     let _ = poch_handle
         .spawn_ball(Ball {
             id: ship_id,
             type_id: 621,
-            position: hpos + DVec3::new(100.0, 0.0, 0.0),
+            position: return_pos,
             velocity: DVec3::ZERO,
             radius: 50.0,
             mass: 1_000_000.0,
@@ -592,6 +595,11 @@ async fn test_pochven_travel_conduits_filaments_and_gates() {
             inertia: 0.5,
         })
         .await;
+    let poch_rebind = common::borrow_wire_harness(&ctx, &mut sess)
+        .call_ok("beyonce", None, "MachoBindObject", &[PyRep::Integer(POCHVEN_SYS_ID as i64), PyRep::None], &kw)
+        .await;
+    let poch_beyonce = extract_bound_id_from_wire_rep(&poch_rebind)
+        .expect("rebind beyonce in Otela after manual return");
     ctx.advance_secs(15);
     let low_err = common::borrow_wire_harness(&ctx, &mut sess)
         .call(
@@ -631,6 +639,9 @@ async fn test_pochven_travel_conduits_filaments_and_gates() {
     // 4. Pochven filament rules: exit filament from Pochven to Empire
     let exit_fil_id = 200_000_602_i64;
     let fleet_id = 888_002_i64;
+    if let Some(kino_h) = ctx.systems.get_handle(KINO_SYS_ID) {
+        let _ = kino_h.remove_ball(ship_id).await;
+    }
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.solar_system_id = POCHVEN_SYS_ID;
@@ -638,6 +649,7 @@ async fn test_pochven_travel_conduits_filaments_and_gates() {
         if let Some(sh) = snap.items.get_mut(&ship_id) {
             sh.location_id = POCHVEN_SYS_ID as i64;
         }
+        snap.item_positions.insert(ship_id, [50_000_000.0, 50_000_000.0, 50_000_000.0]);
         snap.fleets.insert(
             fleet_id,
             eve_db::FleetRecord {

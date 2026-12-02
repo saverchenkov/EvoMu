@@ -739,6 +739,7 @@ fn test_social_wars_helpers_predicates_sync_notifications_and_resolution() {
             object_id: 33,
             oid_str: String::new(),
             ref_id: 1,
+            is_simulated_stub: false,
         },
     );
     assert_eq!(resolve_war_stat_id(&ctx, &agg_sess, None, None, agg_corp), 33);

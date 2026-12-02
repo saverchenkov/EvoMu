@@ -4,7 +4,6 @@
 
 use crate::router::notify_registry::{BallparkScene, OnDroneControlLost, OnDroneStateChange};
 use crate::router::{NotificationTarget, ServerContext};
-use crate::services::npc_runtime_store;
 use eve_db::{InventoryFlag, InventoryItemRecord, KillmailRecord};
 use eve_destiny::{Ball, MovementMode, SlimItemMeta};
 use glam::DVec3;
@@ -1733,35 +1732,16 @@ pub fn on_ball_destroyed_sync(
         }
     }
 
-    // 2. Extended NPC entity
+    // 2. Extended NPC entity (lock-free view fast-path avoids actor mutation on non-NPC deaths)
     let removed_ext_npc =
-        if crate::services::combat_crimewatch::has_extended_npc_any_system(ctx, ball_id) {
-            npc_runtime_store::with_mut_world_and_npc_runtime(
-                &ctx.db,
-                &ctx.systems.npc_runtime_lock(),
-                |snap, rt| {
-                    let removed = rt.remove_npc_entity(ball_id);
-                    if removed.is_some() {
-                        snap.combat_crimewatch_state.record_destroyed_item_id(ball_id);
-                    }
-                    removed
-                },
-            )
+        if crate::services::combat_crimewatch::has_extended_npc(ctx, sys_id, ball_id) {
+            crate::services::combat_crimewatch::remove_extended_npc(ctx, sys_id, ball_id)
         } else {
             None
         };
-    crate::combat::npc_ai_weapons_loot::clear_extended_npc_weapon_runtime(ctx, sys_id, &[ball_id]);
-    if let Some(ref ext_npc) = removed_ext_npc {
-        if ext_npc.solar_system_id != sys_id {
-            crate::combat::npc_ai_weapons_loot::clear_extended_npc_weapon_runtime(
-                ctx,
-                ext_npc.solar_system_id,
-                &[ball_id],
-            );
-        }
-    }
     if let Some(ext_npc) = removed_ext_npc {
         ctx.db.with_mut_snapshot(|snap| {
+            snap.combat_crimewatch_state.record_destroyed_item_id(ball_id);
             snap.items.remove(&ball_id);
             snap.item_positions.remove(&ball_id);
             snap.sp6_lifecycle.space_object_meta.remove(&ball_id);
@@ -1815,7 +1795,7 @@ pub fn on_ball_destroyed_sync(
         let now_unix = ctx.now_unix();
         let direct_player_killer = resolved_killer_opt.filter(|&k| {
             k >= 90_000_000
-                && !crate::services::combat_crimewatch::has_extended_npc_any_system(ctx, k)
+                && !crate::services::combat_crimewatch::has_extended_npc(ctx, sys_id, k)
         });
         let final_blow_id = direct_player_killer.unwrap_or_else(|| {
             ctx.db

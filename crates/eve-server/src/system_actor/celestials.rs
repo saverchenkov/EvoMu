@@ -122,6 +122,7 @@ pub(in crate::system_actor) fn send_view_preserving_atomic_tidi(
             if let super::types::ColdProbeHandoffState::PendingAdoption(ref pending) = *guard {
                 next.scanner_probe_epoch = next.scanner_probe_epoch.max(pending.scanner_epoch);
                 next.moon_probe_epoch = next.moon_probe_epoch.max(pending.moon_epoch);
+                next.npc_runtime_epoch = next.npc_runtime_epoch.max(pending.npc_runtime_epoch);
                 for (&pid, probe) in &pending.scanner {
                     next.active_scanner_probes
                         .entry(pid)
@@ -141,6 +142,13 @@ pub(in crate::system_actor) fn send_view_preserving_atomic_tidi(
                         .entry(cid)
                         .or_default()
                         .extend(ctxs.iter().cloned());
+                }
+                if !pending.npc_runtime.is_empty() {
+                    if next.npc_runtime.is_empty() {
+                        next.npc_runtime = Arc::clone(&pending.npc_runtime);
+                    } else {
+                        Arc::make_mut(&mut next.npc_runtime).merge_from_cold(&pending.npc_runtime);
+                    }
                 }
                 if !pending.npc_spawn_entity_ids.is_empty() {
                     if next.npc_spawn_entity_ids.is_empty() {

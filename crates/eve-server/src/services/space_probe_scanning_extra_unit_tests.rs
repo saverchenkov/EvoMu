@@ -423,6 +423,7 @@ async fn get_system_scan_mgr_reveal_thresholds_and_anomaly_filtering() {
         object_id: 30_000_144,
         oid_str: "N=1:20".into(),
         ref_id: 20,
+        is_simulated_stub: false,
     };
     let anom_err = handle_scan_and_wormhole_extras(
         &ctx,
@@ -470,6 +471,7 @@ async fn request_scans_dict_modes_combat_probes_and_launcher_clip_recovery() {
         object_id: sys_id as i64,
         oid_str: "N=1:21".into(),
         ref_id: 21,
+        is_simulated_stub: false,
     };
 
     // 2. RequestScans with bound entry but 0 active probes -> NoActiveProbes
@@ -862,6 +864,7 @@ async fn issue_543_scanner_probes_sqlite_restart_rehydration_and_downtime_recove
         object_id: sys_id as i64,
         oid_str: format!("scanMgr:{sys_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let kw = HashMap::new();
     let rec_conn = handle_scan_and_wormhole_extras(

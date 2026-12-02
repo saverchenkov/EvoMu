@@ -142,6 +142,13 @@ async fn parity_shard_5_crimewatch_kill_rights_and_timers() {
     let _ = ctx.drain_notifications_for_char(CHAR_ALPHA_ATTACKER);
     let _ = killer_sess.drain_notifications();
     let jita_handle = ctx.systems.get_or_spawn(JITA_SYSTEM);
+    // `stationSvc.Undock` grants 30 ticks of undock invulnerability; step Destiny ticks and keep both ships in range.
+    jita_handle
+        .step_manual(31.0)
+        .await
+        .expect("expire Jita undock invuln");
+    assert!(jita_handle.set_ball_position(k_ship, DVec3::new(30_000.0, 0.0, 0.0)).await);
+    assert!(jita_handle.set_ball_position(v_ship, DVec3::new(31_500.0, 0.0, 0.0)).await);
     rpc(
         &ctx,
         &mut killer_sess,

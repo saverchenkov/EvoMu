@@ -340,6 +340,7 @@ async fn test_batch4_interference_incursion_tale_remove_and_tourney_ban() {
     assert_eq!(int_args[1].dict_get("interferenceBand").and_then(PyRep::as_i64), Some(3));
 
     // 2. OnTaleRemove when incursion withdrawal expires
+    eve_server::services::pve_special_sites::ensure_special_sites_initialized(&ctx);
     rpc(&ctx, &mut sess, "taleMgr", "GetGlobalWorldEventTales", &[]).await.unwrap();
     let (inc_cid, tale_id, staging_sys) = eve_server::services::pve_special_sites::with_pve_special_reg(&ctx, |reg| {
         let inc = reg.incursions.values().find(|i| i.state != "Ended").expect("seeded incursion");

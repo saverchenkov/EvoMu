@@ -1007,14 +1007,30 @@ async fn test_homefront_multi_role_ops_and_five_pilot_role_cap_e2e() {
 
     // Combat pilots actually engage spawned Homefront escort NPC via turret fire before role settlement
     let live_raid = get_homefront_runtime_state(&ctx, raid_st.instance_id).expect("live Raid state");
-    let escort_id = *live_raid.spawned_ball_ids.last().expect("spawned Raid escort");
-    let (s0, sh0, g0) = {
-        let (ref mut s, _, sh, ref g) = combat_fleet[0];
-        (s, sh, g.as_slice())
-    };
+    let mut escort_id = None;
+    for &bid in &live_raid.spawned_ball_ids {
+        if bid != live_raid.dispatch_boss_ball_id
+            && eve_server::services::combat_crimewatch::get_extended_npc(&ctx, JITA_SYS, bid)
+                .is_some_and(|npc| npc.archetype == "HomefrontHostile")
+            && jita_h
+                .get_combat_state(bid)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|cs| !cs.is_tethered)
+        {
+            escort_id = Some(bid);
+            break;
+        }
+    }
+    let escort_id = escort_id.expect("spawned Raid escort");
+    let mut combat_fleet_refs: Vec<(&mut eve_machonet::SessionState, i64, &[i64])> = combat_fleet
+        .iter_mut()
+        .map(|(s, _, sh, g)| (s, *sh, g.as_slice()))
+        .collect();
     fleet_engage_targets_parallel(
         &ctx,
-        &mut [(s0, sh0, g0)],
+        &mut combat_fleet_refs,
         JITA_SYS,
         &[escort_id],
         "dungeon",

@@ -20,14 +20,14 @@ async fn defaults_ephemeral_accessors_and_signature_radius_shield_recharge_edges
 
     let (mut ctx, _session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
 
-    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.npc_scrambled_ships.insert(sys_id, std::collections::HashSet::from([123_456]));
+    ctx.systems.mutate_npc_runtime_for_system_sync(sys_id, |part| {
+        part.npc_scrambled_ships.insert(123_456);
     });
     assert_eq!(
-        crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-            rt.npc_scrambled_ships.get(&sys_id).cloned()
+        ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
+            part.npc_scrambled_ships.clone()
         }),
-        Some(std::collections::HashSet::from([123_456]))
+        std::collections::HashSet::from([123_456])
     );
 
     // 1. evaluate_effective_signature_radius fallback when ship has no fitting (unregistered char 999_999)
@@ -1249,28 +1249,22 @@ fn world_and_npc_runtime_mutations_commit_and_aborted_tx_leaves_store_unchanged(
         Some(500_000.0)
     );
 
-    // 1. Combined `with_mut_world_and_npc_runtime` commits both world DB and NPC runtime store atomically.
+    // 1. Sequential DB snapshot mutation followed by NPC runtime mutation commits both stores cleanly.
     let kr_commit = 880_001i64;
-    let claimed = crate::services::npc_runtime_store::with_mut_world_and_npc_runtime(
-        &ctx.db,
-        &ctx.systems.npc_runtime_lock(),
-        |snap, rt| {
-            rt.npc_scrambled_ships
-                .insert(30_000_199, std::collections::HashSet::from([330]));
-            snap.combat_crimewatch_state
-                .modified_system_securities
-                .insert(30_000_199, 0.33);
-            create_kill_right_in_snap(snap, kr_commit, char_id, victim_id, 0.0, 9_999_999);
-            let (claimed, _) = claim_player_bounty_on_kill_in_snap(snap, &ctx.sde, char_id, victim_id, 587);
-            claimed
-        },
-    );
+    let claimed = ctx.db.with_mut_snapshot(|snap| {
+        snap.combat_crimewatch_state
+            .modified_system_securities
+            .insert(30_000_199, 0.33);
+        create_kill_right_in_snap(snap, kr_commit, char_id, victim_id, 0.0, 9_999_999);
+        let (claimed, _) = claim_player_bounty_on_kill_in_snap(snap, &ctx.sde, char_id, victim_id, 587);
+        claimed
+    });
+    ctx.systems.mutate_npc_runtime_for_system_sync(30_000_199, |part| {
+        part.npc_scrambled_ships.insert(330);
+    });
     assert!(claimed > 0.0);
-    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        assert_eq!(
-            rt.npc_scrambled_ships.get(&30_000_199).cloned(),
-            Some(std::collections::HashSet::from([330]))
-        );
+    ctx.systems.read_npc_runtime_for_system_with(30_000_199, |part| {
+        assert_eq!(part.npc_scrambled_ships, std::collections::HashSet::from([330]));
     });
     ctx.db.with_snapshot(|snap| {
         let cw = &snap.combat_crimewatch_state;
@@ -1297,20 +1291,19 @@ fn world_and_npc_runtime_mutations_commit_and_aborted_tx_leaves_store_unchanged(
         Err("simulated tx abort".to_string())
     });
     if let Ok(systems) = abort_err {
-        crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-            for sid in systems {
-                rt.npc_scrambled_ships.insert(sid, std::collections::HashSet::from([990]));
-            }
-        });
+        for sid in systems {
+            ctx.systems.mutate_npc_runtime_for_system_sync(sid, |part| {
+                part.npc_scrambled_ships.insert(990);
+            });
+        }
     } else {
         assert_eq!(abort_err, Err("simulated tx abort".to_string()));
     }
-    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        assert_eq!(
-            rt.npc_scrambled_ships.get(&30_000_199).cloned(),
-            Some(std::collections::HashSet::from([330]))
-        );
-        assert!(!rt.npc_scrambled_ships.contains_key(&30_000_200));
+    ctx.systems.read_npc_runtime_for_system_with(30_000_199, |part| {
+        assert_eq!(part.npc_scrambled_ships, std::collections::HashSet::from([330]));
+    });
+    ctx.systems.read_npc_runtime_for_system_with(30_000_200, |part| {
+        assert!(part.npc_scrambled_ships.is_empty());
     });
     ctx.db.with_snapshot(|s| {
         assert!(!s.kill_rights.contains_key(&880_002));
@@ -1334,8 +1327,8 @@ fn world_and_npc_runtime_mutations_commit_and_aborted_tx_leaves_store_unchanged(
     ctx.db.with_snapshot(|s| {
         assert!(!s.combat_crimewatch_state.modified_system_securities.contains_key(&30_000_201));
     });
-    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        assert!(!rt.npc_scrambled_ships.contains_key(&30_000_201));
+    ctx.systems.read_npc_runtime_for_system_with(30_000_201, |part| {
+        assert!(part.npc_scrambled_ships.is_empty());
     });
 }
 

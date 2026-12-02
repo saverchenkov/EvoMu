@@ -89,6 +89,7 @@ fn query_methods_bound_moniker_error_paths_and_simulation_advancement() {
         object_id: planet_id,
         oid_str: "oid:pi".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     assert_eq!(
         handle_pi_colonies(&ctx, &mut sess, "planetMgr", "GetColony", &[], &kw, Some(&bound))
@@ -409,6 +410,7 @@ fn unauth_network_args_and_remaining_command_error_branches() {
         object_id: planet_id,
         oid_str: "N=1:1".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
 
     // Arg permutations for UserUpdateNetwork (`L350-372`)

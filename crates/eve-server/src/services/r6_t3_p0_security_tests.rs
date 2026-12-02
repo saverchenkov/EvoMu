@@ -155,6 +155,7 @@ async fn r6_t3_02_non_division_corp_assets_and_corp_containers_protected_on_add_
     let bound = BoundObjectEntry {
         bound_id: 1, session_id: 1, user_id: 7010, character_id: thief,
         service: "invbroker".into(), object_id: st, oid_str: format!("N=1:{st}"), ref_id: 1,
+        is_simulated_stub: false,
     };
     let kw = HashMap::new();
     let hflag = PyRep::Integer(InventoryFlag::Hangar as i64);

@@ -2177,11 +2177,10 @@ async fn step_extended_npc_ai_sync_never_holds_db_lock_under_ballpark_write_and_
                 "ctx.db.",
                 "with_snapshot",
                 "with_mut_snapshot",
-                "npc_runtime_store::read",
-                "npc_runtime_store::mutate",
-                "npc_runtime_store::with_mut_world_and_npc_runtime",
-                "npc_runtime_lock().read",
-                "npc_runtime_lock().write",
+                "cold_npc_runtime",
+                "read_npc_runtime_for_system_with",
+                "mutate_npc_runtime_for_system_sync",
+                "try_mutate_npc_runtime_for_system_sync",
             ] {
                 assert!(
                     !recent_prefix.contains(forbidden),
@@ -2291,9 +2290,9 @@ async fn extended_npc_ai_idle_cooldown_decays_between_engagements() {
     );
 
     let (t_cd0, m_cd0) =
-        crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, |wrt| {
+        crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, sys_id, |wrt| {
             let wrt = wrt
-                .get(&(sys_id, npc_id))
+                .get(&npc_id)
                 .expect("17641 runtime must be initialized after firing");
             (wrt.turret_cooldown_s, wrt.missile_cooldown_s)
         });
@@ -2309,9 +2308,9 @@ async fn extended_npc_ai_idle_cooldown_decays_between_engagements() {
         step_extended_npc_ai_sync(&ctx, sys_id);
     }
 
-    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, |wrt| {
+    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, sys_id, |wrt| {
         let wrt = wrt
-            .get(&(sys_id, npc_id))
+            .get(&npc_id)
             .expect("live idle NPC must keep its weapon runtime");
         assert_eq!(wrt.turret_cooldown_s, 0.0, "turret cooldown must decay to 0 while idle");
         assert_eq!(wrt.missile_cooldown_s, 0.0, "missile cooldown must decay to 0 while idle");
@@ -2356,8 +2355,8 @@ async fn extended_npc_weapon_runtime_pruned_on_death_pipeline_empty_system_and_p
     let npc_a =
         spawn_specialized_npc_entity(&ctx, sys_id, 2_386, "Pirate", 500_010, DVec3::ZERO).await;
     step_extended_npc_ai_sync(&ctx, sys_id);
-    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, |wrt| {
-        assert!(wrt.contains_key(&(sys_id, npc_a)));
+    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, sys_id, |wrt| {
+        assert!(wrt.contains_key(&npc_a));
     });
     let _ = crate::combat::death_pipeline::on_ball_destroyed_sync(
         &ctx,
@@ -2368,8 +2367,8 @@ async fn extended_npc_weapon_runtime_pruned_on_death_pipeline_empty_system_and_p
     )
     .expect("death pipeline cleanup");
     assert!(!has_npc_entity(&ctx, npc_a));
-    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, |wrt| {
-        assert!(!wrt.contains_key(&(sys_id, npc_a)));
+    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, sys_id, |wrt| {
+        assert!(!wrt.contains_key(&npc_a));
     });
 
     // 2. step_extended_npc_ai_sync prunes stale weapon runtime on empty and live systems.
@@ -2384,8 +2383,8 @@ async fn extended_npc_weapon_runtime_pruned_on_death_pipeline_empty_system_and_p
         &ctx, sys_id, 9_990_001, sample_wrt.clone(),
     );
     step_extended_npc_ai_sync(&ctx, sys_id);
-    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, |wrt| {
-        assert!(!wrt.contains_key(&(sys_id, 9_990_001)));
+    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, sys_id, |wrt| {
+        assert!(!wrt.contains_key(&9_990_001));
     });
 
     ctx.systems.get_or_spawn(sys_id).try_remove_ball(ship_id);
@@ -2398,9 +2397,9 @@ async fn extended_npc_weapon_runtime_pruned_on_death_pipeline_empty_system_and_p
     crate::combat::npc_ai_weapons_loot::store_extended_npc_weapon_runtime(&ctx, sys_id, npc_b, wrt_b.clone());
     crate::combat::npc_ai_weapons_loot::store_extended_npc_weapon_runtime(&ctx, sys_id, 9_990_002, wrt_b.clone());
     step_extended_npc_ai_sync(&ctx, sys_id);
-    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, |wrt| {
-        assert!(wrt.contains_key(&(sys_id, npc_b)));
-        assert!(!wrt.contains_key(&(sys_id, 9_990_002)));
+    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, sys_id, |wrt| {
+        assert!(wrt.contains_key(&npc_b));
+        assert!(!wrt.contains_key(&9_990_002));
     });
 
     // 3. Removing an NPC directly or clearing/checkpoint-reloading prunes weapon runtime for that (sys_id, ball_id).
@@ -2408,12 +2407,12 @@ async fn extended_npc_weapon_runtime_pruned_on_death_pipeline_empty_system_and_p
     crate::services::combat_crimewatch::mutate_extended_npc(&ctx, sys_id, npc_b, |_| {});
     crate::combat::npc_ai_weapons_loot::store_extended_npc_weapon_runtime(&ctx, sys_id, 9_990_005, sample_wrt);
     assert!(crate::services::combat_crimewatch::remove_extended_npc(&ctx, sys_id, npc_b).is_some());
-    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, |wrt| {
-        assert!(!wrt.contains_key(&(sys_id, npc_b)));
-        assert!(wrt.contains_key(&(sys_id, 9_990_004)));
+    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, sys_id, |wrt| {
+        assert!(!wrt.contains_key(&npc_b));
+        assert!(wrt.contains_key(&9_990_004));
     });
     crate::services::combat_crimewatch::clear_all_extended_npcs(&ctx);
-    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, |wrt| {
+    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, sys_id, |wrt| {
         assert!(wrt.is_empty());
     });
 }
@@ -2473,10 +2472,11 @@ async fn extended_npc_weapon_runtime_survives_concurrent_epoch_bumps_and_two_sys
     let tb = tokio::task::spawn_blocking(move || for _ in 0..9 { step_extended_npc_ai_sync(&cb, sys_b); });
     let tc = tokio::task::spawn_blocking(move || {
         for i in 0..30_i64 {
-            crate::services::npc_runtime_store::mutate(&cc.systems.npc_runtime_lock(), |rt| {
-                rt.behavior_debugging_active
-                    .insert(i64::from(sys_a) + 100 + i);
-            });
+            cc.systems
+                .mutate_npc_runtime_for_system_sync(sys_a, move |part| {
+                    part.behavior_debugging_active
+                        .insert(i64::from(sys_a) + 100 + i);
+                });
         }
     });
     let td = tokio::task::spawn_blocking(move || {
@@ -2508,8 +2508,11 @@ async fn extended_npc_weapon_runtime_survives_concurrent_epoch_bumps_and_two_sys
         assert!(fx_cnt >= 2 && fx_cnt <= fx_max, "sys {sid} FX {fx_cnt} exceeded cooldown budget {fx_max}");
         assert!(dmg > 0.0 && dmg <= max_dmg, "sys {sid} damage {dmg} exceeded cooldown budget {max_dmg}");
     }
-    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx_arc, |wrt| {
-        assert!(wrt.contains_key(&(sys_a, npc_a)) && wrt.contains_key(&(sys_b, npc_b)));
+    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx_arc, sys_a, |wrt| {
+        assert!(wrt.contains_key(&npc_a));
+    });
+    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx_arc, sys_b, |wrt| {
+        assert!(wrt.contains_key(&npc_b));
     });
 }
 
@@ -2579,8 +2582,8 @@ async fn ci_sentry_79507_enforces_sde_turret_cycle_across_target_switch_while_ap
     assert!(crim_cs1.shield_hp < initial_shield);
     assert!((crim_cs1.signature_radius - base_sig * 1.50).abs() < 1e-3);
     assert!((crim_cs1.ecm_jammed_remaining_s - 5.0).abs() < 1e-6);
-    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, |wrt| {
-        assert!((wrt[&(sys_id, ci_id)].turret_cooldown_s - 4.0).abs() < 1e-6);
+    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, sys_id, |wrt| {
+        assert!((wrt[&ci_id].turret_cooldown_s - 4.0).abs() < 1e-6);
     });
 
     // Tick 2: removing `ship_crim` switches target to `ship_pir` (120 km -> TP only, no ECM) while preserving turret cooldown (`4.0 -> 3.0`).
@@ -2590,8 +2593,8 @@ async fn ci_sentry_79507_enforces_sde_turret_cycle_across_target_switch_while_ap
     assert_eq!(pir_cs2.shield_hp, initial_shield, "turret cooldown must not reset on target switch");
     assert!((pir_cs2.signature_radius - base_sig * 1.50).abs() < 1e-3);
     assert_eq!(pir_cs2.ecm_jammed_remaining_s, 0.0);
-    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, |wrt| {
-        assert!((wrt[&(sys_id, ci_id)].turret_cooldown_s - 3.0).abs() < 1e-6);
+    crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(&ctx, sys_id, |wrt| {
+        assert!((wrt[&ci_id].turret_cooldown_s - 3.0).abs() < 1e-6);
     });
 
     // Ticks 3..=5: remaining 3.0s cooldown ticks down to 0.0 without firing early; Tick 6 completes the 5.0s cycle and hits `ship_pir`.
@@ -2648,8 +2651,8 @@ async fn cold_system_npc_ai_spawners_step_destroy_and_zarzakh_leave_system_cold(
             .is_empty()
     );
     assert!(
-        crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-            !rt.encounter_waves.contains_key(&cold_enc_id)
+        ctx.systems.read_npc_runtime_for_system_with(cold_sys, |part| {
+            !part.encounter_waves.contains_key(&cold_enc_id)
         }),
         "cold create_custom_encounter_site must not insert EncounterWaveDirector"
     );
@@ -2684,4 +2687,101 @@ async fn cold_system_npc_ai_spawners_step_destroy_and_zarzakh_leave_system_cold(
     // 4. ensure_zarzakh_patrols_and_gate_guns returns empty and leaves cold Zarzakh cold
     assert!(ensure_zarzakh_patrols_and_gate_guns(&ctx, 30_100_000).await.is_empty());
     assert!(ctx.systems.get_handle(30_100_000).is_none());
+}
+
+#[tokio::test]
+async fn option_c_a_behavior_debugging_enabled_in_sys_a_logs_only_sys_a_tick() {
+    use crate::log_ring_buffer::{LogRingBuffer, LogRingLayer};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let (base_ctx, mut gm_sess, _, _, _) = make_fighter_ctx_and_session();
+    let (ctx, char_a, ship_a, sys_a) = make_isolated_extended_npc_ctx(std::sync::Arc::clone(&base_ctx.sde));
+    let (char_b, ship_b, sys_b) = (char_a + 1, ship_a + 1, sys_a + 2);
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch_b = snap.characters[&char_a].clone();
+        ch_b.character_id = char_b;
+        ch_b.active_ship_id = ship_b;
+        ch_b.solar_system_id = sys_b;
+        snap.characters.insert(char_b, ch_b);
+        snap.items.insert(
+            ship_b,
+            crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::make_fighter_item(
+                ship_b,
+                587,
+                char_b,
+                sys_b as i64,
+                eve_db::InventoryFlag::None,
+                1,
+            ),
+        );
+    });
+
+    let initial_shield = 100_000.0;
+    spawn_extended_test_ship(&ctx, sys_a, ship_a, DVec3::new(1_000.0, 0.0, 0.0), DVec3::ZERO, 1_000.0, initial_shield).await;
+    spawn_extended_test_ship(&ctx, sys_b, ship_b, DVec3::new(1_000.0, 0.0, 0.0), DVec3::ZERO, 1_000.0, initial_shield).await;
+    let npc_a = spawn_specialized_npc_entity(&ctx, sys_a, 17_641, "Pirate", 500_011, DVec3::ZERO).await;
+    let _npc_b = spawn_specialized_npc_entity(&ctx, sys_b, 17_641, "Pirate", 500_011, DVec3::ZERO).await;
+
+    gm_sess.role |= eve_db::service_roles::ROLE_GM_DEFAULT;
+    gm_sess.solar_system_id = Some(sys_a);
+    let enable_rep = crate::services::space_entity_ops::handle(
+        &ctx,
+        &mut gm_sess,
+        None,
+        "entity",
+        "EnableBehaviorDebugging",
+        &[eve_proto::PyRep::Integer(npc_a)],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .expect("EnableBehaviorDebugging response");
+    assert_eq!(
+        enable_rep.dict_get("behaviorDebuggingEnabled"),
+        Some(&eve_proto::PyRep::Bool(true))
+    );
+
+    let buf_a = std::sync::Arc::new(LogRingBuffer::new(128));
+    let sub_a = tracing_subscriber::registry().with(LogRingLayer::new(std::sync::Arc::clone(&buf_a)));
+    tracing::subscriber::with_default(sub_a, || {
+        step_extended_npc_ai_sync(&ctx, sys_a);
+    });
+    let shield_a = ctx
+        .systems
+        .get_or_spawn(sys_a)
+        .get_combat_state(ship_a)
+        .await
+        .unwrap()
+        .unwrap()
+        .shield_hp;
+    assert!(shield_a < initial_shield, "NPC in sys_a must step and fire");
+    let logs_a = buf_a.snapshot_recent(128);
+    assert!(
+        logs_a.iter().any(|l| {
+            l.contains("[ai::behavior]")
+                && l.contains(&format!("npc_id={npc_a}"))
+                && l.contains(&format!("solar_system_id={sys_a}"))
+        }),
+        "stepping sys_a must emit ai::behavior trace when enabled in sys_a: {logs_a:?}"
+    );
+
+    let buf_b = std::sync::Arc::new(LogRingBuffer::new(128));
+    let sub_b = tracing_subscriber::registry().with(LogRingLayer::new(std::sync::Arc::clone(&buf_b)));
+    tracing::subscriber::with_default(sub_b, || {
+        step_extended_npc_ai_sync(&ctx, sys_b);
+    });
+    let shield_b = ctx
+        .systems
+        .get_or_spawn(sys_b)
+        .get_combat_state(ship_b)
+        .await
+        .unwrap()
+        .unwrap()
+        .shield_hp;
+    assert!(shield_b < initial_shield, "NPC in sys_b must step and fire");
+    let logs_b = buf_b.snapshot_recent(128);
+    assert!(
+        !logs_b.iter().any(|l| l.contains("[ai::behavior]")),
+        "stepping sys_b must NOT emit ai::behavior trace when debugging is only enabled in sys_a: {logs_b:?}"
+    );
 }

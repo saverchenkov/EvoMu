@@ -1426,15 +1426,22 @@ async fn test_mining_laser_ice_gas_reprocessing_and_compression_validation_edges
     )
     .await;
 
-    // Find deterministic asteroid in Jita if present or spawn via /spawn
+    // Find deterministic asteroid within targeting range of miner or spawn via /spawn
     let sys = ctx.systems.get_or_spawn(JITA_SYS);
+    let miner_pos = sys
+        .get_ball_snapshot(miner.ship_id)
+        .await
+        .unwrap()
+        .expect("miner ship ball")
+        .1
+        .position;
     let ast_id = {
         let mut ast = sys
             .list_balls()
             .await
             .unwrap()
             .into_iter()
-            .filter(|b| b.type_id == VELDSPAR)
+            .filter(|b| b.type_id == VELDSPAR && b.position.distance(miner_pos) <= 10_000.0)
             .map(|b| b.id)
             .min();
         if ast.is_none() {
@@ -1444,7 +1451,7 @@ async fn test_mining_laser_ice_gas_reprocessing_and_compression_validation_edges
                 .await
                 .unwrap()
                 .into_iter()
-                .filter(|b| b.type_id == VELDSPAR)
+                .filter(|b| b.type_id == VELDSPAR && b.position.distance(miner_pos) <= 10_000.0)
                 .map(|b| b.id)
                 .min();
         }

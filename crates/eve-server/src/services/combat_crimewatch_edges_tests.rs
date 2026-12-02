@@ -1347,13 +1347,13 @@ fn combat_runtime_flush_and_preserving_do_not_clobber_db_owned_sys_security_or_e
             .insert(other_sys, vec![(char_id + 1, 750_000.0, 1_700_002_000)]);
     });
 
-    // Runtime mutations via `npc_runtime_store` and `ctx.sync_runtime_to_db()` must preserve
+    // Runtime mutations via `SystemRegistry` NPC runtime and `ctx.sync_runtime_to_db()` must preserve
     // all 4 DB-owned B2 fields.
-    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.npc_scrambled_ships
-            .insert(sys_id, std::collections::HashSet::from([1_700_003_000]));
-        rt.npc_scrambled_ships
-            .insert(other_sys, std::collections::HashSet::from([1_700_004_000]));
+    ctx.systems.mutate_npc_runtime_for_system_sync(sys_id, |part| {
+        part.npc_scrambled_ships.insert(1_700_003_000);
+    });
+    ctx.systems.mutate_npc_runtime_for_system_sync(other_sys, |part| {
+        part.npc_scrambled_ships.insert(1_700_004_000);
     });
     ctx.sync_runtime_to_db();
 

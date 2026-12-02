@@ -1102,7 +1102,7 @@ async fn test_c4_npc_archetypes_triglavian_drifter_sleeper_edencom_clone_soldier
         DVec3::new(5_000.0, 0.0, 0.0),
     )
     .await;
-    update_npc_entity(&ctx, trig_npc, |n| {
+    update_npc_entity(&ctx, trig_npc, move |n| {
         n.aggression_threat.insert(ship_id, 200.0);
     });
     // Step enough 1s ticks for Raznaborg Damavik (SDE cycle 3.0s) to spool >= 2 entropic cycles
@@ -1116,7 +1116,7 @@ async fn test_c4_npc_archetypes_triglavian_drifter_sleeper_edencom_clone_soldier
 
     // Inject higher threat on `friend_ship_id` so Triglavian switches target, resets `entropic_cycles`,
     // and completes its first 3.0s weapon cycle on the new target
-    update_npc_entity(&ctx, trig_npc, |n| {
+    update_npc_entity(&ctx, trig_npc, move |n| {
         n.aggression_threat.insert(friend_ship_id, 500.0);
     });
     for _ in 0..3 {
@@ -1335,10 +1335,11 @@ async fn test_c4_bounty_tick_dbs_ess_split_encounter_waves_and_sentry_guns() {
     let (_w1, b1, _l1) =
         destroy_specialized_npc_and_queue_bounty(&ctx, nullsec_sys_id, wave1_balls[0], char_id).await;
     assert!(b1 > 0.0);
-    let current_wave = eve_server::services::npc_runtime_store::read(
-        &ctx.systems.npc_runtime_lock(),
-        |rt| rt.encounter_waves[&500].current_wave,
-    );
+    let current_wave = ctx
+        .systems
+        .read_npc_runtime_for_system_with(nullsec_sys_id, |part| {
+            part.encounter_waves[&500].current_wave
+        });
     assert_eq!(current_wave, 2, "Killing trigger NPC must spawn Wave 2");
 
     // Flush the 20-minute batched bounty tick (`flush_npc_bounty_tick`) with 10% corp tax

@@ -45,6 +45,35 @@ pub struct BoundObjectEntry {
     pub object_id: i64,
     pub oid_str: String,
     pub ref_id: i64,
+    /// `true` only when `inventory_bound` explicitly bound a synthetic V24 ghost-fitting stub (`#1631`).
+    pub(crate) is_simulated_stub: bool,
+}
+
+impl BoundObjectEntry {
+    /// Constructs a regular (non-simulated-stub) bound object entry (`is_simulated_stub: false`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        bound_id: u64,
+        session_id: u64,
+        user_id: u64,
+        character_id: i64,
+        service: String,
+        object_id: i64,
+        oid_str: String,
+        ref_id: i64,
+    ) -> Self {
+        Self {
+            bound_id,
+            session_id,
+            user_id,
+            character_id,
+            service,
+            object_id,
+            oid_str,
+            ref_id,
+            is_simulated_stub: false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -704,7 +733,6 @@ impl ServerContext {
             &ctx.systems,
             Arc::clone(&ctx.sde),
             Arc::clone(&ctx.db),
-            ctx.systems.npc_runtime_lock(),
             Arc::clone(&ctx.mechanic_rng),
         ) {
             tracing::warn!(error = %err, "Failed to register default Track-2 content providers");
@@ -719,7 +747,7 @@ impl ServerContext {
                     return;
                 }
                 let is_capsuleer_or_corp_ship =
-                    !crate::services::combat_crimewatch::has_extended_npc_any_system(&ctx, npc_id)
+                    !crate::services::combat_crimewatch::has_extended_npc(&ctx, sys_id, npc_id)
                         && ctx.db.with_snapshot(|snap| {
                     crate::combat::death_pipeline::resolve_capsuleer_ship_char_in_snap(snap, &ctx.sde, npc_id).is_some()
                         || crate::combat::death_pipeline::resolve_corp_ship_owner_in_snap(snap, &ctx.sde, npc_id).is_some()
@@ -762,7 +790,7 @@ impl ServerContext {
                 crate::services::fw_gameplay::on_fw_complex_guard_destroyed(sys, db, sys_id, npc_id).await;
                 if let Some(kid) = killer_opt {
                     let now_s = db.clock().now_unix_secs();
-                    let (clr, esc, step) = crate::services::pve_exploration::handle_pve_site_npc_destruction_core(sys, db, sde, &ctx.mechanic_rng, &ctx.systems.npc_runtime_lock(), sys_id, npc_id, kid, true).await;
+                    let (clr, esc, step) = crate::services::pve_exploration::handle_pve_site_npc_destruction_core(sys, db, sde, &ctx.mechanic_rng, sys_id, npc_id, kid, true).await;
                     crate::quasar_gateway::isolate_side_effect("router.context.npc_destroyed_progression", || {
                         ctx.quasar_gateway.progression.achievements.on_gameplay_event_by_name(kid as u32, &["destroyHostileNPC"], 1, now_s, &ctx.quasar_gateway);
                         if let Some(ref sid) = clr {

@@ -992,6 +992,7 @@ async fn bound_get_my_journal_details_filters_by_bound_agent_id_1016() {
         object_id: ag1_id,
         oid_str: format!("agentMgr:{ag1_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let res_ag1 = crate::services::agents_missions::handle_with_bound(
         &ctx,
@@ -1025,6 +1026,7 @@ async fn bound_get_my_journal_details_filters_by_bound_agent_id_1016() {
         object_id: ag2_id,
         oid_str: format!("agentMgr:{ag2_id}"),
         ref_id: 2,
+        is_simulated_stub: false,
     };
     let res_ag2 = crate::services::agents_missions::handle_with_bound(
         &ctx,

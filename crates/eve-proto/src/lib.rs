@@ -165,6 +165,10 @@ pub enum PyRep {
     /// Nested sub-struct (`Op_PySubStruct` `0x19`).
     SubStruct(Box<PyRep>),
     /// Checksummed stream (`Op_PyChecksumedStream` `0x1C`).
+    ///
+    /// Preserves the wire 32-bit `checksum` field verbatim for lossless AST round-tripping.
+    /// `marshal::decode` does **not** verify CRC-32 / Adler-32 against the serialized body bytes;
+    /// callers must not rely on this wrapper for payload integrity or authenticity.
     ChecksumedStream {
         checksum: u32,
         body: Box<PyRep>,

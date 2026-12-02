@@ -18,7 +18,6 @@ use eve_proto::{BridgeRpcError, PyRep};
 
 use crate::router::{BoundObjectEntry, ServerContext};
 use crate::services::combat_crimewatch::extended_npcs_in_system;
-use crate::services::npc_runtime_store;
 use crate::services::inventory_fitting::fitting_containers_ships::{self, rpc_err};
 
 fn fleet_of(snap: &eve_db::WorldStateSnapshot, char_id: i64) -> Option<i64> {
@@ -1151,6 +1150,24 @@ async fn handle_cmd_unanchor(
     ]))
 }
 
+fn resolve_behavior_debugging_system_id(
+    ctx: &ServerContext,
+    session: &SessionState,
+    char_id: i64,
+) -> Option<u32> {
+    session
+        .solar_system_id
+        .filter(|&sid| sid > 0)
+        .or_else(|| {
+            ctx.db.with_snapshot(|s| {
+                s.characters
+                    .get(&char_id)
+                    .map(|c| c.solar_system_id)
+                    .filter(|&sid| sid > 0)
+            })
+        })
+}
+
 fn handle_enable_behavior_debugging(
     ctx: &ServerContext,
     session: &SessionState,
@@ -1172,9 +1189,12 @@ fn handle_enable_behavior_debugging(
         .or_else(|| kwargs.get("entityID").and_then(|v| v.as_i64()))
         .unwrap_or(char_id);
 
-    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.behavior_debugging_active.insert(entity_id);
-    });
+    if let Some(sys_id) = resolve_behavior_debugging_system_id(ctx, session, char_id) {
+        ctx.systems
+            .mutate_npc_runtime_for_system_sync(sys_id, move |part| {
+                part.behavior_debugging_active.insert(entity_id);
+            });
+    }
 
     tracing::info!(
         target: "ai::behavior",
@@ -1210,10 +1230,10 @@ fn handle_disable_behavior_debugging(
         .or_else(|| kwargs.get("entityID").and_then(|v| v.as_i64()))
         .unwrap_or(char_id);
 
-    let active_remaining = npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.behavior_debugging_active.remove(&entity_id);
-        !rt.behavior_debugging_active.is_empty()
-    });
+    let caller_sys_id = resolve_behavior_debugging_system_id(ctx, session, char_id);
+    let active_remaining = ctx
+        .systems
+        .remove_behavior_debugging_any_system_sync(entity_id, caller_sys_id);
 
     tracing::info!(
         target: "ai::behavior",

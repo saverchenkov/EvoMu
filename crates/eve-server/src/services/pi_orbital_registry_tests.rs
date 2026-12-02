@@ -247,6 +247,7 @@ fn test_orbital_registry_bound_objects_acl_clamping_gm_and_notifications() {
         object_id: sys_id,
         oid_str: String::new(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     assert_eq!(
         handle_pi_orbital_registry(
@@ -304,6 +305,7 @@ fn test_orbital_registry_bound_objects_acl_clamping_gm_and_notifications() {
         object_id: planet_id,
         oid_str: String::new(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let mgr_bound = crate::router::BoundObjectEntry {
         bound_id: 3,
@@ -314,6 +316,7 @@ fn test_orbital_registry_bound_objects_acl_clamping_gm_and_notifications() {
         object_id: planet_id,
         oid_str: String::new(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let r1 = handle_pi_orbital_registry(
         &ctx,

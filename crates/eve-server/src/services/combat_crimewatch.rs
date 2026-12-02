@@ -50,7 +50,7 @@ use crate::formulas::{
 };
 use crate::router::{NotificationTarget, ServerContext};
 pub use crate::router::RpcArgs;
-use crate::services::npc_runtime_store::{self, NpcRuntimeLock, NpcRuntimeState};
+use crate::system_actor::SystemRegistry;
 use eve_db::{
     InventoryFlag, InventoryItemRecord, IskCents, KillRightRecord, KillmailRecord,
     SystemDynamicState,
@@ -457,11 +457,10 @@ pub fn bump_self_destruct_generation_in_snap(
     next
 }
 
-// System-keyed facade over `ExtendedNpcEntity` storage in `SystemRegistry::npc_runtime`.
+// System-keyed facade over actor/Cold `SystemNpcRuntime` storage owned by `SystemRegistry` (`#1541`).
 //
-// Lock-ordering invariant (`#1541`): NEVER call any `*_extended_npc*` facade helper from
-// inside an already-open `npc_runtime_store::{read, mutate, with_mut_world_and_npc_runtime}`
-// closure; doing so would re-acquire `npc_runtime`'s `RwLock` and deadlock.
+// Invariant: NEVER invoke a mutating facade helper from inside a `WorldRepository` write lock
+// (`with_mut_snapshot` / `try_with_mut_snapshot`) or from inside another NPC runtime mutator.
 
 #[inline]
 fn scope_extended_npc_to_system(
@@ -487,29 +486,43 @@ pub fn insert_extended_npc(
     insert_extended_npcs(ctx, solar_system_id, std::iter::once(entity));
 }
 
+/// Fallibly inserts or replaces an [`ExtendedNpcEntity`] scoped to `solar_system_id`,
+/// surfacing actor dispatch or command errors to callers that must roll back partial state.
+pub fn try_insert_extended_npc(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    entity: ExtendedNpcEntity,
+) -> Result<(), String> {
+    ctx.systems
+        .try_mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+            let entity = scope_extended_npc_to_system(entity, solar_system_id);
+            part.insert_npc_entity(solar_system_id, entity);
+        })
+}
+
 /// Inserts or replaces a batch of [`ExtendedNpcEntity`] records scoped to `solar_system_id`.
 pub fn insert_extended_npcs(
     ctx: &ServerContext,
     solar_system_id: u32,
     entities: impl IntoIterator<Item = ExtendedNpcEntity>,
 ) {
-    insert_extended_npcs_with_locks(&ctx.systems.npc_runtime_lock(), solar_system_id, entities);
+    insert_extended_npcs_with_locks(&ctx.systems, solar_system_id, entities);
 }
 
-/// Lock-explicit counterpart to [`insert_extended_npcs`] for callers operating outside `&ServerContext`.
+/// Registry-explicit counterpart to [`insert_extended_npcs`] for callers operating outside `&ServerContext`.
 pub(crate) fn insert_extended_npcs_with_locks(
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
     solar_system_id: u32,
     entities: impl IntoIterator<Item = ExtendedNpcEntity>,
 ) {
-    let mut iter = entities.into_iter().peekable();
-    if iter.peek().is_none() {
+    let batch: Vec<ExtendedNpcEntity> = entities.into_iter().collect();
+    if batch.is_empty() {
         return;
     }
-    npc_runtime_store::mutate(npc_runtime, |rt| {
-        for entity in iter {
+    systems.mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+        for entity in batch {
             let entity = scope_extended_npc_to_system(entity, solar_system_id);
-            rt.npc_entities.insert(entity.ball_id, entity);
+            part.insert_npc_entity(solar_system_id, entity);
         }
     });
 }
@@ -520,36 +533,37 @@ pub fn remove_extended_npc(
     solar_system_id: u32,
     ball_id: i64,
 ) -> Option<ExtendedNpcEntity> {
-    remove_extended_npc_with_locks(&ctx.systems.npc_runtime_lock(), solar_system_id, ball_id)
+    remove_extended_npc_with_locks(&ctx.systems, solar_system_id, ball_id)
 }
 
-/// Lock-explicit counterpart to [`remove_extended_npc`] for callers operating outside `&ServerContext`.
+/// Registry-explicit counterpart to [`remove_extended_npc`] for callers operating outside `&ServerContext`.
 pub(crate) fn remove_extended_npc_with_locks(
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
     solar_system_id: u32,
     ball_id: i64,
 ) -> Option<ExtendedNpcEntity> {
-    npc_runtime_store::mutate(npc_runtime, |rt| {
-        rt.remove_npc_entity_in_system(solar_system_id, ball_id)
+    systems.mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+        part.remove_npc_entity(ball_id)
     })
 }
 
 /// Removes all [`ExtendedNpcEntity`] records matching `ball_ids` in `solar_system_id`.
 pub fn remove_extended_npcs(ctx: &ServerContext, solar_system_id: u32, ball_ids: &[i64]) {
-    remove_extended_npcs_with_locks(&ctx.systems.npc_runtime_lock(), solar_system_id, ball_ids);
+    remove_extended_npcs_with_locks(&ctx.systems, solar_system_id, ball_ids);
 }
 
-/// Lock-explicit counterpart to [`remove_extended_npcs`] for callers operating outside `&ServerContext`.
+/// Registry-explicit counterpart to [`remove_extended_npcs`] for callers operating outside `&ServerContext`.
 pub(crate) fn remove_extended_npcs_with_locks(
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
     solar_system_id: u32,
     ball_ids: &[i64],
 ) {
     if ball_ids.is_empty() {
         return;
     }
-    npc_runtime_store::mutate(npc_runtime, |rt| {
-        let _ = rt.remove_npc_entities_in_system(solar_system_id, ball_ids.iter().copied());
+    let ids = ball_ids.to_vec();
+    systems.mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+        let _ = part.remove_npc_entities(ids);
     });
 }
 
@@ -559,30 +573,26 @@ pub fn get_extended_npc(
     solar_system_id: u32,
     ball_id: i64,
 ) -> Option<ExtendedNpcEntity> {
-    get_extended_npc_with_locks(&ctx.systems.npc_runtime_lock(), solar_system_id, ball_id)
+    get_extended_npc_with_locks(&ctx.systems, solar_system_id, ball_id)
 }
 
-/// Lock-explicit counterpart to [`get_extended_npc`] for callers operating outside `&ServerContext`.
+/// Registry-explicit counterpart to [`get_extended_npc`] for callers operating outside `&ServerContext`.
 pub(crate) fn get_extended_npc_with_locks(
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
     solar_system_id: u32,
     ball_id: i64,
 ) -> Option<ExtendedNpcEntity> {
-    npc_runtime_store::read(npc_runtime, |rt| {
-        rt.npc_entities
-            .get(&ball_id)
-            .filter(|e| e.solar_system_id == solar_system_id)
-            .cloned()
+    systems.read_npc_runtime_for_system_with(solar_system_id, |part| {
+        part.npc_entities.get(&ball_id).cloned()
     })
 }
 
 /// Returns `true` when an [`ExtendedNpcEntity`] exists for `ball_id` in `solar_system_id`.
 pub fn has_extended_npc(ctx: &ServerContext, solar_system_id: u32, ball_id: i64) -> bool {
-    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.npc_entities
-            .get(&ball_id)
-            .is_some_and(|e| e.solar_system_id == solar_system_id)
-    })
+    ctx.systems
+        .read_npc_runtime_for_system_with(solar_system_id, |part| {
+            part.npc_entities.contains_key(&ball_id)
+        })
 }
 
 /// Returns cloned [`ExtendedNpcEntity`] records belonging to `solar_system_id`.
@@ -590,63 +600,57 @@ pub fn extended_npcs_in_system(
     ctx: &ServerContext,
     solar_system_id: u32,
 ) -> Vec<ExtendedNpcEntity> {
-    extended_npcs_in_system_with_locks(&ctx.systems.npc_runtime_lock(), solar_system_id)
+    extended_npcs_in_system_with_locks(&ctx.systems, solar_system_id)
 }
 
-/// Lock-explicit counterpart to [`extended_npcs_in_system`] for callers operating outside `&ServerContext`.
+/// Registry-explicit counterpart to [`extended_npcs_in_system`] for callers operating outside `&ServerContext`.
 pub(crate) fn extended_npcs_in_system_with_locks(
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
     solar_system_id: u32,
 ) -> Vec<ExtendedNpcEntity> {
-    npc_runtime_store::read(npc_runtime, |rt| {
-        rt.npc_entities
-            .values()
-            .filter(|e| e.solar_system_id == solar_system_id)
-            .cloned()
-            .collect()
+    systems.read_npc_runtime_for_system_with(solar_system_id, |part| {
+        part.npc_entities.values().cloned().collect()
     })
 }
 
 /// Mutates the [`ExtendedNpcEntity`] for `ball_id` in `solar_system_id` in place if present.
-pub fn mutate_extended_npc<R>(
+pub fn mutate_extended_npc<R: Send + 'static>(
     ctx: &ServerContext,
     solar_system_id: u32,
     ball_id: i64,
-    f: impl FnOnce(&mut ExtendedNpcEntity) -> R,
+    f: impl FnOnce(&mut ExtendedNpcEntity) -> R + Send + 'static,
 ) -> Option<R> {
-    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.npc_entities
-            .get_mut(&ball_id)
-            .filter(|e| e.solar_system_id == solar_system_id)
-            .map(f)
-    })
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+            part.npc_entities.get_mut(&ball_id).map(f)
+        })
 }
 
 /// Retains only [`ExtendedNpcEntity`] records in `solar_system_id` satisfying `keep`, leaving
-/// entities in all other solar systems untouched.
+/// entities in all other solar systems untouched, and returns the removed ball IDs.
 pub fn retain_extended_npcs_in_system(
     ctx: &ServerContext,
     solar_system_id: u32,
-    keep: impl FnMut(&i64, &mut ExtendedNpcEntity) -> bool,
-) {
-    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.retain_npc_entities_in_system(solar_system_id, keep);
-    });
+    keep: impl FnMut(&i64, &mut ExtendedNpcEntity) -> bool + Send + 'static,
+) -> Vec<i64> {
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+            part.retain_npc_entities(keep)
+        })
 }
 
 /// Mutates all [`ExtendedNpcEntity`] records belonging to `solar_system_id` in place.
 pub fn mutate_extended_npcs_in_system(
     ctx: &ServerContext,
     solar_system_id: u32,
-    mut f: impl FnMut(&mut ExtendedNpcEntity),
+    mut f: impl FnMut(&mut ExtendedNpcEntity) + Send + 'static,
 ) {
-    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        for npc in rt.npc_entities.values_mut() {
-            if npc.solar_system_id == solar_system_id {
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+            for npc in part.npc_entities.values_mut() {
                 f(npc);
             }
-        }
-    });
+        });
 }
 
 /// Applies end-of-AI-step removals and updates for `solar_system_id` (`#1541`), preserving
@@ -657,58 +661,60 @@ pub fn commit_extended_npc_ai_step(
     removed_ids: &[i64],
     updated: impl IntoIterator<Item = (i64, ExtendedNpcEntity)>,
 ) {
-    let mut iter = updated.into_iter().peekable();
-    if removed_ids.is_empty() && iter.peek().is_none() {
+    let updated_batch: Vec<(i64, ExtendedNpcEntity)> = updated.into_iter().collect();
+    if removed_ids.is_empty() && updated_batch.is_empty() {
         return;
     }
-    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        let _ = rt.remove_npc_entities_in_system(solar_system_id, removed_ids.iter().copied());
-        for (nid, npc) in iter {
-            let npc = scope_extended_npc_to_system(npc, solar_system_id);
-            if rt
-                .npc_entities
-                .get(&nid)
-                .is_some_and(|e| e.solar_system_id == solar_system_id)
-            {
-                rt.npc_entities.insert(nid, npc);
+    let removed = removed_ids.to_vec();
+    ctx.systems
+        .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+            let _ = part.remove_npc_entities(removed);
+            for (nid, npc) in updated_batch {
+                let npc = scope_extended_npc_to_system(npc, solar_system_id);
+                if part.npc_entities.contains_key(&nid) {
+                    debug_assert_eq!(npc.solar_system_id, solar_system_id);
+                    part.npc_entities.insert(nid, npc);
+                }
             }
-        }
-    });
+        });
 }
 
 /// Cluster-wide snapshot of all [`ExtendedNpcEntity`] records (for cross-system telemetry/ticks).
 pub fn all_extended_npcs(ctx: &ServerContext) -> Vec<ExtendedNpcEntity> {
-    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.npc_entities.values().cloned().collect()
-    })
+    let mut out = Vec::new();
+    ctx.systems.visit_all_npc_runtime_partitions(|_, part| {
+        out.extend(part.npc_entities.values().cloned());
+    });
+    out
 }
 
 /// Cluster-wide list of all tracked [`ExtendedNpcEntity`] ball IDs.
 pub fn extended_npc_ball_ids(ctx: &ServerContext) -> Vec<i64> {
-    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.npc_entities.keys().copied().collect()
-    })
+    let mut out = Vec::new();
+    ctx.systems.visit_all_npc_runtime_partitions(|_, part| {
+        out.extend(part.npc_entities.keys().copied());
+    });
+    out
 }
 
 /// Total number of tracked [`ExtendedNpcEntity`] records across all solar systems.
 pub fn extended_npc_count(ctx: &ServerContext) -> usize {
-    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.npc_entities.len()
-    })
+    let mut count = 0usize;
+    ctx.systems.visit_all_npc_runtime_partitions(|_, part| {
+        count += part.npc_entities.len();
+    });
+    count
 }
 
 /// Returns a cloned [`ExtendedNpcEntity`] for `ball_id` across any solar system (when `solar_system_id` is unavailable).
 pub fn get_extended_npc_any_system(ctx: &ServerContext, ball_id: i64) -> Option<ExtendedNpcEntity> {
-    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.npc_entities.get(&ball_id).cloned()
-    })
+    let sys_id = ctx.systems.find_npc_system_id(ball_id)?;
+    get_extended_npc_with_locks(&ctx.systems, sys_id, ball_id)
 }
 
 /// Returns `true` when an [`ExtendedNpcEntity`] exists for `ball_id` in any solar system.
 pub fn has_extended_npc_any_system(ctx: &ServerContext, ball_id: i64) -> bool {
-    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.npc_entities.contains_key(&ball_id)
-    })
+    ctx.systems.find_npc_system_id(ball_id).is_some()
 }
 
 /// Removes and returns the [`ExtendedNpcEntity`] for `ball_id` across any solar system, if present.
@@ -716,106 +722,58 @@ pub fn remove_extended_npc_any_system(
     ctx: &ServerContext,
     ball_id: i64,
 ) -> Option<ExtendedNpcEntity> {
-    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.remove_npc_entity(ball_id)
-    })
+    ctx.systems.remove_npc_any_system_sync(ball_id)
 }
 
 /// Mutates the [`ExtendedNpcEntity`] for `ball_id` across any solar system in place if present.
-pub fn mutate_extended_npc_any_system<R>(
+pub fn mutate_extended_npc_any_system<R: Send + 'static>(
     ctx: &ServerContext,
     ball_id: i64,
-    f: impl FnOnce(&mut ExtendedNpcEntity) -> R,
+    f: impl FnOnce(&mut ExtendedNpcEntity) -> R + Send + 'static,
 ) -> Option<R> {
-    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.npc_entities.get_mut(&ball_id).map(f)
-    })
+    ctx.systems.mutate_npc_any_system_sync(ball_id, f)
 }
 
-/// Clears all tracked [`ExtendedNpcEntity`] records across all solar systems (test/testkit only).
+/// Clears all six per-system NPC runtime collections across all solar systems via
+/// `SystemRegistry::clear_all_npc_runtime_sync` (test/testkit only).
 #[cfg(any(test, feature = "testkit"))]
 pub fn clear_all_extended_npcs(ctx: &ServerContext) {
-    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.clear_all_npc_entities();
-    });
+    ctx.systems.clear_all_npc_runtime_sync();
 }
 
-/// Applies insert-if-absent and removal mutations to `npc_runtime` scoped to `solar_system_id`
-/// without touching the world repository (`#1541`, `#1542`).
+/// Applies insert-if-absent and removal mutations to `systems`'s NPC runtime scoped to
+/// `solar_system_id` without touching the world repository (`#1541`, `#1542`).
 pub(crate) fn apply_extended_npc_updates_in_system(
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
     solar_system_id: u32,
     inserts: impl IntoIterator<Item = ExtendedNpcEntity>,
     removals: &[i64],
 ) {
-    let mut iter = inserts.into_iter().peekable();
-    if iter.peek().is_none() && removals.is_empty() {
+    let inserts_batch: Vec<ExtendedNpcEntity> = inserts.into_iter().collect();
+    if inserts_batch.is_empty() && removals.is_empty() {
         return;
     }
-    npc_runtime_store::mutate(npc_runtime, |rt| {
-        for ent in iter {
+    let removals_vec = removals.to_vec();
+    systems.mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+        for ent in inserts_batch {
             let ent = scope_extended_npc_to_system(ent, solar_system_id);
-            rt.npc_entities.entry(ent.ball_id).or_insert(ent);
+            debug_assert_eq!(ent.solar_system_id, solar_system_id);
+            part.npc_entities.entry(ent.ball_id).or_insert(ent);
         }
-        let _ = rt.remove_npc_entities_in_system(solar_system_id, removals.iter().copied());
+        let _ = part.remove_npc_entities(removals_vec);
     });
 }
 
-/// Read-only presence check against `npc_runtime` (`#1541`).
+/// Read-only presence check against `systems`'s NPC runtime (`#1541`).
 pub(crate) fn extended_npc_state_differs(
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
     solar_system_id: u32,
     expected_present: &[i64],
     expected_absent: &[i64],
 ) -> bool {
-    npc_runtime_store::read(npc_runtime, |rt| {
-        let has = |bid: &i64| {
-            rt.npc_entities
-                .get(bid)
-                .is_some_and(|e| e.solar_system_id == solar_system_id)
-        };
+    systems.read_npc_runtime_for_system_with(solar_system_id, |part| {
+        let has = |bid: &i64| part.npc_entities.contains_key(bid);
         expected_present.iter().any(|bid| !has(bid)) || expected_absent.iter().any(has)
-    })
-}
-
-/// System-scoped view over extended NPC entries during an atomic DB+runtime transaction (`#1541`).
-pub(crate) struct SystemExtendedNpcsTx<'a> {
-    solar_system_id: u32,
-    rt: &'a mut NpcRuntimeState,
-}
-
-impl SystemExtendedNpcsTx<'_> {
-    pub(crate) fn contains(&self, ball_id: i64) -> bool {
-        self.rt
-            .npc_entities
-            .get(&ball_id)
-            .is_some_and(|e| e.solar_system_id == self.solar_system_id)
-    }
-
-    pub(crate) fn remove(&mut self, ball_id: i64) -> Option<ExtendedNpcEntity> {
-        self.rt
-            .remove_npc_entity_in_system(self.solar_system_id, ball_id)
-    }
-
-    pub(crate) fn insert_if_absent(&mut self, entity: ExtendedNpcEntity) {
-        let entity = scope_extended_npc_to_system(entity, self.solar_system_id);
-        self.rt.npc_entities.entry(entity.ball_id).or_insert(entity);
-    }
-}
-
-/// Executes `f` atomically against an open DB snapshot transaction and system-scoped extended NPCs.
-pub(crate) fn with_mut_system_extended_npcs<R>(
-    db: &eve_db::WorldRepository,
-    npc_runtime: &NpcRuntimeLock,
-    solar_system_id: u32,
-    f: impl FnOnce(&mut eve_db::WorldStateSnapshot, &mut SystemExtendedNpcsTx<'_>) -> R,
-) -> R {
-    npc_runtime_store::with_mut_world_and_npc_runtime(db, npc_runtime, |snap, rt| {
-        let mut tx = SystemExtendedNpcsTx {
-            solar_system_id,
-            rt,
-        };
-        f(snap, &mut tx)
     })
 }
 
@@ -1737,7 +1695,6 @@ mod extended_npc_facade_tests {
     fn extended_npc_facade_updates_diff_and_tx_locks() {
         let (ctx, _session, _char_id, _ship_id, sys_a) = make_fighter_ctx_and_session();
         let sys_b = sys_a + 1;
-        let lock = ctx.systems.npc_runtime_lock();
 
         let mut live_a = sample_npc(301, sys_a, 17_001);
         live_a.target_id = Some(777);
@@ -1746,7 +1703,7 @@ mod extended_npc_facade_tests {
 
         let commits_before = ctx.db.tx_commit_count();
         apply_extended_npc_updates_in_system(
-            &lock,
+            &ctx.systems,
             sys_a,
             [sample_npc(301, sys_a, 99_999), sample_npc(303, sys_a, 17_003)],
             &[302],
@@ -1761,24 +1718,25 @@ mod extended_npc_facade_tests {
         assert!(has_extended_npc(&ctx, sys_b, 302));
 
         assert!(!extended_npc_state_differs(
-            &lock,
+            &ctx.systems,
             sys_a,
             &[301, 303],
             &[302],
         ));
         assert!(extended_npc_state_differs(
-            &lock,
+            &ctx.systems,
             sys_a,
             &[301, 304],
             &[],
         ));
 
-        with_mut_system_extended_npcs(&ctx.db, &lock, sys_a, |_, tx| {
-            assert!(tx.contains(301));
-            assert!(!tx.contains(302));
-            assert_eq!(tx.remove(302), None);
-            assert!(tx.remove(303).is_some());
-            tx.insert_if_absent(sample_npc(304, sys_a, 17_004));
+        let ent_304 = sample_npc(304, sys_a, 17_004);
+        ctx.systems.mutate_npc_runtime_for_system_sync(sys_a, move |part| {
+            assert!(part.npc_entities.contains_key(&301));
+            assert!(!part.npc_entities.contains_key(&302));
+            assert_eq!(part.remove_npc_entity(302), None);
+            assert!(part.remove_npc_entity(303).is_some());
+            part.npc_entities.entry(ent_304.ball_id).or_insert(ent_304);
         });
         assert!(!has_extended_npc(&ctx, sys_a, 303));
         assert!(has_extended_npc(&ctx, sys_a, 304));
@@ -1789,7 +1747,6 @@ mod extended_npc_facade_tests {
     fn extended_npc_facade_locks_batch_ai_step_and_any_system_helpers() {
         let (ctx, _session, _char_id, _ship_id, sys_a) = make_fighter_ctx_and_session();
         let sys_b = sys_a + 1;
-        let lock = ctx.systems.npc_runtime_lock();
 
         insert_extended_npc(&ctx, sys_a, sample_npc(401, sys_a, 18_001));
         insert_extended_npc(&ctx, sys_a, sample_npc(402, sys_a, 18_002));
@@ -1804,12 +1761,12 @@ mod extended_npc_facade_tests {
 
         // `remove_extended_npc_with_locks` enforces system scoping.
         assert_eq!(
-            remove_extended_npc_with_locks(&lock, sys_b, 401),
+            remove_extended_npc_with_locks(&ctx.systems, sys_b, 401),
             None
         );
         assert!(has_extended_npc(&ctx, sys_a, 401));
         let removed_401 =
-            remove_extended_npc_with_locks(&lock, sys_a, 401)
+            remove_extended_npc_with_locks(&ctx.systems, sys_a, 401)
                 .expect("removed 401 in sys_a");
         assert_eq!(removed_401.ball_id, 401);
         assert!(!has_extended_npc(&ctx, sys_a, 401));

@@ -305,6 +305,7 @@ async fn activate_scan_probe_launcher_and_scan_mgr_rpcs_end_to_end() {
         object_id: sys_id as i64,
         oid_str: "N=1:10".into(),
         ref_id: 10,
+        is_simulated_stub: false,
     };
 
     let anoms = handle_scan_and_wormhole_extras(
@@ -561,6 +562,7 @@ async fn set_activity_state_updates_probe_state_and_rejects_invalid_state() {
         object_id: sys_id as i64,
         oid_str: "N=1:11".into(),
         ref_id: 11,
+        is_simulated_stub: false,
     };
     crate::probe_test_helpers::seed_probe(
         &ctx,
@@ -714,6 +716,7 @@ async fn request_scans_evaluates_probe_strength_and_deviation_via_dogma_and_expe
         object_id: sys_id as i64,
         oid_str: "N=1:12".into(),
         ref_id: 12,
+        is_simulated_stub: false,
     };
 
     let now_unix = ctx.now_unix_secs();
@@ -929,6 +932,7 @@ async fn set_activity_state_blocks_sentinel_resurrection_and_foreign_probes() {
         object_id: sys_id as i64,
         oid_str: format!("scanMgr:{sys_id}"),
         ref_id: 950,
+        is_simulated_stub: false,
     };
 
     let active_pid = 890_700_001_i64;
@@ -1103,6 +1107,7 @@ async fn probe_scanning_read_purity_and_docked_guards() {
         object_id: 30_000_142,
         oid_str: "scanMgr:30000142".into(),
         ref_id: 77,
+        is_simulated_stub: false,
     };
 
     let mut docked = sess.clone();
@@ -1290,6 +1295,7 @@ async fn no_solar_system_rejected_purely_across_probe_rpcs_and_multi_arg_unbound
         object_id: 30_000_142,
         oid_str: "N=1:scanMgr".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
 
     let e0 = ctx.db.state_epoch();
@@ -1447,6 +1453,7 @@ async fn docked_expired_signatures_and_pochven_and_scan_inhibitor_persist() {
         object_id: pochven_sys as i64,
         oid_str: "N=1:21".into(),
         ref_id: 21,
+        is_simulated_stub: false,
     };
     let e0 = ctx.db.state_epoch();
     let c0 = ctx.db.tx_commit_count();
@@ -1660,6 +1667,7 @@ async fn docked_expired_signatures_and_pochven_and_scan_inhibitor_persist() {
         object_id: sys2 as i64,
         oid_str: "N=1:22".into(),
         ref_id: 22,
+        is_simulated_stub: false,
     };
     let target_dest = [1.0e10, 2.0e9, -3.0e9];
     let probe_updates = PyRep::Dict(vec![(
@@ -1776,6 +1784,7 @@ async fn scan_mgr_negative_guards_and_read_purity_across_probes_and_getters() {
         object_id: sys_id as i64,
         oid_str: format!("scanMgr:{sys_id}"),
         ref_id: 901,
+        is_simulated_stub: false,
     };
     let own_bound = BoundObjectEntry {
         character_id: char_id,
@@ -1910,6 +1919,7 @@ async fn recover_and_destroy_probe_guards_and_range_step_clamping() {
         object_id: sys_id as i64,
         oid_str: format!("scanMgr:{sys_id}"),
         ref_id: 951,
+        is_simulated_stub: false,
     };
 
     let active_pid = 890_601_001_i64;
@@ -2190,6 +2200,7 @@ async fn set_activity_state_enforces_8_probe_cap_across_relaunch_per_probe_and_b
         object_id: sys_id as i64,
         oid_str: format!("scanMgr:{sys_id}"),
         ref_id: 960,
+        is_simulated_stub: false,
     };
     let kw = HashMap::new();
     let mut launch_kw = HashMap::new();
@@ -2716,6 +2727,7 @@ async fn zero_anomaly_system_read_paths_stay_readonly_after_initialization() {
         object_id: sys_id as i64,
         oid_str: format!("scanMgr:{sys_id}"),
         ref_id: 11,
+        is_simulated_stub: false,
     };
 
     // Repeated GetSystemScanMgr, SignalTrackerRegister, GetSignatures, GetAnomalies, and
@@ -3002,6 +3014,7 @@ async fn rt_109_poisoned_probe_locks_recover_cleanly_on_read_and_write() {
         object_id: sys_id as i64,
         oid_str: format!("scanMgr:{sys_id}"),
         ref_id: 991,
+        is_simulated_stub: false,
     };
 
     // RequestScans and DestroyProbe must still recover poisoned Cold locks cleanly without waking Cold systems.
@@ -3221,6 +3234,7 @@ async fn cold_system_probe_arrivals_scans_recover_and_destroy_keep_system_cold()
         object_id: cold_sys as i64,
         oid_str: format!("scanMgr:{cold_sys}"),
         ref_id: 992,
+        is_simulated_stub: false,
     };
     let move_dict = PyRep::Dict(vec![(
         PyRep::Integer(pid_rec),
@@ -3524,6 +3538,7 @@ async fn active_probe_scan_contexts_are_ephemeral_across_eviction_and_crash_lost
         object_id: sys_id as i64,
         oid_str: format!("scanMgr:{sys_id}"),
         ref_id: 995,
+        is_simulated_stub: false,
     };
 
     handle_scan_and_wormhole_extras(
@@ -3654,6 +3669,7 @@ async fn cold_request_scans_preserves_ephemeral_scan_context_and_emits_completio
         object_id: cold_sys as i64,
         oid_str: format!("scanMgr:{cold_sys}"),
         ref_id: 996,
+        is_simulated_stub: false,
     };
 
     // 1. Cold RequestScans pushes an ephemeral scan context without waking cold_sys, and
@@ -4179,6 +4195,7 @@ async fn g3q_r6_p0_01_negative_reservations_ignored_by_expiry_recovery_and_count
     let bound = BoundObjectEntry {
         bound_id: 993, session_id: sess.session_id, user_id: sess.user_id.unwrap_or(1),
         character_id: char_id, service: "scanMgr".into(), object_id: sys_id as i64, oid_str: format!("scanMgr:{sys_id}"), ref_id: 993,
+        is_simulated_stub: false,
     };
     ctx.db.acquire_online_lock(1, sess.session_id, Some(char_id), true, ctx.now_unix_secs()).expect("online lock");
     assert!(handle_scan_and_wormhole_extras(&ctx, &mut sess, Some(&bound), "scanMgr", "DestroyProbe", &[PyRep::Integer(990_201)], &kw).await.unwrap().is_ok());

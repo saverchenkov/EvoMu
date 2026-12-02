@@ -817,6 +817,8 @@ async fn test_ch5_gm_spawn_veldspar_1230_in_space_delivers_add_balls2() {
         }),
         "in-space observer must receive AddBalls2 for /spawn 1230: {obs_evs:?}"
     );
+    // Advance one Destiny tick past `AddBalls2` stamp so `/unspawn` emits `RemoveBalls` immediately (`#933`).
+    handle.step_manual(1.0).await.expect("step tick after /spawn 1230");
 
     let unspawn_rep = ctx
         .dispatch_rpc(

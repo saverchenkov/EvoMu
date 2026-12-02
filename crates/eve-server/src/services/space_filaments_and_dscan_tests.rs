@@ -174,6 +174,7 @@ async fn cone_scan_filters_angles_inhibitors_cloaks_and_docks() {
         object_id: sys_id as i64,
         oid_str: format!("N=1:{sys_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let kw = HashMap::new();
 

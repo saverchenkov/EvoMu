@@ -330,7 +330,7 @@ where
 pub(crate) fn spawn_specialized_npc_batch_in_seed_ctx_with_start_id(
     target: &mut crate::services::pve_content_providers::ActivationBallSink<'_, '_>,
     sde: &eve_sde::SdeRegistry,
-    npc_runtime: &crate::services::npc_runtime_store::NpcRuntimeLock,
+    systems: &crate::system_actor::SystemRegistry,
     specs: &[(u32, &str, u32, DVec3)],
     start_ball_id: i64,
 ) -> Vec<i64> {
@@ -360,12 +360,12 @@ pub(crate) fn spawn_specialized_npc_batch_in_seed_ctx_with_start_id(
         spawned_ids.push(ball_id);
     }
     crate::combat::npc_ai_weapons_loot::clear_extended_npc_weapon_runtime_with_rt(
-        npc_runtime,
+        systems,
         solar_system_id,
         &spawned_ids,
     );
     insert_extended_npcs_with_locks(
-        npc_runtime,
+        systems,
         solar_system_id,
         built.into_iter().map(|(_, entity)| entity),
     );
@@ -377,7 +377,7 @@ pub(crate) fn spawn_specialized_npc_batch_in_seed_ctx(
     target: &mut crate::services::pve_content_providers::ActivationBallSink<'_, '_>,
     sde: &eve_sde::SdeRegistry,
     db: &eve_db::WorldRepository,
-    npc_runtime: &crate::services::npc_runtime_store::NpcRuntimeLock,
+    systems: &crate::system_actor::SystemRegistry,
     specs: &[(u32, &str, u32, DVec3)],
 ) -> Vec<i64> {
     if specs.is_empty() {
@@ -392,7 +392,7 @@ pub(crate) fn spawn_specialized_npc_batch_in_seed_ctx(
     spawn_specialized_npc_batch_in_seed_ctx_with_start_id(
         target,
         sde,
-        npc_runtime,
+        systems,
         specs,
         start_ball_id,
     )
@@ -648,17 +648,18 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
     );
     let mut npcs_in_sys = extended_npcs_in_system(ctx, solar_system_id);
     let (has_scram, prev_npc_scram_targets, is_debugged) =
-        crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-            let scram_opt = rt.npc_scrambled_ships.get(&solar_system_id);
-            let has_scram = scram_opt.is_some_and(|s| !s.is_empty());
-            let prev_scram = scram_opt.cloned().unwrap_or_default();
-            let debugged = !rt.behavior_debugging_active.is_empty();
+        ctx.systems.read_npc_runtime_for_system_with(solar_system_id, |part| {
+            let has_scram = !part.npc_scrambled_ships.is_empty();
+            let prev_scram = part.npc_scrambled_ships.clone();
+            let debugged = !part.behavior_debugging_active.is_empty();
             (has_scram, prev_scram, debugged)
         });
     let has_system_weapon_runtime =
-        crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(ctx, |wrt| {
-            wrt.keys().any(|&(sid, _)| sid == solar_system_id)
-        });
+        crate::combat::npc_ai_weapons_loot::with_extended_npc_weapon_runtime(
+            ctx,
+            solar_system_id,
+            |wrt| !wrt.is_empty(),
+        );
     if npcs_in_sys.is_empty() && has_system_weapon_runtime {
         crate::combat::npc_ai_weapons_loot::finalize_system_weapon_runtime_step(
             ctx,
@@ -1735,14 +1736,10 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
         );
     }
     if need_scram_write {
-        crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-            if !active_npc_scram_targets.is_empty() {
-                rt.npc_scrambled_ships
-                    .insert(solar_system_id, active_npc_scram_targets);
-            } else if has_scram {
-                rt.npc_scrambled_ships.remove(&solar_system_id);
-            }
-        });
+        ctx.systems
+            .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+                part.npc_scrambled_ships = active_npc_scram_targets;
+            });
     }
     if !cleared_ids.is_empty() || has_system_weapon_runtime || !attacked_npc_ids.is_empty() {
         crate::combat::npc_ai_weapons_loot::finalize_system_weapon_runtime_step(
@@ -1794,7 +1791,7 @@ pub fn record_npc_threat_event(
         .find_map(|id| ctx.living_world.get_convoy(id))
         .filter(|c| c.archetype == crate::living_world::NpcArchetype::MiningOp).map(|c| c.current_system_id);
     if let Some(sys_id) = mining_sys_opt {
-        mutate_extended_npcs_in_system(ctx, sys_id, |npc| {
+        mutate_extended_npcs_in_system(ctx, sys_id, move |npc| {
             if matches!(
                 npc.archetype.as_str(),
                 "Navy" | "CaldariNavy" | "MinmatarNavy" | "AmarrNavy" | "GallenteNavy"
@@ -1805,7 +1802,7 @@ pub fn record_npc_threat_event(
             }
         });
     }
-    let relay_sys_opt = mutate_extended_npc_any_system(ctx, npc_ball_id, |npc| {
+    let relay_sys_opt = mutate_extended_npc_any_system(ctx, npc_ball_id, move |npc| {
         if npc.archetype == "TransmissionRelay" || npc.type_id == 41_589 {
             return Some(npc.solar_system_id);
         }
@@ -1896,9 +1893,10 @@ async fn destroy_specialized_npc_with_hint_inner(
     crate::services::fleet_social::fleet_social_finder_tactical::clear_destroyed_target_tag(ctx, npc_ball_id);
 
     let npc_opt = remove_extended_npc(ctx, solar_system_id, npc_ball_id).or_else(|| {
-        crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-            rt.destroyed_npc_cache.remove(&npc_ball_id)
-        })
+        ctx.systems
+            .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+                part.destroyed_npc_cache.remove(&npc_ball_id)
+            })
     });
     crate::combat::npc_ai_weapons_loot::clear_extended_npc_weapon_runtime(
         ctx,

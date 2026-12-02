@@ -890,9 +890,22 @@ fn handle_item_get_info(
                     snap.combat_crimewatch_state
                         .is_recently_destroyed_item_id(raw_id)
                 })
-                || crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-                    rt.destroyed_npc_cache.contains_key(&raw_id)
-                }));
+                || session
+                    .solar_system_id
+                    .filter(|&sid| sid > 0)
+                    .or_else(|| {
+                        ctx.db.with_snapshot(|snap| {
+                            snap.characters
+                                .get(&char_id)
+                                .map(|c| c.solar_system_id)
+                                .filter(|&sid| sid > 0)
+                        })
+                    })
+                    .is_some_and(|sys_id| {
+                        ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
+                            part.destroyed_npc_cache.contains_key(&raw_id)
+                        })
+                    }));
         if is_destroyed_entity {
             return Ok(PyRep::None);
         }

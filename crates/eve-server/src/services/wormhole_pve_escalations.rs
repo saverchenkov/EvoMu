@@ -12,7 +12,6 @@ use crate::services::combat_crimewatch::{
     insert_extended_npc, insert_extended_npcs, insert_extended_npcs_with_locks,
     mutate_extended_npc, remove_extended_npcs, ExtendedNpcEntity,
 };
-use crate::services::npc_runtime_store::NpcRuntimeLock;
 use crate::services::pve_exploration::{
     with_pve_exploration_reg, with_pve_exploration_reg_db, ItemId,
 };
@@ -97,7 +96,6 @@ pub async fn spawn_upgraded_avengers_core(
     systems: &Arc<SystemRegistry>,
     db: &Arc<WorldRepository>,
     sde: &Arc<SdeRegistry>,
-    npc_runtime: &NpcRuntimeLock,
     solar_system_id: SolarSystemId,
     wh_class: u8,
     center: DVec3,
@@ -182,7 +180,7 @@ pub async fn spawn_upgraded_avengers_core(
         ids.push(bid);
     }
     if !entities.is_empty() {
-        insert_extended_npcs_with_locks(npc_runtime, solar_system_id, entities);
+        insert_extended_npcs_with_locks(systems, solar_system_id, entities);
     }
     ids
 }
@@ -194,7 +192,6 @@ pub async fn spawn_decloaked_transmission_relay_core(
     systems: &Arc<SystemRegistry>,
     db: &Arc<WorldRepository>,
     sde: &Arc<SdeRegistry>,
-    npc_runtime: &NpcRuntimeLock,
     solar_system_id: SolarSystemId,
     site_id: &str,
     pos: [f64; 3],
@@ -298,7 +295,7 @@ pub async fn spawn_decloaked_transmission_relay_core(
         sleeper_wh_class: 6,
         custom_cargo_loot: None,
     };
-    insert_extended_npcs_with_locks(npc_runtime, solar_system_id, [entity]);
+    insert_extended_npcs_with_locks(systems, solar_system_id, [entity]);
 
     with_pve_exploration_reg_db(db, now_unix, |reg| {
         reg.active_relays.insert(
@@ -741,7 +738,6 @@ pub async fn step_wormhole_pve_system(
             &ctx.systems,
             &ctx.db,
             &ctx.sde,
-            &ctx.systems.npc_runtime_lock(),
             solar_system_id,
             wh_c,
             DVec3::from_array(site_pos),
@@ -777,7 +773,7 @@ pub async fn step_wormhole_pve_system(
             &ctx.systems,
             &ctx.db,
             &ctx.sde,
-            &ctx.systems.npc_runtime_lock(),
+            &ctx.systems,
             solar_system_id,
             wh_c,
             1,
@@ -807,7 +803,6 @@ pub async fn step_wormhole_pve_system(
             &ctx.systems,
             &ctx.db,
             &ctx.sde,
-            &ctx.systems.npc_runtime_lock(),
             solar_system_id,
             &site_id,
             site_pos,
@@ -824,7 +819,7 @@ pub async fn step_wormhole_pve_system(
         warped_positions.push((drifter_bid, next_pos));
     }
     for (drifter_bid, next_pos) in warped_positions {
-        mutate_extended_npc(ctx, solar_system_id, drifter_bid, |npc| {
+        mutate_extended_npc(ctx, solar_system_id, drifter_bid, move |npc| {
             npc.spawn_position = next_pos;
         });
     }
