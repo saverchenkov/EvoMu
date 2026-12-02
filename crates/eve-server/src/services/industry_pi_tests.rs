@@ -345,23 +345,29 @@ fn planet_mgr_resource_rpcs_and_p0_extraction_resolve_correctly() {
     .unwrap_err();
     assert_eq!(err_no_rs.code, "PISkillRequiredToSurveyPlanetResources");
 
-    // Seed Remote Sensing I (max range 1 ly) and pick a planet outside 1 ly without a colony -> range failure.
-    let far_planet_id = ctx
+    // Seed Remote Sensing I (max range 1 ly) and pick a deterministic harvestable planet outside 1 ly without a colony -> range failure.
+    let c_sys = ctx.sde.solar_systems.get(&sys_id).expect("Jita in SDE");
+    let (_, far_planet_id) = ctx
         .sde
         .celestials_by_system
         .iter()
-        .find_map(|(&sid, cels)| {
+        .filter_map(|(&sid, cels)| {
             let p_sys = ctx.sde.solar_systems.get(&sid)?;
-            let c_sys = ctx.sde.solar_systems.get(&sys_id)?;
             let dx = p_sys.galactic_pos_ly[0] - c_sys.galactic_pos_ly[0];
             let dy = p_sys.galactic_pos_ly[1] - c_sys.galactic_pos_ly[1];
             let dz = p_sys.galactic_pos_ly[2] - c_sys.galactic_pos_ly[2];
             let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-            (dist > 1.5)
-                .then(|| cels.iter().find(|c| c.group_id == 7).map(|c| c.celestial_id))
-                .flatten()
+            (dist > 1.5).then(|| {
+                cels.iter()
+                    .filter(|c| {
+                        c.group_id == 7 && !list_sde_planet_p0_resources(&ctx, sid, c.celestial_id).is_empty()
+                    })
+                    .map(|c| (sid, c.celestial_id))
+                    .min()
+            })?
         })
-        .expect("distant planet in SDE > 1.5 ly from Jita");
+        .min()
+        .expect("deterministic distant harvestable planet in SDE > 1.5 ly from Jita");
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.entry(char_id).or_default().insert(
             13279,
@@ -1753,38 +1759,48 @@ fn cancel_and_complete_job_enforce_db_authoritative_corp_roles_and_membership() 
 
 #[test]
 fn planet_info_fails_without_celestial_metadata_and_pause_view_matches_sync() {
-    // 1. Missing planet celestial metadata (`celestial_index: None` or `radius <= 0`) must fail
-    // rather than synthesizing type 11 / index 1 / radius 5_000_000.0.
+    // 1. Missing/invalid planet celestial metadata (`radius <= 0`, `NaN`, `celestial_index: None`,
+    // or `type_id == 0`) must fail individually rather than synthesizing fallback values.
     let mut ctx = make_test_context();
     let planet_id = 40_009_080_i64;
     let sys_id = 30_000_142_u32;
     let char_id = 90_000_001_i64;
     let mut sess = char_session(char_id, 98_000_001);
+    let orig_sde = Arc::clone(&ctx.sde);
 
-    let mut broken_sde = (*ctx.sde).clone();
-    if let Some(cels) = Arc::make_mut(&mut broken_sde.celestials_by_system).get_mut(&sys_id) {
-        if let Some(p) = cels.iter_mut().find(|c| c.celestial_id == planet_id) {
-            p.radius = 0.0;
-            p.celestial_index = None;
+    let mutations: [(&str, fn(&mut eve_sde::CelestialInfo)); 4] = [
+        ("zero_radius", |p| p.radius = 0.0),
+        ("nan_radius", |p| p.radius = f64::NAN),
+        ("missing_celestial_index", |p| p.celestial_index = None),
+        ("zero_type_id", |p| p.type_id = 0),
+    ];
+    for (label, mutate) in mutations {
+        let mut broken_sde = (*orig_sde).clone();
+        if let Some(cels) = Arc::make_mut(&mut broken_sde.celestials_by_system).get_mut(&sys_id) {
+            if let Some(p) = cels.iter_mut().find(|c| c.celestial_id == planet_id) {
+                mutate(p);
+            }
         }
+        ctx.sde = Arc::new(broken_sde);
+        let err = handle(
+            &ctx,
+            &mut sess,
+            "planetMgr",
+            "GetPlanetInfo",
+            &[PyRep::Integer(planet_id)],
+            &HashMap::new(),
+            None,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.code, "NotFound", "{label} must fail closed");
     }
-    ctx.sde = Arc::new(broken_sde);
-    let err = handle(
-        &ctx,
-        &mut sess,
-        "planetMgr",
-        "GetPlanetInfo",
-        &[PyRep::Integer(planet_id)],
-        &HashMap::new(),
-        None,
-    )
-    .unwrap()
-    .unwrap_err();
-    assert_eq!(err.code, "NotFound");
+    ctx.sde = orig_sde;
 
     // 2. Read-only `GetJob` projection uses the exact same transition logic as `sync_industry_job_pause_states`:
     // when an offline facility has paused an active job and later comes online, read view matches synced state.
     let ctx2 = make_test_context();
+    ctx2.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(1_800_000_000)));
     let struct_id = 1_000_009_111_001_i64;
     let svc_mod_id = 1_000_009_111_002_i64;
     let job_id = 99_881_i64;
