@@ -324,6 +324,9 @@ async fn roamer_selection_waypoints_npc_sync_patrol_and_ended_campaign_cleanup()
     assert_eq!(synth_wps.len(), 3);
     assert_eq!(synth_wps[0], DVec3::new(12_000.0, 0.0, 4_000.0));
 
+    // Wake the live target system before spawning roamers (`#1542`: sync skips cold systems).
+    let sh = ctx.systems.get_or_spawn(sys_id);
+
     // Spawn Pirate roamer (c_st=3), Enforcer (s_st=5), and CI Sentry (79_507 at s_st=5)
     sync_insurgency_system_npcs(&ctx, FACTION_GURISTAS, 500_001, sys_id, 3, 5).await;
     let pir_bid = find_npc_entity_in_system(&ctx, sys_id, |npc| {
@@ -339,7 +342,6 @@ async fn roamer_selection_waypoints_npc_sync_patrol_and_ended_campaign_cleanup()
     assert!(pir_bid > 0 && enf_bid > 0 && ci_bid > 0);
 
     // Move pirate roamer > 15 km from spawn_position to exercise idle patrol stepping (`arrived_positions` + warp/goto)
-    let sh = ctx.systems.get_or_spawn(sys_id);
     assert!(sh.set_ball_position(pir_bid, real_wps[1] + DVec3::new(12_000.0, 0.0, 4_000.0)).await);
     sh.set_movement_mode(enf_bid, MovementMode::new_warp(DVec3::ZERO, DVec3::new(500_000.0, 0.0, 0.0), 3.0))
         .await

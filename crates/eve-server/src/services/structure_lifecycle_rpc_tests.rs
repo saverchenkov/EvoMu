@@ -605,7 +605,7 @@ async fn handle_anchor_10arg_treats_xz_offsets_as_relative_to_ship_gh995() {
             n.event == "OnItemChange"
                 && matches!(
                     n.args.as_slice(),
-                    [PyRep::DBRow { columns, .. }, PyRep::Dict(_)]
+                    [PyRep::DBRow { columns, .. }, PyRep::Dict(_), PyRep::None]
                         if columns.iter().any(|(k, v)| k == "itemID" && v.as_i64() == Some(item_ok))
                             && columns.iter().any(|(k, v)| k == "locationID" && v.as_i64() == Some(6))
                 )

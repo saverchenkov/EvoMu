@@ -162,6 +162,14 @@ async fn jettison_explicit_ids_deliver_guards_and_dropoff_distance_and_specializ
     let sid = 10_000_918_002_i64;
     seed_char_corp_ship(&ctx, char_id, corp_id, sys_id, ship_id);
     seed_char_corp_ship(&ctx, recip_id, corp_id, sys_id, ship_id + 1);
+    // `seed_char_corp_ship` overwrites `corporations[corp_id].ceo_id` and `members` on the second call;
+    // restore `char_id` as CEO while keeping both pilots in `corp_id` (`#1194` DB-only corp roles).
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(corp) = snap.corporations.get_mut(&corp_id) {
+            corp.ceo_id = char_id;
+            corp.members.insert(char_id);
+        }
+    });
     seed_structure(&ctx, sid, st_tid, corp_id, sys_id, life::STATE_SHIELD_VULNERABLE, 60);
 
     ctx.db.with_mut_snapshot(|snap| {
