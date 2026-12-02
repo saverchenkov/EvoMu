@@ -825,7 +825,7 @@ fn nested_substream_save_count_amplification_and_partial_header_bounds() {
         args: Box::new(PyRep::Tuple(vec![
             PyRep::Integer(6),
             source.clone(),
-            dest,
+            dest.clone(),
             PyRep::Integer(9001),
             PyRep::None,
             PyRep::Dict(Vec::new()),
@@ -838,18 +838,64 @@ fn nested_substream_save_count_amplification_and_partial_header_bounds() {
         None
     );
 
-    // Malformed frame with `save_count = MAX_COLLECTION_LEN` and SAVE_FLAG on the outer `CallReq`
-    // and inner `source` recovers `(6, source)` without allocating a 131,072-entry slot vector.
+    // Malformed frame with `save_count = MAX_COLLECTION_LEN`, `SAVE_FLAG` on outer `CallReq` AND
+    // on inner `source` (`BoundedSparse` storage), plus trailing map padded to `MAX_COLLECTION_LEN`
+    // recovers `(6, source)` without pre-allocating a 131,072-entry slot vector.
+    let source_wire = encode(&source);
+    let dest_wire = encode(&dest);
     let mut big_save_call = Vec::with_capacity(raw_call.len() + MAX_COLLECTION_LEN * 4);
     big_save_call.push(MARSHAL_HEADER_BYTE);
     big_save_call.extend_from_slice(&(MAX_COLLECTION_LEN as u32).to_le_bytes());
-    big_save_call.push(raw_call[5] | SAVE_FLAG);
-    big_save_call.extend_from_slice(&raw_call[6..raw_call.len() - 4]); // truncate tail too
-    big_save_call.extend_from_slice(&(MAX_COLLECTION_LEN as u32).to_le_bytes());
-    big_save_call.resize(big_save_call.len() + (MAX_COLLECTION_LEN - 1) * 4, 0);
+    big_save_call.push(raw_call[5] | SAVE_FLAG); // CallReq PyObject with SAVE_FLAG (slot 1)
+    let source_off = raw_call
+        .windows(source_wire.len() - 5)
+        .position(|w| w == &source_wire[5..])
+        .expect("source wire bytes inside encoded CallReq");
+    let dest_off = raw_call
+        .windows(dest_wire.len() - 5)
+        .position(|w| w == &dest_wire[5..])
+        .expect("dest wire bytes inside encoded CallReq");
+    big_save_call.extend_from_slice(&raw_call[6..source_off]);
+    big_save_call.push(source_wire[5] | SAVE_FLAG); // inner `source` PyObject with SAVE_FLAG (slot 2)
+    big_save_call.extend_from_slice(&raw_call[source_off + 1..dest_off]); // truncate packet tail
+    big_save_call.extend_from_slice(&1u32.to_le_bytes()); // outer CallReq slot 1
+    big_save_call.extend_from_slice(&2u32.to_le_bytes()); // inner `source` slot 2
+    big_save_call.resize(big_save_call.len() + (MAX_COLLECTION_LEN - 2) * 4, 0);
     assert_eq!(
         decode_partial_call_header(&big_save_call, MAX_FRAME_SIZE, MAX_DECODED_NODES),
-        Some(PyRep::Tuple(vec![PyRep::Integer(6), source]))
+        Some(PyRep::Tuple(vec![PyRep::Integer(6), source.clone()]))
+    );
+
+    // Outer zlib + compressed inner `PySubStream` share `remaining_inflate_budget`: combined
+    // inflated bytes > `max_inflate_bytes` must return `None`, while exact budget succeeds.
+    let inner_payload = vec![b'z'; 512];
+    let inner_raw = encode(&PyRep::Bytes(inner_payload.clone()));
+    let mut inner_z = ZlibEncoder::new(Vec::new(), Compression::default());
+    inner_z.write_all(&inner_raw).unwrap();
+    let inner_z_bytes = inner_z.finish().unwrap();
+
+    let mut sub_call_body = vec![MARSHAL_HEADER_BYTE, 0, 0, 0, 0];
+    sub_call_body.push(MarshalOpcode::PyTwoTuple as u8);
+    sub_call_body.push(MarshalOpcode::PyByte as u8);
+    sub_call_body.push(6);
+    sub_call_body.push(MarshalOpcode::PySubStream as u8);
+    sub_call_body.push(inner_z_bytes.len() as u8);
+    sub_call_body.extend_from_slice(&inner_z_bytes);
+
+    let mut outer_z = ZlibEncoder::new(Vec::new(), Compression::default());
+    outer_z.write_all(&sub_call_body).unwrap();
+    let outer_z_bytes = outer_z.finish().unwrap();
+    let combined_inflate = sub_call_body.len() + inner_raw.len();
+    assert_eq!(
+        decode_partial_call_header(&outer_z_bytes, combined_inflate - 1, MAX_DECODED_NODES),
+        None
+    );
+    assert_eq!(
+        decode_partial_call_header(&outer_z_bytes, combined_inflate, MAX_DECODED_NODES),
+        Some(PyRep::Tuple(vec![
+            PyRep::Integer(6),
+            PyRep::SubStream(Box::new(PyRep::Bytes(inner_payload)))
+        ]))
     );
 
     // Out-of-range save map index (`save_count + 1`) on outer CallReq must fail cleanly.

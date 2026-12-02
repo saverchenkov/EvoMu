@@ -1005,6 +1005,26 @@ fn depth_64_valid_roundtrip_and_depth_65_rejection_survive_small_stack() {
             let depth_65 = PyRep::Tuple(vec![depth_64]);
             assert_eq!(try_encode(&depth_65), Err(ProtoError::RecursionLimitExceeded));
             assert_eq!(encode_zlib(&depth_65), Err(ProtoError::RecursionLimitExceeded));
+
+            // Infallible `encode` uses `MAX_ENCODE_DEPTH` (128), so depth 65 encodes to wire
+            // (which `decode` still rejects at `MAX_RECURSION_DEPTH`), while depth 129 returns empty.
+            let depth_65_wire = encode(&depth_65);
+            assert!(!depth_65_wire.is_empty());
+            assert_eq!(decode(&depth_65_wire), Err(ProtoError::RecursionLimitExceeded));
+
+            let mut depth_128 = depth_65;
+            for _ in (MAX_RECURSION_DEPTH + 1)..MAX_ENCODE_DEPTH {
+                depth_128 = PyRep::Tuple(vec![depth_128]);
+            }
+            assert!(
+                !encode(&depth_128).is_empty(),
+                "infallible encode accepts up to MAX_ENCODE_DEPTH ({MAX_ENCODE_DEPTH})"
+            );
+            let depth_129 = PyRep::Tuple(vec![depth_128]);
+            assert!(
+                encode(&depth_129).is_empty(),
+                "infallible encode rejects depth > MAX_ENCODE_DEPTH with an empty frame"
+            );
         })
         .expect("spawn depth-64 small-stack test thread");
 
@@ -1058,21 +1078,49 @@ fn write_size_ex_dbrow_caps_and_pre_push_error_cleanliness() {
         vec![("c", crate::DbColumnType::I8); 32];
     let medium_row =
         crate::DBRowDescriptor::new(medium_defs).build_dbrow(vec![PyRep::Integer(1); 32]);
-    assert!(matches!(
-        try_encode_with_limits(&medium_row, 300),
-        Err(ProtoError::FrameTooLarge(_))
-    ));
-    let near_full = PyRep::Tuple(vec![
-        PyRep::Bytes(vec![b'x'; MAX_FRAME_SIZE - 400]),
+    let exact_wire_len = encode(&medium_row).len();
+    assert!(
+        try_encode_with_limits(&medium_row, exact_wire_len).is_ok(),
+        "DBRow fitting exact wire budget ({exact_wire_len} bytes) must succeed"
+    );
+    assert_eq!(
+        try_encode_with_limits(&medium_row, exact_wire_len - 1),
+        Err(ProtoError::FrameTooLarge(exact_wire_len))
+    );
+
+    // Compressible zero-RLE `DBRow` whose unpacked `expected_bytes` (800 B = 100 * 8B I8) exceeds
+    // its compressed wire size must still succeed when `max_frame_bytes == wire_len`.
+    let zero_defs: Vec<(&str, crate::DbColumnType)> =
+        vec![("a", crate::DbColumnType::I8); 100];
+    let zero_row =
+        crate::DBRowDescriptor::new(zero_defs).build_dbrow(vec![PyRep::Integer(0); 100]);
+    let zero_wire_len = encode(&zero_row).len();
+    assert!(
+        zero_wire_len < 800,
+        "expected compressed zero-RLE wire length ({zero_wire_len}) < 800 unpacked bytes"
+    );
+    assert!(
+        try_encode_with_limits(&zero_row, zero_wire_len).is_ok(),
+        "zero-RLE compressible DBRow fitting compressed wire budget must not be falsely rejected"
+    );
+
+    let fits_near_full = PyRep::Tuple(vec![
+        PyRep::Bytes(vec![b'x'; MAX_FRAME_SIZE - exact_wire_len - 16]),
+        medium_row.clone(),
+    ]);
+    assert!(try_encode(&fits_near_full).is_ok());
+
+    let overflows_near_full = PyRep::Tuple(vec![
+        PyRep::Bytes(vec![b'x'; MAX_FRAME_SIZE - exact_wire_len + 32]),
         medium_row,
     ]);
     assert!(matches!(
-        try_encode(&near_full),
+        try_encode(&overflows_near_full),
         Err(ProtoError::FrameTooLarge(_))
     ));
 
-    // 3. Depth/collection/room checks run before first push so internal encoder buffer stays clean
-    //    and `encode_rep_into_iter` preserves caller's `out` state (no dangling opcode on Err).
+    // 3. Depth/collection/room checks run before first push so `EncoderState::frames[0]` is
+    //    untouched on header check failure (`encode_rep_into_iter` leaves caller's `out` empty).
     let mut existing = vec![0x7E, 0, 0, 0, 0];
     let over_depth_sub = {
         let mut r = PyRep::None;
@@ -1090,22 +1138,29 @@ fn write_size_ex_dbrow_caps_and_pre_push_error_cleanliness() {
     );
     assert!(existing.is_empty());
 
-    let mut small_state = EncoderState::new(vec![0x7E, 0, 0, 0, 0], EncodeLimits::strict(8)).unwrap();
-    let mut work = Vec::new();
-    assert!(matches!(
-        expand_encode_rep(
-            &PyRep::SubStream(Box::new(PyRep::None)),
-            0,
-            &mut small_state,
-            &mut work
-        ),
-        Err(ProtoError::FrameTooLarge(_))
-    ));
-    assert_eq!(
-        small_state.frames[0],
-        vec![0x7E, 0, 0, 0, 0],
-        "open_substream failure must not leave a dangling PySubStream opcode"
-    );
+    let failing_headers = [
+        PyRep::SubStream(Box::new(PyRep::None)),
+        PyRep::KeyVal([("k".into(), PyRep::Integer(1))].into_iter().collect()),
+        PyRep::Rowset {
+            columns: vec!["c".into()],
+            rows: vec![vec![PyRep::Integer(1)]],
+        },
+        PyRep::PySet(vec![PyRep::Integer(1)]),
+    ];
+    for rep in &failing_headers {
+        let mut small_state =
+            EncoderState::new(vec![0x7E, 0, 0, 0, 0], EncodeLimits::strict(8)).unwrap();
+        let mut work = Vec::new();
+        assert!(matches!(
+            expand_encode_rep(rep, 0, &mut small_state, &mut work),
+            Err(ProtoError::FrameTooLarge(_))
+        ));
+        assert_eq!(
+            small_state.frames[0],
+            vec![0x7E, 0, 0, 0, 0],
+            "failed header check must not leave a partial or dangling opcode"
+        );
+    }
 }
 
 #[test]

@@ -255,6 +255,12 @@ impl EncoderState {
         if !cols.is_empty() {
             self.check_depth(item_depth)?;
         }
+        let needed = cols
+            .iter()
+            .fold(list_header_encoded_len(cols.len()), |acc, c| {
+                acc.saturating_add(wstring_encoded_len(c))
+            });
+        self.reserve_room(needed)?;
         self.emit_list_header(cols.len())?;
         for c in cols {
             self.emit_wstring(c)?;
@@ -324,6 +330,45 @@ enum EncodeTask<'a> {
         depth: usize,
     },
     FinishSubStream,
+}
+
+const fn size_ex_encoded_len(len: usize) -> usize {
+    if len < 0xFF {
+        1
+    } else {
+        5
+    }
+}
+
+const fn bytes_atom_encoded_len(len: usize) -> usize {
+    match len {
+        0 => 1,
+        1 => 2,
+        2..=0xFF => 2 + len,
+        _ => 1 + 5 + len,
+    }
+}
+
+const fn wstring_encoded_len(s: &str) -> usize {
+    if s.is_empty() {
+        1
+    } else {
+        1 + size_ex_encoded_len(s.len()) + s.len()
+    }
+}
+
+const fn list_header_encoded_len(len: usize) -> usize {
+    match len {
+        0 | 1 => 1,
+        n => 1 + size_ex_encoded_len(n),
+    }
+}
+
+fn string_list_encoded_len(cols: &[String]) -> usize {
+    cols.iter()
+        .fold(list_header_encoded_len(cols.len()), |acc, c| {
+            acc.saturating_add(wstring_encoded_len(c))
+        })
 }
 
 static ENCODE_NONE_FALLBACK: PyRep = PyRep::None;
@@ -500,6 +545,11 @@ fn expand_encode_rep<'a>(
             if !map.is_empty() {
                 state.check_depth(depth + 2)?;
             }
+            let hdr_bytes = 1usize
+                .saturating_add(bytes_atom_encoded_len(V24_KEYVAL_CLASS.len()))
+                .saturating_add(1)
+                .saturating_add(size_ex_encoded_len(map.len()));
+            state.reserve_room(hdr_bytes)?;
             state.push_u8(MarshalOpcode::PyObject as u8)?;
             state.emit_bytes_atom(V24_KEYVAL_CLASS.as_bytes())?;
             state.push_u8(MarshalOpcode::PyDict as u8)?;
@@ -527,6 +577,15 @@ fn expand_encode_rep<'a>(
             if !columns.is_empty() || !rows.is_empty() {
                 state.check_depth(depth + 3)?;
             }
+            let hdr_bytes = 1usize
+                .saturating_add(bytes_atom_encoded_len(V24_ROWSET_CLASS.len()))
+                .saturating_add(2) // PyDict + size_ex(3)
+                .saturating_add(string_list_encoded_len(columns))
+                .saturating_add(wstring_encoded_len("header"))
+                .saturating_add(1 + size_ex_encoded_len(V24_ROW_CLASS.len()) + V24_ROW_CLASS.len())
+                .saturating_add(wstring_encoded_len("RowClass"))
+                .saturating_add(list_header_encoded_len(rows.len()));
+            state.reserve_room(hdr_bytes)?;
             state.push_u8(MarshalOpcode::PyObject as u8)?;
             state.emit_bytes_atom(V24_ROWSET_CLASS.as_bytes())?;
             state.push_u8(MarshalOpcode::PyDict as u8)?;
@@ -558,6 +617,17 @@ fn expand_encode_rep<'a>(
             if !columns.is_empty() || !items.is_empty() {
                 state.check_depth(depth + 3)?;
             }
+            let hdr_bytes = 1usize
+                .saturating_add(bytes_atom_encoded_len(V24_INDEX_ROWSET_CLASS.len()))
+                .saturating_add(2) // PyDict + size_ex(4)
+                .saturating_add(string_list_encoded_len(columns))
+                .saturating_add(wstring_encoded_len("header"))
+                .saturating_add(1 + size_ex_encoded_len(V24_ROW_CLASS.len()) + V24_ROW_CLASS.len())
+                .saturating_add(wstring_encoded_len("RowClass"))
+                .saturating_add(wstring_encoded_len(key_column))
+                .saturating_add(wstring_encoded_len("idName"))
+                .saturating_add(1 + size_ex_encoded_len(items.len()));
+            state.reserve_room(hdr_bytes)?;
             state.push_u8(MarshalOpcode::PyObject as u8)?;
             state.emit_bytes_atom(V24_INDEX_ROWSET_CLASS.as_bytes())?;
             state.push_u8(MarshalOpcode::PyDict as u8)?;
@@ -592,6 +662,10 @@ fn expand_encode_rep<'a>(
             if !columns.is_empty() || !rows.is_empty() {
                 state.check_depth(depth + 2)?;
             }
+            let hdr_bytes = 1usize
+                .saturating_add(string_list_encoded_len(columns))
+                .saturating_add(list_header_encoded_len(rows.len()));
+            state.reserve_room(hdr_bytes)?;
             state.push_u8(MarshalOpcode::PyTwoTuple as u8)?;
             state.emit_string_list(columns, depth + 2)?;
             state.emit_list_header(rows.len())?;
@@ -611,6 +685,12 @@ fn expand_encode_rep<'a>(
             if !items.is_empty() {
                 state.check_depth(depth + 4)?;
             }
+            let set_tok_len = b"__builtin__.set".len();
+            let hdr_bytes = 2usize // PyObjectEx1 + PyTwoTuple
+                .saturating_add(1 + size_ex_encoded_len(set_tok_len) + set_tok_len)
+                .saturating_add(1) // PyOneTuple
+                .saturating_add(list_header_encoded_len(items.len()));
+            state.reserve_room(hdr_bytes)?;
             state.push_u8(MarshalOpcode::PyObjectEx1 as u8)?;
             state.push_u8(MarshalOpcode::PyTwoTuple as u8)?;
             state.emit_len_prefixed_bytes(MarshalOpcode::PyToken, b"__builtin__.set")?;
@@ -630,13 +710,15 @@ fn expand_encode_rep<'a>(
             if let Some(col_defs) = extract_dbrow_header_col_defs(header) {
                 state.check_collection(col_defs.len())?;
                 if !columns.is_empty() {
+                    // Cap transient unpacked scratch buffer before packing; exact compressed wire
+                    // room is checked after RLE packing in `PackedRowTail` so zero-RLE compressible
+                    // rows are not falsely rejected by unpacked `expected_bytes`.
                     let expected_bytes = crate::dbrow::packed_row_expected_bytes(&col_defs);
                     state.check_collection(expected_bytes)?;
-                    state.reserve_room(1usize.saturating_add(expected_bytes))?;
                 }
             }
             if columns.is_empty() {
-                let rle_size_len = if raw_rle.len() < 0xFF { 1 } else { 5 };
+                let rle_size_len = size_ex_encoded_len(raw_rle.len());
                 state.reserve_room(
                     1usize
                         .saturating_add(rle_size_len)
@@ -660,6 +742,9 @@ fn expand_encode_rep<'a>(
             // so `blue.marshal.Load` rejects `Op_PyObject` (`0x17`, old-style `PyClass_Type` only)
             // and requires `Op_PyObjectEx2` (`0x23`, `__newobj__`) with `((Row,), state)`.
             state.check_depth(depth + 3)?;
+            let hdr_bytes = 3usize // PyObjectEx2 + PyTwoTuple + PyOneTuple
+                .saturating_add(1 + size_ex_encoded_len(V24_ROW_CLASS.len()) + V24_ROW_CLASS.len());
+            state.reserve_room(hdr_bytes)?;
             state.push_u8(MarshalOpcode::PyObjectEx2 as u8)?;
             state.push_u8(MarshalOpcode::PyTwoTuple as u8)?;
             state.push_u8(MarshalOpcode::PyOneTuple as u8)?;
@@ -679,6 +764,7 @@ fn expand_encode_rep<'a>(
                 "util.CachedObject" => V24_CACHE_HINT_CLASS,
                 other => other,
             };
+            state.reserve_room(1usize.saturating_add(bytes_atom_encoded_len(wire_type_name.len())))?;
             state.push_u8(MarshalOpcode::PyObject as u8)?;
             // blue reads the `PyObject` class name as a plain byte string (`0x17 0x13 ...`);
             // a `PyToken` here fails client unpickling with "expected string".
@@ -769,7 +855,6 @@ fn encode_rep_into_iter(
                         state.check_collection(col_defs.len())?;
                         let expected_bytes = crate::dbrow::packed_row_expected_bytes(col_defs);
                         state.check_collection(expected_bytes)?;
-                        state.reserve_room(expected_bytes)?;
                         std::borrow::Cow::Owned(crate::dbrow::pack_packed_row_columns_from_defs(
                             col_defs, columns,
                         ))
@@ -779,7 +864,7 @@ fn encode_rep_into_iter(
                 } else {
                     std::borrow::Cow::Borrowed(raw_rle)
                 };
-                let size_len: usize = if rle_cow.len() < 0xFF { 1 } else { 5 };
+                let size_len = size_ex_encoded_len(rle_cow.len());
                 state.reserve_room(size_len.saturating_add(rle_cow.len()))?;
                 state.push_size_ex(rle_cow.len())?;
                 state.push_slice(&rle_cow)?;
@@ -922,7 +1007,11 @@ pub fn decode_partial_call_header(
         };
 
     let mut remaining_budget = max_nodes.clamp(1, 1024);
-    let mut remaining_inflate_budget = capped_inflate;
+    let mut remaining_inflate_budget = if is_zlib_stream_header(input) {
+        capped_inflate.saturating_sub(stream.len())
+    } else {
+        capped_inflate
+    };
     decode_partial_packet_pair(
         &mut body_cursor,
         &mut save_map_cursor,
