@@ -711,7 +711,7 @@ use eve_destiny::{Ball, DamageVector, MovementMode, SlimItemMeta};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_server::router::ServerContext;
-use eve_server::services::gm_soak_commands::combat_ephemeral_test_helpers::sentry_gun_aggression_count;
+use eve_server::services::npc_runtime_test_helpers::sentry_gun_aggression_count;
 use eve_server::sp6_lifecycle::tick_background_cluster;
 use glam::DVec3;
 use std::collections::HashMap;

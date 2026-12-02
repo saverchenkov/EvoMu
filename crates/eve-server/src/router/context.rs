@@ -85,7 +85,6 @@ pub struct ServerContext {
     pub mechanic_rng: Arc<crate::rng::MechanicRng>, // seeded test RNG: shared with `systems`; OS CSPRNG unless seeded
     pub crimewatch: Arc<crate::combat::crimewatch::CrimeWatchLock>,
     pub(crate) root_crimewatch: Option<Arc<crate::combat::crimewatch::CrimeWatchLock>>,
-    pub(crate) combat_ephemeral: Arc<RankedRwLock<crate::services::combat_crimewatch::CombatRuntimeState, RANK_LEAF>>,
     pub(crate) active_fuel_reserves: Arc<crate::services::tactical_modules::ActiveFuelReserveTracker>,
     pub feature_flags: Arc<RwLock<crate::config::FeatureFlagsConfig>>,
     pub esi_port: Arc<AtomicU16>,
@@ -175,7 +174,6 @@ pub(crate) struct ServerContextWeak {
     invention_roll_override: std::sync::Weak<RankedRwLock<Option<f64>, RANK_LEAF>>,
     mechanic_rng: std::sync::Weak<crate::rng::MechanicRng>,
     crimewatch: std::sync::Weak<crate::combat::crimewatch::CrimeWatchLock>,
-    combat_ephemeral: std::sync::Weak<RankedRwLock<crate::services::combat_crimewatch::CombatRuntimeState, RANK_LEAF>>,
     active_fuel_reserves: std::sync::Weak<crate::services::tactical_modules::ActiveFuelReserveTracker>,
     feature_flags: std::sync::Weak<RwLock<crate::config::FeatureFlagsConfig>>,
     esi_port: std::sync::Weak<AtomicU16>,
@@ -247,7 +245,6 @@ impl ServerContextWeak {
             mechanic_rng: self.mechanic_rng.upgrade()?,
             crimewatch: self.crimewatch.upgrade()?,
             root_crimewatch: None,
-            combat_ephemeral: self.combat_ephemeral.upgrade()?,
             active_fuel_reserves: self.active_fuel_reserves.upgrade()?,
             feature_flags: self.feature_flags.upgrade()?,
             esi_port: self.esi_port.upgrade()?,
@@ -496,7 +493,6 @@ impl ServerContext {
             invention_roll_override: Arc::downgrade(&self.invention_roll_override),
             mechanic_rng: Arc::downgrade(&self.mechanic_rng),
             crimewatch: Arc::downgrade(self.root_crimewatch.as_ref().unwrap_or(&self.crimewatch)),
-            combat_ephemeral: Arc::downgrade(&self.combat_ephemeral),
             active_fuel_reserves: Arc::downgrade(&self.active_fuel_reserves),
             feature_flags: Arc::downgrade(&self.feature_flags),
             esi_port: Arc::downgrade(&self.esi_port),
@@ -585,9 +581,6 @@ impl ServerContext {
                 .with_notifications(Arc::clone(&pending_notifications), notify_tx.clone())
                 .with_unrebased_clock_offset_secs(Arc::clone(&unrebased_clock_offset_secs)),
         );
-        let combat_ephemeral = Arc::new(RankedRwLock::new(
-            crate::services::combat_crimewatch::init_combat_runtime_state(&db),
-        ));
         let quasar_gateway = Arc::new(crate::quasar_gateway::PublicGatewayRouter::new(
             quasar_descriptors,
             Arc::clone(&db),
@@ -673,7 +666,6 @@ impl ServerContext {
             mechanic_rng,
             crimewatch,
             root_crimewatch: None,
-            combat_ephemeral,
             active_fuel_reserves,
             feature_flags: Arc::new(RwLock::new(crate::config::FeatureFlagsConfig::default())),
             esi_port,
@@ -712,7 +704,7 @@ impl ServerContext {
             &ctx.systems,
             Arc::clone(&ctx.sde),
             Arc::clone(&ctx.db),
-            Arc::clone(&ctx.combat_ephemeral),
+            ctx.systems.npc_runtime_lock(),
             Arc::clone(&ctx.mechanic_rng),
         ) {
             tracing::warn!(error = %err, "Failed to register default Track-2 content providers");
@@ -726,9 +718,9 @@ impl ServerContext {
                     let _ = crate::combat::death_pipeline::on_ball_destroyed(&ctx, sys_id, npc_id, killer_opt, glam::DVec3::ZERO).await;
                     return;
                 }
-                let is_capsuleer_or_corp_ship = !crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
-                    rt.npc_entities.contains_key(&npc_id)
-                }) && ctx.db.with_snapshot(|snap| {
+                let is_capsuleer_or_corp_ship =
+                    !crate::services::combat_crimewatch::has_extended_npc_any_system(&ctx, npc_id)
+                        && ctx.db.with_snapshot(|snap| {
                     crate::combat::death_pipeline::resolve_capsuleer_ship_char_in_snap(snap, &ctx.sde, npc_id).is_some()
                         || crate::combat::death_pipeline::resolve_corp_ship_owner_in_snap(snap, &ctx.sde, npc_id).is_some()
                 });
@@ -770,7 +762,7 @@ impl ServerContext {
                 crate::services::fw_gameplay::on_fw_complex_guard_destroyed(sys, db, sys_id, npc_id).await;
                 if let Some(kid) = killer_opt {
                     let now_s = db.clock().now_unix_secs();
-                    let (clr, esc, step) = crate::services::pve_exploration::handle_pve_site_npc_destruction_core(sys, db, sde, &ctx.mechanic_rng, &*ctx.combat_ephemeral, sys_id, npc_id, kid, true).await;
+                    let (clr, esc, step) = crate::services::pve_exploration::handle_pve_site_npc_destruction_core(sys, db, sde, &ctx.mechanic_rng, &ctx.systems.npc_runtime_lock(), sys_id, npc_id, kid, true).await;
                     crate::quasar_gateway::isolate_side_effect("router.context.npc_destroyed_progression", || {
                         ctx.quasar_gateway.progression.achievements.on_gameplay_event_by_name(kid as u32, &["destroyHostileNPC"], 1, now_s, &ctx.quasar_gateway);
                         if let Some(ref sid) = clr {
@@ -905,7 +897,6 @@ impl ServerContext {
         crate::services::fleet_social::hydrate_social_state_from_db(&ctx);
         crate::services::fleet_social::fleet_social_notify::prune_offline_fleets_and_channels(&ctx);
         ctx.hydrate_server_runtime_from_db();
-        crate::services::combat_crimewatch::sync_combat_runtime_from_db(&ctx);
         crate::system_actor::migrate_legacy_active_drones_at_startup(&ctx);
         crate::sp6_lifecycle::seed_persisted_abandoned_drones(&ctx);
         crate::services::quasar_cosmetics_live::install_macho_notify_sink(&ctx);

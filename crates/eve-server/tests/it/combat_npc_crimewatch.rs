@@ -10,7 +10,7 @@ use eve_server::services::combat_crimewatch::{
     check_crimewatch_action_restriction, compute_killmail_esi_hash, dispatch_combat_rpc, evaluate_faction_police_response, evaluate_remote_assistance_legality,
     faction_police_sec_threshold, record_killmail_assist_action, register_container_lifetime, step_combat_system, step_sentry_gun_grid_aggression, step_wreck_and_jetcan_decay,
 };
-use eve_server::services::gm_soak_commands::combat_ephemeral_test_helpers::mutate_self_destruct;
+use eve_server::services::npc_runtime_test_helpers::mutate_self_destruct;
 use glam::DVec3;
 use std::collections::HashMap;
 
@@ -625,7 +625,7 @@ use eve_server::router::ServerContext;
 use eve_server::services::combat_crimewatch::{
     check_crimewatch_action_restriction, compute_killmail_esi_hash, dispatch_combat_rpc, evaluate_faction_police_response, evaluate_remote_assistance_legality,
     faction_police_sec_threshold, record_killmail_assist_action, register_container_lifetime, step_combat_system, step_sentry_gun_grid_aggression,
-    step_wreck_and_jetcan_decay, with_mut_combat_runtime,
+    step_wreck_and_jetcan_decay,
 };
 use glam::DVec3;
 use std::collections::HashMap;

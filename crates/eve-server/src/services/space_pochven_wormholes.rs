@@ -11,12 +11,12 @@
 #![forbid(unsafe_code)]
 
 use glam::DVec3;
-use eve_db::lock_rank::{RankedRwLock, RANK_LEAF};
 use eve_db::{CosmicSignatureRecord, WorldRepository};
 use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};
 use eve_proto::BridgeRpcError;
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{CombatRuntimeState, ExtendedNpcEntity};
+use crate::services::combat_crimewatch::ExtendedNpcEntity;
+use crate::services::npc_runtime_store::NpcRuntimeLock;
 use crate::services::pve_content_providers::ActivationBallSink;
 use crate::services::space_destiny::wormhole_item_id_for_signature;
 use super::space_docking_cloaking::{make_wh_sig, pick_system_celestial_position, wormhole_exit_item_id_for_signature};
@@ -538,7 +538,7 @@ pub(crate) fn hydrate_pochven_wormholes_in_activation(
     target: &mut ActivationBallSink<'_, '_>,
     sde: &Arc<SdeRegistry>,
     db: &Arc<WorldRepository>,
-    combat_ephemeral: &Arc<RankedRwLock<CombatRuntimeState, RANK_LEAF>>,
+    npc_runtime: &Arc<NpcRuntimeLock>,
 ) {
     if !target.db_read_safe() {
         return;
@@ -626,12 +626,10 @@ pub(crate) fn hydrate_pochven_wormholes_in_activation(
     if candidate_entities.is_empty() {
         return;
     }
-    let db_cl = Arc::clone(db);
-    let combat_cl = Arc::clone(combat_ephemeral);
+    let npc_runtime_cl = Arc::clone(npc_runtime);
     target.stage_post_commit(move || {
-        crate::services::pve_content_providers::sync_and_update_ephemeral_npc_entities_no_db_write(
-            &db_cl,
-            combat_cl.as_ref(),
+        crate::services::pve_content_providers::update_extended_npc_entities(
+            npc_runtime_cl.as_ref(),
             sys_id,
             candidate_entities,
             &[],

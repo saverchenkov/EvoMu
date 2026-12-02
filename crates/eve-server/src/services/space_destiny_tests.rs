@@ -4279,7 +4279,7 @@ async fn cold_system_ticks_cleanups_and_tourney_return_do_not_spawn() {
             snap.next_entity_id,
         )
     });
-    crate::services::combat_crimewatch::with_mut_combat_runtime(&ctx, |rt| {
+    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
         rt.encounter_waves.insert(
             enc_id,
             crate::services::combat_crimewatch::EncounterWaveDirector {
@@ -4344,7 +4344,7 @@ async fn cold_system_ticks_cleanups_and_tourney_return_do_not_spawn() {
         enc_sys,
         drifter_bid
     ));
-    crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
+    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
         assert!(rt.destroyed_npc_cache.contains_key(&enc_trigger_bid));
         assert!(rt.destroyed_npc_cache.contains_key(&drifter_bid));
     });
@@ -4361,7 +4361,7 @@ async fn cold_system_ticks_cleanups_and_tourney_return_do_not_spawn() {
     )
     .await;
     assert!(ctx.systems.get_handle(enc_sys).is_none());
-    crate::services::combat_crimewatch::with_combat_runtime(&ctx, |rt| {
+    crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
         let enc = &rt.encounter_waves[&enc_id];
         assert_eq!(enc.current_wave, 1, "cold system must not advance current_wave");
         assert!(!enc.completed);

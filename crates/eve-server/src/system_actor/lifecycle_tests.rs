@@ -4097,7 +4097,7 @@ fn g3s2b_sample_deadwarp(sys_id: SolarSystemId, char_id: i64, ship_id: i64) -> c
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn g3s2b_view_reflects_every_sentry_soak_and_deadwarp_write_before_return() {
-    use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::{
+    use crate::services::npc_runtime_test_helpers::{
         mutate_sentry_gun_aggression, seed_gm_deadwarp, seed_gm_logi_soak,
     };
     use crate::services::gm_soak_commands::DeadwarpPhase;
@@ -4364,7 +4364,7 @@ async fn g3s2b_view_reflects_every_sentry_soak_and_deadwarp_write_before_return(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn g3s2b_stopped_actor_and_cold_system_return_none_or_false_without_spawning() {
-    use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::{
+    use crate::services::npc_runtime_test_helpers::{
         get_gm_deadwarp, get_gm_logi_soak, get_sentry_gun_aggression, mutate_sentry_gun_aggression,
         sentry_gun_aggression_count,
     };
@@ -4464,7 +4464,7 @@ async fn g3s2b_stopped_actor_and_cold_system_return_none_or_false_without_spawni
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn g3s2b_eviction_drops_all_three_and_rewake_starts_empty() {
     use crate::services::combat_crimewatch::SentryAggressionState;
-    use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::{
+    use crate::services::npc_runtime_test_helpers::{
         get_gm_deadwarp, get_gm_logi_soak, get_sentry_gun_aggression, seed_gm_deadwarp,
         seed_gm_logi_soak, seed_sentry_gun_aggression, sentry_gun_aggression_count,
     };

@@ -11,9 +11,9 @@ use super::{
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::combat_npc_ai::build_specialized_npc_spawn_item;
 use crate::services::combat_crimewatch::{
-    insert_extended_npcs_with_locks, remove_extended_npcs_with_locks, CombatRuntimeState,
-    ExtendedNpcEntity,
+    insert_extended_npcs_with_locks, remove_extended_npcs_with_locks, ExtendedNpcEntity,
 };
+use crate::services::npc_runtime_store::NpcRuntimeLock;
 use crate::services::pve_expeditions::{create_escalation_expedition_with_options_core, expedition_sig_id};
 use eve_db::lock_rank::AnyRwLock;
 use eve_db::service_domains::pve_sites::{
@@ -46,7 +46,7 @@ pub(crate) struct DungeonRuntimeDeps<'a> {
     pub(crate) db: &'a Arc<eve_db::WorldRepository>,
     pub(crate) sde: Option<&'a eve_sde::SdeRegistry>,
     pub(crate) sde_arc: Option<&'a Arc<eve_sde::SdeRegistry>>,
-    pub(crate) combat_ephemeral: Option<&'a dyn AnyRwLock<CombatRuntimeState>>,
+    pub(crate) use_npc_runtime: bool,
     pub(crate) pending_notifications: Option<
         &'a dyn AnyRwLock<HashMap<i64, Vec<crate::router::cache_notifications::PendingMachoNotification>>>,
     >,
@@ -56,10 +56,15 @@ pub(crate) struct DungeonRuntimeDeps<'a> {
 }
 
 impl<'a> DungeonRuntimeDeps<'a> {
+    pub(crate) fn npc_runtime(&self) -> Option<Arc<NpcRuntimeLock>> {
+        self.use_npc_runtime
+            .then(|| self.systems.npc_runtime_lock())
+    }
+
     pub(crate) fn from_ctx(ctx: &'a ServerContext) -> Self {
         Self {
             systems: &ctx.systems, db: &ctx.db, sde: Some(&ctx.sde), sde_arc: Some(&ctx.sde),
-            combat_ephemeral: Some(&*ctx.combat_ephemeral),
+            use_npc_runtime: true,
             pending_notifications: Some(&ctx.pending_notifications), notify_tx: Some(&ctx.notify_tx),
             ctx: Some(ctx),
         }
@@ -70,7 +75,7 @@ impl<'a> DungeonRuntimeDeps<'a> {
         pending_notifications: Option<&'a dyn AnyRwLock<HashMap<i64, Vec<crate::router::cache_notifications::PendingMachoNotification>>>>,
         notify_tx: Option<&'a tokio::sync::broadcast::Sender<(i64, crate::router::cache_notifications::PendingMachoNotification)>>,
     ) -> Self {
-        Self { systems, db, sde, sde_arc: None, combat_ephemeral: None, pending_notifications, notify_tx, ctx: None }
+        Self { systems, db, sde, sde_arc: None, use_npc_runtime: false, pending_notifications, notify_tx, ctx: None }
     }
 }
 
@@ -157,10 +162,9 @@ fn record_spawned_dungeon_npc_entities(
     sys_id: SolarSystemId,
     entities: Vec<(i64, ExtendedNpcEntity)>,
 ) {
-    if let (Some(combat_eph), false) = (deps.combat_ephemeral, entities.is_empty()) {
+    if let (Some(npc_rt), false) = (deps.npc_runtime(), entities.is_empty()) {
         insert_extended_npcs_with_locks(
-            deps.db,
-            combat_eph,
+            &npc_rt,
             sys_id,
             entities.into_iter().map(|(_, ent)| ent),
         );
@@ -207,8 +211,8 @@ fn remove_despawned_dungeon_npc_entities(
     sys_id: SolarSystemId,
     npc_ids: &[i64],
 ) {
-    if let (Some(combat_eph), false) = (deps.combat_ephemeral, npc_ids.is_empty()) {
-        remove_extended_npcs_with_locks(deps.db, combat_eph, sys_id, npc_ids);
+    if let (Some(npc_rt), false) = (deps.npc_runtime(), npc_ids.is_empty()) {
+        remove_extended_npcs_with_locks(&npc_rt, sys_id, npc_ids);
     }
 }
 

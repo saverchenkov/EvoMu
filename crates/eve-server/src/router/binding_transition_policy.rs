@@ -447,7 +447,7 @@ impl Drop for ReconnectHoldGuard<'_> {
 
 /// Leaf lock rank strictly above `RANK_WORLD_INNER` (40) and `RANK_LEAF` (60) — allowing
 /// callers holding `WorldRepository::inner` + `RANK_LEAF` locks (`cluster_tick` ->
-/// `combat_ephemeral`) to read `reconnect_hold_session` without same-rank inversion — and
+/// `npc_runtime`) to read `reconnect_hold_session` without same-rank inversion — and
 /// strictly below `RANK_CLOCK` (70), with zero inner locks acquired while held (`#1190`).
 
 fn current_scene_target_object_id(session: &SessionState, service: &str) -> Option<i64> {

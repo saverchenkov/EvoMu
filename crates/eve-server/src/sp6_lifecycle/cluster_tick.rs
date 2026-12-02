@@ -1518,7 +1518,7 @@ pub fn on_advance_secs_internal(
             .map(|(_, ship_id)| ship_id)
             .collect();
 
-        // Prune stale or reconnected `disconnected_ships` entries before taking `combat_ephemeral`
+        // Prune stale or reconnected `disconnected_ships` entries before taking `npc_runtime`
         // so checking runtime `online_sessions` (`auth_runtime`, rank 60) keeps rank order below
         // `WorldRepository` (rank 40). Snapshot pre-logoff holds beforehand; in-flight
         // reconnect holds are checked post-read via the leaf `TRANSITION_DISCONNECT_GRACE` lock (`BF-R6-02`).

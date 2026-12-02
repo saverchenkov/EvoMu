@@ -5,8 +5,7 @@ use crate::services::combat_crimewatch::combat_fighters::combat_fighters_tests::
     make_fighter_ctx_and_session, make_fighter_item, make_fighter_type,
 };
 use eve_db::{
-    InventoryFlag, IskCents, PersistedCombatCrimewatchState, PersistedWarMeta,
-    PersistedWarNegotiation, WarRecord,
+    InventoryFlag, IskCents, PersistedWarMeta, PersistedWarNegotiation, WarRecord,
 };
 use eve_destiny::{Ball, CombatState, MovementMode};
 use eve_proto::PyRep;
@@ -14,8 +13,7 @@ use glam::DVec3;
 use std::collections::HashMap;
 
 #[test]
-fn combat_runtime_state_timers_and_persistence_roundtrip() {
-    let mut state = CombatRuntimeState::default();
+fn crimewatch_state_timers_safety_levels_and_disapproval_flags() {
     let mut snap = eve_db::WorldStateSnapshot::default();
     let now = 1_700_000_000_u64;
 
@@ -59,137 +57,10 @@ fn combat_runtime_state_timers_and_persistence_roundtrip() {
     assert!(is_disapproval_flag_active(&ctx, char_id, now + 179));
     assert!(!is_disapproval_flag_active(&ctx, char_id, now + 180));
 
-    state.npc_scrambled_ships
-        .insert(30_000_142, std::collections::HashSet::from([i64::try_from(now + 180).unwrap()]));
-    let mut current_db = PersistedCombatCrimewatchState::default();
-    current_db.aggression_assist_log.insert(
-        505,
-        vec![AssistLogEntry {
-            attacker_char_id: 101,
-            corporation_id: 98_000_001,
-            alliance_id: None,
-            ship_type_id: 587,
-            weapon_type_id: 486,
-            damage_done: 150.0,
-            is_ewar: false,
-            last_action_unix: now,
-        }],
-    );
-    current_db.clone_soldier_cooldown_until.insert(30_000_142, now + 180);
-    current_db.bounty_credited_balls.insert(700_555);
-    current_db.ci_sentry_deployed_systems.insert(30_000_142);
-    current_db.container_lifetimes.insert(
-        901,
-        ContainerLifetimeEntry {
-            item_id: 901,
-            solar_system_id: 30_000_142,
-            type_id: 23,
-            owner_id: 101,
-            created_unix: now,
-            lifetime_secs: 3_600,
-            is_abandoned: false,
-        },
-    );
-    current_db.authorized_shipping_storage.insert((902, 101));
-    current_db.safety_levels.insert(1, 0);
-    current_db.safety_levels.insert(2, 1);
-    current_db.safety_levels.insert(3, 2);
-    current_db.drone_settings.insert(1, (true, false));
-    current_db.corp_aggression_settings.insert(98_000_001, true);
-    current_db.npc_timers.insert(101, now + 300);
-    current_db
-        .crimewatch_timer_states
-        .insert(101, (101, 201, 401, 300, 500));
-    current_db
-        .crimewatch_timer_triggered_at
-        .insert(101, [now, now, now, 0, 0]);
-    current_db
-        .npc_sec_gain_intervals
-        .insert((101, 5), (now, 50_000.0));
-    current_db.disapproval_flags.insert(404, now + 180);
-    current_db.sec_status_transactions.insert(
-        404,
-        vec![SecStatusTransaction {
-            timestamp_unix: now,
-            old_sec: 1.0,
-            new_sec: 0.9,
-            delta: -0.1,
-            reason: "Illegal Ship Aggression".into(),
-            solar_system_id: 30_000_142,
-            event_type_id: 379,
-            other_owner_id: Some(101),
-            other_type_id: None,
-        }],
-    );
-    current_db
-        .limited_engagements
-        .insert(101, HashMap::from([(202, now + 300)]));
-    current_db.duel_challenges.insert((101, 202), now + 60);
-    current_db.player_bounty_pool.insert(202, 5_000_000.0);
-    current_db
-        .bounty_contributions
-        .insert(202, vec![(101, 5_000_000.0)]);
-    current_db.bounty_hunter_claimed.insert(101, 1_250_000.0);
-    current_db.kill_right_expires_unix.insert(77, now + 3600);
-    current_db.kill_right_restricted_to.insert(77, 303);
-
-    let persisted: PersistedCombatCrimewatchState = state.to_persisted_preserving(&current_db);
-    assert_eq!(persisted.safety_levels.get(&1), Some(&0));
-    assert_eq!(persisted.safety_levels.get(&2), Some(&1));
-    assert_eq!(persisted.safety_levels.get(&3), Some(&2));
     assert_eq!(SafetyLevel::from_persisted_i32(0), SafetyLevel::Red);
     assert_eq!(SafetyLevel::from_persisted_i32(1), SafetyLevel::Yellow);
     assert_eq!(SafetyLevel::from_persisted_i32(2), SafetyLevel::Green);
     assert_eq!(SafetyLevel::from_persisted_i32(99), SafetyLevel::Green);
-    assert_eq!(persisted.drone_settings.get(&1), Some(&(true, false)));
-    assert_eq!(persisted.corp_aggression_settings.get(&98_000_001), Some(&true));
-    assert_eq!(persisted.npc_timers.get(&101), Some(&(now + 300)));
-    assert_eq!(
-        persisted.crimewatch_timer_states.get(&101),
-        Some(&(101, 201, 401, 300, 500))
-    );
-    assert_eq!(
-        persisted.crimewatch_timer_triggered_at.get(&101),
-        Some(&[now, now, now, 0, 0])
-    );
-    assert_eq!(
-        persisted.npc_sec_gain_intervals.get(&(101, 5)),
-        Some(&(now, 50_000.0))
-    );
-    assert_eq!(persisted.disapproval_flags.get(&404), Some(&(now + 180)));
-    assert_eq!(persisted.sec_status_transactions.get(&404).map(Vec::len), Some(1));
-    assert_eq!(
-        persisted
-            .limited_engagements
-            .get(&101)
-            .and_then(|m| m.get(&202)),
-        Some(&(now + 300))
-    );
-    assert_eq!(persisted.duel_challenges.get(&(101, 202)), Some(&(now + 60)));
-    assert_eq!(persisted.player_bounty_pool.get(&202), Some(&5_000_000.0));
-    assert_eq!(persisted.kill_right_restricted_to.get(&77), Some(&303));
-    assert_eq!(persisted.aggression_assist_log.get(&505).map(Vec::len), Some(1));
-    assert_eq!(persisted.clone_soldier_cooldown_until.get(&30_000_142), Some(&(now + 180)));
-    assert!(persisted.bounty_credited_balls.contains(&700_555));
-    assert!(persisted.ci_sentry_deployed_systems.contains(&30_000_142));
-    assert_eq!(
-        persisted.container_lifetimes.get(&901).map(|e| e.lifetime_secs),
-        Some(3_600)
-    );
-    assert!(persisted.authorized_shipping_storage.contains(&(902, 101)));
-    assert!(!persisted.extended_runtime_json.contains("aggression_assist_log"));
-    assert!(!persisted.extended_runtime_json.contains("clone_soldier_cooldown_until"));
-    assert!(!persisted.extended_runtime_json.contains("bounty_credited_balls"));
-    assert!(!persisted.extended_runtime_json.contains("ci_sentry_deployed_systems"));
-    assert!(!persisted.extended_runtime_json.contains("container_lifetimes"));
-    assert!(!persisted.extended_runtime_json.contains("authorized_shipping_storage"));
-
-    let mut restored = CombatRuntimeState::default();
-    restored.sync_from_persisted(&persisted);
-    assert_eq!(
-        restored.npc_scrambled_ships.get(&30_000_142),
-        Some(&std::collections::HashSet::from([i64::try_from(now + 180).unwrap()]))
-    );
 }
 
 #[test]
@@ -725,12 +596,9 @@ fn legal_war_or_suspect_target_honors_ally_expiry_and_alliance_allies() {
 }
 
 #[test]
-fn with_mut_combat_runtime_preserves_db_owned_migrated_fields_no_clobber() {
+fn npc_runtime_mutations_and_sync_preserve_db_owned_crimewatch_fields_no_clobber() {
     let (ctx, _session, char_id, ship_id, sys_id) = make_fighter_ctx_and_session();
     let other_id = char_id + 1;
-
-    // Establish initial synced baseline before mutating DB-owned fields directly.
-    with_combat_runtime(&ctx, |_| {});
 
     let sample_dkm = eve_db::DetailedKillmail {
         kill_id: 88_801,
@@ -832,9 +700,8 @@ fn with_mut_combat_runtime_preserves_db_owned_migrated_fields_no_clobber() {
         cw.record_destroyed_item_id(1_897_080_999);
     });
 
-    // Mutate remaining runtime fields via `with_mut_combat_runtime`, `with_mut_combat_runtime_in_snap`,
-    // `flush_combat_runtime_to_db`, and `sync_runtime_to_db`; none may clobber DB-owned fields.
-    with_mut_combat_runtime(&ctx, |rt| {
+    // Mutate runtime fields via `npc_runtime_store` and `sync_runtime_to_db`; none may clobber DB-owned fields.
+    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
         rt.npc_scrambled_ships
             .insert(sys_id, std::collections::HashSet::from([ship_id]));
     });
@@ -868,12 +735,9 @@ fn with_mut_combat_runtime_preserves_db_owned_migrated_fields_no_clobber() {
             tp_sig_bonus_pct: 0.0,
         },
     );
-    ctx.db.with_mut_snapshot(|snap| {
-        with_mut_combat_runtime_in_snap(snap, |rt| {
-            rt.behavior_debugging_active.insert(char_id);
-        });
+    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+        rt.behavior_debugging_active.insert(char_id);
     });
-    flush_combat_runtime_to_db(&ctx);
     ctx.sync_runtime_to_db();
 
     ctx.db.with_snapshot(|snap| {
@@ -971,136 +835,24 @@ fn with_mut_combat_runtime_preserves_db_owned_migrated_fields_no_clobber() {
         assert!(!cw.extended_runtime_json.contains("authorized_shipping_storage"));
     });
     assert!(crate::services::drone_test_helpers::has_active_drone(&ctx, 77_001));
-    assert!(with_combat_runtime(&ctx, |rt| rt.behavior_debugging_active.contains(&char_id)));
-
-    // Direct 3-way merge no-clobber: DB always wins for all retired fields even when base != ram.
-    let db_tx = SecStatusTransaction {
-        timestamp_unix: 1_900_000_200,
-        old_sec: 0.5,
-        new_sec: 0.6,
-        delta: 0.1,
-        reason: "NPC Pirate Bounty".into(),
-        solar_system_id: sys_id,
-        event_type_id: 378,
-        other_owner_id: None,
-        other_type_id: Some(17_641),
-    };
-    let mut base = PersistedCombatCrimewatchState::default();
-    base.drone_settings.insert(char_id, (true, true));
-    base.corp_aggression_settings.insert(98_000_001, false);
-    base.npc_timers.insert(char_id, 100);
-    base.disapproval_flags.insert(char_id, 100);
-    base.sec_status_transactions.insert(char_id, Vec::new());
-    base.crimewatch_timer_states.insert(char_id, (100, 200, 400, 300, 500));
-    base.crimewatch_timer_triggered_at.insert(char_id, [1; 5]);
-    base.npc_sec_gain_intervals.insert((char_id, 5), (10, 1.0));
-
-    let mut db = PersistedCombatCrimewatchState::default();
-    db.drone_settings.insert(char_id, (false, true));
-    db.corp_aggression_settings.insert(98_000_001, true);
-    db.npc_timers.insert(char_id, 999);
-    db.disapproval_flags.insert(char_id, 999);
-    db.sec_status_transactions.insert(char_id, vec![db_tx.clone()]);
-    db.crimewatch_timer_states.insert(char_id, (101, 201, 401, 301, 500));
-    db.crimewatch_timer_triggered_at.insert(char_id, [9; 5]);
-    db.npc_sec_gain_intervals.insert((char_id, 5), (90, 99.0));
-    db.tsb_self_penalty_until.insert(88_001, 1_700_009_500);
-    db.lance_caster_lock_until.insert(88_002, 1_700_009_600);
-    db.lance_victim_debuff_until.insert(88_003, 1_700_009_700);
-    db.aggression_assist_log.insert(
-        ship_id,
-        vec![AssistLogEntry {
-            attacker_char_id: other_id,
-            corporation_id: 98_000_002,
-            alliance_id: None,
-            ship_type_id: 587,
-            weapon_type_id: 486,
-            damage_done: 100.0,
-            is_ewar: false,
-            last_action_unix: 1_900_000_300,
-        }],
-    );
-    db.clone_soldier_cooldown_until.insert(sys_id, 1_900_000_400);
-    db.bounty_credited_balls.insert(700_111);
-    db.ci_sentry_deployed_systems.insert(sys_id);
-    db.container_lifetimes.insert(
-        900_333,
-        ContainerLifetimeEntry {
-            item_id: 900_333,
-            solar_system_id: sys_id,
-            type_id: 23,
-            owner_id: char_id,
-            created_unix: 1_900_000_500,
-            lifetime_secs: 3_600,
-            is_abandoned: false,
-        },
-    );
-    db.authorized_shipping_storage.insert((900_444, char_id));
-
-    let mut ram = PersistedCombatCrimewatchState::default();
-    ram.drone_settings.insert(other_id, (false, false));
-    ram.corp_aggression_settings.insert(98_000_002, false);
-    ram.npc_timers.insert(other_id, 555);
-    ram.disapproval_flags.insert(other_id, 555);
-    ram.sec_status_transactions.insert(other_id, vec![db_tx]);
-    ram.crimewatch_timer_states.insert(other_id, (102, 200, 400, 300, 500));
-    ram.crimewatch_timer_triggered_at.insert(other_id, [5; 5]);
-    ram.npc_sec_gain_intervals.insert((other_id, 1), (50, 5.0));
-    ram.clone_soldier_cooldown_until.insert(sys_id + 1, 1_900_000_999);
-    ram.bounty_credited_balls.insert(700_222);
-    ram.ci_sentry_deployed_systems.insert(sys_id + 1);
-    ram.container_lifetimes.insert(
-        900_555,
-        ContainerLifetimeEntry {
-            item_id: 900_555,
-            solar_system_id: sys_id + 1,
-            type_id: 26_470,
-            owner_id: other_id,
-            created_unix: 1_900_000_600,
-            lifetime_secs: 7_200,
-            is_abandoned: true,
-        },
-    );
-    ram.authorized_shipping_storage.insert((900_666, other_id));
-
-    let merged = merge_persisted_3way(&base, &db, &ram);
-    assert_eq!(merged.drone_settings, db.drone_settings);
-    assert_eq!(merged.corp_aggression_settings, db.corp_aggression_settings);
-    assert_eq!(merged.npc_timers, db.npc_timers);
-    assert_eq!(merged.disapproval_flags, db.disapproval_flags);
-    assert_eq!(merged.sec_status_transactions, db.sec_status_transactions);
-    assert_eq!(merged.crimewatch_timer_states, db.crimewatch_timer_states);
-    assert_eq!(merged.crimewatch_timer_triggered_at, db.crimewatch_timer_triggered_at);
-    assert_eq!(merged.npc_sec_gain_intervals, db.npc_sec_gain_intervals);
-    assert_eq!(merged.tsb_self_penalty_until, db.tsb_self_penalty_until);
-    assert_eq!(merged.lance_caster_lock_until, db.lance_caster_lock_until);
-    assert_eq!(merged.lance_victim_debuff_until, db.lance_victim_debuff_until);
-    assert_eq!(merged.aggression_assist_log, db.aggression_assist_log);
-    assert_eq!(merged.clone_soldier_cooldown_until, db.clone_soldier_cooldown_until);
-    assert_eq!(merged.bounty_credited_balls, db.bounty_credited_balls);
-    assert_eq!(merged.ci_sentry_deployed_systems, db.ci_sentry_deployed_systems);
-    assert_eq!(merged.container_lifetimes, db.container_lifetimes);
-    assert_eq!(merged.authorized_shipping_storage, db.authorized_shipping_storage);
+    assert!(crate::services::npc_runtime_store::read(
+        &ctx.systems.npc_runtime_lock(),
+        |rt| rt.behavior_debugging_active.contains(&char_id),
+    ));
 }
 
 #[test]
-fn combat_runtime_state_drops_limited_engagements_and_duel_challenges_and_helpers_work() {
-    let src = include_str!("combat_crimewatch.rs");
-    let struct_body = src
-        .split("pub struct CombatRuntimeState {")
-        .nth(1)
-        .and_then(|s| s.split("\n}").next())
-        .expect("CombatRuntimeState struct body");
-    let impl_body = src
-        .split("impl CombatRuntimeState {")
-        .nth(1)
-        .and_then(|s| s.split("\nfn merge_map_3way").next())
-        .expect("impl CombatRuntimeState body");
-    let payload_body = src
-        .split("struct PersistedCombatExtendedPayload {")
-        .nth(1)
-        .and_then(|s| s.split("\n}").next())
-        .expect("PersistedCombatExtendedPayload struct body");
+fn combat_runtime_omits_deleted_structs_and_limited_engagement_helpers_work() {
+    let cw_src = include_str!("combat_crimewatch.rs");
+    let deleted_combat_runtime = concat!("struct CombatRuntime", "State");
+    let deleted_extended_payload = concat!("struct PersistedCombatExtended", "Payload");
+    for absent in [deleted_combat_runtime, deleted_extended_payload] {
+        assert!(
+            !cw_src.contains(absent),
+            "combat_crimewatch.rs must not define `{absent}` (#1541 N1)"
+        );
+    }
+    let npc_store_src = include_str!("npc_runtime_store.rs");
     for forbidden in [
         "limited_engagements",
         "duel_challenges",
@@ -1124,30 +876,10 @@ fn combat_runtime_state_drops_limited_engagements_and_duel_challenges_and_helper
         "self_destruct_countdowns",
         "self_destruct_generations",
         "self_destruct_sim_remaining_secs",
-        "self_destruct_generation",
-        "bump_self_destruct_generation",
-        "trigger_npc_timer",
-        "is_npc_timer_active",
     ] {
         assert!(
-            !struct_body.contains(forbidden),
-            "CombatRuntimeState must not contain `{forbidden}` (#1541)"
-        );
-        assert!(
-            !impl_body.contains(forbidden),
-            "impl CombatRuntimeState must not contain `{forbidden}` (#1541)"
-        );
-    }
-    for forbidden_ext in [
-        "crimewatch_timer_states",
-        "crimewatch_timer_triggered_at",
-        "npc_sec_gain_intervals",
-        "sec_status_transactions",
-        "disapproval_flags",
-    ] {
-        assert!(
-            !payload_body.contains(forbidden_ext),
-            "PersistedCombatExtendedPayload must not contain `{forbidden_ext}` (#1541)"
+            !npc_store_src.contains(forbidden),
+            "npc_runtime_store.rs must not contain `{forbidden}` (#1541)"
         );
     }
 
@@ -1266,96 +998,105 @@ async fn snapshot_and_former_memory_sec_status_writers_both_visible_in_get_secur
 }
 
 #[test]
-fn flush_does_not_overwrite_db_written_sec_status_transactions_or_disapproval_flags() {
-    let (ctx, _session, char_id, _ship_id, sys_id) = make_fighter_ctx_and_session();
-    let other_id = char_id + 1;
+fn t4_npc_facade_mutations_perform_zero_world_db_transactions() {
+    let (ctx, _session, _char_id, _ship_id, sys_id) = make_fighter_ctx_and_session();
+    let commits_0 = ctx.db.tx_commit_count();
 
-    with_combat_runtime(&ctx, |_| {});
-
-    let db_tx_1 = SecStatusTransaction {
-        timestamp_unix: 1_800_000_010,
-        old_sec: 1.0,
-        new_sec: 1.05,
-        delta: 0.05,
-        reason: "NPC Pirate Bounty".into(),
-        solar_system_id: sys_id,
-        event_type_id: 378,
-        other_owner_id: None,
-        other_type_id: Some(17_641),
-    };
-    ctx.db.with_mut_snapshot(|snap| {
-        let cw = snap.combat_crimewatch_state.as_inner_mut();
-        cw.sec_status_transactions
-            .insert(char_id, vec![db_tx_1.clone()]);
-        cw.disapproval_flags.insert(char_id, 1_800_000_900);
-    });
-    with_mut_combat_runtime(&ctx, |rt| {
-        rt.npc_scrambled_ships
-            .insert(sys_id, std::collections::HashSet::from([1_800_000_111]));
-    });
-    flush_combat_runtime_to_db(&ctx);
-
-    ctx.db.with_snapshot(|snap| {
-        let cw = &snap.combat_crimewatch_state;
-        assert_eq!(
-            cw.sec_status_transactions.get(&char_id),
-            Some(&vec![db_tx_1.clone()])
-        );
-        assert_eq!(cw.disapproval_flags.get(&char_id), Some(&1_800_000_900));
-    });
-
-    // Even when RAM has dirty extended edits and a concurrent DB write updates both fields
-    // mid-flush, flush never overwrites the database-written values.
-    let db_tx_2 = SecStatusTransaction {
-        timestamp_unix: 1_800_000_020,
-        old_sec: 1.05,
-        new_sec: 0.90,
-        delta: -0.15,
-        reason: "Illegal Ship Aggression".into(),
-        solar_system_id: sys_id,
-        event_type_id: 379,
-        other_owner_id: Some(other_id),
-        other_type_id: None,
-    };
-    {
-        let mut guard = ctx.combat_ephemeral.write().unwrap();
-        guard
-            .npc_scrambled_ships
-            .insert(sys_id + 1, std::collections::HashSet::from([1_800_000_222]));
-    }
-    let mut injected = false;
-    flush_combat_runtime_to_db_with_hooks(
-        &ctx,
-        || {
-            if !injected {
-                injected = true;
-                ctx.db.with_mut_snapshot(|snap| {
-                    let cw = snap.combat_crimewatch_state.as_inner_mut();
-                    cw.sec_status_transactions
-                        .entry(char_id)
-                        .or_default()
-                        .push(db_tx_2.clone());
-                    cw.disapproval_flags.insert(char_id, 1_800_001_500);
-                });
-            }
-        },
-        || {},
+    let ent = crate::services::combat_crimewatch::combat_npc_ai::combat_npc_ai_tests::make_test_npc_entity(
+        984_001,
+        17_641,
+        sys_id,
+        "Pirate",
     );
-    assert!(injected);
+    insert_extended_npc(&ctx, sys_id, ent.clone());
+    assert!(mutate_extended_npc(&ctx, sys_id, ent.ball_id, |e| e.bounty_isk = 5_000.0).is_some());
+    commit_extended_npc_ai_step(
+        &ctx,
+        sys_id,
+        &[],
+        std::iter::once((ent.ball_id, ent.clone())),
+    );
+    apply_extended_npc_updates_in_system(
+        &ctx.systems.npc_runtime_lock(),
+        sys_id,
+        [ent.clone()],
+        &[],
+    );
+    assert!(remove_extended_npc(&ctx, sys_id, ent.ball_id).is_some());
 
-    ctx.db.with_snapshot(|snap| {
-        let cw = &snap.combat_crimewatch_state;
-        assert_eq!(
-            cw.sec_status_transactions.get(&char_id),
-            Some(&vec![db_tx_1, db_tx_2])
-        );
-        assert_eq!(cw.disapproval_flags.get(&char_id), Some(&1_800_001_500));
-    });
     assert_eq!(
-        with_combat_runtime(&ctx, |rt| rt
-            .npc_scrambled_ships
-            .get(&(sys_id + 1))
-            .cloned()),
-        Some(std::collections::HashSet::from([1_800_000_222]))
+        ctx.db.tx_commit_count(),
+        commits_0,
+        "extended NPC store mutations must never commit a WorldRepository snapshot transaction"
+    );
+}
+
+#[test]
+fn t9_no_direct_npc_runtime_lock_calls_outside_npc_runtime_store() {
+    fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs(&src_root, &mut files);
+    files.sort();
+    assert!(!files.is_empty());
+
+    let mut violations = Vec::new();
+    for file in files {
+        let rel = file
+            .strip_prefix(&src_root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel == "services/npc_runtime_store.rs"
+            || rel.ends_with("_tests.rs")
+            || rel.ends_with("_test_helpers.rs")
+        {
+            continue;
+        }
+        let content = std::fs::read_to_string(&file).expect("read rs file");
+        let prod_part = content
+            .split("\n#[cfg(test)]")
+            .next()
+            .unwrap_or(&content)
+            .split("\n#[cfg(any(test, feature = \"testkit\"))]")
+            .next()
+            .unwrap_or(&content);
+        let stripped: String = prod_part
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let compact: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
+        for pat in [
+            "npc_runtime_lock().read",
+            "npc_runtime_lock().write",
+            "npc_runtime_lock().try_read",
+            "npc_runtime_lock().try_write",
+            ".npc_runtime.read",
+            ".npc_runtime.write",
+            ".npc_runtime.try_read",
+            ".npc_runtime.try_write",
+        ] {
+            if compact.contains(pat) {
+                violations.push(format!("{rel}: {pat}"));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "production files outside services/npc_runtime_store.rs must not lock npc_runtime directly: {violations:?}"
     );
 }

@@ -1928,13 +1928,6 @@ mod tests {
             parsed.iter().all(|(h, _, _)| *h != RANK_SQLITE_FP && *h != RANK_SQLITE_CONN),
             "committed ratchet must never allow stale RANK_SQLITE_CONN/FP (41/42) entries"
         );
-        assert!(
-            parsed.iter().all(|(_, _, site)| {
-                !site.contains("combat_crimewatch.rs::sync_combat_runtime_from_db::combat_ephemeral")
-                    && !site.contains("combat_crimewatch.rs::with_combat_runtime::combat_ephemeral")
-            }),
-            "committed ratchet must not retain recursive combat_crimewatch.rs rank-60 combat_ephemeral entries"
-        );
 
         let path = temp_ratchet_path("roundtrip");
         let leaf: RankedRwLock<u32, RANK_LEAF> = RankedRwLock::new(1);

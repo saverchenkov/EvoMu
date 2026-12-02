@@ -570,9 +570,7 @@ pub(crate) fn seed_special_sites_in_activation(
     target: &mut super::pve_content_providers::ActivationBallSink<'_, '_>,
     sde: &Arc<eve_sde::SdeRegistry>,
     db: &Arc<WorldRepository>,
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<
-        crate::services::combat_crimewatch::CombatRuntimeState,
-    >,
+    npc_runtime: &crate::services::npc_runtime_store::NpcRuntimeLock,
 ) {
     if !target.db_read_safe() {
         return;
@@ -648,7 +646,7 @@ pub(crate) fn seed_special_sites_in_activation(
             seed_ctx,
             sde,
             db,
-            combat_ephemeral,
+            npc_runtime,
         );
     }
 }

@@ -28,7 +28,7 @@ pub(crate) fn is_combatant_ship_or_entity_ball(ctx: &ServerContext, ball_id: i64
 /// the active pilot, disconnected pilot, or character hull owner (for unpiloted ships in space, `#835`).
 /// MTO site balls and non-capsuleer/non-ship balls (drones, wrecks, jetcans, corpses, NPCs) return `None`.
 pub(crate) fn active_ship_victim_char_id(ctx: &ServerContext, ball_id: i64) -> Option<i64> {
-    if with_combat_runtime(ctx, |rt| rt.npc_entities.contains_key(&ball_id)) {
+    if has_extended_npc_any_system(ctx, ball_id) {
         return None;
     }
     ctx.db.with_snapshot(|snap| {
@@ -43,7 +43,7 @@ pub(crate) fn active_ship_victim_char_id(ctx: &ServerContext, ball_id: i64) -> O
 /// Returns `true` if `ball_id` is an unpiloted player-corporation ship (`category_id == 6`)
 /// tracked in `snap.items` and owned by a corporation in `snap.corporations`.
 pub(crate) fn is_corp_owned_ship_ball(ctx: &ServerContext, ball_id: i64) -> bool {
-    if with_combat_runtime(ctx, |rt| rt.npc_entities.contains_key(&ball_id)) {
+    if has_extended_npc_any_system(ctx, ball_id) {
         return false;
     }
     ctx.db.with_snapshot(|snap| {
@@ -139,7 +139,7 @@ pub async fn handle_destroyed_ball_from_missile_or_aoe(
             ball_pos,
         )
         .await;
-    } else if with_combat_runtime(ctx, |rt| {
+    } else if crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
         rt.npc_entities.contains_key(&ball_id) || rt.destroyed_npc_cache.contains_key(&ball_id)
     }) || ctx.living_world.get_convoy(ball_id).is_some()
         || ctx

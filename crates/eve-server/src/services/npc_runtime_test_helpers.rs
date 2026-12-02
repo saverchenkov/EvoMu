@@ -3,7 +3,7 @@
 //!
 //! Compiled under `#[cfg(any(test, feature = "testkit"))]` so both unit tests (`--lib`) and
 //! integration tests (`--test it`) access per-entity ephemeral state via value-based helpers
-//! without touching `CombatRuntimeState` directly, allowing Track E2b to re-point this single
+//! without touching `NpcRuntimeState` directly, allowing Track N2 to re-point this single
 //! module to `SystemActor` / `SystemRegistry`.
 
 #![forbid(unsafe_code)]
@@ -12,7 +12,7 @@ use crate::router::ServerContext;
 use crate::services::combat_crimewatch::{
     AssistLogEntry, ContainerLifetimeEntry, SelfDestructCountdown, SentryAggressionState,
 };
-use super::{GmDeadwarpState, GmLogiSoakState};
+use super::gm_soak_commands::{GmDeadwarpState, GmLogiSoakState};
 
 /// Replaces the recorded aggression assist log entries for `ship_id`.
 pub fn seed_assist_log(ctx: &ServerContext, ship_id: i64, entries: Vec<AssistLogEntry>) {

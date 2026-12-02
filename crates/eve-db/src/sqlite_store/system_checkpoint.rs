@@ -26,6 +26,8 @@ pub const LEGACY_SERVER_RUNTIME_STATE_BLOB_KEY: &str = "server_runtime_state";
 // Canonical `system_checkpoint.kind` identifiers.
 pub const KIND_SHIP_CONDITION: &str = "ship_condition";
 pub const KIND_MOON_PROBES: &str = "moon_probes";
+pub const KIND_EXTENDED_NPCS: &str = "extended_npcs";
+pub const KIND_ENCOUNTER_WAVES: &str = "encounter_waves";
 pub const KIND_SCAN_SIGNATURES: &str = "scan_signatures";
 pub const KIND_SCAN_PROGRESS: &str = "scan_progress";
 pub const KIND_PHASED_ASTEROID_FIELDS: &str = "phased_asteroid_fields";
@@ -76,6 +78,18 @@ pub const RUNTIME_KIND_CATALOG: &[RuntimeKindDescriptor] = &[
         policy: RuntimePersistencePolicy::Checkpointed,
         system_scoped: true,
         description: "Launched moon survey probes queued for arrival",
+    },
+    RuntimeKindDescriptor {
+        kind: KIND_EXTENDED_NPCS,
+        policy: RuntimePersistencePolicy::Checkpointed,
+        system_scoped: true,
+        description: "Extended PvE/Sleeper/EDENCOM/Incursion NPC runtime entities",
+    },
+    RuntimeKindDescriptor {
+        kind: KIND_ENCOUNTER_WAVES,
+        policy: RuntimePersistencePolicy::Checkpointed,
+        system_scoped: true,
+        description: "Multi-wave NPC encounter directors per solar system",
     },
     RuntimeKindDescriptor {
         kind: KIND_SCAN_SIGNATURES,
@@ -171,7 +185,7 @@ pub const RUNTIME_KIND_CATALOG: &[RuntimeKindDescriptor] = &[
         kind: KIND_NPCS,
         policy: RuntimePersistencePolicy::CrashLost,
         system_scoped: true,
-        description: "Dynamic NPC spawns and aggro/AI runtime state (intentionally lost on crash)",
+        description: "Ordinary belt/spawn NPC spawn/AI runtime state (intentionally lost on crash)",
     },
 ];
 
@@ -609,6 +623,42 @@ pub fn load_all_checkpoints_for_kind<T: DeserializeOwned>(
     Ok(out)
 }
 
+/// Loads all raw `(system_id, key, raw_json)` checkpoint rows for `kind` across all systems
+/// so callers can warn and skip individual malformed payloads.
+pub fn load_all_raw_checkpoints_for_kind(
+    conn: &Connection,
+    kind: &str,
+) -> Result<Vec<(u32, String, String)>, String> {
+    if !sqlite_table_exists(conn, "system_checkpoint")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT system_id, key, value FROM system_checkpoint
+             WHERE kind = ?1
+             ORDER BY system_id, key",
+        )
+        .map_err(|e| format!("prepare load_all_raw_checkpoints_for_kind: {e}"))?;
+    let rows = stmt
+        .query_map(params![kind], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|e| format!("query load_all_raw_checkpoints_for_kind: {e}"))?;
+    let mut out = Vec::new();
+    for row_res in rows {
+        let (sys_raw, key, raw_json) =
+            row_res.map_err(|e| format!("read system_checkpoint row ({kind}): {e}"))?;
+        let system_id = u32::try_from(sys_raw)
+            .map_err(|_| format!("invalid system_id {sys_raw} in system_checkpoint"))?;
+        out.push((system_id, key, raw_json));
+    }
+    Ok(out)
+}
+
 /// Loads all raw `(system_id, kind, key, value_json)` rows stored in `system_checkpoint`.
 pub fn load_all_raw_checkpoints(conn: &Connection) -> Result<Vec<SystemCheckpointRow>, String> {
     if !sqlite_table_exists(conn, "system_checkpoint")? {
@@ -1035,6 +1085,52 @@ mod tests {
             load_all_checkpoints_for_kind(&conn, KIND_SCAN_SIGNATURES).expect("remaining");
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].0, 30_000_144);
+
+        assert!(RUNTIME_KIND_CATALOG.iter().any(|s| {
+            s.kind == KIND_EXTENDED_NPCS
+                && s.policy == RuntimePersistencePolicy::Checkpointed
+                && s.system_scoped
+        }));
+        assert!(RUNTIME_KIND_CATALOG.iter().any(|s| {
+            s.kind == KIND_ENCOUNTER_WAVES
+                && s.policy == RuntimePersistencePolicy::Checkpointed
+                && s.system_scoped
+        }));
+        assert!(RUNTIME_KIND_CATALOG.iter().any(|s| {
+            s.kind == KIND_NPCS
+                && s.policy == RuntimePersistencePolicy::CrashLost
+                && !s.description.contains("extended")
+        }));
+        replace_system_checkpoints_for_kind(
+            &mut conn,
+            30_000_142,
+            KIND_EXTENDED_NPCS,
+            &[(String::from("99001"), 42i64), (String::from("99002"), 43i64)],
+            1_700_000_030,
+        )
+        .expect("replace extended npcs");
+        replace_system_checkpoints_for_kind(
+            &mut conn,
+            30_000_144,
+            KIND_ENCOUNTER_WAVES,
+            &[(String::from("7001"), String::from("wave_1"))],
+            1_700_000_031,
+        )
+        .expect("replace encounter waves");
+        conn.execute(
+            "INSERT INTO system_checkpoint (system_id, kind, key, value, updated_unix) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![30_000_144i64, KIND_EXTENDED_NPCS, "corrupt", "{bad_json", 1_700_000_032i64],
+        )
+        .expect("insert corrupt raw row");
+        let raw_npcs = load_all_raw_checkpoints_for_kind(&conn, KIND_EXTENDED_NPCS)
+            .expect("raw extended npcs loader tolerates invalid json");
+        assert_eq!(raw_npcs.len(), 3);
+        assert_eq!(
+            load_all_checkpoints_for_kind::<String>(&conn, KIND_ENCOUNTER_WAVES)
+                .expect("load encounter waves")
+                .len(),
+            1
+        );
     }
 
     #[test]

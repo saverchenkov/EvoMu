@@ -8,7 +8,7 @@ use crate::combat::npc_ai::npc_test_helpers::seed_npc_entity;
 use crate::services::combat_crimewatch::{
     ContainerLifetimeEntry, DroneSpaceState, ExtendedNpcEntity,
 };
-use crate::services::gm_soak_commands::combat_ephemeral_test_helpers::{
+use crate::services::npc_runtime_test_helpers::{
     get_container_lifetime, seed_container_lifetime,
 };
 use crate::services::inventory_fitting::fitting_containers_ships;

@@ -8,7 +8,7 @@ use eve_proto::PyRep;
 use eve_server::router::ServerContext;
 use eve_server::services::combat_crimewatch::{
     compute_probe_scan_signal_strength, dispatch_combat_rpc, evaluate_effective_signature_radius, passive_shield_recharge_rate_hps, step_combat_system,
-    step_passive_shield_recharge, with_combat_runtime,
+    step_passive_shield_recharge,
 };
 use glam::DVec3;
 use std::collections::HashMap;
@@ -653,7 +653,7 @@ use eve_proto::PyRep;
 use eve_server::router::ServerContext;
 use eve_server::services::combat_crimewatch::{
     compute_probe_scan_signal_strength, dispatch_combat_rpc, evaluate_effective_signature_radius, passive_shield_recharge_rate_hps, step_combat_system,
-    step_passive_shield_recharge, with_combat_runtime,
+    step_passive_shield_recharge,
 };
 use glam::DVec3;
 use std::collections::HashMap;
@@ -952,7 +952,6 @@ use eve_db::InventoryFlag;
 use eve_destiny::{Ball, DVec3, MovementMode};
 use eve_proto::PyRep;
 use eve_server::combat::death_pipeline::execute_death_pipeline;
-use eve_server::services::combat_crimewatch::with_combat_runtime;
 use std::collections::HashMap;
 
 #[tokio::test]

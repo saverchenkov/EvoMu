@@ -6,6 +6,7 @@
 use crate::combat::npc_ai::{faction_damage_vector, regional_pirate_faction_id_for_sde};
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::{extended_npcs_in_system, ExtendedNpcEntity};
+use crate::services::npc_runtime_store::{self, NpcRuntimeLock};
 use crate::services::wormhole_pve_seeding::is_any_capital_group;
 use eve_destiny::{
     Ball, Ballpark, CombatState, DamageVector, DestinyEvent, MovementMode, SpecialFxWireMeta,
@@ -237,18 +238,6 @@ impl ExtendedNpcWeaponRuntime {
 }
 
 pub(crate) type ExtendedNpcWeaponRuntimeMap = HashMap<(u32, i64), ExtendedNpcWeaponRuntime>;
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SharedExtendedNpcWeaponRuntime {
-    pub(crate) map: std::sync::Arc<
-        eve_db::lock_rank::RankedRwLock<
-            ExtendedNpcWeaponRuntimeMap,
-            { eve_db::lock_rank::RANK_LEAF },
-        >,
-    >,
-    pub(crate) epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
-}
-pub(crate) type WeaponRuntimePruneSnapshot =
-    (SharedExtendedNpcWeaponRuntime, HashMap<i64, (u32, u32)>, u64);
 
 pub(crate) fn is_edencom_arc_combatant_type(sde: &SdeRegistry, type_id: u32) -> bool {
     if type_id == 26_468 {
@@ -1613,65 +1602,22 @@ pub(crate) fn evaluate_npc_missile_or_vorton_hit(
     Some(base_damage.scaled(factor))
 }
 
-fn clone_extended_npc_weapon_runtime_arc(ctx: &ServerContext) -> SharedExtendedNpcWeaponRuntime {
-    let guard = ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
-    guard.extended_npc_weapon_runtime.clone()
-}
-
 pub(crate) fn with_extended_npc_weapon_runtime<R>(
     ctx: &ServerContext,
     f: impl FnOnce(&ExtendedNpcWeaponRuntimeMap) -> R,
 ) -> R {
-    let shared = clone_extended_npc_weapon_runtime_arc(ctx);
-    let guard = shared.map.read().unwrap_or_else(|e| e.into_inner());
-    f(&guard)
+    npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
+        f(&rt.extended_npc_weapon_runtime)
+    })
 }
 
 pub(crate) fn with_mut_extended_npc_weapon_runtime<R>(
     ctx: &ServerContext,
     f: impl FnOnce(&mut ExtendedNpcWeaponRuntimeMap) -> R,
 ) -> R {
-    let shared = clone_extended_npc_weapon_runtime_arc(ctx);
-    let mut guard = shared.map.write().unwrap_or_else(|e| e.into_inner());
-    f(&mut guard)
-}
-
-pub(crate) fn capture_wrt_prune(
-    shared: &SharedExtendedNpcWeaponRuntime,
-    npc_entities: &HashMap<i64, ExtendedNpcEntity>,
-) -> WeaponRuntimePruneSnapshot {
-    let seq = shared.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-    let live = npc_entities
-        .iter()
-        .map(|(&id, n)| (id, (n.solar_system_id, n.type_id)))
-        .collect();
-    (shared.clone(), live, seq)
-}
-
-pub(crate) fn capture_wrt_prune_if_changed(
-    was_unsynced: bool,
-    old_npcs: &HashMap<i64, ExtendedNpcEntity>,
-    next_npcs: &HashMap<i64, ExtendedNpcEntity>,
-    next_shared: &SharedExtendedNpcWeaponRuntime,
-) -> Option<WeaponRuntimePruneSnapshot> {
-    let changed = (was_unsynced && next_npcs.is_empty())
-        || old_npcs.len() != next_npcs.len()
-        || old_npcs.iter().any(|(bid, old)| {
-            next_npcs
-                .get(bid)
-                .is_none_or(|n| (n.solar_system_id, n.type_id) != (old.solar_system_id, old.type_id))
-        });
-    changed.then(|| capture_wrt_prune(next_shared, next_npcs))
-}
-
-pub(crate) fn prune_wrt_snap((shared, live, seq): WeaponRuntimePruneSnapshot) {
-    let mut wrt = shared.map.write().unwrap_or_else(|e| e.into_inner());
-    if shared.epoch.load(std::sync::atomic::Ordering::Acquire) == seq {
-        wrt.retain(|&(sid, bid), entry| {
-            live.get(&bid)
-                .is_some_and(|&(nsid, ntid)| nsid == sid && ntid == entry.npc_type_id)
-        });
-    }
+    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+        f(&mut rt.extended_npc_weapon_runtime)
+    })
 }
 
 pub(crate) fn finalize_system_weapon_runtime_step(
@@ -1681,54 +1627,43 @@ pub(crate) fn finalize_system_weapon_runtime_step(
     destroyed_in_call: &HashSet<i64>,
     attacked_npc_ids: &HashSet<i64>,
 ) {
-    let (shared, seq) = {
-        let guard = ctx.combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
-        let seq = guard
-            .extended_npc_weapon_runtime
-            .epoch
-            .load(std::sync::atomic::Ordering::Acquire);
-        (guard.extended_npc_weapon_runtime.clone(), seq)
-    };
-    let live_in_sys: HashMap<i64, u32> = extended_npcs_in_system(ctx, solar_system_id)
-        .into_iter()
-        .map(|n| (n.ball_id, n.type_id))
-        .collect();
-    let mut wrt = shared.map.write().unwrap_or_else(|e| e.into_inner());
-    for bid in cleared_ids {
-        wrt.remove(&(solar_system_id, *bid));
-    }
-    if shared.epoch.load(std::sync::atomic::Ordering::Acquire) == seq {
-        wrt.retain(|&(sid, bid), entry| {
+    npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
+        for bid in cleared_ids {
+            rt.extended_npc_weapon_runtime
+                .remove(&(solar_system_id, *bid));
+        }
+        let npc_entities = &rt.npc_entities;
+        rt.extended_npc_weapon_runtime.retain(|&(sid, bid), entry| {
             sid != solar_system_id
-                || (live_in_sys.get(&bid) == Some(&entry.npc_type_id)
+                || (npc_entities
+                    .get(&bid)
+                    .is_some_and(|n| {
+                        n.solar_system_id == solar_system_id && n.type_id == entry.npc_type_id
+                    })
                     && !destroyed_in_call.contains(&bid))
         });
-    }
-    for (&(sid, bid), entry) in wrt.iter_mut() {
-        if sid == solar_system_id && !attacked_npc_ids.contains(&bid) {
-            entry.decay_cooldowns(1.0);
+        for (&(sid, bid), entry) in rt.extended_npc_weapon_runtime.iter_mut() {
+            if sid == solar_system_id && !attacked_npc_ids.contains(&bid) {
+                entry.decay_cooldowns(1.0);
+            }
         }
-    }
+    });
 }
 
 pub(crate) fn clear_extended_npc_weapon_runtime_with_rt(
-    combat_ephemeral: &dyn eve_db::lock_rank::AnyRwLock<
-        crate::services::combat_crimewatch::CombatRuntimeState,
-    >,
+    npc_runtime: &NpcRuntimeLock,
     solar_system_id: u32,
     ball_ids: &[i64],
 ) {
     if ball_ids.is_empty() {
         return;
     }
-    let shared = {
-        let guard = combat_ephemeral.read().unwrap_or_else(|e| e.into_inner());
-        guard.extended_npc_weapon_runtime.clone()
-    };
-    let mut wrt = shared.map.write().unwrap_or_else(|e| e.into_inner());
-    for &bid in ball_ids {
-        wrt.remove(&(solar_system_id, bid));
-    }
+    npc_runtime_store::mutate(npc_runtime, |rt| {
+        for &bid in ball_ids {
+            rt.extended_npc_weapon_runtime
+                .remove(&(solar_system_id, bid));
+        }
+    });
 }
 
 pub(crate) fn clear_extended_npc_weapon_runtime(
@@ -1736,7 +1671,11 @@ pub(crate) fn clear_extended_npc_weapon_runtime(
     solar_system_id: u32,
     ball_ids: &[i64],
 ) {
-    clear_extended_npc_weapon_runtime_with_rt(ctx.combat_ephemeral.as_ref(), solar_system_id, ball_ids);
+    clear_extended_npc_weapon_runtime_with_rt(
+        &ctx.systems.npc_runtime_lock(),
+        solar_system_id,
+        ball_ids,
+    );
 }
 
 pub(crate) fn take_or_init_extended_npc_weapon_runtime(
@@ -1793,7 +1732,7 @@ pub(crate) fn store_extended_npc_weapon_runtime(
 }
 
 /// Pre-collected hostility lookup metadata for EDENCOM Vorton chaining so `Ballpark` write locks
-/// never inspect `ctx.db` or `combat_ephemeral`.
+/// never inspect `ctx.db` or `npc_runtime`.
 pub struct EdencomHostilityMeta {
     ship_owners: HashMap<i64, (Option<i64>, HashMap<i64, f64>)>,
     drone_owners: HashMap<i64, (i64, Option<i64>, HashMap<i64, f64>)>,
