@@ -1511,6 +1511,13 @@ async fn spawn_1230_veldspar_queues_static_add_balls2_wire_and_slim_item() {
         "same-system observer in separate grid must receive static AddBalls2 fan-out: {far_events:?}"
     );
 
+    // Advance one Destiny tick past the `AddBalls2` emit tick so `/unspawn` emits
+    // `RemoveBalls([ast_id])` immediately instead of deferring to `add_tick + 1` (`#933`).
+    handle
+        .step_manual(1.0)
+        .await
+        .expect("step tick after /spawn 1230");
+
     let unspawn = handle_gm_slash_ext(&ctx, &mut sess, char_id, &format!("/unspawn {ast_id}"))
         .await
         .expect("slash handled")
