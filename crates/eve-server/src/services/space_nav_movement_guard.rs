@@ -170,7 +170,8 @@ impl MovementIntent {
         }
     }
 
-    fn is_warp_intent(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_warp_intent(&self) -> bool {
         matches!(
             self,
             Self::Warp { .. }
@@ -187,15 +188,14 @@ fn is_piloted_upwell_structure(ctx: &ServerContext, ship_id: i64) -> bool {
     }
     ctx.db.with_snapshot(|snap| {
         snap.structures.contains_key(&ship_id)
-            || snap.characters.values().any(|ch| {
-                ch.active_ship_id == ship_id
-                    && (snap.structures.contains_key(&ch.active_ship_id)
-                        || snap.items.get(&ship_id).is_some_and(|item| {
-                            ctx.sde
-                                .types
-                                .get(&item.type_id)
-                                .is_some_and(|t| t.category_id == 65)
-                        }))
+            || snap.characters.characters_by_active_ship(ship_id).any(|ch| {
+                snap.structures.contains_key(&ch.active_ship_id)
+                    || snap.items.get(&ship_id).is_some_and(|item| {
+                        ctx.sde
+                            .types
+                            .get(&item.type_id)
+                            .is_some_and(|t| t.category_id == 65)
+                    })
             })
     })
 }
@@ -403,10 +403,9 @@ pub(crate) fn fitted_cloak_modules_read_only(
     ctx.db.with_snapshot(|snap| {
         let mut modules: Vec<(i64, u32, bool, bool)> = snap
             .items
-            .values()
+            .items_in_location(ship_id)
             .filter_map(|item| {
                 if !((char_id <= 0 || item.owner_id == char_id)
-                    && item.location_id == ship_id
                     && matches!(item.flag as u16, 11..=34 | 125..=132))
                 {
                     return None;
@@ -532,8 +531,8 @@ impl ServerContext {
 
         // Reject if already in active warp (or aligning only where allowed).
         if let Some(ref ball) = ball_opt {
-            if intent.is_warp_intent() {
-                if matches!(intent, MovementIntent::BookmarkWarp { .. }) {
+            match &intent {
+                MovementIntent::BookmarkWarp { .. } => {
                     if let MovementMode::Warp { phase, .. } = ball.mode {
                         let kind = crate::services::nav_warp_interdiction::warp_phase_kind(phase);
                         if kind.blocks_warp_restricted_actions() {
@@ -551,35 +550,41 @@ impl ServerContext {
                             ));
                         }
                     }
-                } else {
+                }
+                MovementIntent::Warp { .. }
+                | MovementIntent::AgencyWarp { .. }
+                | MovementIntent::VectorWarp { .. } => {
                     crate::services::nav_warp_interdiction::ensure_not_in_active_warp(
                         &ball.mode,
                     )?;
                 }
-            } else if let MovementMode::Warp { phase, .. } = ball.mode {
-                if !allow_arriving_warp {
-                    let kind = crate::services::nav_warp_interdiction::warp_phase_kind(phase);
-                    if kind.blocks_warp_restricted_actions() {
-                        if matches!(intent, MovementIntent::RandomFilament { .. }) {
-                            return Err(BridgeRpcError::with_client_error(
-                                "CannotActivateFilamentInWarp",
-                                "Cannot perform movement while ship is in warp",
-                                eve_proto::ClientError::rejected(
-                                    eve_proto::UserErrorKey::ShipInWarp,
-                                    eve_proto::RejectionFacts::ShipInWarp {
-                                        ship_id: Some(ship_id),
-                                        action: "RandomFilament".into(),
-                                        warp_phase: Some(kind.as_str().to_owned()),
-                                    },
-                                ),
-                            ));
+                _ => {
+                    if let MovementMode::Warp { phase, .. } = ball.mode {
+                        if !allow_arriving_warp {
+                            let kind = crate::services::nav_warp_interdiction::warp_phase_kind(phase);
+                            if kind.blocks_warp_restricted_actions() {
+                                if matches!(intent, MovementIntent::RandomFilament { .. }) {
+                                    return Err(BridgeRpcError::with_client_error(
+                                        "CannotActivateFilamentInWarp",
+                                        "Cannot perform movement while ship is in warp",
+                                        eve_proto::ClientError::rejected(
+                                            eve_proto::UserErrorKey::ShipInWarp,
+                                            eve_proto::RejectionFacts::ShipInWarp {
+                                                ship_id: Some(ship_id),
+                                                action: "RandomFilament".into(),
+                                                warp_phase: Some(kind.as_str().to_owned()),
+                                            },
+                                        ),
+                                    ));
+                                }
+                                return Err(BridgeRpcError::ship_in_warp_for_restricted_phase(
+                                    Some(ship_id),
+                                    "ValidateShipMovement",
+                                    kind,
+                                    "Cannot perform movement while ship is in warp",
+                                ));
+                            }
                         }
-                        return Err(BridgeRpcError::ship_in_warp_for_restricted_phase(
-                            Some(ship_id),
-                            "ValidateShipMovement",
-                            kind,
-                            "Cannot perform movement while ship is in warp",
-                        ));
                     }
                 }
             }
@@ -645,10 +650,18 @@ impl ServerContext {
         // Category 2: Navigation locks (Cyno, Doomsday/Lance, Entosis, Skyhook, CRAB) and immobilizing modules.
         validate_navigation_and_immobilizing_locks(self, ship_id, &intent)?;
 
-        // Category 3: Cloak & tether rules (read-only across `CombatState` and `snap.module_active_states`
-        // so unsynced module cloaks cannot bypass validation or lose covert-cloak status).
-        let fitting_cloak_opt =
-            resolve_active_fitting_cloak_read_only(self, char_id, sys_id, ship_id);
+        // Category 3: Cloak & tether rules.
+        // Actor `CombatState` is authoritative once proximity/gate/forced decloak has cleared
+        // `cs.is_cloaked` while leaving `cs.decloak_targeting_delay_remaining_s > 0.0`, so stale
+        // DB `module_active_states` must not re-impose `CloakedCannotWarp` before fit sync runs.
+        let actor_recently_decloaked = cs_opt.as_ref().is_some_and(|cs| {
+            !cs.is_cloaked && cs.decloak_targeting_delay_remaining_s > 0.0
+        });
+        let fitting_cloak_opt = if actor_recently_decloaked {
+            None
+        } else {
+            resolve_active_fitting_cloak_read_only(self, char_id, sys_id, ship_id)
+        };
         let (eff_cloaked, eff_covert_cloak, eff_gate_cloak_ticks) = match fitting_cloak_opt {
             Some(mod_is_covert) => (true, mod_is_covert, 0),
             None => match cs_opt.as_ref() {
@@ -662,71 +675,72 @@ impl ServerContext {
         };
         let eff_tethered = cs_opt.as_ref().is_some_and(|cs| cs.is_tethered);
         let mut is_covert_cloaked = false;
-        if intent.is_warp_intent() {
-            if eff_cloaked && eff_gate_cloak_ticks == 0 && !eff_covert_cloak {
-                return Err(BridgeRpcError {
-                    code: "CloakedCannotWarp".into(),
-                    message: "Cannot initiate warp while cloaked without a Covert Ops Cloaking Device".into(),
-                    client_error: None,
-                });
+        match &intent {
+            MovementIntent::Warp { .. }
+            | MovementIntent::BookmarkWarp { .. }
+            | MovementIntent::AgencyWarp { .. }
+            | MovementIntent::VectorWarp { .. } => {
+                if eff_cloaked && eff_gate_cloak_ticks == 0 && !eff_covert_cloak {
+                    return Err(BridgeRpcError {
+                        code: "CloakedCannotWarp".into(),
+                        message: "Cannot initiate warp while cloaked without a Covert Ops Cloaking Device".into(),
+                        client_error: None,
+                    });
+                }
+                is_covert_cloaked = eff_cloaked && eff_covert_cloak && eff_gate_cloak_ticks == 0;
             }
-            is_covert_cloaked = eff_cloaked && eff_covert_cloak && eff_gate_cloak_ticks == 0;
-        } else if let MovementIntent::AbyssalOrVoidFilament {
-            reject_when_cloaked,
-            reject_when_tethered,
-            ..
-        } = intent
-        {
-            if reject_when_cloaked && eff_cloaked {
-                return Err(BridgeRpcError {
-                    code: "ShipIsCloaked".into(),
-                    message: "Cannot activate filament while cloaked".into(),
-                    client_error: None,
-                });
+            MovementIntent::AbyssalOrVoidFilament {
+                reject_when_cloaked,
+                reject_when_tethered,
+                ..
+            } => {
+                if *reject_when_cloaked && eff_cloaked {
+                    return Err(BridgeRpcError {
+                        code: "ShipIsCloaked".into(),
+                        message: "Cannot activate filament while cloaked".into(),
+                        client_error: None,
+                    });
+                }
+                if *reject_when_tethered && eff_tethered {
+                    return Err(BridgeRpcError {
+                        code: "ShipIsTethered".into(),
+                        message: "Cannot activate filament while tethered".into(),
+                        client_error: None,
+                    });
+                }
             }
-            if reject_when_tethered && eff_tethered {
-                return Err(BridgeRpcError {
-                    code: "ShipIsTethered".into(),
-                    message: "Cannot activate filament while tethered".into(),
-                    client_error: None,
-                });
-            }
-        } else if eff_cloaked && eff_gate_cloak_ticks == 0 {
-            match intent {
-                MovementIntent::CynoJump { .. } => {
+            MovementIntent::AccelerationGate {
+                kind: AccelerationGateKind::EssBank,
+                ..
+            } => {}
+            MovementIntent::CynoJump { .. } => {
+                if eff_cloaked && eff_gate_cloak_ticks == 0 {
                     return Err(movement_cloak_rpc_error(
                         MovementCloakErrorCode::CannotJumpWhileCloaked,
                         "Cannot jump while cloaked",
                     ));
                 }
-                MovementIntent::RandomFilament { .. } => {
+            }
+            MovementIntent::RandomFilament { .. } => {
+                if eff_cloaked && eff_gate_cloak_ticks == 0 {
                     return Err(movement_cloak_rpc_error(
                         MovementCloakErrorCode::CannotActivateFilamentWhileCloaked,
                         "Cannot activate filament while cloaked",
                     ));
                 }
-                MovementIntent::AccelerationGate {
-                    kind: AccelerationGateKind::EssBank,
-                    ..
-                } => {}
-                MovementIntent::StargateJump { .. }
-                | MovementIntent::AnsiblexJump { .. }
-                | MovementIntent::WormholeJump { .. }
-                | MovementIntent::CynoBridge { .. }
-                | MovementIntent::ConduitJump { .. }
-                | MovementIntent::ShipcasterJump { .. }
-                | MovementIntent::AccelerationGate { .. } => {
+            }
+            MovementIntent::StargateJump { .. }
+            | MovementIntent::AnsiblexJump { .. }
+            | MovementIntent::WormholeJump { .. }
+            | MovementIntent::CynoBridge { .. }
+            | MovementIntent::ConduitJump { .. }
+            | MovementIntent::ShipcasterJump { .. }
+            | MovementIntent::AccelerationGate { .. } => {
+                if eff_cloaked && eff_gate_cloak_ticks == 0 {
                     return Err(BridgeRpcError::from_user_key(
                         eve_proto::UserErrorKey::ShipCloaked,
                     ));
                 }
-                MovementIntent::Warp { .. }
-                | MovementIntent::BookmarkWarp { .. }
-                | MovementIntent::AgencyWarp { .. }
-                | MovementIntent::VectorWarp { .. }
-                | MovementIntent::AbyssalOrVoidFilament { .. } => unreachable!(
-                    "warp and abyssal/void filament intents are handled above"
-                ),
             }
         }
 

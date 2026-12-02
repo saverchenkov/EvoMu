@@ -3396,3 +3396,107 @@ async fn conduit_jump_excludes_active_cloaked_fleetmates_but_permits_gate_cloake
         "rejected actor-cloaked fleetmate must keep CombatState cloak intact"
     );
 }
+
+#[tokio::test]
+async fn proximity_decloaked_ship_can_warp_despite_stale_module_active_state() {
+    let ctx = test_ctx();
+    let sys_id = 30_000_142_u32;
+    let char_id = 90_000_001_i64;
+    let ship_id = 1_000_880_001_i64;
+    let cloak_mod_id = 1_000_880_002_i64;
+
+    let non_covert_cloak_tid = ctx
+        .sde
+        .types
+        .iter()
+        .find(|(_, t)| {
+            t.group_id == 330
+                && !t.effect_ids.iter().any(|&eid| {
+                    ctx.sde
+                        .effects
+                        .get(&eid)
+                        .is_some_and(|e| e.name == "cloakingWarpSafe" || e.is_warp_safe)
+                })
+        })
+        .map(|(&tid, _)| tid)
+        .expect("SDE must contain a non-covert cloak module");
+    let ship_tid = ctx
+        .sde
+        .types
+        .iter()
+        .find(|(_, t)| t.category_id == 6 && t.published)
+        .map(|(&tid, _)| tid)
+        .unwrap_or(587);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: ship_tid,
+                owner_id: char_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            cloak_mod_id,
+            InventoryItemRecord {
+                item_id: cloak_mod_id,
+                type_id: non_covert_cloak_tid,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        // Simulate stale DB active state while actor has already proximity-decloaked.
+        snap.module_active_states.insert(cloak_mod_id);
+    });
+
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    sys_handle
+        .spawn_ball_with_combat(
+            Ball {
+                id: ship_id,
+                type_id: ship_tid,
+                position: DVec3::new(10_000.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 2.0,
+                mass: 1_200_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState {
+                is_cloaked: false,
+                is_covert_cloak: false,
+                decloak_targeting_delay_remaining_s: 4.5,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn proximity-decloaked ship");
+
+    let validated = ctx
+        .validate_ship_movement(
+            char_id,
+            ship_id,
+            MovementIntent::Warp { sys_id },
+        )
+        .await
+        .expect("proximity-decloaked ship must not be blocked with CloakedCannotWarp");
+    assert!(!validated.is_covert_cloaked);
+}

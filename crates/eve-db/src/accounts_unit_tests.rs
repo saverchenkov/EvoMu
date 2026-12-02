@@ -542,3 +542,55 @@ fn provision_gm_account_backfills_missing_skills_for_existing_gm_char_and_active
         assert_eq!(snap.skills[&90_000_192][&3334].level, 5);
     });
 }
+
+#[test]
+fn online_session_lease_verifies_in_snapshot_without_auth_runtime_lock() {
+    let repo = WorldRepository::new_empty();
+    let uid = repo.provision_player_account("lease_pilot", "pw");
+    let now = 1_750_000_000_u64;
+
+    repo.acquire_online_lock(uid, 1001, Some(90_100_001), true, now)
+        .expect("S1 acquires online lock");
+    assert!(repo.session_owns_online_lease(Some(uid), 1001, 90_100_001, now));
+    let lease = repo
+        .check_online_session_lease(Some(uid), 1001, 90_100_001, true, now)
+        .expect("pre-tx lease verification succeeds");
+
+    // Inside a world write transaction, `verify_in_snapshot` inspects only `snap.sessions` and
+    // `snap.accounts` without acquiring `auth_runtime`, preventing `writer -> auth_runtime` lock cycles.
+    repo.with_mut_snapshot(|snap| lease.verify_in_snapshot(snap, now))
+        .expect("in-tx lease snapshot verification passes while S1 holds lock");
+
+    // Displacing S1 with S2 atomically updates `snap.sessions` so S1's snapshot token is rejected.
+    repo.acquire_online_lock(uid, 1002, Some(90_100_001), true, now + 1)
+        .expect("S2 displaces S1");
+    let disp_err = repo
+        .with_mut_snapshot(|snap| lease.verify_in_snapshot(snap, now + 1))
+        .expect_err("in-tx snapshot verification rejects displaced lease");
+    assert_eq!(disp_err, SessionLeaseError::DisplacedOrClosed);
+
+    // Kicking S2 atomically removes `snap.sessions[uid]` so S2's token is also rejected in-tx.
+    let lease_s2 = repo
+        .check_online_session_lease(Some(uid), 1002, 90_100_001, true, now + 1)
+        .expect("S2 lease valid before kick");
+    repo.try_kick_user(uid, "GM kick", now + 2)
+        .expect("kick succeeds");
+    let kick_err = repo
+        .with_mut_snapshot(|snap| lease_s2.verify_in_snapshot(snap, now + 2))
+        .expect_err("in-tx snapshot verification rejects kicked session purely from snap.sessions");
+    assert_eq!(kick_err, SessionLeaseError::DisplacedOrClosed);
+    assert!(!repo.session_owns_online_lease(Some(uid), 1002, 90_100_001, now + 2));
+
+    // Releasing an online lock removes `snap.sessions[uid]` atomically too.
+    repo.clear_revocation_on_fresh_login(uid, 1003);
+    repo.acquire_online_lock(uid, 1003, Some(90_100_001), true, now + 3)
+        .expect("S3 acquires lock");
+    let lease_s3 = repo
+        .check_online_session_lease(Some(uid), 1003, 90_100_001, true, now + 3)
+        .expect("S3 lease valid before release");
+    assert!(repo.release_online_lock(uid, 1003));
+    let rel_err = repo
+        .with_mut_snapshot(|snap| lease_s3.verify_in_snapshot(snap, now + 3))
+        .expect_err("in-tx snapshot verification rejects released lease");
+    assert_eq!(rel_err, SessionLeaseError::DisplacedOrClosed);
+}

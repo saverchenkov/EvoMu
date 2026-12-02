@@ -942,80 +942,80 @@ impl WorldRepository {
         allow_displace: bool,
         now_unix: u64,
     ) -> Result<Option<OnlineSessionRecord>, DbError> {
-        let username = {
-            let guard = self.read_state();
-            let acc = guard
-                .accounts
-                .values()
-                .find(|a| a.user_id == user_id)
-                .ok_or(DbError::InvalidCredentials)?;
-            acc.check_active_restriction(now_unix)?;
-            acc.username.clone()
-        };
-        let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(reason) = rt.displaced_sessions.get(&session_id) {
-            return Err(DbError::ValidationError(format!(
-                "Session kicked: {reason}"
-            )));
-        }
-        if let Some((_, reason)) = rt.kicked_users.get(&user_id) {
-            return Err(DbError::ValidationError(format!(
-                "Session kicked by GM: {reason}"
-            )));
-        }
-        if let Some(existing) = rt.online_sessions.get(&user_id) {
-            if existing.session_id != session_id && !allow_displace {
-                // If an earlier session only authenticated (`computer_hash: None, character_id: None`)
-                // and has not yet completed `multiLoginBlocker.Login(computerhash)` or character selection,
-                // whereas the current session is explicitly claiming `multiLoginBlocker.Login(computerhash)`,
-                // allow the first `multiLoginBlocker.Login(computerhash)` caller to claim the multi-login slot.
-                let earlier_unclaimed = existing.computer_hash.is_none()
-                    && existing.character_id.is_none()
-                    && computer_hash.is_some();
-                if !earlier_unclaimed {
-                    return Err(DbError::AlreadyLoggedIn {
-                        user_id,
-                        active_session_id: existing.session_id,
-                    });
+        self.try_with_mut_snapshot(|snap| {
+            let username = {
+                let acc = snap
+                    .accounts
+                    .values()
+                    .find(|a| a.user_id == user_id)
+                    .ok_or(DbError::InvalidCredentials)?;
+                acc.check_active_restriction(now_unix)?;
+                acc.username.clone()
+            };
+            // Lock order is strictly `writer` (rank 40) -> `auth_runtime` (rank 60) so
+            // `snap.sessions` and `auth_runtime.online_sessions` update atomically.
+            let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(reason) = rt.displaced_sessions.get(&session_id) {
+                return Err(DbError::ValidationError(format!(
+                    "Session kicked: {reason}"
+                )));
+            }
+            if let Some((_, reason)) = rt.kicked_users.get(&user_id) {
+                return Err(DbError::ValidationError(format!(
+                    "Session kicked by GM: {reason}"
+                )));
+            }
+            if let Some(existing) = rt.online_sessions.get(&user_id) {
+                if existing.session_id != session_id && !allow_displace {
+                    // If an earlier session only authenticated (`computer_hash: None, character_id: None`)
+                    // and has not yet completed `multiLoginBlocker.Login(computerhash)` or character selection,
+                    // whereas the current session is explicitly claiming `multiLoginBlocker.Login(computerhash)`,
+                    // allow the first `multiLoginBlocker.Login(computerhash)` caller to claim the multi-login slot.
+                    let earlier_unclaimed = existing.computer_hash.is_none()
+                        && existing.character_id.is_none()
+                        && computer_hash.is_some();
+                    if !earlier_unclaimed {
+                        return Err(DbError::AlreadyLoggedIn {
+                            user_id,
+                            active_session_id: existing.session_id,
+                        });
+                    }
                 }
             }
-        }
-        let effective_hash = computer_hash.or_else(|| {
-            rt.online_sessions
-                .get(&user_id)
-                .filter(|prev| prev.session_id == session_id)
-                .and_then(|prev| prev.computer_hash.clone())
-        });
-        let prev_char_id = rt
-            .online_sessions
-            .get(&user_id)
-            .and_then(|prev| prev.character_id);
-        let session_rec = OnlineSessionRecord {
-            user_id,
-            username,
-            session_id,
-            character_id,
-            connected_at_unix: now_unix,
-            computer_hash: effective_hash,
-        };
-        let displaced = rt
-            .online_sessions
-            .insert(user_id, session_rec.clone())
-            .filter(|prev| {
-                prev.session_id != session_id
-                    && (allow_displace
-                        || prev.computer_hash.is_some()
-                        || prev.character_id.is_some())
+            let effective_hash = computer_hash.or_else(|| {
+                rt.online_sessions
+                    .get(&user_id)
+                    .filter(|prev| prev.session_id == session_id)
+                    .and_then(|prev| prev.computer_hash.clone())
             });
-        if let Some(ref prev) = displaced {
-            rt.online_session_ips.remove(&user_id);
-            rt.displaced_sessions.insert(
-                prev.session_id,
-                "Displaced by concurrent login on same account".to_string(),
-            );
-        }
-        drop(rt);
-        self.with_mut_snapshot(|snap| {
+            let prev_char_id = rt
+                .online_sessions
+                .get(&user_id)
+                .and_then(|prev| prev.character_id);
+            let session_rec = OnlineSessionRecord {
+                user_id,
+                username,
+                session_id,
+                character_id,
+                connected_at_unix: now_unix,
+                computer_hash: effective_hash,
+            };
+            let displaced = rt
+                .online_sessions
+                .insert(user_id, session_rec.clone())
+                .filter(|prev| {
+                    prev.session_id != session_id
+                        && (allow_displace
+                            || prev.computer_hash.is_some()
+                            || prev.character_id.is_some())
+                });
+            if let Some(ref prev) = displaced {
+                rt.online_session_ips.remove(&user_id);
+                rt.displaced_sessions.insert(
+                    prev.session_id,
+                    "Displaced by concurrent login on same account".to_string(),
+                );
+            }
             snap.sessions.insert(user_id, session_rec);
             if let Some(prev_cid) = prev_char_id {
                 if Some(prev_cid) != character_id {
@@ -1030,8 +1030,8 @@ impl WorldRepository {
                     st.logins_count = st.logins_count.saturating_add(1);
                 }
             }
-        });
-        Ok(displaced)
+            Ok(displaced)
+        })
     }
 
     /// Checks whether another active online session blocks `user_id` (`session_id`)
@@ -1082,11 +1082,23 @@ impl WorldRepository {
 
     /// Releases the active online session lock for `user_id` if held by `session_id` (or unconditionally when `session_id == 0`).
     pub fn release_online_lock(&self, user_id: u64, session_id: u64) -> bool {
-        let mut logged_out_char_id = None;
-        let released = {
+        let needs_update = {
+            let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+            rt.displaced_sessions.contains_key(&session_id)
+                || rt
+                    .online_sessions
+                    .get(&user_id)
+                    .is_some_and(|existing| session_id == 0 || existing.session_id == session_id)
+        };
+        if !needs_update {
+            return false;
+        }
+        let now_unix = self.now_unix_secs();
+        self.with_mut_snapshot(|snap| {
             let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
             rt.displaced_sessions.remove(&session_id);
-            if let Some(existing) = rt.online_sessions.get(&user_id) {
+            let mut logged_out_char_id = None;
+            let released = if let Some(existing) = rt.online_sessions.get(&user_id) {
                 if session_id == 0 || existing.session_id == session_id {
                     logged_out_char_id = existing.character_id;
                     rt.online_sessions.remove(&user_id);
@@ -1097,19 +1109,16 @@ impl WorldRepository {
                 }
             } else {
                 false
-            }
-        };
-        if released {
-            let now_unix = self.now_unix_secs();
-            self.with_mut_snapshot(|snap| {
+            };
+            if released {
                 snap.sessions.remove(&user_id);
                 if let Some(cid) = logged_out_char_id {
                     let st = snap.character_login_stats.entry(cid).or_default();
                     st.last_logout_unix = now_unix;
                 }
-            });
-        }
-        released
+            }
+            released
+        })
     }
 
     /// Returns the currently active online session for `user_id`, if any (`D-4`).
@@ -1244,7 +1253,9 @@ impl WorldRepository {
         })
         .map_err(DbError::PersistenceFailure)?;
 
-        let removed = {
+        // Lock order is strictly `writer` (rank 40) -> `auth_runtime` (rank 60) so
+        // `snap.sessions` and `auth_runtime.online_sessions` update atomically.
+        let removed = self.with_mut_snapshot(|snap| {
             let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
             sqlite_store::prune_auth_runtime_locked(&mut rt, now_unix);
             rt.kicked_users
@@ -1266,13 +1277,11 @@ impl WorldRepository {
                 rt.displaced_sessions
                     .insert(prev.session_id, reason.to_string());
             }
-            removed
-        };
-        if removed.is_some() {
-            self.with_mut_snapshot(|snap| {
+            if removed.is_some() {
                 snap.sessions.remove(&user_id);
-            });
-        }
+            }
+            removed
+        });
         Ok(removed)
     }
 
@@ -1316,6 +1325,145 @@ impl WorldRepository {
         {
             rt.online_session_ips.insert(user_id, (session_id, norm_ip));
         }
+    }
+
+    /// Verifies that `(user_id, session_id, char_id)` still holds a valid online session lease
+    /// outside any world snapshot lock and returns a [`VerifiedSessionLease`] token that can be
+    /// re-verified inside a world write transaction without acquiring `auth_runtime` (`RT-58`, `RT-62`).
+    pub fn check_online_session_lease(
+        &self,
+        user_id: Option<u64>,
+        session_id: u64,
+        char_id: i64,
+        entry_had_online_lease: bool,
+        now_unix: u64,
+    ) -> Result<VerifiedSessionLease, SessionLeaseError> {
+        let Some(uid) = user_id else {
+            if entry_had_online_lease {
+                return Err(SessionLeaseError::LostAccountBinding);
+            }
+            return Ok(VerifiedSessionLease {
+                user_id: None,
+                session_id,
+                char_id,
+                entry_had_online_lease: false,
+                expected_session: None,
+            });
+        };
+        if let Some((code, message)) = self.check_session_revoked(uid, session_id, now_unix) {
+            return Err(SessionLeaseError::Revoked { code, message });
+        }
+        let expected_session = self.get_online_session(uid);
+        let still_valid = match expected_session.as_ref() {
+            Some(os) => {
+                os.session_id == session_id && os.character_id.is_none_or(|cid| cid == char_id)
+            }
+            None => !entry_had_online_lease,
+        };
+        if !still_valid {
+            return Err(SessionLeaseError::DisplacedOrClosed);
+        }
+        Ok(VerifiedSessionLease {
+            user_id: Some(uid),
+            session_id,
+            char_id,
+            entry_had_online_lease,
+            expected_session,
+        })
+    }
+
+    /// Returns `true` if `(user_id, session_id, char_id)` currently owns an active non-revoked
+    /// online session lease (`RT-62`).
+    pub fn session_owns_online_lease(
+        &self,
+        user_id: Option<u64>,
+        session_id: u64,
+        char_id: i64,
+        now_unix: u64,
+    ) -> bool {
+        user_id.is_some()
+            && self
+                .check_online_session_lease(user_id, session_id, char_id, true, now_unix)
+                .is_ok()
+    }
+}
+
+/// Error returned when verifying whether an active character session still holds a valid online
+/// lease (`RT-58`, `RT-62`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionLeaseError {
+    /// Session held an online lease at entry, then lost its account binding (`user_id == None`).
+    LostAccountBinding,
+    /// Account or session was banned, suspended, kicked, displaced, or multi-login blocked.
+    Revoked { code: String, message: String },
+    /// Online lease was displaced or closed, or no longer matches in the world snapshot.
+    DisplacedOrClosed,
+}
+
+/// Pre-transaction lease token captured before entering a world write transaction (`RT-58`, `RT-62`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSessionLease {
+    pub user_id: Option<u64>,
+    pub session_id: u64,
+    pub char_id: i64,
+    pub entry_had_online_lease: bool,
+    pub expected_session: Option<OnlineSessionRecord>,
+}
+
+impl VerifiedSessionLease {
+    /// Re-verifies this pre-checked lease purely against `WorldStateSnapshot` inside a write
+    /// transaction without acquiring `auth_runtime` (`RT-58`).
+    pub fn verify_in_snapshot(
+        &self,
+        snap: &WorldStateSnapshot,
+        now_unix: u64,
+    ) -> Result<(), SessionLeaseError> {
+        let Some(uid) = self.user_id else {
+            return if self.entry_had_online_lease {
+                Err(SessionLeaseError::LostAccountBinding)
+            } else {
+                Ok(())
+            };
+        };
+        if let Some(acc) = snap.accounts.values().find(|a| a.user_id == uid) {
+            match acc.check_active_restriction(now_unix) {
+                Err(DbError::AccountBanned { until_unix, reason }) => {
+                    return Err(SessionLeaseError::Revoked {
+                        code: "UserBanned".to_string(),
+                        message: format!(
+                            "Account is banned until unix timestamp {until_unix}: {reason}"
+                        ),
+                    });
+                }
+                Err(DbError::AccountSuspended { until_unix, reason }) => {
+                    return Err(SessionLeaseError::Revoked {
+                        code: "AccountSuspended".to_string(),
+                        message: format!(
+                            "Account is suspended until unix timestamp {until_unix}: {reason}"
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+        let matches = match (&self.expected_session, snap.sessions.get(&uid)) {
+            (Some(expected), Some(current)) => {
+                current.session_id == expected.session_id
+                    && current.connected_at_unix == expected.connected_at_unix
+                    && current.character_id.is_none_or(|cid| cid == self.char_id)
+            }
+            (Some(_), None) => false,
+            (None, Some(current)) => {
+                !self.entry_had_online_lease
+                    && current.session_id == self.session_id
+                    && current.character_id.is_none_or(|cid| cid == self.char_id)
+            }
+            (None, None) => !self.entry_had_online_lease,
+        };
+        if !matches {
+            return Err(SessionLeaseError::DisplacedOrClosed);
+        }
+        Ok(())
     }
 }
 #[cfg(test)] #[path = "accounts_unit_tests.rs"] mod accounts_unit_tests;

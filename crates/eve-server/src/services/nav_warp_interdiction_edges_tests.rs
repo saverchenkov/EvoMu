@@ -1387,3 +1387,138 @@ async fn use_warp_vector_cold_kspace_and_abyssal_preserve_error_precedence_and_s
     assert_eq!(ab_err.code, "CannotWarpInAbyssalSpace");
     assert!(ctx.systems.get_handle(cold_abyssal).is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_subwarp_goto_does_not_mutate_and_commit_warp_preserves_cap_without_250_refill() {
+    let ctx = test_ctx();
+    let sys_id = 30_000_142_u32;
+    let char_id = 90_400_099_i64;
+    let ship_id = 1_000_400_099_i64;
+    let cloak_mod_id = 1_000_400_199_i64;
+    let cloak_tid = ctx
+        .sde
+        .types
+        .iter()
+        .find(|(_, t)| t.group_id == 330)
+        .map(|(&tid, _)| tid)
+        .expect("SDE must contain a cloak type");
+    let big_cap_ship_tid = ctx
+        .sde
+        .types
+        .iter()
+        .filter(|(_, t)| {
+            t.category_id == 6
+                && t.default_attributes.get(&482).copied().unwrap_or(0.0) > 600.0
+                && t.default_attributes.get(&153).copied().unwrap_or(0.0) > 1e-8
+        })
+        .min_by_key(|(&tid, _)| tid)
+        .map(|(&tid, _)| tid)
+        .expect("SDE ship with max capacitor > 600");
+
+    let uid = char_id as u64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.accounts.insert(
+            format!("nav_rt_{uid}"),
+            AccountRecord {
+                user_id: uid,
+                username: format!("nav_rt_{uid}"),
+                password_token: "pw".into(),
+                role: 0,
+                banned_until_unix: None,
+                ban_reason: None,
+            },
+        );
+        snap.characters.insert(char_id, make_char(char_id, "SubwarpCheck", sys_id, ship_id));
+        snap.items.insert(
+            cloak_mod_id,
+            InventoryItemRecord {
+                item_id: cloak_mod_id,
+                type_id: cloak_tid,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.module_active_states.insert(cloak_mod_id);
+    });
+    ctx.db
+        .acquire_online_lock(uid, uid + 2000, Some(char_id), true, ctx.now_unix())
+        .unwrap();
+
+    let sys_h = ctx.systems.get_or_spawn(sys_id);
+    let ball = make_ship_ball(ship_id, big_cap_ship_tid, DVec3::ZERO, MovementMode::Stop);
+    sys_h
+        .spawn_ball_with_combat(
+            ball.clone(),
+            CombatState {
+                capacitor: 250.0,
+                max_capacitor: 250.0,
+                is_cloaked: false,
+                mjfg_spool_remaining_s: 4.0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. `execute_subwarp_goto_point` rejected by MJD spooling must not run cloak sync (`RT-79`).
+    let subwarp_err = execute_subwarp_goto_point(
+        &ctx,
+        &sys_h,
+        char_id,
+        ship_id,
+        sys_id,
+        &ball,
+        DVec3::new(10_000.0, 0.0, 0.0),
+    )
+    .await
+    .expect_err("MJD spooling must reject execute_subwarp_goto_point");
+    assert!(!subwarp_err.code.is_empty());
+    let cs_after_subwarp = sys_h.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!(
+        !cs_after_subwarp.is_cloaked,
+        "rejected subwarp command must not sync cloak into actor CombatState"
+    );
+
+    // 2. `commit_warp_with_capacitor` failure rolls back capacitor relatively via
+    //    `add_capacitor_clamped` and never applies the legacy 250.0 -> SDE cap refill (`RT-78`, `RT-85`).
+    sys_h
+        .modify_combat_state(ship_id, |cs| {
+            cs.mjfg_spool_remaining_s = 0.0;
+            cs.warp_scramble_strength = 2;
+            cs.warp_core_strength = 1;
+        })
+        .await
+        .unwrap();
+    let warp_err = commit_warp_with_capacitor(
+        &ctx,
+        &sys_h,
+        WarpCommitParams {
+            char_id,
+            ship_id,
+            sys_id,
+            origin_pos: DVec3::ZERO,
+            raw_dest_pos: DVec3::new(1_000_000.0, 0.0, 0.0),
+            ship_type_id: big_cap_ship_tid,
+            ship_mass: ball.mass,
+            is_covert_cloaked: false,
+            cap_module_label: "Warp Drive",
+            asteroid_belt_target_id: None,
+        },
+    )
+    .await
+    .expect_err("scrambled warp must fail in actor and refund capacitor");
+    assert_eq!(warp_err.code, "WarpScrambled");
+    let cs_after_warp = sys_h.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!(
+        (cs_after_warp.max_capacitor - 250.0).abs() < 1e-6,
+        "max_capacitor must remain 250.0 without legacy hydration heuristic"
+    );
+    assert!(
+        (cs_after_warp.capacitor - 250.0).abs() < 1e-6,
+        "failed warp must refund debited capacitor back to 250.0"
+    );
+}

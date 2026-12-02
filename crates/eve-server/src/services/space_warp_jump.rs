@@ -12,8 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use super::{
-    check_session_change_timer_active, compute_pilot_warp_speed_au_s, record_session_change_timer,
-    sync_ship_cloak_and_mjfg_from_fitting, wormhole_item_id_for_signature, AU_IN_METERS,
+    check_session_change_timer_active, record_session_change_timer,
+    sync_ship_cloak_and_mjfg_from_fitting, wormhole_item_id_for_signature,
 };
 
 const BEYONCE_SVC: &str = "beyonce";
@@ -94,13 +94,6 @@ pub(crate) struct StargateJumpTestHooks {
 }
 
 #[cfg(test)]
-type PostZarzakhTollHook = Box<dyn FnOnce() + Send + 'static>;
-
-#[cfg(test)]
-static POST_ZARZAKH_TOLL_HOOKS: OnceLock<Mutex<HashMap<(u64, i64), PostZarzakhTollHook>>> =
-    OnceLock::new();
-
-#[cfg(test)]
 static POST_TAKE_BALL_HOOKS: OnceLock<Mutex<HashMap<(u64, i64), PreTakeBallHook>>> =
     OnceLock::new();
 
@@ -142,22 +135,6 @@ async fn run_post_dest_spawn_hook_for_test(ctx: &ServerContext, char_id: i64) {
 }
 
 #[cfg(test)]
-fn set_post_zarzakh_toll_hook_for_test(
-    ctx: &ServerContext,
-    char_id: i64,
-    hook: Option<PostZarzakhTollHook>,
-) {
-    set_char_hook_in(&POST_ZARZAKH_TOLL_HOOKS, ctx, char_id, hook);
-}
-
-#[cfg(test)]
-fn run_post_zarzakh_toll_hook_for_test(ctx: &ServerContext, char_id: i64) {
-    if let Some(h) = take_char_hook_from(&POST_ZARZAKH_TOLL_HOOKS, ctx, char_id) {
-        h();
-    }
-}
-
-#[cfg(test)]
 fn set_post_take_ball_hook_for_test(
     ctx: &ServerContext,
     char_id: i64,
@@ -173,24 +150,32 @@ async fn run_post_take_ball_hook_for_test(ctx: &ServerContext, char_id: i64) {
     }
 }
 
-fn session_owns_online_lease(ctx: &ServerContext, session: &SessionState, char_id: i64) -> bool {
-    let Some(uid) = session.user_id else {
-        return false;
-    };
-    let now_unix = ctx.now_unix_secs();
-    if ctx
-        .db
-        .check_session_revoked(uid, session.session_id, now_unix)
-        .is_some()
-    {
-        return false;
+fn map_session_lease_error(
+    err: eve_db::accounts::SessionLeaseError,
+    lost_binding_msg: &'static str,
+) -> BridgeRpcError {
+    match err {
+        eve_db::accounts::SessionLeaseError::LostAccountBinding => {
+            crate::router::binding::session_kicked_error(lost_binding_msg)
+        }
+        eve_db::accounts::SessionLeaseError::Revoked { code, message } => {
+            crate::router::binding::session_revoked_error(code, message)
+        }
+        eve_db::accounts::SessionLeaseError::DisplacedOrClosed => {
+            crate::router::binding::session_kicked_error(
+                "Session displaced or closed before stargate handoff committed",
+            )
+        }
     }
-    ctx.db
-        .get_online_session(uid)
-        .is_some_and(|os| {
-            os.session_id == session.session_id
-                && os.character_id.is_none_or(|cid| cid == char_id)
-        })
+}
+
+fn session_owns_online_lease(ctx: &ServerContext, session: &SessionState, char_id: i64) -> bool {
+    ctx.db.session_owns_online_lease(
+        session.user_id,
+        session.session_id,
+        char_id,
+        ctx.now_unix_secs(),
+    )
 }
 
 fn check_jump_session_lease(
@@ -198,37 +183,21 @@ fn check_jump_session_lease(
     session: &SessionState,
     char_id: i64,
     entry_had_online_lease: bool,
-) -> Result<(), BridgeRpcError> {
-    let Some(uid) = session.user_id else {
-        if entry_had_online_lease {
-            return Err(crate::router::binding::session_kicked_error(
+) -> Result<eve_db::accounts::VerifiedSessionLease, BridgeRpcError> {
+    ctx.db
+        .check_online_session_lease(
+            session.user_id,
+            session.session_id,
+            char_id,
+            entry_had_online_lease,
+            ctx.now_unix_secs(),
+        )
+        .map_err(|err| {
+            map_session_lease_error(
+                err,
                 "Session lost account binding before stargate handoff committed",
-            ));
-        }
-        return Ok(());
-    };
-    let now_unix = ctx.now_unix_secs();
-    if let Some((code, message)) =
-        ctx.db
-            .check_session_revoked(uid, session.session_id, now_unix)
-    {
-        return Err(crate::router::binding::session_revoked_error(
-            code, message,
-        ));
-    }
-    let still_valid = match ctx.db.get_online_session(uid) {
-        Some(os) => {
-            os.session_id == session.session_id
-                && os.character_id.is_none_or(|cid| cid == char_id)
-        }
-        None => !entry_had_online_lease,
-    };
-    if !still_valid {
-        return Err(crate::router::binding::session_kicked_error(
-            "Session displaced or closed before stargate handoff committed",
-        ));
-    }
-    Ok(())
+            )
+        })
 }
 
 /// RAII guard owning a [`crate::system_actor::TakenBall`] removed from a source solar system
@@ -366,10 +335,31 @@ fn refund_zarzakh_gate_toll_in_snap(
     s: &mut eve_db::WorldStateSnapshot,
     char_id: i64,
     debited_cents: Option<eve_db::IskCents>,
-) -> Option<eve_db::IskCents> {
-    let refund_cents = debited_cents.filter(|c| c.0 > 0)?;
-    let c = s.characters.get_mut(&char_id)?;
-    let new_bal = c.balance.checked_add(refund_cents)?;
+) -> Result<Option<eve_db::IskCents>, String> {
+    let Some(refund_cents) = debited_cents.filter(|c| c.0 > 0) else {
+        return Ok(None);
+    };
+    let Some(c) = s.characters.get_mut(&char_id) else {
+        let msg = format!(
+            "Cannot refund Zarzakh stargate toll ({} ISK cents): character {char_id} missing",
+            refund_cents.0
+        );
+        tracing::error!(char_id, refund_cents = refund_cents.0, "{msg}");
+        return Err(msg);
+    };
+    let Some(new_bal) = c.balance.checked_add(refund_cents) else {
+        let msg = format!(
+            "Cannot refund Zarzakh stargate toll ({} ISK cents): balance overflow for character {char_id}",
+            refund_cents.0
+        );
+        tracing::error!(
+            char_id,
+            current_balance = c.balance.0,
+            refund_cents = refund_cents.0,
+            "{msg}"
+        );
+        return Err(msg);
+    };
     c.balance = new_bal;
     s.next_entity_id += 1;
     let j_id = s.next_entity_id;
@@ -381,28 +371,30 @@ fn refund_zarzakh_gate_toll_in_snap(
         balance_after: new_bal,
         reason: "Refund Zarzakh stargate transit toll after aborted stargate jump".into(),
     });
-    Some(new_bal)
+    Ok(Some(new_bal))
 }
 
 fn refund_zarzakh_gate_toll(
     ctx: &ServerContext,
     char_id: i64,
     debited_cents: Option<eve_db::IskCents>,
-) {
+) -> Result<(), String> {
     let Some(refund_cents) = debited_cents.filter(|c| c.0 > 0) else {
-        return;
+        return Ok(());
     };
-    let refund_res: Result<(), String> = ctx.db.try_with_mut_snapshot(|s| {
-        let _ = refund_zarzakh_gate_toll_in_snap(s, char_id, Some(refund_cents));
+    let res: Result<(), String> = ctx.db.try_with_mut_snapshot(|s| {
+        let _ = refund_zarzakh_gate_toll_in_snap(s, char_id, Some(refund_cents))?;
         Ok(())
     });
-    if let Err(err) = refund_res {
+    if let Err(ref err) = res {
         tracing::error!(
             char_id,
+            refund_cents = refund_cents.0,
             error = %err,
             "refund_zarzakh_gate_toll transaction failed"
         );
     }
+    res
 }
 
 pub(crate) async fn handle(
@@ -587,24 +579,6 @@ async fn handle_cmd_warp_to_stuff(
         if let Some(res) =
             crate::services::fleet_social::fleet_social_fleet_ops::handle_fleet_warp(ctx, session, &wf_args, kwargs).await
         {
-            if let Ok(ref rep) = res {
-                let caller_warped = rep
-                    .dict_get("warpedMemberIDs")
-                    .and_then(|v| match v {
-                        PyRep::List(items) | PyRep::Tuple(items) => {
-                            Some(items.iter().any(|item| item.as_i64() == Some(char_id)))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or(false);
-                if caller_warped {
-                    let _ = crate::sp6_lifecycle::maybe_abort_safe_logoff_on_action(
-                        ctx,
-                        char_id,
-                        "SAFE_LOGOFF_ABORT_MOVING",
-                    );
-                }
-            }
             return res;
         }
     }
@@ -987,184 +961,74 @@ async fn handle_cmd_warp_to_stuff(
     }
 
     let raw_warp_dir = (landing_pos - current_ball.position).normalize_or_zero();
-    let mut dest_pos = crate::services::nav_warp_interdiction::check_warp_interdiction_and_adjust_dest(
+    let dest_pos = crate::services::nav_warp_interdiction::check_warp_interdiction_and_adjust_dest(
         &handle,
         ship_id,
         current_ball.position,
         landing_pos - raw_warp_dir * min_range,
     )?;
-    let warp_dir = (dest_pos - current_ball.position).normalize_or_zero();
-    let requested_dist_m = current_ball.position.distance(dest_pos);
-
-    let (base_warp_cap_need, sde_max_cap) = ctx
-        .sde
-        .types
-        .get(&current_ball.type_id)
-        .map(|t| {
-            let wcn = t.default_attributes.get(&153).copied().unwrap_or(1.24e-6);
-            let cap = t
-                .default_attributes
-                .get(&attr_ids::CAPACITOR_CAPACITY)
-                .copied()
-                .unwrap_or(250.0);
-            (wcn, cap)
-        })
-        .unwrap_or((1.24e-6, 250.0));
-    let wdo_lvl = ctx.db.with_snapshot(|snap| {
-        snap.skills
-            .get(&char_id)
-            .and_then(|m| m.get(&3455))
-            .map(|s| s.level.min(5))
-            .unwrap_or(0)
-    });
-    let eff_warp_cap_need = base_warp_cap_need * (1.0 - 0.10 * (wdo_lvl as f64));
-    let cap_per_au = eff_warp_cap_need * current_ball.mass;
-    let cap_per_m = cap_per_au / AU_IN_METERS;
-    let req_cap = cap_per_m * requested_dist_m;
-
-    let mut cap_debit_update: Option<(f64, f64, f64, f64)> = None;
-    if let Ok(Some(mut cs)) = handle.get_combat_state(ship_id).await {
-        let mut repaired_max_cap = false;
-        if (cs.max_capacitor - 250.0).abs() < 1e-6
-            && (cs.capacitor - 250.0).abs() < 1e-6
-            && sde_max_cap > 250.0
-        {
-            cs.max_capacitor = sde_max_cap;
-            cs.capacitor = sde_max_cap;
-            repaired_max_cap = true;
-        }
-        let old_cap = cs.capacitor;
-        let pre_debit_cap = cs.capacitor;
-        if cs.capacitor < req_cap {
-            let affordable_dist_m = if cap_per_m > 0.0 {
-                cs.capacitor / cap_per_m
-            } else {
-                requested_dist_m
-            };
-            if affordable_dist_m < 150_000.0 {
-                return Err(BridgeRpcError::not_enough_capacitor(Some(ship_id), "warp_150km", 150_000.0 * cap_per_m, cs.capacitor, format!("Insufficient capacitor ({:.3} GJ) to initiate minimum 150 km warp (affordable distance {:.1} m)", cs.capacitor, affordable_dist_m)));
-            }
-            dest_pos = current_ball.position + warp_dir * affordable_dist_m;
-            cs.capacitor = 0.0;
-        } else {
-            cs.capacitor = (cs.capacitor - req_cap).max(0.0);
-        }
-        if repaired_max_cap {
-            let new_cap = cs.capacitor;
-            let new_max_cap = cs.max_capacitor;
-            let _ = handle
-                .modify_combat_state(ship_id, move |live_cs| {
-                    live_cs.max_capacitor = new_max_cap;
-                    live_cs.capacitor = new_cap;
-                })
-                .await;
-        } else {
-            let _ = handle.set_capacitor(ship_id, cs.capacitor).await;
-        }
-        cap_debit_update = Some((cs.capacitor, cs.max_capacitor, old_cap, pre_debit_cap));
-    }
-
-    let warp_speed = compute_pilot_warp_speed_au_s(ctx, char_id, sys_id, current_ball.type_id);
-    let mode = MovementMode::new_warp(current_ball.position, dest_pos, warp_speed);
-    if is_covert_cloaked {
-        // Ensure a stale `is_covert_cloak = false` flag on `CombatState` does not cause
-        // `ballpark.set_movement_mode` to reject a verified active Covert Ops cloak module.
-        let _ = handle
-            .modify_combat_state(ship_id, |live_cs| {
-                if live_cs.is_cloaked && !live_cs.is_covert_cloak {
-                    live_cs.is_covert_cloak = true;
-                }
-            })
-            .await;
-    }
-    let target_belt_id = ctx
-        .sde
-        .celestials_in_system(sys_id)
-        .into_iter()
-        .find(|c| c.group_id == 9 && (c.celestial_id == target_id || c.position.distance(dest_pos) <= 200_000.0))
-        .map(|c| c.celestial_id);
-    if target_belt_id.is_some() {
-        let _ = handle.populate_asteroid_belt_entities().await;
-    }
-    // Commit warp movement and break non-covert protection atomically in `SystemActor` (`#1486`).
-    let now = ctx.now_unix();
-    match handle
-        .set_warp_movement_mode_breaking_protection(
+    let outcome = crate::services::nav_warp_interdiction::commit_warp_with_capacitor(
+        ctx,
+        &handle,
+        crate::services::nav_warp_interdiction::WarpCommitParams {
+            char_id,
             ship_id,
-            Some(char_id),
-            mode,
-            crate::system_actor::WarpProvenance::PlayerOrFleetWarp,
-            crate::system_actor::ProtectionBreakReason::WarpInitiation,
-            now,
-        )
-        .await
-    {
-        Ok((tick, mut protection_events)) => {
-            if let Some((new_cap, max_cap, old_cap, _)) = cap_debit_update {
-                let _ = ctx.notify_ship_capacitor_change(
-                    char_id,
-                    ship_id,
-                    new_cap,
-                    max_cap,
-                    Some(old_cap),
-                );
-            }
-            if is_covert_cloaked {
-                protection_events.gate_cloak_broken = false;
-                protection_events.non_gate_cloak_broken = false;
-            }
-            crate::services::space_destiny::emit_protection_break_notifications(
-                ctx,
-                char_id,
-                ship_id,
-                &protection_events,
-            );
-            // Run tether & fitting cloak reconciliation only after `ball.mode` is `MovementMode::Warp`
-            // so `sync_tether` breaks tether cleanly without granting a +25% capacitor repair.
-            sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
-            if stuff_type == "item" && target_id > 0 {
-                let _ = ctx.systems.ensure_stargate_destination_loaded_for_intent(
-                    sys_id,
-                    target_id,
-                    ctx.now_machonet_wallclock_ms(),
-                );
-            }
-            // [plan:DG-4] Entering warp halts active non-warp module cycles (weapons, scrams, webs, mining lasers, etc.)
-            crate::services::nav_warp_interdiction::on_warp_initiated_hooks(
-                ctx, &handle, char_id, ship_id, sys_id,
-            )
-            .await;
-            crate::services::agents_missions::agents_missions_warp::materialize_mission_pocket_on_cmd_warp(
-                ctx, &handle, char_id, sys_id, &stuff_type, target_id, dest_pos,
-            ).await;
-            crate::services::pve_dungeon_runtime::on_warp_start_leave_dungeon_if_needed(
-                ctx, char_id, sys_id, current_ball.position.to_array(), dest_pos.to_array(),
-            );
-            crate::services::space_destiny::track_player_or_fleet_warp(&handle, ship_id, char_id);
-            record_warp_progression(ctx, char_id);
-            Ok(PyRep::Integer(tick as i64))
-        }
-        Err(e) => {
-            if let Some((_, _, _, pre_debit_cap)) = cap_debit_update {
-                let _ = handle
-                    .modify_combat_state(ship_id, move |live_cs| {
-                        live_cs.capacitor = pre_debit_cap;
-                    })
-                    .await;
-            }
-            let code = if e.contains("WarpScrambled") {
-                "WarpScrambled"
-            } else if e.contains("CloakedCannotWarp") {
-                "CloakedCannotWarp"
-            } else {
-                "DestinyCommandFailed"
-            };
-            Err(BridgeRpcError {
-                code: code.into(),
-                message: e,
-                client_error: None,
-            })
-        }
+            sys_id,
+            origin_pos: current_ball.position,
+            raw_dest_pos: dest_pos,
+            ship_type_id: current_ball.type_id,
+            ship_mass: current_ball.mass,
+            is_covert_cloaked,
+            cap_module_label: "warp_150km",
+            asteroid_belt_target_id: Some((stuff_type == "item" && target_id > 0).then_some(target_id)),
+        },
+    )
+    .await?;
+    let tick = outcome.tick;
+    let dest_pos = outcome.dest_pos;
+    crate::services::nav_warp_interdiction::emit_movement_protection_events(
+        ctx,
+        char_id,
+        ship_id,
+        is_covert_cloaked,
+        outcome.protection_events,
+    );
+    // Run tether & fitting cloak reconciliation only after `ball.mode` is `MovementMode::Warp`
+    // so `sync_tether` breaks tether cleanly without granting a +25% capacitor repair.
+    sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
+    if stuff_type == "item" && target_id > 0 {
+        let _ = ctx.systems.ensure_stargate_destination_loaded_for_intent(
+            sys_id,
+            target_id,
+            ctx.now_machonet_wallclock_ms(),
+        );
+    }
+    // [plan:DG-4] Entering warp halts active non-warp module cycles (weapons, scrams, webs, mining lasers, etc.)
+    crate::services::nav_warp_interdiction::on_warp_initiated_hooks(
+        ctx, &handle, char_id, ship_id, sys_id,
+    )
+    .await;
+    crate::services::agents_missions::agents_missions_warp::materialize_mission_pocket_on_cmd_warp(
+        ctx, &handle, char_id, sys_id, &stuff_type, target_id, dest_pos,
+    )
+    .await;
+    crate::services::pve_dungeon_runtime::on_warp_start_leave_dungeon_if_needed(
+        ctx,
+        char_id,
+        sys_id,
+        current_ball.position.to_array(),
+        dest_pos.to_array(),
+    );
+    crate::services::space_destiny::track_player_or_fleet_warp(&handle, ship_id, char_id);
+    record_warp_progression(ctx, char_id);
+    Ok(PyRep::Integer(tick as i64))
+}
+
+fn character_not_found_error(char_id: i64) -> BridgeRpcError {
+    BridgeRpcError {
+        code: "CharacterNotFound".into(),
+        message: format!("Character {char_id} not found"),
+        client_error: None,
     }
 }
 
@@ -1173,11 +1037,7 @@ fn verify_stargate_character_db_state(
     char_id: i64,
     entry_db_state: Option<(Option<i64>, Option<i64>, u32)>,
 ) -> Result<(), BridgeRpcError> {
-    let ch = ch.ok_or_else(|| BridgeRpcError {
-        code: "CharacterNotFound".into(),
-        message: format!("Character {char_id} not found"),
-        client_error: None,
-    })?;
+    let ch = ch.ok_or_else(|| character_not_found_error(char_id))?;
     let entry_db_undocked =
         entry_db_state.is_some_and(|(st, sr, _)| st.is_none() && sr.is_none());
     let entry_db_sys = entry_db_state.map(|(_, _, sys)| sys).unwrap_or(0);
@@ -1248,6 +1108,39 @@ struct StargateDbRollbackSnapshot {
     prev_ship_fit_inputs: Option<eve_db::ShipFitInputsRecord>,
     had_overloads: bool,
     prev_transient_attrs: Vec<(i64, Vec<(u16, f64)>)>,
+    debited_zarzakh_toll: Option<eve_db::IskCents>,
+    applied_zarzakh_gate_lock: bool,
+    prev_zarzakh_gate_lock: Option<(i64, u64)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StargateZarzakhDbPlan {
+    toll_cents: Option<eve_db::IskCents>,
+    ship_mass_kg: f64,
+    dest_gate_id: i64,
+    lock_expires_unix: u64,
+}
+
+fn system_transition_failed_info_error(msg: String) -> BridgeRpcError {
+    BridgeRpcError::with_client_error(
+        "SystemTransitionFailed",
+        msg.clone(),
+        eve_proto::ClientError::CustomInfo(msg),
+    )
+}
+
+fn validate_dest_solar_system_sde(
+    ctx: &ServerContext,
+    dest_sys_id: u32,
+) -> Result<&eve_sde::SolarSystem, BridgeRpcError> {
+    ctx.sde
+        .solar_systems
+        .get(&dest_sys_id)
+        .ok_or_else(|| BridgeRpcError {
+            code: "UnknownSolarSystem".into(),
+            message: format!("Destination solar system {dest_sys_id} does not exist in SDE"),
+            client_error: None,
+        })
 }
 
 const STARGATE_SHIP_CYCLE_TRANSIENT_ATTR_IDS: [u16; 13] =
@@ -1461,7 +1354,17 @@ fn rollback_stargate_db_transition(
                     entry.insert(aid, val);
                 }
             }
-            let _ = refund_zarzakh_gate_toll_in_snap(snap, char_id, debited_toll);
+            if rollback.applied_zarzakh_gate_lock {
+                match rollback.prev_zarzakh_gate_lock {
+                    Some(prev) => {
+                        snap.zarzakh_gate_locks.insert(char_id, prev);
+                    }
+                    None => {
+                        snap.zarzakh_gate_locks.remove(&char_id);
+                    }
+                }
+            }
+            let _ = refund_zarzakh_gate_toll_in_snap(snap, char_id, debited_toll)?;
             Ok(true)
         });
     match outcome {
@@ -1667,18 +1570,24 @@ impl StargateRollbackGuard {
         let removed_dbuffs = std::mem::take(&mut self.removed_self_dbuffs);
         let (db_ok, needs_fit_invalidation) = match self.db_rollback.take() {
             Some(db_rb) => {
+                let effective_toll = db_rb.debited_zarzakh_toll.or(toll);
                 let had_fit_changes = !db_rb.prev_active_mods.is_empty()
                     || !db_rb.prev_active_charges.is_empty()
                     || db_rb.had_overloads
                     || !db_rb.prev_transient_attrs.is_empty()
                     || !removed_dbuffs.is_empty();
                 (
-                    rollback_stargate_db_transition(&self.ctx, self.char_id, &db_rb, toll),
+                    rollback_stargate_db_transition(
+                        &self.ctx,
+                        self.char_id,
+                        &db_rb,
+                        effective_toll,
+                    ),
                     had_fit_changes,
                 )
             }
             None => {
-                refund_zarzakh_gate_toll(&self.ctx, self.char_id, toll);
+                let _ = refund_zarzakh_gate_toll(&self.ctx, self.char_id, toll);
                 (true, !removed_dbuffs.is_empty())
             }
         };
@@ -1771,65 +1680,50 @@ fn commit_stargate_db_transition(
     entry_had_online_lease: bool,
     arrival_pos: DVec3,
     prev_combat_state: Option<&eve_destiny::CombatState>,
+    zarzakh_plan: Option<StargateZarzakhDbPlan>,
 ) -> Result<(eve_db::CharacterRecord, StargateDbRollbackSnapshot), BridgeRpcError> {
     let entry_db_undocked =
         entry_db_state.is_some_and(|(st, sr, _)| st.is_none() && sr.is_none());
+    let now_unix = ctx.now_unix_secs();
+    // Verify the online lease via `auth_runtime` and validate destination SDE BEFORE opening the
+    // world write transaction, so we never acquire `auth_runtime` inside `writer` (`RT-58`) or
+    // fall back to hardcoded constellation/region IDs (`RT-59`).
+    let verified_lease = check_jump_session_lease(ctx, session, char_id, entry_had_online_lease)?;
+    let dest_sys = validate_dest_solar_system_sde(ctx, dest_sys_id)?;
+    let (const_id, reg_id) = (dest_sys.constellation_id, dest_sys.region_id);
+
     ctx.db.try_with_mut_snapshot(|snap| {
-        if let Some(uid) = session.user_id {
-            if ctx.db.kicked_reason(uid).is_some() {
-                return Err(crate::router::binding::session_kicked_error(
-                    "Session kicked before stargate handoff committed",
-                ));
-            }
-            let still_valid = match ctx.db.get_online_session(uid) {
-                Some(os) => {
-                    os.session_id == session.session_id
-                        && os.character_id.is_none_or(|cid| cid == char_id)
-                }
-                None => !entry_had_online_lease,
-            };
-            if !still_valid {
-                return Err(crate::router::binding::session_kicked_error(
-                    "Session displaced or closed before stargate handoff committed",
-                ));
-            }
-        } else if entry_had_online_lease {
-            return Err(crate::router::binding::session_kicked_error(
-                "Session lost account binding before stargate handoff committed",
-            ));
-        }
+        verified_lease
+            .verify_in_snapshot(snap, now_unix)
+            .map_err(|err| {
+                map_session_lease_error(
+                    err,
+                    "Session lost account binding before stargate handoff committed",
+                )
+            })?;
 
         verify_stargate_character_db_state(snap.characters.get(&char_id), char_id, entry_db_state)?;
-        let missing_char_err = || BridgeRpcError {
-            code: "CharacterNotFound".into(),
-            message: format!("Character {char_id} not found"),
-            client_error: None,
+        let missing_char_err = || character_not_found_error(char_id);
+        let (
+            prev_solar_system_id,
+            prev_constellation_id,
+            prev_region_id,
+            prev_station_id,
+            prev_structure_id,
+            active_ship_id,
+            current_balance,
+        ) = {
+            let ch = snap.characters.get(&char_id).ok_or_else(missing_char_err)?;
+            (
+                ch.solar_system_id,
+                ch.constellation_id,
+                ch.region_id,
+                ch.station_id,
+                ch.structure_id,
+                ch.active_ship_id,
+                ch.balance,
+            )
         };
-        let ch = snap.characters.get(&char_id).ok_or_else(missing_char_err)?;
-        let prev_solar_system_id = ch.solar_system_id;
-        let prev_constellation_id = ch.constellation_id;
-        let prev_region_id = ch.region_id;
-        let prev_station_id = ch.station_id;
-        let prev_structure_id = ch.structure_id;
-        let (const_id, reg_id) = ctx
-            .sde
-            .solar_systems
-            .get(&dest_sys_id)
-            .map(|s| (s.constellation_id, s.region_id))
-            .unwrap_or_else(|| {
-                let c = if ch.constellation_id != 0 {
-                    ch.constellation_id
-                } else {
-                    20_000_020
-                };
-                let r = if ch.region_id != 0 {
-                    ch.region_id
-                } else {
-                    10_000_002
-                };
-                (c, r)
-            });
-        let active_ship_id = ch.active_ship_id;
         let prev_active_ship_location = snap
             .items
             .get(&active_ship_id)
@@ -1858,17 +1752,19 @@ fn commit_stargate_db_transition(
         // Capture `module_active_charges` separately from `module_active_states` so charge-only
         // ship items (e.g., slave `linked_turrets`) are cleared on commit and restored on rollback
         // without fabricating `module_active_states` entries (`#1467`, cf. `cycles.rs:2157-2159`).
+        // Walk only indexed items fitted/stored on `ship_id` (`RT-81`).
         let mut prev_active_mods = Vec::new();
         let mut prev_active_charges = Vec::new();
-        for it in snap.items.values() {
-            if it.location_id != ship_id {
-                continue;
-            }
+        let mut transient_mod_ids = Vec::new();
+        for it in snap.items.items_in_location(ship_id) {
             if snap.module_active_states.contains(&it.item_id) {
                 prev_active_mods.push(it.item_id);
             }
             if let Some(&ch_id) = snap.module_active_charges.get(&it.item_id) {
                 prev_active_charges.push((it.item_id, ch_id));
+            }
+            if snap.transient_item_attributes.contains_key(&it.item_id) {
+                transient_mod_ids.push(it.item_id);
             }
         }
         prev_active_mods.sort_unstable();
@@ -1884,6 +1780,46 @@ fn commit_stargate_db_transition(
             })
             .collect();
         let prev_ship_fit_inputs = snap.ship_fit_inputs.get(&ship_id).cloned();
+
+        // Atomically debit Zarzakh transit toll and record the 6-hour gate lock inside the same
+        // world transaction as the character/ship transition (`R10`).
+        let mut debited_zarzakh_toll = None;
+        let mut applied_zarzakh_gate_lock = false;
+        let mut prev_zarzakh_gate_lock = None;
+        if let Some(z_plan) = zarzakh_plan {
+            if let Some(toll_cents) = z_plan.toll_cents.filter(|c| c.0 > 0) {
+                let bal_after = current_balance.checked_sub(toll_cents).ok_or_else(|| {
+                    BridgeRpcError::with_client_error(
+                        "InsufficientFundsForZarzakhGateToll",
+                        format!(
+                            "Insufficient ISK for Zarzakh stargate transit toll ({:.2} ISK required)",
+                            toll_cents.to_wire_f64()
+                        ),
+                        eve_proto::ClientError::user(eve_proto::UserErrorKey::NotEnoughMoney),
+                    )
+                })?;
+                let ch_mut = snap.characters.get_mut(&char_id).ok_or_else(missing_char_err)?;
+                ch_mut.balance = bal_after;
+                snap.next_entity_id += 1;
+                let j_id = snap.next_entity_id;
+                snap.wallet_journal.push(eve_db::WalletJournalEntry {
+                    entry_id: j_id,
+                    character_id: char_id,
+                    entry_type: "zarzakh_gate_toll".into(),
+                    amount: toll_cents,
+                    balance_after: bal_after,
+                    reason: format!(
+                        "Zarzakh stargate transit toll for ship mass {:.0} kg",
+                        z_plan.ship_mass_kg
+                    ),
+                });
+                debited_zarzakh_toll = Some(toll_cents);
+            }
+            applied_zarzakh_gate_lock = true;
+            prev_zarzakh_gate_lock = snap
+                .zarzakh_gate_locks
+                .insert(char_id, (z_plan.dest_gate_id, z_plan.lock_expires_unix));
+        }
 
         let active_flag = if entry_db_undocked {
             Some(eve_db::InventoryFlag::None)
@@ -1926,12 +1862,7 @@ fn commit_stargate_db_transition(
         }
         let had_overloads =
             crate::router::ServerContext::clear_all_persisted_ship_overloads(snap, ship_id);
-        let mut transient_mod_ids = prev_active_mods.clone();
-        for it in snap.items.values().filter(|it| {
-            it.location_id == ship_id && snap.transient_item_attributes.contains_key(&it.item_id)
-        }) {
-            transient_mod_ids.push(it.item_id);
-        }
+        transient_mod_ids.extend_from_slice(&prev_active_mods);
         transient_mod_ids.sort_unstable();
         transient_mod_ids.dedup();
         let mut prev_transient_attrs = Vec::new();
@@ -1973,18 +1904,45 @@ fn commit_stargate_db_transition(
             prev_ship_fit_inputs,
             had_overloads,
             prev_transient_attrs,
+            debited_zarzakh_toll,
+            applied_zarzakh_gate_lock,
+            prev_zarzakh_gate_lock,
         };
         Ok((res, rollback))
     })
 }
 
-async fn handle_cmd_stargate_jump(
+struct StargateJumpPlan {
+    char_id: i64,
+    ship_id: i64,
+    old_sys: u32,
+    gate_id: i64,
+    jump: eve_sde::StargateJump,
+    dest_sys_id: u32,
+    old_handle: crate::system_actor::SystemHandle,
+    current_ball: eve_destiny::Ball,
+    entry_db_state: Option<(Option<i64>, Option<i64>, u32)>,
+    entry_had_online_lease: bool,
+    arrival_pos: DVec3,
+    needs_lazy_wake: bool,
+    arrived_at_warp_dest: bool,
+    zarzakh_plan: Option<StargateZarzakhDbPlan>,
+    now_unix: u64,
+    now_ms: u64,
+}
+
+/// Read-only pre-flight planning phase of [`handle_cmd_stargate_jump`] (`R10`).
+///
+/// Validates session, ship state, SDE destination system (`RT-59`), movement guards, perimeter,
+/// Pochven standing, Zarzakh gate locks, online lease, and Zarzakh toll quote/balance without
+/// waking systems, taking balls, or committing DB state.
+async fn plan_stargate_jump(
     ctx: &ServerContext,
-    session: &mut SessionState,
+    session: &SessionState,
     bound_entry: Option<&BoundObjectEntry>,
     args: &[PyRep],
     kwargs: &HashMap<String, PyRep>,
-) -> Result<PyRep, BridgeRpcError> {
+) -> Result<StargateJumpPlan, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
     if let Some(ship_id) = session.ship_id {
         crate::services::structure_control_ops::reject_if_controlling_structure(ctx, ship_id, "jump")?;
@@ -2026,7 +1984,7 @@ async fn handle_cmd_stargate_jump(
             client_error: None,
         });
     };
-    let Some(jump) = ctx.sde.jumps.get(&gate_id) else {
+    let Some(jump) = ctx.sde.jumps.get(&gate_id).cloned() else {
         return Err(BridgeRpcError {
             code: "UnknownStargate".into(),
             message: format!("Stargate {gate_id} does not exist in SDE"),
@@ -2043,6 +2001,8 @@ async fn handle_cmd_stargate_jump(
             client_error: None,
         });
     }
+    let dest_sys_id = jump.to_solar_system_id;
+    let dest_sys_sde = validate_dest_solar_system_sde(ctx, dest_sys_id)?;
 
     let now_unix = ctx.now_unix();
     crate::services::combat_crimewatch::check_crimewatch_action_restriction(
@@ -2119,7 +2079,7 @@ async fn handle_cmd_stargate_jump(
         ship_id,
         crate::services::space_nav_movement_guard::MovementIntent::StargateJump {
             from_sys: old_sys,
-            to_sys: jump.to_solar_system_id,
+            to_sys: dest_sys_id,
             gate_id,
         },
         allow_arriving_warp,
@@ -2127,9 +2087,8 @@ async fn handle_cmd_stargate_jump(
     .await?;
 
     // DERIVED: Pochven Triglavian Clade Home Systems (Kino, Niarja, Archee in region 10_000_070) require +6.0 Triglavian standing to jump stargates
-    let is_pochven_home_system = ctx.sde.solar_systems.get(&jump.to_solar_system_id).is_some_and(|sys| {
-        sys.region_id == 10_000_070 && matches!(sys.name.as_str(), "Kino" | "Niarja" | "Archee")
-    });
+    let is_pochven_home_system = dest_sys_sde.region_id == 10_000_070
+        && matches!(dest_sys_sde.name.as_str(), "Kino" | "Niarja" | "Archee");
     if is_pochven_home_system {
         let trig_standing = ctx.db.with_snapshot(|s| {
             s.characters
@@ -2160,7 +2119,6 @@ async fn handle_cmd_stargate_jump(
     }
 
     let arrived_at_warp_dest = warp_perimeter?;
-    let dest_sys_id = jump.to_solar_system_id;
     let now_ms = ctx.now_machonet_wallclock_ms();
 
     let _ = old_handle.settle_stargate_activation_states(now_ms);
@@ -2169,14 +2127,9 @@ async fn handle_cmd_stargate_jump(
         if st.activation_state != eve_destiny::STARGATE_ACTIVATION_STATE_OPEN {
             // Under `lazy_stargate_activation = true`, gates pointing to not-yet-loaded
             // destination systems initialize as `CLOSED` until navigation intent wakes them
-            // (`#1080`). A pilot already within jump range (`<= 2,500 m`, e.g. after login or
-            // server restart) sends `CmdStargateJump` directly without a preceding
-            // `CmdWarpToStuff`/`CmdFollowBall`, so lazily load the unloaded destination and
-            // open the gate here after all pre-jump validation/range/lock/DB/toll guards pass
-            // (`#1413`, `#1429`).
-            // Explicitly closed gates (`lazy_stargate_activation == false`, or destination
-            // already loaded while `CLOSED`) and mid-transition `ACTIVATING` gates still reject
-            // with `GateClosed`.
+            // (`#1080`). A pilot already within jump range (`<= 2,500 m`) sends `CmdStargateJump`
+            // directly, so lazily load the destination and open the gate only after all read-only
+            // planning checks pass (`#1413`, `#1429`).
             let is_lazy_unloaded_gate =
                 st.activation_state == eve_destiny::STARGATE_ACTIVATION_STATE_CLOSED
                     && ctx.systems.lazy_stargate_activation()
@@ -2190,13 +2143,11 @@ async fn handle_cmd_stargate_jump(
     }
 
     // Verify session lease, DB entry state, and read-only Zarzakh entry toll BEFORE lazily
-    // waking an unloaded destination system or opening its source stargate (`#1429`).
-    // Actual ISK debit stays after `take_ball` + post-`take_ball` session-lease verification
-    // so ISK is never debited on a failed or displaced jump.
-    check_jump_session_lease(ctx, session, char_id, entry_had_online_lease)?;
+    // waking an unloaded destination system or opening its source stargate (`#1429`, `R10`).
+    let _ = check_jump_session_lease(ctx, session, char_id, entry_had_online_lease)?;
     check_stargate_entry_db_state(ctx, char_id, entry_db_state)?;
-    if dest_sys_id == SOLAR_SYSTEM_ZARZAKH {
-        crate::services::space_navigation_advanced::prevalidate_zarzakh_gate_toll(
+    let zarzakh_plan = if dest_sys_id == SOLAR_SYSTEM_ZARZAKH {
+        let toll_cents = crate::services::space_navigation_advanced::prevalidate_zarzakh_gate_toll(
             ctx,
             char_id,
             ship_id,
@@ -2206,7 +2157,77 @@ async fn handle_cmd_stargate_jump(
             args,
             kwargs,
         )?;
-    }
+        let ship_mass_kg = crate::services::wormhole_lifecycle_ops::compute_effective_ship_jump_mass(
+            ctx,
+            ship_id,
+            current_ball.mass,
+        )
+        .0
+        .max(1_000.0);
+        Some(StargateZarzakhDbPlan {
+            toll_cents,
+            ship_mass_kg,
+            dest_gate_id: jump.destination_stargate_id,
+            lock_expires_unix: now_unix.saturating_add(ZARZAKH_GATE_LOCK_SECS),
+        })
+    } else {
+        None
+    };
+
+    let dest_gate_pos = ctx
+        .sde
+        .jumps
+        .get(&jump.destination_stargate_id)
+        .map(|j| j.position)
+        .unwrap_or(DVec3::ZERO);
+    let arrival_pos = dest_gate_pos + DVec3::new(gate_radius + 1_500.0, 0.0, 0.0);
+
+    Ok(StargateJumpPlan {
+        char_id,
+        ship_id,
+        old_sys,
+        gate_id,
+        jump,
+        dest_sys_id,
+        old_handle,
+        current_ball,
+        entry_db_state,
+        entry_had_online_lease,
+        arrival_pos,
+        needs_lazy_wake,
+        arrived_at_warp_dest,
+        zarzakh_plan,
+        now_unix,
+        now_ms,
+    })
+}
+
+async fn handle_cmd_stargate_jump(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    bound_entry: Option<&BoundObjectEntry>,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let plan = plan_stargate_jump(ctx, session, bound_entry, args, kwargs).await?;
+    let StargateJumpPlan {
+        char_id,
+        ship_id,
+        old_sys,
+        gate_id,
+        jump,
+        dest_sys_id,
+        old_handle,
+        current_ball,
+        entry_db_state,
+        entry_had_online_lease,
+        arrival_pos,
+        needs_lazy_wake,
+        arrived_at_warp_dest,
+        zarzakh_plan,
+        now_unix,
+        now_ms,
+    } = plan;
 
     if needs_lazy_wake {
         if ctx
@@ -2226,15 +2247,7 @@ async fn handle_cmd_stargate_jump(
         }
     }
 
-    let dest_gate_pos = ctx
-        .sde
-        .jumps
-        .get(&jump.destination_stargate_id)
-        .map(|j| j.position)
-        .unwrap_or(DVec3::ZERO);
-    let arrival_pos = dest_gate_pos + DVec3::new(gate_radius + 1_500.0, 0.0, 0.0);
-
-    check_jump_session_lease(ctx, session, char_id, entry_had_online_lease)?;
+    let _ = check_jump_session_lease(ctx, session, char_id, entry_had_online_lease)?;
     let _ = old_handle
         .emit_destiny_event(
             ship_id,
@@ -2269,7 +2282,7 @@ async fn handle_cmd_stargate_jump(
     }
     #[cfg(any(test, feature = "testkit"))]
     run_pre_take_ball_hook_for_test(ctx, char_id).await;
-    check_jump_session_lease(ctx, session, char_id, entry_had_online_lease)?;
+    let _ = check_jump_session_lease(ctx, session, char_id, entry_had_online_lease)?;
     let Some(taken) = old_handle.take_ball_preserving_db(ship_id).await else {
         return Err(BridgeRpcError {
             code: "SystemTransitionFailed".into(),
@@ -2289,42 +2302,8 @@ async fn handle_cmd_stargate_jump(
     #[cfg(test)]
     run_post_take_ball_hook_for_test(ctx, char_id).await;
 
-    if let Err(e) = check_jump_session_lease(ctx, session, char_id, entry_had_online_lease) {
-        rollback_guard.rollback_and_restore().await;
-        return Err(e);
-    }
-
-    // Zarzakh Gate Toll & Gate Lock (`feat:navigation.zarzakh-gate-toll`):
-    // Validated and debited BEFORE mutating character solar system state (`P2` rollback safety),
-    // and immediately after the post-`take_ball` session-lease verification (`#1171` / `BF-05`),
-    // storing this session's exact debited amount instead of scanning shared `wallet_journal`.
-    if dest_sys_id == SOLAR_SYSTEM_ZARZAKH {
-        match crate::services::space_navigation_advanced::process_zarzakh_gate_toll_with_amount(
-            ctx,
-            char_id,
-            ship_id,
-            gate_id,
-            jump.destination_stargate_id,
-            &current_ball,
-            args,
-            kwargs,
-        ) {
-            Ok(debited) => {
-                rollback_guard.record_zarzakh_toll(debited);
-            }
-            Err(e) => {
-                rollback_guard.rollback_and_restore().await;
-                return Err(e);
-            }
-        }
-        #[cfg(test)]
-        run_post_zarzakh_toll_hook_for_test(ctx, char_id);
-        if let Err(e) = check_jump_session_lease(ctx, session, char_id, entry_had_online_lease) {
-            rollback_guard.rollback_and_restore().await;
-            return Err(e);
-        }
-    }
-
+    // Commit lease verification, Zarzakh toll debit, Zarzakh gate lock, and character/ship move
+    // in one atomic world transaction (`R10`, `RT-58`).
     let updated_ch_res = commit_stargate_db_transition(
         ctx,
         session,
@@ -2335,21 +2314,36 @@ async fn handle_cmd_stargate_jump(
         entry_had_online_lease,
         arrival_pos,
         prev_combat_state.as_ref(),
+        zarzakh_plan,
     );
-    let (updated_ch, deactivated_mods, phenomena_mod_ids, cleared_overloads) =
+    let (updated_ch, deactivated_mods, phenomena_mod_ids, cleared_overloads, zarzakh_lock_expiry) =
         match updated_ch_res {
             Ok((ch, db_rollback)) => {
                 let mods = db_rollback.prev_active_mods.clone();
                 let phen_mods = db_rollback.phenomena_mod_ids.clone();
                 let had_ovl = db_rollback.had_overloads;
+                let debited_toll = db_rollback.debited_zarzakh_toll;
+                let lock_expiry = db_rollback
+                    .applied_zarzakh_gate_lock
+                    .then(|| zarzakh_plan.map(|z| z.lock_expires_unix))
+                    .flatten();
+                rollback_guard.record_zarzakh_toll(debited_toll);
                 rollback_guard.record_db_commit(db_rollback);
-                (ch, mods, phen_mods, had_ovl)
+                (ch, mods, phen_mods, had_ovl, lock_expiry)
             }
             Err(e) => {
                 rollback_guard.rollback_and_restore().await;
                 return Err(e);
             }
         };
+    if zarzakh_plan.is_some() {
+        let cleared_quote = crate::services::cluster_macho_misc_services::with_misc_state(ctx, |st| {
+            st.zarzakh_toll_quotes.remove(&char_id).is_some()
+        });
+        if cleared_quote {
+            crate::services::cluster_macho_misc_services::persist_misc_state(ctx);
+        }
+    }
     let removed_self_dbuffs =
         pop_self_phenomena_dbuffs_for_ship(ctx, ship_id, &phenomena_mod_ids);
     let self_dbuffs_cleared = !removed_self_dbuffs.is_empty();
@@ -2381,11 +2375,7 @@ async fn handle_cmd_stargate_jump(
             let msg = format!(
                 "Failed to activate destination solar system {dest_sys_id}: {wake_err}"
             );
-            return Err(BridgeRpcError::with_client_error(
-                "SystemTransitionFailed",
-                msg.clone(),
-                eve_proto::ClientError::CustomInfo(msg),
-            ));
+            return Err(system_transition_failed_info_error(msg));
         }
     };
     let dest_tidi = new_handle.tidi_factor();
@@ -2431,11 +2421,7 @@ async fn handle_cmd_stargate_jump(
             let msg = format!(
                 "Failed to materialize ship {ship_id} in destination solar system {dest_sys_id}: {spawn_err}"
             );
-            return Err(BridgeRpcError::with_client_error(
-                "SystemTransitionFailed",
-                msg.clone(),
-                eve_proto::ClientError::CustomInfo(msg),
-            ));
+            return Err(system_transition_failed_info_error(msg));
         }
     };
 
@@ -2453,16 +2439,6 @@ async fn handle_cmd_stargate_jump(
         let _ = new_handle.apply_fit_projection(ship_id, proj).await;
     }
     crate::sp6_lifecycle::abort_self_destruct_for_ship(ctx, ship_id);
-
-    let mut zarzakh_lock_expiry = None;
-    if dest_sys_id == SOLAR_SYSTEM_ZARZAKH {
-        let expiry = now_unix.saturating_add(ZARZAKH_GATE_LOCK_SECS);
-        ctx.db.with_mut_snapshot(|snap| {
-            snap.zarzakh_gate_locks
-                .insert(char_id, (jump.destination_stargate_id, expiry));
-        });
-        zarzakh_lock_expiry = Some(expiry);
-    }
     crate::services::notify_emitters_space_dungeons::emit_exiting_dungeon_on_warp_if_present(
         ctx, char_id, old_sys, current_ball.position.to_array(),
     );
@@ -3427,1068 +3403,4 @@ pub(crate) const RPCS: &[RpcEntry] = &[
 
 #[cfg(test)] #[path = "space_warp_jump_unit_tests.rs"] mod space_warp_jump_unit_tests;
 
-#[cfg(test)]
-mod jump_displacement_and_toll_tests {
-    use super::*;
-    use std::sync::Arc;
-
-    #[test]
-    fn jump_session_lease_returns_typed_session_kicked_client_error() {
-        let ctx = Arc::new(ServerContext::new());
-        let mut sess = SessionState::new(11_111);
-        sess.user_id = Some(1);
-        sess.character_id = Some(90_000_001);
-
-        ctx.db
-            .acquire_online_lock(1, 11_111, Some(90_000_001), true, ctx.now_unix())
-            .expect("lock by S1");
-        ctx.db
-            .acquire_online_lock(1, 22_222, Some(90_000_001), true, ctx.now_unix())
-            .expect("S2 displaces S1");
-
-        let err = check_jump_session_lease(&ctx, &sess, 90_000_001, true)
-            .expect_err("displaced session must fail jump lease check");
-        assert_eq!(err.code, "SessionKicked");
-        assert!(
-            matches!(
-                err.client_error.as_deref(),
-                Some(eve_proto::ClientError::SessionMismatch(_))
-            ),
-            "expected typed ClientError::SessionMismatch, got {:?}",
-            err.client_error
-        );
-
-        let unrevoked = SessionState::new(33_333);
-        let mut unrevoked_with_user = unrevoked;
-        unrevoked_with_user.user_id = Some(1);
-        unrevoked_with_user.character_id = Some(90_000_001);
-        let err_multi = check_jump_session_lease(&ctx, &unrevoked_with_user, 90_000_001, true)
-            .expect_err("non-owner session must fail jump lease check");
-        assert_eq!(err_multi.code, "MultiLoginBlocked");
-        assert!(
-            matches!(
-                err_multi.client_error.as_deref(),
-                Some(eve_proto::ClientError::SessionMismatch(_))
-            ),
-            "expected typed ClientError::SessionMismatch on MultiLoginBlocked, got {:?}",
-            err_multi.client_error
-        );
-    }
-
-    #[tokio::test]
-    async fn zarzakh_gate_jump_displaced_or_failed_preserves_isk_and_ball() {
-        let ctx = Arc::new(ServerContext::new());
-        let char_id = 90_000_001_i64;
-        let (old_sys, ship_id, zarzakh_gate_id, dest_gate_id) = ctx.db.with_snapshot(|s| {
-            let ch = &s.characters[&char_id];
-            let (gate_id, dest_gate_id) = ctx
-                .sde
-                .jumps
-                .iter()
-                .find(|(_, j)| j.to_solar_system_id == SOLAR_SYSTEM_ZARZAKH)
-                .map(|(&gid, j)| (gid, j.destination_stargate_id))
-                .expect("SDE must include a stargate leading to Zarzakh");
-            (ch.solar_system_id, ch.active_ship_id, gate_id, dest_gate_id)
-        });
-        let gate_from_sys = ctx.sde.jumps[&zarzakh_gate_id].from_solar_system_id;
-        let gate_pos = ctx.sde.jumps[&zarzakh_gate_id].position;
-        let start_isk = eve_db::IskCents::from_isk(500_000_000);
-        let trig_gate = if old_sys == gate_from_sys {
-            (zarzakh_gate_id, dest_gate_id)
-        } else {
-            ctx.db.with_mut_snapshot(|s| {
-                let ch = s.characters.get_mut(&char_id).unwrap();
-                ch.solar_system_id = gate_from_sys;
-                ch.station_id = None;
-                ch.structure_id = None;
-                if let Some(sh) = s.items.get_mut(&ship_id) {
-                    sh.location_id = i64::from(gate_from_sys);
-                    sh.flag = eve_db::InventoryFlag::None;
-                }
-            });
-            (zarzakh_gate_id, dest_gate_id)
-        };
-        let _ = trig_gate;
-
-        ctx.db.with_mut_snapshot(|s| {
-            let ch = s.characters.get_mut(&char_id).unwrap();
-            ch.station_id = None;
-            ch.structure_id = None;
-            ch.solar_system_id = gate_from_sys;
-            ch.balance = start_isk;
-            if let Some(sh) = s.items.get_mut(&ship_id) {
-                sh.location_id = i64::from(gate_from_sys);
-                sh.flag = eve_db::InventoryFlag::None;
-            }
-        });
-        let sys_handle = ctx.systems.get_or_spawn(gate_from_sys);
-        sys_handle
-            .spawn_ball(eve_destiny::Ball {
-                id: ship_id,
-                type_id: 587,
-                position: gate_pos + DVec3::new(500.0, 0.0, 0.0),
-                velocity: DVec3::ZERO,
-                max_velocity: 350.0,
-                inertia: 2.5,
-                mass: 1_200_000.0,
-                radius: 40.0,
-                speed_fraction: 1.0,
-                mode: eve_destiny::MovementMode::Stop,
-            })
-            .await
-            .expect("spawn ball near Zarzakh gate");
-
-        let mut sess = SessionState::new(33_001);
-        sess.user_id = Some(1);
-        sess.character_id = Some(char_id);
-        sess.solar_system_id = Some(gate_from_sys);
-        sess.ship_id = Some(ship_id);
-        ctx.db
-            .acquire_online_lock(1, sess.session_id, Some(char_id), true, ctx.now_unix())
-            .expect("S1 online lock");
-
-        let ctx_displace = Arc::clone(&ctx);
-        let hook: PreTakeBallHook = Box::new(move || {
-            let ctx_d = Arc::clone(&ctx_displace);
-            Box::pin(async move {
-                let _ = ctx_d.db.acquire_online_lock(
-                    1,
-                    33_002,
-                    None,
-                    true,
-                    ctx_d.now_unix(),
-                );
-            })
-        });
-        set_pre_take_ball_hook_for_test(&ctx, char_id, Some(hook));
-
-        let mut kw = HashMap::new();
-        kw.insert("confirmToll".to_string(), PyRep::Bool(true));
-        let err = handle(
-            &ctx,
-            &mut sess,
-            None,
-            "beyonce",
-            "CmdStargateJump",
-            &[PyRep::Integer(zarzakh_gate_id)],
-            &kw,
-        )
-        .await
-        .expect("handled")
-        .expect_err("displaced Zarzakh jump must fail");
-        assert_eq!(err.code, "SessionKicked");
-        assert_eq!(
-            ctx.db.with_snapshot(|s| s.characters[&char_id].balance),
-            start_isk,
-            "displaced Zarzakh jump must not debit gate toll"
-        );
-        assert!(
-            sys_handle.get_ball_snapshot(ship_id).await.unwrap().is_some(),
-            "ship ball must remain in origin system after displaced jump"
-        );
-
-        // Also verify refund_zarzakh_gate_toll restores debited toll cleanly on rollback.
-        let half_isk = eve_db::IskCents::from_isk(499_990_000);
-        let toll_cents = eve_db::IskCents::from_isk(10_000);
-        ctx.db.with_mut_snapshot(|s| {
-            s.characters.get_mut(&char_id).unwrap().balance = half_isk;
-        });
-        refund_zarzakh_gate_toll(&ctx, char_id, Some(toll_cents));
-        assert_eq!(
-            ctx.db.with_snapshot(|s| s.characters[&char_id].balance),
-            start_isk,
-            "refund_zarzakh_gate_toll must restore exact debited ISK"
-        );
-        assert!(
-            ctx.db.with_snapshot(|s| {
-                s.wallet_journal
-                    .iter()
-                    .any(|j| j.character_id == char_id && j.entry_type == "zarzakh_gate_toll_refund" && j.amount == toll_cents)
-            }),
-        "refund must record a zarzakh_gate_toll_refund journal entry"
-        );
-    }
-
-    #[tokio::test]
-    async fn displaced_jump_before_gate_activate_emits_no_gate_fx_or_stop_warp() {
-        let ctx = Arc::new(ServerContext::new());
-        let char_id = 90_000_001_i64;
-        let old_sys = 30_000_142_u32;
-        let gate = ctx
-            .sde
-            .jumps
-            .values()
-            .find(|j| j.from_solar_system_id == old_sys)
-            .cloned()
-            .expect("SDE stargate in 30000142");
-        let ship_id = ctx.db.with_mut_snapshot(|s| {
-            let ch = s.characters.get_mut(&char_id).unwrap();
-            ch.solar_system_id = old_sys;
-            ch.station_id = None;
-            ch.structure_id = None;
-            let ship_id = ch.active_ship_id;
-            if let Some(sh) = s.items.get_mut(&ship_id) {
-                sh.location_id = i64::from(old_sys);
-                sh.flag = eve_db::InventoryFlag::None;
-            }
-            ship_id
-        });
-        let sys_handle = ctx.systems.get_or_spawn(old_sys);
-        sys_handle
-            .spawn_ball(eve_destiny::Ball {
-                id: ship_id,
-                type_id: 587,
-                position: gate.position + DVec3::new(500.0, 0.0, 0.0),
-                velocity: DVec3::new(100.0, 0.0, 0.0),
-                max_velocity: 350.0,
-                inertia: 2.0,
-                mass: 1_100_000.0,
-                radius: 40.0,
-                speed_fraction: 1.0,
-                mode: eve_destiny::MovementMode::Warp {
-                    origin: gate.position + DVec3::new(200_000.0, 0.0, 0.0),
-                    destination: gate.position,
-                    warp_speed_au_s: 3.0,
-                    total_distance: 200_000.0,
-                    phase: eve_destiny::WarpPhase::Decelerating,
-                    elapsed_warp_time: 10.0,
-                },
-            })
-            .await
-            .expect("spawn warping ball");
-
-        ctx.advance_secs(12);
-        let mut sess = SessionState::new(34_001);
-        sess.user_id = Some(1);
-        sess.character_id = Some(char_id);
-        sess.solar_system_id = Some(old_sys);
-        sess.ship_id = Some(ship_id);
-        ctx.db
-            .acquire_online_lock(1, sess.session_id, Some(char_id), true, ctx.now_unix())
-            .expect("S1 online lock");
-        ctx.db
-            .acquire_online_lock(1, 34_002, Some(char_id), true, ctx.now_unix())
-            .expect("S2 displaces S1");
-
-        let kw = HashMap::new();
-        let err = handle(
-            &ctx,
-            &mut sess,
-            None,
-            "beyonce",
-            "CmdStargateJump",
-            &[PyRep::Integer(gate.stargate_id)],
-            &kw,
-        )
-        .await
-        .expect("handled")
-        .expect_err("displaced jump before GateActivate must fail");
-        assert_eq!(err.code, "SessionKicked");
-
-        let (_tick, evs, _updates, _seq) = sys_handle
-            .drain_observer_updates_with_seq(ship_id)
-            .await
-            .expect("drain observer updates");
-        assert!(
-            !evs.iter().any(|ev| matches!(
-                ev,
-                eve_destiny::DestinyEvent::OnClientControllerEvent { event_name, .. }
-                    if event_name == "GateActivate"
-            ) || matches!(
-                ev,
-                eve_destiny::DestinyEvent::OnSpecialFXTimed { guid, .. }
-                    if guid == "effects.JumpOut"
-            )),
-            "displaced jump must emit neither GateActivate nor effects.JumpOut: {evs:?}"
-        );
-        let (_, ball) = sys_handle
-            .get_ball_snapshot(ship_id)
-            .await
-            .unwrap()
-            .expect("ball remains in old system");
-        assert!(
-            matches!(ball.mode, eve_destiny::MovementMode::Warp { .. }),
-            "displaced jump must not force-stop warp before GateActivate: {:?}",
-            ball.mode
-        );
-    }
-
-    #[test]
-    fn commit_stargate_db_transition_rejects_displaced_session_atomically() {
-        let ctx = ServerContext::new();
-        let char_id = 90_000_001_i64;
-        let old_sys = 30_000_142_u32;
-        let dest_sys = 30_000_144_u32;
-        let (ship_id, before_ver, before_epoch) = ctx.db.with_mut_snapshot(|s| {
-            let ch = s.characters.get_mut(&char_id).unwrap();
-            ch.solar_system_id = old_sys;
-            ch.station_id = None;
-            ch.structure_id = None;
-            let ship_id = ch.active_ship_id;
-            if let Some(sh) = s.items.get_mut(&ship_id) {
-                sh.location_id = i64::from(old_sys);
-                sh.flag = eve_db::InventoryFlag::None;
-            }
-            (ship_id, ch.version, ch.system_epoch)
-        });
-
-        let mut sess = SessionState::new(35_001);
-        sess.user_id = Some(1);
-        sess.character_id = Some(char_id);
-        sess.solar_system_id = Some(old_sys);
-        sess.ship_id = Some(ship_id);
-        ctx.db
-            .acquire_online_lock(1, sess.session_id, Some(char_id), true, ctx.now_unix())
-            .expect("S1 online lock");
-        // S2 takes online lock before atomic commit runs.
-        ctx.db
-            .acquire_online_lock(1, 35_002, Some(char_id), true, ctx.now_unix())
-            .expect("S2 displaces S1");
-
-        let err = commit_stargate_db_transition(
-            &ctx,
-            &sess,
-            char_id,
-            ship_id,
-            dest_sys,
-            Some((None, None, old_sys)),
-            true,
-            DVec3::ZERO,
-            None,
-        )
-        .expect_err("atomic commit must reject displaced session");
-        assert_eq!(err.code, "SessionKicked");
-
-        ctx.db.with_snapshot(|s| {
-            let ch = &s.characters[&char_id];
-            assert_eq!(ch.solar_system_id, old_sys);
-            assert_eq!(ch.version, before_ver);
-            assert_eq!(ch.system_epoch, before_epoch);
-            assert_eq!(s.items[&ship_id].location_id, i64::from(old_sys));
-        });
-    }
-
-    #[tokio::test]
-    async fn zarzakh_gate_jump_displaced_with_concurrent_toll_refunds_only_own_debit() {
-        let ctx = Arc::new(ServerContext::new());
-        let char_id = 90_000_001_i64;
-        let (zarzakh_gate_id, dest_gate_id) = ctx
-            .sde
-            .jumps
-            .iter()
-            .find(|(_, j)| j.to_solar_system_id == SOLAR_SYSTEM_ZARZAKH)
-            .map(|(&gid, j)| (gid, j.destination_stargate_id))
-            .expect("SDE must include a stargate leading to Zarzakh");
-        let gate_from_sys = ctx.sde.jumps[&zarzakh_gate_id].from_solar_system_id;
-        let gate_pos = ctx.sde.jumps[&zarzakh_gate_id].position;
-        let start_isk = eve_db::IskCents::from_isk(500_000_000);
-
-        let ship_id = ctx.db.with_mut_snapshot(|s| {
-            let ch = s.characters.get_mut(&char_id).unwrap();
-            ch.solar_system_id = gate_from_sys;
-            ch.station_id = None;
-            ch.structure_id = None;
-            ch.balance = start_isk;
-            let sh_id = ch.active_ship_id;
-            if let Some(sh) = s.items.get_mut(&sh_id) {
-                sh.location_id = i64::from(gate_from_sys);
-                sh.flag = eve_db::InventoryFlag::None;
-            }
-            sh_id
-        });
-        let ball = eve_destiny::Ball {
-            id: ship_id,
-            type_id: 587,
-            position: gate_pos + DVec3::new(500.0, 0.0, 0.0),
-            velocity: DVec3::ZERO,
-            max_velocity: 350.0,
-            inertia: 2.5,
-            mass: 1_200_000.0,
-            radius: 40.0,
-            speed_fraction: 1.0,
-            mode: eve_destiny::MovementMode::Stop,
-        };
-        let sys_handle = ctx.systems.get_or_spawn(gate_from_sys);
-        sys_handle
-            .spawn_ball(ball.clone())
-            .await
-            .expect("spawn ball near Zarzakh gate");
-
-        let mut sess = SessionState::new(34_001);
-        sess.user_id = Some(1);
-        sess.character_id = Some(char_id);
-        sess.solar_system_id = Some(gate_from_sys);
-        sess.ship_id = Some(ship_id);
-        ctx.db
-            .acquire_online_lock(1, sess.session_id, Some(char_id), true, ctx.now_unix())
-            .expect("S1 online lock");
-
-        let mut kw = HashMap::new();
-        kw.insert("confirmToll".to_string(), PyRep::Bool(true));
-
-        let ctx_hook = Arc::clone(&ctx);
-        let kw_hook = kw.clone();
-        set_post_zarzakh_toll_hook_for_test(
-            &ctx,
-            char_id,
-            Some(Box::new(move || {
-                // While S1 is paused right after paying its own Zarzakh toll, S2 displaces S1
-                // and debits a second concurrent Zarzakh toll for `char_id`.
-                let _ = ctx_hook.db.acquire_online_lock(
-                    1,
-                    34_002,
-                    Some(char_id),
-                    true,
-                    ctx_hook.now_unix(),
-                );
-                let s2_toll = crate::services::space_navigation_advanced::process_zarzakh_gate_toll_with_amount(
-                    &ctx_hook,
-                    char_id,
-                    ship_id,
-                    zarzakh_gate_id,
-                    dest_gate_id,
-                    &ball,
-                    &[],
-                    &kw_hook,
-                )
-                .expect("S2 Zarzakh toll succeeds")
-                .expect("S2 toll debited");
-                assert_eq!(s2_toll, eve_db::IskCents::from_isk(10_000));
-            })),
-        );
-
-        let err = handle(
-            &ctx,
-            &mut sess,
-            None,
-            "beyonce",
-            "CmdStargateJump",
-            &[PyRep::Integer(zarzakh_gate_id)],
-            &kw,
-        )
-        .await
-        .expect("handled")
-        .expect_err("displaced S1 jump must unwind cleanly");
-        assert_eq!(err.code, "SessionKicked");
-
-        // Total debits = S1 (10k) + S2 (10k); S1 rollback must refund ONLY its own 10k toll.
-        let expected_after_s2_debit_and_s1_refund = eve_db::IskCents::from_isk(499_990_000);
-        ctx.db.with_snapshot(|s| {
-            assert_eq!(
-                s.characters[&char_id].balance,
-                expected_after_s2_debit_and_s1_refund,
-                "displaced S1 must refund only its own 10k ISK toll, never S2's concurrent toll"
-            );
-            let refunds: Vec<_> = s
-                .wallet_journal
-                .iter()
-                .filter(|j| j.character_id == char_id && j.entry_type == "zarzakh_gate_toll_refund")
-                .collect();
-            assert_eq!(refunds.len(), 1);
-            assert_eq!(refunds[0].amount, eve_db::IskCents::from_isk(10_000));
-        });
-        assert!(
-            sys_handle.get_ball_snapshot(ship_id).await.unwrap().is_some(),
-            "ship ball must be restored cleanly in origin system"
-        );
-    }
-
-    #[derive(Clone, Copy)]
-    struct DestAttackerSpec {
-        target_ship_id: i64,
-        atk_char_id: i64,
-        atk_ship_id: i64,
-        atk_scram_id: i64,
-        scram_type_id: u32,
-        atk_master_gun_id: i64,
-        atk_slave_gun_id: i64,
-        gun_type_id: u32,
-        atk_ammo_tid: u32,
-    }
-
-    struct RollbackChargeFixture {
-        gate: eve_sde::StargateJump,
-        char_id: i64,
-        ship_id: i64,
-        ab_mod_id: i64,
-        master_gun_id: i64,
-        slave_gun_id: i64,
-        origin_ammo_tid: u32,
-        atk: DestAttackerSpec,
-        sess: SessionState,
-        old_handle: crate::system_actor::SystemHandle,
-        dest_handle: crate::system_actor::SystemHandle,
-    }
-
-    async fn setup_rollback_charge_and_attacker_fixture(
-        ctx: &Arc<ServerContext>,
-        seed: i64,
-    ) -> RollbackChargeFixture {
-        let gate = ctx
-            .sde
-            .jumps
-            .values()
-            .filter(|j| {
-                j.from_solar_system_id != j.to_solar_system_id
-                    && j.from_solar_system_id != SOLAR_SYSTEM_ZARZAKH
-                    && j.to_solar_system_id != SOLAR_SYSTEM_ZARZAKH
-                    && ctx
-                        .sde
-                        .solar_systems
-                        .get(&j.from_solar_system_id)
-                        .is_some_and(|s| s.security_status >= 0.45 && s.region_id != 10_000_070)
-                    && ctx
-                        .sde
-                        .solar_systems
-                        .get(&j.to_solar_system_id)
-                        .is_some_and(|s| s.security_status >= 0.45 && s.region_id != 10_000_070)
-                    && ctx.sde.jumps.contains_key(&j.destination_stargate_id)
-            })
-            .min_by_key(|j| j.stargate_id)
-            .cloned()
-            .expect("SDE must contain a non-Zarzakh non-Pochven highsec roundtrip stargate");
-
-        let char_id = 91_467_000 + seed * 10 + 1;
-        let ship_id = 899_467_000 + seed * 100 + 1;
-        let ab_mod_id = ship_id + 10;
-        let master_gun_id = ship_id + 11;
-        let slave_gun_id = ship_id + 12;
-
-        let atk_char_id = 91_467_000 + seed * 10 + 2;
-        let atk_ship_id = 899_467_000 + seed * 100 + 50;
-        let atk_scram_id = atk_ship_id + 10;
-        let atk_master_gun_id = atk_ship_id + 11;
-        let atk_slave_gun_id = atk_ship_id + 12;
-
-        let ship_type_id = 587_u32;
-        let ab_type_id = ctx
-            .sde
-            .types
-            .values()
-            .filter(|t| t.group_id == 46 && t.published)
-            .min_by_key(|t| t.type_id)
-            .map(|t| t.type_id)
-            .unwrap_or(12058);
-        let gun_type_id = ctx
-            .sde
-            .types
-            .values()
-            .filter(|t| t.group_id == 55 && t.published)
-            .min_by_key(|t| t.type_id)
-            .map(|t| t.type_id)
-            .unwrap_or(484);
-        let scram_type_id = ctx
-            .sde
-            .types
-            .values()
-            .filter(|t| t.group_id == 52 && t.published)
-            .min_by_key(|t| t.type_id)
-            .map(|t| t.type_id)
-            .unwrap_or(3242);
-        let origin_ammo_tid = ctx
-            .sde
-            .types
-            .values()
-            .filter(|t| t.category_id == 8 && t.published)
-            .min_by_key(|t| t.type_id)
-            .map(|t| t.type_id)
-            .unwrap_or(200);
-        let atk_ammo_tid = origin_ammo_tid;
-
-        let uid = ctx
-            .db
-            .provision_player_account(&format!("rb1467_{char_id}"), "pw");
-        let atk_uid = ctx
-            .db
-            .provision_player_account(&format!("rb1467_atk_{atk_char_id}"), "pw");
-
-        let origin_pos = gate.position + DVec3::new(500.0, 0.0, 0.0);
-        ctx.db.with_mut_snapshot(|snap| {
-            let template = snap
-                .characters
-                .values()
-                .next()
-                .cloned()
-                .expect("demo seed character");
-            let mut ch = template.clone();
-            ch.character_id = char_id;
-            ch.user_id = uid;
-            ch.solar_system_id = gate.from_solar_system_id;
-            ch.station_id = None;
-            ch.structure_id = None;
-            ch.active_ship_id = ship_id;
-            snap.characters.insert(char_id, ch);
-
-            let mut atk_ch = template;
-            atk_ch.character_id = atk_char_id;
-            atk_ch.user_id = atk_uid;
-            atk_ch.solar_system_id = gate.to_solar_system_id;
-            atk_ch.station_id = None;
-            atk_ch.structure_id = None;
-            atk_ch.active_ship_id = atk_ship_id;
-            snap.characters.insert(atk_char_id, atk_ch);
-
-            for (iid, tid, owner, loc, flag) in [
-                (ship_id, ship_type_id, char_id, i64::from(gate.from_solar_system_id), eve_db::InventoryFlag::None),
-                (ab_mod_id, ab_type_id, char_id, ship_id, eve_db::InventoryFlag::MedSlot0),
-                (master_gun_id, gun_type_id, char_id, ship_id, eve_db::InventoryFlag::HiSlot0),
-                (slave_gun_id, gun_type_id, char_id, ship_id, eve_db::InventoryFlag::HiSlot1),
-                (atk_ship_id, ship_type_id, atk_char_id, i64::from(gate.to_solar_system_id), eve_db::InventoryFlag::None),
-                (atk_scram_id, scram_type_id, atk_char_id, atk_ship_id, eve_db::InventoryFlag::MedSlot0),
-                (atk_master_gun_id, gun_type_id, atk_char_id, atk_ship_id, eve_db::InventoryFlag::HiSlot0),
-                (atk_slave_gun_id, gun_type_id, atk_char_id, atk_ship_id, eve_db::InventoryFlag::HiSlot1),
-            ] {
-                snap.items.insert(
-                    iid,
-                    eve_db::InventoryItemRecord {
-                        item_id: iid,
-                        type_id: tid,
-                        owner_id: owner,
-                        location_id: loc,
-                        flag,
-                        quantity: 1,
-                        singleton: true,
-                        ..Default::default()
-                    },
-                );
-                if loc == ship_id || loc == atk_ship_id {
-                    snap.module_online_states.insert(iid, true);
-                }
-            }
-            snap.item_positions.insert(ship_id, origin_pos.to_array());
-
-            // Origin fit: uncharged active AB + charged master turret + charge-only slave turret.
-            snap.module_active_states.insert(ab_mod_id);
-            snap.module_active_states.insert(master_gun_id);
-            snap.module_active_charges.insert(master_gun_id, origin_ammo_tid);
-            snap.module_active_charges.insert(slave_gun_id, origin_ammo_tid);
-
-            // Attacker fit: active scram + active master turret + charge-only slave turret.
-            snap.module_active_states.insert(atk_scram_id);
-            snap.module_active_states.insert(atk_master_gun_id);
-            snap.module_active_charges.insert(atk_master_gun_id, atk_ammo_tid);
-            snap.module_active_charges.insert(atk_slave_gun_id, atk_ammo_tid);
-        });
-
-        let old_handle = ctx.systems.get_or_spawn(gate.from_solar_system_id);
-        let origin_cs = ctx.build_ship_combat_state(char_id, ship_id, ship_type_id);
-        old_handle
-            .spawn_ball_with_combat(
-                eve_destiny::Ball {
-                    id: ship_id,
-                    type_id: ship_type_id,
-                    position: origin_pos,
-                    velocity: DVec3::ZERO,
-                    max_velocity: 350.0,
-                    inertia: 2.0,
-                    mass: 1_100_000.0,
-                    radius: 40.0,
-                    speed_fraction: 0.0,
-                    mode: MovementMode::Stop,
-                },
-                origin_cs,
-            )
-            .await
-            .expect("spawn origin ball");
-        old_handle
-            .add_module_cycle(crate::system_actor::ActiveModuleCycle {
-                ship_id,
-                module_id: ab_mod_id,
-                module_type_id: ab_type_id,
-                owner_char_id: Some(char_id),
-                effect_name: "moduleBonusAfterburner".into(),
-                repeat: 100,
-                duration_s: 10.0,
-                cap_need_per_cycle: 10.0,
-                speed_boost_factor: 1.5,
-                ..Default::default()
-            })
-            .await
-            .expect("add origin ab cycle");
-        old_handle
-            .add_module_cycle(crate::system_actor::ActiveModuleCycle {
-                ship_id,
-                module_id: master_gun_id,
-                module_type_id: gun_type_id,
-                owner_char_id: Some(char_id),
-                effect_name: "targetAttack".into(),
-                repeat: 100,
-                duration_s: 10.0,
-                cap_need_per_cycle: 1.0,
-                linked_turrets: vec![slave_gun_id],
-                ammo_type_id: Some(origin_ammo_tid),
-                ..Default::default()
-            })
-            .await
-            .expect("add origin master gun cycle");
-
-        let dest_handle = ctx.systems.get_or_spawn(gate.to_solar_system_id);
-        let atk_cs = ctx.build_ship_combat_state(atk_char_id, atk_ship_id, ship_type_id);
-        dest_handle
-            .spawn_ball_with_combat(
-                eve_destiny::Ball {
-                    id: atk_ship_id,
-                    type_id: ship_type_id,
-                    position: DVec3::new(1_000.0, 0.0, 0.0),
-                    velocity: DVec3::ZERO,
-                    max_velocity: 350.0,
-                    inertia: 2.0,
-                    mass: 1_100_000.0,
-                    radius: 40.0,
-                    speed_fraction: 0.0,
-                    mode: MovementMode::Stop,
-                },
-                atk_cs,
-            )
-            .await
-            .expect("spawn attacker ball");
-
-        let mut sess = SessionState::new(77_000 + seed as u64);
-        sess.user_id = Some(uid);
-        sess.character_id = Some(char_id);
-        sess.solar_system_id = Some(gate.from_solar_system_id);
-        sess.ship_id = Some(ship_id);
-        ctx.db
-            .acquire_online_lock(uid, sess.session_id, Some(char_id), true, ctx.now_unix())
-            .expect("online lock");
-
-        RollbackChargeFixture {
-            gate,
-            char_id,
-            ship_id,
-            ab_mod_id,
-            master_gun_id,
-            slave_gun_id,
-            origin_ammo_tid,
-            atk: DestAttackerSpec {
-                target_ship_id: ship_id,
-                atk_char_id,
-                atk_ship_id,
-                atk_scram_id,
-                scram_type_id,
-                atk_master_gun_id,
-                atk_slave_gun_id,
-                gun_type_id,
-                atk_ammo_tid,
-            },
-            sess,
-            old_handle,
-            dest_handle,
-        }
-    }
-
-    async fn attach_dest_attacker_cycles_on(
-        dest_handle: &crate::system_actor::SystemHandle,
-        atk: DestAttackerSpec,
-    ) {
-        dest_handle
-            .add_module_cycle(crate::system_actor::ActiveModuleCycle {
-                ship_id: atk.atk_ship_id,
-                module_id: atk.atk_scram_id,
-                module_type_id: atk.scram_type_id,
-                owner_char_id: Some(atk.atk_char_id),
-                effect_name: "warpScramble".into(),
-                target_id: Some(atk.target_ship_id),
-                repeat: 100,
-                duration_s: 10.0,
-                ..Default::default()
-            })
-            .await
-            .expect("add dest attacker scram cycle");
-        dest_handle
-            .add_module_cycle(crate::system_actor::ActiveModuleCycle {
-                ship_id: atk.atk_ship_id,
-                module_id: atk.atk_master_gun_id,
-                module_type_id: atk.gun_type_id,
-                owner_char_id: Some(atk.atk_char_id),
-                effect_name: "targetAttack".into(),
-                target_id: Some(atk.target_ship_id),
-                repeat: 100,
-                duration_s: 10.0,
-                linked_turrets: vec![atk.atk_slave_gun_id],
-                ammo_type_id: Some(atk.atk_ammo_tid),
-                ..Default::default()
-            })
-            .await
-            .expect("add dest attacker linked gun cycle");
-    }
-
-    #[tokio::test]
-    async fn post_spawn_rollback_preserves_origin_db_active_states_charges_and_cleans_attacker_cycles() {
-        let ctx = Arc::new(ServerContext::new());
-        let mut fx = setup_rollback_charge_and_attacker_fixture(&ctx, 1).await;
-
-        let dest_handle_hook = fx.dest_handle.clone();
-        let ship_id = fx.ship_id;
-        let atk = fx.atk;
-        let (materialized_tx, mut materialized_rx) = tokio::sync::oneshot::channel::<bool>();
-
-        crate::system_actor::set_spawn_ball_with_meta_pre_reply_hook_for_test(
-            fx.gate.to_solar_system_id,
-            fx.ship_id,
-            Some(Box::new(move || {
-                Box::pin(async move {
-                    let present = dest_handle_hook
-                        .get_ball_snapshot(ship_id)
-                        .await
-                        .unwrap()
-                        .is_some();
-                    if present {
-                        attach_dest_attacker_cycles_on(&dest_handle_hook, atk).await;
-                    }
-                    let _ = materialized_tx.send(present);
-                    std::future::pending::<()>().await;
-                })
-            })),
-        );
-
-        let args = [PyRep::Integer(fx.gate.stargate_id)];
-        let kw = HashMap::new();
-        {
-            let mut jump_fut = Box::pin(handle(
-                &ctx,
-                &mut fx.sess,
-                None,
-                "beyonce",
-                "CmdStargateJump",
-                &args,
-                &kw,
-            ));
-            tokio::select! {
-                biased;
-                res = &mut materialized_rx => {
-                    assert!(
-                        res.expect("pre_reply_hook signal"),
-                        "destination ball must be materialized before cancellation"
-                    );
-                }
-                res = &mut jump_fut => {
-                    panic!("expected future cancellation during pre_reply_hook suspension, got {res:?}");
-                }
-            }
-            drop(jump_fut);
-        }
-
-        let mut rolled_back = false;
-        for _ in 0..100 {
-            let dest_gone = fx
-                .dest_handle
-                .get_ball_snapshot(fx.ship_id)
-                .await
-                .unwrap()
-                .is_none();
-            let orig_back = fx
-                .old_handle
-                .get_ball_snapshot(fx.ship_id)
-                .await
-                .unwrap()
-                .is_some();
-            if dest_gone && orig_back {
-                rolled_back = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(
-            rolled_back,
-            "post-spawn cancellation must remove destination ball and restore origin ball"
-        );
-        let _ = fx.dest_handle.flush_condition_checkpoint().await;
-
-        // Origin DB `module_active_states` and `module_active_charges` (including charge-only slave turret)
-        // must survive `RemoveBallIfToken`, while destination attacker DB states must be cleared.
-        ctx.db.with_snapshot(|snap| {
-            assert!(
-                snap.module_active_states.contains(&fx.ab_mod_id),
-                "restored origin AB must remain in DB module_active_states"
-            );
-            assert!(
-                snap.module_active_states.contains(&fx.master_gun_id),
-                "restored origin master weapon must remain in DB module_active_states"
-            );
-            assert!(
-                !snap.module_active_states.contains(&fx.slave_gun_id),
-                "charge-only linked slave turret must not be fabricated in module_active_states"
-            );
-            assert!(
-                !snap.module_active_charges.contains_key(&fx.ab_mod_id),
-                "uncharged origin AB must not gain a module_active_charges entry"
-            );
-            assert_eq!(
-                snap.module_active_charges.get(&fx.master_gun_id).copied(),
-                Some(fx.origin_ammo_tid),
-                "origin master weapon charge must survive RemoveBallIfToken"
-            );
-            assert_eq!(
-                snap.module_active_charges.get(&fx.slave_gun_id).copied(),
-                Some(fx.origin_ammo_tid),
-                "origin linked slave turret charge must survive RemoveBallIfToken"
-            );
-
-            assert!(!snap.module_active_states.contains(&fx.atk.atk_scram_id));
-            assert!(!snap.module_active_states.contains(&fx.atk.atk_master_gun_id));
-            assert!(!snap.module_active_charges.contains_key(&fx.atk.atk_master_gun_id));
-            assert!(!snap.module_active_charges.contains_key(&fx.atk.atk_slave_gun_id));
-        });
-
-        // Origin actor cycles must survive in sync and keep advancing; destination attacker cycles must stop.
-        assert!(fx.old_handle.view().active_module_ships.contains(&fx.ship_id));
-        assert!(fx.old_handle.has_module_cycle(fx.ship_id, fx.ab_mod_id).await);
-        assert!(fx.old_handle.has_module_cycle(fx.ship_id, fx.master_gun_id).await);
-        assert!(!fx.dest_handle.has_module_cycle(fx.atk.atk_ship_id, fx.atk.atk_scram_id).await);
-        assert!(!fx.dest_handle.has_module_cycle(fx.atk.atk_ship_id, fx.atk.atk_master_gun_id).await);
-
-        let atk_notes = ctx.drain_notifications_for_char(fx.atk.atk_char_id);
-        assert!(
-            atk_notes.iter().any(|n| n.event == "OnGodmaShipEffect"),
-            "destination attacker targeting rolled-back ship must receive OnGodmaShipEffect deactivation"
-        );
-        let orig_notes = ctx.drain_notifications_for_char(fx.char_id);
-        assert!(
-            !orig_notes.iter().any(|n| n.event == "OnGodmaShipEffect"),
-            "origin ship must not receive OnGodmaShipEffect deactivation during post-spawn rollback"
-        );
-
-        fx.old_handle.step_manual(1.0).await.expect("origin step advances");
-        let ship_id = fx.ship_id;
-        let ab_mod_id = fx.ab_mod_id;
-        let master_gun_id = fx.master_gun_id;
-        let (ab_elapsed, gun_elapsed) = fx
-            .old_handle
-            .test_with_actor_state_async(move |st| {
-                let ab = st
-                    .active_module_cycles
-                    .iter()
-                    .find(|c| c.ship_id == ship_id && c.module_id == ab_mod_id)
-                    .map(|c| c.elapsed_s);
-                let gun = st
-                    .active_module_cycles
-                    .iter()
-                    .find(|c| c.ship_id == ship_id && c.module_id == master_gun_id)
-                    .map(|c| c.elapsed_s);
-                (ab, gun)
-            })
-            .await;
-        assert!(ab_elapsed.is_some_and(|e| e >= 0.99), "origin AB cycle must keep advancing: {ab_elapsed:?}");
-        assert!(gun_elapsed.is_some_and(|e| e >= 0.99), "origin gun cycle must keep advancing: {gun_elapsed:?}");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn deferred_under_lock_post_spawn_rollback_preserves_db_active_states_and_slave_charges() {
-        let ctx = Arc::new(ServerContext::new());
-        let fx = setup_rollback_charge_and_attacker_fixture(&ctx, 2).await;
-
-        let taken = fx
-            .old_handle
-            .take_ball_preserving_db(fx.ship_id)
-            .await
-            .expect("take origin ball preserving DB");
-        let mut guard = StargateRollbackGuard::new(
-            &ctx,
-            fx.char_id,
-            fx.ship_id,
-            TakenBallGuard::new(fx.old_handle.clone(), taken.clone()),
-        );
-        let (_ch, db_rb) = commit_stargate_db_transition(
-            &ctx,
-            &fx.sess,
-            fx.char_id,
-            fx.ship_id,
-            fx.gate.to_solar_system_id,
-            Some((None, None, fx.gate.from_solar_system_id)),
-            true,
-            DVec3::new(1_000.0, 0.0, 0.0),
-            taken.combat_state.as_ref(),
-        )
-        .expect("commit_stargate_db_transition succeeds");
-
-        assert_eq!(db_rb.prev_active_mods, vec![fx.ab_mod_id, fx.master_gun_id]);
-        assert_eq!(
-            db_rb.prev_active_charges,
-            vec![
-                (fx.master_gun_id, fx.origin_ammo_tid),
-                (fx.slave_gun_id, fx.origin_ammo_tid),
-            ]
-        );
-        ctx.db.with_snapshot(|snap| {
-            assert!(!snap.module_active_states.contains(&fx.ab_mod_id));
-            assert!(!snap.module_active_states.contains(&fx.master_gun_id));
-            assert!(!snap.module_active_charges.contains_key(&fx.master_gun_id));
-            assert!(
-                !snap.module_active_charges.contains_key(&fx.slave_gun_id),
-                "commit_stargate_db_transition must clear charge-only slave turret charges too"
-            );
-        });
-        guard.record_db_commit(db_rb);
-
-        let spawn_token = next_stargate_spawn_token(&ctx);
-        let mut dest_ball = taken.ball.clone();
-        dest_ball.position = DVec3::new(1_000.0, 0.0, 0.0);
-        guard.record_dest_spawn_target(fx.dest_handle.clone(), fx.ship_id, spawn_token);
-        fx.dest_handle
-            .spawn_ball_with_meta_tagged(
-                dest_ball,
-                taken.combat_state.clone().unwrap_or_default(),
-                ctx.build_ship_slim_meta(fx.char_id, 587),
-                spawn_token,
-            )
-            .await
-            .expect("materialize tagged destination ball");
-
-        attach_dest_attacker_cycles_on(&fx.dest_handle, fx.atk).await;
-
-        if cfg!(any(debug_assertions, feature = "lock-rank")) {
-            ctx.db.with_mut_snapshot(|_| {
-                drop(guard);
-            });
-        } else {
-            drop(guard);
-        }
-
-        let mut rolled_back = false;
-        for _ in 0..100 {
-            let db_restored = ctx.db.with_snapshot(|snap| {
-                snap.characters[&fx.char_id].solar_system_id == fx.gate.from_solar_system_id
-                    && snap.module_active_states.contains(&fx.ab_mod_id)
-                    && snap.module_active_states.contains(&fx.master_gun_id)
-                    && snap.module_active_charges.get(&fx.master_gun_id).copied() == Some(fx.origin_ammo_tid)
-                    && snap.module_active_charges.get(&fx.slave_gun_id).copied() == Some(fx.origin_ammo_tid)
-            });
-            let dest_gone = fx
-                .dest_handle
-                .get_ball_snapshot(fx.ship_id)
-                .await
-                .unwrap()
-                .is_none();
-            let orig_back = fx
-                .old_handle
-                .get_ball_snapshot(fx.ship_id)
-                .await
-                .unwrap()
-                .is_some();
-            let atk_stopped = !fx.dest_handle.has_module_cycle(fx.atk.atk_ship_id, fx.atk.atk_scram_id).await
-                && !fx.dest_handle.has_module_cycle(fx.atk.atk_ship_id, fx.atk.atk_master_gun_id).await;
-            if db_restored && dest_gone && orig_back && atk_stopped {
-                rolled_back = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(
-            rolled_back,
-            "deferred post-spawn rollback must restore DB active states/slave charges + origin cycles while deactivating destination attacker"
-        );
-
-        ctx.db.with_snapshot(|snap| {
-            assert!(!snap.module_active_states.contains(&fx.slave_gun_id));
-            assert!(!snap.module_active_charges.contains_key(&fx.ab_mod_id));
-            assert!(!snap.module_active_states.contains(&fx.atk.atk_scram_id));
-            assert!(!snap.module_active_states.contains(&fx.atk.atk_master_gun_id));
-            assert!(!snap.module_active_charges.contains_key(&fx.atk.atk_master_gun_id));
-            assert!(!snap.module_active_charges.contains_key(&fx.atk.atk_slave_gun_id));
-        });
-        assert!(fx.old_handle.view().active_module_ships.contains(&fx.ship_id));
-        assert!(fx.old_handle.has_module_cycle(fx.ship_id, fx.ab_mod_id).await);
-        assert!(fx.old_handle.has_module_cycle(fx.ship_id, fx.master_gun_id).await);
-    }
-}
+#[cfg(test)] #[path = "space_warp_jump_tests.rs"] mod jump_displacement_and_toll_tests;
