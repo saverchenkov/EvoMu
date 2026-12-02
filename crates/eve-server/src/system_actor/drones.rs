@@ -5,12 +5,12 @@
 
 use super::{
     call_actor_result_with_deadline, defer_cmd_reply, dispatch_actor_sync_no_flush_with_deadline,
-    dispatch_actor_sync_with_deadline, ActorExecCtx, BallOpsCtx, RankedMutex, SystemActorState,
-    SystemCommand, SystemHandle, SystemRegistry, ACTOR_CMD_TIMEOUT, RANK_LEAF,
+    dispatch_actor_sync_with_deadline, ActorExecCtx, BallOpsCtx, SystemActorState, SystemCommand,
+    SystemHandle, SystemRegistry, ACTOR_CMD_TIMEOUT,
 };
 use eve_destiny::{BallId, DamageVector};
 use eve_sde::SolarSystemId;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 
@@ -18,14 +18,11 @@ use std::sync::Arc;
 pub(crate) struct ActiveDronesSharedCtx {
     pub(in crate::system_actor) flush_mutex: Arc<std::sync::Mutex<u64>>,
     pub(in crate::system_actor) db_opt: Option<Arc<eve_db::WorldRepository>>,
-    pub(in crate::system_actor) migrated_opt:
-        Option<Arc<RankedMutex<HashSet<SolarSystemId>, RANK_LEAF>>>,
     pub(in crate::system_actor) dirty: Arc<AtomicBool>,
     pub(in crate::system_actor) needs_hydration: Arc<AtomicBool>,
 }
 
 pub(crate) struct RegistryDroneRuntimeState {
-    pub(crate) migrated_legacy_drone_systems: Arc<RankedMutex<HashSet<SolarSystemId>, RANK_LEAF>>,
     pub(crate) next_drone_res_id: AtomicI64,
     #[cfg(any(test, feature = "testkit"))]
     pub(crate) headless_test_rt: std::sync::OnceLock<tokio::runtime::Runtime>,
@@ -34,7 +31,6 @@ pub(crate) struct RegistryDroneRuntimeState {
 impl Default for RegistryDroneRuntimeState {
     fn default() -> Self {
         Self {
-            migrated_legacy_drone_systems: Arc::default(),
             next_drone_res_id: AtomicI64::new(-200_000),
             #[cfg(any(test, feature = "testkit"))]
             headless_test_rt: std::sync::OnceLock::new(),
@@ -77,9 +73,6 @@ pub(crate) fn init_actor_active_drones(
     actor_st.drone_hydration = ActiveDronesSharedCtx {
         flush_mutex: Arc::default(),
         db_opt: registry.db.clone(),
-        migrated_opt: Some(Arc::clone(
-            &registry.drone_rt_state.migrated_legacy_drone_systems,
-        )),
         dirty: Arc::new(AtomicBool::new(dirty)),
         needs_hydration: Arc::new(AtomicBool::new(needs_sqlite_hydration)),
     };
@@ -255,12 +248,6 @@ pub enum DroneScoopClaimOutcome {
     TakeForAbandon(Option<DroneSpaceState>),
 }
 
-#[derive(Default, serde::Deserialize)]
-struct LegacyActiveDronesPayload {
-    #[serde(default)]
-    active_drones_in_space: HashMap<i64, DroneSpaceState>,
-}
-
 /// Active repeating drone ore-mining loop state owned per-system by [`SystemActor`] (`#1541`).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DroneMiningState {
@@ -403,46 +390,9 @@ pub(in crate::system_actor) fn capture_dirty_active_drones_snapshot(
     Some((actor_st.active_drones_checkpoint_seq, db, entries))
 }
 
-fn load_legacy_drones_into_map_if_unmigrated(
-    db: &eve_db::WorldRepository,
-    migrated: &RankedMutex<HashSet<SolarSystemId>, RANK_LEAF>,
-    solar_system_id: SolarSystemId,
-    drones: &mut HashMap<BallId, DroneSpaceState>,
-    mark_migrated: bool,
-) -> bool {
-    let already_migrated = migrated
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(&solar_system_id);
-    if already_migrated {
-        return false;
-    }
-    let mut dirty = false;
-    let ext_json = db.with_snapshot(|snap| snap.combat_crimewatch_state.extended_runtime_json.clone());
-    if !ext_json.is_empty() && ext_json.contains("active_drones_in_space") {
-        if let Ok(legacy) = serde_json::from_str::<LegacyActiveDronesPayload>(&ext_json) {
-            for (bid, mut d) in legacy.active_drones_in_space {
-                if bid > 0 && d.solar_system_id == solar_system_id {
-                    d.ball_id = bid;
-                    drones.insert(bid, d);
-                    dirty = true;
-                }
-            }
-        }
-    }
-    if mark_migrated {
-        migrated
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(solar_system_id);
-    }
-    dirty
-}
-
 fn read_sqlite_drones_for_hydration(
     db: &eve_db::WorldRepository,
     solar_system_id: SolarSystemId,
-    migrated_opt: Option<&Arc<RankedMutex<HashSet<SolarSystemId>, RANK_LEAF>>>,
     blocking: bool,
 ) -> Option<(Vec<DroneSpaceState>, bool)> {
     let load_res = if blocking {
@@ -471,26 +421,14 @@ fn read_sqlite_drones_for_hydration(
             hydrated.insert(d.ball_id, d.in_solar_system(solar_system_id));
         }
     }
-    let mut legacy_dirty = false;
-    if hydrated.is_empty() {
-        if let Some(migrated) = migrated_opt {
-            legacy_dirty = load_legacy_drones_into_map_if_unmigrated(
-                db,
-                migrated,
-                solar_system_id,
-                &mut hydrated,
-                false,
-            );
-        }
-    }
-    Some((hydrated.into_values().collect(), legacy_dirty))
+    Some((hydrated.into_values().collect(), false))
 }
 
 pub(in crate::system_actor) fn hydrate_active_drones_in_state(
     actor_st: &mut SystemActorState,
     solar_system_id: SolarSystemId,
     drones: Vec<DroneSpaceState>,
-    legacy_dirty: bool,
+    _legacy_dirty: bool,
 ) -> bool {
     if !actor_st.active_drones_needs_sqlite_hydration {
         return false;
@@ -508,11 +446,8 @@ pub(in crate::system_actor) fn hydrate_active_drones_in_state(
             }
         }
     }
-    if legacy_dirty || dropped_pre_hydration {
+    if dropped_pre_hydration {
         mark_active_drones_dirty_in_state(actor_st);
-    }
-    if let Some(migrated) = &actor_st.drone_hydration.migrated_opt {
-        migrated.lock().unwrap_or_else(|e| e.into_inner()).insert(solar_system_id);
     }
     actor_st.active_drones_needs_sqlite_hydration = false;
     actor_st.drone_hydration.needs_hydration.store(false, Ordering::Release);
@@ -561,7 +496,7 @@ pub(in crate::system_actor) fn read_sqlite_for_shared(
     } else {
         shared.flush_mutex.try_lock().ok()?
     };
-    read_sqlite_drones_for_hydration(db, solar_system_id, shared.migrated_opt.as_ref(), blocking)
+    read_sqlite_drones_for_hydration(db, solar_system_id, blocking)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -739,92 +674,6 @@ pub(in crate::system_actor) fn flush_from_handle(handle: &SystemHandle) {
     flush_sync_from_handle(handle, &handle.drone_hydration, true);
 }
 
-/// Migrates all `active_drones_in_space` entries from legacy `extended_runtime_json` directly into
-/// SQLite `system_checkpoint` (`KIND_ACTIVE_DRONES`) across all solar systems at startup and removes
-/// the migrated key from persisted `extended_runtime_json` on disk without waking cold systems.
-pub(crate) fn migrate_legacy_active_drones_at_startup(ctx: &crate::router::ServerContext) {
-    let ext_json = ctx.db.with_snapshot(|snap| {
-        snap.combat_crimewatch_state.extended_runtime_json.clone()
-    });
-    if ext_json.is_empty() || !ext_json.contains("active_drones_in_space") {
-        return;
-    }
-    let Ok(legacy) = serde_json::from_str::<LegacyActiveDronesPayload>(&ext_json) else {
-        return;
-    };
-    let mut by_sys: std::collections::BTreeMap<SolarSystemId, Vec<(BallId, DroneSpaceState)>> =
-        std::collections::BTreeMap::new();
-    for (bid, mut d) in legacy.active_drones_in_space {
-        if d.solar_system_id == 0 || bid <= 0 {
-            continue;
-        }
-        d.ball_id = bid;
-        by_sys.entry(d.solar_system_id).or_default().push((bid, d));
-    }
-    let now_unix = ctx.db.clock().now_unix_secs();
-    let migrated_sqlite = ctx
-        .db
-        .with_sqlite_conn(|conn| {
-            for (&sys_id, entries) in &by_sys {
-                let existing =
-                    eve_db::sqlite_store::system_checkpoint::load_system_checkpoints::<
-                        DroneSpaceState,
-                    >(
-                        conn,
-                        sys_id,
-                        eve_db::sqlite_store::system_checkpoint::KIND_ACTIVE_DRONES,
-                    )?;
-                if !existing.is_empty() {
-                    continue;
-                }
-                let mut sorted = entries.clone();
-                sorted.sort_by_key(|(bid, _)| *bid);
-                let rows: Vec<(String, &DroneSpaceState)> =
-                    sorted.iter().map(|(bid, d)| (bid.to_string(), d)).collect();
-                eve_db::sqlite_store::system_checkpoint::replace_system_checkpoints_for_kind(
-                    conn,
-                    sys_id,
-                    eve_db::sqlite_store::system_checkpoint::KIND_ACTIVE_DRONES,
-                    &rows,
-                    now_unix,
-                )?;
-            }
-            Ok::<(), String>(())
-        })
-        .is_ok();
-    if migrated_sqlite {
-        // Persist removal of `active_drones_in_space` immediately so restarts when `KIND_ACTIVE_DRONES`
-        // becomes legitimately empty cannot re-import already-scooped or destroyed legacy drones.
-        ctx.db.with_mut_snapshot(|snap| {
-            let cur = &snap.combat_crimewatch_state.extended_runtime_json;
-            if !cur.is_empty() && cur.contains("active_drones_in_space") {
-                if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(cur) {
-                    if let Some(obj) = val.as_object_mut() {
-                        if obj.remove("active_drones_in_space").is_some() {
-                            snap.combat_crimewatch_state.extended_runtime_json = if obj.is_empty() {
-                                String::new()
-                            } else {
-                                serde_json::to_string(&val).unwrap_or_default()
-                            };
-                        }
-                    }
-                }
-            }
-        });
-        if !by_sys.is_empty() {
-            let mut guard = ctx
-                .systems
-                .drone_rt_state
-                .migrated_legacy_drone_systems
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for sys_id in by_sys.keys() {
-                guard.insert(*sys_id);
-            }
-        }
-    }
-}
-
 /// Loads `active_drones_in_space` for `solar_system_id` from SQLite `system_checkpoint`
 /// without blocking on a contended `db.writer`, returning `(drones, dirty, needs_sqlite_hydration)`.
 pub(crate) fn load_initial_active_drones_for_system(
@@ -839,7 +688,6 @@ pub(crate) fn load_initial_active_drones_for_system(
     if !db_read_safe {
         return (drones, false, true);
     }
-    let mut dirty = false;
     let mut needs_sqlite_hydration = false;
     match db.try_with_sqlite_conn(|conn| {
         eve_db::sqlite_store::system_checkpoint::load_system_checkpoints::<DroneSpaceState>(
@@ -859,16 +707,7 @@ pub(crate) fn load_initial_active_drones_for_system(
             needs_sqlite_hydration = true;
         }
     }
-    if !needs_sqlite_hydration && drones.is_empty() {
-        dirty = load_legacy_drones_into_map_if_unmigrated(
-            db,
-            &registry.drone_rt_state.migrated_legacy_drone_systems,
-            solar_system_id,
-            &mut drones,
-            true,
-        );
-    }
-    (drones, dirty, needs_sqlite_hydration)
+    (drones, false, needs_sqlite_hydration)
 }
 
 fn upsert_active_drones_in_actor(

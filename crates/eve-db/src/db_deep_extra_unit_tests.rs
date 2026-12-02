@@ -1287,7 +1287,6 @@ fn characters_snapshot_persistence_accounts_and_gateway_deep_branches() {
 
     // 4. persistence epochs, save_to_sqlite, prune_expired_auth_runtime + accounts + gateway_tokens local dev JWT
     assert!(repo.state_epoch() >= 1);
-    assert!(repo.combat_state_epoch() >= 1);
     assert!(repo.sqlite_path().is_none());
     let save_dir = temp_dir("save_to_sqlite");
     assert!(repo.save_to_sqlite(save_dir.join("saved.sqlite")).is_ok());

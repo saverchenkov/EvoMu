@@ -1348,7 +1348,7 @@ fn combat_runtime_flush_and_preserving_do_not_clobber_db_owned_sys_security_or_e
     });
 
     // Runtime mutations via `npc_runtime_store` and `ctx.sync_runtime_to_db()` must preserve
-    // all 4 DB-owned B2 fields and keep them out of `extended_runtime_json`.
+    // all 4 DB-owned B2 fields.
     crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
         rt.npc_scrambled_ships
             .insert(sys_id, std::collections::HashSet::from([1_700_003_000]));
@@ -1372,9 +1372,5 @@ fn combat_runtime_flush_and_preserving_do_not_clobber_db_owned_sys_security_or_e
             cw.ess_main_bank_thefts.get(&other_sys),
             Some(&vec![(char_id + 1, 750_000.0, 1_700_002_000)])
         );
-        assert!(!cw.extended_runtime_json.contains("modified_system_securities"));
-        assert!(!cw.extended_runtime_json.contains("ess_reserve_unlocked_until"));
-        assert!(!cw.extended_runtime_json.contains("ess_reserve_bank_thefts"));
-        assert!(!cw.extended_runtime_json.contains("ess_main_bank_thefts"));
     });
 }

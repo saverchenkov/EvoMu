@@ -71,7 +71,7 @@ trait PrefixedDomainFields: Sized {
         raw_val: &str,
         domain: &'static str,
         full_raw_key: &str,
-    ) -> Result<(), String>;
+    ) -> Result<bool, String>;
 }
 
 macro_rules! impl_decomposed_domain_struct {
@@ -81,6 +81,7 @@ macro_rules! impl_decomposed_domain_struct {
         sorted_set_maps: [ $($ssmap_f:ident),* $(,)? ],
         sets: [ $($set_f:ident),* $(,)? ],
         scalars: [ $($scalar_f:ident),* $(,)? ],
+        retired_scalars: [ $($retired_k:literal),* $(,)? ],
         substructs: [ $(($sub_f:ident, $sub_prefix:literal)),* $(,)? ]
     ) => {
         impl PrefixedDomainFields for $ty {
@@ -214,7 +215,7 @@ macro_rules! impl_decomposed_domain_struct {
                 raw_val: &str,
                 domain: &'static str,
                 full_raw_key: &str,
-            ) -> Result<(), String> {
+            ) -> Result<bool, String> {
                 $(
                     if let Some(nested_key) = sub_key.strip_prefix($sub_prefix) {
                         return self.$sub_f.apply_prefixed_row(
@@ -234,28 +235,31 @@ macro_rules! impl_decomposed_domain_struct {
                         (stringify!($map_f), Some(sub)) => {
                             let (k, v) = decode_map_entry(sub, raw_val)?;
                             self.$map_f.insert(k, v);
-                            Ok(())
+                            Ok(false)
                         }
                     )*
                     $(
                         (stringify!($ssmap_f), Some(sub)) => {
                             let (k, v) = decode_map_entry(sub, raw_val)?;
                             self.$ssmap_f.insert(k, v);
-                            Ok(())
+                            Ok(false)
                         }
                     )*
                     $(
                         (stringify!($set_f), Some(sub)) => {
                             let k = decode_set_entry(sub, raw_val)?;
                             self.$set_f.insert(k);
-                            Ok(())
+                            Ok(false)
                         }
                     )*
                     $(
                         (stringify!($scalar_f), None) => {
                             self.$scalar_f = from_checked_domain_json(raw_val)?;
-                            Ok(())
+                            Ok(false)
                         }
+                    )*
+                    $(
+                        ($retired_k, None) => Ok(true),
                     )*
                     _ => Err(format!("unknown domain_rows key '{full_raw_key}' for {domain}")),
                 }
@@ -296,6 +300,34 @@ macro_rules! impl_decomposed_domain_struct {
 
 macro_rules! impl_persist_for_decomposed_domain {
     ($ty:ty) => {
+        impl $ty {
+            fn load_domain_with_retired(
+                conn: &Connection,
+                domain: &'static str,
+                ctx: &mut super::quarantine::LoadContext,
+            ) -> Result<(Self, bool), String> {
+                let rows = fetch_domain_row_entries(conn, domain)?;
+                let mut out = Self::default();
+                let mut had_retired = false;
+                for (rowid, raw_key, raw_val) in rows {
+                    match out.apply_prefixed_row(&raw_key, &raw_val, domain, &raw_key) {
+                        Ok(retired) => had_retired |= retired,
+                        Err(err) => {
+                            ctx.record_bad_row(
+                                "domain_rows",
+                                domain,
+                                raw_key,
+                                raw_val,
+                                err,
+                                Some(rowid),
+                            )?;
+                        }
+                    }
+                }
+                Ok((out, had_retired))
+            }
+        }
+
         impl Persist for $ty {
             fn collect_diff_ops(
                 &self,
@@ -317,15 +349,7 @@ macro_rules! impl_persist_for_decomposed_domain {
                 domain: &'static str,
                 ctx: &mut super::quarantine::LoadContext,
             ) -> Result<Self, String> {
-                let rows = fetch_domain_row_entries(conn, domain)?;
-                let mut out = Self::default();
-                for (rowid, raw_key, raw_val) in rows {
-                    if let Err(err) = out.apply_prefixed_row(&raw_key, &raw_val, domain, &raw_key)
-                    {
-                        ctx.record_bad_row("domain_rows", domain, raw_key, raw_val, err, Some(rowid))?;
-                    }
-                }
-                Ok(out)
+                Self::load_domain_with_retired(conn, domain, ctx).map(|(out, _)| out)
             }
         }
     };
@@ -367,7 +391,8 @@ impl_decomposed_domain_struct!(
     ],
     sorted_set_maps: [],
     sets: [bounty_credited_balls, ci_sentry_deployed_systems, authorized_shipping_storage],
-    scalars: [recently_destroyed_item_ids, extended_runtime_json],
+    scalars: [recently_destroyed_item_ids],
+    retired_scalars: ["extended_runtime_json"],
     substructs: []
 );
 
@@ -377,6 +402,7 @@ impl_decomposed_domain_struct!(
     sorted_set_maps: [],
     sets: [],
     scalars: [],
+    retired_scalars: [],
     substructs: []
 );
 
@@ -386,6 +412,7 @@ impl_decomposed_domain_struct!(
     sorted_set_maps: [],
     sets: [],
     scalars: [negotiations, next_negotiation_id, peace_treaties],
+    retired_scalars: [],
     substructs: []
 );
 
@@ -424,6 +451,7 @@ impl_decomposed_domain_struct!(
     sorted_set_maps: [],
     sets: [],
     scalars: [battlefield_instances, stat_events],
+    retired_scalars: [],
     substructs: []
 );
 
@@ -465,6 +493,7 @@ impl_decomposed_domain_struct!(
     sorted_set_maps: [],
     sets: [sov_upgrade_combat_npcs],
     scalars: [next_mercenary_activity_seq],
+    retired_scalars: [],
     substructs: []
 );
 
@@ -482,6 +511,7 @@ impl_decomposed_domain_struct!(
     sorted_set_maps: [],
     sets: [active_state_notified],
     scalars: [insurgency_instances, ice_heist_instances],
+    retired_scalars: [],
     substructs: []
 );
 
@@ -530,6 +560,7 @@ impl_decomposed_domain_struct!(
     sorted_set_maps: [],
     sets: [],
     scalars: [],
+    retired_scalars: [],
     substructs: []
 );
 impl_persist_for_decomposed_domain!(CorpGovernanceDomain);
@@ -555,6 +586,7 @@ impl_decomposed_domain_struct!(
     sorted_set_maps: [structure_docking_acl_denied],
     sets: [],
     scalars: [],
+    retired_scalars: [],
     substructs: [(combat_crimewatch_state, "combat_crimewatch_state.")]
 );
 impl_persist_for_decomposed_domain!(CrimewatchDomain);
@@ -590,6 +622,7 @@ impl_decomposed_domain_struct!(
     sorted_set_maps: [],
     sets: [],
     scalars: [fw_wars],
+    retired_scalars: [],
     substructs: [
         (alliance_war_state, "alliance_war_state."),
         (war_state, "war_state."),
@@ -917,110 +950,8 @@ struct CrimewatchDomainPayload {
     structure_docking_acl_denied: HashMap<i64, Vec<i64>>,
 }
 
-/// One-way legacy load fallback (`#1541` Track B1 + B2 + A6 + G3s-1 + G3s-2a): promotes
-/// `aggression_assist_log`, `clone_soldier_cooldown_until`, `bounty_credited_balls`,
-/// `ci_sentry_deployed_systems`, `container_lifetimes`, `authorized_shipping_storage`,
-/// `crimewatch_timer_states`, `crimewatch_timer_triggered_at`, `npc_sec_gain_intervals`,
-/// `modified_system_securities`, `ess_reserve_unlocked_until`, `ess_reserve_bank_thefts`,
-/// `ess_main_bank_thefts`, `pending_bounty_ticks`, `bounty_tick_next_flush_unix`,
-/// `pending_bounty_tick_started_unix`, and `recently_destroyed_item_ids` from
-/// `extended_runtime_json` into the typed fields on [`PersistedCombatCrimewatchState`]
-/// (without overwriting non-empty typed fields) and strips those keys from `extended_runtime_json`.
-///
-/// Returns `true` when any promoted key was extracted or stripped from `extended_runtime_json`.
-pub(crate) fn hydrate_legacy_combat_extended_fields(
-    state: &mut PersistedCombatCrimewatchState,
-) -> bool {
-    if state.extended_runtime_json.trim().is_empty() {
-        return false;
-    }
-    let Ok(serde_json::Value::Object(mut obj)) =
-        serde_json::from_str::<serde_json::Value>(&state.extended_runtime_json)
-    else {
-        return false;
-    };
-    let mut changed = false;
-    macro_rules! hydrate_map_key {
-        ($key:literal, $field:ident) => {
-            if let Some(raw_val) = obj.remove($key) {
-                changed = true;
-                if state.$field.is_empty() {
-                    if let Ok(parsed) = serde_json::from_value(raw_val) {
-                        state.$field = parsed;
-                    }
-                }
-            }
-        };
-    }
-    macro_rules! hydrate_tuple_map_key {
-        ($key:literal, $field:ident, $key_ty:ty, $val_ty:ty) => {
-            if let Some(raw_val) = obj.remove($key) {
-                changed = true;
-                if state.$field.is_empty() {
-                    if let Ok(entries) =
-                        serde_json::from_value::<Vec<($key_ty, $val_ty)>>(raw_val)
-                    {
-                        state.$field = entries.into_iter().collect();
-                    }
-                }
-            }
-        };
-    }
-    hydrate_map_key!("aggression_assist_log", aggression_assist_log);
-    hydrate_map_key!("clone_soldier_cooldown_until", clone_soldier_cooldown_until);
-    hydrate_map_key!("bounty_credited_balls", bounty_credited_balls);
-    hydrate_map_key!("ci_sentry_deployed_systems", ci_sentry_deployed_systems);
-    hydrate_map_key!("container_lifetimes", container_lifetimes);
-    hydrate_map_key!("authorized_shipping_storage", authorized_shipping_storage);
-    hydrate_map_key!("crimewatch_timer_states", crimewatch_timer_states);
-    hydrate_map_key!("crimewatch_timer_triggered_at", crimewatch_timer_triggered_at);
-    hydrate_map_key!("modified_system_securities", modified_system_securities);
-    hydrate_map_key!("ess_reserve_unlocked_until", ess_reserve_unlocked_until);
-    hydrate_map_key!("ess_reserve_bank_thefts", ess_reserve_bank_thefts);
-    hydrate_map_key!("ess_main_bank_thefts", ess_main_bank_thefts);
-    hydrate_tuple_map_key!(
-        "npc_sec_gain_intervals",
-        npc_sec_gain_intervals,
-        (i64, i32),
-        (u64, f64)
-    );
-    hydrate_tuple_map_key!("pending_bounty_ticks", pending_bounty_ticks, (u32, i64), f64);
-    hydrate_tuple_map_key!(
-        "bounty_tick_next_flush_unix",
-        bounty_tick_next_flush_unix,
-        (u32, i64),
-        u64
-    );
-    hydrate_tuple_map_key!(
-        "pending_bounty_tick_started_unix",
-        pending_bounty_tick_started_unix,
-        (u32, i64),
-        u64
-    );
-    if let Some(raw_val) = obj.remove("recently_destroyed_item_ids") {
-        changed = true;
-        if state.recently_destroyed_item_ids.is_empty() {
-            if let Ok(ids) = serde_json::from_value::<Vec<i64>>(raw_val) {
-                for id in ids {
-                    state.record_destroyed_item_id(id);
-                }
-            }
-        }
-    }
-
-    if changed {
-        if obj.is_empty() {
-            state.extended_runtime_json.clear();
-        } else if let Ok(serialized) = serde_json::to_string(&serde_json::Value::Object(obj)) {
-            state.extended_runtime_json = serialized;
-        }
-    }
-    changed
-}
-
 impl From<CrimewatchDomainPayload> for CrimewatchDomain {
-    fn from(mut p: CrimewatchDomainPayload) -> Self {
-        let _ = hydrate_legacy_combat_extended_fields(&mut p.combat_crimewatch_state);
+    fn from(p: CrimewatchDomainPayload) -> Self {
         Self {
             crimewatch_states: p.crimewatch_states,
             crimewatch_aggressions: p.crimewatch_aggressions,
@@ -1099,12 +1030,21 @@ impl StagedCorpCrimewatch {
     fn load_from_domain_rows(
         conn: &Connection,
         ctx: &mut super::quarantine::LoadContext,
-    ) -> Result<Self, String> {
-        Ok(Self {
-            corp_governance: CorpGovernanceDomain::load_domain(conn, DOMAIN_CORP_GOVERNANCE, ctx)?,
-            crimewatch: CrimewatchDomain::load_domain(conn, DOMAIN_CRIMEWATCH, ctx)?,
-            warfare: WarfareDomain::load_domain(conn, DOMAIN_WARFARE, ctx)?,
-        })
+    ) -> Result<(Self, bool), String> {
+        let (corp_governance, r_corp) =
+            CorpGovernanceDomain::load_domain_with_retired(conn, DOMAIN_CORP_GOVERNANCE, ctx)?;
+        let (crimewatch, r_cw) =
+            CrimewatchDomain::load_domain_with_retired(conn, DOMAIN_CRIMEWATCH, ctx)?;
+        let (warfare, r_war) =
+            WarfareDomain::load_domain_with_retired(conn, DOMAIN_WARFARE, ctx)?;
+        Ok((
+            Self {
+                corp_governance,
+                crimewatch,
+                warfare,
+            },
+            r_corp || r_cw || r_war,
+        ))
     }
 
     fn merge_legacy_row(&mut self, store_key: &str, raw_json: &str) -> Result<(), String> {
@@ -1180,9 +1120,7 @@ fn stage_corp_crimewatch_rows(
     conn: &Connection,
     ctx: &mut super::quarantine::LoadContext,
 ) -> Result<(StagedCorpCrimewatch, bool), String> {
-    let mut staged = StagedCorpCrimewatch::load_from_domain_rows(conn, ctx)?;
-    let had_hydrated_combat_ext =
-        hydrate_legacy_combat_extended_fields(&mut staged.crimewatch.combat_crimewatch_state);
+    let (mut staged, had_retired_rows) = StagedCorpCrimewatch::load_from_domain_rows(conn, ctx)?;
     let had_legacy_kv = table_exists(conn, "d6_corp_crimewatch_kv")?;
 
     if had_legacy_kv {
@@ -1272,7 +1210,7 @@ fn stage_corp_crimewatch_rows(
 
     Ok((
         staged,
-        had_legacy_kv || had_legacy_world_blobs || had_hydrated_combat_ext,
+        had_legacy_kv || had_legacy_world_blobs || had_retired_rows,
     ))
 }
 
