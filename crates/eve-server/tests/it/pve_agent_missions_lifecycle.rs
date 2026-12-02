@@ -785,7 +785,8 @@ async fn test_live_plan_e5_agent_missions_end_to_end() {
             chosen_mid = mid;
             break;
         }
-        ctx.dispatch_rpc(&mut sess, "agentMgr", Some(sec_oid), "DoAction", &[PyRep::Integer(10)], &kw, None).await.expect("Defer non-combat mission");
+        ctx.advance_secs(14_401);
+        ctx.dispatch_rpc(&mut sess, "agentMgr", Some(sec_oid), "DoAction", &[PyRep::Integer(9)], &kw, None).await.expect("Decline non-combat mission");
     }
     assert!(chosen_mid > 0, "Expected combat security mission");
 
@@ -863,7 +864,8 @@ async fn test_live_plan_e5_agent_missions_end_to_end() {
 
     // Re-requesting from same agent does not re-offer completed mission
     let next_offer = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(sec_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("Next offer");
-    assert_ne!(agent_action_info(&next_offer).dict_get("missionID").and_then(|v| v.as_i64()), Some(chosen_mid as i64));
+    let next_mid = agent_action_info(&next_offer).dict_get("missionID").and_then(|v| v.as_i64());
+    assert_ne!(next_mid, Some(chosen_mid as i64));
     let defer_sec = ctx
         .dispatch_rpc(
             &mut sess,
@@ -878,8 +880,33 @@ async fn test_live_plan_e5_agent_missions_end_to_end() {
         .expect("Defer next security offer");
     assert_eq!(
         agent_action_info(&defer_sec).dict_get("state").and_then(PyRep::as_str),
+        Some("Offered"),
+        "Defer must keep offer in Offered state: {defer_sec:?}"
+    );
+    assert_eq!(
+        agent_action_info(&defer_sec).dict_get("deferred"),
+        Some(&PyRep::Bool(true)),
+    );
+    assert_eq!(
+        agent_action_info(&defer_sec).dict_get("standingPenaltyApplied"),
+        Some(&PyRep::Bool(false)),
+    );
+    ctx.advance_secs(14_401);
+    let decline_sec = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "agentMgr",
+            Some(sec_oid),
+            "DoAction",
+            &[PyRep::Integer(9)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("Decline deferred security offer");
+    assert_eq!(
+        agent_action_info(&decline_sec).dict_get("state").and_then(PyRep::as_str),
         Some("Declined"),
-        "expected Deferred/Declined state on sec offer: {defer_sec:?}"
     );
 
     // 2b. Connections V (3359) lifts positive standing above 1.0 to unlock Level 2 agent, plus Defer/Decline/Accept/Quit
@@ -907,12 +934,17 @@ async fn test_live_plan_e5_agent_missions_end_to_end() {
     let l2_fac_oid = bind_service_oid(&ctx, &mut sess, "agentMgr", PyRep::Integer(l2_same_fac.agent_id)).await;
     crate::common::slash_cmd(&ctx, &mut sess, "/giveskill 3359 5").await;
     let l2_offer = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(l2_fac_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("L2 offer unlocked by Connections V");
+    let l2_mid = agent_action_info(&l2_offer).dict_get("missionID").and_then(|v| v.as_i64());
     assert_eq!(agent_action_info(&l2_offer).dict_get("state").and_then(|v| v.as_str()), Some("Offered"));
     ctx.advance_secs(14_401);
     let def_rep = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(l2_fac_oid), "DoAction", &[PyRep::Integer(10)], &kw, None).await.expect("DoAction(Defer)");
+    assert_eq!(agent_action_info(&def_rep).dict_get("state").and_then(|v| v.as_str()), Some("Offered"));
+    assert_eq!(agent_action_info(&def_rep).dict_get("deferred"), Some(&PyRep::Bool(true)));
     assert_eq!(agent_action_info(&def_rep).dict_get("standingPenaltyApplied"), Some(&PyRep::Bool(false)));
-    ctx.dispatch_rpc(&mut sess, "agentMgr", Some(l2_fac_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("Re-offer after defer");
-    ctx.dispatch_rpc(&mut sess, "agentMgr", Some(l2_fac_oid), "DoAction", &[PyRep::Integer(9)], &kw, None).await.expect("DoAction(Decline)");
+    let re_offer = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(l2_fac_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("Re-offer after defer");
+    assert_eq!(agent_action_info(&re_offer).dict_get("missionID").and_then(|v| v.as_i64()), l2_mid, "Defer must keep the same Offered mission open");
+    let dec_after_defer = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(l2_fac_oid), "DoAction", &[PyRep::Integer(9)], &kw, None).await.expect("DoAction(Decline)");
+    assert_eq!(agent_action_info(&dec_after_defer).dict_get("standingPenaltyApplied"), Some(&PyRep::Bool(false)), "Defer must not trigger the 4h decline cooldown");
     ctx.dispatch_rpc(&mut sess, "agentMgr", Some(l2_fac_oid), "DoAction", &[PyRep::Integer(2)], &kw, None).await.expect("Re-offer before quit");
     ctx.dispatch_rpc(&mut sess, "agentMgr", Some(l2_fac_oid), "DoAction", &[PyRep::Integer(3)], &kw, None).await.expect("DoAction(Accept)");
     let quit_rep = ctx.dispatch_rpc(&mut sess, "agentMgr", Some(l2_fac_oid), "DoAction", &[PyRep::Integer(11)], &kw, None).await.expect("DoAction(Quit)");
@@ -945,22 +977,23 @@ async fn test_live_plan_e5_agent_missions_end_to_end() {
                 break;
             }
         }
-        let defer_dist = ctx
+        ctx.advance_secs(14_401);
+        let decline_dist = ctx
             .dispatch_rpc(
                 &mut sess,
                 "agentMgr",
                 Some(dist_oid),
                 "DoAction",
-                &[PyRep::Integer(10)],
+                &[PyRep::Integer(9)],
                 &kw,
                 None,
             )
             .await
-            .expect("Defer non-remote courier offer");
+            .expect("Decline non-remote courier offer");
         assert_eq!(
-            agent_action_info(&defer_dist).dict_get("state").and_then(PyRep::as_str),
+            agent_action_info(&decline_dist).dict_get("state").and_then(PyRep::as_str),
             Some("Declined"),
-            "expected Deferred/Declined state on courier offer: {defer_dist:?}"
+            "expected Declined state on courier offer: {decline_dist:?}"
         );
     }
     assert!(courier_dest > 0, "Expected courier mission with remote destinationStationID");

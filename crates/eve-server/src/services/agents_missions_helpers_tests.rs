@@ -333,29 +333,38 @@ async fn wave4_courier_min_qty_clamp_missing_sde_mission_quit_and_bookmark_fallb
             },
         );
         // Mission 999 is not in sde.missions -> quit skips standing penalty;
-        // bookmark_id == None triggers memo == "Mission Pocket Destination" fallback cleanup;
-        // granted_courier_qty == 0 (.max(1)) still reclaims single-unit courier item.
+        // bookmark_id == None must NOT delete unlinked bookmarks even if their memo text is
+        // "Mission Pocket Destination"; granted_courier_qty == 0 (.max(1)) still reclaims single-unit courier item.
         mission_fixture::insert(
             snap,
             MissionFixture::accepted(char_id, 999, 3_018_921, 30_000_142)
                 .granted_courier_item_id(Some(55_999))
                 .granted_courier_qty(0),
         );
-        if let Some((_, bm)) = snap.bookmarks.iter().next().map(|(id, b)| (*id, b.clone())) {
-            let mut m_bm = bm.clone();
-            m_bm.bookmark_id = 77_001;
-            m_bm.owner_id = char_id;
-            m_bm.solar_system_id = 30_000_142;
-            m_bm.memo = "Mission Pocket Destination".into();
-            snap.bookmarks.insert(77_001, m_bm);
-
-            let mut keep_bm = bm;
-            keep_bm.bookmark_id = 77_002;
-            keep_bm.owner_id = char_id;
-            keep_bm.solar_system_id = 30_000_142;
-            keep_bm.memo = "Keep Safe Bookmark".into();
-            snap.bookmarks.insert(77_002, keep_bm);
-        }
+        let make_bm = |bookmark_id: i64, memo: &str| eve_db::BookmarkRecord {
+            bookmark_id,
+            owner_id: char_id,
+            solar_system_id: 30_000_142,
+            label: format!("Bookmark {bookmark_id}"),
+            x: 1_000.0,
+            y: 2_000.0,
+            z: 3_000.0,
+            item_id: None,
+            memo: memo.into(),
+            folder_id: None,
+            is_shared: false,
+        };
+        snap.bookmarks
+            .insert(77_001, make_bm(77_001, "Mission Pocket Destination"));
+        snap.bookmarks
+            .insert(77_002, make_bm(77_002, "Keep Safe Bookmark"));
+        snap.bookmarks
+            .insert(77_003, make_bm(77_003, "Mission Pocket Destination"));
+        mission_fixture::insert(
+            snap,
+            MissionFixture::accepted(char_id, 998, 3_018_921, 30_000_142)
+                .bookmark_id(Some(77_003)),
+        );
     });
 
     let (st, penalty, was_acc) = abandon_or_decline_mission(&ctx, &session, char_id, 999)
@@ -363,15 +372,94 @@ async fn wave4_courier_min_qty_clamp_missing_sde_mission_quit_and_bookmark_fallb
         .unwrap();
     assert_eq!(st, "Quit");
     assert!(!penalty && was_acc);
-    assert!(!bookmarks_remain(&ctx, char_id));
+    // Unlinked bookmark 77_001 must NOT be deleted by memo text matching!
+    assert!(ctx.db.with_snapshot(|snap| snap.bookmarks.contains_key(&77_001)));
+    assert!(ctx.db.with_snapshot(|snap| snap.bookmarks.contains_key(&77_002)));
+
+    // Abandoning mission 998 deletes ONLY its explicitly linked bookmark 77_003.
+    let (st2, _, was_acc2) = abandon_or_decline_mission(&ctx, &session, char_id, 998)
+        .await
+        .unwrap();
+    assert_eq!(st2, "Quit");
+    assert!(was_acc2);
+    assert!(ctx.db.with_snapshot(|snap| !snap.bookmarks.contains_key(&77_003)));
+    assert!(ctx.db.with_snapshot(|snap| snap.bookmarks.contains_key(&77_001)));
+    assert!(ctx.db.with_snapshot(|snap| snap.bookmarks.contains_key(&77_002)));
 }
 
-fn bookmarks_remain(ctx: &ServerContext, char_id: i64) -> bool {
+#[test]
+fn fleet_mate_kill_credits_mission_owner_without_owner_only_restriction() {
+    let ctx = make_test_context();
+    let owner_id = 90_000_001_i64;
+    let fleet_mate_id = 90_000_002_i64;
+    let sys_id = 30_000_142_u32;
+    let mission_id = 99_321_u32;
+    let npc_ball_id = 777_032_001_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        mission_fixture::clear_character(snap, owner_id);
+        mission_fixture::insert(
+            snap,
+            MissionFixture::accepted(owner_id, mission_id, 3_018_921, sys_id)
+                .npcs_remaining(1)
+                .spawned_npc_ball_ids(vec![npc_ball_id]),
+        );
+    });
+
+    // Fleet mate (not mission owner) destroys the spawned mission NPC ball.
+    on_mission_npc_destroyed_core(&ctx.db, sys_id, npc_ball_id, Some(fleet_mate_id));
+
     ctx.db.with_snapshot(|snap| {
-        snap.bookmarks
-            .values()
-            .any(|b| b.owner_id == char_id && b.memo == "Mission Pocket Destination")
-    })
+        let m = snap
+            .missions
+            .get_by_character_template(owner_id, mission_id)
+            .expect("owner mission present");
+        assert_eq!(m.npcs_remaining(), 0, "fleet mate kill must credit mission owner");
+        assert!(m.spawned_npc_ball_ids().is_empty());
+    });
+}
+
+#[test]
+fn mission_remote_eligibility_durations_and_dialogue_action_enum_round_trip() {
+    let basic_agent = eve_sde::AgentInfo {
+        agent_id: 1,
+        name: "Basic".into(),
+        corporation_id: 1_000_035,
+        division_id: DIVISION_SECURITY,
+        level: 1,
+        station_id: Some(60_003_760),
+        solar_system_id: Some(30_000_142),
+        agent_type_id: AGENT_TYPE_BASIC,
+        is_locator: false,
+        research_skills: vec![],
+    };
+    assert!(!is_mission_remote_eligible(&basic_agent, None, false));
+    assert!(is_mission_remote_eligible(&basic_agent, None, true));
+
+    let mut storyline_agent = basic_agent.clone();
+    storyline_agent.agent_type_id = AGENT_TYPE_STORYLINE;
+    assert!(is_mission_remote_eligible(&storyline_agent, None, false));
+
+    let mut dc_agent = basic_agent.clone();
+    dc_agent.agent_type_id = AGENT_TYPE_CONCORD_DATA_CENTER;
+    assert!(is_mission_remote_eligible(&dc_agent, None, false));
+
+    assert_eq!(
+        mission_offer_duration_secs(eve_db::MissionKind::Encounter, false),
+        DEFAULT_MISSION_OFFER_DURATION_SECS
+    );
+    assert_eq!(
+        mission_accept_duration_secs(eve_db::MissionKind::Courier),
+        DEFAULT_MISSION_ACCEPT_DURATION_SECS
+    );
+
+    assert!(AgentDialogueAction::try_from_i64(0).is_none());
+    assert!(AgentDialogueAction::try_from_i64(20).is_none());
+    for raw in 1_i64..=19_i64 {
+        let act = AgentDialogueAction::try_from_i64(raw).expect("valid action 1..=19");
+        assert_eq!(act.as_i64(), raw);
+        assert_eq!(act.is_special(), raw >= 12);
+    }
 }
 
 #[test]

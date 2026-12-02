@@ -423,7 +423,9 @@ async fn test_mission_archetypes_combat_courier_mining_and_burner() {
         .await.expect_err("Security mission cannot complete while NPCs remain");
     assert_eq!(incomplete_err.code, "MissionIncomplete");
 
-    // 5. Test ship size restriction on acceleration gate
+    // 5. Normal L4 Security mission allows a Battleship through its acceleration gate;
+    //    real Anomic Burner missions (`Anomic Base ` 16_154) reject Battleships and allow Frigates.
+    let anomic_mid = 16_154_u32;
     let battleship_id = ctx.db.with_mut_snapshot(|snap| {
         snap.next_entity_id += 1;
         let bsid = snap.next_entity_id;
@@ -432,17 +434,29 @@ async fn test_mission_archetypes_combat_courier_mining_and_burner() {
         mission_fixture::edit(snap, char_id, burner_mid, |m| {
             m.npcs_remaining = 0;
         });
+        mission_fixture::insert(
+            snap,
+            make_mission(char_id, anomic_mid, agent_id, agent_sys_id, "Accepted")
+                .npcs_remaining(0)
+                .is_anomic_burner(true),
+        );
         bsid
     });
     sess.station_id = None; sess.ship_id = Some(battleship_id);
 
-    let gate_err = rpc_call(&ctx, &mut sess, "keeper", "ActivateAccelerationGate", &[PyRep::Integer(burner_mid as i64)])
+    if !burner_tmpl.title.to_ascii_lowercase().contains("anomic") {
+        let normal_gate = rpc_call(&ctx, &mut sess, "keeper", "ActivateAccelerationGate", &[PyRep::Integer(burner_mid as i64)])
+            .await.expect("Battleship passes non-Anomic L4 Security acceleration gate");
+        assert_eq!(normal_gate.dict_get("currentRoomID").and_then(|v| v.as_i64()), Some(2));
+    }
+
+    let gate_err = rpc_call(&ctx, &mut sess, "keeper", "ActivateAccelerationGate", &[PyRep::Integer(anomic_mid as i64)])
         .await.expect_err("Battleship must be rejected by Anomic Burner acceleration gate");
     assert_eq!(gate_err.code, "ShipRestrictedByGate");
 
     ctx.db.with_mut_snapshot(|snap| { if let Some(ship) = snap.items.get_mut(&battleship_id) { ship.type_id = 587; } });
-    let gate_ok = rpc_call(&ctx, &mut sess, "keeper", "ActivateAccelerationGate", &[PyRep::Integer(burner_mid as i64)])
-        .await.expect("Frigate passes acceleration gate");
+    let gate_ok = rpc_call(&ctx, &mut sess, "keeper", "ActivateAccelerationGate", &[PyRep::Integer(anomic_mid as i64)])
+        .await.expect("Frigate passes Anomic Burner acceleration gate");
     assert_eq!(
         gate_ok.dict_get("currentRoomID").and_then(|v| v.as_i64()),
         Some(2)
@@ -1179,13 +1193,30 @@ async fn test_mission_lifecycle_offer_accept_complete_decline_abandon_and_expira
     });
     assert!(standing_after_decline2 < standing_before_decline2);
 
-    // 3. Offer, Accept (action 3), and Abandon (`RemoveOfferFromJournal`)
+    // 3. Offer, Accept (action 3), reject RemoveOfferFromJournal on Accepted (`InvalidMissionState`),
+    //    and Abandon via DoAction(11) Quit using a Security agent (which allocates a deadspace pocket bookmark)
+    let sec_agent = ctx
+        .sde
+        .agents
+        .values()
+        .filter(|a| a.level == 1 && a.agent_type_id == 2 && a.division_id == 24 && a.station_id.is_some() && a.solar_system_id.is_some())
+        .min_by_key(|a| a.agent_id)
+        .expect("L1 Security agent")
+        .clone();
+    let sec_agent_id = sec_agent.agent_id;
+    let sec_corp_id = sec_agent.corporation_id;
+    colocate_with_agent(&ctx, &mut sess, char_id, sec_agent_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.standings.insert(sec_corp_id, 2.0);
+        }
+    });
     let offer_3 = rpc_call(
         &ctx,
         &mut sess,
         "agentMgr",
         "DoAction",
-        &[PyRep::Integer(1), PyRep::Integer(agent_id)],
+        &[PyRep::Integer(1), PyRep::Integer(sec_agent_id)],
     )
     .await
     .expect("Third offer");
@@ -1229,9 +1260,9 @@ async fn test_mission_lifecycle_offer_accept_complete_decline_abandon_and_expira
     });
 
     let st_before_quit = ctx.db.with_snapshot(|snap| {
-        snap.characters[&char_id].standings.get(&corp_id).copied().unwrap_or(0.0)
+        snap.characters[&char_id].standings.get(&sec_corp_id).copied().unwrap_or(0.0)
     });
-    let abandon_3 = rpc_call(
+    let remove_accepted_err = rpc_call(
         &ctx,
         &mut sess,
         "agentMgr",
@@ -1239,15 +1270,27 @@ async fn test_mission_lifecycle_offer_accept_complete_decline_abandon_and_expira
         &[PyRep::Integer(mission_id_3 as i64)],
     )
     .await
-    .expect("Abandon accepted mission");
-    assert_eq!(abandon_3.dict_get("state").and_then(|v| v.as_str()), Some("Quit"));
-    assert_eq!(abandon_3.dict_get("standingPenaltyApplied").and_then(|v| v.as_bool()), Some(true));
-    assert_eq!(abandon_3.dict_get("dungeonCleaned").and_then(|v| v.as_bool()), Some(true));
+    .expect_err("RemoveOfferFromJournal must reject Accepted mission");
+    assert_eq!(remove_accepted_err.code, "InvalidMissionState");
+    assert!(ctx.db.with_snapshot(|snap| snap.bookmarks.contains_key(&bm3_id)));
+    let abandon_3 = rpc_call(
+        &ctx,
+        &mut sess,
+        "agentMgr",
+        "DoAction",
+        &[PyRep::Integer(11), PyRep::Integer(mission_id_3 as i64)],
+    )
+    .await
+    .expect("Quit accepted mission via DoAction(11)");
+    let abandon_3_info = do_action_info(&abandon_3);
+    assert_eq!(abandon_3_info.dict_get("state").and_then(|v| v.as_str()), Some("Quit"));
+    assert_eq!(abandon_3_info.dict_get("standingPenaltyApplied").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(abandon_3_info.dict_get("dungeonCleaned").and_then(|v| v.as_bool()), Some(true));
     assert!(!ctx.db.with_snapshot(|snap| snap.bookmarks.contains_key(&bm3_id)));
     assert!(ctx.db.with_snapshot(|snap| snap.bookmarks.contains_key(&personal_bm_id)), "personal bookmark in same system must survive mission abandon (R-P0-01)");
     assert!(ctx.db.with_snapshot(|snap| snap.bookmarks.contains_key(&other_bm_id)), "other mission pocket bookmark must survive mission abandon (R-P0-01)");
     let st_after_quit = ctx.db.with_snapshot(|snap| {
-        snap.characters[&char_id].standings.get(&corp_id).copied().unwrap_or(0.0)
+        snap.characters[&char_id].standings.get(&sec_corp_id).copied().unwrap_or(0.0)
     });
     assert!(st_after_quit < st_before_quit, "Quitting accepted mission must penalize standing");
     let journal_after_quit = rpc_call(&ctx, &mut sess, "agentMgr", "GetMyJournalDetails", &[])
@@ -1256,6 +1299,8 @@ async fn test_mission_lifecycle_offer_accept_complete_decline_abandon_and_expira
     let PyRep::Tuple(jq_sections) = journal_after_quit else { panic!() };
     let PyRep::List(jq_missions) = &jq_sections[0] else { panic!() };
     assert!(jq_missions.is_empty(), "Abandoned mission must be removed from journal");
+
+    colocate_with_agent(&ctx, &mut sess, char_id, agent_id);
 
     // 4. Mission Expiration check
     let offer_4 = rpc_call(

@@ -837,13 +837,13 @@ fn epic_arc_faction_resolution_pirate_trig_detection_and_rnd_note_roundtrip() {
         }
     });
 
-    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_000 + 1_000_201), (2, 500_001));
-    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_000 + 1_000_202), (3, 500_002));
-    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_000 + 1_000_203), (4, 500_003));
-    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_000 + 1_000_204), (5, 500_004));
-    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_000 + 1_000_210), (6, 500_010));
-    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_000 + 1_000_211), (7, 500_011));
-    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_000 + 1_000_299), (1, 500_099));
+    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_000 + 1_000_201), (40, 500_001));
+    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_000 + 1_000_202), (53, 500_002));
+    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_000 + 1_000_203), (48, 500_003));
+    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_000 + 1_000_204), (52, 500_004));
+    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_000 + 1_000_210), (55, 500_010));
+    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_000 + 1_000_211), (56, 500_011));
+    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_000 + 1_000_299), (29, 500_099));
 
     for fid in [500_010, 500_011, 500_012, 500_019, 500_020] {
         assert!(is_pirate_entity(&ctx, fid));

@@ -23,13 +23,16 @@ fn mission_delivery_consume_opts(
 /// Evaluates whether `item` passes consumption safety checks (ownership, positive quantity,
 /// lock/impound/War-HQ/structure-controller/boarded-ship/structure-ACL, fitted-slot, packaged-singleton
 /// when required, and non-empty container guards), is not courier-tagged, and sits in an eligible
-/// delivery location (`Hangar` at `agent_station_id`, or active ship `Cargo` / `SpecializedOreHold`
-/// for mining missions or Tritanium).
+/// delivery location:
+/// - `Hangar` at the exact `agent_station_id` (when the agent has a station; never an arbitrary
+///   hangar when `agent_station_id` is `None`), or
+/// - active ship `Cargo` / `SpecializedOreHold` when `allow_ship_cargo_delivery` is true
+///   (mining / R&D turn-in missions) or the agent operates in space (`agent_station_id.is_none()`).
 fn is_eligible_mission_delivery_item(
     snap: &WorldStateSnapshot,
     delivery_opts: &eve_db::ConsumeExactOptions,
     req_tid: u32,
-    is_mining_mission: bool,
+    allow_ship_cargo_delivery: bool,
     agent_station_id: Option<i64>,
     item: &InventoryItemRecord,
 ) -> bool {
@@ -40,8 +43,8 @@ fn is_eligible_mission_delivery_item(
             .get(&item.item_id)
             .is_some_and(|n| n.starts_with("courier_cargo:"))
         && ((item.flag == InventoryFlag::Hangar
-            && agent_station_id.is_none_or(|st_id| item.location_id == st_id))
-            || ((is_mining_mission || req_tid == 34)
+            && agent_station_id.is_some_and(|st_id| item.location_id == st_id))
+            || ((allow_ship_cargo_delivery || agent_station_id.is_none())
                 && delivery_opts.active_ship_id == Some(item.location_id)
                 && matches!(
                     item.flag,
@@ -54,7 +57,7 @@ pub(crate) fn count_eligible_mission_delivery_items(
     snap: &WorldStateSnapshot,
     char_id: i64,
     req_tid: u32,
-    is_mining_mission: bool,
+    allow_ship_cargo_delivery: bool,
     agent_station_id: Option<i64>,
     active_ship_id: Option<i64>,
     require_packaged: bool,
@@ -67,7 +70,7 @@ pub(crate) fn count_eligible_mission_delivery_items(
                 snap,
                 &delivery_opts,
                 req_tid,
-                is_mining_mission,
+                allow_ship_cargo_delivery,
                 agent_station_id,
                 it,
             )
@@ -149,7 +152,7 @@ pub(crate) fn verify_and_consume_mission_delivery_items(
     req_tid: u32,
     req_units: i32,
     is_courier: bool,
-    is_mining_mission: bool,
+    allow_ship_cargo_delivery: bool,
     current_station: Option<i64>,
     agent_station_id: Option<i64>,
     active_ship_id: Option<i64>,
@@ -256,7 +259,7 @@ pub(crate) fn verify_and_consume_mission_delivery_items(
         snap,
         char_id,
         req_tid,
-        is_mining_mission,
+        allow_ship_cargo_delivery,
         agent_station_id,
         active_ship_id,
         require_packaged,
@@ -281,7 +284,7 @@ pub(crate) fn verify_and_consume_mission_delivery_items(
                 snap,
                 &delivery_opts,
                 req_tid,
-                is_mining_mission,
+                allow_ship_cargo_delivery,
                 agent_station_id,
                 it,
             )

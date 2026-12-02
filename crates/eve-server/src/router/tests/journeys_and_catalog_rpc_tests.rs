@@ -148,34 +148,36 @@ pub(super) async fn run_e2e_09_to_12(ctx: &ServerContext, session: &mut SessionS
         .unwrap();
     let perim_agent_oid = ctx.bind_object(session, "agentMgr", 3_012_018).unwrap();
     let mut storyline_triggered = false;
-    for _ in 1..=16i64 {
-        // Warp to station 60_003_754 in Perimeter so pilot can dock to accept offers from 3_012_018
-        ctx.dispatch_rpc(
-            session,
-            "beyonce",
-            Some(cur_b_id),
-            "CmdWarpToStuff",
-            &[PyRep::String("item".into()), PyRep::Integer(60_003_754)],
-            &empty,
-            None,
-        )
-        .await
-        .unwrap();
-        for _ in 0..200 {
-            let _ = perim_handle.step_manual(1.0).await.unwrap();
+    for iter in 1..=16i64 {
+        if iter == 1 {
+            // Warp to station 60_003_754 in Perimeter so pilot can dock to accept offers from 3_012_018
+            ctx.dispatch_rpc(
+                session,
+                "beyonce",
+                Some(cur_b_id),
+                "CmdWarpToStuff",
+                &[PyRep::String("item".into()), PyRep::Integer(60_003_754)],
+                &empty,
+                None,
+            )
+            .await
+            .unwrap();
+            for _ in 0..200 {
+                let _ = perim_handle.step_manual(1.0).await.unwrap();
+            }
+            ctx.advance_secs(15);
+            ctx.dispatch_rpc(
+                session,
+                "stationSvc",
+                None,
+                "Dock",
+                &[PyRep::Integer(60_003_754)],
+                &empty,
+                None,
+            )
+            .await
+            .unwrap();
         }
-        ctx.advance_secs(15);
-        ctx.dispatch_rpc(
-            session,
-            "stationSvc",
-            None,
-            "Dock",
-            &[PyRep::Integer(60_003_754)],
-            &empty,
-            None,
-        )
-        .await
-        .unwrap();
         let req_m = ctx
             .dispatch_rpc(
                 session,
@@ -338,13 +340,56 @@ pub(super) async fn run_e2e_09_to_12(ctx: &ServerContext, session: &mut SessionS
         )
         .await
         .unwrap();
+        if iter == 1 {
+            // Regular L1 encounter is not remote-eligible; DoAction(7) from space must fail.
+            let remote_err = ctx
+                .dispatch_rpc(
+                    session,
+                    "agentMgr",
+                    Some(perim_agent_oid),
+                    "DoAction",
+                    &[PyRep::Integer(7), PyRep::Integer(mid)],
+                    &empty,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(remote_err.code, "CannotCompleteRemotely");
+        }
+        // Warp back and dock at station 60_003_754 to complete co-located via DoAction(6).
+        ctx.dispatch_rpc(
+            session,
+            "beyonce",
+            Some(cur_b_id),
+            "CmdWarpToStuff",
+            &[PyRep::String("item".into()), PyRep::Integer(60_003_754)],
+            &empty,
+            None,
+        )
+        .await
+        .unwrap();
+        for _ in 0..200 {
+            let _ = perim_handle.step_manual(1.0).await.unwrap();
+        }
+        ctx.advance_secs(15);
+        ctx.dispatch_rpc(
+            session,
+            "stationSvc",
+            None,
+            "Dock",
+            &[PyRep::Integer(60_003_754)],
+            &empty,
+            None,
+        )
+        .await
+        .unwrap();
         let mres = ctx
             .dispatch_rpc(
                 session,
                 "agentMgr",
                 Some(perim_agent_oid),
                 "DoAction",
-                &[PyRep::Integer(7), PyRep::Integer(mid)],
+                &[PyRep::Integer(6), PyRep::Integer(mid)],
                 &empty,
                 None,
             )
@@ -358,6 +403,17 @@ pub(super) async fn run_e2e_09_to_12(ctx: &ServerContext, session: &mut SessionS
         storyline_triggered,
         "16th mission must trigger storyline offer"
     );
+
+    // Undock from Perimeter station before returning to Jita.
+    ctx.advance_secs(15);
+    let PyRep::KeyVal(post_loop_undock) = ctx
+        .dispatch_rpc(session, "stationSvc", None, "Undock", &[], &empty, None)
+        .await
+        .unwrap()
+    else {
+        panic!("Expected Undock KeyVal after mission loop");
+    };
+    cur_b_id = post_loop_undock.get("beyonceBoundID").unwrap().as_i64().unwrap() as u64;
 
     // Return Perimeter (30000144, gate 50002185) -> Jita (30000142) and warp back to Jita 4-4 (60003760)
     ctx.dispatch_rpc(

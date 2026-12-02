@@ -95,13 +95,13 @@ fn standings_epic_arc_ids_pirate_trig_derived_losses_and_career_suppression() {
     career_m.title = "Balancing the Books (10 of 10)".into();
     sde.missions.insert(999_010, career_m);
 
-    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_001), (2, 500_001));
-    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_002), (3, 500_002));
-    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_003), (4, 500_003));
-    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_004), (5, 500_004));
-    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_010), (6, 500_010));
-    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_011), (7, 500_011));
-    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_026), (1, 500_026));
+    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_001), (40, 500_001));
+    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_002), (53, 500_002));
+    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_003), (48, 500_003));
+    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_004), (52, 500_004));
+    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_010), (55, 500_010));
+    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_011), (56, 500_011));
+    assert_eq!(resolve_epic_arc_id_for_agent(&ctx, 3_900_026), (29, 500_026));
 
     assert!(is_pirate_entity(&ctx, 1_900_010) && is_pirate_entity(&ctx, 3_900_010));
     assert!(!is_pirate_entity(&ctx, 3_900_001));
