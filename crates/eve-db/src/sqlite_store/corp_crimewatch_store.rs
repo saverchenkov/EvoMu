@@ -14,7 +14,8 @@ use super::domain_rows::{
 use crate::durable_domain_types::{
     tuple_map_serde, CorpGovState, PersistedAggressionRecord, PersistedAllianceWarState,
     PersistedCombatCrimewatchState, PersistedCrimeWatchState, PersistedFwState,
-    PersistedInsurgencyState, PersistedSovState, PersistedWarState,
+    PersistedInsurgencyState, PersistedNegKind, PersistedNegStatus, PersistedSovState,
+    PersistedWarState,
 };
 use crate::types::*;
 use eve_sde::SolarSystemId;
@@ -82,6 +83,7 @@ macro_rules! impl_decomposed_domain_struct {
         sets: [ $($set_f:ident),* $(,)? ],
         scalars: [ $($scalar_f:ident),* $(,)? ],
         retired_scalars: [ $($retired_k:literal),* $(,)? ],
+        $(retired_maps: [ $($retired_map_k:literal),* $(,)? ],)?
         substructs: [ $(($sub_f:ident, $sub_prefix:literal)),* $(,)? ]
     ) => {
         impl PrefixedDomainFields for $ty {
@@ -261,6 +263,9 @@ macro_rules! impl_decomposed_domain_struct {
                     $(
                         ($retired_k, None) => Ok(true),
                     )*
+                    $($(
+                        ($retired_map_k, Some(_)) => Ok(true),
+                    )*)?
                     _ => Err(format!("unknown domain_rows key '{full_raw_key}' for {domain}")),
                 }
             }
@@ -408,11 +413,12 @@ impl_decomposed_domain_struct!(
 
 impl_decomposed_domain_struct!(
     PersistedWarState,
-    maps: [wars, mutual_invites, blocked_mutual_invites, ally_expires_unix],
+    maps: [wars, mutual_invites, blocked_mutual_invites],
     sorted_set_maps: [],
     sets: [],
     scalars: [negotiations, next_negotiation_id, peace_treaties],
     retired_scalars: [],
+    retired_maps: ["ally_expires_unix"],
     substructs: []
 );
 
@@ -1060,8 +1066,32 @@ impl StagedCorpCrimewatch {
                 Ok(())
             }
             KEY_WARFARE => {
+                #[derive(Deserialize)]
+                #[serde(default)]
+                struct LegacyWarStateExpiries {
+                    #[serde(default, with = "tuple_map_serde")]
+                    ally_expires_unix: HashMap<(i64, i64), u64>,
+                }
+                impl Default for LegacyWarStateExpiries {
+                    fn default() -> Self {
+                        Self {
+                            ally_expires_unix: HashMap::new(),
+                        }
+                    }
+                }
+                #[derive(Deserialize, Default)]
+                #[serde(default)]
+                struct LegacyWarfareExpiries {
+                    war_state: LegacyWarStateExpiries,
+                }
                 let payload = from_checked_domain_json::<WarfareDomainPayload>(raw_json)?;
                 self.warfare.merge_legacy(payload.into());
+                if let Ok(legacy_exp) = from_checked_domain_json::<LegacyWarfareExpiries>(raw_json) {
+                    migrate_legacy_ally_expiries_into_negotiations(
+                        &mut self.warfare.war_state,
+                        &legacy_exp.war_state.ally_expires_unix,
+                    );
+                }
                 Ok(())
             }
             _ => from_checked_domain_json::<serde_json::Value>(raw_json).map(|_| ()),
@@ -1116,11 +1146,64 @@ impl StagedCorpCrimewatch {
     }
 }
 
+fn migrate_legacy_ally_expiries_into_negotiations(
+    war_state: &mut PersistedWarState,
+    expiries: &HashMap<(i64, i64), u64>,
+) {
+    if expiries.is_empty() {
+        return;
+    }
+    for neg in &mut war_state.negotiations {
+        if neg.kind == PersistedNegKind::Ally
+            && neg.status == PersistedNegStatus::Accepted
+            && neg.expires_unix.is_none()
+        {
+            if let Some(&exp) = expiries.get(&(neg.war_id, neg.from_corp)) {
+                neg.expires_unix = Some(exp);
+            }
+        }
+    }
+}
+
+fn load_legacy_ally_expires_from_domain_rows(
+    conn: &Connection,
+) -> Result<HashMap<(i64, i64), u64>, String> {
+    let mut out = HashMap::new();
+    if !table_exists(conn, "domain_rows")? {
+        return Ok(out);
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT key, value FROM domain_rows WHERE domain = ?1 AND key LIKE 'war_state.ally_expires_unix/%'",
+        )
+        .map_err(|e| format!("legacy ally_expires_unix prepare: {e}"))?;
+    let mut rows = stmt
+        .query([DOMAIN_WARFARE])
+        .map_err(|e| format!("legacy ally_expires_unix query: {e}"))?;
+    while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+        let key: String = r.get(0).map_err(|e| e.to_string())?;
+        let val: String = r.get(1).map_err(|e| e.to_string())?;
+        if let Some(sub) = key.strip_prefix("war_state.ally_expires_unix/") {
+            if let Ok((pair, exp)) = decode_map_entry::<(i64, i64), u64>(sub, &val) {
+                out.insert(pair, exp);
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn stage_corp_crimewatch_rows(
     conn: &Connection,
     ctx: &mut super::quarantine::LoadContext,
 ) -> Result<(StagedCorpCrimewatch, bool), String> {
     let (mut staged, had_retired_rows) = StagedCorpCrimewatch::load_from_domain_rows(conn, ctx)?;
+    if had_retired_rows {
+        let legacy_expiries = load_legacy_ally_expires_from_domain_rows(conn)?;
+        migrate_legacy_ally_expiries_into_negotiations(
+            &mut staged.warfare.war_state,
+            &legacy_expiries,
+        );
+    }
     let had_legacy_kv = table_exists(conn, "d6_corp_crimewatch_kv")?;
 
     if had_legacy_kv {

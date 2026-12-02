@@ -137,6 +137,7 @@ fn test_corp_registry_handle_methods_and_helpers() {
                 attacker_corp_id: corp_id,
                 attacker_alliance_id: None,
                 total_value_isk: 10_000_000.0,
+                affiliations_stamped: false,
             },
         );
         snap.market_orders.insert(

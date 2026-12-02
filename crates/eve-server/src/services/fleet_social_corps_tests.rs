@@ -62,6 +62,16 @@ pub(crate) fn seed_player_corps(ctx: &ServerContext) -> (SessionState, SessionSt
             __corp };
         corp2.ensure_wallet_divisions();
         snap.corporations.insert(98_000_002, corp2);
+        snap.alliances.insert(
+            99_000_001,
+            eve_db::AllianceRecord {
+                alliance_id: 99_000_001,
+                name: "Alpha Alliance".into(),
+                short_name: "ALPA".into(),
+                executor_corp_id: 98_000_001,
+                member_corp_ids: HashSet::from([98_000_001]),
+            },
+        );
     });
 
     let mut ceo_sess = SessionState::new(1);

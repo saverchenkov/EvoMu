@@ -356,6 +356,7 @@ pub(crate) fn populate_world_core_entities(snap: &mut WorldStateSnapshot) {
             victim_alliance_id: None,
             attacker_corp_id: 3001,
             attacker_alliance_id: Some(4001),
+            affiliations_stamped: false,
         },
     );
     snap.kill_rights.insert(

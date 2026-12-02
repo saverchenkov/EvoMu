@@ -1030,8 +1030,9 @@ fn corp_crimewatch_all_substruct_fields_survive_tx_commit_and_sqlite_reopen() {
             from_corp: 98_000_009,
             isk: IskCents(25_000),
             message: "Offering defense".to_string(),
-            status: "accepted".to_string(),
+            status: PersistedNegStatus::Accepted,
             effective_unix: Some(1_700_050_000),
+            expires_unix: Some(1_750_000_000),
         }],
         next_negotiation_id: 12,
         mutual_invites: HashMap::from([((98_000_001, 98_000_002), 1_700_060_000)]),
@@ -1042,7 +1043,6 @@ fn corp_crimewatch_all_substruct_fields_survive_tx_commit_and_sqlite_reopen() {
             corp_b: 98_000_004,
             expiry_unix: 1_900_000_000,
         }],
-        ally_expires_unix: HashMap::from([((500, 98_000_009), 1_750_000_000)]),
     };
 
     let expected_fw = PersistedFwState {
@@ -1266,7 +1266,10 @@ fn corp_crimewatch_all_substruct_fields_survive_tx_commit_and_sqlite_reopen() {
     reopened_after_reset.with_snapshot(|snap| {
         assert_eq!(snap.war_state.next_negotiation_id, 0);
         assert_eq!(snap.sov_runtime.next_mercenary_activity_seq, 0);
-        assert_eq!(snap.war_state.ally_expires_unix, expected_war.ally_expires_unix);
+        assert_eq!(
+            snap.war_state.negotiations[0].expires_unix,
+            Some(1_750_000_000)
+        );
     });
 
     // Incremental diff mutations (insert/remove) on G3s-1 + G3s-2a maps and sets survive reopen.

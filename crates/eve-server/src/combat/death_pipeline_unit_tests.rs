@@ -2745,6 +2745,19 @@ async fn unpiloted_corp_ship_and_non_mto_npc_hull_destroy_cleanly() {
         corp.ticker = "TCORP".to_string();
         corp.alliance_id = Some(ally_id);
         snap.corporations.insert(corp_id, corp);
+        snap.alliances.insert(
+            ally_id,
+            eve_db::AllianceRecord {
+                alliance_id: ally_id,
+                name: "Target Alliance".to_string(),
+                short_name: "TALY".to_string(),
+                executor_corp_id: corp_id,
+                member_corp_ids: [corp_id].into_iter().collect(),
+            },
+        );
+        snap.set_corporation_alliance(corp_id, Some(ally_id));
+        // Deliberately drift `corp.alliance_id` so the pipeline proves `snap.alliances` authority.
+        snap.corporations.get_mut(&corp_id).unwrap().alliance_id = Some(99_999_999);
         snap.items.insert(
             corp_ship,
             make_item(
@@ -2932,6 +2945,19 @@ async fn unpiloted_corp_ship_insured_payout_and_ceo_misattribution_guard() {
         corp.ceo_id = ceo_id;
         corp.alliance_id = Some(ally_id);
         snap.corporations.insert(corp_id, corp);
+        snap.alliances.insert(
+            ally_id,
+            eve_db::AllianceRecord {
+                alliance_id: ally_id,
+                name: "Insured Alliance".to_string(),
+                short_name: "INSA".to_string(),
+                executor_corp_id: corp_id,
+                member_corp_ids: [corp_id].into_iter().collect(),
+            },
+        );
+        snap.set_corporation_alliance(corp_id, Some(ally_id));
+        // Deliberately drift `corp.alliance_id` so the pipeline proves `snap.alliances` authority.
+        snap.corporations.get_mut(&corp_id).unwrap().alliance_id = Some(99_999_999);
 
         for (bid, payout) in [(insured_corp_ship, 500_000.0), (direct_corp_ship, 250_000.0)] {
             snap.items.insert(

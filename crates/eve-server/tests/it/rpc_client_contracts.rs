@@ -559,6 +559,7 @@ fn seed_comprehensive_world(ctx: &ServerContext) {
                 victim_alliance_id: None,
                 attacker_corp_id: CORP_ID,
                 attacker_alliance_id: Some(ALLIANCE_ID),
+                affiliations_stamped: false,
             },
         );
         snap.kill_rights.insert(

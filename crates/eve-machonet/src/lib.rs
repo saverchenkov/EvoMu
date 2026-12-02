@@ -1418,6 +1418,8 @@ pub mod service_roles {
     pub const ROLE_PLAYER_DEFAULT: u64 = ROLE_PLAYER | ROLE_LOGIN;
     /// Mask of elevated GM / Admin role bits (`ROLE_GML | ROLE_GMH | ROLE_GMS | ROLE_ADMIN | ROLE_WORLDMOD`).
     pub const ROLE_GM_MASK: u64 = ROLE_GML | ROLE_GMH | ROLE_GMS | ROLE_ADMIN | ROLE_WORLDMOD;
+    /// Senior GM / Admin role mask required for privileged war-registry GM interventions.
+    pub const ROLE_SENIOR_GM_MASK: u64 = ROLE_GMH | ROLE_GML | ROLE_GMS | ROLE_ADMIN;
     /// Default provisioned GM account role mask.
     pub const ROLE_GM_DEFAULT: u64 = ROLE_PLAYER_DEFAULT | ROLE_GM_MASK;
 }

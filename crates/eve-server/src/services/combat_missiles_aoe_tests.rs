@@ -721,8 +721,18 @@ async fn unpiloted_corp_ship_destroyed_by_missile_or_aoe_creates_corp_killmail_a
         corp.corporation_id = corp_id;
         corp.name = "AOE Victim Corp".to_string();
         corp.ticker = "AOEV".to_string();
-        corp.alliance_id = Some(ally_id);
         snap.corporations.insert(corp_id, corp);
+        snap.alliances.insert(
+            ally_id,
+            eve_db::AllianceRecord {
+                alliance_id: ally_id,
+                name: "AOE Victim Alliance".to_string(),
+                short_name: "AOEVA".to_string(),
+                executor_corp_id: corp_id,
+                member_corp_ids: std::collections::HashSet::new(),
+            },
+        );
+        snap.set_corporation_alliance(corp_id, Some(ally_id));
         snap.items.insert(
             corp_ship_id,
             make_fighter_item(

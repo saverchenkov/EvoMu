@@ -633,8 +633,10 @@ fn char_mgr_combat_log_resolves_war_id_and_isk_values() {
         .expect("SDE has at least one type with positive base_price");
     let total_val = unit_price * 4.0;
 
+    let t0 = 1_000_u64;
+    let eff = t0 + crate::domain::wars::WAR_TIMER_SECS;
     ctx.db.with_mut_snapshot(|snap| {
-        // Active war 701: agg_corp vs def_corp (started at 1000, active indefinitely)
+        // Active war 701: agg_corp vs def_corp (declared at t0 -> active combat from eff)
         snap.wars.insert(
             701,
             eve_db::WarRecord {
@@ -642,11 +644,11 @@ fn char_mgr_combat_log_resolves_war_id_and_isk_values() {
                 aggressor_corp_id: agg_corp,
                 defender_corp_id: def_corp,
                 mutual: false,
-                started_unix: 1_000,
+                started_unix: t0,
                 active: true,
             },
         );
-        // Accepted defender ally effective at 1_500
+        // Accepted defender ally effective at eff
         snap.war_state.negotiations.push(eve_db::PersistedWarNegotiation {
             id: 1,
             war_id: 701,
@@ -654,10 +656,11 @@ fn char_mgr_combat_log_resolves_war_id_and_isk_values() {
             kind: eve_db::PersistedNegKind::Ally,
             isk: IskCents::from_isk(0),
             message: String::new(),
-            status: "Accepted".into(),
-            effective_unix: Some(1_500),
+            status: eve_db::PersistedNegStatus::Accepted,
+            effective_unix: Some(eff),
+            expires_unix: None,
         });
-        // Finished war 702: agg_corp vs other_corp (ended at 1_200)
+        // Finished war 702: agg_corp vs other_corp (ended at eff + 200)
         snap.wars.insert(
             702,
             eve_db::WarRecord {
@@ -665,19 +668,19 @@ fn char_mgr_combat_log_resolves_war_id_and_isk_values() {
                 aggressor_corp_id: agg_corp,
                 defender_corp_id: other_corp,
                 mutual: false,
-                started_unix: 500,
+                started_unix: t0,
                 active: false,
             },
         );
         snap.war_state.wars.insert(
             702,
             eve_db::PersistedWarMeta {
-                finish_at_unix: Some(1_200),
+                finish_at_unix: Some(eff + 200),
                 ..Default::default()
             },
         );
 
-        // Kill 1 (ts 2_000): victim in def_corp vs attacker in agg_corp -> warID 701, dropped qty 1 -> iskDestroyed = 3x unit_price
+        // Kill 1 (ts eff + 1_000): victim in def_corp vs attacker in agg_corp -> warID 701, dropped qty 1 -> iskDestroyed = 3x unit_price
         snap.killmails.insert(
             990_001,
             KillmailRecord {
@@ -687,7 +690,7 @@ fn char_mgr_combat_log_resolves_war_id_and_isk_values() {
                 solar_system_id: 30_000_142,
                 ship_type_id: 587,
                 total_value_isk: total_val,
-                killed_unix: 2_000,
+                killed_unix: eff + 1_000,
                 victim_corp_id: def_corp,
                 attacker_corp_id: agg_corp,
                 ..Default::default()
@@ -697,7 +700,7 @@ fn char_mgr_combat_log_resolves_war_id_and_isk_values() {
             990_001,
             eve_db::DetailedKillmail {
                 kill_id: 990_001,
-                kill_time_unix: 2_000,
+                kill_time_unix: eff + 1_000,
                 solar_system_id: 30_000_142,
                 victim_character_id: victim_cid,
                 victim_corporation_id: def_corp,
@@ -714,7 +717,7 @@ fn char_mgr_combat_log_resolves_war_id_and_isk_values() {
             },
         );
 
-        // Kill 2 (ts 1_800): accepted ally (ally_corp) killed agg_corp -> warID 701, no DetailedKillmail -> iskDestroyed None
+        // Kill 2 (ts eff + 800): accepted ally (ally_corp) killed agg_corp -> warID 701, no DetailedKillmail -> iskDestroyed None
         snap.killmails.insert(
             990_002,
             KillmailRecord {
@@ -724,14 +727,14 @@ fn char_mgr_combat_log_resolves_war_id_and_isk_values() {
                 solar_system_id: 30_000_142,
                 ship_type_id: 588,
                 total_value_isk: 500_000.0,
-                killed_unix: 1_800,
+                killed_unix: eff + 800,
                 victim_corp_id: agg_corp,
                 attacker_corp_id: ally_corp,
                 ..Default::default()
             },
         );
 
-        // Kill 3 (ts 1_400): after war 702 finish_at_unix (1_200) -> warID None
+        // Kill 3 (ts eff + 400): after war 702 finish_at_unix (eff + 200) -> warID None
         snap.killmails.insert(
             990_003,
             KillmailRecord {
@@ -741,8 +744,25 @@ fn char_mgr_combat_log_resolves_war_id_and_isk_values() {
                 solar_system_id: 30_000_142,
                 ship_type_id: 589,
                 total_value_isk: 0.0,
-                killed_unix: 1_400,
+                killed_unix: eff + 400,
                 victim_corp_id: other_corp,
+                attacker_corp_id: agg_corp,
+                ..Default::default()
+            },
+        );
+
+        // Kill 4 (ts eff - 1): during 24h warmup of war 701 -> warID None
+        snap.killmails.insert(
+            990_004,
+            KillmailRecord {
+                kill_id: 990_004,
+                victim_character_id: victim_cid,
+                attacker_character_id: attacker_cid,
+                solar_system_id: 30_000_142,
+                ship_type_id: 589,
+                total_value_isk: 0.0,
+                killed_unix: eff - 1,
+                victim_corp_id: def_corp,
                 attacker_corp_id: agg_corp,
                 ..Default::default()
             },
@@ -771,8 +791,8 @@ fn char_mgr_combat_log_resolves_war_id_and_isk_values() {
     let lp_i = col("loyaltyPoints");
     let kr_i = col("killRightSupplied");
 
-    assert_eq!(rows.len(), 3);
-    // Most recent first: 990_001 (ts 2_000)
+    assert_eq!(rows.len(), 4);
+    // Most recent first: 990_001 (ts eff + 1_000)
     assert_eq!(rows[0][kid_i], PyRep::Integer(990_001));
     assert_eq!(rows[0][war_i], PyRep::Integer(701));
     assert_eq!(rows[0][lost_i], PyRep::Real(total_val));
@@ -781,17 +801,21 @@ fn char_mgr_combat_log_resolves_war_id_and_isk_values() {
     assert_eq!(rows[0][lp_i], PyRep::None);
     assert_eq!(rows[0][kr_i], PyRep::None);
 
-    // 990_002 (ts 1_800): accepted ally kill in war 701, no detailed killmail breakdown
+    // 990_002 (ts eff + 800): accepted ally kill in war 701, no detailed killmail breakdown
     assert_eq!(rows[1][kid_i], PyRep::Integer(990_002));
     assert_eq!(rows[1][war_i], PyRep::Integer(701));
     assert_eq!(rows[1][lost_i], PyRep::Real(500_000.0));
     assert_eq!(rows[1][dest_i], PyRep::None);
 
-    // 990_003 (ts 1_400): after war 702 finished at 1_200, zero iskLost
+    // 990_003 (ts eff + 400): after war 702 finished at eff + 200, zero iskLost
     assert_eq!(rows[2][kid_i], PyRep::Integer(990_003));
     assert_eq!(rows[2][war_i], PyRep::None);
     assert_eq!(rows[2][lost_i], PyRep::None);
     assert_eq!(rows[2][dest_i], PyRep::None);
+
+    // 990_004 (ts eff - 1): within 24h warmup of war 701 -> warID None
+    assert_eq!(rows[3][kid_i], PyRep::Integer(990_004));
+    assert_eq!(rows[3][war_i], PyRep::None);
 }
 
 #[test]
@@ -848,8 +872,9 @@ fn char_mgr_combat_log_excludes_expired_ally_kills() {
     let mut sess = auth_session(uid, victim_cid, ally_corp, 30_000_142);
     let kw = HashMap::new();
 
-    let eff = 1_500_u64;
-    let exp = 2_100_u64;
+    let t0 = 1_000_u64;
+    let eff = t0 + crate::domain::wars::WAR_TIMER_SECS;
+    let exp = eff + 600;
     ctx.db.with_mut_snapshot(|snap| {
         snap.wars.insert(
             705,
@@ -858,7 +883,7 @@ fn char_mgr_combat_log_excludes_expired_ally_kills() {
                 aggressor_corp_id: agg_corp,
                 defender_corp_id: def_corp,
                 mutual: false,
-                started_unix: 1_000,
+                started_unix: t0,
                 active: true,
             },
         );
@@ -869,10 +894,10 @@ fn char_mgr_combat_log_excludes_expired_ally_kills() {
             kind: eve_db::PersistedNegKind::Ally,
             isk: eve_db::IskCents::from_isk(0),
             message: String::new(),
-            status: "Accepted".into(),
+            status: eve_db::PersistedNegStatus::Accepted,
             effective_unix: Some(eff),
+            expires_unix: Some(exp),
         });
-        snap.war_state.ally_expires_unix.insert((705, ally_corp), exp);
 
         for (kill_id, killed_unix) in [
             (990_101_i64, eff - 1),
@@ -941,8 +966,9 @@ fn char_mgr_combat_log_matches_alliance_war_and_alliance_ally_windows() {
     let mut sess = auth_session(uid, victim_cid, ally_corp, 30_000_142);
     let kw = HashMap::new();
 
-    let eff = 1_500_u64;
-    let exp = 2_100_u64;
+    let t0 = 1_000_u64;
+    let eff = t0 + crate::domain::wars::WAR_TIMER_SECS;
+    let exp = eff + 600;
     ctx.db.with_mut_snapshot(|snap| {
         for (cid, aid) in [
             (agg_corp, agg_alliance),
@@ -951,8 +977,17 @@ fn char_mgr_combat_log_matches_alliance_war_and_alliance_ally_windows() {
         ] {
             let mut c = eve_db::CorporationRecord::default();
             c.corporation_id = cid;
-            c.alliance_id = Some(aid);
             snap.corporations.insert(cid, c);
+            snap.alliances.insert(
+                aid,
+                eve_db::AllianceRecord {
+                    alliance_id: aid,
+                    executor_corp_id: cid,
+                    member_corp_ids: [cid].into_iter().collect(),
+                    ..Default::default()
+                },
+            );
+            snap.set_corporation_alliance(cid, Some(aid));
         }
         snap.wars.insert(
             706,
@@ -961,7 +996,7 @@ fn char_mgr_combat_log_matches_alliance_war_and_alliance_ally_windows() {
                 aggressor_corp_id: agg_alliance,
                 defender_corp_id: def_alliance,
                 mutual: false,
-                started_unix: 1_000,
+                started_unix: t0,
                 active: true,
             },
         );
@@ -972,10 +1007,10 @@ fn char_mgr_combat_log_matches_alliance_war_and_alliance_ally_windows() {
             kind: eve_db::PersistedNegKind::Ally,
             isk: eve_db::IskCents::from_isk(0),
             message: String::new(),
-            status: "Accepted".into(),
+            status: eve_db::PersistedNegStatus::Accepted,
             effective_unix: Some(eff),
+            expires_unix: Some(exp),
         });
-        snap.war_state.ally_expires_unix.insert((706, ally_alliance), exp);
 
         // Alliance ally kills before eff (`None`), inside [eff, exp) (`Some(706)`), at/after exp (`None`),
         // plus core defender-alliance vs aggressor-alliance kill (`Some(706)`).
@@ -999,6 +1034,7 @@ fn char_mgr_combat_log_matches_alliance_war_and_alliance_ally_windows() {
                     victim_alliance_id: va,
                     attacker_corp_id: ac,
                     attacker_alliance_id: aa,
+                    affiliations_stamped: false,
                 },
             );
         }

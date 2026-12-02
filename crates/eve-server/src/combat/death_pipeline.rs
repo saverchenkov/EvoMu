@@ -1076,14 +1076,11 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
 
         let total_val = hull_base_isk + items_isk;
         let (vic_c, vic_a) = if let Some(corp_id) = victim_corp_owner_id {
-            (
-                corp_id,
-                snap.corporations.get(&corp_id).and_then(|c| c.alliance_id),
-            )
+            (corp_id, snap.alliances.alliance_of_corp(corp_id))
         } else {
             snap.characters
                 .get(&victim_char_id)
-                .map(|c| (c.corporation_id, c.alliance_id))
+                .map(|c| (c.corporation_id, snap.alliances.alliance_of_corp(c.corporation_id)))
                 .unwrap_or((1_000_009, None))
         };
         let (att_c, att_a, att_stid) = snap
@@ -1095,7 +1092,7 @@ pub(crate) fn execute_death_pipeline_sync_with_guard(
                     .get(&c.active_ship_id)
                     .map(|i| i.type_id)
                     .unwrap_or(victim_ship_type_id);
-                (c.corporation_id, c.alliance_id, st)
+                (c.corporation_id, snap.alliances.alliance_of_corp(c.corporation_id), st)
             })
             .unwrap_or((vic_c, vic_a, victim_ship_type_id));
 

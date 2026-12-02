@@ -83,8 +83,8 @@ pub(crate) fn sync_all_alliance_timers(ctx: &ServerContext) {
 
 fn sync_alliance_timers(ctx: &ServerContext, aid: i64) -> bool {
     let now_unix = ctx.now_unix();
-    let has_due = read_alliance_war_state(ctx, |st| {
-        st.alliances.get(&aid).is_some_and(|meta| {
+    let has_due = ctx.db.with_snapshot(|snap| {
+        snap.alliance_war_state.alliances.get(&aid).is_some_and(|meta| {
             meta.applications
                 .iter()
                 .any(|app| app.3 == "Accepted" && app.4.is_some_and(|eff| now_unix >= eff))
@@ -94,69 +94,94 @@ fn sync_alliance_timers(ctx: &ServerContext, aid: i64) -> bool {
     if !has_due {
         return false;
     }
-    let (mut joined, mut left) = (Vec::new(), Vec::new());
-    with_alliance_war_state(ctx, |st| {
-        if let Some(meta) = st.alliances.get_mut(&aid) {
-            for app in &mut meta.applications {
-                if app.3 == "Accepted" && app.4.is_some_and(|eff| now_unix >= eff) {
-                    app.3 = "Joined".into();
-                    joined.push(app.0);
-                    meta.employment_history.push((app.0, now_unix, None));
-                }
-            }
-            let ready: Vec<i64> = meta
-                .pending_leaves
-                .iter()
-                .filter(|(_, &eff)| now_unix >= eff)
-                .map(|(&cid, _)| cid)
-                .collect();
-            for cid in ready {
-                meta.pending_leaves.remove(&cid);
-                left.push(cid);
-                if let Some(r) = meta.employment_history.iter_mut().rev().find(|r| r.0 == cid && r.2.is_none()) {
-                    r.2 = Some(now_unix);
-                }
-            }
-        }
-    });
-    if joined.is_empty() && left.is_empty() {
-        return false;
-    }
-    let closed = ctx.db
+    // Resolve matured applications and due leaves atomically in one snapshot transaction so
+    // disbanded or conflicted applications retire immediately out of "Accepted" and cannot
+    // re-admit kicked GM-accepted or former cross-alliance corps on follow-up reads.
+    let (joined, left, closed) = ctx
+        .db
         .try_with_mut_snapshot(|snap| {
-            for cid in &joined {
-                if let Some(al) = snap.alliances.get_mut(&aid) {
-                    al.member_corp_ids.insert(*cid);
+            let mut joined = Vec::new();
+            let mut left = Vec::new();
+            let due_apps: Vec<(usize, i64)> = snap
+                .alliance_war_state
+                .alliances
+                .get(&aid)
+                .map(|meta| {
+                    meta.applications
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, app)| {
+                            app.3 == "Accepted" && app.4.is_some_and(|eff| now_unix >= eff)
+                        })
+                        .map(|(idx, app)| (idx, app.0))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (idx, cid) in due_apps {
+                let alliance_exists = snap.alliances.contains_key(&aid);
+                let current_owner = snap.alliances.alliance_of_corp(cid);
+                if !alliance_exists || matches!(current_owner, Some(other) if other != aid) {
+                    if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
+                        if let Some(app) = meta.applications.get_mut(idx) {
+                            app.3 = "Cancelled".into();
+                        }
+                    }
+                } else if current_owner == Some(aid) {
+                    if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
+                        if let Some(app) = meta.applications.get_mut(idx) {
+                            app.3 = "Joined".into();
+                        }
+                    }
+                } else {
+                    snap.set_corporation_alliance(cid, Some(aid));
+                    if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
+                        if let Some(app) = meta.applications.get_mut(idx) {
+                            app.3 = "Joined".into();
+                        }
+                        if !meta
+                            .employment_history
+                            .iter()
+                            .any(|e| e.0 == cid && e.2.is_none())
+                        {
+                            meta.employment_history.push((cid, now_unix, None));
+                        }
+                    }
+                    joined.push(cid);
                 }
-                let mut members = Vec::new();
-                if let Some(c) = snap.corporations.get_mut(cid) {
-                    c.alliance_id = Some(aid);
-                    members.extend(c.members.iter().copied());
-                }
-                for mid in members {
-                    if let Some(ch) = snap.characters.get_mut(&mid) {
-                        ch.alliance_id = Some(aid);
+            }
+            if let Some(meta) = snap.alliance_war_state.alliances.get_mut(&aid) {
+                let due_leaves: Vec<i64> = meta
+                    .pending_leaves
+                    .iter()
+                    .filter(|(_, &eff)| now_unix >= eff)
+                    .map(|(&cid, _)| cid)
+                    .collect();
+                for cid in due_leaves {
+                    meta.pending_leaves.remove(&cid);
+                    left.push(cid);
+                    if let Some(r) = meta
+                        .employment_history
+                        .iter_mut()
+                        .rev()
+                        .find(|r| r.0 == cid && r.2.is_none())
+                    {
+                        r.2 = Some(now_unix);
+                    }
+                    for app in &mut meta.applications {
+                        if app.0 == cid && app.3 == "Accepted" {
+                            app.3 = "Cancelled".into();
+                        }
                     }
                 }
             }
             let mut closed = false;
             for cid in &left {
-                let mut members = Vec::new();
-                if let Some(c) = snap.corporations.get_mut(cid) {
-                    if c.alliance_id == Some(aid) {
-                        c.alliance_id = None;
-                    }
-                    members.extend(c.members.iter().copied());
-                }
-                for mid in members {
-                    if let Some(ch) = snap.characters.get_mut(&mid) {
-                        if ch.alliance_id == Some(aid) {
-                            ch.alliance_id = None;
-                        }
-                    }
+                if snap.alliances.alliance_of_corp(*cid) == Some(aid) {
+                    snap.set_corporation_alliance(*cid, None);
+                } else if let Some(al) = snap.alliances.get_mut(&aid) {
+                    al.member_corp_ids.remove(cid);
                 }
                 if let Some(al) = snap.alliances.get_mut(&aid) {
-                    al.member_corp_ids.remove(cid);
                     if al.member_corp_ids.is_empty() {
                         closed = true;
                     } else if al.executor_corp_id == *cid {
@@ -167,9 +192,12 @@ fn sync_alliance_timers(ctx: &ServerContext, aid: i64) -> bool {
             if closed {
                 snap.alliances.remove(&aid);
             }
-            Ok::<_, std::convert::Infallible>(closed)
+            Ok::<_, std::convert::Infallible>((joined, left, closed))
         })
-        .unwrap_or(false);
+        .unwrap_or_else(|_| (Vec::new(), Vec::new(), false));
+    if joined.is_empty() && left.is_empty() {
+        return false;
+    }
     for cid in &joined {
         let change = PyRep::Dict(vec![
             (PyRep::String(("allianceID").into()), PyRep::Tuple(vec![PyRep::None, PyRep::Integer(aid)])),
@@ -341,13 +369,14 @@ pub async fn handle(
                 if is_npc_corporation(&ctx.sde, corp_id) {
                     return Err(BridgeRpcError { code: "CorpRoleDenied".into(), message: "NPC corporations cannot create alliances".into(), client_error: None });
                 }
+                let already_allied = snap.alliances.alliance_of_corp(corp_id).is_some();
                 let Some(corp) = snap.corporations.get_mut(&corp_id) else {
                     return Err(BridgeRpcError { code: "CorporationNotFound".into(), message: format!("Corporation {corp_id} not found"), client_error: None });
                 };
                 if corp.ceo_id != char_id {
                     return Err(BridgeRpcError { code: "CorpRoleDenied".into(), message: "Only the Corporation CEO can create an alliance".into(), client_error: None });
                 }
-                if corp.alliance_id.is_some() {
+                if already_allied {
                     return Err(BridgeRpcError { code: "AlreadyInAlliance".into(), message: "Corporation is already in an alliance".into(), client_error: None });
                 }
                 let new_bal = corp
@@ -374,14 +403,6 @@ pub async fn handle(
                 let members_snapshot: Vec<i64> = corp.members.iter().copied().collect();
                 snap.next_entity_id += 1;
                 let aid = snap.allocate_alliance_id();
-                if let Some(corp) = snap.corporations.get_mut(&corp_id) {
-                    corp.alliance_id = Some(aid);
-                }
-                for mid in &members_snapshot {
-                    if let Some(ch) = snap.characters.get_mut(mid) {
-                        ch.alliance_id = Some(aid);
-                    }
-                }
                 snap.alliances.insert(aid, AllianceRecord {
                     alliance_id: aid,
                     name: name.to_string(),
@@ -389,6 +410,7 @@ pub async fn handle(
                     executor_corp_id: corp_id,
                     member_corp_ids: HashSet::from([corp_id]),
                 });
+                snap.set_corporation_alliance(corp_id, Some(aid));
                 snap.alliance_lifecycle_meta.insert(
                     aid,
                     eve_db::snapshot_ext::AllianceLifecycleMeta {
@@ -451,9 +473,10 @@ pub async fn handle(
             };
             let now_unix = ctx.now_unix();
             let check = ctx.db.with_snapshot(|snap| {
+                let already_allied = snap.alliances.alliance_of_corp(corp_id).is_some();
                 let Some(corp) = snap.corporations.get(&corp_id) else { return Err(("CorporationNotFound", format!("Corporation {corp_id} not found"))) };
                 if corp.ceo_id != char_id { return Err(("CorpRoleDenied", "Only the CEO can apply to an alliance".to_string())) }
-                if corp.alliance_id.is_some() { return Err(("AlreadyInAlliance", "Leave the current alliance first".to_string())) }
+                if already_allied { return Err(("AlreadyInAlliance", "Leave the current alliance first".to_string())) }
                 if !snap.alliances.contains_key(&aid) { return Err(("AllianceNotFound", format!("Alliance {aid} not found"))) }
                 Ok(())
             });
@@ -708,16 +731,7 @@ pub async fn handle(
                     .map(|c| c.corporation_id)
                     .or(session.corporation_id)
                     .unwrap_or(0);
-                snap.corporations
-                    .get(&ccorp)
-                    .and_then(|c| c.alliance_id)
-                    .or_else(|| {
-                        snap.alliances
-                            .values()
-                            .find(|a| a.member_corp_ids.contains(&ccorp))
-                            .map(|a| a.alliance_id)
-                    })
-                    .unwrap_or(0)
+                snap.alliances.alliance_of_corp(ccorp).unwrap_or(0)
             });
             if pre_aid > 0 {
                 let _ = sync_alliance_timers(ctx, pre_aid);
@@ -768,18 +782,9 @@ pub async fn handle(
             if target_corp != caller_corp {
                 return Some(Err(alliance_rpc_error("CorpRoleDenied", "A corporation can only withdraw itself from the alliance")));
             }
-            let pre_aid = ctx.db.with_snapshot(|snap| {
-                snap.corporations
-                    .get(&caller_corp)
-                    .and_then(|c| c.alliance_id)
-                    .or_else(|| {
-                        snap.alliances
-                            .values()
-                            .find(|a| a.member_corp_ids.contains(&caller_corp))
-                            .map(|a| a.alliance_id)
-                    })
-                    .unwrap_or(0)
-            });
+            let pre_aid = ctx
+                .db
+                .with_snapshot(|snap| snap.alliances.alliance_of_corp(caller_corp).unwrap_or(0));
             if pre_aid <= 0 {
                 return Some(Err(alliance_rpc_error("NotInAlliance", "Your corporation is not in an alliance")));
             }
@@ -1481,16 +1486,7 @@ fn handle_get_alliance_applications(
     let target_aid = args.first().and_then(|a| a.as_i64()).filter(|&id| id > 0);
     let (caller_alliance, mut executor_aids, snap_target_exec, snap_target_exists) =
         ctx.db.with_snapshot(|snap| {
-            let caller_alliance = snap
-                .corporations
-                .get(&caller_corp)
-                .and_then(|c| c.alliance_id)
-                .or_else(|| {
-                    snap.alliances
-                        .values()
-                        .find(|a| a.member_corp_ids.contains(&caller_corp))
-                        .map(|a| a.alliance_id)
-                });
+            let caller_alliance = snap.alliances.alliance_of_corp(caller_corp);
             let executor_aids: std::collections::HashSet<i64> = snap
                 .alliances
                 .values()
@@ -1895,19 +1891,7 @@ fn handle_gm_force_accept_application(
         {
             meta.employment_history.push((applicant_corp_id, now_unix, None));
         }
-        if let Some(al) = snap.alliances.get_mut(&aid) {
-            al.member_corp_ids.insert(applicant_corp_id);
-        }
-        let mut members = Vec::new();
-        if let Some(corp) = snap.corporations.get_mut(&applicant_corp_id) {
-            corp.alliance_id = Some(aid);
-            members.extend(corp.members.iter().copied());
-        }
-        for mid in members {
-            if let Some(ch) = snap.characters.get_mut(&mid) {
-                ch.alliance_id = Some(aid);
-            }
-        }
+        snap.set_corporation_alliance(applicant_corp_id, Some(aid));
         Ok(())
     })?;
     let app_change = PyRep::Dict(vec![(

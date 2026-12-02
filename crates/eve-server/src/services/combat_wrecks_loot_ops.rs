@@ -425,6 +425,7 @@ pub(crate) fn authorize_killmail_read(
     victim_ally_id: Option<i64>,
     attackers: &[(i64, i64, Option<i64>)],
     kill_time_unix: u64,
+    allow_alliance_fallback: bool,
 ) -> Result<(), BridgeRpcError> {
     if let Some(req_h) = requested_hash.filter(|h| !h.is_empty()) {
         if req_h != expected_hash {
@@ -465,21 +466,20 @@ pub(crate) fn authorize_killmail_read(
     {
         return Ok(());
     }
-    let caller_ally = session
-        .alliance_id
-        .filter(|&a| a > 0)
-        .or_else(|| snap.characters.get(&char_id).and_then(|c| c.alliance_id))
-        .or_else(|| {
-            (caller_corp > 0)
-                .then(|| snap.corporations.get(&caller_corp).and_then(|c| c.alliance_id))
-                .flatten()
-        })
-        .filter(|&a| a > 0);
+    // Derive the caller's active alliance strictly from non-NPC corp membership in snap.alliances;
+    // never trust session.alliance_id or CharacterRecord::alliance_id when the corp has no owner.
+    let caller_ally = if caller_corp > 0 && !is_npc_corp_id_range(caller_corp) {
+        snap.alliances.alliance_of_corp(caller_corp).filter(|&a| a > 0)
+    } else {
+        None
+    };
     if let Some(c_ally) = caller_ally {
         let resolve_ally = |explicit_ally: Option<i64>, corp_id: i64| {
-            explicit_ally
-                .filter(|&a| a > 0)
-                .or_else(|| snap.corporations.get(&corp_id).and_then(|c| c.alliance_id))
+            explicit_ally.filter(|&a| a > 0).or_else(|| {
+                allow_alliance_fallback
+                    .then(|| snap.alliances.alliance_of_corp(corp_id))
+                    .flatten()
+            })
         };
         if resolve_ally(victim_ally_id, vic_corp) == Some(c_ally)
             || attackers
@@ -496,7 +496,7 @@ pub(crate) fn authorize_killmail_read(
             .zip(att_corps.iter())
             .map(|(&(_, _, aally), &rc)| (rc, aally.filter(|&a| a > 0)))
             .collect();
-        if crate::domain::wars::is_war_killmail_authorized(
+        if crate::domain::wars::is_war_killmail_authorized_with_fallback(
             snap,
             caller_corp,
             caller_ally,
@@ -504,6 +504,7 @@ pub(crate) fn authorize_killmail_read(
             victim_ally_id.filter(|&a| a > 0),
             &att_parties,
             kill_time_unix,
+            allow_alliance_fallback,
         ) {
             return Ok(());
         }
@@ -539,6 +540,11 @@ pub(super) fn handle_get_killmail(
             .iter()
             .map(|a| (a.character_id, a.corporation_id, a.alliance_id))
             .collect();
+        let allow_alliance_fallback = snap
+            .killmails
+            .get(&kill_id)
+            .map(|km| !km.affiliations_stamped)
+            .unwrap_or(true);
         authorize_killmail_read(
             session,
             char_id,
@@ -551,6 +557,7 @@ pub(super) fn handle_get_killmail(
             dkm.victim_alliance_id,
             &attackers_ref,
             dkm.kill_time_unix,
+            allow_alliance_fallback,
         )?;
         Ok(Some(dkm))
     })?;
@@ -677,9 +684,10 @@ pub(super) fn handle_get_killmail(
             kill_id,
             km.victim_character_id,
             km.victim_corp_id,
-            None,
-            &[(km.attacker_character_id, km.attacker_corp_id, None)],
+            km.victim_alliance_id,
+            &[(km.attacker_character_id, km.attacker_corp_id, km.attacker_alliance_id)],
             km.killed_unix,
+            !km.affiliations_stamped,
         )
     })?;
     Ok(PyRep::keyval([

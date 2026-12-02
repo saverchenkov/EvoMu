@@ -125,8 +125,13 @@ async fn social_wars_dispatch_unauth_unbind_timestamps_gm_and_get_top50_edges() 
 
     // 3. Same-alliance DeclareWarAgainst -> InvalidWarTarget.
     ctx.db.with_mut_snapshot(|s| {
-        s.corporations.get_mut(&agg_corp).unwrap().alliance_id = Some(99_600_001);
-        s.corporations.get_mut(&def_corp).unwrap().alliance_id = Some(99_600_001);
+        let mut al = eve_db::AllianceRecord::default();
+        al.alliance_id = 99_600_001;
+        al.executor_corp_id = agg_corp;
+        al.member_corp_ids = [agg_corp, def_corp].into_iter().collect();
+        s.alliances.insert(99_600_001, al);
+        s.set_corporation_alliance(agg_corp, Some(99_600_001));
+        s.set_corporation_alliance(def_corp, Some(99_600_001));
     });
     assert_eq!(
         call_wars(
@@ -143,8 +148,9 @@ async fn social_wars_dispatch_unauth_unbind_timestamps_gm_and_get_top50_edges() 
         "InvalidWarTarget"
     );
     ctx.db.with_mut_snapshot(|s| {
-        s.corporations.get_mut(&agg_corp).unwrap().alliance_id = None;
-        s.corporations.get_mut(&def_corp).unwrap().alliance_id = None;
+        s.set_corporation_alliance(agg_corp, None);
+        s.set_corporation_alliance(def_corp, None);
+        s.alliances.remove(&99_600_001);
     });
 
     // 4. timeDeclared / timeStarted / timeFinished when corp has no wars -> WarNotFound.
@@ -254,6 +260,9 @@ async fn social_wars_dispatch_unauth_unbind_timestamps_gm_and_get_top50_edges() 
     let now_u = ctx.now_unix();
     let new_declared = now_u - 5_000;
     let new_finish = now_u + 10_000;
+    let ft_ally_exp = crate::domain::wars::unix_to_filetime(now_u + 172_800);
+    let ft_new_declared = crate::domain::wars::unix_to_filetime(new_declared);
+    let ft_new_finish = crate::domain::wars::unix_to_filetime(new_finish);
     for (gm, gm_args) in [
         ("GMJoinDefender", vec![PyRep::Integer(war_id), PyRep::Integer(ally_corp)]),
         (
@@ -261,13 +270,13 @@ async fn social_wars_dispatch_unauth_unbind_timestamps_gm_and_get_top50_edges() 
             vec![
                 PyRep::Integer(war_id),
                 PyRep::Integer(ally_corp),
-                PyRep::Integer(172_800),
+                PyRep::Integer(ft_ally_exp),
             ],
         ),
         ("GMActivateDefender", vec![PyRep::Integer(war_id), PyRep::Integer(ally_corp)]),
         ("GMDeactivateDefender", vec![PyRep::Integer(war_id), PyRep::Integer(ally_corp)]),
-        ("GMSetDeclareTime", vec![PyRep::Integer(war_id), PyRep::Integer(new_declared as i64)]),
-        ("GMSetWarFinishTime", vec![PyRep::Integer(war_id), PyRep::Integer(new_finish as i64)]),
+        ("GMSetDeclareTime", vec![PyRep::Integer(war_id), PyRep::Integer(ft_new_declared)]),
+        ("GMSetWarFinishTime", vec![PyRep::Integer(war_id), PyRep::Integer(ft_new_finish)]),
     ] {
         assert_eq!(
             call_wars(&ctx, &mut agg_sess, "warRegistry", gm, &gm_args, None)
@@ -281,7 +290,9 @@ async fn social_wars_dispatch_unauth_unbind_timestamps_gm_and_get_top50_edges() 
         assert_eq!(s.wars[&war_id].started_unix, new_declared);
         assert_eq!(s.war_state.wars[&war_id].finish_at_unix, Some(new_finish));
         assert!(s.war_state.negotiations.iter().any(|n| {
-            n.war_id == war_id && n.from_corp == ally_corp && n.status == "GMDeactivated"
+            n.war_id == war_id
+                && n.from_corp == ally_corp
+                && n.status == eve_db::PersistedNegStatus::GmDeactivated
         }));
     });
     agg_sess.role = prev_agg_role;
@@ -532,8 +543,18 @@ async fn social_wars_negotiation_and_mutual_war_error_paths_plus_kill_filtering(
         "KillmailNotFound"
     );
     ctx.db.with_mut_snapshot(|s| {
-        s.corporations.get_mut(&agg_corp).unwrap().alliance_id = Some(99_600_111);
-        s.corporations.get_mut(&def_corp).unwrap().alliance_id = Some(99_600_222);
+        let mut al1 = eve_db::AllianceRecord::default();
+        al1.alliance_id = 99_600_111;
+        al1.executor_corp_id = agg_corp;
+        al1.member_corp_ids.insert(agg_corp);
+        s.alliances.insert(99_600_111, al1);
+        s.set_corporation_alliance(agg_corp, Some(99_600_111));
+        let mut al2 = eve_db::AllianceRecord::default();
+        al2.alliance_id = 99_600_222;
+        al2.executor_corp_id = def_corp;
+        al2.member_corp_ids.insert(def_corp);
+        s.alliances.insert(99_600_222, al2);
+        s.set_corporation_alliance(def_corp, Some(99_600_222));
         // Before war started -> excluded
         s.killmails.insert(
             600_001,
@@ -715,8 +736,13 @@ async fn social_wars_negotiation_and_mutual_war_error_paths_plus_kill_filtering(
         .await
         .unwrap();
     ctx.db.with_mut_snapshot(|s| {
-        s.corporations.get_mut(&agg_corp).unwrap().alliance_id = Some(99_600_777);
-        s.corporations.get_mut(&ally_corp).unwrap().alliance_id = Some(99_600_777);
+        let mut al = eve_db::AllianceRecord::default();
+        al.alliance_id = 99_600_777;
+        al.executor_corp_id = agg_corp;
+        al.member_corp_ids = [agg_corp, ally_corp].into_iter().collect();
+        s.alliances.insert(99_600_777, al);
+        s.set_corporation_alliance(agg_corp, Some(99_600_777));
+        s.set_corporation_alliance(ally_corp, Some(99_600_777));
     });
     assert_eq!(
         call_wars(&ctx, &mut ally_sess, "mutualWarInviteMgr", "RespondToInviteByPlayer", &[PyRep::Integer(agg_corp), PyRep::Integer(1)], None)

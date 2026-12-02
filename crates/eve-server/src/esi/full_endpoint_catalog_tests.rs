@@ -142,6 +142,7 @@ pub(crate) fn seed_full_esi_context() -> (Arc<ServerContext>, String, i64, i64, 
                 victim_alliance_id: Some(alliance_id),
                 attacker_corp_id: corp_id,
                 attacker_alliance_id: Some(alliance_id),
+                affiliations_stamped: false,
             },
         );
         snap.market_orders.insert(

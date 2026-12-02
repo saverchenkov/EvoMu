@@ -513,6 +513,7 @@ fn deadspace_maps_incursions_extra_info_and_history_stat_types_cover_all_branche
                 attacker_corp_id: 1_000_125,
                 attacker_alliance_id: None,
                 total_value_isk: 500_000.0,
+                affiliations_stamped: false,
             },
         );
         snap.killmail_details.insert(
@@ -540,6 +541,7 @@ fn deadspace_maps_incursions_extra_info_and_history_stat_types_cover_all_branche
                 attacker_corp_id: 98_000_001,
                 attacker_alliance_id: None,
                 total_value_isk: 10_000.0,
+                affiliations_stamped: false,
             },
         );
         snap.fw_system_occupations.insert(

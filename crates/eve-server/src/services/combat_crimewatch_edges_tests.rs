@@ -298,6 +298,19 @@ async fn shield_recharge_damage_log_qualities_and_war_legality_edges() {
         ch2.alliance_id = Some(99_000_110);
         ch2.war_faction_id = Some(500_001);
         snap.characters.insert(c2, ch2);
+        let c1_corp = snap.characters[&c1].corporation_id;
+        for (aid, cid) in [(99_000_100, c1_corp), (99_000_110, 98_000_110)] {
+            snap.alliances.insert(
+                aid,
+                eve_db::AllianceRecord {
+                    alliance_id: aid,
+                    executor_corp_id: cid,
+                    member_corp_ids: [cid].into_iter().collect(),
+                    ..Default::default()
+                },
+            );
+            snap.set_corporation_alliance(cid, Some(aid));
+        }
         snap.characters.get_mut(&c1).unwrap().alliance_id = Some(99_000_100);
         snap.characters.get_mut(&c1).unwrap().war_faction_id = Some(500_001);
         snap.wars.insert(

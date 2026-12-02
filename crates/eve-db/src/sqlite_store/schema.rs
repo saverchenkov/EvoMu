@@ -478,6 +478,7 @@ pub fn apply_migrations(conn: &Connection) -> Result<(), String> {
         "victim_alliance_id INTEGER",
         "attacker_corp_id INTEGER NOT NULL DEFAULT 0",
         "attacker_alliance_id INTEGER",
+        "affiliations_stamped INTEGER NOT NULL DEFAULT 0",
     ] {
         let _ = conn.execute(&format!("ALTER TABLE killmails ADD COLUMN {col}"), []);
     }

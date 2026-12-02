@@ -746,6 +746,24 @@ impl ServerContext {
             .map(|entry| entry.access)
     }
 
+    pub(crate) fn require_senior_gm_role(
+        session: &SessionState,
+        service: &str,
+        method: &str,
+    ) -> Result<(), BridgeRpcError> {
+        let required_mask = eve_machonet::service_roles::ROLE_SENIOR_GM_MASK;
+        if (session.role & required_mask) == 0 {
+            return Err(Self::insufficient_role_error(
+                required_mask,
+                session.role,
+                service,
+                method,
+                "ROLE_GMH, ROLE_GML, ROLE_GMS, or ROLE_ADMIN",
+            ));
+        }
+        Ok(())
+    }
+
     fn insufficient_role_error(
         required_role_mask: u64,
         actual_role_mask: u64,
@@ -1215,19 +1233,7 @@ impl ServerContext {
                 }
                 RpcCallerClass::SeniorGm => {
                     let _ = Self::require_auth(session)?;
-                    let required_mask = eve_machonet::service_roles::ROLE_GMH
-                        | eve_machonet::service_roles::ROLE_GML
-                        | eve_machonet::service_roles::ROLE_GMS
-                        | eve_machonet::service_roles::ROLE_ADMIN;
-                    if (session.role & required_mask) == 0 {
-                        return Err(Self::insufficient_role_error(
-                            required_mask,
-                            session.role,
-                            effective_service,
-                            method,
-                            "ROLE_GMH, ROLE_GML, ROLE_GMS, or ROLE_ADMIN",
-                        ));
-                    }
+                    Self::require_senior_gm_role(session, effective_service, method)?;
                 }
                 RpcCallerClass::Gm => {
                     let _ = Self::require_auth(session)?;

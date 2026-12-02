@@ -96,6 +96,34 @@ where
     Ok(())
 }
 
+fn sync_cow_map<K, V>(
+    tx: &Transaction<'_>,
+    before: &crate::cow::CowMap<K, V>,
+    after: &crate::cow::CowMap<K, V>,
+    mut delete_fn: impl FnMut(&Transaction<'_>, &K) -> Result<(), String>,
+    mut upsert_fn: impl FnMut(&Transaction<'_>, &K, &V) -> Result<(), String>,
+) -> Result<(), String>
+where
+    K: Ord + Clone,
+    V: PartialEq + Clone,
+{
+    if before.ptr_eq(after) {
+        return Ok(());
+    }
+    for change in before.diff(after) {
+        match change {
+            crate::cow::CowDiffItem::Add(k, v)
+            | crate::cow::CowDiffItem::Update { new: (k, v), .. } => {
+                upsert_fn(tx, k, v)?;
+            }
+            crate::cow::CowDiffItem::Remove(k, _) => {
+                delete_fn(tx, k)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Syncs only the cold domains flagged in `cd` without scanning unchanged cold tables or hot `CowMap`s.
 pub(crate) fn sync_selected_cold_domains_to_sqlite(
     tx: &Transaction<'_>,
@@ -595,10 +623,10 @@ fn sync_part3_social_corp_tables(
     )?;
 
     // 22. alliances
-    sync_cell_map(
+    sync_cow_map(
         tx,
-        &before.alliances,
-        &snap.alliances,
+        before.alliances.as_cow_map(),
+        snap.alliances.as_cow_map(),
         |tx, &aid| {
             tx.execute("DELETE FROM alliances WHERE alliance_id = ?1", params![aid])
                 .map(|_| ())
@@ -677,10 +705,10 @@ fn sync_part3_social_corp_tables(
     )?;
 
     // 25. killmails
-    sync_cell_map(
+    sync_cow_map(
         tx,
-        &before.killmails,
-        &snap.killmails,
+        before.killmails.as_cow_map(),
+        snap.killmails.as_cow_map(),
         |tx, &kid| {
             tx.execute("DELETE FROM killmails WHERE kill_id = ?1", params![kid])
                 .map(|_| ())
@@ -688,8 +716,8 @@ fn sync_part3_social_corp_tables(
         },
         |tx, &_kid, km| {
             tx.execute(
-                "INSERT OR REPLACE INTO killmails (kill_id, victim_character_id, attacker_character_id, solar_system_id, ship_type_id, total_value_isk, killed_unix, victim_corp_id, victim_alliance_id, attacker_corp_id, attacker_alliance_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                "INSERT OR REPLACE INTO killmails (kill_id, victim_character_id, attacker_character_id, solar_system_id, ship_type_id, total_value_isk, killed_unix, victim_corp_id, victim_alliance_id, attacker_corp_id, attacker_alliance_id, affiliations_stamped)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     km.kill_id,
                     km.victim_character_id,
@@ -702,6 +730,7 @@ fn sync_part3_social_corp_tables(
                     km.victim_alliance_id,
                     km.attacker_corp_id,
                     km.attacker_alliance_id,
+                    i64::from(km.affiliations_stamped),
                 ],
             )
             .map(|_| ())

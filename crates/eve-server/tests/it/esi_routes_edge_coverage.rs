@@ -1391,6 +1391,7 @@ async fn sovereignty_fw_incursions_alliances_and_wars_edge_branches() {
                 victim_alliance_id: Some(TEST_ALLIANCE_ID),
                 attacker_corp_id: TEST_CORP_ID,
                 attacker_alliance_id: Some(TEST_ALLIANCE_ID),
+                affiliations_stamped: false,
             },
         );
     });
@@ -1495,6 +1496,7 @@ async fn killmails_dogma_and_search_edge_branches() {
                 victim_alliance_id: Some(TEST_ALLIANCE_ID),
                 attacker_corp_id: TEST_CORP_ID,
                 attacker_alliance_id: Some(TEST_ALLIANCE_ID),
+                affiliations_stamped: false,
             },
         );
         snap.killmail_details.insert(
