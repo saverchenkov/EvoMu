@@ -201,6 +201,7 @@ async fn agent_info_location_and_mission_metadata_rpcs() {
         object_id: 999_888_777,
         oid_str: "agentMgr:999888777".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let err_unk = handle_with_bound(
         &ctx,
@@ -324,6 +325,7 @@ async fn agent_info_location_and_mission_metadata_rpcs() {
         object_id: ag.agent_id,
         oid_str: ag.agent_id.to_string(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let bound_sys = handle_with_bound(
         &ctx,
@@ -833,6 +835,7 @@ async fn do_action_accept_guards_lp_tax_and_remote_complete_rejection() {
         object_id: ag.agent_id,
         oid_str: format!("agentMgr:{}", ag.agent_id),
         ref_id: 2,
+        is_simulated_stub: false,
     };
     let raw_99 = handle_with_bound(
         &ctx,
@@ -1906,6 +1909,7 @@ async fn goto_location_v24_referring_agent_and_on_grid_vs_off_grid() {
         object_id: other_agent_id,
         oid_str: format!("agentMgr:{other_agent_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let bad_bound = handle_with_bound(
         &ctx,

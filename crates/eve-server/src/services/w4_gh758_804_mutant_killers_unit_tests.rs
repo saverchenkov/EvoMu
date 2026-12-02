@@ -1891,6 +1891,7 @@ async fn agent_mgr_implicit_greeting_vs_explicit_offer_and_client_compat_states(
     let make_bound = |aid: i64| BoundObjectEntry {
         bound_id: 1, session_id: sess_id, user_id: 1, character_id: char_id,
         service: "agentMgr".into(), object_id: aid, oid_str: format!("agentMgr:{aid}"), ref_id: 1,
+        is_simulated_stub: false,
     };
 
     let bound_l2 = make_bound(l2_ag.agent_id);

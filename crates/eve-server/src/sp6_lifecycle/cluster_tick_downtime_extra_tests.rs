@@ -719,6 +719,7 @@ async fn flush_bounties_safe_logoff_and_pocket_entry_mission_edge_paths() {
             object_id: ship1,
             oid_str: "55001".into(),
             ref_id: 0,
+            is_simulated_stub: false,
         },
     );
     ctx.bound_objects.write().unwrap().insert(
@@ -732,6 +733,7 @@ async fn flush_bounties_safe_logoff_and_pocket_entry_mission_edge_paths() {
             object_id: ship2,
             oid_str: "55002".into(),
             ref_id: 0,
+            is_simulated_stub: false,
         },
     );
     super::disconnect_safe_logoff_sessions(&ctx, c1);

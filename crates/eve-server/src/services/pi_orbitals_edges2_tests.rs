@@ -46,6 +46,7 @@ fn make_bound(char_id: i64, planet_id: i64) -> BoundObjectEntry {
         object_id: planet_id,
         oid_str: "N=1:1".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     }
 }
 

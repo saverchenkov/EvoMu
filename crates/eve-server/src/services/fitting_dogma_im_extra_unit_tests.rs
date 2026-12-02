@@ -221,6 +221,7 @@ async fn item_get_info_space_drone_charges_ship_attributes_and_ship_stances() {
         object_id: ship_id,
         oid_str: "N=1:1".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let ship_attrs =
         call_dogma_im(&ctx, &mut session, Some(&bound), "GetAllInfo", &[]).await.unwrap();
@@ -577,6 +578,7 @@ async fn set_ship_stance_rejects_bound_ship_and_invalid_ship_args_without_mutati
         object_id: ship_a,
         oid_str: ship_a.to_string(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let bound_err = call_ship_stance_mgr(
         &ctx,

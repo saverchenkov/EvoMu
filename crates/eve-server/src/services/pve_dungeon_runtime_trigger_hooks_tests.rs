@@ -230,6 +230,7 @@ fn bound_invbroker(char_id: i64, object_id: i64) -> BoundObjectEntry {
         object_id,
         oid_str: format!("N=1:{object_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     }
 }
 

@@ -819,6 +819,7 @@ async fn invbroker_add_bound_ship_ignores_source_arg_and_autofits_slot_0() {
         object_id: ship_id,
         oid_str: "bound_ship".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let kw = HashMap::new();
 
@@ -1011,6 +1012,7 @@ async fn bound_ship_add_with_station_arg_fits_into_ship_and_emits_full_dbrow_ite
         object_id: ship_id,
         oid_str: format!("N=22001:{ship_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let kw = HashMap::new();
     let _ = ctx.drain_notifications_for_char(char_id);

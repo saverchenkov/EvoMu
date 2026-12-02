@@ -550,6 +550,7 @@ async fn get_disabled_missions_and_replay_timestamp_read_persisted_state() {
         object_id: 3_018_921,
         oid_str: "N=1:42".into(),
         ref_id: 42,
+        is_simulated_stub: false,
     };
     let expected_ft = ((ctx.now_unix() + 600) as i64) * 10_000_000 + 116_444_736_000_000_000;
     let replay = handle_extended_with_bound(

@@ -1186,6 +1186,7 @@ async fn test_1140_structure_dock_preserves_ship_id_and_station_machonet_hangar_
                     object_id: obj_id,
                     oid_str: bid.to_string(),
                     ref_id: 0,
+                    is_simulated_stub: false,
                 },
             );
         }
@@ -2864,6 +2865,7 @@ async fn test_1386_safe_logoff_teardown_grace_expires_and_clears_temp_bindings()
                 object_id: char_id,
                 oid_str: "555001".into(),
                 ref_id: 0,
+                is_simulated_stub: false,
             },
         );
         bound.insert(
@@ -2877,6 +2879,7 @@ async fn test_1386_safe_logoff_teardown_grace_expires_and_clears_temp_bindings()
                 object_id: 0,
                 oid_str: "555002".into(),
                 ref_id: 0,
+                is_simulated_stub: false,
             },
         );
     }
@@ -6609,6 +6612,7 @@ async fn test_1477_r2_f01_displaced_session_tick_and_rpc_preserve_replacement_vi
                 object_id: i64::from(sys_id),
                 oid_str: format!("{stale_wire_bid}"),
                 ref_id: 0,
+                is_simulated_stub: false,
             },
         );
     }

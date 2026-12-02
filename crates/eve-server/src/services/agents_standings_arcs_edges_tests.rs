@@ -688,6 +688,7 @@ async fn extended_rpcs_cover_agent_attr_errors_corp_standings_and_gate_checks() 
         object_id: 0,
         oid_str: "keeper".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let no_mission = handle_extended_with_bound(
         &ctx,

@@ -122,6 +122,7 @@ fn bound_sys(sys_id: u32) -> BoundObjectEntry {
         object_id: sys_id as i64,
         oid_str: format!("N=1:{sys_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     }
 }
 
@@ -2315,6 +2316,7 @@ async fn rejected_subwarp_and_add_target_preserve_protection_while_committed_bre
         object_id: sys_id as i64,
         oid_str: format!("N=1:{sys_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let kw = HashMap::new();
 
@@ -2779,6 +2781,7 @@ async fn pilot_commands_end_protection_while_non_pilot_movement_preserves_protec
         object_id: sys_id as i64,
         oid_str: format!("N=1:{sys_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let kw = HashMap::new();
 

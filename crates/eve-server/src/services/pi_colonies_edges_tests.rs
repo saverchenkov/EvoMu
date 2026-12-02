@@ -385,6 +385,7 @@ fn query_methods_auth_bound_monikers_and_abandon_edges() {
         object_id: planet_id,
         oid_str: format!("N=1:{planet_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let expected_cycle = ctx.sde.planet_schematics.get(&schem_id).unwrap().cycle_time as i64;
     let pin103 = handle_pi_colonies(
@@ -643,6 +644,7 @@ fn user_update_network_validation_commands_and_atomic_rollback() {
         object_id: planet_id,
         oid_str: format!("N=2:{planet_id}"),
         ref_id: 2,
+        is_simulated_stub: false,
     };
     let deploy_ok = handle_pi_colonies(
         &ctx,

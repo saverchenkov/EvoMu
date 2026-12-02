@@ -327,6 +327,7 @@ async fn jettison_structure_fuel_covers_guards_explicit_items_quantity_modes_and
             object_id: 999_999_999,
             oid_str: "st".into(),
             ref_id: 1,
+            is_simulated_stub: false,
         },
     );
     let err_not_found = handle_jettison_structure_fuel(&ctx, &mut s_nodock, &[])

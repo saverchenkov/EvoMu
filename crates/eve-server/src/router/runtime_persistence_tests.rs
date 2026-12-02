@@ -215,6 +215,7 @@ async fn sqlite_restart_preserves_server_context_combat_and_quasar_runtime_state
                 object_id: ship_id,
                 oid_str: "99001".into(),
                 ref_id: 0,
+                is_simulated_stub: false,
             },
         );
 

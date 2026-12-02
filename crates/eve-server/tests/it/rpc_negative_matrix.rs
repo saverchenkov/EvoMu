@@ -3040,16 +3040,16 @@ async fn setup_fixture(sde: Arc<SdeRegistry>) -> MatrixFixture {
             synthetic_bid += 1;
             ctx.bound_objects.write().expect("write bound_objects").insert(
                 synthetic_bid,
-                BoundObjectEntry {
-                    bound_id: synthetic_bid,
-                    session_id: sess_b.session_id,
-                    user_id: USER_B_ID,
-                    character_id: CHAR_B_ID,
-                    service: svc.to_string(),
-                    object_id: b_ship_id,
-                    oid_str: format!("N=1:{synthetic_bid}"),
-                    ref_id: synthetic_bid as i64,
-                },
+                BoundObjectEntry::new(
+                    synthetic_bid,
+                    sess_b.session_id,
+                    USER_B_ID,
+                    CHAR_B_ID,
+                    svc.to_string(),
+                    b_ship_id,
+                    format!("N=1:{synthetic_bid}"),
+                    synthetic_bid as i64,
+                ),
             );
             b_bounds.push((svc.to_string(), synthetic_bid));
         }
