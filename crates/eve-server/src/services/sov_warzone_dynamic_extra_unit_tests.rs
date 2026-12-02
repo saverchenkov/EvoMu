@@ -137,13 +137,13 @@ async fn unauth_errors_dbs_fallback_ess_unlocked_and_get_branches() {
         panic!("expected Dict from GetDBSMapData");
     }
 
-    // GetESSSystemDetails with no args and session.solar_system_id == None -> NoSolarSystem
+    // GetESSSystemDetails with no args and session.solar_system_id == None -> InvalidArgument
     sess.solar_system_id = None;
     let no_sys_err = call_rpc(&ctx, &mut sess, "dynamicResourceCacheMgr", "GetESSSystemDetails", &[])
         .await
         .unwrap()
         .unwrap_err();
-    assert_eq!(no_sys_err.code, "NoSolarSystem");
+    assert_eq!(no_sys_err.code, "InvalidArgument");
     sess.solar_system_id = Some(null_sys);
 
     // Seed null_sys with active ESS link and unlocked reserve bank in combat runtime

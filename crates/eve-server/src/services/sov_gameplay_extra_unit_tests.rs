@@ -156,10 +156,10 @@ async fn handle_anchor_mercenary_den_rpc_guards_and_full_anchoring_flow() {
             .await
             .unwrap_err()
             .code,
-        "SovereigntyNullsecRequired"
+        "CantAnchor"
     );
 
-    // Spawn ship in claimable null_sys with no skyhook -> SkyhookNotFound
+    // Spawn ship in claimable null_sys with no skyhook -> MercenaryDen_DeploymentFailed_RequiresNearbySkyhook
     sess.solar_system_id = Some(null_sys);
     let null_h = ctx.systems.get_or_spawn(null_sys);
     let sh_pos = DVec3::from_array(planet_pos);
@@ -182,10 +182,10 @@ async fn handle_anchor_mercenary_den_rpc_guards_and_full_anchoring_flow() {
             .await
             .unwrap_err()
             .code,
-        "SkyhookNotFound"
+        "MercenaryDen_DeploymentFailed_RequiresNearbySkyhook"
     );
 
-    // Insert skyhook at sh_pos -> ship at +25,000m fails MercenaryDenTooFarFromSkyhook
+    // Insert skyhook at sh_pos -> ship at +25,000m fails MercenaryDen_DeploymentFailed_RequiresNearbySkyhook
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.insert(
             skyhook_id,
@@ -206,7 +206,7 @@ async fn handle_anchor_mercenary_den_rpc_guards_and_full_anchoring_flow() {
             .await
             .unwrap_err()
             .code,
-        "MercenaryDenTooFarFromSkyhook"
+        "MercenaryDen_DeploymentFailed_RequiresNearbySkyhook"
     );
 
     // Move ship within 2,000m of skyhook
@@ -226,16 +226,16 @@ async fn handle_anchor_mercenary_den_rpc_guards_and_full_anchoring_flow() {
         })
         .await;
 
-    // Skyhook has no planet bound and no explicit planet arg -> SkyhookPlanetUnknown
+    // Skyhook has no planet bound and no explicit planet arg -> InvalidState
     assert_eq!(
         handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_id)])
             .await
             .unwrap_err()
             .code,
-        "SkyhookPlanetUnknown"
+        "InvalidState"
     );
 
-    // Explicit non-temperate planet -> PlanetNotTemperate
+    // Explicit non-temperate planet -> MercenaryDen_DeploymentFailed_MustBeTemperatePlanet
     assert_eq!(
         handle_anchor_mercenary_den_rpc(
             &ctx,
@@ -249,7 +249,7 @@ async fn handle_anchor_mercenary_den_rpc_guards_and_full_anchoring_flow() {
         .await
         .unwrap_err()
         .code,
-        "PlanetNotTemperate"
+        "MercenaryDen_DeploymentFailed_MustBeTemperatePlanet"
     );
 
     // Bind temperate planet to skyhook, test DenPlanetMismatch, SovereigntyNotClaimed, MercenaryDenCapExceeded
@@ -271,14 +271,14 @@ async fn handle_anchor_mercenary_den_rpc_guards_and_full_anchoring_flow() {
         .await
         .unwrap_err()
         .code,
-        "DenPlanetMismatch"
+        "InvalidArgument"
     );
     assert_eq!(
         handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_id)])
             .await
             .unwrap_err()
             .code,
-        "SovereigntyNotClaimed"
+        "InvalidState"
     );
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -291,7 +291,7 @@ async fn handle_anchor_mercenary_den_rpc_guards_and_full_anchoring_flow() {
             .await
             .unwrap_err()
             .code,
-        "MercenaryDenCapExceeded"
+        "MercenaryDen_DeploymentFailed_SkillLimits"
     );
 
     // Grant Mercenary Den Management level 2 -> anchoring succeeds!
@@ -314,13 +314,13 @@ async fn handle_anchor_mercenary_den_rpc_guards_and_full_anchoring_flow() {
         Some(skyhook_id)
     );
 
-    // Second anchor on same skyhook fails MercenaryDenAlreadyAnchoredOnSkyhook
+    // Second anchor on same skyhook fails MercenaryDen_DeploymentFailed_SkyhookAlreadyOccupied
     assert_eq!(
         handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_id)])
             .await
             .unwrap_err()
             .code,
-        "MercenaryDenAlreadyAnchoredOnSkyhook"
+        "MercenaryDen_DeploymentFailed_SkyhookAlreadyOccupied"
     );
 
     // Test dispatch_special_structure_attack with ammo consumption on the newly anchored den
@@ -474,7 +474,7 @@ async fn mercden_partial_extraction_expired_vuln_reset_aftermath_and_sov_hub_anc
         .await
         .unwrap_err()
         .code,
-        "UnsupportedComponentCall"
+        "NotSupported"
     );
 
     // 2. Partial cargo extraction: ship fits 20 owner units at 20% tax => extracts 25 total (20 owner, 5 tax)
@@ -630,7 +630,7 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
             .await
             .unwrap_err()
             .code,
-        "MercenaryDenNotFound"
+        "NotFound"
     );
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -678,7 +678,7 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
             .await
             .unwrap_err()
             .code,
-        "TargetNotInSystem"
+        "InvalidState"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.get_mut(&den_id).unwrap().solar_system_id = null_sys;
@@ -688,7 +688,7 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
             .await
             .unwrap_err()
             .code,
-        "TargetOutOfRange"
+        "TargetTooFar"
     );
     let _ = null_h.set_ball_position(ship_id, DVec3::new(1_000.0, 0.0, 0.0)).await;
     assert_eq!(
@@ -696,7 +696,7 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
             .await
             .unwrap_err()
             .code,
-        "MercenaryDenStillInReinforcement"
+        "SovStructureReinforcedCantPerformOperation"
     );
 
     // Expire reinforcement -> partial repair (< 50%) stays disabled; >= 50% re-enables and clears reinforcement
@@ -728,7 +728,7 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
             .await
             .unwrap_err()
             .code,
-        "InvalidArguments"
+        "InvalidArgument"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.corporations.entry(corp_id).or_default().ceo_id = char_id + 1;
@@ -752,7 +752,7 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
             .await
             .unwrap_err()
             .code,
-        "CorpRoleDenied"
+        "CantConfigureCorpStationMgrRoleLacking"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.corporations.entry(corp_id).or_default().ceo_id = char_id;
@@ -796,14 +796,14 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
             .unwrap()
             .unwrap_err()
             .code,
-        "DataAnalyzerRequired"
+        "InvalidArgument"
     );
     assert_eq!(
         try_handle_sov_hub_data_hack(&ctx, char_id, hub_id, 1, &data_mod, 50.0, 20.0)
             .unwrap()
             .unwrap_err()
             .code,
-        "TargetDestroyed"
+        "InvalidState"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.get_mut(&hub_id).unwrap().state = "ShieldVulnerable".into();
@@ -813,7 +813,7 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
             .unwrap()
             .unwrap_err()
             .code,
-        "CannotHackFriendlySovHub"
+        "PermissionDenied"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.get_mut(&hub_id).unwrap().owner_corp_id = other_corp_id;
@@ -827,7 +827,7 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
             .unwrap()
             .unwrap_err()
             .code,
-        "HackingSkillRequired"
+        "PermissionDenied"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.entry(char_id).or_default().insert(
@@ -847,12 +847,12 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
 
     // 4. handle_anchor_sov_hub_rpc guards and full success path
     sess.station_id = Some(60_003_760);
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "ShipDocked");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "ShipNotInSpace");
     sess.station_id = None;
     sess.solar_system_id = None;
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "NoSolarSystem");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "UnMachoDestination");
     sess.solar_system_id = Some(30_000_142);
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CannotAnchorSovHubOutsideNullSec");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CantAnchor");
     sess.solar_system_id = Some(null_sys);
     sess.ship_id = Some(ship_id + 999);
     assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "ShipNotInSpace");
@@ -862,16 +862,16 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
         snap.corporations.entry(corp_id).or_default().alliance_id = None;
     });
     sess.alliance_id = None;
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "AllianceRequired");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CannotLaunchRequiresAlliance");
     ctx.db.with_mut_snapshot(|snap| {
         snap.corporations.entry(corp_id).or_default().alliance_id = Some(ally_id);
         snap.corporations.entry(corp_id).or_default().ceo_id = char_id + 1;
     });
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CorpRoleDenied");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CantAnchorGantryInsufficientRoles");
 
-    // Stale session.corp_role = ROLE_DIRECTOR without DB corp role must remain CorpRoleDenied.
+    // Stale session.corp_role = ROLE_DIRECTOR without DB corp role must remain CantAnchorGantryInsufficientRoles.
     sess.corp_role = eve_db::corp_roles::ROLE_DIRECTOR;
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CorpRoleDenied");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CantAnchorGantryInsufficientRoles");
 
     sess.corp_role = 0;
     ctx.db.with_mut_snapshot(|snap| {
@@ -880,17 +880,17 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
         corp.member_roles.insert(char_id, eve_db::corp_roles::ROLE_DIRECTOR);
         snap.system_states.entry(null_sys).or_default().sov_alliance_id = Some(other_ally_id);
     });
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "SovereigntyHeldByAnotherAlliance");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CantAnchorStructureRequiresSovereignty");
     ctx.db.with_mut_snapshot(|snap| {
         snap.system_states.entry(null_sys).or_default().sov_alliance_id = Some(ally_id);
     });
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "SovHubAlreadyPresent");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CantAnchorInfrastructureHubAnotherHubPresent");
 
     let hub_item_id = 1_093_000_050_i64;
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.remove(&hub_id);
     });
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "MissingStructureItem");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "NotFound");
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(
@@ -911,7 +911,7 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
             .await
             .unwrap_err()
             .code,
-        "ItemOwnershipViolation"
+        "OwnershipOrLocationViolation"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.get_mut(&hub_item_id).unwrap().owner_id = char_id;
@@ -921,7 +921,7 @@ async fn sov_mercden_repair_skyhook_tax_sov_hub_hack_and_anchor_sov_hub_all_bran
             .await
             .unwrap_err()
             .code,
-        "ItemNotInCargo"
+        "InvalidState"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.get_mut(&hub_item_id).unwrap().flag = InventoryFlag::Cargo;

@@ -73,7 +73,7 @@ fn clone_jump_reset_and_contract_helpers_kill_mutations() {
         handle_contract_delete_notif(&ctx, &sess, "DeleteNotification", &[PyRep::Integer(999_999), PyRep::Bool(true)])
             .unwrap_err()
             .code,
-        "ContractNotFound"
+        "ConContractNotFound"
     );
 
     let (unrelated_cid, corp_cid) = (770_001_i64, 770_002_i64);
@@ -111,7 +111,7 @@ fn clone_jump_reset_and_contract_helpers_kill_mutations() {
         )
         .unwrap_err()
         .code,
-        "ContractAccessDenied"
+        "ConContractNotFound"
     );
     assert_eq!(
         handle_contract_delete_notif(

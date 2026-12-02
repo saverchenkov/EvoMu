@@ -1106,7 +1106,7 @@ async fn test_sovereignty_mercenary_den_anchoring_validation_and_persistence() {
             .await
             .unwrap_err()
             .code,
-        "MercenaryDenTooFarFromSkyhook"
+        "MercenaryDen_DeploymentFailed_RequiresNearbySkyhook"
     );
 
     assert!(ctx
@@ -1122,7 +1122,7 @@ async fn test_sovereignty_mercenary_den_anchoring_validation_and_persistence() {
             .await
             .unwrap_err()
             .code,
-        "PlanetNotTemperate"
+        "MercenaryDen_DeploymentFailed_MustBeTemperatePlanet"
     );
 
     ctx.db.with_mut_snapshot(|snap| {

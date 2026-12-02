@@ -195,7 +195,7 @@ async fn mercenary_den_damage_reinforcement_repair_extraction_and_destruction() 
     let reinf_err = apply_mercenary_den_weapon_damage(&ctx, den_id, 500.0)
         .await
         .unwrap_err();
-    assert_eq!(reinf_err.code, "MercenaryDenReinforced");
+    assert_eq!(reinf_err.code, "SovStructureReinforcedCantPerformOperation");
 
     // Fast-forward reinforcement timer to active vulnerability window, then repair shields >= 50%
     ctx.db.with_mut_snapshot(|s| {
@@ -356,7 +356,7 @@ async fn sov_hub_data_hack_skyhook_tax_and_sov_hub_anchoring() {
     )
     .unwrap()
     .unwrap_err();
-    assert_eq!(relic_err.code, "DataAnalyzerRequired");
+    assert_eq!(relic_err.code, "InvalidArgument");
 
     // Anchor Sov Hub in unclaimed claimable null-sec system
     let sys_handle = ctx.systems.get_or_spawn(null_sys);
@@ -448,7 +448,7 @@ async fn sov_gameplay_mercden_repair_dispatch_hack_and_anchor_error_guards() {
     let now = ctx.now_unix();
 
     // ship_free_cargo_m3 error branches
-    assert_eq!(ctx.db.with_snapshot(|s| ship_free_cargo_m3(&ctx, s, 999_888)).unwrap_err().code, "ShipNotFound");
+    assert_eq!(ctx.db.with_snapshot(|s| ship_free_cargo_m3(&ctx, s, 999_888)).unwrap_err().code, "NotFound");
 
     let (corp_id, ally_id, other_ally, den_cargo_item, den_wrong_owner_item, den_hangar_item, hub_wrong_owner, hub_hangar, ch1_id, ch2_id) =
         ctx.db.with_mut_snapshot(|snap| {
@@ -614,7 +614,7 @@ async fn sov_gameplay_mercden_repair_dispatch_hack_and_anchor_error_guards() {
     assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "ShipNotInSpace");
     sess.station_id = None;
     sess.solar_system_id = None;
-    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "NoSolarSystem");
+    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "UnMachoDestination");
     sess.solar_system_id = Some(30_000_142);
     assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "ShipNotInSpace");
 
@@ -644,12 +644,12 @@ async fn sov_gameplay_mercden_repair_dispatch_hack_and_anchor_error_guards() {
         speed_fraction: 0.0,
         mode: MovementMode::Stop,
     }).await;
-    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "SovereigntyNullsecRequired");
+    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CantAnchor");
 
     sess.solar_system_id = Some(null_sys);
     assert_eq!(
         handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_cargo_item), PyRep::Integer(skyhook_no_planet)]).await.unwrap_err().code,
-        "SkyhookPlanetUnknown"
+        "InvalidState"
     );
     // 10-arg V24 call with custom extraConfig triggering MercenaryDenTooFarFromSkyhook, then DenPlanetMismatch, then PlanetNotTemperate
     ctx.db.with_mut_snapshot(|snap| {
@@ -671,33 +671,33 @@ async fn sov_gameplay_mercden_repair_dispatch_hack_and_anchor_error_guards() {
             &ctx, &mut sess,
             &[PyRep::Integer(den_cargo_item), PyRep::Real(p_pos[0] + 100_000.0), PyRep::Real(p_pos[2]), PyRep::Real(0.0), PyRep::Integer(1), PyRep::String("Custom Den".into()), PyRep::None, PyRep::Integer(0), PyRep::Integer(0), far_extra.clone()]
         ).await.unwrap_err().code,
-        "MercenaryDenTooFarFromSkyhook"
+        "MercenaryDen_DeploymentFailed_RequiresNearbySkyhook"
     );
     assert_eq!(
         handle_anchor_mercenary_den_rpc(
             &ctx, &mut sess,
             &[PyRep::Integer(den_cargo_item), PyRep::Real(p_pos[0] + 5_000.0), PyRep::Real(p_pos[2]), PyRep::Real(0.0), PyRep::Integer(1), PyRep::String("Custom Den".into()), PyRep::None, PyRep::Integer(0), PyRep::Integer(0), far_extra]
         ).await.unwrap_err().code,
-        "DenPlanetMismatch"
+        "InvalidArgument"
     );
     if let Some(nt_pid) = non_temp_planet_id {
         assert_eq!(
             handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_cargo_item), PyRep::Integer(skyhook_no_planet), PyRep::Integer(i64::from(nt_pid))]).await.unwrap_err().code,
-            "PlanetNotTemperate"
+            "MercenaryDen_DeploymentFailed_MustBeTemperatePlanet"
         );
     }
 
     // SovereigntyNotClaimed -> MercenaryDenCapExceeded -> ItemOwnershipViolation -> ItemNotInCargo -> MissingMercenaryDenItem -> Success
     assert_eq!(
         handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_cargo_item), PyRep::Integer(skyhook_id)]).await.unwrap_err().code,
-        "SovereigntyNotClaimed"
+        "InvalidState"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.system_states.entry(null_sys).or_default().sov_alliance_id = Some(ally_id);
     });
     assert_eq!(
         handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_cargo_item), PyRep::Integer(skyhook_id)]).await.unwrap_err().code,
-        "MercenaryDenCapExceeded"
+        "MercenaryDen_DeploymentFailed_SkillLimits"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.entry(char_id).or_default().insert(TYPE_MERCENARY_DEN_MANAGEMENT, TrainedSkillRecord {
@@ -708,36 +708,36 @@ async fn sov_gameplay_mercden_repair_dispatch_hack_and_anchor_error_guards() {
     });
     assert_eq!(
         handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_wrong_owner_item), PyRep::Integer(skyhook_id)]).await.unwrap_err().code,
-        "ItemOwnershipViolation"
+        "OwnershipOrLocationViolation"
     );
     assert_eq!(
         handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_hangar_item), PyRep::Integer(skyhook_id)]).await.unwrap_err().code,
-        "ItemNotInCargo"
+        "InvalidState"
     );
     assert_eq!(
         handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(999_123_456), PyRep::Integer(skyhook_id)]).await.unwrap_err().code,
-        "MissingMercenaryDenItem"
+        "NotFound"
     );
 
     let anchored_den = handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_cargo_item), PyRep::Integer(skyhook_id)]).await.unwrap();
     let den_id = anchored_den.dict_get("denID").and_then(PyRep::as_i64).unwrap();
     assert_eq!(
         handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_cargo_item), PyRep::Integer(skyhook_id)]).await.unwrap_err().code,
-        "MercenaryDenAlreadyAnchoredOnSkyhook"
+        "MercenaryDen_DeploymentFailed_SkyhookAlreadyOccupied"
     );
 
     // 2. MercDen component guards + partial repair (<50%) + reinforcement expiry reset + loot drop destruction
-    assert_eq!(handle_mercden_component_call(&ctx, &sess, null_sys, char_id, ship_id, den_id, "mercenaryDen", "badMethod", &[]).await.unwrap_err().code, "UnsupportedComponentCall");
+    assert_eq!(handle_mercden_component_call(&ctx, &sess, null_sys, char_id, ship_id, den_id, "mercenaryDen", "badMethod", &[]).await.unwrap_err().code, "NotSupported");
     assert_eq!(handle_mercden_component_call(&ctx, &sess, null_sys, char_id, 999_777, den_id, "mercenaryDen", "extract_infomorphs_to_ship", &[]).await.unwrap_err().code, "ShipNotInSpace");
-    assert_eq!(handle_mercden_component_call(&ctx, &sess, null_sys, char_id, ship_id, 999_666, "mercenaryDen", "extract_infomorphs_to_ship", &[]).await.unwrap_err().code, "MercenaryDenNotFound");
-    assert_eq!(handle_mercden_component_call(&ctx, &sess, null_sys, other_char, ship_id, den_id, "mercenaryDen", "extract_infomorphs_to_ship", &[]).await.unwrap_err().code, "NotMercenaryDenOwner");
-    assert_eq!(handle_mercden_component_call(&ctx, &sess, null_sys, char_id, ship_id, den_id, "mercenaryDen", "extract_infomorphs_to_ship", &[]).await.unwrap_err().code, "NoInfomorphsAvailable");
+    assert_eq!(handle_mercden_component_call(&ctx, &sess, null_sys, char_id, ship_id, 999_666, "mercenaryDen", "extract_infomorphs_to_ship", &[]).await.unwrap_err().code, "NotFound");
+    assert_eq!(handle_mercden_component_call(&ctx, &sess, null_sys, other_char, ship_id, den_id, "mercenaryDen", "extract_infomorphs_to_ship", &[]).await.unwrap_err().code, "MercenaryDenUnknown");
+    assert_eq!(handle_mercden_component_call(&ctx, &sess, null_sys, char_id, ship_id, den_id, "mercenaryDen", "extract_infomorphs_to_ship", &[]).await.unwrap_err().code, "InvalidState");
 
     // Partial shield damage -> reinforce -> repair attempt while reinforced fails -> advance past reinf_until -> partial <50% repair keeps disabled -> advance past vuln_end resets on next hit -> kill drops Infomorph stacks
     let _ = apply_mercenary_den_weapon_damage(&ctx, den_id, 1_000.0).await.unwrap();
     let _ = apply_mercenary_den_weapon_damage(&ctx, den_id, MERC_DEN_BASE_HP).await.unwrap();
-    assert_eq!(handle_mercden_component_call(&ctx, &sess, null_sys, char_id, ship_id, den_id, "mercenaryDen", "extract_infomorphs_to_ship", &[]).await.unwrap_err().code, "MercenaryDenReinforced");
-    assert_eq!(apply_mercenary_den_shield_repair(&ctx, null_sys, ship_id, den_id, 1_000.0).await.unwrap_err().code, "MercenaryDenStillInReinforcement");
+    assert_eq!(handle_mercden_component_call(&ctx, &sess, null_sys, char_id, ship_id, den_id, "mercenaryDen", "extract_infomorphs_to_ship", &[]).await.unwrap_err().code, "MercenaryDenExtractionDenied_Reinforced");
+    assert_eq!(apply_mercenary_den_shield_repair(&ctx, null_sys, ship_id, den_id, 1_000.0).await.unwrap_err().code, "SovStructureReinforcedCantPerformOperation");
 
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(entry) = snap.sov_runtime.mercenary_den_reinforcement.get_mut(&den_id) {
@@ -770,50 +770,50 @@ async fn sov_gameplay_mercden_repair_dispatch_hack_and_anchor_error_guards() {
     assert_eq!(hull_dmg.dict_get("state").and_then(PyRep::as_str), Some("HullVulnerable"));
     let destroyed = apply_mercenary_den_weapon_damage(&ctx, den_id, MERC_DEN_BASE_HP * 2.0).await.unwrap();
     assert_eq!(destroyed.dict_get("state").and_then(PyRep::as_str), Some("Destroyed"));
-    assert_eq!(apply_mercenary_den_weapon_damage(&ctx, den_id, 100.0).await.unwrap_err().code, "StructureDestroyed");
+    assert_eq!(apply_mercenary_den_weapon_damage(&ctx, den_id, 100.0).await.unwrap_err().code, "InvalidState");
 
     // 3. dispatch_special_structure_attack + handle_normal_structure_damage_aftermath + handle_confirm_skyhook_sov_management errors
     assert_eq!(
         dispatch_special_structure_attack(&ctx, char_id, skyhook_id, 587, false, 100.0, 1, &[]).await.unwrap_err().code,
-        "InvalidSpecialStructure"
+        "InvalidArgument"
     );
     let _ = dispatch_special_structure_attack(&ctx, char_id, skyhook_id, TYPE_ORBITAL_SKYHOOK, false, 100.0, 2, &[ch1_id, ch2_id]).await;
     handle_normal_structure_damage_aftermath(&ctx, null_sys, -0.5, char_id, ship_id, TYPE_TENEBREX_CYNO_JAMMER, "ArmorReinforced", true, now);
-    assert_eq!(handle_confirm_skyhook_sov_management(&ctx, &sess, &[]).await.unwrap_err().code, "InvalidArguments");
+    assert_eq!(handle_confirm_skyhook_sov_management(&ctx, &sess, &[]).await.unwrap_err().code, "InvalidArgument");
     let mut unauth_sess = sess.clone();
     unauth_sess.character_id = Some(other_char);
-    assert_eq!(handle_confirm_skyhook_sov_management(&ctx, &unauth_sess, &[PyRep::Integer(skyhook_id), PyRep::Integer(10)]).await.unwrap_err().code, "CorpRoleDenied");
+    assert_eq!(handle_confirm_skyhook_sov_management(&ctx, &unauth_sess, &[PyRep::Integer(skyhook_id), PyRep::Integer(10)]).await.unwrap_err().code, "CantConfigureCorpStationMgrRoleLacking");
 
     // 4. try_handle_sov_hub_data_hack errors & handle_anchor_sov_hub_rpc guards
     let data_mod = ctx.sde.types.values().find(|t| t.group_id == 538 && !t.name.contains("Relic")).cloned().unwrap_or_else(|| ctx.sde.types.values().next().unwrap().clone());
-    assert_eq!(try_handle_sov_hub_data_hack(&ctx, char_id, hub_dead_id, 1, &data_mod, 50.0, 10.0).unwrap().unwrap_err().code, "TargetDestroyed");
-    assert_eq!(try_handle_sov_hub_data_hack(&ctx, char_id, hub_id, 1, &data_mod, 50.0, 10.0).unwrap().unwrap_err().code, "CannotHackFriendlySovHub");
+    assert_eq!(try_handle_sov_hub_data_hack(&ctx, char_id, hub_dead_id, 1, &data_mod, 50.0, 10.0).unwrap().unwrap_err().code, "InvalidState");
+    assert_eq!(try_handle_sov_hub_data_hack(&ctx, char_id, hub_id, 1, &data_mod, 50.0, 10.0).unwrap().unwrap_err().code, "PermissionDenied");
     assert_eq!(try_handle_sov_hub_data_hack(&ctx, other_char, hub_dead_id + 999, 1, &data_mod, 50.0, 10.0).is_none(), true);
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.get_mut(&hub_id).unwrap().owner_corp_id = corp_id + 55;
     });
-    assert_eq!(try_handle_sov_hub_data_hack(&ctx, other_char, hub_id, 1, &data_mod, 50.0, 10.0).unwrap().unwrap_err().code, "HackingSkillRequired");
+    assert_eq!(try_handle_sov_hub_data_hack(&ctx, other_char, hub_id, 1, &data_mod, 50.0, 10.0).unwrap().unwrap_err().code, "PermissionDenied");
 
     sess.station_id = Some(60_003_760);
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "ShipDocked");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "ShipNotInSpace");
     sess.station_id = None;
     sess.solar_system_id = Some(30_000_142);
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CannotAnchorSovHubOutsideNullSec");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CantAnchor");
     sess.solar_system_id = Some(null_sys);
     ctx.db.with_mut_snapshot(|snap| {
         snap.system_states.entry(null_sys).or_default().sov_alliance_id = Some(other_ally);
     });
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(hub_hangar)]).await.unwrap_err().code, "SovereigntyHeldByAnotherAlliance");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(hub_hangar)]).await.unwrap_err().code, "CantAnchorStructureRequiresSovereignty");
     ctx.db.with_mut_snapshot(|snap| {
         snap.system_states.entry(null_sys).or_default().sov_alliance_id = Some(ally_id);
     });
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(hub_hangar)]).await.unwrap_err().code, "SovHubAlreadyPresent");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(hub_hangar)]).await.unwrap_err().code, "CantAnchorInfrastructureHubAnotherHubPresent");
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.remove(&hub_id);
     });
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(hub_wrong_owner)]).await.unwrap_err().code, "ItemOwnershipViolation");
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(hub_hangar)]).await.unwrap_err().code, "ItemNotInCargo");
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(999_123_456)]).await.unwrap_err().code, "MissingStructureItem");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(hub_wrong_owner)]).await.unwrap_err().code, "OwnershipOrLocationViolation");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(hub_hangar)]).await.unwrap_err().code, "InvalidState");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(999_123_456)]).await.unwrap_err().code, "NotFound");
 
     // Auto-select Sov Hub from cargo when args is empty, with quantity=2 decrement branch
     ctx.db.with_mut_snapshot(|snap| {
@@ -963,9 +963,9 @@ async fn sov_gameplay_mercden_repairs_dispatch_and_partial_extract_cov() {
         snap.sov_runtime.mercenary_den_tax_pct.insert(sky_id, 50);
     });
 
-    // Out of range repair (> 50km -> TargetOutOfRange)
+    // Out of range repair (> 50km -> TargetTooFar)
     let err_oor = apply_mercenary_den_shield_repair(&ctx, sys_id, ship_id, den_id, 500.0).await.unwrap_err();
-    assert_eq!(err_oor.code, "TargetOutOfRange");
+    assert_eq!(err_oor.code, "TargetTooFar");
 
     // Move den ball in range (< 50km)
     let _ = sys_handle.remove_ball(den_id).await;
@@ -984,9 +984,9 @@ async fn sov_gameplay_mercden_repairs_dispatch_and_partial_extract_cov() {
         })
         .await;
 
-    // Still in reinforcement -> MercenaryDenStillInReinforcement
+    // Still in reinforcement -> SovStructureReinforcedCantPerformOperation
     let err_reinf = apply_mercenary_den_shield_repair(&ctx, sys_id, ship_id, den_id, 500.0).await.unwrap_err();
-    assert_eq!(err_reinf.code, "MercenaryDenStillInReinforcement");
+    assert_eq!(err_reinf.code, "SovStructureReinforcedCantPerformOperation");
 
     // Clear reinforcement timer -> low repair (< 50%), then full repair (>= 50%)
     ctx.db.with_mut_snapshot(|snap| {
@@ -1002,7 +1002,7 @@ async fn sov_gameplay_mercden_repairs_dispatch_and_partial_extract_cov() {
     let _ = dispatch_special_structure_attack(&ctx, char_id, sky_id, TYPE_ORBITAL_SKYHOOK, false, 100.0, 11, &[]).await;
     let _ = dispatch_special_structure_attack(&ctx, char_id, 9_999_610, 999_999, true, 100.0, 12, &[]).await;
     let bad_disp = dispatch_special_structure_attack(&ctx, char_id, 9_999_611, 999_999, false, 100.0, 13, &[]).await;
-    assert_eq!(bad_disp.unwrap_err().code, "InvalidSpecialStructure");
+    assert_eq!(bad_disp.unwrap_err().code, "InvalidArgument");
 
     // Cargo-constrained partial & zero-space extraction (622-637)
     let mut sess = SessionState::default();
@@ -1398,5 +1398,264 @@ async fn apply_shield_repair_after_vuln_expiry_reenables_den_and_reconciles_work
         MERC_DEN_BASE_HP,
         &mut rx_a,
         &mut rx_b,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sov_gameplay_rejections_populate_v24_typed_client_errors() {
+    use crate::services::quasar_sov_mercden::TYPE_MERCENARY_DEN_MANAGEMENT;
+    use eve_proto::{BridgeRpcError, RejectionFacts, UserErrorKey, V24ClientErrorCatalogue};
+
+    let ctx = test_ctx();
+    let catalogue =
+        V24ClientErrorCatalogue::load_embedded().expect("load embedded V24 catalogue");
+    let assert_typed_v24 =
+        |err: BridgeRpcError, svc: &str, method: &str, expected: UserErrorKey| {
+            assert!(
+                err.client_error.is_some(),
+                "{svc}.{method} must populate client_error: {err:?}"
+            );
+            let mapped = err.to_client_error_mapped(svc, method);
+            assert!(
+                !mapped.used_unmapped_custom_info_fallback,
+                "{svc}.{method} hit unmapped CustomInfo fallback: {mapped:?}"
+            );
+            assert_eq!(
+                mapped.client_error.as_user_error().map(|(k, _)| k),
+                Some(expected),
+                "{svc}.{method} unexpected UserErrorKey: {mapped:?}"
+            );
+            catalogue
+                .validate_client_error(&mapped.client_error)
+                .unwrap_or_else(|v| panic!("{svc}.{method} failed V24 validation: {v:?}"));
+        };
+
+    let (null_sys, temp_pid, p_pos) = find_claimable_null_with_temperate_planet(&ctx);
+    let now = ctx.now_unix();
+    let char_id = 91_800_001_i64;
+    let corp_id = 98_800_001_i64;
+    let ally_id = 99_800_001_i64;
+    let ship_id = 1_098_800_001_i64;
+    let skyhook_id = 1_098_800_010_i64;
+    let den_id = 1_098_800_020_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.insert(
+            char_id,
+            eve_db::CharacterRecord {
+                character_id: char_id,
+                user_id: char_id as u64,
+                name: "V24 Merc Tester".into(),
+                corporation_id: corp_id,
+                alliance_id: Some(ally_id),
+                solar_system_id: null_sys,
+                active_ship_id: ship_id,
+                ..Default::default()
+            },
+        );
+        let mut corp = eve_db::CorporationRecord::new(corp_id, "V24 Merc Corp", "V24M", char_id);
+        corp.alliance_id = Some(ally_id);
+        snap.corporations.insert(corp_id, corp);
+        snap.system_states.entry(null_sys).or_default().sov_alliance_id = Some(ally_id);
+        snap.structures.insert(
+            skyhook_id,
+            UpwellStructureRecord {
+                structure_id: skyhook_id,
+                type_id: TYPE_ORBITAL_SKYHOOK,
+                owner_corp_id: corp_id,
+                solar_system_id: null_sys,
+                name: "V24 Skyhook".into(),
+                position: p_pos,
+                state: "Online".into(),
+                ..Default::default()
+            },
+        );
+        snap.sov_runtime
+            .skyhook_planets
+            .insert(skyhook_id, i64::from(temp_pid));
+    });
+
+    let sys_h = ctx.systems.get_or_spawn(null_sys);
+    let _ = sys_h
+        .spawn_ball(Ball {
+            id: ship_id,
+            type_id: 648,
+            position: DVec3::new(p_pos[0] + 2_000.0, p_pos[1], p_pos[2]),
+            velocity: DVec3::ZERO,
+            max_velocity: 200.0,
+            inertia: 1.0,
+            mass: 1.0e6,
+            radius: 50.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await;
+
+    let mut docked = SessionState::new(98_101);
+    docked.user_id = Some(char_id as u64);
+    docked.character_id = Some(char_id);
+    docked.corporation_id = Some(corp_id);
+    docked.alliance_id = Some(ally_id);
+    docked.solar_system_id = Some(null_sys);
+    docked.station_id = Some(60_003_760);
+    let docked_err = handle_anchor_mercenary_den_rpc(&ctx, &mut docked, &[])
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        docked_err
+            .client_error
+            .as_ref()
+            .and_then(|c| c.rejection_facts()),
+        Some(RejectionFacts::ShipNotInSpace { .. })
+    ));
+    assert_typed_v24(
+        docked_err,
+        "structureDeployment",
+        "Anchor",
+        UserErrorKey::CantShipNotPresent,
+    );
+
+    let mut sess = SessionState::new(98_102);
+    sess.user_id = Some(char_id as u64);
+    sess.character_id = Some(char_id);
+    sess.corporation_id = Some(corp_id);
+    sess.alliance_id = Some(ally_id);
+    sess.solar_system_id = Some(null_sys);
+    sess.ship_id = Some(ship_id);
+    sess.corp_role = eve_db::corp_roles::ROLE_DIRECTOR;
+
+    // Skill lvl 0 -> MercenaryDen_DeploymentFailed_SkillLimits
+    let skill_err = handle_anchor_mercenary_den_rpc(
+        &ctx,
+        &mut sess,
+        &[
+            PyRep::Integer(i64::from(TYPE_MERCENARY_DEN)),
+            PyRep::Integer(skyhook_id),
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert_typed_v24(
+        skill_err,
+        "structureDeployment",
+        "Anchor",
+        UserErrorKey::MercenaryDenDeploymentFailedSkillLimits,
+    );
+
+    // Skill lvl 5 with 5 existing dens -> MercenaryDen_DeploymentFailed_MaximumDensReached
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.skills.entry(char_id).or_default().insert(
+            TYPE_MERCENARY_DEN_MANAGEMENT,
+            TrainedSkillRecord {
+                type_id: TYPE_MERCENARY_DEN_MANAGEMENT,
+                skill_points: 256_000.0,
+                level: 5,
+            },
+        );
+        for i in 1..=5_i64 {
+            snap.sov_runtime.mercenary_dens.insert(
+                den_id + i,
+                PersistedMercenaryDen {
+                    den_id: den_id + i,
+                    type_id: TYPE_MERCENARY_DEN,
+                    owner_char_id: char_id,
+                    skyhook_id: skyhook_id + i,
+                    solar_system_id: null_sys,
+                    planet_id: i64::from(temp_pid),
+                    enabled: true,
+                    cargo_extraction_enabled: true,
+                    development_level: 1,
+                    anarchy_level: 0,
+                    infomorphs: 10,
+                    simulated_at_unix: now,
+                    next_activity_generation_unix: now + 3_600,
+                },
+            );
+        }
+        snap.structures.insert(
+            den_id,
+            UpwellStructureRecord {
+                structure_id: den_id,
+                type_id: TYPE_MERCENARY_DEN,
+                owner_corp_id: 0,
+                solar_system_id: null_sys,
+                name: "Low Shield Den".into(),
+                position: p_pos,
+                state: "ShieldVulnerable".into(),
+                ..Default::default()
+            },
+        );
+        snap.sov_runtime.mercenary_dens.remove(&(den_id + 1));
+        snap.sov_runtime.mercenary_dens.insert(
+            den_id,
+            PersistedMercenaryDen {
+                den_id,
+                type_id: TYPE_MERCENARY_DEN,
+                owner_char_id: char_id,
+                skyhook_id: skyhook_id + 1,
+                solar_system_id: null_sys,
+                planet_id: i64::from(temp_pid),
+                enabled: true,
+                cargo_extraction_enabled: true,
+                development_level: 1,
+                anarchy_level: 0,
+                infomorphs: 10,
+                simulated_at_unix: now,
+                next_activity_generation_unix: now + 3_600,
+            },
+        );
+        snap.sov_runtime
+            .mercenary_den_reinforcement
+            .insert(den_id, (0, 0, 25));
+    });
+
+    let max_dens_err = handle_anchor_mercenary_den_rpc(
+        &ctx,
+        &mut sess,
+        &[
+            PyRep::Integer(i64::from(TYPE_MERCENARY_DEN)),
+            PyRep::Integer(skyhook_id),
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert_typed_v24(
+        max_dens_err,
+        "structureDeployment",
+        "Anchor",
+        UserErrorKey::MercenaryDenDeploymentFailedMaximumDensReached,
+    );
+
+    let low_shield_err = handle_mercden_component_call(
+        &ctx,
+        &sess,
+        null_sys,
+        char_id,
+        ship_id,
+        den_id,
+        "mercenaryDen",
+        "extract_infomorphs_to_ship",
+        &[],
+    )
+    .await
+    .unwrap_err();
+    assert_typed_v24(
+        low_shield_err,
+        "beyonce",
+        "CallComponentFromClient",
+        UserErrorKey::MercenaryDenExtractionWithoutShieldHp,
+    );
+
+    // Highsec Sov Hub anchoring -> CantAnchor
+    let mut hi_sess = sess.clone();
+    hi_sess.solar_system_id = Some(30_000_142);
+    let hub_hs_err = handle_anchor_sov_hub_rpc(&ctx, &mut hi_sess, &[])
+        .await
+        .unwrap_err();
+    assert_typed_v24(
+        hub_hs_err,
+        "structureDeployment",
+        "Anchor",
+        UserErrorKey::CantAnchor,
     );
 }

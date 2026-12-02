@@ -937,7 +937,7 @@ async fn test_skyhook_anchoring_linear_maturity_and_live_silo_ship_link_theft() 
     assert_eq!(
         rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(TYPE_ORBITAL_SKYHOOK as i64), PyRep::Integer(jita_planet.celestial_id)])
             .await.unwrap_err().code,
-        "CannotAnchorSkyhookInEmpireSpace"
+        "CantAnchor"
     );
     set_pilot_location(&ctx, &mut s_dir, sys_id, None);
     let mut s_norole = register_online_pilot(
@@ -947,17 +947,17 @@ async fn test_skyhook_anchoring_linear_maturity_and_live_silo_ship_link_theft() 
     assert_eq!(
         rpc_call(&ctx, &mut s_norole, "structureDeployment", "Anchor", &[PyRep::Integer(TYPE_ORBITAL_SKYHOOK as i64), PyRep::Integer(lava_planet)])
             .await.unwrap_err().code,
-        "InsufficientCorpRoles"
+        "CantAnchorGantryInsufficientRoles"
     );
     assert_eq!(
         rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(TYPE_ORBITAL_SKYHOOK as i64), PyRep::Integer(999_999_999)])
             .await.unwrap_err().code,
-        "InvalidPlanet"
+        "InvalidArgument"
     );
     assert_eq!(
         rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(TYPE_ORBITAL_SKYHOOK as i64), PyRep::Integer(lava_planet)])
             .await.unwrap_err().code,
-        "MissingSkyhookItem"
+        "NotFound"
     );
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -982,7 +982,7 @@ async fn test_skyhook_anchoring_linear_maturity_and_live_silo_ship_link_theft() 
     assert_eq!(
         rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(TYPE_ORBITAL_SKYHOOK as i64), PyRep::Integer(lava_planet)])
             .await.unwrap_err().code,
-        "SkyhookAlreadyExistsAtPlanet"
+        "InvalidState"
     );
 
     let _ = ctx.systems.get_or_spawn(sys_id).spawn_ball(make_ball(PILOT_SHIP, 621, ice_pos + DVec3::new(150_000.0, 0.0, 0.0))).await;
@@ -1057,7 +1057,7 @@ async fn test_skyhook_anchoring_linear_maturity_and_live_silo_ship_link_theft() 
     assert_eq!(
         rpc_call(&ctx, &mut s_thief, "beyonce", "CallComponentFromClient", &[PyRep::Integer(lava_skyhook), PyRep::String("linkWithShip".into()), PyRep::String("InitiateLink".into())])
             .await.unwrap_err().code,
-        "SkyhookSiloShieldTooHigh"
+        "InvalidState"
     );
     let now = ctx.now_unix();
     let (tw_start, tw_end) = ctx.db.with_snapshot(|snap| {
@@ -1188,10 +1188,16 @@ async fn test_skyhook_anchoring_linear_maturity_and_live_silo_ship_link_theft() 
     assert_eq!(final_insec, 0);
     assert!(final_sec > exp_lava_sec12);
     assert_reagent_sim_notice(theft_notices, final_sec, 0);
+    let can_id = ctx.db.with_snapshot(|s| {
+        s.items
+            .values()
+            .find(|i| i.type_id == 23 && i.owner_id == thief_cid && i.location_id == i64::from(sys_id))
+            .map(|i| i.item_id)
+    }).expect("Cargo Container 23 item created by skyhook theft");
     let balls = ctx.systems.get_or_spawn(sys_id).list_balls().await.unwrap();
-    let can_ball = balls.iter().find(|b| b.type_id == 23).expect("Cargo Container 23 spawned in space");
+    assert!(balls.iter().any(|b| b.id == can_id && b.type_id == 23), "Cargo Container 23 spawned in space");
     let stolen_qty: i32 = ctx.db.with_snapshot(|s| {
-        s.items.values().filter(|i| i.location_id == can_ball.id && i.type_id == TYPE_MAGMATIC_GAS).map(|i| i.quantity).sum()
+        s.items.values().filter(|i| i.location_id == can_id && i.type_id == TYPE_MAGMATIC_GAS).map(|i| i.quantity).sum()
     });
     assert!(stolen_qty > 0);
     assert_eq!(final_sec + stolen_qty as u64, 10 * lava_hourly);
@@ -1334,7 +1340,7 @@ async fn test_mercenary_den_live_anchoring_anarchy_mto_combat_repair_and_loot() 
     assert_eq!(
         rpc_call(&ctx, &mut s_owner, "structureDeployment", "Anchor", &[PyRep::Integer(TYPE_MERCENARY_DEN as i64), PyRep::Integer(skyhook_id), PyRep::Integer(temp_planet)])
             .await.unwrap_err().code,
-        "MercenaryDenTooFarFromSkyhook"
+        "MercenaryDen_DeploymentFailed_RequiresNearbySkyhook"
     );
     let notifs_inv = ctx.drain_notifications_for_char(PILOT);
     let inv_ev = notifs_inv.iter().find(|n| n.event == "OnMercenaryDenRegistrationInvalid").expect("OnMercenaryDenRegistrationInvalid");
@@ -1348,7 +1354,7 @@ async fn test_mercenary_den_live_anchoring_anarchy_mto_combat_repair_and_loot() 
     assert_eq!(
         rpc_call(&ctx, &mut s_owner, "structureDeployment", "Anchor", &[PyRep::Integer(TYPE_MERCENARY_DEN as i64), PyRep::Integer(skyhook_id), PyRep::Integer(non_temp_planet)])
             .await.unwrap_err().code,
-        "PlanetNotTemperate"
+        "MercenaryDen_DeploymentFailed_MustBeTemperatePlanet"
     );
     ctx.db.with_mut_snapshot(|snap| {
         snap.sov_runtime.skyhook_planets.insert(skyhook_id, temp_planet);
@@ -1372,7 +1378,7 @@ async fn test_mercenary_den_live_anchoring_anarchy_mto_combat_repair_and_loot() 
     assert_eq!(
         rpc_call(&ctx, &mut s_owner, "structureDeployment", "Anchor", &[PyRep::Integer(TYPE_MERCENARY_DEN as i64), PyRep::Integer(skyhook_id), PyRep::Integer(temp_planet)])
             .await.unwrap_err().code,
-        "MercenaryDenCapExceeded"
+        "MercenaryDen_DeploymentFailed_SkillLimits"
     );
 
     // 2. Anarchy rises over 8 days (+5/24h -> Anarchy 40, stage 3 / UI level 2), siphoning 10% of host Temperate Skyhook workforce.
@@ -1872,7 +1878,7 @@ async fn test_sov_hub_fuel_power_workforce_upgrades_sites_hacking_flex_and_teneb
     assert_eq!(
         rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(995_020), PyRep::String("Ansiblex".into())])
             .await.unwrap_err().code,
-        "RequiredSovUpgradeOffline"
+        "CantAnchorMissingUpgrade"
     );
 
     // 2. Cross-system Workforce import/export (`hub.workforce.api.ConfigureRequest`) + `hub.api.GetResourcesRequest`.
@@ -1994,7 +2000,7 @@ async fn test_sov_hub_fuel_power_workforce_upgrades_sites_hacking_flex_and_teneb
     assert_eq!(
         rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(995_020), PyRep::String("Ansiblex".into())])
             .await.unwrap_err().code,
-        "SovHubHacked"
+        "InvalidState"
     );
 
     ctx.advance_secs(3_605);
@@ -2012,7 +2018,7 @@ async fn test_sov_hub_fuel_power_workforce_upgrades_sites_hacking_flex_and_teneb
         assert_eq!(
             rpc_call(&ctx, &mut s_dir, "structureDeployment", "Anchor", &[PyRep::Integer(flex_iid), PyRep::String(flex_label.into())])
                 .await.unwrap_err().code,
-            "RequiredSovUpgradeOffline"
+            "CantAnchorMissingUpgrade"
         );
     }
 
@@ -2591,7 +2597,7 @@ async fn test_sov_dev_indices_adm_vulnerability_live_entosis_and_command_nodes()
     assert_eq!(
         rpc_call(&ctx, &mut s_atk, "dogmaIM", "Activate", &[PyRep::Integer(entosis_mod), PyRep::String("default".into()), PyRep::Integer(hub_id)])
             .await.unwrap_err().code,
-        "SovHubInvulnerableOutsideWindow"
+        "DeniedActivateTargetCurrentlyInvulnerableToEntosis"
     );
 
     // Advance 15 hours to ~01:00 UTC (after midnight, inside the wrapped [~17:22 .. ~04:37] window)
@@ -2798,7 +2804,7 @@ async fn test_sov_hub_anchor_upgrades_power_and_fuel() {
             )
             .await
         ),
-        "CannotAnchorSovHubOutsideNullSec"
+        "CantAnchor"
     );
 
     // Move to unclaimed null-sec, anchor Sovereignty Hub from cargo, and complete onlining.

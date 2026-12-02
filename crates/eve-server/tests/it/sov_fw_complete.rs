@@ -720,7 +720,7 @@ async fn sov_hub_vulnerability_fuel_jammer_sites_and_hacking() {
             .await
             .unwrap_err()
             .code,
-        "CorpRoleDenied"
+        "CantConfigureCorpStationMgrRoleLacking"
     );
 
     let jammer_state_no_upgrade = sov_call(&ctx, &mut sess, "beyonce", "GetCynoJammerState", &[])
@@ -990,7 +990,7 @@ async fn skyhook_acquisition_theft_and_reagent_loss() {
     let destroy_denied = sov_call(&ctx, &mut line_sess, "sovMgr", "DestroySkyhooks", &[PyRep::List(vec![PyRep::Integer(skyhook_id)])])
         .await
         .unwrap_err();
-    assert_eq!(destroy_denied.code, "CorpRoleDenied");
+    assert_eq!(destroy_denied.code, "CantConfigureCorpStationMgrRoleLacking");
 
     let destroyed = sov_call(&ctx, &mut sess, "sovMgr", "DestroySkyhooks", &[PyRep::List(vec![PyRep::Integer(skyhook_id)])])
         .await

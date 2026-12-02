@@ -81,7 +81,7 @@ async fn test_live_sov_hub_anchor_and_claim() {
     let highsec_sys = 30_000_142u32; // Jita
     slash(&ctx, &mut sess, &format!("/tr {highsec_sys}")).await;
     let err = rpc(&ctx, &mut sess, "structureDeployment", "Anchor", &[PyRep::Integer(hub_item), PyRep::String("Sov Hub Bad".into())]).await.unwrap_err();
-    assert_eq!(err.code, "CannotAnchorSovHubOutsideNullSec");
+    assert_eq!(err.code, "CantAnchor");
 
     // Return to nullsec
     slash(&ctx, &mut sess, &format!("/tr {sys_id}")).await;
@@ -103,7 +103,7 @@ async fn test_live_sov_hub_anchor_and_claim() {
     // Negative 2: Cannot anchor a second Sov Hub in the same system
     let hub_item2 = give_item(&ctx, &mut sess, TYPE_SOVEREIGNTY_HUB, 1).await;
     let err2 = rpc(&ctx, &mut sess, "structureDeployment", "Anchor", &[PyRep::Integer(hub_item2), PyRep::String("Dup Sov Hub".into())]).await.unwrap_err();
-    assert_eq!(err2.code, "SovHubAlreadyPresent");
+    assert_eq!(err2.code, "CantAnchorInfrastructureHubAnotherHubPresent");
 
     // Advance clock past 900s onlining timer
     ctx.advance_secs(905);

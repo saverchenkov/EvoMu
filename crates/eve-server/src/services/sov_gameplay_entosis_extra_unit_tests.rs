@@ -47,12 +47,12 @@ fn vulnerability_window_timestamp_modes_and_flex_pharolux_low_power_guards() {
         Some(UPGRADE_CYNOSURAL_NAVIGATION)
     );
 
-    // MissingSovereigntyHub when no hub in null_sys
+    // CantAnchorNoInfrastructureHub when no hub in null_sys
     assert_eq!(
         require_flex_sov_upgrade_online(&ctx, null_sys, TYPE_PHAROLUX_CYNO_BEACON)
             .unwrap_err()
             .code,
-        "MissingSovereigntyHub"
+        "CantAnchorNoInfrastructureHub"
     );
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -104,7 +104,7 @@ fn vulnerability_window_timestamp_modes_and_flex_pharolux_low_power_guards() {
         require_flex_sov_upgrade_online(&ctx, null_sys, TYPE_PHAROLUX_CYNO_BEACON)
             .unwrap_err()
             .code,
-        "RequiredSovUpgradeOffline"
+        "CantAnchorMissingUpgrade"
     );
 }
 
@@ -157,32 +157,32 @@ async fn precheck_entosis_activation_all_error_branches_and_range_boundary() {
         );
     });
 
-    // 2. CharNotFound & MustBeInAlliance
+    // 2. NotFound & DeniedActivateEntosisRequiresAllianceMembership
     assert_eq!(
         precheck_entosis_activation(&ctx, hub_id, ship_id, 777_777_777)
             .await
             .unwrap_err()
             .code,
-        "CharNotFound"
+        "NotFound"
     );
     assert_eq!(
         precheck_entosis_activation(&ctx, hub_id, ship_id, no_ally_char)
             .await
             .unwrap_err()
             .code,
-        "MustBeInAlliance"
+        "DeniedActivateEntosisRequiresAllianceMembership"
     );
 
-    // 3. SovHubAlreadyReinforced
+    // 3. DeniedActivateTargetCurrentlyInvulnerableToEntosis (reinforced)
     assert_eq!(
         precheck_entosis_activation(&ctx, hub_id, ship_id, att_char)
             .await
             .unwrap_err()
             .code,
-        "SovHubAlreadyReinforced"
+        "DeniedActivateTargetCurrentlyInvulnerableToEntosis"
     );
 
-    // 4. SovHubInvulnerableOutsideWindow
+    // 4. DeniedActivateTargetCurrentlyInvulnerableToEntosis (outside window)
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.get_mut(&hub_id).unwrap().state = "ShieldVulnerable".into();
         snap.sov_runtime
@@ -194,10 +194,10 @@ async fn precheck_entosis_activation_all_error_branches_and_range_boundary() {
             .await
             .unwrap_err()
             .code,
-        "SovHubInvulnerableOutsideWindow"
+        "DeniedActivateTargetCurrentlyInvulnerableToEntosis"
     );
 
-    // 5. ShipNotInSpace & TargetOutOfEntosisRange (250,000.1 m fails, 250,000.0 m passes)
+    // 5. ShipNotInSpace & TargetNotWithinRangeGeneric (250,000.1 m fails, 250,000.0 m passes)
     ctx.db.with_mut_snapshot(|snap| {
         snap.sov_runtime.adm_vulnerability_windows.insert(hub_id, (0, 0));
     });
@@ -230,7 +230,7 @@ async fn precheck_entosis_activation_all_error_branches_and_range_boundary() {
             .await
             .unwrap_err()
             .code,
-        "TargetOutOfEntosisRange"
+        "TargetNotWithinRangeGeneric"
     );
 
     sys_h
@@ -1045,10 +1045,10 @@ async fn mercden_anchor_extract_repair_special_damage_and_aftermath_full_matrix(
     assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "ShipNotInSpace");
     sess.station_id = None;
     sess.solar_system_id = None;
-    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "NoSolarSystem");
+    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "UnMachoDestination");
     sess.solar_system_id = Some(sys_id);
     sess.ship_id = None;
-    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "NoActiveShip");
+    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "UnMachoDestination");
     sess.ship_id = Some(ship_id);
     assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "ShipNotInSpace");
 
@@ -1083,32 +1083,32 @@ async fn mercden_anchor_extract_repair_special_damage_and_aftermath_full_matrix(
             mode: MovementMode::Stop,
         })
         .await;
-    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "SovereigntyNullsecRequired");
+    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CantAnchor");
     sess.solar_system_id = Some(sys_id);
 
-    // SkyhookNotFound -> restore skyhook -> MercenaryDenTooFarFromSkyhook
+    // RequiresNearbySkyhook -> restore skyhook -> RequiresNearbySkyhook
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.get_mut(&skyhook_id).unwrap().state = "Destroyed".into();
     });
-    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "SkyhookNotFound");
+    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "MercenaryDen_DeploymentFailed_RequiresNearbySkyhook");
     ctx.db.with_mut_snapshot(|snap| {
         snap.structures.get_mut(&skyhook_id).unwrap().state = "ShieldVulnerable".into();
     });
-    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "MercenaryDenTooFarFromSkyhook");
+    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "MercenaryDen_DeploymentFailed_RequiresNearbySkyhook");
 
-    // Move ship near skyhook; test SkyhookPlanetUnknown -> DenPlanetMismatch -> PlanetNotTemperate -> SovereigntyNotClaimed -> CapExceeded
+    // Move ship near skyhook; test InvalidState -> InvalidArgument -> MustBeTemperatePlanet -> InvalidState -> SkillLimits
     let _ = sys_handle.set_ball_position(ship_id, temp_pos + DVec3::new(1_000.0, 0.0, 0.0)).await;
-    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "SkyhookPlanetUnknown");
-    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_id), PyRep::Integer(skyhook_id), PyRep::Integer(non_temp_planet_id)]).await.unwrap_err().code, "PlanetNotTemperate");
+    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "InvalidState");
+    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_id), PyRep::Integer(skyhook_id), PyRep::Integer(non_temp_planet_id)]).await.unwrap_err().code, "MercenaryDen_DeploymentFailed_MustBeTemperatePlanet");
     ctx.db.with_mut_snapshot(|snap| {
         snap.sov_runtime.skyhook_planets.insert(skyhook_id, temp_planet_id);
     });
-    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_id), PyRep::Integer(skyhook_id), PyRep::Integer(non_temp_planet_id)]).await.unwrap_err().code, "DenPlanetMismatch");
-    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_id)]).await.unwrap_err().code, "SovereigntyNotClaimed");
+    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_id), PyRep::Integer(skyhook_id), PyRep::Integer(non_temp_planet_id)]).await.unwrap_err().code, "InvalidArgument");
+    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_id)]).await.unwrap_err().code, "InvalidState");
     ctx.db.with_mut_snapshot(|snap| {
         snap.system_states.entry(sys_id).or_default().sov_alliance_id = Some(alliance_id);
     });
-    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_id)]).await.unwrap_err().code, "MercenaryDenCapExceeded");
+    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_id)]).await.unwrap_err().code, "MercenaryDen_DeploymentFailed_SkillLimits");
     ctx.db.with_mut_snapshot(|snap| {
         snap.skills.entry(char_id).or_default().insert(
             TYPE_MERCENARY_DEN_MANAGEMENT,
@@ -1117,10 +1117,10 @@ async fn mercden_anchor_extract_repair_special_damage_and_aftermath_full_matrix(
     });
 
     // Item ownership/cargo/locked/missing guards
-    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(999_888_777)]).await.unwrap_err().code, "MissingMercenaryDenItem");
-    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_other)]).await.unwrap_err().code, "ItemOwnershipViolation");
-    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_2)]).await.unwrap_err().code, "ItemNotInCargo");
-    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_locked)]).await.unwrap_err().code, "ItemLockedInContractOrJob");
+    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(999_888_777)]).await.unwrap_err().code, "NotFound");
+    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_other)]).await.unwrap_err().code, "OwnershipOrLocationViolation");
+    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_2)]).await.unwrap_err().code, "InvalidState");
+    assert_eq!(handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_locked)]).await.unwrap_err().code, "ItemLocked");
 
     // Anchor success via 10-arg form
     let anchor_args = vec![
@@ -1142,13 +1142,13 @@ async fn mercden_anchor_extract_repair_special_damage_and_aftermath_full_matrix(
     let den_id = anchor_ok.dict_get("denID").and_then(|v| v.as_i64()).expect("denID");
     assert_eq!(
         handle_anchor_mercenary_den_rpc(&ctx, &mut sess, &[PyRep::Integer(den_item_id)]).await.unwrap_err().code,
-        "MercenaryDenAlreadyAnchoredOnSkyhook"
+        "MercenaryDen_DeploymentFailed_SkyhookAlreadyOccupied"
     );
 
     // 2. Component extraction & guards
     assert_eq!(
         handle_mercden_component_call(&ctx, &sess, sys_id, char_id, ship_id, den_id, "mercenaryDen", "bad_method", &[]).await.unwrap_err().code,
-        "UnsupportedComponentCall"
+        "NotSupported"
     );
     assert_eq!(
         handle_mercden_component_call(&ctx, &sess, sys_id, char_id, ship_id + 99, den_id, "mercenaryDen", "extract_infomorphs", &[]).await.unwrap_err().code,
@@ -1156,15 +1156,15 @@ async fn mercden_anchor_extract_repair_special_damage_and_aftermath_full_matrix(
     );
     assert_eq!(
         handle_mercden_component_call(&ctx, &sess, sys_id, char_id, ship_id, den_id + 999, "mercenaryDen", "extract_infomorphs", &[]).await.unwrap_err().code,
-        "MercenaryDenNotFound"
+        "NotFound"
     );
     assert_eq!(
         handle_mercden_component_call(&ctx, &sess, sys_id, other_char_id, ship_id, den_id, "mercenaryDen", "extract_infomorphs", &[]).await.unwrap_err().code,
-        "NotMercenaryDenOwner"
+        "MercenaryDenUnknown"
     );
     assert_eq!(
         handle_mercden_component_call(&ctx, &sess, sys_id, char_id, ship_id, den_id, "mercenaryDen", "extract_infomorphs", &[]).await.unwrap_err().code,
-        "NoInfomorphsAvailable"
+        "InvalidState"
     );
 
     // Seed infomorphs + tax, reinforce then repair, then extract partial & full
@@ -1176,9 +1176,9 @@ async fn mercden_anchor_extract_repair_special_damage_and_aftermath_full_matrix(
     });
     assert_eq!(
         handle_mercden_component_call(&ctx, &sess, sys_id, char_id, ship_id, den_id, "mercenaryDen", "extract_infomorphs", &[]).await.unwrap_err().code,
-        "MercenaryDenReinforced"
+        "MercenaryDenExtractionDenied_Reinforced"
     );
-    assert_eq!(apply_mercenary_den_shield_repair(&ctx, sys_id, ship_id, den_id, 600.0).await.unwrap_err().code, "MercenaryDenStillInReinforcement");
+    assert_eq!(apply_mercenary_den_shield_repair(&ctx, sys_id, ship_id, den_id, 600.0).await.unwrap_err().code, "SovStructureReinforcedCantPerformOperation");
 
     clock.step_tick(20_000);
     // Partial repair < 50% then full restore >= 50%
@@ -1264,7 +1264,7 @@ async fn mercden_anchor_extract_repair_special_damage_and_aftermath_full_matrix(
     assert!(dispatch_special_structure_attack(&ctx, char_id, skyhook_id, TYPE_ORBITAL_SKYHOOK, false, 100.0, 6, &[]).await.is_ok());
     assert_eq!(
         dispatch_special_structure_attack(&ctx, char_id, skyhook2_id, 35832, false, 100.0, 7, &[]).await.unwrap_err().code,
-        "InvalidSpecialStructure"
+        "InvalidArgument"
     );
     handle_normal_structure_damage_aftermath(&ctx, 30_000_142, 0.9, char_id, ship_id, TYPE_TENEBREX_CYNO_JAMMER, "ArmorReinforced", true, ctx.now_unix());
 }
@@ -1626,8 +1626,8 @@ async fn sov_gameplay_weapon_damage_loot_drop_and_anchor_hub_validation_matrix()
     });
 
     // 1. Mercenary Den weapon damage lifecycle (not found -> destroyed -> expired window reset -> reinf -> partial hull -> destroy + loot)
-    assert_eq!(apply_mercenary_den_weapon_damage(&ctx, 99_999_777, 100.0).await.unwrap_err().code, "MercenaryDenNotFound");
-    assert_eq!(apply_mercenary_den_weapon_damage(&ctx, den_destroyed, 100.0).await.unwrap_err().code, "StructureDestroyed");
+    assert_eq!(apply_mercenary_den_weapon_damage(&ctx, 99_999_777, 100.0).await.unwrap_err().code, "NotFound");
+    assert_eq!(apply_mercenary_den_weapon_damage(&ctx, den_destroyed, 100.0).await.unwrap_err().code, "InvalidState");
     let reset_res = apply_mercenary_den_weapon_damage(&ctx, den_expired, 500.0).await.expect("expired reset");
     assert_eq!(reset_res.dict_get("state").and_then(PyRep::as_str), Some("ShieldVulnerable"));
 
@@ -1664,16 +1664,16 @@ async fn sov_gameplay_weapon_damage_loot_drop_and_anchor_hub_validation_matrix()
     sess.ship_id = Some(ship_id);
 
     sess.station_id = Some(60_003_760);
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "ShipDocked");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "ShipNotInSpace");
     sess.station_id = None;
     sess.solar_system_id = Some(30_000_142);
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CannotAnchorSovHubOutsideNullSec");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CantAnchor");
     sess.solar_system_id = Some(sys_id);
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CorpRoleDenied");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CantAnchorGantryInsufficientRoles");
 
-    // Stale session.corp_role = ROLE_DIRECTOR without DB role must remain CorpRoleDenied.
+    // Stale session.corp_role = ROLE_DIRECTOR without DB role must remain CantAnchorGantryInsufficientRoles.
     sess.corp_role = eve_db::corp_roles::ROLE_DIRECTOR;
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CorpRoleDenied");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CantAnchorGantryInsufficientRoles");
 
     sess.corp_role = 0;
     ctx.db.with_mut_snapshot(|snap| {
@@ -1682,16 +1682,16 @@ async fn sov_gameplay_weapon_damage_loot_drop_and_anchor_hub_validation_matrix()
         corp.member_roles.insert(char_id, eve_db::corp_roles::ROLE_DIRECTOR);
         snap.system_states.entry(sys_id).or_default().sov_alliance_id = Some(ally_id + 1);
     });
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "SovereigntyHeldByAnotherAlliance");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[]).await.unwrap_err().code, "CantAnchorStructureRequiresSovereignty");
 
     ctx.db.with_mut_snapshot(|snap| {
         snap.system_states.entry(sys_id).or_default().sov_alliance_id = Some(ally_id);
     });
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(hub_other)]).await.unwrap_err().code, "ItemOwnershipViolation");
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(hub_station)]).await.unwrap_err().code, "ItemNotInCargo");
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(hub_locked)]).await.unwrap_err().code, "ItemLockedInContractOrJob");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(hub_other)]).await.unwrap_err().code, "OwnershipOrLocationViolation");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(hub_station)]).await.unwrap_err().code, "InvalidState");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(hub_locked)]).await.unwrap_err().code, "ItemLocked");
     assert!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(hub_ok), PyRep::String("Cov Anchor Hub".into())]).await.is_ok());
-    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(hub_ok)]).await.unwrap_err().code, "SovHubAlreadyPresent");
+    assert_eq!(handle_anchor_sov_hub_rpc(&ctx, &mut sess, &[PyRep::Integer(hub_ok)]).await.unwrap_err().code, "CantAnchorInfrastructureHubAnotherHubPresent");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1838,7 +1838,7 @@ async fn precheck_entosis_link_filter_clauses_and_tick_merc_den_precheck_mutants
             .await
             .unwrap_err()
             .code,
-        "CannotEntosisFriendlyStructure"
+        "PermissionDenied"
     );
     assert!(precheck_entosis_activation(&ctx, hub_id, att_ship, att_char)
         .await
