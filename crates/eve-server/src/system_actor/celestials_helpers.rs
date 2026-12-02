@@ -737,21 +737,28 @@ fn resolve_post_warp_char_id(
     pctx: &protection::ActorProtectionMutCtx<'_>,
     ball_id: BallId,
 ) -> Option<super::CharacterId> {
-    pctx.ballpark
-        .ball_slim_meta
-        .get(&ball_id)
+    let slim_opt = pctx.ballpark.ball_slim_meta.get(&ball_id);
+    slim_opt
         .and_then(|m| m.char_id)
         .filter(|&cid| cid > 0)
         .or_else(|| pctx.actor_st.warp_state.active_warps.get(&ball_id).copied())
         .or_else(|| {
-            pctx.actor_st.db_opt.as_deref().and_then(|db| {
-                db.published_snapshot_arc()
-                    .characters
-                    .values()
-                    .find(|c| c.active_ship_id == ball_id)
-                    .map(|c| c.character_id)
+            let db = pctx.actor_st.db_opt.as_deref()?;
+            let snap = db.published_snapshot_arc();
+            [
+                slim_opt.map(|m| m.owner_id),
+                snap.items.get(&ball_id).map(|i| i.owner_id),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|&oid| oid > 0)
+            .find(|&oid| {
+                snap.characters
+                    .get(&oid)
+                    .is_some_and(|c| c.active_ship_id == ball_id)
             })
         })
+        .filter(|&cid| cid > 0)
 }
 
 fn emit_post_warp_action_side_effects(
