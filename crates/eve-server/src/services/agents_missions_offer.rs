@@ -7,7 +7,8 @@ use super::{
     is_agent_colocated, is_fw_agent, is_rnd_agent, is_storyline_agent_type, is_storyline_template,
     load_epic_arc_states, load_rnd_research_entries, mission_bonus_window_secs,
     mission_matches_agent_pool_with_sde, mission_offer_duration_secs, mission_offer_selection_seed,
-    resolve_courier_mission_details, resolve_epic_arc_id_for_agent, resolve_fw_warzone_system,
+    resolve_courier_mission_details, resolve_entry_epic_arc_id, resolve_epic_arc_id_for_agent,
+    resolve_fw_warzone_system,
     resolve_heraldry_mission_details, resolve_initial_encounter_wave,
     resolve_mining_mission_details, resolve_trade_mission_details, rnd_tritanium_required_qty,
     select_weighted_mission_template, AgentDialogueAction, CharacterMissionRewards,
@@ -149,7 +150,7 @@ pub(super) async fn handle_mission_offer_action(
         let (arc_id, _) = resolve_epic_arc_id_for_agent(ctx, agent_id);
         let on_cd = ctx.db.with_snapshot(|snap| {
             load_epic_arc_states(snap, char_id).iter().any(|a| {
-                a.epic_arc_id == arc_id
+                resolve_entry_epic_arc_id(ctx, a) == arc_id
                     && a.cooldown_until_unix.is_some_and(|until| now < until)
             })
         });

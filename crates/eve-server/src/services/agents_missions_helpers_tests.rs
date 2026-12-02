@@ -341,28 +341,25 @@ async fn wave4_courier_min_qty_clamp_missing_sde_mission_quit_and_bookmark_fallb
                 .granted_courier_item_id(Some(55_999))
                 .granted_courier_qty(0),
         );
-        if let Some((_, bm)) = snap.bookmarks.iter().next().map(|(id, b)| (*id, b.clone())) {
-            let mut m_bm = bm.clone();
-            m_bm.bookmark_id = 77_001;
-            m_bm.owner_id = char_id;
-            m_bm.solar_system_id = 30_000_142;
-            m_bm.memo = "Mission Pocket Destination".into();
-            snap.bookmarks.insert(77_001, m_bm);
-
-            let mut keep_bm = bm.clone();
-            keep_bm.bookmark_id = 77_002;
-            keep_bm.owner_id = char_id;
-            keep_bm.solar_system_id = 30_000_142;
-            keep_bm.memo = "Keep Safe Bookmark".into();
-            snap.bookmarks.insert(77_002, keep_bm);
-
-            let mut linked_bm = bm;
-            linked_bm.bookmark_id = 77_003;
-            linked_bm.owner_id = char_id;
-            linked_bm.solar_system_id = 30_000_142;
-            linked_bm.memo = "Mission Pocket Destination".into();
-            snap.bookmarks.insert(77_003, linked_bm);
-        }
+        let make_bm = |bookmark_id: i64, memo: &str| eve_db::BookmarkRecord {
+            bookmark_id,
+            owner_id: char_id,
+            solar_system_id: 30_000_142,
+            label: format!("Bookmark {bookmark_id}"),
+            x: 1_000.0,
+            y: 2_000.0,
+            z: 3_000.0,
+            item_id: None,
+            memo: memo.into(),
+            folder_id: None,
+            is_shared: false,
+        };
+        snap.bookmarks
+            .insert(77_001, make_bm(77_001, "Mission Pocket Destination"));
+        snap.bookmarks
+            .insert(77_002, make_bm(77_002, "Keep Safe Bookmark"));
+        snap.bookmarks
+            .insert(77_003, make_bm(77_003, "Mission Pocket Destination"));
         mission_fixture::insert(
             snap,
             MissionFixture::accepted(char_id, 998, 3_018_921, 30_000_142)

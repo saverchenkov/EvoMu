@@ -413,7 +413,7 @@ pub(crate) fn resolve_v24_epic_arc_for_mission(
 /// Coalesces any pre-existing legacy `1..=7` `EpicArcStateEntry` rows onto the canonical V24
 /// `epic_arc_id` from `ctx.sde.epic_arcs` (read-compatibility for persisted snapshots while all
 /// new writes use canonical SDE arc IDs).
-fn resolve_entry_epic_arc_id(ctx: &ServerContext, entry: &EpicArcStateEntry) -> u32 {
+pub(crate) fn resolve_entry_epic_arc_id(ctx: &ServerContext, entry: &EpicArcStateEntry) -> u32 {
     if ctx.sde.epic_arcs.contains_key(&entry.epic_arc_id) {
         return entry.epic_arc_id;
     }
@@ -2363,7 +2363,11 @@ pub fn handle_special_dialogue_action(
             let (arc_id, faction_id) = resolve_epic_arc_id_for_agent(ctx, agent_id);
             ctx.db.with_mut_snapshot(|snap| {
                 let mut arcs = load_epic_arc_states(snap, char_id);
-                if let Some(arc) = arcs.iter_mut().find(|a| a.epic_arc_id == arc_id) {
+                if let Some(arc) = arcs
+                    .iter_mut()
+                    .find(|a| resolve_entry_epic_arc_id(ctx, a) == arc_id)
+                {
+                    arc.epic_arc_id = arc_id;
                     arc.chosen_branch = Some(branch_name.clone());
                     arc.chapter = arc.chapter.max(2);
                 } else {
@@ -2559,7 +2563,7 @@ pub(crate) fn handle_agent_has_epic_missions_for_character(
         eff > -2.0
             && !load_epic_arc_states(snap, char_id)
                 .iter()
-                .any(|a| a.epic_arc_id == arc_id && a.cooldown_until_unix.is_some_and(|until| now_unix < until))
+                .any(|a| resolve_entry_epic_arc_id(ctx, a) == arc_id && a.cooldown_until_unix.is_some_and(|until| now_unix < until))
     });
     Some(Ok(PyRep::Bool(available)))
 }

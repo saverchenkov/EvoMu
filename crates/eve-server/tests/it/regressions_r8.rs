@@ -645,6 +645,9 @@ async fn test_review_r8_regressions() {
     ctx.advance_secs(15);
     ctx.dispatch_rpc(&mut s2, "stationSvc", None, "Dock", &[PyRep::Integer(jita_agent_station)], &kw, None).await.unwrap();
     ctx.dispatch_rpc(&mut s2, "agentMgr", None, "DoAction", &[PyRep::Integer(6), PyRep::Integer(s2_mid_1)], &kw, None).await.unwrap();
+    // Undock s2 back into Jita space so subsequent dock_character(90_000_002, 60_003_760) moves ship 100_000_002 into Jita 4-4.
+    ctx.advance_secs(15);
+    ctx.dispatch_rpc(&mut s2, "stationSvc", None, "Undock", &[], &kw, None).await.unwrap();
 
     // s1 is already docked at `jita_agent_station` from turning in `s1_mids[1]`.
     // RemoveOfferFromJournal must reject Accepted missions (`InvalidMissionState`), while DoAction(11) Quit despawns the pocket NPC and clears the journal entry.

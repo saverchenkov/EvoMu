@@ -3818,6 +3818,8 @@ async fn missions_colocation_bookmarks_remote_burner_defer_keywords_and_waves() 
                 now + 3_600,
                 None,
             )
+            .required_delivery_type_id(Some(34))
+            .required_delivery_qty(10)
             .origin_station_id(Some(st_id))
             .destination_station_id(Some(st_id)),
         );

@@ -637,7 +637,6 @@ pub(crate) fn parse_agent_warp_args<'a>(
 pub(crate) struct SelectedMissionWarp {
     pub(crate) mission: MissionInstance,
     pub(crate) bookmark_id: Option<i64>,
-    pub(crate) explicit_bookmark_selected: bool,
     pub(crate) matched_by: MissionLocationRef,
 }
 
@@ -659,11 +658,9 @@ fn select_mission_with_journal_ordinal(
     idx: usize,
 ) -> Option<SelectedMissionWarp> {
     let bm_id = bms.get(idx)?.bookmark_id;
-    let explicit_bookmark_selected = idx > 0 || mission.bookmark_id != Some(bm_id);
     Some(SelectedMissionWarp {
         mission: mission.clone(),
         bookmark_id: Some(bm_id),
-        explicit_bookmark_selected,
         matched_by: MissionLocationRef::JournalOrdinal { index: idx },
     })
 }
@@ -672,22 +669,19 @@ fn select_default_zero_location(
     bms: &[&BookmarkRecord],
     mission: &MissionInstance,
 ) -> SelectedMissionWarp {
-    let (bookmark_id, explicit_bookmark_selected, matched_by) = match bms.first() {
+    let (bookmark_id, matched_by) = match bms.first() {
         Some(bm) => (
             Some(bm.bookmark_id),
-            mission.bookmark_id != Some(bm.bookmark_id),
             MissionLocationRef::JournalOrdinal { index: 0 },
         ),
         None => (
             mission.bookmark_id,
-            false,
             MissionLocationRef::DefaultMissionLocation,
         ),
     };
     SelectedMissionWarp {
         mission: mission.clone(),
         bookmark_id,
-        explicit_bookmark_selected,
         matched_by,
     }
 }
@@ -703,7 +697,6 @@ fn select_scoped_mission_location(
         return Some(SelectedMissionWarp {
             mission: mission.clone(),
             bookmark_id: mission.bookmark_id,
-            explicit_bookmark_selected: false,
             matched_by: MissionLocationRef::DefaultMissionLocation,
         });
     };
@@ -720,7 +713,6 @@ fn select_scoped_mission_location(
         return Some(SelectedMissionWarp {
             mission: mission.clone(),
             bookmark_id: Some(bm_id),
-            explicit_bookmark_selected: true,
             matched_by: MissionLocationRef::ExplicitBookmark { bookmark_id: bm_id },
         });
     }
@@ -728,7 +720,6 @@ fn select_scoped_mission_location(
         return Some(SelectedMissionWarp {
             mission: mission.clone(),
             bookmark_id: mission.bookmark_id,
-            explicit_bookmark_selected: false,
             matched_by: MissionLocationRef::MissionOrAgentId { id: loc },
         });
     }
@@ -776,7 +767,6 @@ pub(crate) fn find_accepted_mission_for_warp(
             return Some(SelectedMissionWarp {
                 mission: m.clone(),
                 bookmark_id: m.bookmark_id,
-                explicit_bookmark_selected: false,
                 matched_by: MissionLocationRef::DefaultMissionLocation,
             });
         };
@@ -793,7 +783,6 @@ pub(crate) fn find_accepted_mission_for_warp(
                 return Some(SelectedMissionWarp {
                     mission: m.clone(),
                     bookmark_id: Some(bm_id),
-                    explicit_bookmark_selected: true,
                     matched_by: MissionLocationRef::ExplicitBookmark { bookmark_id: bm_id },
                 });
             }
@@ -805,7 +794,6 @@ pub(crate) fn find_accepted_mission_for_warp(
             return Some(SelectedMissionWarp {
                 mission: m.clone(),
                 bookmark_id: m.bookmark_id,
-                explicit_bookmark_selected: false,
                 matched_by: MissionLocationRef::MissionOrAgentId { id: loc },
             });
         }
@@ -1037,7 +1025,11 @@ pub(crate) async fn resolve_agent_warp_target(
                 ) {
                     let m = &sel.mission;
                     if let Some(bmid) = sel.bookmark_id.filter(|_| {
-                        sel.explicit_bookmark_selected && raw_loc_num.is_some_and(|n| n > 0)
+                        matches!(
+                            sel.matched_by,
+                            MissionLocationRef::ExplicitBookmark { .. }
+                                | MissionLocationRef::JournalOrdinal { .. }
+                        )
                     }) {
                         let now_unix = ctx.now_unix();
                         let bm_station =

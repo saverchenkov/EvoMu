@@ -535,7 +535,7 @@ fn non_courier_delivery_excludes_fitted_non_empty_locked_and_handles_trit_and_no
     );
     assert!(snap.items.contains_key(&99_300_010));
 
-    // 3. req_tid == 34 (Tritanium) allows consuming from active_ship_id Cargo/OreHold even when is_mining_mission == false!
+    // 3. allow_ship_cargo_delivery == true (mining / R&D turn-in) allows consuming Tritanium (34) from active_ship_id Cargo/OreHold.
     snap.items.insert(
         99_300_020,
         InventoryItemRecord {
@@ -556,7 +556,7 @@ fn non_courier_delivery_excludes_fitted_non_empty_locked_and_handles_trit_and_no
         34,
         40,
         false,
-        false,
+        true,
         Some(agent_station),
         Some(agent_station),
         Some(ship_id),
@@ -564,7 +564,7 @@ fn non_courier_delivery_excludes_fitted_non_empty_locked_and_handles_trit_and_no
         None,
         false,
     )
-    .expect("tritanium (type 34) accepted from ship cargo even on non-mining mission");
+    .expect("tritanium (type 34) accepted from ship cargo when allow_ship_cargo_delivery is true");
     assert!(!snap.items.contains_key(&99_300_020));
 
     // 4. agent_station_id == None skips docked station check and consumes Hangar item in any station;
@@ -659,8 +659,8 @@ fn non_courier_delivery_excludes_fitted_non_empty_locked_and_handles_trit_and_no
         50,
         false,
         false,
-        Some(station_a),
-        Some(station_a),
+        Some(agent_station),
+        Some(agent_station),
         Some(ship_id),
         None,
         None,

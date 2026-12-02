@@ -1546,9 +1546,14 @@ async fn agent_warp_guards_reject_docked_cloaked_and_scrambled_without_mutating_
     .unwrap_err();
     assert_eq!(err_in_warp.code, CODE_SHIP_ALREADY_IN_WARP);
 
-    // 7. Reset ball to Stop and verify valid WarpToLocation succeeds
-    let _ = sys_handle
-        .set_movement_mode(ship_id, eve_destiny::MovementMode::Stop)
+    // 7. Reset ball to Stop directly in ballpark (set_movement_mode forbids Stop during Cruising warp)
+    //    and verify valid WarpToLocation succeeds.
+    sys_handle
+        .test_with_ballpark_mut_async(move |bp| {
+            if let Some(b) = bp.balls.get_mut(&ship_id) {
+                b.mode = eve_destiny::MovementMode::Stop;
+            }
+        })
         .await;
     let warp_ok = handle_with_bound(
         &ctx,
