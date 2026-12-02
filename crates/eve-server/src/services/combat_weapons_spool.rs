@@ -356,11 +356,13 @@ pub async fn handle_ship_or_npc_destruction(
     let active_ship_vcid =
         crate::services::combat_crimewatch::combat_missiles_aoe::active_ship_victim_char_id(
             ctx,
+            sys_id,
             target_ball_id,
         );
     let is_corp_ship =
         crate::services::combat_crimewatch::combat_missiles_aoe::is_corp_owned_ship_ball(
             ctx,
+            sys_id,
             target_ball_id,
         );
     if target_item_cat_id_opt == Some(6) {
@@ -762,11 +764,12 @@ pub async fn handle_ship_or_npc_destruction(
         if bounty > 0.0 {
             let supp_mult = crate::services::security_mgr::insurgency_suppression_bounty_and_sec_multiplier(ctx, sys_id);
             let eff_bounty = bounty * supp_mult;
-            let bounty_newly_credited = npc_runtime_store::with_mut_world_and_npc_runtime(
+            let bounty_newly_credited = npc_runtime_store::with_mut_world_and_system_npc_runtime(
                 &ctx.db,
                 &ctx.systems.npc_runtime_lock(),
-                |snap, rt| {
-                    let _ = rt.destroyed_npc_cache.remove(&target_ball_id);
+                sys_id,
+                |snap, part| {
+                    let _ = part.destroyed_npc_cache.remove(&target_ball_id);
                     let cw = snap.combat_crimewatch_state.as_inner_mut();
                     if attacker_char_id > 0 && cw.bounty_credited_balls.insert(target_ball_id) {
                         cw.pending_bounty_tick_started_unix

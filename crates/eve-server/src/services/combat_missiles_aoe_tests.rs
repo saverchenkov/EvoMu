@@ -189,8 +189,8 @@ async fn non_ship_ball_cleanup_fails_courier_and_npc_destruction_clears_state() 
 
     assert!(is_combatant_ship_or_entity_ball(&ctx, ship_id, 587));
     assert!(!is_combatant_ship_or_entity_ball(&ctx, container_id, 26_470));
-    assert_eq!(active_ship_victim_char_id(&ctx, ship_id), Some(char_id));
-    assert_eq!(active_ship_victim_char_id(&ctx, container_id), None);
+    assert_eq!(active_ship_victim_char_id(&ctx, sys_id, ship_id), Some(char_id));
+    assert_eq!(active_ship_victim_char_id(&ctx, sys_id, container_id), None);
 
     spawn_missile_target_ball(&ctx, sys_id, container_id, 26_470, DVec3::ZERO, 100.0, 0.0, 50.0, 0.0).await;
     ctx.db.with_mut_snapshot(|snap| {
@@ -634,13 +634,13 @@ async fn mto_site_ball_excluded_from_capsuleer_death_and_completed_on_missile_or
         (snap.characters[&char_id].balance, snap.killmails.len(), npc_kills_before)
     });
 
-    assert_eq!(active_ship_victim_char_id(&ctx, ship_id), Some(char_id));
+    assert_eq!(active_ship_victim_char_id(&ctx, sys_id, ship_id), Some(char_id));
     assert_eq!(
-        active_ship_victim_char_id(&ctx, unpiloted_player_hull),
+        active_ship_victim_char_id(&ctx, sys_id, unpiloted_player_hull),
         Some(char_id)
     );
-    assert_eq!(active_ship_victim_char_id(&ctx, mto_ball_id), None);
-    assert_eq!(active_ship_victim_char_id(&ctx, npc_hull_id), None);
+    assert_eq!(active_ship_victim_char_id(&ctx, sys_id, mto_ball_id), None);
+    assert_eq!(active_ship_victim_char_id(&ctx, sys_id, npc_hull_id), None);
 
     spawn_missile_target_ball(&ctx, sys_id, mto_ball_id, 24_690, pos, 100.0, 100.0, 100.0, 100.0)
         .await;
@@ -756,8 +756,8 @@ async fn unpiloted_corp_ship_destroyed_by_missile_or_aoe_creates_corp_killmail_a
         snap.killmails.len()
     });
 
-    assert_eq!(active_ship_victim_char_id(&ctx, corp_ship_id), None);
-    assert!(is_corp_owned_ship_ball(&ctx, corp_ship_id));
+    assert_eq!(active_ship_victim_char_id(&ctx, sys_id, corp_ship_id), None);
+    assert!(is_corp_owned_ship_ball(&ctx, sys_id, corp_ship_id));
 
     spawn_missile_target_ball(&ctx, sys_id, corp_ship_id, 587, pos, 100.0, 100.0, 100.0, 100.0)
         .await;

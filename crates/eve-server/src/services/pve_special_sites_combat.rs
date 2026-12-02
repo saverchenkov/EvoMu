@@ -1259,8 +1259,8 @@ pub async fn on_special_site_npc_destroyed_core(
                 .filter(|&bid| bid != npc_ball_id)
                 .collect();
             if !to_remove.is_empty() {
-                npc_runtime_store::mutate(&_systems.npc_runtime_lock(), |rt| {
-                    let _ = rt.remove_npc_entities_in_system(solar_system_id, to_remove);
+                npc_runtime_store::mutate_system(&_systems.npc_runtime_lock(), solar_system_id, |part| {
+                    let _ = part.remove_npc_entities(to_remove);
                 });
             }
             if let Some(sys_handle) = _systems.get_handle(solar_system_id) {

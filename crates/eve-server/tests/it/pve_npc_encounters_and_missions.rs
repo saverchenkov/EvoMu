@@ -544,8 +544,8 @@ async fn test_encounter_site_destruction_trigger_and_wave_progression() {
     assert_eq!(wave1_balls.len(), 2);
     let trigger_ball_1 = wave1_balls[0];
 
-    eve_server::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        let enc = rt.encounter_waves.get(&encounter_id).expect("Encounter director");
+    eve_server::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), SYS_JITA, |part| {
+        let enc = part.encounter_waves.get(&encounter_id).expect("Encounter director");
         assert_eq!(enc.current_wave, 1);
         assert_eq!(enc.trigger_ball_id, trigger_ball_1);
         assert!(!enc.completed);
@@ -564,8 +564,8 @@ async fn test_encounter_site_destruction_trigger_and_wave_progression() {
     // Hull reduced to 0; handle_npc_destroyed_in_space runs via npc_death_hook
     // Verify Wave 2 spawned with authentic types [2379, 2381]
     let (wave2_balls, trigger_ball_2) =
-        eve_server::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-            let enc = rt.encounter_waves.get(&encounter_id).expect("Encounter director");
+        eve_server::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), SYS_JITA, |part| {
+            let enc = part.encounter_waves.get(&encounter_id).expect("Encounter director");
             assert_eq!(enc.current_wave, 2, "Wave 2 must be triggered upon trigger NPC destruction");
             assert!(!enc.completed);
             (enc.active_wave_ball_ids.clone(), enc.trigger_ball_id)
@@ -621,8 +621,8 @@ async fn test_encounter_site_destruction_trigger_and_wave_progression() {
     }
 
     // Site completed!
-    eve_server::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        let enc = rt.encounter_waves.get(&encounter_id).expect("Encounter director");
+    eve_server::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), SYS_JITA, |part| {
+        let enc = part.encounter_waves.get(&encounter_id).expect("Encounter director");
         assert!(enc.completed, "Site must be marked completed when final wave is eliminated");
     });
 }

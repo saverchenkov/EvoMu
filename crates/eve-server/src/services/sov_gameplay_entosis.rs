@@ -543,9 +543,11 @@ pub fn record_rat_kill_military_index(
         ctx,
         solar_system_id,
         target_ball_id,
-    ) || crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.destroyed_npc_cache.contains_key(&target_ball_id)
-    });
+    ) || crate::services::npc_runtime_store::read_system(
+        &ctx.systems.npc_runtime_lock(),
+        solar_system_id,
+        |part| part.destroyed_npc_cache.contains_key(&target_ball_id),
+    );
     let in_fw_or_convoy = ctx.living_world.get_convoy(target_ball_id).is_some()
         || ctx.db.with_snapshot(|snap| {
             snap.fw_runtime

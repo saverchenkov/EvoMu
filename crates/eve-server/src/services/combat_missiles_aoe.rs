@@ -27,8 +27,12 @@ pub(crate) fn is_combatant_ship_or_entity_ball(ctx: &ServerContext, ball_id: i64
 /// Returns `Some(char_id)` if `ball_id` is a capsuleer ship (`category_id == 6`), resolving
 /// the active pilot, disconnected pilot, or character hull owner (for unpiloted ships in space, `#835`).
 /// MTO site balls and non-capsuleer/non-ship balls (drones, wrecks, jetcans, corpses, NPCs) return `None`.
-pub(crate) fn active_ship_victim_char_id(ctx: &ServerContext, ball_id: i64) -> Option<i64> {
-    if has_extended_npc_any_system(ctx, ball_id) {
+pub(crate) fn active_ship_victim_char_id(
+    ctx: &ServerContext,
+    sys_id: u32,
+    ball_id: i64,
+) -> Option<i64> {
+    if has_extended_npc(ctx, sys_id, ball_id) {
         return None;
     }
     ctx.db.with_snapshot(|snap| {
@@ -42,8 +46,8 @@ pub(crate) fn active_ship_victim_char_id(ctx: &ServerContext, ball_id: i64) -> O
 
 /// Returns `true` if `ball_id` is an unpiloted player-corporation ship (`category_id == 6`)
 /// tracked in `snap.items` and owned by a corporation in `snap.corporations`.
-pub(crate) fn is_corp_owned_ship_ball(ctx: &ServerContext, ball_id: i64) -> bool {
-    if has_extended_npc_any_system(ctx, ball_id) {
+pub(crate) fn is_corp_owned_ship_ball(ctx: &ServerContext, sys_id: u32, ball_id: i64) -> bool {
+    if has_extended_npc(ctx, sys_id, ball_id) {
         return false;
     }
     ctx.db.with_snapshot(|snap| {
@@ -130,7 +134,9 @@ pub async fn handle_destroyed_ball_from_missile_or_aoe(
         .await;
         return;
     }
-    if active_ship_victim_char_id(ctx, ball_id).is_some() || is_corp_owned_ship_ball(ctx, ball_id) {
+    if active_ship_victim_char_id(ctx, sys_id, ball_id).is_some()
+        || is_corp_owned_ship_ball(ctx, sys_id, ball_id)
+    {
         let _ = crate::combat::death_pipeline::on_ball_destroyed(
             ctx,
             sys_id,
@@ -139,9 +145,14 @@ pub async fn handle_destroyed_ball_from_missile_or_aoe(
             ball_pos,
         )
         .await;
-    } else if crate::services::npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.npc_entities.contains_key(&ball_id) || rt.destroyed_npc_cache.contains_key(&ball_id)
-    }) || ctx.living_world.get_convoy(ball_id).is_some()
+    } else if crate::services::npc_runtime_store::read_system(
+        &ctx.systems.npc_runtime_lock(),
+        sys_id,
+        |part| {
+            part.npc_entities.contains_key(&ball_id)
+                || part.destroyed_npc_cache.contains_key(&ball_id)
+        },
+    ) || ctx.living_world.get_convoy(ball_id).is_some()
         || ctx
             .sde
             .types

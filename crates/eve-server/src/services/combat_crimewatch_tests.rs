@@ -701,9 +701,8 @@ fn npc_runtime_mutations_and_sync_preserve_db_owned_crimewatch_fields_no_clobber
     });
 
     // Mutate runtime fields via `npc_runtime_store` and `sync_runtime_to_db`; none may clobber DB-owned fields.
-    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.npc_scrambled_ships
-            .insert(sys_id, std::collections::HashSet::from([ship_id]));
+    crate::services::npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
+        part.npc_scrambled_ships.insert(ship_id);
     });
     crate::services::drone_test_helpers::seed_active_drone(
         &ctx,
@@ -735,8 +734,8 @@ fn npc_runtime_mutations_and_sync_preserve_db_owned_crimewatch_fields_no_clobber
             tp_sig_bonus_pct: 0.0,
         },
     );
-    crate::services::npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-        rt.behavior_debugging_active.insert(char_id);
+    crate::services::npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
+        part.behavior_debugging_active.insert(char_id);
     });
     ctx.sync_runtime_to_db();
 
@@ -835,9 +834,10 @@ fn npc_runtime_mutations_and_sync_preserve_db_owned_crimewatch_fields_no_clobber
         assert!(!cw.extended_runtime_json.contains("authorized_shipping_storage"));
     });
     assert!(crate::services::drone_test_helpers::has_active_drone(&ctx, 77_001));
-    assert!(crate::services::npc_runtime_store::read(
+    assert!(crate::services::npc_runtime_store::read_system(
         &ctx.systems.npc_runtime_lock(),
-        |rt| rt.behavior_debugging_active.contains(&char_id),
+        sys_id,
+        |part| part.behavior_debugging_active.contains(&char_id),
     ));
 }
 
@@ -1031,8 +1031,7 @@ fn t4_npc_facade_mutations_perform_zero_world_db_transactions() {
     );
 }
 
-#[test]
-fn t9_no_direct_npc_runtime_lock_calls_outside_npc_runtime_store() {
+fn collect_prod_rs_compact_sources(extra_skip: &[&str]) -> Vec<(String, String)> {
     fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
@@ -1053,7 +1052,7 @@ fn t9_no_direct_npc_runtime_lock_calls_outside_npc_runtime_store() {
     files.sort();
     assert!(!files.is_empty());
 
-    let mut violations = Vec::new();
+    let mut out = Vec::new();
     for file in files {
         let rel = file
             .strip_prefix(&src_root)
@@ -1061,6 +1060,7 @@ fn t9_no_direct_npc_runtime_lock_calls_outside_npc_runtime_store() {
             .to_string_lossy()
             .replace('\\', "/");
         if rel == "services/npc_runtime_store.rs"
+            || extra_skip.contains(&rel.as_str())
             || rel.ends_with("_tests.rs")
             || rel.ends_with("_test_helpers.rs")
         {
@@ -1080,6 +1080,15 @@ fn t9_no_direct_npc_runtime_lock_calls_outside_npc_runtime_store() {
             .collect::<Vec<_>>()
             .join(" ");
         let compact: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
+        out.push((rel, compact));
+    }
+    out
+}
+
+#[test]
+fn t9_no_direct_npc_runtime_lock_calls_outside_npc_runtime_store() {
+    let mut violations = Vec::new();
+    for (rel, compact) in collect_prod_rs_compact_sources(&[]) {
         for pat in [
             "npc_runtime_lock().read",
             "npc_runtime_lock().write",
@@ -1098,5 +1107,55 @@ fn t9_no_direct_npc_runtime_lock_calls_outside_npc_runtime_store() {
     assert!(
         violations.is_empty(),
         "production files outside services/npc_runtime_store.rs must not lock npc_runtime directly: {violations:?}"
+    );
+}
+
+#[test]
+fn t6_r6_no_unlisted_cross_system_npc_runtime_calls_in_production() {
+    const CROSS_SYSTEM_CALLS: &[&str] = &[
+        "find_npc_system_id",
+        "mutate_npc_any_system",
+        "remove_npc_any_system",
+        "visit_all_partitions",
+        "replace_all_partitions",
+        "clear_all_partitions",
+        "remove_behavior_debugging_any_system",
+        "all_extended_npcs",
+        "extended_npc_ball_ids",
+        "extended_npc_count",
+        "get_extended_npc_any_system",
+        "has_extended_npc_any_system",
+        "remove_extended_npc_any_system",
+        "mutate_extended_npc_any_system",
+        "clear_all_extended_npcs",
+    ];
+
+    let allowed_for = |rel: &str| -> &[&str] {
+        match rel {
+            "services/combat_npc_ai.rs" => &["mutate_extended_npc_any_system"],
+            "services/space_entity_ops.rs" => &["remove_behavior_debugging_any_system"],
+            "sp6_lifecycle/cluster_tick.rs" => &["visit_all_partitions"],
+            "ops_telemetry.rs" => &["extended_npc_ball_ids"],
+            "router/context_runtime_persistence.rs" => &[
+                "visit_all_partitions",
+                "replace_all_partitions",
+                "clear_all_partitions",
+            ],
+            _ => &[],
+        }
+    };
+
+    let mut violations = Vec::new();
+    for (rel, compact) in collect_prod_rs_compact_sources(&["services/combat_crimewatch.rs"]) {
+        let allowed = allowed_for(&rel);
+        for &pat in CROSS_SYSTEM_CALLS {
+            if !allowed.contains(&pat) && compact.contains(pat) {
+                violations.push(format!("{rel}: {pat}"));
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "production files outside the R4/R6 allowlist must not call cross-system NPC runtime helpers: {violations:?}"
     );
 }

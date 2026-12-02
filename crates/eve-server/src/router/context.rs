@@ -719,7 +719,7 @@ impl ServerContext {
                     return;
                 }
                 let is_capsuleer_or_corp_ship =
-                    !crate::services::combat_crimewatch::has_extended_npc_any_system(&ctx, npc_id)
+                    !crate::services::combat_crimewatch::has_extended_npc(&ctx, sys_id, npc_id)
                         && ctx.db.with_snapshot(|snap| {
                     crate::combat::death_pipeline::resolve_capsuleer_ship_char_in_snap(snap, &ctx.sde, npc_id).is_some()
                         || crate::combat::death_pipeline::resolve_corp_ship_owner_in_snap(snap, &ctx.sde, npc_id).is_some()

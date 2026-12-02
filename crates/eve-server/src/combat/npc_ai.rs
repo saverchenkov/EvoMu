@@ -2813,29 +2813,38 @@ pub mod npc_test_helpers {
             .expect("create_if_missing=true always yields NpcSpawnManager")
     }
 
-    /// Marks `npc_ball_id` as active in runtime NPC behavior debugging.
-    pub fn enable_behavior_debugging(ctx: &ServerContext, npc_ball_id: i64) {
-        npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-            rt.behavior_debugging_active.insert(npc_ball_id);
+    /// Marks `npc_ball_id` as active in runtime NPC behavior debugging for `solar_system_id`.
+    pub fn enable_behavior_debugging(
+        ctx: &ServerContext,
+        solar_system_id: u32,
+        npc_ball_id: i64,
+    ) {
+        npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), solar_system_id, |part| {
+            part.behavior_debugging_active.insert(npc_ball_id);
         });
     }
 
-    /// Inserts or replaces a destroyed-NPC cache entry keyed by `ball_id`.
+    /// Inserts or replaces a destroyed-NPC cache entry keyed by `ball_id` in `entity.solar_system_id`.
     pub fn seed_destroyed_npc_cache(
         ctx: &ServerContext,
         ball_id: i64,
         entity: ExtendedNpcEntity,
     ) {
-        npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-            rt.destroyed_npc_cache.insert(ball_id, entity);
+        let solar_system_id = entity.solar_system_id;
+        npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), solar_system_id, |part| {
+            part.destroyed_npc_cache.insert(ball_id, entity);
         });
     }
 
     /// Returns `true` if `ball_id` is currently present in `destroyed_npc_cache`.
     pub fn has_destroyed_npc_cached(ctx: &ServerContext, ball_id: i64) -> bool {
-        npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-            rt.destroyed_npc_cache.contains_key(&ball_id)
-        })
+        let mut found = false;
+        npc_runtime_store::visit_all_partitions(&ctx.systems.npc_runtime_lock(), |_, part| {
+            if part.destroyed_npc_cache.contains_key(&ball_id) {
+                found = true;
+            }
+        });
+        found
     }
 
     /// Replaces the set of NPC-scrambled ship ball IDs tracked for `solar_system_id`.
@@ -2844,9 +2853,9 @@ pub mod npc_test_helpers {
         solar_system_id: u32,
         ships: impl IntoIterator<Item = i64>,
     ) {
-        npc_runtime_store::mutate(&ctx.systems.npc_runtime_lock(), |rt| {
-            rt.npc_scrambled_ships
-                .insert(solar_system_id, ships.into_iter().collect());
+        let ships: std::collections::HashSet<i64> = ships.into_iter().collect();
+        npc_runtime_store::mutate_system(&ctx.systems.npc_runtime_lock(), solar_system_id, |part| {
+            part.npc_scrambled_ships = ships;
         });
     }
 
@@ -2856,10 +2865,8 @@ pub mod npc_test_helpers {
         solar_system_id: u32,
         ship_id: i64,
     ) -> bool {
-        npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-            rt.npc_scrambled_ships
-                .get(&solar_system_id)
-                .is_some_and(|s| s.contains(&ship_id))
+        npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), solar_system_id, |part| {
+            part.npc_scrambled_ships.contains(&ship_id)
         })
     }
 
@@ -2868,8 +2875,8 @@ pub mod npc_test_helpers {
         ctx: &ServerContext,
         solar_system_id: u32,
     ) -> bool {
-        npc_runtime_store::read(&ctx.systems.npc_runtime_lock(), |rt| {
-            rt.npc_scrambled_ships.contains_key(&solar_system_id)
+        npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), solar_system_id, |part| {
+            !part.npc_scrambled_ships.is_empty()
         })
     }
 

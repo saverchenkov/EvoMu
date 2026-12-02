@@ -284,7 +284,7 @@ async fn step_ai_sync_early_returns_debugging_dead_cleanup_relay_warp_and_sleepe
             .await;
     }
 
-    enable_behavior_debugging(&ctx, debug_npc);
+    enable_behavior_debugging(&ctx, sys_id, debug_npc);
     let mut dbg_ent = make_test_npc_entity(debug_npc, 606, sys_id, "Pirate");
     dbg_ent.target_id = Some(debug_target);
     dbg_ent.damage_vector = DamageVector::new(100.0, 0.0, 0.0, 0.0);

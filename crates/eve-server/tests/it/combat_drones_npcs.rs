@@ -1335,9 +1335,10 @@ async fn test_c4_bounty_tick_dbs_ess_split_encounter_waves_and_sentry_guns() {
     let (_w1, b1, _l1) =
         destroy_specialized_npc_and_queue_bounty(&ctx, nullsec_sys_id, wave1_balls[0], char_id).await;
     assert!(b1 > 0.0);
-    let current_wave = eve_server::services::npc_runtime_store::read(
+    let current_wave = eve_server::services::npc_runtime_store::read_system(
         &ctx.systems.npc_runtime_lock(),
-        |rt| rt.encounter_waves[&500].current_wave,
+        nullsec_sys_id,
+        |part| part.encounter_waves[&500].current_wave,
     );
     assert_eq!(current_wave, 2, "Killing trigger NPC must spawn Wave 2");
 
