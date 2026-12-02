@@ -55,9 +55,9 @@ class CheckMoveByteIdenticalTests(unittest.TestCase):
             base_sha = _git(repo, "rev-parse", "HEAD")
 
             # Exact move for mod_a; semantic edit for mod_b
-            (repo / "crates/eve-server/src/mod_a.rs").rename(
-                _write(repo / "crates/eve-esi/src/mod_a.rs", "").with_suffix(".rs")
-            )
+            dst_mod_a = repo / "crates/eve-esi/src/mod_a.rs"
+            dst_mod_a.parent.mkdir(parents=True, exist_ok=True)
+            (repo / "crates/eve-server/src/mod_a.rs").replace(dst_mod_a)
             _write(
                 repo / "crates/eve-esi/src/mod_b.rs",
                 "pub fn beta() -> i64 {\n    99\n}\n",
@@ -535,9 +535,9 @@ class CheckMoveByteIdenticalTests(unittest.TestCase):
 
             # Branch off main and perform a clean byte-identical move
             _git(repo, "checkout", "-q", "-b", "feat")
-            (repo / "crates/eve-server/src/shared.rs").rename(
-                _write(repo / "crates/eve-esi/src/shared.rs", "")
-            )
+            dst_shared = repo / "crates/eve-esi/src/shared.rs"
+            dst_shared.parent.mkdir(parents=True, exist_ok=True)
+            (repo / "crates/eve-server/src/shared.rs").replace(dst_shared)
             _git(repo, "add", "-A")
             _git(repo, "commit", "-q", "-m", "feat clean move")
 
@@ -609,6 +609,140 @@ class CheckMoveByteIdenticalTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "cycle"):
                 cmbi.load_move_specs(cycle3)
+
+    def test_multiline_use_partial_edits_and_header_boundary_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _init_repo(repo)
+            base_src = (
+                "#![forbid(unsafe_code, clippy::todo)]\n"
+                "#![deny(unsafe_code)]\n"
+                "\n"
+                "use crate::esi::sample_routes::{\n"
+                "    asset_location_flag_str, fitting_flag_str,\n"
+                "    parse_fitting_flag, RouteExecutionResult,\n"
+                "};\n"
+                "\n"
+                "#[cfg(feature = \"strict\")]\n"
+                "pub fn guard() -> i32 { 1 }\n"
+                "\n"
+                "macro_rules! helper_macro {\n"
+                "    () => { use crate::inner::A; };\n"
+                "}\n"
+                "\n"
+                "mod inline_sub {\n"
+                "    use super::guard;\n"
+                "}\n"
+                "\n"
+                "define_table! {\n"
+                "    use_row: 1,\n"
+                "}\n"
+            )
+            _write(repo / "crates/eve-server/src/esi/routes.rs", base_src)
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-q", "-m", "base")
+            base_sha = _git(repo, "rev-parse", "HEAD")
+
+            (repo / "crates/eve-server/src/esi/routes.rs").unlink()
+            dst = repo / "crates/eve-esi/src/esi/routes.rs"
+
+            def run_worktree(text: str) -> int:
+                _write(dst, text)
+                return cmbi.main(
+                    [
+                        "--repo",
+                        str(repo),
+                        "--base",
+                        base_sha,
+                        "--worktree",
+                        "--allow-mechanical",
+                        "crates/eve-esi/src/esi/routes.rs",
+                    ]
+                )
+
+            # 1. Changing ONLY the opening line of multiline `use` (without --rewrite-prefix) -> PASS
+            _write(
+                dst,
+                base_src.replace(
+                    "use crate::esi::sample_routes::{",
+                    "use eve_server::esi::sample_routes::{",
+                ),
+            )
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-q", "-m", "move with opening multiline use edit")
+            self.assertEqual(
+                cmbi.main(
+                    [
+                        "--repo",
+                        str(repo),
+                        "--base",
+                        base_sha,
+                        "--head",
+                        "HEAD",
+                        "--allow-mechanical",
+                        "crates/eve-esi/src/esi/routes.rs",
+                    ]
+                ),
+                0,
+            )
+
+            # 2. Adding/removing interior items inside an existing multiline `use` -> PASS
+            self.assertEqual(
+                run_worktree(
+                    base_src.replace(
+                        "    parse_fitting_flag, RouteExecutionResult,\n",
+                        "    RouteExecutionResult,\n    extra_helper,\n",
+                    )
+                ),
+                0,
+            )
+
+            # 3. Unclosed multiline `use` -> MUST FAIL
+            self.assertEqual(
+                run_worktree(
+                    base_src.replace(
+                        "    parse_fitting_flag, RouteExecutionResult,\n};",
+                        "    parse_fitting_flag, RouteExecutionResult,",
+                    )
+                ),
+                1,
+            )
+
+            # 4. Detaching outer attribute `#[cfg(feature = "strict")]` by inserting `use` -> MUST FAIL
+            self.assertEqual(
+                run_worktree(
+                    base_src.replace(
+                        "#[cfg(feature = \"strict\")]\npub fn guard()",
+                        "#[cfg(feature = \"strict\")]\nuse crate::bar;\npub fn guard()",
+                    )
+                ),
+                1,
+            )
+
+            # 5. Editing inside `macro_rules!`, inline `mod`, or top-level macro invocation -> MUST FAIL
+            self.assertEqual(
+                run_worktree(base_src.replace("use crate::inner::A;", "use eve_server::inner::A;")),
+                1,
+            )
+            self.assertEqual(
+                run_worktree(base_src.replace("use super::guard;", "use crate::guard;")),
+                1,
+            )
+            self.assertEqual(
+                run_worktree(base_src.replace("use_row: 1,", "use_row: 2,")),
+                1,
+            )
+
+            # 6. Weakening inner lint attributes -> MUST FAIL
+            for bad_replace in (
+                ("#![forbid(unsafe_code, clippy::todo)]\n", "#![forbid(unsafe_code)]\n"),
+                ("#![deny(unsafe_code)]\n", ""),
+                ("#![deny(unsafe_code)]\n", "#![deny(unsafe_code)]\n#![allow(warnings)]\n"),
+                ("#![deny(unsafe_code)]\n", "#![deny(unsafe_code)]\n#![allow(dead_code, warnings)]\n"),
+                ("#![deny(unsafe_code)]\n", "#![deny(unsafe_code)]\n#![warn(unsafe_code)]\n"),
+                ("#![deny(unsafe_code)]\n", "#![deny(unsafe_code)]\n#![expect(unsafe_code)]\n"),
+            ):
+                self.assertEqual(run_worktree(base_src.replace(*bad_replace)), 1, f"failed for {bad_replace}")
 
 
 if __name__ == "__main__":

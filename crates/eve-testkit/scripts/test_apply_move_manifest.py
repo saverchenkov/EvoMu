@@ -690,6 +690,34 @@ class ApplyMoveManifestTests(unittest.TestCase):
                 },
             )
 
+    def test_lock_rank_ratchet_numeric_sort_and_duplicate_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = _write(
+                root / "moves.tsv",
+                "crates/eve-server/src/a.rs\tcrates/eve-esi/src/a.rs\n",
+            )
+            lock_rank = _write(
+                root / "crates/eve-db/lock_rank_ratchet.txt",
+                "# header\n"
+                "10\t5\tcrates/eve-server/src/z.rs::f::db\n"
+                "5\t5\tcrates/eve-server/src/a.rs::f::db\n",
+            )
+            self.assertEqual(amm.main(["--root", str(root), "--manifest", str(manifest)]), 0)
+            self.assertEqual(
+                lock_rank.read_text(encoding="utf-8"),
+                "# header\n"
+                "5\t5\tcrates/eve-esi/src/a.rs::f::db\n"
+                "10\t5\tcrates/eve-server/src/z.rs::f::db\n",
+            )
+            _write(
+                lock_rank,
+                "# header\n"
+                "5\t5\tcrates/eve-esi/src/a.rs::f::db\n"
+                "5\t5\tcrates/eve-server/src/a.rs::f::db\n",
+            )
+            self.assertEqual(amm.main(["--root", str(root), "--manifest", str(manifest)]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -28,11 +28,16 @@ from apply_move_manifest import load_manifest, normalize_repo_rel_path, validate
 VALID_MECHANICAL_RULES = frozenset({"path_attr", "crate_prefix", "module_header"})
 
 _PATH_ATTR_RE = re.compile(r'(#\s*\[\s*path\s*=\s*)"[^"]*"(\s*\])')
-_FIRST_NON_HEADER_ITEM_RE = re.compile(
-    r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?"
-    r"(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:\"[^\"]*\"\s+)?)?"
-    r"(?:fn|struct|enum|union|trait|impl|const|static|type|macro_rules!)\b"
-    r"|^\s*#\s*\[\s*(?:test|tokio::test|cfg\s*\([^)]*\btest\b)"
+_NON_HEADER_START_RE = re.compile(
+    r"^\s*(?:"
+    r"#\s*\["
+    r"|(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:\"[^\"]*\"\s+)?)?"
+    r"(?:fn|struct|enum|union|trait|impl|const|static|type)\b"
+    r"|(?:pub(?:\s*\([^)]*\))?\s+)?macro_rules!\s*"
+    r"|(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{"
+    r"|extern\s+(?:\"[^\"]*\"\s*)?\{"
+    r"|(?:::)?(?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*!\s*[\(\[\{]"
+    r")"
 )
 _IDENT_RE = r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*"
 _USE_ITEM_RE = rf"{_IDENT_RE}(?:\s+as\s+{_IDENT_RE})?"
@@ -291,13 +296,6 @@ def _line_eol(line: str) -> str:
     return ""
 
 
-def _first_item_line_index(lines: list[str]) -> int:
-    for idx, line in enumerate(lines):
-        if _FIRST_NON_HEADER_ITEM_RE.match(line.rstrip("\r\n")):
-            return idx
-    return len(lines)
-
-
 def _normalize_inner_attr(line: str) -> str | None:
     stripped = line.strip()
     if not re.match(r"^#!\s*\[", stripped):
@@ -336,35 +334,119 @@ def _normalize_inner_attr(line: str) -> str | None:
     return body
 
 
+def _split_top_level_args(args_str: str) -> list[str]:
+    items: list[str] = []
+    cur: list[str] = []
+    paren_depth = 0
+    bracket_depth = 0
+    in_str = False
+    escaped = False
+    for ch in args_str:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+            continue
+        if in_str:
+            cur.append(ch)
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+            cur.append(ch)
+        elif ch == "(":
+            paren_depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            paren_depth -= 1
+            cur.append(ch)
+        elif ch == "[":
+            bracket_depth += 1
+            cur.append(ch)
+        elif ch == "]":
+            bracket_depth -= 1
+            cur.append(ch)
+        elif ch == "," and paren_depth == 0 and bracket_depth == 0:
+            item = "".join(cur).strip()
+            if item:
+                items.append(item)
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _collect_header_lint_state(
+    header_lines: list[str],
+) -> tuple[dict[str, Counter[str]], Counter[str]]:
+    by_level: dict[str, Counter[str]] = {
+        "forbid": Counter(),
+        "deny": Counter(),
+        "allow": Counter(),
+        "warn": Counter(),
+        "expect": Counter(),
+    }
+    cfg_attrs: Counter[str] = Counter()
+    for ln in header_lines:
+        attr = _normalize_inner_attr(ln.rstrip("\r\n"))
+        if attr is None:
+            continue
+        if attr.startswith(("cfg(", "cfg_attr(")):
+            cfg_attrs[attr] += 1
+            continue
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\((.*)\)$", attr)
+        if not m:
+            continue
+        level, inner = m.group(1), m.group(2)
+        if level not in by_level:
+            continue
+        for arg in _split_top_level_args(inner):
+            if arg.startswith("reason="):
+                continue
+            by_level[level][arg] += 1
+    return by_level, cfg_attrs
+
+
 def _check_header_attr_invariants(old_header_lines: list[str], new_header_lines: list[str]) -> str | None:
-    old_attrs = Counter(a for a in (_normalize_inner_attr(ln) for ln in old_header_lines) if a is not None)
-    new_attrs = Counter(a for a in (_normalize_inner_attr(ln) for ln in new_header_lines) if a is not None)
-    if new_attrs.get("forbid(unsafe_code)", 0) < old_attrs.get("forbid(unsafe_code)", 0):
-        return "module_header cannot remove #![forbid(unsafe_code)]"
-    for attr, count in sorted(new_attrs.items()):
-        if count > old_attrs.get(attr, 0):
-            if re.search(r"(?:^|[,(])allow\([^)]*\bunsafe_code\b", attr):
-                return f"module_header cannot add #![{attr}]"
-            if attr.startswith(("cfg(", "cfg_attr(")):
-                return f"module_header cannot add #![{attr}]"
+    old_levels, old_cfg = _collect_header_lint_state(old_header_lines)
+    new_levels, new_cfg = _collect_header_lint_state(new_header_lines)
+
+    for lint, old_cnt in sorted(old_levels["forbid"].items()):
+        if new_levels["forbid"].get(lint, 0) < old_cnt:
+            return f"module_header cannot remove #![forbid({lint})]"
+    if new_levels["deny"].get("unsafe_code", 0) < old_levels["deny"].get("unsafe_code", 0):
+        return "module_header cannot remove #![deny(unsafe_code)]"
+
+    for lint in ("unsafe_code", "warnings"):
+        if new_levels["allow"].get(lint, 0) > old_levels["allow"].get(lint, 0):
+            return f"module_header cannot add #![allow({lint})]"
+    for level in ("warn", "expect"):
+        if new_levels[level].get("unsafe_code", 0) > old_levels[level].get("unsafe_code", 0):
+            return f"module_header cannot add #![{level}(unsafe_code)]"
+    for attr, count in sorted(new_cfg.items()):
+        if count > old_cfg.get(attr, 0):
+            return f"module_header cannot add #![{attr}]"
     return None
 
 
-def _is_header_only_lines(lines: list[str]) -> bool:
+def _module_header_end_index(lines: list[str]) -> int:
+    """Return the exclusive line index of the complete, syntactically valid module header prefix."""
+    last_complete = 0
     in_multiline_use = False
     use_brace_depth = 0
-    for raw_line in lines:
+    for idx, raw_line in enumerate(lines):
         line = raw_line.rstrip("\r\n")
-        if _FIRST_NON_HEADER_ITEM_RE.match(line):
-            return False
         stripped = line.strip()
-        if not stripped:
-            continue
         if in_multiline_use:
-            if stripped.startswith("//"):
+            if not stripped or stripped.startswith("//"):
                 continue
-            if not _USE_CONTINUATION_RE.match(line):
-                return False
+            if _NON_HEADER_START_RE.match(line) or not _USE_CONTINUATION_RE.match(line):
+                return last_complete
             code = re.sub(r"//.*", "", line).strip()
             for ch in code:
                 if ch == "{":
@@ -372,14 +454,19 @@ def _is_header_only_lines(lines: list[str]) -> bool:
                 elif ch == "}":
                     use_brace_depth -= 1
                     if use_brace_depth < 0:
-                        return False
+                        return last_complete
             if ";" in code:
                 if use_brace_depth != 0:
-                    return False
+                    return last_complete
                 in_multiline_use = False
+                last_complete = idx + 1
             continue
-        if not _HEADER_LINE_RE.match(line):
-            return False
+
+        if _NON_HEADER_START_RE.match(line) or not _HEADER_LINE_RE.match(line):
+            return last_complete
+        if not stripped or stripped.startswith("//"):
+            last_complete = idx + 1
+            continue
         if re.match(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?use\b", line):
             code = re.sub(r"//.*", "", line).strip()
             for ch in code:
@@ -388,15 +475,18 @@ def _is_header_only_lines(lines: list[str]) -> bool:
                 elif ch == "}":
                     use_brace_depth -= 1
                     if use_brace_depth < 0:
-                        return False
+                        return last_complete
             if ";" in code:
                 if use_brace_depth != 0:
-                    return False
+                    return last_complete
+                last_complete = idx + 1
             else:
                 if use_brace_depth == 0 and not code.endswith("::"):
-                    return False
+                    return last_complete
                 in_multiline_use = True
-    return not in_multiline_use and use_brace_depth == 0
+            continue
+        last_complete = idx + 1
+    return last_complete
 
 
 def _check_mechanical_diff(
@@ -414,8 +504,8 @@ def _check_mechanical_diff(
 
     old_lines = _split_lines_keepends(old_text)
     new_lines = _split_lines_keepends(new_text)
-    old_item_start = _first_item_line_index(old_lines)
-    new_item_start = _first_item_line_index(new_lines)
+    old_header_end = _module_header_end_index(old_lines)
+    new_header_end = _module_header_end_index(new_lines)
 
     old_has_crlf = "\r\n" in old_text
     old_has_lf = "\n" in old_text.replace("\r\n", "")
@@ -478,10 +568,8 @@ def _check_mechanical_diff(
             if (
                 not only_eol_diff
                 and not eol_mismatch
-                and i2 <= old_item_start
-                and j2 <= new_item_start
-                and _is_header_only_lines(old_hunk)
-                and _is_header_only_lines(new_hunk)
+                and i2 <= old_header_end
+                and j2 <= new_header_end
             ):
                 hunk_ok = True
                 if "module_header" not in matched_rules:
@@ -493,7 +581,7 @@ def _check_mechanical_diff(
             )
 
     if "module_header" in matched_rules:
-        attr_err = _check_header_attr_invariants(old_lines[:old_item_start], new_lines[:new_item_start])
+        attr_err = _check_header_attr_invariants(old_lines[:old_header_end], new_lines[:new_header_end])
         if attr_err is not None:
             disallowed_hunks.append(attr_err)
 

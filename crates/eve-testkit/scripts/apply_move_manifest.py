@@ -482,16 +482,27 @@ def rewrite_json_document(
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n", changes, details
 
 
+def _lock_rank_sort_key(line: str) -> tuple[int, int, str]:
+    cols = line.split("\t")
+    if len(cols) >= 3:
+        try:
+            return int(cols[0]), int(cols[1]), "\t".join(cols[2:])
+        except ValueError:
+            pass
+    return 0, 0, line
+
+
 def rewrite_lock_rank_ratchet(
     raw_text: str,
     mapping: dict[str, str],
     pattern: re.Pattern[str] | None,
 ) -> tuple[str, int, list[str]]:
-    """Rewrite repo-relative paths in `lock_rank_ratchet.txt` and keep entries sorted."""
+    """Rewrite repo-relative paths in `lock_rank_ratchet.txt`, reject duplicates, and sort numerically."""
     if pattern is None:
         return raw_text, 0, []
     header_lines: list[str] = []
     data_lines: list[str] = []
+    seen_lines: set[str] = set()
     changes = 0
     in_header = True
     for line in raw_text.splitlines():
@@ -503,10 +514,13 @@ def rewrite_lock_rank_ratchet(
             continue
         new_line, c = rewrite_text_paths(line, mapping, pattern)
         changes += c
+        if new_line in seen_lines:
+            raise ValueError(f"lock_rank_ratchet.txt: duplicate entry after rewrite: {new_line!r}")
+        seen_lines.add(new_line)
         data_lines.append(new_line)
     if changes == 0:
         return raw_text, 0, []
-    data_lines.sort()
+    data_lines.sort(key=_lock_rank_sort_key)
     trailing = "\n" if raw_text.endswith("\n") or not raw_text else ""
     return "\n".join(header_lines + data_lines) + trailing, changes, [f"lock_rank_lines ({changes})"]
 
