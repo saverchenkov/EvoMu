@@ -865,6 +865,8 @@ pub(in crate::system_actor) struct AdoptedColdProbes {
     >,
     pub scanner_epoch: u64,
     pub moon_epoch: u64,
+    pub npc_runtime: Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+    pub npc_runtime_epoch: u64,
     pub npc_spawns: Option<crate::combat::npc_ai::NpcSpawnManager>,
     pub npc_spawn_entity_ids: Arc<HashSet<i64>>,
 }
@@ -897,6 +899,10 @@ pub(crate) struct SystemActorState {
     pub active_moon_probes: Vec<crate::router::ActiveMoonSurveyProbe>,
     /// Monotonic bulk-replacement epoch applied to `active_moon_probes` (`#1541`).
     pub moon_probe_epoch: u64,
+    /// Actor-owned per-system NPC runtime partition (`G3s-N2b`, `#1541`).
+    pub(crate) npc_runtime: Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+    /// Monotonic bulk-replacement epoch applied to `npc_runtime` (`G3s-N2b`, `#1541`).
+    pub(crate) npc_runtime_epoch: u64,
     /// Shared Cold -> Live handoff slot read inside `view_tx.send_modify` (`#1541`).
     pub(in crate::system_actor) pending_cold_probes: Option<Arc<std::sync::Mutex<ColdProbeHandoffState>>>,
     pub protection_registry: HashMap<BallId, ActorShipProtection>,

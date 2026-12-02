@@ -280,7 +280,7 @@ pub async fn check_and_spawn_faction_police(
                     navy_pos,
                 )
                 .await;
-                mutate_extended_npc(ctx, solar_system_id, navy_ball_id, |npc| {
+                mutate_extended_npc(ctx, solar_system_id, navy_ball_id, move |npc| {
                     configure_navy_combat_properties(
                         npc,
                         sys_faction,
@@ -325,7 +325,7 @@ pub async fn check_and_spawn_faction_police(
                     police_pos,
                 )
                 .await;
-                mutate_extended_npc(ctx, solar_system_id, police_ball_id, |npc| {
+                mutate_extended_npc(ctx, solar_system_id, police_ball_id, move |npc| {
                     npc.faction_id = sys_faction;
                     npc.target_id = Some(bid);
                     npc.aggression_threat.insert(bid, 500.0);

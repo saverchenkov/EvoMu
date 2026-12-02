@@ -13,7 +13,6 @@ use crate::services::combat_crimewatch::combat_npc_ai::build_specialized_npc_spa
 use crate::services::combat_crimewatch::{
     insert_extended_npcs_with_locks, remove_extended_npcs_with_locks, ExtendedNpcEntity,
 };
-use crate::services::npc_runtime_store::NpcRuntimeLock;
 use crate::services::pve_expeditions::{create_escalation_expedition_with_options_core, expedition_sig_id};
 use eve_db::lock_rank::AnyRwLock;
 use eve_db::service_domains::pve_sites::{
@@ -56,9 +55,8 @@ pub(crate) struct DungeonRuntimeDeps<'a> {
 }
 
 impl<'a> DungeonRuntimeDeps<'a> {
-    pub(crate) fn npc_runtime(&self) -> Option<Arc<NpcRuntimeLock>> {
-        self.use_npc_runtime
-            .then(|| self.systems.npc_runtime_lock())
+    pub(crate) fn npc_runtime_systems(&self) -> Option<&crate::system_actor::SystemRegistry> {
+        self.use_npc_runtime.then_some(self.systems.as_ref())
     }
 
     pub(crate) fn from_ctx(ctx: &'a ServerContext) -> Self {
@@ -162,9 +160,9 @@ fn record_spawned_dungeon_npc_entities(
     sys_id: SolarSystemId,
     entities: Vec<(i64, ExtendedNpcEntity)>,
 ) {
-    if let (Some(npc_rt), false) = (deps.npc_runtime(), entities.is_empty()) {
+    if let (Some(systems), false) = (deps.npc_runtime_systems(), entities.is_empty()) {
         insert_extended_npcs_with_locks(
-            &npc_rt,
+            systems,
             sys_id,
             entities.into_iter().map(|(_, ent)| ent),
         );
@@ -211,8 +209,8 @@ fn remove_despawned_dungeon_npc_entities(
     sys_id: SolarSystemId,
     npc_ids: &[i64],
 ) {
-    if let (Some(npc_rt), false) = (deps.npc_runtime(), npc_ids.is_empty()) {
-        remove_extended_npcs_with_locks(&npc_rt, sys_id, npc_ids);
+    if let (Some(systems), false) = (deps.npc_runtime_systems(), npc_ids.is_empty()) {
+        remove_extended_npcs_with_locks(systems, sys_id, npc_ids);
     }
 }
 

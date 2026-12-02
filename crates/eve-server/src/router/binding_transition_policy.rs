@@ -1002,8 +1002,7 @@ impl ServerContext {
         let mut prepared = Vec::new();
         for entry in entries {
             if entry.session_id == 0
-                || (entry.service == "invbroker"
-                    && crate::services::inventory_bound::is_simulated_ship_stub_id(entry.object_id))
+                || (entry.service == "invbroker" && entry.is_simulated_stub)
             {
                 continue;
             }
@@ -1810,7 +1809,7 @@ pub(crate) fn should_invalidate_invbroker_bound_object(
     reason: &str,
     regular_inv_in_ctx: bool,
 ) -> bool {
-    if crate::services::inventory_bound::is_simulated_ship_stub_id(entry.object_id) {
+    if entry.is_simulated_stub {
         return should_invalidate_simulated_stub_binding(
             ctx,
             entry.session_id,

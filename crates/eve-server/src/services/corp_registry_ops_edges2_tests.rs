@@ -48,6 +48,7 @@ async fn dispatch_and_invbroker_edge_cases_and_structure_ownership() {
         object_id: structure_id,
         oid_str: format!("N=1:{structure_id}"),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let err = handle_corp_hangar_invbroker(
         &ctx,

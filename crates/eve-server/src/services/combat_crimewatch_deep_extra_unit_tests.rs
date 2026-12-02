@@ -604,28 +604,25 @@ async fn safety_level_sec_status_transactions_get_client_states_and_nested_runti
     assert!(matches!(&flags_tuple[1], PyRep::List(v) if v.contains(&PyRep::Integer(susp_id))));
     assert_eq!(cs_parts[3], PyRep::Integer(1));
 
-    // Combined DB + NPC runtime mutation commits cleanly and survives subsequent reads.
-    crate::services::npc_runtime_store::with_mut_world_and_system_npc_runtime(
-        &ctx.db,
-        &ctx.systems.npc_runtime_lock(),
-        sys_id,
-        |snap, part| {
-            snap.characters.get_mut(&char_id).unwrap().security_status = 3.5;
-            snap.combat_crimewatch_state.disapproval_flags.insert(char_id, 100);
-            snap.combat_crimewatch_state
-                .as_inner_mut()
-                .clone_soldier_cooldown_until
-                .insert(sys_id, 999);
-            part.npc_scrambled_ships.insert(999);
-        },
-    );
+    // DB and NPC runtime mutations commit cleanly and survive subsequent reads.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().security_status = 3.5;
+        snap.combat_crimewatch_state.disapproval_flags.insert(char_id, 100);
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .clone_soldier_cooldown_until
+            .insert(sys_id, 999);
+    });
+    ctx.systems.mutate_npc_runtime_for_system_sync(sys_id, |part| {
+        part.npc_scrambled_ships.insert(999);
+    });
     assert_eq!(char_disapproval_flag_until(&ctx, char_id), Some(100));
     assert_eq!(
         ctx.db.with_snapshot(|snap| snap.combat_crimewatch_state.clone_soldier_cooldown_until[&sys_id]),
         999
     );
     assert_eq!(
-        crate::services::npc_runtime_store::read_system(&ctx.systems.npc_runtime_lock(), sys_id, |part| {
+        ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
             part.npc_scrambled_ships.clone()
         }),
         std::collections::HashSet::from([999])

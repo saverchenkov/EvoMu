@@ -30,6 +30,13 @@ pub enum SystemCommand {
         spawn_token: u64,
         reply: oneshot::Sender<Result<u64, String>>,
     },
+    /// Spawns a static (`MovementMode::Rigid`) celestial/beacon ball with explicit `SlimItemMeta`
+    /// and no `CombatState` (`#1447`).
+    SpawnStaticBallWithMeta {
+        ball: Ball,
+        slim_meta: SlimItemMeta,
+        reply: oneshot::Sender<Result<u64, String>>,
+    },
     ChangeSlimItem {
         ball_id: BallId,
         slim_meta: SlimItemMeta,
@@ -1300,6 +1307,18 @@ pub enum SystemCommand {
         char_id: Option<i64>,
         reply: oneshot::Sender<Option<crate::services::gm_soak_commands::GmDeadwarpState>>,
     },
+    /// Mutates actor-owned `npc_runtime` atomically (`G3s-N2b`, `#1541`).
+    MutateNpcRuntime {
+        op: NpcRuntimeMutOp,
+        reply: oneshot::Sender<()>,
+    },
+    /// Replaces this system's NPC runtime partition with monotonic epoch guarding (`G3s-N2b`, `#1541`).
+    ReplaceNpcRuntime {
+        state: Arc<crate::services::npc_runtime_store::SystemNpcRuntime>,
+        epoch: u64,
+        recover_on_late_shutdown: bool,
+        reply: oneshot::Sender<()>,
+    },
     /// Test-only exclusive access to actor `Ballpark` and `SystemActorState` through the mailbox (`#1342`).
     #[cfg(any(test, feature = "testkit"))]
     TestAccess {
@@ -1400,6 +1419,22 @@ impl ScannerProbeMutOp {
     }
 }
 
+pub struct NpcRuntimeMutOp(
+    pub(crate) Box<dyn FnOnce(&mut crate::services::npc_runtime_store::SystemNpcRuntime) + Send>,
+);
+
+impl NpcRuntimeMutOp {
+    pub(crate) fn new(
+        op: impl FnOnce(&mut crate::services::npc_runtime_store::SystemNpcRuntime) + Send + 'static,
+    ) -> Self {
+        Self(Box::new(op))
+    }
+
+    pub(crate) fn run(self, part: &mut crate::services::npc_runtime_store::SystemNpcRuntime) {
+        (self.0)(part);
+    }
+}
+
 impl SystemCommand {
     /// Returns `true` if executing this command can modify any field mirrored in [`SystemView`].
     ///
@@ -1452,7 +1487,9 @@ impl SystemCommand {
     pub(in crate::system_actor) fn is_cancelled_spawn_with_meta(&self) -> bool {
         matches!(
             self,
-            Self::SpawnBallWithMeta { reply, .. } | Self::SpawnBallWithMetaTagged { reply, .. }
+            Self::SpawnBallWithMeta { reply, .. }
+                | Self::SpawnBallWithMetaTagged { reply, .. }
+                | Self::SpawnStaticBallWithMeta { reply, .. }
                 if reply.is_closed()
         )
     }
@@ -1521,6 +1558,7 @@ impl SystemCommand {
             SpawnBallWithCombat,
             SpawnBallWithMeta,
             SpawnBallWithMetaTagged,
+            SpawnStaticBallWithMeta,
             ChangeSlimItem,
             SetBallWormholeStages,
             SetBallMaxVelocity,
@@ -1752,6 +1790,8 @@ impl SystemCommand {
             UpdateGmLogiSoakNpcIds,
             InsertGmDeadwarp,
             RemoveGmDeadwarp,
+            MutateNpcRuntime,
+            ReplaceNpcRuntime,
         )
     }
 }

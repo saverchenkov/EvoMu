@@ -532,6 +532,7 @@ async fn warp_target_enum_replaces_loc_lt_64_heuristics_and_resolves_typed_varia
             object_id: space_ag.agent_id,
             oid_str: format!("N=1:{}", space_ag.agent_id),
             ref_id: 1,
+            is_simulated_stub: false,
         };
         let ag_args = [PyRep::String("agent".into())];
         let parsed_ag = parse_agent_warp_args("WarpToLocation", &ag_args, &kw).unwrap();

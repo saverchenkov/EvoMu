@@ -198,6 +198,7 @@ async fn space_warp_to_stuff_branches_invuln_and_cap_scaling() {
         object_id: sys_id as i64,
         oid_str: sys_id.to_string(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let mut sess = SessionState {
         user_id: Some(1),

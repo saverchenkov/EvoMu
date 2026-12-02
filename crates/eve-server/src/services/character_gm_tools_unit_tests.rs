@@ -1624,7 +1624,9 @@ async fn spawn_multi_npc_rollback_cleans_db_ballpark_and_npc_runtime_state() {
     let second_npc_id = pre_next_id + 2;
 
     let handle = ctx.systems.get_or_spawn(sys_id);
-    // Allow NPC #1 to spawn and register in npc_spawns/combat_runtime, then panic NPC #2.
+    // Command #1 is NPC #1's ball spawn; command #2 is NPC #1's `MutateNpcRuntime` registration.
+    // Panicking on command #2 proves `try_insert_extended_npc` fails closed with `SpawnFailed`
+    // and rolls back NPC #1 across DB, ballpark, `npc_spawns`, and `npc_runtime` (zero half-spawned NPCs).
     handle
         .panic_on_command_countdown_for_test
         .store(2, std::sync::atomic::Ordering::SeqCst);
@@ -1663,6 +1665,85 @@ async fn spawn_multi_npc_rollback_cleans_db_ballpark_and_npc_runtime_state() {
         !crate::combat::npc_ai::npc_test_helpers::has_npc_entity(&ctx, first_npc_id)
             && !crate::combat::npc_ai::npc_test_helpers::has_npc_entity(&ctx, second_npc_id),
         "rollback must clean combat NPC entity tracking for prior and failed NPCs"
+    );
+}
+
+#[tokio::test]
+async fn spawn_multi_npc_rollback_on_second_ball_spawn_cleans_prior_registered_npc_runtime() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let sys_id = 30_000_142_u32;
+    let npc_tid = ctx
+        .sde
+        .types
+        .values()
+        .find(|t| t.category_id == 11 && t.published)
+        .or_else(|| ctx.sde.types.values().find(|t| t.category_id == 11))
+        .map(|t| t.type_id)
+        .expect("SDE must contain at least one category 11 NPC type");
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.active_ship_id = 0;
+        }
+    });
+    let mut sess = gm_session(char_id, 0);
+    sess.station_id = None;
+    sess.ship_id = None;
+    sess.solar_system_id = Some(sys_id);
+
+    let (pre_items, pre_next_id) =
+        ctx.db.with_snapshot(|s| (s.items.len(), s.next_entity_id));
+    let first_npc_id = pre_next_id + 1;
+    let second_npc_id = pre_next_id + 2;
+
+    let handle = ctx.systems.get_or_spawn(sys_id);
+    // Command #1 is NPC #1's ball spawn and command #2 is NPC #1's `MutateNpcRuntime` registration
+    // (both succeed); command #3 is NPC #2's ball spawn, which panics and forces rollback of the
+    // already-registered NPC #1 across DB, ballpark, `npc_spawns`, and `npc_runtime`.
+    handle
+        .panic_on_command_countdown_for_test
+        .store(3, std::sync::atomic::Ordering::SeqCst);
+
+    let err = handle_gm_slash_ext(&ctx, &mut sess, char_id, &format!("/spawn {npc_tid} 2"))
+        .await
+        .expect("slash handled")
+        .expect_err("second NPC ball spawn failure must return SpawnFailed");
+    assert_eq!(err.code, "SpawnFailed");
+
+    ctx.db.with_snapshot(|s| {
+        assert_eq!(
+            s.items.len(),
+            pre_items,
+            "failed second NPC /spawn must roll back snap.items including prior NPC #1"
+        );
+        assert!(!s.items.contains_key(&first_npc_id));
+        assert!(!s.items.contains_key(&second_npc_id));
+    });
+    {
+        let (has_first, has_second) = handle
+            .test_with_ballpark_async(move |bp| {
+                (
+                    bp.balls.contains_key(&first_npc_id),
+                    bp.balls.contains_key(&second_npc_id),
+                )
+            })
+            .await;
+        assert!(!has_first);
+        assert!(!has_second);
+    }
+    assert!(
+        crate::combat::npc_ai::npc_test_helpers::with_npc_spawn_manager(&ctx, sys_id, |m| {
+            !m.entities.contains_key(&first_npc_id) && !m.entities.contains_key(&second_npc_id)
+        })
+        .unwrap_or(true),
+        "rollback must clean ctx.npc_spawns for already-registered NPC #1 and failed NPC #2"
+    );
+    assert!(
+        !crate::combat::npc_ai::npc_test_helpers::has_npc_entity(&ctx, first_npc_id)
+            && !crate::combat::npc_ai::npc_test_helpers::has_npc_entity(&ctx, second_npc_id),
+        "rollback must clean npc_runtime for already-registered NPC #1 and failed NPC #2"
     );
 }
 

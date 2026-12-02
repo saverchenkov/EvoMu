@@ -99,6 +99,7 @@ fn router_session_guards_and_shutdown_flags() {
         object_id: 30_000_142,
         oid_str: "N=1:1".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     assert_eq!(
         ServerContext::require_bound_system(Some(&bound), "custom_bound_svc").unwrap_err().code,

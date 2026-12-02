@@ -290,6 +290,7 @@ async fn handle_set_password_validates_container_ownership_passwords_and_alsc_co
         object_id: alsc_id,
         oid_str: "N=888444:1".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     let ok = handle_set_password(
         &ctx,
@@ -418,6 +419,7 @@ async fn set_password_covers_in_space_guards_station_override_corp_logs_and_clea
         object_id: station_id,
         oid_str: format!("N={station_id}:2"),
         ref_id: 2,
+        is_simulated_stub: false,
     };
 
     // Unrecognized/zero `which` -> InvalidPasswordType
@@ -484,6 +486,7 @@ async fn set_password_covers_in_space_guards_station_override_corp_logs_and_clea
         object_id: corp_alsc_id,
         oid_str: format!("N={corp_alsc_id}:3"),
         ref_id: 3,
+        is_simulated_stub: false,
     };
     let set_gen = handle_set_password(
         &ctx,
@@ -737,6 +740,7 @@ async fn handle_set_password_covers_binding_inspace_corp_logs_and_clear_paths() 
         object_id: station_id,
         oid_str: format!("N=888445:{station_id}"),
         ref_id: 2,
+        is_simulated_stub: false,
     };
     let mut kw_which = HashMap::new();
     kw_which.insert("which".into(), PyRep::Integer(2)); // config password slot
@@ -798,6 +802,7 @@ async fn handle_set_password_covers_binding_inspace_corp_logs_and_clear_paths() 
         object_id: hangar_cont_id,
         oid_str: format!("N=888446:{hangar_cont_id}"),
         ref_id: 3,
+        is_simulated_stub: false,
     };
     handle_set_password(
         &ctx,

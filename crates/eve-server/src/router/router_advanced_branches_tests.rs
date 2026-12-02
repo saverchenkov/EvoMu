@@ -163,6 +163,7 @@ async fn test_binding_containers_and_notifications() {
         object_id: ship_id,
         oid_str: "N=1:999".to_string(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     assert!(ctx
         .get_container_contents(&session, Some(&wrong_bind), char1, near_wreck)

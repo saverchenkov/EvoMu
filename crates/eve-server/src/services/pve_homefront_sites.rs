@@ -2045,7 +2045,7 @@ pub(super) fn spawn_or_reconcile_pocket_entities_with_handle(
     };
     if let Some(ally_id) = ally_target_opt {
         for nid in std::iter::once(boss_id).chain(escort_ids.iter().copied()) {
-            mutate_extended_npc(ctx, sys_id, nid, |npc| {
+            mutate_extended_npc(ctx, sys_id, nid, move |npc| {
                 npc.aggression_threat.entry(ally_id).or_insert(500.0);
                 npc.threat_table.entry(ally_id).or_insert(500.0);
             });

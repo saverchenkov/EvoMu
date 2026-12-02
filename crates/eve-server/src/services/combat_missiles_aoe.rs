@@ -145,14 +145,10 @@ pub async fn handle_destroyed_ball_from_missile_or_aoe(
             ball_pos,
         )
         .await;
-    } else if crate::services::npc_runtime_store::read_system(
-        &ctx.systems.npc_runtime_lock(),
-        sys_id,
-        |part| {
-            part.npc_entities.contains_key(&ball_id)
-                || part.destroyed_npc_cache.contains_key(&ball_id)
-        },
-    ) || ctx.living_world.get_convoy(ball_id).is_some()
+    } else if ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
+        part.npc_entities.contains_key(&ball_id)
+            || part.destroyed_npc_cache.contains_key(&ball_id)
+    }) || ctx.living_world.get_convoy(ball_id).is_some()
         || ctx
             .sde
             .types

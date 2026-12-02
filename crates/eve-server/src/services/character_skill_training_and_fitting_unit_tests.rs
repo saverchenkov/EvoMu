@@ -297,6 +297,7 @@ async fn strip_fitting_validation_flags_and_container_hooks() {
         object_id: cont_id,
         oid_str: "oid=(1, 1)".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     post_inventory_fitting_hook(
         &ctx,

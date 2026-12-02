@@ -382,7 +382,19 @@ pub(crate) fn dispatch_spawn_slash<'a>(
                     has_armor_rep: entity.remote_armor_rep > 0.0,
                 };
                 pending_legacy_npcs.push((entity_id, legacy_ent));
-                crate::services::combat_crimewatch::insert_extended_npc(ctx, sys_id, entity);
+                if let Err(err) =
+                    crate::services::combat_crimewatch::try_insert_extended_npc(ctx, sys_id, entity)
+                {
+                    rollback_spawned_entities(ctx, &handle, sys_id, entity_id, &spawned_ids).await;
+                    return Err(crate::services::domain_err_to_rpc(
+                        crate::domain::DomainError::internal(
+                            "SpawnFailed",
+                            format!(
+                                "Failed to register spawned NPC {entity_id} in system {sys_id}: {err}"
+                            ),
+                        ),
+                    ));
+                }
             }
             spawned_ids.push(entity_id);
         }

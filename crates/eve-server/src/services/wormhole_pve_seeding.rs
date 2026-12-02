@@ -8,7 +8,6 @@
 
 use crate::router::ServerContext;
 use crate::services::combat_crimewatch::{insert_extended_npcs_with_locks, ExtendedNpcEntity};
-use crate::services::npc_runtime_store::NpcRuntimeLock;
 use crate::services::pve_exploration::{
     read_pve_exploration_reg_db, with_pve_exploration_reg, with_pve_exploration_reg_db,
     with_pve_exploration_reg_snap_db, CharacterId, ExplorationSiteId, PveSiteInstance,
@@ -137,7 +136,7 @@ pub async fn spawn_sleeper_sentry_tower_for_class(
     systems: &Arc<SystemRegistry>,
     db: &Arc<WorldRepository>,
     sde: &Arc<SdeRegistry>,
-    npc_runtime: &NpcRuntimeLock,
+    npc_runtime_systems: &SystemRegistry,
     solar_system_id: SolarSystemId,
     wh_class: u8,
     center: DVec3,
@@ -183,7 +182,7 @@ pub async fn spawn_sleeper_sentry_tower_for_class(
     {
         return 0;
     }
-    insert_extended_npcs_with_locks(npc_runtime, solar_system_id, [entity]);
+    insert_extended_npcs_with_locks(npc_runtime_systems, solar_system_id, [entity]);
     bid
 }
 
@@ -197,7 +196,7 @@ pub async fn spawn_sleeper_sentry_tower(
         &ctx.systems,
         &ctx.db,
         &ctx.sde,
-        &ctx.systems.npc_runtime_lock(),
+        &ctx.systems,
         solar_system_id,
         wh_class,
         center,
@@ -889,7 +888,7 @@ pub(crate) fn seed_special_wormhole_pve_sites_in_activation_locked(
     target: &mut crate::services::pve_content_providers::ActivationBallSink<'_, '_>,
     sde: &Arc<SdeRegistry>,
     db: &Arc<WorldRepository>,
-    npc_runtime: &NpcRuntimeLock,
+    systems: &SystemRegistry,
 ) -> bool {
     if !target.db_read_safe() {
         return false;
@@ -946,7 +945,7 @@ pub(crate) fn seed_special_wormhole_pve_sites_in_activation_locked(
         }
         crate::services::pve_exploration_sites::spawn_prepared_sleeper_waves_in_activation(
             target,
-            npc_runtime,
+            systems,
             sleeper_waves,
         );
         target.emit_signal_tracker_deltas(

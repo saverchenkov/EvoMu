@@ -595,7 +595,7 @@ async fn sync_campaign_system_npcs_roamer_waypoint_fallback_boundaries_0_1_2_3_c
                 b.mode = eve_destiny::MovementMode::Stop;
             })
             .await;
-        crate::combat::npc_ai::npc_test_helpers::update_npc_entity(ctx, bid, |npc| {
+        crate::combat::npc_ai::npc_test_helpers::update_npc_entity(ctx, bid, move |npc| {
             npc.spawn_position = stop_at;
         })
         .unwrap();

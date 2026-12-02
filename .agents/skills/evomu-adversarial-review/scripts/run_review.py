@@ -556,7 +556,7 @@ SENTINEL_LIB_FILTER = "macho_listener"
 
 # Always-on surgical historical canaries (user decision 2026-11-20, mined from 49 historical P0 CI breaks,
 # plus fast host-portable workspace source scanners):
-# 20 single tests folded into the already-running `eve-server --test it` and `eve-server --lib` binaries
+# 22 single tests folded into the already-running `eve-server --test it` and `eve-server --lib` binaries
 # (zero extra binary links or SDE loads; excludes slow/flaky/tooling-dependent tests such as
 # `system::test_phase_t_t3_*` and `system::test_phase_t_t5_*`).
 SENTINEL_IT_CANARY_TESTS = (
@@ -572,6 +572,8 @@ SENTINEL_IT_CANARY_TESTS = (
     "system::test_phase_0_s8_transactional_snapshot_mutation_and_no_early_return_err",
     "security_auditor_flags::test_s10_doc_reconciliation_and_labels",
     "security_auditor_flags::test_e05_lock_rank_ratchet_has_no_stale_or_line_keyed_entries",
+    "security_auditor_flags::test_p0_eve_testkit_workspace_ratchets",
+    "rpc_catalog_completeness_gate::assembled_rpc_registry_matches_rpc_service_catalog_completeness",
 )
 SENTINEL_LIB_CANARY_TESTS = (
     "router::dispatch::dispatch_unit_tests::dispatch_rpc_bind_edges_wal_rollback_and_sov_respawn_triggered",

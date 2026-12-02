@@ -1300,3 +1300,19 @@ fn test_e05_lock_rank_ratchet_has_no_stale_or_line_keyed_entries() {
         "E-05: legacy file:line:col ratchet keys must fail loudly"
     );
 }
+
+#[test]
+fn test_p0_eve_testkit_workspace_ratchets() {
+    let cls = eve_testkit::classification_ratchet::verify_repo_ratchet();
+    assert!(cls.files_scanned > 50);
+
+    let walk = eve_testkit::full_table_walk_ratchet::verify_repo_ratchet();
+    assert!(walk.files_scanned > 50);
+
+    let (_layer_ratchet, layer_report) = eve_testkit::layer_ratchet::verify_repo_ratchet();
+    assert!(layer_report.production.files_scanned > 0);
+    assert!(layer_report.test.files_scanned > 0);
+
+    let qty = eve_testkit::quantity_cast_ratchet::verify_repo_ratchet();
+    assert!(qty.scanned_files >= 100);
+}

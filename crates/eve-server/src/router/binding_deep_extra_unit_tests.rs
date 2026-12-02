@@ -779,6 +779,7 @@ async fn container_contents_bpc_singleton_range_checks_and_hooks() {
         character_id: char_id,
         oid_str: "st=60003760".into(),
         ref_id: 1,
+        is_simulated_stub: false,
     };
     assert!(ctx
         .get_container_contents(&sess, Some(&wrong_bound), char_id, my_can_id)

@@ -1024,7 +1024,7 @@ async fn sync_insurgency_system_npcs(
         remove_extended_npcs(ctx, sys_id, &stale_balls);
     }
     for (bid, pos) in arrived_positions {
-        mutate_extended_npc(ctx, sys_id, bid, |npc| {
+        mutate_extended_npc(ctx, sys_id, bid, move |npc| {
             npc.spawn_position = pos;
         });
     }
@@ -1103,18 +1103,15 @@ async fn cleanup_ended_campaign_sites_and_roamers(
     // Despawn roaming Pirate & Enforcer NPCs in ended systems, while keeping Counter-Insurgency Sentry Guns (`79507`) until destroyed.
     let mut to_remove: Vec<(u32, i64)> = Vec::new();
     for &osys in &orphan_systems {
-        retain_extended_npcs_in_system(ctx, osys, |&bid, npc| {
+        let sde = std::sync::Arc::clone(&ctx.sde);
+        let removed = retain_extended_npcs_in_system(ctx, osys, move |_bid, npc| {
             if npc.type_id == 79_507 {
                 return true;
             }
-            let gid = ctx.sde.types.get(&npc.type_id).map(|t| t.group_id).unwrap_or(0);
-            if gid == 4637 || gid == 4638 {
-                to_remove.push((osys, bid));
-                false
-            } else {
-                true
-            }
+            let gid = sde.types.get(&npc.type_id).map(|t| t.group_id).unwrap_or(0);
+            !(gid == 4637 || gid == 4638)
         });
+        to_remove.extend(removed.into_iter().map(|bid| (osys, bid)));
     }
     for (sys_id, bid) in to_remove {
         if let Some(h) = ctx.systems.get_handle(sys_id) {

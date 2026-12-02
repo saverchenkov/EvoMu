@@ -536,7 +536,7 @@ fn collect_checkpoint_batch_from_ctx(ctx: &ServerContext) -> Vec<(&'static str, 
     let (ext_npcs_raw, enc_waves_raw) = {
         let mut npcs: Vec<ExtendedNpcEntity> = Vec::new();
         let mut waves: Vec<EncounterWaveDirector> = Vec::new();
-        npc_runtime_store::visit_all_partitions(&ctx.systems.npc_runtime_lock(), |_, part| {
+        ctx.systems.visit_all_npc_runtime_partitions(|_, part| {
             npcs.extend(part.npc_entities.values().cloned());
             waves.extend(part.encounter_waves.values().cloned());
         });
@@ -684,7 +684,7 @@ fn load_checkpoints_into_ctx(ctx: &ServerContext, can_write_db: bool) -> Checkpo
     ) = match loaded {
         Ok(Some(data)) => data,
         Ok(None) => {
-            npc_runtime_store::clear_all_partitions(&ctx.systems.npc_runtime_lock());
+            ctx.systems.clear_all_npc_runtime_sync();
             return CheckpointLoadOutcome::Empty;
         }
         Err(err) => return CheckpointLoadOutcome::Error(err),
@@ -753,7 +753,7 @@ fn load_checkpoints_into_ctx(ctx: &ServerContext, can_write_db: bool) -> Checkpo
         }
     }
 
-    npc_runtime_store::replace_all_partitions(&ctx.systems.npc_runtime_lock(), partitions);
+    ctx.systems.replace_all_npc_runtime_sync(partitions);
 
     ctx.systems
         .replace_all_moon_probes_sync(moon_probes.into_iter().map(|(_, _, v)| v).collect());
@@ -1011,7 +1011,7 @@ impl ServerContext {
         self.retire_legacy_runtime_monolith_in_db();
     }
 
-    /// Flushes all gameplay-affecting runtime state across `ServerContext`, `NpcRuntimeState`,
+    /// Flushes all gameplay-affecting runtime state across `ServerContext`, `SystemNpcRuntime`,
     /// social extras, and `QuasarGateway` into SQLite (`#592`, `#1541`).
     pub fn sync_runtime_to_db(&self) {
         self.systems.flush_all_condition_checkpoints_to_db();
@@ -1021,7 +1021,7 @@ impl ServerContext {
         self.quasar_gateway.sync_all_to_db();
     }
 
-    /// Rehydrates all gameplay-affecting runtime state across `ServerContext`, `NpcRuntimeState`,
+    /// Rehydrates all gameplay-affecting runtime state across `ServerContext`, `SystemNpcRuntime`,
     /// social extras, and `QuasarGateway` from SQLite (`#592`, `#1541`).
     pub fn rehydrate_runtime_from_db(&self) {
         hydrate_social_state_from_db(self);

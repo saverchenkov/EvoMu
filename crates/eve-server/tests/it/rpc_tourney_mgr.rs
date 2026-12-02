@@ -1001,3 +1001,207 @@ async fn test_tourney_referee_overrides_and_teleport() {
 }
 
 }
+
+#[tokio::test]
+async fn test_tourney_warpin_beacons_cannot_be_damaged_or_destroyed_by_armed_pilot() {
+    let ctx = ServerContext::new();
+    ctx.set_clock_paused(true);
+    let sys_id = 30_000_142_u32;
+    let match_id = 4_447_i64;
+    let ship_id = 100_000_001_i64;
+    let ac_id = 944_701_i64;
+    let ammo_id = 944_702_i64;
+
+    let mut gm_sess = select_pilot(&ctx, 84_447, "demo", "demo-secret", P1).await;
+    gm_sess.role = eve_machonet::service_roles::ROLE_GMH;
+
+    let create_rep = rpc(
+        &ctx,
+        &mut gm_sess,
+        "tourneyMgr",
+        "CreateMatch",
+        &[
+            PyRep::Integer(1),
+            PyRep::Integer(match_id),
+            PyRep::Integer(100),
+            PyRep::Integer(600),
+            PyRep::Integer(0),
+            PyRep::Integer(0),
+        ],
+    )
+    .await
+    .expect("CreateMatch");
+
+    let PyRep::Tuple(parts) = create_rep else {
+        panic!("expected CreateMatch 3-tuple, got {create_rep:?}");
+    };
+    let PyRep::List(beacon_reps) = &parts[1] else {
+        panic!("expected beacon list in CreateMatch return");
+    };
+    let beacon_ids: Vec<i64> = beacon_reps.iter().filter_map(|r| r.as_i64()).collect();
+    assert_eq!(beacon_ids.len(), 2);
+    let b1 = beacon_ids[0];
+    let _b2 = beacon_ids[1];
+
+    let sys = ctx.systems.get_handle(sys_id).expect("arena system woken");
+    {
+        let view = sys.view();
+        assert!(view.combat_states.is_empty(), "CreateMatch beacons must not populate combat_states");
+        for &bid in &beacon_ids {
+            assert!(view.is_static_ball(bid));
+            assert!(view.combat_state(bid).is_none());
+        }
+    }
+
+    // Put P1 in space near beacon 0 (-50_000, 0, 0) with a fitted 200mm AutoCannon I + EMP S ammo.
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&P1) {
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        if let Some(ship_it) = snap.items.get_mut(&ship_id) {
+            ship_it.location_id = i64::from(sys_id);
+            ship_it.flag = eve_db::InventoryFlag::None;
+        }
+        snap.items.insert(
+            ac_id,
+            eve_db::InventoryItemRecord {
+                item_id: ac_id,
+                type_id: 486, // 200mm AutoCannon I
+                owner_id: P1,
+                location_id: ship_id,
+                flag: eve_db::InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            ammo_id,
+            eve_db::InventoryItemRecord {
+                item_id: ammo_id,
+                type_id: 185, // EMP S
+                owner_id: P1,
+                location_id: ship_id,
+                flag: eve_db::InventoryFlag::HiSlot0,
+                quantity: 50,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+        snap.module_online_states.insert(ac_id, true);
+        let sk = snap.skills.entry(P1).or_default();
+        for sid in [3300_u32, 3301, 3302, 3303, 3318, 3428, 3429] {
+            sk.insert(
+                sid,
+                eve_db::TrainedSkillRecord {
+                    type_id: sid,
+                    level: 5,
+                    skill_points: 256_000.0,
+                },
+            );
+        }
+    });
+
+    gm_sess.station_id = None;
+    gm_sess.structure_id = None;
+    gm_sess.solar_system_id = Some(sys_id);
+    gm_sess.ship_id = Some(ship_id);
+
+    let mut ship_cs = ctx.build_ship_combat_state(P1, ship_id, 587);
+    ship_cs.gate_cloak_remaining_ticks = 0;
+    ship_cs.undock_invulnerable_remaining_ticks = 0;
+    ship_cs.is_cloaked = false;
+    sys.spawn_ball_with_meta(
+        eve_destiny::Ball {
+            id: ship_id,
+            type_id: 587,
+            position: glam::DVec3::new(-48_500.0, 0.0, 0.0),
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 350.0,
+            inertia: 1.0,
+            mass: 1_000_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        },
+        ship_cs,
+        ctx.build_ship_slim_meta(P1, 587),
+    )
+    .await
+    .expect("spawn pilot ship");
+
+    // Pilot locks beacon b1 via dogmaIM.AddTarget and fires AutoCannon via dogmaIM.Activate.
+    rpc(&ctx, &mut gm_sess, "dogmaIM", "AddTarget", &[PyRep::Integer(b1)])
+        .await
+        .expect("AddTarget on beacon");
+    for _ in 0..15 {
+        let _ = sys.step_manual(1.0).await.expect("step_manual for target lock");
+    }
+    assert!(
+        sys.get_target_locks(ship_id)
+            .await
+            .expect("get_target_locks")
+            .iter()
+            .any(|l| l.target_id == b1 && l.locked),
+        "target lock should complete before weapon activation"
+    );
+
+    let act_res = rpc(
+        &ctx,
+        &mut gm_sess,
+        "dogmaIM",
+        "Activate",
+        &[
+            PyRep::Integer(ac_id),
+            PyRep::String("projectileFired".into()),
+            PyRep::Integer(b1),
+            PyRep::Integer(1000),
+        ],
+    )
+    .await
+    .expect("Activate turret on beacon");
+    assert_eq!(act_res.dict_get("active"), Some(&PyRep::Bool(true)));
+
+    for _ in 0..8 {
+        let _ = sys.step_manual(1.0).await.expect("step_manual for weapon cycles");
+    }
+
+    // Also attempt direct system damage / true damage against both beacons.
+    let heavy_dmg = eve_destiny::DamageVector {
+        em: 50_000.0,
+        thermal: 50_000.0,
+        kinetic: 50_000.0,
+        explosive: 50_000.0,
+    };
+    for &bid in &beacon_ids {
+        assert!(sys.apply_damage(bid, heavy_dmg).await.unwrap().is_none());
+        assert!(sys.apply_true_damage(bid, 50_000.0).await.unwrap().is_none());
+        assert!(sys.get_combat_state(bid).await.unwrap().is_none());
+    }
+
+    // Verify both beacons remain intact in Ballpark and TourneyMatch, with zero wrecks spawned.
+    let view_after = sys.view();
+    for &bid in &beacon_ids {
+        assert!(view_after.balls.contains_key(&bid), "beacon {bid} must not be destroyed");
+        assert!(view_after.is_static_ball(bid));
+        assert!(view_after.combat_state(bid).is_none());
+    }
+    let has_wreck_ball = view_after
+        .balls
+        .values()
+        .any(|b| b.type_id == 26_557 || view_after.ball_group_ids.get(&b.id) == Some(&186));
+    assert!(!has_wreck_ball, "shooting a tourney warp-in beacon must not spawn a wreck ball");
+    ctx.db.with_snapshot(|snap| {
+        let has_wreck_item = snap.items.values().any(|it| {
+            it.location_id == i64::from(sys_id)
+                && (it.type_id == 26_557
+                    || ctx.sde.types.get(&it.type_id).is_some_and(|t| t.group_id == 186))
+        });
+        assert!(!has_wreck_item, "shooting a tourney warp-in beacon must not persist a wreck item");
+        let m = snap.tourney_state.matches.get(&match_id).expect("tourney match present");
+        assert_eq!(m.beacon_ids, beacon_ids);
+    });
+}
