@@ -624,6 +624,7 @@ pub enum UserErrorKey {
     TargetingAptitudeAlreadyFullyUtilized,
     TargetingSystemsAlreadyFullyUtilized,
     TargetingSystemsBeingJammed,
+    TargetingSystemsNotInstalled,
     InvalidTargetGroup,
     ShipHasNoFighterBay,
     CannotLaunchFighterNotEnoughTubesAvailableForClass,
@@ -862,6 +863,7 @@ impl UserErrorKey {
         Self::TargetingAptitudeAlreadyFullyUtilized,
         Self::TargetingSystemsAlreadyFullyUtilized,
         Self::TargetingSystemsBeingJammed,
+        Self::TargetingSystemsNotInstalled,
         Self::InvalidTargetGroup,
         Self::ShipHasNoFighterBay,
         Self::CannotLaunchFighterNotEnoughTubesAvailableForClass,
@@ -1094,6 +1096,7 @@ impl UserErrorKey {
             Self::TargetingAptitudeAlreadyFullyUtilized => "TargetingAptitudeAlreadyFullyUtilized",
             Self::TargetingSystemsAlreadyFullyUtilized => "TargetingSystemsAlreadyFullyUtilized",
             Self::TargetingSystemsBeingJammed => "TargetingSystemsBeingJammed",
+            Self::TargetingSystemsNotInstalled => "TargetingSystemsNotInstalled",
             Self::InvalidTargetGroup => "InvalidTargetGroup",
             Self::ShipHasNoFighterBay => "ShipHasNoFighterBay",
             Self::CannotLaunchFighterNotEnoughTubesAvailableForClass => {
@@ -1383,6 +1386,7 @@ impl UserErrorKey {
             Self::TargetingAptitudeAlreadyFullyUtilized => Some(1634),
             Self::TargetingSystemsAlreadyFullyUtilized => Some(1636),
             Self::TargetingSystemsBeingJammed => Some(1637),
+            Self::TargetingSystemsNotInstalled => Some(1638),
             Self::InvalidTargetGroup => Some(987),
             Self::ShipHasNoFighterBay => Some(4890),
             Self::CannotLaunchFighterNotEnoughTubesAvailableForClass => Some(5112),
@@ -1664,6 +1668,7 @@ impl UserErrorKey {
             | Self::TargetingAptitudeAlreadyFullyUtilized
             | Self::TargetingSystemsAlreadyFullyUtilized
             | Self::TargetingSystemsBeingJammed
+            | Self::TargetingSystemsNotInstalled
             | Self::ShipHasNoFighterBay
             | Self::CannotLaunchFighterNotEnoughTubesAvailableForClass
             | Self::CannotOpenFighterTubesWhileCloaked

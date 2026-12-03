@@ -266,6 +266,7 @@ fn gh1082_targeting_and_module_activation_user_error_keys_have_v24_dialog_ids() 
         (UserErrorKey::TargetingAptitudeAlreadyFullyUtilized, "TargetingAptitudeAlreadyFullyUtilized", 1634),
         (UserErrorKey::TargetingSystemsAlreadyFullyUtilized, "TargetingSystemsAlreadyFullyUtilized", 1636),
         (UserErrorKey::TargetingSystemsBeingJammed, "TargetingSystemsBeingJammed", 1637),
+        (UserErrorKey::TargetingSystemsNotInstalled, "TargetingSystemsNotInstalled", 1638),
         (UserErrorKey::EffectAlreadyActive2, "EffectAlreadyActive2", 3252),
     ] {
         assert_eq!((key.as_str(), UserErrorKey::from_code(key_str), key.v24_dialog_id()), (key_str, Some(key), Some(dialog_id)));
@@ -275,7 +276,7 @@ fn gh1082_targeting_and_module_activation_user_error_keys_have_v24_dialog_ids() 
 
 #[test]
 fn warp_too_short_and_destination_gone_decode_as_v24_notify_errors() {
-    assert_eq!(UserErrorKey::ALL.len(), 225);
+    assert_eq!(UserErrorKey::ALL.len(), 226);
     for (key, wire_name, dialog_id) in [(UserErrorKey::WarpTooShort, "WarpTooShort", 3435), (UserErrorKey::WarpDestinationGone, "WarpDestinationGone", 1679)] {
         assert_eq!((key.as_str(), UserErrorKey::from_code(wire_name), key.v24_dialog_id(), key.v24_dialog_type(), key.presentation()), (wire_name, Some(key), Some(dialog_id), Some(3), UserErrorPresentation::Notify));
         assert!(key.default_args().is_empty());
@@ -698,6 +699,7 @@ fn gh1195_t1_targeting_warp_phase_and_activate_in_warp_map_without_custom_info()
         (K::CantTargetWhileCloaked, "ship_cloaked", "Ship cloaked"),
         (K::DeniedTargetAfterCloak, "decloak_targeting_delay", "Recalibrating sensors"),
         (K::DeniedTargetingTargetCloaked, "target_cloaked", "Target cloaked"),
+        (K::TargetingSystemsNotInstalled, "no_targeting_systems", "No targeting systems installed"),
         (K::UnableToTarget, "target_untargetable", "Unable to lock"),
     ] {
         let err = E::targeting_failed(Some(501), Some(888), key, reason, msg);
