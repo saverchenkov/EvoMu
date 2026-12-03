@@ -124,27 +124,45 @@ pub async fn handle_destroyed_ball_from_missile_or_aoe(
     }
     if crate::services::pve_dungeon_runtime_hooks::is_owned_destructible_dungeon_object(ctx, sys_id, ball_id)
     {
-        let _ = crate::combat::death_pipeline::on_ball_destroyed(
+        if let Err(err) = crate::combat::death_pipeline::on_ball_destroyed(
             ctx,
             sys_id,
             ball_id,
             (attacker_char_id > 0).then_some(attacker_char_id),
             ball_pos,
         )
-        .await;
+        .await
+        {
+            tracing::warn!(
+                sys_id,
+                ball_id,
+                attacker_char_id,
+                error = %err,
+                "death pipeline failed for destroyed dungeon object"
+            );
+        }
         return;
     }
     if active_ship_victim_char_id(ctx, sys_id, ball_id).is_some()
         || is_corp_owned_ship_ball(ctx, sys_id, ball_id)
     {
-        let _ = crate::combat::death_pipeline::on_ball_destroyed(
+        if let Err(err) = crate::combat::death_pipeline::on_ball_destroyed(
             ctx,
             sys_id,
             ball_id,
             Some(attacker_char_id),
             ball_pos,
         )
-        .await;
+        .await
+        {
+            tracing::warn!(
+                sys_id,
+                ball_id,
+                attacker_char_id,
+                error = %err,
+                "death pipeline failed for destroyed ship ball"
+            );
+        }
     } else if ctx.systems.read_npc_runtime_for_system_with(sys_id, |part| {
         part.npc_entities.contains_key(&ball_id)
             || part.destroyed_npc_cache.contains_key(&ball_id)
@@ -153,7 +171,7 @@ pub async fn handle_destroyed_ball_from_missile_or_aoe(
             .sde
             .types
             .get(&ball_type_id)
-            .is_some_and(|t| t.category_id == 11)
+            .is_some_and(|t| t.category_id == eve_sde::classification::cat_ids::ENTITY)
     {
         let _ = super::combat_npc_ai::destroy_specialized_npc_with_hint(
             ctx,
@@ -348,7 +366,15 @@ pub async fn step_missiles_and_breachers(
                     } else if mstate.attacker_char_id > 0 {
                         crate::sp6_lifecycle::record_npc_aggression_timer(ctx, mstate.attacker_char_id, now_unix);
                     }
-                    super::combat_npc_ai::record_npc_threat_event(ctx, mstate.target_ball_id, mstate.attacker_ship_id, applied, false, false);
+                    super::combat_npc_ai::record_npc_threat_event_with_attacker_char(
+                        ctx,
+                        mstate.target_ball_id,
+                        mstate.attacker_ship_id,
+                        (mstate.attacker_char_id > 0).then_some(mstate.attacker_char_id),
+                        applied,
+                        false,
+                        false,
+                    );
                 }
                 if let Ok(Some(t_cs)) = sys_handle.get_combat_state(mstate.target_ball_id).await {
                     let sr = (t_cs.shield_hp / t_cs.max_shield_hp.max(1.0)).clamp(0.0, 1.0);
@@ -452,7 +478,7 @@ pub async fn step_missiles_and_breachers(
             .flatten()
             .map(|(_, b)| b.position)
             .unwrap_or(DVec3::ZERO);
-        let _ = crate::combat::death_pipeline::execute_guarded_self_destruct_sync(
+        if let Err(err) = crate::combat::death_pipeline::execute_guarded_self_destruct_sync(
             ctx,
             solar_system_id,
             due.entry.char_id,
@@ -461,7 +487,15 @@ pub async fn step_missiles_and_breachers(
             now_unix,
             Some(due.expected_generation),
             true,
-        );
+        ) {
+            tracing::warn!(
+                solar_system_id,
+                char_id = due.entry.char_id,
+                ship_id = due.entry.ship_id,
+                error = %err,
+                "guarded self-destruct tick failed"
+            );
+        }
     }
 
     completed
@@ -594,6 +628,31 @@ fn resolve_and_consume_aoe_launcher_charge(
     Ok((charge_item_id, charge_type_id))
 }
 
+/// Inventory groups whose activation in space is blocked while gated-cloaked or warping
+/// (Smartbomb, ECM Burst, Doomsday, Bomb/Defender/Interdiction-related modules covered here).
+const AOE_SPACE_ACTION_GUARD_GROUPS: &[u32] = &[72, 80, 353, 842, 1154];
+
+pub(crate) struct AoeModuleRequest<'a> {
+    pub(crate) ctx: &'a ServerContext,
+    pub(crate) char_id: i64,
+    pub(crate) ship_id: i64,
+    pub(crate) sys_id: u32,
+    pub(crate) sys_sec: f64,
+    pub(crate) now_unix: u64,
+    pub(crate) module_id: i64,
+    pub(crate) m: &'a eve_dogma::FittedModule,
+    pub(crate) mod_type: &'a eve_sde::InvType,
+    pub(crate) attacker_ball: &'a eve_destiny::Ball,
+    pub(crate) target_id_opt: Option<i64>,
+    pub(crate) kwargs: &'a HashMap<String, PyRep>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AoeActivationOptions {
+    pub(crate) deduct_capacitor: bool,
+    pub(crate) commit_space_break: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn activate_aoe_or_defender_module(
     ctx: &ServerContext,
@@ -609,20 +668,25 @@ pub async fn activate_aoe_or_defender_module(
     target_id_opt: Option<i64>,
     kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    activate_aoe_or_defender_module_with_cap(
-        ctx,
-        char_id,
-        ship_id,
-        sys_id,
-        sys_sec,
-        now_unix,
-        module_id,
-        m,
-        mod_type,
-        attacker_ball,
-        target_id_opt,
-        kwargs,
-        true,
+    activate_aoe_or_defender_core(
+        AoeModuleRequest {
+            ctx,
+            char_id,
+            ship_id,
+            sys_id,
+            sys_sec,
+            now_unix,
+            module_id,
+            m,
+            mod_type,
+            attacker_ball,
+            target_id_opt,
+            kwargs,
+        },
+        AoeActivationOptions {
+            deduct_capacitor: true,
+            commit_space_break: true,
+        },
     )
     .await
 }
@@ -643,21 +707,25 @@ pub async fn activate_aoe_or_defender_module_with_cap(
     kwargs: &HashMap<String, PyRep>,
     deduct_capacitor: bool,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    activate_aoe_or_defender_module_with_options(
-        ctx,
-        char_id,
-        ship_id,
-        sys_id,
-        sys_sec,
-        now_unix,
-        module_id,
-        m,
-        mod_type,
-        attacker_ball,
-        target_id_opt,
-        kwargs,
-        deduct_capacitor,
-        true,
+    activate_aoe_or_defender_core(
+        AoeModuleRequest {
+            ctx,
+            char_id,
+            ship_id,
+            sys_id,
+            sys_sec,
+            now_unix,
+            module_id,
+            m,
+            mod_type,
+            attacker_ball,
+            target_id_opt,
+            kwargs,
+        },
+        AoeActivationOptions {
+            deduct_capacitor,
+            commit_space_break: true,
+        },
     )
     .await
 }
@@ -685,19 +753,46 @@ pub async fn activate_aoe_or_defender_module_with_options(
     deduct_capacitor: bool,
     commit_space_break: bool,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
-        return Some(Err(BridgeRpcError::ship_not_in_space(
+    activate_aoe_or_defender_core(
+        AoeModuleRequest {
+            ctx,
+            char_id,
             ship_id,
-            Some(char_id),
-            Some(sys_id),
+            sys_id,
+            sys_sec,
+            now_unix,
+            module_id,
+            m,
+            mod_type,
+            attacker_ball,
+            target_id_opt,
+            kwargs,
+        },
+        AoeActivationOptions {
+            deduct_capacitor,
+            commit_space_break,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn activate_aoe_or_defender_core(
+    req: AoeModuleRequest<'_>,
+    opts: AoeActivationOptions,
+) -> Option<Result<PyRep, BridgeRpcError>> {
+    let Some(sys_handle) = req.ctx.systems.get_handle(req.sys_id) else {
+        return Some(Err(BridgeRpcError::ship_not_in_space(
+            req.ship_id,
+            Some(req.char_id),
+            Some(req.sys_id),
             "missile_aoe",
             "Active ship is not spawned in space",
         )));
     };
-    let needs_space_guard = matches!(mod_type.group_id, 72 | 80 | 353 | 842 | 1154);
+    let needs_space_guard = AOE_SPACE_ACTION_GUARD_GROUPS.contains(&req.mod_type.group_id);
     if needs_space_guard {
         if let Err(e) = crate::services::inventory_fitting::fitting_module_cycles::check_space_module_cloak_and_warp_readonly(
-            ctx, &sys_handle, ship_id, mod_type,
+            req.ctx, &sys_handle, req.ship_id, req.mod_type,
         )
         .await
         {
@@ -705,8 +800,27 @@ pub async fn activate_aoe_or_defender_module_with_options(
         }
     }
     let res = activate_aoe_or_defender_module_with_cap_inner(
-        ctx,
         &sys_handle,
+        &req,
+        opts.deduct_capacitor,
+    )
+    .await;
+    if opts.commit_space_break && needs_space_guard && matches!(res, Some(Ok(_))) {
+        crate::services::inventory_fitting::fitting_module_cycles::break_gate_cloak_on_space_action(
+            req.ctx, &sys_handle, req.char_id, req.ship_id,
+        )
+        .await;
+    }
+    res
+}
+
+async fn activate_aoe_or_defender_module_with_cap_inner(
+    sys_handle: &crate::system_actor::SystemHandle,
+    req: &AoeModuleRequest<'_>,
+    deduct_capacitor: bool,
+) -> Option<Result<PyRep, BridgeRpcError>> {
+    let AoeModuleRequest {
+        ctx,
         char_id,
         ship_id,
         sys_id,
@@ -717,36 +831,8 @@ pub async fn activate_aoe_or_defender_module_with_options(
         mod_type,
         attacker_ball,
         target_id_opt,
-        kwargs,
-        deduct_capacitor,
-    )
-    .await;
-    if commit_space_break && needs_space_guard && matches!(res, Some(Ok(_))) {
-        crate::services::inventory_fitting::fitting_module_cycles::break_gate_cloak_on_space_action(
-            ctx, &sys_handle, char_id, ship_id,
-        )
-        .await;
-    }
-    res
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn activate_aoe_or_defender_module_with_cap_inner(
-    ctx: &ServerContext,
-    sys_handle: &crate::system_actor::SystemHandle,
-    char_id: i64,
-    ship_id: i64,
-    sys_id: u32,
-    sys_sec: f64,
-    now_unix: u64,
-    module_id: i64,
-    m: &eve_dogma::FittedModule,
-    mod_type: &eve_sde::InvType,
-    attacker_ball: &eve_destiny::Ball,
-    target_id_opt: Option<i64>,
-    _kwargs: &HashMap<String, PyRep>,
-    deduct_capacitor: bool,
-) -> Option<Result<PyRep, BridgeRpcError>> {
+        kwargs: _kwargs,
+    } = *req;
             // 2. Smartbomb (`group_id == 72`, `feat:modules.smartbomb`, `feat:combat.smartbomb-aoe-damage`)
             // parity: feat:crimewatch.safety-setting-action-block, feat:crimewatch.limited-engagement-duel
             if mod_type.group_id == 72 {
@@ -889,7 +975,10 @@ async fn activate_aoe_or_defender_module_with_cap_inner(
                                 }) || v_suspect_or_crim;
                                 ensure_mutual_limited_engagement_if(ctx, char_id, vcid, v_suspect_or_crim, now_unix);
                                 if !is_legal {
-                                    illegal_capsuleer_hits.push((vcid, b.type_id == 670));
+                                    illegal_capsuleer_hits.push((
+                                        vcid,
+                                        eve_sde::classification::type_ids::is_capsule(b.type_id),
+                                    ));
                                 }
                             }
                             if let Ok(Some(t_cs)) = sys_handle.get_combat_state(b.id).await {
@@ -902,7 +991,15 @@ async fn activate_aoe_or_defender_module_with_cap_inner(
                                 );
                             }
                             if applied > 0.0 {
-                                super::combat_npc_ai::record_npc_threat_event(ctx, b.id, ship_id, applied, false, false);
+                                super::combat_npc_ai::record_npc_threat_event_with_attacker_char(
+                                    ctx,
+                                    b.id,
+                                    ship_id,
+                                    (char_id > 0).then_some(char_id),
+                                    applied,
+                                    false,
+                                    false,
+                                );
                             }
                             if destroyed {
                                 handle_destroyed_ball_from_missile_or_aoe(ctx, sys_id, char_id, b.id, b.type_id, b.position, now_unix).await;
@@ -1137,7 +1234,15 @@ async fn activate_aoe_or_defender_module_with_cap_inner(
                                     );
                                 }
                                 if app > 0.0 {
-                                    super::combat_npc_ai::record_npc_threat_event(ctx, b.id, ship_id, app, false, false);
+                                    super::combat_npc_ai::record_npc_threat_event_with_attacker_char(
+                                        ctx,
+                                        b.id,
+                                        ship_id,
+                                        (char_id > 0).then_some(char_id),
+                                        app,
+                                        false,
+                                        false,
+                                    );
                                 }
                                 if destroyed {
                                     handle_destroyed_ball_from_missile_or_aoe(

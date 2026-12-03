@@ -4,6 +4,132 @@
 
 use super::*;
 
+const EWAR_TARGETED_GROUPS: &[u32] = &[52, 65, 201, 208, 291, 379];
+const SALVAGE_TRACTOR_GROUPS: &[u32] = &[650, 1122];
+const AOE_DEFENDER_GROUPS: &[u32] = &[72, 512, 862];
+const TETHER_BLOCKED_NON_TURRET_WEAPON_GROUPS: &[u32] = &[68, 71, 72, 862];
+const STRUCTURE_UNOVERLOADABLE_WEAPON_GROUPS: &[u32] = &[1327, 1328, 1330, 1331, 1333, 1562];
+const FOF_MISSILE_CHARGE_GROUPS: &[u32] = &[394, 395, 396];
+const BREACHER_POD_LAUNCHER_GROUPS: &[u32] = &[4500, 4805, 4807];
+const AUTOLOADING_NO_CHARGE_WEAPON_TYPES: &[u32] = &[3634, 3636, 3638, 3640];
+const SECURE_OR_AUDIT_CONTAINER_GROUPS: &[u32] = &[340, 448];
+const FOF_AUTO_TARGET_CATEGORIES: &[u32] = &[
+    eve_sde::classification::cat_ids::SHIP,
+    eve_sde::classification::cat_ids::ENTITY,
+    eve_sde::classification::cat_ids::DRONE,
+    eve_sde::classification::cat_ids::STRUCTURE,
+];
+const UNANCHORED_JETCAN_EFFECTIVE_SEC_CAP: f64 = 0.40;
+const ILLEGAL_POD_CRIMINAL_DURATION_SECS: u64 = 900;
+
+fn is_tether_blocked_offensive_module_group(group_id: u32) -> bool {
+    EWAR_TARGETED_GROUPS.contains(&group_id)
+        || TETHER_BLOCKED_NON_TURRET_WEAPON_GROUPS.contains(&group_id)
+        || crate::services::inventory_fitting::fitting_module_cycles::is_weapon_group(group_id)
+}
+
+#[derive(Clone, Copy)]
+struct WeaponSessionLocation {
+    ship_id: Option<i64>,
+    station_id: Option<i64>,
+    structure_id: Option<i64>,
+    solar_system_id: Option<u32>,
+}
+
+struct WeaponDispatchInput<'a> {
+    ctx: &'a ServerContext,
+    char_id: i64,
+    ship_id: i64,
+    sys_id: u32,
+    sys_handle: crate::system_actor::SystemHandle,
+    attacker_tick: u64,
+    attacker_ball: Box<eve_destiny::Ball>,
+    controlling_structure: bool,
+    method: &'a str,
+    module_id: i64,
+    target_id_opt: Option<i64>,
+    kwargs: &'a HashMap<String, PyRep>,
+}
+
+#[derive(Clone, Copy)]
+struct WeaponCallCtx<'a> {
+    ctx: &'a ServerContext,
+    char_id: i64,
+    ship_id: i64,
+    sys_id: u32,
+    sys_handle: &'a crate::system_actor::SystemHandle,
+    attacker_tick: u64,
+    attacker_ball: &'a eve_destiny::Ball,
+    method: &'a str,
+    module_id: i64,
+    target_id_opt: Option<i64>,
+    now_unix: u64,
+    sys_sec: f64,
+    is_overloaded: bool,
+}
+
+/// Named flags replacing positional booleans when invoking `fitting_cycles_overheat`
+/// active-state reconciliation and targeted overload delay checks.
+#[derive(Clone, Copy)]
+struct TargetedOverloadCheckOptions {
+    in_actor_cycle: bool,
+    cleaned_stale_active: bool,
+    clear_non_actor_db_active: bool,
+    is_entropic_disintegrator: bool,
+    already_active_for_toggle: bool,
+}
+
+impl TargetedOverloadCheckOptions {
+    fn targeted_rpc(in_actor_cycle: bool) -> Self {
+        Self {
+            in_actor_cycle,
+            cleaned_stale_active: false,
+            clear_non_actor_db_active: true,
+            is_entropic_disintegrator: false,
+            already_active_for_toggle: true,
+        }
+    }
+}
+
+struct MissileLaunchShot<'a> {
+    charge_item_id_opt: Option<i64>,
+    charge_type_id_opt: Option<u32>,
+    charge_type_opt: Option<&'a eve_sde::InvType>,
+    target_ball_id: i64,
+    base_dmg: DamageVector,
+    is_fof_missile: bool,
+    is_breacher_pod: bool,
+    has_explicit_target: bool,
+}
+
+struct TurretShotInput {
+    prep: Box<PreparedDirectWeaponShot>,
+    base_dmg: DamageVector,
+    crystal_damage_after: f64,
+    crystal_shattered: bool,
+}
+
+struct PrimaryWeaponImpact<'a> {
+    resolved_target_id: i64,
+    player_target_info: Option<(i64, i64)>,
+    target_ball_id: i64,
+    target_ball: &'a eve_destiny::Ball,
+    is_upwell_target: bool,
+    final_dmg: DamageVector,
+    cycle_secs: f64,
+    charge_item_id_opt: Option<i64>,
+    charge_type_id_opt: Option<u32>,
+    p_hit: f64,
+    is_wrecking: bool,
+    cap_before: f64,
+    cap_after: f64,
+    crystal_damage_after: f64,
+    crystal_shattered: bool,
+    spool_cycles: u32,
+    spool_multiplier: f64,
+    vorton_secondary_targets: &'a [i64],
+}
+
 fn emit_limited_engagement_created(ctx: &ServerContext, char_a: i64, char_b: i64) {
     let timeout_ft = ctx.now_machonet_wall_filetime().saturating_add_secs(300);
     ctx.emit_typed(
@@ -140,39 +266,86 @@ fn compute_ewar_effective_range(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn reconcile_or_toggle_targeted_overload(
-    ctx: &ServerContext, sys_handle: &crate::system_actor::SystemHandle,
-    char_id: i64, ship_id: i64, module_id: i64, method: &str, in_cycle: bool,
-    m: &mut eve_dogma::FittedModule, fit: &mut eve_dogma::ShipFittingEngine,
+    wctx: &WeaponCallCtx<'_>,
+    in_cycle: bool,
+    m: &mut eve_dogma::FittedModule,
+    fit: &mut eve_dogma::ShipFittingEngine,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    if method == "Overload" {
+    let opts = TargetedOverloadCheckOptions::targeted_rpc(in_cycle);
+    if wctx.method == "Overload" {
         match crate::services::fitting_cycles_overheat::check_overload_cycle_or_delay(
-            ctx, char_id, ship_id, module_id, in_cycle, false, true, false, m, fit,
+            wctx.ctx,
+            wctx.char_id,
+            wctx.ship_id,
+            wctx.module_id,
+            opts.in_actor_cycle,
+            opts.cleaned_stale_active,
+            opts.clear_non_actor_db_active,
+            opts.is_entropic_disintegrator,
+            m,
+            fit,
         ) {
             Ok(true) => {
                 let fit_owned = fit.clone();
                 let rep = crate::services::fitting_cycles_overheat::handle_active_overload_toggle(
-                    ctx, sys_handle, char_id, ship_id, module_id, fit_owned, true,
-                ).await;
-                return Some(Ok(rep));
+                    wctx.ctx,
+                    wctx.sys_handle,
+                    wctx.char_id,
+                    wctx.ship_id,
+                    wctx.module_id,
+                    fit_owned,
+                    opts.already_active_for_toggle,
+                )
+                .await;
+                Some(Ok(rep))
             }
             Ok(false) => None,
             Err(e) => Some(Err(e)),
         }
     } else {
-        let _ = crate::services::fitting_cycles_overheat::reconcile_module_active_state(
-            ctx, ship_id, module_id, in_cycle, false, true, m, fit,
-        );
+        let (_in_delay, _already_active) =
+            crate::services::fitting_cycles_overheat::reconcile_module_active_state(
+                wctx.ctx,
+                wctx.ship_id,
+                wctx.module_id,
+                opts.in_actor_cycle,
+                opts.cleaned_stale_active,
+                opts.clear_non_actor_db_active,
+                m,
+                fit,
+            );
         None
     }
 }
 
+struct OverloadDelayOutcome {
+    is_overloaded: bool,
+    mark_db_active: bool,
+    record_delay_secs: Option<f64>,
+}
+
+struct ChargeVolatilityShot<'a> {
+    mod_type: &'a eve_sde::InvType,
+    mod_state: &'a eve_dogma::DogmaItemState,
+    charge_item_id_opt: Option<i64>,
+    charge_type_opt: Option<&'a eve_sde::InvType>,
+    is_missile_launcher: bool,
+}
+
 fn finalize_weapon_activation_overload_and_delay(
-    ctx: &ServerContext, char_id: i64, ship_id: i64, module_id: i64,
-    fit: &mut eve_dogma::ShipFittingEngine, is_overloaded: bool,
-    mark_db_active: bool, record_delay_secs: Option<f64>,
+    ctx: &ServerContext,
+    char_id: i64,
+    ship_id: i64,
+    module_id: i64,
+    fit: &mut eve_dogma::ShipFittingEngine,
+    outcome: OverloadDelayOutcome,
 ) {
+    let OverloadDelayOutcome {
+        is_overloaded,
+        mark_db_active,
+        record_delay_secs,
+    } = outcome;
     if mark_db_active {
         ctx.db.with_mut_snapshot(|snap| { snap.module_active_states.insert(module_id); });
     }
@@ -224,13 +397,32 @@ enum WeaponDispatchOutcome {
 
 #[inline(never)]
 async fn execute_pending_aoe_activation(
-    ctx: &ServerContext, aoe: Box<PendingAoeActivation>, kwargs: &HashMap<String, PyRep>,
+    ctx: &ServerContext,
+    aoe: Box<PendingAoeActivation>,
+    kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
     let mod_type = ctx.sde.types.get(&aoe.mod_type_id)?;
-    let aoe_res = activate_aoe_or_defender_module(
-        ctx, aoe.char_id, aoe.ship_id, aoe.sys_id, aoe.sys_sec, aoe.now_unix,
-        aoe.module_id, &aoe.eff_m, mod_type, &aoe.attacker_ball, aoe.target_id_opt, kwargs,
-    ).await?;
+    let aoe_res = super::combat_missiles_aoe::activate_aoe_or_defender_core(
+        super::combat_missiles_aoe::AoeModuleRequest {
+            ctx,
+            char_id: aoe.char_id,
+            ship_id: aoe.ship_id,
+            sys_id: aoe.sys_id,
+            sys_sec: aoe.sys_sec,
+            now_unix: aoe.now_unix,
+            module_id: aoe.module_id,
+            m: &aoe.eff_m,
+            mod_type,
+            attacker_ball: &aoe.attacker_ball,
+            target_id_opt: aoe.target_id_opt,
+            kwargs,
+        },
+        super::combat_missiles_aoe::AoeActivationOptions {
+            deduct_capacitor: true,
+            commit_space_break: true,
+        },
+    )
+    .await?;
     if aoe.is_overloaded && aoe_res.is_ok() {
         let PendingAoeActivation {
             char_id,
@@ -244,7 +436,16 @@ async fn execute_pending_aoe_activation(
                 fit.modules.insert(module_id, eff_m);
             }
             finalize_weapon_activation_overload_and_delay(
-                ctx, char_id, ship_id, module_id, &mut fit, true, false, None,
+                ctx,
+                char_id,
+                ship_id,
+                module_id,
+                &mut fit,
+                OverloadDelayOutcome {
+                    is_overloaded: true,
+                    mark_db_active: false,
+                    record_delay_secs: None,
+                },
             );
         }
     }
@@ -264,18 +465,36 @@ pub async fn handle_weapons(
         Err(e) => return Some(Err(e)),
     };
     handle_weapons_inner(
-        ctx, char_id, session.ship_id, session.station_id, session.structure_id,
-        session.solar_system_id, method, args, kwargs,
-    ).await
+        ctx,
+        char_id,
+        WeaponSessionLocation {
+            ship_id: session.ship_id,
+            station_id: session.station_id,
+            structure_id: session.structure_id,
+            solar_system_id: session.solar_system_id,
+        },
+        method,
+        args,
+        kwargs,
+    )
+    .await
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 async fn handle_weapons_inner(
-    ctx: &ServerContext, char_id: i64, session_ship_id: Option<i64>,
-    session_station_id: Option<i64>, session_structure_id: Option<i64>,
-    session_solar_system_id: Option<u32>, method: &str, args: &[PyRep], kwargs: &HashMap<String, PyRep>,
+    ctx: &ServerContext,
+    char_id: i64,
+    loc: WeaponSessionLocation,
+    method: &str,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    let WeaponSessionLocation {
+        ship_id: session_ship_id,
+        station_id: session_station_id,
+        structure_id: session_structure_id,
+        solar_system_id: session_solar_system_id,
+    } = loc;
     let _ = crate::sp6_lifecycle::maybe_abort_safe_logoff_on_action(
         ctx, char_id, "SAFE_LOGOFF_ABORT_MODULE",
     );
@@ -340,21 +559,17 @@ async fn handle_weapons_inner(
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
+    // On `dogmaIM.Overload`, args[1] is always `effectID` (matching `fitting_module_cycles.rs`),
+    // whereas `dogmaIM.Activate` may pass `targetID` either at args[1] or args[2] / `target`.
     let target_id_opt = match rpc
         .opt_i64(2, "target")
         .transpose()
         .or_else(|| {
-            args.get(1)
-                .and_then(|a| a.as_i64())
-                .filter(|&id| {
-                    method != "Overload"
-                        || !u16::try_from(id)
-                            .ok()
-                            .is_some_and(|eid| ctx.sde.effects.contains_key(&eid))
-                })
+            (method != "Overload")
+                .then(|| args.get(1).and_then(|a| a.as_i64()))
+                .flatten()
                 .map(Ok)
-        })
-    {
+        }) {
         Some(Ok(id)) => Some(id),
         Some(Err(e)) => return Some(Err(e)),
         None => None,
@@ -362,10 +577,22 @@ async fn handle_weapons_inner(
 
     let attacker_ball = Box::new(attacker_ball);
 
-    let (res, should_break_cloak) = match run_resolved_weapon_module(
-        ctx, char_id, ship_id, sys_id, sys_handle, attacker_tick, attacker_ball,
-        controlling_structure, method, module_id, target_id_opt, kwargs,
-    ).await {
+    let (res, should_break_cloak) = match run_resolved_weapon_module(WeaponDispatchInput {
+        ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        sys_handle,
+        attacker_tick,
+        attacker_ball,
+        controlling_structure,
+        method,
+        module_id,
+        target_id_opt,
+        kwargs,
+    })
+    .await
+    {
         WeaponDispatchOutcome::EarlyDone(res) => (res, false),
         WeaponDispatchOutcome::Dispatched(res) => (res, true),
         WeaponDispatchOutcome::PendingAoe(aoe) => {
@@ -388,13 +615,21 @@ struct ResolvedWeaponFit {
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-async fn run_resolved_weapon_module(
-    ctx: &ServerContext, char_id: i64, ship_id: i64, sys_id: u32,
-    sys_handle: crate::system_actor::SystemHandle, attacker_tick: u64, attacker_ball: Box<eve_destiny::Ball>,
-    controlling_structure: bool, method: &str, module_id: i64, target_id_opt: Option<i64>,
-    kwargs: &HashMap<String, PyRep>,
-) -> WeaponDispatchOutcome {
+async fn run_resolved_weapon_module(input: WeaponDispatchInput<'_>) -> WeaponDispatchOutcome {
+    let WeaponDispatchInput {
+        ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        sys_handle,
+        attacker_tick,
+        attacker_ball,
+        controlling_structure,
+        method,
+        module_id,
+        target_id_opt,
+        kwargs,
+    } = input;
     if controlling_structure && method != "Overload" {
         if let Some(res) = crate::services::structure_standup_weapons::try_activate_standup_weapon(
             ctx, &sys_handle, char_id, ship_id, sys_id, module_id, target_id_opt, &attacker_ball,
@@ -467,7 +702,7 @@ async fn run_resolved_weapon_module(
         ))));
     };
     if method == "Overload" {
-        if matches!(mod_type.group_id, 1327 | 1328 | 1330 | 1331 | 1333 | 1562) {
+        if STRUCTURE_UNOVERLOADABLE_WEAPON_GROUPS.contains(&mod_type.group_id) {
             return WeaponDispatchOutcome::EarlyDone(Some(Err(
                 crate::services::structure_weapons_ops::cannot_overload_structure_module_error(),
             )));
@@ -507,22 +742,63 @@ async fn run_resolved_weapon_module(
             return WeaponDispatchOutcome::EarlyDone(Some(Err(e)));
         }
     }
-    handle_weapons_after_cloak_guard(
-        ctx, char_id, ship_id, sys_id, &sys_handle, attacker_tick, &attacker_ball,
-        method, module_id, target_id_opt, &mut resolved.m, mod_type, &mut resolved.fit, kwargs,
-    ).await
+    let now_unix = ctx.now_unix();
+    let sys_sec = ctx
+        .db
+        .with_snapshot(|s| {
+            s.combat_crimewatch_state
+                .modified_system_securities
+                .get(&sys_id)
+                .copied()
+        })
+        .unwrap_or_else(|| {
+            ctx.sde
+                .solar_systems
+                .get(&sys_id)
+                .map(|s| s.security_status)
+                .unwrap_or(1.0)
+        });
+    let is_overloaded =
+        method == "Overload" || resolved.m.state == eve_dogma::ModuleState::Overloaded;
+    let wctx = WeaponCallCtx {
+        ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        sys_handle: &sys_handle,
+        attacker_tick,
+        attacker_ball: &attacker_ball,
+        method,
+        module_id,
+        target_id_opt,
+        now_unix,
+        sys_sec,
+        is_overloaded,
+    };
+    handle_weapons_after_cloak_guard(&wctx, &mut resolved.m, mod_type, &mut resolved.fit, kwargs)
+        .await
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 async fn handle_weapons_after_cloak_guard(
-    ctx: &ServerContext, char_id: i64, ship_id: i64, sys_id: u32,
-    sys_handle: &crate::system_actor::SystemHandle, attacker_tick: u64,
-    attacker_ball: &eve_destiny::Ball, method: &str, module_id: i64, target_id_opt: Option<i64>,
-    m: &mut eve_dogma::FittedModule, mod_type: &eve_sde::InvType,
-    fit: &mut eve_dogma::ShipFittingEngine, kwargs: &HashMap<String, PyRep>,
+    wctx: &WeaponCallCtx<'_>,
+    m: &mut eve_dogma::FittedModule,
+    mod_type: &eve_sde::InvType,
+    fit: &mut eve_dogma::ShipFittingEngine,
+    kwargs: &HashMap<String, PyRep>,
 ) -> WeaponDispatchOutcome {
-    let is_overloaded = method == "Overload" || m.state == eve_dogma::ModuleState::Overloaded;
+    let WeaponCallCtx {
+        ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        sys_handle,
+        attacker_ball,
+        method,
+        module_id,
+        target_id_opt,
+        ..
+    } = *wctx;
     if let Some(tid) = target_id_opt.filter(|&t| t > 0) {
         if crate::services::tactical_module_mechanics::is_untargetable_interdiction_probe(
             ctx, sys_handle, tid,
@@ -536,17 +812,13 @@ async fn handle_weapons_after_cloak_guard(
             ))));
         }
     }
-    if (matches!(
-        mod_type.group_id,
-        52 | 65 | 68 | 71 | 72 | 201 | 208 | 291 | 379 | 862
-    ) || crate::services::inventory_fitting::fitting_module_cycles::is_weapon_group(
-        mod_type.group_id,
-    )) && sys_handle
-        .get_combat_state(ship_id)
-        .await
-        .ok()
-        .flatten()
-        .is_some_and(|cs| cs.is_tethered)
+    if is_tether_blocked_offensive_module_group(mod_type.group_id)
+        && sys_handle
+            .get_combat_state(ship_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|cs| cs.is_tethered)
     {
         return WeaponDispatchOutcome::Dispatched(Some(Err(BridgeRpcError {
             code: "CantActivateWhileTethered".into(),
@@ -554,37 +826,18 @@ async fn handle_weapons_after_cloak_guard(
             client_error: None,
         })));
     }
-    let now_unix = ctx.now_unix();
-    let sys_sec = ctx
-        .db
-        .with_snapshot(|s| {
-            s.combat_crimewatch_state
-                .modified_system_securities
-                .get(&sys_id)
-                .copied()
-        })
-        .unwrap_or_else(|| {
-        ctx.sde
-            .solar_systems
-            .get(&sys_id)
-            .map(|s| s.security_status)
-            .unwrap_or(1.0)
-    });
-
 
     // 1. EWAR / Tackle 0-damage modules (`feat:combat.killmail-assist-timeout-ewar`):
     // Warp Disruptor (52), Stasis Webifier (65),
     // ECM (201), Sensor Dampener (208), Weapon Disruptor (291), Target Painter (379)
-    if matches!(mod_type.group_id, 52 | 65 | 201 | 208 | 291 | 379) {
-        return WeaponDispatchOutcome::Dispatched(handle_targeted_ewar_module(
-            ctx, char_id, ship_id, sys_id, sys_handle, attacker_ball, method, module_id,
-            target_id_opt, now_unix, sys_sec, is_overloaded, m, mod_type, fit,
-        )
-        .await);
+    if EWAR_TARGETED_GROUPS.contains(&mod_type.group_id) {
+        return WeaponDispatchOutcome::Dispatched(
+            handle_targeted_ewar_module(wctx, m, mod_type, fit).await,
+        );
     }
 
     // 1b. Salvager (`group_id == 1122`) and Tractor Beam (`group_id == 650`) (`C-7`)
-    if matches!(mod_type.group_id, 1122 | 650) {
+    if SALVAGE_TRACTOR_GROUPS.contains(&mod_type.group_id) {
         if method == "Overload" {
             if let Err(e) = crate::services::fitting_cycles_overheat::check_can_overload_module(
                 ctx, char_id, m.type_id,
@@ -608,12 +861,8 @@ async fn handle_weapons_after_cloak_guard(
     }
 
     // 2-4. Smartbomb (`72`), Bomb Launcher (`862`), and Defender Launcher (`512`)
-    if matches!(mod_type.group_id, 72 | 862 | 512) {
-        return handle_aoe_or_defender_dispatch(
-            ctx, char_id, ship_id, sys_id, sys_handle, attacker_ball, method, module_id,
-            target_id_opt, now_unix, sys_sec, is_overloaded, m, mod_type, fit,
-        )
-        .await;
+    if AOE_DEFENDER_GROUPS.contains(&mod_type.group_id) {
+        return handle_aoe_or_defender_dispatch(wctx, m, mod_type, fit).await;
     }
 
     // 5. Turrets (Hybrid 74, Projectile 55, Energy Laser 53, Entropic Disintegrator 1986, Vorton Projector 4060)
@@ -621,21 +870,30 @@ async fn handle_weapons_after_cloak_guard(
     if !crate::services::inventory_fitting::fitting_module_cycles::is_weapon_group(mod_type.group_id) {
         return WeaponDispatchOutcome::Dispatched(None);
     }
-    WeaponDispatchOutcome::Dispatched(handle_direct_weapon_activation(
-        ctx, char_id, ship_id, sys_id, sys_handle, attacker_tick, attacker_ball,
-        method, module_id, target_id_opt, now_unix, sys_sec, is_overloaded, m, mod_type, fit,
-    ).await)
+    WeaponDispatchOutcome::Dispatched(handle_direct_weapon_activation(wctx, m, mod_type, fit).await)
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 async fn handle_targeted_ewar_module(
-    ctx: &ServerContext, char_id: i64, ship_id: i64, sys_id: u32,
-    sys_handle: &crate::system_actor::SystemHandle, attacker_ball: &eve_destiny::Ball,
-    method: &str, module_id: i64, target_id_opt: Option<i64>, now_unix: u64, sys_sec: f64,
-    is_overloaded: bool, m: &mut eve_dogma::FittedModule, mod_type: &eve_sde::InvType,
+    wctx: &WeaponCallCtx<'_>,
+    m: &mut eve_dogma::FittedModule,
+    mod_type: &eve_sde::InvType,
     fit: &mut eve_dogma::ShipFittingEngine,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    let WeaponCallCtx {
+        ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        sys_handle,
+        attacker_ball,
+        module_id,
+        target_id_opt,
+        now_unix,
+        sys_sec,
+        is_overloaded,
+        ..
+    } = *wctx;
     let mod_state = Box::new(fit.build_effective_module_state(module_id, m.type_id, is_overloaded, &ctx.sde));
         let Some(tid) = target_id_opt else {
             return Some(Err(BridgeRpcError {
@@ -697,8 +955,12 @@ async fn handle_targeted_ewar_module(
         let mut pvp_precheck: Option<(bool, bool, bool, bool)> = None;
         if let Some(vc) = victim_char_opt {
             if vc != char_id {
-                let is_pod_target = target_ball.type_id == 670
-                    || ctx.db.with_snapshot(|s| s.items.get(&tid).is_some_and(|i| i.type_id == 670));
+                let is_pod_target = eve_sde::classification::type_ids::is_capsule(target_ball.type_id)
+                    || ctx.db.with_snapshot(|s| {
+                        s.items
+                            .get(&tid)
+                            .is_some_and(|i| eve_sde::classification::type_ids::is_capsule(i.type_id))
+                    });
                 let v_suspect_or_crim = {
                     let mut cw = ctx.crimewatch.write().unwrap_or_else(|e| e.into_inner());
                     let st = cw.get_or_create(vc);
@@ -729,11 +991,7 @@ async fn handle_targeted_ewar_module(
             }
         }
         let ewar_in_cycle = sys_handle.has_module_cycle(ship_id, module_id).await;
-        if let Some(res) = reconcile_or_toggle_targeted_overload(
-            ctx, sys_handle, char_id, ship_id, module_id, method, ewar_in_cycle, m, fit,
-        )
-        .await
-        {
+        if let Some(res) = reconcile_or_toggle_targeted_overload(wctx, ewar_in_cycle, m, fit).await {
             return Some(res);
         }
         // Why: Reject out-of-range EWAR (including special-target convoys/containers) before mutating CrimeWatch, assists, or projected EWAR (#1247).
@@ -762,11 +1020,16 @@ async fn handle_targeted_ewar_module(
             {
                 let mut cw = ctx.crimewatch.write().unwrap_or_else(|e| e.into_inner());
                 cw.system_corruption_stages.insert(sys_id, c_stage);
-                let effective_sec = if is_mobile_struct { sys_sec.min(0.40) } else { sys_sec };
+                let effective_sec = if is_mobile_struct {
+                    sys_sec.min(UNANCHORED_JETCAN_EFFECTIVE_SEC_CAP)
+                } else {
+                    sys_sec
+                };
                 let _ = cw.handle_combat_aggression_with_pod(char_id, vc, ship_id, sys_id, effective_sec, is_legal, is_pod_target, now_unix);
                 if !is_legal && sys_sec > 0.0 && sys_sec < 0.45 && is_pod_target {
                     let st = cw.get_or_create(char_id);
-                    st.criminal_flag_until_unix = now_unix.saturating_add(900);
+                    st.criminal_flag_until_unix =
+                        now_unix.saturating_add(ILLEGAL_POD_CRIMINAL_DURATION_SECS);
                     st.suspect_flag_until_unix = 0;
                 }
             }
@@ -827,7 +1090,16 @@ async fn handle_targeted_ewar_module(
         }
         if is_overloaded {
             finalize_weapon_activation_overload_and_delay(
-                ctx, char_id, ship_id, module_id, fit, true, false, None,
+                ctx,
+                char_id,
+                ship_id,
+                module_id,
+                fit,
+                OverloadDelayOutcome {
+                    is_overloaded: true,
+                    mark_db_active: false,
+                    record_delay_secs: None,
+                },
             );
         }
         return Some(Ok(PyRep::keyval([
@@ -840,24 +1112,26 @@ async fn handle_targeted_ewar_module(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 async fn handle_aoe_or_defender_dispatch(
-    ctx: &ServerContext,
-    char_id: i64,
-    ship_id: i64,
-    sys_id: u32,
-    sys_handle: &crate::system_actor::SystemHandle,
-    attacker_ball: &eve_destiny::Ball,
-    method: &str,
-    module_id: i64,
-    target_id_opt: Option<i64>,
-    now_unix: u64,
-    sys_sec: f64,
-    is_overloaded: bool,
+    wctx: &WeaponCallCtx<'_>,
     m: &mut eve_dogma::FittedModule,
     mod_type: &eve_sde::InvType,
     fit: &mut eve_dogma::ShipFittingEngine,
 ) -> WeaponDispatchOutcome {
+    let WeaponCallCtx {
+        ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        sys_handle,
+        attacker_ball,
+        module_id,
+        target_id_opt,
+        now_unix,
+        sys_sec,
+        is_overloaded,
+        ..
+    } = *wctx;
         if mod_type.group_id == 72 {
             let safety = char_safety_level(ctx, char_id).unwrap_or(SafetyLevel::Red);
             if sys_sec > 0.0 && safety != SafetyLevel::Red {
@@ -882,11 +1156,7 @@ async fn handle_aoe_or_defender_dispatch(
             }
         }
         let ewar_in_cycle = sys_handle.has_module_cycle(ship_id, module_id).await;
-        if let Some(res) = reconcile_or_toggle_targeted_overload(
-            ctx, sys_handle, char_id, ship_id, module_id, method, ewar_in_cycle, m, fit,
-        )
-        .await
-        {
+        if let Some(res) = reconcile_or_toggle_targeted_overload(wctx, ewar_in_cycle, m, fit).await {
             return WeaponDispatchOutcome::Dispatched(Some(res));
         }
         if matches!(mod_type.group_id, 862 | 512) {
@@ -984,16 +1254,19 @@ struct PreparedDirectWeaponShot {
     cap_after: f64,
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn resolve_direct_weapon_target(
-    ctx: &ServerContext,
-    ship_id: i64,
-    sys_handle: &crate::system_actor::SystemHandle,
-    attacker_ball: &eve_destiny::Ball,
-    module_id: i64,
-    target_id_opt: Option<i64>,
+    wctx: &WeaponCallCtx<'_>,
     is_fof_missile: bool,
 ) -> Result<i64, BridgeRpcError> {
+    let WeaponCallCtx {
+        ctx,
+        ship_id,
+        sys_handle,
+        attacker_ball,
+        module_id,
+        target_id_opt,
+        ..
+    } = *wctx;
     if let Some(tid) = target_id_opt {
         if !is_fof_missile {
             let locks = sys_handle.get_target_locks(ship_id).await.unwrap_or_default();
@@ -1013,7 +1286,7 @@ async fn resolve_direct_weapon_target(
         }
         Ok(tid)
     } else if is_fof_missile {
-        let all_balls = sys_handle.list_balls().await.unwrap_or_default();
+        let candidate_balls = sys_handle.list_balls().await.unwrap_or_default();
         sys_handle.ensure_active_drones_hydrated().await;
         let sys_view = sys_handle.view();
         let ext_npc_ids: std::collections::HashSet<i64> =
@@ -1021,15 +1294,17 @@ async fn resolve_direct_weapon_target(
                 .into_iter()
                 .map(|n| n.ball_id)
                 .collect();
-        let nearest = all_balls
+        let nearest = candidate_balls
             .into_iter()
             .filter(|b| {
                 b.id != ship_id
                     && (sys_view.active_drones_in_space.contains_key(&b.id)
                         || ext_npc_ids.contains(&b.id)
-                        || ctx.sde.types.get(&b.type_id).is_some_and(|t| {
-                            matches!(t.category_id, 6 | 11 | 18 | 65)
-                        }))
+                        || ctx
+                            .sde
+                            .types
+                            .get(&b.type_id)
+                            .is_some_and(|t| FOF_AUTO_TARGET_CATEGORIES.contains(&t.category_id)))
             })
             .min_by(|a, b| {
                 attacker_ball
@@ -1055,32 +1330,33 @@ async fn resolve_direct_weapon_target(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 async fn prepare_direct_weapon_shot(
-    ctx: &ServerContext,
-    char_id: i64,
-    ship_id: i64,
-    sys_id: u32,
-    sys_handle: &crate::system_actor::SystemHandle,
-    attacker_ball: &eve_destiny::Ball,
-    method: &str,
-    module_id: i64,
-    target_id_opt: Option<i64>,
-    now_unix: u64,
-    sys_sec: f64,
-    is_overloaded: bool,
+    wctx: &WeaponCallCtx<'_>,
     m: &mut eve_dogma::FittedModule,
     mod_type: &eve_sde::InvType,
     fit: &mut eve_dogma::ShipFittingEngine,
 ) -> std::ops::ControlFlow<Option<Result<PyRep, BridgeRpcError>>, Box<PreparedDirectWeaponShot>> {
+    let WeaponCallCtx {
+        ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        sys_handle,
+        attacker_ball,
+        method,
+        module_id,
+        target_id_opt,
+        now_unix,
+        sys_sec,
+        is_overloaded,
+        ..
+    } = *wctx;
     let loaded_charge_opt = ctx.db.with_snapshot(|snap| {
         snap.items
-            .values()
+            .items_in_location(ship_id)
             .find(|i| {
-                i.location_id == ship_id
-                    && (i.flag as u16) == m.flag_id
+                (i.flag as u16) == m.flag_id
                     && i.item_id != module_id
                     && i.quantity > 0
                     && ctx
@@ -1096,7 +1372,7 @@ async fn prepare_direct_weapon_shot(
             mod_type.group_id,
         );
     let is_civilian_turret =
-        mod_type.capacity <= 0.0 || matches!(m.type_id, 3634 | 3636 | 3638 | 3640);
+        mod_type.capacity <= 0.0 || AUTOLOADING_NO_CHARGE_WEAPON_TYPES.contains(&m.type_id);
     let mut pending_weapon_autoload: Option<
         crate::services::inventory_fitting::fitting_ewar_capital::PendingWeaponAutoload,
     > = None;
@@ -1157,15 +1433,11 @@ async fn prepare_direct_weapon_shot(
         (None, Box::new(fit.build_effective_module_state(module_id, m.type_id, is_overloaded, &ctx.sde)))
     };
     let charge_type_opt = charge_type_id_opt.and_then(|ctid| ctx.sde.types.get(&ctid));
-    let is_fof_missile = charge_type_opt.is_some_and(|ct| matches!(ct.group_id, 394..=396));
+    let is_fof_missile =
+        charge_type_opt.is_some_and(|ct| FOF_MISSILE_CHARGE_GROUPS.contains(&ct.group_id));
     let is_entropic = mod_type.group_id == 1986;
 
-
-    let resolved_target_id = match resolve_direct_weapon_target(
-        ctx, ship_id, sys_handle, attacker_ball, module_id, target_id_opt, is_fof_missile,
-    )
-    .await
-    {
+    let resolved_target_id = match resolve_direct_weapon_target(wctx, is_fof_missile).await {
         Ok(id) => id,
         Err(e) => return std::ops::ControlFlow::Break(Some(Err(e))),
     };
@@ -1219,7 +1491,7 @@ async fn prepare_direct_weapon_shot(
             };
             if !is_legal {
                 let safety = char_safety_level(ctx, char_id).unwrap_or(SafetyLevel::Red);
-                let is_pod_target = target_ball.type_id == 670;
+                let is_pod_target = eve_sde::classification::type_ids::is_capsule(target_ball.type_id);
                 let concord_suppressed = !is_pod_target
                     && crate::services::combat_npc_police::is_concord_suppressed_in_system(ctx, sys_id);
                 let would_be_criminal = (sys_sec >= 0.45 && !concord_suppressed) || (sys_sec > 0.0 && is_pod_target);
@@ -1253,7 +1525,7 @@ async fn prepare_direct_weapon_shot(
         crate::services::inventory_fitting::fitting_module_cycles::is_missile_launcher_group(
             mod_type.group_id,
         );
-    let is_breacher_pod = matches!(mod_type.group_id, 4500 | 4805 | 4807);
+    let is_breacher_pod = BREACHER_POD_LAUNCHER_GROUPS.contains(&mod_type.group_id);
     let is_vorton = mod_type.group_id == 4060;
 
     // Turret range validation BEFORE capacitor and ammo deduction (P1-ENTROPIC-PARTIAL-MUTATION-AND-AMMO-DEPLETION):
@@ -1495,13 +1767,16 @@ fn apply_weapon_charge_volatility_and_base_damage(
     char_id: i64,
     ship_id: i64,
     module_id: i64,
-    mod_type: &eve_sde::InvType,
     fit: &eve_dogma::ShipFittingEngine,
-    mod_state: &eve_dogma::DogmaItemState,
-    charge_item_id_opt: Option<i64>,
-    charge_type_opt: Option<&eve_sde::InvType>,
-    is_missile_launcher: bool,
+    shot: ChargeVolatilityShot<'_>,
 ) -> (f64, bool, DamageVector) {
+    let ChargeVolatilityShot {
+        mod_type,
+        mod_state,
+        charge_item_id_opt,
+        charge_type_opt,
+        is_missile_launcher,
+    } = shot;
     let charge_attr = |aid: u16, fallback: f64| -> f64 {
         if charge_type_opt.is_some() {
             if let Some(ch) = fit.charge_state(module_id, &ctx.sde) {
@@ -1645,28 +1920,34 @@ fn apply_weapon_charge_volatility_and_base_damage(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 async fn activate_and_finalize_missile_shot(
-    ctx: &ServerContext,
-    char_id: i64,
-    ship_id: i64,
-    sys_id: u32,
-    now_unix: u64,
-    module_id: i64,
+    wctx: &WeaponCallCtx<'_>,
     m: &eve_dogma::FittedModule,
     mod_type: &eve_sde::InvType,
     fit: &mut eve_dogma::ShipFittingEngine,
-    charge_item_id_opt: Option<i64>,
-    charge_type_id_opt: Option<u32>,
-    charge_type_opt: Option<&eve_sde::InvType>,
-    attacker_ball: &eve_destiny::Ball,
-    target_ball_id: i64,
-    base_dmg: DamageVector,
-    is_fof_missile: bool,
-    is_breacher_pod: bool,
-    is_overloaded: bool,
-    has_explicit_target: bool,
+    shot: MissileLaunchShot<'_>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    let WeaponCallCtx {
+        ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        attacker_ball,
+        module_id,
+        now_unix,
+        is_overloaded,
+        ..
+    } = *wctx;
+    let MissileLaunchShot {
+        charge_item_id_opt,
+        charge_type_id_opt,
+        charge_type_opt,
+        target_ball_id,
+        base_dmg,
+        is_fof_missile,
+        is_breacher_pod,
+        has_explicit_target,
+    } = shot;
         let (Some(charge_type_id), Some(charge_type)) = (charge_type_id_opt, charge_type_opt) else {
             return Some(Err(weapon_no_ammo_loaded_error(
                 Some(module_id),
@@ -1683,11 +1964,11 @@ async fn activate_and_finalize_missile_shot(
             sys_id,
             now_unix,
             module_id,
-            &m,
+            m,
             fit,
             charge_type_id,
             charge_type,
-            &attacker_ball,
+            attacker_ball,
             target_ball_id,
             base_dmg,
             is_fof_missile,
@@ -1710,32 +1991,60 @@ async fn activate_and_finalize_missile_shot(
                     ship_id,
                     module_id,
                     fit,
-                    true,
-                    false,
-                    None,
+                    OverloadDelayOutcome {
+                        is_overloaded: true,
+                        mark_db_active: false,
+                        record_delay_secs: None,
+                    },
                 );
             } else {
                 ctx.persist_fit_inputs(ship_id, &fit.persisted_inputs());
                 ctx.invalidate_and_push_fit(ship_id);
             }
         }
-        return Some(launcher_res);
-
+        Some(launcher_res)
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 async fn apply_primary_weapon_damage_and_finalize(
-    ctx: &ServerContext, char_id: i64, ship_id: i64, sys_id: u32,
-    sys_handle: &crate::system_actor::SystemHandle, attacker_ball: &eve_destiny::Ball,
-    module_id: i64, m: &eve_dogma::FittedModule, fit: &mut eve_dogma::ShipFittingEngine,
-    resolved_target_id: i64, player_target_info: Option<(i64, i64)>, target_ball_id: i64,
-    target_ball: &eve_destiny::Ball, is_upwell_target: bool, final_dmg: DamageVector,
-    cycle_secs: f64, now_unix: u64, sys_sec: f64, is_overloaded: bool,
-    charge_item_id_opt: Option<i64>, charge_type_id_opt: Option<u32>, p_hit: f64, is_wrecking: bool,
-    cap_before: f64, cap_after: f64, crystal_damage_after: f64, crystal_shattered: bool,
-    spool_cycles: u32, spool_multiplier: f64, vorton_secondary_targets: &[i64],
+    wctx: &WeaponCallCtx<'_>,
+    m: &eve_dogma::FittedModule,
+    fit: &mut eve_dogma::ShipFittingEngine,
+    impact: PrimaryWeaponImpact<'_>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    let WeaponCallCtx {
+        ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        sys_handle,
+        attacker_ball,
+        module_id,
+        now_unix,
+        sys_sec,
+        is_overloaded,
+        ..
+    } = *wctx;
+    let PrimaryWeaponImpact {
+        resolved_target_id,
+        player_target_info,
+        target_ball_id,
+        target_ball,
+        is_upwell_target,
+        final_dmg,
+        cycle_secs,
+        charge_item_id_opt,
+        charge_type_id_opt,
+        p_hit,
+        is_wrecking,
+        cap_before,
+        cap_after,
+        crystal_damage_after,
+        crystal_shattered,
+        spool_cycles,
+        spool_multiplier,
+        vorton_secondary_targets,
+    } = impact;
     let (applied_dmg, destroyed, sr, ar, hr, became_invuln) = if is_upwell_target {
         match crate::services::station_structure::structure_lifecycle_rpc::apply_live_combat_damage_to_upwell_structure(
             ctx, sys_handle, sys_id, char_id, target_ball_id, final_dmg, cycle_secs, now_unix,
@@ -1833,7 +2142,7 @@ async fn apply_primary_weapon_damage_and_finalize(
             let vst = cw.get_or_create(victim_char_id);
             vst.is_suspect(now_unix) || vst.is_criminal(now_unix)
         };
-        let is_pod_target = target_ball.type_id == 670;
+        let is_pod_target = eve_sde::classification::type_ids::is_capsule(target_ball.type_id);
         let is_mobile_struct = crate::services::mobile_deployables::is_mobile_structure(&ctx.sde, target_ball.type_id);
         let (is_anchored_container, is_secure_container, is_unanchored_jetcan) =
             ctx.db.with_snapshot(|snap| {
@@ -1847,7 +2156,7 @@ async fn apply_primary_weapon_damage_and_finalize(
                     .sde
                     .types
                     .get(&target_ball.type_id)
-                    .is_some_and(|t| matches!(t.group_id, 340 | 448));
+                    .is_some_and(|t| SECURE_OR_AUDIT_CONTAINER_GROUPS.contains(&t.group_id));
                 let jetcan = (target_ball.type_id == 23 && !anchored) || is_mobile_struct;
                 (anchored, secure, jetcan)
             });
@@ -1863,7 +2172,7 @@ async fn apply_primary_weapon_damage_and_finalize(
             let mut cw = ctx.crimewatch.write().unwrap_or_else(|e| e.into_inner());
             cw.system_corruption_stages.insert(sys_id, c_stage);
             let effective_sec = if is_unanchored_jetcan {
-                sys_sec.min(0.40)
+                sys_sec.min(UNANCHORED_JETCAN_EFFECTIVE_SEC_CAP)
             } else {
                 sys_sec
             };
@@ -2008,9 +2317,11 @@ async fn apply_primary_weapon_damage_and_finalize(
             ship_id,
             module_id,
             fit,
-            is_overloaded,
-            true,
-            Some(cycle_secs),
+            OverloadDelayOutcome {
+                is_overloaded,
+                mark_db_active: true,
+                record_delay_secs: Some(cycle_secs),
+            },
         );
     }
 
@@ -2038,15 +2349,32 @@ async fn apply_primary_weapon_damage_and_finalize(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 async fn execute_direct_turret_or_vorton_shot(
-    ctx: &ServerContext, char_id: i64, ship_id: i64, sys_id: u32,
-    sys_handle: &crate::system_actor::SystemHandle, attacker_tick: u64,
-    attacker_ball: &eve_destiny::Ball, module_id: i64, now_unix: u64, sys_sec: f64,
-    is_overloaded: bool, m: &eve_dogma::FittedModule, mod_type: &eve_sde::InvType,
-    fit: &mut eve_dogma::ShipFittingEngine, prep: Box<PreparedDirectWeaponShot>,
-    base_dmg: DamageVector, crystal_damage_after: f64, crystal_shattered: bool,
+    wctx: &WeaponCallCtx<'_>,
+    m: &eve_dogma::FittedModule,
+    mod_type: &eve_sde::InvType,
+    fit: &mut eve_dogma::ShipFittingEngine,
+    shot: TurretShotInput,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
+    let WeaponCallCtx {
+        ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        sys_handle,
+        attacker_tick,
+        attacker_ball,
+        module_id,
+        now_unix,
+        sys_sec,
+        ..
+    } = *wctx;
+    let TurretShotInput {
+        prep,
+        base_dmg,
+        crystal_damage_after,
+        crystal_shattered,
+    } = shot;
     let charge_type_opt = prep.charge_type_id_opt.and_then(|ctid| ctx.sde.types.get(&ctid));
     let target_sig = resolve_target_effective_signature(
         ctx, sys_handle, sys_id, prep.target_ball_id, &prep.target_ball, prep.player_target_info,
@@ -2095,11 +2423,25 @@ async fn execute_direct_turret_or_vorton_shot(
     };
 
     let (vorton_secondary_targets, final_dmg) = if prep.is_vorton {
-        apply_vorton_arc_secondary_hits(
-            ctx, char_id, ship_id, sys_id, sys_handle, attacker_ball,
-            m, mod_type, &prep.mod_state, prep.target_ball_id, &prep.target_ball,
-            target_sig, base_dmg, cycle_secs, now_unix, sys_sec,
-        ).await
+        apply_vorton_arc_secondary_hits(super::combat_weapons_targeting::VortonArcShot {
+            ctx,
+            char_id,
+            ship_id,
+            sys_id,
+            sys_handle,
+            attacker_ball,
+            m,
+            mod_type,
+            mod_state: &prep.mod_state,
+            target_ball_id: prep.target_ball_id,
+            target_ball: &prep.target_ball,
+            target_sig,
+            base_dmg,
+            cycle_secs,
+            now_unix,
+            sys_sec,
+        })
+        .await
     } else if prep.is_entropic {
         (Vec::new(), shot_dmg.scaled(spool_multiplier))
     } else {
@@ -2107,36 +2449,67 @@ async fn execute_direct_turret_or_vorton_shot(
     };
 
     apply_primary_weapon_damage_and_finalize(
-        ctx, char_id, ship_id, sys_id, sys_handle, attacker_ball, module_id, m, fit,
-        prep.resolved_target_id, prep.player_target_info, prep.target_ball_id, &prep.target_ball,
-        prep.is_upwell_target, final_dmg, cycle_secs, now_unix, sys_sec, is_overloaded,
-        prep.charge_item_id_opt, prep.charge_type_id_opt, p_hit, is_wrecking,
-        prep.cap_before, prep.cap_after, crystal_damage_after, crystal_shattered,
-        spool_cycles, spool_multiplier, &vorton_secondary_targets,
-    ).await
+        wctx,
+        m,
+        fit,
+        PrimaryWeaponImpact {
+            resolved_target_id: prep.resolved_target_id,
+            player_target_info: prep.player_target_info,
+            target_ball_id: prep.target_ball_id,
+            target_ball: &prep.target_ball,
+            is_upwell_target: prep.is_upwell_target,
+            final_dmg,
+            cycle_secs,
+            charge_item_id_opt: prep.charge_item_id_opt,
+            charge_type_id_opt: prep.charge_type_id_opt,
+            p_hit,
+            is_wrecking,
+            cap_before: prep.cap_before,
+            cap_after: prep.cap_after,
+            crystal_damage_after,
+            crystal_shattered,
+            spool_cycles,
+            spool_multiplier,
+            vorton_secondary_targets: &vorton_secondary_targets,
+        },
+    )
+    .await
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 async fn handle_direct_weapon_activation(
-    ctx: &ServerContext, char_id: i64, ship_id: i64, sys_id: u32,
-    sys_handle: &crate::system_actor::SystemHandle, attacker_tick: u64,
-    attacker_ball: &eve_destiny::Ball, method: &str, module_id: i64, target_id_opt: Option<i64>,
-    now_unix: u64, sys_sec: f64, is_overloaded: bool, m: &mut eve_dogma::FittedModule,
-    mod_type: &eve_sde::InvType, fit: &mut eve_dogma::ShipFittingEngine,
+    wctx: &WeaponCallCtx<'_>,
+    m: &mut eve_dogma::FittedModule,
+    mod_type: &eve_sde::InvType,
+    fit: &mut eve_dogma::ShipFittingEngine,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    let prep = match prepare_direct_weapon_shot(
-        ctx, char_id, ship_id, sys_id, sys_handle, attacker_ball, method, module_id,
-        target_id_opt, now_unix, sys_sec, is_overloaded, m, mod_type, fit,
-    ).await {
+    let prep = match prepare_direct_weapon_shot(wctx, m, mod_type, fit).await {
         std::ops::ControlFlow::Continue(p) => p,
         std::ops::ControlFlow::Break(res) => return res,
     };
 
+    let WeaponCallCtx {
+        ctx,
+        char_id,
+        ship_id,
+        module_id,
+        target_id_opt,
+        ..
+    } = *wctx;
     let charge_type_opt = prep.charge_type_id_opt.and_then(|ctid| ctx.sde.types.get(&ctid));
     let (crystal_damage_after, crystal_shattered, base_dmg) = apply_weapon_charge_volatility_and_base_damage(
-        ctx, char_id, ship_id, module_id, mod_type, fit, &prep.mod_state,
-        prep.charge_item_id_opt, charge_type_opt, prep.is_missile_launcher,
+        ctx,
+        char_id,
+        ship_id,
+        module_id,
+        fit,
+        ChargeVolatilityShot {
+            mod_type,
+            mod_state: &prep.mod_state,
+            charge_item_id_opt: prep.charge_item_id_opt,
+            charge_type_opt,
+            is_missile_launcher: prep.is_missile_launcher,
+        },
     );
 
     if prep.is_missile_launcher {
@@ -2144,18 +2517,37 @@ async fn handle_direct_weapon_activation(
             charge_item_id_opt, charge_type_id_opt, target_ball_id, is_fof_missile, is_breacher_pod, ..
         } = *prep;
         return activate_and_finalize_missile_shot(
-            ctx, char_id, ship_id, sys_id, now_unix, module_id, m, mod_type, fit,
-            charge_item_id_opt, charge_type_id_opt, charge_type_opt, attacker_ball,
-            target_ball_id, base_dmg, is_fof_missile, is_breacher_pod,
-            is_overloaded, target_id_opt.is_some(),
-        ).await;
+            wctx,
+            m,
+            mod_type,
+            fit,
+            MissileLaunchShot {
+                charge_item_id_opt,
+                charge_type_id_opt,
+                charge_type_opt,
+                target_ball_id,
+                base_dmg,
+                is_fof_missile,
+                is_breacher_pod,
+                has_explicit_target: target_id_opt.is_some(),
+            },
+        )
+        .await;
     }
 
     execute_direct_turret_or_vorton_shot(
-        ctx, char_id, ship_id, sys_id, sys_handle, attacker_tick, attacker_ball, module_id,
-        now_unix, sys_sec, is_overloaded, m, mod_type, fit, prep, base_dmg,
-        crystal_damage_after, crystal_shattered,
-    ).await
+        wctx,
+        m,
+        mod_type,
+        fit,
+        TurretShotInput {
+            prep,
+            base_dmg,
+            crystal_damage_after,
+            crystal_shattered,
+        },
+    )
+    .await
 }
 
 pub use super::combat_weapons_spool::{clear_entropic_spool, get_entropic_spool_multiplier, handle_link_all_weapons, reset_entropic_spool};

@@ -528,7 +528,7 @@ async fn live_self_destruct_sync_denies_uncontested_insurance_loot_validates_own
     );
     assert!(ctx.db.with_snapshot(|s| s.items.contains_key(&mismatch_ship)));
 
-    // 3. Tackled / aggressed self-destruct credits recent attacker on killmail + allows loot roll.
+    // 3. Tackled / aggressed self-destruct credits recent attacker on killmail while voiding insurance and loot drop.
     let tackled_ship = 100_230_004_i64;
     let tackled_cargo = 100_230_005_i64;
     spawn_ship(&ctx, sys_id, tackled_ship, victim, 587, DVec3::new(3_000.0, 0.0, 0.0), 0.0);
@@ -3792,4 +3792,717 @@ async fn cold_system_destructible_dungeon_structure_updates_db_and_triggers_with
         ctx.systems.system_lifecycle_state(cold_sys),
         crate::system_actor::SystemLifecycleState::Cold
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_destruct_paths_share_contested_attribution_and_loot_rng_varies_on_same_second() {
+    let ctx = test_ctx();
+    let base_now = 1_800_005_000u64;
+    ctx.set_clock(Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(base_now)));
+    let sys_id = 30_000_142u32;
+    let attacker = 90_000_002i64;
+    let victim_a = 90_001_001i64;
+    let victim_b = 90_001_002i64;
+    let victim_c = 90_001_003i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_ch = snap.characters.get(&90_000_001).cloned().expect("seed char");
+        let mut att = base_ch.clone();
+        att.character_id = attacker;
+        att.name = "Contested Aggressor".into();
+        snap.characters.insert(attacker, att);
+        for (idx, vid) in [victim_a, victim_b, victim_c].into_iter().enumerate() {
+            let mut ch = base_ch.clone();
+            ch.character_id = vid;
+            ch.name = format!("SD Victim {idx}");
+            ch.balance = IskCents::from_f64_isk(1_000.0);
+            snap.characters.insert(vid, ch);
+        }
+    });
+
+    let ship_a = 100_901_001i64;
+    let ship_b = 100_901_002i64;
+    let ship_c = 100_901_003i64;
+    for (ship_id, vid) in [(ship_a, victim_a), (ship_b, victim_b), (ship_c, victim_c)] {
+        spawn_ship(&ctx, sys_id, ship_id, vid, 587, DVec3::ZERO, 950_000.0);
+        let cargo_id = ship_id + 10;
+        let mod_id = ship_id + 20;
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.items.insert(
+                cargo_id,
+                make_item(cargo_id, 34, vid, ship_id, InventoryFlag::Cargo, 500, 0.0),
+            );
+            snap.items.insert(
+                mod_id,
+                make_item(mod_id, 34, vid, ship_id, InventoryFlag::HiSlot0, 1, 0.0),
+            );
+            snap.insurance_contracts.insert(
+                ship_id,
+                eve_db::PersistedInsuranceContractRecord {
+                    ship_id,
+                    ship_type_id: 587,
+                    owner_id: vid,
+                    level_name: "Platinum".into(),
+                    level_fraction: 1.0,
+                    cost_isk: 200_000.0,
+                    payout_isk: 950_000.0,
+                    start_unix: base_now - 100,
+                    end_unix: base_now + 10_000,
+                },
+            );
+            snap.combat_crimewatch_state
+                .as_inner_mut()
+                .player_bounty_pool
+                .insert(vid, 5_000_000.0);
+            snap.sp6_lifecycle
+                .as_inner_mut()
+                .self_destruct_generations
+                .insert(ship_id, 1);
+        });
+        seed_self_destruct(
+            &ctx,
+            ship_id,
+            crate::services::combat_crimewatch::SelfDestructCountdown {
+                ship_id,
+                char_id: vid,
+                solar_system_id: sys_id,
+                started_unix: base_now,
+                detonate_at_unix: base_now,
+            },
+        );
+        seed_assist_log(
+            &ctx,
+            ship_id,
+            vec![AssistLogEntry {
+                attacker_char_id: attacker,
+                corporation_id: 1_000_009,
+                alliance_id: None,
+                ship_type_id: 587,
+                weapon_type_id: 486,
+                damage_done: 350.0,
+                is_ewar: false,
+                last_action_unix: base_now.saturating_sub(60),
+            }],
+        );
+    }
+
+    let res_a = execute_self_destruct(&ctx, sys_id, victim_a, ship_a, DVec3::ZERO, 0)
+        .await
+        .expect("RPC self-destruct succeeds");
+    let res_b = execute_self_destruct_guarded(&ctx, sys_id, victim_b, ship_b, DVec3::ZERO, 0, base_now, Some(1))
+        .expect("guarded self-destruct succeeds")
+        .expect("guarded self-destruct commits");
+    let res_c = execute_guarded_self_destruct_sync(&ctx, sys_id, victim_c, ship_c, DVec3::ZERO, base_now, Some(1), true)
+        .expect("timer self-destruct succeeds")
+        .expect("timer self-destruct commits");
+
+    for (label, res, vid, ship_id) in [
+        ("execute_self_destruct", &res_a, victim_a, ship_a),
+        ("execute_self_destruct_guarded", &res_b, victim_b, ship_b),
+        ("execute_guarded_self_destruct_sync", &res_c, victim_c, ship_c),
+    ] {
+        assert_eq!(res.insurance_payout_isk, 0.0, "{label}: voided insurance");
+        assert!(res.loot_dropped_item_ids.is_empty(), "{label}: 0% loot threshold destroys all cargo/fittings");
+        ctx.db.with_snapshot(|snap| {
+            let km = snap
+                .combat_crimewatch_state
+                .detailed_killmails
+                .get(&res.killmail_id)
+                .expect("detailed killmail recorded");
+            let final_blower = km.attackers.iter().find(|a| a.final_blow).expect("final blow");
+            assert_eq!(final_blower.character_id, attacker, "{label}: recent aggressor attributed");
+            assert_eq!(
+                snap.combat_crimewatch_state.player_bounty_pool.get(&vid).copied(),
+                Some(5_000_000.0),
+                "{label}: self-destruct never pays bounty"
+            );
+            let wreck = snap.items.get(&res.wreck_item_id).expect("player wreck present");
+            assert_eq!(wreck.flag, InventoryFlag::None, "{label}: player wreck uses None flag");
+            assert!(
+                snap.items.ids_in_location(ship_id).next().is_none(),
+                "{label}: zero items orphaned on dead ship"
+            );
+        });
+    }
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.kill_rights.is_empty(), "contested self-destruct must not mint kill rights");
+        assert!(
+            snap.combat_crimewatch_state
+                .sec_status_transactions
+                .get(&attacker)
+                .is_none_or(|txs| txs.is_empty()),
+            "contested self-destruct must not apply sec-status penalty"
+        );
+    });
+
+    // Passing rng_seed == 0 across same-second non-self-destruct kills must vary drops via mechanic_rng.
+    let mut signatures = std::collections::HashSet::new();
+    for run in 0..8i64 {
+        let s_id = 100_902_000 + run;
+        spawn_ship(&ctx, sys_id, s_id, victim_a, 587, DVec3::ZERO, 0.0);
+        ctx.db.with_mut_snapshot(|snap| {
+            for idx in 0..10i64 {
+                let iid = s_id * 100 + idx + 1;
+                snap.items.insert(
+                    iid,
+                    make_item(iid, 34, victim_a, s_id, InventoryFlag::Cargo, 10 + idx as i32, 0.0),
+                );
+            }
+        });
+        let res = execute_death_pipeline_sync(&ctx, sys_id, victim_a, s_id, attacker, DVec3::ZERO, 0)
+            .expect("normal kill succeeds");
+        let sig: Vec<i64> = res.loot_dropped_item_ids.iter().map(|id| id % 100).collect();
+        signatures.insert(sig);
+    }
+    assert!(
+        signatures.len() > 1,
+        "rng_seed == 0 on same second must not collide to identical loot outcomes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ship_death_with_unlisted_flags_leaves_zero_orphaned_items_and_sanitizes_unknown_attacker() {
+    let ctx = test_ctx();
+    let now = 1_800_006_000u64;
+    ctx.set_clock(Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(now)));
+    let sys_id = 30_000_142u32;
+    let victim = 90_000_001i64;
+    let ship_id = 100_903_001i64;
+    let flag_none_item = 100_903_002i64;
+    let delivery_bay_item = 100_903_003i64;
+    let container_id = 100_903_004i64;
+    let nested_mineral_id = 100_903_005i64;
+    let cargo_item_id = 100_903_006i64;
+
+    spawn_ship(&ctx, sys_id, ship_id, victim, 587, DVec3::ZERO, 0.0);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            flag_none_item,
+            make_item(flag_none_item, 34, victim, ship_id, InventoryFlag::None, 12, 0.0),
+        );
+        snap.items.insert(
+            delivery_bay_item,
+            make_item(
+                delivery_bay_item,
+                34,
+                victim,
+                ship_id,
+                InventoryFlag::CapsuleerDeliveries,
+                25,
+                0.0,
+            ),
+        );
+        snap.items.insert(
+            container_id,
+            make_item(container_id, 23, victim, ship_id, InventoryFlag::Cargo, 1, 0.0),
+        );
+        snap.items.insert(
+            nested_mineral_id,
+            make_item(nested_mineral_id, 34, victim, container_id, InventoryFlag::None, 7, 0.0),
+        );
+        snap.items.insert(
+            cargo_item_id,
+            make_item(cargo_item_id, 34, victim, ship_id, InventoryFlag::Cargo, 40, 0.0),
+        );
+    });
+
+    // Attacker 0 (unknown attacker): verify no orphaned items and no fabricated ship/weapon stats.
+    let res = execute_death_pipeline_sync(&ctx, sys_id, victim, ship_id, 0, DVec3::ZERO, 42)
+        .expect("unknown-attacker ship death succeeds");
+
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.items.ids_in_location(ship_id).next().is_none(), "zero orphaned items in dead ship");
+        if snap.items.contains_key(&container_id) {
+            assert_eq!(snap.items[&container_id].location_id, res.wreck_item_id);
+            if let Some(nested) = snap.items.get(&nested_mineral_id) {
+                assert_eq!(nested.location_id, container_id);
+            }
+        } else {
+            assert!(
+                snap.items.ids_in_location(container_id).next().is_none(),
+                "zero orphaned grandchildren in destroyed container"
+            );
+            assert!(!snap.items.contains_key(&nested_mineral_id));
+        }
+        for iid in [flag_none_item, delivery_bay_item, container_id, cargo_item_id] {
+            let in_wreck = snap.items.get(&iid).is_some_and(|i| i.location_id == res.wreck_item_id);
+            let exists = snap.items.contains_key(&iid);
+            assert!(in_wreck || !exists, "item {iid} must either drop into wreck or be destroyed");
+        }
+        let km = snap
+            .combat_crimewatch_state
+            .detailed_killmails
+            .get(&res.killmail_id)
+            .expect("detailed killmail present");
+        let total_accounted_qty: i32 = km
+            .dropped_items
+            .iter()
+            .chain(km.destroyed_items.iter())
+            .map(|e| e.qty_dropped + e.qty_destroyed)
+            .sum();
+        assert_eq!(total_accounted_qty, 12 + 25 + 1 + 7 + 40);
+        let att = &km.attackers[0];
+        assert_eq!(att.character_id, 0);
+        assert_eq!(att.corporation_id, 0);
+        assert_eq!(att.ship_type_id, 0);
+        assert_eq!(att.weapon_type_id, 0);
+        assert_eq!(att.damage_done, 0.0);
+    });
+
+    // Known aggressor kill (against suspect victim so attacker sec status stays -2.75):
+    // verify attacker security_status and victim_damage_taken match recorded DB state.
+    let known_att = 90_002_002i64;
+    let ship2 = 100_903_101i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut att = snap.characters[&victim].clone();
+        att.character_id = known_att;
+        att.security_status = -2.75;
+        snap.characters.insert(known_att, att);
+    });
+    {
+        let mut cw = ctx.crimewatch.write().unwrap();
+        cw.get_or_create(victim).suspect_flag_until_unix = now + 900;
+    }
+    spawn_ship(&ctx, sys_id, ship2, victim, 587, DVec3::ZERO, 0.0);
+    seed_assist_log(
+        &ctx,
+        ship2,
+        vec![AssistLogEntry {
+            attacker_char_id: known_att,
+            corporation_id: 1_000_009,
+            alliance_id: None,
+            ship_type_id: 587,
+            weapon_type_id: 486,
+            damage_done: 420.0,
+            is_ewar: false,
+            last_action_unix: now,
+        }],
+    );
+    let res2 = execute_death_pipeline_sync(&ctx, sys_id, victim, ship2, known_att, DVec3::ZERO, 43)
+        .expect("known aggressor death succeeds");
+    ctx.db.with_snapshot(|snap| {
+        let km = &snap.combat_crimewatch_state.detailed_killmails[&res2.killmail_id];
+        assert!((km.victim_damage_taken - 420.0).abs() < 1e-6);
+        let att = km.attackers.iter().find(|a| a.character_id == known_att).unwrap();
+        assert!((att.security_status - (-2.75)).abs() < 1e-6);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn atomic_death_commit_and_orphaned_disconnected_pod_preserve_db_invariants() {
+    let ctx = test_ctx();
+    let now = 1_800_007_000u64;
+    ctx.set_clock(Arc::new(eve_db::clock::VirtualServerClock::with_fixed_base(now)));
+    let sys_id = 30_000_142u32; // highsec 0.9
+    let victim = 90_003_001i64;
+    let attacker = 90_003_002i64;
+    let ship_id = 100_904_001i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_ch = snap.characters.get(&90_000_001).cloned().expect("seed char");
+        let mut vc = base_ch.clone();
+        vc.character_id = victim;
+        vc.corporation_id = 1_000_009;
+        snap.characters.insert(victim, vc);
+        let mut att = base_ch;
+        att.character_id = attacker;
+        att.corporation_id = 1_000_010;
+        att.security_status = 1.5;
+        snap.characters.insert(attacker, att);
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .player_bounty_pool
+            .insert(victim, 2_000_000.0);
+    });
+    spawn_ship(&ctx, sys_id, ship_id, victim, 587, DVec3::ZERO, 0.0);
+
+    // 1. SQLite commit fault rolls back hull deletion, wreck/lifetime, detailed killmail, bounty, sec loss, and kill right.
+    let epoch_pre = ctx.db.state_epoch();
+    ctx.db.set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
+    let err = execute_death_pipeline_sync(&ctx, sys_id, victim, ship_id, attacker, DVec3::ZERO, 77)
+        .expect_err("FailAtCommit must fail death transaction");
+    assert!(err.contains("COMMIT") || err.contains("fault") || !err.is_empty());
+    assert_eq!(ctx.db.state_epoch(), epoch_pre);
+    ctx.db.with_snapshot(|snap| {
+        assert!(snap.items.contains_key(&ship_id));
+        assert!(snap.killmails.is_empty());
+        assert!(snap.combat_crimewatch_state.detailed_killmails.is_empty());
+        assert!(snap.kill_rights.is_empty());
+        assert_eq!(snap.combat_crimewatch_state.player_bounty_pool.get(&victim).copied(), Some(2_000_000.0));
+        assert!(snap.combat_crimewatch_state.sec_status_transactions.is_empty());
+        assert!(snap.combat_crimewatch_state.container_lifetimes.is_empty());
+    });
+
+    // 2. Subsequent normal execution commits hull removal, wreck, lifetime, detailed killmail,
+    //    bounty claim, sec-status loss, and kill right together cleanly after fault clears.
+    let ok_res = execute_death_pipeline_sync(&ctx, sys_id, victim, ship_id, attacker, DVec3::ZERO, 77)
+        .expect("normal death commit succeeds after fault clears");
+    assert!(ctx.db.state_epoch() > epoch_pre);
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&ship_id));
+        assert!(snap.combat_crimewatch_state.container_lifetimes.contains_key(&ok_res.wreck_item_id));
+        assert!(snap.combat_crimewatch_state.detailed_killmails.contains_key(&ok_res.killmail_id));
+        assert!(snap.kill_rights.values().any(|kr| kr.owner_id == victim && kr.target_id == attacker));
+        assert!(!snap.combat_crimewatch_state.sec_status_transactions.get(&attacker).is_none_or(|v| v.is_empty()));
+        assert!(snap.combat_crimewatch_state.player_bounty_pool[&victim] < 2_000_000.0);
+    });
+
+    // 3. Orphaned disconnected pod without character row still cleans up pod & cargo cleanly instead of leaving 0-HP pod.
+    let orphan_char = 90_003_999i64;
+    let orphan_pod = 100_904_999i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            orphan_pod,
+            make_item(
+                orphan_pod,
+                eve_sde::classification::type_ids::CAPSULE,
+                orphan_char,
+                i64::from(sys_id),
+                InventoryFlag::None,
+                1,
+                0.0,
+            ),
+        );
+        snap.sp6_lifecycle.as_inner_mut().disconnected_ships.insert(
+            orphan_char,
+            DisconnectedShipEntry {
+                char_id: orphan_char,
+                ship_id: orphan_pod,
+                ship_type_id: eve_sde::classification::type_ids::CAPSULE,
+                solar_system_id: sys_id,
+                disconnected_at_unix: now,
+                remove_at_unix: now + 900,
+                emergency_warp_dest: None,
+                last_position: [0.0, 0.0, 0.0],
+                last_velocity: [0.0, 0.0, 0.0],
+                removed_from_space: false,
+                pre_warp_position: None,
+            },
+        );
+    });
+    let orphan_res = execute_death_pipeline_sync(&ctx, sys_id, orphan_char, orphan_pod, attacker, DVec3::ZERO, 9)
+        .expect("orphaned disconnected pod must clean up without character row");
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&orphan_pod));
+        assert!(snap.items.contains_key(&orphan_res.wreck_item_id));
+    });
+
+    // 4. Orphaned disconnected non-pod ship without character row also cleans up cleanly without
+    //    rolling back on CharacterNotFound or spawning an orphaned capsule.
+    let orphan_nonpod_char = 90_004_001i64;
+    let orphan_ship = 100_905_999i64;
+    let orphan_cargo = 100_905_998i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            orphan_ship,
+            make_item(
+                orphan_ship,
+                587,
+                orphan_nonpod_char,
+                i64::from(sys_id),
+                InventoryFlag::None,
+                1,
+                0.0,
+            ),
+        );
+        snap.items.insert(
+            orphan_cargo,
+            make_item(
+                orphan_cargo,
+                34,
+                orphan_nonpod_char,
+                orphan_ship,
+                InventoryFlag::Cargo,
+                10,
+                0.0,
+            ),
+        );
+        snap.sp6_lifecycle.as_inner_mut().disconnected_ships.insert(
+            orphan_nonpod_char,
+            DisconnectedShipEntry {
+                char_id: orphan_nonpod_char,
+                ship_id: orphan_ship,
+                ship_type_id: 587,
+                solar_system_id: sys_id,
+                disconnected_at_unix: now,
+                remove_at_unix: now + 900,
+                emergency_warp_dest: None,
+                last_position: [0.0, 0.0, 0.0],
+                last_velocity: [0.0, 0.0, 0.0],
+                removed_from_space: false,
+                pre_warp_position: None,
+            },
+        );
+    });
+    let orphan_ship_res =
+        execute_death_pipeline_sync(&ctx, sys_id, orphan_nonpod_char, orphan_ship, attacker, DVec3::ZERO, 10)
+            .expect("orphaned disconnected non-pod ship must clean up without character row");
+    assert!(orphan_ship_res.ejected_capsule_id.is_none());
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&orphan_ship));
+        assert!(snap.items.ids_in_location(orphan_ship).next().is_none());
+        assert!(snap.items.contains_key(&orphan_ship_res.wreck_item_id));
+        assert!(!snap.sp6_lifecycle.disconnected_ships.contains_key(&orphan_nonpod_char));
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_death_ball_ops_reconcile_and_prune_stale_destroyed_balls() {
+    let ctx = test_ctx();
+    let sys_id = 30_000_142u32;
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let dead_ship_id = 100_905_001i64;
+    let stale_destroyed_id = 100_905_002i64;
+    let wreck_id = 100_905_003i64;
+    let capsule_id = 100_905_004i64;
+
+    // Seed two stale balls inside ballpark that are absent from `snap.items`, and one wreck +
+    // capsule present in DB (capsule not yet spawned in ballpark during pass 1).
+    for (bid, tid) in [(dead_ship_id, 587u32), (stale_destroyed_id, 587u32)] {
+        sys_handle
+            .spawn_ball_with_combat(
+                Ball {
+                    id: bid,
+                    type_id: tid,
+                    position: DVec3::ZERO,
+                    velocity: DVec3::ZERO,
+                    max_velocity: 300.0,
+                    inertia: 1.0,
+                    mass: 1_000_000.0,
+                    radius: 40.0,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                },
+                eve_destiny::CombatState::default(),
+            )
+            .await
+            .unwrap();
+    }
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            wreck_id,
+            make_item(wreck_id, 26_557, 90_000_001, i64::from(sys_id), InventoryFlag::None, 1, 0.0),
+        );
+        snap.items.insert(
+            capsule_id,
+            make_item(capsule_id, 670, 90_000_001, i64::from(sys_id), InventoryFlag::None, 1, 0.0),
+        );
+        snap.combat_crimewatch_state
+            .as_inner_mut()
+            .recently_destroyed_item_ids
+            .push_back(stale_destroyed_id);
+    });
+
+    enqueue_pending_death_ball_op(&ctx, sys_id, PendingDeathBallOp::RemoveDestroyedBall { ball_id: dead_ship_id });
+    enqueue_pending_death_ball_op(
+        &ctx,
+        sys_id,
+        PendingDeathBallOp::SpawnBall {
+            ball: Ball {
+                id: wreck_id,
+                type_id: 26_557,
+                position: DVec3::new(100.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 0.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 25.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            combat_state: eve_destiny::CombatState::default(),
+            slim_meta: eve_destiny::SlimItemMeta::default(),
+        },
+    );
+    enqueue_pending_death_ball_op(
+        &ctx,
+        sys_id,
+        PendingDeathBallOp::HandoffObserver {
+            old_ball_id: dead_ship_id,
+            new_ball_id: capsule_id,
+            added_ball_ids: vec![wreck_id, capsule_id],
+        },
+    );
+
+    reconcile_pending_death_ball_ops(&ctx, sys_id).await;
+    let _ = sys_handle.step_manual(1.0).await;
+
+    {
+        let ops_guard = ctx.pending_death_ball_ops.lock().unwrap();
+        let remaining = ops_guard.get(&sys_id).map(Vec::as_slice).unwrap_or(&[]);
+        assert_eq!(
+            remaining.len(),
+            1,
+            "HandoffObserver must stay queued while capsule_id ball is absent from ballpark"
+        );
+        assert!(matches!(
+            remaining[0],
+            PendingDeathBallOp::HandoffObserver { new_ball_id, .. } if new_ball_id == capsule_id
+        ));
+    }
+    assert!(sys_handle.get_ball_snapshot(dead_ship_id).await.unwrap().is_none());
+    assert!(sys_handle.get_ball_snapshot(stale_destroyed_id).await.unwrap().is_none());
+    assert!(sys_handle.get_ball_snapshot(wreck_id).await.unwrap().is_some());
+
+    // Once `capsule_id` is present in ballpark, a second reconciliation completes `HandoffObserver`.
+    sys_handle
+        .spawn_ball_with_combat(
+            Ball {
+                id: capsule_id,
+                type_id: 670,
+                position: DVec3::ZERO,
+                velocity: DVec3::ZERO,
+                max_velocity: 150.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 15.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            eve_destiny::CombatState::default(),
+        )
+        .await
+        .unwrap();
+    reconcile_pending_death_ball_ops(&ctx, sys_id).await;
+    assert!(
+        ctx.pending_death_ball_ops
+            .lock()
+            .unwrap()
+            .get(&sys_id)
+            .is_none_or(Vec::is_empty),
+        "reconcile must drain HandoffObserver once new_ball_id enters ballpark"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_ship_death_to_ballpark_queues_and_reconciles_handoff_after_combat_damage_removes_ball()
+{
+    let ctx = test_ctx();
+    let sys_id = 30_000_142u32;
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let victim = 90_000_001i64;
+    let attacker = 90_000_002i64;
+    let victim_ship_id = 100_906_001i64;
+
+    // 1. Deferred handoff path: lethal combat damage removes `victim_ship_id` BEFORE death
+    //    pipeline runs (`old_ball_was_present == false`), then a held lock defers
+    //    `try_handoff_in_space_observer`; `HandoffObserver` must still enqueue and reconcile.
+    spawn_ship(&ctx, sys_id, victim_ship_id, victim, 587, DVec3::ZERO, 0.0);
+    assert!(matches!(
+        sys_handle.apply_true_damage(victim_ship_id, 10_000_000.0).await,
+        Ok(Some((_, true, _)))
+    ));
+    assert!(
+        !sys_handle.view().balls.contains_key(&victim_ship_id),
+        "combat damage must remove destroyed ship ball before death pipeline runs"
+    );
+
+    let req = DeathExecutionRequest {
+        sys_id,
+        victim_char_id: victim,
+        victim_ship_id,
+        attacker_char_id: attacker,
+        victim_pos: DVec3::ZERO,
+        rng_seed: 1,
+        is_self_destruct: false,
+        live_sd_guard: None,
+    };
+    let plan = plan_ship_death(&ctx, req).unwrap().expect("plan");
+    let committed = commit_ship_death_in_snap(&ctx, &plan)
+        .unwrap()
+        .expect("committed");
+    let cap_id = committed.ejected_cap_id.expect("ejected capsule committed");
+
+    {
+        let defer_lock =
+            eve_db::lock_rank::RankedMutex::<(), { eve_db::lock_rank::RANK_NPC_SPAWNS }>::new(());
+        let _held = defer_lock.lock().unwrap();
+        let _ = apply_ballpark_death_ops_with_handle(&ctx, &sys_handle, &plan, &committed, 186, 2);
+    }
+
+    assert!(
+        ctx.pending_death_ball_ops
+            .lock()
+            .unwrap()
+            .get(&sys_id)
+            .is_some_and(|ops| ops.iter().any(|op| matches!(
+                op,
+                PendingDeathBallOp::HandoffObserver {
+                    old_ball_id,
+                    new_ball_id,
+                    ..
+                } if *old_ball_id == victim_ship_id && *new_ball_id == cap_id
+            ))),
+        "HandoffObserver must still be queued after combat damage already removed victim ball"
+    );
+
+    let _ = sys_handle.query_current_tick().await.unwrap();
+    reconcile_pending_death_ball_ops(&ctx, sys_id).await;
+
+    assert!(
+        ctx.pending_death_ball_ops
+            .lock()
+            .unwrap()
+            .get(&sys_id)
+            .is_none_or(Vec::is_empty),
+        "reconcile must complete deferred HandoffObserver and drain queue"
+    );
+    assert!(sys_handle
+        .get_ball_snapshot(committed.wreck_item_id)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(sys_handle.get_ball_snapshot(cap_id).await.unwrap().is_some());
+    assert!(
+        sys_handle
+            .test_with_ballpark_async(move |bp| bp.pending_handoff_observers.contains(&cap_id))
+            .await
+    );
+
+    // 2. Direct `apply_ship_death_to_ballpark` after combat-damage removal also hands off the
+    //    observer cleanly even though `victim_ship_id_2` was absent from `ballpark.balls`.
+    let victim_ship_id_2 = 100_906_002i64;
+    spawn_ship(
+        &ctx,
+        sys_id,
+        victim_ship_id_2,
+        victim,
+        587,
+        DVec3::new(500.0, 0.0, 0.0),
+        0.0,
+    );
+    assert!(matches!(
+        sys_handle.apply_true_damage(victim_ship_id_2, 10_000_000.0).await,
+        Ok(Some((_, true, _)))
+    ));
+    assert!(!sys_handle.view().balls.contains_key(&victim_ship_id_2));
+
+    let req2 = DeathExecutionRequest {
+        sys_id,
+        victim_char_id: victim,
+        victim_ship_id: victim_ship_id_2,
+        attacker_char_id: attacker,
+        victim_pos: DVec3::new(500.0, 0.0, 0.0),
+        rng_seed: 2,
+        is_self_destruct: false,
+        live_sd_guard: None,
+    };
+    let plan2 = plan_ship_death(&ctx, req2).unwrap().expect("plan2");
+    let committed2 = commit_ship_death_in_snap(&ctx, &plan2)
+        .unwrap()
+        .expect("committed2");
+    let cap2 = committed2.ejected_cap_id.expect("ejected capsule 2");
+
+    let _ = apply_ship_death_to_ballpark(&ctx, &plan2, &committed2);
+    assert!(
+        sys_handle
+            .test_with_ballpark_async(move |bp| bp.pending_handoff_observers.contains(&cap2))
+            .await
+    );
+    assert!(sys_handle
+        .get_ball_snapshot(committed2.wreck_item_id)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(sys_handle.get_ball_snapshot(cap2).await.unwrap().is_some());
 }

@@ -4,8 +4,140 @@
 
 use super::*;
 use eve_destiny::{Ball, MovementMode};
+use eve_sde::attr_ids::SIGNATURE_RADIUS;
+use eve_sde::classification::{cat_ids, type_ids};
 use std::collections::HashSet;
 use tracing::info;
+
+const COUNTER_INSURGENCY_SENTRY_TYPE_ID: u32 = 79_507;
+const INSURGENCY_ORE_RORQUAL_TYPE_ID: u32 = 79_589;
+const TRANSMISSION_RELAY_TYPE_ID: u32 = 41_589;
+const CAPSULE_GROUP_ID: u32 = 29;
+const CAPITAL_SHIP_GROUPS: &[u32] = &[485, 547, 1538, 30, 659];
+const LOGI_MODULE_GROUPS: &[u32] = &[41, 325, 585];
+const DRONE_GROUPS: &[u32] = &[100, 549, 1023];
+
+/// Strongly typed NPC behavioral archetype parsed from `ExtendedNpcEntity.archetype`
+/// and derived from SDE metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NpcArchetypeKind {
+    TransmissionRelay,
+    SleeperSentry,
+    PochvenHypnosianSleeper,
+    ZarzakhGateGun,
+    OuterZarzakhPatrol,
+    ZarzakhPatrol,
+    Sleeper,
+    RogueDrone,
+    EmpireSentry,
+    Navy,
+    Edencom,
+    IncursionSansha,
+    MorduCommander,
+    InsurgencyPirateRoamer,
+    InsurgencyEnforcer,
+    CounterInsurgencySentry,
+    InsurgencyAmbushTackler,
+    InsurgencyAmbushOreDefender,
+    InsurgencyOreRorqual,
+    InsurgencyOutpostDefender,
+    Officer,
+    Drifter,
+    Triglavian,
+    CloneSoldier,
+    Hauler,
+    FactionPolice,
+    BeltRat,
+    HomefrontHostile,
+    HomefrontProtecteeTarget,
+    GmLogiSoak,
+    Pirate,
+    Other,
+}
+
+impl NpcArchetypeKind {
+    pub(crate) fn parse(raw: &str) -> Self {
+        match raw {
+            "TransmissionRelay" => Self::TransmissionRelay,
+            "SleeperSentry" => Self::SleeperSentry,
+            "PochvenHypnosianSleeper" => Self::PochvenHypnosianSleeper,
+            "ZarzakhGateGun" => Self::ZarzakhGateGun,
+            "OuterZarzakhPatrol" => Self::OuterZarzakhPatrol,
+            "ZarzakhPatrol" => Self::ZarzakhPatrol,
+            "Sleeper" => Self::Sleeper,
+            "RogueDrone" => Self::RogueDrone,
+            "EmpireSentry" => Self::EmpireSentry,
+            "Navy" | "CaldariNavy" | "MinmatarNavy" | "AmarrNavy" | "GallenteNavy" => Self::Navy,
+            "EDENCOM" | "Edencom" => Self::Edencom,
+            "IncursionSansha" => Self::IncursionSansha,
+            "MorduCommander" => Self::MorduCommander,
+            "InsurgencyPirateRoamer" => Self::InsurgencyPirateRoamer,
+            "InsurgencyEnforcer" => Self::InsurgencyEnforcer,
+            "CounterInsurgencySentry" => Self::CounterInsurgencySentry,
+            "InsurgencyAmbushTackler" => Self::InsurgencyAmbushTackler,
+            "InsurgencyAmbushOreDefender" => Self::InsurgencyAmbushOreDefender,
+            "InsurgencyOreRorqual" => Self::InsurgencyOreRorqual,
+            "InsurgencyOutpostDefender" => Self::InsurgencyOutpostDefender,
+            "Officer" => Self::Officer,
+            "Drifter" => Self::Drifter,
+            "Triglavian" => Self::Triglavian,
+            "CloneSoldier" => Self::CloneSoldier,
+            "Hauler" => Self::Hauler,
+            "FactionPolice" | "Police" => Self::FactionPolice,
+            "BeltRat" => Self::BeltRat,
+            "HomefrontHostile" => Self::HomefrontHostile,
+            "HomefrontProtecteeTarget" => Self::HomefrontProtecteeTarget,
+            "GmLogiSoak" => Self::GmLogiSoak,
+            "Pirate" => Self::Pirate,
+            other if other.eq_ignore_ascii_case("Edencom") => Self::Edencom,
+            _ => Self::Other,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::TransmissionRelay => "TransmissionRelay",
+            Self::SleeperSentry => "SleeperSentry",
+            Self::PochvenHypnosianSleeper => "PochvenHypnosianSleeper",
+            Self::ZarzakhGateGun => "ZarzakhGateGun",
+            Self::OuterZarzakhPatrol => "OuterZarzakhPatrol",
+            Self::ZarzakhPatrol => "ZarzakhPatrol",
+            Self::Sleeper => "Sleeper",
+            Self::RogueDrone => "RogueDrone",
+            Self::EmpireSentry => "EmpireSentry",
+            Self::Navy => "Navy",
+            Self::Edencom => "EDENCOM",
+            Self::IncursionSansha => "IncursionSansha",
+            Self::MorduCommander => "MorduCommander",
+            Self::InsurgencyPirateRoamer => "InsurgencyPirateRoamer",
+            Self::InsurgencyEnforcer => "InsurgencyEnforcer",
+            Self::CounterInsurgencySentry => "CounterInsurgencySentry",
+            Self::InsurgencyAmbushTackler => "InsurgencyAmbushTackler",
+            Self::InsurgencyAmbushOreDefender => "InsurgencyAmbushOreDefender",
+            Self::InsurgencyOreRorqual => "InsurgencyOreRorqual",
+            Self::InsurgencyOutpostDefender => "InsurgencyOutpostDefender",
+            Self::Officer => "Officer",
+            Self::Drifter => "Drifter",
+            Self::Triglavian => "Triglavian",
+            Self::CloneSoldier => "CloneSoldier",
+            Self::Hauler => "Hauler",
+            Self::FactionPolice => "FactionPolice",
+            Self::BeltRat => "BeltRat",
+            Self::HomefrontHostile => "HomefrontHostile",
+            Self::HomefrontProtecteeTarget => "HomefrontProtecteeTarget",
+            Self::GmLogiSoak => "GmLogiSoak",
+            Self::Pirate => "Pirate",
+            Self::Other => "Pirate",
+        }
+    }
+}
+
+pub(crate) fn derive_npc_archetype_kind_from_sde(
+    sde: &eve_sde::SdeRegistry,
+    npc_type_id: u32,
+) -> NpcArchetypeKind {
+    NpcArchetypeKind::parse(derive_npc_archetype_from_sde(sde, npc_type_id))
+}
 
 /// Derives NPC behavioral archetype dynamically from the NPC's `type_id` and `group_id` / `category_id`
 /// in `ctx.sde.types` / `ctx.sde.groups` rather than accepting an arbitrary string parameter.
@@ -210,24 +342,27 @@ pub fn derive_npc_archetype(ctx: &ServerContext, npc_type_id: u32) -> &'static s
 /// Returns whether `npc` is an Empire gate/station Sentry Gun (`EmpireSentry`, group 99/180),
 /// excluding Counter-Insurgency (`79_507`), Sleeper, Zarzakh, Drifter, EDENCOM, and Rogue Drone entities.
 fn is_empire_sentry_npc(ctx: &ServerContext, npc: &ExtendedNpcEntity) -> bool {
-    if npc.type_id == 79_507
+    if npc.type_id == COUNTER_INSURGENCY_SENTRY_TYPE_ID
         || crate::services::wormhole_pve_escalations::is_sleeper_sentry_type(npc.type_id)
-        || matches!(
-            npc.archetype.as_str(),
-            "SleeperSentry"
-                | "ZarzakhGateGun"
-                | "CounterInsurgencySentry"
-                | "Drifter"
-                | "EDENCOM"
-                | "Edencom"
-                | "Sleeper"
-                | "RogueDrone"
-        )
     {
         return false;
     }
-    npc.archetype == "EmpireSentry"
-        || derive_npc_archetype(ctx, npc.type_id) == "EmpireSentry"
+    let kind = NpcArchetypeKind::parse(&npc.archetype);
+    if matches!(
+        kind,
+        NpcArchetypeKind::SleeperSentry
+            | NpcArchetypeKind::ZarzakhGateGun
+            | NpcArchetypeKind::CounterInsurgencySentry
+            | NpcArchetypeKind::Drifter
+            | NpcArchetypeKind::Edencom
+            | NpcArchetypeKind::Sleeper
+            | NpcArchetypeKind::RogueDrone
+    ) {
+        return false;
+    }
+    kind == NpcArchetypeKind::EmpireSentry
+        || derive_npc_archetype_kind_from_sde(&ctx.sde, npc.type_id)
+            == NpcArchetypeKind::EmpireSentry
 }
 
 /// Deterministically resolves the lowest-ID SDE NPC corporation belonging to `faction_id`,
@@ -281,12 +416,16 @@ where
 {
     let sde_derived = derive_npc_archetype_from_sde(sde, npc_type_id);
     let archetype = if !archetype_hint.is_empty()
-        && (sde_derived == "Pirate"
+        && (sde_derived == NpcArchetypeKind::Pirate.as_str()
             || matches!(
-                archetype_hint,
-                "FactionPolice" | "Police" | "Sleeper" | "CounterInsurgencySentry" | "Navy"
-                | "CaldariNavy" | "MinmatarNavy" | "AmarrNavy" | "GallenteNavy"
-                | "ZarzakhGateGun" | "ZarzakhPatrol" | "OuterZarzakhPatrol"
+                NpcArchetypeKind::parse(archetype_hint),
+                NpcArchetypeKind::FactionPolice
+                    | NpcArchetypeKind::Sleeper
+                    | NpcArchetypeKind::CounterInsurgencySentry
+                    | NpcArchetypeKind::Navy
+                    | NpcArchetypeKind::ZarzakhGateGun
+                    | NpcArchetypeKind::ZarzakhPatrol
+                    | NpcArchetypeKind::OuterZarzakhPatrol
             ))
     {
         archetype_hint
@@ -522,8 +661,7 @@ pub fn is_candidate_hostile_to_edencom(
 ) -> bool {
     let cand_char_opt = ctx.db.with_snapshot(|snap| {
         snap.characters
-            .values()
-            .find(|c| c.active_ship_id == cand_id)
+            .character_by_active_ship(cand_id)
             .map(|c| (c.character_id, c.fleet_id))
     });
     if let Some((cid, cand_fleet_id)) = cand_char_opt {
@@ -538,8 +676,7 @@ pub fn is_candidate_hostile_to_edencom(
         }
         let target_fleet_id = ctx.db.with_snapshot(|snap| {
             snap.characters
-                .values()
-                .find(|c| c.active_ship_id == target_id)
+                .character_by_active_ship(target_id)
                 .and_then(|c| c.fleet_id)
         });
         if let (Some(cfid), Some(tfid)) = (cand_fleet_id, target_fleet_id) {
@@ -584,8 +721,15 @@ pub fn is_candidate_hostile_to_edencom(
     let other_npc_opt = get_extended_npc(ctx, npc.solar_system_id, cand_id);
     if let Some(other_npc) = other_npc_opt {
         if matches!(
-            other_npc.archetype.as_str(),
-            "Triglavian" | "Sleeper" | "PochvenHypnosianSleeper" | "Drifter" | "RogueDrone" | "BeltRat" | "Officer" | "Pirate"
+            NpcArchetypeKind::parse(&other_npc.archetype),
+            NpcArchetypeKind::Triglavian
+                | NpcArchetypeKind::Sleeper
+                | NpcArchetypeKind::PochvenHypnosianSleeper
+                | NpcArchetypeKind::Drifter
+                | NpcArchetypeKind::RogueDrone
+                | NpcArchetypeKind::BeltRat
+                | NpcArchetypeKind::Officer
+                | NpcArchetypeKind::Pirate
         ) {
             return true;
         }
@@ -693,8 +837,10 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
 
     let has_edencom_npc = npcs_in_sys
         .iter()
-        .any(|n| n.archetype.eq_ignore_ascii_case("Edencom"));
-    let has_sleeper_sentry = npcs_in_sys.iter().any(|n| n.archetype == "SleeperSentry");
+        .any(|n| NpcArchetypeKind::parse(&n.archetype) == NpcArchetypeKind::Edencom);
+    let has_sleeper_sentry = npcs_in_sys
+        .iter()
+        .any(|n| NpcArchetypeKind::parse(&n.archetype) == NpcArchetypeKind::SleeperSentry);
 
     let (
         lite_balls,
@@ -904,7 +1050,7 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
                                 if matches!(mt.group_id, 52 | 65 | 201 | 208 | 291 | 357) {
                                     ewar_locs.insert(it.location_id);
                                 }
-                                if matches!(mt.group_id, 41 | 325 | 585) {
+                                if LOGI_MODULE_GROUPS.contains(&mt.group_id) {
                                     logi_locs.insert(it.location_id);
                                 }
                             }
@@ -914,11 +1060,9 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
             }
 
             let mut active_ship_to_char: HashMap<i64, i64> = HashMap::new();
-            for ch in snap.characters.values() {
-                if cand_id_set.contains(&ch.active_ship_id) {
-                    active_ship_to_char
-                        .entry(ch.active_ship_id)
-                        .or_insert(ch.character_id);
+            for &cid_ball in &cand_id_set {
+                if let Some(ch) = snap.characters.character_by_active_ship(cid_ball) {
+                    active_ship_to_char.insert(cid_ball, ch.character_id);
                 }
             }
 
@@ -932,7 +1076,10 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
                         ctx.sde
                             .types
                             .get(&item.type_id)
-                            .is_some_and(|t| t.category_id == 18 || matches!(t.group_id, 100 | 549 | 1023))
+                            .is_some_and(|t| {
+                                t.category_id == cat_ids::DRONE
+                                    || DRONE_GROUPS.contains(&t.group_id)
+                            })
                     });
                 if lite.max_velocity <= 0.0 && !is_player_drone {
                     continue;
@@ -951,16 +1098,20 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
 
                 let item_opt = snap.items.get(&cand_id);
                 let st = item_opt.and_then(|i| ctx.sde.types.get(&i.type_id));
-                let is_capital = st.is_some_and(|t| matches!(t.group_id, 485 | 547 | 1538 | 30 | 659));
+                let is_capital = st.is_some_and(|t| CAPITAL_SHIP_GROUPS.contains(&t.group_id));
                 let sig_radius = st
-                    .and_then(|t| t.default_attributes.get(&552).copied())
+                    .and_then(|t| t.default_attributes.get(&SIGNATURE_RADIUS).copied())
                     .unwrap_or(40.0);
                 let has_ewar = ewar_locs.contains(&cand_id);
                 let has_logi = logi_locs.contains(&cand_id);
                 let is_capsule = item_opt
                     .map(|i| {
-                        i.type_id == 670
-                            || ctx.sde.types.get(&i.type_id).map(|t| t.group_id == 29).unwrap_or(false)
+                        type_ids::is_capsule(i.type_id)
+                            || ctx
+                                .sde
+                                .types
+                                .get(&i.type_id)
+                                .is_some_and(|t| t.group_id == CAPSULE_GROUP_ID)
                     })
                     .unwrap_or(false);
 
@@ -970,7 +1121,7 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
                         .sde
                         .types
                         .get(&d_tid)
-                        .and_then(|t| t.default_attributes.get(&552).copied())
+                        .and_then(|t| t.default_attributes.get(&SIGNATURE_RADIUS).copied())
                         .unwrap_or(25.0);
                     let d_state = drone_info.map(|(_, act, tid, dps)| (act, tid, dps));
                     (d_sig, d_state)
@@ -1285,9 +1436,11 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
             );
         }
 
-        if npc.archetype == "TransmissionRelay"
-            || npc.archetype == "GmLogiSoak"
-            || npc.type_id == 41_589
+        let arch_kind = NpcArchetypeKind::parse(&npc.archetype);
+        if matches!(
+            arch_kind,
+            NpcArchetypeKind::TransmissionRelay | NpcArchetypeKind::GmLogiSoak
+        ) || npc.type_id == TRANSMISSION_RELAY_TYPE_ID
             || npc_ball.mode_is_warp
         {
             if npc_ball.mode_is_warp && npc.target_id.is_some() {
@@ -1320,8 +1473,10 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
 
         // 0. Sleeper spawn leash (`feat:npc.sleeper-capacitor-immunity-and-leash`):
         // Pulling a Sleeper > 200 km from its spawn position triggers immediate teleport back to spawn.
-        if (npc.archetype == "Sleeper" || npc.archetype == "PochvenHypnosianSleeper")
-            && npc_ball.position.distance(npc.spawn_position) > 200_000.0
+        if matches!(
+            arch_kind,
+            NpcArchetypeKind::Sleeper | NpcArchetypeKind::PochvenHypnosianSleeper
+        ) && npc_ball.position.distance(npc.spawn_position) > 200_000.0
         {
             sys_handle.try_set_ball_position(nid, npc.spawn_position);
             continue;
@@ -1367,7 +1522,10 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
         // warped out (`MovementMode::Warp`), lost lock (`is_cloaked`), or destroyed (`structure_hp <= 0.0`).
         let max_engage_range = if npc.type_id == 79_507 || is_empire_sentry {
             npc.optimal_range.max(500_000.0)
-        } else if npc.archetype == "SleeperSentry" || npc.archetype == "ZarzakhGateGun" {
+        } else if matches!(
+            arch_kind,
+            NpcArchetypeKind::SleeperSentry | NpcArchetypeKind::ZarzakhGateGun
+        ) {
             npc.optimal_range.max(250_000.0)
         } else {
             150_000.0
@@ -1395,40 +1553,55 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
 
         // Add any hostile ships or active player drones within grid aggro range that pass standings aggression check
         if !precomputed_cands.is_empty() {
-            let is_police = matches!(npc.archetype.as_str(), "FactionPolice" | "Police");
-            let is_insurgency_pirate = npc.archetype == "InsurgencyPirateRoamer";
-            let is_insurgency_enforcer = npc.archetype == "InsurgencyEnforcer";
-            let is_ci_sentry = npc.archetype == "CounterInsurgencySentry" || npc.type_id == 79_507;
-            let is_ambush_tackler = npc.archetype == "InsurgencyAmbushTackler";
-            let is_ore_defender = npc.archetype == "InsurgencyAmbushOreDefender";
-            let is_ore_rorqual = npc.type_id == 79_589 || npc.archetype == "InsurgencyOreRorqual";
-            let is_outpost_defender = npc.archetype == "InsurgencyOutpostDefender";
+            let is_police = arch_kind == NpcArchetypeKind::FactionPolice;
+            let is_insurgency_pirate = arch_kind == NpcArchetypeKind::InsurgencyPirateRoamer;
+            let is_insurgency_enforcer = arch_kind == NpcArchetypeKind::InsurgencyEnforcer;
+            let is_ci_sentry = arch_kind == NpcArchetypeKind::CounterInsurgencySentry
+                || npc.type_id == COUNTER_INSURGENCY_SENTRY_TYPE_ID;
+            let is_ambush_tackler = arch_kind == NpcArchetypeKind::InsurgencyAmbushTackler;
+            let is_ore_defender = arch_kind == NpcArchetypeKind::InsurgencyAmbushOreDefender;
+            let is_ore_rorqual = npc.type_id == INSURGENCY_ORE_RORQUAL_TYPE_ID
+                || arch_kind == NpcArchetypeKind::InsurgencyOreRorqual;
+            let is_outpost_defender = arch_kind == NpcArchetypeKind::InsurgencyOutpostDefender;
             let is_navy = !is_empire_sentry
-                && (matches!(
-                    npc.archetype.as_str(),
-                    "Navy" | "CaldariNavy" | "MinmatarNavy" | "AmarrNavy" | "GallenteNavy"
-                ) || (matches!(npc.faction_id, 500001..=500004)
-                    && !is_ci_sentry
-                    && !is_insurgency_enforcer
-                    && !matches!(npc.archetype.as_str(), "BeltRat" | "Pirate" | "FactionPolice" | "Police")));
+                && (arch_kind == NpcArchetypeKind::Navy
+                    || (matches!(npc.faction_id, 500001..=500004)
+                        && !is_ci_sentry
+                        && !is_insurgency_enforcer
+                        && !matches!(
+                            arch_kind,
+                            NpcArchetypeKind::BeltRat
+                                | NpcArchetypeKind::Pirate
+                                | NpcArchetypeKind::FactionPolice
+                        )));
             let is_pirate = !is_empire_sentry
                 && matches!(
-                    npc.archetype.as_str(),
-                    "BeltRat" | "Pirate" | "Officer" | "CloneSoldier" | "MorduCommander"
+                    arch_kind,
+                    NpcArchetypeKind::BeltRat
+                        | NpcArchetypeKind::Pirate
+                        | NpcArchetypeKind::Officer
+                        | NpcArchetypeKind::CloneSoldier
+                        | NpcArchetypeKind::MorduCommander
                 );
             let is_homefront_hostile = matches!(
-                npc.archetype.as_str(),
-                "HomefrontHostile" | "HomefrontProtecteeTarget"
+                arch_kind,
+                NpcArchetypeKind::HomefrontHostile
+                    | NpcArchetypeKind::HomefrontProtecteeTarget
             );
-            let is_edencom = matches!(npc.archetype.as_str(), "EDENCOM" | "Edencom");
-            let is_zarzakh_gun = npc.archetype == "ZarzakhGateGun";
-            let is_zarzakh_patrol = matches!(npc.archetype.as_str(), "ZarzakhPatrol" | "OuterZarzakhPatrol");
+            let is_edencom = arch_kind == NpcArchetypeKind::Edencom;
+            let is_zarzakh_gun = arch_kind == NpcArchetypeKind::ZarzakhGateGun;
+            let is_zarzakh_patrol = matches!(
+                arch_kind,
+                NpcArchetypeKind::ZarzakhPatrol | NpcArchetypeKind::OuterZarzakhPatrol
+            );
 
-            let max_acquire_range = if npc.type_id == 79_507 || is_empire_sentry {
+            let max_acquire_range = if npc.type_id == COUNTER_INSURGENCY_SENTRY_TYPE_ID
+                || is_empire_sentry
+            {
                 npc.optimal_range.max(500_000.0)
-            } else if npc.archetype == "SleeperSentry" || is_zarzakh_gun {
+            } else if arch_kind == NpcArchetypeKind::SleeperSentry || is_zarzakh_gun {
                 npc.optimal_range.max(250_000.0)
-            } else if npc.archetype == "Drifter" {
+            } else if arch_kind == NpcArchetypeKind::Drifter {
                 npc.optimal_range.max(100_000.0)
             } else {
                 75_000.0
@@ -1546,7 +1719,11 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
                     (0.0, 0.0, false)
                 };
                 let base_threat = if cand.is_capital {
-                    if npc.archetype == "Sleeper" { 1_000.0 } else { (200.0 + sig_weight) * role_mult }
+                    if arch_kind == NpcArchetypeKind::Sleeper {
+                        1_000.0
+                    } else {
+                        (200.0 + sig_weight) * role_mult
+                    }
                 } else if cand.is_player_drone {
                     let sig_bonus = (drone_sig / 25.0).clamp(0.5, 4.0) * 5.0;
                     if drone_attacking {
@@ -1603,7 +1780,7 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
         // 3. Preload weapon runtime & checks outside Ballpark write lock (`#1396` / lock-order rule),
         // then apply NPC EWAR & Archetype Weapon Application synchronously on Ballpark.
         let is_capital_target = capital_ball_ids.contains(&target_id);
-        let sleeper_sentry_can_fire = if npc.archetype == "SleeperSentry" {
+        let sleeper_sentry_can_fire = if arch_kind == NpcArchetypeKind::SleeperSentry {
             let interval_s =
                 crate::combat::npc_ai::compute_sleeper_sentry_interval_s(ctx, npc.type_id);
             dist <= npc.optimal_range
@@ -1688,7 +1865,10 @@ pub fn step_extended_npc_ai_sync(ctx: &ServerContext, solar_system_id: u32) {
                 let now_u = ctx.now_unix();
                 let min_fresh = now_u.saturating_add(crate::sp6_lifecycle::NPC_TIMER_SECS.saturating_sub(5));
                 if let Some(target_char_id) = ctx.db.with_snapshot(|snap| {
-                    let cid = snap.characters.values().find(|c| c.active_ship_id == target_id).map(|c| c.character_id)?;
+                    let cid = snap
+                        .characters
+                        .character_by_active_ship(target_id)
+                        .map(|c| c.character_id)?;
                     if snap.sp6_lifecycle.disconnected_ships.get(&cid).is_some_and(|d| !d.removed_from_space) {
                         return None;
                     }
@@ -1763,24 +1943,46 @@ pub fn record_npc_threat_event(
     is_ewar: bool,
     is_logistics: bool,
 ) {
+    record_npc_threat_event_with_attacker_char(
+        ctx,
+        npc_ball_id,
+        attacker_ball_id,
+        None,
+        damage_dealt,
+        is_ewar,
+        is_logistics,
+    );
+}
+
+/// Variant of [`record_npc_threat_event`] that accepts an already-resolved `attacker_char_opt`
+/// when the combat call site knows the character ID, avoiding a character-table lookup.
+pub(crate) fn record_npc_threat_event_with_attacker_char(
+    ctx: &ServerContext,
+    npc_ball_id: i64,
+    attacker_ball_id: i64,
+    attacker_char_opt: Option<i64>,
+    damage_dealt: f64,
+    is_ewar: bool,
+    is_logistics: bool,
+) {
     let (sig_radius, attacker_char_opt) = ctx.db.with_snapshot(|snap| {
         let sig = snap
             .items
             .get(&attacker_ball_id)
             .and_then(|i| ctx.sde.types.get(&i.type_id))
-            .and_then(|t| t.default_attributes.get(&552).copied())
+            .and_then(|t| t.default_attributes.get(&SIGNATURE_RADIUS).copied())
             .unwrap_or(40.0);
-        let char_opt = snap
-            .characters
-            .values()
-            .find(|c| c.active_ship_id == attacker_ball_id)
-            .map(|c| c.character_id)
-            .or_else(|| {
-                snap.items
-                    .get(&attacker_ball_id)
-                    .map(|i| i.owner_id)
-                    .filter(|&cid| snap.characters.contains_key(&cid))
-            });
+        let char_opt = attacker_char_opt.or_else(|| {
+            snap.characters
+                .character_by_active_ship(attacker_ball_id)
+                .map(|c| c.character_id)
+                .or_else(|| {
+                    snap.items
+                        .get(&attacker_ball_id)
+                        .map(|i| i.owner_id)
+                        .filter(|&cid| snap.characters.contains_key(&cid))
+                })
+        });
         (sig, char_opt)
     });
     // DERIVED: signature radius bonus relative to 40m baseline; EWAR 1.5x and logistics 1.3x multipliers.
@@ -1792,10 +1994,7 @@ pub fn record_npc_threat_event(
         .filter(|c| c.archetype == crate::living_world::NpcArchetype::MiningOp).map(|c| c.current_system_id);
     if let Some(sys_id) = mining_sys_opt {
         mutate_extended_npcs_in_system(ctx, sys_id, move |npc| {
-            if matches!(
-                npc.archetype.as_str(),
-                "Navy" | "CaldariNavy" | "MinmatarNavy" | "AmarrNavy" | "GallenteNavy"
-            ) {
+            if NpcArchetypeKind::parse(&npc.archetype) == NpcArchetypeKind::Navy {
                 let entry = npc.aggression_threat.entry(attacker_ball_id).or_insert(100.0);
                 *entry += delta;
                 npc.threat_table.insert(attacker_ball_id, *entry);
@@ -1803,10 +2002,15 @@ pub fn record_npc_threat_event(
         });
     }
     let relay_sys_opt = mutate_extended_npc_any_system(ctx, npc_ball_id, move |npc| {
-        if npc.archetype == "TransmissionRelay" || npc.type_id == 41_589 {
+        let arch = NpcArchetypeKind::parse(&npc.archetype);
+        if arch == NpcArchetypeKind::TransmissionRelay || npc.type_id == TRANSMISSION_RELAY_TYPE_ID
+        {
             return Some(npc.solar_system_id);
         }
-        if npc.archetype == "Drifter" && npc.drifter_overshield_hp > 0.0 && damage_dealt > 0.0 {
+        if arch == NpcArchetypeKind::Drifter
+            && npc.drifter_overshield_hp > 0.0
+            && damage_dealt > 0.0
+        {
             npc.drifter_overshield_hp = (npc.drifter_overshield_hp - damage_dealt).max(0.0);
         }
         let entry = npc.aggression_threat.entry(attacker_ball_id).or_insert(100.0);

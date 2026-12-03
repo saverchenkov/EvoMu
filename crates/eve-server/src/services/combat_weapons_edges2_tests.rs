@@ -319,17 +319,40 @@ async fn weapon_range_cap_fof_entropic_spool_and_player_ewar_safety_branches() {
     );
 
     // Entropic Disintegrator Overload fires once (returns spoolMultiplier), second Overload on same target -> AlreadyActive
-    let ent1 = handle_weapons(&ctx, &mut sess, "dogmaIM", "Overload", &[PyRep::Integer(entropic_id), PyRep::Integer(close_npc)], &kw)
-        .await
-        .unwrap()
-        .unwrap();
+    // Pass target at args[2] (after effectID/effectName at args[1]), matching V24 dogmaIM.Overload wire signature.
+    let ent1 = handle_weapons(
+        &ctx,
+        &mut sess,
+        "dogmaIM",
+        "Overload",
+        &[
+            PyRep::Integer(entropic_id),
+            PyRep::String("defaultEffect".into()),
+            PyRep::Integer(close_npc),
+        ],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(ent1.dict_get("spoolMultiplier").is_some());
     assert_eq!(
-        handle_weapons(&ctx, &mut sess, "dogmaIM", "Overload", &[PyRep::Integer(entropic_id), PyRep::Integer(close_npc)], &kw)
-            .await
-            .unwrap()
-            .unwrap_err()
-            .code,
+        handle_weapons(
+            &ctx,
+            &mut sess,
+            "dogmaIM",
+            "Overload",
+            &[
+                PyRep::Integer(entropic_id),
+                PyRep::String("defaultEffect".into()),
+                PyRep::Integer(close_npc),
+            ],
+            &kw,
+        )
+        .await
+        .unwrap()
+        .unwrap_err()
+        .code,
         "AlreadyActive"
     );
 
@@ -639,29 +662,40 @@ async fn unloaded_ship_weapons_return_typed_no_charges_user_error() {
         speed_fraction: 0.0,
         mode: MovementMode::Stop,
     };
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    let wctx = super::WeaponCallCtx {
+        ctx: &ctx,
+        char_id,
+        ship_id,
+        sys_id,
+        sys_handle: &sys_handle,
+        attacker_tick: 0,
+        attacker_ball: &attacker_ball,
+        method: "Activate",
+        module_id: missile_id,
+        target_id_opt: Some(npc_id),
+        now_unix: 1_800_000_000,
+        sys_sec: 0.9,
+        is_overloaded: false,
+    };
     for (charge_item_id_opt, charge_type_id_opt) in
         [(Some(842_099), Some(999_888)), (None, None)]
     {
         let missile_err = super::activate_and_finalize_missile_shot(
-            &ctx,
-            char_id,
-            ship_id,
-            sys_id,
-            1_800_000_000,
-            missile_id,
+            &wctx,
             &missile_mod,
             missile_type,
             &mut fit,
-            charge_item_id_opt,
-            charge_type_id_opt,
-            None,
-            &attacker_ball,
-            npc_id,
-            eve_destiny::DamageVector::default(),
-            false,
-            false,
-            false,
-            true,
+            super::MissileLaunchShot {
+                charge_item_id_opt,
+                charge_type_id_opt,
+                charge_type_opt: None,
+                target_ball_id: npc_id,
+                base_dmg: eve_destiny::DamageVector::default(),
+                is_fof_missile: false,
+                is_breacher_pod: false,
+                has_explicit_target: true,
+            },
         )
         .await
         .expect("missile fallback must return Some(Err)")

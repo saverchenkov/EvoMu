@@ -9,7 +9,10 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::combat_npc_ai::spawn_specialized_npc_entity;
+use crate::services::combat_crimewatch::combat_npc_ai::{
+    derive_npc_archetype_kind_from_sde, resolve_npc_corp_id_for_sde_faction,
+    spawn_specialized_npc_entity, NpcArchetypeKind,
+};
 use crate::services::combat_crimewatch::{
     insert_extended_npcs_with_locks, remove_extended_npc, remove_extended_npc_with_locks,
     EncounterWaveDirector, ExtendedNpcEntity,
@@ -17,9 +20,59 @@ use crate::services::combat_crimewatch::{
 use crate::system_actor::SystemRegistry;
 use eve_db::WorldRepository;
 use eve_proto::ItemQty;
+use eve_sde::attr_ids::{
+    AGILITY, DAMAGE_MULTIPLIER, EM_DAMAGE, ENTITY_KILL_BOUNTY, EXPLOSIVE_DAMAGE, KINETIC_DAMAGE,
+    MAX_RANGE, MAX_VELOCITY, THERMAL_DAMAGE,
+};
+use eve_sde::classification::{
+    cat_ids, is_abyssal_system_id_range, is_unknown_space_system_id_range,
+};
 use eve_sde::{SdeRegistry, SolarSystemId};
 use glam::DVec3;
 use std::sync::Arc;
+
+const NPC_RESPAWN_INTERVAL_SECS: u64 = 1_200;
+const CLONE_SOLDIER_COOLDOWN_SECS: u64 = 1_200;
+const BOUNTY_TICK_FLUSH_INTERVAL_SECS: u64 = 1_200;
+const DRIFTER_WRECK_TYPE_ID: u32 = 37_531;
+const SLEEPER_WRECK_TYPE_ID: u32 = 30_495;
+const DEFAULT_WRECK_TYPE_ID: u32 = 26_557;
+const WRECK_GROUP_ID: u32 = 186;
+const TRIGLAVIAN_DEFAULT_LOOT_TYPE_ID: u32 = 48_121;
+const SLEEPER_BLUE_NEURAL_TYPE_ID: u32 = 30_744;
+const SLEEPER_BLUE_DATA_TYPE_ID: u32 = 30_259;
+const METAL_SCRAPS_TYPE_ID: u32 = 15_331;
+const TRITANIUM_FALLBACK_TYPE_ID: u32 = 34;
+const DEFAULT_NPC_CORP_ID: i64 = 1_000_009;
+const DEFAULT_PIRATE_FACTION_ID: u32 = 500_010;
+const MORDU_GARMUR_BPC_TYPE_ID: u32 = 33_817;
+const MORDU_ORTHRUS_BPC_TYPE_ID: u32 = 33_819;
+const MORDU_BARGHEST_BPC_TYPE_ID: u32 = 33_821;
+const META_GROUP_FACTION: u32 = 4;
+const META_GROUP_OFFICER: u32 = 5;
+const OFFICER_COMMANDER_GROUPS: &[u32] = &[
+    553, 559, 564, 569, 574, 1174, 4795, 4796, 4797, 4798, 4799, 4800, 4801, 4802, 4803, 4804,
+];
+
+fn resolve_npc_wreck_owner_corp_id(
+    ctx: &ServerContext,
+    npc_faction_id: u32,
+    spawn_faction_id: Option<u32>,
+) -> i64 {
+    let fid = if npc_faction_id > 0 {
+        i64::from(npc_faction_id)
+    } else if let Some(sfid) = spawn_faction_id.filter(|&f| f > 0) {
+        i64::from(sfid)
+    } else {
+        i64::from(DEFAULT_PIRATE_FACTION_ID)
+    };
+    let resolved = resolve_npc_corp_id_for_sde_faction(&ctx.sde, fid);
+    if resolved > 0 {
+        resolved
+    } else {
+        DEFAULT_NPC_CORP_ID
+    }
+}
 
 /// Definition of a single wave in an NPC encounter site.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -307,15 +360,15 @@ async fn handle_npc_destroyed_in_space_inner(
                 let shield = attr(eve_sde::attr_ids::SHIELD_CAPACITY).unwrap_or(500.0);
                 let armor = attr(eve_sde::attr_ids::ARMOR_HP).unwrap_or(500.0);
                 let hull = attr(eve_sde::attr_ids::HP_STRUCT).unwrap_or(500.0);
-                let bounty = attr(481).unwrap_or(0.0);
-                let max_vel = attr(37).unwrap_or(250.0);
-                let opt_range = attr(54).unwrap_or(15_000.0).max(5_000.0);
+                let bounty = attr(ENTITY_KILL_BOUNTY).unwrap_or(0.0);
+                let max_vel = attr(MAX_VELOCITY).unwrap_or(250.0);
+                let opt_range = attr(MAX_RANGE).unwrap_or(15_000.0).max(5_000.0);
                 let orb_range = (opt_range * 0.6).clamp(2_500.0, 20_000.0);
-                let dmg_mult = attr(64).unwrap_or(2.0).max(1.0);
-                let raw_em = attr(114).unwrap_or(0.0);
-                let raw_exp = attr(116).unwrap_or(0.0);
-                let raw_kin = attr(117).unwrap_or(0.0);
-                let raw_thm = attr(118).unwrap_or(0.0);
+                let dmg_mult = attr(DAMAGE_MULTIPLIER).unwrap_or(2.0).max(1.0);
+                let raw_em = attr(EM_DAMAGE).unwrap_or(0.0);
+                let raw_exp = attr(EXPLOSIVE_DAMAGE).unwrap_or(0.0);
+                let raw_kin = attr(KINETIC_DAMAGE).unwrap_or(0.0);
+                let raw_thm = attr(THERMAL_DAMAGE).unwrap_or(0.0);
                 let damage_vector = if raw_em + raw_exp + raw_kin + raw_thm > 0.0 {
                     eve_destiny::DamageVector {
                         em: raw_em * dmg_mult,
@@ -326,15 +379,21 @@ async fn handle_npc_destroyed_in_space_inner(
                 } else {
                     eve_destiny::DamageVector::new(25.0, 25.0, 25.0, 25.0)
                 };
-                let faction_id = sde_type.and_then(|t| t.faction_id).unwrap_or(500_010);
+                let faction_id = sde_type
+                    .and_then(|t| t.faction_id)
+                    .unwrap_or(DEFAULT_PIRATE_FACTION_ID);
 
+                let inertia = sde_type
+                    .and_then(|t| t.default_attributes.get(&AGILITY).copied())
+                    .filter(|&a| a.is_finite() && a > 0.0)
+                    .unwrap_or(2.0);
                 let ball = eve_destiny::Ball {
                     id: ball_id,
                     type_id: tid,
                     position: pos,
                     velocity: DVec3::ZERO,
                     max_velocity: max_vel,
-                    inertia: 2.0,
+                    inertia,
                     mass: 500_000.0,
                     radius: 30.0,
                     speed_fraction: 0.0,
@@ -409,14 +468,15 @@ async fn handle_npc_destroyed_in_space_inner(
         let supp_mult = 1.0 + 0.05 * f64::from(s_stage.min(5));
         let eff_bounty = npc.bounty_isk * supp_mult;
         let drop_drifter_sleeper_loot =
-            npc.archetype == "Drifter" && npc.custom_cargo_loot.is_some();
+            NpcArchetypeKind::parse(&npc.archetype) == NpcArchetypeKind::Drifter
+                && npc.custom_cargo_loot.is_some();
         let drop_pos = npc.spawn_position;
         let drop_cls = npc.sleeper_wh_class.max(5);
         let base_bounty = npc.bounty_isk;
         let npc_type_id = npc.type_id;
         let npc_faction_id = npc.faction_id;
-        let should_credit_bounty = solar_system_id < 31_000_000
-            && npc.archetype != "Sleeper"
+        let should_credit_bounty = !is_unknown_space_system_id_range(solar_system_id)
+            && NpcArchetypeKind::parse(&npc.archetype) != NpcArchetypeKind::Sleeper
             && eff_bounty > 0.0
             && killer > 0;
         if should_credit_bounty {
@@ -437,7 +497,7 @@ async fn handle_npc_destroyed_in_space_inner(
                         .or_insert(0.0) += eff_bounty;
                     cw.bounty_tick_next_flush_unix
                         .entry((solar_system_id, killer))
-                        .or_insert_with(|| clock_now.saturating_add(1_200));
+                        .or_insert_with(|| clock_now.saturating_add(BOUNTY_TICK_FLUSH_INTERVAL_SECS));
 
                     let old_sec = snap
                         .characters
@@ -527,7 +587,7 @@ pub fn tick_overdue_npc_bounty_payouts(ctx: &ServerContext, now_unix: u64) {
                     .get(k)
                     .copied()
                     .unwrap_or(now_unix);
-                now_unix.saturating_sub(started) >= 1_200
+                now_unix.saturating_sub(started) >= BOUNTY_TICK_FLUSH_INTERVAL_SECS
             })
             .collect()
     });
@@ -709,12 +769,12 @@ pub fn flush_npc_bounty_tick(
 pub fn resolve_officer_or_commander_sde_drop(ctx: &ServerContext, npc_type_id: u32) -> Option<(u32, bool)> {
     let sde_type = ctx.sde.types.get(&npc_type_id)?;
     match sde_type.group_id {
-        1285 => return Some((33817, true)), // Garmur Blueprint (1-run BPC)
-        1286 => return Some((33819, true)), // Orthrus Blueprint (1-run BPC)
-        1287 => return Some((33821, true)), // Barghest Blueprint (1-run BPC)
+        1285 => return Some((MORDU_GARMUR_BPC_TYPE_ID, true)),
+        1286 => return Some((MORDU_ORTHRUS_BPC_TYPE_ID, true)),
+        1287 => return Some((MORDU_BARGHEST_BPC_TYPE_ID, true)),
         _ => {}
     }
-    if matches!(sde_type.group_id, 553 | 559 | 564 | 569 | 574 | 1174 | 4795..=4804) {
+    if OFFICER_COMMANDER_GROUPS.contains(&sde_type.group_id) {
         let first_name = sde_type.name.split_whitespace().next().unwrap_or("");
         let mut candidates: Vec<u32> = ctx
             .sde
@@ -722,8 +782,8 @@ pub fn resolve_officer_or_commander_sde_drop(ctx: &ServerContext, npc_type_id: u
             .values()
             .filter(|t| {
                 t.published
-                    && t.category_id == 7
-                    && t.meta_group_id == Some(5)
+                    && t.category_id == cat_ids::MODULE
+                    && t.meta_group_id == Some(META_GROUP_OFFICER)
                     && !first_name.is_empty()
                     && t.name.starts_with(first_name)
             })
@@ -734,7 +794,11 @@ pub fn resolve_officer_or_commander_sde_drop(ctx: &ServerContext, npc_type_id: u
                 .sde
                 .types
                 .values()
-                .filter(|t| t.published && t.category_id == 7 && t.meta_group_id == Some(5))
+                .filter(|t| {
+                    t.published
+                        && t.category_id == cat_ids::MODULE
+                        && t.meta_group_id == Some(META_GROUP_OFFICER)
+                })
                 .map(|t| t.type_id)
                 .collect();
         }
@@ -764,8 +828,8 @@ pub fn resolve_officer_or_commander_sde_drop(ctx: &ServerContext, npc_type_id: u
             .values()
             .filter(|t| {
                 t.published
-                    && t.category_id == 7
-                    && t.meta_group_id == Some(4)
+                    && t.category_id == cat_ids::MODULE
+                    && t.meta_group_id == Some(META_GROUP_FACTION)
                     && t.name.starts_with(prefix)
             })
             .map(|t| t.type_id)
@@ -875,10 +939,10 @@ fn append_default_npc_wreck_loot(
             }
         }
     }
-    let scrap_tid = if ctx.sde.types.contains_key(&15_331) {
-        15_331
+    let scrap_tid = if ctx.sde.types.contains_key(&METAL_SCRAPS_TYPE_ID) {
+        METAL_SCRAPS_TYPE_ID
     } else {
-        34
+        TRITANIUM_FALLBACK_TYPE_ID
     };
     if ctx.sde.types.contains_key(&scrap_tid)
         && !loot_to_insert.iter().any(|&(tid, _, _)| tid == scrap_tid)
@@ -899,24 +963,31 @@ fn append_default_npc_wreck_loot(
     }
 }
 
-/// Populates specialized NPC loot, convoy cargo, cooldowns, and wave hooks when an NPC is killed via turret/spool damage (`combat_weapons_spool.rs`).
-pub async fn populate_npc_wreck_on_turret_kill(
+struct PreparedNpcWreckLootPlan {
+    npc_opt: Option<ExtendedNpcEntity>,
+    spawn_faction_id: Option<u32>,
+    archetype: String,
+    arch_kind: NpcArchetypeKind,
+    is_npc_entity: bool,
+    loot_to_insert: Vec<(u32, i32, bool)>,
+    loot_owner_id: i64,
+}
+
+async fn prepare_npc_wreck_loot_plan(
     ctx: &ServerContext,
     solar_system_id: SolarSystemId,
     npc_ball_id: i64,
     npc_type_id: u32,
-    pos: DVec3,
-    wreck_id: i64,
     killer_char_id: i64,
-    dropped_entries: &mut Vec<eve_db::KillmailItemEntry>,
-) -> String {
+    will_have_wreck: bool,
+) -> PreparedNpcWreckLootPlan {
     let npc_opt = remove_extended_npc(ctx, solar_system_id, npc_ball_id).or_else(|| {
         ctx.systems
             .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
                 part.destroyed_npc_cache.remove(&npc_ball_id)
             })
     });
-    let respawn_at = ctx.now_unix().saturating_add(1_200);
+    let respawn_at = ctx.now_unix().saturating_add(NPC_RESPAWN_INTERVAL_SECS);
     let spawn_faction_id = if let Some(handle) = ctx.systems.get_handle(solar_system_id) {
         if handle.view().npc_spawn_entity_ids.contains(&npc_ball_id) {
             handle
@@ -931,9 +1002,8 @@ pub async fn populate_npc_wreck_on_turret_kill(
     };
     let convoy_opt = ctx.living_world.get_convoy(npc_ball_id);
     if convoy_opt.is_some() {
-        if wreck_id > 0 {
-            ctx.living_world
-                .mark_convoy_destroyed_in_combat(npc_ball_id);
+        if will_have_wreck {
+            ctx.living_world.mark_convoy_destroyed_in_combat(npc_ball_id);
         } else {
             let _ = ctx
                 .living_world
@@ -941,27 +1011,42 @@ pub async fn populate_npc_wreck_on_turret_kill(
             ctx.living_world.mark_convoy_destroyed(npc_ball_id);
         }
     }
+    build_npc_wreck_loot_plan_readonly(
+        ctx,
+        npc_type_id,
+        killer_char_id,
+        will_have_wreck,
+        npc_opt,
+        spawn_faction_id,
+        convoy_opt.as_ref(),
+    )
+}
+
+fn build_npc_wreck_loot_plan_readonly(
+    ctx: &ServerContext,
+    npc_type_id: u32,
+    killer_char_id: i64,
+    will_have_wreck: bool,
+    npc_opt: Option<ExtendedNpcEntity>,
+    spawn_faction_id: Option<u32>,
+    convoy_opt: Option<&crate::living_world::LivingWorldConvoy>,
+) -> PreparedNpcWreckLootPlan {
 
     let archetype = npc_opt
         .as_ref()
         .map(|n| n.archetype.clone())
         .unwrap_or_else(|| {
             if convoy_opt.is_some() {
-                "Hauler".to_string()
+                NpcArchetypeKind::Hauler.as_str().to_string()
             } else {
-                crate::services::combat_crimewatch::combat_npc_ai::derive_npc_archetype(ctx, npc_type_id)
-                    .to_string()
+                crate::services::combat_crimewatch::combat_npc_ai::derive_npc_archetype(
+                    ctx,
+                    npc_type_id,
+                )
+                .to_string()
             }
         });
-    if archetype == "CloneSoldier" {
-        let until = ctx.now_unix().saturating_add(1_200);
-        ctx.db.with_mut_snapshot(|snap| {
-            snap.combat_crimewatch_state
-                .as_inner_mut()
-                .clone_soldier_cooldown_until
-                .insert(solar_system_id, until);
-        });
-    }
+    let arch_kind = NpcArchetypeKind::parse(&archetype);
 
     let mut loot_to_insert: Vec<(u32, i32, bool)> = Vec::new();
     if let Some(tag_tid) = npc_opt.as_ref().and_then(|n| n.tag_drop_type_id) {
@@ -984,25 +1069,35 @@ pub async fn populate_npc_wreck_on_turret_kill(
         npc_type_id,
         &mut loot_to_insert,
     );
-    if archetype == "Sleeper" {
-        loot_to_insert.push((30744, 1, false));
-        loot_to_insert.push((30259, 1, false));
-    } else if archetype == "PochvenHypnosianSleeper" {
-        if let Some((&tid, _)) = ctx.sde.types.iter().find(|(_, t)| t.name == "Interstellar Navigation Logs") {
-            loot_to_insert.push((tid, 1, false));
+    match arch_kind {
+        NpcArchetypeKind::Sleeper => {
+            loot_to_insert.push((SLEEPER_BLUE_NEURAL_TYPE_ID, 1, false));
+            loot_to_insert.push((SLEEPER_BLUE_DATA_TYPE_ID, 1, false));
         }
-    } else if archetype == "Triglavian" {
-        loot_to_insert.push((48121, 1, false));
+        NpcArchetypeKind::PochvenHypnosianSleeper => {
+            if let Some((&tid, _)) = ctx
+                .sde
+                .types
+                .iter()
+                .find(|(_, t)| t.name == "Interstellar Navigation Logs")
+            {
+                loot_to_insert.push((tid, 1, false));
+            }
+        }
+        NpcArchetypeKind::Triglavian => {
+            loot_to_insert.push((TRIGLAVIAN_DEFAULT_LOOT_TYPE_ID, 1, false));
+        }
+        _ => {}
     }
 
     let is_npc_entity = ctx
         .sde
         .types
         .get(&npc_type_id)
-        .is_some_and(|t| t.category_id == 11)
+        .is_some_and(|t| t.category_id == cat_ids::ENTITY)
         || npc_opt.is_some()
         || spawn_faction_id.is_some();
-    if wreck_id > 0 && is_npc_entity && loot_to_insert.is_empty() {
+    if will_have_wreck && is_npc_entity && loot_to_insert.is_empty() {
         let effective_faction_id = resolve_npc_faction_id_for_loot(
             ctx,
             npc_type_id,
@@ -1012,42 +1107,109 @@ pub async fn populate_npc_wreck_on_turret_kill(
         append_default_npc_wreck_loot(ctx, npc_type_id, effective_faction_id, &mut loot_to_insert);
     }
 
-    if wreck_id > 0 && !loot_to_insert.is_empty() {
-        ctx.db.with_mut_snapshot(|snap| {
-            for &(ltid, qty, is_bpc) in &loot_to_insert {
-                snap.next_entity_id += 1;
-                let lid = snap.next_entity_id;
-                snap.items.insert(
-                    lid,
-                    eve_db::InventoryItemRecord {
-                        item_id: lid,
-                        type_id: ltid,
-                        owner_id: killer_char_id,
-                        location_id: wreck_id,
-                        flag: eve_db::InventoryFlag::Cargo,
-                        quantity: qty,
-                        singleton: is_bpc,
-                        version: 1,
-                        dynamic_attributes: std::collections::HashMap::new(),
-                        source_mutaplasmid_id: None,
-                        insured_payout_isk: 0.0,
-                        is_blueprint_copy: is_bpc,
-                        blueprint_runs_remaining: is_bpc.then_some(1),
-                    },
-                );
-                dropped_entries.push(eve_db::KillmailItemEntry {
-                    type_id: ltid,
-                    flag: eve_db::InventoryFlag::Cargo as u16,
-                    qty_dropped: qty,
-                    qty_destroyed: 0,
-                    singleton: is_bpc,
-                });
-            }
+    let loot_owner_id = if killer_char_id > 0 {
+        killer_char_id
+    } else {
+        let npc_fid = npc_opt.as_ref().map(|n| n.faction_id).unwrap_or(0);
+        resolve_npc_wreck_owner_corp_id(ctx, npc_fid, spawn_faction_id)
+    };
+
+    PreparedNpcWreckLootPlan {
+        npc_opt,
+        spawn_faction_id,
+        archetype,
+        arch_kind,
+        is_npc_entity,
+        loot_to_insert,
+        loot_owner_id,
+    }
+}
+
+async fn finalize_cycle_npc_runtime_cleanup_after_commit(
+    ctx: &ServerContext,
+    solar_system_id: SolarSystemId,
+    handle: &crate::system_actor::SystemHandle,
+    npc_ball_id: i64,
+    convoy_present: bool,
+) -> Option<u32> {
+    let _ = remove_extended_npc(ctx, solar_system_id, npc_ball_id);
+    let respawn_at = ctx.now_unix().saturating_add(NPC_RESPAWN_INTERVAL_SECS);
+    let spawn_faction_id = if handle.view().npc_spawn_entity_ids.contains(&npc_ball_id) {
+        handle
+            .npc_spawns_remove_with_group_respawn(npc_ball_id, respawn_at)
+            .await
+            .flatten()
+    } else {
+        None
+    };
+    if convoy_present {
+        ctx.living_world.mark_convoy_destroyed_in_combat(npc_ball_id);
+    }
+    spawn_faction_id
+}
+
+fn insert_npc_loot_items_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    wreck_id: i64,
+    loot_owner_id: i64,
+    loot_to_insert: &[(u32, i32, bool)],
+    dropped_entries: &mut Vec<eve_db::KillmailItemEntry>,
+) {
+    for &(ltid, qty, is_bpc) in loot_to_insert {
+        snap.next_entity_id += 1;
+        let lid = snap.next_entity_id;
+        snap.items.insert(
+            lid,
+            eve_db::InventoryItemRecord {
+                item_id: lid,
+                type_id: ltid,
+                owner_id: loot_owner_id,
+                location_id: wreck_id,
+                flag: eve_db::InventoryFlag::Cargo,
+                quantity: qty,
+                singleton: is_bpc,
+                version: 1,
+                dynamic_attributes: std::collections::HashMap::new(),
+                source_mutaplasmid_id: None,
+                insured_payout_isk: 0.0,
+                is_blueprint_copy: is_bpc,
+                blueprint_runs_remaining: is_bpc.then_some(1),
+            },
+        );
+        dropped_entries.push(eve_db::KillmailItemEntry {
+            type_id: ltid,
+            flag: eve_db::InventoryFlag::Cargo as u16,
+            qty_dropped: qty,
+            qty_destroyed: 0,
+            singleton: is_bpc,
         });
     }
+}
 
+async fn apply_npc_post_kill_progression_hooks(
+    ctx: &ServerContext,
+    solar_system_id: SolarSystemId,
+    npc_ball_id: i64,
+    npc_type_id: u32,
+    pos: DVec3,
+    wreck_id: i64,
+    killer_char_id: i64,
+    plan: &PreparedNpcWreckLootPlan,
+) {
+    if plan.arch_kind == NpcArchetypeKind::CloneSoldier {
+        let until = ctx.now_unix().saturating_add(CLONE_SOLDIER_COOLDOWN_SECS);
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.combat_crimewatch_state
+                .as_inner_mut()
+                .clone_soldier_cooldown_until
+                .insert(solar_system_id, until);
+        });
+    }
     step_encounter_wave_on_kill(ctx, solar_system_id, npc_ball_id, pos).await;
-    crate::services::space_mining_harvest::on_wormhole_ore_guard_destroyed_db(&ctx.db, npc_ball_id);
+    crate::services::space_mining_harvest::on_wormhole_ore_guard_destroyed_db(
+        &ctx.db,
+        npc_ball_id,
+    );
     crate::services::pve_exploration::handle_pve_site_npc_destruction(
         ctx,
         solar_system_id,
@@ -1064,12 +1226,13 @@ pub async fn populate_npc_wreck_on_turret_kill(
         killer_char_id,
     )
     .await;
-    if is_npc_entity && killer_char_id > 0 {
-        let explicit_fid = npc_opt
+    if plan.is_npc_entity && killer_char_id > 0 {
+        let explicit_fid = plan
+            .npc_opt
             .as_ref()
             .map(|n| n.faction_id)
             .filter(|&f| f > 0)
-            .or_else(|| spawn_faction_id.filter(|&f| f > 0));
+            .or_else(|| plan.spawn_faction_id.filter(|&f| f > 0));
         crate::services::agents_missions::agents_standings_arcs::apply_npc_kill_faction_standing_loss(
             ctx,
             solar_system_id,
@@ -1080,7 +1243,51 @@ pub async fn populate_npc_wreck_on_turret_kill(
             ctx.now_unix(),
         );
     }
-    archetype
+}
+
+/// Populates specialized NPC loot, convoy cargo, cooldowns, and wave hooks when an NPC is killed via turret/spool damage (`combat_weapons_spool.rs`).
+pub async fn populate_npc_wreck_on_turret_kill(
+    ctx: &ServerContext,
+    solar_system_id: SolarSystemId,
+    npc_ball_id: i64,
+    npc_type_id: u32,
+    pos: DVec3,
+    wreck_id: i64,
+    killer_char_id: i64,
+    dropped_entries: &mut Vec<eve_db::KillmailItemEntry>,
+) -> String {
+    let plan = prepare_npc_wreck_loot_plan(
+        ctx,
+        solar_system_id,
+        npc_ball_id,
+        npc_type_id,
+        killer_char_id,
+        wreck_id > 0,
+    )
+    .await;
+    if wreck_id > 0 && !plan.loot_to_insert.is_empty() {
+        ctx.db.with_mut_snapshot(|snap| {
+            insert_npc_loot_items_in_snap(
+                snap,
+                wreck_id,
+                plan.loot_owner_id,
+                &plan.loot_to_insert,
+                dropped_entries,
+            );
+        });
+    }
+    apply_npc_post_kill_progression_hooks(
+        ctx,
+        solar_system_id,
+        npc_ball_id,
+        npc_type_id,
+        pos,
+        wreck_id,
+        killer_char_id,
+        &plan,
+    )
+    .await;
+    plan.archetype
 }
 
 /// Spawns space wrecks and specialized loot for NPCs destroyed by `ActiveModuleCycle` weapon ticks.
@@ -1107,11 +1314,11 @@ pub async fn finalize_cycle_destroyed_npcs(ctx: &ServerContext, solar_system_id:
     };
     let now_unix = ctx.now_unix();
     for npc in pending {
-        let npc_cached = npc.clone();
-        ctx.systems
-            .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
-                part.destroyed_npc_cache.insert(npc_cached.ball_id, npc_cached);
-            });
+        let npc_ball_id = npc.ball_id;
+        let npc_type_id = npc.type_id;
+        let npc_faction_id = npc.faction_id;
+        let npc_pos = npc.spawn_position;
+        let npc_arch = NpcArchetypeKind::parse(&npc.archetype);
         let killer_char_id = npc
             .threat_table
             .iter()
@@ -1129,31 +1336,30 @@ pub async fn finalize_cycle_destroyed_npcs(ctx: &ServerContext, solar_system_id:
                     if s.characters.contains_key(&effective_killer_id) {
                         Some(effective_killer_id)
                     } else if let Some(ship) = s.get_any_item(effective_killer_id) {
-                        if s.characters.contains_key(&ship.owner_id) {
-                            Some(ship.owner_id)
-                        } else {
-                            None
-                        }
-                    } else if let Some((&char_id, _)) = s
-                        .characters
-                        .iter()
-                        .find(|(_, c)| c.active_ship_id == effective_killer_id)
-                    {
-                        Some(char_id)
+                        s.characters
+                            .contains_key(&ship.owner_id)
+                            .then_some(ship.owner_id)
                     } else {
-                        None
+                        s.characters
+                            .character_by_active_ship(effective_killer_id)
+                            .map(|c| c.character_id)
                     }
                 })
             })
             .unwrap_or(0);
-        if (32_000_000..=32_999_999).contains(&solar_system_id) {
+
+        if is_abyssal_system_id_range(solar_system_id) {
+            ctx.systems
+                .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+                    part.destroyed_npc_cache.insert(npc.ball_id, npc);
+                });
             let mut dropped = Vec::new();
             let _ = populate_npc_wreck_on_turret_kill(
                 ctx,
                 solar_system_id,
-                npc.ball_id,
-                npc.type_id,
-                npc.spawn_position,
+                npc_ball_id,
+                npc_type_id,
+                npc_pos,
                 0,
                 killer_char_id,
                 &mut dropped,
@@ -1161,24 +1367,60 @@ pub async fn finalize_cycle_destroyed_npcs(ctx: &ServerContext, solar_system_id:
             .await;
             continue;
         }
-        let wreck_tid = ctx.sde.resolve_wreck_type_id(npc.type_id, None).unwrap_or_else(|| {
-            match npc.archetype.as_str() {
-                "Drifter" => 37531,
-                "Sleeper" => 30495,
-                _ => 26557,
+
+        // Plan wreck/loot read-only BEFORE DB commit so a transient SQLite fault cannot lose
+        // drained NPC runtime state, skip encounter/site progression, or double-schedule respawns.
+        let convoy_opt = ctx.living_world.get_convoy(npc_ball_id);
+        let mut plan = build_npc_wreck_loot_plan_readonly(
+            ctx,
+            npc_type_id,
+            killer_char_id,
+            true,
+            Some(npc.clone()),
+            None,
+            convoy_opt.as_ref(),
+        );
+        let wreck_tid = ctx.sde.resolve_wreck_type_id(npc_type_id, None).unwrap_or_else(|| {
+            match npc_arch {
+                NpcArchetypeKind::Drifter => DRIFTER_WRECK_TYPE_ID,
+                NpcArchetypeKind::Sleeper => SLEEPER_WRECK_TYPE_ID,
+                _ => DEFAULT_WRECK_TYPE_ID,
             }
         });
-        let wreck_id = ctx.db.with_mut_snapshot(|snap| {
+        let wreck_owner_id = if killer_char_id > 0 {
+            killer_char_id
+        } else {
+            resolve_npc_wreck_owner_corp_id(ctx, npc_faction_id, plan.spawn_faction_id)
+        };
+        let is_abandoned = killer_char_id == 0
+            || ctx
+                .crimewatch
+                .read()
+                .ok()
+                .and_then(|cw| {
+                    cw.states
+                        .get(&killer_char_id)
+                        .map(|st| st.is_criminal(now_unix))
+                })
+                .unwrap_or(false);
+        let lifetime_secs = crate::services::combat_crimewatch::combat_wrecks_killmails::compute_container_lifetime_secs(
+            ctx,
+            solar_system_id,
+            wreck_tid,
+        );
+        let mut dropped = Vec::new();
+        // Commit wreck item, NPC-wreck meta (`is_npc_wreck = true`), lifetime, and wreck loot
+        // atomically in one transaction so concurrent looters never observe an empty wreck.
+        let wreck_id = match ctx.db.try_with_mut_snapshot(|snap| {
             snap.next_entity_id += 1;
             let wid = snap.next_entity_id;
-            crate::sp6_lifecycle::record_wreck_or_container_meta_in_snap(snap, wid, now_unix, true);
             snap.items.insert(
                 wid,
                 eve_db::InventoryItemRecord {
                     item_id: wid,
                     type_id: wreck_tid,
-                    owner_id: killer_char_id,
-                    location_id: solar_system_id as i64,
+                    owner_id: wreck_owner_id,
+                    location_id: i64::from(solar_system_id),
                     flag: eve_db::InventoryFlag::None,
                     quantity: 1,
                     singleton: true,
@@ -1187,70 +1429,121 @@ pub async fn finalize_cycle_destroyed_npcs(ctx: &ServerContext, solar_system_id:
                 },
             );
             snap.item_positions
-                .insert(wid, [npc.spawn_position.x, npc.spawn_position.y, npc.spawn_position.z]);
-            wid
-        });
+                .insert(wid, [npc_pos.x, npc_pos.y, npc_pos.z]);
+            crate::services::combat_crimewatch::combat_wrecks_killmails::register_container_lifetime_in_snap(
+                snap,
+                crate::services::combat_crimewatch::combat_wrecks_killmails::ContainerLifetimeRegistration {
+                    item_id: wid,
+                    solar_system_id,
+                    type_id: wreck_tid,
+                    owner_id: wreck_owner_id,
+                    created_unix: now_unix,
+                    lifetime_secs,
+                    is_abandoned,
+                    is_npc_wreck: true,
+                },
+            );
+            insert_npc_loot_items_in_snap(
+                snap,
+                wid,
+                wreck_owner_id,
+                &plan.loot_to_insert,
+                &mut dropped,
+            );
+            Ok::<_, eve_db::DbError>(wid)
+        }) {
+            Ok(wid) => wid,
+            Err(err) => {
+                tracing::warn!(
+                    solar_system_id,
+                    npc_ball_id,
+                    error = %err,
+                    "Failed to commit NPC wreck, lifetime, and loot transaction; preserving NPC for retry"
+                );
+                ctx.systems
+                    .mutate_npc_runtime_for_system_sync(solar_system_id, move |part| {
+                        part.destroyed_npc_cache.insert(npc_ball_id, npc);
+                    });
+                continue;
+            }
+        };
+
+        if let Some(spawn_fid) = finalize_cycle_npc_runtime_cleanup_after_commit(
+            ctx,
+            solar_system_id,
+            &handle,
+            npc_ball_id,
+            convoy_opt.is_some(),
+        )
+        .await
+        {
+            plan.spawn_faction_id = Some(spawn_fid);
+        }
+
         let wreck_sde = ctx.sde.types.get(&wreck_tid);
-        let wreck_group_id = wreck_sde.map(|t| t.group_id).unwrap_or(186);
-        let wreck_category_id = wreck_sde.map(|t| t.category_id).unwrap_or(2);
+        let wreck_group_id = wreck_sde.map(|t| t.group_id).unwrap_or(WRECK_GROUP_ID);
+        let wreck_category_id = wreck_sde
+            .map(|t| t.category_id)
+            .unwrap_or(cat_ids::CELESTIAL);
         let wreck_name = wreck_sde
             .map(|t| t.name.clone())
             .filter(|name| !name.is_empty());
-        let is_abandoned = killer_char_id == 0
-            || ctx
-                .crimewatch
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_create(killer_char_id)
-                .is_criminal(now_unix);
-        let _ = handle
-            .spawn_ball_with_meta(
-                eve_destiny::Ball {
-                    id: wreck_id,
-                    type_id: wreck_tid,
-                    position: npc.spawn_position,
-                    velocity: DVec3::ZERO,
-                    max_velocity: 0.0,
-                    inertia: 1.0,
-                    mass: 1_000.0,
-                    radius: 25.0,
-                    speed_fraction: 0.0,
-                    mode: eve_destiny::MovementMode::Stop,
+        let wreck_ball = eve_destiny::Ball {
+            id: wreck_id,
+            type_id: wreck_tid,
+            position: npc_pos,
+            velocity: DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 1.0,
+            mass: 1_000.0,
+            radius: 25.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        };
+        let wreck_cs = ctx.build_type_combat_state(wreck_tid);
+        let wreck_meta = eve_destiny::SlimItemMeta {
+            group_id: wreck_group_id,
+            category_id: wreck_category_id,
+            owner_id: wreck_owner_id,
+            char_id: None,
+            corp_id: -1,
+            alliance_id: -1,
+            security_status: 0.0,
+            is_cloaked: false,
+            name: wreck_name,
+            ..Default::default()
+        };
+        if let Err(err) = handle
+            .spawn_ball_with_meta(wreck_ball.clone(), wreck_cs.clone(), wreck_meta.clone())
+            .await
+        {
+            tracing::warn!(
+                solar_system_id,
+                wreck_id,
+                npc_ball_id,
+                error = %err,
+                "Failed to spawn NPC wreck ball; queueing tick reconciliation"
+            );
+            crate::combat::death_pipeline::enqueue_pending_death_ball_op(
+                ctx,
+                solar_system_id,
+                crate::combat::death_pipeline::PendingDeathBallOp::SpawnBall {
+                    ball: wreck_ball,
+                    combat_state: wreck_cs,
+                    slim_meta: wreck_meta,
                 },
-                ctx.build_type_combat_state(wreck_tid),
-                eve_destiny::SlimItemMeta {
-                    group_id: wreck_group_id,
-                    category_id: wreck_category_id,
-                    owner_id: killer_char_id,
-                    char_id: None,
-                    corp_id: -1,
-                    alliance_id: -1,
-                    security_status: 0.0,
-                    is_cloaked: false,
-                    name: wreck_name,
-                    ..Default::default()
-                },
-            )
-            .await;
-        crate::services::combat_crimewatch::register_container_lifetime(
-            ctx,
-            wreck_id,
-            solar_system_id,
-            wreck_tid,
-            killer_char_id,
-            now_unix,
-            is_abandoned,
-        );
-        let mut dropped = Vec::new();
-        let _ = populate_npc_wreck_on_turret_kill(
+            );
+        }
+
+        apply_npc_post_kill_progression_hooks(
             ctx,
             solar_system_id,
-            npc.ball_id,
-            npc.type_id,
-            npc.spawn_position,
+            npc_ball_id,
+            npc_type_id,
+            npc_pos,
             wreck_id,
             killer_char_id,
-            &mut dropped,
+            &plan,
         )
         .await;
     }
@@ -1288,8 +1581,7 @@ pub fn record_npc_kill_progression(
             &ctx.quasar_gateway,
         );
         if npc_type_id.is_some_and(|tid| {
-            crate::services::combat_crimewatch::combat_npc_ai::derive_npc_archetype(ctx, tid)
-                == "Triglavian"
+            derive_npc_archetype_kind_from_sde(&ctx.sde, tid) == NpcArchetypeKind::Triglavian
         }) {
             crate::services::quasar_career_goals::record_career_sub_kind(
                 ctx,

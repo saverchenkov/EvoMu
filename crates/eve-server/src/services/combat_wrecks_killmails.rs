@@ -22,6 +22,46 @@ pub fn compute_ship_insurance_quote_levels(
     (ref_val, levels)
 }
 
+/// Shared validity check for a persisted insurance contract across periodic sync and destruction
+/// settlement so ownership transfers, repackaging, and expiry resolve deterministically.
+fn is_insurance_contract_valid_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    contract: &eve_db::PersistedInsuranceContractRecord,
+    ship_opt: Option<&eve_db::InventoryItemRecord>,
+    now_unix: u64,
+    allow_ownerless_legacy: bool,
+) -> bool {
+    if !contract.payout_isk.is_finite() || contract.payout_isk <= 0.0 || contract.end_unix <= now_unix {
+        return false;
+    }
+    if let Some(ship) = ship_opt {
+        if !ship.singleton {
+            return false;
+        }
+    }
+    if contract.owner_id <= 0 {
+        // Legacy synthetic `owner_id <= 0` contracts fall back to `victim_char_id` only during
+        // destruction settlement; periodic sync always voids ownerless policies on owned hulls.
+        return allow_ownerless_legacy || ship_opt.is_some_and(|ship| ship.owner_id <= 0);
+    }
+    if let Some(corp) = snap.corporations.get(&contract.owner_id) {
+        // Corporate policies remain valid only while the hull belongs to the insuring corporation
+        // or a current member of that corporation; transfers to a foreign corp or outsider void it.
+        return ship_opt.is_none_or(|ship| {
+            ship.owner_id == contract.owner_id
+                || snap
+                    .characters
+                    .get(&ship.owner_id)
+                    .is_some_and(|ch| ch.corporation_id == contract.owner_id)
+                || corp.members.contains(&ship.owner_id)
+        });
+    }
+    // Personal policies require an existing character owner matching the hull's current owner so
+    // trading a personally insured ship before periodic sync cannot yield stale payouts.
+    snap.characters.contains_key(&contract.owner_id)
+        && ship_opt.is_none_or(|ship| ship.owner_id == contract.owner_id)
+}
+
 /// Synchronizes `snap.insurance_contracts` with `snap.items`, creating 12-week contract
 /// records for insured ships lacking a contract row and voiding contracts whose ship expired,
 /// was repackaged (`!singleton`), destroyed, or transferred/sold
@@ -48,15 +88,19 @@ pub fn sync_ship_insurance_contracts(ctx: &ServerContext, owner_id: i64) {
         }
         let mut voided = Vec::new();
         for (&sid, c) in snap.insurance_contracts.iter() {
-            if c.end_unix <= now_unix {
+            let Some(&(_, _, _, payout)) = ship_by_id.get(&sid) else {
                 voided.push(sid);
                 continue;
-            }
-            if let Some(&(_, cur_owner, singleton, payout)) = ship_by_id.get(&sid) {
-                if !singleton || cur_owner != c.owner_id || payout <= 0.0 {
-                    voided.push(sid);
-                }
-            } else {
+            };
+            if payout <= 0.0
+                || !is_insurance_contract_valid_in_snap(
+                    snap,
+                    c,
+                    snap.items.get(&sid),
+                    now_unix,
+                    false,
+                )
+            {
                 voided.push(sid);
             }
         }
@@ -186,7 +230,7 @@ pub(crate) fn settle_ship_insurance_payout_in_snap(
     if already_paid {
         return ShipInsuranceSettlement::default();
     }
-    if no_payout || ship_type_id == 670 {
+    if no_payout || eve_sde::classification::type_ids::is_capsule(ship_type_id) {
         if let Some(it) = snap.items.get_mut(&ship_id) {
             it.insured_payout_isk = if mark_destroyed_marker { -1.0 } else { 0.0 };
         }
@@ -195,24 +239,26 @@ pub(crate) fn settle_ship_insurance_payout_in_snap(
         }
         return ShipInsuranceSettlement::default();
     }
-    let item_insured_payout = snap
-        .items
-        .get(&ship_id)
+    let ship_item_opt = snap.items.get(&ship_id);
+    let item_insured_payout = ship_item_opt
         .map(|it| it.insured_payout_isk.max(0.0))
         .unwrap_or(0.0);
-    let (payout_isk, contract_owner_id) = match contract_opt {
-        Some(ref c) if c.end_unix > now_unix && c.payout_isk > 0.0 => {
+    // Use the shared validity helper so ownership/repackaging rules stay aligned with
+    // `sync_ship_insurance_contracts` (with legacy ownerless `<= 0` settlement allowed only here).
+    let contract_valid_for_hull = contract_opt
+        .as_ref()
+        .is_some_and(|c| is_insurance_contract_valid_in_snap(snap, c, ship_item_opt, now_unix, true));
+    let basic_fallback_payout = || {
+        let ref_val = compute_ship_insurance_reference_value(sde, ship_type_id);
+        compute_insurance_quote(ref_val, 0.40).1
+    };
+    let (mut payout_isk, mut contract_owner_id) = match contract_opt {
+        Some(ref c) if contract_valid_for_hull => {
             (c.payout_isk, (c.owner_id > 0).then_some(c.owner_id))
         }
-        Some(_) => {
-            let ref_val = compute_ship_insurance_reference_value(sde, ship_type_id);
-            (compute_insurance_quote(ref_val, 0.40).1, None)
-        }
+        Some(_) => (basic_fallback_payout(), None),
         None if item_insured_payout > 0.0 => (item_insured_payout, None),
-        None => {
-            let ref_val = compute_ship_insurance_reference_value(sde, ship_type_id);
-            (compute_insurance_quote(ref_val, 0.40).1, None)
-        }
+        None => (basic_fallback_payout(), None),
     };
     if payout_isk <= 0.0 {
         if let Some(it) = snap.items.get_mut(&ship_id) {
@@ -223,25 +269,37 @@ pub(crate) fn settle_ship_insurance_payout_in_snap(
         }
         return ShipInsuranceSettlement::default();
     }
-    let payout_cents = IskCents::from_f64_isk(payout_isk);
     let mut is_corp = false;
     let mut bal_after = None;
     let mut journal_target = None;
-    let allow_victim_fallback = contract_owner_id.is_none() || contract_owner_id == Some(victim_char_id);
     if let Some(owner_id) = contract_owner_id {
+        let payout_cents = IskCents::from_f64_isk(payout_isk);
         if let Some(corp) = snap.corporations.get_mut(&owner_id) {
             bal_after = Some(corp.credit_division(1, payout_cents));
             journal_target = Some(owner_id);
             is_corp = true;
+        } else if let Some(ch) = snap.characters.get_mut(&owner_id) {
+            // Active personal policy on an un-traded hull (e.g. borrowed/shared ship whose
+            // item owner still matches the insurer): credit the personal contract holder cleanly.
+            ch.balance = ch.balance.checked_add(payout_cents).unwrap_or(ch.balance);
+            bal_after = Some(ch.balance);
+            journal_target = Some(owner_id);
+        } else {
+            // Orphaned contract holder absent from both corp and character tables: clear the
+            // stale owner contract and fall back deterministically to the victim's 40% Basic quote.
+            payout_isk = basic_fallback_payout();
+            contract_owner_id = None;
         }
     }
-    if journal_target.is_none() && allow_victim_fallback {
+    if journal_target.is_none() && payout_isk > 0.0 {
+        let payout_cents = IskCents::from_f64_isk(payout_isk);
         if let Some(ch) = snap.characters.get_mut(&victim_char_id) {
             ch.balance = ch.balance.checked_add(payout_cents).unwrap_or(ch.balance);
             bal_after = Some(ch.balance);
             journal_target = Some(victim_char_id);
         }
     }
+    let payout_cents = IskCents::from_f64_isk(payout_isk);
     let (Some(ba), Some(jid_target)) = (bal_after, journal_target) else {
         if let Some(it) = snap.items.get_mut(&ship_id) {
             it.insured_payout_isk = if mark_destroyed_marker { -1.0 } else { 0.0 };
@@ -269,13 +327,18 @@ pub(crate) fn settle_ship_insurance_payout_in_snap(
         )
         .with_context(eve_db::ledger::JournalContext::Type, i64::from(ship_type_id)),
     });
-    let (mail_id, mail_subject) = if victim_char_id > 0 {
+    let mail_recipient_id = if !is_corp && contract_owner_id.is_some() {
+        jid_target
+    } else {
+        victim_char_id
+    };
+    let (mail_id, mail_subject) = if mail_recipient_id > 0 {
         let mid = snap.alloc_entity_id();
         let subject = format!("Insurance Payout for Ship {ship_id}");
         snap.mails.push(eve_db::MailRecord {
             message_id: mid,
             sender_id: 1_000_132, // Secure Commerce Commission
-            recipient_id: victim_char_id,
+            recipient_id: mail_recipient_id,
             subject: subject.clone(),
             body: format!(
                 "Pend Insurance has credited {:.2} ISK following the destruction of ship {} (type {}).",
@@ -283,7 +346,7 @@ pub(crate) fn settle_ship_insurance_payout_in_snap(
             ),
         });
         snap.mail_timestamps.insert(mid, now_unix);
-        snap.mail_assigned_labels.insert((victim_char_id, mid), vec![1]);
+        snap.mail_assigned_labels.insert((mail_recipient_id, mid), vec![1]);
         (Some(mid), subject)
     } else {
         (None, String::new())
@@ -309,7 +372,7 @@ pub fn process_ship_insurance_payout(
     concord_killed_criminal: bool,
 ) -> f64 {
     let now_unix = ctx.now_unix();
-    let no_payout = concord_killed_criminal || ship_type_id == 670;
+    let no_payout = concord_killed_criminal || eve_sde::classification::type_ids::is_capsule(ship_type_id);
     let settlement = ctx.db.with_mut_snapshot(|snap| {
         settle_ship_insurance_payout_in_snap(
             snap,
@@ -325,17 +388,23 @@ pub fn process_ship_insurance_payout(
     if settlement.payout_isk <= 0.0 {
         return 0.0;
     }
+    let mail_recipient_id = if !settlement.is_corp && settlement.credited_owner_id > 0 {
+        settlement.credited_owner_id
+    } else {
+        victim_char_id
+    };
     if let Some(mid) = settlement.mail_id {
+        let recipients = [mail_recipient_id];
         let sent = crate::services::mail_notify::SentMail {
             message_id: mid,
             sender_id: 1_000_132,
-            to_character_ids: &[victim_char_id],
+            to_character_ids: &recipients,
             to_list_id: None,
             to_corp_or_alliance_id: None,
             title: &settlement.mail_subject,
             status_mask: crate::services::mail_notify::MAIL_STATUS_AUTOMATED,
         };
-        crate::services::mail_notify::emit_mail_sent(ctx, &sent, &[victim_char_id]);
+        crate::services::mail_notify::emit_mail_sent(ctx, &sent, &recipients);
     }
     settlement.payout_isk
 }
@@ -450,10 +519,11 @@ pub fn record_killmail_assist_action(
     let is_drone_assist = ship_type_id == weapon_type_id
         && ctx.sde.types.get(&weapon_type_id).is_some_and(|t| t.category_id == 18);
     if !is_drone_assist {
-        crate::services::combat_crimewatch::combat_npc_ai::record_npc_threat_event(
+        crate::services::combat_crimewatch::combat_npc_ai::record_npc_threat_event_with_attacker_char(
             ctx,
             victim_id,
             attacker_ship_id,
+            (attacker_char_id > 0).then_some(attacker_char_id),
             damage_done,
             is_ewar,
             false,
@@ -492,6 +562,74 @@ pub fn record_killmail_assist_action(
 
 
 /// Registers a spawned wreck (`26557`, 2h lifetime) or jetcan (`23`, 1h lifetime) for decay tracking (`feat:combat.wreck-lifetime`).
+/// Computes the TiDi-adjusted lifetime in seconds for a spawned wreck, jetcan, or secure container.
+pub(crate) fn compute_container_lifetime_secs(
+    ctx: &ServerContext,
+    solar_system_id: u32,
+    type_id: u32,
+) -> u64 {
+    let base_lifetime_secs = if type_id == 23 {
+        JETCAN_DECAY_LIFETIME_SECS
+    } else if ctx
+        .sde
+        .types
+        .get(&type_id)
+        .is_some_and(|t| t.effect_ids.contains(&649) && t.capacity > 0.0)
+    {
+        crate::sp6_lifecycle::SECURE_CONTAINER_DECAY_SECS
+    } else {
+        WRECK_DECAY_LIFETIME_SECS
+    };
+    let tidi = crate::services::serverops_cluster::get_system_tidi_factor(ctx, solar_system_id)
+        .clamp(0.10, 1.0);
+    if tidi < 0.995 {
+        ((base_lifetime_secs as f64) / tidi).ceil().max(1.0) as u64
+    } else {
+        base_lifetime_secs
+    }
+}
+
+pub(crate) struct ContainerLifetimeRegistration {
+    pub(crate) item_id: i64,
+    pub(crate) solar_system_id: u32,
+    pub(crate) type_id: u32,
+    pub(crate) owner_id: i64,
+    pub(crate) created_unix: u64,
+    pub(crate) lifetime_secs: u64,
+    pub(crate) is_abandoned: bool,
+    pub(crate) is_npc_wreck: bool,
+}
+
+/// Records wreck/container metadata and its lifetime entry inside an open DB snapshot transaction.
+pub(crate) fn register_container_lifetime_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    reg: ContainerLifetimeRegistration,
+) {
+    if snap.items.contains_key(&reg.item_id) {
+        crate::sp6_lifecycle::record_wreck_or_container_meta_in_snap(
+            snap,
+            reg.item_id,
+            reg.created_unix,
+            reg.is_npc_wreck,
+        );
+    }
+    snap.combat_crimewatch_state
+        .as_inner_mut()
+        .container_lifetimes
+        .insert(
+            reg.item_id,
+            ContainerLifetimeEntry {
+                item_id: reg.item_id,
+                solar_system_id: reg.solar_system_id,
+                type_id: reg.type_id,
+                owner_id: reg.owner_id,
+                created_unix: reg.created_unix,
+                lifetime_secs: reg.lifetime_secs,
+                is_abandoned: reg.is_abandoned,
+            },
+        );
+}
+
 pub fn register_container_lifetime(
     ctx: &ServerContext,
     item_id: i64,
@@ -501,44 +639,21 @@ pub fn register_container_lifetime(
     created_unix: u64,
     is_abandoned: bool,
 ) {
-    let base_lifetime_secs = if type_id == 23 {
-        JETCAN_DECAY_LIFETIME_SECS
-    } else if ctx.sde.types.get(&type_id).is_some_and(|t| t.effect_ids.contains(&649) && t.capacity > 0.0) {
-        crate::sp6_lifecycle::SECURE_CONTAINER_DECAY_SECS
-    } else {
-        WRECK_DECAY_LIFETIME_SECS
-    };
-    let tidi = crate::services::serverops_cluster::get_system_tidi_factor(ctx, solar_system_id)
-        .clamp(0.10, 1.0);
-    let lifetime_secs = if tidi < 0.995 {
-        ((base_lifetime_secs as f64) / tidi).ceil().max(1.0) as u64
-    } else {
-        base_lifetime_secs
-    };
+    let lifetime_secs = compute_container_lifetime_secs(ctx, solar_system_id, type_id);
     ctx.db.with_mut_snapshot(|snap| {
-        if snap.items.contains_key(&item_id) {
-            crate::sp6_lifecycle::record_wreck_or_container_meta_in_snap(
-                snap,
+        register_container_lifetime_in_snap(
+            snap,
+            ContainerLifetimeRegistration {
                 item_id,
+                solar_system_id,
+                type_id,
+                owner_id,
                 created_unix,
-                false,
-            );
-        }
-        snap.combat_crimewatch_state
-            .as_inner_mut()
-            .container_lifetimes
-            .insert(
-                item_id,
-                ContainerLifetimeEntry {
-                    item_id,
-                    solar_system_id,
-                    type_id,
-                    owner_id,
-                    created_unix,
-                    lifetime_secs,
-                    is_abandoned,
-                },
-            );
+                lifetime_secs,
+                is_abandoned,
+                is_npc_wreck: false,
+            },
+        );
     });
 }
 
@@ -582,10 +697,7 @@ pub async fn step_wreck_and_jetcan_decay(
     };
     let mut expired_bubbles: Vec<i64> = Vec::new();
     ctx.db.with_snapshot(|snap| {
-        for item in snap.items.values() {
-            if item.location_id != solar_system_id as i64 {
-                continue;
-            }
+        for item in snap.items.items_in_location(i64::from(solar_system_id)) {
             let group_id = ctx
                 .sde
                 .types
@@ -638,18 +750,15 @@ pub async fn step_wreck_and_jetcan_decay(
                 snap.item_positions.remove(&iid);
                 snap.sp6_lifecycle.space_object_meta.remove(&iid);
                 snap.sp6_lifecycle.ship_combat_hp.remove(&iid);
-                let children: Vec<i64> = snap
-                    .items
-                    .values()
-                    .filter(|c| c.location_id == iid)
-                    .map(|c| c.item_id)
-                    .collect();
+                let children: Vec<i64> = snap.items.ids_in_location(iid).collect();
                 for cid in children {
                     snap.items.remove(&cid);
                 }
             }
         });
     }
+
+    crate::combat::death_pipeline::reconcile_pending_death_ball_ops(ctx, solar_system_id).await;
 
     // Reconcile persisted space container/wreck items <-> system actor balls on tick (`CMB-22`).
     if let Some(sys_handle) = ctx.systems.get_handle(solar_system_id) {
@@ -754,8 +863,7 @@ pub fn process_ship_destruction_with_aggression(
     let kill_id = ctx.db.with_mut_snapshot(|snap| {
         let fitted_val: f64 = snap
             .items
-            .values()
-            .filter(|i| i.location_id == ship_id)
+            .items_in_location(ship_id)
             .map(|i| {
                 crate::formulas::estimate_item_stack_value_isk(
                     &ctx.sde,
@@ -796,10 +904,7 @@ const BLUETIME_TICKS_PER_SEC: i64 = 10_000_000;
 /// Formats the V24 `what` argument (`(UE_TYPEID, type_id)` or `"ship"` fallback) for self-destruct notices.
 fn self_destruct_what_arg(ship_type_id: u32) -> PyRep {
     if ship_type_id > 0 {
-        PyRep::Tuple(vec![
-            PyRep::Integer(4), // const.UE_TYPEID
-            PyRep::Integer(i64::from(ship_type_id)),
-        ])
+        eve_proto::UserErrorArg::TypeId(i64::from(ship_type_id)).to_pyrep()
     } else {
         PyRep::String("ship".into())
     }
@@ -895,7 +1000,10 @@ pub(crate) fn collect_self_destruct_observer_context(
     char_id: i64,
 ) -> (u32, Vec<(i64, u64)>) {
     let ship_type_id = ctx.db.with_snapshot(|snap| {
-        snap.items.get(&ship_id).map(|i| i.type_id).unwrap_or(670)
+        snap.items
+            .get(&ship_id)
+            .map(|i| i.type_id)
+            .unwrap_or(eve_sde::classification::type_ids::CAPSULE)
     });
     let pre_detonate_observers = ctx.space_observer_chars_for_ship(ship_id, char_id);
     (ship_type_id, pre_detonate_observers)
@@ -953,41 +1061,27 @@ fn validate_optional_self_destruct_pickid(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-enum SelfDestructErrorCode {
-    CannotSelfDestructWhileDocked,
-    NoActiveShip,
-}
-
-impl SelfDestructErrorCode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::CannotSelfDestructWhileDocked => "CannotSelfDestructWhileDocked",
-            Self::NoActiveShip => "NoActiveShip",
-        }
-    }
-}
-
-fn self_destruct_rpc_error(
-    code: SelfDestructErrorCode,
-    message: impl Into<String>,
-) -> BridgeRpcError {
-    BridgeRpcError {
-        code: code.as_str().to_string(),
-        message: message.into(),
-        client_error: None,
-    }
-}
+const CRYSTAL_BASE_HP_ATTR_ID: u16 = 9;
+const CRYSTAL_DAMAGE_ATTR_ID: u16 = 3;
+const CRYSTAL_VOLATILE_GROUPS: &[u32] = &[86, 375];
+const PRECURSOR_ARMOR_REPAIRER_GROUP_ID: u32 = 2018;
+const ARMOR_DAMAGE_AMOUNT_ATTR_ID: u16 = 84;
 
 fn cannot_self_destruct_docked_err() -> BridgeRpcError {
-    self_destruct_rpc_error(
-        SelfDestructErrorCode::CannotSelfDestructWhileDocked,
-        "Cannot self-destruct a ship while docked in a station or structure",
+    let message = "Cannot self-destruct a ship while docked in a station or structure";
+    BridgeRpcError::with_client_error(
+        "CannotSelfDestructWhileDocked",
+        message,
+        eve_proto::ClientError::CustomInfo(format!("CannotSelfDestructWhileDocked: {message}")),
     )
 }
 
 fn no_active_ship_err(message: &str) -> BridgeRpcError {
-    self_destruct_rpc_error(SelfDestructErrorCode::NoActiveShip, message)
+    BridgeRpcError::with_client_error(
+        "NoActiveShip",
+        message,
+        eve_proto::ClientError::CustomInfo(format!("NoActiveShip: {message}")),
+    )
 }
 
 fn validate_self_destruct_snap_preconditions(
@@ -1018,8 +1112,409 @@ fn validate_self_destruct_snap_preconditions(
     Ok(ship_item.type_id)
 }
 
-/// Advances in-flight missiles and active Breacher Pod DoTs in `solar_system_id` by `dt` seconds
+async fn handle_self_destruct_rpc(
+    ctx: &ServerContext,
+    session: &mut SessionState,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    use crate::services::combat_crimewatch::combat_npcs_drones::{
+        CloakRejectKind, DbMismatchRejectKind, DockedRejectKind, DroneRpcErrorCode, InSpacePilot,
+        InSpacePilotPolicy,
+    };
+    let pilot = InSpacePilot::resolve(
+        ctx,
+        session,
+        InSpacePilotPolicy {
+            action_label: "self-destruct a ship",
+            allow_structure_control: false,
+            allow_db_ship_fallback: false,
+            require_db_character: true,
+            hydrate_fighters: false,
+            require_uncloaked: false,
+            check_tourney_drone_restricted: false,
+            docked_reject: DockedRejectKind::CannotSelfDestructWhileDocked,
+            db_mismatch_reject: DbMismatchRejectKind::NoActiveShip,
+            cloak_reject: CloakRejectKind::ShipCloaked,
+            actor_query_error_code: DroneRpcErrorCode::DestinyQueryFailed,
+        },
+    )
+    .await?;
+    let (char_id, sys_id, ship_id) = (pilot.char_id, pilot.sys_id, pilot.ship_id);
+    validate_optional_self_destruct_pickid(args, kwargs, ship_id)?;
+    pilot
+        .ensure_uncloaked(
+            ctx,
+            CloakRejectKind::ShipCloaked,
+            "self-destruct a ship",
+            DroneRpcErrorCode::DestinyQueryFailed,
+        )
+        .await?;
 
+    let now_unix = ctx.now_unix();
+    let tidi = crate::services::serverops_cluster::get_system_tidi_factor(ctx, sys_id).clamp(0.10, 1.0);
+    enum SelfDestructRpcAction {
+        Active {
+            remaining: u64,
+            detonate_at: u64,
+            started_fresh: bool,
+            ship_type_id: u32,
+        },
+        Detonate {
+            expected_generation: u64,
+        },
+    }
+    let decision = ctx.db.try_with_mut_snapshot(|snap| {
+        let ship_type_id =
+            validate_self_destruct_snap_preconditions(snap, char_id, sys_id, ship_id)?;
+        if let Some(cd) = snap.sp6_lifecycle.self_destructs.get(&ship_id) {
+            if now_unix < cd.detonate_at_unix {
+                let remaining = cd.detonate_at_unix.saturating_sub(now_unix);
+                return Ok(SelfDestructRpcAction::Active {
+                    remaining,
+                    detonate_at: cd.detonate_at_unix,
+                    started_fresh: false,
+                    ship_type_id,
+                });
+            }
+            return Ok(SelfDestructRpcAction::Detonate {
+                expected_generation:
+                    crate::services::combat_crimewatch::self_destruct_generation_in_snap(
+                        snap, ship_id,
+                    ),
+            });
+        }
+
+        let scaled_secs = if tidi < 0.995 {
+            ((SELF_DESTRUCT_COUNTDOWN_SECS as f64) / tidi).ceil().max(1.0) as u64
+        } else {
+            SELF_DESTRUCT_COUNTDOWN_SECS
+        };
+        let detonate_at = now_unix.saturating_add(scaled_secs);
+        crate::services::combat_crimewatch::bump_self_destruct_generation_in_snap(snap, ship_id);
+        snap.sp6_lifecycle.as_inner_mut().self_destructs.insert(
+            ship_id,
+            eve_db::SelfDestructPersistedEntry {
+                ship_id,
+                char_id,
+                solar_system_id: sys_id,
+                started_unix: now_unix,
+                detonate_at_unix: detonate_at,
+                sim_remaining_secs: Some(SELF_DESTRUCT_COUNTDOWN_SECS as f64),
+            },
+        );
+        Ok(SelfDestructRpcAction::Active {
+            remaining: scaled_secs,
+            detonate_at,
+            started_fresh: true,
+            ship_type_id,
+        })
+    })?;
+
+    let expected_generation = match decision {
+        SelfDestructRpcAction::Active {
+            remaining,
+            detonate_at,
+            started_fresh,
+            ship_type_id,
+        } => {
+            if started_fresh {
+                emit_self_destruct_initiated_notices(
+                    ctx,
+                    char_id,
+                    ship_id,
+                    ship_type_id,
+                    remaining,
+                );
+            }
+            return Ok(PyRep::keyval([
+                ("shipID", PyRep::Integer(ship_id)),
+                ("countdownStarted", PyRep::Bool(true)),
+                ("detonated", PyRep::Bool(false)),
+                ("remainingSeconds", PyRep::Integer(remaining as i64)),
+                ("detonateAtUnix", PyRep::Integer(detonate_at as i64)),
+            ]));
+        }
+        SelfDestructRpcAction::Detonate {
+            expected_generation,
+        } => expected_generation,
+    };
+
+    let pos = match ctx.systems.get_handle(sys_id) {
+        Some(sys_handle) => sys_handle
+            .get_ball_snapshot(ship_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_, b)| b.position)
+            .unwrap_or(DVec3::ZERO),
+        None => DVec3::ZERO,
+    };
+
+    let ship_type_id = ctx.db.with_snapshot(|snap| {
+        snap.items
+            .get(&ship_id)
+            .map(|i| i.type_id)
+            .unwrap_or(eve_sde::classification::type_ids::CAPSULE)
+    });
+    let is_capsule = eve_sde::classification::type_ids::is_capsule(ship_type_id);
+
+    // Let unified `death_pipeline` draw server RNG (`0`) and atomically record
+    // `container_lifetimes` plus `detailed_killmails`.
+    let res = crate::combat::death_pipeline::execute_self_destruct_guarded(
+        ctx,
+        sys_id,
+        char_id,
+        ship_id,
+        pos,
+        0,
+        now_unix,
+        Some(expected_generation),
+    );
+
+    match res {
+        Ok(Some(death)) => {
+            let corpse_item_id: i64 = if is_capsule { death.wreck_item_id } else { 0 };
+            let km_hash = ctx.db.with_snapshot(|snap| {
+                snap.combat_crimewatch_state
+                    .detailed_killmails
+                    .get(&death.killmail_id)
+                    .map(|dkm| dkm.killmail_hash.clone())
+                    .unwrap_or_default()
+            });
+            if let Some(cap_id) = death.ejected_capsule_id {
+                let _ = ctx.execute_session_transition_sync(
+                    Some(session),
+                    crate::router::SessionTransitionSpec::for_kind(
+                        char_id,
+                        crate::router::TransitionKind::EjectToPod { capsule_id: cap_id },
+                        "self_destruct",
+                    )
+                    .with_apply_db(false)
+                    .with_emit_on_session_changed(false),
+                );
+            } else if let Ok(ch) = ctx.db.get_character(char_id) {
+                crate::router::apply_session_from_character(session, &ch, None, Some(&ctx.sde));
+                crate::services::map_service::record_solar_system_visit(
+                    ctx,
+                    char_id,
+                    ch.solar_system_id,
+                );
+            }
+            Ok(PyRep::keyval([
+                ("wreckID", PyRep::Integer(death.wreck_item_id)),
+                ("corpseID", PyRep::Integer(corpse_item_id)),
+                ("killmailID", PyRep::Integer(death.killmail_id)),
+                ("killmailHash", PyRep::String(km_hash)),
+                ("detonated", PyRep::Bool(true)),
+                ("insurancePayoutISK", PyRep::Real(death.insurance_payout_isk)),
+            ]))
+        }
+        Ok(None) => {
+            let docked = ctx.db.with_snapshot(|snap| {
+                snap.characters
+                    .get(&char_id)
+                    .is_some_and(|ch| ch.station_id.is_some() || ch.structure_id.is_some())
+            });
+            Err(if docked {
+                cannot_self_destruct_docked_err()
+            } else {
+                let message =
+                    "Self-destruct countdown was aborted or invalidated before detonation";
+                BridgeRpcError::with_client_error(
+                    "SelfDestructAborted",
+                    message,
+                    eve_proto::ClientError::CustomInfo(format!("SelfDestructAborted: {message}")),
+                )
+            })
+        }
+        Err(e) => Err(BridgeRpcError::with_client_error(
+            "SelfDestructFailed",
+            e.clone(),
+            eve_proto::ClientError::CustomInfo(format!("SelfDestructFailed: {e}")),
+        )),
+    }
+}
+
+fn handle_abort_self_destruct_rpc(
+    ctx: &ServerContext,
+    session: &SessionState,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    if session.station_id.is_some() || session.structure_id.is_some() {
+        return Err(cannot_self_destruct_docked_err());
+    }
+    ctx.db.with_snapshot(|snap| {
+        if snap
+            .characters
+            .get(&char_id)
+            .is_some_and(|c| c.station_id.is_some() || c.structure_id.is_some())
+        {
+            return Err(cannot_self_destruct_docked_err());
+        }
+        let sid = session.ship_id.unwrap_or_else(|| {
+            snap.characters
+                .get(&char_id)
+                .map(|c| c.active_ship_id)
+                .unwrap_or(0)
+        });
+        validate_optional_self_destruct_pickid(args, kwargs, sid)
+    })?;
+    let now_unix = ctx.now_unix();
+    let (ship_id, aborted, remaining_secs) = ctx.db.try_with_mut_snapshot(|snap| {
+        if snap
+            .characters
+            .get(&char_id)
+            .is_some_and(|c| c.station_id.is_some() || c.structure_id.is_some())
+        {
+            return Err(cannot_self_destruct_docked_err());
+        }
+        let sid = session.ship_id.unwrap_or_else(|| {
+            snap.characters
+                .get(&char_id)
+                .map(|c| c.active_ship_id)
+                .unwrap_or(0)
+        });
+        validate_optional_self_destruct_pickid(args, kwargs, sid)?;
+        let sp6_entry = snap
+            .sp6_lifecycle
+            .as_inner_mut()
+            .self_destructs
+            .remove(&sid);
+        let was_active = sp6_entry.is_some();
+        if was_active {
+            crate::services::combat_crimewatch::bump_self_destruct_generation_in_snap(snap, sid);
+        }
+        let rem = sp6_entry
+            .as_ref()
+            .map(|e| e.detonate_at_unix.saturating_sub(now_unix))
+            .unwrap_or(0);
+        Ok((sid, was_active, rem))
+    })?;
+    if aborted {
+        emit_self_destruct_aborted_notices(ctx, char_id, ship_id, remaining_secs);
+    }
+    Ok(PyRep::keyval([
+        ("shipID", PyRep::Integer(ship_id)),
+        ("aborted", PyRep::Bool(aborted)),
+    ]))
+}
+
+async fn handle_deactivate_module_rpc(
+    ctx: &ServerContext,
+    session: &SessionState,
+    args: &[PyRep],
+    kwargs: &HashMap<String, PyRep>,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let module_id = RpcArgs::new(args, kwargs).req_positive_i64(0, "moduleID")?;
+    let ship_id = session.ship_id.unwrap_or(0);
+    if !ctx.db.with_snapshot(|s| {
+        s.items
+            .get(&module_id)
+            .is_some_and(|i| i.owner_id == char_id && i.location_id == ship_id)
+    }) {
+        let message = format!("Module {module_id} is not fitted to active ship {ship_id}");
+        return Err(BridgeRpcError::with_client_error(
+            "ModuleNotOwnedByShip",
+            message.clone(),
+            eve_proto::ClientError::CustomInfo(format!("ModuleNotOwnedByShip: {message}")),
+        ));
+    }
+    crate::services::combat_weapons_spool::clear_entropic_spool(ctx, ship_id, module_id);
+    if let Some(sys_id) = session.solar_system_id {
+        if let Some(sys) = ctx.systems.get_handle(sys_id) {
+            if !sys
+                .request_cycle_deactivation(ship_id, module_id)
+                .await
+                .unwrap_or(false)
+            {
+                let _ = sys.remove_module_cycle(ship_id, module_id).await;
+            }
+        }
+    }
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.module_active_states.remove(&module_id);
+        crate::router::ServerContext::clear_persisted_module_overload(snap, ship_id, module_id);
+        if let Some(m_item) = snap.items.get_mut(&module_id) {
+            if let Some(t) = ctx
+                .sde
+                .types
+                .get(&m_item.type_id)
+                .filter(|t| t.group_id == PRECURSOR_ARMOR_REPAIRER_GROUP_ID)
+            {
+                let base_rep = t
+                    .default_attributes
+                    .get(&ARMOR_DAMAGE_AMOUNT_ATTR_ID)
+                    .copied()
+                    .unwrap_or(0.0);
+                if base_rep > 0.0 {
+                    m_item
+                        .dynamic_attributes
+                        .insert(ARMOR_DAMAGE_AMOUNT_ATTR_ID, base_rep);
+                } else {
+                    m_item
+                        .dynamic_attributes
+                        .remove(&ARMOR_DAMAGE_AMOUNT_ATTR_ID);
+                }
+            }
+        }
+    });
+    ctx.invalidate_and_push_fit(ship_id);
+    if let Some(sys_id) = session.solar_system_id {
+        crate::services::space_destiny::space_nav_travel::sync_tether(
+            ctx, char_id, sys_id, ship_id,
+        )
+        .await;
+        crate::services::space_destiny::sync_ship_cloak_and_mjfg_from_fitting(
+            ctx, char_id, sys_id, ship_id,
+        )
+        .await;
+    }
+    Ok(PyRep::keyval([
+        ("moduleID", PyRep::Integer(module_id)),
+        ("active", PyRep::Bool(false)),
+        ("spoolMultiplier", PyRep::Real(1.0)),
+    ]))
+}
+
+fn handle_get_damage_for_crystals_rpc(
+    ctx: &ServerContext,
+    session: &SessionState,
+) -> Result<PyRep, BridgeRpcError> {
+    let (_, char_id) = ServerContext::require_character(session)?;
+    let entries = ctx.db.with_snapshot(|snap| {
+        snap.items
+            .values()
+            .filter(|i| {
+                i.owner_id == char_id
+                    && ctx
+                        .sde
+                        .types
+                        .get(&i.type_id)
+                        .is_some_and(|t| CRYSTAL_VOLATILE_GROUPS.contains(&t.group_id))
+            })
+            .map(|i| {
+                let hp = ctx
+                    .sde
+                    .types
+                    .get(&i.type_id)
+                    .and_then(|t| t.default_attributes.get(&CRYSTAL_BASE_HP_ATTR_ID).copied())
+                    .unwrap_or(1.0)
+                    .max(0.0001);
+                let dmg = i
+                    .dynamic_attributes
+                    .get(&CRYSTAL_DAMAGE_ATTR_ID)
+                    .copied()
+                    .unwrap_or(0.0);
+                (PyRep::Integer(i.item_id), PyRep::Real((dmg / hp).min(1.0)))
+            })
+            .collect::<Vec<_>>()
+    });
+    Ok(PyRep::Dict(entries))
+}
 
 pub async fn handle_wrecks_killmails(
     ctx: &ServerContext,
@@ -1032,468 +1527,23 @@ pub async fn handle_wrecks_killmails(
     match (service, method) {
         // rpc-lint: allow legacy combat_death_crimewatch self-destruct alias
         ("ship", "SelfDestruct") | ("beyonce", "CmdSelfDestruct") => {
-            use crate::services::combat_crimewatch::combat_npcs_drones::{
-                CloakRejectKind, DbMismatchRejectKind, DockedRejectKind, DroneRpcErrorCode,
-                InSpacePilot, InSpacePilotPolicy,
-            };
-            let pilot = match InSpacePilot::resolve(
-                ctx,
-                session,
-                InSpacePilotPolicy {
-                    action_label: "self-destruct a ship",
-                    allow_structure_control: false,
-                    allow_db_ship_fallback: false,
-                    require_db_character: true,
-                    hydrate_fighters: false,
-                    require_uncloaked: false,
-                    check_tourney_drone_restricted: false,
-                    docked_reject: DockedRejectKind::CannotSelfDestructWhileDocked,
-                    db_mismatch_reject: DbMismatchRejectKind::NoActiveShip,
-                    cloak_reject: CloakRejectKind::ShipCloaked,
-                    actor_query_error_code: DroneRpcErrorCode::DestinyQueryFailed,
-                },
-            )
-            .await
-            {
-                Ok(p) => p,
-                Err(e) => return Some(Err(e)),
-            };
-            let (char_id, sys_id, ship_id) = (pilot.char_id, pilot.sys_id, pilot.ship_id);
-            if let Err(e) = validate_optional_self_destruct_pickid(args, kwargs, ship_id) {
-                return Some(Err(e));
-            }
-            if let Err(e) = pilot
-                .ensure_uncloaked(
-                    ctx,
-                    CloakRejectKind::ShipCloaked,
-                    "self-destruct a ship",
-                    DroneRpcErrorCode::DestinyQueryFailed,
-                )
-                .await
-            {
-                return Some(Err(e));
-            }
-            let now_unix = ctx.now_unix();
-            let tidi = crate::services::serverops_cluster::get_system_tidi_factor(ctx, sys_id)
-                .clamp(0.10, 1.0);
-            enum SelfDestructRpcAction {
-                Active {
-                    remaining: u64,
-                    detonate_at: u64,
-                    started_fresh: bool,
-                    ship_type_id: u32,
-                },
-                Detonate {
-                    expected_generation: u64,
-                },
-            }
-            let decision: Result<SelfDestructRpcAction, BridgeRpcError> =
-                ctx.db.try_with_mut_snapshot(|snap| {
-                    let ship_type_id = validate_self_destruct_snap_preconditions(
-                        snap, char_id, sys_id, ship_id,
-                    )?;
-
-                    if let Some(cd) = snap.sp6_lifecycle.self_destructs.get(&ship_id) {
-                        if now_unix < cd.detonate_at_unix {
-                            let remaining = cd.detonate_at_unix.saturating_sub(now_unix);
-                            return Ok(SelfDestructRpcAction::Active {
-                                remaining,
-                                detonate_at: cd.detonate_at_unix,
-                                started_fresh: false,
-                                ship_type_id,
-                            });
-                        }
-                        return Ok(SelfDestructRpcAction::Detonate {
-                            expected_generation:
-                                crate::services::combat_crimewatch::self_destruct_generation_in_snap(
-                                    snap, ship_id,
-                                ),
-                        });
-                    }
-
-                    let scaled_secs = if tidi < 0.995 {
-                        ((SELF_DESTRUCT_COUNTDOWN_SECS as f64) / tidi).ceil().max(1.0) as u64
-                    } else {
-                        SELF_DESTRUCT_COUNTDOWN_SECS
-                    };
-                    let detonate_at = now_unix.saturating_add(scaled_secs);
-                    crate::services::combat_crimewatch::bump_self_destruct_generation_in_snap(
-                        snap, ship_id,
-                    );
-                    snap.sp6_lifecycle.as_inner_mut().self_destructs.insert(
-                        ship_id,
-                        eve_db::SelfDestructPersistedEntry {
-                            ship_id,
-                            char_id,
-                            solar_system_id: sys_id,
-                            started_unix: now_unix,
-                            detonate_at_unix: detonate_at,
-                            sim_remaining_secs: Some(SELF_DESTRUCT_COUNTDOWN_SECS as f64),
-                        },
-                    );
-                    Ok(SelfDestructRpcAction::Active {
-                        remaining: scaled_secs,
-                        detonate_at,
-                        started_fresh: true,
-                        ship_type_id,
-                    })
-                });
-
-            let expected_generation = match decision {
-                Ok(SelfDestructRpcAction::Active {
-                    remaining,
-                    detonate_at,
-                    started_fresh,
-                    ship_type_id,
-                }) => {
-                    if started_fresh {
-                        emit_self_destruct_initiated_notices(
-                            ctx,
-                            char_id,
-                            ship_id,
-                            ship_type_id,
-                            remaining,
-                        );
-                    }
-                    return Some(Ok(PyRep::keyval([
-                        ("shipID", PyRep::Integer(ship_id)),
-                        ("countdownStarted", PyRep::Bool(true)),
-                        ("detonated", PyRep::Bool(false)),
-                        ("remainingSeconds", PyRep::Integer(remaining as i64)),
-                        ("detonateAtUnix", PyRep::Integer(detonate_at as i64)),
-                    ])));
-                }
-                Ok(SelfDestructRpcAction::Detonate {
-                    expected_generation,
-                }) => expected_generation,
-                Err(err) => return Some(Err(err)),
-            };
-
-            let pos = match ctx.systems.get_handle(sys_id) {
-                Some(sys_handle) => sys_handle
-                    .get_ball_snapshot(ship_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|(_, b)| b.position)
-                    .unwrap_or(DVec3::ZERO),
-                None => DVec3::ZERO,
-            };
-
-            let (ship_type_id, is_capsule) = ctx.db.with_snapshot(|snap| {
-                let stid = snap.items.get(&ship_id).map(|i| i.type_id).unwrap_or(670);
-                (stid, stid == 670)
-            });
-
-            let res = crate::combat::death_pipeline::execute_self_destruct_guarded(
-                ctx,
-                sys_id,
-                char_id,
-                ship_id,
-                pos,
-                now_unix,
-                now_unix,
-                Some(expected_generation),
-            );
-
-            match res {
-                Ok(Some(death)) => {
-                    let corpse_item_id: i64 = if is_capsule {
-                        death.wreck_item_id
-                    } else {
-                        register_container_lifetime(
-                            ctx,
-                            death.wreck_item_id,
-                            sys_id,
-                            26557,
-                            char_id,
-                            now_unix,
-                            false,
-                        );
-                        0
-                    };
-
-                    // Build DetailedKillmail including any attackers within the 15-minute (900s) assist window
-                    let recent_assists: Vec<AssistLogEntry> = ctx.db.with_mut_snapshot(|snap| {
-                        let cw = snap.combat_crimewatch_state.as_inner_mut();
-                        let mut valid = Vec::new();
-                        for key in [ship_id, char_id] {
-                            if let Some(list) = cw.aggression_assist_log.remove(&key) {
-                                for e in list {
-                                    if now_unix.saturating_sub(e.last_action_unix)
-                                        <= KILLMAIL_ASSIST_WINDOW_SECS
-                                        && !valid
-                                            .iter()
-                                            .any(|v: &AssistLogEntry| v.attacker_char_id == e.attacker_char_id)
-                                    {
-                                        valid.push(e);
-                                    }
-                                }
-                            }
-                        }
-                        valid
-                    });
-
-                    let final_blow_char_id = recent_assists
-                        .last()
-                        .map(|a| a.attacker_char_id)
-                        .unwrap_or(char_id);
-                    let km_hash = compute_killmail_esi_hash(
-                        char_id,
-                        final_blow_char_id,
-                        ship_type_id,
-                        now_unix,
-                    );
-                    if !recent_assists.is_empty() {
-                        let hull_cs = ctx.build_type_combat_state(ship_type_id);
-                        let hull_hp = (hull_cs.max_shield_hp + hull_cs.max_armor_hp + hull_cs.max_structure_hp).max(1.0);
-                        let mut km_attackers = Vec::new();
-                        for a in &recent_assists {
-                            km_attackers.push(KillmailAttackerEntry {
-                                character_id: a.attacker_char_id,
-                                corporation_id: a.corporation_id,
-                                alliance_id: a.alliance_id,
-                                ship_type_id: a.ship_type_id,
-                                weapon_type_id: a.weapon_type_id,
-                                damage_done: a.damage_done,
-                                final_blow: a.attacker_char_id == final_blow_char_id,
-                                security_status: 0.0,
-                            });
-                        }
-                        let assist_dmg: f64 = km_attackers.iter().map(|a| a.damage_done).sum();
-                        ctx.db.with_mut_snapshot(|snap| {
-                            if let Some(km) = snap.killmails.get_mut(&death.killmail_id) {
-                                km.attacker_character_id = final_blow_char_id;
-                            }
-                            if let Some(dkm) = snap
-                                .combat_crimewatch_state
-                                .as_inner_mut()
-                                .detailed_killmails
-                                .get_mut(&death.killmail_id)
-                            {
-                                dkm.victim_damage_taken = assist_dmg.max(hull_hp);
-                                dkm.attackers = km_attackers;
-                                dkm.killmail_hash = km_hash.clone();
-                            }
-                        });
-                    }
-
-                    if let Some(cap_id) = death.ejected_capsule_id {
-                        let _ = ctx.execute_session_transition_sync(
-                            Some(session),
-                            crate::router::SessionTransitionSpec::for_kind(
-                                char_id,
-                                crate::router::TransitionKind::EjectToPod { capsule_id: cap_id },
-                                "self_destruct",
-                            )
-                            .with_apply_db(false)
-                            .with_emit_on_session_changed(false),
-                        );
-                    } else if let Ok(ch) = ctx.db.get_character(char_id) {
-                        crate::router::apply_session_from_character(
-                            session,
-                            &ch,
-                            None,
-                            Some(&ctx.sde),
-                        );
-                        crate::services::map_service::record_solar_system_visit(ctx, char_id, ch.solar_system_id);
-                    }
-                    Some(Ok(PyRep::keyval([
-                        ("wreckID", PyRep::Integer(death.wreck_item_id)),
-                        ("corpseID", PyRep::Integer(corpse_item_id)),
-                        ("killmailID", PyRep::Integer(death.killmail_id)),
-                        ("killmailHash", PyRep::String(km_hash)),
-                        ("detonated", PyRep::Bool(true)),
-                        ("insurancePayoutISK", PyRep::Real(death.insurance_payout_isk)),
-                    ])))
-                }
-                Ok(None) => {
-                    let docked = ctx.db.with_snapshot(|snap| {
-                        snap.characters
-                            .get(&char_id)
-                            .is_some_and(|ch| ch.station_id.is_some() || ch.structure_id.is_some())
-                    });
-                    Some(Err(if docked {
-                        BridgeRpcError {
-                            code: "CannotSelfDestructWhileDocked".into(),
-                            message: "Cannot self-destruct a ship while docked in a station or structure".into(),
-                            client_error: None,
-                        }
-                    } else {
-                        BridgeRpcError {
-                            code: "SelfDestructAborted".into(),
-                            message: "Self-destruct countdown was aborted or invalidated before detonation".into(),
-                            client_error: None,
-                        }
-                    }))
-                }
-                Err(e) => Some(Err(BridgeRpcError {
-                    code: "SelfDestructFailed".into(),
-                    message: e,
-                    client_error: None,
-                })),
-            }
+            Some(handle_self_destruct_rpc(ctx, session, args, kwargs).await)
         }
-
         ("ship", "AbortSelfDestruct") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            if session.station_id.is_some() || session.structure_id.is_some() {
-                return Some(Err(cannot_self_destruct_docked_err()));
-            }
-            if let Err(e) = ctx.db.with_snapshot(|snap| {
-                if snap
-                    .characters
-                    .get(&char_id)
-                    .is_some_and(|c| c.station_id.is_some() || c.structure_id.is_some())
-                {
-                    return Err(cannot_self_destruct_docked_err());
-                }
-                let sid = session.ship_id.unwrap_or_else(|| {
-                    snap.characters
-                        .get(&char_id)
-                        .map(|c| c.active_ship_id)
-                        .unwrap_or(0)
-                });
-                validate_optional_self_destruct_pickid(args, kwargs, sid)
-            }) {
-                return Some(Err(e));
-            }
-            let now_unix = ctx.now_unix();
-            let (ship_id, aborted, remaining_secs) = match ctx.db.try_with_mut_snapshot(|snap| {
-                if snap
-                    .characters
-                    .get(&char_id)
-                    .is_some_and(|c| c.station_id.is_some() || c.structure_id.is_some())
-                {
-                    return Err(cannot_self_destruct_docked_err());
-                }
-                let sid = session.ship_id.unwrap_or_else(|| {
-                    snap.characters
-                        .get(&char_id)
-                        .map(|c| c.active_ship_id)
-                        .unwrap_or(0)
-                });
-                validate_optional_self_destruct_pickid(args, kwargs, sid)?;
-                let sp6_entry = snap
-                    .sp6_lifecycle
-                    .as_inner_mut()
-                    .self_destructs
-                    .remove(&sid);
-                let was_active = sp6_entry.is_some();
-                if was_active {
-                    crate::services::combat_crimewatch::bump_self_destruct_generation_in_snap(
-                        snap, sid,
-                    );
-                }
-                let rem = sp6_entry
-                    .as_ref()
-                    .map(|e| e.detonate_at_unix.saturating_sub(now_unix))
-                    .unwrap_or(0);
-                Ok((sid, was_active, rem))
-            }) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            if aborted {
-                emit_self_destruct_aborted_notices(ctx, char_id, ship_id, remaining_secs);
-            }
-            Some(Ok(PyRep::keyval([
-                ("shipID", PyRep::Integer(ship_id)),
-                ("aborted", PyRep::Bool(aborted)),
-            ])))
+            Some(handle_abort_self_destruct_rpc(ctx, session, args, kwargs))
         }
-
         ("dogmaIM", "Deactivate") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let module_id = match RpcArgs::new(args, kwargs).req_positive_i64(0, "moduleID") {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let ship_id = session.ship_id.unwrap_or(0);
-            if !ctx.db.with_snapshot(|s| s.items.get(&module_id).is_some_and(|i| i.owner_id == char_id && i.location_id == ship_id)) {
-                return Some(Err(BridgeRpcError { code: "ModuleNotOwnedByShip".into(), message: format!("Module {module_id} is not fitted to active ship {ship_id}"), client_error: None }));
-            }
-            crate::services::combat_weapons_spool::clear_entropic_spool(ctx, ship_id, module_id);
-            if let Some(sys_id) = session.solar_system_id {
-                if let Some(sys) = ctx.systems.get_handle(sys_id) {
-                    if !sys.request_cycle_deactivation(ship_id, module_id).await.unwrap_or(false) {
-                        let _ = sys.remove_module_cycle(ship_id, module_id).await;
-                    }
-                }
-            }
-            ctx.db.with_mut_snapshot(|snap| {
-                snap.module_active_states.remove(&module_id);
-                crate::router::ServerContext::clear_persisted_module_overload(
-                    snap,
-                    ship_id,
-                    module_id,
-                );
-                if let Some(m_item) = snap.items.get_mut(&module_id) {
-                    if let Some(t) = ctx.sde.types.get(&m_item.type_id).filter(|t| t.group_id == 2018) {
-                        let base_rep = t.default_attributes.get(&84).copied().unwrap_or(0.0);
-                        if base_rep > 0.0 { m_item.dynamic_attributes.insert(84, base_rep); } else { m_item.dynamic_attributes.remove(&84); }
-                    }
-                }
-            });
-            ctx.invalidate_and_push_fit(ship_id);
-            if let Some(sys_id) = session.solar_system_id {
-                crate::services::space_destiny::space_nav_travel::sync_tether(ctx, char_id, sys_id, ship_id).await;
-                crate::services::space_destiny::sync_ship_cloak_and_mjfg_from_fitting(ctx, char_id, sys_id, ship_id).await;
-            }
-            Some(Ok(PyRep::keyval([
-                ("moduleID", PyRep::Integer(module_id)),
-                ("active", PyRep::Bool(false)),
-                ("spoolMultiplier", PyRep::Real(1.0)),
-            ])))
+            Some(handle_deactivate_module_rpc(ctx, session, args, kwargs).await)
         }
-
         ("invbroker", "GetDamageForCrystals") => {
-            let (_, char_id) = match ServerContext::require_character(session) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let entries = ctx.db.with_snapshot(|snap| {
-                snap.items
-                    .values()
-                    .filter(|i| {
-                        i.owner_id == char_id
-                            && ctx
-                                .sde
-                                .types
-                                .get(&i.type_id)
-                                .is_some_and(|t| matches!(t.group_id, 86 | 375))
-                    })
-                    .map(|i| {
-                        let hp = ctx
-                            .sde
-                            .types
-                            .get(&i.type_id)
-                            .and_then(|t| t.default_attributes.get(&9).copied())
-                            .unwrap_or(1.0)
-                            .max(0.0001);
-                        let dmg = i.dynamic_attributes.get(&3).copied().unwrap_or(0.0);
-                        (PyRep::Integer(i.item_id), PyRep::Real((dmg / hp).min(1.0)))
-                    })
-                    .collect::<Vec<_>>()
-            });
-            Some(Ok(PyRep::Dict(entries)))
+            Some(handle_get_damage_for_crystals_rpc(ctx, session))
         }
-
         ("invbroker", "LootAll") => {
             Some(combat_wrecks_loot_ops::handle_loot_all(ctx, session, args).await)
         }
-
         ("warStatisticMgr", "GetKillMail") => {
             Some(combat_wrecks_loot_ops::handle_get_killmail(ctx, session, args))
         }
-
-
         _ => None,
     }
 }
