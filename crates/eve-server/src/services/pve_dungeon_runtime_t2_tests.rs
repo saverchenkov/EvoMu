@@ -523,7 +523,7 @@ async fn t2a3_pyrep_parser_all_10_kinds_start_timer_and_bounds() {
             PyRep::keyval([("kind", PyRep::String("approach".into())), ("delaySecs", PyRep::Integer(3)), ("timerID", PyRep::String("p_extra".into())), ("extraActions", PyRep::List(vec![PyRep::String("StartTimer".into())]))]),
         ])),
     ]);
-    let res = spawn_dungeon_instance(&ctx, char_id, Some(sys_id), &[PyRep::Integer(1), PyRep::List(vec![room_rep])], &HashMap::new()).await.unwrap();
+    let res = spawn_dungeon_instance(&ctx, char_id, Some(sys_id), &[PyRep::Integer(1), PyRep::List(vec![room_rep, PyRep::keyval([("roomName", PyRep::String("Target Room 1".into()))])])], &HashMap::new()).await.unwrap();
     let inst_id = res.dict_get("instanceID").unwrap().as_i64().unwrap();
     read_dungeon_runtime_store(&ctx, |s| {
         let r = &s.instances[&inst_id].rooms[0];

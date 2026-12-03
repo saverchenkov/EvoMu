@@ -1147,6 +1147,30 @@ async fn t1_1515_pve193_strict_parser_rejects_all_malformed_inputs() {
                 ("action", PyRep::String("UnlockGate".into())),
             ])]))]),
         ),
+        (
+            "negative actionTargetRoomIndex (-1)",
+            PyRep::keyval([("triggers", PyRep::List(vec![PyRep::keyval([
+                ("kind", PyRep::String("kill".into())),
+                ("action", PyRep::String("UnlockGate".into())),
+                ("actionTargetRoomIndex", PyRep::Integer(-1)),
+            ])]))]),
+        ),
+        (
+            "non-integer targetRoomIndex",
+            PyRep::keyval([("triggers", PyRep::List(vec![PyRep::keyval([
+                ("kind", PyRep::String("kill".into())),
+                ("action", PyRep::String("UnlockGate".into())),
+                ("targetRoomIndex", PyRep::String("bad".into())),
+            ])]))]),
+        ),
+        (
+            "out-of-bounds actionTargetRoomIndex (1 on 1-room dungeon)",
+            PyRep::keyval([("triggers", PyRep::List(vec![PyRep::keyval([
+                ("kind", PyRep::String("kill".into())),
+                ("action", PyRep::String("UnlockGate".into())),
+                ("actionTargetRoomIndex", PyRep::Integer(1)),
+            ])]))]),
+        ),
     ];
 
     for (label, room_rep) in cases {
@@ -1162,6 +1186,182 @@ async fn t1_1515_pve193_strict_parser_rejects_all_malformed_inputs() {
             "PVE-193 case '{label}' returned unexpected code: {err:?}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1_1515_pve193_cross_room_spawn_grant_loot_and_wrapper_target_object_isolation() {
+    let sys_id: SolarSystemId = 30_000_142;
+    let char_id: i64 = 90_151_561;
+    let ship_id: i64 = 1_151_561_001;
+    let (ctx, _sess) = make_ctx_and_ship(sys_id, char_id, ship_id, 1_200_000.0);
+
+    // 1. Valid cross-room SpawnObject + GrantLoot: Room 0 has 0 objects, Room 1 has 1 unspawned container.
+    let r0_valid = PyRep::keyval([
+        ("roomName", PyRep::String("Empty Source Room".into())),
+        ("triggers", PyRep::List(vec![PyRep::keyval([
+            ("kind", PyRep::String("approach".into())),
+            ("radius", PyRep::Real(5_000.0)),
+            ("action", PyRep::String("SpawnObject".into())),
+            ("actionObjectIndex", PyRep::Integer(0)),
+            ("actionTargetRoomIndex", PyRep::Integer(1)),
+            ("extraActions", PyRep::List(vec![PyRep::keyval([
+                ("action", PyRep::String("GrantLoot".into())),
+                ("actionObjectIndex", PyRep::Integer(0)),
+                ("items", PyRep::List(vec![PyRep::List(vec![PyRep::Integer(34), PyRep::Integer(25)])])),
+            ])])),
+        ])])),
+    ]);
+    let r1_valid = PyRep::keyval([
+        ("roomName", PyRep::String("Target Container Room".into())),
+        ("objects", PyRep::List(vec![PyRep::keyval([
+            ("typeID", PyRep::Integer(23)),
+            ("isContainer", PyRep::Bool(true)),
+            ("spawnOnTrigger", PyRep::Bool(true)),
+        ])])),
+    ]);
+    let pos = [18_000_000.0, 0.0, 0.0];
+    let mut kw = HashMap::new();
+    kw.insert("solarSystemID".into(), PyRep::Integer(i64::from(sys_id)));
+    kw.insert("dungeonID".into(), PyRep::Integer(2001));
+    kw.insert("hasEntryGate".into(), PyRep::Bool(false));
+    kw.insert("position".into(), PyRep::List(vec![PyRep::Real(pos[0]), PyRep::Real(0.0), PyRep::Real(0.0)]));
+    kw.insert("rooms".into(), PyRep::List(vec![r0_valid, r1_valid]));
+    let spawned = spawn_dungeon_instance(&ctx, char_id, Some(sys_id), &[], &kw)
+        .await
+        .expect("BF-R2-01: valid cross-room SpawnObject/GrantLoot must succeed even when source room has 0 objects");
+    let inst_id = spawned.dict_get("instanceID").unwrap().as_i64().unwrap();
+    read_dungeon_runtime_store(&ctx, |s| {
+        let rt = &s.instances[&inst_id];
+        assert_eq!(rt.rooms[0].triggers[0].target_room_index, Some(1));
+        assert_eq!(rt.rooms[0].triggers[0].action, DungeonTriggerAction::SpawnObject { object_index: 0 });
+        assert_eq!(
+            rt.rooms[0].triggers[0].extra_actions[0],
+            DungeonTriggerAction::GrantLoot { items: vec![(34, 25)], target_object_index: Some(0) }
+        );
+    });
+
+    // 2. Invalid cross-room SpawnObject / GrantLoot: Room 0 has 2 objects, Room 1 has 0 or 1 object.
+    let two_objs = PyRep::List(vec![
+        PyRep::keyval([("typeID", PyRep::Integer(23))]),
+        PyRep::keyval([("typeID", PyRep::Integer(23))]),
+    ]);
+    let one_obj = PyRep::List(vec![PyRep::keyval([("typeID", PyRep::Integer(23))])]);
+    for (label, trig_rep, target_objs) in [
+        (
+            "cross-room SpawnObject out-of-bounds against 0-object Room 1",
+            PyRep::keyval([
+                ("kind", PyRep::String("kill".into())),
+                ("action", PyRep::String("SpawnObject".into())),
+                ("actionObjectIndex", PyRep::Integer(0)),
+                ("actionTargetRoomIndex", PyRep::Integer(1)),
+            ]),
+            PyRep::List(vec![]),
+        ),
+        (
+            "cross-room GrantLoot out-of-bounds against 1-object Room 1",
+            PyRep::keyval([
+                ("kind", PyRep::String("kill".into())),
+                ("action", PyRep::String("GrantLoot".into())),
+                ("targetObjectIndex", PyRep::Integer(1)),
+                ("actionTargetRoomIndex", PyRep::Integer(1)),
+            ]),
+            one_obj,
+        ),
+    ] {
+        let mut bad_kw = HashMap::new();
+        bad_kw.insert("solarSystemID".into(), PyRep::Integer(i64::from(sys_id)));
+        bad_kw.insert("dungeonID".into(), PyRep::Integer(2001));
+        bad_kw.insert("rooms".into(), PyRep::List(vec![
+            PyRep::keyval([("objects", two_objs.clone()), ("triggers", PyRep::List(vec![trig_rep]))]),
+            PyRep::keyval([("objects", target_objs)]),
+        ]));
+        let err = spawn_dungeon_instance(&ctx, char_id, Some(sys_id), &[], &bad_kw)
+            .await
+            .expect_err(&format!("BF-R2-01 case '{label}' must fail"));
+        assert_eq!(err.code, "InvalidDungeonDefinition", "{label}");
+    }
+
+    // 3. BF-R2-02: wrapper trigger targetObjectIndex: 1 must NOT hijack omitted actionObjectIndex on SpawnObject,
+    // while standalone extraActions dict {"action": "SpawnObject", "targetObjectIndex": 1} still targets 1.
+    let iso_pos = [22_000_000.0, 0.0, 0.0];
+    let iso_room = PyRep::keyval([
+        ("roomName", PyRep::String("Wrapper Isolation".into())),
+        ("objects", PyRep::List(vec![
+            PyRep::keyval([
+                ("typeID", PyRep::Integer(23)),
+                ("name", PyRep::String("Reward Spawn 0".into())),
+                ("isContainer", PyRep::Bool(true)),
+                ("spawnOnTrigger", PyRep::Bool(true)),
+                ("offset", PyRep::List(vec![PyRep::Real(1_000.0), PyRep::Real(0.0), PyRep::Real(0.0)])),
+            ]),
+            PyRep::keyval([
+                ("typeID", PyRep::Integer(23)),
+                ("name", PyRep::String("Approach Beacon 1".into())),
+                ("offset", PyRep::List(vec![PyRep::Real(6_000.0), PyRep::Real(0.0), PyRep::Real(0.0)])),
+            ]),
+        ])),
+        ("triggers", PyRep::List(vec![
+            PyRep::keyval([
+                ("kind", PyRep::String("approach".into())),
+                ("targetObjectIndex", PyRep::Integer(1)),
+                ("radius", PyRep::Real(2_000.0)),
+                ("action", PyRep::String("SpawnObject".into())),
+                ("extraActions", PyRep::List(vec![PyRep::String("SpawnObject".into())])),
+            ]),
+            PyRep::keyval([
+                ("kind", PyRep::String("kill".into())),
+                ("action", PyRep::String("UnlockGate".into())),
+                ("extraActions", PyRep::List(vec![PyRep::keyval([
+                    ("action", PyRep::String("SpawnObject".into())),
+                    ("targetObjectIndex", PyRep::Integer(1)),
+                ])])),
+            ]),
+        ])),
+    ]);
+    let mut iso_kw = HashMap::new();
+    iso_kw.insert("solarSystemID".into(), PyRep::Integer(i64::from(sys_id)));
+    iso_kw.insert("dungeonID".into(), PyRep::Integer(2001));
+    iso_kw.insert("hasEntryGate".into(), PyRep::Bool(false));
+    iso_kw.insert("position".into(), PyRep::List(vec![PyRep::Real(iso_pos[0]), PyRep::Real(0.0), PyRep::Real(0.0)]));
+    iso_kw.insert("rooms".into(), PyRep::List(vec![iso_room]));
+    let iso_spawned = spawn_dungeon_instance(&ctx, char_id, Some(sys_id), &[], &iso_kw)
+        .await
+        .expect("BF-R2-02 isolation instance spawns");
+    let iso_id = iso_spawned.dict_get("instanceID").unwrap().as_i64().unwrap();
+    read_dungeon_runtime_store(&ctx, |s| {
+        let trigs = &s.instances[&iso_id].rooms[0].triggers;
+        assert!(matches!(
+            trigs[0].kind,
+            DungeonTriggerKind::OnApproach { target_object_index: Some(1), .. }
+        ));
+        assert_eq!(
+            trigs[0].action,
+            DungeonTriggerAction::SpawnObject { object_index: 0 },
+            "BF-R2-02: primary SpawnObject on trigger wrapper must default to 0, not leak condition targetObjectIndex=1"
+        );
+        assert_eq!(
+            trigs[0].extra_actions[0],
+            DungeonTriggerAction::SpawnObject { object_index: 0 },
+            "BF-R2-02: bare-string SpawnObject in extraActions must default to 0, not leak condition targetObjectIndex=1"
+        );
+        assert_eq!(
+            trigs[1].extra_actions[0],
+            DungeonTriggerAction::SpawnObject { object_index: 1 },
+            "BF-R2-02: standalone SpawnObject dict in extraActions must still honor its own targetObjectIndex=1"
+        );
+        assert!(!s.instances[&iso_id].rooms[0].objects[0].spawned);
+    });
+
+    // Move ship within 2_000m of Approach Beacon 1 (iso_pos + 6_000m) -> fires trigger and spawns objects[0].
+    let sys_h = ctx.systems.get_or_spawn(sys_id);
+    assert!(sys_h.set_ball_position(ship_id, DVec3::new(iso_pos[0] + 6_000.0, 0.0, 0.0)).await);
+    assert_eq!(on_dungeon_approach(&ctx, char_id, sys_id, ship_id, None).await, 1);
+    read_dungeon_runtime_store(&ctx, |s| {
+        assert!(
+            s.instances[&iso_id].rooms[0].objects[0].spawned,
+            "BF-R2-02: approaching object 1 must materialize object 0 rather than no-op on already-spawned object 1"
+        );
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -446,9 +446,8 @@ fn parse_strict_opt_u64(
     }
 }
 
-fn parse_strict_opt_object_index(
+fn parse_strict_opt_nonneg_index(
     rep_opt: Option<&PyRep>,
-    obj_len: usize,
     field: &str,
 ) -> Result<Option<usize>, BridgeRpcError> {
     match rep_opt {
@@ -457,23 +456,32 @@ fn parse_strict_opt_object_index(
             let Some(raw) = rep.as_i64() else {
                 return Err(invalid_dungeon_def(format!("{field} must be an integer")));
             };
-            let idx = usize::try_from(raw).map_err(|_| {
-                invalid_dungeon_def(format!("{field}={raw} must be non-negative"))
-            })?;
-            if idx >= obj_len {
-                return Err(invalid_dungeon_def(format!(
-                    "{field}={idx} out of bounds for room with {obj_len} object(s)"
-                )));
-            }
-            Ok(Some(idx))
+            usize::try_from(raw)
+                .map(Some)
+                .map_err(|_| invalid_dungeon_def(format!("{field}={raw} must be non-negative")))
         }
     }
+}
+
+fn parse_strict_opt_object_index(
+    rep_opt: Option<&PyRep>,
+    obj_len: usize,
+    field: &str,
+) -> Result<Option<usize>, BridgeRpcError> {
+    let Some(idx) = parse_strict_opt_nonneg_index(rep_opt, field)? else {
+        return Ok(None);
+    };
+    if idx >= obj_len {
+        return Err(invalid_dungeon_def(format!(
+            "{field}={idx} out of bounds for room with {obj_len} object(s)"
+        )));
+    }
+    Ok(Some(idx))
 }
 
 fn parse_dungeon_trigger_action(
     spec: &PyRep,
     fallback: &PyRep,
-    obj_len: usize,
     allow_omitted_default: bool,
 ) -> Result<DungeonTriggerAction, BridgeRpcError> {
     let action_str: &str = if let Some(s) = spec.as_str() {
@@ -492,6 +500,7 @@ fn parse_dungeon_trigger_action(
         }
     };
     let src = if spec.as_str().is_some() { fallback } else { spec };
+    let is_standalone_action_dict = !std::ptr::eq(src, fallback);
     let action_grp = parse_strict_opt_u8(src.dict_get("actionGroup"), "actionGroup")?.unwrap_or(2);
     match action_str {
         "UnlockGate" => Ok(DungeonTriggerAction::UnlockGate),
@@ -500,18 +509,15 @@ fn parse_dungeon_trigger_action(
         "SpawnNpcGroup" => Ok(DungeonTriggerAction::SpawnNpcGroup(action_grp)),
         "DespawnNpcGroup" => Ok(DungeonTriggerAction::DespawnNpcGroup(action_grp)),
         "SpawnObject" => {
-            let object_index = parse_strict_opt_object_index(
-                src.dict_get("actionObjectIndex")
-                    .or_else(|| src.dict_get("targetObjectIndex")),
-                obj_len,
-                "actionObjectIndex",
-            )?
-            .unwrap_or(0);
-            if object_index >= obj_len {
-                return Err(invalid_dungeon_def(format!(
-                    "SpawnObject actionObjectIndex={object_index} out of bounds for room with {obj_len} object(s)"
-                )));
-            }
+            // Never read trigger condition `targetObjectIndex` from the enclosing trigger wrapper dict
+            // (`BF-R2-02`); only fall back to `targetObjectIndex` on standalone `extraActions` dicts.
+            let obj_idx_rep = src.dict_get("actionObjectIndex").or_else(|| {
+                is_standalone_action_dict
+                    .then(|| src.dict_get("targetObjectIndex"))
+                    .flatten()
+            });
+            let object_index =
+                parse_strict_opt_nonneg_index(obj_idx_rep, "actionObjectIndex")?.unwrap_or(0);
             Ok(DungeonTriggerAction::SpawnObject { object_index })
         }
         "GrantLoot" => {
@@ -529,9 +535,9 @@ fn parse_dungeon_trigger_action(
                     .collect(),
                 _ => Vec::new(),
             };
-            let target_object_index = parse_strict_opt_object_index(
-                src.dict_get("targetObjectIndex"),
-                obj_len,
+            let target_object_index = parse_strict_opt_nonneg_index(
+                src.dict_get("actionObjectIndex")
+                    .or_else(|| src.dict_get("targetObjectIndex")),
                 "targetObjectIndex",
             )?;
             Ok(DungeonTriggerAction::GrantLoot {
@@ -830,13 +836,12 @@ pub(crate) fn parse_rooms_and_objectives_from_pyrep(
             let mut triggers = Vec::new();
             if let Some(PyRep::List(trigs) | PyRep::Tuple(trigs)) = r_rep.dict_get("triggers") {
                 for (t_i, t_rep) in trigs.iter().take(64).enumerate() {
-                    let action = parse_dungeon_trigger_action(t_rep, t_rep, objects.len(), true)?;
+                    let action = parse_dungeon_trigger_action(t_rep, t_rep, true)?;
                     let mut extra_uses_wrapper_start_timer_delay = false;
                     let mut extra_actions = Vec::new();
                     if let Some(PyRep::List(list) | PyRep::Tuple(list)) = t_rep.dict_get("extraActions") {
                         for a_rep in list.iter().take(16) {
-                            let parsed_act =
-                                parse_dungeon_trigger_action(a_rep, t_rep, objects.len(), false)?;
+                            let parsed_act = parse_dungeon_trigger_action(a_rep, t_rep, false)?;
                             if matches!(parsed_act, DungeonTriggerAction::StartTimer { .. })
                                 && a_rep.as_str().is_some()
                             {
@@ -859,6 +864,16 @@ pub(crate) fn parse_rooms_and_objectives_from_pyrep(
                         "delaySecs",
                     )?
                     .unwrap_or(0);
+                    let (target_room_rep, target_room_field) =
+                        if let Some(r) = t_rep.dict_get("actionTargetRoomIndex") {
+                            (Some(r), "actionTargetRoomIndex")
+                        } else if !target_room_consumed_by_kind {
+                            (t_rep.dict_get("targetRoomIndex"), "targetRoomIndex")
+                        } else {
+                            (None, "targetRoomIndex")
+                        };
+                    let target_room_index =
+                        parse_strict_opt_nonneg_index(target_room_rep, target_room_field)?;
                     triggers.push(DungeonTrigger {
                         trigger_id: u32::try_from(t_i + 1).unwrap_or(u32::MAX),
                         kind,
@@ -870,11 +885,7 @@ pub(crate) fn parse_rooms_and_objectives_from_pyrep(
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false),
                         delay_secs,
-                        target_room_index: t_rep
-                            .dict_get("actionTargetRoomIndex")
-                            .or_else(|| (!target_room_consumed_by_kind).then(|| t_rep.dict_get("targetRoomIndex")).flatten())
-                            .and_then(|v| v.as_i64())
-                            .and_then(|v| usize::try_from(v).ok()),
+                        target_room_index,
                         ..Default::default()
                     });
                 }
@@ -942,8 +953,42 @@ pub(crate) fn parse_rooms_and_objectives_from_pyrep(
         }
         if !parsed.is_empty() {
             let room_count = parsed.len();
-            for room in &mut parsed {
+            let room_obj_lens: Vec<usize> = parsed.iter().map(|r| r.objects.len()).collect();
+            for (src_r_idx, room) in parsed.iter_mut().enumerate() {
                 room.gate_links.retain(|gl| gl.target_room_index < room_count);
+                for trig in &room.triggers {
+                    if let Some(tri) = trig.target_room_index {
+                        if tri >= room_count {
+                            return Err(invalid_dungeon_def(format!(
+                                "Room {src_r_idx} trigger actionTargetRoomIndex={tri} out of bounds for dungeon with {room_count} room(s)"
+                            )));
+                        }
+                    }
+                    let target_r_idx = trig.target_room_index.unwrap_or(src_r_idx);
+                    let target_obj_len = room_obj_lens[target_r_idx];
+                    let validate_action_obj_bounds = |act: &DungeonTriggerAction| -> Result<(), BridgeRpcError> {
+                        match act {
+                            DungeonTriggerAction::SpawnObject { object_index }
+                                if *object_index >= target_obj_len =>
+                            {
+                                Err(invalid_dungeon_def(format!(
+                                    "SpawnObject actionObjectIndex={object_index} out of bounds for target room {target_r_idx} with {target_obj_len} object(s)"
+                                )))
+                            }
+                            DungeonTriggerAction::GrantLoot {
+                                target_object_index: Some(idx),
+                                ..
+                            } if *idx >= target_obj_len => Err(invalid_dungeon_def(format!(
+                                "GrantLoot targetObjectIndex={idx} out of bounds for target room {target_r_idx} with {target_obj_len} object(s)"
+                            ))),
+                            _ => Ok(()),
+                        }
+                    };
+                    validate_action_obj_bounds(&trig.action)?;
+                    for extra in &trig.extra_actions {
+                        validate_action_obj_bounds(extra)?;
+                    }
+                }
             }
             return Ok((parsed, Vec::new()));
         }
@@ -2089,10 +2134,10 @@ pub(crate) fn parse_dungeon_trigger_kind(
         }),
         "room_entered" | "onroomentered" | "roomentered" | "enter" => {
             Ok(DungeonTriggerKind::OnRoomEntered {
-                target_room_index: t_rep
-                    .dict_get("targetRoomIndex")
-                    .and_then(|v| v.as_i64())
-                    .and_then(|v| usize::try_from(v).ok()),
+                target_room_index: parse_strict_opt_nonneg_index(
+                    t_rep.dict_get("targetRoomIndex"),
+                    "targetRoomIndex",
+                )?,
             })
         }
         "npc_damaged" | "onnpcdamaged" | "npcdamaged" | "damaged" => {
