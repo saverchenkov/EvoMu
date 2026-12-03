@@ -618,14 +618,14 @@ fn is_default_combat_baselines(cs: &eve_destiny::CombatState) -> bool {
         && (cs.capacitor_recharge_time_ms - def.capacitor_recharge_time_ms).abs() <= 1e-6
 }
 
-/// Updates one runtime `base_*` baseline option according to its `BaselineProvenance` (`RT-44`).
-pub(in crate::system_actor) fn apply_provenance_baseline_opt(
+fn apply_provenance_baseline_inner(
     base_field: &mut Option<f64>,
     current_val: f64,
     field_prov: &mut BaselineProvenance,
     prev_fit_val: Option<f64>,
     new_val: Option<f64>,
     floor: f64,
+    hydrate_unprojected: bool,
 ) {
     let Some(v) = new_val else {
         return;
@@ -633,14 +633,14 @@ pub(in crate::system_actor) fn apply_provenance_baseline_opt(
     let clamped = v.max(floor);
     match *field_prov {
         BaselineProvenance::ExternalOverride => {
-            if prev_fit_val.is_some_and(|pv| (clamped - pv).abs() > 1e-6) {
+            if prev_fit_val.map_or(hydrate_unprojected, |pv| (clamped - pv).abs() > 1e-6) {
                 *base_field = Some(clamped);
                 *field_prov = BaselineProvenance::FitOrHull;
             }
         }
         BaselineProvenance::SpawnCustomMin => {
             let cur_base = base_field.unwrap_or(current_val);
-            if clamped > cur_base {
+            if (hydrate_unprojected && prev_fit_val.is_none()) || clamped > cur_base {
                 *base_field = Some(clamped);
                 *field_prov = BaselineProvenance::FitOrHull;
             }
@@ -652,6 +652,52 @@ pub(in crate::system_actor) fn apply_provenance_baseline_opt(
             *field_prov = BaselineProvenance::FitOrHull;
         }
     }
+}
+
+/// Updates one runtime `base_*` baseline option for `ApplyFitProjection` according to its
+/// `BaselineProvenance` (`RT-44`). Pre-projection `ExternalOverride`s and higher `SpawnCustomMin`
+/// floors survive the initial `FitProjection` until a subsequent fit delta changes that field.
+pub(in crate::system_actor) fn apply_provenance_baseline_opt(
+    base_field: &mut Option<f64>,
+    current_val: f64,
+    field_prov: &mut BaselineProvenance,
+    prev_fit_val: Option<f64>,
+    new_val: Option<f64>,
+    floor: f64,
+) {
+    apply_provenance_baseline_inner(
+        base_field,
+        current_val,
+        field_prov,
+        prev_fit_val,
+        new_val,
+        floor,
+        false,
+    );
+}
+
+/// Updates one runtime `base_*` baseline option for `sync_ship_ballpark_stats`.
+/// Because `sync_ship_ballpark_stats` does not write `fit_projections` and runs before
+/// `try_send_fit_projection` on skill/expert-system/implant/boarding updates, any ball without a
+/// prior `FitProjection` (`prev_fit_val == None`) hydrates to `FitOrHull`; once a `FitProjection`
+/// is active (`prev_fit_val == Some`), equal-baseline syncs preserve active overrides (`RT-44`).
+pub(in crate::system_actor) fn apply_sync_provenance_baseline_opt(
+    base_field: &mut Option<f64>,
+    current_val: f64,
+    field_prov: &mut BaselineProvenance,
+    prev_fit_val: Option<f64>,
+    new_val: Option<f64>,
+    floor: f64,
+) {
+    apply_provenance_baseline_inner(
+        base_field,
+        current_val,
+        field_prov,
+        prev_fit_val,
+        new_val,
+        floor,
+        true,
+    );
 }
 
 fn spawn_field_provenance(

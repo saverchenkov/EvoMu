@@ -553,14 +553,14 @@ pub(in crate::system_actor) fn sync_ship_ballpark_stats_in_ctx(ctx: &mut BallOps
     let cap_unscaled = cs.max_capacitor / cs.env_max_cap_multiplier.unwrap_or(1.0).max(1e-6);
     let cap_rech_unscaled =
         cs.capacitor_recharge_time_ms / cs.cloud_cap_recharge_multiplier.unwrap_or(1.0).max(1e-6);
-    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_max_velocity, 0.0, &mut prov.max_velocity, prev_b.map(|b| b.max_velocity), fresh.base_max_velocity, 0.0);
-    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_mass, 0.0, &mut prov.mass, prev_b.map(|b| b.mass), fresh.base_mass, 1.0);
-    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_inertia, 0.0, &mut prov.inertia, prev_b.map(|b| b.agility), fresh.base_inertia, 0.001);
-    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_signature_radius, sig_unscaled, &mut prov.signature_radius, prev_b.map(|b| b.signature_radius), fresh.base_signature_radius, 0.0);
-    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_max_shield_hp, shield_unscaled, &mut prov.max_shield_hp, prev_b.map(|b| b.max_shield_hp), fresh.base_max_shield_hp, 0.0);
-    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_max_armor_hp, armor_unscaled, &mut prov.max_armor_hp, prev_b.map(|b| b.max_armor_hp), fresh.base_max_armor_hp, 0.0);
-    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_max_structure_hp, cs.max_structure_hp, &mut prov.max_structure_hp, prev_b.map(|b| b.max_structure_hp), fresh.base_max_structure_hp, 0.0);
-    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_max_capacitor, cap_unscaled, &mut prov.max_capacitor, prev_b.map(|b| b.max_capacitor), fresh.base_max_capacitor, 0.0);
+    super::activation_ops::apply_sync_provenance_baseline_opt(&mut cs.base_max_velocity, 0.0, &mut prov.max_velocity, prev_b.map(|b| b.max_velocity), fresh.base_max_velocity, 0.0);
+    super::activation_ops::apply_sync_provenance_baseline_opt(&mut cs.base_mass, 0.0, &mut prov.mass, prev_b.map(|b| b.mass), fresh.base_mass, 1.0);
+    super::activation_ops::apply_sync_provenance_baseline_opt(&mut cs.base_inertia, 0.0, &mut prov.inertia, prev_b.map(|b| b.agility), fresh.base_inertia, 0.001);
+    super::activation_ops::apply_sync_provenance_baseline_opt(&mut cs.base_signature_radius, sig_unscaled, &mut prov.signature_radius, prev_b.map(|b| b.signature_radius), fresh.base_signature_radius, 0.0);
+    super::activation_ops::apply_sync_provenance_baseline_opt(&mut cs.base_max_shield_hp, shield_unscaled, &mut prov.max_shield_hp, prev_b.map(|b| b.max_shield_hp), fresh.base_max_shield_hp, 0.0);
+    super::activation_ops::apply_sync_provenance_baseline_opt(&mut cs.base_max_armor_hp, armor_unscaled, &mut prov.max_armor_hp, prev_b.map(|b| b.max_armor_hp), fresh.base_max_armor_hp, 0.0);
+    super::activation_ops::apply_sync_provenance_baseline_opt(&mut cs.base_max_structure_hp, cs.max_structure_hp, &mut prov.max_structure_hp, prev_b.map(|b| b.max_structure_hp), fresh.base_max_structure_hp, 0.0);
+    super::activation_ops::apply_sync_provenance_baseline_opt(&mut cs.base_max_capacitor, cap_unscaled, &mut prov.max_capacitor, prev_b.map(|b| b.max_capacitor), fresh.base_max_capacitor, 0.0);
     cs.shield_recharge_time_ms = fresh.shield_recharge_time_ms;
     let cap_regen_disabled = cs.capacitor_recharge_time_ms <= 0.0
         || cs.base_capacitor_recharge_time_ms.is_some_and(|b| b <= 0.0)
@@ -574,7 +574,7 @@ pub(in crate::system_actor) fn sync_ship_ballpark_stats_in_ctx(ctx: &mut BallOps
         } else {
             1.0
         };
-        super::activation_ops::apply_provenance_baseline_opt(
+        super::activation_ops::apply_sync_provenance_baseline_opt(
             &mut cs.base_capacitor_recharge_time_ms,
             cap_rech_unscaled,
             &mut prov.capacitor_recharge_time_ms,

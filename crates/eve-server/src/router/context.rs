@@ -2405,7 +2405,10 @@ impl ServerContext {
         if ship_id <= 0 {
             return;
         }
-        self.invalidate_ship_fitting(ship_id);
+        // Invalidate only the cached fit (and bump FitRev) without pushing an early FitProjection
+        // ahead of `try_sync_ship_ballpark_stats`, so unprojected ships hydrate before
+        // `fit_projections` records the baseline and `ExternalOverride` diffs use the prior fit.
+        self.invalidate_ship_fitting_cache_only(ship_id);
         let (type_id, in_space_sys_id) = self.db.with_snapshot(|s| {
             let Some(item) = s.items.get(&ship_id) else {
                 return (0, None);
