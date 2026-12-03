@@ -1373,21 +1373,25 @@ async fn dogma_activate_recloak_during_decloak_targeting_delay_succeeds_without_
     let char_id = 90_000_001_i64;
     let ship_id = 1_000_770_901_i64;
     let cloak_mod_id = 1_000_770_902_i64;
-    let base_cloak_tid = ctx
-        .sde
-        .types
-        .iter()
-        .find(|(_, t)| {
-            t.group_id == 330
-                && !t.effect_ids.iter().any(|&eid| {
-                    ctx.sde
-                        .effects
-                        .get(&eid)
-                        .is_some_and(|e| e.name == "cloakingWarpSafe" || e.is_warp_safe)
-                })
-        })
-        .map(|(&tid, _)| tid)
-        .expect("SDE must include a non-covert cloak type");
+    // Pin Prototype Cloaking Device I (`11370`) and Rifter (`587`) instead of unordered `sde.types.iter().find`,
+    // avoiding random selection of stealth bomber / black ops hulls whose `1035` attribute zeroes decloak delay.
+    let base_cloak_tid = 11_370_u32;
+    {
+        let base_cloak = ctx
+            .sde
+            .types
+            .get(&base_cloak_tid)
+            .expect("SDE must include Prototype Cloaking Device I (11370)");
+        assert_eq!(base_cloak.group_id, 330);
+        assert!(base_cloak.published);
+        assert_eq!(base_cloak.default_attributes.get(&560).copied(), Some(30_000.0));
+        assert!(!base_cloak.effect_ids.iter().any(|&eid| {
+            ctx.sde
+                .effects
+                .get(&eid)
+                .is_some_and(|e| e.name == "cloakingWarpSafe" || e.is_warp_safe)
+        }));
+    }
     let cloak_tid = 999_330_u32;
     {
         let reg = Arc::make_mut(&mut ctx.sde);
@@ -1402,17 +1406,18 @@ async fn dogma_activate_recloak_during_decloak_targeting_delay_succeeds_without_
         reg.types.insert(cloak_tid, cloak);
     }
 
-    let ship_tid = ctx
-        .sde
-        .types
-        .iter()
-        .find(|(_, t)| {
-            t.category_id == 6
-                && t.published
-                && t.default_attributes.get(&14).copied().unwrap_or(0.0) >= 1.0
-        })
-        .map(|(&tid, _)| tid)
-        .unwrap_or(587);
+    let ship_tid = 587_u32;
+    {
+        let ship = ctx
+            .sde
+            .types
+            .get(&ship_tid)
+            .expect("SDE must include Rifter (587)");
+        assert_eq!(ship.category_id, 6);
+        assert!(ship.published);
+        assert_eq!(ship.default_attributes.get(&14).copied(), Some(3.0));
+        assert_eq!(ship.default_attributes.get(&1035).copied(), None);
+    }
 
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&char_id) {

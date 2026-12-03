@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use glam::DVec3;
 use eve_db::{BookmarkRecord, FleetMemberRecord, FleetRecord, FleetRole, InventoryFlag, InventoryItemRecord, UpwellStructureRecord};
-use eve_destiny::{Ball, MovementMode};
+use eve_destiny::{Ball, MovementMode, WarpPhase};
 use eve_machonet::SessionState;
 use eve_proto::PyRep;
 use eve_server::router::ServerContext;
@@ -366,11 +366,39 @@ async fn test_beyonce_fleet_management_and_space_rpcs() {
         .test_with_ballpark_async(move |bp| bp.balls.get(&ship1).expect("ship1 ball").mode.clone())
         .await;
     match b1_mode {
-        MovementMode::Warp { warp_speed_au_s, .. } => assert_eq!(warp_speed_au_s, exp_warp_spd, "dynamic warp speed"),
+        MovementMode::Warp { warp_speed_au_s, phase, .. } => {
+            assert_eq!(warp_speed_au_s, exp_warp_spd, "dynamic warp speed");
+            assert_eq!(phase, WarpPhase::Aligning, "initial warp starts in Aligning");
+        }
         ref other => panic!("Expected warp mode, got {other:?}"),
     }
 
-    // BF-BM-01: Already in warp returns ShipAlreadyInWarp
+    // #1454: `WarpCommand::WarpTo` accepts re-warp while still in `WarpPhase::Aligning`.
+    let align_rewarp = ctx
+        .dispatch_rpc(&mut sess1, "beyonce", None, "CmdGotoBookmark", &[PyRep::Integer(bm_far_id)], &HashMap::new(), None)
+        .await
+        .expect("CmdGotoBookmark far while aligning must succeed");
+    assert_eq!(align_rewarp, PyRep::None);
+
+    // Advance ship1 out of `Aligning` into active warp tunnel before checking `ShipAlreadyInWarp`.
+    for _ in 0..20 {
+        handle.step_manual(1.0).await.unwrap();
+        let mode = handle
+            .test_with_ballpark_async(move |bp| bp.balls.get(&ship1).expect("ship1 ball").mode.clone())
+            .await;
+        if matches!(mode, MovementMode::Warp { phase: WarpPhase::Accelerating | WarpPhase::Cruising, .. }) {
+            break;
+        }
+    }
+    let active_mode = handle
+        .test_with_ballpark_async(move |bp| bp.balls.get(&ship1).expect("ship1 ball").mode.clone())
+        .await;
+    assert!(
+        matches!(active_mode, MovementMode::Warp { phase: WarpPhase::Accelerating | WarpPhase::Cruising, .. }),
+        "Expected active warp phase before ShipAlreadyInWarp check, got {active_mode:?}"
+    );
+
+    // BF-BM-01: Already in active warp tunnel returns ShipAlreadyInWarp
     let warp_err = ctx.dispatch_rpc(&mut sess1, "beyonce", None, "CmdGotoBookmark", &[PyRep::Integer(bm_far_id)], &HashMap::new(), None).await.unwrap_err();
     assert_eq!(warp_err.code, "ShipAlreadyInWarp");
 
