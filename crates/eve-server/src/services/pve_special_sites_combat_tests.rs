@@ -2960,6 +2960,13 @@ async fn ensure_seasonal_event_sites_rolls_back_all_stores_and_balls_on_spawn_fa
                 .is_none_or(|v| v.iter().all(|a| !a.anomaly_id.starts_with("dng-"))),
             "cosmic_anomalies must roll back on ball spawn failure"
         );
+        assert_eq!(
+            try_load_seasonal_system_cooldown(snap, sys_id)
+                .unwrap()
+                .spawn_seq,
+            0,
+            "failed spawn rollback must restore seasonal spawn_seq to 0"
+        );
     });
     let exp_left = crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
         reg.sites_by_system
@@ -3009,6 +3016,10 @@ async fn ensure_seasonal_event_sites_rolls_back_all_stores_and_balls_on_spawn_fa
             snap.cosmic_anomalies
                 .get(&sys_id)
                 .is_none_or(|v| v.iter().all(|a| !a.anomaly_id.starts_with("dng-")))
+        );
+        assert!(
+            try_load_seasonal_system_cooldown(snap, sys_id).is_err(),
+            "corrupt seasonal cooldown entry must remain unmasked on aborted reservation"
         );
     });
 }
@@ -3103,7 +3114,27 @@ async fn on_seasonal_relay_hacked_validates_pilot_and_bypasses_em_shield_resists
         1_000.0
     );
 
-    // 4. Valid in-space pilot reduces boss shield by exact 45% regardless of 95% EM resist.
+    // 4. Valid in-space pilot reduces boss shield by exact 45% regardless of 95% EM resist
+    //    and broadcasts `OnDamageStateChange` to grid observers.
+    let observer_pos = DVec3::from_array(details.site_position) + DVec3::new(1_000.0, 0.0, 0.0);
+    let mut observer_ball = make_site_npc_ball(ship_id, 587, observer_pos);
+    observer_ball.radius = 40.0;
+    let observer_cs = eve_destiny::CombatState {
+        shield_hp: 5_000.0,
+        max_shield_hp: 5_000.0,
+        armor_hp: 5_000.0,
+        max_armor_hp: 5_000.0,
+        structure_hp: 5_000.0,
+        max_structure_hp: 5_000.0,
+        signature_radius: 40.0,
+        ..Default::default()
+    };
+    let _ = sys_handle
+        .spawn_ball_with_combat(observer_ball, observer_cs)
+        .await;
+    let _ = sys_handle.push_set_state(ship_id).await.unwrap();
+    let _ = sys_handle.drain_observer_updates(ship_id).await.unwrap();
+
     ctx.db.with_mut_snapshot(|snap| {
         snap.characters.get_mut(&pilot).unwrap().solar_system_id = sys_id;
     });
@@ -3117,6 +3148,18 @@ async fn on_seasonal_relay_hacked_validates_pilot_and_bypasses_em_shield_resists
     assert!(
         (shield_after - 550.0).abs() < 1e-6,
         "relay hack must reduce boss shield by exact 45% without EM resist attenuation (got {shield_after})"
+    );
+    let (_tick, obs_events, _pyrep) = sys_handle.drain_observer_updates(ship_id).await.unwrap();
+    assert!(
+        obs_events.iter().any(|ev| matches!(
+            ev,
+            eve_destiny::DestinyEvent::OnDamageStateChange {
+                ball_id,
+                shield_ratio,
+                ..
+            } if *ball_id == site.boss_npc_ball_id && (*shield_ratio - 0.55).abs() < 1e-6
+        )),
+        "expected OnDamageStateChange for boss after relay hack, got: {obs_events:?}"
     );
     assert!(
         ctx.db
@@ -3133,5 +3176,199 @@ async fn on_seasonal_relay_hacked_validates_pilot_and_bypasses_em_shield_resists
             .unwrap()
             .shield_hp,
         shield_after
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expire_restores_legacy_seasonal_site_position_consistently_with_spawns() {
+    let sde = shared_sde();
+    let sys_id: SolarSystemId = 30_000_142;
+    let pilot = 96_065_001_i64;
+    let ship_id = 96_065_101_i64;
+    let now_sec = 1_776_540_000_u64;
+    let ctx = setup_seasonal_test_ctx(
+        Arc::clone(&sde),
+        now_sec,
+        2026_065,
+        "Winter Nexus",
+        3,
+        pilot,
+        ship_id,
+        sys_id,
+    );
+    let saved_cfg = ctx
+        .db
+        .with_mut_snapshot(|snap| snap.seasons_and_campaigns.season_configuration.take());
+    let sys_handle = ctx
+        .systems
+        .wake_for_gm_command_async(sys_id, "WarmBeforeLegacyExpire")
+        .await
+        .expect("wake system actor");
+    let _ = sys_handle.get_ball_snapshot(0).await;
+
+    let (season_cfg, now_ft) = ctx.db.with_mut_snapshot(|snap| {
+        snap.seasons_and_campaigns.season_configuration = saved_cfg.clone();
+        (
+            saved_cfg.expect("season config"),
+            crate::sp6_lifecycle::unix_to_filetime(now_sec),
+        )
+    });
+    let spec = resolve_seasonal_event_spec(&sde, &season_cfg, sys_id);
+    let inst_active = 220_065_001_i64;
+    let boss_active = 220_065_002_i64;
+    let escort_1 = 220_065_003_i64;
+    let escort_2 = 220_065_004_i64;
+    let relay_active = 220_065_005_i64;
+    let inst_expired = 220_065_010_i64;
+    let active_exp_id = format!("SHK-{}-{inst_active}", spec.dungeon_id);
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.pve_special_sites.seasonal_event_sites.insert(
+            sys_id,
+            vec![
+                eve_db::SeasonalEventSiteRecord {
+                    instance_id: inst_active,
+                    season_id: season_cfg.season_id,
+                    dungeon_id: spec.dungeon_id,
+                    dungeon_name: spec.dungeon_name.clone(),
+                    solar_system_id: sys_id,
+                    window_start_ft: season_cfg.start_time_ft,
+                    window_end_ft: season_cfg.end_time_ft,
+                    boss_npc_ball_id: boss_active,
+                    boss_type_id: spec.boss_type_id,
+                    escort_ball_ids: vec![escort_1, escort_2],
+                    reward_isk: spec.reward_isk,
+                    reward_points: spec.reward_points,
+                    loot_type_id: spec.crate_type_id,
+                    completed: false,
+                },
+                eve_db::SeasonalEventSiteRecord {
+                    instance_id: inst_expired,
+                    season_id: season_cfg.season_id,
+                    dungeon_id: spec.dungeon_id,
+                    dungeon_name: spec.dungeon_name.clone(),
+                    solar_system_id: sys_id,
+                    window_start_ft: 1,
+                    window_end_ft: now_ft - 1,
+                    boss_npc_ball_id: 220_065_011,
+                    boss_type_id: spec.boss_type_id,
+                    escort_ball_ids: Vec::new(),
+                    reward_isk: spec.reward_isk,
+                    reward_points: spec.reward_points,
+                    loot_type_id: spec.crate_type_id,
+                    completed: false,
+                },
+            ],
+        );
+        // Legacy serialized details omitting `site_position` (serde default `[0.0, 0.0, 0.0]`).
+        let legacy_details_json = serde_json::json!({
+            "instance_id": inst_active,
+            "season_theme": spec.theme.label(),
+            "dungeon_id": spec.dungeon_id,
+            "dungeon_name": spec.dungeon_name,
+            "faction_id": spec.faction_id,
+            "boss_type_id": spec.boss_type_id,
+            "escort_type_id": spec.escort_type_id,
+            "relay_ball_id": relay_active,
+            "relay_type_id": spec.relay_type_id,
+            "relay_hacked": false,
+            "exploration_site_id": active_exp_id,
+            "crate_type_id": spec.crate_type_id,
+            "crate_loot_pool": spec.crate_loot_pool,
+        })
+        .to_string();
+        snap.quasar_state_blobs.insert(
+            crate::services::pve_special_sites::quasar_blob_key(
+                SEASONAL_DETAILS_DOMAIN,
+                &inst_active,
+            ),
+            legacy_details_json,
+        );
+        snap.cosmic_anomalies.insert(
+            sys_id,
+            vec![eve_db::CosmicAnomalyRecord {
+                anomaly_id: format!("dng-{}-{inst_active}", spec.dungeon_id),
+                solar_system_id: sys_id,
+                anomaly_type: "SeasonalEventSite".to_string(),
+                name: spec.dungeon_name.clone(),
+                position: [1.5e11, 2.0e10, -1.0e11],
+                signal_strength: 1.0,
+                ore_types: Vec::new(),
+                remaining_volume: 0.0,
+                created_unix: now_sec,
+                lifetime_seconds: 86_400,
+                cleared: false,
+            }],
+        );
+    });
+
+    crate::services::pve_special_sites_seasonal::expire_seasonal_event_sites_for_system_sync(
+        sde.as_ref(),
+        &ctx.db,
+        &ctx.systems,
+        Some(&sys_handle),
+        sys_id,
+        now_sec,
+    );
+
+    let expected_site_pos = ctx.db.with_snapshot(|snap| {
+        let details = try_load_seasonal_site_detail(snap, inst_active)
+            .unwrap()
+            .expect("legacy active details");
+        assert_eq!(details.site_position, [0.0, 0.0, 0.0]);
+        let resolved =
+            resolve_seasonal_site_position(&sde, sys_id, inst_active, Some(&details));
+        assert_ne!(resolved, [0.0, 0.0, 0.0]);
+        assert!(resolved.iter().all(|v| v.is_finite()));
+        let active = &snap.pve_special_sites.seasonal_event_sites[&sys_id];
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].instance_id, inst_active);
+        assert_eq!(
+            snap.item_positions.get(&relay_active).copied(),
+            Some([resolved[0], resolved[1] + 2_200.0, resolved[2]]),
+            "expire must restore relay item_positions using resolve_seasonal_site_position, not star origin"
+        );
+        resolved
+    });
+
+    let exp_pos = crate::services::pve_exploration::read_pve_exploration_reg(&ctx, |reg| {
+        reg.sites_by_system
+            .get(&sys_id)
+            .and_then(|v| v.iter().find(|s| s.site_id == active_exp_id))
+            .map(|s| s.position)
+    });
+    assert_eq!(
+        exp_pos,
+        Some(expected_site_pos),
+        "expire must restore SHK-* exploration site position to resolve_seasonal_site_position"
+    );
+
+    let live = ensure_seasonal_event_sites_for_system(&ctx, sys_id).await;
+    assert_eq!(live.len(), 1);
+    let (_, boss_ball) = sys_handle
+        .get_ball_snapshot(boss_active)
+        .await
+        .unwrap()
+        .expect("spawned boss ball");
+    let (_, relay_ball) = sys_handle
+        .get_ball_snapshot(relay_active)
+        .await
+        .unwrap()
+        .expect("spawned relay ball");
+    assert_eq!(
+        [boss_ball.position.x, boss_ball.position.y, boss_ball.position.z],
+        [
+            expected_site_pos[0] + 2_500.0,
+            expected_site_pos[1],
+            expected_site_pos[2],
+        ]
+    );
+    assert_eq!(
+        [relay_ball.position.x, relay_ball.position.y, relay_ball.position.z],
+        [
+            expected_site_pos[0],
+            expected_site_pos[1] + 2_200.0,
+            expected_site_pos[2],
+        ]
     );
 }

@@ -352,6 +352,7 @@ fn make_seasonal_exploration_site(
 }
 
 fn expire_and_prepare_seasonal_sites_in_locks(
+    sde: &eve_sde::SdeRegistry,
     db: &WorldRepository,
     systems: &SystemRegistry,
     sys_id: SolarSystemId,
@@ -457,6 +458,8 @@ fn expire_and_prepare_seasonal_sites_in_locks(
         let mut expected_alive_balls = Vec::new();
         for site in &active {
             if let Some(d) = details_map.get(&site.instance_id) {
+                let site_pos =
+                    resolve_seasonal_site_position(sde, sys_id, site.instance_id, Some(d));
                 if d.relay_ball_id != 0 && d.relay_type_id != 0 {
                     if !snap.transient_items.contains_key(&d.relay_ball_id)
                         && !snap.items.contains_key(&d.relay_ball_id)
@@ -473,13 +476,17 @@ fn expire_and_prepare_seasonal_sites_in_locks(
                             ..Default::default()
                         });
                     }
-                    snap.item_positions.entry(d.relay_ball_id).or_insert_with(|| {
-                        [
-                            d.site_position[0],
-                            d.site_position[1] + 2_200.0,
-                            d.site_position[2],
-                        ]
-                    });
+                    let relay_pos = [site_pos[0], site_pos[1] + 2_200.0, site_pos[2]];
+                    match snap.item_positions.get_mut(&d.relay_ball_id) {
+                        Some(existing)
+                            if existing.iter().all(|v| v.is_finite())
+                                && *existing != [0.0, 0.0, 0.0]
+                                && *existing != [0.0, 2_200.0, 0.0] => {}
+                        Some(existing) => *existing = relay_pos,
+                        None => {
+                            snap.item_positions.insert(d.relay_ball_id, relay_pos);
+                        }
+                    }
                     if !d.exploration_site_id.is_empty() {
                         let anom_id = format!("dng-{}-{}", site.dungeon_id, site.instance_id);
                         let created_unix = active_anom_created
@@ -491,7 +498,7 @@ fn expire_and_prepare_seasonal_sites_in_locks(
                             site.dungeon_id,
                             site.dungeon_name.clone(),
                             sys_id,
-                            d.site_position,
+                            site_pos,
                             d.relay_ball_id,
                             created_unix,
                         ));
@@ -527,7 +534,14 @@ fn expire_and_prepare_seasonal_sites_in_locks(
                 let mut changed = false;
                 let sites = reg.sites_by_system.entry(sys_id).or_default();
                 for entry in active_exp_restore {
-                    if !sites.iter().any(|s| s.site_id == entry.site_id) {
+                    if let Some(existing) = sites.iter_mut().find(|s| s.site_id == entry.site_id) {
+                        if !existing.position.iter().all(|v| v.is_finite())
+                            || existing.position == [0.0, 0.0, 0.0]
+                        {
+                            existing.position = entry.position;
+                            changed = true;
+                        }
+                    } else {
                         sites.push(entry);
                         changed = true;
                     }
@@ -1128,10 +1142,12 @@ fn rollback_failed_seasonal_reservation(
     let now_sec = ctx.now_unix();
     let res = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), String> {
         let mut did = 0_u32;
+        let mut removed_site = false;
         if let Some(list) = snap.pve_special_sites.seasonal_event_sites.get_mut(&sys_id) {
             list.retain(|s| {
                 if s.instance_id == instance_id {
                     did = s.dungeon_id;
+                    removed_site = true;
                     false
                 } else {
                     true
@@ -1154,10 +1170,12 @@ fn rollback_failed_seasonal_reservation(
         }
         let can_ids = if relay_bid != 0 { vec![relay_bid] } else { Vec::new() };
         remove_seasonal_exploration_sites_in_snap(snap, sys_id, now_sec, &exp_ids, &can_ids)?;
-        let mut sys_cd = try_load_seasonal_system_cooldown(snap, sys_id)?;
-        if sys_cd.spawn_seq > 0 {
-            sys_cd.spawn_seq -= 1;
-            try_save_seasonal_system_cooldown(snap, sys_id, &sys_cd)?;
+        if removed_site {
+            let mut sys_cd = try_load_seasonal_system_cooldown(snap, sys_id)?;
+            if sys_cd.spawn_seq > 0 {
+                sys_cd.spawn_seq -= 1;
+                try_save_seasonal_system_cooldown(snap, sys_id, &sys_cd)?;
+            }
         }
         Ok(())
     });
@@ -1303,7 +1321,7 @@ fn sync_seasonal_event_sites_with_target(
         return;
     }
     let prepared = expire_and_prepare_seasonal_sites_in_locks(
-        db, systems, sys_id, now_ft, now_sec,
+        sde, db, systems, sys_id, now_ft, now_sec,
     );
     for bid in prepared
         .expired_balls
@@ -1399,6 +1417,7 @@ pub(crate) fn sync_seasonal_event_sites_in_seed_ctx(
 
 /// Expires stale or out-of-window seasonal event sites for `sys_id` synchronously (`#1542`).
 pub(crate) fn expire_seasonal_event_sites_for_system_sync(
+    sde: &eve_sde::SdeRegistry,
     db: &WorldRepository,
     systems: &SystemRegistry,
     handle_opt: Option<&crate::system_actor::SystemHandle>,
@@ -1428,7 +1447,7 @@ pub(crate) fn expire_seasonal_event_sites_for_system_sync(
         return;
     }
     let prepared = expire_and_prepare_seasonal_sites_in_locks(
-        db, systems, sys_id, now_ft, now_sec,
+        sde, db, systems, sys_id, now_ft, now_sec,
     );
     if let Some(handle) = handle_opt {
         for bid in prepared
@@ -1538,7 +1557,7 @@ async fn ensure_seasonal_event_sites_inner(
     };
 
     let prepared = expire_and_prepare_seasonal_sites_in_locks(
-        &ctx.db, &ctx.systems, sys_id, now_ft, now_sec,
+        ctx.sde.as_ref(), &ctx.db, &ctx.systems, sys_id, now_ft, now_sec,
     );
 
     if !prepared.expired_balls.is_empty() || !prepared.expired_relay_balls.is_empty() {

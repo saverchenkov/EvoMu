@@ -842,7 +842,6 @@ fn deposit_loot_into_target_in_snapshot(
     ship_id: i64,
     loot_vol: f64,
 ) -> (i64, Option<i64>, u32) {
-    let cont_type = crate::services::pve_special_sites_combat::resolve_loot_container_type_id(sde);
     let ship_can_hold = if ship_id > 0 {
         if let Some(ship_item) = snap.items.get(&ship_id) {
             if let Some(st) = sde.types.get(&ship_item.type_id) {
@@ -877,8 +876,10 @@ fn deposit_loot_into_target_in_snapshot(
     };
 
     if ship_can_hold {
-        (ship_id, None, cont_type)
+        (ship_id, None, 0)
     } else {
+        let cont_type =
+            crate::services::pve_special_sites_combat::resolve_loot_container_type_id(sde);
         let cid = snap.alloc_entity_id();
         snap.items.insert(
             cid,
@@ -1489,13 +1490,13 @@ pub async fn complete_special_dungeon_instance(
                         .begin_special_site_ball_spawn(caller_sys, next_room.beacon_ball_id)
                         .await
                     {
-                        match sys_handle
-                            .spawn_ball(make_site_npc_ball(
-                                next_room.beacon_ball_id,
-                                42_538,
-                                DVec3::new(12_000.0, 0.0, 0.0),
-                            ))
-                            .await
+                        let mut beacon = make_site_npc_ball(
+                            next_room.beacon_ball_id,
+                            42_538,
+                            DVec3::new(12_000.0, 0.0, 0.0),
+                        );
+                        beacon.mode = eve_destiny::MovementMode::Rigid;
+                        match sys_handle.spawn_ball(beacon).await
                         {
                             Ok(_) => spawn_guard.confirm(),
                             Err(err) => tracing::warn!(

@@ -445,11 +445,13 @@ impl SystemContentProvider for SpecialSitesContentProvider {
     }
 
     fn expire(&self, ctx: &SystemContentMaintenanceContext<'_>) -> Result<(), String> {
+        let sde = ctx.sde.cloned().unwrap_or_else(|| Arc::clone(&self.sde));
         let db = ctx.db.cloned().unwrap_or_else(|| Arc::clone(&self.db));
         if !is_db_writer_uncontended(&db) {
             return Ok(());
         }
         super::pve_special_sites_seasonal::expire_seasonal_event_sites_for_system_sync(
+            sde.as_ref(),
             db.as_ref(),
             ctx.registry,
             Some(ctx.handle),

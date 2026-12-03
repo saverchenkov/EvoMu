@@ -291,18 +291,15 @@ fn prepare_legacy_seasonal_details_migration(
         return Ok((true, Vec::new()));
     };
     let mut migrated = Vec::new();
-    for d in legacy.values() {
-        if exclude_instance_id == Some(d.instance_id) {
+    for (map_key, d) in &legacy {
+        if exclude_instance_id == Some(*map_key) {
             continue;
         }
-        let sib_key = quasar_blob_key(SEASONAL_DETAILS_DOMAIN, &d.instance_id);
+        let sib_key = quasar_blob_key(SEASONAL_DETAILS_DOMAIN, map_key);
         // Never overwrite newer per-site quasar_state_blobs rows with older legacy owner_notes entries.
         if !snap.quasar_state_blobs.contains_key(&sib_key) {
             let sib_json = serde_json::to_string(d).map_err(|err| {
-                format!(
-                    "failed migrating seasonal details for instance {}: {err}",
-                    d.instance_id
-                )
+                format!("failed migrating seasonal details for instance {map_key}: {err}")
             })?;
             migrated.push((sib_key, sib_json));
         }
@@ -1242,13 +1239,13 @@ pub async fn on_special_site_npc_destroyed_core(
                     .begin_special_site_ball_spawn(solar_system_id, next_room.beacon_ball_id)
                     .await
                 {
-                    match sys_handle
-                        .spawn_ball(make_site_npc_ball(
-                            next_room.beacon_ball_id,
-                            42_538,
-                            DVec3::new(12_000.0, 0.0, 0.0),
-                        ))
-                        .await
+                    let mut beacon = make_site_npc_ball(
+                        next_room.beacon_ball_id,
+                        42_538,
+                        DVec3::new(12_000.0, 0.0, 0.0),
+                    );
+                    beacon.mode = eve_destiny::MovementMode::Rigid;
+                    match sys_handle.spawn_ball(beacon).await
                     {
                         Ok(_) => spawn_guard.confirm(),
                         Err(err) => tracing::warn!(
@@ -1758,13 +1755,35 @@ pub(crate) async fn on_seasonal_relay_hacked(
     let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
         return;
     };
-    let _ = sys_handle
-        .modify_combat_state(boss_bid, |cs| {
+    let shield_lowered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&shield_lowered);
+    if let Ok(Some(updated)) = sys_handle
+        .modify_combat_state(boss_bid, move |cs| {
             if cs.shield_hp > 20.0 {
                 cs.shield_hp = (cs.shield_hp * 0.55).max(1.0);
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         })
-        .await;
+        .await
+    {
+        if shield_lowered.load(std::sync::atomic::Ordering::Relaxed) {
+            let _ = sys_handle
+                .emit_destiny_event(
+                    boss_bid,
+                    eve_destiny::DestinyEvent::OnDamageStateChange {
+                        ball_id: boss_bid,
+                        shield_ratio: (updated.shield_hp / updated.max_shield_hp.max(1.0))
+                            .clamp(0.0, 1.0),
+                        armor_ratio: (updated.armor_hp / updated.max_armor_hp.max(1.0))
+                            .clamp(0.0, 1.0),
+                        structure_ratio: (updated.structure_hp
+                            / updated.max_structure_hp.max(1.0))
+                            .clamp(0.0, 1.0),
+                    },
+                )
+                .await;
+        }
+    }
 }
 
 pub(crate) fn active_season_in_snapshot(
