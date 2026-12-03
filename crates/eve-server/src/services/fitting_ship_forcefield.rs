@@ -30,20 +30,18 @@ pub(crate) fn hash_ship_password(password: &str) -> String {
     )
 }
 
-/// Constant-time verification of a raw plaintext `candidate` password against a stored
-/// ship / POS forcefield record (`sha256$shippw$` digest or legacy plaintext) (`CMB-69`).
+/// Constant-time comparison of two plaintext ship / POS forcefield passwords (`CMB-69`).
 ///
-/// Always hashes `candidate` and compares fixed-length digests without sniffing `candidate`
-/// for `SHIP_PASSWORD_HASH_PREFIX`, preventing pass-the-hash while supporting literal
-/// plaintext passwords that begin with the prefix.
-pub(crate) fn verify_ship_password(stored: &str, candidate: &str) -> bool {
-    let candidate_digest = hash_ship_password(candidate);
-    if stored.starts_with(SHIP_PASSWORD_HASH_PREFIX) {
-        constant_time_eq(stored.as_bytes(), candidate_digest.as_bytes())
-    } else {
-        let stored_digest = hash_ship_password(stored);
-        constant_time_eq(stored_digest.as_bytes(), candidate_digest.as_bytes())
-    }
+/// While `ship.SetShipPassword` persists raw client strings in Track 1 (write-side
+/// hashing cutover is deferred to Track 2 alongside all `ship_password_snap` readers),
+/// both sides are hashed unconditionally without prefix sniffing so client-supplied
+/// `sha256$shippw$...` digests cannot pass-the-hash and literal prefix tower passwords
+/// continue to verify end-to-end.
+pub(crate) fn ship_passwords_match(ship_pw: &str, tower_pw: &str) -> bool {
+    constant_time_eq(
+        hash_ship_password(ship_pw).as_bytes(),
+        hash_ship_password(tower_pw).as_bytes(),
+    )
 }
 
 fn err(code: &str, message: impl Into<String>) -> BridgeRpcError {
@@ -108,7 +106,7 @@ pub fn can_enter_forcefield_in_snap_at(
             let ship_pw = fitting_containers_ships::ship_password_snap(snap, ship_id);
             return ship_pw
                 .as_deref()
-                .is_some_and(|stored| verify_ship_password(stored, pw));
+                .is_some_and(|stored| ship_passwords_match(stored, pw));
         }
     }
     false

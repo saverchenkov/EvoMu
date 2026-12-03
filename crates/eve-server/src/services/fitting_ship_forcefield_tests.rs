@@ -748,29 +748,31 @@ fn cmb69_cmb70_cmb71_password_hashing_fleet_on_grid_config_access_and_rpc_args()
     let outsider_ship = 1_512_100_003_i64;
     let tower_id = 1_512_100_010_i64;
 
-    // CMB-69: Domain-separated SHA-256 hashing & constant-time verification without pass-the-hash
+    // CMB-69: Domain-separated SHA-256 hashing & constant-time comparison without prefix sniffing
     let hashed = hash_ship_password("top-secret-pw");
     assert!(hashed.starts_with(SHIP_PASSWORD_HASH_PREFIX));
     assert!(!hashed.contains("top-secret-pw"));
-    assert!(verify_ship_password(&hashed, "top-secret-pw"));
+    assert!(ship_passwords_match("top-secret-pw", "top-secret-pw"));
     assert!(
-        !verify_ship_password(&hashed, &hashed),
-        "raw digest passed as candidate must be rejected (no pass-the-hash)"
+        !ship_passwords_match(&hashed, "top-secret-pw"),
+        "raw digest passed as ship password must be rejected (no pass-the-hash)"
     );
     assert!(
-        !verify_ship_password("top-secret-pw", &hashed),
-        "raw digest passed against legacy plaintext must be rejected"
+        !ship_passwords_match("top-secret-pw", &hashed),
+        "raw digest passed as tower password must not match plaintext"
     );
     let literal_prefix_pw = format!("{SHIP_PASSWORD_HASH_PREFIX}literal-plaintext-pass");
     let literal_prefix_hashed = hash_ship_password(&literal_prefix_pw);
     assert!(
-        verify_ship_password(&literal_prefix_hashed, &literal_prefix_pw),
-        "plaintext password literally starting with hash prefix must still verify"
+        ship_passwords_match(&literal_prefix_pw, &literal_prefix_pw),
+        "plaintext password literally starting with hash prefix must verify"
     );
-    assert!(!verify_ship_password(&literal_prefix_hashed, &literal_prefix_hashed));
-    assert!(verify_ship_password("top-secret-pw", "top-secret-pw"));
-    assert!(!verify_ship_password(&hashed, "wrong-pw"));
-    assert!(!verify_ship_password("top-secret-pw", "short"));
+    assert!(
+        !ship_passwords_match(&literal_prefix_hashed, &literal_prefix_pw),
+        "raw digest of literal-prefix password must be rejected"
+    );
+    assert!(!ship_passwords_match("top-secret-pw", "wrong-pw"));
+    assert!(!ship_passwords_match("top-secret-pw", "short"));
 
     ctx.db.with_mut_snapshot(|snap| {
         let base_ch = snap.characters.values().next().cloned().expect("seed char");
@@ -838,12 +840,68 @@ fn cmb69_cmb70_cmb71_password_hashing_fleet_on_grid_config_access_and_rpc_args()
                 ..Default::default()
             },
         );
-        // Hashed ship password verifies against POS tower password in can_enter_forcefield_in_snap_at
-        let mut cfg = fitting_containers_ships::ship_access_config_snap(snap, outsider_ship);
-        cfg.password = Some(hashed.clone());
-        fitting_containers_ships::set_ship_access_config_snap(snap, outsider_ship, &cfg, 1).unwrap();
     });
+    let outsider_sess = SessionState {
+        user_id: Some(outsider_id as u64),
+        character_id: Some(outsider_id),
+        solar_system_id: Some(sys_id),
+        ship_id: Some(outsider_ship),
+        ..Default::default()
+    };
+    // Pass-the-hash regression: setting ship password to the raw `sha256$shippw$...` digest
+    // via `SetShipPassword` must be denied forcefield entry.
+    ship_configuration(
+        &ctx,
+        &outsider_sess,
+        "SetShipPassword",
+        &[PyRep::String(hashed.clone())],
+    )
+    .expect("SetShipPassword accepts string payload");
+    assert!(
+        !can_enter_forcefield(&ctx, outsider_id, outsider_ship, tower_id),
+        "outsider using raw sha256$shippw$ digest must be denied POS forcefield entry"
+    );
+    // Legitimate plaintext password enters forcefield end-to-end.
+    ship_configuration(
+        &ctx,
+        &outsider_sess,
+        "SetShipPassword",
+        &[PyRep::String("top-secret-pw".into())],
+    )
+    .expect("SetShipPassword plaintext");
     assert!(can_enter_forcefield(&ctx, outsider_id, outsider_ship, tower_id));
+
+    // Literal-prefix tower password regression: a tower password starting with
+    // `sha256$shippw$` must accept the exact literal plaintext via SetShipPassword
+    // while still rejecting a digest of that literal password.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.starbase_settings
+            .get_mut(&tower_id)
+            .expect("tower settings")
+            .password = Some(literal_prefix_pw.clone());
+    });
+    ship_configuration(
+        &ctx,
+        &outsider_sess,
+        "SetShipPassword",
+        &[PyRep::String(literal_prefix_hashed.clone())],
+    )
+    .expect("SetShipPassword digest of literal-prefix password");
+    assert!(
+        !can_enter_forcefield(&ctx, outsider_id, outsider_ship, tower_id),
+        "digest of literal-prefix password must be rejected"
+    );
+    ship_configuration(
+        &ctx,
+        &outsider_sess,
+        "SetShipPassword",
+        &[PyRep::String(literal_prefix_pw.clone())],
+    )
+    .expect("SetShipPassword literal-prefix plaintext");
+    assert!(
+        can_enter_forcefield(&ctx, outsider_id, outsider_ship, tower_id),
+        "literal-prefix plaintext tower password must be accepted end-to-end"
+    );
 
     // CMB-70: GetShipConfiguration allows owner and on-grid fleetmate, rejects off-grid fleetmate,
     // docked fleetmate, wrong-system fleetmate, and on-grid non-fleet outsider.
@@ -890,13 +948,6 @@ fn cmb69_cmb70_cmb71_password_hashing_fleet_on_grid_config_access_and_rpc_args()
     );
 
     // Non-fleet outsider even on grid -> OwnershipViolation
-    let outsider_sess = SessionState {
-        user_id: Some(outsider_id as u64),
-        character_id: Some(outsider_id),
-        solar_system_id: Some(sys_id),
-        ship_id: Some(outsider_ship),
-        ..Default::default()
-    };
     assert_eq!(
         ship_configuration(
             &ctx,
