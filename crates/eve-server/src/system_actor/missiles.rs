@@ -393,11 +393,17 @@ pub(crate) fn flush_pending_missile_launches(
             };
             let initial_vel = vel_dir * launch.max_velocity_ms;
 
-            let (ammo_group_id, ammo_mass) = sde_opt
+            let (ammo_group_id, ammo_mass, ammo_name) = sde_opt
                 .as_ref()
                 .and_then(|sde| sde.types.get(&launch.ammo_type_id))
-                .map(|t| (t.group_id as u32, t.mass.max(1.0)))
-                .unwrap_or((384, 100.0));
+                .map(|t| {
+                    (
+                        t.group_id as u32,
+                        t.mass.max(1.0),
+                        (!t.name.is_empty()).then(|| t.name.clone()),
+                    )
+                })
+                .unwrap_or((384, 100.0, None));
 
             let ball = Ball {
                 id: ball_id,
@@ -432,6 +438,7 @@ pub(crate) fn flush_pending_missile_launches(
                 alliance_id: launch.alliance_id,
                 source_ship_id: Some(launch.attacker_ship_id),
                 launch_modules: vec![launch.launcher_module_id],
+                name: ammo_name,
                 ..SlimItemMeta::default()
             };
             spawn_items.push((ball, cs, Some(slim)));
@@ -474,5 +481,98 @@ pub(crate) fn flush_pending_missile_launches(
         ballpark.spawn_balls_batched(spawn_items);
         active_missiles.extend(newly_active);
         pending_deploy_fx.extend(fx_batches.into_values());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flushed_guided_missile_populates_slim_item_meta_and_wire_name_from_sde() {
+        let sde = Arc::new(SdeRegistry::with_canonical_seed());
+        let ammo_type = sde
+            .types
+            .values()
+            .find(|t| t.category_id == 8 && t.group_id == 384 && !t.name.is_empty())
+            .expect("light missile ammo in canonical SDE");
+        let ammo_type_id = ammo_type.type_id;
+        let expected_name = ammo_type.name.clone();
+
+        let mut bp = Ballpark::new(30_000_142);
+        bp.current_tick = 5;
+        for (id, pos) in [
+            (100_001_i64, DVec3::ZERO),
+            (100_002_i64, DVec3::new(10_000.0, 0.0, 0.0)),
+        ] {
+            bp.add_ball(Ball {
+                id,
+                type_id: 587,
+                position: pos,
+                velocity: DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 1.0,
+                mass: 1_000_000.0,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            });
+            bp.combat_states.insert(
+                id,
+                CombatState {
+                    structure_hp: 500.0,
+                    max_structure_hp: 500.0,
+                    ..Default::default()
+                },
+            );
+        }
+
+        let mut pending_launches = vec![PendingMissileLaunch {
+            queued_tick: 4,
+            char_id: 90_000_001,
+            owner_id: 90_000_001,
+            corp_id: 98_000_001,
+            alliance_id: -1,
+            attacker_ship_id: 100_001,
+            target_ball_id: 100_002,
+            master_module_id: 200_001,
+            launcher_module_id: 200_001,
+            module_type_id: 2_410,
+            ammo_type_id,
+            max_velocity_ms: 2_500.0,
+            flight_time_s: 5.0,
+            ball_radius: 5.0,
+            explosion_radius_m: 40.0,
+            explosion_velocity_ms: 150.0,
+            drf: 0.5,
+            damage_vector: DamageVector::default(),
+            duration_ms: 2_000.0,
+        }];
+        let mut active_missiles = Vec::new();
+        let mut pending_fx = Vec::new();
+        let mut next_bid = MIN_MISSILE_BALL_ID;
+        let sde_opt = Some(sde);
+
+        flush_pending_missile_launches(
+            &mut bp,
+            &mut pending_launches,
+            &mut active_missiles,
+            &mut pending_fx,
+            &mut next_bid,
+            &sde_opt,
+        );
+        assert_eq!(active_missiles.len(), 1);
+        let missile_id = active_missiles[0].ball_id;
+        let meta = bp
+            .ball_slim_meta
+            .get(&missile_id)
+            .expect("missile SlimItemMeta");
+        assert_eq!(meta.name.as_deref(), Some(expected_name.as_str()));
+        let ball = bp.balls.get(&missile_id).expect("missile Ball");
+        let slim = eve_destiny::wire::encode_slim_item_with_park(Some(&bp), ball, meta);
+        assert_eq!(
+            slim.dict_get("name"),
+            Some(&eve_proto::PyRep::String(expected_name))
+        );
     }
 }

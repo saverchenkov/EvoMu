@@ -2897,6 +2897,10 @@ impl SystemRegistry {
 
     pub(crate) fn runtime_handle(&self) -> Option<tokio::runtime::Handle> { self.runtime_handle.read().ok().and_then(|g| g.clone()) }
 
+    pub(crate) fn sde(&self) -> Option<&Arc<SdeRegistry>> {
+        self.sde.as_ref()
+    }
+
     /// Reads any explicit system-wide effect override and overlapping list for `solar_system_id`
     /// without blocking on or spawning a solar system actor (`#1583` Track 2).
     pub fn get_system_wide_effects(&self, solar_system_id: SolarSystemId) -> (Option<u32>, Vec<u32>) {

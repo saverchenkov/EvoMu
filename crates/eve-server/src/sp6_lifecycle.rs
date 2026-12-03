@@ -43,7 +43,8 @@ pub use cluster_tick::{
     SYSTEM_STEP_ASK_TIMEOUT,
 };
 pub(crate) use cluster_tick::{
-    populate_persisted_space_objects_with_warps, sweep_expired_cosmic_anomalies_and_signatures,
+    populate_persisted_space_objects_with_warps, resolve_space_item_display_name,
+    sweep_expired_cosmic_anomalies_and_signatures,
 };
 #[cfg(test)]
 pub(crate) use cluster_tick::build_bonused_ship_state_from_snap;
@@ -1897,6 +1898,8 @@ pub fn try_reconnect_character_in_space_sync(
             let corp_id = ch.corporation_id;
             let alliance_id = ch.alliance_id.unwrap_or(-1);
             let sec_status = ch.security_status;
+            let ship_name =
+                resolve_space_item_display_name(snap, &ctx.sde, ship_id, ship_type_id);
 
             let disc_entry = snap
                 .sp6_lifecycle
@@ -1999,6 +2002,7 @@ pub fn try_reconnect_character_in_space_sync(
                 corp_id,
                 alliance_id,
                 sec_status,
+                ship_name,
             ))
         });
         match outcome {
@@ -2027,6 +2031,7 @@ pub fn try_reconnect_character_in_space_sync(
         corp_id,
         alliance_id,
         sec_status,
+        ship_name,
     )) = snapshot_out
     else {
         return Ok(None);
@@ -2165,6 +2170,7 @@ pub fn try_reconnect_character_in_space_sync(
                 alliance_id,
                 security_status: sec_status,
                 is_cloaked: false,
+                name: ship_name,
                 ..Default::default()
             },
             char_id,

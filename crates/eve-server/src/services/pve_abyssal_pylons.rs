@@ -1467,6 +1467,10 @@ fn step_abyssal_hazards_and_pylons_in_ballpark_with_options(
                 mode: eve_destiny::MovementMode::Stop,
             });
             ballpark.combat_states.insert(cap_id, cap_cs);
+            let cap_name = sde_opt
+                .and_then(|s| s.types.get(&670))
+                .map(|t| t.name.clone())
+                .filter(|n| !n.is_empty());
             ballpark.set_ball_slim_meta(
                 cap_id,
                 eve_destiny::SlimItemMeta {
@@ -1478,6 +1482,7 @@ fn step_abyssal_hazards_and_pylons_in_ballpark_with_options(
                     alliance_id: -1,
                     security_status: 0.0,
                     is_cloaked: false,
+                    name: cap_name,
                     ..Default::default()
                 },
             );

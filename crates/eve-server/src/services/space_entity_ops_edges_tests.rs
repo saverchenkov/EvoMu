@@ -1196,3 +1196,116 @@ async fn self_destruct_transfer_corp_asset_turbo_dock_unanchor_shipping_and_gett
         });
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abandon_loot_preserves_wreck_and_custom_container_slim_item_names() {
+    let ctx = test_ctx();
+    let sys_id = 30_000_142_u32;
+    let char_id = 90_000_001_i64;
+    let corp_id = 98_000_001_i64;
+    let ship_id = 210_990_001_i64;
+    let wreck_id = 210_990_002_i64;
+    let can_id = 210_990_003_i64;
+    let expected_wreck_name = ctx
+        .sde
+        .types
+        .get(&26_557)
+        .expect("wreck 26557 in SDE")
+        .name
+        .clone();
+    assert!(!expected_wreck_name.is_empty());
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.solar_system_id = sys_id;
+        }
+        snap.items.insert(
+            wreck_id,
+            make_item(wreck_id, 26_557, char_id, sys_id as i64, InventoryFlag::None, 1),
+        );
+        snap.items.insert(
+            can_id,
+            make_item(can_id, 23, char_id, sys_id as i64, InventoryFlag::None, 1),
+        );
+        snap.item_custom_names
+            .insert(can_id, "Abandoned Loot Box".to_string());
+    });
+
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    for (bid, tid, grp, name) in [
+        (wreck_id, 26_557_u32, 186_u32, expected_wreck_name.clone()),
+        (can_id, 23_u32, 12_u32, "Abandoned Loot Box".to_string()),
+    ] {
+        sys.spawn_ball_with_meta(
+            make_ball(bid, tid, DVec3::new(1_000.0, 0.0, 0.0)),
+            CombatState::default(),
+            eve_destiny::SlimItemMeta {
+                group_id: grp,
+                category_id: 2,
+                owner_id: char_id,
+                corp_id,
+                alliance_id: -1,
+                name: Some(name),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn target ball");
+    }
+
+    let mut sess = make_session(char_id, corp_id, Some(sys_id), Some(ship_id), 0);
+    let uid = ctx.db.with_snapshot(|snap| snap.characters[&char_id].user_id);
+    let _ = ctx
+        .db
+        .acquire_online_lock(uid, sess.session_id, Some(char_id), true, ctx.now_unix());
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let res = handle(
+        &ctx,
+        &mut sess,
+        None,
+        "beyonce",
+        "CmdAbandonLoot",
+        &[PyRep::List(vec![PyRep::Integer(wreck_id), PyRep::Integer(can_id)])],
+        &HashMap::new(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(kv_field(&res, "abandoned"), Some(&PyRep::Bool(true)));
+
+    let wreck_slim = sys
+        .get_ball_slim_item(wreck_id)
+        .await
+        .unwrap()
+        .expect("wreck SlimItem");
+    assert_eq!(
+        wreck_slim.dict_get("name"),
+        Some(&PyRep::String(expected_wreck_name.clone()))
+    );
+    let can_slim = sys
+        .get_ball_slim_item(can_id)
+        .await
+        .unwrap()
+        .expect("container SlimItem");
+    assert_eq!(
+        can_slim.dict_get("name"),
+        Some(&PyRep::String("Abandoned Loot Box".into()))
+    );
+
+    let notifs = ctx.drain_notifications_for_char(char_id);
+    let slim_notifs: Vec<_> = notifs
+        .iter()
+        .filter(|n| n.event == "OnSlimItemChange")
+        .collect();
+    assert_eq!(slim_notifs.len(), 2);
+    assert_eq!(
+        slim_notifs[0].args[1].dict_get("name"),
+        Some(&PyRep::String(expected_wreck_name))
+    );
+    assert_eq!(
+        slim_notifs[1].args[1].dict_get("name"),
+        Some(&PyRep::String("Abandoned Loot Box".into()))
+    );
+}

@@ -546,6 +546,32 @@ pub fn populate_persisted_space_objects(
     )
 }
 
+/// Resolves a space item's wire display name from `item_custom_names` (when its inventory record
+/// still matches `type_id`) or falls back to the non-empty SDE type name.
+pub(crate) fn resolve_space_item_display_name(
+    snap: &eve_db::WorldStateSnapshot,
+    sde: &SdeRegistry,
+    item_id: i64,
+    type_id: u32,
+) -> Option<String> {
+    snap.item_custom_names
+        .get(&item_id)
+        .filter(|n| {
+            !n.is_empty()
+                && snap
+                    .items
+                    .get(&item_id)
+                    .is_some_and(|i| i.type_id == type_id)
+        })
+        .cloned()
+        .or_else(|| {
+            sde.types
+                .get(&type_id)
+                .map(|t| t.name.clone())
+                .filter(|n| !n.is_empty())
+        })
+}
+
 /// Re-materializes persisted in-space objects into `ballpark` and restores authoritative
 /// per-system mid-warp tracking into `warp_state` when initializing a solar system actor (`#1541`).
 pub(crate) fn populate_persisted_space_objects_with_warps(
@@ -765,6 +791,12 @@ pub(crate) fn populate_persisted_space_objects_with_warps(
                 .copied()
                 .unwrap_or([0.0, 0.0, 0.0]);
             let pos = DVec3::from_array(pos_arr);
+            let display_name = snap
+                .item_custom_names
+                .get(&item.item_id)
+                .filter(|n| !n.is_empty())
+                .cloned()
+                .or(type_name);
             let meta = SlimItemMeta {
                 group_id,
                 category_id,
@@ -774,7 +806,7 @@ pub(crate) fn populate_persisted_space_objects_with_warps(
                 alliance_id: -1,
                 security_status: 0.0,
                 is_cloaked: false,
-                name: type_name,
+                name: display_name,
                 ..Default::default()
             };
             let is_sov_command_node = snap.sov_runtime.command_nodes.contains_key(&item.item_id);
@@ -920,6 +952,8 @@ pub(crate) fn populate_persisted_space_objects_with_warps(
                 (MovementMode::Stop, DVec3::ZERO, 0.0)
             };
             let restored_in_warp = matches!(mode, MovementMode::Warp { .. });
+            let ship_name =
+                resolve_space_item_display_name(snap, sde, disc.ship_id, disc.ship_type_id);
             ballpark.set_ball_slim_meta(
                 disc.ship_id,
                 SlimItemMeta {
@@ -930,7 +964,9 @@ pub(crate) fn populate_persisted_space_objects_with_warps(
                     corp_id,
                     alliance_id,
                     security_status: sec_status,
-                    is_cloaked: false, ..Default::default()
+                    is_cloaked: false,
+                    name: ship_name,
+                    ..Default::default()
                 },
             );
             ballpark.add_ball(Ball {
@@ -1016,6 +1052,7 @@ pub(crate) fn populate_persisted_space_objects_with_warps(
                     )
                 })
                 .unwrap_or((1_000_009, -1, 0.0));
+            let ship_name = resolve_space_item_display_name(snap, sde, item.item_id, item.type_id);
             ballpark.set_ball_slim_meta(
                 item.item_id,
                 SlimItemMeta {
@@ -1027,6 +1064,7 @@ pub(crate) fn populate_persisted_space_objects_with_warps(
                     alliance_id,
                     security_status: sec_status,
                     is_cloaked: false,
+                    name: ship_name,
                     ..Default::default()
                 },
             );
@@ -1053,11 +1091,19 @@ pub(crate) fn populate_persisted_space_objects_with_warps(
             if ballpark.balls.contains_key(&p.probe_id) {
                 continue;
             }
-            let (group_id, category_id, mass, radius) = sde
+            let (group_id, category_id, mass, radius, probe_name) = sde
                 .types
                 .get(&p.probe_type_id)
-                .map(|t| (t.group_id, t.category_id, t.mass.max(1.0), t.radius.max(1.0)))
-                .unwrap_or((479, 8, 50.0, 5.0));
+                .map(|t| {
+                    (
+                        t.group_id,
+                        t.category_id,
+                        t.mass.max(1.0),
+                        t.radius.max(1.0),
+                        (!t.name.is_empty()).then(|| t.name.clone()),
+                    )
+                })
+                .unwrap_or((479, 8, 50.0, 5.0, None));
             let (corp_id, alliance_id, sec_status) = snap
                 .characters
                 .get(&p.owner_char_id)
@@ -1080,6 +1126,7 @@ pub(crate) fn populate_persisted_space_objects_with_warps(
                     alliance_id,
                     security_status: sec_status,
                     is_cloaked: false,
+                    name: probe_name,
                     ..Default::default()
                 },
             );

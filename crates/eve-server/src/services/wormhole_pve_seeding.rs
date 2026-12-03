@@ -312,6 +312,11 @@ pub async fn drop_site_loot_into_space_core(
         (cid, item_id)
     });
     if let Some(sys_handle) = systems.get_handle(solar_system_id) {
+        let container_name = systems
+            .sde()
+            .and_then(|sde| sde.types.get(&container_type_id))
+            .map(|t| t.name.clone())
+            .filter(|n| !n.is_empty());
         let _ = sys_handle
             .spawn_ball_with_meta(
                 Ball {
@@ -336,6 +341,7 @@ pub async fn drop_site_loot_into_space_core(
                     alliance_id: -1,
                     security_status: 0.0,
                     is_cloaked: false,
+                    name: container_name,
                     ..Default::default()
                 },
             )

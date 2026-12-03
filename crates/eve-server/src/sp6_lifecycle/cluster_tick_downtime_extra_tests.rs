@@ -1171,3 +1171,173 @@ async fn downtime_mission_wave_and_unrecovered_probes_preserve_sde_slim_item_nam
         Some(&PyRep::String("Core Scanner Probe I".into()))
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persisted_space_objects_and_reconnect_preserve_slim_item_names() {
+    use crate::sp6_lifecycle::cluster_tick::populate_persisted_space_objects;
+    use crate::sp6_lifecycle::reconnect_character_in_space_sync;
+    use eve_destiny::wire::encode_slim_item_with_park;
+    use eve_destiny::Ballpark;
+    use eve_proto::PyRep;
+
+    let ctx = test_ctx();
+    let sys_id = 30_000_142_u32;
+    let now = ctx.now_unix();
+
+    let char_disc_sde = 90_000_001_i64;
+    let char_disc_custom = 90_000_002_i64;
+    let ship_disc_sde = 931_000_001_i64;
+    let ship_disc_custom = 931_000_002_i64;
+    let ship_abandoned = 931_000_003_i64;
+    let probe_core = 931_000_101_i64;
+    let probe_combat = 931_000_102_i64;
+    let probe_unknown = 931_000_103_i64;
+
+    let expected_rifter = ctx
+        .sde
+        .types
+        .get(&587)
+        .expect("Rifter in SDE")
+        .name
+        .clone();
+    assert!(!expected_rifter.is_empty());
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mk_ship = |iid: i64, owner_id: i64| InventoryItemRecord {
+            item_id: iid,
+            type_id: 587,
+            owner_id,
+            location_id: sys_id as i64,
+            flag: InventoryFlag::None,
+            quantity: 1,
+            singleton: true,
+            version: 1,
+            ..Default::default()
+        };
+        snap.items.insert(ship_disc_sde, mk_ship(ship_disc_sde, char_disc_sde));
+        snap.items
+            .insert(ship_disc_custom, mk_ship(ship_disc_custom, char_disc_custom));
+        snap.items.insert(ship_abandoned, mk_ship(ship_abandoned, char_disc_sde));
+        snap.item_positions
+            .insert(ship_disc_sde, [10_000.0, 0.0, 0.0]);
+        snap.item_positions
+            .insert(ship_disc_custom, [20_000.0, 0.0, 0.0]);
+        snap.item_positions
+            .insert(ship_abandoned, [30_000.0, 0.0, 0.0]);
+        snap.item_custom_names
+            .insert(ship_disc_custom, "Custom Falcon".to_string());
+
+        for (cid, sid) in [
+            (char_disc_sde, ship_disc_sde),
+            (char_disc_custom, ship_disc_custom),
+        ] {
+            if let Some(ch) = snap.characters.get_mut(&cid) {
+                ch.station_id = None;
+                ch.structure_id = None;
+                ch.solar_system_id = sys_id;
+                ch.active_ship_id = sid;
+            }
+        }
+
+        let sp6 = &mut snap.sp6_lifecycle;
+        let mk_probe = |probe_id: i64, probe_type_id: u32| eve_db::PersistedScannerProbe {
+            probe_id,
+            probe_type_id,
+            owner_char_id: char_disc_sde,
+            ship_id: ship_disc_sde,
+            launcher_module_id: 931_000_050,
+            solar_system_id: sys_id,
+            position: [1_000.0, 2_000.0, 3_000.0],
+            destination: [1_000.0, 2_000.0, 3_000.0],
+            range_step: 4,
+            scan_range_m: 4.0 * 149_597_870_700.0,
+            base_sensor_strength: 40.0,
+            max_flight_time_s: 3_600.0,
+            launched_at_unix: now,
+            state: 1,
+            warp_end_ft: None,
+        };
+        sp6.active_scanner_probes
+            .insert(probe_core, mk_probe(probe_core, 30_013));
+        sp6.active_scanner_probes
+            .insert(probe_combat, mk_probe(probe_combat, 30_028));
+        sp6.active_scanner_probes
+            .insert(probe_unknown, mk_probe(probe_unknown, 999_479));
+
+        for (cid, sid, pos) in [
+            (char_disc_sde, ship_disc_sde, [10_000.0, 0.0, 0.0]),
+            (char_disc_custom, ship_disc_custom, [20_000.0, 0.0, 0.0]),
+        ] {
+            sp6.disconnected_ships.insert(
+                cid,
+                crate::sp6_lifecycle::DisconnectedShipEntry {
+                    char_id: cid,
+                    ship_id: sid,
+                    ship_type_id: 587,
+                    solar_system_id: sys_id,
+                    last_position: pos,
+                    emergency_warp_dest: None,
+                    pre_warp_position: None,
+                    disconnected_at_unix: now,
+                    remove_at_unix: now + 300,
+                    last_velocity: [0.0, 0.0, 0.0],
+                    removed_from_space: false,
+                },
+            );
+        }
+    });
+
+    let mut bp = Ballpark::new(sys_id);
+    let _ = populate_persisted_space_objects(&mut bp, sys_id, &ctx.sde, &ctx.db);
+
+    let assert_ball_name = |bid: i64, expected_meta: Option<&str>, expected_wire: &str| {
+        let meta = bp
+            .ball_slim_meta
+            .get(&bid)
+            .expect("SlimItemMeta populated");
+        assert_eq!(meta.name.as_deref(), expected_meta);
+        let ball = bp.balls.get(&bid).expect("Ball populated");
+        let slim = encode_slim_item_with_park(Some(&bp), ball, meta);
+        assert_eq!(
+            slim.dict_get("name"),
+            Some(&PyRep::String(expected_wire.to_string()))
+        );
+    };
+
+    assert_ball_name(probe_core, Some("Core Scanner Probe I"), "Core Scanner Probe I");
+    assert_ball_name(probe_combat, Some("Combat Scanner Probe I"), "Combat Scanner Probe I");
+    assert_ball_name(probe_unknown, None, &format!("Item {probe_unknown}"));
+    assert_ball_name(ship_disc_sde, Some(expected_rifter.as_str()), &expected_rifter);
+    assert_ball_name(ship_disc_custom, Some("Custom Falcon"), "Custom Falcon");
+    assert_ball_name(ship_abandoned, Some(expected_rifter.as_str()), &expected_rifter);
+
+    // Reconnect respawns ship balls when missing from live ballpark and preserves ship names.
+    let sys_handle = ctx.systems.get_or_spawn(sys_id);
+    sys_handle.try_remove_ball(ship_disc_sde);
+    sys_handle.try_remove_ball(ship_disc_custom);
+    let (_, rec_sde, _) =
+        reconnect_character_in_space_sync(&ctx, char_disc_sde).expect("reconnect SDE ship");
+    assert_eq!(rec_sde, ship_disc_sde);
+    let (_, rec_custom, _) =
+        reconnect_character_in_space_sync(&ctx, char_disc_custom).expect("reconnect custom ship");
+    assert_eq!(rec_custom, ship_disc_custom);
+
+    let slim_rec_sde = sys_handle
+        .get_ball_slim_item(ship_disc_sde)
+        .await
+        .unwrap()
+        .expect("reconnected SDE ship SlimItem");
+    assert_eq!(
+        slim_rec_sde.dict_get("name"),
+        Some(&PyRep::String(expected_rifter))
+    );
+    let slim_rec_custom = sys_handle
+        .get_ball_slim_item(ship_disc_custom)
+        .await
+        .unwrap()
+        .expect("reconnected custom ship SlimItem");
+    assert_eq!(
+        slim_rec_custom.dict_get("name"),
+        Some(&PyRep::String("Custom Falcon".into()))
+    );
+}
