@@ -665,7 +665,7 @@ impl WorldRepository {
                     || (rec_ip == IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
                         && norm_peer_ip == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)))
         });
-        if rt.displaced_sessions.contains_key(&os.session_id) || !peer_ip_matches {
+        if rt.active_displaced_reason(os.session_id, now_unix).is_some() || !peer_ip_matches {
             return Err(DbError::InvalidCredentials);
         }
 

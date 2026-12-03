@@ -841,3 +841,69 @@ fn release_online_lock_preserves_displaced_state_when_unreleased_and_revocation_
     assert!(!rev_ban.is_session_mismatch());
     assert!(!rev_ban.is_displaced());
 }
+
+#[test]
+fn displaced_sessions_are_ttl_pruned_and_capacity_bounded() {
+    let repo = WorldRepository::with_demo_seed();
+    let uid = repo.provision_player_account("displace_bound_user", "strong-pass");
+    let now = 1_800_000_000_u64;
+
+    // Repeated displacements on one account must cap `displaced_sessions` at
+    // `MAX_DISPLACED_SESSIONS` via deterministic FIFO eviction without dropping fresh entries.
+    let total_sessions = crate::types::MAX_DISPLACED_SESSIONS as u64 + 25;
+    for sid in 1..=total_sessions {
+        repo.acquire_online_lock(uid, sid, Some(90_000_001), true, now)
+            .expect("acquire/displace lock");
+    }
+    let last_displaced = total_sessions - 1;
+    let active_sid = total_sessions;
+    {
+        let rt = repo.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(rt.displaced_sessions.len(), crate::types::MAX_DISPLACED_SESSIONS);
+        assert!(rt.displaced_session_order.len() <= crate::types::MAX_DISPLACED_SESSIONS * 4);
+        assert!(
+            !rt.displaced_sessions.contains_key(&1),
+            "oldest displaced session must be FIFO-evicted once capacity cap is hit"
+        );
+        assert!(
+            rt.displaced_sessions.contains_key(&last_displaced),
+            "most recently displaced session must remain recorded"
+        );
+    }
+
+    // Kicking the active session records it in `displaced_sessions` while preserving the cap.
+    let kicked = repo
+        .try_kick_user(uid, "Flood displacement kick", now + 1)
+        .expect("kick succeeds")
+        .expect("active session kicked");
+    assert_eq!(kicked.session_id, active_sid);
+    {
+        let rt = repo.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(rt.displaced_sessions.len(), crate::types::MAX_DISPLACED_SESSIONS);
+        assert!(rt.displaced_sessions.contains_key(&active_sid));
+    }
+
+    // While within TTL, `last_displaced` cannot re-acquire the online lock and reports Displaced.
+    repo.clear_revocation_on_fresh_login(uid, active_sid + 1);
+    assert!(matches!(
+        repo.acquire_online_lock(uid, last_displaced, Some(90_000_001), true, now + 10),
+        Err(DbError::ValidationError(_))
+    ));
+    assert!(matches!(
+        repo.check_session_revoked_reason(uid, last_displaced, now + 10),
+        Some(SessionRevocation::Displaced { .. })
+    ));
+
+    // Once past `DISPLACED_SESSION_TTL_SECS`, lookups stop honoring expired entries and
+    // `prune_expired_auth_runtime` removes all expired records + order queue tombstones.
+    let after_ttl = now + crate::types::DISPLACED_SESSION_TTL_SECS + 2;
+    assert_eq!(
+        repo.check_session_revoked_reason(uid, last_displaced, after_ttl),
+        None
+    );
+    let pruned = repo.prune_expired_auth_runtime(after_ttl);
+    assert!(pruned >= crate::types::MAX_DISPLACED_SESSIONS);
+    let rt = repo.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+    assert!(rt.displaced_sessions.is_empty());
+    assert!(rt.displaced_session_order.is_empty());
+}

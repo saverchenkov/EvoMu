@@ -501,6 +501,7 @@ impl ServerContext {
                 self.logoff_character_sync(cid, None);
             }
         }
+        self.db.prune_displaced_sessions(self.now_unix());
     }
 
     /// Signals a typed [`SessionCloseEvent`] to an open TCP session (`session_id`), falling back

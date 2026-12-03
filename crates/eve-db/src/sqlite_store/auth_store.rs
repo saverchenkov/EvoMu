@@ -54,22 +54,24 @@ pub fn apply_auth_migration(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
-/// Prunes expired `revoked_jtis` (and expired `refresh_tokens`) from the in-memory `AuthRuntimeState`
-/// using `now_unix` and stored `exp` timestamps. Returns the number of entries pruned.
+/// Prunes expired `revoked_jtis`, expired `refresh_tokens`, and expired/excess
+/// `displaced_sessions` from the in-memory `AuthRuntimeState` using `now_unix`.
+/// Returns the number of entries pruned.
 pub(crate) fn prune_auth_runtime_locked(rt: &mut AuthRuntimeState, now_unix: u64) -> usize {
     if now_unix > rt.last_auth_now_unix {
         rt.last_auth_now_unix = now_unix;
     }
     let cutoff = rt.last_auth_now_unix;
+    let mut pruned = rt.prune_displaced_sessions(cutoff);
     if cutoff == 0 {
-        return 0;
+        return pruned;
     }
     let expired_jtis: Vec<String> = rt
         .revoked_jti_expiries
         .iter()
         .filter_map(|(jti, &exp)| (exp > 0 && exp <= cutoff).then(|| jti.clone()))
         .collect();
-    let mut pruned = expired_jtis.len();
+    pruned += expired_jtis.len();
     for jti in expired_jtis {
         rt.revoked_jti_expiries.remove(&jti);
         rt.revoked_jtis.remove(&jti);

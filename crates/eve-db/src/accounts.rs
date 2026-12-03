@@ -976,7 +976,7 @@ impl WorldRepository {
         }
         let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
         rt.kicked_users.remove(&user_id);
-        rt.displaced_sessions.remove(&session_id);
+        rt.remove_displaced_session(session_id);
         Ok(())
     }
 
@@ -1036,7 +1036,7 @@ impl WorldRepository {
             // `auth_runtime` from `snap.sessions`.
             let (session_rec, prev_char_id, displaced) = {
                 let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
-                if let Some(reason) = rt.displaced_sessions.get(&session_id) {
+                if let Some(reason) = rt.active_displaced_reason(session_id, now_unix) {
                     return Err(DbError::ValidationError(format!(
                         "Session kicked: {reason}"
                     )));
@@ -1110,10 +1110,13 @@ impl WorldRepository {
                 rt.online_sessions.insert(user_id, session_rec);
                 if let Some(prev_sid) = displaced_sid {
                     rt.online_session_ips.remove(&user_id);
-                    rt.displaced_sessions.insert(
+                    rt.record_displaced_session(
                         prev_sid,
+                        now_unix,
                         "Displaced by concurrent login on same account".to_string(),
                     );
+                } else {
+                    rt.prune_displaced_sessions(now_unix);
                 }
             });
             Ok(displaced)
@@ -1210,7 +1213,7 @@ impl WorldRepository {
                     if should_remove {
                         rt.online_sessions.remove(&user_id);
                         rt.online_session_ips.remove(&user_id);
-                        rt.displaced_sessions.remove(&session_id);
+                        rt.remove_displaced_session(session_id);
                     }
                 });
             }
@@ -1225,6 +1228,12 @@ impl WorldRepository {
             );
             false
         })
+    }
+
+    /// Prunes expired or excess `displaced_sessions` markers relative to `now_unix`.
+    pub fn prune_displaced_sessions(&self, now_unix: u64) -> usize {
+        let mut rt = self.inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
+        rt.prune_displaced_sessions(now_unix)
     }
 
     /// Returns the currently active online session for `user_id`, if any (`D-4`).
@@ -1295,9 +1304,9 @@ impl WorldRepository {
                 reason: reason.clone(),
             });
         }
-        if let Some(reason) = rt.displaced_sessions.get(&session_id) {
+        if let Some(reason) = rt.active_displaced_reason(session_id, now_unix) {
             return Some(SessionRevocation::Displaced {
-                reason: reason.clone(),
+                reason: reason.to_string(),
             });
         }
         if let Some(active) = rt.online_sessions.get(&user_id) {
@@ -1403,8 +1412,7 @@ impl WorldRepository {
                 }
                 if let Some(prev) = rt.online_sessions.remove(&user_id) {
                     rt.online_session_ips.remove(&user_id);
-                    rt.displaced_sessions
-                        .insert(prev.session_id, reason_owned);
+                    rt.record_displaced_session(prev.session_id, now_unix, reason_owned);
                 } else {
                     rt.online_session_ips.remove(&user_id);
                 }

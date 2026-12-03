@@ -2812,6 +2812,58 @@ async fn session_cleanup_guard_drop_is_nonblocking_and_end_session_unifies_teard
     assert!(banned_err.client_error.is_none());
 }
 
+#[test]
+fn end_session_prunes_expired_displaced_sessions_after_repeated_teardowns() {
+    let ctx = test_ctx();
+    let uid = ctx.db.provision_player_account("teardown_prune_user", "pw");
+    let now = ctx.now_unix();
+
+    let s1 = 93_101_u64;
+    let s2 = 93_102_u64;
+    let s3 = 93_103_u64;
+
+    ctx.db
+        .acquire_online_lock(uid, s1, None, true, now)
+        .expect("S1 lock");
+    let disp1 = ctx
+        .db
+        .acquire_online_lock(uid, s2, None, true, now + 1)
+        .expect("S2 displaces S1")
+        .expect("S1 displaced");
+    ctx.disconnect_displaced_session(s2, &disp1);
+
+    let disp2 = ctx
+        .db
+        .acquire_online_lock(uid, s3, None, true, now + 2)
+        .expect("S3 displaces S2")
+        .expect("S2 displaced");
+    ctx.disconnect_displaced_session(s3, &disp2);
+
+    // Within TTL, displaced entries remain queryable after S3 cleanly disconnects.
+    ctx.end_session(s3, crate::router::SessionEndReason::ClientDisconnect, None);
+    assert!(matches!(
+        ctx.db.check_session_revoked_reason(uid, s1, ctx.now_unix()),
+        Some(eve_db::SessionRevocation::Displaced { .. })
+    ));
+    assert!(matches!(
+        ctx.db.check_session_revoked_reason(uid, s2, ctx.now_unix()),
+        Some(eve_db::SessionRevocation::Displaced { .. })
+    ));
+
+    // Advance past the 900s displacement TTL and run another `end_session` teardown;
+    // expired displacement records are pruned and revocation clears.
+    ctx.advance_secs(905);
+    ctx.end_session(93_199, crate::router::SessionEndReason::ServerDisconnect, None);
+    assert_eq!(
+        ctx.db.check_session_revoked_reason(uid, s1, ctx.now_unix()),
+        None
+    );
+    assert_eq!(
+        ctx.db.check_session_revoked_reason(uid, s2, ctx.now_unix()),
+        None
+    );
+}
+
 #[cfg(test)]
 #[path = "binding_auth_unit_tests.rs"]
 mod binding_auth_unit_tests;

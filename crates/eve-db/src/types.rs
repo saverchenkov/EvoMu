@@ -2,7 +2,7 @@
 
 pub use eve_sde::{AttributeId, SolarSystemId, TypeId};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use thiserror::Error;
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -482,11 +482,27 @@ pub struct SsoRefreshTokenRecord {
     pub last_access_token_exp_unix: u64,
 }
 
+/// Maximum age (seconds) a displaced-session revocation marker stays active before pruning
+/// when no explicit disconnect or login clears it (`AUTHZ-43`).
+pub(crate) const DISPLACED_SESSION_TTL_SECS: u64 = 900;
+/// Hard capacity cap on [`AuthRuntimeState::displaced_sessions`] so repeated displacements
+/// or kicks cannot grow memory without bound.
+pub(crate) const MAX_DISPLACED_SESSIONS: usize = 4_096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DisplacedSessionRecord {
+    pub(crate) seq: u64,
+    pub(crate) recorded_unix: u64,
+    pub(crate) reason: String,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct AuthRuntimeState {
     pub(crate) online_sessions: HashMap<u64, OnlineSessionRecord>,
     pub(crate) online_session_ips: HashMap<u64, (u64, std::net::IpAddr)>,
-    pub(crate) displaced_sessions: HashMap<u64, String>,
+    pub(crate) displaced_sessions: HashMap<u64, DisplacedSessionRecord>,
+    pub(crate) displaced_session_order: VecDeque<(u64, u64)>,
+    pub(crate) next_displaced_seq: u64,
     pub(crate) kicked_users: HashMap<u64, (u64, String)>,
     pub(crate) pkce_codes: HashMap<String, PkceAuthCode>,
     pub(crate) refresh_tokens: HashMap<String, SsoRefreshTokenRecord>,
@@ -503,12 +519,92 @@ impl AuthRuntimeState {
             online_session_ips: HashMap::new(),
             kicked_users: HashMap::new(),
             displaced_sessions: HashMap::new(),
+            displaced_session_order: VecDeque::new(),
+            next_displaced_seq: 1,
             pkce_codes: HashMap::new(),
             refresh_tokens: HashMap::new(),
             revoked_jtis: HashSet::new(),
             revoked_jti_expiries: HashMap::new(),
             last_auth_now_unix: 0,
             jwt_signing_secret,
+        }
+    }
+
+    pub(crate) fn active_displaced_reason(&self, session_id: u64, now_unix: u64) -> Option<&str> {
+        self.displaced_sessions.get(&session_id).and_then(|rec| {
+            let expired = now_unix > 0
+                && rec.recorded_unix > 0
+                && now_unix.saturating_sub(rec.recorded_unix) > DISPLACED_SESSION_TTL_SECS;
+            (!expired).then_some(rec.reason.as_str())
+        })
+    }
+
+    pub(crate) fn record_displaced_session(
+        &mut self,
+        session_id: u64,
+        recorded_unix: u64,
+        reason: String,
+    ) {
+        let seq = self.next_displaced_seq;
+        self.next_displaced_seq = self.next_displaced_seq.saturating_add(1);
+        self.displaced_sessions.insert(
+            session_id,
+            DisplacedSessionRecord {
+                seq,
+                recorded_unix,
+                reason,
+            },
+        );
+        self.displaced_session_order.push_back((session_id, seq));
+        self.prune_displaced_sessions(recorded_unix);
+    }
+
+    pub(crate) fn remove_displaced_session(&mut self, session_id: u64) -> bool {
+        let removed = self.displaced_sessions.remove(&session_id).is_some();
+        self.compact_displaced_order();
+        removed
+    }
+
+    pub(crate) fn prune_displaced_sessions(&mut self, now_unix: u64) -> usize {
+        let mut pruned = 0;
+        if now_unix > 0 {
+            let before = self.displaced_sessions.len();
+            self.displaced_sessions.retain(|_, rec| {
+                rec.recorded_unix == 0
+                    || now_unix.saturating_sub(rec.recorded_unix) <= DISPLACED_SESSION_TTL_SECS
+            });
+            pruned += before.saturating_sub(self.displaced_sessions.len());
+        }
+        while self.displaced_sessions.len() > MAX_DISPLACED_SESSIONS {
+            let Some((oldest_sid, oldest_seq)) = self.displaced_session_order.pop_front() else {
+                break;
+            };
+            if self
+                .displaced_sessions
+                .get(&oldest_sid)
+                .is_some_and(|rec| rec.seq == oldest_seq)
+            {
+                self.displaced_sessions.remove(&oldest_sid);
+                pruned += 1;
+            }
+        }
+        self.compact_displaced_order();
+        pruned
+    }
+
+    fn compact_displaced_order(&mut self) {
+        if self.displaced_sessions.is_empty() {
+            self.displaced_session_order.clear();
+        } else if self.displaced_session_order.len()
+            > self
+                .displaced_sessions
+                .len()
+                .saturating_mul(4)
+                .max(MAX_DISPLACED_SESSIONS)
+        {
+            let active = &self.displaced_sessions;
+            self.displaced_session_order
+                .retain(|(sid, seq)| active.get(sid).is_some_and(|rec| rec.seq == *seq));
         }
     }
 }
