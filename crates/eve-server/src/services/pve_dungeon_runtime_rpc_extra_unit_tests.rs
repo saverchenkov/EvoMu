@@ -141,15 +141,40 @@ async fn gate_activation_errors_rig_restriction_dng_inst_tag_and_progression_adv
     sde.types.insert(990_587, cruiser_type);
     ctx.sde = Arc::new(sde);
 
-    // Spawn custom dungeon using Tuple of rooms via args[1], default object/group/trigger fields
+    // PVE-193: empty/omitted NPC specs must be rejected (no silent 10043 fallback).
+    let empty_npc_rooms = PyRep::Tuple(vec![PyRep::keyval([(
+        "npcGroups",
+        PyRep::Tuple(vec![PyRep::keyval([
+            ("wave", PyRep::Integer(1)),
+            ("npcs", PyRep::Tuple(vec![])),
+        ])]),
+    )])]);
+    let empty_npc_err = spawn_dungeon_instance(
+        &ctx,
+        char_id,
+        Some(sys_id),
+        &[PyRep::Integer(990_010), empty_npc_rooms],
+        &HashMap::new(),
+    )
+    .await
+    .expect_err("PVE-193: empty NPC list must be rejected");
+    assert_eq!(empty_npc_err.code, "InvalidDungeonDefinition");
+
+    // Spawn custom dungeon using Tuple of rooms via args[1], with explicit valid NPC entries
     let custom_rooms = PyRep::Tuple(vec![
         PyRep::keyval([
             ("objects", PyRep::Tuple(vec![PyRep::keyval([("isContainer", PyRep::Bool(false))])])),
             (
                 "npcGroups",
                 PyRep::Tuple(vec![
-                    PyRep::keyval([("wave", PyRep::Integer(1)), ("npcs", PyRep::Tuple(vec![]))]),
-                    PyRep::keyval([("wave", PyRep::Integer(2))]),
+                    PyRep::keyval([
+                        ("wave", PyRep::Integer(1)),
+                        ("npcs", PyRep::Tuple(vec![PyRep::Tuple(vec![PyRep::Integer(48_090), PyRep::Integer(1)])])),
+                    ]),
+                    PyRep::keyval([
+                        ("wave", PyRep::Integer(2)),
+                        ("npcs", PyRep::Tuple(vec![PyRep::Tuple(vec![PyRep::Integer(48_090), PyRep::Integer(1)])])),
+                    ]),
                 ]),
             ),
             (
@@ -178,7 +203,7 @@ async fn gate_activation_errors_rig_restriction_dng_inst_tag_and_progression_adv
         let inst = store.instances.get(&inst_id).unwrap();
         assert!(inst.disallow_mwd);
         assert_eq!(inst.rooms[0].objects[0].type_id, DEFAULT_CONTAINER_TYPE_ID);
-        assert_eq!(inst.rooms[0].npc_groups[0].npc_specs, vec![(10_043, 1)]);
+        assert_eq!(inst.rooms[0].npc_groups[0].npc_specs, vec![(48_090, 1)]);
         assert!(inst.rooms[0].npc_groups[0].spawn_immediately);
         assert!(!inst.rooms[0].npc_groups[1].spawn_immediately);
     });
@@ -437,16 +462,16 @@ async fn approach_explicit_target_loot_wildcard_and_mwd_warp_boundary_checks() {
         "WarpBlockedByDeadspacePocket"
     );
 
-    // MWD pocket distance boundary: 250_000m is inside, 250_001m from both room_pos and gate_dest is outside
+    // R16 unified MWD pocket distance boundary (`POCKET_RADIUS_M = 200_000m`): 200_000m is inside, 200_001m from both room_pos and gate_dest is outside
     assert!(is_ship_in_mwd_disallowed_dungeon_pocket(
         &ctx,
         sys_id,
-        DVec3::new(r1_pos[0] + 250_000.0, 0.0, 0.0),
+        DVec3::new(r1_pos[0] + 200_000.0, 0.0, 0.0),
     ));
     assert!(!is_ship_in_mwd_disallowed_dungeon_pocket(
         &ctx,
         sys_id,
-        DVec3::new(r1_pos[0] + 250_001.0, 0.0, 0.0),
+        DVec3::new(r1_pos[0] + 200_001.0, 0.0, 0.0),
     ));
 
     // Spawn ship at 4_000m from r1_pos:

@@ -2637,7 +2637,8 @@ async fn p2_pre_entry_struct_destroy_semantics_rpc_zero_type_filter_and_same_roo
         &[],
         [0.0; 3],
         0,
-    );
+    )
+    .expect("valid cargo_delivered");
     assert!(matches!(
         cargo_zero,
         DungeonTriggerKind::OnCargoDelivered { item_type_id: None, required_quantity: 5, .. }
@@ -2651,7 +2652,8 @@ async fn p2_pre_entry_struct_destroy_semantics_rpc_zero_type_filter_and_same_roo
         &[],
         [0.0; 3],
         0,
-    );
+    )
+    .expect("valid structure_destroyed");
     assert!(matches!(
         struct_zero,
         DungeonTriggerKind::OnStructureDestroyed { target_type_id: None, target_tag: Some(t), .. } if t == "relay"
@@ -5413,7 +5415,8 @@ async fn track_2c2_cargo_delivered_target_tag_and_runtime_rpcs() {
         &[],
         [0.0; 3],
         0,
-    );
+    )
+    .expect("valid can_hacked");
     assert!(matches!(
         can_k,
         DungeonTriggerKind::OnCanHacked {
@@ -5433,7 +5436,8 @@ async fn track_2c2_cargo_delivered_target_tag_and_runtime_rpcs() {
         &[],
         [0.0; 3],
         0,
-    );
+    )
+    .expect("valid ore_depleted");
     assert!(matches!(
         ore_k,
         DungeonTriggerKind::OnOreDepleted {
@@ -5456,7 +5460,8 @@ async fn track_2c2_cargo_delivered_target_tag_and_runtime_rpcs() {
         &[],
         [0.0; 3],
         0,
-    );
+    )
+    .expect("valid cargo_delivered");
     assert!(matches!(
         cargo_k,
         DungeonTriggerKind::OnCargoDelivered {
@@ -5814,7 +5819,9 @@ async fn track_2c2_bf_regressions_midhack_i2_loot_grace_and_runtime_normalizatio
             ("oreInitialQuantity", PyRep::Integer(600)),
         ])]),
     )])]);
-    let (parsed_rooms, _) = parse_rooms_and_objectives_from_pyrep(&ctx, sys_id, 9_504, "Norm", r_pos, false, Some(&rpc_rooms));
+    let (parsed_rooms, _) =
+        parse_rooms_and_objectives_from_pyrep(&ctx, sys_id, 9_504, "Norm", r_pos, false, Some(&rpc_rooms))
+            .expect("valid normalization room");
     let norm_obj = &parsed_rooms[0].objects[0];
     assert!(
         norm_obj.is_asteroid

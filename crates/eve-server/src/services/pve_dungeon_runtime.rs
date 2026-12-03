@@ -31,6 +31,99 @@ pub(crate) const DEFAULT_CONTAINER_TYPE_ID: u32 = 23;
 pub(crate) const DUNGEON_COMPLETION_LOOT_GRACE_SECS: u64 = 1_800;
 pub(crate) const COMPLETED_INSTANCE_RETENTION_SECS: u64 = 3_600;
 
+/// Typed classification for SDE / runtime dungeon archetypes (`PVE-100`).
+/// Centralizes archetype parsing and default deadspace MWD restriction rules while keeping
+/// wire/persistence compatibility with `DungeonRuntimeInstance.archetype: String` until Track 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DungeonArchetype {
+    Deadspace,
+    Mission,
+    SdeArchetype(u32),
+}
+
+impl DungeonArchetype {
+    pub const fn from_sde_archetype_id(archetype_id: Option<u32>) -> Self {
+        match archetype_id {
+            Some(20) => Self::Mission,
+            Some(id) => Self::SdeArchetype(id),
+            None => Self::Deadspace,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("deadspace") {
+            return Self::Deadspace;
+        }
+        if trimmed.eq_ignore_ascii_case("mission") {
+            return Self::Mission;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("archetype:")
+            .or_else(|| trimmed.strip_prefix("Archetype:"))
+        {
+            if let Ok(id) = rest.trim().parse::<u32>() {
+                return Self::from_sde_archetype_id(Some(id));
+            }
+        }
+        if let Ok(id) = trimmed.parse::<u32>() {
+            return Self::from_sde_archetype_id(Some(id));
+        }
+        Self::Deadspace
+    }
+
+    pub const fn sde_archetype_id(self) -> Option<u32> {
+        match self {
+            Self::Deadspace => None,
+            Self::Mission => Some(20),
+            Self::SdeArchetype(id) => Some(id),
+        }
+    }
+
+    pub const fn disallows_mwd_by_default(self) -> bool {
+        matches!(self.sde_archetype_id(), Some(3 | 4 | 6 | 8 | 24 | 51))
+    }
+
+    pub const fn disallows_mwd_for_exploration_site(self) -> bool {
+        matches!(self.sde_archetype_id(), Some(51))
+    }
+
+    pub fn as_wire_label(self) -> String {
+        match self.sde_archetype_id() {
+            Some(id) => format!("archetype:{id}"),
+            None => "Deadspace".to_string(),
+        }
+    }
+}
+
+/// Typed warp-target selector disambiguating instance, room, template, escalation, and
+/// exploration-site namespaces so colliding numeric IDs cannot silently resolve to the wrong
+/// destination (`PVE-095`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DungeonWarpTarget<'a> {
+    Instance(DungeonInstanceId),
+    Room(i64),
+    Template(DungeonTemplateId),
+    Escalation(EscalationInstanceId),
+    SiteKey(&'a str),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DeadspacePocketMatch {
+    DungeonRoom {
+        instance_id: i64,
+        room_vec_idx: usize,
+    },
+    HomefrontPocket {
+        instance_id: i64,
+        dungeon_id: u32,
+    },
+    MissionPocket {
+        mission_instance_id: i64,
+        template_id: u32,
+    },
+}
+
 pub use eve_db::{
     DungeonGateLink, DungeonInstanceId, DungeonNpcGroup, DungeonNpcSpawnEntry, DungeonObjective,
     DungeonObjectiveStatus, DungeonRuntimeInstance, DungeonRuntimeObject, DungeonRuntimeRoom,
@@ -117,6 +210,111 @@ pub(crate) fn resolve_room_recipient(
     resolve_dungeon_recipient(inst, 0)
 }
 
+/// Returns `true` when `char_id` is authorized to access a dungeon owned by `owner_char_id`:
+/// public/unowned (`owner_char_id <= 0`), the owner themselves, or a confirmed member of the
+/// owner's active fleet in `snap.fleets` (`PVE-096`).
+pub(crate) fn is_owner_or_fleet_member_in_snap(
+    snap: &WorldStateSnapshot,
+    owner_char_id: i64,
+    char_id: i64,
+) -> bool {
+    if owner_char_id <= 0 || owner_char_id == char_id {
+        return true;
+    }
+    if char_id <= 0 {
+        return false;
+    }
+    let Some(owner_fid) = snap
+        .characters
+        .get(&owner_char_id)
+        .and_then(|c| c.fleet_id)
+        .filter(|&fid| fid > 0)
+    else {
+        return false;
+    };
+    let Some(char_fid) = snap
+        .characters
+        .get(&char_id)
+        .and_then(|c| c.fleet_id)
+        .filter(|&fid| fid > 0)
+    else {
+        return false;
+    };
+    if owner_fid != char_fid {
+        return false;
+    }
+    snap.fleets
+        .get(&owner_fid)
+        .is_some_and(|fl| fl.members.contains(&owner_char_id) && fl.members.contains(&char_id))
+}
+
+/// Returns all confirmed members of `char_id`'s active fleet in `snap.fleets`, or `[char_id]` if solo.
+pub(crate) fn fleet_member_ids_for_char_in_snap(
+    snap: &WorldStateSnapshot,
+    char_id: i64,
+) -> Vec<i64> {
+    if char_id <= 0 {
+        return Vec::new();
+    }
+    let mut out = vec![char_id];
+    let Some(fid) = snap
+        .characters
+        .get(&char_id)
+        .and_then(|c| c.fleet_id)
+        .filter(|&fid| fid > 0)
+    else {
+        return out;
+    };
+    let Some(fl) = snap.fleets.get(&fid) else {
+        return out;
+    };
+    if !fl.members.contains(&char_id) {
+        return out;
+    }
+    for &member_id in &fl.members {
+        if member_id > 0
+            && !out.contains(&member_id)
+            && snap
+                .characters
+                .get(&member_id)
+                .is_none_or(|mc| mc.fleet_id == Some(fid))
+        {
+            out.push(member_id);
+        }
+    }
+    out
+}
+
+/// Resolves deduplicated notification recipients for a dungeon progression/completion/failure event:
+/// the primary actor/owner/room-actor plus any confirmed fleet members in `snap.fleets` (`PVE-211`).
+pub(crate) fn collect_dungeon_event_recipients_in_snap(
+    snap: &WorldStateSnapshot,
+    inst: &DungeonRuntimeInstance,
+    room_vec_idx: Option<usize>,
+    actor_char_id: i64,
+) -> Vec<i64> {
+    let primary = resolve_room_recipient(inst, room_vec_idx, actor_char_id);
+    let room_actor = room_vec_idx
+        .and_then(|i| inst.rooms.get(i))
+        .map(|r| r.last_actor_char_id)
+        .unwrap_or(0);
+    let mut seeds = Vec::with_capacity(4);
+    for cid in [primary, actor_char_id, inst.owner_char_id, room_actor, inst.last_actor_char_id] {
+        if cid > 0 && !seeds.contains(&cid) {
+            seeds.push(cid);
+        }
+    }
+    let mut recipients = Vec::new();
+    for seed in seeds {
+        for member_id in fleet_member_ids_for_char_in_snap(snap, seed) {
+            if member_id > 0 && !recipients.contains(&member_id) {
+                recipients.push(member_id);
+            }
+        }
+    }
+    recipients
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RoomGateSpec {
     pub(crate) gate_ball_id: Option<i64>,
@@ -172,6 +370,19 @@ fn gate_match_from_spec(instance_id: i64, src_idx: usize, spec: RoomGateSpec, fa
 pub(crate) fn resolve_runtime_gate_in_snap(
     snap: &WorldStateSnapshot, sys_id: SolarSystemId, arg_int: Option<i64>, arg_str: Option<&str>,
 ) -> Option<RuntimeGateMatch> {
+    resolve_runtime_gate_for_ship_in_snap(snap, sys_id, arg_int, arg_str, None)
+}
+
+/// Position-aware gate lookup (`PVE-204`) so multi-pilot instances resolve `DNG-INST-<id>`
+/// from the activating pilot's actual physical pocket/gate rather than a single global
+/// `inst.current_room_index`.
+pub(crate) fn resolve_runtime_gate_for_ship_in_snap(
+    snap: &WorldStateSnapshot,
+    sys_id: SolarSystemId,
+    arg_int: Option<i64>,
+    arg_str: Option<&str>,
+    ship_pos_opt: Option<[f64; 3]>,
+) -> Option<RuntimeGateMatch> {
     let arg_str_trimmed = arg_str.map(str::trim).filter(|s| !s.is_empty());
     for inst in snap.dungeon_runtime.instances.values() {
         if instance_is_finished(inst) || inst.solar_system_id != sys_id || inst.category == "Flashpoint" { continue; }
@@ -190,6 +401,71 @@ pub(crate) fn resolve_runtime_gate_in_snap(
         }
         if let Some(s) = arg_str_trimmed {
             if s == format!("DNG-INST-{}", inst.instance_id) {
+                if let Some(ship_pos) = ship_pos_opt {
+                    let mut best_gate: Option<(f64, RuntimeGateMatch)> = None;
+                    let mut consider = |d: f64, m: RuntimeGateMatch| {
+                        if best_gate.as_ref().is_none_or(|(bd, _)| d < *bd) {
+                            best_gate = Some((d, m));
+                        }
+                    };
+                    if let Some(ep) = inst.entry_gate_pos {
+                        if !inst.rooms.is_empty() {
+                            let d = dist3(ship_pos, ep);
+                            if d <= POCKET_RADIUS_M {
+                                consider(
+                                    d,
+                                    RuntimeGateMatch {
+                                        instance_id: inst.instance_id,
+                                        source_room_vec_idx: None,
+                                        target_room_vec_idx: 0,
+                                        gate_position: inst.entry_gate_pos,
+                                        locked: inst.entry_gate_locked,
+                                        gate_ball_id: inst.entry_gate_ball_id.unwrap_or(0),
+                                        dest_override: None,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    let mut containing_room: Option<(f64, usize)> = None;
+                    for (r_idx, r) in inst.rooms.iter().enumerate() {
+                        let room_d = dist3(ship_pos, r.position);
+                        if room_contains_pocket_pos(inst, r_idx, r, ship_pos, POCKET_RADIUS_M)
+                            && containing_room.is_none_or(|(bd, _)| room_d < bd)
+                        {
+                            containing_room = Some((room_d, r_idx));
+                        }
+                        for spec in collect_room_gate_specs(inst, r_idx) {
+                            let d = dist3(ship_pos, spec.gate_position);
+                            if d <= POCKET_RADIUS_M {
+                                consider(d, gate_match_from_spec(inst.instance_id, r_idx, spec, 0));
+                            }
+                        }
+                    }
+                    if let Some((d, m)) = best_gate {
+                        if d <= GATE_ACTIVATION_RANGE_M || containing_room.is_none() {
+                            return Some(m);
+                        }
+                        if let Some((_, r_idx)) = containing_room {
+                            let specs = collect_room_gate_specs(inst, r_idx);
+                            if let Some(spec) = specs.into_iter().min_by(|a, b| {
+                                dist3(ship_pos, a.gate_position)
+                                    .total_cmp(&dist3(ship_pos, b.gate_position))
+                            }) {
+                                return Some(gate_match_from_spec(inst.instance_id, r_idx, spec, 0));
+                            }
+                            return None;
+                        }
+                        return Some(m);
+                    }
+                    if let Some((_, r_idx)) = containing_room {
+                        if let Some(spec) = collect_room_gate_specs(inst, r_idx).into_iter().next() {
+                            return Some(gate_match_from_spec(inst.instance_id, r_idx, spec, 0));
+                        }
+                        return None;
+                    }
+                }
+
                 // `OWN-R5-03`: before entering (or outside 1-indexed Room 1), `DNG-INST-<id>` resolves entry gate.
                 let before_entry = inst.current_room_index == 0
                     && (inst.entry_gate_pos.is_some() || inst.entry_gate_ball_id.is_some())
@@ -275,17 +551,34 @@ pub(crate) fn prune_stale_despawned_instances_in_snap(
     prune_stale_despawned_instances_except(&mut snap.dungeon_runtime, now_unix, &keep_ids);
 }
 
-fn is_pocket_mwd_disallowed(
-    ctx: &ServerContext,
+fn is_dungeon_editor_mwd_override_in_snap(
+    snap: &WorldStateSnapshot,
+    dungeon_id: i64,
+    room_id_opt: Option<i64>,
+) -> Option<bool> {
+    let store = &snap.dungeon_editor;
+    if let Some(rid) = room_id_opt {
+        if let Some(rooms) = store.rooms_by_dungeon.get(&dungeon_id) {
+            if let Some(r) = rooms.iter().find(|r| r.room_id == rid) {
+                return Some(r.disallow_mwd);
+            }
+        }
+    }
+    store.dungeon_disallow_mwd.get(&dungeon_id).copied()
+}
+
+fn is_pocket_mwd_disallowed_in_snap(
+    sde: &eve_sde::SdeRegistry,
+    snap: &WorldStateSnapshot,
     inst: &DungeonRuntimeInstance,
     room: &DungeonRuntimeRoom,
 ) -> bool {
     if let Some(flag) = room.disallow_mwd {
         return flag;
     }
-    if let Some(flag) = crate::services::pve_dungeon_editor::get_dungeon_or_room_mwd_override(
-        ctx,
-        inst.dungeon_id as i64,
+    if let Some(flag) = is_dungeon_editor_mwd_override_in_snap(
+        snap,
+        i64::from(inst.dungeon_id),
         Some(room.room_id),
     ) {
         return flag;
@@ -293,10 +586,19 @@ fn is_pocket_mwd_disallowed(
     if inst.disallow_mwd {
         return true;
     }
-    ctx.sde
-        .dungeons
+    sde.dungeons
         .get(&inst.dungeon_id)
-        .is_some_and(|d| matches!(d.archetype_id, Some(3 | 4 | 6 | 8 | 24 | 51)))
+        .is_some_and(|d| DungeonArchetype::from_sde_archetype_id(d.archetype_id).disallows_mwd_by_default())
+}
+
+#[cfg(test)]
+fn is_pocket_mwd_disallowed(
+    ctx: &ServerContext,
+    inst: &DungeonRuntimeInstance,
+    room: &DungeonRuntimeRoom,
+) -> bool {
+    ctx.db
+        .with_snapshot(|snap| is_pocket_mwd_disallowed_in_snap(&ctx.sde, snap, inst, room))
 }
 
 /// Returns `true` if `pos` is within `radius_m` of `room`'s primary position, default
@@ -330,62 +632,166 @@ pub(crate) fn room_contains_pocket_pos(
     })
 }
 
-/// Returns `true` if `ship_pos` lies inside an active k-space `DungeonRuntimeInstance` pocket.
+fn mission_deadspace_pocket_origin_in_snap(
+    snap: &WorldStateSnapshot,
+    mission: &eve_db::MissionInstance,
+    sys_id: SolarSystemId,
+    now_unix: u64,
+) -> Option<[f64; 3]> {
+    if mission.state != eve_db::MissionState::Accepted || mission.solar_system_id != sys_id {
+        return None;
+    }
+    let has_space_pocket_kind = matches!(
+        mission.kind,
+        eve_db::MissionKind::Encounter | eve_db::MissionKind::Mining
+    ) || mission.dungeon_instance_id.is_some();
+    if !has_space_pocket_kind {
+        return None;
+    }
+    if let Some(origin) = mission
+        .site_origin_f64()
+        .filter(|p| p.iter().all(|v| v.is_finite()))
+    {
+        return Some(origin);
+    }
+    mission.bookmark_id.and_then(|bid| {
+        if crate::services::fleet_social::is_bookmark_expired_in_snap(snap, bid, now_unix) {
+            return None;
+        }
+        snap.bookmarks
+            .get(&bid)
+            .filter(|bm| {
+                bm.solar_system_id == sys_id
+                    && bm.item_id.is_none()
+                    && bm.x.is_finite()
+                    && bm.y.is_finite()
+                    && bm.z.is_finite()
+            })
+            .map(|bm| [bm.x, bm.y, bm.z])
+    })
+}
+
+/// Unified read-only deadspace pocket membership predicate (`R16`):
+/// covers active `DungeonRuntimeInstance` rooms, active `HomefrontRuntimeRecord` inner pockets
+/// (read-only), and active `MissionInstance` deadspace pockets under one canonical radius
+/// (`POCKET_RADIUS_M`).
+pub(crate) fn find_deadspace_pocket_in_snap(
+    snap: &WorldStateSnapshot,
+    sys_id: SolarSystemId,
+    pos: [f64; 3],
+    now_unix: u64,
+) -> Option<DeadspacePocketMatch> {
+    for inst in snap.dungeon_runtime.instances.values() {
+        if instance_is_finished(inst) || inst.solar_system_id != sys_id {
+            continue;
+        }
+        if let Some((r_idx, _)) = inst
+            .rooms
+            .iter()
+            .enumerate()
+            .find(|(r_idx, r)| room_contains_pocket_pos(inst, *r_idx, r, pos, POCKET_RADIUS_M))
+        {
+            return Some(DeadspacePocketMatch::DungeonRoom {
+                instance_id: inst.instance_id,
+                room_vec_idx: r_idx,
+            });
+        }
+    }
+
+    for hf in snap.dungeon_runtime.homefront_runtimes.values() {
+        if hf.completed || hf.failed || hf.solar_system_id != sys_id {
+            continue;
+        }
+        if dist3(pos, hf.pocket_position) <= POCKET_RADIUS_M {
+            return Some(DeadspacePocketMatch::HomefrontPocket {
+                instance_id: hf.instance_id,
+                dungeon_id: hf.blueprint.dungeon_id,
+            });
+        }
+    }
+
+    for mission in snap.missions.iter() {
+        if let Some(origin) = mission_deadspace_pocket_origin_in_snap(snap, mission, sys_id, now_unix) {
+            if dist3(pos, origin) <= POCKET_RADIUS_M {
+                return Some(DeadspacePocketMatch::MissionPocket {
+                    mission_instance_id: mission.instance_id,
+                    template_id: mission.template_id,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Returns `true` if `ship_pos` lies inside any active deadspace pocket (runtime dungeon room,
+/// Homefront inner pocket, or accepted mission deadspace pocket) within [`POCKET_RADIUS_M`] (`R16`).
 pub fn is_ship_in_deadspace_pocket(
     ctx: &ServerContext,
     sys_id: SolarSystemId,
     ship_pos: [f64; 3],
 ) -> bool {
-    if !has_dungeon_runtime_store(ctx) {
-        return false;
-    }
-    read_dungeon_runtime_store(ctx, |store| {
-        store.instances.values().any(|inst| {
-            !instance_is_finished(inst)
-                && inst.solar_system_id == sys_id
-                && inst
-                    .rooms
-                    .iter()
-                    .enumerate()
-                    .any(|(r_idx, r)| room_contains_pocket_pos(inst, r_idx, r, ship_pos, POCKET_RADIUS_M))
-        })
-    })
+    let now_unix = ctx.now_unix();
+    ctx.db
+        .with_snapshot(|snap| find_deadspace_pocket_in_snap(snap, sys_id, ship_pos, now_unix).is_some())
 }
 
 /// Checks whether activating a MicroWarpdrive is permitted at `ship_pos` in `sys_id`.
-/// Refuses MWD activation (`ModuleNotAllowedInDeadspace`) when the pocket's dungeon or room data
-/// disallows MicroWarpdrives.
+/// Refuses MWD activation (`ModuleNotAllowedInDeadspace`) when the pocket's dungeon, Homefront,
+/// mission, or active editor room data disallows MicroWarpdrives (`R16`, `PVE-093`).
 pub fn check_deadspace_mwd_allowed(
     ctx: &ServerContext,
     sys_id: SolarSystemId,
     ship_pos: [f64; 3],
 ) -> Result<(), BridgeRpcError> {
-    if has_dungeon_runtime_store(ctx) {
-        let matched_room = read_dungeon_runtime_store(ctx, |store| {
-            store.instances.values().find_map(|inst| {
-                if instance_is_finished(inst) || inst.solar_system_id != sys_id {
-                    return None;
-                }
-                inst.rooms
-                    .iter()
-                    .enumerate()
-                    .find(|(r_idx, r)| {
-                        room_contains_pocket_pos(inst, *r_idx, r, ship_pos, POCKET_RADIUS_M)
-                    })
-                    .map(|(_, r)| (inst.clone(), r.clone()))
-            })
-        });
-        if let Some((inst, r)) = matched_room {
-            return if is_pocket_mwd_disallowed(ctx, &inst, &r) {
-                Err(BridgeRpcError::user_error("ModuleNotAllowedInDeadspace"))
-            } else {
-                Ok(())
-            };
-        }
-    }
+    let now_unix = ctx.now_unix();
+    let (pocket_result, editor_disallowed) = ctx.db.with_snapshot(|snap| {
+        let pocket_res = match find_deadspace_pocket_in_snap(snap, sys_id, ship_pos, now_unix) {
+            Some(DeadspacePocketMatch::DungeonRoom {
+                instance_id,
+                room_vec_idx,
+            }) => snap
+                .dungeon_runtime
+                .instances
+                .get(&instance_id)
+                .and_then(|inst| {
+                    inst.rooms
+                        .get(room_vec_idx)
+                        .map(|r| is_pocket_mwd_disallowed_in_snap(&ctx.sde, snap, inst, r))
+                }),
+            Some(DeadspacePocketMatch::HomefrontPocket { dungeon_id, .. }) => {
+                let disallowed = is_dungeon_editor_mwd_override_in_snap(snap, i64::from(dungeon_id), None)
+                    .unwrap_or_else(|| {
+                        ctx.sde.dungeons.get(&dungeon_id).is_some_and(|d| {
+                            DungeonArchetype::from_sde_archetype_id(d.archetype_id)
+                                .disallows_mwd_by_default()
+                        })
+                    });
+                Some(disallowed)
+            }
+            Some(DeadspacePocketMatch::MissionPocket { template_id, .. }) => {
+                let dungeon_id_opt = ctx
+                    .sde
+                    .missions
+                    .get(&template_id)
+                    .and_then(|t| t.dungeon_id)
+                    .filter(|&d| d > 0);
+                let disallowed = dungeon_id_opt.is_some_and(|did| {
+                    is_dungeon_editor_mwd_override_in_snap(snap, i64::from(did), None)
+                        .unwrap_or_else(|| {
+                            ctx.sde.dungeons.get(&did).is_some_and(|d| {
+                                DungeonArchetype::from_sde_archetype_id(d.archetype_id)
+                                    .disallows_mwd_by_default()
+                            })
+                        })
+                });
+                Some(disallowed)
+            }
+            None => None,
+        };
 
-    let editor_disallowed = crate::services::pve_dungeon_editor::with_dungeon_editor_store(ctx, |ed| {
-        ed.active_editors.values().any(|st| {
+        let ed = &snap.dungeon_editor;
+        let editor_blocked = ed.active_editors.values().any(|st| {
             st.solar_system_id == Some(sys_id)
                 && dist3(ship_pos, [0.0, 0.0, 0.0]) <= POCKET_RADIUS_M
                 && st.dungeon_id.is_some_and(|did| {
@@ -397,8 +803,18 @@ pub fn check_deadspace_mwd_allowed(
                                 .is_some_and(|r| r.disallow_mwd)
                         })
                 })
-        })
+        });
+        (pocket_res, editor_blocked)
     });
+
+    if let Some(disallowed) = pocket_result {
+        return if disallowed {
+            Err(BridgeRpcError::user_error("ModuleNotAllowedInDeadspace"))
+        } else {
+            Ok(())
+        };
+    }
+
     if editor_disallowed {
         return Err(BridgeRpcError::user_error("ModuleNotAllowedInDeadspace"));
     }
@@ -422,10 +838,10 @@ pub fn check_deadspace_mwd_allowed(
             None,
         )
         .unwrap_or_else(|| {
-            ctx.sde
-                .dungeons
-                .get(&did)
-                .is_some_and(|d| d.archetype_id == Some(51))
+            ctx.sde.dungeons.get(&did).is_some_and(|d| {
+                DungeonArchetype::from_sde_archetype_id(d.archetype_id)
+                    .disallows_mwd_for_exploration_site()
+            })
         })
     });
     if site_disallowed {
@@ -437,6 +853,7 @@ pub fn check_deadspace_mwd_allowed(
 
 /// Checks deadspace warp rules:
 /// - Warping directly into gated rooms (`room.gated == true`, e.g. Room 2+ or behind an entry gate) is impossible.
+/// - Warping directly into gated Homefront inner pockets (`hf.pocket_position`) is impossible (`R16`).
 /// - Warping directly between two distinct pockets of the same deadspace complex is impossible.
 pub fn check_deadspace_warp_allowed(
     ctx: &ServerContext,
@@ -445,39 +862,50 @@ pub fn check_deadspace_warp_allowed(
     anchor_pos: [f64; 3],
     dest_pos: [f64; 3],
 ) -> Result<(), BridgeRpcError> {
-    let blocked = has_dungeon_runtime_store(ctx)
-        && read_dungeon_runtime_store(ctx, |store| {
-            for inst in store.instances.values() {
-                if instance_is_finished(inst) || inst.solar_system_id != sys_id {
+    let blocked = read_dungeon_runtime_store(ctx, |store| {
+        for inst in store.instances.values() {
+            if instance_is_finished(inst) || inst.solar_system_id != sys_id {
+                continue;
+            }
+            let src_room_idx = inst
+                .rooms
+                .iter()
+                .enumerate()
+                .find(|(r_idx, r)| {
+                    room_contains_pocket_pos(inst, *r_idx, r, ship_pos, POCKET_RADIUS_M)
+                })
+                .map(|(_, r)| r.room_index);
+            for (r_idx, r) in inst.rooms.iter().enumerate() {
+                let targets_room =
+                    room_contains_pocket_pos(inst, r_idx, r, anchor_pos, POCKET_RADIUS_M)
+                        || room_contains_pocket_pos(inst, r_idx, r, dest_pos, POCKET_RADIUS_M);
+                if !targets_room {
                     continue;
                 }
-                let src_room_idx = inst
-                    .rooms
-                    .iter()
-                    .enumerate()
-                    .find(|(r_idx, r)| {
-                        room_contains_pocket_pos(inst, *r_idx, r, ship_pos, POCKET_RADIUS_M)
-                    })
-                    .map(|(_, r)| r.room_index);
-                for (r_idx, r) in inst.rooms.iter().enumerate() {
-                    let targets_room =
-                        room_contains_pocket_pos(inst, r_idx, r, anchor_pos, POCKET_RADIUS_M)
-                            || room_contains_pocket_pos(inst, r_idx, r, dest_pos, POCKET_RADIUS_M);
-                    if !targets_room {
-                        continue;
-                    }
-                    if r.gated {
+                if r.gated {
+                    return true;
+                }
+                if let Some(src_idx) = src_room_idx {
+                    if src_idx != r.room_index {
                         return true;
-                    }
-                    if let Some(src_idx) = src_room_idx {
-                        if src_idx != r.room_index {
-                            return true;
-                        }
                     }
                 }
             }
-            false
-        });
+        }
+        for hf in store.homefront_runtimes.values() {
+            if hf.completed || hf.failed || hf.solar_system_id != sys_id {
+                continue;
+            }
+            let pocket_distinct_from_outer =
+                dist3(hf.pocket_position, hf.site_position) > POCKET_RADIUS_M;
+            let targets_inner_pocket = dist3(anchor_pos, hf.pocket_position) <= POCKET_RADIUS_M
+                || dist3(dest_pos, hf.pocket_position) <= POCKET_RADIUS_M;
+            if pocket_distinct_from_outer && targets_inner_pocket {
+                return true;
+            }
+        }
+        false
+    });
     if blocked
         || crate::services::insurgency_complex_ops::is_warp_into_outpost_raid_pocket_blocked(
             ctx, sys_id, ship_pos, anchor_pos, dest_pos,
@@ -564,7 +992,398 @@ fn natural_phenomena_warp_err() -> BridgeRpcError {
     )
 }
 
-/// Resolves warp-in coordinates for `"dungeon"` / `"location"` / `"epinstance"` stuff types.
+fn dungeon_instance_warp_outcome(inst: &DungeonRuntimeInstance) -> Result<DVec3, BridgeRpcError> {
+    if let Some(entry_pos) = inst.entry_gate_pos {
+        return Ok(DVec3::from_array(entry_pos));
+    }
+    if let Some(first_room) = inst.rooms.first() {
+        if first_room.gated {
+            return Err(natural_phenomena_warp_err());
+        }
+        return Ok(DVec3::from_array(first_room.position));
+    }
+    Ok(DVec3::from_array(inst.base_position))
+}
+
+fn is_candidate_instance_accessible(
+    ctx: &ServerContext,
+    char_id: i64,
+    sys_id: SolarSystemId,
+    inst_id: i64,
+    dungeon_id: u32,
+    owner_char_id: i64,
+    category: &str,
+) -> bool {
+    // Public/unowned runtime instances seeded for probeable DSG-* sites must stay
+    // unwarpable until the character resolves their cosmic signature to >= 100%.
+    if owner_char_id == 0
+        && !is_unowned_runtime_dungeon_accessible(ctx, char_id, sys_id, inst_id, dungeon_id)
+    {
+        return false;
+    }
+    if owner_char_id > 0 && matches!(category, "Expedition" | "Escalation") {
+        let active_esc = crate::services::pve_exploration::read_pve_exploration_reg(ctx, |reg| {
+            let now_unix = crate::services::pve_exploration::now_sec(reg);
+            reg.escalations_by_char.get(&owner_char_id).is_some_and(|list| {
+                list.iter().any(|e| {
+                    e.destination_solar_system_id == sys_id
+                        && e.expedition_dungeon_id == dungeon_id
+                        && (e.expires_at_sec == 0 || e.expires_at_sec > now_unix)
+                })
+            })
+        });
+        if !active_esc {
+            return false;
+        }
+    }
+    true
+}
+
+fn resolve_escalation_warp_target(
+    ctx: &ServerContext,
+    char_id: i64,
+    sys_id: SolarSystemId,
+    esc_target_id: EscalationInstanceId,
+) -> Result<Option<DVec3>, BridgeRpcError> {
+    let fleet_chars: Vec<i64> = ctx
+        .db
+        .with_snapshot(|snap| fleet_member_ids_for_char_in_snap(snap, char_id));
+    let (pos_opt, matched_entry, now_unix) =
+        crate::services::pve_exploration::read_pve_exploration_reg(ctx, |reg| {
+            let now_unix = crate::services::pve_exploration::now_sec(reg);
+            let mut matches = Vec::new();
+            for &cid in &fleet_chars {
+                if let Some(list) = reg.escalations_by_char.get(&cid) {
+                    matches.extend(
+                        list.iter()
+                            .filter(|e| EscalationInstanceId::new(e.instance_id) == esc_target_id),
+                    );
+                }
+            }
+            if matches.is_empty() {
+                return (None, false, now_unix);
+            }
+            let pos = matches.into_iter().find_map(|esc| {
+                if esc.destination_solar_system_id != sys_id {
+                    return None;
+                }
+                if esc.expires_at_sec > 0 && esc.expires_at_sec <= now_unix {
+                    return None;
+                }
+                let esc_key = format!("EXP-{}-{}", esc.instance_id, esc.step_index);
+                let key_ref = crate::services::pve_exploration::ExplorationSiteKeyRef(&esc_key);
+                reg.sites_by_system.get(&sys_id).and_then(|sites| {
+                    crate::services::pve_exploration::find_site_by_canonical_key_in_reg(
+                        reg, sites, key_ref, now_unix,
+                    )
+                    .filter(|s| {
+                        !s.cleared
+                            && !crate::services::pve_exploration::is_site_expired_in_reg(
+                                reg, s, now_unix,
+                            )
+                    })
+                    .map(|s| DVec3::from_array(s.position))
+                })
+            });
+            (pos, true, now_unix)
+        });
+    if pos_opt.is_some() {
+        return Ok(pos_opt);
+    }
+    if matched_entry {
+        return Ok(None);
+    }
+    let bm_pos = ctx.db.with_snapshot(|snap| {
+        snap.bookmarks
+            .values()
+            .find(|b| {
+                b.owner_id == char_id
+                    && b.solar_system_id == sys_id
+                    && b.item_id == Some(esc_target_id.as_i64())
+                    && !crate::services::fleet_social::is_bookmark_expired_in_snap(
+                        snap,
+                        b.bookmark_id,
+                        now_unix,
+                    )
+                    && !b.label.starts_with("Escalation:")
+            })
+            .map(|b| DVec3::new(b.x, b.y, b.z))
+    });
+    Ok(bm_pos)
+}
+
+fn resolve_exploration_site_warp_target(
+    ctx: &ServerContext,
+    char_id: i64,
+    sys_id: SolarSystemId,
+    target_id: i64,
+    target_str_opt: Option<&str>,
+    candidate_template_id: Option<DungeonTemplateId>,
+) -> Option<DVec3> {
+    let fleet_chars: Vec<i64> = ctx
+        .db
+        .with_snapshot(|snap| fleet_member_ids_for_char_in_snap(snap, char_id));
+    let candidate_sites: Vec<(String, bool, DVec3)> =
+        crate::services::pve_exploration::read_pve_exploration_reg(ctx, |reg| {
+            let now_unix = crate::services::pve_exploration::now_sec(reg);
+            let mut accessible_exp_ids = std::collections::HashSet::new();
+            for &cid in &fleet_chars {
+                if let Some(list) = reg.escalations_by_char.get(&cid) {
+                    for e in list {
+                        if e.expires_at_sec == 0 || e.expires_at_sec > now_unix {
+                            accessible_exp_ids.insert(e.instance_id);
+                        }
+                    }
+                }
+            }
+            let target_site_id = (target_id > 0).then_some(ExplorationSiteId::new(target_id));
+            reg.sites_by_system
+                .get(&sys_id)
+                .map(|sites| {
+                    sites
+                        .iter()
+                        .filter(|s| {
+                            if s.cleared
+                                || crate::services::pve_exploration::is_site_expired_in_reg(
+                                    reg, s, now_unix,
+                                )
+                            {
+                                return false;
+                            }
+                            let matches_key = target_str_opt.is_some_and(|k| s.site_id == k);
+                            let matches_site_id = target_site_id
+                                .is_some_and(|sid| reg.exploration_site_id(s) == sid);
+                            let matches_tpl = candidate_template_id
+                                .is_some_and(|did| DungeonTemplateId::new(s.dungeon_id) == did);
+                            if !(matches_key || matches_site_id || matches_tpl) {
+                                return false;
+                            }
+                            if s.site_category == "Expedition" {
+                                match s.expedition_instance_id {
+                                    Some(exp_id) if accessible_exp_ids.contains(&exp_id) => {}
+                                    _ => return false,
+                                }
+                            }
+                            true
+                        })
+                        .map(|s| (s.site_id.clone(), s.probe_required, DVec3::from_array(s.position)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+    candidate_sites.into_iter().find_map(|(site_id, probe_required, pos)| {
+        if !probe_required {
+            return Some(pos);
+        }
+        let scanned = ctx.db.with_snapshot(|snap| {
+            snap.cosmic_signatures
+                .get(&sys_id)
+                .into_iter()
+                .flatten()
+                .any(|sig| {
+                    sig.signature_id == site_id
+                        && !sig.collapsed
+                        && ctx.effective_signature_signal_strength(char_id, sys_id, sig) >= 1.0
+                })
+        });
+        scanned.then_some(pos)
+    })
+}
+
+/// Typed dungeon/escalation warp-target resolver (`PVE-095`, `PVE-096`).
+/// Strictly queries only the requested identifier namespace so numeric overlaps between
+/// `instance_id`, `room_id`, and `dungeon_id` never resolve to the wrong destination.
+pub fn resolve_typed_dungeon_warp_target(
+    ctx: &ServerContext,
+    char_id: i64,
+    sys_id: SolarSystemId,
+    target: DungeonWarpTarget<'_>,
+) -> Result<Option<DVec3>, BridgeRpcError> {
+    match target {
+        DungeonWarpTarget::Escalation(esc_id) => {
+            resolve_escalation_warp_target(ctx, char_id, sys_id, esc_id)
+        }
+        DungeonWarpTarget::Instance(inst_id) => {
+            let candidate = ctx.db.with_snapshot(|snap| {
+                snap.dungeon_runtime.get_instance(inst_id).and_then(|inst| {
+                    (!instance_is_finished(inst)
+                        && inst.solar_system_id == sys_id
+                        && is_owner_or_fleet_member_in_snap(snap, inst.owner_char_id, char_id))
+                    .then(|| {
+                        (
+                            inst.instance_id,
+                            inst.dungeon_id,
+                            inst.owner_char_id,
+                            inst.category.clone(),
+                            dungeon_instance_warp_outcome(inst),
+                        )
+                    })
+                })
+            });
+            if let Some((iid, did, owner, cat, outcome)) = candidate {
+                if is_candidate_instance_accessible(ctx, char_id, sys_id, iid, did, owner, &cat) {
+                    return outcome.map(Some);
+                }
+            }
+            Ok(None)
+        }
+        DungeonWarpTarget::Room(room_id) => {
+            if room_id <= 0 {
+                return Ok(None);
+            }
+            let candidates: Vec<(i64, u32, i64, String, Result<DVec3, BridgeRpcError>)> = ctx
+                .db
+                .with_snapshot(|snap| {
+                    snap.dungeon_runtime
+                        .instances
+                        .values()
+                        .filter(|inst| {
+                            !instance_is_finished(inst)
+                                && inst.solar_system_id == sys_id
+                                && is_owner_or_fleet_member_in_snap(
+                                    snap,
+                                    inst.owner_char_id,
+                                    char_id,
+                                )
+                        })
+                        .filter_map(|inst| {
+                            let room = inst.rooms.iter().find(|r| r.room_id == room_id)?;
+                            let outcome = if room.gated {
+                                Err(natural_phenomena_warp_err())
+                            } else {
+                                Ok(DVec3::from_array(room.position))
+                            };
+                            Some((
+                                inst.instance_id,
+                                inst.dungeon_id,
+                                inst.owner_char_id,
+                                inst.category.clone(),
+                                outcome,
+                            ))
+                        })
+                        .collect()
+                });
+            for (iid, did, owner, cat, outcome) in candidates {
+                if is_candidate_instance_accessible(ctx, char_id, sys_id, iid, did, owner, &cat) {
+                    return outcome.map(Some);
+                }
+            }
+            Ok(None)
+        }
+        DungeonWarpTarget::Template(tpl_id) => {
+            let candidates: Vec<(i64, u32, i64, String, Result<DVec3, BridgeRpcError>)> = ctx
+                .db
+                .with_snapshot(|snap| {
+                    snap.dungeon_runtime
+                        .instances
+                        .values()
+                        .filter(|inst| {
+                            !instance_is_finished(inst)
+                                && inst.solar_system_id == sys_id
+                                && inst.typed_template_id() == tpl_id
+                                && is_owner_or_fleet_member_in_snap(
+                                    snap,
+                                    inst.owner_char_id,
+                                    char_id,
+                                )
+                        })
+                        .map(|inst| {
+                            (
+                                inst.instance_id,
+                                inst.dungeon_id,
+                                inst.owner_char_id,
+                                inst.category.clone(),
+                                dungeon_instance_warp_outcome(inst),
+                            )
+                        })
+                        .collect()
+                });
+            for (iid, did, owner, cat, outcome) in candidates {
+                if is_candidate_instance_accessible(ctx, char_id, sys_id, iid, did, owner, &cat) {
+                    return outcome.map(Some);
+                }
+            }
+            if let Some(pos) = resolve_exploration_site_warp_target(
+                ctx,
+                char_id,
+                sys_id,
+                0,
+                None,
+                Some(tpl_id),
+            ) {
+                return Ok(Some(pos));
+            }
+            Ok(ops::resolve_fw_or_special_warp_target(
+                ctx,
+                sys_id,
+                i64::from(tpl_id.as_u32()),
+                None,
+            ))
+        }
+        DungeonWarpTarget::SiteKey(key) => {
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            if let Some(rest) = trimmed.strip_prefix("DNG-INST-") {
+                if let Ok(id) = rest.parse::<i64>() {
+                    if id > 0 {
+                        return resolve_typed_dungeon_warp_target(
+                            ctx,
+                            char_id,
+                            sys_id,
+                            DungeonWarpTarget::Instance(DungeonInstanceId::new(id)),
+                        );
+                    }
+                }
+                return Ok(None);
+            }
+            if let Some(rest) = trimmed.strip_prefix("DNG-ROOM-") {
+                if let Ok(id) = rest.parse::<i64>() {
+                    if id > 0 {
+                        return resolve_typed_dungeon_warp_target(
+                            ctx,
+                            char_id,
+                            sys_id,
+                            DungeonWarpTarget::Room(id),
+                        );
+                    }
+                }
+                return Ok(None);
+            }
+            if let Some(rest) = trimmed
+                .strip_prefix("DNG-TPL-")
+                .or_else(|| trimmed.strip_prefix("DNG-TEMPLATE-"))
+            {
+                if let Ok(id) = rest.parse::<u32>() {
+                    if id > 0 {
+                        return resolve_typed_dungeon_warp_target(
+                            ctx,
+                            char_id,
+                            sys_id,
+                            DungeonWarpTarget::Template(DungeonTemplateId::new(id)),
+                        );
+                    }
+                }
+                return Ok(None);
+            }
+            if let Some(pos) =
+                resolve_exploration_site_warp_target(ctx, char_id, sys_id, 0, Some(trimmed), None)
+            {
+                return Ok(Some(pos));
+            }
+            Ok(ops::resolve_fw_or_special_warp_target(
+                ctx,
+                sys_id,
+                0,
+                Some(trimmed),
+            ))
+        }
+    }
+}
+
+/// Resolves warp-in coordinates for `"dungeon"` / `"location"` / `"epinstance"` and typed
+/// `"dungeon_instance"` / `"dungeon_room"` / `"dungeon_template"` stuff types (`PVE-095`, `PVE-096`).
 pub fn resolve_deadspace_or_escalation_warp_target(
     ctx: &ServerContext,
     char_id: i64,
@@ -574,268 +1393,185 @@ pub fn resolve_deadspace_or_escalation_warp_target(
     target_str_opt: Option<&str>,
 ) -> Result<Option<DVec3>, BridgeRpcError> {
     if stuff_type == "epinstance" {
-        let esc_target_id = EscalationInstanceId::new(target_id);
-        let (pos_opt, matched_entry, now_unix) =
-            crate::services::pve_exploration::read_pve_exploration_reg(ctx, |reg| {
-                let now_unix = crate::services::pve_exploration::now_sec(reg);
-                let matches: Vec<_> = reg
-                    .escalations_by_char
-                    .get(&char_id)
-                    .map(|list| {
-                        list.iter()
-                            .filter(|e| EscalationInstanceId::new(e.instance_id) == esc_target_id)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if matches.is_empty() {
-                    return (None, false, now_unix);
-                }
-                let pos = matches.into_iter().find_map(|esc| {
-                    if esc.destination_solar_system_id != sys_id {
-                        return None;
-                    }
-                    if esc.expires_at_sec > 0 && esc.expires_at_sec <= now_unix {
-                        return None;
-                    }
-                    let esc_key = format!("EXP-{}-{}", esc.instance_id, esc.step_index);
-                    let key_ref = crate::services::pve_exploration::ExplorationSiteKeyRef(&esc_key);
-                    reg.sites_by_system.get(&sys_id).and_then(|sites| {
-                        crate::services::pve_exploration::find_site_by_canonical_key_in_reg(
-                            reg, sites, key_ref, now_unix,
-                        )
-                        .filter(|s| {
-                            !s.cleared
-                                && !crate::services::pve_exploration::is_site_expired_in_reg(
-                                    reg, s, now_unix,
-                                )
-                        })
-                        .map(|s| DVec3::from_array(s.position))
-                    })
-                });
-                (pos, true, now_unix)
-            });
-        if pos_opt.is_some() {
-            return Ok(pos_opt);
-        }
-        if matched_entry {
-            return Ok(None);
-        }
-        let bm_pos = ctx.db.with_snapshot(|snap| {
-            snap.bookmarks
-                .values()
-                .find(|b| {
-                    b.owner_id == char_id
-                        && b.solar_system_id == sys_id
-                        && b.item_id == Some(esc_target_id.as_i64())
-                        && !crate::services::fleet_social::is_bookmark_expired_in_snap(
-                            snap,
-                            b.bookmark_id,
-                            now_unix,
-                        )
-                        && !b.label.starts_with("Escalation:")
-                })
-                .map(|b| DVec3::new(b.x, b.y, b.z))
-        });
-        return Ok(bm_pos);
+        return resolve_typed_dungeon_warp_target(
+            ctx,
+            char_id,
+            sys_id,
+            DungeonWarpTarget::Escalation(EscalationInstanceId::new(target_id)),
+        );
+    }
+    if stuff_type == "dungeon_instance" {
+        return if target_id > 0 {
+            resolve_typed_dungeon_warp_target(
+                ctx,
+                char_id,
+                sys_id,
+                DungeonWarpTarget::Instance(DungeonInstanceId::new(target_id)),
+            )
+        } else {
+            Ok(None)
+        };
+    }
+    if stuff_type == "dungeon_room" {
+        return resolve_typed_dungeon_warp_target(
+            ctx,
+            char_id,
+            sys_id,
+            DungeonWarpTarget::Room(target_id),
+        );
+    }
+    if stuff_type == "dungeon_template" {
+        return match u32::try_from(target_id).ok().filter(|&v| v > 0) {
+            Some(tid) => resolve_typed_dungeon_warp_target(
+                ctx,
+                char_id,
+                sys_id,
+                DungeonWarpTarget::Template(DungeonTemplateId::new(tid)),
+            ),
+            None => Ok(None),
+        };
     }
 
     if matches!(stuff_type, "dungeon" | "location") {
-        let explicit_inst_id = target_str_opt
-            .and_then(|s| s.strip_prefix("DNG-INST-"))
-            .and_then(|rest| rest.parse::<i64>().ok())
-            .filter(|&v| v > 0)
-            .map(DungeonInstanceId::new);
+        // Explicit namespace-prefixed string targets bypass flat integer matching entirely (`PVE-095`).
+        if let Some(trimmed) = target_str_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            if trimmed.starts_with("DNG-INST-")
+                || trimmed.starts_with("DNG-ROOM-")
+                || trimmed.starts_with("DNG-TPL-")
+                || trimmed.starts_with("DNG-TEMPLATE-")
+            {
+                return resolve_typed_dungeon_warp_target(
+                    ctx,
+                    char_id,
+                    sys_id,
+                    DungeonWarpTarget::SiteKey(trimmed),
+                );
+            }
+        }
+
         let candidate_inst_id = (target_id > 0).then_some(DungeonInstanceId::new(target_id));
         let candidate_template_id =
             u32::try_from(target_id).ok().filter(|&v| v > 0).map(DungeonTemplateId::new);
 
-        let inst_outcome = |inst: &DungeonRuntimeInstance| -> Result<DVec3, BridgeRpcError> {
-            if let Some(entry_pos) = inst.entry_gate_pos {
-                return Ok(DVec3::from_array(entry_pos));
-            }
-            if let Some(first_room) = inst.rooms.first() {
-                if first_room.gated {
-                    return Err(natural_phenomena_warp_err());
-                }
-                return Ok(DVec3::from_array(first_room.position));
-            }
-            Ok(DVec3::from_array(inst.base_position))
-        };
+        type CandidateRow = (u8, i64, u32, i64, String, Result<DVec3, BridgeRpcError>);
+        let inst_candidates: Vec<CandidateRow> = ctx.db.with_snapshot(|snap| {
+            let mut candidates = Vec::new();
+            let is_eligible = |inst: &DungeonRuntimeInstance| {
+                !instance_is_finished(inst)
+                    && inst.solar_system_id == sys_id
+                    && is_owner_or_fleet_member_in_snap(snap, inst.owner_char_id, char_id)
+            };
 
-        let inst_candidates: Vec<(i64, u32, i64, String, Result<DVec3, BridgeRpcError>)> = ctx
-            .db
-            .with_snapshot(|snap| {
-                let mut candidates = Vec::new();
-                let mut seen_ids = std::collections::HashSet::new();
-                let is_eligible = |inst: &DungeonRuntimeInstance| {
-                    !instance_is_finished(inst)
-                        && inst.solar_system_id == sys_id
-                        && (inst.owner_char_id <= 0 || inst.owner_char_id == char_id)
-                };
-
-                // Priority 1: Explicit `DungeonInstanceId` (`DNG-INST-<id>` or numeric instance_id)
-                for req_id in [explicit_inst_id, candidate_inst_id].into_iter().flatten() {
-                    if let Some(inst) = snap.dungeon_runtime.get_instance(req_id) {
-                        if is_eligible(inst) && seen_ids.insert(inst.instance_id) {
-                            candidates.push((
-                                inst.instance_id,
-                                inst.dungeon_id,
-                                inst.owner_char_id,
-                                inst.category.clone(),
-                                inst_outcome(inst),
-                            ));
-                        }
+            // Namespace 1: `DungeonInstanceId`
+            if let Some(req_id) = candidate_inst_id {
+                if let Some(inst) = snap.dungeon_runtime.get_instance(req_id) {
+                    if is_eligible(inst) {
+                        candidates.push((
+                            1u8,
+                            inst.instance_id,
+                            inst.dungeon_id,
+                            inst.owner_char_id,
+                            inst.category.clone(),
+                            dungeon_instance_warp_outcome(inst),
+                        ));
                     }
                 }
+            }
 
-                // Priority 2: Room ID match (only when `DNG-INST-` string wasn't specified)
-                if explicit_inst_id.is_none() && target_id > 0 {
-                    for inst in snap.dungeon_runtime.instances.values() {
-                        if !is_eligible(inst) || seen_ids.contains(&inst.instance_id) {
-                            continue;
-                        }
-                        if let Some(room) = inst.rooms.iter().find(|r| r.room_id == target_id) {
-                            seen_ids.insert(inst.instance_id);
-                            let outcome = if room.gated {
-                                Err(natural_phenomena_warp_err())
-                            } else {
-                                Ok(DVec3::from_array(room.position))
-                            };
-                            candidates.push((
-                                inst.instance_id,
-                                inst.dungeon_id,
-                                inst.owner_char_id,
-                                inst.category.clone(),
-                                outcome,
-                            ));
-                        }
+            // Namespace 2: Room ID
+            if target_id > 0 {
+                for inst in snap.dungeon_runtime.instances.values() {
+                    if !is_eligible(inst) {
+                        continue;
+                    }
+                    if let Some(room) = inst.rooms.iter().find(|r| r.room_id == target_id) {
+                        let outcome = if room.gated {
+                            Err(natural_phenomena_warp_err())
+                        } else {
+                            Ok(DVec3::from_array(room.position))
+                        };
+                        candidates.push((
+                            2u8,
+                            inst.instance_id,
+                            inst.dungeon_id,
+                            inst.owner_char_id,
+                            inst.category.clone(),
+                            outcome,
+                        ));
                     }
                 }
+            }
 
-                // Priority 3: `DungeonTemplateId` (`dungeon_id`) match
-                if explicit_inst_id.is_none() {
-                    if let Some(tpl_id) = candidate_template_id {
-                        for inst in snap.dungeon_runtime.instances.values() {
-                            if !is_eligible(inst) || seen_ids.contains(&inst.instance_id) {
-                                continue;
-                            }
-                            if inst.typed_template_id() == tpl_id {
-                                seen_ids.insert(inst.instance_id);
-                                candidates.push((
-                                    inst.instance_id,
-                                    inst.dungeon_id,
-                                    inst.owner_char_id,
-                                    inst.category.clone(),
-                                    inst_outcome(inst),
-                                ));
-                            }
-                        }
+            // Namespace 3: `DungeonTemplateId` (`dungeon_id`)
+            if let Some(tpl_id) = candidate_template_id {
+                for inst in snap.dungeon_runtime.instances.values() {
+                    if !is_eligible(inst) {
+                        continue;
+                    }
+                    if inst.typed_template_id() == tpl_id {
+                        candidates.push((
+                            3u8,
+                            inst.instance_id,
+                            inst.dungeon_id,
+                            inst.owner_char_id,
+                            inst.category.clone(),
+                            dungeon_instance_warp_outcome(inst),
+                        ));
                     }
                 }
-                candidates
-            });
-        for (inst_id, dungeon_id, owner_char_id, category, outcome) in inst_candidates {
-            // Public/unowned runtime instances seeded for probeable DSG-* sites must stay
-            // unwarpable until the character resolves their cosmic signature to >= 100%.
-            if owner_char_id == 0
-                && !is_unowned_runtime_dungeon_accessible(ctx, char_id, sys_id, inst_id, dungeon_id)
-            {
-                continue;
             }
-            if owner_char_id > 0 && matches!(category.as_str(), "Expedition" | "Escalation") {
-                let active_esc =
-                    crate::services::pve_exploration::read_pve_exploration_reg(ctx, |reg| {
-                        let now_unix = crate::services::pve_exploration::now_sec(reg);
-                        reg.escalations_by_char.get(&owner_char_id).is_some_and(|list| {
-                            list.iter().any(|e| {
-                                e.destination_solar_system_id == sys_id
-                                    && e.expedition_dungeon_id == dungeon_id
-                                    && (e.expires_at_sec == 0 || e.expires_at_sec > now_unix)
-                            })
-                        })
-                    });
-                if !active_esc {
-                    continue;
-                }
-            }
-            return outcome.map(Some);
-        }
-
-        let candidate_sites: Vec<(String, bool, DVec3)> =
-            crate::services::pve_exploration::read_pve_exploration_reg(ctx, |reg| {
-                let now_unix = crate::services::pve_exploration::now_sec(reg);
-                let owned_exp_ids: std::collections::HashSet<i64> = reg
-                    .escalations_by_char
-                    .get(&char_id)
-                    .map(|list| {
-                        list.iter()
-                            .filter(|e| e.expires_at_sec == 0 || e.expires_at_sec > now_unix)
-                            .map(|e| e.instance_id)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let target_site_id = (target_id > 0).then_some(ExplorationSiteId::new(target_id));
-                reg.sites_by_system
-                    .get(&sys_id)
-                    .map(|sites| {
-                        sites
-                            .iter()
-                            .filter(|s| {
-                                if s.cleared
-                                    || crate::services::pve_exploration::is_site_expired_in_reg(
-                                        reg, s, now_unix,
-                                    )
-                                {
-                                    return false;
-                                }
-                                let matches_key =
-                                    target_str_opt.is_some_and(|k| s.site_id == k);
-                                let matches_site_id = target_site_id
-                                    .is_some_and(|sid| reg.exploration_site_id(s) == sid);
-                                let matches_tpl = candidate_template_id
-                                    .is_some_and(|did| DungeonTemplateId::new(s.dungeon_id) == did);
-                                if !(matches_key || matches_site_id || matches_tpl) {
-                                    return false;
-                                }
-                                if s.site_category == "Expedition" {
-                                    match s.expedition_instance_id {
-                                        Some(exp_id) if owned_exp_ids.contains(&exp_id) => {}
-                                        _ => return false,
-                                    }
-                                }
-                                true
-                            })
-                            .map(|s| (s.site_id.clone(), s.probe_required, DVec3::from_array(s.position)))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            });
-        let site_pos = candidate_sites.into_iter().find_map(|(site_id, probe_required, pos)| {
-            if !probe_required {
-                return Some(pos);
-            }
-            let scanned = ctx.db.with_snapshot(|snap| {
-                snap.cosmic_signatures
-                    .get(&sys_id)
-                    .into_iter()
-                    .flatten()
-                    .any(|sig| {
-                        sig.signature_id == site_id
-                            && !sig.collapsed
-                            && ctx.effective_signature_signal_strength(char_id, sys_id, sig) >= 1.0
-                    })
-            });
-            scanned.then_some(pos)
+            candidates
         });
-        if site_pos.is_some() {
-            return Ok(site_pos);
+
+        let accessible: Vec<(u8, i64, Result<DVec3, BridgeRpcError>)> = inst_candidates
+            .into_iter()
+            .filter(|(_, inst_id, dungeon_id, owner_char_id, category, _)| {
+                is_candidate_instance_accessible(
+                    ctx,
+                    char_id,
+                    sys_id,
+                    *inst_id,
+                    *dungeon_id,
+                    *owner_char_id,
+                    category,
+                )
+            })
+            .map(|(ns, inst_id, _, _, _, outcome)| (ns, inst_id, outcome))
+            .collect();
+
+        if !accessible.is_empty() {
+            // `PVE-095`: fail closed instead of silently picking the wrong destination when a
+            // flat integer collides across distinct namespaces targeting different instances.
+            let distinct_namespaces: HashSet<u8> = accessible.iter().map(|(ns, _, _)| *ns).collect();
+            let distinct_instances: HashSet<i64> = accessible.iter().map(|(_, iid, _)| *iid).collect();
+            if distinct_namespaces.len() > 1 && distinct_instances.len() > 1 {
+                let msg = format!(
+                    "Warp target {target_id} matches multiple dungeon namespaces; specify a typed stuff_type (dungeon_instance, dungeon_room, or dungeon_template)"
+                );
+                return Err(BridgeRpcError::with_client_error(
+                    "AmbiguousDungeonWarpTarget",
+                    msg.clone(),
+                    eve_proto::ClientError::CustomInfo(msg),
+                ));
+            }
+            if let Some((_, _, outcome)) = accessible.into_iter().next() {
+                return outcome.map(Some);
+            }
         }
-        if let Some(pos) = ops::resolve_fw_or_special_warp_target(
+
+        if let Some(site_pos) = resolve_exploration_site_warp_target(
             ctx,
+            char_id,
             sys_id,
             target_id,
             target_str_opt,
+            candidate_template_id,
         ) {
+            return Ok(Some(site_pos));
+        }
+        if let Some(pos) =
+            ops::resolve_fw_or_special_warp_target(ctx, sys_id, target_id, target_str_opt)
+        {
             return Ok(Some(pos));
         }
     }
@@ -877,7 +1613,7 @@ fn resolve_site_entry_at_pos(
         reg.sites_by_system.get(&sys_id).and_then(|sites| {
             sites
                 .iter()
-                .find(|s| !s.cleared && dist3(landed_pos, s.position) <= 150_000.0)
+                .find(|s| !s.cleared && dist3(landed_pos, s.position) <= POCKET_RADIUS_M)
                 .map(|s| {
                     (
                         s.site_id.clone(),
@@ -893,7 +1629,7 @@ fn resolve_site_entry_at_pos(
     ctx.db.with_snapshot(|snap| {
         if let Some(anoms) = snap.cosmic_anomalies.get(&sys_id) {
             for a in anoms {
-                if !a.cleared && dist3(landed_pos, a.position) <= 150_000.0 {
+                if !a.cleared && dist3(landed_pos, a.position) <= POCKET_RADIUS_M {
                     return Some((
                         a.anomaly_id.clone(),
                         None,
@@ -912,7 +1648,7 @@ fn resolve_site_entry_at_pos(
                     &ctx.sde, s,
                 )
                 .to_array();
-                if dist3(landed_pos, sig_pos) <= 150_000.0
+                if dist3(landed_pos, sig_pos) <= POCKET_RADIUS_M
                     && ctx.effective_signature_signal_strength(char_id, sys_id, s) >= 1.0
                 {
                     return Some((
@@ -983,11 +1719,11 @@ pub async fn on_warp_landed_at_dungeon_pocket_if_present(
                 .iter()
                 .enumerate()
                 .find(|(r_idx, r)| {
-                    room_contains_pocket_pos(inst, *r_idx, r, landed_pos, 150_000.0)
+                    room_contains_pocket_pos(inst, *r_idx, r, landed_pos, POCKET_RADIUS_M)
                         || (*r_idx == 0
                             && inst
                                 .entry_gate_pos
-                                .is_some_and(|ep| dist3(landed_pos, ep) <= 150_000.0))
+                                .is_some_and(|ep| dist3(landed_pos, ep) <= POCKET_RADIUS_M))
                 })?;
             let behind_unentered_gate = !room.entered
                 && (room.gated
@@ -1029,20 +1765,40 @@ pub async fn on_warp_landed_at_dungeon_pocket_if_present(
         }
         let mut esc_instance_id = None;
         if matches!(category.as_str(), "Expedition" | "Escalation") {
-            with_pve_exploration_reg(ctx, |reg| {
-                if let Some(list) = reg.escalations_by_char.get_mut(&char_id) {
-                    for esc in list.iter_mut() {
+            let (ro_esc_id, needs_mark) = read_pve_exploration_reg(ctx, |reg| {
+                let mut found_id = None;
+                let mut missing = false;
+                if let Some(list) = reg.escalations_by_char.get(&char_id) {
+                    for esc in list {
                         if esc.destination_solar_system_id == sys_id
                             && esc.expedition_dungeon_id == dungeon_id
                         {
-                            esc_instance_id = Some(esc.instance_id);
+                            found_id = Some(esc.instance_id);
                             if !esc.dungeons_entered.contains(&dungeon_id) {
-                                esc.dungeons_entered.push(dungeon_id);
+                                missing = true;
                             }
                         }
                     }
                 }
+                (found_id, missing)
             });
+            esc_instance_id = ro_esc_id;
+            if needs_mark {
+                with_pve_exploration_reg(ctx, |reg| {
+                    if let Some(list) = reg.escalations_by_char.get_mut(&char_id) {
+                        for esc in list.iter_mut() {
+                            if esc.destination_solar_system_id == sys_id
+                                && esc.expedition_dungeon_id == dungeon_id
+                            {
+                                esc_instance_id = Some(esc.instance_id);
+                                if !esc.dungeons_entered.contains(&dungeon_id) {
+                                    esc.dungeons_entered.push(dungeon_id);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
         }
         if materialize_dungeon_room_entities(ctx, sys_id, inst_id, room_vec_idx)
             .await
@@ -1080,12 +1836,12 @@ pub async fn on_warp_landed_at_dungeon_pocket_if_present(
         return;
     }
 
-    // Check if landing in a PveExplorationRegistry site pocket
-    let site_entry = with_pve_exploration_reg(ctx, |reg| {
+    // Check if landing in a PveExplorationRegistry site pocket (read-pure unless escalation needs marking: `PVE-093`).
+    let (site_entry, needs_esc_mark) = read_pve_exploration_reg(ctx, |reg| {
         let found = reg.sites_by_system.get(&sys_id).and_then(|sites| {
             sites
                 .iter()
-                .find(|s| !s.cleared && dist3(landed_pos, s.position) <= 150_000.0)
+                .find(|s| !s.cleared && dist3(landed_pos, s.position) <= POCKET_RADIUS_M)
                 .map(|s| {
                     (
                         s.site_id.clone(),
@@ -1101,20 +1857,37 @@ pub async fn on_warp_landed_at_dungeon_pocket_if_present(
                     )
                 })
         });
-        if let Some((_, did, _, _, _, _, _, _, _, exp_inst_opt)) = &found {
-            if let Some(list) = reg.escalations_by_char.get_mut(&char_id) {
-                for esc in list.iter_mut() {
-                    if (exp_inst_opt == &Some(esc.instance_id)
-                        || (esc.destination_solar_system_id == sys_id && esc.expedition_dungeon_id == *did))
-                        && !esc.dungeons_entered.contains(did)
-                    {
-                        esc.dungeons_entered.push(*did);
+        let mark = found
+            .as_ref()
+            .is_some_and(|(_, did, _, _, _, _, _, _, _, exp_inst_opt)| {
+                reg.escalations_by_char.get(&char_id).is_some_and(|list| {
+                    list.iter().any(|esc| {
+                        (exp_inst_opt == &Some(esc.instance_id)
+                            || (esc.destination_solar_system_id == sys_id
+                                && esc.expedition_dungeon_id == *did))
+                            && !esc.dungeons_entered.contains(did)
+                    })
+                })
+            });
+        (found, mark)
+    });
+    if needs_esc_mark {
+        if let Some((_, did, _, _, _, _, _, _, _, exp_inst_opt)) = &site_entry {
+            with_pve_exploration_reg(ctx, |reg| {
+                if let Some(list) = reg.escalations_by_char.get_mut(&char_id) {
+                    for esc in list.iter_mut() {
+                        if (exp_inst_opt == &Some(esc.instance_id)
+                            || (esc.destination_solar_system_id == sys_id
+                                && esc.expedition_dungeon_id == *did))
+                            && !esc.dungeons_entered.contains(did)
+                        {
+                            esc.dungeons_entered.push(*did);
+                        }
                     }
                 }
-            }
+            });
         }
-        found
-    });
+    }
 
     if let Some((site_id, did, category, dungeon_name, site_pos, cur_wave, total_waves, created_unix, lifetime_sec, exp_inst_opt)) =
         site_entry

@@ -486,7 +486,22 @@ async fn t2a3_public_dungeon_tick_delivery_reward_escalation_and_message() {
 async fn t2a3_pyrep_parser_all_10_kinds_start_timer_and_bounds() {
     let (sys_id, char_id) = (30_000_142u32, 90_050_050i64);
     let (ctx, _, _) = make_t2a3_ctx(shared_sde(), Arc::new(WorldRepository::new_empty()), sys_id, char_id, "pyrep_parse", DVec3::ZERO).await;
-    let deep_and = (0..6).fold(PyRep::keyval([("kind", PyRep::String("kill".into())), ("targetGroup", PyRep::Integer(2))]), |inner, _| {
+    // PVE-193: over-deep CompoundAnd (depth 6 > 4) must be rejected cleanly instead of defaulting to OnKill.
+    let too_deep_and = (0..6).fold(PyRep::keyval([("kind", PyRep::String("kill".into())), ("targetGroup", PyRep::Integer(2))]), |inner, _| {
+        PyRep::keyval([("kind", PyRep::String("and".into())), ("clauses", PyRep::List(vec![inner]))])
+    });
+    let too_deep_room = PyRep::keyval([
+        ("roomName", PyRep::String("Too Deep".into())),
+        ("triggers", PyRep::List(vec![too_deep_and])),
+    ]);
+    assert_eq!(
+        spawn_dungeon_instance(&ctx, char_id, Some(sys_id), &[PyRep::Integer(1), PyRep::List(vec![too_deep_room])], &HashMap::new())
+            .await
+            .expect_err("depth > 4 compound trigger must fail")
+            .code,
+        "InvalidDungeonDefinition"
+    );
+    let deep_and = (0..4).fold(PyRep::keyval([("kind", PyRep::String("kill".into())), ("targetGroup", PyRep::Integer(2))]), |inner, _| {
         PyRep::keyval([("kind", PyRep::String("and".into())), ("clauses", PyRep::List(vec![inner]))])
     });
     let room_rep = PyRep::keyval([

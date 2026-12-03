@@ -6,14 +6,14 @@
 use crate::router::ServerContext;
 use crate::services::notify_emitters_space_dungeons::emit_dungeon_progression_notifications;
 use crate::services::pve_dungeon_runtime::{
-    actions::DungeonRuntimeDeps, instance_is_finished, materialize_dungeon_room_entities,
+    actions::DungeonRuntimeDeps, dist3, instance_is_finished, materialize_dungeon_room_entities,
     on_dungeon_room_entered, prune_stale_despawned_instances_in_snap, read_dungeon_runtime_store,
-    record_dungeon_actor, resolve_runtime_gate_in_snap, triggers, unix_to_filetime_ticks,
-    with_dungeon_runtime_store, DungeonGateLink, DungeonInstanceId, DungeonNpcGroup, DungeonNpcSpawnEntry, DungeonObjective,
-    DungeonObjectiveStatus, DungeonRuntimeInstance, DungeonRuntimeObject, DungeonRuntimeRoom,
-    DungeonTemplateId, DungeonTrigger, DungeonTriggerAction, DungeonTriggerKind,
-    MaterializedDungeonRoomEntities, RuntimeGateMatch, DEFAULT_CONTAINER_TYPE_ID,
-    GATE_ACTIVATION_RANGE_M,
+    record_dungeon_actor, resolve_runtime_gate_for_ship_in_snap, triggers, unix_to_filetime_ticks,
+    DungeonArchetype, DungeonGateLink, DungeonInstanceId, DungeonNpcGroup, DungeonNpcSpawnEntry,
+    DungeonObjective, DungeonObjectiveStatus, DungeonRuntimeInstance, DungeonRuntimeObject,
+    DungeonRuntimeRoom, DungeonTemplateId, DungeonTrigger, DungeonTriggerAction,
+    DungeonTriggerKind, MaterializedDungeonRoomEntities, RuntimeGateMatch,
+    DEFAULT_CONTAINER_TYPE_ID, GATE_ACTIVATION_RANGE_M, POCKET_RADIUS_M,
 };
 use eve_db::lock_rank::AnyRwLock;
 use eve_destiny::MovementMode;
@@ -56,6 +56,24 @@ pub async fn try_activate_dungeon_runtime_gate(
     let arg_int = args.first().and_then(|a| a.as_i64());
     let arg_str = args.first().and_then(|a| a.as_str()).map(str::trim);
 
+    let caller_ship_pos_opt = if arg_int.is_none()
+        && arg_str.is_some_and(|s| s.starts_with("DNG-INST-"))
+    {
+        if let (Some(ship_id), Some(sys_handle)) = (session.ship_id, ctx.systems.get_handle(sys_id))
+        {
+            sys_handle
+                .get_ball_snapshot(ship_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|(_, b)| b.position.to_array())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let RuntimeGateMatch {
         instance_id,
         source_room_vec_idx: _,
@@ -64,9 +82,9 @@ pub async fn try_activate_dungeon_runtime_gate(
         locked: gate_locked,
         gate_ball_id: gate_id,
         dest_override,
-    } = ctx
-        .db
-        .with_snapshot(|snap| resolve_runtime_gate_in_snap(snap, sys_id, arg_int, arg_str))?;
+    } = ctx.db.with_snapshot(|snap| {
+        resolve_runtime_gate_for_ship_in_snap(snap, sys_id, arg_int, arg_str, caller_ship_pos_opt)
+    })?;
 
     let (_, char_id) = match ServerContext::require_character(session) {
         Ok(v) => v,
@@ -183,15 +201,14 @@ pub async fn try_activate_dungeon_runtime_gate(
         Err(e) => return Some(Err(e)),
     };
 
-    // Update current_room_index and get landing destination
-    let room_info = with_dungeon_runtime_store(ctx, |store| {
-        let inst = store.instances.get_mut(&instance_id)?;
+    // Read landing destination first so DB state is only mutated if the live ballpark transition succeeds (`PVE-204`).
+    let room_info = read_dungeon_runtime_store(ctx, |store| {
+        let inst = store.instances.get(&instance_id)?;
         if instance_is_finished(inst) {
             return None;
         }
-        record_dungeon_actor(inst, char_id);
-        let room = inst.rooms.get(target_room_idx)?.clone();
-        inst.current_room_index = if room.room_index > 0 {
+        let room = inst.rooms.get(target_room_idx)?;
+        let next_room_index = if room.room_index > 0 {
             room.room_index
         } else if inst
             .rooms
@@ -205,13 +222,13 @@ pub async fn try_activate_dungeon_runtime_gate(
         };
         let room_obj_id =
             select_active_objective_id(&inst.objectives, room.room_index, room.room_id * 10 + 1);
-        inst.active_objective_id = room_obj_id;
         Some((
             inst.dungeon_id,
             inst.category.clone(),
             inst.dungeon_name.clone(),
             room.room_id,
             room.room_index,
+            next_room_index,
             dest_override.unwrap_or(room.gate_destination_pos),
             inst.rooms.len(),
             inst.created_unix,
@@ -226,6 +243,7 @@ pub async fn try_activate_dungeon_runtime_gate(
         dungeon_name,
         room_id,
         room_index,
+        next_room_index,
         dest_pos,
         total_rooms,
         created_unix,
@@ -237,11 +255,38 @@ pub async fn try_activate_dungeon_runtime_gate(
         return Some(Err(BridgeRpcError::user_error("DungeonRoomNotFound")));
     };
 
-    // Move ship ball to the acceleration gate's landing destination in the new pocket
+    // Move ship ball to the acceleration gate's landing destination and propagate transition errors (`PVE-204`).
     let dest_vec = DVec3::from_array(dest_pos);
-    let _ = sys_handle.set_ball_position(ship_id, dest_vec).await;
-    let _ = sys_handle.set_movement_mode(ship_id, MovementMode::Stop).await;
+    if !sys_handle.set_ball_position(ship_id, dest_vec).await {
+        return Some(Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(sys_id),
+            "dungeon_gate_activate",
+            "Active ship is no longer spawned in space during acceleration gate transition",
+        )));
+    }
+    if sys_handle
+        .set_movement_mode(ship_id, MovementMode::Stop)
+        .await
+        .is_err()
+    {
+        return Some(Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(sys_id),
+            "dungeon_gate_activate",
+            "Active ship movement state could not be stopped during acceleration gate transition",
+        )));
+    }
     ctx.db.with_mut_snapshot(|snap| {
+        if let Some(inst) = snap.dungeon_runtime.instances.get_mut(&instance_id) {
+            if !instance_is_finished(inst) {
+                record_dungeon_actor(inst, char_id);
+                inst.current_room_index = next_room_index;
+                inst.active_objective_id = room_obj_id;
+            }
+        }
         snap.item_positions.insert(ship_id, dest_pos);
         crate::services::agents_missions::agents_missions_dungeon::sync_mission_from_dungeon_in_snap(
             snap,
@@ -306,49 +351,165 @@ pub async fn try_activate_dungeon_runtime_gate(
 
 const MAX_DUNGEON_COORD_M: f64 = 1.0e15;
 
-fn finite_f64(rep: &PyRep) -> Option<f64> {
-    rep.as_f64().filter(|v| v.is_finite())
+fn invalid_dungeon_def(msg: impl Into<String>) -> BridgeRpcError {
+    let message = msg.into();
+    BridgeRpcError::with_client_error(
+        "InvalidDungeonDefinition",
+        message.clone(),
+        eve_proto::ClientError::CustomInfo(message),
+    )
 }
 
-fn parse_finite_vec3(rep: Option<&PyRep>, default: [f64; 3]) -> [f64; 3] {
-    match rep {
-        Some(PyRep::List(v) | PyRep::Tuple(v)) if v.len() >= 3 => [
-            finite_f64(&v[0])
-                .unwrap_or(default[0])
-                .clamp(-MAX_DUNGEON_COORD_M, MAX_DUNGEON_COORD_M),
-            finite_f64(&v[1])
-                .unwrap_or(default[1])
-                .clamp(-MAX_DUNGEON_COORD_M, MAX_DUNGEON_COORD_M),
-            finite_f64(&v[2])
-                .unwrap_or(default[2])
-                .clamp(-MAX_DUNGEON_COORD_M, MAX_DUNGEON_COORD_M),
-        ],
-        _ => default,
+fn parse_strict_finite_vec3(
+    rep_opt: Option<&PyRep>,
+    default: [f64; 3],
+    field: &str,
+) -> Result<[f64; 3], BridgeRpcError> {
+    match rep_opt {
+        None | Some(PyRep::None) => Ok(default),
+        Some(PyRep::List(v) | PyRep::Tuple(v)) if v.len() == 3 => {
+            let mut out = [0.0; 3];
+            for (idx, item) in v.iter().enumerate() {
+                let Some(val) = item.as_f64() else {
+                    return Err(invalid_dungeon_def(format!(
+                        "{field}[{idx}] must be a numeric coordinate"
+                    )));
+                };
+                if !val.is_finite() {
+                    return Err(invalid_dungeon_def(format!(
+                        "{field}[{idx}] must be finite"
+                    )));
+                }
+                out[idx] = val.clamp(-MAX_DUNGEON_COORD_M, MAX_DUNGEON_COORD_M);
+            }
+            Ok(out)
+        }
+        Some(_) => Err(invalid_dungeon_def(format!(
+            "{field} must be a 3-element numeric vector"
+        ))),
     }
 }
 
-fn parse_dungeon_trigger_action(spec: &PyRep, fallback: &PyRep) -> DungeonTriggerAction {
-    let action_str = spec
-        .as_str()
-        .or_else(|| spec.dict_get("action").and_then(|v| v.as_str()))
-        .unwrap_or("UnlockGate");
+fn parse_strict_finite_radius(
+    rep_opt: Option<&PyRep>,
+    default: f64,
+    field: &str,
+) -> Result<f64, BridgeRpcError> {
+    match rep_opt {
+        None | Some(PyRep::None) => Ok(default),
+        Some(rep) => {
+            let Some(val) = rep.as_f64() else {
+                return Err(invalid_dungeon_def(format!("{field} must be numeric")));
+            };
+            if !val.is_finite() || val < 0.0 {
+                return Err(invalid_dungeon_def(format!(
+                    "{field} must be finite and non-negative"
+                )));
+            }
+            Ok(val.clamp(0.0, 1_000_000.0))
+        }
+    }
+}
+
+fn parse_strict_opt_u8(rep_opt: Option<&PyRep>, field: &str) -> Result<Option<u8>, BridgeRpcError> {
+    match rep_opt {
+        None | Some(PyRep::None) => Ok(None),
+        Some(rep) => {
+            let Some(raw) = rep.as_i64() else {
+                return Err(invalid_dungeon_def(format!("{field} must be an integer")));
+            };
+            u8::try_from(raw).map(Some).map_err(|_| {
+                invalid_dungeon_def(format!("{field}={raw} out of u8 range (0..=255)"))
+            })
+        }
+    }
+}
+
+fn parse_strict_opt_u64(
+    rep_opt: Option<&PyRep>,
+    field: &str,
+) -> Result<Option<u64>, BridgeRpcError> {
+    match rep_opt {
+        None | Some(PyRep::None) => Ok(None),
+        Some(rep) => {
+            let Some(raw) = rep.as_i64() else {
+                return Err(invalid_dungeon_def(format!("{field} must be an integer")));
+            };
+            u64::try_from(raw)
+                .map(Some)
+                .map_err(|_| invalid_dungeon_def(format!("{field}={raw} must be non-negative")))
+        }
+    }
+}
+
+fn parse_strict_opt_object_index(
+    rep_opt: Option<&PyRep>,
+    obj_len: usize,
+    field: &str,
+) -> Result<Option<usize>, BridgeRpcError> {
+    match rep_opt {
+        None | Some(PyRep::None) => Ok(None),
+        Some(rep) => {
+            let Some(raw) = rep.as_i64() else {
+                return Err(invalid_dungeon_def(format!("{field} must be an integer")));
+            };
+            let idx = usize::try_from(raw).map_err(|_| {
+                invalid_dungeon_def(format!("{field}={raw} must be non-negative"))
+            })?;
+            if idx >= obj_len {
+                return Err(invalid_dungeon_def(format!(
+                    "{field}={idx} out of bounds for room with {obj_len} object(s)"
+                )));
+            }
+            Ok(Some(idx))
+        }
+    }
+}
+
+fn parse_dungeon_trigger_action(
+    spec: &PyRep,
+    fallback: &PyRep,
+    obj_len: usize,
+    allow_omitted_default: bool,
+) -> Result<DungeonTriggerAction, BridgeRpcError> {
+    let action_str: &str = if let Some(s) = spec.as_str() {
+        s
+    } else {
+        match spec.dict_get("action") {
+            Some(PyRep::None) | None if allow_omitted_default => "UnlockGate",
+            Some(v) => v.as_str().ok_or_else(|| {
+                invalid_dungeon_def("trigger action must be a non-empty string")
+            })?,
+            None => {
+                return Err(invalid_dungeon_def(
+                    "trigger action entry must specify an action name",
+                ));
+            }
+        }
+    };
     let src = if spec.as_str().is_some() { fallback } else { spec };
-    let action_grp = src
-        .dict_get("actionGroup")
-        .and_then(|v| v.as_i64())
-        .and_then(|v| u8::try_from(v).ok())
-        .unwrap_or(2);
-    let action_obj_idx = src
-        .dict_get("actionObjectIndex")
-        .and_then(|v| v.as_i64())
-        .and_then(|v| usize::try_from(v).ok())
-        .unwrap_or(0);
+    let action_grp = parse_strict_opt_u8(src.dict_get("actionGroup"), "actionGroup")?.unwrap_or(2);
     match action_str {
-        "LockGate" => DungeonTriggerAction::LockGate,
-        "UnlockEntryGate" => DungeonTriggerAction::UnlockEntryGate,
-        "SpawnNpcGroup" => DungeonTriggerAction::SpawnNpcGroup(action_grp),
-        "DespawnNpcGroup" => DungeonTriggerAction::DespawnNpcGroup(action_grp),
-        "SpawnObject" => DungeonTriggerAction::SpawnObject { object_index: action_obj_idx },
+        "UnlockGate" => Ok(DungeonTriggerAction::UnlockGate),
+        "LockGate" => Ok(DungeonTriggerAction::LockGate),
+        "UnlockEntryGate" => Ok(DungeonTriggerAction::UnlockEntryGate),
+        "SpawnNpcGroup" => Ok(DungeonTriggerAction::SpawnNpcGroup(action_grp)),
+        "DespawnNpcGroup" => Ok(DungeonTriggerAction::DespawnNpcGroup(action_grp)),
+        "SpawnObject" => {
+            let object_index = parse_strict_opt_object_index(
+                src.dict_get("actionObjectIndex")
+                    .or_else(|| src.dict_get("targetObjectIndex")),
+                obj_len,
+                "actionObjectIndex",
+            )?
+            .unwrap_or(0);
+            if object_index >= obj_len {
+                return Err(invalid_dungeon_def(format!(
+                    "SpawnObject actionObjectIndex={object_index} out of bounds for room with {obj_len} object(s)"
+                )));
+            }
+            Ok(DungeonTriggerAction::SpawnObject { object_index })
+        }
         "GrantLoot" => {
             let items = match src.dict_get("items") {
                 Some(PyRep::List(list) | PyRep::Tuple(list)) => list
@@ -364,26 +525,28 @@ fn parse_dungeon_trigger_action(spec: &PyRep, fallback: &PyRep) -> DungeonTrigge
                     .collect(),
                 _ => Vec::new(),
             };
-            DungeonTriggerAction::GrantLoot {
+            let target_object_index = parse_strict_opt_object_index(
+                src.dict_get("targetObjectIndex"),
+                obj_len,
+                "targetObjectIndex",
+            )?;
+            Ok(DungeonTriggerAction::GrantLoot {
                 items,
-                target_object_index: src
-                    .dict_get("targetObjectIndex")
-                    .and_then(|v| v.as_i64())
-                    .and_then(|v| usize::try_from(v).ok()),
-            }
+                target_object_index,
+            })
         }
-        "GrantReward" => DungeonTriggerAction::GrantReward {
+        "GrantReward" => Ok(DungeonTriggerAction::GrantReward {
             isk: src.dict_get("isk").and_then(|v| v.as_i64()).unwrap_or(0),
             lp: src.dict_get("lp").and_then(|v| v.as_i64()).unwrap_or(0),
             corp_id: src.dict_get("corpID").or_else(|| src.dict_get("corpId")).and_then(|v| v.as_i64()).and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
             faction_id: src.dict_get("factionID").or_else(|| src.dict_get("factionId")).and_then(|v| v.as_i64()).and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
             standing_milli: src.dict_get("standingMilli").and_then(|v| v.as_i64()).and_then(|v| i32::try_from(v).ok()).unwrap_or(0),
-        },
-        "CompleteDungeon" => DungeonTriggerAction::CompleteDungeon,
-        "FailDungeon" => DungeonTriggerAction::FailDungeon {
+        }),
+        "CompleteDungeon" => Ok(DungeonTriggerAction::CompleteDungeon),
+        "FailDungeon" => Ok(DungeonTriggerAction::FailDungeon {
             reason: src.dict_get("reason").and_then(|v| v.as_str()).unwrap_or("DungeonFailed").to_string(),
-        },
-        "StartTimer" => DungeonTriggerAction::StartTimer {
+        }),
+        "StartTimer" => Ok(DungeonTriggerAction::StartTimer {
             timer_id: src
                 .dict_get("timerID")
                 .or_else(|| src.dict_get("timerId"))
@@ -391,24 +554,42 @@ fn parse_dungeon_trigger_action(spec: &PyRep, fallback: &PyRep) -> DungeonTrigge
                 .filter(|s| !s.is_empty() && !s.starts_with("__"))
                 .unwrap_or("")
                 .to_string(),
-            delay_secs: src.dict_get("delaySecs").and_then(|v| v.as_i64()).and_then(|v| u64::try_from(v).ok()).unwrap_or(0),
-        },
-        "SetObjective" => DungeonTriggerAction::SetObjective {
+            delay_secs: parse_strict_opt_u64(src.dict_get("delaySecs"), "delaySecs")?.unwrap_or(0),
+        }),
+        "SetObjective" => Ok(DungeonTriggerAction::SetObjective {
             objective_id: src.dict_get("objectiveID").or_else(|| src.dict_get("objectiveId")).and_then(|v| v.as_i64()).unwrap_or(0),
             objective_key: src.dict_get("objectiveKey").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             title: src.dict_get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             completed: src.dict_get("completed").and_then(|v| v.as_bool()).unwrap_or(false),
-        },
-        "StartEscalation" => DungeonTriggerAction::StartEscalation {
+        }),
+        "StartEscalation" => Ok(DungeonTriggerAction::StartEscalation {
             target_dungeon_id: src.dict_get("targetDungeonID").or_else(|| src.dict_get("targetDungeonId")).and_then(|v| v.as_i64()).and_then(|v| u32::try_from(v).ok()),
             chance_bps: src.dict_get("chanceBps").and_then(|v| v.as_i64()).map(|v| v.clamp(0, 10_000) as u16).unwrap_or(10_000),
             target_title: src.dict_get("targetTitle").and_then(|v| v.as_str()).map(str::to_string),
-        },
-        "TriggerMessage" => DungeonTriggerAction::TriggerMessage {
+        }),
+        "TriggerMessage" => Ok(DungeonTriggerAction::TriggerMessage {
             message_type: src.dict_get("messageType").and_then(|v| v.as_i64()).unwrap_or(1),
             message_id: src.dict_get("messageID").or_else(|| src.dict_get("messageId")).and_then(|v| v.as_i64()).unwrap_or(0),
-        },
-        _ => DungeonTriggerAction::UnlockGate,
+        }),
+        "CameraInterest" => Ok(DungeonTriggerAction::CameraInterest {
+            item_id: src.dict_get("itemID").or_else(|| src.dict_get("itemId")).and_then(|v| v.as_i64()).unwrap_or(0),
+            speed_bits: src.dict_get("speed").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).unwrap_or(1.0).to_bits(),
+            duration_bits: src.dict_get("duration").and_then(|v| v.as_f64()).filter(|v| v.is_finite()).unwrap_or(3.0).to_bits(),
+        }),
+        "TriggerAmbientSound" => Ok(DungeonTriggerAction::TriggerAmbientSound {
+            sound_id: src.dict_get("soundID").or_else(|| src.dict_get("soundId")).and_then(|v| v.as_i64()).unwrap_or(0),
+            entity_item_id: src.dict_get("entityItemID").or_else(|| src.dict_get("entityItemId")).and_then(|v| v.as_i64()).unwrap_or(0),
+            emitter_id: src.dict_get("emitterID").or_else(|| src.dict_get("emitterId")).and_then(|v| v.as_i64()).unwrap_or(0),
+        }),
+        "TriggerAudio" => Ok(DungeonTriggerAction::TriggerAudio {
+            audio_url: src.dict_get("audioUrl").or_else(|| src.dict_get("audioURL")).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        }),
+        "TriggerMusic" => Ok(DungeonTriggerAction::TriggerMusic {
+            music_trigger_id: src.dict_get("musicTriggerID").or_else(|| src.dict_get("musicTriggerId")).and_then(|v| v.as_i64()).unwrap_or(0),
+        }),
+        unknown => Err(invalid_dungeon_def(format!(
+            "Unknown dungeon trigger action '{unknown}'"
+        ))),
     }
 }
 
@@ -420,7 +601,7 @@ pub(crate) fn parse_rooms_and_objectives_from_pyrep(
     base_pos: [f64; 3],
     has_entry_gate: bool,
     rooms_arg: Option<&PyRep>,
-) -> (Vec<DungeonRuntimeRoom>, Vec<DungeonObjective>) {
+) -> Result<(Vec<DungeonRuntimeRoom>, Vec<DungeonObjective>), BridgeRpcError> {
     if let Some(PyRep::List(room_list) | PyRep::Tuple(room_list)) = rooms_arg {
         let mut parsed = Vec::new();
         for (idx, r_rep) in room_list.iter().take(16).enumerate() {
@@ -456,15 +637,16 @@ pub(crate) fn parse_rooms_and_objectives_from_pyrep(
                         .map(|s| s.to_string())
                         .or_else(|| ctx.sde.types.get(&tid).map(|t| t.name.clone()))
                         .unwrap_or_else(|| format!("Dungeon Object {}", o_i + 1));
-                    let offset = parse_finite_vec3(
+                    let offset = parse_strict_finite_vec3(
                         o_rep.dict_get("offset"),
                         [(o_i as f64 + 1.0) * 3_500.0, 0.0, 2_000.0],
-                    );
-                    let radius = o_rep
-                        .dict_get("radius")
-                        .and_then(finite_f64)
-                        .map(|v| v.clamp(0.0, 1_000_000.0))
-                        .unwrap_or(300.0);
+                        "object.offset",
+                    )?;
+                    let radius = parse_strict_finite_radius(
+                        o_rep.dict_get("radius"),
+                        300.0,
+                        "object.radius",
+                    )?;
                     let is_container = o_rep
                         .dict_get("isContainer")
                         .and_then(|v| v.as_bool())
@@ -543,16 +725,9 @@ pub(crate) fn parse_rooms_and_objectives_from_pyrep(
             let mut npc_groups = Vec::new();
             if let Some(PyRep::List(grps) | PyRep::Tuple(grps)) = r_rep.dict_get("npcGroups") {
                 for (g_i, g_rep) in grps.iter().take(32).enumerate() {
-                    let group_id = g_rep
-                        .dict_get("groupID")
-                        .and_then(|v| v.as_i64())
-                        .and_then(|v| u8::try_from(v).ok())
+                    let group_id = parse_strict_opt_u8(g_rep.dict_get("groupID"), "groupID")?
                         .unwrap_or_else(|| u8::try_from(g_i + 1).unwrap_or(u8::MAX));
-                    let wave = g_rep
-                        .dict_get("wave")
-                        .and_then(|v| v.as_i64())
-                        .and_then(|v| u8::try_from(v).ok())
-                        .unwrap_or(1);
+                    let wave = parse_strict_opt_u8(g_rep.dict_get("wave"), "wave")?.unwrap_or(1);
                     let spawn_immediately = g_rep
                         .dict_get("spawnImmediately")
                         .and_then(|v| v.as_bool())
@@ -560,36 +735,75 @@ pub(crate) fn parse_rooms_and_objectives_from_pyrep(
                     let mut npc_specs = Vec::new();
                     if let Some(PyRep::List(npcs) | PyRep::Tuple(npcs)) = g_rep.dict_get("npcs") {
                         for n_rep in npcs.iter().take(32) {
-                            if let PyRep::List(pair) | PyRep::Tuple(pair) = n_rep {
-                                if pair.len() >= 2 {
-                                    if let (Some(ntid), Some(ncnt)) = (
-                                        pair[0].as_i64().and_then(|v| u32::try_from(v).ok()),
-                                        pair[1].as_i64().and_then(|v| usize::try_from(v).ok()).map(|c| c.clamp(1, 500)),
-                                    ) {
-                                        npc_specs.push((ntid, ncnt));
-                                    }
-                                }
+                            let (PyRep::List(pair) | PyRep::Tuple(pair)) = n_rep else {
+                                return Err(invalid_dungeon_def(
+                                    "npcGroups.npcs entry must be a [typeID, count] pair",
+                                ));
+                            };
+                            if pair.len() < 2 {
+                                return Err(invalid_dungeon_def(
+                                    "npcGroups.npcs entry must contain [typeID, count]",
+                                ));
                             }
+                            let ntid = pair[0]
+                                .as_i64()
+                                .and_then(|v| u32::try_from(v).ok())
+                                .filter(|&t| t > 0)
+                                .ok_or_else(|| {
+                                    invalid_dungeon_def("npcGroups.npcs typeID must be a positive u32")
+                                })?;
+                            let ncnt = pair[1]
+                                .as_i64()
+                                .and_then(|v| usize::try_from(v).ok())
+                                .filter(|&c| c > 0)
+                                .map(|c| c.clamp(1, 500))
+                                .ok_or_else(|| {
+                                    invalid_dungeon_def("npcGroups.npcs count must be a positive integer")
+                                })?;
+                            npc_specs.push((ntid, ncnt));
                         }
                     }
                     let mut npc_entries = Vec::new();
                     if let Some(PyRep::List(ents) | PyRep::Tuple(ents)) = g_rep.dict_get("npcEntries") {
                         for e_rep in ents.iter().take(32) {
-                            if let Some(ntid) = e_rep.dict_get("typeID").or_else(|| e_rep.dict_get("typeId")).and_then(|v| v.as_i64()).and_then(|v| u32::try_from(v).ok()).filter(|&t| t > 0) {
-                                let count = e_rep.dict_get("count").and_then(|v| v.as_i64()).and_then(|v| usize::try_from(v).ok()).unwrap_or(1).clamp(1, 500);
-                                npc_entries.push(DungeonNpcSpawnEntry {
-                                    type_id: ntid,
-                                    count,
-                                    tag: e_rep.dict_get("tag").and_then(|v| v.as_str()).map(str::to_string),
-                                    custom_name: e_rep.dict_get("customName").and_then(|v| v.as_str()).map(str::to_string),
-                                    destructible: e_rep.dict_get("destructible").and_then(|v| v.as_bool()),
-                                    ..Default::default()
-                                });
-                            }
+                            let ntid = e_rep
+                                .dict_get("typeID")
+                                .or_else(|| e_rep.dict_get("typeId"))
+                                .and_then(|v| v.as_i64())
+                                .and_then(|v| u32::try_from(v).ok())
+                                .filter(|&t| t > 0)
+                                .ok_or_else(|| {
+                                    invalid_dungeon_def(
+                                        "npcGroups.npcEntries typeID must be a positive u32",
+                                    )
+                                })?;
+                            let count = match e_rep.dict_get("count") {
+                                None | Some(PyRep::None) => 1usize,
+                                Some(v) => v
+                                    .as_i64()
+                                    .and_then(|n| usize::try_from(n).ok())
+                                    .filter(|&c| c > 0)
+                                    .map(|c| c.clamp(1, 500))
+                                    .ok_or_else(|| {
+                                        invalid_dungeon_def(
+                                            "npcGroups.npcEntries count must be a positive integer",
+                                        )
+                                    })?,
+                            };
+                            npc_entries.push(DungeonNpcSpawnEntry {
+                                type_id: ntid,
+                                count,
+                                tag: e_rep.dict_get("tag").and_then(|v| v.as_str()).map(str::to_string),
+                                custom_name: e_rep.dict_get("customName").and_then(|v| v.as_str()).map(str::to_string),
+                                destructible: e_rep.dict_get("destructible").and_then(|v| v.as_bool()),
+                                ..Default::default()
+                            });
                         }
                     }
                     if npc_specs.is_empty() && npc_entries.is_empty() {
-                        npc_specs.push((10_043, 1));
+                        return Err(invalid_dungeon_def(format!(
+                            "Room {r_idx} npcGroup {group_id} must specify at least one NPC in npcs or npcEntries"
+                        )));
                     }
                     npc_groups.push(DungeonNpcGroup {
                         group_id,
@@ -612,27 +826,35 @@ pub(crate) fn parse_rooms_and_objectives_from_pyrep(
             let mut triggers = Vec::new();
             if let Some(PyRep::List(trigs) | PyRep::Tuple(trigs)) = r_rep.dict_get("triggers") {
                 for (t_i, t_rep) in trigs.iter().take(64).enumerate() {
-                    let action = parse_dungeon_trigger_action(t_rep, t_rep);
+                    let action = parse_dungeon_trigger_action(t_rep, t_rep, objects.len(), true)?;
                     let mut extra_uses_wrapper_start_timer_delay = false;
-                    let extra_actions = match t_rep.dict_get("extraActions") {
-                        Some(PyRep::List(list) | PyRep::Tuple(list)) => list
-                            .iter()
-                            .take(16)
-                            .map(|a_rep| {
-                                let parsed = parse_dungeon_trigger_action(a_rep, t_rep);
-                                if matches!(parsed, DungeonTriggerAction::StartTimer { .. }) && a_rep.as_str().is_some() {
-                                    extra_uses_wrapper_start_timer_delay = true;
-                                }
-                                parsed
-                            })
-                            .collect(),
-                        _ => Vec::new(),
-                    };
-                    let kind = parse_dungeon_trigger_kind(t_rep, &objects, room_pos, 0);
+                    let mut extra_actions = Vec::new();
+                    if let Some(PyRep::List(list) | PyRep::Tuple(list)) = t_rep.dict_get("extraActions") {
+                        for a_rep in list.iter().take(16) {
+                            let parsed_act =
+                                parse_dungeon_trigger_action(a_rep, t_rep, objects.len(), false)?;
+                            if matches!(parsed_act, DungeonTriggerAction::StartTimer { .. })
+                                && a_rep.as_str().is_some()
+                            {
+                                extra_uses_wrapper_start_timer_delay = true;
+                            }
+                            extra_actions.push(parsed_act);
+                        }
+                    }
+                    let kind = parse_dungeon_trigger_kind(t_rep, &objects, room_pos, 0)?;
                     let delay_consumed_by_payload = matches!(kind, DungeonTriggerKind::OnTimer { .. })
                         || matches!(action, DungeonTriggerAction::StartTimer { .. })
                         || extra_uses_wrapper_start_timer_delay;
                     let target_room_consumed_by_kind = matches!(kind, DungeonTriggerKind::OnRoomEntered { .. });
+                    let delay_secs = parse_strict_opt_u64(
+                        t_rep.dict_get("triggerDelaySecs").or_else(|| {
+                            (!delay_consumed_by_payload)
+                                .then(|| t_rep.dict_get("delaySecs"))
+                                .flatten()
+                        }),
+                        "delaySecs",
+                    )?
+                    .unwrap_or(0);
                     triggers.push(DungeonTrigger {
                         trigger_id: u32::try_from(t_i + 1).unwrap_or(u32::MAX),
                         kind,
@@ -643,12 +865,7 @@ pub(crate) fn parse_rooms_and_objectives_from_pyrep(
                             .dict_get("repeatable")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false),
-                        delay_secs: t_rep
-                            .dict_get("triggerDelaySecs")
-                            .or_else(|| (!delay_consumed_by_payload).then(|| t_rep.dict_get("delaySecs")).flatten())
-                            .and_then(|v| v.as_i64())
-                            .and_then(|v| u64::try_from(v).ok())
-                            .unwrap_or(0),
+                        delay_secs,
                         target_room_index: t_rep
                             .dict_get("actionTargetRoomIndex")
                             .or_else(|| (!target_room_consumed_by_kind).then(|| t_rep.dict_get("targetRoomIndex")).flatten())
@@ -667,18 +884,20 @@ pub(crate) fn parse_rooms_and_objectives_from_pyrep(
                         .and_then(|v| v.as_i64())
                         .and_then(|v| usize::try_from(v).ok())
                     {
-                        let gpos = parse_finite_vec3(
+                        let gpos = parse_strict_finite_vec3(
                             l_rep.dict_get("gatePosition"),
                             [room_pos[0] + 5_000.0, room_pos[1], room_pos[2]],
-                        );
-                        let dpos = parse_finite_vec3(
+                            "gateLink.gatePosition",
+                        )?;
+                        let dpos = parse_strict_finite_vec3(
                             l_rep.dict_get("destinationPos"),
                             [
                                 base_pos[0] + (target_room_index as f64) * 500_000.0 - 10_000.0,
                                 base_pos[1],
                                 base_pos[2],
                             ],
-                        );
+                            "gateLink.destinationPos",
+                        )?;
                         gate_links.push(DungeonGateLink {
                             target_room_index,
                             gate_position: gpos,
@@ -722,18 +941,18 @@ pub(crate) fn parse_rooms_and_objectives_from_pyrep(
             for room in &mut parsed {
                 room.gate_links.retain(|gl| gl.target_room_index < room_count);
             }
-            return (parsed, Vec::new());
+            return Ok((parsed, Vec::new()));
         }
     }
 
-    resolve_rooms_and_objectives_with_content_fallback(
+    Ok(resolve_rooms_and_objectives_with_content_fallback(
         ctx,
         sys_id,
         dungeon_id,
         dungeon_name,
         base_pos,
         has_entry_gate,
-    )
+    ))
 }
 
 /// Resolves dungeon rooms and authored objectives from loaded wiki PvE runtime content first
@@ -866,41 +1085,72 @@ fn resolve_dungeon_faction_npc_types(
     (frig_tid, cruiser_tid, boss_tid)
 }
 
-/// Appends SDE-authored asteroid rocks (`sde.dungeon_asteroids`) and gas clouds (`sde.dungeon_gas_types`)
-/// for `dungeon_id` when present in `evomu_sde.sqlite`, preserving index `0` beacon/container objects.
-// DERIVED: Per-object spatial ring offsets around room anchor positions and the per-entry ball cap (<= 4)
-// are derived placement rules; `type_id`s, `room_id` split, and `asteroid_count > 0` bounds come from SDE.
+const GOLDEN_ANGLE_RAD: f64 = 2.399_963_229_728_653;
+const DEFAULT_SDE_GAS_CLOUD_UNITS: u64 = 2_000;
+
+fn sde_asteroid_radius_m(sde: &eve_sde::SdeRegistry, type_id: u32, ore_units: u64) -> f64 {
+    let (base_radius, unit_vol) = sde
+        .types
+        .get(&type_id)
+        .map(|t| (t.radius, t.volume))
+        .unwrap_or((1.0, 0.1));
+    if base_radius > 50.0 && base_radius.is_finite() {
+        return base_radius;
+    }
+    let total_vol = (ore_units.max(1) as f64) * unit_vol.max(0.01);
+    let equiv_r = ((3.0 * total_vol) / (4.0 * std::f64::consts::PI)).cbrt();
+    (base_radius.max(1.0) * equiv_r * 18.0).clamp(120.0, 2_500.0)
+}
+
+fn sde_gas_cloud_radius_m(sde: &eve_sde::SdeRegistry, gas_type_id: u32) -> f64 {
+    sde.types
+        .get(&gas_type_id)
+        .map(|t| {
+            let base = if t.radius.is_finite() && t.radius > 0.0 {
+                t.radius
+            } else {
+                100.0
+            };
+            (base * 15.0).clamp(500.0, 3_000.0)
+        })
+        .unwrap_or(1_500.0)
+}
+
+/// Appends SDE-authored asteroid rocks (`sde.dungeon_asteroids`) and harvestable gas clouds
+/// (`sde.dungeon_gas_types`) into their corresponding rooms (`PVE-099`, `PVE-206`), honoring full
+/// SDE `asteroid_count`s, exact SDE `room_id` assignments without 2-room folding, and SDE-derived
+/// radii while preserving index `0` beacon/container objects.
 fn append_sde_dungeon_environmental_objects(
     sde: &eve_sde::SdeRegistry,
     dungeon_id: u32,
-    r1_pos: [f64; 3],
-    r2_pos: [f64; 3],
-    r1_objects: &mut Vec<DungeonRuntimeObject>,
-    r2_objects: &mut Vec<DungeonRuntimeObject>,
+    sde_rooms: &[u32],
+    room_positions: &[[f64; 3]],
+    room_objects: &mut [Vec<DungeonRuntimeObject>],
 ) {
     if let Some(entries) = sde.dungeon_asteroids.get(&dungeon_id).filter(|v| !v.is_empty()) {
-        let mut sde_rooms: Vec<u32> = entries.iter().map(|e| e.room_id).collect();
-        sde_rooms.sort_unstable();
-        sde_rooms.dedup();
-        let first_sde_room = sde_rooms[0];
-        let mut r1_idx = 0usize;
-        let mut r2_idx = 0usize;
+        let mut rock_indices = vec![0usize; room_objects.len()];
         for entry in entries {
-            let in_r1 = sde_rooms.len() == 1 || entry.room_id == first_sde_room;
-            let (target, anchor, idx_ref) = if in_r1 {
-                (&mut *r1_objects, r1_pos, &mut r1_idx)
-            } else {
-                (&mut *r2_objects, r2_pos, &mut r2_idx)
-            };
+            let room_slot = sde_rooms
+                .iter()
+                .position(|&rid| rid == entry.room_id)
+                .unwrap_or(0)
+                .min(room_objects.len().saturating_sub(1));
+            let anchor = room_positions[room_slot];
+            let target = &mut room_objects[room_slot];
+            let idx_ref = &mut rock_indices[room_slot];
             let base_name = sde
                 .types
                 .get(&entry.type_id)
                 .map(|t| t.name.clone())
                 .unwrap_or_else(|| format!("Asteroid {}", entry.type_id));
-            let count = entry.asteroid_count.clamp(1, 4);
+            let ore_units = 5_000u64;
+            let radius = sde_asteroid_radius_m(sde, entry.type_id, ore_units);
+            let count = usize::try_from(entry.asteroid_count.max(1)).unwrap_or(1);
             for _ in 0..count {
-                let angle = (*idx_ref as f64) * 0.7;
-                let dist = 3_200.0 + ((*idx_ref % 4) as f64) * 600.0;
+                let idx_f = *idx_ref as f64;
+                let angle = idx_f * GOLDEN_ANGLE_RAD;
+                let dist = 3_200.0 + idx_f.sqrt() * 1_100.0;
+                let y_off = (idx_f * 1.7).sin() * 450.0;
                 *idx_ref += 1;
                 target.push(DungeonRuntimeObject {
                     ball_id: 0,
@@ -908,13 +1158,13 @@ fn append_sde_dungeon_environmental_objects(
                     name: base_name.clone(),
                     position: [
                         anchor[0] + angle.cos() * dist,
-                        anchor[1],
+                        anchor[1] + y_off,
                         anchor[2] + angle.sin() * dist,
                     ],
-                    radius: 350.0,
+                    radius,
                     is_container: false,
                     is_asteroid: true,
-                    ore_initial_quantity: 5_000,
+                    ore_initial_quantity: ore_units,
                     loot_items: Vec::new(),
                     spawned: false,
                     ..Default::default()
@@ -924,37 +1174,43 @@ fn append_sde_dungeon_environmental_objects(
     }
 
     if let Some(gas_types) = sde.dungeon_gas_types.get(&dungeon_id).filter(|v| !v.is_empty()) {
-        for (idx, &gas_tid) in gas_types.iter().enumerate() {
-            let angle = (idx as f64) * 1.3;
-            let dist = 4_500.0 + (idx as f64) * 900.0;
-            let name = sde
-                .types
-                .get(&gas_tid)
-                .map(|t| t.name.clone())
-                .unwrap_or_else(|| format!("Gas Cloud {gas_tid}"));
-            r1_objects.push(DungeonRuntimeObject {
-                ball_id: 0,
-                type_id: gas_tid,
-                name,
-                position: [
-                    r1_pos[0] + angle.cos() * dist,
-                    r1_pos[1],
-                    r1_pos[2] + angle.sin() * dist,
-                ],
-                radius: 2_500.0,
-                is_container: false,
-                loot_items: Vec::new(),
-                spawned: false,
-                ..Default::default()
-            });
+        if let (Some(r1_pos), Some(r1_objects)) = (room_positions.first().copied(), room_objects.first_mut()) {
+            for (idx, &gas_tid) in gas_types.iter().enumerate() {
+                let angle = (idx as f64) * GOLDEN_ANGLE_RAD;
+                let dist = 4_500.0 + (idx as f64) * 900.0;
+                let name = sde
+                    .types
+                    .get(&gas_tid)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| format!("Gas Cloud {gas_tid}"));
+                let radius = sde_gas_cloud_radius_m(sde, gas_tid);
+                r1_objects.push(DungeonRuntimeObject {
+                    ball_id: 0,
+                    type_id: gas_tid,
+                    name,
+                    position: [
+                        r1_pos[0] + angle.cos() * dist,
+                        r1_pos[1],
+                        r1_pos[2] + angle.sin() * dist,
+                    ],
+                    radius,
+                    is_container: false,
+                    is_asteroid: true,
+                    ore_initial_quantity: DEFAULT_SDE_GAS_CLOUD_UNITS,
+                    loot_items: Vec::new(),
+                    spawned: false,
+                    ..Default::default()
+                });
+            }
         }
     }
 }
 
-// DERIVED: Server-side 2-room Deadspace pocket & trigger topology synthesized from `sde.dungeons`
+// DERIVED: Server-side Deadspace pocket & trigger topology synthesized from `sde.dungeons`
 // (`name`, `archetype_id`, `faction_id`, `difficulty`), `sde_dungeon_asteroid_counts`,
 // `sde_dungeon_gas_types`, and `sde.npc_spawn_groups` (`62..=86`), since CCP Tranquility FSD
-// omits server-authored room trigger graphs and wave scripts.
+// omits server-authored room trigger graphs and wave scripts. Honors real multi-room SDE room
+// layouts (`sde.dungeon_asteroids`) when >= 3 rooms exist (`PVE-099`).
 pub(crate) fn build_sde_deadspace_rooms_db(
     sde: &eve_sde::SdeRegistry,
     db: &eve_db::WorldRepository,
@@ -971,177 +1227,213 @@ pub(crate) fn build_sde_deadspace_rooms_db(
     } else {
         (19_419, "Overseer's Personal Effects")
     };
-    let r1_mwd_override = crate::services::pve_dungeon_editor::get_dungeon_or_room_mwd_override_db(
-        db,
-        i64::from(dungeon_id),
-        Some(i64::from(dungeon_id) * 100 + 1),
-    );
-    let r2_mwd_override = crate::services::pve_dungeon_editor::get_dungeon_or_room_mwd_override_db(
-        db,
-        i64::from(dungeon_id),
-        Some(i64::from(dungeon_id) * 100 + 2),
-    );
+    let mut sde_rooms: Vec<u32> = sde
+        .dungeon_asteroids
+        .get(&dungeon_id)
+        .map(|entries| entries.iter().map(|e| e.room_id).collect())
+        .unwrap_or_default();
+    sde_rooms.sort_unstable();
+    sde_rooms.dedup();
+    let room_count = sde_rooms.len().max(2);
+
     let r1_pos = if has_entry_gate {
         [base_pos[0] + 600_000.0, base_pos[1], base_pos[2]]
     } else {
         base_pos
     };
-    let r2_pos = [r1_pos[0] + 600_000.0, r1_pos[1], r1_pos[2]];
-    let relay_pos = [r1_pos[0] + 2_200.0, r1_pos[1], r1_pos[2]];
-    let strongbox_pos = [r2_pos[0] + 1_500.0, r2_pos[1], r2_pos[2]];
-    let mut r1_objects = vec![DungeonRuntimeObject {
-        ball_id: 0,
-        type_id: 23,
-        name: "Deadspace Relay Beacon".into(),
-        position: relay_pos,
-        radius: 250.0,
-        is_container: false,
-        loot_items: Vec::new(),
-        spawned: false,
-        ..Default::default()
-    }];
-    let mut r2_objects = vec![DungeonRuntimeObject {
-        ball_id: 0,
-        type_id: 23,
-        name: "Overseer Strongbox".into(),
-        position: strongbox_pos,
-        radius: 400.0,
-        is_container: true,
-        loot_items: vec![(loot_tid, 1)],
-        spawned: false,
-        ..Default::default()
-    }];
+    let room_positions: Vec<[f64; 3]> = (0..room_count)
+        .map(|idx| [r1_pos[0] + (idx as f64) * 600_000.0, r1_pos[1], r1_pos[2]])
+        .collect();
+    let mut room_objects: Vec<Vec<DungeonRuntimeObject>> = (0..room_count)
+        .map(|idx| {
+            let pos = room_positions[idx];
+            if idx + 1 == room_count {
+                vec![DungeonRuntimeObject {
+                    ball_id: 0,
+                    type_id: 23,
+                    name: "Overseer Strongbox".into(),
+                    position: [pos[0] + 1_500.0, pos[1], pos[2]],
+                    radius: 400.0,
+                    is_container: true,
+                    loot_items: vec![(loot_tid, 1)],
+                    spawned: false,
+                    ..Default::default()
+                }]
+            } else {
+                vec![DungeonRuntimeObject {
+                    ball_id: 0,
+                    type_id: 23,
+                    name: "Deadspace Relay Beacon".into(),
+                    position: [pos[0] + 2_200.0, pos[1], pos[2]],
+                    radius: 250.0,
+                    is_container: false,
+                    loot_items: Vec::new(),
+                    spawned: false,
+                    ..Default::default()
+                }]
+            }
+        })
+        .collect();
     append_sde_dungeon_environmental_objects(
         sde,
         dungeon_id,
-        r1_pos,
-        r2_pos,
-        &mut r1_objects,
-        &mut r2_objects,
+        &sde_rooms,
+        &room_positions,
+        &mut room_objects,
     );
-    vec![
-        DungeonRuntimeRoom {
-            room_index: 1,
-            room_id: i64::from(dungeon_id) * 100 + 1,
-            room_name: format!("{dungeon_name} - Room 1"),
-            position: r1_pos,
-            gate_destination_pos: [r1_pos[0] - 10_000.0, r1_pos[1], r1_pos[2]],
-            gated: has_entry_gate,
-            disallow_mwd: r1_mwd_override,
+
+    let use_sde_room_ids = sde_rooms.len() > 2;
+    let mut rooms = Vec::with_capacity(room_count);
+    for (idx, objects) in room_objects.into_iter().enumerate() {
+        let r_idx = idx + 1;
+        let is_final = idx + 1 == room_count;
+        let pos = room_positions[idx];
+        let synthetic_room_id = i64::from(dungeon_id) * 100 + (r_idx as i64);
+        let room_id = if use_sde_room_ids {
+            sde_rooms
+                .get(idx)
+                .map(|&rid| i64::from(rid))
+                .unwrap_or(synthetic_room_id)
+        } else {
+            synthetic_room_id
+        };
+        let mwd_override = crate::services::pve_dungeon_editor::get_dungeon_or_room_mwd_override_db(
+            db,
+            i64::from(dungeon_id),
+            Some(room_id),
+        )
+        .or_else(|| {
+            (room_id != synthetic_room_id).then(|| {
+                crate::services::pve_dungeon_editor::get_dungeon_or_room_mwd_override_db(
+                    db,
+                    i64::from(dungeon_id),
+                    Some(synthetic_room_id),
+                )
+            }).flatten()
+        });
+        let (npc_groups, triggers, gate_locked) = if is_final {
+            (
+                vec![
+                    DungeonNpcGroup {
+                        group_id: 1,
+                        wave: 1,
+                        npc_specs: vec![(boss_tid, 1)],
+                        npc_ball_ids: Vec::new(),
+                        spawn_immediately: true,
+                        spawned: false,
+                        cleared: false,
+                        ..Default::default()
+                    },
+                    DungeonNpcGroup {
+                        group_id: 2,
+                        wave: 2,
+                        npc_specs: vec![(frig_tid, 1)],
+                        npc_ball_ids: Vec::new(),
+                        spawn_immediately: false,
+                        spawned: false,
+                        cleared: false,
+                        ..Default::default()
+                    },
+                ],
+                vec![
+                    DungeonTrigger {
+                        trigger_id: 1,
+                        kind: DungeonTriggerKind::OnLoot {
+                            container_ball_id: None,
+                            target_object_index: Some(0),
+                            item_type_id: None,
+                        },
+                        action: DungeonTriggerAction::SpawnNpcGroup(2),
+                        fired: false,
+                        ..Default::default()
+                    },
+                    DungeonTrigger {
+                        trigger_id: 2,
+                        kind: DungeonTriggerKind::OnKill {
+                            target_npc_group: Some(1),
+                            target_ball_id: None,
+                        },
+                        action: DungeonTriggerAction::CompleteDungeon,
+                        fired: false,
+                        ..Default::default()
+                    },
+                ],
+                false,
+            )
+        } else {
+            let relay_pos = objects
+                .first()
+                .map(|o| o.position)
+                .unwrap_or([pos[0] + 2_200.0, pos[1], pos[2]]);
+            (
+                vec![
+                    DungeonNpcGroup {
+                        group_id: 1,
+                        wave: 1,
+                        npc_specs: vec![(frig_tid, 2)],
+                        npc_ball_ids: Vec::new(),
+                        spawn_immediately: true,
+                        spawned: false,
+                        cleared: false,
+                        ..Default::default()
+                    },
+                    DungeonNpcGroup {
+                        group_id: 2,
+                        wave: 2,
+                        npc_specs: vec![(cruiser_tid, 1)],
+                        npc_ball_ids: Vec::new(),
+                        spawn_immediately: false,
+                        spawned: false,
+                        cleared: false,
+                        ..Default::default()
+                    },
+                ],
+                vec![
+                    DungeonTrigger {
+                        trigger_id: 1,
+                        kind: DungeonTriggerKind::OnApproach {
+                            target_ball_id: None,
+                            target_object_index: Some(0),
+                            anchor_pos: relay_pos,
+                            radius_m: 3_500.0,
+                        },
+                        action: DungeonTriggerAction::SpawnNpcGroup(2),
+                        fired: false,
+                        ..Default::default()
+                    },
+                    DungeonTrigger {
+                        trigger_id: 2,
+                        kind: DungeonTriggerKind::OnKill {
+                            target_npc_group: Some(1),
+                            target_ball_id: None,
+                        },
+                        action: DungeonTriggerAction::UnlockGate,
+                        fired: false,
+                        ..Default::default()
+                    },
+                ],
+                true,
+            )
+        };
+        rooms.push(DungeonRuntimeRoom {
+            room_index: r_idx,
+            room_id,
+            room_name: format!("{dungeon_name} - Room {r_idx}"),
+            position: pos,
+            gate_destination_pos: [pos[0] - 10_000.0, pos[1], pos[2]],
+            gated: idx > 0 || has_entry_gate,
+            disallow_mwd: mwd_override,
             gate_ball_id: None,
-            gate_locked: true,
-            objects: r1_objects,
-            npc_groups: vec![
-                DungeonNpcGroup {
-                    group_id: 1,
-                    wave: 1,
-                    npc_specs: vec![(frig_tid, 2)],
-                    npc_ball_ids: Vec::new(),
-                    spawn_immediately: true,
-                    spawned: false,
-                    cleared: false,
-                    ..Default::default()
-                },
-                DungeonNpcGroup {
-                    group_id: 2,
-                    wave: 2,
-                    npc_specs: vec![(cruiser_tid, 1)],
-                    npc_ball_ids: Vec::new(),
-                    spawn_immediately: false,
-                    spawned: false,
-                    cleared: false,
-                    ..Default::default()
-                },
-            ],
-            triggers: vec![
-                DungeonTrigger {
-                    trigger_id: 1,
-                    kind: DungeonTriggerKind::OnApproach {
-                        target_ball_id: None,
-                        target_object_index: Some(0),
-                        anchor_pos: relay_pos,
-                        radius_m: 3_500.0,
-                    },
-                    action: DungeonTriggerAction::SpawnNpcGroup(2),
-                    fired: false,
-                    ..Default::default()
-                },
-                DungeonTrigger {
-                    trigger_id: 2,
-                    kind: DungeonTriggerKind::OnKill {
-                        target_npc_group: Some(1),
-                        target_ball_id: None,
-                    },
-                    action: DungeonTriggerAction::UnlockGate,
-                    fired: false,
-                    ..Default::default()
-                },
-            ],
+            gate_locked,
+            objects,
+            npc_groups,
+            triggers,
             spawned: false,
             cleared: false,
             ..Default::default()
-        },
-        DungeonRuntimeRoom {
-            room_index: 2,
-            room_id: i64::from(dungeon_id) * 100 + 2,
-            room_name: format!("{dungeon_name} - Room 2"),
-            position: r2_pos,
-            gate_destination_pos: [r2_pos[0] - 10_000.0, r2_pos[1], r2_pos[2]],
-            gated: true,
-            disallow_mwd: r2_mwd_override,
-            gate_ball_id: None,
-            gate_locked: false,
-            objects: r2_objects,
-            npc_groups: vec![
-                DungeonNpcGroup {
-                    group_id: 1,
-                    wave: 1,
-                    npc_specs: vec![(boss_tid, 1)],
-                    npc_ball_ids: Vec::new(),
-                    spawn_immediately: true,
-                    spawned: false,
-                    cleared: false,
-                    ..Default::default()
-                },
-                DungeonNpcGroup {
-                    group_id: 2,
-                    wave: 2,
-                    npc_specs: vec![(frig_tid, 1)],
-                    npc_ball_ids: Vec::new(),
-                    spawn_immediately: false,
-                    spawned: false,
-                    cleared: false,
-                    ..Default::default()
-                },
-            ],
-            triggers: vec![
-                DungeonTrigger {
-                    trigger_id: 1,
-                    kind: DungeonTriggerKind::OnLoot {
-                        container_ball_id: None,
-                        target_object_index: Some(0),
-                        item_type_id: None,
-                    },
-                    action: DungeonTriggerAction::SpawnNpcGroup(2),
-                    fired: false,
-                    ..Default::default()
-                },
-                DungeonTrigger {
-                    trigger_id: 2,
-                    kind: DungeonTriggerKind::OnKill {
-                        target_npc_group: Some(1),
-                        target_ball_id: None,
-                    },
-                    action: DungeonTriggerAction::CompleteDungeon,
-                    fired: false,
-                    ..Default::default()
-                },
-            ],
-            spawned: false,
-            cleared: false,
-            ..Default::default()
-        },
-    ]
+        });
+    }
+    rooms
 }
 
 #[cfg(test)]
@@ -1157,10 +1449,8 @@ pub(crate) fn build_sde_deadspace_rooms(
 }
 
 fn sde_dungeon_archetype_label(sde_dungeon: Option<&eve_sde::DungeonTemplate>) -> String {
-    sde_dungeon
-        .and_then(|d| d.archetype_id)
-        .map(|id| format!("archetype:{id}"))
-        .unwrap_or_else(|| "Deadspace".to_string())
+    DungeonArchetype::from_sde_archetype_id(sde_dungeon.and_then(|d| d.archetype_id))
+        .as_wire_label()
 }
 
 fn instance_to_pyrep(
@@ -1382,8 +1672,9 @@ pub async fn spawn_sde_dungeon_runtime_instance(
         i64::from(dungeon_id),
         None,
     );
-    let sde_disallow = sde_dungeon
-        .is_some_and(|d| matches!(d.archetype_id, Some(3 | 4 | 6 | 8 | 24 | 51)));
+    let sde_disallow = sde_dungeon.is_some_and(|d| {
+        DungeonArchetype::from_sde_archetype_id(d.archetype_id).disallows_mwd_by_default()
+    });
     let disallow_mwd = editor_disallow || sde_disallow;
     let (rooms, objectives) = resolve_rooms_and_objectives_with_content_fallback(
         ctx,
@@ -1467,7 +1758,11 @@ pub async fn spawn_dungeon_instance(
         .and_then(|v| v.as_str())
         .unwrap_or("Deadspace")
         .to_string();
-    let base_pos = parse_finite_vec3(kwargs.get("position"), [120_000_000.0, 0.0, 80_000_000.0]);
+    let base_pos = parse_strict_finite_vec3(
+        kwargs.get("position"),
+        [120_000_000.0, 0.0, 80_000_000.0],
+        "position",
+    )?;
     let has_entry_gate = kwargs
         .get("hasEntryGate")
         .and_then(|v| v.as_bool())
@@ -1477,7 +1772,10 @@ pub async fn spawn_dungeon_instance(
         i64::from(dungeon_id),
         None,
     );
-    let sde_disallow = sde_dungeon.is_some_and(|d| d.archetype_id == Some(51));
+    let sde_disallow = sde_dungeon.is_some_and(|d| {
+        DungeonArchetype::from_sde_archetype_id(d.archetype_id)
+            .disallows_mwd_for_exploration_site()
+    });
     let disallow_mwd = kwargs
         .get("disallowMWD")
         .and_then(|v| v.as_bool())
@@ -1491,7 +1789,7 @@ pub async fn spawn_dungeon_instance(
         base_pos,
         has_entry_gate,
         kwargs.get("rooms").or_else(|| args.get(1)),
-    );
+    )?;
     let now = ctx.now_unix();
     let first_room_index = rooms.first().map(|r| r.room_index).unwrap_or(1);
     let fallback_obj_id = rooms.first().map(|r| r.room_id * 10 + 1).unwrap_or(0);
@@ -1572,73 +1870,201 @@ pub(crate) fn parse_dungeon_trigger_kind(
     objects: &[DungeonRuntimeObject],
     room_pos: [f64; 3],
     depth: usize,
-) -> DungeonTriggerKind {
-    let kind_str = t_rep
+) -> Result<DungeonTriggerKind, BridgeRpcError> {
+    let raw_kind = t_rep
         .dict_get("kind")
         .and_then(|v| v.as_str())
-        .unwrap_or("kill")
-        .to_ascii_lowercase();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid_dungeon_def("trigger must specify a non-empty string 'kind'"))?;
+    let kind_str = raw_kind.to_ascii_lowercase();
     match kind_str.as_str() {
+        "kill" | "onkill" | "on_kill" => Ok(DungeonTriggerKind::OnKill {
+            target_npc_group: parse_strict_opt_u8(t_rep.dict_get("targetGroup"), "targetGroup")?,
+            target_ball_id: t_rep
+                .dict_get("targetBallID")
+                .or_else(|| t_rep.dict_get("targetBallId"))
+                .and_then(|v| v.as_i64())
+                .filter(|&b| b > 0),
+        }),
         "approach" | "onapproach" | "on_approach" => {
-            let target_obj_idx = t_rep.dict_get("targetObjectIndex").and_then(|v| v.as_i64()).and_then(|v| usize::try_from(v).ok());
-            let radius_m = t_rep
-                .dict_get("radius")
-                .and_then(finite_f64)
-                .filter(|&v| v >= 0.0)
-                .map(|v| v.clamp(0.0, 1_000_000.0))
-                .unwrap_or(5_000.0);
-            let anchor = target_obj_idx.and_then(|oi| objects.get(oi)).map(|o| o.position).unwrap_or(room_pos);
-            DungeonTriggerKind::OnApproach { target_ball_id: None, target_object_index: target_obj_idx, anchor_pos: anchor, radius_m }
+            let target_obj_idx = parse_strict_opt_object_index(
+                t_rep.dict_get("targetObjectIndex"),
+                objects.len(),
+                "targetObjectIndex",
+            )?;
+            let radius_m = parse_strict_finite_radius(
+                t_rep.dict_get("radius"),
+                5_000.0,
+                "trigger.radius",
+            )?;
+            let anchor = target_obj_idx
+                .and_then(|oi| objects.get(oi))
+                .map(|o| o.position)
+                .unwrap_or(room_pos);
+            Ok(DungeonTriggerKind::OnApproach {
+                target_ball_id: None,
+                target_object_index: target_obj_idx,
+                anchor_pos: anchor,
+                radius_m,
+            })
         }
-        "loot" | "onloot" | "on_loot" => DungeonTriggerKind::OnLoot {
+        "loot" | "onloot" | "on_loot" => Ok(DungeonTriggerKind::OnLoot {
             container_ball_id: None,
-            target_object_index: t_rep.dict_get("targetObjectIndex").and_then(|v| v.as_i64()).and_then(|v| usize::try_from(v).ok()),
-            item_type_id: t_rep.dict_get("itemTypeID").or_else(|| t_rep.dict_get("itemTypeId")).and_then(|v| v.as_i64()).and_then(|v| u32::try_from(v).ok()),
-        },
-        "cargo_delivered" | "oncargodelivered" | "on_cargo_delivered" | "deliver_cargo" => DungeonTriggerKind::OnCargoDelivered {
-            container_ball_id: None,
-            target_object_index: t_rep.dict_get("targetObjectIndex").and_then(|v| v.as_i64()).and_then(|v| usize::try_from(v).ok()),
-            target_object_tag: t_rep.dict_get("targetTag").or_else(|| t_rep.dict_get("targetObjectTag")).or_else(|| t_rep.dict_get("tag")).and_then(|v| v.as_str()).map(str::to_string),
-            item_type_id: t_rep.dict_get("itemTypeID").or_else(|| t_rep.dict_get("itemTypeId")).and_then(|v| v.as_i64()).and_then(|v| u32::try_from(v).ok()).filter(|&id| id > 0),
-            required_quantity: t_rep.dict_get("requiredQuantity").and_then(|v| v.as_i64()).and_then(|v| u32::try_from(v).ok()).unwrap_or(1).max(1),
-        },
-        "can_hacked" | "oncanhacked" | "on_can_hacked" | "hack_can" | "container_hacked" => DungeonTriggerKind::OnCanHacked {
-            target_object_index: t_rep.dict_get("targetObjectIndex").and_then(|v| v.as_i64()).and_then(|v| usize::try_from(v).ok()),
-            target_object_tag: t_rep.dict_get("targetTag").or_else(|| t_rep.dict_get("targetObjectTag")).or_else(|| t_rep.dict_get("tag")).and_then(|v| v.as_str()).map(str::to_string),
-            container_ball_id: t_rep.dict_get("containerBallID").or_else(|| t_rep.dict_get("containerBallId")).and_then(|v| v.as_i64()).filter(|&id| id > 0),
-        },
-        "ore_depleted" | "onoredepleted" | "on_ore_depleted" | "mine_ore" | "asteroid_depleted" | "mining_complete" => {
-            let required_units = t_rep.dict_get("requiredUnits").and_then(|v| v.as_i64()).and_then(|v| u64::try_from(v).ok()).filter(|&u| u > 0);
-            let require_full_depletion = t_rep.dict_get("requireFullDepletion").and_then(|v| v.as_bool()).unwrap_or_else(|| required_units.is_none());
-            DungeonTriggerKind::OnOreDepleted {
-                target_object_index: t_rep.dict_get("targetObjectIndex").and_then(|v| v.as_i64()).and_then(|v| usize::try_from(v).ok()),
-                target_object_tag: t_rep.dict_get("targetTag").or_else(|| t_rep.dict_get("targetObjectTag")).or_else(|| t_rep.dict_get("tag")).and_then(|v| v.as_str()).map(str::to_string),
-                asteroid_ball_id: t_rep.dict_get("asteroidBallID").or_else(|| t_rep.dict_get("asteroidBallId")).and_then(|v| v.as_i64()).filter(|&id| id > 0),
-                ore_type_id: t_rep.dict_get("oreTypeID").or_else(|| t_rep.dict_get("oreTypeId")).and_then(|v| v.as_i64()).and_then(|v| u32::try_from(v).ok()).filter(|&id| id > 0),
+            target_object_index: parse_strict_opt_object_index(
+                t_rep.dict_get("targetObjectIndex"),
+                objects.len(),
+                "targetObjectIndex",
+            )?,
+            item_type_id: t_rep
+                .dict_get("itemTypeID")
+                .or_else(|| t_rep.dict_get("itemTypeId"))
+                .and_then(|v| v.as_i64())
+                .and_then(|v| u32::try_from(v).ok()),
+        }),
+        "cargo_delivered" | "oncargodelivered" | "on_cargo_delivered" | "deliver_cargo" => {
+            Ok(DungeonTriggerKind::OnCargoDelivered {
+                container_ball_id: None,
+                target_object_index: parse_strict_opt_object_index(
+                    t_rep.dict_get("targetObjectIndex"),
+                    objects.len(),
+                    "targetObjectIndex",
+                )?,
+                target_object_tag: t_rep
+                    .dict_get("targetTag")
+                    .or_else(|| t_rep.dict_get("targetObjectTag"))
+                    .or_else(|| t_rep.dict_get("tag"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                item_type_id: t_rep
+                    .dict_get("itemTypeID")
+                    .or_else(|| t_rep.dict_get("itemTypeId"))
+                    .and_then(|v| v.as_i64())
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&id| id > 0),
+                required_quantity: t_rep
+                    .dict_get("requiredQuantity")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(1)
+                    .max(1),
+            })
+        }
+        "can_hacked" | "oncanhacked" | "on_can_hacked" | "hack_can" | "container_hacked" => {
+            Ok(DungeonTriggerKind::OnCanHacked {
+                target_object_index: parse_strict_opt_object_index(
+                    t_rep.dict_get("targetObjectIndex"),
+                    objects.len(),
+                    "targetObjectIndex",
+                )?,
+                target_object_tag: t_rep
+                    .dict_get("targetTag")
+                    .or_else(|| t_rep.dict_get("targetObjectTag"))
+                    .or_else(|| t_rep.dict_get("tag"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                container_ball_id: t_rep
+                    .dict_get("containerBallID")
+                    .or_else(|| t_rep.dict_get("containerBallId"))
+                    .and_then(|v| v.as_i64())
+                    .filter(|&id| id > 0),
+            })
+        }
+        "ore_depleted" | "onoredepleted" | "on_ore_depleted" | "mine_ore" | "asteroid_depleted"
+        | "mining_complete" => {
+            let required_units = t_rep
+                .dict_get("requiredUnits")
+                .and_then(|v| v.as_i64())
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|&u| u > 0);
+            let require_full_depletion = t_rep
+                .dict_get("requireFullDepletion")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| required_units.is_none());
+            Ok(DungeonTriggerKind::OnOreDepleted {
+                target_object_index: parse_strict_opt_object_index(
+                    t_rep.dict_get("targetObjectIndex"),
+                    objects.len(),
+                    "targetObjectIndex",
+                )?,
+                target_object_tag: t_rep
+                    .dict_get("targetTag")
+                    .or_else(|| t_rep.dict_get("targetObjectTag"))
+                    .or_else(|| t_rep.dict_get("tag"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                asteroid_ball_id: t_rep
+                    .dict_get("asteroidBallID")
+                    .or_else(|| t_rep.dict_get("asteroidBallId"))
+                    .and_then(|v| v.as_i64())
+                    .filter(|&id| id > 0),
+                ore_type_id: t_rep
+                    .dict_get("oreTypeID")
+                    .or_else(|| t_rep.dict_get("oreTypeId"))
+                    .and_then(|v| v.as_i64())
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&id| id > 0),
                 required_units,
                 require_full_depletion,
-            }
+            })
         }
-        "structure_destroyed" | "onstructuredestroyed" | "on_structure_destroyed" | "destroy_structure" | "object_destroyed" => DungeonTriggerKind::OnStructureDestroyed {
-            target_ball_id: None,
-            target_object_index: t_rep.dict_get("targetObjectIndex").and_then(|v| v.as_i64()).and_then(|v| usize::try_from(v).ok()),
-            target_tag: t_rep.dict_get("targetTag").or_else(|| t_rep.dict_get("tag")).and_then(|v| v.as_str()).map(str::to_string),
-            target_type_id: t_rep.dict_get("targetTypeID").or_else(|| t_rep.dict_get("targetTypeId")).and_then(|v| v.as_i64()).and_then(|v| u32::try_from(v).ok()).filter(|&id| id > 0),
-        },
-        "kill_tagged" | "onkilltagged" | "killtagged" => DungeonTriggerKind::OnKillTagged {
-            target_tag: t_rep.dict_get("targetTag").or_else(|| t_rep.dict_get("tag")).and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            required_kills: t_rep.dict_get("requiredKills").and_then(|v| v.as_i64()).and_then(|v| u32::try_from(v).ok()).map(|n| n.max(1)),
-            type_ids: match t_rep.dict_get("typeIDs").or_else(|| t_rep.dict_get("typeIds")) {
-                Some(PyRep::List(list) | PyRep::Tuple(list)) => list.iter().take(32).filter_map(|e| e.as_i64().and_then(|v| u32::try_from(v).ok())).collect(),
+        "structure_destroyed" | "onstructuredestroyed" | "on_structure_destroyed"
+        | "destroy_structure" | "object_destroyed" => {
+            Ok(DungeonTriggerKind::OnStructureDestroyed {
+                target_ball_id: None,
+                target_object_index: parse_strict_opt_object_index(
+                    t_rep.dict_get("targetObjectIndex"),
+                    objects.len(),
+                    "targetObjectIndex",
+                )?,
+                target_tag: t_rep
+                    .dict_get("targetTag")
+                    .or_else(|| t_rep.dict_get("tag"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                target_type_id: t_rep
+                    .dict_get("targetTypeID")
+                    .or_else(|| t_rep.dict_get("targetTypeId"))
+                    .and_then(|v| v.as_i64())
+                    .and_then(|v| u32::try_from(v).ok())
+                    .filter(|&id| id > 0),
+            })
+        }
+        "kill_tagged" | "onkilltagged" | "killtagged" => Ok(DungeonTriggerKind::OnKillTagged {
+            target_tag: t_rep
+                .dict_get("targetTag")
+                .or_else(|| t_rep.dict_get("tag"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            required_kills: t_rep
+                .dict_get("requiredKills")
+                .and_then(|v| v.as_i64())
+                .and_then(|v| u32::try_from(v).ok())
+                .map(|n| n.max(1)),
+            type_ids: match t_rep
+                .dict_get("typeIDs")
+                .or_else(|| t_rep.dict_get("typeIds"))
+            {
+                Some(PyRep::List(list) | PyRep::Tuple(list)) => list
+                    .iter()
+                    .take(32)
+                    .filter_map(|e| e.as_i64().and_then(|v| u32::try_from(v).ok()))
+                    .collect(),
                 _ => Vec::new(),
             },
-        },
-        "kill_count" | "onkillcount" | "killcount" => DungeonTriggerKind::OnKillCount {
-            target_npc_group: t_rep.dict_get("targetGroup").and_then(|v| v.as_i64()).and_then(|v| u8::try_from(v).ok()),
-            required_kills: t_rep.dict_get("requiredKills").and_then(|v| v.as_i64()).and_then(|v| u32::try_from(v).ok()).unwrap_or(1).max(1),
-        },
-        "timer" | "ontimer" | "on_timer" => DungeonTriggerKind::OnTimer {
-            delay_secs: t_rep.dict_get("delaySecs").and_then(|v| v.as_i64()).and_then(|v| u64::try_from(v).ok()).unwrap_or(0),
+        }),
+        "kill_count" | "onkillcount" | "killcount" => Ok(DungeonTriggerKind::OnKillCount {
+            target_npc_group: parse_strict_opt_u8(t_rep.dict_get("targetGroup"), "targetGroup")?,
+            required_kills: t_rep
+                .dict_get("requiredKills")
+                .and_then(|v| v.as_i64())
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(1)
+                .max(1),
+        }),
+        "timer" | "ontimer" | "on_timer" => Ok(DungeonTriggerKind::OnTimer {
+            delay_secs: parse_strict_opt_u64(t_rep.dict_get("delaySecs"), "delaySecs")?.unwrap_or(0),
             timer_id: t_rep
                 .dict_get("timerID")
                 .or_else(|| t_rep.dict_get("timerId"))
@@ -1650,34 +2076,97 @@ pub(crate) fn parse_dungeon_trigger_kind(
                         s.to_string()
                     }
                 }),
-            after_group_cleared: t_rep.dict_get("afterGroupCleared").and_then(|v| v.as_i64()).and_then(|v| u8::try_from(v).ok()),
-        },
-        "room_entered" | "onroomentered" | "roomentered" | "enter" => DungeonTriggerKind::OnRoomEntered {
-            target_room_index: t_rep.dict_get("targetRoomIndex").and_then(|v| v.as_i64()).and_then(|v| usize::try_from(v).ok()),
-        },
-        "npc_damaged" | "onnpcdamaged" | "npcdamaged" | "damaged" => DungeonTriggerKind::OnNpcDamaged {
-            target_npc_group: t_rep.dict_get("targetGroup").and_then(|v| v.as_i64()).and_then(|v| u8::try_from(v).ok()),
-            target_tag: t_rep.dict_get("targetTag").or_else(|| t_rep.dict_get("tag")).and_then(|v| v.as_str()).map(str::to_string),
-            target_ball_id: t_rep.dict_get("targetBallID").or_else(|| t_rep.dict_get("targetBallId")).and_then(|v| v.as_i64()).filter(|&b| b > 0),
-            hull_or_shield_below_pct: t_rep.dict_get("belowPct").or_else(|| t_rep.dict_get("hullOrShieldBelowPct")).and_then(|v| v.as_i64()).map(|v| v.clamp(0, 100) as u8).unwrap_or(50),
-            on_first_attack: t_rep.dict_get("onFirstAttack").and_then(|v| v.as_bool()).unwrap_or(false),
-        },
-        "and" | "compound_and" | "compoundand" if depth < MAX_TRIGGER_COMPOUND_DEPTH => DungeonTriggerKind::CompoundAnd {
-            clauses: match t_rep.dict_get("clauses") {
-                Some(PyRep::List(list) | PyRep::Tuple(list)) => list.iter().take(16).map(|c| parse_dungeon_trigger_kind(c, objects, room_pos, depth + 1)).collect(),
-                _ => Vec::new(),
-            },
-        },
-        "or" | "compound_or" | "compoundor" if depth < MAX_TRIGGER_COMPOUND_DEPTH => DungeonTriggerKind::CompoundOr {
-            clauses: match t_rep.dict_get("clauses") {
-                Some(PyRep::List(list) | PyRep::Tuple(list)) => list.iter().take(16).map(|c| parse_dungeon_trigger_kind(c, objects, room_pos, depth + 1)).collect(),
-                _ => Vec::new(),
-            },
-        },
-        _ => DungeonTriggerKind::OnKill {
-            target_npc_group: t_rep.dict_get("targetGroup").and_then(|v| v.as_i64()).and_then(|v| u8::try_from(v).ok()),
-            target_ball_id: t_rep.dict_get("targetBallID").or_else(|| t_rep.dict_get("targetBallId")).and_then(|v| v.as_i64()).filter(|&b| b > 0),
-        },
+            after_group_cleared: parse_strict_opt_u8(
+                t_rep.dict_get("afterGroupCleared"),
+                "afterGroupCleared",
+            )?,
+        }),
+        "room_entered" | "onroomentered" | "roomentered" | "enter" => {
+            Ok(DungeonTriggerKind::OnRoomEntered {
+                target_room_index: t_rep
+                    .dict_get("targetRoomIndex")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|v| usize::try_from(v).ok()),
+            })
+        }
+        "npc_damaged" | "onnpcdamaged" | "npcdamaged" | "damaged" => {
+            let hull_or_shield_below_pct = match t_rep
+                .dict_get("belowPct")
+                .or_else(|| t_rep.dict_get("hullOrShieldBelowPct"))
+            {
+                None | Some(PyRep::None) => 50u8,
+                Some(v) => {
+                    let raw = v.as_i64().ok_or_else(|| {
+                        invalid_dungeon_def("belowPct/hullOrShieldBelowPct must be an integer")
+                    })?;
+                    if !(0..=100).contains(&raw) {
+                        return Err(invalid_dungeon_def(format!(
+                            "belowPct={raw} must be within 0..=100"
+                        )));
+                    }
+                    raw as u8
+                }
+            };
+            Ok(DungeonTriggerKind::OnNpcDamaged {
+                target_npc_group: parse_strict_opt_u8(t_rep.dict_get("targetGroup"), "targetGroup")?,
+                target_tag: t_rep
+                    .dict_get("targetTag")
+                    .or_else(|| t_rep.dict_get("tag"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string),
+                target_ball_id: t_rep
+                    .dict_get("targetBallID")
+                    .or_else(|| t_rep.dict_get("targetBallId"))
+                    .and_then(|v| v.as_i64())
+                    .filter(|&b| b > 0),
+                hull_or_shield_below_pct,
+                on_first_attack: t_rep
+                    .dict_get("onFirstAttack")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            })
+        }
+        "and" | "compound_and" | "compoundand" => {
+            if depth >= MAX_TRIGGER_COMPOUND_DEPTH {
+                return Err(invalid_dungeon_def(format!(
+                    "Compound trigger nesting exceeds max depth {MAX_TRIGGER_COMPOUND_DEPTH}"
+                )));
+            }
+            let mut clauses = Vec::new();
+            if let Some(PyRep::List(list) | PyRep::Tuple(list)) = t_rep.dict_get("clauses") {
+                for c in list.iter().take(16) {
+                    clauses.push(parse_dungeon_trigger_kind(c, objects, room_pos, depth + 1)?);
+                }
+            }
+            if clauses.is_empty() {
+                return Err(invalid_dungeon_def(
+                    "CompoundAnd trigger must declare at least one clause",
+                ));
+            }
+            Ok(DungeonTriggerKind::CompoundAnd { clauses })
+        }
+        "or" | "compound_or" | "compoundor" => {
+            if depth >= MAX_TRIGGER_COMPOUND_DEPTH {
+                return Err(invalid_dungeon_def(format!(
+                    "Compound trigger nesting exceeds max depth {MAX_TRIGGER_COMPOUND_DEPTH}"
+                )));
+            }
+            let mut clauses = Vec::new();
+            if let Some(PyRep::List(list) | PyRep::Tuple(list)) = t_rep.dict_get("clauses") {
+                for c in list.iter().take(16) {
+                    clauses.push(parse_dungeon_trigger_kind(c, objects, room_pos, depth + 1)?);
+                }
+            }
+            if clauses.is_empty() {
+                return Err(invalid_dungeon_def(
+                    "CompoundOr trigger must declare at least one clause",
+                ));
+            }
+            Ok(DungeonTriggerKind::CompoundOr { clauses })
+        }
+        _ => Err(invalid_dungeon_def(format!(
+            "Unknown dungeon trigger kind '{raw_kind}'"
+        ))),
     }
 }
 
@@ -1762,31 +2251,33 @@ fn room_contains_ship_pos(
         r_idx,
         room,
         [ship_pos.x, ship_pos.y, ship_pos.z],
-        250_000.0,
+        POCKET_RADIUS_M,
     )
 }
 
+/// Resolves the active pocket room containing `ship_pos` (`PVE-204`).
+/// Evaluates every entered/active room in `inst.rooms` by the pilot's physical coordinates
+/// rather than relying solely on the instance-wide `current_room_index`, so two pilots in
+/// different rooms of the same dungeon each receive their own room's MWD policy.
 fn resolve_current_pocket_room_at_pos(
     inst: &DungeonRuntimeInstance,
     ship_pos: DVec3,
 ) -> Option<&DungeonRuntimeRoom> {
-    if inst.current_room_index == 0 {
-        return inst.rooms.first().filter(|r| {
-            r.room_index == 0 && r.entered && room_contains_ship_pos(inst, 0, r, ship_pos)
-        });
-    }
-    inst.room_vec_index_by_room_index(inst.current_room_index)
-        .and_then(|idx| {
-            inst.rooms
-                .get(idx)
-                .filter(|r| room_contains_ship_pos(inst, idx, r, ship_pos))
+    let ship_arr = ship_pos.to_array();
+    inst.rooms
+        .iter()
+        .enumerate()
+        .filter(|&(idx, r)| {
+            let room_active = r.entered
+                || (inst.current_room_index > 0
+                    && (r.room_index == inst.current_room_index
+                        || idx + 1 <= inst.current_room_index));
+            room_active && room_contains_ship_pos(inst, idx, r, ship_pos)
         })
-        .or_else(|| {
-            let idx = inst.current_room_index - 1;
-            inst.rooms
-                .get(idx)
-                .filter(|r| room_contains_ship_pos(inst, idx, r, ship_pos))
+        .min_by(|(_, a), (_, b)| {
+            dist3(ship_arr, a.position).total_cmp(&dist3(ship_arr, b.position))
         })
+        .map(|(_, r)| r)
 }
 
 /// Returns `true` if `ship_pos` in `sys_id` is inside an active deadspace dungeon pocket whose
@@ -1809,14 +2300,15 @@ pub fn is_ship_in_mwd_disallowed_dungeon_pocket(
     })
 }
 
-/// Refuses direct `CmdWarpToStuff` into a gated deadspace dungeon room that has not yet been
-/// unlocked/entered via its acceleration gate (`feat:pve.deadspace-pocket-rules`).
+/// Refuses direct `CmdWarpToStuff` into a gated deadspace dungeon room or Homefront inner pocket
+/// that must be entered via its acceleration gate (`feat:pve.deadspace-pocket-rules`, `R16`).
 pub fn check_warp_target_blocked_by_gated_dungeon_room(
     ctx: &ServerContext,
     sys_id: u32,
     target_pos: DVec3,
     target_ball_id: Option<i64>,
 ) -> Result<(), BridgeRpcError> {
+    let target_arr = [target_pos.x, target_pos.y, target_pos.z];
     let blocked = read_dungeon_runtime_store(ctx, |store| {
         for inst in store.instances.values() {
             if instance_is_finished(inst) || inst.solar_system_id != sys_id {
@@ -1839,12 +2331,24 @@ pub fn check_warp_target_blocked_by_gated_dungeon_room(
                     inst,
                     r_idx,
                     room,
-                    [target_pos.x, target_pos.y, target_pos.z],
-                    150_000.0,
+                    target_arr,
+                    POCKET_RADIUS_M,
                 );
                 if matches_ball || matches_pos {
                     return true;
                 }
+            }
+        }
+        for hf in store.homefront_runtimes.values() {
+            if hf.completed || hf.failed || hf.solar_system_id != sys_id {
+                continue;
+            }
+            let pocket_distinct_from_outer =
+                dist3(hf.pocket_position, hf.site_position) > POCKET_RADIUS_M;
+            let matches_pos =
+                pocket_distinct_from_outer && dist3(target_arr, hf.pocket_position) <= POCKET_RADIUS_M;
+            if matches_pos {
+                return true;
             }
         }
         false
@@ -1917,7 +2421,9 @@ pub fn register_sde_operation_dungeon_instance(
     let dungeon_name = sde_dungeon
         .map(|d| d.name.trim().to_string())
         .unwrap_or_else(|| format!("Operation Dungeon {dungeon_id}"));
-    let disallow_mwd = sde_dungeon.is_some_and(|d| matches!(d.archetype_id, Some(3 | 4 | 6 | 8 | 24 | 51)));
+    let disallow_mwd = sde_dungeon.is_some_and(|d| {
+        DungeonArchetype::from_sde_archetype_id(d.archetype_id).disallows_mwd_by_default()
+    });
     let (mut rooms, objectives) = resolve_rooms_and_objectives_with_content_fallback(
         ctx,
         sys_id,

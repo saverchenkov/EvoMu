@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::router::ServerContext;
-use crate::services::pve_dungeon_runtime::on_dungeon_npc_killed;
+use crate::services::pve_dungeon_runtime::{on_dungeon_npc_killed, with_dungeon_runtime_store};
 use eve_db::clock::VirtualServerClock;
 use eve_db::WorldRepository;
 use eve_destiny::{Ball, MovementMode};
@@ -886,6 +886,421 @@ async fn reconcile_preserves_live_custom_radius_and_bumped_dungeon_objects_while
     .expect("trimmed DNG-INST- recognized")
     .expect("trimmed DNG-INST- activates");
     assert_eq!(trimmed.dict_get("roomID").and_then(|v| v.as_i64()), Some(9784));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1_1515_pve099_pve206_sde_multi_room_full_rocks_radii_and_harvestable_gas_clouds() {
+    use eve_sde::{DungeonAsteroidEntry, DungeonTemplate};
+
+    let sys_id: SolarSystemId = 30_000_142;
+    let char_id: i64 = 90_151_550;
+    let ship_id: i64 = 1_151_550_001;
+    let (mut ctx, _sess) = make_ctx_and_ship(sys_id, char_id, ship_id, 1_200_000.0);
+
+    // Inject a 3-room SDE asteroid dungeon (counts 12, 7, 9 > old 4-rock clamp) + a gas dungeon.
+    let mut sde = (*ctx.sde).clone();
+    let multi_did: u32 = 995_099;
+    let gas_did: u32 = 995_206;
+    sde.dungeons.insert(
+        multi_did,
+        DungeonTemplate {
+            dungeon_id: multi_did,
+            name: "Three-Room SDE Ore Complex".into(),
+            archetype_id: Some(6),
+            faction_id: Some(500_010),
+            difficulty: Some(3),
+        },
+    );
+    sde.dungeon_asteroids.insert(
+        multi_did,
+        vec![
+            DungeonAsteroidEntry { room_id: 50_001, type_id: 1230, asteroid_count: 12 }, // Veldspar (vol 0.1)
+            DungeonAsteroidEntry { room_id: 50_002, type_id: 20, asteroid_count: 7 },    // Kernite (vol 1.2)
+            DungeonAsteroidEntry { room_id: 50_003, type_id: 1227, asteroid_count: 9 },  // Omber (vol 0.6)
+        ],
+    );
+    sde.dungeons.insert(
+        gas_did,
+        DungeonTemplate {
+            dungeon_id: gas_did,
+            name: "Harvestable Gas Pocket".into(),
+            archetype_id: Some(2),
+            faction_id: Some(500_010),
+            difficulty: Some(2),
+        },
+    );
+    let gas_tid: u32 = sde
+        .dungeon_gas_types
+        .values()
+        .flatten()
+        .copied()
+        .next()
+        .unwrap_or(25_273);
+    sde.dungeon_gas_types.insert(gas_did, vec![gas_tid]);
+    ctx.sde = Arc::new(sde);
+
+    // PVE-099: 3 distinct SDE rooms preserved (no 2-room folding), full 12/7/9 rocks (no 4-rock clamp), SDE-derived radii (!= hardcoded 350.0).
+    let rooms = build_sde_deadspace_rooms(&ctx, sys_id, multi_did, "Three-Room SDE Ore Complex", [10_000_000.0, 0.0, 0.0], false);
+    assert_eq!(rooms.len(), 3, "PVE-099: 3 SDE rooms must not be folded into 2");
+    assert_eq!(rooms[0].room_id, 50_001);
+    assert_eq!(rooms[1].room_id, 50_002);
+    assert_eq!(rooms[2].room_id, 50_003);
+    let r0_rocks: Vec<_> = rooms[0].objects.iter().filter(|o| o.is_asteroid).collect();
+    let r1_rocks: Vec<_> = rooms[1].objects.iter().filter(|o| o.is_asteroid).collect();
+    let r2_rocks: Vec<_> = rooms[2].objects.iter().filter(|o| o.is_asteroid).collect();
+    assert_eq!(r0_rocks.len(), 12, "PVE-099: Room 1 must preserve all 12 SDE rocks without 4-rock clamp");
+    assert_eq!(r1_rocks.len(), 7, "PVE-099: Room 2 must preserve all 7 SDE rocks");
+    assert_eq!(r2_rocks.len(), 9, "PVE-099: Room 3 must preserve all 9 SDE rocks");
+    assert!(r0_rocks.iter().all(|o| o.type_id == 1230));
+    assert!(r1_rocks.iter().all(|o| o.type_id == 20));
+    assert!(r2_rocks.iter().all(|o| o.type_id == 1227));
+    assert_ne!(
+        r0_rocks[0].radius, r1_rocks[0].radius,
+        "PVE-099: distinct ore volumes (Veldspar vs Kernite) must derive distinct SDE radii rather than constant 350m"
+    );
+    assert_ne!(r0_rocks[0].radius, 350.0);
+
+    // PVE-206: SDE gas cloud spawns with is_asteroid=true, ore_initial_quantity > 0, AsteroidRecord in DB, and live AsteroidState in ballpark.
+    let gas_inst_id = spawn_sde_dungeon_runtime_instance(
+        &ctx,
+        char_id,
+        sys_id,
+        gas_did,
+        "Gas",
+        [40_000_000.0, 0.0, 0.0],
+        false,
+    )
+    .await
+    .expect("spawn gas dungeon");
+    let gas_ball_id = read_dungeon_runtime_store(&ctx, |store| {
+        let gas_obj = store.instances[&gas_inst_id].rooms[0]
+            .objects
+            .iter()
+            .find(|o| o.type_id == gas_tid)
+            .expect("gas cloud object present");
+        assert!(gas_obj.is_asteroid, "PVE-206: SDE gas cloud must be flagged harvestable (is_asteroid=true)");
+        assert!(gas_obj.ore_initial_quantity > 0, "PVE-206: SDE gas cloud must carry harvestable quantity");
+        assert!(gas_obj.ball_id > 0);
+        gas_obj.ball_id
+    });
+    ctx.db.with_snapshot(|snap| {
+        let rec = snap.asteroids.get(&gas_ball_id).expect("PVE-206: gas cloud persisted in snap.asteroids");
+        assert_eq!(rec.type_id, gas_tid);
+        assert!(rec.quantity > 0);
+    });
+    let sys_h = ctx.systems.get_or_spawn(sys_id);
+    let live_ast = sys_h
+        .get_asteroid_state(gas_ball_id)
+        .await
+        .expect("query gas asteroid state")
+        .expect("PVE-206: gas cloud must have live AsteroidState in ballpark");
+    assert_eq!(live_ast.type_id, gas_tid);
+    assert!(live_ast.remaining_units > 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1_1515_pve193_strict_parser_rejects_all_malformed_inputs() {
+    let sys_id: SolarSystemId = 30_000_142;
+    let char_id: i64 = 90_151_560;
+    let ship_id: i64 = 1_151_560_001;
+    let (ctx, _sess) = make_ctx_and_ship(sys_id, char_id, ship_id, 1_200_000.0);
+    let valid_npc = PyRep::List(vec![PyRep::keyval([
+        ("groupID", PyRep::Integer(1)),
+        ("npcs", PyRep::List(vec![PyRep::List(vec![PyRep::Integer(48_090), PyRep::Integer(1)])])),
+    ])]);
+    let valid_obj = PyRep::List(vec![PyRep::keyval([("typeID", PyRep::Integer(23))])]);
+
+    let cases: Vec<(&str, PyRep)> = vec![
+        (
+            "unknown trigger kind",
+            PyRep::keyval([("triggers", PyRep::List(vec![PyRep::keyval([("kind", PyRep::String("bogus_kind".into()))])]))]),
+        ),
+        (
+            "missing trigger kind",
+            PyRep::keyval([("triggers", PyRep::List(vec![PyRep::keyval([("action", PyRep::String("UnlockGate".into()))])]))]),
+        ),
+        (
+            "unknown primary action",
+            PyRep::keyval([("triggers", PyRep::List(vec![PyRep::keyval([("kind", PyRep::String("kill".into())), ("action", PyRep::String("BogusAction".into()))])]))]),
+        ),
+        (
+            "unknown extraActions entry",
+            PyRep::keyval([("triggers", PyRep::List(vec![PyRep::keyval([
+                ("kind", PyRep::String("kill".into())),
+                ("action", PyRep::String("UnlockGate".into())),
+                ("extraActions", PyRep::List(vec![PyRep::String("BogusExtra".into())])),
+            ])]))]),
+        ),
+        (
+            "empty NPC list",
+            PyRep::keyval([("npcGroups", PyRep::List(vec![PyRep::keyval([("groupID", PyRep::Integer(1)), ("npcs", PyRep::List(vec![]))])]))]),
+        ),
+        (
+            "overflowing groupID u8 (256)",
+            PyRep::keyval([("npcGroups", PyRep::List(vec![PyRep::keyval([
+                ("groupID", PyRep::Integer(256)),
+                ("npcs", PyRep::List(vec![PyRep::List(vec![PyRep::Integer(48_090), PyRep::Integer(1)])])),
+            ])]))]),
+        ),
+        (
+            "negative wave u8 (-1)",
+            PyRep::keyval([("npcGroups", PyRep::List(vec![PyRep::keyval([
+                ("wave", PyRep::Integer(-1)),
+                ("npcs", PyRep::List(vec![PyRep::List(vec![PyRep::Integer(48_090), PyRep::Integer(1)])])),
+            ])]))]),
+        ),
+        (
+            "overflowing actionGroup u8 (300)",
+            PyRep::keyval([
+                ("npcGroups", valid_npc.clone()),
+                ("triggers", PyRep::List(vec![PyRep::keyval([
+                    ("kind", PyRep::String("kill".into())),
+                    ("action", PyRep::String("SpawnNpcGroup".into())),
+                    ("actionGroup", PyRep::Integer(300)),
+                ])])),
+            ]),
+        ),
+        (
+            "overflowing targetGroup u8 (999)",
+            PyRep::keyval([
+                ("npcGroups", valid_npc.clone()),
+                ("triggers", PyRep::List(vec![PyRep::keyval([
+                    ("kind", PyRep::String("kill".into())),
+                    ("targetGroup", PyRep::Integer(999)),
+                    ("action", PyRep::String("UnlockGate".into())),
+                ])])),
+            ]),
+        ),
+        (
+            "non-finite trigger radius",
+            PyRep::keyval([("triggers", PyRep::List(vec![PyRep::keyval([
+                ("kind", PyRep::String("approach".into())),
+                ("radius", PyRep::Real(f64::INFINITY)),
+                ("action", PyRep::String("UnlockGate".into())),
+            ])]))]),
+        ),
+        (
+            "negative trigger radius",
+            PyRep::keyval([("triggers", PyRep::List(vec![PyRep::keyval([
+                ("kind", PyRep::String("approach".into())),
+                ("radius", PyRep::Real(-50.0)),
+                ("action", PyRep::String("UnlockGate".into())),
+            ])]))]),
+        ),
+        (
+            "out-of-bounds targetObjectIndex on OnApproach",
+            PyRep::keyval([
+                ("objects", valid_obj.clone()),
+                ("triggers", PyRep::List(vec![PyRep::keyval([
+                    ("kind", PyRep::String("approach".into())),
+                    ("targetObjectIndex", PyRep::Integer(5)),
+                    ("action", PyRep::String("UnlockGate".into())),
+                ])])),
+            ]),
+        ),
+        (
+            "out-of-bounds actionObjectIndex on SpawnObject",
+            PyRep::keyval([
+                ("objects", valid_obj.clone()),
+                ("triggers", PyRep::List(vec![PyRep::keyval([
+                    ("kind", PyRep::String("kill".into())),
+                    ("action", PyRep::String("SpawnObject".into())),
+                    ("actionObjectIndex", PyRep::Integer(3)),
+                ])])),
+            ]),
+        ),
+        (
+            "belowPct > 100 on OnNpcDamaged",
+            PyRep::keyval([("triggers", PyRep::List(vec![PyRep::keyval([
+                ("kind", PyRep::String("npc_damaged".into())),
+                ("belowPct", PyRep::Integer(101)),
+                ("action", PyRep::String("UnlockGate".into())),
+            ])]))]),
+        ),
+        (
+            "empty CompoundAnd clauses",
+            PyRep::keyval([("triggers", PyRep::List(vec![PyRep::keyval([
+                ("kind", PyRep::String("and".into())),
+                ("clauses", PyRep::List(vec![])),
+                ("action", PyRep::String("UnlockGate".into())),
+            ])]))]),
+        ),
+    ];
+
+    for (label, room_rep) in cases {
+        let mut kw = HashMap::new();
+        kw.insert("solarSystemID".into(), PyRep::Integer(i64::from(sys_id)));
+        kw.insert("dungeonID".into(), PyRep::Integer(2001));
+        kw.insert("rooms".into(), PyRep::List(vec![room_rep]));
+        let err = spawn_dungeon_instance(&ctx, char_id, Some(sys_id), &[], &kw)
+            .await
+            .expect_err(&format!("PVE-193 case '{label}' must be rejected"));
+        assert_eq!(
+            err.code, "InvalidDungeonDefinition",
+            "PVE-193 case '{label}' returned unexpected code: {err:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1_1515_pve204_multi_pilot_position_mwd_gate_lookup_and_transition_error_propagation() {
+    let sys_id: SolarSystemId = 30_000_142;
+    let pilot_a: i64 = 90_151_570;
+    let pilot_b: i64 = 90_151_571;
+    let ship_a: i64 = 1_151_570_001;
+    let ship_b: i64 = 1_151_571_001;
+    let (ctx, mut sess_a) = make_ctx_and_ship(sys_id, pilot_a, ship_a, 1_200_000.0);
+    ctx.db.provision_gm_account("pilot_b_204", "pw", pilot_b, "PilotB204");
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&pilot_b) {
+            ch.solar_system_id = sys_id;
+            ch.active_ship_id = ship_b;
+        }
+    });
+    let mut sess_b = SessionState::new(302);
+    sess_b.user_id = Some(ctx.db.with_snapshot(|s| s.characters[&pilot_b].user_id));
+    sess_b.character_id = Some(pilot_b);
+    sess_b.solar_system_id = Some(sys_id);
+    sess_b.ship_id = Some(ship_b);
+
+    let sys_h = ctx.systems.get_or_spawn(sys_id);
+    let r1_pos = [30_000_000.0, 0.0, 0.0];
+    let r1_gate_pos = [30_005_000.0, 0.0, 0.0];
+    let r2_pos = [31_000_000.0, 0.0, 0.0];
+    let r2_dest = [30_990_000.0, 0.0, 0.0];
+    let inst_id: i64 = 959_204;
+    let r1_gate_id: i64 = 889_204_001;
+    let (diff1_did, _) = find_difficulty1_and_any_dungeon(&ctx.sde);
+
+    with_dungeon_runtime_store(&ctx, |store| {
+        store.instances.insert(
+            inst_id,
+            DungeonRuntimeInstance {
+                instance_id: inst_id,
+                dungeon_id: diff1_did,
+                dungeon_name: "Two Pilot Complex".into(),
+                category: "Deadspace".into(),
+                archetype: "Deadspace".into(),
+                solar_system_id: sys_id,
+                owner_char_id: pilot_a,
+                base_position: r1_pos,
+                disallow_mwd: false,
+                current_room_index: 1,
+                rooms: vec![
+                    DungeonRuntimeRoom {
+                        room_index: 1,
+                        room_id: 959_204_01,
+                        room_name: "No-MWD Room 1".into(),
+                        position: r1_pos,
+                        gate_destination_pos: [r1_pos[0] - 10_000.0, 0.0, 0.0],
+                        gated: false,
+                        disallow_mwd: Some(true),
+                        gate_ball_id: Some(r1_gate_id),
+                        gate_locked: false,
+                        spawned: true,
+                        entered: true,
+                        ..Default::default()
+                    },
+                    DungeonRuntimeRoom {
+                        room_index: 2,
+                        room_id: 959_204_02,
+                        room_name: "MWD-Allowed Room 2".into(),
+                        position: r2_pos,
+                        gate_destination_pos: r2_dest,
+                        gated: true,
+                        disallow_mwd: Some(false),
+                        gate_ball_id: None,
+                        gate_locked: false,
+                        spawned: false,
+                        entered: false,
+                        ..Default::default()
+                    },
+                ],
+                created_unix: 1_775_200_000,
+                ..Default::default()
+            },
+        );
+    });
+    let _ = sys_h
+        .spawn_ball(Ball {
+            id: r1_gate_id,
+            type_id: 17831,
+            position: DVec3::from_array(r1_gate_pos),
+            velocity: DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 1.0,
+            mass: 1e7,
+            radius: 1_500.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await;
+    let _ = sys_h
+        .spawn_ball(Ball {
+            id: ship_b,
+            type_id: 587,
+            position: DVec3::from_array(r1_gate_pos),
+            velocity: DVec3::ZERO,
+            max_velocity: 100.0,
+            inertia: 1.0,
+            mass: 1_200_000.0,
+            radius: 35.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await;
+    assert!(sys_h.set_ball_position(ship_a, DVec3::from_array(r1_gate_pos)).await);
+
+    // PVE-204: Ship not in space fails cleanly with ShipNotInSpace and leaves DB state untouched.
+    let mut sess_missing = sess_b.clone();
+    sess_missing.ship_id = Some(ship_b + 999);
+    let missing_err = try_activate_dungeon_runtime_gate(
+        &ctx,
+        &mut sess_missing,
+        sys_id,
+        &[PyRep::Integer(r1_gate_id)],
+    )
+    .await
+    .expect("gate target recognized")
+    .expect_err("missing ship ball must propagate ShipNotInSpace");
+    assert_eq!(missing_err.code, "ShipNotInSpace");
+    assert_eq!(
+        read_dungeon_runtime_store(&ctx, |s| s.instances[&inst_id].current_room_index),
+        1,
+        "PVE-204: failed gate transition must not advance current_room_index"
+    );
+
+    // Pilot B takes DNG-INST-<id> gate from Room 1 -> Room 2, advancing instance current_room_index to 2.
+    let dng_tag = [PyRep::String(format!("DNG-INST-{inst_id}"))];
+    let b_rep = try_activate_dungeon_runtime_gate(&ctx, &mut sess_b, sys_id, &dng_tag)
+        .await
+        .expect("Pilot B gate handled")
+        .expect("Pilot B transitions to Room 2");
+    assert_eq!(b_rep.dict_get("roomIndex").and_then(|v| v.as_i64()), Some(2));
+
+    // PVE-204: Pilot A is STILL in Room 1 -> MWD MUST stay disallowed for Pilot A while ALLOWED for Pilot B in Room 2!
+    assert!(
+        is_ship_in_mwd_disallowed_dungeon_pocket(&ctx, sys_id, DVec3::from_array(r1_gate_pos)),
+        "PVE-204: Pilot A in Room 1 must still obey Room 1's disallow_mwd=true after Pilot B enters Room 2"
+    );
+    assert!(
+        !is_ship_in_mwd_disallowed_dungeon_pocket(&ctx, sys_id, DVec3::from_array(r2_dest)),
+        "PVE-204: Pilot B in Room 2 must obey Room 2's disallow_mwd=false"
+    );
+
+    // PVE-204: Pilot A near Room 1's gate can STILL activate DNG-INST-<id> to enter Room 2 even though current_room_index==2!
+    let a_rep = try_activate_dungeon_runtime_gate(&ctx, &mut sess_a, sys_id, &dng_tag)
+        .await
+        .expect("PVE-204: Pilot A in Room 1 resolves Room 1 gate by ship position")
+        .expect("Pilot A transitions to Room 2");
+    assert_eq!(a_rep.dict_get("roomIndex").and_then(|v| v.as_i64()), Some(2));
+    // Pilot B in final Room 2 resolves None (no phantom gate).
+    assert!(
+        try_activate_dungeon_runtime_gate(&ctx, &mut sess_b, sys_id, &dng_tag)
+            .await
+            .is_none(),
+        "Pilot B already in final Room 2 must see no exit gate"
+    );
 }
 
 #[cfg(test)]

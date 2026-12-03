@@ -808,16 +808,19 @@ fn resolve_deadspace_or_escalation_enforces_probe_scan_expedition_owner_and_drif
         Some(DVec3::new(1_000_000.0, 0.0, 0.0))
     );
 
-    // 5. Drifter Hive refuses unrelated target_id and resolves only on explicit dungeon_id / beacon / site_id match.
+    // 5. Drifter Hive refuses unrelated target_id and resolves non-constant coordinates on explicit match (`PVE-097`).
     assert_eq!(
         resolve_deadspace_or_escalation_warp_target(&ctx, owner_char, sys_id, "dungeon", 999_999, None)
             .unwrap(),
         None
     );
-    assert_eq!(
-        resolve_deadspace_or_escalation_warp_target(&ctx, owner_char, sys_id, "dungeon", 7_011, None)
-            .unwrap(),
-        Some(DVec3::new(10_000.0, 0.0, 0.0))
+    let hive_pos = resolve_deadspace_or_escalation_warp_target(&ctx, owner_char, sys_id, "dungeon", 7_011, None)
+        .unwrap()
+        .expect("Drifter hive resolves by dungeon_id");
+    assert_ne!(
+        hive_pos,
+        DVec3::new(10_000.0, 0.0, 0.0),
+        "PVE-097: Drifter hive warp target must not be constant (10_000, 0, 0)"
     );
     assert_eq!(
         resolve_deadspace_or_escalation_warp_target(
@@ -829,7 +832,7 @@ fn resolve_deadspace_or_escalation_enforces_probe_scan_expedition_owner_and_drif
             None,
         )
         .unwrap(),
-        Some(DVec3::new(10_000.0, 0.0, 0.0))
+        Some(hive_pos)
     );
     assert_eq!(
         resolve_deadspace_or_escalation_warp_target(
@@ -841,7 +844,7 @@ fn resolve_deadspace_or_escalation_enforces_probe_scan_expedition_owner_and_drif
             Some("HIVE-TEST-1"),
         )
         .unwrap(),
-        Some(DVec3::new(10_000.0, 0.0, 0.0))
+        Some(hive_pos)
     );
 }
 
@@ -1630,12 +1633,60 @@ async fn spawn_dungeon_instance_enforces_bounded_parser_limits_and_finite_coords
     let safe_did = find_non_archetype51_dungeon(&ctx.sde);
     let pair = |a: i64, b: i64| PyRep::List(vec![PyRep::Integer(a), PyRep::Integer(b)]);
 
+    // PVE-193: non-finite top-level position, object offset, and object radius must be rejected cleanly.
+    let bad_pos_kwargs = HashMap::from([
+        ("solarSystemID".into(), PyRep::Integer(i64::from(sys_id))),
+        ("dungeonID".into(), PyRep::Integer(i64::from(safe_did))),
+        ("position".into(), PyRep::List(vec![PyRep::Real(f64::NAN), PyRep::Real(0.0), PyRep::Real(0.0)])),
+    ]);
+    assert_eq!(
+        spawn_dungeon_instance(&ctx, char_id, Some(sys_id), &[], &bad_pos_kwargs)
+            .await
+            .expect_err("NaN position must fail")
+            .code,
+        "InvalidDungeonDefinition"
+    );
+    let bad_obj_kwargs = HashMap::from([
+        ("solarSystemID".into(), PyRep::Integer(i64::from(sys_id))),
+        ("dungeonID".into(), PyRep::Integer(i64::from(safe_did))),
+        ("rooms".into(), PyRep::List(vec![PyRep::keyval([
+            ("objects", PyRep::List(vec![PyRep::keyval([
+                ("typeID", PyRep::Integer(23)),
+                ("offset", PyRep::List(vec![PyRep::Real(f64::INFINITY), PyRep::Real(0.0), PyRep::Real(0.0)])),
+            ])])),
+        ])])),
+    ]);
+    assert_eq!(
+        spawn_dungeon_instance(&ctx, char_id, Some(sys_id), &[], &bad_obj_kwargs)
+            .await
+            .expect_err("Inf object offset must fail")
+            .code,
+        "InvalidDungeonDefinition"
+    );
+    let bad_rad_kwargs = HashMap::from([
+        ("solarSystemID".into(), PyRep::Integer(i64::from(sys_id))),
+        ("dungeonID".into(), PyRep::Integer(i64::from(safe_did))),
+        ("rooms".into(), PyRep::List(vec![PyRep::keyval([
+            ("objects", PyRep::List(vec![PyRep::keyval([
+                ("typeID", PyRep::Integer(23)),
+                ("radius", PyRep::Real(f64::NAN)),
+            ])])),
+        ])])),
+    ]);
+    assert_eq!(
+        spawn_dungeon_instance(&ctx, char_id, Some(sys_id), &[], &bad_rad_kwargs)
+            .await
+            .expect_err("NaN object radius must fail")
+            .code,
+        "InvalidDungeonDefinition"
+    );
+
     let room0 = PyRep::keyval([
         ("roomName", PyRep::String("Sanitized Room 0".into())),
         ("objects", PyRep::List(vec![PyRep::keyval([
             ("typeID", PyRep::Integer(23)), ("isContainer", PyRep::Bool(true)),
-            ("offset", PyRep::List(vec![PyRep::Real(f64::NAN), PyRep::Real(f64::INFINITY), PyRep::Real(1.0e20)])),
-            ("radius", PyRep::Real(f64::NAN)),
+            ("offset", PyRep::List(vec![PyRep::Real(1_000.0), PyRep::Real(0.0), PyRep::Real(1.0e20)])),
+            ("radius", PyRep::Real(300.0)),
             ("lootItems", PyRep::List(vec![pair(34, 0), pair(34, -5), pair(34, 7)])),
         ])])),
         ("npcGroups", PyRep::List(vec![PyRep::keyval([("npcs", PyRep::List(vec![pair(48_090, 1)]))])])),
@@ -1667,7 +1718,7 @@ async fn spawn_dungeon_instance_enforces_bounded_parser_limits_and_finite_coords
         ("solarSystemID".into(), PyRep::Integer(i64::from(sys_id))),
         ("dungeonID".into(), PyRep::Integer(i64::from(safe_did))),
         ("hasEntryGate".into(), PyRep::Bool(false)),
-        ("position".into(), PyRep::List(vec![PyRep::Real(f64::NAN), PyRep::Real(f64::INFINITY), PyRep::Real(0.0)])),
+        ("position".into(), PyRep::List(vec![PyRep::Real(120_000_000.0), PyRep::Real(0.0), PyRep::Real(0.0)])),
         ("rooms".into(), PyRep::List(rooms_vec)),
     ]);
     kwargs.shrink_to_fit();
@@ -2528,7 +2579,7 @@ async fn cold_system_dungeon_runtime_paths_fail_closed_and_materialize_lazily_on
         bounty_isk_override: None,
     });
     eff_sync.notify_actions.push((
-        char_id,
+        vec![char_id],
         safe_did,
         Vec::new(),
         vec![DungeonTriggerAction::TriggerMessage {
@@ -2544,7 +2595,7 @@ async fn cold_system_dungeon_runtime_paths_fail_closed_and_materialize_lazily_on
     let mut eff_async = actions::TriggerTxEffects::default();
     eff_async.spawn_gates.push((88_978_204, [1_000.0, 0.0, 0.0], None));
     eff_async.notify_actions.push((
-        char_id,
+        vec![char_id],
         safe_did,
         Vec::new(),
         vec![DungeonTriggerAction::TriggerMessage {
@@ -2662,4 +2713,785 @@ async fn cold_system_dungeon_runtime_paths_fail_closed_and_materialize_lazily_on
     for nid in mat_cold.npc_ids {
         assert!(cold_handle.get_ball_snapshot(nid).await.unwrap().is_some());
     }
+}
+
+#[test]
+fn t1_1515_r16_unified_deadspace_pocket_predicate_covers_homefront_missions_and_single_radius() {
+    use crate::services::mission_fixture::{self, MissionFixture};
+    use eve_db::{BookmarkRecord, HomefrontBlueprintRecord, HomefrontRuntimeRecord};
+    use eve_sde::{DungeonTemplate, MissionTemplate};
+
+    let sys_id: SolarSystemId = 30_000_142;
+    let char_id: i64 = 90_151_501;
+    let mut ctx = make_ctx(sys_id, char_id);
+
+    let mut sde = (*ctx.sde).clone();
+    sde.dungeons.insert(
+        995_101,
+        DungeonTemplate {
+            dungeon_id: 995_101,
+            name: "Restricted Mission Complex".into(),
+            archetype_id: Some(51),
+            faction_id: Some(500_010),
+            difficulty: Some(3),
+        },
+    );
+    sde.missions.insert(
+        995_201,
+        MissionTemplate {
+            mission_id: 995_201,
+            title: "Clear Deadspace".into(),
+            is_courier: false,
+            lp_alpha: 1_000,
+            lp_omega: 1_500,
+            has_standing_rewards: true,
+            content_template: Some("agent.missionTemplatizedContent_BasicKillMission".into()),
+            dungeon_id: Some(995_101),
+        },
+    );
+    sde.missions.insert(
+        995_202,
+        MissionTemplate {
+            mission_id: 995_202,
+            title: "Haul Supplies".into(),
+            is_courier: true,
+            lp_alpha: 500,
+            lp_omega: 750,
+            has_standing_rewards: true,
+            content_template: Some("agent.missionTemplatizedContent_BasicCourierMission".into()),
+            dungeon_id: None,
+        },
+    );
+    sde.missions.insert(
+        995_203,
+        MissionTemplate {
+            mission_id: 995_203,
+            title: "Mine Deadspace Ore".into(),
+            is_courier: false,
+            lp_alpha: 800,
+            lp_omega: 1_200,
+            has_standing_rewards: true,
+            content_template: Some("agent.missionTemplatizedContent_BasicMiningMission".into()),
+            dungeon_id: None,
+        },
+    );
+    ctx.sde = Arc::new(sde);
+
+    // 1. Active Homefront inner pocket is recognized by unified deadspace predicate even with zero DungeonRuntimeInstances.
+    let hf_outer = [12_000_000_000.0, 0.0, 4_000_000_000.0];
+    let hf_pocket = [12_000_000_000.0, 0.0, 4_001_000_000.0];
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.dungeon_runtime.homefront_runtimes.insert(
+            770_001,
+            HomefrontRuntimeRecord {
+                blueprint: HomefrontBlueprintRecord {
+                    dungeon_id: 995_101,
+                    dungeon_name: "Homefront Raid".into(),
+                    ..Default::default()
+                },
+                solar_system_id: sys_id,
+                instance_id: 770_001,
+                site_position: hf_outer,
+                pocket_position: hf_pocket,
+                started: true,
+                pocket_spawned: true,
+                completed: false,
+                failed: false,
+                ..Default::default()
+            },
+        );
+    });
+    // Exact POCKET_RADIUS_M (200km) boundary on Homefront pocket
+    let hf_edge_in = [hf_pocket[0] + POCKET_RADIUS_M, hf_pocket[1], hf_pocket[2]];
+    let hf_edge_out = [hf_pocket[0] + POCKET_RADIUS_M + 1.0, hf_pocket[1], hf_pocket[2]];
+    assert!(is_ship_in_deadspace_pocket(&ctx, sys_id, hf_edge_in));
+    assert!(!is_ship_in_deadspace_pocket(&ctx, sys_id, hf_edge_out));
+    assert_eq!(find_active_dungeon_id_at_position(&ctx, sys_id, hf_edge_in), Some(995_101));
+    assert_eq!(find_active_dungeon_id_at_position(&ctx, sys_id, hf_edge_out), None);
+    assert_eq!(
+        check_deadspace_mwd_allowed(&ctx, sys_id, hf_edge_in).unwrap_err().code,
+        "ModuleNotAllowedInDeadspace"
+    );
+    // Direct warp into Homefront inner pocket blocked; outer beacon warp allowed.
+    assert_eq!(
+        check_deadspace_warp_allowed(&ctx, sys_id, [0.0; 3], hf_pocket, hf_pocket)
+            .unwrap_err()
+            .code,
+        "NaturalPhenomenaDisruptingWarp"
+    );
+    assert_eq!(
+        crate::services::pve_dungeon_runtime_rpc::check_warp_target_blocked_by_gated_dungeon_room(
+            &ctx,
+            sys_id,
+            glam::DVec3::from_array(hf_edge_in),
+            None,
+        )
+        .unwrap_err()
+        .code,
+        "WarpBlockedByDeadspacePocket"
+    );
+    check_deadspace_warp_allowed(&ctx, sys_id, [0.0; 3], hf_outer, hf_outer)
+        .expect("outer Homefront beacon must remain warpable");
+    crate::services::pve_dungeon_runtime_rpc::check_warp_target_blocked_by_gated_dungeon_room(
+        &ctx,
+        sys_id,
+        glam::DVec3::from_array(hf_outer),
+        None,
+    )
+    .expect("outer Homefront beacon not blocked");
+
+    // Completed Homefront pocket is no longer active deadspace.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.dungeon_runtime.homefront_runtimes.get_mut(&770_001).unwrap().completed = true;
+    });
+    assert!(!is_ship_in_deadspace_pocket(&ctx, sys_id, hf_pocket));
+    check_deadspace_warp_allowed(&ctx, sys_id, [0.0; 3], hf_pocket, hf_pocket)
+        .expect("completed Homefront pocket does not block warp");
+
+    // 2. Accepted Encounter mission deadspace pocket (via site_origin_m and via bookmark) covered by unified predicate.
+    let mission_origin = [25_000_000.0, 100_000.0, -50_000.0];
+    let courier_origin = [45_000_000.0, 0.0, 0.0];
+    let bm_origin = [65_000_000.0, 0.0, 0.0];
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut encounter_m = MissionFixture::accepted(char_id, 995_201, 3_008_416, sys_id)
+            .current_room_id(1)
+            .offered_at_unix(1)
+            .accepted_at_unix(Some(1));
+        encounter_m.site_origin_m = Some([
+            mission_origin[0] as i64,
+            mission_origin[1] as i64,
+            mission_origin[2] as i64,
+        ]);
+        mission_fixture::insert_with_sde(snap, &ctx.sde, encounter_m);
+
+        let mut courier_m = MissionFixture::accepted(char_id, 995_202, 3_008_417, sys_id)
+            .current_room_id(1)
+            .offered_at_unix(1)
+            .accepted_at_unix(Some(1));
+        courier_m.site_origin_m = Some([courier_origin[0] as i64, 0, 0]);
+        mission_fixture::insert_with_sde(snap, &ctx.sde, courier_m);
+
+        snap.bookmarks.insert(
+            990_777,
+            BookmarkRecord {
+                bookmark_id: 990_777,
+                owner_id: char_id,
+                solar_system_id: sys_id,
+                item_id: None,
+                x: bm_origin[0],
+                y: bm_origin[1],
+                z: bm_origin[2],
+                label: "Mining Mission Pocket".into(),
+                ..Default::default()
+            },
+        );
+        let mining_m = MissionFixture::accepted(char_id, 995_203, 3_008_418, sys_id)
+            .current_room_id(1)
+            .bookmark_id(Some(990_777))
+            .offered_at_unix(1)
+            .accepted_at_unix(Some(1));
+        mission_fixture::insert_with_sde(snap, &ctx.sde, mining_m);
+    });
+
+    let m_edge_in = [mission_origin[0] + POCKET_RADIUS_M, mission_origin[1], mission_origin[2]];
+    let m_edge_out = [mission_origin[0] + POCKET_RADIUS_M + 1.0, mission_origin[1], mission_origin[2]];
+    assert!(is_ship_in_deadspace_pocket(&ctx, sys_id, m_edge_in));
+    assert!(!is_ship_in_deadspace_pocket(&ctx, sys_id, m_edge_out));
+    assert_eq!(
+        check_deadspace_mwd_allowed(&ctx, sys_id, m_edge_in).unwrap_err().code,
+        "ModuleNotAllowedInDeadspace"
+    );
+    assert!(is_ship_in_deadspace_pocket(&ctx, sys_id, bm_origin));
+    assert!(
+        !is_ship_in_deadspace_pocket(&ctx, sys_id, courier_origin),
+        "Courier mission must not be classified as a deadspace pocket"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1_1515_pve093_pure_reads_commit_zero_db_transactions() {
+    let sys_id: SolarSystemId = 30_000_142;
+    let char_id: i64 = 90_151_502;
+    let ctx = make_ctx(sys_id, char_id);
+    let safe_did = find_non_archetype51_dungeon(&ctx.sde);
+    with_dungeon_runtime_store(&ctx, |store| {
+        store.instances.insert(951_502, sample_instance(951_502, safe_did, sys_id, char_id, false));
+    });
+
+    let commits_before = ctx.db.tx_commit_count();
+    let _ = get_dungeon_instance_state(&ctx, 951_502).expect("read state");
+    let _ = is_ship_in_deadspace_pocket(&ctx, sys_id, [1_000_000.0, 0.0, 0.0]);
+    let _ = check_deadspace_mwd_allowed(&ctx, sys_id, [0.0, 0.0, 0.0]);
+    let _ = check_deadspace_mwd_allowed(&ctx, sys_id, [2_000_000.0, 0.0, 0.0]);
+    let _ = check_deadspace_warp_allowed(&ctx, sys_id, [0.0; 3], [1_000_000.0, 0.0, 0.0], [1_000_000.0, 0.0, 0.0]);
+    let _ = resolve_deadspace_or_escalation_warp_target(&ctx, char_id, sys_id, "dungeon", 951_502, None);
+    let _ = resolve_typed_dungeon_warp_target(
+        &ctx,
+        char_id,
+        sys_id,
+        DungeonWarpTarget::Instance(DungeonInstanceId::new(951_502)),
+    );
+    let _ = find_active_dungeon_id_at_position(&ctx, sys_id, [1_000_000.0, 0.0, 0.0]);
+    on_warp_landed_at_dungeon_pocket_if_present(&ctx, char_id, sys_id, [999_000_000.0, 0.0, 0.0]).await;
+
+    assert_eq!(
+        ctx.db.tx_commit_count(),
+        commits_before,
+        "PVE-093: pure dungeon reads and non-mutating warp landings must execute zero DB write commits"
+    );
+}
+
+#[test]
+fn t1_1515_pve095_typed_warp_target_disambiguation_and_collision_rejection() {
+    let sys_id: SolarSystemId = 30_000_142;
+    let char_id: i64 = 90_151_503;
+    let ctx = make_ctx(sys_id, char_id);
+    let shared_numeric_id: i64 = 42_001;
+    const EXPECTED_AMBIGUOUS_CODE: &str = "AmbiguousDungeonWarpTarget";
+
+    // Instance A has instance_id == 42_001; Instance B has dungeon_id == 42_001; Instance C has room_id == 42_001.
+    let mut inst_a = sample_instance(shared_numeric_id, 1001, sys_id, char_id, false);
+    inst_a.rooms[0].position = [10_000_000.0, 0.0, 0.0];
+    inst_a.rooms[0].room_id = 100_101;
+    inst_a.rooms[1].room_id = 100_102;
+    inst_a.rooms[2].room_id = 100_103;
+
+    let mut inst_b = sample_instance(955_002, shared_numeric_id as u32, sys_id, char_id, false);
+    inst_b.rooms[0].position = [20_000_000.0, 0.0, 0.0];
+    inst_b.rooms[0].room_id = 200_101;
+    inst_b.rooms[1].room_id = 200_102;
+    inst_b.rooms[2].room_id = 200_103;
+
+    let mut inst_c = sample_instance(955_003, 1003, sys_id, char_id, false);
+    inst_c.rooms[0].position = [30_000_000.0, 0.0, 0.0];
+    inst_c.rooms[0].room_id = shared_numeric_id;
+    inst_c.rooms[1].room_id = 300_102;
+    inst_c.rooms[2].room_id = 300_103;
+
+    with_dungeon_runtime_store(&ctx, |store| {
+        store.instances.insert(inst_a.instance_id, inst_a);
+        store.instances.insert(inst_b.instance_id, inst_b);
+        store.instances.insert(inst_c.instance_id, inst_c);
+    });
+
+    // Legacy flat integer lookup collides across instance/room/template -> fails closed instead of silently guessing.
+    let ambig_err = resolve_deadspace_or_escalation_warp_target(
+        &ctx,
+        char_id,
+        sys_id,
+        "dungeon",
+        shared_numeric_id,
+        None,
+    )
+    .expect_err("PVE-095: colliding flat integer must fail closed");
+    assert_eq!(ambig_err.code, EXPECTED_AMBIGUOUS_CODE);
+
+    // Typed resolver and explicit prefixes/stuff_types resolve strictly to the exact target namespace.
+    assert_eq!(
+        resolve_typed_dungeon_warp_target(
+            &ctx,
+            char_id,
+            sys_id,
+            DungeonWarpTarget::Instance(DungeonInstanceId::new(shared_numeric_id)),
+        )
+        .unwrap(),
+        Some(glam::DVec3::new(10_000_000.0, 0.0, 0.0))
+    );
+    assert_eq!(
+        resolve_typed_dungeon_warp_target(
+            &ctx,
+            char_id,
+            sys_id,
+            DungeonWarpTarget::Template(DungeonTemplateId::new(shared_numeric_id as u32)),
+        )
+        .unwrap(),
+        Some(glam::DVec3::new(20_000_000.0, 0.0, 0.0))
+    );
+    assert_eq!(
+        resolve_typed_dungeon_warp_target(
+            &ctx,
+            char_id,
+            sys_id,
+            DungeonWarpTarget::Room(shared_numeric_id),
+        )
+        .unwrap(),
+        Some(glam::DVec3::new(30_000_000.0, 0.0, 0.0))
+    );
+    assert_eq!(
+        resolve_deadspace_or_escalation_warp_target(
+            &ctx,
+            char_id,
+            sys_id,
+            "location",
+            0,
+            Some("DNG-INST-42001"),
+        )
+        .unwrap(),
+        Some(glam::DVec3::new(10_000_000.0, 0.0, 0.0))
+    );
+    assert_eq!(
+        resolve_deadspace_or_escalation_warp_target(
+            &ctx,
+            char_id,
+            sys_id,
+            "location",
+            0,
+            Some("DNG-TPL-42001"),
+        )
+        .unwrap(),
+        Some(glam::DVec3::new(20_000_000.0, 0.0, 0.0))
+    );
+    assert_eq!(
+        resolve_deadspace_or_escalation_warp_target(
+            &ctx,
+            char_id,
+            sys_id,
+            "location",
+            0,
+            Some("DNG-ROOM-42001"),
+        )
+        .unwrap(),
+        Some(glam::DVec3::new(30_000_000.0, 0.0, 0.0))
+    );
+    assert_eq!(
+        resolve_deadspace_or_escalation_warp_target(
+            &ctx,
+            char_id,
+            sys_id,
+            "dungeon_template",
+            shared_numeric_id,
+            None,
+        )
+        .unwrap(),
+        Some(glam::DVec3::new(20_000_000.0, 0.0, 0.0))
+    );
+}
+
+#[test]
+fn t1_1515_pve096_fleet_member_warp_target_resolution_and_spoof_rejection() {
+    use eve_db::FleetRecord;
+
+    let sys_id: SolarSystemId = 30_000_142;
+    let owner_id: i64 = 90_151_510;
+    let fleetmate_id: i64 = 90_151_511;
+    let stranger_id: i64 = 90_151_512;
+    let spoofed_id: i64 = 90_151_513;
+    let other_fleet_id: i64 = 90_151_514;
+    let ctx = make_ctx(sys_id, owner_id);
+    for (uname, cid) in [
+        ("mate", fleetmate_id),
+        ("stranger", stranger_id),
+        ("spoofed", spoofed_id),
+        ("otherfl", other_fleet_id),
+    ] {
+        ctx.db.provision_gm_account(uname, "pw", cid, uname);
+    }
+
+    let fleet_a: i64 = 700_151;
+    let fleet_b: i64 = 700_152;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&owner_id).unwrap().fleet_id = Some(fleet_a);
+        snap.characters.get_mut(&fleetmate_id).unwrap().fleet_id = Some(fleet_a);
+        snap.characters.get_mut(&spoofed_id).unwrap().fleet_id = Some(fleet_a);
+        snap.characters.get_mut(&other_fleet_id).unwrap().fleet_id = Some(fleet_b);
+        snap.fleets.insert(
+            fleet_a,
+            FleetRecord {
+                fleet_id: fleet_a,
+                boss_id: owner_id,
+                members: vec![owner_id, fleetmate_id], // spoofed_id is NOT in authoritative fleet.members!
+                wings: vec![],
+                squads: vec![],
+                free_move: true,
+                is_registered: false,
+                wing_details: Default::default(),
+                squad_details: Default::default(),
+                member_details: Default::default(),
+                invites: Default::default(),
+                motd: String::new(),
+            },
+        );
+        snap.fleets.insert(
+            fleet_b,
+            FleetRecord {
+                fleet_id: fleet_b,
+                boss_id: other_fleet_id,
+                members: vec![other_fleet_id],
+                wings: vec![],
+                squads: vec![],
+                free_move: true,
+                is_registered: false,
+                wing_details: Default::default(),
+                squad_details: Default::default(),
+                member_details: Default::default(),
+                invites: Default::default(),
+                motd: String::new(),
+            },
+        );
+    });
+
+    let safe_did = find_non_archetype51_dungeon(&ctx.sde);
+    with_dungeon_runtime_store(&ctx, |store| {
+        store.instances.insert(956_001, sample_instance(956_001, safe_did, sys_id, owner_id, false));
+    });
+
+    let expected = Some(glam::DVec3::new(1_000_000.0, 0.0, 0.0));
+    assert_eq!(
+        resolve_deadspace_or_escalation_warp_target(&ctx, owner_id, sys_id, "dungeon", 956_001, None).unwrap(),
+        expected
+    );
+    assert_eq!(
+        resolve_deadspace_or_escalation_warp_target(&ctx, fleetmate_id, sys_id, "dungeon", 956_001, None).unwrap(),
+        expected,
+        "PVE-096: confirmed fleet member must resolve owner's dungeon warp target"
+    );
+    assert_eq!(
+        resolve_deadspace_or_escalation_warp_target(&ctx, stranger_id, sys_id, "dungeon", 956_001, None).unwrap(),
+        None,
+        "stranger outside fleet must be denied"
+    );
+    assert_eq!(
+        resolve_deadspace_or_escalation_warp_target(&ctx, other_fleet_id, sys_id, "dungeon", 956_001, None).unwrap(),
+        None,
+        "pilot in a different fleet must be denied"
+    );
+    assert_eq!(
+        resolve_deadspace_or_escalation_warp_target(&ctx, spoofed_id, sys_id, "dungeon", 956_001, None).unwrap(),
+        None,
+        "stale/spoofed character fleet_id missing from snap.fleets.members must be denied"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1_1515_pve097_drifter_hive_non_constant_and_live_ball_warp_target() {
+    use crate::services::pve_special_sites::{with_pve_special_reg, DrifterHiveRecord, DrifterHiveRoom};
+
+    let sys_a: SolarSystemId = 31_000_001;
+    let sys_b: SolarSystemId = 31_000_002;
+    let char_id: i64 = 90_151_520;
+    let ctx = make_ctx(sys_a, char_id);
+    let beacon_a: i64 = 1_898_900_001;
+
+    with_pve_special_reg(&ctx, |reg| {
+        reg.drifter_hives.insert(
+            sys_a,
+            DrifterHiveRecord {
+                site_id: "HIVE-A".into(),
+                dungeon_id: 5_642,
+                dungeon_name: "Sentinel".into(),
+                solar_system_id: sys_a,
+                element_type_id: 34_575,
+                element_name: "Antikythera".into(),
+                current_room: 1,
+                total_rooms: 3,
+                warden_npc_ball_id: 1_898_900_099,
+                cleared: false,
+                rooms: vec![DrifterHiveRoom {
+                    room_index: 1,
+                    room_name: "Entry".into(),
+                    npc_ball_ids: vec![],
+                    npc_type_ids: vec![],
+                    beacon_ball_id: beacon_a,
+                    cleared: false,
+                    destroyed_npc_ball_ids: vec![],
+                }],
+            },
+        );
+        reg.drifter_hives.insert(
+            sys_b,
+            DrifterHiveRecord {
+                site_id: "HIVE-B".into(),
+                dungeon_id: 5_643,
+                dungeon_name: "Barbican".into(),
+                solar_system_id: sys_b,
+                element_type_id: 34_575,
+                element_name: "Antikythera".into(),
+                current_room: 1,
+                total_rooms: 3,
+                warden_npc_ball_id: 1_898_900_199,
+                cleared: false,
+                rooms: vec![],
+            },
+        );
+    });
+
+    // Unmaterialized Drifter hives resolve to non-constant, system-distinct coordinates (never (10_000, 0, 0)).
+    let pos_a_cold = resolve_deadspace_or_escalation_warp_target(&ctx, char_id, sys_a, "dungeon", 5_642, None)
+        .unwrap()
+        .expect("hive A cold pos");
+    let pos_b_cold = resolve_deadspace_or_escalation_warp_target(&ctx, char_id, sys_b, "dungeon", 5_643, None)
+        .unwrap()
+        .expect("hive B cold pos");
+    assert_ne!(pos_a_cold, glam::DVec3::new(10_000.0, 0.0, 0.0));
+    assert_ne!(pos_b_cold, glam::DVec3::new(10_000.0, 0.0, 0.0));
+    assert_ne!(pos_a_cold, pos_b_cold, "distinct Drifter systems must not share one constant coordinate");
+
+    // Once the hive's live beacon ball is materialized in space, warp target resolves to that live ball's exact position.
+    let live_beacon_pos = glam::DVec3::new(77_700_000.0, -12_000.0, 33_300_000.0);
+    let sys_h = ctx.systems.get_or_spawn(sys_a);
+    let _ = sys_h
+        .spawn_ball(crate::services::pve_special_sites::make_site_npc_ball(
+            beacon_a,
+            42_538,
+            live_beacon_pos,
+        ))
+        .await;
+    let pos_a_live = resolve_deadspace_or_escalation_warp_target(&ctx, char_id, sys_a, "dungeon", 5_642, None)
+        .unwrap()
+        .expect("hive A live pos");
+    assert_eq!(pos_a_live, live_beacon_pos, "live Drifter hive beacon position must take precedence");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1_1515_pve100_pve199_archetype_enum_and_sub_2500m_approach_radius() {
+    // PVE-100: typed DungeonArchetype enum parses legacy strings & centralizes MWD rules.
+    assert_eq!(DungeonArchetype::parse("Deadspace"), DungeonArchetype::Deadspace);
+    assert_eq!(DungeonArchetype::parse("archetype:51"), DungeonArchetype::SdeArchetype(51));
+    assert_eq!(DungeonArchetype::parse("archetype:20"), DungeonArchetype::Mission);
+    assert_eq!(DungeonArchetype::parse("Mission"), DungeonArchetype::Mission);
+    assert_eq!(DungeonArchetype::SdeArchetype(51).as_wire_label(), "archetype:51");
+    assert_eq!(DungeonArchetype::Deadspace.as_wire_label(), "Deadspace");
+    assert!(DungeonArchetype::SdeArchetype(51).disallows_mwd_by_default());
+    assert!(DungeonArchetype::SdeArchetype(3).disallows_mwd_by_default());
+    assert!(!DungeonArchetype::Mission.disallows_mwd_by_default());
+    assert!(DungeonArchetype::SdeArchetype(51).disallows_mwd_for_exploration_site());
+    assert!(!DungeonArchetype::SdeArchetype(3).disallows_mwd_for_exploration_site());
+
+    // PVE-199: OnApproach with authored radius_m = 800m (< 2_500m) must NOT fire at 1_500m,
+    // and MUST fire via 1 Hz system-step sweep once ship coasts within 800m.
+    let sys_id: SolarSystemId = 30_000_142;
+    let char_id: i64 = 90_151_530;
+    let ship_id: i64 = 1_151_530_001;
+    let ctx = make_ctx(sys_id, char_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.active_ship_id = ship_id;
+        }
+    });
+    let anchor = [5_000_000.0, 0.0, 0.0];
+    let inst_id: i64 = 957_199;
+    with_dungeon_runtime_store(&ctx, |store| {
+        store.instances.insert(
+            inst_id,
+            DungeonRuntimeInstance {
+                instance_id: inst_id,
+                dungeon_id: 2001,
+                dungeon_name: "Tight Radius Test".into(),
+                category: "Deadspace".into(),
+                archetype: DungeonArchetype::Deadspace.as_wire_label(),
+                solar_system_id: sys_id,
+                owner_char_id: char_id,
+                base_position: anchor,
+                current_room_index: 1,
+                rooms: vec![DungeonRuntimeRoom {
+                    room_index: 1,
+                    room_id: 200_199,
+                    room_name: "Tight Room".into(),
+                    position: anchor,
+                    gate_destination_pos: anchor,
+                    gated: false,
+                    gate_locked: true,
+                    spawned: true,
+                    entered: true,
+                    entered_unix: Some(1_775_100_000),
+                    triggers: vec![DungeonTrigger {
+                        trigger_id: 1,
+                        kind: DungeonTriggerKind::OnApproach {
+                            target_ball_id: None,
+                            target_object_index: None,
+                            anchor_pos: anchor,
+                            radius_m: 800.0,
+                        },
+                        action: DungeonTriggerAction::UnlockGate,
+                        fired: false,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                created_unix: 1_775_100_000,
+                ..Default::default()
+            },
+        );
+    });
+
+    // At 1_500m (> 800m, < old 2_500m floor): must NOT fire!
+    let sys_h = spawn_test_ship_ball(&ctx, sys_id, ship_id, [anchor[0] + 1_500.0, 0.0, 0.0]).await;
+    assert_eq!(on_dungeon_approach(&ctx, char_id, sys_id, ship_id, None).await, 0);
+    tick_dungeon_runtime_system_step(&ctx, sys_id).await;
+    read_dungeon_runtime_store(&ctx, |store| {
+        assert!(store.instances[&inst_id].rooms[0].gate_locked, "1500m must not trip an 800m OnApproach trigger");
+    });
+
+    // Coast within 750m (<= 800m): 1 Hz system-step sweep fires trigger without movement RPC!
+    assert!(sys_h.set_ball_position(ship_id, glam::DVec3::new(anchor[0] + 750.0, 0.0, 0.0)).await);
+    tick_dungeon_runtime_system_step(&ctx, sys_id).await;
+    read_dungeon_runtime_store(&ctx, |store| {
+        assert!(!store.instances[&inst_id].rooms[0].gate_locked, "750m coast arrival must trip 800m OnApproach");
+        assert!(store.instances[&inst_id].rooms[0].triggers[0].fired);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t1_1515_pve211_fleet_broadcast_progression_completion_and_failure_notices() {
+    use eve_db::FleetRecord;
+
+    let sys_id: SolarSystemId = 30_000_142;
+    let owner_id: i64 = 90_151_540;
+    let fleetmate_id: i64 = 90_151_541;
+    let outsider_id: i64 = 90_151_542;
+    let ctx = make_ctx(sys_id, owner_id);
+    ctx.db.provision_gm_account("p211_mate", "pw", fleetmate_id, "P211Mate");
+    ctx.db.provision_gm_account("p211_out", "pw", outsider_id, "P211Out");
+    let fleet_id: i64 = 700_211;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&owner_id).unwrap().fleet_id = Some(fleet_id);
+        snap.characters.get_mut(&fleetmate_id).unwrap().fleet_id = Some(fleet_id);
+        snap.fleets.insert(
+            fleet_id,
+            FleetRecord {
+                fleet_id,
+                boss_id: owner_id,
+                members: vec![owner_id, fleetmate_id],
+                wings: vec![],
+                squads: vec![],
+                free_move: true,
+                is_registered: false,
+                wing_details: Default::default(),
+                squad_details: Default::default(),
+                member_details: Default::default(),
+                invites: Default::default(),
+                motd: String::new(),
+            },
+        );
+    });
+    let _ = ctx.systems.get_or_spawn(sys_id);
+
+    // Case 1: Killing the final boss fires TriggerMessage + progression + OnDungeonCompleted to BOTH fleetmates, not outsider.
+    let npc_id: i64 = 888_211_001;
+    let inst_ok: i64 = 958_211;
+    with_dungeon_runtime_store(&ctx, |store| {
+        store.instances.insert(
+            inst_ok,
+            DungeonRuntimeInstance {
+                instance_id: inst_ok,
+                dungeon_id: 2001,
+                dungeon_name: "Fleet Broadcast Site".into(),
+                category: "Deadspace".into(),
+                archetype: "Deadspace".into(),
+                solar_system_id: sys_id,
+                owner_char_id: owner_id,
+                base_position: [5_000_000.0, 0.0, 0.0],
+                current_room_index: 1,
+                rooms: vec![DungeonRuntimeRoom {
+                    room_index: 1,
+                    room_id: 200_211,
+                    room_name: "Boss Room".into(),
+                    position: [5_000_000.0, 0.0, 0.0],
+                    gate_destination_pos: [5_000_000.0, 0.0, 0.0],
+                    spawned: true,
+                    entered: true,
+                    entered_unix: Some(1_775_100_000),
+                    npc_groups: vec![DungeonNpcGroup {
+                        group_id: 1,
+                        wave: 1,
+                        npc_specs: vec![(48_090, 1)],
+                        npc_ball_ids: vec![npc_id],
+                        spawn_immediately: true,
+                        spawned: true,
+                        cleared: false,
+                        ..Default::default()
+                    }],
+                    triggers: vec![DungeonTrigger {
+                        trigger_id: 1,
+                        kind: DungeonTriggerKind::OnKill {
+                            target_npc_group: Some(1),
+                            target_ball_id: None,
+                        },
+                        action: DungeonTriggerAction::TriggerMessage {
+                            message_type: 1,
+                            message_id: 4242,
+                        },
+                        extra_actions: vec![DungeonTriggerAction::CompleteDungeon],
+                        fired: false,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                created_unix: 1_775_100_000,
+                ..Default::default()
+            },
+        );
+    });
+    let _ = ctx.drain_notifications_for_char(owner_id);
+    let _ = ctx.drain_notifications_for_char(fleetmate_id);
+    let _ = ctx.drain_notifications_for_char(outsider_id);
+
+    on_dungeon_npc_killed(&ctx, sys_id, npc_id, owner_id).await;
+
+    for (label, cid) in [("owner", owner_id), ("fleetmate", fleetmate_id)] {
+        let notes = ctx.drain_notifications_for_char(cid);
+        assert!(
+            notes.iter().any(|n| n.event == "OnDungeonTriggerMessage"),
+            "PVE-211: {label} must receive OnDungeonTriggerMessage"
+        );
+        assert!(
+            notes.iter().any(|n| n.event == "OnDungeonCompleted"),
+            "PVE-211: {label} must receive OnDungeonCompleted"
+        );
+        assert!(
+            notes.iter().any(|n| n.event == "OnProgressionAdvanced"),
+            "PVE-211: {label} must receive OnProgressionAdvanced"
+        );
+    }
+    assert!(
+        ctx.drain_notifications_for_char(outsider_id).is_empty(),
+        "PVE-211: non-fleet outsider must receive zero notifications"
+    );
+
+    // Case 2: FailDungeon broadcasts OnDungeonExited to BOTH owner and fleetmate, not outsider.
+    let inst_fail: i64 = 958_212;
+    with_dungeon_runtime_store(&ctx, |store| {
+        store.instances.insert(
+            inst_fail,
+            DungeonRuntimeInstance {
+                instance_id: inst_fail,
+                dungeon_id: 2002,
+                dungeon_name: "Fleet Fail Site".into(),
+                category: "Deadspace".into(),
+                archetype: "Deadspace".into(),
+                solar_system_id: sys_id,
+                owner_char_id: owner_id,
+                base_position: [8_000_000.0, 0.0, 0.0],
+                current_room_index: 1,
+                rooms: vec![DungeonRuntimeRoom {
+                    room_index: 1,
+                    room_id: 200_212,
+                    room_name: "Fail Room".into(),
+                    position: [8_000_000.0, 0.0, 0.0],
+                    gate_destination_pos: [8_000_000.0, 0.0, 0.0],
+                    spawned: true,
+                    entered: true,
+                    ..Default::default()
+                }],
+                created_unix: 1_775_100_000,
+                ..Default::default()
+            },
+        );
+    });
+    assert_eq!(
+        apply_dungeon_trigger_actions(
+            &ctx,
+            sys_id,
+            inst_fail,
+            0,
+            vec![(1, DungeonTriggerAction::FailDungeon { reason: "ObjectiveLost".into() })],
+            owner_id,
+        )
+        .await,
+        1
+    );
+    assert!(ctx.drain_notifications_for_char(owner_id).iter().any(|n| n.event == "OnDungeonExited"));
+    assert!(ctx.drain_notifications_for_char(fleetmate_id).iter().any(|n| n.event == "OnDungeonExited"));
+    assert!(ctx.drain_notifications_for_char(outsider_id).is_empty());
 }
