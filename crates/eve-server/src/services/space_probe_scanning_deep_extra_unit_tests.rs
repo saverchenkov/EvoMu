@@ -552,7 +552,7 @@ async fn recover_probes_clip_vs_cargo_get_system_scan_mgr_tiers_and_launch_forma
         }
         snap.items.insert(ship_id, make_item(ship_id, 587, char_id, sys_id as i64, InventoryFlag::None, 1, true));
         snap.items.insert(launcher_id, make_item(launcher_id, 17938, char_id, ship_id, InventoryFlag::HiSlot0, 1, true));
-        snap.items.insert(cargo_probe_id, make_item(cargo_probe_id, 30013, char_id, ship_id, InventoryFlag::Cargo, 4, false));
+        snap.items.insert(cargo_probe_id, make_item(cargo_probe_id, 30013, char_id, ship_id, InventoryFlag::HiSlot0, 4, false));
         snap.skills.entry(char_id).or_default().insert(3412, TrainedSkillRecord { type_id: 3412, level: 0, skill_points: 0.0 });
         snap.cosmic_signatures.insert(sys_id, vec![
             CosmicSignatureRecord { signature_id: "LOW-1".into(), solar_system_id: sys_id, sig_group: "Relic".into(), type_name: "Ruined Site".into(), signal_strength: 0.10, position: [1_000.0; 3], destination_system_id: None, wormhole_type_id: None, remaining_mass_kg: 0.0, max_mass_kg: 0.0, max_jump_mass_kg: 0.0, created_unix: now_unix, lifetime_seconds: 86_400, collapsed: false },
