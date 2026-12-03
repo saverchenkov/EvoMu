@@ -744,17 +744,9 @@ pub(crate) fn resolve_character_bloodline_and_race(
     )
 }
 
-/// Clears all character/spatial attributes on a `SessionState` (used on logoff / character clear).
+/// Clears all character-scoped attributes on a `SessionState` via [`SessionState::clear_character`].
 pub fn clear_session_character_state(session: &mut SessionState) {
-    session.station_id = None;
-    session.structure_id = None;
-    session.solar_system_id = None;
-    session.constellation_id = None;
-    session.region_id = None;
-    session.ship_id = None;
-    session.race_id = None;
-    session.bloodline_id = None;
-    session.gender_id = None;
+    session.clear_character();
 }
 
 /// Synchronizes all spatial, active-ship, and character-identity attributes on `SessionState`
@@ -1051,7 +1043,11 @@ fn sync_session_from_character_with_override(
     }
     let diff = prev.compute_diff(session);
     if emit_changed && !diff.is_empty() {
-        if let Some(cid) = session.character_id.or_else(|| ch_opt.map(|c| c.character_id)) {
+        if let Some(cid) = session
+            .character_id
+            .or_else(|| ch_opt.map(|c| c.character_id))
+            .or(prev.character_id)
+        {
             let snap_s = session.clone();
             emit_on_session_changed(ctx, Some(session), &snap_s, cid, &diff);
         }

@@ -3265,7 +3265,7 @@ async fn bf03_safe_logoff_to_charsel_clears_held_frames_and_scene_wire_state() {
             &mut session,
             &mut wire,
             &mut server_wr,
-            &char_id.to_string(),
+            Some(char_id),
         )
         .await
         .expect("handle_safe_logoff_to_charsel");

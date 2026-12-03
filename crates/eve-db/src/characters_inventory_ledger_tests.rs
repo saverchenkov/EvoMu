@@ -115,7 +115,8 @@ fn character_dock_respawn_structure_and_pod_remap_and_mining_ledger() {
     assert!(repo.with_snapshot(|s| !s.active_implants.contains_key(&cid) && !s.items.contains_key(&implant_id)));
 
     // Rollback undock & set_character_solar_system.
-    repo.rollback_undock(cid, 60_003_760, pod_respawn.active_ship_id);
+    repo.rollback_undock(cid, 60_003_760, pod_respawn.active_ship_id)
+        .expect("rollback undock");
     let moved_sys = repo
         .set_character_solar_system(cid, 30_000_144, &sde)
         .expect("set solar system");

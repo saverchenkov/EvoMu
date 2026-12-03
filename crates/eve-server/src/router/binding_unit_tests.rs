@@ -764,10 +764,12 @@ async fn session_cleanup_guard_disconnect_cleanup_and_target_painter_multiplier(
     ctx.db
         .acquire_online_lock(1, 4242, Some(char_id), true, ctx.now_unix())
         .unwrap();
-    {
+    let cleanup_done = {
         let mut guard = crate::router::SessionCleanupGuard::new(Arc::clone(&ctx), 4242);
         guard.set_reader_abort(handle.abort_handle());
-    }
+        guard.subscribe_async_cleanup_done()
+    };
+    let _ = cleanup_done.await;
     tokio::task::yield_now().await;
     assert!(handle.is_finished());
 
@@ -1974,12 +1976,15 @@ async fn session_cleanup_guard_drop_runs_deferred_logoff_after_live_displacement
     );
 
     // Simulate S1 panic/abort unwinding SessionCleanupGuard without cleanup_disconnected_client_session.
-    let guard = SessionCleanupGuard::new(Arc::clone(&ctx), s1_id);
+    // Drop only signals async cleanup (zero synchronous DB I/O inside Drop).
+    let mut guard = SessionCleanupGuard::new(Arc::clone(&ctx), s1_id);
+    let done = guard.subscribe_async_cleanup_done();
     drop(guard);
+    done.await.expect("async guard cleanup completed");
 
     assert!(
         crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_id),
-        "SessionCleanupGuard::drop must execute deferred logoff_character_sync after live displacement"
+        "SessionCleanupGuard async cleanup must execute deferred logoff_character_sync after live displacement"
     );
 
     // Normal cleanup clears the obligation so a subsequent guard drop never re-logs off a later session.
@@ -2000,7 +2005,8 @@ async fn session_cleanup_guard_drop_runs_deferred_logoff_after_live_displacement
         .expect("displaced2");
     ctx.disconnect_displaced_session(s3_id, &displaced2);
 
-    let guard_normal = SessionCleanupGuard::new(Arc::clone(&ctx), s1_b_id);
+    let mut guard_normal = SessionCleanupGuard::new(Arc::clone(&ctx), s1_b_id);
+    let done_normal = guard_normal.subscribe_async_cleanup_done();
     let mut sess1 = SessionState::new(s1_b_id);
     sess1.user_id = Some(uid);
     sess1.character_id = Some(char_id);
@@ -2010,6 +2016,7 @@ async fn session_cleanup_guard_drop_runs_deferred_logoff_after_live_displacement
         snap.sp6_lifecycle.disconnected_ships.remove(&char_id);
     });
     drop(guard_normal);
+    done_normal.await.expect("guard_normal async cleanup completed");
     assert!(
         !crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_id),
         "drop after cleanup_disconnected_client_session must not double-trigger logoff"
@@ -2121,10 +2128,12 @@ async fn disconnect_displaced_session_records_pending_logoff_before_concurrent_g
 
     let ctx_task = Arc::clone(&ctx);
     let unwinder = tokio::spawn(async move {
-        let guard = SessionCleanupGuard::new(ctx_task, s1_id);
+        let mut guard = SessionCleanupGuard::new(ctx_task, s1_id);
+        let done = guard.subscribe_async_cleanup_done();
         let msg = rx.recv().await.expect("close signal");
         assert_eq!(msg.0, "ACL_DISPLACED");
         drop(guard);
+        done.await.expect("async guard cleanup completed");
     });
     tokio::task::yield_now().await;
 
@@ -2678,6 +2687,129 @@ fn bound_object_cap_evicts_duplicates_and_cold_lru_while_protecting_singletons()
         .filter(|e| e.session_id == sid || e.session_id == sid_lru)
         .count();
     assert_eq!(session_remaining, 0);
+}
+
+#[tokio::test]
+async fn session_cleanup_guard_drop_is_nonblocking_and_end_session_unifies_teardown() {
+    let ctx = Arc::new(test_ctx());
+    let uid = 1_u64;
+    let char_id = 90_000_001_i64;
+    let ship_id = 100_000_001_i64;
+    let sys_id = 30_000_142_u32;
+    let s_drop = 92_301_u64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        if let Some(sh) = snap.items.get_mut(&ship_id) {
+            sh.location_id = i64::from(sys_id);
+        }
+    });
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    sys.spawn_ball(eve_destiny::Ball {
+        id: ship_id,
+        type_id: 606,
+        position: eve_destiny::DVec3::new(95_000.0, 0.0, 0.0),
+        velocity: eve_destiny::DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 2.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: eve_destiny::MovementMode::Stop,
+    })
+    .await
+    .expect("spawn ball");
+
+    // 1. Guard drop during panic unwinding must NOT perform synchronous DB I/O / online lock
+    //    release inside Drop; it detaches in-memory handles immediately and completes DB teardown
+    //    on the spawned async task.
+    ctx.db
+        .acquire_online_lock(uid, s_drop, Some(char_id), true, ctx.now_unix())
+        .expect("acquire lock");
+    let (close_tx, _close_rx) = tokio::sync::mpsc::unbounded_channel();
+    ctx.register_session_closer(s_drop, close_tx);
+    let mut sess = SessionState::new(s_drop);
+    sess.user_id = Some(uid);
+    sess.character_id = Some(char_id);
+    sess.solar_system_id = Some(sys_id);
+    sess.ship_id = Some(ship_id);
+    let bound_oid = ctx.bind_object(&sess, "ship", sys_id as i64).expect("bind ship");
+    assert!(ctx.verify_bound_object(&sess, bound_oid).is_ok());
+
+    let mut guard = SessionCleanupGuard::new(Arc::clone(&ctx), s_drop);
+    let done = guard.subscribe_async_cleanup_done();
+    let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _active_guard = guard;
+        panic!("simulated connection task unwind");
+    }));
+    assert!(unwind_res.is_err(), "panic must unwind cleanly without double-panic in Drop");
+
+    // Immediately after Drop (before the spawned async task executes):
+    // in-memory handles are detached while DB online-lock teardown is deferred off Drop.
+    assert!(!ctx.session_closers.read().unwrap().contains_key(&s_drop));
+    assert!(ctx.verify_bound_object(&sess, bound_oid).is_err());
+
+    // After the spawned async cleanup completes, online lock is released and in-space ship hold is recorded.
+    done.await.expect("spawned async cleanup completed");
+    assert!(ctx.db.get_online_session(uid).is_none());
+    assert!(crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_id));
+
+    // 2. Disarmed guard performs zero teardown on drop.
+    let s_disarm = 92_302_u64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.sp6_lifecycle.disconnected_ships.remove(&char_id);
+    });
+    ctx.db
+        .acquire_online_lock(uid, s_disarm, Some(char_id), true, ctx.now_unix())
+        .expect("acquire lock for disarmed guard");
+    let mut guard_disarmed = SessionCleanupGuard::new(Arc::clone(&ctx), s_disarm);
+    guard_disarmed.disarm();
+    drop(guard_disarmed);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        ctx.db.get_online_session(uid).map(|os| os.session_id),
+        Some(s_disarm),
+        "disarmed SessionCleanupGuard must not release online lock"
+    );
+
+    // 3. Unified `end_session` applies the same character-ownership protection across
+    //    `ServerDisconnect` and `GuardDrop`: a stale session does not log off a character owned by
+    //    a newer live session.
+    let s_stale = 92_303_u64;
+    ctx.end_session(s_stale, crate::router::SessionEndReason::ServerDisconnect, None);
+    assert_eq!(
+        ctx.db.get_online_session(uid).map(|os| os.session_id),
+        Some(s_disarm)
+    );
+    assert!(!crate::sp6_lifecycle::has_active_disconnected_ship(&ctx.db, char_id));
+
+    // 4. Typed `session_revoked_error` attaches `SessionMismatch` strictly for kick/displacement variants.
+    let kicked_err = super::session_revoked_error(eve_db::SessionRevocation::Kicked {
+        reason: "Admin kick".into(),
+    });
+    assert_eq!(kicked_err.code, "SessionKicked");
+    assert!(matches!(
+        kicked_err.client_error.as_deref(),
+        Some(eve_proto::ClientError::SessionMismatch(_))
+    ));
+    let displaced_err = super::session_revoked_error(eve_db::SessionRevocation::Displaced {
+        reason: "Displaced".into(),
+    });
+    assert!(matches!(
+        displaced_err.client_error.as_deref(),
+        Some(eve_proto::ClientError::SessionMismatch(_))
+    ));
+    let banned_err = super::session_revoked_error(eve_db::SessionRevocation::UserBanned {
+        until_unix: 9_999,
+        reason: "TOS".into(),
+    });
+    assert_eq!(banned_err.code, "UserBanned");
+    assert!(banned_err.client_error.is_none());
 }
 
 #[cfg(test)]

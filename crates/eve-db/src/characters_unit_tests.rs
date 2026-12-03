@@ -205,7 +205,8 @@ fn undock_dock_respawn_and_solar_system_transitions() {
     assert_eq!(jumped_ship.flag, InventoryFlag::None);
 
     // rollback_undock restores station_id and ship Hangar location
-    repo.rollback_undock(cid, 60_003_760, ship_id);
+    repo.rollback_undock(cid, 60_003_760, ship_id)
+        .expect("rollback undock");
     assert_eq!(repo.get_character(cid).unwrap().station_id, Some(60_003_760));
     assert_eq!(repo.get_item(ship_id).unwrap().flag, InventoryFlag::Hangar);
 
@@ -534,7 +535,8 @@ fn rollback_undock_restores_structure_id_without_polluting_station_id() {
     });
     let (undocked_loc, _, _) = repo.undock_character(uid, cid).expect("undock small struct");
     assert_eq!(undocked_loc, small_struct);
-    repo.rollback_undock(cid, small_struct, ship_id);
+    repo.rollback_undock(cid, small_struct, ship_id)
+        .expect("rollback undock for registered small structure");
     repo.with_snapshot(|snap| {
         let ch = &snap.characters[&cid];
         assert_eq!(ch.structure_id, Some(small_struct));
@@ -544,32 +546,49 @@ fn rollback_undock_restores_structure_id_without_polluting_station_id() {
         assert_eq!(ship.flag, InventoryFlag::Hangar);
     });
 
-    // 2) Production-range Upwell structure ID (`>= 1_000_000_000_000`), even without snap.structures entry.
-    let large_struct = 1_000_000_000_777_i64;
+    // 2) Production-range Upwell structure ID (`>= 1_000_000_000_000`) is detected strictly via
+    //    `snap.structures` (no magic numeric threshold fallback): unregistered IDs do not silently
+    //    resolve as structures, while registered structures restore `structure_id`.
+    let unregistered_large_id = 1_000_000_000_777_i64;
     repo.with_mut_snapshot(|snap| {
         if let Some(ch) = snap.characters.get_mut(&cid) {
             ch.station_id = None;
-            ch.structure_id = Some(large_struct);
+            ch.structure_id = Some(unregistered_large_id);
         }
         if let Some(ship) = snap.items.get_mut(&ship_id) {
-            ship.location_id = large_struct;
+            ship.location_id = unregistered_large_id;
             ship.flag = InventoryFlag::Hangar;
         }
     });
     let (undocked_large, _, _) = repo.undock_character(uid, cid).expect("undock large struct");
-    assert_eq!(undocked_large, large_struct);
-    repo.rollback_undock(cid, large_struct, ship_id);
+    assert_eq!(undocked_large, unregistered_large_id);
+    repo.rollback_undock(cid, unregistered_large_id, ship_id)
+        .expect("rollback undock for unregistered id");
     repo.with_snapshot(|snap| {
         let ch = &snap.characters[&cid];
-        assert_eq!(ch.structure_id, Some(large_struct));
+        assert_eq!(
+            ch.structure_id, None,
+            "rollback_undock must not use magic >= 1e12 threshold when structure is absent from snap.structures"
+        );
+        assert_eq!(ch.station_id, Some(unregistered_large_id));
+    });
+
+    // Explicit `try_rollback_undock_at(..., is_structure: true)` still restores structure_id directly.
+    let _ = repo.undock_character(uid, cid).expect("re-undock");
+    repo.try_rollback_undock_at(cid, unregistered_large_id, ship_id, true)
+        .expect("try_rollback_undock_at explicit structure");
+    repo.with_snapshot(|snap| {
+        let ch = &snap.characters[&cid];
+        assert_eq!(ch.structure_id, Some(unregistered_large_id));
         assert_eq!(ch.station_id, None);
         let ship = &snap.items[&ship_id];
-        assert_eq!(ship.location_id, large_struct);
+        assert_eq!(ship.location_id, unregistered_large_id);
         assert_eq!(ship.flag, InventoryFlag::Hangar);
     });
 
     // 3) NPC station rollback clears any structure_id and restores station_id.
-    repo.rollback_undock_at(cid, 60_003_760, ship_id, false);
+    repo.try_rollback_undock_at(cid, 60_003_760, ship_id, false)
+        .expect("try_rollback_undock_at NPC station");
     repo.with_snapshot(|snap| {
         let ch = &snap.characters[&cid];
         assert_eq!(ch.station_id, Some(60_003_760));
@@ -578,4 +597,74 @@ fn rollback_undock_restores_structure_id_without_polluting_station_id() {
         assert_eq!(ship.location_id, 60_003_760);
         assert_eq!(ship.flag, InventoryFlag::Hangar);
     });
+
+    // 4) Missing character returns CharacterNotFound instead of silently succeeding.
+    assert!(matches!(
+        repo.rollback_undock(99_999_999, 60_003_760, ship_id),
+        Err(DbError::CharacterNotFound(99_999_999))
+    ));
+    assert!(matches!(
+        repo.try_rollback_undock_at(99_999_999, 60_003_760, ship_id, false),
+        Err(DbError::CharacterNotFound(99_999_999))
+    ));
+}
+
+#[test]
+fn rollback_undock_propagates_sqlite_commit_failure_instead_of_swallowing() {
+    let sde = test_sde();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "evomu_rollback_undock_fault_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let db_path = tmp_dir.join("world.sqlite");
+    let repo = WorldRepository::open_sqlite(&db_path).expect("open sqlite");
+
+    let uid = repo.provision_player_account("rollback_fault_user", "pass");
+    let created = repo
+        .create_character_with_system(
+            uid,
+            "Fault Rollback Pilot",
+            1,
+            1,
+            1,
+            17,
+            &sde,
+            Some(30_000_142),
+        )
+        .expect("create character");
+    let cid = created.character_id;
+    let ship_id = created.active_ship_id;
+    let (station_id, _, _) = repo.undock_character(uid, cid).expect("undock");
+
+    // Injected SQLite commit failure must surface `Err(DbError::PersistenceFailure(_))`
+    // rather than silently returning `()` while leaving the character stranded in space.
+    repo.set_fault_plan_for_test(crate::TxFaultPlan::FailAtCommit);
+    let err1 = repo
+        .rollback_undock(cid, station_id, ship_id)
+        .expect_err("rollback_undock must return PersistenceFailure on commit fault");
+    assert!(matches!(err1, DbError::PersistenceFailure(_)));
+
+    repo.set_fault_plan_for_test(crate::TxFaultPlan::FailAtCommit);
+    let err2 = repo
+        .try_rollback_undock_at(cid, station_id, ship_id, false)
+        .expect_err("try_rollback_undock_at must return PersistenceFailure on commit fault");
+    assert!(matches!(err2, DbError::PersistenceFailure(_)));
+
+    // Clean retry succeeds and restores docked station & ship hangar state.
+    repo.rollback_undock(cid, station_id, ship_id)
+        .expect("retry rollback_undock succeeds");
+    repo.with_snapshot(|snap| {
+        assert_eq!(snap.characters[&cid].station_id, Some(station_id));
+        assert_eq!(snap.characters[&cid].structure_id, None);
+        assert_eq!(snap.items[&ship_id].location_id, station_id);
+        assert_eq!(snap.items[&ship_id].flag, InventoryFlag::Hangar);
+    });
+
+    drop(repo);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

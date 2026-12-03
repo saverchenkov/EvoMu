@@ -2404,6 +2404,11 @@ async fn physics_tick_subsec_accumulation_overrun_lateness_and_isolation_1207_12
     assert_eq!(steps_cap, MAX_PHYSICS_BACKLOG_STEPS);
     assert_eq!(rem_cap, Duration::from_millis(500));
 
+    let (raw_secs, raw_rem) =
+        accumulate_physics_ticker_elapsed_secs(Duration::from_secs(10), Duration::from_millis(500));
+    assert_eq!(raw_secs, 10);
+    assert_eq!(raw_rem, Duration::from_millis(500));
+
     // 2. Per-system step duration inside the 1,000 ms tick window reports 0 ms lateness (#1207).
     assert_eq!(compute_physics_step_lateness_ms(0.0, 270.0, true), 0.0);
     assert!(

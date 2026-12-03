@@ -1567,7 +1567,7 @@ async fn test_1360_safe_logoff_stale_closer_does_not_clobber_active_character() 
             &mut session,
             &mut wire,
             &mut server_wr,
-            &stale_char_id.to_string(),
+            Some(stale_char_id),
         )
         .await
         .unwrap();
@@ -1593,7 +1593,7 @@ async fn test_1360_safe_logoff_stale_closer_does_not_clobber_active_character() 
             &mut session,
             &mut wire,
             &mut server_wr,
-            &active_char_id.to_string(),
+            Some(active_char_id),
         )
         .await
         .unwrap();
@@ -2021,8 +2021,9 @@ async fn test_1386_displaced_safe_logoff_charsel_preserves_live_session_notifica
             session,
             &mut wire,
             server_wr,
-            "SafeLogoffCharsel".to_string(),
-            char_id.to_string(),
+            crate::router::SessionCloseEvent::SafeLogoffToCharsel {
+                target_char_id: Some(char_id),
+            },
         )
         .await
         .unwrap()
@@ -2065,7 +2066,7 @@ async fn test_1386_displaced_safe_logoff_charsel_preserves_live_session_notifica
             &mut stale_session,
             &mut wire,
             &mut server_wr,
-            &char_id.to_string(),
+            Some(char_id),
         )
         .await
         .unwrap();
@@ -8003,4 +8004,194 @@ async fn arch_933_t7kd_late_on_session_changed_defers_eject_to_pod_ship_swap_ord
             && post_rsp_actions.iter().any(|a| a == "AddBalls2" || a == "SetState"),
         "sync_in_space_ship_swap_destiny must emit RemoveBall+AddBalls2/SetState strictly before SessionChangeNotification(shipid) (#970): {post_rsp_actions:?}"
     );
+}
+
+#[tokio::test]
+async fn shutdown_gm_predicate_session_clear_preauth_no_system_spawn_and_typed_close_helpers() {
+    use eve_machonet::service_roles;
+
+    let ctx = Arc::new(ServerContext::new());
+
+    // 1. Pre-auth TCP connection must NOT spawn any solar-system actor (no hardcoded Jita 30000142).
+    assert!(ctx.systems.active_system_handles().is_empty());
+    let addr = spawn_macho_test_server(Arc::clone(&ctx)).await;
+    {
+        let mut raw_stream = TcpStream::connect(addr).await.expect("connect pre-auth");
+        let _server_hello = read_framed_pyrep(&mut raw_stream).await;
+        assert!(
+            ctx.systems.active_system_handles().is_empty(),
+            "accepting a pre-auth TCP connection must not spawn any system actor"
+        );
+    }
+
+    // 2. Unified GM shutdown predicate (`service_roles::has_gm_role`): GMH, GML, GMS, ADMIN,
+    //    WORLDMOD accounts can all authenticate during shutdown while standard players are rejected.
+    ctx.cluster_state.write().unwrap().shutdown_in_progress = true;
+    let empty_kw = HashMap::new();
+    for (uname, role_bit) in [
+        ("shutdown_gmh", service_roles::ROLE_GMH),
+        ("shutdown_gml", service_roles::ROLE_GML),
+        ("shutdown_gms", service_roles::ROLE_GMS),
+        ("shutdown_admin", service_roles::ROLE_ADMIN),
+        ("shutdown_worldmod", service_roles::ROLE_WORLDMOD),
+    ] {
+        let uid = ctx.db.provision_player_account(uname, "pw-gm");
+        ctx.db
+            .set_account_role(uname, service_roles::ROLE_PLAYER_DEFAULT | role_bit)
+            .expect("set role");
+
+        // MachoNet TCP handshake accepts every canonical GM role bit during shutdown.
+        let (sock, _cid, authed_uid) = connect_and_authenticate(addr, uname, "pw-gm").await;
+        assert_eq!(authed_uid, uid);
+        drop(sock);
+
+        // `authentication.Login` RPC uses the exact same predicate.
+        let mut rpc_sess = SessionState::new(93_100 + uid);
+        let login_res = ctx
+            .dispatch_rpc(
+                &mut rpc_sess,
+                "authentication",
+                None,
+                "Login",
+                &[PyRep::String(uname.into()), PyRep::String("pw-gm".into())],
+                &empty_kw,
+                None,
+            )
+            .await;
+        assert!(
+            login_res.is_ok(),
+            "authentication.Login must permit {uname} during shutdown: {login_res:?}"
+        );
+        ctx.db.release_online_lock(uid, rpc_sess.session_id);
+    }
+
+    // Standard player without any GM role bit is rejected during shutdown.
+    let _player_uid = ctx.db.provision_player_account("shutdown_player", "pw-player");
+    let mut player_sess = SessionState::new(93_299);
+    let player_err = ctx
+        .dispatch_rpc(
+            &mut player_sess,
+            "authentication",
+            None,
+            "Login",
+            &[
+                PyRep::String("shutdown_player".into()),
+                PyRep::String("pw-player".into()),
+            ],
+            &empty_kw,
+            None,
+        )
+        .await
+        .expect_err("non-GM player login must fail during shutdown");
+    assert_eq!(player_err.code, "ClusterShuttingDown");
+    ctx.cluster_state.write().unwrap().shutdown_in_progress = false;
+
+    // 3. `SessionState::clear_character()` clears every character-scoped field consistently
+    //    while preserving account-level attributes.
+    let mut full_sess = SessionState::new(93_300);
+    full_sess.user_id = Some(42);
+    full_sess.role = service_roles::ROLE_PLAYER_DEFAULT;
+    full_sess.language_id = "DE".to_string();
+    full_sess.address = "127.0.0.1:45000".to_string();
+    full_sess.character_id = Some(90_000_001);
+    full_sess.corporation_id = Some(98_000_001);
+    full_sess.alliance_id = Some(99_000_001);
+    full_sess.station_id = Some(60_003_760);
+    full_sess.structure_id = Some(1_000_000_001_001);
+    full_sess.solar_system_id = Some(30_000_142);
+    full_sess.constellation_id = Some(20_000_020);
+    full_sess.region_id = Some(10_000_002);
+    full_sess.ship_id = Some(100_000_001);
+    full_sess.race_id = Some(1);
+    full_sess.bloodline_id = Some(1);
+    full_sess.gender_id = Some(1);
+    full_sess.corp_role = 1;
+    full_sess.corp_account_key = 1003;
+    full_sess.fleet_id = Some(777);
+    full_sess.war_faction_id = Some(500_001);
+
+    full_sess.clear_character();
+    assert_eq!(full_sess.user_id, Some(42));
+    assert_eq!(full_sess.role, service_roles::ROLE_PLAYER_DEFAULT);
+    assert_eq!(full_sess.language_id, "DE");
+    assert_eq!(full_sess.address, "127.0.0.1:45000");
+    assert_eq!(full_sess.character_id, None);
+    assert_eq!(full_sess.corporation_id, None);
+    assert_eq!(full_sess.alliance_id, None);
+    assert_eq!(full_sess.station_id, None);
+    assert_eq!(full_sess.structure_id, None);
+    assert_eq!(full_sess.solar_system_id, None);
+    assert_eq!(full_sess.constellation_id, None);
+    assert_eq!(full_sess.region_id, None);
+    assert_eq!(full_sess.ship_id, None);
+    assert_eq!(full_sess.race_id, None);
+    assert_eq!(full_sess.bloodline_id, None);
+    assert_eq!(full_sess.gender_id, None);
+    assert_eq!(full_sess.corp_role, 0);
+    assert_eq!(full_sess.corp_account_key, 1000);
+    assert_eq!(full_sess.fleet_id, None);
+    assert_eq!(full_sess.war_faction_id, None);
+
+    // 4. Typed `SessionCloseEvent` decoding & `GPSTransportClosed::is_build_mismatch` (no string-substring checks).
+    assert_eq!(
+        crate::router::SessionCloseEvent::from_wire_signal(
+            "SafeLogoffCharsel".into(),
+            "90000001".into()
+        ),
+        crate::router::SessionCloseEvent::SafeLogoffToCharsel {
+            target_char_id: Some(90_000_001)
+        }
+    );
+    assert_eq!(
+        crate::router::SessionCloseEvent::from_wire_signal(
+            "SafeLogoffCharsel".into(),
+            "not-an-int".into()
+        ),
+        crate::router::SessionCloseEvent::SafeLogoffToCharsel {
+            target_char_id: None
+        }
+    );
+    assert_eq!(
+        crate::router::SessionCloseEvent::from_wire_signal("SafeLogoff".into(), "done".into()),
+        crate::router::SessionCloseEvent::SafeLogoffDisconnect {
+            reason: "done".into()
+        }
+    );
+    assert_eq!(
+        crate::router::SessionCloseEvent::from_wire_signal("ACL_DISPLACED".into(), "dup".into()),
+        crate::router::SessionCloseEvent::Displaced {
+            reason: "dup".into()
+        }
+    );
+    assert!(GPSTransportClosed::new("old build", GPSTransportClosed::CODE_HANDSHAKE_INCOMPATIBLE_BUILD).is_build_mismatch());
+    assert!(
+        !GPSTransportClosed::new("Boot Build Mismatch text with unrelated code", "LoginAuthFailed")
+            .is_build_mismatch(),
+        "is_build_mismatch must inspect typed reason_code rather than matching reason substring"
+    );
+
+    // 5. Shared `extract_rpc_call_id` helper prefers non-zero destination call_id and falls back to source.
+    let dest_nz = MachoAddress::Node {
+        node_id: 1,
+        service: Some("beyonce".into()),
+        call_id: 55,
+    };
+    let dest_zero = MachoAddress::Node {
+        node_id: 1,
+        service: Some("beyonce".into()),
+        call_id: 0,
+    };
+    let src_nz = MachoAddress::Client {
+        client_id: 99,
+        call_id: 77,
+        service: None,
+    };
+    let bcast = MachoAddress::Broadcast {
+        broadcast_id: "DoDestinyUpdate".into(),
+        narrowcast: Vec::new(),
+        id_type: "solarsystemid2".into(),
+    };
+    assert_eq!(extract_rpc_call_id(&dest_nz, &src_nz), 55);
+    assert_eq!(extract_rpc_call_id(&dest_zero, &src_nz), 77);
+    assert_eq!(extract_rpc_call_id(&bcast, &bcast), 0);
 }

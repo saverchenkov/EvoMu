@@ -988,7 +988,7 @@ impl WorldRepository {
             .ok_or(DbError::InvalidCredentials)?;
         if claims.exp < os.connected_at_unix
             || self
-                .check_session_revoked(claims.user_id, os.session_id, now_unix)
+                .check_session_revoked_reason(claims.user_id, os.session_id, now_unix)
                 .is_some()
         {
             return Err(DbError::InvalidCredentials);

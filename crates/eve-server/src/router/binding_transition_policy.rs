@@ -396,13 +396,26 @@ struct PreparedDepartedBinding {
     departed_kind: Option<DepartedLocationKind>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingDisplacedLogoff {
+    user_id: u64,
+    character_id: i64,
+    recorded_ticks: i64,
+}
+
+/// Bounded age TTL (5 minutes) for `pending_displaced_logoffs` entries so an orphaned displaced
+/// session whose cleanup never runs cannot leak state indefinitely.
+pub(crate) const PENDING_DISPLACED_LOGOFF_TTL_SECS: u64 = 300;
+const PENDING_DISPLACED_LOGOFF_TTL_TICKS: i64 =
+    (PENDING_DISPLACED_LOGOFF_TTL_SECS as i64) * 10_000_000;
+
 #[derive(Default)]
 pub(crate) struct ContextGraceStore {
     entries: HashMap<u64, TransitionDisconnectedBinding>,
     departed_locations: HashMap<(u64, DepartedLocationKind, i64), TransitionDepartedLocation>,
     scene_epochs: HashMap<u64, u64>,
     epoch_records: HashMap<u64, Vec<TransitionEpochRecord>>,
-    pending_displaced_logoffs: HashMap<u64, (u64, i64)>,
+    pending_displaced_logoffs: HashMap<u64, PendingDisplacedLogoff>,
     prelogoff_hold_sessions: HashMap<i64, (u64, u64)>,
     reconnect_hold_sessions: HashMap<i64, u64>,
 }
@@ -831,48 +844,76 @@ impl ServerContext {
         entered_epoch
     }
 
+    fn is_pending_displaced_logoff_active(recorded_ticks: i64, now_ticks: i64) -> bool {
+        now_ticks >= recorded_ticks
+            && now_ticks.saturating_sub(recorded_ticks) <= PENDING_DISPLACED_LOGOFF_TTL_TICKS
+    }
+
+    fn prune_expired_pending_displaced_logoffs(store: &mut ContextGraceStore, now_ticks: i64) {
+        store
+            .pending_displaced_logoffs
+            .retain(|_, v| Self::is_pending_displaced_logoff_active(v.recorded_ticks, now_ticks));
+    }
+
     pub(crate) fn record_pending_displaced_logoff(
         &self,
         session_id: u64,
         user_id: u64,
         char_id: i64,
     ) {
+        let now_ticks = self.now_machonet_wallclock_filetime_ticks();
         self.with_context_grace_store_mut(|store| {
-            store
-                .pending_displaced_logoffs
-                .insert(session_id, (user_id, char_id));
+            Self::prune_expired_pending_displaced_logoffs(store, now_ticks);
+            store.pending_displaced_logoffs.insert(
+                session_id,
+                PendingDisplacedLogoff {
+                    user_id,
+                    character_id: char_id,
+                    recorded_ticks: now_ticks,
+                },
+            );
         });
     }
 
     pub(crate) fn take_pending_displaced_logoff(&self, session_id: u64) -> Option<(u64, i64)> {
-        let has_entry = self.read_context_grace_store(|s| {
-            s.is_some_and(|st| st.pending_displaced_logoffs.contains_key(&session_id))
+        let has_any = self.read_context_grace_store(|s| {
+            s.is_some_and(|st| !st.pending_displaced_logoffs.is_empty())
         });
-        if !has_entry {
+        if !has_any {
             return None;
         }
+        let now_ticks = self.now_machonet_wallclock_filetime_ticks();
         self.with_existing_grace_store_mut_and_prune(|store| {
-            store.pending_displaced_logoffs.remove(&session_id)
+            Self::prune_expired_pending_displaced_logoffs(store, now_ticks);
+            store
+                .pending_displaced_logoffs
+                .remove(&session_id)
+                .map(|entry| (entry.user_id, entry.character_id))
         })
         .flatten()
     }
 
     pub(crate) fn clear_pending_displaced_logoffs_for_char(&self, user_id: u64, char_id: i64) {
-        let has_match = self.read_context_grace_store(|s| {
-            s.is_some_and(|st| {
-                st.pending_displaced_logoffs
-                    .values()
-                    .any(|&(uid, cid)| uid == user_id && cid == char_id)
-            })
+        let has_any = self.read_context_grace_store(|s| {
+            s.is_some_and(|st| !st.pending_displaced_logoffs.is_empty())
         });
-        if !has_match {
+        if !has_any {
             return;
         }
+        let now_ticks = self.now_machonet_wallclock_filetime_ticks();
         self.with_existing_grace_store_mut_and_prune(|store| {
+            Self::prune_expired_pending_displaced_logoffs(store, now_ticks);
             store
                 .pending_displaced_logoffs
-                .retain(|_, &mut (uid, cid)| !(uid == user_id && cid == char_id));
+                .retain(|_, entry| !(entry.user_id == user_id && entry.character_id == char_id));
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_displaced_logoff_count(&self) -> usize {
+        self.read_context_grace_store(|s| {
+            s.map(|st| st.pending_displaced_logoffs.len()).unwrap_or(0)
+        })
     }
 
     pub(crate) fn record_prelogoff_hold_session(
@@ -943,6 +984,7 @@ impl ServerContext {
             store
                 .departed_locations
                 .retain(|_, v| Self::is_grace_ticks_active(v.departed_ticks, now_ticks));
+            Self::prune_expired_pending_displaced_logoffs(store, now_ticks);
             f(store)
         })
     }

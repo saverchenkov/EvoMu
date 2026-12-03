@@ -741,3 +741,103 @@ fn provision_accounts_record_account_created_unix() {
         );
     });
 }
+
+#[test]
+fn release_online_lock_preserves_displaced_state_when_unreleased_and_revocation_variants_are_typed() {
+    let repo = WorldRepository::with_demo_seed();
+    let uid = repo.provision_player_account("rev_typed_user", "strong-pass");
+    let now = 1_800_000_000_u64;
+
+    // 1. S1 acquires online lock; S2 displaces S1.
+    repo.acquire_online_lock(uid, 5001, Some(90_000_001), true, now)
+        .expect("S1 acquires lock");
+    let displaced = repo
+        .acquire_online_lock(uid, 5002, Some(90_000_001), true, now + 1)
+        .expect("S2 displaces S1");
+    assert_eq!(displaced.as_ref().map(|r| r.session_id), Some(5001));
+
+    // 2. Unreleased `release_online_lock(uid, 5001)` returns `false` and MUST NOT erase
+    //    `displaced_sessions[5001]` — even after S2 subsequently logs out cleanly.
+    assert!(!repo.release_online_lock(uid, 5001));
+    assert!(repo.release_online_lock(uid, 5002));
+    let rev_displaced = repo
+        .check_session_revoked_reason(uid, 5001, now + 2)
+        .expect("displaced revocation must persist after failed release_online_lock");
+    assert!(matches!(rev_displaced, SessionRevocation::Displaced { .. }));
+    assert_eq!(rev_displaced.code(), "SessionKicked");
+    assert!(rev_displaced.is_displaced());
+    assert!(rev_displaced.is_session_mismatch());
+    assert!(!rev_displaced.is_multi_login_blocked());
+
+    // 3. MultiLoginBlocked variant when another session holds the active lock.
+    repo.acquire_online_lock(uid, 5003, None, true, now + 3)
+        .expect("S3 acquires lock");
+    let rev_multi = repo
+        .check_session_revoked_reason(uid, 5004, now + 4)
+        .expect("competing session gets MultiLoginBlocked");
+    assert_eq!(
+        rev_multi,
+        SessionRevocation::MultiLoginBlocked {
+            user_id: uid,
+            active_session_id: 5003,
+        }
+    );
+    assert_eq!(rev_multi.code(), "MultiLoginBlocked");
+    assert!(rev_multi.is_multi_login_blocked());
+    assert!(rev_multi.is_displaced());
+    assert!(rev_multi.is_session_mismatch());
+
+    // 4. Administrative kick yields `SessionRevocation::Kicked` (distinct from `Displaced`).
+    let _ = repo.kick_user(uid, "Admin kick test", now + 5);
+    let rev_kick = repo
+        .check_session_revoked_reason(uid, 5003, now + 6)
+        .expect("kicked session gets Kicked variant");
+    assert_eq!(
+        rev_kick,
+        SessionRevocation::Kicked {
+            reason: "Admin kick test".to_string(),
+        }
+    );
+    assert_eq!(rev_kick.code(), "SessionKicked");
+    assert!(rev_kick.is_session_mismatch());
+    assert!(!rev_kick.is_displaced());
+    assert!(!rev_kick.is_multi_login_blocked());
+
+    // 5. Account suspension & ban yield typed non-mismatch variants and flow into `SessionLeaseError::Revoked`.
+    repo.clear_revocation_on_fresh_login(uid, 5005);
+    repo.acquire_online_lock(uid, 5005, Some(90_000_001), true, now + 7)
+        .expect("S5 acquires lock");
+    repo.suspend_account("rev_typed_user", now + 600, "Susp reason")
+        .expect("suspend");
+    let rev_susp = repo
+        .check_session_revoked_reason(uid, 5005, now + 8)
+        .expect("suspended revocation");
+    assert_eq!(
+        rev_susp,
+        SessionRevocation::AccountSuspended {
+            until_unix: now + 600,
+            reason: "Susp reason".to_string(),
+        }
+    );
+    assert!(!rev_susp.is_session_mismatch());
+    assert!(!rev_susp.is_displaced());
+    assert_eq!(
+        repo.check_online_session_lease(Some(uid), 5005, 90_000_001, true, now + 8),
+        Err(SessionLeaseError::Revoked(rev_susp))
+    );
+
+    repo.ban_account("rev_typed_user", now + 1200, "Ban reason")
+        .expect("ban");
+    let rev_ban = repo
+        .check_session_revoked_reason(uid, 5005, now + 9)
+        .expect("banned revocation");
+    assert_eq!(
+        rev_ban,
+        SessionRevocation::UserBanned {
+            until_unix: now + 1200,
+            reason: "Ban reason".to_string(),
+        }
+    );
+    assert!(!rev_ban.is_session_mismatch());
+    assert!(!rev_ban.is_displaced());
+}

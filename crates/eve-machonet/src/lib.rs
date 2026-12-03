@@ -897,7 +897,7 @@ impl VersionExchange {
                     "Handshake Failed - Insecure Boot Build Mismatch - Client: {} - Server: {}",
                     client.build_version, self.build_version
                 ),
-                "HANDSHAKE_INCOMPATIBLEBUILD",
+                GPSTransportClosed::CODE_HANDSHAKE_INCOMPATIBLE_BUILD,
             ));
         }
         if client.region() != self.region() {
@@ -1063,6 +1063,29 @@ impl SessionState {
 
     pub fn is_authenticated(&self) -> bool {
         self.user_id.is_some()
+    }
+
+    /// Clears all character-scoped attributes (`charid`, corp/alliance/role/account key,
+    /// fleet, war faction, active ship, spatial location, and character ancestry) while
+    /// preserving account-level and transport attributes (`session_id`, `user_id`, `role`,
+    /// `language_id`, `address`, `user_type`, `max_session_time`, notifications).
+    pub fn clear_character(&mut self) {
+        self.character_id = None;
+        self.corporation_id = None;
+        self.alliance_id = None;
+        self.station_id = None;
+        self.structure_id = None;
+        self.solar_system_id = None;
+        self.constellation_id = None;
+        self.region_id = None;
+        self.ship_id = None;
+        self.race_id = None;
+        self.bloodline_id = None;
+        self.gender_id = None;
+        self.corp_role = 0;
+        self.corp_account_key = 1000;
+        self.fleet_id = None;
+        self.war_faction_id = None;
     }
 
     /// Computes effective `locationid` (`stationid` -> `solarsystemid2`).
@@ -1403,7 +1426,7 @@ impl SessionState {
     }
 
     pub fn has_gm_role(&self) -> bool {
-        self.has_role_mask(service_roles::ROLE_GM_MASK)
+        service_roles::has_gm_role(self.role)
     }
 
     /// Returns `true` when `self` holds at least one senior GM / Admin role bit (`ROLE_SENIOR_GM_MASK`).
@@ -1440,6 +1463,11 @@ pub mod service_roles {
     pub const ROLE_GM_MASK: u64 = ROLE_GML | ROLE_GMH | ROLE_GMS | ROLE_ADMIN | ROLE_WORLDMOD;
     /// Default provisioned GM account role mask.
     pub const ROLE_GM_DEFAULT: u64 = ROLE_PLAYER_DEFAULT | ROLE_GM_MASK;
+
+    /// Unified GM/Admin privilege predicate shared across login, shutdown, and connected-session gates.
+    pub const fn has_gm_role(role: u64) -> bool {
+        (role & ROLE_GM_MASK) != 0
+    }
 }
 
 #[cfg(test)]

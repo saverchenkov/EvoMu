@@ -1167,31 +1167,31 @@ impl WorldRepository {
     }
 
     /// Releases the active online session lock for `user_id` if held by `session_id` (or unconditionally when `session_id == 0`).
+    ///
+    /// Leaves `displaced_sessions` untouched when this call releases nothing (`released == false`)
+    /// so delayed cleanup of a displaced session can still observe its displacement revocation.
     pub fn release_online_lock(&self, user_id: u64, session_id: u64) -> bool {
         let needs_update = {
             let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
-            rt.displaced_sessions.contains_key(&session_id)
-                || rt
-                    .online_sessions
-                    .get(&user_id)
-                    .is_some_and(|existing| session_id == 0 || existing.session_id == session_id)
+            rt.online_sessions
+                .get(&user_id)
+                .is_some_and(|existing| session_id == 0 || existing.session_id == session_id)
         };
         if !needs_update {
             return false;
         }
         let now_unix = self.now_unix_secs();
         self.tx::<bool, crate::TxError>("release_online_lock", |wtx| {
-            let (has_displaced, logged_out_char_id, released) = {
+            let (logged_out_char_id, released) = {
                 let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
-                let has_displaced = rt.displaced_sessions.contains_key(&session_id);
                 if let Some(existing) = rt.online_sessions.get(&user_id) {
                     if session_id == 0 || existing.session_id == session_id {
-                        (has_displaced, existing.character_id, true)
+                        (existing.character_id, true)
                     } else {
-                        (has_displaced, None, false)
+                        (None, false)
                     }
                 } else {
-                    (has_displaced, None, false)
+                    (None, false)
                 }
             };
             if released {
@@ -1200,21 +1200,17 @@ impl WorldRepository {
                     let st = wtx.snap.character_login_stats.entry(cid).or_default();
                     st.last_logout_unix = now_unix;
                 }
-            }
-            if has_displaced || released {
                 let inner = std::sync::Arc::clone(&self.inner);
                 wtx.effects.on_commit(move |_| {
                     let mut rt = inner.auth_runtime.write().unwrap_or_else(|e| e.into_inner());
-                    rt.displaced_sessions.remove(&session_id);
-                    if released {
-                        let should_remove = rt
-                            .online_sessions
-                            .get(&user_id)
-                            .is_some_and(|existing| session_id == 0 || existing.session_id == session_id);
-                        if should_remove {
-                            rt.online_sessions.remove(&user_id);
-                            rt.online_session_ips.remove(&user_id);
-                        }
+                    let should_remove = rt
+                        .online_sessions
+                        .get(&user_id)
+                        .is_some_and(|existing| session_id == 0 || existing.session_id == session_id);
+                    if should_remove {
+                        rt.online_sessions.remove(&user_id);
+                        rt.online_session_ips.remove(&user_id);
+                        rt.displaced_sessions.remove(&session_id);
                     }
                 });
             }
@@ -1235,6 +1231,15 @@ impl WorldRepository {
     pub fn get_online_session(&self, user_id: u64) -> Option<OnlineSessionRecord> {
         let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
         rt.online_sessions.get(&user_id).cloned()
+    }
+
+    /// Returns the currently active online session matching `session_id`, if any.
+    pub fn find_online_session_by_id(&self, session_id: u64) -> Option<OnlineSessionRecord> {
+        let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
+        rt.online_sessions
+            .values()
+            .find(|os| os.session_id == session_id)
+            .cloned()
     }
 
     /// Returns the total number of currently active online sessions across the cluster (`P-6`).
@@ -1259,57 +1264,62 @@ impl WorldRepository {
     }
 
     /// Checks whether an active session (`user_id`, `session_id`) has been banned, suspended, kicked, displaced,
-    /// or blocked by an existing online lock held by another session (`D-4`, `R34-P1-4`).
-    pub fn check_session_revoked(
+    /// or blocked by an existing online lock held by another session, returning a typed [`SessionRevocation`].
+    pub fn check_session_revoked_reason(
         &self,
         user_id: u64,
         session_id: u64,
         now_unix: u64,
-    ) -> Option<(String, String)> {
+    ) -> Option<SessionRevocation> {
         self.clear_expired_ban_by_id(user_id, now_unix);
         {
             let guard = self.read_state();
             if let Some(acc) = guard.accounts.values().find(|a| a.user_id == user_id) {
                 match acc.check_active_restriction(now_unix) {
                     Err(DbError::AccountBanned { until_unix, reason }) => {
-                        return Some((
-                            "UserBanned".to_string(),
-                            format!(
-                                "Account is banned until unix timestamp {until_unix}: {reason}"
-                            ),
-                        ));
+                        return Some(SessionRevocation::UserBanned { until_unix, reason });
                     }
                     Err(DbError::AccountSuspended { until_unix, reason }) => {
-                        return Some((
-                            "AccountSuspended".to_string(),
-                            format!(
-                                "Account is suspended until unix timestamp {until_unix}: {reason}"
-                            ),
-                        ));
+                        return Some(SessionRevocation::AccountSuspended { until_unix, reason });
                     }
                     _ => {}
                 }
             }
         }
         let rt = self.inner.auth_runtime.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(reason) = rt.displaced_sessions.get(&session_id) {
-            return Some(("SessionKicked".to_string(), reason.clone()));
-        }
+        // Check `kicked_users` before `displaced_sessions` because `try_kick_user` records the
+        // kicked session in both maps; preserving the distinction lets teardown distinguish an
+        // administrative kick from a multi-login displacement without a second lock read.
         if let Some((_, reason)) = rt.kicked_users.get(&user_id) {
-            return Some(("SessionKicked".to_string(), reason.clone()));
+            return Some(SessionRevocation::Kicked {
+                reason: reason.clone(),
+            });
+        }
+        if let Some(reason) = rt.displaced_sessions.get(&session_id) {
+            return Some(SessionRevocation::Displaced {
+                reason: reason.clone(),
+            });
         }
         if let Some(active) = rt.online_sessions.get(&user_id) {
             if active.session_id != session_id {
-                return Some((
-                    "MultiLoginBlocked".to_string(),
-                    format!(
-                        "Account user_id={user_id} is locked by active session {}; call multiLoginBlocker.Login to displace",
-                        active.session_id
-                    ),
-                ));
+                return Some(SessionRevocation::MultiLoginBlocked {
+                    user_id,
+                    active_session_id: active.session_id,
+                });
             }
         }
         None
+    }
+
+    /// Legacy `(code, message)` view over [`Self::check_session_revoked_reason`].
+    pub fn check_session_revoked(
+        &self,
+        user_id: u64,
+        session_id: u64,
+        now_unix: u64,
+    ) -> Option<(String, String)> {
+        self.check_session_revoked_reason(user_id, session_id, now_unix)
+            .map(SessionRevocation::into_code_and_message)
     }
 
     /// Kicks `user_id` from any active online session, records the kick timestamp/reason, and revokes
@@ -1468,8 +1478,8 @@ impl WorldRepository {
                 expected_session: None,
             });
         };
-        if let Some((code, message)) = self.check_session_revoked(uid, session_id, now_unix) {
-            return Err(SessionLeaseError::Revoked { code, message });
+        if let Some(revocation) = self.check_session_revoked_reason(uid, session_id, now_unix) {
+            return Err(SessionLeaseError::Revoked(revocation));
         }
         let expected_session = self.get_online_session(uid);
         let still_valid = match expected_session.as_ref() {
@@ -1506,6 +1516,80 @@ impl WorldRepository {
     }
 }
 
+/// Typed reason why a session (`user_id`, `session_id`) is revoked or blocked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionRevocation {
+    /// Account is actively banned until `until_unix`.
+    UserBanned { until_unix: u64, reason: String },
+    /// Account is actively suspended until `until_unix`.
+    AccountSuspended { until_unix: u64, reason: String },
+    /// Account was kicked by an administrator or cluster downtime teardown.
+    Kicked { reason: String },
+    /// Session was displaced by a newer login on the same account.
+    Displaced { reason: String },
+    /// Account is currently locked by another active session (`active_session_id`).
+    MultiLoginBlocked { user_id: u64, active_session_id: u64 },
+}
+
+impl SessionRevocation {
+    /// Stable protocol/RPC error code for wire serialization and logging.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::UserBanned { .. } => "UserBanned",
+            Self::AccountSuspended { .. } => "AccountSuspended",
+            Self::Kicked { .. } | Self::Displaced { .. } => "SessionKicked",
+            Self::MultiLoginBlocked { .. } => "MultiLoginBlocked",
+        }
+    }
+
+    /// Human-readable revocation message matching existing client/audit expectations.
+    pub fn message(&self) -> String {
+        match self {
+            Self::UserBanned { until_unix, reason } => {
+                format!("Account is banned until unix timestamp {until_unix}: {reason}")
+            }
+            Self::AccountSuspended { until_unix, reason } => {
+                format!("Account is suspended until unix timestamp {until_unix}: {reason}")
+            }
+            Self::Kicked { reason } | Self::Displaced { reason } => reason.clone(),
+            Self::MultiLoginBlocked {
+                user_id,
+                active_session_id,
+            } => format!(
+                "Account user_id={user_id} is locked by active session {active_session_id}; call multiLoginBlocker.Login to displace"
+            ),
+        }
+    }
+
+    /// Returns `true` when the revocation represents a kick or multi-login displacement
+    /// that maps to `ClientError::SessionMismatch`.
+    pub fn is_session_mismatch(&self) -> bool {
+        matches!(
+            self,
+            Self::Kicked { .. } | Self::Displaced { .. } | Self::MultiLoginBlocked { .. }
+        )
+    }
+
+    /// Returns `true` when this session was superseded by another session on the same account
+    /// (as opposed to an account ban, suspension, or administrative kick).
+    pub fn is_displaced(&self) -> bool {
+        matches!(self, Self::Displaced { .. } | Self::MultiLoginBlocked { .. })
+    }
+
+    /// Returns `true` when the account is locked by another session and the caller may still
+    /// invoke `multiLoginBlocker.Login` to displace it.
+    pub fn is_multi_login_blocked(&self) -> bool {
+        matches!(self, Self::MultiLoginBlocked { .. })
+    }
+
+    /// Converts into the legacy `(code, message)` representation.
+    pub fn into_code_and_message(self) -> (String, String) {
+        let code = self.code().to_string();
+        let message = self.message();
+        (code, message)
+    }
+}
+
 /// Error returned when verifying whether an active character session still holds a valid online
 /// lease (`RT-58`, `RT-62`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1513,7 +1597,7 @@ pub enum SessionLeaseError {
     /// Session held an online lease at entry, then lost its account binding (`user_id == None`).
     LostAccountBinding,
     /// Account or session was banned, suspended, kicked, displaced, or multi-login blocked.
-    Revoked { code: String, message: String },
+    Revoked(SessionRevocation),
     /// Online lease was displaced or closed, or no longer matches in the world snapshot.
     DisplacedOrClosed,
 }
@@ -1546,20 +1630,15 @@ impl VerifiedSessionLease {
         if let Some(acc) = snap.accounts.values().find(|a| a.user_id == uid) {
             match acc.check_active_restriction(now_unix) {
                 Err(DbError::AccountBanned { until_unix, reason }) => {
-                    return Err(SessionLeaseError::Revoked {
-                        code: "UserBanned".to_string(),
-                        message: format!(
-                            "Account is banned until unix timestamp {until_unix}: {reason}"
-                        ),
-                    });
+                    return Err(SessionLeaseError::Revoked(SessionRevocation::UserBanned {
+                        until_unix,
+                        reason,
+                    }));
                 }
                 Err(DbError::AccountSuspended { until_unix, reason }) => {
-                    return Err(SessionLeaseError::Revoked {
-                        code: "AccountSuspended".to_string(),
-                        message: format!(
-                            "Account is suspended until unix timestamp {until_unix}: {reason}"
-                        ),
-                    });
+                    return Err(SessionLeaseError::Revoked(
+                        SessionRevocation::AccountSuspended { until_unix, reason },
+                    ));
                 }
                 _ => {}
             }

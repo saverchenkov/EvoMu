@@ -712,31 +712,43 @@ fn build_session_for_identity(
     identity.token_character_id = reverified.character_id;
     identity.is_full_sso = reverified.is_full_sso;
 
-    // 2. Enforce session revocation, displacement, and account restrictions via `check_session_revoked`.
+    // 2. Enforce session revocation, displacement, and account restrictions via typed `check_session_revoked_reason`.
     if let Some(bound_sid) = identity.bound_online_session_id {
-        if let Some((code, msg)) =
+        if let Some(rev) =
             ctx.db
-                .check_session_revoked(identity.user_id, bound_sid, now_unix)
+                .check_session_revoked_reason(identity.user_id, bound_sid, now_unix)
         {
-            return Err(format!("Quasar session revoked ({code}): {msg}"));
+            return Err(format!(
+                "Quasar session revoked ({}): {}",
+                rev.code(),
+                rev.message()
+            ));
         }
         if bound_sid != grpc_session_id {
-            if let Some((code, msg)) =
+            if let Some(rev) =
                 ctx.db
-                    .check_session_revoked(identity.user_id, grpc_session_id, now_unix)
+                    .check_session_revoked_reason(identity.user_id, grpc_session_id, now_unix)
             {
-                if code != "MultiLoginBlocked" {
-                    return Err(format!("Quasar stream revoked ({code}): {msg}"));
+                if !rev.is_multi_login_blocked() {
+                    return Err(format!(
+                        "Quasar stream revoked ({}): {}",
+                        rev.code(),
+                        rev.message()
+                    ));
                 }
             }
         }
     } else {
-        if let Some((code, msg)) =
+        if let Some(rev) =
             ctx.db
-                .check_session_revoked(identity.user_id, grpc_session_id, now_unix)
+                .check_session_revoked_reason(identity.user_id, grpc_session_id, now_unix)
         {
-            if code != "MultiLoginBlocked" {
-                return Err(format!("Quasar session revoked ({code}): {msg}"));
+            if !rev.is_multi_login_blocked() {
+                return Err(format!(
+                    "Quasar session revoked ({}): {}",
+                    rev.code(),
+                    rev.message()
+                ));
             }
         }
         if let Some(os) = ctx.db.get_online_session(identity.user_id) {
@@ -867,14 +879,14 @@ fn authenticate_grpc_headers(
         .get_online_session(verified.user_id)
         .map(|os| os.session_id);
     if let Some(bound_sid) = bound_online_session_id {
-        if let Some((code, msg)) =
+        if let Some(rev) =
             ctx.db
-                .check_session_revoked(verified.user_id, bound_sid, now_unix)
+                .check_session_revoked_reason(verified.user_id, bound_sid, now_unix)
         {
             warn_rejected_bearer_token(
                 now_unix,
                 peer_ip,
-                &format!("session_revoked ({code}: {msg})"),
+                &format!("session_revoked ({}: {})", rev.code(), rev.message()),
             );
             return None;
         }

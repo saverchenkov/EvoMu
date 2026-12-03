@@ -2841,15 +2841,30 @@ pub fn clamp_physics_ticker_backlog(raw_elapsed_secs: u64) -> u64 {
 
 /// Accumulates wall-clock ticker elapsed time while preserving sub-second remainders across
 /// all wakes (both sub-1 s wakeups and multi-second overruns) (`#1207`, `#1169`), returning
-/// `(clamped_steps, next_remainder)`. Returns `0` steps when `< 1 s` total has elapsed so the
-/// caller waits for a full simulated second while retaining the fractional remainder.
-pub fn accumulate_physics_ticker_steps(
+/// `(raw_full_secs, next_remainder)`. Callers that forward directly to
+/// [`step_active_systems_physics_tick_with_budget`] pass `raw_full_secs` unclamped because the
+/// step runner itself clamps executed steps to [`MAX_PHYSICS_BACKLOG_STEPS`] while using the
+/// skipped overrun seconds for `DoSimClockRebase` sim-clock reconciliation.
+pub fn accumulate_physics_ticker_elapsed_secs(
     raw_elapsed: std::time::Duration,
     subsec_remainder: std::time::Duration,
 ) -> (u64, std::time::Duration) {
     let total = raw_elapsed.saturating_add(subsec_remainder);
     let full_secs = total.as_secs();
     let next_remainder = total.saturating_sub(std::time::Duration::from_secs(full_secs));
+    (full_secs, next_remainder)
+}
+
+/// Accumulates wall-clock ticker elapsed time while preserving sub-second remainders across
+/// all wakes (both sub-1 s wakeups and multi-second overruns) (`#1207`, `#1169`), returning
+/// `(clamped_steps, next_remainder)`. Returns `0` steps when `< 1 s` total has elapsed so the
+/// caller waits for a full simulated second while retaining the fractional remainder.
+pub fn accumulate_physics_ticker_steps(
+    raw_elapsed: std::time::Duration,
+    subsec_remainder: std::time::Duration,
+) -> (u64, std::time::Duration) {
+    let (full_secs, next_remainder) =
+        accumulate_physics_ticker_elapsed_secs(raw_elapsed, subsec_remainder);
     (full_secs.min(MAX_PHYSICS_BACKLOG_STEPS), next_remainder)
 }
 

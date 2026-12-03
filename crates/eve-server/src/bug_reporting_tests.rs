@@ -728,5 +728,23 @@ async fn test_bundle_telemetry_defaults_and_user_fallback() {
     assert_eq!(zero_sess_tel.server_request_count, 0);
     let pos_sess_tel = issue_ctx.flight_recorder.get_session_telemetry(101, None);
     assert_eq!(pos_sess_tel.server_request_count, 1);
+
+    // `resolve_bundle_handshake` flags `build_mismatch = Some(true)` for clients newer than server (`!=`).
+    let newer_build = eve_machonet::V24_BOOT_BUILD + 77;
+    let newer_fallback = resolve_bundle_handshake(None, Some(newer_build)).expect("fallback handshake");
+    assert_eq!(newer_fallback.build_mismatch, Some(true));
+    let newer_recorded = resolve_bundle_handshake(
+        Some(crate::flight_recorder::HandshakeBuildMetadata {
+            client_boot_build: Some(newer_build),
+            server_boot_build: Some(eve_machonet::V24_BOOT_BUILD),
+            build_mismatch: None,
+        }),
+        None,
+    )
+    .expect("recorded handshake");
+    assert_eq!(newer_recorded.build_mismatch, Some(true));
+    let exact_recorded = resolve_bundle_handshake(None, Some(eve_machonet::V24_BOOT_BUILD))
+        .expect("exact handshake");
+    assert_eq!(exact_recorded.build_mismatch, Some(false));
     let _ = std::fs::remove_dir_all(&dir);
 }

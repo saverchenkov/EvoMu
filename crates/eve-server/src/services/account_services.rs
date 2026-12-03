@@ -525,10 +525,6 @@ fn perform_character_logout_and_teardown(
         ctx.quasar_gateway.unsubscribe_session(session.session_id);
         session.user_id = None;
         session.role = 0;
-        session.character_id = None;
-        session.fleet_id = None;
-        session.corporation_id = None;
-        session.alliance_id = None;
     } else {
         if let Some(uid) = session.user_id {
             let _ = ctx
@@ -536,10 +532,8 @@ fn perform_character_logout_and_teardown(
                 .acquire_online_lock(uid, session.session_id, None, true, ctx.now_unix());
         }
         ctx.release_session_bindings(session.session_id);
-        session.character_id = None;
-        session.fleet_id = None;
     }
-    crate::router::clear_session_character_state(session);
+    session.clear_character();
     (removed_from_space, saved_sys)
 }
 
