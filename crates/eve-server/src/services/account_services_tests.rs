@@ -444,7 +444,7 @@ fn slash_commands_redeem_tokens_mct_resculpt_and_user_svc_misc() {
             770_002,
             InventoryItemRecord {
                 item_id: 770_002,
-                type_id: 28662,
+                type_id: 34132,
                 owner_id: cid,
                 location_id: 60_003_760,
                 flag: InventoryFlag::Hangar,
@@ -1234,4 +1234,277 @@ fn omega_subscriptions_typed_isolation_across_identity_store_and_setomega_revert
     migrate_legacy_omega_subscriptions_if_needed(&ctx.db);
     assert_eq!(read_subscription_state(&ctx, uid_b), (2, legacy_b_exp));
     assert_eq!(read_subscription_state(&ctx, uid_a), (2, t2));
+}
+
+#[tokio::test]
+async fn activate_character_resculpt_v24_certificates_and_item_id_validation() {
+    let ctx = test_ctx();
+    let uid = 51_u64;
+    let cid = 90_000_051_i64;
+    let other_cid = 90_000_052_i64;
+    let station_id = 60_003_760_i64;
+    let kw = HashMap::new();
+
+    if !ctx.sde.types.is_empty() {
+        let expected_names = [
+            (34132_u32, "Pilot's Body Resculpt Certificate"),
+            (89956_u32, "Pilot's Body Resculpt Certificate (Untradeable)"),
+        ];
+        for (tid, expected_name) in expected_names {
+            let ty = ctx
+                .sde
+                .types
+                .get(&tid)
+                .unwrap_or_else(|| panic!("V24 SDE missing resculpt cert type_id={tid}"));
+            assert_eq!(ty.name, expected_name);
+            assert!(ty.published, "resculpt cert {tid} should be published");
+            assert_eq!(ty.group_id, 1301, "resculpt cert {tid} belongs to Services group 1301");
+            assert_eq!(ty.category_id, 5, "resculpt cert {tid} belongs to Accessories category 5");
+        }
+        assert_eq!(
+            ctx.sde.types.get(&28662).map(|t| t.name.as_str()),
+            Some("Kronos Blueprint")
+        );
+        assert_eq!(
+            ctx.sde.types.get(&33502).map(|t| t.name.as_str()),
+            Some("Guristas Sentry")
+        );
+        for ty in ctx.sde.types.values().filter(|t| t.group_id == 1301) {
+            if ty.name.to_ascii_lowercase().contains("resculpt") {
+                assert!(
+                    is_resculpt_certificate_type(ty.type_id),
+                    "unhandled Services resculpt type {} ({})",
+                    ty.type_id,
+                    ty.name
+                );
+            }
+        }
+    }
+    assert!(!is_resculpt_certificate_type(28662));
+    assert!(!is_resculpt_certificate_type(33502));
+    assert!(!is_resculpt_certificate_type(34133));
+
+    let kronos_bp_id = 970_001_i64;
+    let guristas_sentry_id = 970_002_i64;
+    let mct_cert_id = 970_003_i64;
+    let cert_tradeable_id = 970_004_i64;
+    let cert_untradeable_id = 970_005_i64;
+    let other_char_cert_id = 970_006_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters[&90_000_001].clone();
+        ch.character_id = cid;
+        ch.user_id = uid;
+        ch.station_id = Some(station_id);
+        snap.characters.insert(cid, ch);
+
+        for (iid, tid, owner, qty) in [
+            (kronos_bp_id, 28662_u32, cid, 1),
+            (guristas_sentry_id, 33502, cid, 1),
+            (mct_cert_id, 34133, cid, 1),
+            (other_char_cert_id, 34132, other_cid, 1),
+        ] {
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: tid,
+                    owner_id: owner,
+                    location_id: station_id,
+                    flag: InventoryFlag::Hangar,
+                    quantity: qty,
+                    singleton: false,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let mut sess = auth_session(uid, cid, 98_000_001, 30_000_142);
+    sess.station_id = Some(station_id);
+
+    // Invalid types (Kronos Blueprint 28662, Guristas Sentry 33502, MCT 34133) and foreign cert rejected.
+    for args in [
+        vec![],
+        vec![PyRep::Integer(kronos_bp_id)],
+        vec![PyRep::Integer(guristas_sentry_id)],
+        vec![PyRep::Integer(mct_cert_id)],
+        vec![PyRep::Integer(other_char_cert_id)],
+    ] {
+        let err = handle(&ctx, &mut sess, "userSvc", "ActivateCharacterReSculpt", &args, &kw)
+            .await
+            .expect("handled")
+            .expect_err("invalid resculpt target must fail");
+        assert_eq!(err.code, "UserError");
+        assert_eq!(err.message, "NoResculptCertificateFound");
+    }
+
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.cluster_and_runtime.resculpt_pending.contains(&cid));
+        assert!(snap.items.contains_key(&kronos_bp_id));
+        assert!(snap.items.contains_key(&guristas_sentry_id));
+        assert!(snap.items.contains_key(&mct_cert_id));
+    });
+
+    // Seed stacked V24 tradeable (34132) and untradeable (89956) certificates.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            cert_tradeable_id,
+            InventoryItemRecord {
+                item_id: cert_tradeable_id,
+                type_id: 34132,
+                owner_id: cid,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 2,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            cert_untradeable_id,
+            InventoryItemRecord {
+                item_id: cert_untradeable_id,
+                type_id: 89956,
+                owner_id: cid,
+                location_id: station_id,
+                flag: InventoryFlag::Hangar,
+                quantity: 2,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    });
+
+    // Bad explicit item_id / malformed args must NOT fall back to consuming valid certificates.
+    for bad_args in [
+        vec![PyRep::Integer(kronos_bp_id)],
+        vec![PyRep::Integer(guristas_sentry_id)],
+        vec![PyRep::Integer(mct_cert_id)],
+        vec![PyRep::Integer(other_char_cert_id)],
+        vec![PyRep::Integer(999_888_777)],
+        vec![PyRep::Integer(0)],
+        vec![PyRep::Integer(-1)],
+        vec![PyRep::String("bad".into())],
+        vec![PyRep::None],
+        vec![PyRep::Integer(cert_tradeable_id), PyRep::Integer(cert_untradeable_id)],
+    ] {
+        let err = handle(&ctx, &mut sess, "userSvc", "ActivateCharacterReSculpt", &bad_args, &kw)
+            .await
+            .expect("handled")
+            .expect_err("explicit invalid arg must not fallback");
+        assert_eq!(err.message, "NoResculptCertificateFound");
+    }
+    for (bad_args, bad_kw_key, bad_kw_val) in [
+        (vec![], "itemID", PyRep::None),
+        (vec![], "itemID", PyRep::Integer(0)),
+        (vec![], "itemID", PyRep::Integer(-1)),
+        (vec![], "itemID", PyRep::String("bad".into())),
+        (vec![], "itemID", PyRep::Integer(kronos_bp_id)),
+        (vec![], "item_id", PyRep::Integer(cert_untradeable_id)),
+        (vec![PyRep::None], "itemID", PyRep::Integer(cert_untradeable_id)),
+        (vec![PyRep::Integer(cert_tradeable_id)], "itemID", PyRep::String("bad".into())),
+        (vec![PyRep::Integer(cert_tradeable_id)], "itemID", PyRep::Integer(cert_tradeable_id)),
+    ] {
+        let mut bad_kw = HashMap::new();
+        bad_kw.insert(bad_kw_key.to_string(), bad_kw_val);
+        let err = handle(&ctx, &mut sess, "userSvc", "ActivateCharacterReSculpt", &bad_args, &bad_kw)
+            .await
+            .expect("handled")
+            .expect_err("malformed/mixed kwargs must fail without fallback");
+        assert_eq!(err.message, "NoResculptCertificateFound");
+    }
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&cert_tradeable_id].quantity, 2);
+        assert_eq!(snap.items[&cert_untradeable_id].quantity, 2);
+        assert!(!snap.cluster_and_runtime.resculpt_pending.contains(&cid));
+    });
+
+    // Explicit positional item_id with live wire `machoVersion` kwarg selects cert_untradeable (89956)
+    // and leaves cert_tradeable (34132) untouched.
+    let mut macho_kw = HashMap::new();
+    macho_kw.insert("machoVersion".to_string(), PyRep::Integer(1));
+    let ok1 = handle(
+        &ctx,
+        &mut sess,
+        "userSvc",
+        "ActivateCharacterReSculpt",
+        &[PyRep::Integer(cert_untradeable_id)],
+        &macho_kw,
+    )
+    .await
+    .expect("handled")
+    .expect("activate 89956 by item_id with machoVersion kwarg");
+    assert_eq!(ok1, PyRep::Bool(true));
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.items[&cert_untradeable_id].quantity, 1);
+        assert_eq!(snap.items[&cert_tradeable_id].quantity, 2);
+        assert!(snap.cluster_and_runtime.resculpt_pending.contains(&cid));
+        assert_eq!(snap.cluster_and_runtime.account_resculpt_tokens.get(&uid.to_string()).copied(), Some(1));
+        assert_eq!(snap.cluster_and_runtime.account_resculpt_tokens.get(&cid.to_string()).copied(), Some(1));
+    });
+
+    // kwargs itemID consumes remaining unit of cert_untradeable (89956) and removes the stack.
+    let mut kw_id = HashMap::new();
+    kw_id.insert("itemID".to_string(), PyRep::Integer(cert_untradeable_id));
+    let ok2 = handle(&ctx, &mut sess, "userSvc", "ActivateCharacterReSculpt", &[], &kw_id)
+        .await
+        .expect("handled")
+        .expect("activate 89956 by kwargs itemID");
+    assert_eq!(ok2, PyRep::Bool(true));
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&cert_untradeable_id));
+        assert_eq!(snap.items[&cert_tradeable_id].quantity, 2);
+    });
+
+    // Explicit positional item_id activates tradeable cert (34132) twice until stack removed.
+    assert_eq!(
+        handle(
+            &ctx,
+            &mut sess,
+            "userSvc",
+            "ActivateCharacterReSculpt",
+            &[PyRep::Integer(cert_tradeable_id)],
+            &kw,
+        )
+        .await
+        .expect("handled")
+        .expect("activate 34132 #1"),
+        PyRep::Bool(true)
+    );
+    ctx.db.with_snapshot(|snap| assert_eq!(snap.items[&cert_tradeable_id].quantity, 1));
+
+    assert_eq!(
+        handle(
+            &ctx,
+            &mut sess,
+            "userSvc",
+            "ActivateCharacterReSculpt",
+            &[PyRep::Integer(cert_tradeable_id)],
+            &kw,
+        )
+        .await
+        .expect("handled")
+        .expect("activate 34132 #2"),
+        PyRep::Bool(true)
+    );
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&cert_tradeable_id));
+        assert_eq!(snap.cluster_and_runtime.account_resculpt_tokens.get(&uid.to_string()).copied(), Some(4));
+        assert_eq!(snap.cluster_and_runtime.account_resculpt_tokens.get(&cid.to_string()).copied(), Some(4));
+    });
+
+    // Replay on consumed item_id fails.
+    let replay_err = handle(
+        &ctx,
+        &mut sess,
+        "userSvc",
+        "ActivateCharacterReSculpt",
+        &[PyRep::Integer(cert_tradeable_id)],
+        &kw,
+    )
+    .await
+    .expect("handled")
+    .expect_err("replay on consumed cert must fail");
+    assert_eq!(replay_err.message, "NoResculptCertificateFound");
 }

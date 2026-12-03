@@ -388,7 +388,7 @@ async fn mct_resculpt_stack_decrement_and_session_history_trim_branches() {
         ch.user_id = uid;
         snap.characters.insert(cid, ch);
 
-        // Stack of 2 MCT certificates (type 48582) and stack of 2 Resculpt certificates (type 33502)
+        // Stack of 2 MCT certificates (type 48582) and stack of 2 Resculpt certificates (type 89956)
         snap.items.insert(
             880_001,
             InventoryItemRecord {
@@ -405,7 +405,7 @@ async fn mct_resculpt_stack_decrement_and_session_history_trim_branches() {
             880_002,
             InventoryItemRecord {
                 item_id: 880_002,
-                type_id: 33502,
+                type_id: 89956,
                 owner_id: cid,
                 location_id: 60_003_760,
                 flag: InventoryFlag::Hangar,
@@ -556,7 +556,7 @@ async fn account_services_subscription_time_ship_cargo_certs_resculpt_and_space_
                 ..Default::default()
             },
         );
-        // Place MCT (48582) and ReSculpt (33502) in ACTIVE SHIP Cargo (kills active_ship_id StructField mutants)
+        // Place MCT (48582) and ReSculpt (89956) in ACTIVE SHIP Cargo (kills active_ship_id StructField mutants)
         snap.items.insert(
             988_001,
             InventoryItemRecord {
@@ -573,7 +573,7 @@ async fn account_services_subscription_time_ship_cargo_certs_resculpt_and_space_
             988_002,
             InventoryItemRecord {
                 item_id: 988_002,
-                type_id: 33502,
+                type_id: 89956,
                 owner_id: cid,
                 location_id: ship_id,
                 flag: InventoryFlag::Cargo,

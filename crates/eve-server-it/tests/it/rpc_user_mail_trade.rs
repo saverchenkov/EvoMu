@@ -442,13 +442,46 @@ async fn test_usersvc_mct_resculpt_and_moderation() {
     };
     assert_eq!(inval_slots.len(), 2);
 
-    // 9. ActivateCharacterReSculpt
-    let resc_item = seed_item(&ctx, 28662, P1, 1);
-    let resc = rpc(&ctx, &mut s, "userSvc", "ActivateCharacterReSculpt", &[])
+    // 9. ActivateCharacterReSculpt (V24 typeIDs 34132 / 89956, explicit item_id, and invalid-item rejection)
+    let invalid_bp = seed_item(&ctx, 28662, P1, 1);
+    let invalid_npc = seed_item(&ctx, 33502, P1, 1);
+    let resc_item = seed_item(&ctx, 34132, P1, 2);
+    let resc_untradeable = seed_item(&ctx, 89956, P1, 1);
+
+    let bp_err = rpc(&ctx, &mut s, "userSvc", "ActivateCharacterReSculpt", &[PyRep::Integer(invalid_bp)])
         .await
-        .expect("ActivateCharacterReSculpt");
+        .expect_err("Kronos Blueprint (28662) must be rejected");
+    assert_eq!(bp_err.code, "UserError");
+    assert_eq!(bp_err.message, "NoResculptCertificateFound");
+
+    let npc_err = rpc(&ctx, &mut s, "userSvc", "ActivateCharacterReSculpt", &[PyRep::Integer(invalid_npc)])
+        .await
+        .expect_err("Guristas Sentry (33502) must be rejected");
+    assert_eq!(npc_err.code, "UserError");
+    assert_eq!(npc_err.message, "NoResculptCertificateFound");
+    assert!(ctx.db.with_snapshot(|snap| {
+        snap.items.get(&resc_item).is_some_and(|it| it.quantity == 2)
+            && snap.items.contains_key(&invalid_bp)
+            && snap.items.contains_key(&invalid_npc)
+    }));
+
+    let resc = rpc(&ctx, &mut s, "userSvc", "ActivateCharacterReSculpt", &[PyRep::Integer(resc_item)])
+        .await
+        .expect("ActivateCharacterReSculpt 34132 #1");
     assert_eq!(resc, PyRep::Bool(true));
+    assert_eq!(ctx.db.with_snapshot(|snap| snap.items.get(&resc_item).map(|it| it.quantity)), Some(1));
+
+    let resc2 = rpc(&ctx, &mut s, "userSvc", "ActivateCharacterReSculpt", &[PyRep::Integer(resc_item)])
+        .await
+        .expect("ActivateCharacterReSculpt 34132 #2");
+    assert_eq!(resc2, PyRep::Bool(true));
     assert!(ctx.db.with_snapshot(|snap| !snap.items.contains_key(&resc_item)));
+
+    let resc_untr = rpc(&ctx, &mut s, "userSvc", "ActivateCharacterReSculpt", &[PyRep::Integer(resc_untradeable)])
+        .await
+        .expect("ActivateCharacterReSculpt 89956");
+    assert_eq!(resc_untr, PyRep::Bool(true));
+    assert!(ctx.db.with_snapshot(|snap| !snap.items.contains_key(&resc_untradeable)));
 }
 
 #[tokio::test]
