@@ -237,9 +237,20 @@ async fn ext_tail_covers_invbroker_item_locking_and_encoded_items() {
     .expect("price");
     assert!(matches!(price, PyRep::Real(_)));
 
-    // HasExistingPasswordSet, ImportExportWithPlanet, Reprocess, RetrievePassword
+    // HasExistingPasswordSet, ImportExportWithPlanet, Reprocess, RetrievePassword (bound wire shape, AUTHZ-23)
+    let bound_ship = BoundObjectEntry {
+        bound_id: 901,
+        session_id: sess.session_id,
+        user_id: sess.user_id.unwrap_or(1),
+        character_id: char_id,
+        service: "invbroker".into(),
+        object_id: ship_id,
+        oid_str: "N=1:901".into(),
+        ref_id: 901,
+        is_simulated_stub: false,
+    };
     assert_eq!(
-        handle_ext_tail(&ctx, &mut sess, None, "invbroker", "HasExistingPasswordSet", &[PyRep::Integer(ship_id)], &kw)
+        handle_ext_tail(&ctx, &mut sess, Some(&bound_ship), "invbroker", "HasExistingPasswordSet", &[PyRep::Integer(1)], &kw)
             .await
             .expect("handled")
             .expect("has pw"),
@@ -414,19 +425,26 @@ async fn ext_tail_covers_invbroker_item_locking_and_encoded_items() {
         PyRep::List(Vec::new())
     );
 
-    // RetrievePassword: empty args error, non-container error, unset slot None, valid slot string + audit log
-    let rp_empty = handle_ext_tail(&ctx, &mut sess, None, "invbroker", "RetrievePassword", &[], &kw)
+    // RetrievePassword: unbound rejected, non-container error, unset slot None, valid slot string + audit log
+    let bound_cont = BoundObjectEntry {
+        bound_id: 902,
+        object_id: secure_cont_id,
+        oid_str: "N=1:902".into(),
+        ref_id: 902,
+        ..bound_ship.clone()
+    };
+    let rp_unbound = handle_ext_tail(&ctx, &mut sess, None, "invbroker", "RetrievePassword", &[], &kw)
         .await
         .expect("handled")
-        .expect_err("empty RetrievePassword rejected");
-    assert_eq!(rp_empty.code, "InvalidArguments");
+        .expect_err("unbound RetrievePassword rejected");
+    assert_eq!(rp_unbound.code, "InvalidBoundObject");
     let rp_ship = handle_ext_tail(
         &ctx,
         &mut sess,
-        None,
+        Some(&bound_ship),
         "invbroker",
         "RetrievePassword",
-        &[PyRep::Integer(ship_id), PyRep::Integer(1)],
+        &[PyRep::Integer(1)],
         &kw,
     )
     .await
@@ -437,10 +455,10 @@ async fn ext_tail_covers_invbroker_item_locking_and_encoded_items() {
         handle_ext_tail(
             &ctx,
             &mut sess,
-            None,
+            Some(&bound_cont),
             "invbroker",
             "RetrievePassword",
-            &[PyRep::Integer(secure_cont_id), PyRep::Integer(2)],
+            &[PyRep::Integer(2)],
             &kw,
         )
         .await
@@ -452,10 +470,10 @@ async fn ext_tail_covers_invbroker_item_locking_and_encoded_items() {
         handle_ext_tail(
             &ctx,
             &mut sess,
-            None,
+            Some(&bound_cont),
             "invbroker",
             "RetrievePassword",
-            &[PyRep::Integer(secure_cont_id), PyRep::Integer(1)],
+            &[PyRep::Integer(1)],
             &kw,
         )
         .await

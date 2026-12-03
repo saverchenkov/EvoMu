@@ -200,22 +200,29 @@ pub fn ship_crab_link_expiry_unix(ctx: &ServerContext, ship_id: i64) -> u64 {
     })
 }
 
-/// Checks whether `char_id` may view or take loot from `container_id` if it is a CRAB beacon.
-/// Returns `Ok(None)` if `container_id` is not a CRAB beacon, `Ok(Some(true))` if allowed,
-/// or `Err(...)` if the scan is still in progress or the 2-minute deployer restriction is active.
-pub fn check_crab_loot_access(
-    ctx: &ServerContext,
+/// Pure read-only evaluation of CRAB beacon loot access against `snap` using the caller's single
+/// server clock `now` (`AUTHZ-49`).
+///
+/// Returns `Ok(None)` if `container_id` is not a CRAB beacon, `Ok(Some(true))` if `char_id` is
+/// permitted to loot/bind the beacon, or `Err(...)` if the scan is not finished, the 2-minute
+/// deployer window is restricted to another pilot, or the beacon has self-destructed.
+pub(crate) fn check_crab_loot_access_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    sde: &SdeRegistry,
     container_id: i64,
     char_id: i64,
     is_gm: bool,
+    now: u64,
 ) -> Result<Option<bool>, BridgeRpcError> {
-    if !is_crab_beacon_item(ctx, container_id) {
+    let is_beacon = snap
+        .items
+        .get(&container_id)
+        .is_some_and(|it| is_crab_beacon_type(sde, it.type_id))
+        || snap.crab_beacons.beacons.contains_key(&container_id);
+    if !is_beacon {
         return Ok(None);
     }
-    tick_all_crab_beacons(ctx);
-    let now = ctx.now_unix();
-    let rec_opt = read_crab_beacons(ctx, |beacons| beacons.get(&container_id).cloned());
-    let Some(rec) = rec_opt else {
+    let Some(rec) = snap.crab_beacons.beacons.get(&container_id) else {
         return Err(BridgeRpcError::user_error("CrabScanInProgress"));
     };
     match rec.phase {
@@ -233,6 +240,24 @@ pub fn check_crab_loot_access(
             Err(BridgeRpcError::from_user_key(eve_proto::UserErrorKey::ItemNotFound))
         }
     }
+}
+
+/// Checks whether `char_id` may view or take loot from `container_id` if it is a CRAB beacon.
+/// Returns `Ok(None)` if `container_id` is not a CRAB beacon, `Ok(Some(true))` if allowed,
+/// or `Err(...)` if the scan is still in progress or the 2-minute deployer restriction is active.
+pub fn check_crab_loot_access(
+    ctx: &ServerContext,
+    container_id: i64,
+    char_id: i64,
+    is_gm: bool,
+) -> Result<Option<bool>, BridgeRpcError> {
+    if !is_crab_beacon_item(ctx, container_id) {
+        return Ok(None);
+    }
+    tick_all_crab_beacons(ctx);
+    let now = ctx.now_unix();
+    ctx.db
+        .with_snapshot(|snap| check_crab_loot_access_in_snap(snap, &ctx.sde, container_id, char_id, is_gm, now))
 }
 
 fn apply_crab_link_ship_effects(

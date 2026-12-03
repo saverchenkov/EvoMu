@@ -260,7 +260,17 @@ fn moniker_bind_and_verify_authorization_matrix_across_all_services() {
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.corporation_id = 98_000_111;
             ch.alliance_id = Some(99_000_111);
+            ch.fleet_id = Some(77_000_111);
         }
+        snap.fleets.insert(
+            77_000_111,
+            eve_db::FleetRecord {
+                fleet_id: 77_000_111,
+                boss_id: char_id,
+                members: vec![char_id],
+                ..Default::default()
+            },
+        );
         snap.wars.insert(
             700_000_001,
             eve_db::WarRecord {
@@ -547,6 +557,15 @@ fn verify_all_remaining_services_and_invalidation_transitions() {
             c.fleet_id = Some(77_000_111);
             c.active_ship_id = ship_id;
         }
+        snap.fleets.insert(
+            77_000_111,
+            eve_db::FleetRecord {
+                fleet_id: 77_000_111,
+                boss_id: char_id,
+                members: vec![char_id],
+                ..Default::default()
+            },
+        );
     });
 
     let sess = SessionState {
@@ -640,6 +659,7 @@ fn verify_all_remaining_services_and_invalidation_transitions() {
             c.fleet_id = None;
             c.active_ship_id = 100_000_002;
         }
+        snap.fleets.remove(&77_000_111);
     });
     ctx.invalidate_bound_objects_for_session_transition(char_id, sys_id, Some(st_id), "corp_change");
     for gone in [b_corp, b_ally, b_war, b_off, b_vou, b_con, b_str] {

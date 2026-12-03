@@ -113,8 +113,18 @@ fn test_issue_417_bind_object_enforces_strict_context_authorization() {
     let amarr_planet = 40_138_719_i64;
 
     ctx.db.with_mut_snapshot(|snap| {
-        snap.characters
-            .insert(char1, make_char(char1, corp1, Some(alliance1), jita));
+        let mut ch = make_char(char1, corp1, Some(alliance1), jita);
+        ch.fleet_id = Some(fleet1);
+        snap.characters.insert(char1, ch);
+        snap.fleets.insert(
+            fleet1,
+            eve_db::FleetRecord {
+                fleet_id: fleet1,
+                boss_id: char1,
+                members: vec![char1],
+                ..Default::default()
+            },
+        );
         snap.structures.insert(
             struct1,
             UpwellStructureRecord {
@@ -210,6 +220,15 @@ async fn test_issue_418_verify_and_invalidate_bound_objects_on_session_transitio
         ch.active_ship_id = ship1;
         ch.fleet_id = Some(fleet1);
         snap.characters.insert(char1, ch);
+        snap.fleets.insert(
+            fleet1,
+            eve_db::FleetRecord {
+                fleet_id: fleet1,
+                boss_id: char1,
+                members: vec![char1],
+                ..Default::default()
+            },
+        );
         snap.structures.insert(
             struct1,
             UpwellStructureRecord {
@@ -273,6 +292,16 @@ async fn test_issue_418_verify_and_invalidate_bound_objects_on_session_transitio
         if let Some(c) = snap.characters.get_mut(&char1) {
             c.fleet_id = Some(fleet2);
         }
+        snap.fleets.remove(&fleet1);
+        snap.fleets.insert(
+            fleet2,
+            eve_db::FleetRecord {
+                fleet_id: fleet2,
+                boss_id: char1,
+                members: vec![char1],
+                ..Default::default()
+            },
+        );
     });
     sess.fleet_id = Some(fleet2);
     assert!(ctx.verify_bound_object(&sess, bid_fleet).is_err());

@@ -611,6 +611,15 @@ fn invbroker_structure_pos_trade_and_transition_invalidation_matrix_cover_w3_bra
             ch.structure_id = Some(struct_id);
             ch.active_ship_id = ship_id;
         }
+        snap.fleets.insert(
+            fleet_id,
+            eve_db::FleetRecord {
+                fleet_id,
+                boss_id: char_id,
+                members: vec![char_id],
+                ..Default::default()
+            },
+        );
         snap.structures.insert(
             struct_id,
             eve_db::UpwellStructureRecord {
@@ -695,6 +704,7 @@ fn invbroker_structure_pos_trade_and_transition_invalidation_matrix_cover_w3_bra
     // `fleet_change` invalidates only `fleetObjectHandler` when `fleet_id` changes.
     ctx.db.with_mut_snapshot(|snap| {
         snap.characters.get_mut(&char_id).unwrap().fleet_id = None;
+        snap.fleets.remove(&fleet_id);
     });
     sess.fleet_id = None;
     ctx.invalidate_bound_objects_for_session_transition(

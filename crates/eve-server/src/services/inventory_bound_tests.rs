@@ -575,7 +575,8 @@ fn issue_803_get_inventory_from_id_and_self_inv_item_on_destroyed_dynamic_ship()
             km.ship_type_id = 999_888_777;
         }
     });
-    let unk_row = handle(
+    // AUTHZ-32: unknown stub ship typeID not in SDE must return an error instead of inventing group 29 / cat 6.
+    let unk_err = handle(
         &ctx,
         &sess,
         Some(&b_destroyed),
@@ -584,11 +585,8 @@ fn issue_803_get_inventory_from_id_and_self_inv_item_on_destroyed_dynamic_ship()
         &[],
     )
     .unwrap()
-    .unwrap();
-    assert_eq!(unk_row.dbrow_get("typeID"), Some(&PyRep::Integer(999_888_777)));
-    assert_eq!(unk_row.dbrow_get("groupID"), Some(&PyRep::Integer(29)));
-    assert_eq!(unk_row.dbrow_get("categoryID"), Some(&PyRep::Integer(6)));
-    assert_eq!(unk_row.dbrow_get("customInfo"), Some(&PyRep::String(String::new())));
+    .expect_err("unknown stub ship typeID must fail with FakeItemNotFound");
+    assert_eq!(unk_err.code, "FakeItemNotFound");
 
     let free_turrets = handle(
         &ctx,
@@ -3206,217 +3204,34 @@ async fn issue_1371_removed_starter_ship_inventory_stub_and_guards() {
 
     ctx.feature_flags.write().unwrap().seed_demo = true;
 
-    // 1. Stub resolver boundaries (`seed_demo = true`): Rifter (587) only for owner when docked or in non-capsule hull.
-    assert_eq!(
-        resolve_missing_ship_stub_type_id_for_session(&ctx, &docked_sess, char_id, removed_starter_id),
-        Some(587)
-    );
-    assert_eq!(
-        resolve_missing_ship_stub_type_id_for_session(
-            &ctx,
-            &space_venture_sess,
-            char_id,
-            removed_starter_id,
-        ),
-        Some(587)
-    );
-    assert_eq!(
-        resolve_missing_ship_stub_type_id_for_session(
-            &ctx,
-            &space_capsule_sess,
-            char_id,
-            removed_starter_id,
-        ),
-        None
-    );
-    assert_eq!(
-        resolve_missing_ship_stub_type_id_for_session(
-            &ctx,
-            &space_no_ship_sess,
-            char_id,
-            removed_starter_id,
-        ),
-        None
-    );
-    assert_eq!(
-        resolve_missing_ship_stub_type_id_for_session(
-            &ctx,
-            &unauth_docked_sess,
-            char_id,
-            removed_starter_id,
-        ),
-        None
-    );
-    assert_eq!(
-        resolve_missing_ship_stub_type_id_for_session(
-            &ctx,
-            &third_docked_sess,
-            third_char,
-            removed_starter_id,
-        ),
-        None
-    );
-    assert_eq!(
-        resolve_missing_ship_stub_type_id_for_session(
-            &ctx,
-            &docked_sess,
-            char_id,
-            100_000_002,
-        ),
-        None
-    );
-    assert_eq!(
-        resolve_missing_ship_stub_type_id_for_session(
-            &ctx,
-            &docked_sess,
-            char_id,
-            199_999_999,
-        ),
-        None
-    );
+    // 1. AUTHZ-29: Even with `seed_demo = true`, removed demo starter ship IDs (`100_000_001` /
+    //    `100_000_002`) MUST NOT fabricate a Rifter (587) stub — they fail closed everywhere.
+    for (sess_ref, cid, ship_cand, label) in [
+        (&docked_sess, char_id, removed_starter_id, "docked owner 100_000_001"),
+        (&space_venture_sess, char_id, removed_starter_id, "in-space venture owner 100_000_001"),
+        (&space_capsule_sess, char_id, removed_starter_id, "in-space capsule owner 100_000_001"),
+        (&space_no_ship_sess, char_id, removed_starter_id, "no-ship owner 100_000_001"),
+        (&unauth_docked_sess, char_id, removed_starter_id, "unauth docked 100_000_001"),
+        (&third_docked_sess, third_char, removed_starter_id, "third char 100_000_001"),
+        (&docked_sess, char_id, 100_000_002, "owner on other demo ship 100_000_002"),
+        (&other_demo_docked_sess, other_demo_char, 100_000_002, "other demo char 100_000_002"),
+        (&docked_sess, char_id, 199_999_999, "bogus id"),
+    ] {
+        assert_eq!(
+            resolve_missing_ship_stub_type_id_for_session(&ctx, sess_ref, cid, ship_cand),
+            None,
+            "AUTHZ-29: {label} must not synthesize a starter-ship stub"
+        );
+    }
     assert_eq!(
         resolve_missing_ship_stub_type_id(&ctx, char_id, removed_starter_id, true, true, None),
-        Some(587)
+        None
     );
-
-    // 2. Docked `GetInventoryFromId(100_000_001, 0)` + `GetSelfInvItem` + `GetAvailableTurretSlots` + `List`.
-    let docked_inv_rep = handle(
-        &ctx,
-        &docked_sess,
-        Some(&b_station),
-        "invbroker",
-        "GetInventoryFromId",
-        &[PyRep::Integer(removed_starter_id), PyRep::Integer(0)],
-    )
-    .expect("GetInventoryFromId handled")
-    .expect("docked GetInventoryFromId(100_000_001, 0) must not fail with FakeItemNotFound");
-    let stub_bid = eve_testkit::client_harness::extract_bound_id_from_wire_rep(&docked_inv_rep)
-        .filter(|&bid| bid > 0)
-        .expect("stub bound id");
-    let verified_entry = ctx
-        .verify_bound_object(&docked_sess, stub_bid)
-        .expect("docked stub sub-object must pass authorize_invbroker_binding");
-    assert_eq!(verified_entry.service, "invbroker");
-    assert_eq!(verified_entry.object_id, removed_starter_id);
-
-    // Foreign and in-space-capsule sessions cannot verify or bind the removed starter ship stub.
-    assert_eq!(
-        ctx.verify_bound_object(&third_docked_sess, stub_bid)
-            .unwrap_err()
-            .code,
-        "BoundObjectOwnershipViolation"
-    );
-    assert_eq!(
-        ctx.bind_object(&third_docked_sess, "invbroker", removed_starter_id)
-            .unwrap_err()
-            .code,
-        "BindAuthorizationDenied" // rpc-lint: allow error code assertion
-    );
-    assert_eq!(
-        ctx.bind_object(&space_capsule_sess, "invbroker", removed_starter_id)
-            .unwrap_err()
-            .code,
-        "BindAuthorizationDenied" // rpc-lint: allow error code assertion
-    );
-    assert_eq!(
-        ctx.bind_object(&docked_sess, "invbroker", 199_999_999)
-            .unwrap_err()
-            .code,
-        "BindAuthorizationDenied" // rpc-lint: allow error code assertion
-    );
-
-    // `should_invalidate_bound_object`: survives non-capsule `"undock"` / `"dock"`, invalidates on
-    // in-space `"ship_loss"` into a capsule.
-    ctx.invalidate_bound_objects_for_session_transition(char_id, system_id, None, "undock");
-    let mut undocked_same_sess = docked_sess.clone();
-    undocked_same_sess.station_id = None;
-    assert!(ctx.verify_bound_object(&undocked_same_sess, stub_bid).is_ok());
-
-    ctx.invalidate_bound_objects_for_session_transition(
-        char_id,
-        system_id,
-        Some(station_id),
-        "dock",
-    );
-    assert!(ctx.verify_bound_object(&docked_sess, stub_bid).is_ok());
-
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&char_id) {
-            ch.station_id = None;
-            ch.active_ship_id = capsule_id;
-        }
-    });
-    ctx.invalidate_bound_objects_for_session_transition(char_id, system_id, None, "ship_loss");
-    assert_eq!(
-        ctx.verify_bound_object(&docked_sess, stub_bid)
-            .unwrap_err()
-            .code,
-        "InvalidBoundObject"
-    );
-    ctx.db.with_mut_snapshot(|snap| {
-        if let Some(ch) = snap.characters.get_mut(&char_id) {
-            ch.station_id = Some(station_id);
-            ch.active_ship_id = venture_id;
-        }
-    });
-
-    let b_stub = bound_invbroker(char_id, removed_starter_id);
-    let self_row = handle(
-        &ctx,
-        &docked_sess,
-        Some(&b_stub),
-        "invbroker",
-        "GetSelfInvItem",
-        &[],
-    )
-    .expect("GetSelfInvItem handled")
-    .expect("docked GetSelfInvItem on removed starter ship stub");
-    assert_eq!(self_row.dbrow_get("itemID"), Some(&PyRep::Integer(removed_starter_id)));
-    assert_eq!(self_row.dbrow_get("typeID"), Some(&PyRep::Integer(587)));
-    assert_eq!(self_row.dbrow_get("ownerID"), Some(&PyRep::Integer(char_id)));
-    assert_eq!(self_row.dbrow_get("locationID"), Some(&PyRep::Integer(station_id)));
-    assert_eq!(self_row.dbrow_get("flagID"), Some(&PyRep::Integer(0)));
-    assert_eq!(self_row.dbrow_get("quantity"), Some(&PyRep::Integer(-1)));
-    assert_eq!(self_row.dbrow_get("groupID"), Some(&PyRep::Integer(25)));
-    assert_eq!(self_row.dbrow_get("categoryID"), Some(&PyRep::Integer(6)));
-    assert_eq!(self_row.dbrow_get("customInfo"), Some(&PyRep::String("Rifter".into())));
-
-    let free_turrets = handle(
-        &ctx,
-        &docked_sess,
-        Some(&b_stub),
-        "invbroker",
-        "GetAvailableTurretSlots",
-        &[],
-    )
-    .expect("GetAvailableTurretSlots handled")
-    .expect("docked GetAvailableTurretSlots on removed starter ship stub");
-    assert_eq!(free_turrets, PyRep::Integer(0));
-
-    let listed = crate::services::inventory_fitting::handle(
-        &ctx,
-        &mut docked_sess,
-        Some(&b_stub),
-        "invbroker",
-        "List",
-        &[],
-        &HashMap::new(),
-    )
-    .await
-    .expect("List handled")
-    .expect("List on removed starter ship stub returns empty CRowset");
-    let PyRep::ObjectEx { list: rows, .. } = listed else {
-        panic!("expected CRowset ObjectEx from List, got {listed:?}");
-    };
-    assert!(rows.is_empty());
-
-    // Stale remote station `invbroker` moniker (`!at_location`) is rejected for removed starter ship stub.
-    let b_remote_station = bound_invbroker(char_id, remote_station_id);
     assert_eq!(
         handle(
             &ctx,
             &docked_sess,
-            Some(&b_remote_station),
+            Some(&b_station),
             "invbroker",
             "GetInventoryFromId",
             &[PyRep::Integer(removed_starter_id), PyRep::Integer(0)],
@@ -3424,12 +3239,31 @@ async fn issue_1371_removed_starter_ship_inventory_stub_and_guards() {
         .unwrap()
         .unwrap_err()
         .code,
-        "InventoryNotAccessible"
+        "FakeItemNotFound"
     );
-
-    // 3. Undocked in non-capsule Venture also resolves `100_000_001` cleanly with solar-system location.
+    assert_eq!(
+        ctx.bind_object(&docked_sess, "invbroker", removed_starter_id)
+            .unwrap_err()
+            .code,
+        "BindAuthorizationDenied" // rpc-lint: allow error code assertion
+    );
+    let b_stub = bound_invbroker(char_id, removed_starter_id);
+    assert_eq!(
+        handle(
+            &ctx,
+            &docked_sess,
+            Some(&b_stub),
+            "invbroker",
+            "GetSelfInvItem",
+            &[],
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "UnimplementedRPC"
+    );
     let b_sys = bound_invbroker(char_id, i64::from(system_id));
-    assert!(
+    assert_eq!(
         handle(
             &ctx,
             &space_venture_sess,
@@ -3439,85 +3273,24 @@ async fn issue_1371_removed_starter_ship_inventory_stub_and_guards() {
             &[PyRep::Integer(removed_starter_id), PyRep::Integer(0)],
         )
         .unwrap()
-        .is_ok()
+        .unwrap_err()
+        .code,
+        "FakeItemNotFound"
     );
-    let space_self_row = handle(
-        &ctx,
-        &space_venture_sess,
-        Some(&b_stub),
-        "invbroker",
-        "GetSelfInvItem",
-        &[],
-    )
-    .unwrap()
-    .expect("in-space non-capsule GetSelfInvItem on removed starter ship stub");
     assert_eq!(
-        space_self_row.dbrow_get("locationID"),
-        Some(&PyRep::Integer(i64::from(system_id)))
-    );
-
-    // 4. Negative / security guards:
-    //    (a) In-space capsule right after ship loss still raises `FakeItemNotFound` (`abyssal_real_client_sync` HoldTracker).
-    let cap_inv_err = handle(
-        &ctx,
-        &space_capsule_sess,
-        Some(&b_sys),
-        "invbroker",
-        "GetInventoryFromId",
-        &[PyRep::Integer(removed_starter_id), PyRep::Integer(0)],
-    )
-    .unwrap()
-    .unwrap_err();
-    assert_eq!(cap_inv_err.code, "FakeItemNotFound");
-    assert_eq!(
-        handle(&ctx, &space_capsule_sess, Some(&b_stub), "invbroker", "GetSelfInvItem", &[])
-            .unwrap()
-            .unwrap_err()
-            .code,
-        "UnimplementedRPC"
-    );
-
-    //    (b) Foreign / other demo characters cannot obtain `100_000_001` stub when missing.
-    for (foreign_sess, foreign_char) in [
-        (&third_docked_sess, third_char),
-        (&other_demo_docked_sess, other_demo_char),
-    ] {
-        let foreign_bound = bound_invbroker(foreign_char, station_id);
-        let err = handle(
+        handle(
             &ctx,
-            foreign_sess,
-            Some(&foreign_bound),
+            &space_capsule_sess,
+            Some(&b_sys),
             "invbroker",
             "GetInventoryFromId",
             &[PyRep::Integer(removed_starter_id), PyRep::Integer(0)],
         )
         .unwrap()
-        .unwrap_err();
-        assert_eq!(err.code, "FakeItemNotFound");
-        let foreign_stub = bound_invbroker(foreign_char, removed_starter_id);
-        assert_eq!(
-            handle(&ctx, foreign_sess, Some(&foreign_stub), "invbroker", "GetSelfInvItem", &[])
-                .unwrap()
-                .unwrap_err()
-                .code,
-            "UnimplementedRPC"
-        );
-    }
-
-    //    (c) Bogus IDs remain rejected with `FakeItemNotFound`, and unauthenticated callers with `Unauthorized`.
-    for bogus_id in [100_000_099_i64, 199_999_999, 999_999] {
-        let err = handle(
-            &ctx,
-            &docked_sess,
-            Some(&b_station),
-            "invbroker",
-            "GetInventoryFromId",
-            &[PyRep::Integer(bogus_id), PyRep::Integer(0)],
-        )
-        .unwrap()
-        .unwrap_err();
-        assert_eq!(err.code, "FakeItemNotFound");
-    }
+        .unwrap_err()
+        .code,
+        "FakeItemNotFound"
+    );
     assert_eq!(
         handle(
             &ctx,
@@ -3533,7 +3306,7 @@ async fn issue_1371_removed_starter_ship_inventory_stub_and_guards() {
         "Unauthorized"
     );
 
-    //    (d) If `100_000_001` exists and is owned by someone else elsewhere, the stub never bypasses ACLs.
+    // 2. If `100_000_001` exists and is owned by someone else elsewhere, ACLs reject access.
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.insert(
             removed_starter_id,
@@ -3550,15 +3323,6 @@ async fn issue_1371_removed_starter_ship_inventory_stub_and_guards() {
         );
     });
     assert_eq!(
-        resolve_missing_ship_stub_type_id_for_session(
-            &ctx,
-            &docked_sess,
-            char_id,
-            removed_starter_id,
-        ),
-        None
-    );
-    assert_eq!(
         handle(
             &ctx,
             &docked_sess,
@@ -3572,55 +3336,74 @@ async fn issue_1371_removed_starter_ship_inventory_stub_and_guards() {
         .code,
         "InventoryNotAccessible"
     );
-
-    //    (e) Non-item entity-table collisions (`structures`, `characters`, `corporations`, `alliances`,
-    //        `wars`, `fleets`) block stub synthesis even when `seed_demo = true`.
     ctx.db.with_mut_snapshot(|snap| {
         snap.items.remove(&removed_starter_id);
     });
+
+    // 3. Dynamic destroyed-ship stub (GH #803) still works for real killmail-backed dynamic IDs
+    //    AND is blocked by collisions in every non-item entity table.
+    let destroyed_dynamic_id = 200_371_999_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.killmails.insert(
+            990_371,
+            eve_db::KillmailRecord {
+                kill_id: 990_371,
+                solar_system_id: system_id,
+                killed_unix: 1_800_000_010,
+                victim_character_id: char_id,
+                ship_type_id: 587,
+                ..Default::default()
+            },
+        );
+    });
     assert_eq!(
-        resolve_missing_ship_stub_type_id_for_session(&ctx, &docked_sess, char_id, removed_starter_id),
+        resolve_missing_ship_stub_type_id_for_session(
+            &ctx,
+            &space_capsule_sess,
+            char_id,
+            destroyed_dynamic_id,
+        ),
         Some(587)
     );
 
-    // Check every non-item entity table independently.
+    // Check every non-item entity table independently blocks dynamic stub synthesis.
     let sample_char = ctx.db.with_snapshot(|snap| snap.characters[&char_id].clone());
     for table in ["structures", "characters", "corporations", "alliances", "wars", "fleets"] {
         ctx.db.with_mut_snapshot(|snap| match table {
             "structures" => {
-                snap.structures.insert(removed_starter_id, UpwellStructureRecord::default());
+                snap.structures.insert(destroyed_dynamic_id, UpwellStructureRecord::default());
             }
             "characters" => {
                 let mut ch = sample_char.clone();
-                ch.character_id = removed_starter_id;
-                snap.characters.insert(removed_starter_id, ch);
+                ch.character_id = destroyed_dynamic_id;
+                snap.characters.insert(destroyed_dynamic_id, ch);
             }
             "corporations" => {
-                snap.corporations.insert(removed_starter_id, CorporationRecord::default());
+                snap.corporations.insert(destroyed_dynamic_id, CorporationRecord::default());
             }
             "alliances" => {
-                snap.alliances.insert(removed_starter_id, eve_db::AllianceRecord::default());
+                snap.alliances.insert(destroyed_dynamic_id, eve_db::AllianceRecord::default());
             }
             "wars" => {
-                snap.wars.insert(removed_starter_id, eve_db::WarRecord::default());
+                snap.wars.insert(destroyed_dynamic_id, eve_db::WarRecord::default());
             }
             "fleets" => {
-                snap.fleets.insert(removed_starter_id, eve_db::FleetRecord::default());
+                snap.fleets.insert(destroyed_dynamic_id, eve_db::FleetRecord::default());
             }
             _ => unreachable!(),
         });
         assert_eq!(
             resolve_missing_ship_stub_type_id_for_session(
                 &ctx,
-                &docked_sess,
+                &space_capsule_sess,
                 char_id,
-                removed_starter_id,
+                destroyed_dynamic_id,
             ),
             None,
             "collision in {table} must block stub synthesis"
         );
         assert_eq!(
-            ctx.bind_object(&docked_sess, "invbroker", removed_starter_id)
+            ctx.bind_object(&space_capsule_sess, "invbroker", destroyed_dynamic_id)
                 .unwrap_err()
                 .code,
             "BindAuthorizationDenied", // rpc-lint: allow error code assertion
@@ -3634,11 +3417,11 @@ async fn issue_1371_removed_starter_ship_inventory_stub_and_guards() {
         assert_eq!(
             handle(
                 &ctx,
-                &docked_sess,
-                Some(&b_station),
+                &space_capsule_sess,
+                Some(&b_sys),
                 "invbroker",
                 "GetInventoryFromId",
-                &[PyRep::Integer(removed_starter_id), PyRep::Integer(0)],
+                &[PyRep::Integer(destroyed_dynamic_id), PyRep::Integer(0)],
             )
             .unwrap()
             .unwrap_err()
@@ -3647,26 +3430,27 @@ async fn issue_1371_removed_starter_ship_inventory_stub_and_guards() {
         );
         ctx.db.with_mut_snapshot(|snap| match table {
             "structures" => {
-                snap.structures.remove(&removed_starter_id);
+                snap.structures.remove(&destroyed_dynamic_id);
             }
             "characters" => {
-                snap.characters.remove(&removed_starter_id);
+                snap.characters.remove(&destroyed_dynamic_id);
             }
             "corporations" => {
-                snap.corporations.remove(&removed_starter_id);
+                snap.corporations.remove(&destroyed_dynamic_id);
             }
             "alliances" => {
-                snap.alliances.remove(&removed_starter_id);
+                snap.alliances.remove(&destroyed_dynamic_id);
             }
             "wars" => {
-                snap.wars.remove(&removed_starter_id);
+                snap.wars.remove(&destroyed_dynamic_id);
             }
             "fleets" => {
-                snap.fleets.remove(&removed_starter_id);
+                snap.fleets.remove(&destroyed_dynamic_id);
             }
             _ => unreachable!(),
         });
     }
+    let _ = &mut docked_sess;
 }
 
 #[test]
@@ -6507,4 +6291,411 @@ async fn real_ship_in_simulated_stub_id_range_permits_writes_while_stubs_stay_re
             assert_eq!(err.code, "ReadOnlyInventory", "method={method}");
         }
     }
+}
+
+#[test]
+fn authz_31_32_entity_registry_and_unknown_stub_type_error() {
+    let ctx = test_ctx();
+    let char_id = 90_000_001_i64;
+    let probe_id = 250_503_031_i64;
+
+    // 1. AUTHZ-31: `snapshot_contains_entity_id` covers all live world entity tables, and
+    //    `is_stub_candidate_free_in_snap` rejects static SDE IDs (stations, solar systems, agents, NPC corps).
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snapshot_contains_entity_id(snap, probe_id));
+    });
+    assert!(is_stub_candidate_free_in_snap(&ctx, probe_id));
+    assert!(!is_stub_candidate_free_in_snap(&ctx, 60_003_760)); // Jita 4-4 station
+    assert!(!is_stub_candidate_free_in_snap(&ctx, 30_000_142)); // Jita solar system
+    if let Some(&agent_id) = ctx.sde.agents.keys().next() {
+        assert!(!is_stub_candidate_free_in_snap(&ctx, i64::from(agent_id)));
+    }
+    if let Some(&npc_corp) = ctx.sde.npc_corporations.keys().next() {
+        assert!(!is_stub_candidate_free_in_snap(&ctx, i64::from(npc_corp)));
+    }
+
+    for table in [
+        "bookmarks",
+        "bookmark_folders",
+        "bookmark_subfolders",
+        "mailing_lists",
+        "calendar_events",
+        "access_groups",
+        "contracts",
+        "market_orders",
+        "industry_jobs",
+        "saved_fittings",
+        "corp_projects",
+        "killmails",
+        "kill_rights",
+        "asteroids",
+        "crab_beacons",
+        "starbase_settings",
+        "corp_vote_cases",
+        "owner_notes",
+        "owner_notes_notif_sentinel",
+        "planetary_colonies",
+        "insurance_contracts",
+        "deployable_state",
+        "tourney_state",
+        "sp6_lifecycle",
+        "entity_kv",
+        "item_custom_names",
+    ] {
+        ctx.db.with_mut_snapshot(|snap| match table {
+            "bookmarks" => {
+                snap.bookmarks.insert(probe_id, eve_db::BookmarkRecord::default());
+            }
+            "bookmark_folders" => {
+                snap.bookmark_folders
+                    .insert(probe_id, eve_db::BookmarkFolderRecord::default());
+            }
+            "bookmark_subfolders" => {
+                snap.bookmark_subfolders.insert(probe_id, 1);
+            }
+            "mailing_lists" => {
+                snap.mailing_lists
+                    .insert(probe_id, eve_db::MailingListRecord::default());
+            }
+            "calendar_events" => {
+                snap.calendar_events
+                    .insert(probe_id, eve_db::CalendarEventRecord::default());
+            }
+            "access_groups" => {
+                snap.access_groups.insert(probe_id, vec![char_id]);
+            }
+            "contracts" => {
+                snap.contracts.insert(probe_id, eve_db::ContractRecord::default());
+            }
+            "market_orders" => {
+                snap.market_orders
+                    .insert(probe_id, eve_db::MarketOrderRecord::default());
+            }
+            "industry_jobs" => {
+                snap.industry_jobs
+                    .insert(probe_id, eve_db::IndustryJobRecord::default());
+            }
+            "saved_fittings" => {
+                snap.saved_fittings
+                    .insert(probe_id, eve_db::SavedFittingRecord::default());
+            }
+            "corp_projects" => {
+                snap.corp_projects
+                    .insert(probe_id, eve_db::CorpProjectRecord::default());
+            }
+            "killmails" => {
+                snap.killmails
+                    .insert(probe_id, eve_db::KillmailRecord::default());
+            }
+            "kill_rights" => {
+                snap.kill_rights
+                    .insert(probe_id, eve_db::KillRightRecord::default());
+            }
+            "asteroids" => {
+                snap.asteroids
+                    .insert(probe_id, eve_db::AsteroidRecord::default());
+            }
+            "crab_beacons" => {
+                snap.crab_beacons.beacons.insert(
+                    probe_id,
+                    eve_db::CrabBeaconRecord {
+                        beacon_id: probe_id,
+                        type_id: crate::services::pve_crab_beacons::TYPE_CRAB_BEACON,
+                        deployer_char_id: char_id,
+                        solar_system_id: 30_000_142,
+                        position: [0.0; 3],
+                        deployed_at_sec: 1,
+                        phase: eve_db::CrabBeaconPhase::Scanning,
+                        linked_char_id: None,
+                        linked_ship_id: None,
+                        link_started_at_sec: 0,
+                        link_completes_at_sec: 0,
+                        scan_completes_at_sec: 10,
+                        self_destruct_at_sec: 20,
+                        waves_spawned: 0,
+                        wave_npc_ball_ids: Vec::new(),
+                        open_container_id: None,
+                    },
+                );
+            }
+            "starbase_settings" => {
+                snap.starbase_settings
+                    .insert(probe_id, eve_db::StarbaseDetailSettings::default());
+            }
+            "corp_vote_cases" => {
+                snap.corp_vote_cases
+                    .insert(probe_id, eve_db::CorpVoteCaseRecord::default());
+            }
+            "owner_notes" => {
+                snap.owner_notes
+                    .insert(probe_id, eve_db::OwnerNoteRecord::default());
+            }
+            "owner_notes_notif_sentinel" => {
+                snap.owner_notes
+                    .insert(-7_900_000_000_000 - probe_id, eve_db::OwnerNoteRecord::default());
+            }
+            "planetary_colonies" => {
+                snap.planetary_colonies.insert(
+                    (char_id, probe_id),
+                    eve_db::PlanetaryColonyRecord {
+                        planet_id: probe_id,
+                        owner_id: char_id,
+                        solar_system_id: 30_000_142,
+                        command_center_level: 1,
+                        pins_count: 0,
+                        extracted_commodities: Default::default(),
+                        last_extracted_unix: 0,
+                    },
+                );
+            }
+            "insurance_contracts" => {
+                snap.insurance_contracts.insert(
+                    probe_id,
+                    eve_db::PersistedInsuranceContractRecord {
+                        ship_id: probe_id,
+                        ship_type_id: 587,
+                        owner_id: char_id,
+                        ..Default::default()
+                    },
+                );
+            }
+            "deployable_state" => {
+                snap.deployable_state.deployables.insert(
+                    probe_id,
+                    eve_db::MobileDeployableRecord {
+                        item_id: probe_id,
+                        type_id: 33474,
+                        group_id: 1246,
+                        owner_id: char_id,
+                        solar_system_id: 30_000_142,
+                        ..Default::default()
+                    },
+                );
+            }
+            "tourney_state" => {
+                snap.tourney_state.matches.insert(
+                    probe_id,
+                    eve_db::TourneyMatch::new(probe_id, 1, 30_000_142, 0, 100, 10, 1),
+                );
+            }
+            "sp6_lifecycle" => {
+                snap.sp6_lifecycle
+                    .disconnected_ships
+                    .insert(probe_id, eve_db::DisconnectedShipEntry::default());
+            }
+            "entity_kv" => {
+                snap.kv_mut(eve_db::Ns::ShipAccessConfig)
+                    .set_with_unix(
+                        probe_id,
+                        "",
+                        &eve_db::ShipAccessConfigRecord::default(),
+                        0,
+                    )
+                    .unwrap();
+            }
+            "item_custom_names" => {
+                snap.item_custom_names
+                    .insert(probe_id, "Named Entity".into());
+            }
+            _ => unreachable!(),
+        });
+        ctx.db.with_snapshot(|snap| {
+            assert!(
+                snapshot_contains_entity_id(snap, probe_id),
+                "AUTHZ-31: snapshot_contains_entity_id must detect collision in {table}"
+            );
+        });
+        assert!(
+            !is_stub_candidate_free_in_snap(&ctx, probe_id),
+            "AUTHZ-31: is_stub_candidate_free_in_snap must reject collision in {table}"
+        );
+        ctx.db.with_mut_snapshot(|snap| match table {
+            "bookmarks" => {
+                snap.bookmarks.remove(&probe_id);
+            }
+            "bookmark_folders" => {
+                snap.bookmark_folders.remove(&probe_id);
+            }
+            "bookmark_subfolders" => {
+                snap.bookmark_subfolders.remove(&probe_id);
+            }
+            "mailing_lists" => {
+                snap.mailing_lists.remove(&probe_id);
+            }
+            "calendar_events" => {
+                snap.calendar_events.remove(&probe_id);
+            }
+            "access_groups" => {
+                snap.access_groups.remove(&probe_id);
+            }
+            "contracts" => {
+                snap.contracts.remove(&probe_id);
+            }
+            "market_orders" => {
+                snap.market_orders.remove(&probe_id);
+            }
+            "industry_jobs" => {
+                snap.industry_jobs.remove(&probe_id);
+            }
+            "saved_fittings" => {
+                snap.saved_fittings.remove(&probe_id);
+            }
+            "corp_projects" => {
+                snap.corp_projects.remove(&probe_id);
+            }
+            "killmails" => {
+                snap.killmails.remove(&probe_id);
+            }
+            "kill_rights" => {
+                snap.kill_rights.remove(&probe_id);
+            }
+            "asteroids" => {
+                snap.asteroids.remove(&probe_id);
+            }
+            "crab_beacons" => {
+                snap.crab_beacons.beacons.remove(&probe_id);
+            }
+            "starbase_settings" => {
+                snap.starbase_settings.remove(&probe_id);
+            }
+            "corp_vote_cases" => {
+                snap.corp_vote_cases.remove(&probe_id);
+            }
+            "owner_notes" => {
+                snap.owner_notes.remove(&probe_id);
+            }
+            "owner_notes_notif_sentinel" => {
+                snap.owner_notes.remove(&(-7_900_000_000_000 - probe_id));
+            }
+            "planetary_colonies" => {
+                snap.planetary_colonies.remove(&(char_id, probe_id));
+            }
+            "insurance_contracts" => {
+                snap.insurance_contracts.remove(&probe_id);
+            }
+            "deployable_state" => {
+                snap.deployable_state.deployables.remove(&probe_id);
+            }
+            "tourney_state" => {
+                snap.tourney_state.matches.remove(&probe_id);
+            }
+            "sp6_lifecycle" => {
+                snap.sp6_lifecycle.disconnected_ships.remove(&probe_id);
+            }
+            "entity_kv" => {
+                snap.kv_mut(eve_db::Ns::ShipAccessConfig)
+                    .clear_entity(probe_id);
+            }
+            "item_custom_names" => {
+                snap.item_custom_names.remove(&probe_id);
+            }
+            _ => unreachable!(),
+        });
+    }
+
+    // Lingering `entity_kv` ship-access metadata on a destroyed ship ID must block stub-ID
+    // allocation (`snapshot_contains_entity_id`) while NOT suppressing GH #803 destroyed-ship
+    // teardown stubs (`resolve_missing_dynamic_ship_stub_type_id`).
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.kv_mut(eve_db::Ns::ShipAccessConfig)
+            .set_with_unix(probe_id, "", &eve_db::ShipAccessConfigRecord::default(), 0)
+            .unwrap();
+    });
+    assert!(!is_stub_candidate_free_in_snap(&ctx, probe_id));
+    assert_eq!(
+        crate::services::fitting_containers_ships::resolve_missing_dynamic_ship_stub_type_id(
+            &ctx, char_id, probe_id,
+        ),
+        Some(670)
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.kv_mut(eve_db::Ns::ShipAccessConfig)
+            .clear_entity(probe_id);
+    });
+
+    // R2-01 regression: a dynamic ship destroyed via `execute_death_pipeline_sync` unconditionally
+    // bumps `snap.sp6_lifecycle.self_destruct_generations` (and may leave unpurged `damaged_items`,
+    // `cloak_activated_unix`, `item_velocities`, `deathzone_active_ships` metadata); it must remain
+    // reserved against stub-ID allocation while still resolving its GH #803 teardown stub type.
+    let dyn_ship_id = 250_503_803_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            dyn_ship_id,
+            InventoryItemRecord {
+                item_id: dyn_ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: 30_000_142,
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.item_positions.insert(dyn_ship_id, [1_000.0, 0.0, 0.0]);
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.solar_system_id = 30_000_142;
+            ch.active_ship_id = dyn_ship_id;
+        }
+        snap.deployable_state.damaged_items.insert(
+            dyn_ship_id,
+            eve_db::PersistedDamageRecord {
+                shield_hp: 10.0,
+                max_shield_hp: 100.0,
+                armor_hp: 50.0,
+                max_armor_hp: 100.0,
+                structure_hp: 50.0,
+                max_structure_hp: 100.0,
+            },
+        );
+        snap.deployable_state.cloak_activated_unix.insert(dyn_ship_id, 1_799_999_000);
+        snap.sp6_lifecycle.item_velocities.insert(dyn_ship_id, [10.0, 0.0, 0.0]);
+        snap.abyssal_state.deathzone_active_ships.insert(dyn_ship_id);
+    });
+    let death_res = crate::combat::death_pipeline::execute_death_pipeline_sync(
+        &ctx,
+        30_000_142,
+        char_id,
+        dyn_ship_id,
+        90_000_002,
+        DVec3::new(1_000.0, 0.0, 0.0),
+        42,
+    )
+    .expect("execute_death_pipeline_sync succeeds for dynamic ship");
+    assert!(death_res.killmail_id > 0);
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&dyn_ship_id));
+        assert_eq!(snap.sp6_lifecycle.self_destruct_generations.get(&dyn_ship_id), Some(&1));
+    });
+    assert!(!is_stub_candidate_free_in_snap(&ctx, dyn_ship_id));
+    assert_eq!(
+        crate::services::fitting_containers_ships::resolve_missing_dynamic_ship_stub_type_id(
+            &ctx, char_id, dyn_ship_id,
+        ),
+        Some(587),
+        "GH #803 teardown stub must still resolve ship_type_id after execute_death_pipeline_sync"
+    );
+
+    // 2. AUTHZ-32: `build_ship_stub_self_inv_row` returns an error (not fabricated group 29/cat 6)
+    //    when `stub_type_id` is absent from `ctx.sde.types`, and succeeds for known SDE ship types.
+    let header = DBRowDescriptor::inv_item_header();
+    let sess = SessionState {
+        session_id: 50_332,
+        user_id: Some(1),
+        character_id: Some(char_id),
+        solar_system_id: Some(30_000_142),
+        station_id: Some(60_003_760),
+        ..Default::default()
+    };
+    let err = build_ship_stub_self_inv_row(&ctx, &sess, &header, char_id, probe_id, 999_999_999)
+        .expect_err("unknown stub_type_id must return error instead of fabricated row");
+    assert_eq!(err.code, "FakeItemNotFound");
+
+    let ok_row = build_ship_stub_self_inv_row(&ctx, &sess, &header, char_id, probe_id, 587)
+        .expect("known SDE ship type must build stub row");
+    assert_eq!(ok_row.dbrow_get("typeID"), Some(&PyRep::Integer(587)));
+    assert_eq!(ok_row.dbrow_get("groupID"), Some(&PyRep::Integer(25)));
+    assert_eq!(ok_row.dbrow_get("categoryID"), Some(&PyRep::Integer(6)));
 }

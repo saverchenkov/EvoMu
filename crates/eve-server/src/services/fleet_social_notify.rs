@@ -667,16 +667,17 @@ pub fn prune_offline_fleets_and_channels(ctx: &ServerContext) {
         ex.invite_timestamps.clear();
         ex.invite_details.clear();
     }
-    let char_users: Vec<(i64, u64)> = ctx.db.with_snapshot(|snap| {
+    let char_users: Vec<(i64, u64, Option<i64>)> = ctx.db.with_snapshot(|snap| {
         snap.characters
             .values()
-            .map(|c| (c.character_id, c.user_id))
+            .map(|c| (c.character_id, c.user_id, c.fleet_id))
             .collect()
     });
     let online_chars: std::collections::HashSet<i64> = char_users
-        .into_iter()
-        .filter(|&(cid, uid)| ctx.is_character_online(cid, uid))
-        .map(|(cid, _)| cid)
+        .iter()
+        .copied()
+        .filter(|&(cid, uid, _)| ctx.is_character_online(cid, uid))
+        .map(|(cid, _, _)| cid)
         .collect();
     let disbanded_fids: Vec<i64> = ctx.db.with_mut_snapshot(|snap| {
         let mut to_remove = Vec::new();
@@ -714,6 +715,24 @@ pub fn prune_offline_fleets_and_channels(ctx: &ServerContext) {
         for &fid in &to_remove {
             snap.fleets.remove(&fid);
             snap.chat_channels.remove(&format!("fleetid:{fid}"));
+        }
+        // Clear `ch.fleet_id` for characters whose fleet was pruned or who were removed as offline
+        // so stale DB character hints never linger after server restart or downtime (`AUTHZ-52`).
+        // Reuse `char_users` + point `get_mut` to avoid adding a second full-table walk on
+        // `snap.characters` (`full_table_walk_ratchet.character_table_walks`).
+        for &(cid, _, old_fid) in &char_users {
+            if let Some(fid) = old_fid {
+                let still_in_live_fleet = snap.fleets.get(&fid).is_some_and(|f| {
+                    f.members.contains(&cid) || f.member_details.contains_key(&cid)
+                });
+                if !still_in_live_fleet {
+                    if let Some(ch) = snap.characters.get_mut(&cid) {
+                        if ch.fleet_id == Some(fid) {
+                            ch.fleet_id = None;
+                        }
+                    }
+                }
+            }
         }
         for chan in snap.chat_channels.values_mut() {
             if chan.channel_id.starts_with("solarsystemid2:") {

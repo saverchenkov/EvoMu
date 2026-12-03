@@ -1457,15 +1457,11 @@ pub(crate) fn evaluate_space_wreck_or_jetcan_loot(
         let c2 = snap.characters.get(&owner_id).map(|c| c.corporation_id);
         let same_player_corp = (c1 == c2 && c1.is_some_and(|cid| is_player_corporation(&ctx.sde, cid)))
             || (is_player_corporation(&ctx.sde, owner_id) && c1 == Some(owner_id));
-        let same_fleet = snap
-            .fleets
-            .values()
-            .any(|f| f.members.contains(&char_id) && f.members.contains(&owner_id))
-            || snap
-                .characters
-                .get(&char_id)
-                .and_then(|c| c.fleet_id)
-                .is_some_and(|fid| snap.characters.get(&owner_id).and_then(|c| c.fleet_id) == Some(fid));
+        let same_fleet = crate::router::binding_auth::are_characters_in_same_fleet_in_snap(
+            snap,
+            char_id,
+            owner_id,
+        );
         let rt_abandoned = snap
             .combat_crimewatch_state
             .container_lifetimes
@@ -1550,9 +1546,9 @@ pub(super) async fn handle_get_container_contents(
     kwargs: &HashMap<String, PyRep>,
 ) -> Result<PyRep, BridgeRpcError> {
     let (_, char_id) = ServerContext::require_character(session)?;
-    let Some(container_id) = args
-        .first()
-        .and_then(|a| a.as_i64())
+    let rpc = crate::router::RpcArgs::new(args, kwargs);
+    let Some(container_id) = rpc
+        .opt_i64(0, "containerID")?
         .or_else(|| bound_entry.map(|b| b.object_id))
     else {
         return Err(BridgeRpcError {
@@ -1561,13 +1557,17 @@ pub(super) async fn handle_get_container_contents(
             client_error: None,
         });
     };
-    // V24.02 sends `(containerID, locationID, password)` (`args[2]` is password, while legacy callers
-    // may pass `"password"` in kwargs or `(containerID, password)` in 2-arg form).
-    let supplied_pw = kwargs
-        .get("password")
-        .and_then(|v| v.as_str())
-        .or_else(|| args.get(2).and_then(|a| a.as_str()))
-        .or_else(|| args.get(1).and_then(|a| a.as_str()));
+    // V24 client sends `(containerID, dockableLocationID, solarSystemID)` on ship/fitting calls and
+    // `(containerID, stationID)` on container windows, while test/admin callers may pass a password
+    // string in `args[2]` or `kwargs["password"]`. Never guess `args[1]` (`locationID`) as a
+    // password string (`AUTHZ-28`).
+    let _location_id = rpc.opt_i64(1, "locationID")?;
+    let kw_pw = crate::router::RpcArgs::new(&[], kwargs).opt_str(0, "password")?;
+    let pos_pw = match rpc.args().get(2) {
+        None | Some(PyRep::None) | Some(PyRep::Integer(_)) => None,
+        _ => rpc.opt_str(2, "password")?,
+    };
+    let supplied_pw = kw_pw.or(pos_pw);
     crate::services::pve_crab_beacons::check_crab_loot_access(
         ctx,
         container_id,
@@ -1577,18 +1577,25 @@ pub(super) async fn handle_get_container_contents(
     let (is_secure_or_pw, is_alsc) =
         ctx.db
             .with_snapshot(|snap| -> Result<(bool, bool), BridgeRpcError> {
-                let grp = snap
+                let (item_tid, grp) = snap
                     .items
                     .get(&container_id)
-                    .and_then(|it| ctx.sde.types.get(&it.type_id))
-                    .map(|t| t.group_id)
-                    .unwrap_or(0);
-                let is_alsc = grp == 448;
+                    .map(|it| {
+                        let g = ctx.sde.types.get(&it.type_id).map(|t| t.group_id).unwrap_or(0);
+                        (it.type_id, g)
+                    })
+                    .unwrap_or((0, 0));
+                let is_alsc = grp == fitting_containers_ships::GROUP_AUDIT_LOG_SECURE_CONTAINER;
                 let has_pw =
                     fitting_containers_ships::container_password_snap(snap, container_id, 1)
                         .is_some();
                 check_container_password_snap(snap, container_id, char_id, supplied_pw, "open")?;
-                Ok((matches!(grp, 340 | 448) || has_pw, is_alsc))
+                let is_pw_capable = fitting_containers_ships::matches_container_kind(
+                    grp,
+                    item_tid,
+                    fitting_containers_ships::ContainerKind::PasswordCapableSecureContainer,
+                );
+                Ok((is_pw_capable || has_pw, is_alsc))
             })?;
     let out = ctx
         .get_container_contents(session, bound_entry, char_id, container_id)
@@ -1776,10 +1783,17 @@ fn handle_list_impl(
         if let Some(it) = snap.items.get(&bound_loc_id) {
             let cat = ctx.sde.types.get(&it.type_id).map(|t| t.category_id).unwrap_or(0);
             let grp = ctx.sde.types.get(&it.type_id).map(|t| t.group_id).unwrap_or(0);
-            let is_personal = cat == 22 || grp == 340;
-            let is_unit = cat == 22 || matches!(grp, 12 | 186 | 340 | 448 | 649 | 4137) || it.type_id == 23;
+            let is_personal =
+                cat == 22 || grp == fitting_containers_ships::GROUP_SECURE_CARGO_CONTAINER;
+            let is_unit = cat == 22
+                || fitting_containers_ships::is_container_group(grp, it.type_id)
+                || grp == fitting_containers_ships::GROUP_WRECK;
             let is_fleet_auth = !is_personal
-                && snap.fleets.values().any(|f| f.members.contains(&char_id) && f.members.contains(&it.owner_id))
+                && crate::router::binding_auth::are_characters_in_same_fleet_in_snap(
+                    snap,
+                    char_id,
+                    it.owner_id,
+                )
                 && fleet_shipping_authorized;
             let is_auth = session.has_gm_role() || it.owner_id == char_id || it.owner_id == 0 || is_fleet_auth;
             if is_unit && !session.has_gm_role() {
@@ -1829,7 +1843,11 @@ fn handle_list_impl(
                             client_error: None,
                         });
                     }
-                    let max_range = if cat == 22 { 5_000.0 } else { 2_500.0 };
+                    let max_range = if cat == 22 {
+                        fitting_containers_ships::MAX_SHIPPING_STORAGE_RANGE_M
+                    } else {
+                        fitting_containers_ships::MAX_IN_SPACE_CONTAINER_RANGE_M
+                    };
                     let ship_id = session.ship_id.unwrap_or(0);
                     if let Some(edge_dist) =
                         edge_distance_in_space_snap(ctx, snap, sys_id, ship_id, bound_loc_id, it.type_id)
