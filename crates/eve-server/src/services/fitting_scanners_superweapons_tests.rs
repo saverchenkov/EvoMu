@@ -1121,7 +1121,7 @@ async fn superweapons_rpc_args_and_jump_clone_cancel_offerer_target_state_edges(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn issue_1509_cmb74_pve135_scanner_slot_filtering_and_tether_dbuff_constants() {
     let mut sde = (*shared_sde()).clone();
-    let cargo_scan_t = custom_inv_type(&sde, 999_509_47, 47, 7, "Test Cargo Scanner", &[(125, 30_000.0)]);
+    let cargo_scan_t = custom_inv_type(&sde, 999_509_47, 47, 7, "Test Cargo Scanner", &[(126, 30_000.0)]);
     let ship_scan_t = custom_inv_type(&sde, 999_509_48, 48, 7, "Test Ship Scanner", &[(125, 30_000.0)]);
     let rig_t = custom_inv_type(&sde, 999_509_92, 773, 7, "Test Rig", &[]);
     let sub_t = custom_inv_type(&sde, 999_509_25, 958, 32, "Test Subsystem", &[]);

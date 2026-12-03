@@ -543,11 +543,10 @@ pub(crate) fn apply_active_dbuffs_and_system_effects_to_ship_attrs_excluding(
         }
         let mut snap_eff_items: Vec<(i64, TypeId)> = ctx.db.with_snapshot(|snap| {
             snap.items
-                .values()
+                .items_in_location(sys_id as i64)
                 .filter(|i| {
-                    i.location_id == sys_id as i64
-                        && (matches!(i.type_id, 47378..=47392)
-                            || ctx.sde.types.get(&i.type_id).is_some_and(|t| t.group_id == 920))
+                    matches!(i.type_id, 47378..=47392)
+                        || ctx.sde.types.get(&i.type_id).is_some_and(|t| t.group_id == 920)
                 })
                 .map(|i| (i.item_id, i.type_id))
                 .collect()

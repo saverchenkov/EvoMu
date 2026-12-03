@@ -404,24 +404,31 @@ fn handle_run_moon_process_cycle_for_tower(
         // Deduct required resources from fuel items stored inside the tower when present.
         for &(req_type_id, req_qty) in &fuel_reqs {
             let mut rem = i64::from(req_qty);
-            let mut empty_ids = Vec::new();
-            for (&iid, item) in snap.items.iter_mut() {
+            let mut fuel_stacks: Vec<(i64, i64, i32)> = snap
+                .items
+                .items_in_location(tower_id)
+                .filter(|item| item.type_id == req_type_id && item.quantity > 0)
+                .map(|item| (item.item_id, item.owner_id, item.quantity))
+                .collect();
+            fuel_stacks.sort_unstable_by_key(|&(iid, _, _)| iid);
+            for (iid, owner_id, avail) in fuel_stacks {
                 if rem <= 0 {
                     break;
                 }
-                if item.location_id == tower_id && item.type_id == req_type_id && item.quantity > 0
-                {
-                    let take_i64 = i64::from(item.quantity).min(rem);
-                    let take = i32::try_from(take_i64).unwrap_or(item.quantity);
-                    item.quantity -= take;
-                    rem -= i64::from(take);
-                    if item.quantity <= 0 {
-                        empty_ids.push(iid);
-                    }
+                let take = i32::try_from(i64::from(avail).min(rem)).unwrap_or(avail);
+                if take <= 0 {
+                    continue;
                 }
-            }
-            for iid in empty_ids {
-                snap.items.remove(&iid);
+                let mut opts = eve_db::ConsumeExactOptions::for_owner_exact(
+                    None,
+                    owner_id,
+                    eve_db::ItemClassPolicy::ExactBlueprintOrSingleton,
+                );
+                opts.reject_fitted = false;
+                opts.reject_non_empty_container = false;
+                if snap.consume_exact_item_quantity(iid, take, opts).is_ok() {
+                    rem -= i64::from(take);
+                }
             }
         }
 
@@ -444,13 +451,12 @@ fn handle_run_moon_process_cycle_for_tower(
             .get(&tower_id)
             .map(|s| s.linked_resources.clone())
             .unwrap_or_default();
-        for (&iid, item) in &snap.items {
-            if item.location_id == tower_id
-                && item.type_id == 14_343
-                && snap.orbital_provision_types.contains_key(&iid)
-                && !linked_silos.contains(&iid)
+        for item in snap.items.items_in_location(tower_id) {
+            if item.type_id == 14_343
+                && snap.orbital_provision_types.contains_key(&item.item_id)
+                && !linked_silos.contains(&item.item_id)
             {
-                linked_silos.push(iid);
+                linked_silos.push(item.item_id);
             }
         }
 
@@ -481,17 +487,14 @@ fn handle_run_moon_process_cycle_for_tower(
                 cap_units_f as i64
             };
 
-            let existing_stack_id = snap
-                .items
-                .values()
-                .find(|it| it.location_id == silo_id && it.type_id == prov_type_id)
-                .map(|it| it.item_id);
-            let current_units: i64 = snap
-                .items
-                .values()
-                .filter(|it| it.location_id == silo_id)
-                .map(|it| i64::from(it.quantity.max(0)))
-                .sum();
+            let mut existing_stack_id = None;
+            let mut current_units: i64 = 0;
+            for it in snap.items.items_in_location(silo_id) {
+                if existing_stack_id.is_none() && it.type_id == prov_type_id {
+                    existing_stack_id = Some(it.item_id);
+                }
+                current_units = current_units.saturating_add(i64::from(it.quantity.max(0)));
+            }
             let room_units = max_units.saturating_sub(current_units).max(0);
             let added_qty_opt = (room_units > 0)
                 .then(|| harvest_amount_default.as_i64().min(room_units))
@@ -876,8 +879,7 @@ pub fn handle(
                                     .unwrap_or(16_634);
                                 let stored_qty: i64 = snap
                                     .items
-                                    .values()
-                                    .filter(|it| it.location_id == silo_id)
+                                    .items_in_location(silo_id)
                                     .map(|it| i64::from(it.quantity.max(0)))
                                     .sum();
                                 let cap = compute_silo_capacity(ctx, snap, silo_id) as i64;

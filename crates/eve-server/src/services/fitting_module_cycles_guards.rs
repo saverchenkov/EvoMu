@@ -192,6 +192,17 @@ mod module_group_ids {
         DOT_LAUNCHER_4805,
         DOT_LAUNCHER_4807,
     ];
+    /// EWAR groups handled by `combat_weapons::handle_weapons_after_cloak_guard`
+    /// (`52 | 65 | 201 | 208 | 291 | 379`). Excludes `68 | 71 | 1672` (Nosferatu,
+    /// Neutralizer, Grappler), which must continue through `run_standard_module_cycle`.
+    pub(super) const CONVOY_OR_CONTAINER_EWAR_GROUPS: &[u32] = &[
+        WARP_SCRAMBLER,
+        STASIS_WEB,
+        ECM,
+        SENSOR_DAMPENER,
+        WEAPON_DISRUPTOR,
+        TARGET_PAINTER,
+    ];
     pub(super) const AOE_OR_BOMB_LAUNCHER_GROUPS: &[u32] = &[DEFENDER_LAUNCHER, BOMB_LAUNCHER];
     pub(super) const TARGETED_EWAR_GROUPS: &[u32] = &[
         WARP_SCRAMBLER,
@@ -349,8 +360,10 @@ pub(crate) fn classify_module_group(group_id: u32) -> ModuleCycleClass {
     let is_burst_or_scanner = g::BURST_OR_SCANNER_GROUPS.contains(&group_id);
     let is_targeted_aggression =
         is_weapon || is_targeted_ewar || g::EXTRA_TARGETED_AGGRESSION_GROUPS.contains(&group_id);
-    let is_convoy_or_container_combat_ewar =
-        is_weapon || is_targeted_ewar || is_smartbomb || is_aoe_or_bomb_launcher;
+    let is_convoy_or_container_combat_ewar = is_weapon
+        || g::CONVOY_OR_CONTAINER_EWAR_GROUPS.contains(&group_id)
+        || is_smartbomb
+        || is_aoe_or_bomb_launcher;
     let is_special_weapon_route = g::SPECIAL_WEAPON_ROUTE_GROUPS.contains(&group_id);
     let forbids_self_target = is_remote_logistics || is_targeted_ewar;
     let requires_explicit_target_without_fof =

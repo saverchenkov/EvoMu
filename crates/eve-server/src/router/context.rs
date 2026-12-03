@@ -3158,9 +3158,8 @@ impl ServerContext {
             let charges_changed = !existing.modules.is_empty()
                 && self.db.with_snapshot(|s| {
                     let mut slot_charges: HashMap<u16, (u32, u32)> = HashMap::new();
-                    for it in s.items.values() {
-                        if it.location_id == ship_id
-                            && (11..=34).contains(&(it.flag as u16))
+                    for it in s.items.items_in_location(ship_id) {
+                        if (11..=34).contains(&(it.flag as u16))
                             && it.quantity > 0
                             && self.sde.types.get(&it.type_id).is_some_and(|t| t.category_id == 8)
                         {

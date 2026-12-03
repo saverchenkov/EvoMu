@@ -2376,12 +2376,20 @@ pub(crate) async fn try_handle_mercden_remote_shield_repair(
             eve_proto::ClientError::user(eve_proto::UserErrorKey::ShipCloaked),
         ));
     }
-    if sys
+    let Some(cs) = sys
         .get_combat_state(ship_id)
         .await
         .map_err(|err| map_mercden_actor_err(ship_id, char_id, sys_id, err))?
-        .is_some_and(|cs| cs.is_tethered)
-    {
+    else {
+        return Err(BridgeRpcError::ship_not_in_space(
+            ship_id,
+            Some(char_id),
+            Some(sys_id),
+            "Activate",
+            format!("Ship {ship_id} is not spawned in solar system {sys_id}"),
+        ));
+    };
+    if cs.is_tethered {
         return Err(BridgeRpcError { code: "Tethered".into(), message: "Cannot activate remote assistance module while tethered".into(), client_error: None });
     }
     let (is_overloaded, max_range, cap_need) = {
@@ -2393,7 +2401,19 @@ pub(crate) async fn try_handle_mercden_remote_shield_repair(
         let cap_need = mod_state.get_attribute(attr_ids::CAPACITOR_NEED, &ctx.sde);
         (is_overloaded, max_range, cap_need)
     };
-    let attacker_pos = sys.get_ball_snapshot(ship_id).await.ok().flatten().map(|(_, b)| b.position);
+    let attacker_pos = match sys.get_ball_snapshot(ship_id).await {
+        Ok(Some((_, b))) => Some(b.position),
+        Ok(None) => {
+            return Err(BridgeRpcError::ship_not_in_space(
+                ship_id,
+                Some(char_id),
+                Some(sys_id),
+                "Activate",
+                format!("Ship {ship_id} is not spawned in solar system {sys_id}"),
+            ));
+        }
+        Err(err) => return Err(map_mercden_actor_err(ship_id, char_id, sys_id, err)),
+    };
     let target_info = ctx.db.with_snapshot(|s| {
         s.structures
             .get(&target_id)
@@ -2444,26 +2464,7 @@ pub(crate) async fn try_handle_mercden_remote_shield_repair(
                     format!("Ship {ship_id} is not spawned in solar system {sys_id}"),
                 ));
             }
-            Err(err) => {
-                return Err(match crate::services::inventory_fitting::fitting_module_cycles::classify_actor_rejection(&err) {
-                    crate::services::inventory_fitting::fitting_module_cycles::ActorRejectionKind::ShipNotInSpace => {
-                        BridgeRpcError::ship_not_in_space(
-                            ship_id,
-                            Some(char_id),
-                            Some(sys_id),
-                            "Activate",
-                            err,
-                        )
-                    }
-                    _ => BridgeRpcError::with_client_error(
-                        "SystemUnavailable",
-                        format!("System actor unavailable while debiting Mercenary Den repair capacitor for ship {ship_id}: {err}"),
-                        eve_proto::ClientError::CustomInfo(
-                            "Solar system simulation is temporarily unavailable".to_owned(),
-                        ),
-                    ),
-                });
-            }
+            Err(err) => return Err(map_mercden_actor_err(ship_id, char_id, sys_id, err)),
         }
     }
     let rep_hp = mod_type.default_attributes.get(&68).copied().unwrap_or(1_500.0);

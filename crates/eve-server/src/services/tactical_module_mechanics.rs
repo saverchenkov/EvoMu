@@ -702,11 +702,9 @@ pub(crate) fn deduct_paste_from_cargo_in_snap(
     }
     let mut stack_ids: Vec<i64> = snap
         .items
-        .values()
+        .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
         .filter(|i| {
             i.owner_id == char_id
-                && i.location_id == ship_id
-                && i.flag == InventoryFlag::Cargo
                 && i.type_id == 28668
                 && i.quantity > 0
                 && !snap.is_item_locked_in_contract_or_job(i.item_id)
@@ -755,7 +753,7 @@ pub(crate) fn ship_free_cargo_m3_in_snap(
     for (&aid, &val) in &ship_item.dynamic_attributes {
         fit.ship.base_attributes.insert(aid, val);
     }
-    for it in snap.items.values().filter(|i| i.location_id == ship_id) {
+    for it in snap.items.items_in_location(ship_id) {
         let flag_u16 = it.flag as u16;
         if crate::domain::fitting::is_ship_fitting_slot_flag(it.flag)
             && sde.types.get(&it.type_id).is_some_and(|t| matches!(t.category_id, 7 | 32))
@@ -771,8 +769,8 @@ pub(crate) fn ship_free_cargo_m3_in_snap(
         .max(sde.types.get(&ship_item.type_id).map(|t| t.capacity).unwrap_or(0.0));
     let used_m3: f64 = snap
         .items
-        .values()
-        .filter(|i| i.location_id == ship_id && i.flag == InventoryFlag::Cargo && i.quantity > 0)
+        .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
+        .filter(|i| i.quantity > 0)
         .map(|i| {
             let unit_vol = sde.types.get(&i.type_id).map(|t| t.volume.max(0.0)).unwrap_or(0.0);
             unit_vol * (i.quantity as f64)
@@ -793,7 +791,7 @@ pub(crate) fn restore_paste_to_cargo_in_snap(
     if amount <= 0 || !snap.items.contains_key(&ship_id) {
         return 0;
     }
-    let existing_stack_id = snap
+    let mut existing_stacks: Vec<i64> = snap
         .items
         .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
         .filter(|i| {
@@ -803,34 +801,45 @@ pub(crate) fn restore_paste_to_cargo_in_snap(
                 && !snap.is_item_locked_in_contract_or_job(i.item_id)
         })
         .map(|i| i.item_id)
-        .min();
-    if let Some(pid) = existing_stack_id {
+        .collect();
+    // Sort ascending for deterministic stack restoration without risking `i32` overflow.
+    existing_stacks.sort_unstable();
+    let mut rem = amount;
+    for pid in existing_stacks {
+        if rem <= 0 {
+            break;
+        }
         if let Some(p_item) = snap.items.get_mut(&pid) {
-            p_item.quantity += amount;
-            p_item.version += 1;
-            return amount;
+            let headroom = (i32::MAX - p_item.quantity.max(0)).min(rem);
+            if headroom > 0 {
+                p_item.quantity = p_item.quantity.checked_add(headroom).unwrap_or(i32::MAX);
+                p_item.version += 1;
+                rem -= headroom;
+            }
         }
     }
-    snap.next_entity_id += 1;
-    let new_id = snap.next_entity_id;
-    snap.items.insert(
-        new_id,
-        InventoryItemRecord {
-            item_id: new_id,
-            type_id: 28668,
-            owner_id: char_id,
-            location_id: ship_id,
-            flag: InventoryFlag::Cargo,
-            quantity: amount,
-            singleton: false,
-            version: 1,
-            dynamic_attributes: HashMap::new(),
-            source_mutaplasmid_id: None,
-            insured_payout_isk: 0.0,
-            is_blueprint_copy: false,
-            blueprint_runs_remaining: None,
-        },
-    );
+    if rem > 0 {
+        snap.next_entity_id += 1;
+        let new_id = snap.next_entity_id;
+        snap.items.insert(
+            new_id,
+            InventoryItemRecord {
+                item_id: new_id,
+                type_id: 28668,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::Cargo,
+                quantity: rem,
+                singleton: false,
+                version: 1,
+                dynamic_attributes: HashMap::new(),
+                source_mutaplasmid_id: None,
+                insured_payout_isk: 0.0,
+                is_blueprint_copy: false,
+                blueprint_runs_remaining: None,
+            },
+        );
+    }
     amount
 }
 
@@ -895,7 +904,7 @@ pub fn evaluate_ship_thermodynamics(
             fit.ship.base_attributes.insert(aid, val);
         }
         let mut online_hi_mid_low = 0usize;
-        for it in snap.items.values().filter(|i| i.location_id == ship_id) {
+        for it in snap.items.items_in_location(ship_id) {
             let flag_u16 = it.flag as u16;
             if !crate::domain::fitting::is_ship_fitting_slot_flag(it.flag) {
                 continue;

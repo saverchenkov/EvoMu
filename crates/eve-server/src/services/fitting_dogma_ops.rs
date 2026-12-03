@@ -1549,7 +1549,7 @@ pub(crate) async fn commit_single_module_nanite_repair(
     duration_s: f64,
 ) -> bool {
     let deduct_ok = ctx.db.try_with_mut_snapshot(|snap| {
-        let avail: i32 = snap
+        let avail: i64 = snap
             .items
             .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
             .filter(|i| {
@@ -1559,9 +1559,9 @@ pub(crate) async fn commit_single_module_nanite_repair(
                     && i.quantity > 0
                     && !snap.is_item_locked_in_contract_or_job(i.item_id)
             })
-            .map(|i| i.quantity)
+            .map(|i| i64::from(i.quantity))
             .sum();
-        if avail < initial_paste {
+        if avail < i64::from(initial_paste) {
             return Err(());
         }
         crate::services::tactical_module_mechanics::deduct_paste_from_cargo_in_snap(

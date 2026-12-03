@@ -5907,5 +5907,243 @@ fn issue_1509_rt68_canonical_module_activate_event_matches_sde() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_1509_nosferatu_neutralizer_and_grappler_do_not_route_to_weapons_on_containers() {
+    for gid in [68_u32, 71, 1672] {
+        let cls = classify_module_group(gid);
+        assert!(cls.is_targeted_ewar);
+        assert!(
+            !cls.is_convoy_or_container_combat_ewar,
+            "group {gid} is not handled by combat_weapons and must not route to RouteToWeapons"
+        );
+    }
+    for gid in [52_u32, 65, 201, 208, 291, 379] {
+        let cls = classify_module_group(gid);
+        assert!(
+            cls.is_convoy_or_container_combat_ewar,
+            "combat_weapons-backed EWAR group {gid} should route on convoy/container targets"
+        );
+    }
+
+    let low_sys_id = 30_002_509_u32;
+    let hull_tid = 998_600_u32;
+    let nos_tid = 998_601_u32;
+    let neut_tid = 998_602_u32;
+    let grap_tid = 998_603_u32;
+    let disruptor_tid = 998_604_u32;
+    let c340_tid = 998_610_u32;
+    let c448_tid = 998_611_u32;
+    let c4644_tid = 998_612_u32;
+
+    let ctx = test_ctx_with_custom(|sde| {
+        let mut low_sys = sde.solar_systems.get(&30_000_142).expect("seed sys").clone();
+        low_sys.solar_system_id = low_sys_id;
+        low_sys.security_status = -0.4;
+        sde.solar_systems.insert(low_sys_id, low_sys);
+
+        let hull_t = custom_inv_type(
+            sde,
+            hull_tid,
+            27,
+            6,
+            500.0,
+            1_000.0,
+            "Test EWAR Cruiser",
+            &[
+                (attr_ids::HI_SLOTS, 8.0),
+                (attr_ids::MED_SLOTS, 8.0),
+                (attr_ids::CPU_OUTPUT, 10_000.0),
+                (attr_ids::POWER_OUTPUT, 100_000.0),
+                (attr_ids::CAPACITOR_CAPACITY, 5_000.0),
+                (attr_ids::MAX_LOCKED_TARGETS, 7.0),
+                (attr_ids::MAX_TARGET_RANGE, 100_000.0),
+            ],
+        );
+        sde.types.insert(hull_tid, hull_t);
+
+        for (tid, gid, name, extra_attrs) in [
+            (nos_tid, 68_u32, "Test Energy Nosferatu", &[(90_u16, 40.0)][..]),
+            (neut_tid, 71_u32, "Test Energy Neutralizer", &[(97_u16, 50.0)][..]),
+            (grap_tid, 1672_u32, "Test Stasis Grappler", &[(20_u16, -80.0)][..]),
+            (disruptor_tid, 52_u32, "Test Warp Disruptor", &[(103_u16, 1.0)][..]),
+        ] {
+            let mut attrs = vec![(6_u16, 15.0), (54_u16, 20_000.0), (73_u16, 5_000.0)];
+            attrs.extend_from_slice(extra_attrs);
+            let mut m = custom_inv_type(sde, tid, gid, 7, 5.0, 0.0, name, &attrs);
+            m.effect_ids = vec![13, 16];
+            sde.types.insert(tid, m);
+        }
+        for (tid, gid, name) in [
+            (c340_tid, 340_u32, "Secure Cargo Container"),
+            (c448_tid, 448_u32, "Audit Log Secure Container"),
+            (c4644_tid, 4644_u32, "Skyhook or Special Container"),
+        ] {
+            sde.types
+                .insert(tid, custom_inv_type(sde, tid, gid, 2, 100.0, 1_000.0, name, &[]));
+        }
+    });
+
+    let char_id = 97_998_001_i64;
+    let ship_id = 1_097_998_001_i64;
+    let nos_id = 1_097_998_011_i64;
+    let neut_id = 1_097_998_012_i64;
+    let grap_id = 1_097_998_013_i64;
+    let disr_id = 1_097_998_014_i64;
+    let cont_340_id = 1_097_998_020_i64;
+    let cont_448_id = 1_097_998_021_i64;
+    let cont_4644_id = 1_097_998_022_i64;
+    let convoy_id = 1_097_998_030_i64;
+
+    ensure_char(&ctx, char_id, 98_000_001, low_sys_id, ship_id);
+    insert_item(&ctx, ship_id, hull_tid, char_id, 0, InventoryFlag::Hangar, 1, true);
+    insert_item(&ctx, nos_id, nos_tid, char_id, ship_id, InventoryFlag::HiSlot0, 1, true);
+    insert_item(&ctx, neut_id, neut_tid, char_id, ship_id, InventoryFlag::HiSlot1, 1, true);
+    insert_item(&ctx, grap_id, grap_tid, char_id, ship_id, InventoryFlag::MedSlot0, 1, true);
+    insert_item(&ctx, disr_id, disruptor_tid, char_id, ship_id, InventoryFlag::MedSlot1, 1, true);
+    insert_item(&ctx, cont_340_id, c340_tid, 98_000_009, i64::from(low_sys_id), InventoryFlag::None, 1, true);
+    insert_item(&ctx, cont_448_id, c448_tid, 98_000_009, i64::from(low_sys_id), InventoryFlag::None, 1, true);
+    insert_item(&ctx, cont_4644_id, c4644_tid, 98_000_009, i64::from(low_sys_id), InventoryFlag::None, 1, true);
+    ctx.db.with_mut_snapshot(|snap| {
+        for mid in [nos_id, neut_id, grap_id, disr_id] {
+            snap.module_online_states.insert(mid, true);
+        }
+    });
+    ctx.invalidate_ship_fitting(ship_id);
+    crate::services::combat_crimewatch::set_char_safety_level(
+        &ctx,
+        char_id,
+        crate::services::combat_crimewatch::SafetyLevel::Red,
+    );
+
+    ctx.living_world.register_convoy(crate::living_world::LivingWorldConvoy {
+        convoy_id,
+        archetype: crate::living_world::NpcArchetype::HaulerConvoy,
+        ship_type_id: 587,
+        origin_system_id: low_sys_id,
+        current_system_id: low_sys_id,
+        destination_system_id: low_sys_id,
+        destination_station_id: 60_003_760,
+        cargo_type_id: 34,
+        cargo_quantity: 100,
+        lod_level: 2,
+        destroyed: false,
+    });
+
+    spawn_ship(&ctx, low_sys_id, ship_id, hull_tid, char_id, 5_000.0).await;
+    let sys = ctx.systems.get_or_spawn(low_sys_id);
+    sys.spawn_ball_with_meta(
+        Ball {
+            id: cont_340_id,
+            type_id: c340_tid,
+            position: DVec3::new(1_500.0, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 1.0,
+            mass: 50_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        },
+        CombatState {
+            capacitor: 250.0,
+            max_capacitor: 250.0,
+            ..Default::default()
+        },
+        SlimItemMeta {
+            group_id: 340,
+            category_id: 2,
+            owner_id: 98_000_009,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    sys.add_target_lock(
+        ship_id,
+        eve_destiny::TargetLock {
+            target_id: cont_340_id,
+            lock_time_ms: 100.0,
+            remaining_lock_ms: 0.0,
+            locked: true,
+            max_range_m: Some(50_000.0),
+        },
+    )
+    .await
+    .unwrap();
+
+    for target_id in [cont_340_id, cont_448_id, cont_4644_id, convoy_id] {
+        for (mod_id, tid) in [(nos_id, nos_tid), (neut_id, neut_tid), (grap_id, grap_tid)] {
+            let mod_type = ctx.sde.types.get(&tid).unwrap();
+            let routing = check_cycle_safety_and_weapon_routing(
+                &ctx,
+                &sys,
+                low_sys_id,
+                char_id,
+                ship_id,
+                mod_id,
+                tid,
+                mod_type,
+                false,
+                true,
+                "Activate",
+                "targetAttack",
+                Some(target_id),
+            )
+            .await;
+            assert!(
+                matches!(routing, CycleSafetyRouting::Continue),
+                "group {} targeting {target_id} must continue to standard cycle, not RouteToWeapons",
+                mod_type.group_id
+            );
+        }
+        let disr_type = ctx.sde.types.get(&disruptor_tid).unwrap();
+        let disr_routing = check_cycle_safety_and_weapon_routing(
+            &ctx,
+            &sys,
+            low_sys_id,
+            char_id,
+            ship_id,
+            disr_id,
+            disruptor_tid,
+            disr_type,
+            false,
+            true,
+            "Activate",
+            "warpDisruptStart",
+            Some(target_id),
+        )
+        .await;
+        assert!(
+            matches!(disr_routing, CycleSafetyRouting::RouteToWeapons),
+            "Warp Disruptor targeting {target_id} must still route through RouteToWeapons"
+        );
+    }
+
+    let mut sess = SessionState {
+        user_id: Some(char_id as u64),
+        character_id: Some(char_id),
+        corporation_id: Some(98_000_001),
+        solar_system_id: Some(low_sys_id),
+        ship_id: Some(ship_id),
+        ..Default::default()
+    };
+    let kw = HashMap::new();
+    for (mod_id, label) in [(nos_id, "Nosferatu"), (neut_id, "Neutralizer"), (grap_id, "Grappler")] {
+        handle_module_cycles(
+            &ctx,
+            &mut sess,
+            None,
+            "dogmaIM",
+            "Activate",
+            &[PyRep::Integer(mod_id), PyRep::String("activate".into()), PyRep::Integer(cont_340_id)],
+            &kw,
+        )
+        .await
+        .unwrap()
+        .unwrap_or_else(|e| panic!("{label} targeting Secure Container must succeed, got {e:?}"));
+    }
+}
+
+
 
 
