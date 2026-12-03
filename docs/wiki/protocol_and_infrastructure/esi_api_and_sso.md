@@ -262,8 +262,8 @@ Ledger rows: `feat:esi.core.sso-tokens`, `feat:esi.core.rate-limits`, `feat:esi.
 | [`pkce_and_sso_edge_tests.rs`](../../../crates/eve-db/src/pkce_and_sso_edge_tests.rs) | PKCE code and token lifecycle in `eve-db` |
 | [`http_transport_and_auth_tests.rs`](../../../crates/eve-server/src/esi/http_transport_and_auth_tests.rs), [`router_unit_tests.rs`](../../../crates/eve-server/src/esi/router_unit_tests.rs) | Router pipeline, scope and role guards, error limit |
 | [`full_endpoint_catalog_tests.rs`](../../../crates/eve-server/src/esi/full_endpoint_catalog_tests.rs), [`openapi_unit_tests.rs`](../../../crates/eve-server/src/esi/openapi_unit_tests.rs) | Catalogue coverage and schema validation |
-| [`esi.rs`](../../../crates/eve-server/tests/it/esi.rs), [`esi_full.rs`](../../../crates/eve-server/tests/it/esi_full.rs), [`esi_fleets.rs`](../../../crates/eve-server/tests/it/esi_fleets.rs), [`esi_ui_and_features.rs`](../../../crates/eve-server/tests/it/esi_ui_and_features.rs) | Integration tests over live server state |
-| [`bug_reporting_tests.rs`](../../../crates/eve-server/src/bug_reporting_tests.rs), [`client_bug_reporting_suite.rs`](../../../crates/eve-server/tests/it/client_bug_reporting_suite.rs) | Bug-report endpoints and queue limits |
+| [`esi.rs`](../../../crates/eve-server-it/tests/it/esi.rs), [`esi_full.rs`](../../../crates/eve-server-it/tests/it/esi_full.rs), [`esi_fleets.rs`](../../../crates/eve-server-it/tests/it/esi_fleets.rs), [`esi_ui_and_features.rs`](../../../crates/eve-server-it/tests/it/esi_ui_and_features.rs) | Integration tests over live server state |
+| [`bug_reporting_tests.rs`](../../../crates/eve-server/src/bug_reporting_tests.rs), [`client_bug_reporting_suite.rs`](../../../crates/eve-server-it/tests/it/client_bug_reporting_suite.rs) | Bug-report endpoints and queue limits |
 
 ---
 

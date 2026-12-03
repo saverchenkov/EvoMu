@@ -260,9 +260,9 @@ Tests:
 
 - [`ledger_unit_tests.rs`](../../../crates/eve-db/src/ledger_unit_tests.rs) — journal writer and market fill journaling in `eve-db`.
 - [`wallet_ledger_tests.rs`](../../../crates/eve-server/src/services/wallet_ledger_tests.rs), [`wallet_serverops_tests.rs`](../../../crates/eve-server/src/services/wallet_serverops_tests.rs) — handler unit tests.
-- [`wallet_ledger_complete.rs`](../../../crates/eve-server/tests/it/wallet_ledger_complete.rs) — `GetTransactions` and `GiveCashFromCorpAccount` over the RPC path.
-- [`wallet_serverops_complete.rs`](../../../crates/eve-server/tests/it/wallet_serverops_complete.rs) — `GiveCash` and `OnAccountChange`.
-- [`character_esi_wallet_loyalty.rs`](../../../crates/eve-server/tests/it/character_esi_wallet_loyalty.rs) — ESI wallet routes.
+- [`wallet_ledger_complete.rs`](../../../crates/eve-server-it/tests/it/wallet_ledger_complete.rs) — `GetTransactions` and `GiveCashFromCorpAccount` over the RPC path.
+- [`wallet_serverops_complete.rs`](../../../crates/eve-server-it/tests/it/wallet_serverops_complete.rs) — `GiveCash` and `OnAccountChange`.
+- [`character_esi_wallet_loyalty.rs`](../../../crates/eve-server-it/tests/it/character_esi_wallet_loyalty.rs) — ESI wallet routes.
 
 ---
 
