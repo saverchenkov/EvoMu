@@ -1523,6 +1523,10 @@ def _render_markdown_issue(
     env_fault = classify_environment_fault(bundle)
 
     sig_line = f"**Signature Hash:** `0x{unsigned_hash:016x}` (or `{stack_hash}`)"
+    comp_hash = canonical_client_python_component_hash(bundle)
+    if comp_hash is not None and comp_hash != stack_hash:
+        comp_u = comp_hash & 0xFFFFFFFFFFFFFFFF
+        sig_line += f" | **Canonical Hash:** `0x{comp_u:016x}`"
     if legacy_hashes:
         raw_unsigned = legacy_hashes[0] & 0xFFFFFFFFFFFFFFFF
         sig_line += f" | **Client Stack Hash:** `0x{raw_unsigned:016x}`"
@@ -1766,7 +1770,7 @@ def format_occurrence_comment(
     build_info = _extract_build_info(bundle)
 
     lines = [
-        f"### 🔁 New Incident Occurrence (#{total_occurrences})",
+        f"### 🔁 +1 Sighting (Occurrence #{total_occurrences})",
         f"- **Timestamp:** `{timestamp}`",
         f"- **Pilot:** `{char_name}` in `{system_name}`",
         f"- **Ship:** `{ship_name}`",
@@ -1967,16 +1971,73 @@ def _compile_path_prefix_re(
     return re.compile(body, re.IGNORECASE if icase else 0)
 
 
+def _load_public_denylist_tokens(
+    denylist_path: Optional[Union[str, os.PathLike[str]]] = None,
+) -> List[str]:
+    """Load non-empty sensitive tokens from EVOMU_PUBLIC_DENYLIST_FILE or `~/.evomu_public_denylist.txt`."""
+    candidates: List[Path] = []
+    if denylist_path is not None:
+        raw_p = str(denylist_path).strip()
+        if raw_p:
+            candidates.append(Path(raw_p))
+    else:
+        env_p = str(os.environ.get("EVOMU_PUBLIC_DENYLIST_FILE") or "").strip()
+        if env_p:
+            candidates.append(Path(env_p))
+        else:
+            try:
+                candidates.append(Path.home() / ".evomu_public_denylist.txt")
+            except (RuntimeError, OSError):
+                pass
+    tokens: List[str] = []
+    seen: Set[str] = set()
+    for p in candidates:
+        try:
+            if not p.is_file():
+                continue
+            for raw_line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                tok = raw_line.strip()
+                if not tok or tok.startswith("#") or len(tok) < 3:
+                    continue
+                low = tok.lower()
+                if low not in seen:
+                    seen.add(low)
+                    tokens.append(tok)
+        except OSError:
+            continue
+    tokens.sort(key=len, reverse=True)
+    return tokens
+
+
+def _compile_denylist_token_pattern(tok: str) -> re.Pattern[str]:
+    if re.fullmatch(r"[A-Za-z0-9_-]+", tok):
+        return re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(tok)}(?![A-Za-z0-9_-])", re.IGNORECASE)
+    return re.compile(re.escape(tok), re.IGNORECASE)
+
+
+def find_public_denylist_violations(
+    text: str,
+    *,
+    denylist_path: Optional[Union[str, os.PathLike[str]]] = None,
+) -> List[str]:
+    """Return any configured public-repo denylist tokens still present in `text`."""
+    if not text:
+        return []
+    hits: List[str] = []
+    for tok in _load_public_denylist_tokens(denylist_path):
+        if _compile_denylist_token_pattern(tok).search(text):
+            hits.append(tok)
+    return hits
+
+
 def sanitize_github_text(
     text: str,
     *,
     home_dir: Optional[Union[str, os.PathLike[str]]] = None,
     repo_root: Optional[Union[str, os.PathLike[str]]] = None,
+    denylist_path: Optional[Union[str, os.PathLike[str]]] = None,
 ) -> str:
-    """Redacts local repo/worktree/home paths, local login names, hostnames, and SSH keys before GitHub sync.
-
-    Applied strictly to rendered GitHub issue/comment titles and bodies — never to bundle signature hashes.
-    """
+    """Redacts local repo/worktree/home paths, local login names, hostnames, SSH keys, and public denylist tokens."""
     if not text:
         return text
 
@@ -2123,6 +2184,9 @@ def sanitize_github_text(
             u_pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(uv)}(?![A-Za-z0-9_-])", re.IGNORECASE)
             out = u_pat.sub("<user>", out)
 
+    for tok in _load_public_denylist_tokens(denylist_path):
+        out = _compile_denylist_token_pattern(tok).sub("<redacted>", out)
+
     return out
 
 
@@ -2131,6 +2195,9 @@ def _run_gh_with_body_file(base_cmd: List[str], body: str) -> subprocess.Complet
     `CreateProcessW` 32,767-char command-line limits (`WinError 206`) and console codepage issues.
     """
     safe_body = _cap_markdown_body(sanitize_github_text(body), MAX_GITHUB_BODY_CHARS)
+    violations = find_public_denylist_violations(safe_body)
+    if violations:
+        raise RuntimeError(f"Blocked GitHub post: residual public denylist token(s) detected ({len(violations)}).")
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".md", delete=False) as tf:
         tf.write(safe_body)
         body_path = tf.name
@@ -2301,12 +2368,14 @@ def _lookup_issue_cache(
     return hits
 
 
-_MANUAL_RECENT_TTL_SEC = 600.0
+DEFAULT_ISSUE_COMMENT_COOLDOWN_SEC = 3600.0
+_MANUAL_RECENT_TTL_SEC = 14.0 * 86400.0
 _MANUAL_SYMPTOM_KINDS = frozenset({
     "ui_state_desync",
     "broken_game_mechanic",
     "blank_or_stuck_window",
     "agent_diagnosed_bug",
+    "client_exception",
 })
 _MANUAL_SEMANTIC_STOPWORDS = frozenset({
     "the", "a", "an", "in", "on", "at", "to", "for", "of", "by", "from", "with",
@@ -2316,21 +2385,93 @@ _MANUAL_SEMANTIC_STOPWORDS = frozenset({
     "instead", "without", "than", "above", "below", "wnd", "window", "dlg", "dialog",
     "panel", "modal", "button", "btn", "ui", "state", "desync", "bug", "report",
     "playtester", "broken", "game", "mechanic", "blank", "agent", "diagnosed",
+    "click", "clicked", "clicking", "click_xy", "click_widget", "drag", "dragged",
+    "dragging", "drag_widget", "type_text", "open_neocom", "open_window", "close_window",
+    "show_info", "xy", "silently", "closing", "opening", "pressing", "hover", "popup",
 })
+
+
+def _get_issue_last_commented_at(
+    cache_file: Optional[Union[str, os.PathLike[str]]],
+    repo: str,
+    issue_number: int,
+) -> Optional[float]:
+    if not cache_file or int(issue_number) <= 0:
+        return None
+    data = _load_issue_cache(cache_file)
+    cd_map = (data.get("comment_cooldowns") or {}).get(repo) or {}
+    raw = cd_map.get(str(int(issue_number)))
+    if raw is None:
+        return None
+    try:
+        val = float(raw)
+        return val if val > 0.0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _record_issue_comment_timestamp(
+    cache_file: Optional[Union[str, os.PathLike[str]]],
+    repo: str,
+    issue_number: int,
+    *,
+    now: Optional[float] = None,
+) -> None:
+    if not cache_file or int(issue_number) <= 0:
+        return
+    data = _load_issue_cache(cache_file)
+    cd_by_repo = data.setdefault("comment_cooldowns", {})
+    repo_cd = cd_by_repo.setdefault(repo, {})
+    cur_now = float(now if now is not None else time.time())
+    repo_cd[str(int(issue_number))] = cur_now
+    if len(repo_cd) > 1000:
+        newest = sorted(repo_cd.items(), key=lambda kv: float(kv[1] or 0.0), reverse=True)[:1000]
+        cd_by_repo[repo] = dict(newest)
+    _save_issue_cache(cache_file, data)
+
+
+def normalize_ui_component(subsystem: str, title: str = "") -> str:
+    """Canonicalize UI component/subsystem names (`ui.neocom` == `neocom`, `RegionalMarket / MarketBase` == `RegionalMarket (market / typescroll)`)."""
+    raw = re.sub(r"[\[\]]+", " ", str(subsystem or "").strip())
+    if not raw or raw.lower() in ("client-ui", "gameplay", "none", "unknown"):
+        m_title = re.match(r"^(?:\[[^\]]+\]\s*)*([A-Za-z][A-Za-z0-9_.-]{2,})", str(title or "").strip())
+        if m_title:
+            raw = m_title.group(1)
+    primary = re.split(r"[/|(,]+", raw, maxsplit=1)[0].strip().lower()
+    if primary.startswith("ui."):
+        primary = primary[3:]
+    elif primary.startswith("ui_"):
+        primary = primary[3:]
+    compact = re.sub(r"[^a-z0-9]+", "", primary)
+    for suf in ("window", "panel", "dialog", "wnd", "svc"):
+        if len(compact) > len(suf) + 3 and compact.endswith(suf):
+            compact = compact[: -len(suf)]
+            break
+    return compact or "clientui"
+
+
+def _stem_semantic_token(tok: str) -> str:
+    if tok.isalpha() and len(tok) > 4:
+        if tok.endswith("ies") and len(tok) > 5:
+            return tok[:-3] + "y"
+        if tok.endswith("s") and not tok.endswith("ss"):
+            return tok[:-1]
+    return tok
 
 
 def extract_manual_semantic_tokens(title: str) -> List[str]:
     """Extract canonical semantic content tokens from a manual bug title across LLM rephrasings."""
     s = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", str(title or "").strip())
+    s = re.sub(r"\b(?:click_xy|click_widget|drag_widget|open_neocom|open_window|close_window|type_text|show_info)\b", " ", s, flags=re.IGNORECASE)
     s = re.sub(r"[_-]+", " ", s)
     s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", s)
     s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", s)
     tokens: Set[str] = set()
     for raw_tok in re.findall(r"[a-z0-9]+(?:[./][a-z0-9]+)*", s.lower()):
-        tok = raw_tok
-        if tok.isalpha() and len(tok) > 4 and tok.endswith("s") and not tok.endswith("ss"):
-            tok = tok[:-1]
-        if tok in _MANUAL_SEMANTIC_STOPWORDS:
+        if raw_tok.isdigit():
+            continue
+        tok = _stem_semantic_token(raw_tok)
+        if tok.isdigit() or tok in _MANUAL_SEMANTIC_STOPWORDS:
             continue
         if len(tok) < 2:
             continue
@@ -2339,19 +2480,22 @@ def extract_manual_semantic_tokens(title: str) -> List[str]:
 
 
 def manual_semantic_group(subsystem: str, kind: str, action_error: str = "") -> str:
-    sub = (subsystem or "").strip().lower() or "client-ui"
+    sub = normalize_ui_component(subsystem)
     k = (kind or "").strip().lower()
     k_group = "manual_symptom" if k in _MANUAL_SYMPTOM_KINDS else k
-    err_norm = (action_error or "").strip().lower()[:80]
+    err_clean = re.sub(r"\d+", "<num>", (action_error or "").strip().lower())
+    err_norm = " ".join(err_clean.split())[:80]
     return f"{sub}:{k_group}:{err_norm}"
 
 
 def manual_semantic_match(tokens_a: Sequence[str], tokens_b: Sequence[str]) -> bool:
     """Return True when two manual titles in the same semantic group describe the same UI/game symptom."""
-    set_a = set(tokens_a or ())
-    set_b = set(tokens_b or ())
+    set_a = {_stem_semantic_token(str(t).lower()) for t in (tokens_a or ()) if str(t).strip()} - _MANUAL_SEMANTIC_STOPWORDS
+    set_b = {_stem_semantic_token(str(t).lower()) for t in (tokens_b or ()) if str(t).strip()} - _MANUAL_SEMANTIC_STOPWORDS
     if not set_a or not set_b:
         return False
+    if set_a == set_b:
+        return True
     inter = len(set_a & set_b)
     min_len = min(len(set_a), len(set_b))
     union = len(set_a | set_b)
@@ -2361,13 +2505,15 @@ def manual_semantic_match(tokens_a: Sequence[str], tokens_b: Sequence[str]) -> b
         return False
     jaccard = inter / float(union)
     overlap = inter / float(min_len)
-    return jaccard >= 0.55 or (inter >= 4 and overlap >= 0.75)
+    return jaccard >= 0.45 or (inter >= 4 and overlap >= 0.65)
 
 
 def _bundle_manual_semantic_sig(bundle: Dict[str, Any]) -> Optional[Tuple[str, List[str]]]:
     if not is_manual_report(bundle):
         return None
     if _get_bundle_trace(bundle).strip():
+        return None
+    if _extract_failing_rpc_identity(bundle) is not None:
         return None
     manual = bundle.get("manual_report") or {}
     subsystem = str(manual.get("category_id") or bundle.get("subsystem") or "client-ui")
@@ -2399,7 +2545,13 @@ def _lookup_recent_manual_issue(
     for entry in entries:
         if not isinstance(entry, dict):
             continue
-        if entry.get("group") != group:
+        raw_entry_group = str(entry.get("group") or "")
+        entry_group = raw_entry_group
+        if ":" in raw_entry_group:
+            eg_parts = raw_entry_group.split(":", 2)
+            if len(eg_parts) == 3:
+                entry_group = f"{normalize_ui_component(eg_parts[0])}:{eg_parts[1]}:{eg_parts[2]}"
+        if entry_group != group:
             continue
         try:
             updated_at = float(entry.get("updated_at") or 0.0)
@@ -2447,7 +2599,7 @@ def _record_recent_manual_issue(
         "tokens": list(tokens),
         "updated_at": cur_now,
     })
-    recent_by_repo[repo] = entries[-200:]
+    recent_by_repo[repo] = entries[-400:]
     _save_issue_cache(cache_file, data)
 
 
@@ -2530,9 +2682,42 @@ _RPC_PROPAGATED_EXC_CLASSES = frozenset({
 
 _TELEMETRY_ONLY_RPC_SERVICES = frozenset({"alert", "bugreporter"})
 _RPC_MANUAL_SUBSYSTEMS = frozenset({"macho", "quasar", "quasar-macho", "eve-server"})
-_RPC_MANUAL_KINDS = frozenset({"protocol_error", "server_error", "rpc_error_rate", "rpc_polling_storm"})
+_RPC_MANUAL_KINDS = frozenset({"protocol_error", "protocol_timeout", "server_error", "rpc_error_rate", "rpc_polling_storm"})
 
 _TITLE_SVC_METHOD_RE = re.compile(r"\(([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\)")
+_INLINE_RPC_SVC_METHOD_RE = re.compile(
+    r"(?<![A-Za-z0-9_./\\])([A-Za-z_][A-Za-z0-9_]{1,40})\.([A-Za-z][A-Za-z0-9_]{2,60})(?![A-Za-z0-9_.])"
+)
+_NON_RPC_DOTTED_PREFIXES = frozenset({
+    "self", "cls", "os", "sys", "ui", "log", "logmodule", "stdlogutils",
+    "blue", "carbon", "eve", "uthread", "uthread2", "math", "json", "time",
+    "windowsvc", "viewstatesvc", "servicemanager", "service", "state",
+    "playtester", "http", "https", "fleetsvc",
+})
+_NON_RPC_FILE_SUFFIXES = frozenset({"py", "pyc", "pyj", "rs", "json", "log", "txt", "md", "sqlite", "db", "exe"})
+_RPC_ERROR_CUE_RE = re.compile(
+    r"\b(?:UserError|UnMachoDestination|InvalidBoundObject|UnimplementedRPC|"
+    r"GPSTransportClosed|MachoNet|Quasar|bound\s+object|stale\s+bound|"
+    r"TimeoutException|ServerError|ProtocolError|NotEnoughMoney|NotEnoughCargoSpace|"
+    r"ModuleFitFailed)\b",
+    re.IGNORECASE,
+)
+_RE_BARE_RPC_USER_ERROR_NAMES = re.compile(
+    r"\b(UnMachoDestination|InvalidBoundObject|NotEnoughMoney|NotEnoughCargoSpace|"
+    r"ModuleFitFailed|TargetTooFar|WarpTooShort|TargetNotLocked|ShipInWarp)\b",
+    re.IGNORECASE,
+)
+_BARE_USER_ERROR_CANON = {
+    "unmachodestination": "unmachodestination",
+    "invalidboundobject": "unmachodestination",
+    "notenoughmoney": "notenoughmoney",
+    "notenoughcargospace": "notenoughcargospace",
+    "modulefitfailed": "modulefitfailed",
+    "targettoofar": "targettoofar",
+    "warptooshort": "warptooshort",
+    "targetnotlocked": "targetnotlocked",
+    "shipinwarp": "shipinwarp",
+}
 _TITLE_SINGLE_METHOD_RE = re.compile(r"\(([A-Za-z_][A-Za-z0-9_]*)\)")
 _RPC_STATUS_CODE_RE = re.compile(
     r"\b(UNAUTHENTICATED|PERMISSION_DENIED|UNAVAILABLE|DEADLINE_EXCEEDED|INTERNAL|"
@@ -2617,7 +2802,8 @@ def _extract_rpc_error_class_and_detail(
     if raw:
         ue_key, non_ue = _inspect_client_text_for_user_error(raw)
         if ue_key and not non_ue:
-            return "UserError", ue_key.lower()
+            norm_ue = _BARE_USER_ERROR_CANON.get(ue_key.lower(), ue_key.lower())
+            return "UserError", norm_ue
         m_exc = _RE_EXCEPTION_LABEL.search(raw)
         if m_exc:
             cls_short = m_exc.group(1).split(".")[-1]
@@ -2630,6 +2816,10 @@ def _extract_rpc_error_class_and_detail(
             if cls_short not in _WRAPPER_EXC_CLASSES:
                 rest = _normalize_rpc_exc_detail(cls_short, raw[m_bare_exc.end() :])
                 return cls_short, rest
+        m_bare_ue = _RE_BARE_RPC_USER_ERROR_NAMES.search(raw)
+        if m_bare_ue:
+            norm_bare = _BARE_USER_ERROR_CANON.get(m_bare_ue.group(1).lower(), m_bare_ue.group(1).lower())
+            return "UserError", norm_bare
         m_code = _RPC_STATUS_CODE_RE.search(raw)
         if m_code:
             code = re.sub(r"\s+", "", m_code.group(1)).upper()
@@ -2739,47 +2929,76 @@ def _extract_failing_rpc_identity(bundle: Dict[str, Any]) -> Optional[Tuple[str,
             exc_cls, detail = _extract_rpc_error_from_call_fields(decoded, fallback_texts=fallback_texts)
             return svc, meth, exc_cls, detail
 
-    # 4. Explicit RPC / protocol / server manual reports without failing flight_recorder rows.
-    if is_manual_report(bundle):
+    # 4. Explicit or inline RPC / protocol / server manual reports without failing flight_recorder rows.
+    if is_manual_report(bundle) and not trace:
         cat = str(manual.get("category_id") or bundle.get("subsystem") or "").strip().lower()
         kind = str(manual.get("category_name") or bundle.get("kind") or "").strip().lower()
         stack_key = str(bundle.get("stack_key") or "").strip().lower()
+        title_src = str(manual.get("title") or bundle.get("title") or "").strip()
+        desc_src = str(manual.get("description") or "").strip()
+        summary_src = str(bundle.get("summary") or "").strip()
         is_rpc_manual = (
             cat in _RPC_MANUAL_SUBSYSTEMS
             or kind in _RPC_MANUAL_KINDS
             or any(stack_key.startswith(f"playtester:{sub}:") for sub in _RPC_MANUAL_SUBSYSTEMS)
         )
-        if is_rpc_manual:
-            title_src = str(manual.get("title") or bundle.get("title") or "").strip()
-            svc, meth = "", ""
-            m_pair = _TITLE_SVC_METHOD_RE.search(title_src)
-            if m_pair:
-                svc = m_pair.group(1).lower()
-                meth = m_pair.group(2).lower()
-            else:
-                m_single = _TITLE_SINGLE_METHOD_RE.search(title_src)
-                if m_single:
-                    svc = cat or "rpc"
-                    meth = m_single.group(1).lower()
-            if svc and meth:
-                fallback_cls = (
-                    "ServerError" if (kind == "server_error" or cat == "eve-server") else "ProtocolError"
+        combined_cue_text = "\n".join(x for x in (title_src, action_err, desc_src, summary_src) if x)
+        has_rpc_error_cue = bool(_RPC_ERROR_CUE_RE.search(combined_cue_text))
+
+        svc, meth = "", ""
+        m_pair = _TITLE_SVC_METHOD_RE.search(title_src)
+        if m_pair:
+            svc = m_pair.group(1).lower()
+            meth = m_pair.group(2).lower()
+        if not (svc and meth):
+            for scan_txt in (title_src, action_err, desc_src, summary_src):
+                if not scan_txt:
+                    continue
+                for m_inl in _INLINE_RPC_SVC_METHOD_RE.finditer(scan_txt):
+                    s_cand = m_inl.group(1)
+                    m_cand = m_inl.group(2)
+                    s_low = s_cand.lower()
+                    m_low = m_cand.lower()
+                    if s_low in _NON_RPC_DOTTED_PREFIXES or m_low in _NON_RPC_FILE_SUFFIXES:
+                        continue
+                    if not is_rpc_manual and not (has_rpc_error_cue and m_cand[0].isupper()):
+                        continue
+                    if m_cand[0].islower() and s_low not in cat.lower() and not is_rpc_manual:
+                        continue
+                    svc = s_low
+                    meth = m_low
+                    break
+                if svc and meth:
+                    break
+        if not (svc and meth) and is_rpc_manual:
+            m_single = _TITLE_SINGLE_METHOD_RE.search(title_src)
+            if m_single:
+                svc = cat or "rpc"
+                meth = m_single.group(1).lower()
+
+        if svc and meth and (is_rpc_manual or has_rpc_error_cue):
+            fallback_cls = (
+                "ServerError" if (kind == "server_error" or cat == "eve-server") else "ProtocolError"
+            )
+            title_after = title_src.split("):", 1)[1].strip() if "):" in title_src else ""
+            exc_cls, detail = fallback_cls, ""
+            if title_after:
+                exc_cls, detail = _extract_rpc_error_class_and_detail(
+                    title_after, fallback_class=fallback_cls
                 )
-                title_after = title_src.split("):", 1)[1].strip() if "):" in title_src else ""
-                if title_after:
-                    exc_cls, detail = _extract_rpc_error_class_and_detail(
-                        title_after, fallback_class=fallback_cls
+            if exc_cls == fallback_cls or not detail:
+                for cand_txt in (title_src, action_err, desc_src, summary_src):
+                    if not cand_txt:
+                        continue
+                    c_cls, c_detail = _extract_rpc_error_class_and_detail(
+                        cand_txt, fallback_class=""
                     )
-                    if not detail and action_err:
-                        ae_cls, ae_detail = _extract_rpc_error_class_and_detail(action_err)
-                        detail = ae_detail if (ae_cls != "RPCError" and ae_detail) else _normalize_exception_message(action_err).lower()[:120]
-                elif action_err:
-                    exc_cls, detail = _extract_rpc_error_class_and_detail(
-                        action_err, fallback_class=fallback_cls
-                    )
-                else:
-                    exc_cls, detail = fallback_cls, ""
-                return svc, meth, exc_cls, detail
+                    if c_cls != "RPCError":
+                        exc_cls, detail = c_cls, c_detail
+                        break
+                    if not detail and c_detail and cand_txt is action_err:
+                        detail = _normalize_exception_message(action_err).lower()[:120]
+            return svc, meth, exc_cls, detail
 
     return None
 
@@ -3547,9 +3766,16 @@ def find_existing_issue(
         search_specs.append((rank, f'"**Signature Hash:** `0x{h_unsigned:016x}`" in:body'))
         search_specs.append((rank, f'"(or `{h}`)" in:body'))
 
+    comp_hash = canonical_client_python_component_hash(bundle) if bundle is not None else None
+    if comp_hash is not None and comp_hash != stack_hash:
+        comp_u = comp_hash & 0xFFFFFFFFFFFFFFFF
+        search_specs.append((1, f'"**Canonical Hash:** `0x{comp_u:016x}`" in:body'))
+
     lookup_hashes = list(cache_hashes) if cache_hashes is not None else [stack_hash]
     if stack_hash not in lookup_hashes:
         lookup_hashes.insert(0, stack_hash)
+    if comp_hash is not None and comp_hash not in lookup_hashes:
+        lookup_hashes.append(comp_hash)
     cached_by_num = _lookup_issue_cache(cache_file, repo, lookup_hashes)
     github_candidates: Dict[int, Tuple[int, str, int, int, str, str]] = {}
     seq = 0
@@ -3639,6 +3865,16 @@ def find_existing_issue(
         state_pri = 0 if state == "OPEN" else 1
         merged.append((state_pri, rank, 1_000_000 + num, num, state, cand_title))
 
+    if not merged and bundle is not None:
+        rpc_id = _extract_failing_rpc_identity(bundle)
+        if rpc_id is not None:
+            fallback_rpc = _search_open_rpc_issue_fallback(repo, rpc_id)
+            if fallback_rpc is not None:
+                best_num, best_state, best_title = fallback_rpc
+                if cache_file:
+                    _record_issue_cache(cache_file, repo, lookup_hashes, best_num, best_state, title=best_title)
+                return best_num, best_state
+
     if not merged:
         return None
     merged.sort()
@@ -3646,6 +3882,215 @@ def find_existing_issue(
     if cache_file and best_num in github_candidates:
         _record_issue_cache(cache_file, repo, lookup_hashes, best_num, best_state, title=best_title)
     return best_num, best_state
+
+
+def _extract_trace_file_stem(location: str) -> str:
+    raw = str(location or "").strip()
+    if not raw or raw.lower() == "unknown":
+        return ""
+    file_part = raw.rsplit(":", 1)[0].strip() if ":" in raw else raw
+    m_py = re.search(r"([A-Za-z0-9_.-]+)\.py[jc]?$", file_part, re.IGNORECASE)
+    if not m_py:
+        return ""
+    return f"{m_py.group(1).lower()}.py"
+
+
+def canonical_ui_error_signature(bundle: Dict[str, Any]) -> Optional[Tuple[str, str, str]]:
+    """Canonical `(category, normalized_component_or_stack_frame, normalized_error)` for UI / client-python bugs."""
+    trace = _get_bundle_trace(bundle).strip()
+    stack_key = str(bundle.get("stack_key", ""))
+    rpc_id = _extract_failing_rpc_identity(bundle)
+    if _is_client_python_exception_bundle(bundle) and rpc_id is None:
+        exc_class, msg, location = parse_traceback_summary(trace, stack_key)
+        if exc_class != "UnknownException":
+            cls_short = exc_class.split(".")[-1].strip()
+            norm_msg = _normalize_exception_message(msg).lower()
+            comp = _extract_trace_file_stem(location) or location.strip().lower()
+            return ("client-python", comp, f"{cls_short}:{norm_msg}")
+    manual_sig = _bundle_manual_semantic_sig(bundle)
+    if manual_sig is not None:
+        group, tokens = manual_sig
+        parts = group.split(":", 2)
+        comp = parts[0] if parts else "clientui"
+        cat = parts[1] if len(parts) > 1 else "manual_symptom"
+        return (cat, comp, " ".join(tokens[:8]))
+    return None
+
+
+def canonical_incident_dedup_key(
+    bundle: Dict[str, Any],
+    *,
+    include_env_fault: bool = True,
+) -> Optional[str]:
+    """Unified canonical key across Oracle and AI planner for local dedup and session storm braking."""
+    if include_env_fault:
+        env_fault = classify_environment_fault(bundle)
+        if env_fault is not None:
+            return env_fault[1]
+    rpc_id = _extract_failing_rpc_identity(bundle)
+    trace = _get_bundle_trace(bundle).strip()
+    stack_key = str(bundle.get("stack_key", ""))
+    if _is_client_python_exception_bundle(bundle):
+        exc_class, msg, location = parse_traceback_summary(trace, stack_key)
+        if exc_class != "UnknownException":
+            cls_short = exc_class.split(".")[-1].strip()
+            norm_msg = _normalize_exception_message(msg)
+            if rpc_id is not None:
+                eff_detail = _traceback_matches_rpc_identity(exc_class, msg, rpc_id)
+                if eff_detail is not None:
+                    svc, meth, _, _ = rpc_id
+                    return f"rpc:{svc}:{meth}:{cls_short}:{eff_detail}"
+            file_stem = _extract_trace_file_stem(location)
+            frame_key = file_stem or location.strip().lower()
+            return f"py:{cls_short}:{frame_key}:{norm_msg.lower()}"
+    if rpc_id is not None:
+        svc, meth, rpc_exc, rpc_detail = rpc_id
+        return f"rpc:{svc}:{meth}:{rpc_exc}:{rpc_detail}"
+    ui_sig = canonical_ui_error_signature(bundle)
+    if ui_sig is not None:
+        return f"ui:{ui_sig[0]}:{ui_sig[1]}:{ui_sig[2]}"
+    return None
+
+
+def _search_open_rpc_issue_fallback(
+    repo: str,
+    rpc_id: Tuple[str, str, str, str],
+) -> Optional[Tuple[int, str, str]]:
+    """Search OPEN GitHub issues referencing `svc.meth` for legacy/AI-titled RPC reports lacking hash match."""
+    svc, meth, exc_cls, detail = rpc_id
+    cmd = [
+        "gh", "issue", "list",
+        "--repo", repo,
+        "--state", "open",
+        "--search", f'"{svc}.{meth}"',
+        "--json", "number,title,state,body",
+        "--limit", "20",
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
+        issues = json.loads(res.stdout.strip() or "[]")
+        if not isinstance(issues, list):
+            raise ValueError(f"Expected JSON list from gh issue list, got {type(issues).__name__}")
+    except Exception as e:
+        raise IssueLookupError(f"Failed to query gh open RPC issues for {svc}.{meth}: {e}") from e
+
+    for issue in issues:
+        if not isinstance(issue, dict) or "number" not in issue:
+            continue
+        state = str(issue.get("state", "OPEN")).upper()
+        if state != "OPEN":
+            continue
+        num = int(issue["number"])
+        cand_title = str(issue.get("title") or "").strip()
+        cand_body = str(issue.get("body") or "")
+        cand_bundle = {
+            "report_source": "f12_manual",
+            "trace": "",
+            "kind": "protocol_error",
+            "subsystem": "macho",
+            "title": cand_title,
+            "summary": cand_body[:3000],
+            "manual_report": {
+                "category_id": "macho",
+                "category_name": "protocol_error",
+                "title": cand_title,
+                "description": cand_body[:3000],
+            },
+        }
+        cand_rpc = _extract_failing_rpc_identity(cand_bundle)
+        if cand_rpc is None:
+            continue
+        c_svc, c_meth, c_exc, c_det = cand_rpc
+        if (c_svc, c_meth) != (svc, meth):
+            continue
+        if exc_cls == "UserError" or c_exc == "UserError":
+            if c_exc != exc_cls or not (c_det == detail or _user_error_keys_compatible(detail, c_det)):
+                continue
+        elif c_exc != exc_cls:
+            continue
+        return num, "OPEN", cand_title
+    return None
+
+
+def _parse_open_issue_category_and_title(cand_title: str, cand_body: str) -> Tuple[str, str, str]:
+    sub = ""
+    kind = "ui_state_desync"
+    m_meta = re.search(r"\*\*Category:\*\*\s*`([^`]+)`\s*\(`([^`]+)`\)", cand_body or "")
+    if m_meta:
+        kind = m_meta.group(1).strip()
+        sub = m_meta.group(2).strip()
+    if not sub:
+        tags = re.findall(r"\[([^\]]+)\]", cand_title or "")
+        for tag in tags:
+            if tag.lower() not in ("playtester", "bug report", "client crash", "environment"):
+                sub = tag.strip()
+    clean_title = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", cand_title or "").strip()
+    return sub, kind, clean_title
+
+
+def _search_open_manual_semantic_issue(
+    repo: str,
+    manual_sig: Tuple[str, List[str]],
+    *,
+    action_error: str = "",
+) -> Optional[Tuple[int, str]]:
+    """Search OPEN GitHub issues for a canonical component + semantic token match across sessions."""
+    group, tokens = manual_sig
+    cmd = [
+        "gh", "issue", "list",
+        "--repo", repo,
+        "--state", "open",
+        "--search", '"**Category:**" in:body',
+        "--json", "number,title,state,body",
+        "--limit", "100",
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=True)
+        issues = json.loads(res.stdout.strip() or "[]")
+        if not isinstance(issues, list):
+            raise ValueError(f"Expected JSON list from gh issue list, got {type(issues).__name__}")
+    except Exception as e:
+        raise IssueLookupError(f"Failed to query gh open manual UI issues: {e}") from e
+
+    act_err_low = re.sub(r"\d+", "<num>", (action_error or "").strip().lower())
+    act_err_norm = " ".join(act_err_low.split())[:80]
+    for issue in issues:
+        if not isinstance(issue, dict) or "number" not in issue:
+            continue
+        if str(issue.get("state", "")).upper() != "OPEN":
+            continue
+        num = int(issue["number"])
+        cand_title = str(issue.get("title") or "").strip()
+        cand_body = str(issue.get("body") or "")
+        cand_sub, cand_kind, cand_clean_title = _parse_open_issue_category_and_title(cand_title, cand_body)
+        if cand_kind not in _MANUAL_SYMPTOM_KINDS:
+            continue
+        cand_group = manual_semantic_group(cand_sub, cand_kind, act_err_norm)
+        if cand_group != group:
+            continue
+        cand_tokens = extract_manual_semantic_tokens(cand_clean_title)
+        if manual_semantic_match(cand_tokens, tokens):
+            return num, "OPEN"
+    return None
+
+
+def canonical_client_python_component_hash(bundle: Dict[str, Any]) -> Optional[int]:
+    """Canonical hash across methods in the same Python UI component sharing exception class + message (#1714/#1716)."""
+    if not _is_client_python_exception_bundle(bundle):
+        return None
+    if _extract_failing_rpc_identity(bundle) is not None:
+        return None
+    trace = _get_bundle_trace(bundle)
+    stack_key = str(bundle.get("stack_key", ""))
+    exc_class, msg, location = parse_traceback_summary(trace, stack_key)
+    if exc_class == "UnknownException":
+        return None
+    cls_short = exc_class.split(".")[-1].strip()
+    norm_msg = _normalize_exception_message(msg)
+    file_stem = _extract_trace_file_stem(location)
+    if not file_stem:
+        return None
+    return _fnv1a_i64(f"client-python-comp:{cls_short}:{file_stem}:{norm_msg.lower()}")
 
 
 def _effective_bundle_hash(bundle: Dict[str, Any]) -> int:
@@ -3683,7 +4128,7 @@ def _effective_bundle_hash(bundle: Dict[str, Any]) -> int:
 
     if stack_hash == 0 and is_manual_report(bundle):
         manual = bundle.get("manual_report") or {}
-        cat = str(manual.get("category_id") or bundle.get("subsystem") or "gameplay").strip().lower()
+        cat = normalize_ui_component(str(manual.get("category_id") or bundle.get("subsystem") or "gameplay"))
         raw_title = str(manual.get("title") or bundle.get("title") or "").strip()
         if raw_title:
             norm_title = _normalize_exception_message(raw_title).lower()
@@ -3823,8 +4268,9 @@ def create_or_update_issue(
     dry_run: bool = False,
     alias_hashes: Optional[Sequence[int]] = None,
     cache_file: Optional[Union[str, os.PathLike[str]]] = None,
+    comment_cooldown_sec: float = DEFAULT_ISSUE_COMMENT_COOLDOWN_SEC,
 ) -> Optional[int]:
-    """Creates a new issue or comments on an existing one (reopening if closed)."""
+    """Creates a new issue or appends a rate-limited `+1 sighting` comment (reopening if closed)."""
     if is_benign_client_traceback_bundle(bundle):
         print("[info] Suppressing known benign client UI traceback; skipping GitHub sync.")
         return None
@@ -3837,6 +4283,9 @@ def create_or_update_issue(
         exclude=stack_hash,
     )
     canonical_hashes = [stack_hash]
+    comp_hash = canonical_client_python_component_hash(bundle)
+    if comp_hash is not None and comp_hash not in canonical_hashes:
+        canonical_hashes.append(comp_hash)
     unsigned_hash = stack_hash & 0xFFFFFFFFFFFFFFFF
     title, labels = build_issue_title_and_labels(bundle)
 
@@ -3852,20 +4301,57 @@ def create_or_update_issue(
         expected_title=title,
     )
     matched_via_manual_recent = False
-    if existing is None and manual_sig is not None and not dry_run and cache_file:
-        existing = _lookup_recent_manual_issue(cache_file, repo, manual_sig)
-        if existing is not None:
-            matched_via_manual_recent = True
+    if existing is None and manual_sig is not None and not dry_run:
+        if cache_file:
+            existing = _lookup_recent_manual_issue(cache_file, repo, manual_sig)
+            if existing is not None:
+                matched_via_manual_recent = True
+        if existing is None:
+            existing = _search_open_manual_semantic_issue(
+                repo,
+                manual_sig,
+                action_error=str(bundle.get("action_error") or ""),
+            )
+            if existing is not None:
+                matched_via_manual_recent = True
 
     if existing:
         existing_number, existing_state = existing
         print(f"[*] Found existing issue #{existing_number} (state={existing_state}) for hash 0x{unsigned_hash:016x}")
+        now_ts = time.time()
+        if (
+            not dry_run
+            and existing_state == "OPEN"
+            and cache_file
+            and float(comment_cooldown_sec or 0.0) > 0.0
+        ):
+            last_commented = _get_issue_last_commented_at(cache_file, repo, existing_number)
+            if last_commented is not None and (now_ts - last_commented) < float(comment_cooldown_sec):
+                elapsed_s = int(max(0.0, now_ts - last_commented))
+                print(
+                    f"[*] Rate-limiting +1 sighting comment on OPEN issue #{existing_number} "
+                    f"({elapsed_s}s < cooldown {int(comment_cooldown_sec)}s)."
+                )
+                if not matched_via_manual_recent:
+                    _record_issue_cache(
+                        cache_file,
+                        repo,
+                        canonical_hashes,
+                        existing_number,
+                        existing_state,
+                        title=title,
+                    )
+                if manual_sig is not None:
+                    _record_recent_manual_issue(cache_file, repo, manual_sig, existing_number, existing_state)
+                return existing_number
+
         comment_body = format_occurrence_comment(bundle, occurrences)
         comment_ok, result_state = _post_issue_comment_with_state(
             repo, existing_number, existing_state, comment_body, dry_run=dry_run
         )
         if comment_ok:
             if not dry_run and cache_file:
+                _record_issue_comment_timestamp(cache_file, repo, existing_number, now=now_ts)
                 if not matched_via_manual_recent:
                     _record_issue_cache(
                         cache_file,
@@ -3884,6 +4370,9 @@ def create_or_update_issue(
         safe_title = sanitize_github_text(title)
         if len(safe_title) > 100:
             safe_title = safe_title[:97] + "..."
+        title_violations = find_public_denylist_violations(safe_title)
+        if title_violations:
+            raise RuntimeError(f"Blocked GitHub issue create: denylist token(s) in title ({len(title_violations)}).")
         safe_issue_body = _cap_markdown_body(sanitize_github_text(raw_issue_body), MAX_GITHUB_BODY_CHARS)
         if dry_run:
             print(f"[dry-run] Would create issue with title: {safe_title} (labels: {','.join(labels)})")
@@ -4006,6 +4495,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--uploaded-dir", default=".evomu-bugs/uploaded", help="Path to archive uploaded bug reports")
     parser.add_argument("--repo", default="saverchenkov/EvoMu", help="GitHub repository (owner/name)")
     parser.add_argument("--cache-file", default=None, help="Path to local persistent hash->issue cache JSON ('' disables)")
+    parser.add_argument(
+        "--comment-cooldown-sec",
+        type=float,
+        default=DEFAULT_ISSUE_COMMENT_COOLDOWN_SEC,
+        help="Minimum seconds between +1 sighting comments on the same OPEN issue (0 disables)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Print actions without modifying GitHub or files")
     parser.add_argument("--delete", action="store_true", help="Delete report files and attachments instead of archiving")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose logging")
@@ -4134,6 +4629,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     dry_run=args.dry_run,
                     alias_hashes=group_aliases,
                     cache_file=cache_path,
+                    comment_cooldown_sec=args.comment_cooldown_sec,
                 )
             except Exception as e:
                 print(

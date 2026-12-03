@@ -3418,6 +3418,7 @@ def _is_session_boundary_flight_recorder(
     return bool(
         last_flight_recorder.get("server_hot_reloaded_to")
         or last_flight_recorder.get("client_restarted_for_desync")
+        or last_flight_recorder.get("client_restarted_for_error_storm")
         or last_flight_recorder.get("client_restarted_for_downtime")
         or last_flight_recorder.get("client_restarted_unexpectedly")
     )
@@ -6151,6 +6152,8 @@ class PlaytesterBugOracle:
     MAX_SESSION_UNSEQ_ENTRY_REFS: int = 4096
     SYNC_SCRIPT_TIMEOUT_SEC: float = 30.0
     DEFAULT_FLUSH_TIMEOUT_SEC: float = SYNC_SCRIPT_TIMEOUT_SEC + 5.0
+    DEFAULT_STORM_BRAKE_THRESHOLD: int = 3
+    MAX_CACHED_ITEM_METADATA: int = 2048
 
     def __init__(
         self,
@@ -6162,6 +6165,7 @@ class PlaytesterBugOracle:
         *,
         sync_script_timeout: float = SYNC_SCRIPT_TIMEOUT_SEC,
         max_session_unseq_entry_refs: int = MAX_SESSION_UNSEQ_ENTRY_REFS,
+        storm_brake_threshold: int = DEFAULT_STORM_BRAKE_THRESHOLD,
     ):
         self.worktree_dir = worktree_dir
         self.bug_queue_dir = bug_queue_dir
@@ -6170,6 +6174,7 @@ class PlaytesterBugOracle:
         self.async_write = bool(async_write)
         self._sync_script_timeout: float = max(1.0, float(sync_script_timeout))
         self._max_session_unseq_entry_refs: int = max(1, int(max_session_unseq_entry_refs))
+        self.storm_brake_threshold: int = max(1, int(storm_brake_threshold))
         self.last_sync_returncode: Optional[int] = None
         self.last_sync_error: Optional[str] = None
         self._traceback_offset = 0
@@ -6183,6 +6188,11 @@ class PlaytesterBugOracle:
         self._exemption_tracker = _UserErrorExemptionTracker(retain_all=False, max_recent=100)
         self._last_step_ui_state: Optional[Dict[str, Any]] = None
         self._verified_session_flight_seqs: Dict[int, Dict[str, Any]] = {}
+        self._session_invalid_bound_hits: int = 0
+        self._session_canonical_sig_counts: Dict[str, int] = {}
+        self._session_storm_brake_reason: Optional[str] = None
+        self._session_suppressed_storm_sigs: set[str] = set()
+        self._known_item_metadata_by_id: Dict[str, Dict[str, Any]] = {}
         self._session_server_request_count: int = 0
         self._session_gateway_request_count: int = 0
         self._session_gateway_transport_error_count: int = 0
@@ -6198,6 +6208,11 @@ class PlaytesterBugOracle:
             self._writer_thread = threading.Thread(target=self._async_writer_loop, daemon=True)
             self._writer_thread.start()
 
+    def consume_session_storm_brake(self) -> Optional[str]:
+        reason = getattr(self, "_session_storm_brake_reason", None)
+        self._session_storm_brake_reason = None
+        return reason
+
     def reset_session_telemetry(
         self,
         *,
@@ -6210,6 +6225,11 @@ class PlaytesterBugOracle:
         self._session_flight_seqs_seen.clear()
         self._last_step_ui_state = None
         self._verified_session_flight_seqs.clear()
+        self._session_invalid_bound_hits = 0
+        self._session_canonical_sig_counts.clear()
+        self._session_storm_brake_reason = None
+        self._session_suppressed_storm_sigs.clear()
+        self._known_item_metadata_by_id.clear()
         if getattr(self, "_exemption_tracker", None) is not None:
             self._exemption_tracker.reset_client_session()
         self._session_unseq_entry_ids.clear()
@@ -7140,6 +7160,7 @@ class PlaytesterBugOracle:
         cls,
         raw_text: str,
         ui_state: Optional[Dict[str, Any]] = None,
+        ctx: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
         """Exempt `ModuleFitFailed` ONLY when the stated precondition is verified against live state."""
         text = str(raw_text or "")
@@ -7163,42 +7184,54 @@ class PlaytesterBugOracle:
         top_strs = cls._parse_top_level_dict_str_values(dict_repr)
         name_val = (top_strs.get("modulename") or "").strip()
         reason_val = (top_strs.get("reason") or "").strip()
-        if not name_val or not reason_val:
+        if not reason_val:
             return False, None
 
-        # Only exempt `Missing required skill ...` when live `skills_state.trained_skill_levels`
-        # confirms the skill is genuinely untrained / below the required level. Fail closed on
-        # CPU, PG, capacitor, calibration, hardpoint, slot, and generic reasons.
+        # 1. `Missing required skill ...` verified against live `skills_state.trained_skill_levels`.
         skill_m = cls._MODULE_FIT_MISSING_SKILL_RE.match(reason_val)
-        if not skill_m:
-            return False, None
-        trained_levels = cls._extract_trained_skill_levels(ui_state)
-        if trained_levels is None:
-            return False, None
-        req_skill_id = int(skill_m.group(1))
-        req_level = int(skill_m.group(2))
-        reported_trained = int(skill_m.group(3))
-        live_trained = trained_levels.get(str(req_skill_id), 0)
-        if (
-            req_skill_id < 1
-            or not (1 <= req_level <= 5)
-            or not (0 <= live_trained <= 5)
-            or live_trained >= req_level
-            or live_trained != reported_trained
-        ):
-            return False, None
+        if skill_m:
+            if not name_val:
+                return False, None
+            trained_levels = cls._extract_trained_skill_levels(ui_state)
+            if trained_levels is None:
+                return False, None
+            req_skill_id = int(skill_m.group(1))
+            req_level = int(skill_m.group(2))
+            reported_trained = int(skill_m.group(3))
+            live_trained = trained_levels.get(str(req_skill_id), 0)
+            if (
+                req_skill_id < 1
+                or not (1 <= req_level <= 5)
+                or not (0 <= live_trained <= 5)
+                or live_trained >= req_level
+                or live_trained != reported_trained
+            ):
+                return False, None
 
-        return True, {
-            "key": "ModuleFitFailed",
-            "mechanism": "precondition_verified",
-            "precondition": "missing_required_skill",
-            "verified": True,
-            "module_name": name_val,
-            "skill_id": req_skill_id,
-            "required_level": req_level,
-            "trained_level": live_trained,
-            "detail": f"{name_val}: {reason_val}"[:240],
-        }
+            return True, {
+                "key": "ModuleFitFailed",
+                "mechanism": "precondition_verified",
+                "precondition": "missing_required_skill",
+                "verified": True,
+                "module_name": name_val,
+                "skill_id": req_skill_id,
+                "required_level": req_level,
+                "trained_level": live_trained,
+                "detail": f"{name_val}: {reason_val}"[:240],
+            }
+
+        # 2. Hull slot capacity / hardpoint / CPU / PG / calibration preconditions verified via `ship_state`.
+        eff_ctx = ctx if isinstance(ctx, dict) else {"dict_vals": {}, "action": None}
+        detail_txt = f"{name_val}: {reason_val}" if name_val else reason_val
+        extra = {"module_name": name_val} if name_val else None
+        return cls._verify_fitting_reason_against_ship_state(
+            "ModuleFitFailed",
+            reason_val.lower(),
+            detail_txt,
+            ui_state,
+            eff_ctx,
+            extra_fields=extra,
+        )
 
     _STATE_CHECKED_USER_ERROR_ALIASES: Dict[str, str] = {
         "notenoughcargospace": "NotEnoughCargoSpace",
@@ -7319,6 +7352,10 @@ class PlaytesterBugOracle:
         "invalidslashargument": "InvalidSlashArgument",
         "invalidslasharguments": "InvalidSlashArgument",
         "windowblockedfromopening": "WindowBlockedFromOpening",
+        "notenoughmoney": "NotEnoughMoney",
+        "docktargetwrongsystem": "DockTargetWrongSystem",
+        "no active scanner probes in space": "NoActiveScannerProbes",
+        "noactivescannerprobesinspace": "NoActiveScannerProbes",
     }
     _MIN_WARP_DISTANCE_M = 150000.0
     _MAX_PERIMETER_DISTANCE_M = 2500.0
@@ -7396,6 +7433,9 @@ class PlaytesterBugOracle:
             "UnknownSlashCommand",
             "InvalidSlashArgument",
             "WindowBlockedFromOpening",
+            "NotEnoughMoney",
+            "DockTargetWrongSystem",
+            "NoActiveScannerProbes",
         }
     )
     _RE_BARE_USER_ERROR_KEY = re.compile(r"\bUserError\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\b")
@@ -7643,6 +7683,8 @@ class PlaytesterBugOracle:
                 raw_flag_val = ctx_err.get("flag_id")
         raw_kw = ctx_err.get("kwargs") if isinstance(ctx_err, dict) else None
         kw_dict = raw_kw if isinstance(raw_kw, dict) else picked_kwargs
+        if move_quantity is None and isinstance(kw_dict, dict):
+            move_quantity = cls._coerce_positive_int(kw_dict.get("quantity") or kw_dict.get("qty"))
         explicit_online: Optional[bool] = None
         online_sources = [
             kw_dict.get("online"),
@@ -8688,6 +8730,26 @@ class PlaytesterBugOracle:
         if ctx.get("item_id") is not None and ctx["item_id"] not in target_iids:
             target_iids.insert(0, ctx["item_id"])
         imeta = inv_state.get("item_metadata_by_id") if isinstance(inv_state.get("item_metadata_by_id"), dict) else {}
+        list_meta: Dict[str, Dict[str, Any]] = {}
+        for lst_key in ("hangar_items", "cargo_items", "active_ship_items", "items"):
+            raw_lst = inv_state.get(lst_key)
+            if not isinstance(raw_lst, list):
+                continue
+            for it in raw_lst:
+                if not isinstance(it, dict):
+                    continue
+                ik = cls._coerce_positive_int(it.get("item_id"))
+                if ik is None:
+                    continue
+                uvol_v = cls._coerce_finite_float(it.get("unit_volume_m3") or it.get("volume_m3") or it.get("volume"))
+                if uvol_v is not None and uvol_v > 0.0:
+                    list_meta.setdefault(
+                        str(ik),
+                        {
+                            "unit_volume_m3": uvol_v,
+                            "quantity": it.get("quantity") if it.get("quantity") is not None else it.get("stacksize"),
+                        },
+                    )
         local_req_vol: Optional[float] = None
         local_max_vol: Optional[float] = None
         if target_iids:
@@ -8697,7 +8759,7 @@ class PlaytesterBugOracle:
             tot_max = 0.0
             tot_req = 0.0
             for iid in target_iids:
-                mrec = imeta.get(str(iid)) if isinstance(imeta.get(str(iid)), dict) else None
+                mrec = imeta.get(str(iid)) if isinstance(imeta.get(str(iid)), dict) else list_meta.get(str(iid))
                 if mrec is None:
                     all_known = False
                     exact_known = False
@@ -8776,6 +8838,175 @@ class PlaytesterBugOracle:
         if bay_flag is not None:
             detail["bay_flag"] = int(bay_flag)
         return True, detail
+
+    @classmethod
+    def _verify_not_enough_money(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `NotEnoughMoney` ONLY when live `wallet_state.isk_balance` proves an ISK shortfall."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        wallet_state = ui_state.get("wallet_state")
+        if not isinstance(wallet_state, dict):
+            return False, None
+        live_isk = cls._coerce_finite_float(wallet_state.get("isk_balance"))
+        if live_isk is None or live_isk < 0.0:
+            return False, None
+
+        dvals = ctx["dict_vals"]
+        rep_bal = None
+        for bk in ("balance", "available", "isk"):
+            cb = cls._coerce_finite_float(dvals.get(bk))
+            if cb is not None and cb >= 0.0:
+                rep_bal = cb
+                break
+        if rep_bal is not None and abs(live_isk - rep_bal) > max(1.0, 0.05 * max(live_isk, rep_bal)):
+            return False, None
+
+        rep_amt = None
+        for ak in ("amount", "needed", "required", "cost", "price"):
+            ca = cls._coerce_finite_float(dvals.get(ak))
+            if ca is not None and ca > 0.0:
+                rep_amt = ca
+                break
+
+        svc_low = str(ctx.get("service") or "").strip().lower()
+        meth_low = str(ctx.get("method") or "").strip().lower()
+        args_t = ctx.get("args_tuple") or ()
+        rpc_order_cost: Optional[float] = None
+        if svc_low == "marketproxy" and meth_low in ("placebuyorder", "charbuy") and len(args_t) >= 4:
+            unit_p = cls._coerce_finite_float(args_t[2])
+            order_q = cls._coerce_finite_float(args_t[3])
+            if unit_p is not None and order_q is not None and unit_p > 0.0 and order_q > 0.0:
+                rpc_order_cost = unit_p * order_q
+        if rpc_order_cost is None:
+            act = ctx.get("action") if isinstance(ctx.get("action"), dict) else {}
+            act_p = cls._coerce_finite_float(act.get("amount") or act.get("price") or act.get("isk"))
+            act_q = cls._coerce_finite_float(act.get("quantity") or act.get("qty")) or 1.0
+            if act_p is not None and act_p > 0.0 and act_q > 0.0:
+                rpc_order_cost = act_p * act_q if act.get("price") is not None else act_p
+
+        if rpc_order_cost is not None:
+            if rep_amt is not None and (rpc_order_cost > rep_amt * 1.001 or rep_amt > rpc_order_cost * 1.25):
+                return False, None
+            eff_req = rep_amt if rep_amt is not None else rpc_order_cost
+            if live_isk + 0.01 >= eff_req:
+                return False, None
+        else:
+            if rep_bal is None or rep_amt is None or live_isk + 0.01 >= rep_amt:
+                return False, None
+            eff_req = rep_amt
+
+        return True, {
+            "key": "NotEnoughMoney",
+            "mechanism": "precondition_verified",
+            "precondition": "insufficient_wallet_isk",
+            "verified": True,
+            "wallet_isk_balance": round(live_isk, 2),
+            "required_isk": round(eff_req, 2),
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_dock_target_wrong_system(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `DockTargetWrongSystem` ONLY when live space telemetry confirms target isn't a system station/structure."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        sess = ui_state.get("session") if isinstance(ui_state.get("session"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        live_sys = cls._coerce_positive_int(
+            sess.get("solarsystemid2") or sess.get("solarsystemid") or space.get("solar_system_id")
+        )
+        if live_sys is None:
+            return False, None
+        balls = space.get("nearby_balls")
+        if not isinstance(balls, list) or not balls:
+            return False, None
+
+        err_txt = str(raw_err or "")
+        m_st = re.search(r"\bStation\s+(\d+)\b", err_txt, re.IGNORECASE)
+        req_tid = cls._coerce_positive_int(m_st.group(1)) if m_st else ctx.get("target_id")
+        if req_tid is None:
+            args_t = ctx.get("args_tuple") or ()
+            if args_t:
+                req_tid = cls._coerce_positive_int(args_t[0])
+        if req_tid is None:
+            return False, None
+        m_sys = re.search(r"\bsolar\s+system\s+(\d+)\b", err_txt, re.IGNORECASE)
+        if m_sys:
+            rep_sys = cls._coerce_positive_int(m_sys.group(1))
+            if rep_sys is not None and rep_sys != live_sys:
+                return False, None
+
+        structs_map = (ui_state.get("structures_state") or {}) if isinstance(ui_state.get("structures_state"), dict) else {}
+        if str(req_tid) in structs_map or cls._coerce_positive_int(sess.get("stationid")) == req_tid:
+            return False, None
+
+        matched_non_dockable = False
+        has_loaded_system_context = len(balls) >= 3
+        for b in balls:
+            if not isinstance(b, dict):
+                continue
+            bid = cls._coerce_positive_int(b.get("item_id"))
+            bcat = cls._coerce_nonneg_int(b.get("category_id"))
+            bgrp = cls._coerce_nonneg_int(b.get("group_id"))
+            if bcat in (3, 65) or bgrp in (10, 15):
+                has_loaded_system_context = True
+            if bid == req_tid:
+                if bcat in (3, 65) or bgrp == 15:
+                    return False, None
+                matched_non_dockable = True
+        if not matched_non_dockable and not has_loaded_system_context:
+            return False, None
+
+        return True, {
+            "key": "DockTargetWrongSystem",
+            "mechanism": "precondition_verified",
+            "precondition": "target_not_dockable_station_in_system",
+            "verified": True,
+            "target_id": req_tid,
+            "solar_system_id": live_sys,
+            "detail": raw_err[:240],
+        }
+
+    @classmethod
+    def _verify_no_active_scanner_probes(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `NoActiveScannerProbes` ONLY when live probe telemetry explicitly reports 0 active probes."""
+        if not isinstance(ui_state, dict):
+            return False, None
+        probe_state = ui_state.get("probe_state") if isinstance(ui_state.get("probe_state"), dict) else {}
+        space = ui_state.get("space") if isinstance(ui_state.get("space"), dict) else {}
+        active_val = None
+        for src in (probe_state, space):
+            if "active_probes" in src and src.get("active_probes") is not None:
+                active_val = cls._coerce_nonneg_int(src.get("active_probes"))
+                break
+            if isinstance(src.get("probes"), list):
+                active_val = len(src.get("probes"))
+                break
+        if active_val is None or active_val != 0:
+            return False, None
+        return True, {
+            "key": "NoActiveScannerProbes",
+            "mechanism": "precondition_verified",
+            "precondition": "zero_active_scanner_probes",
+            "verified": True,
+            "active_probes": 0,
+            "detail": raw_err[:240],
+        }
 
     @classmethod
     def _verify_not_enough_cargo_space(
@@ -11374,39 +11605,48 @@ class PlaytesterBugOracle:
                 }
         return False, None
 
+    _SHIP_SLOT_FLAG_RACK_BASES = (
+        (27, 34, "hi"),
+        (19, 26, "med"),
+        (11, 18, "low"),
+        (92, 99, "rig"),
+        (125, 132, "sub"),
+    )
+
     @classmethod
-    def _verify_fitting_validation_failed(
+    def _verify_fitting_reason_against_ship_state(
         cls,
+        key: str,
+        reason_low: str,
         raw_err: str,
         ui_state: Optional[Dict[str, Any]],
         ctx: Dict[str, Any],
+        *,
+        extra_fields: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
-        """Exempt `FittingValidationFailed` ONLY when live ship/skill telemetry confirms the fitting rejection."""
+        """Verify fitting failure reasons (hardpoint/slot capacity/CPU/PG/calibration/skill) against `ship_state`."""
         if not isinstance(ui_state, dict):
             return False, None
         ship_state = ui_state.get("ship_state")
         if not isinstance(ship_state, dict):
             return False, None
-        err_low = str(raw_err or "").lower()
-        dvals = ctx["dict_vals"]
-        reason_raw = dvals.get("reason")
-        if isinstance(reason_raw, str) and reason_raw.strip():
-            reason_low = reason_raw.strip().lower()
-        elif isinstance(dvals.get("info"), str) and dvals["info"].strip():
-            info_l = dvals["info"].strip().lower()
-            reason_low = info_l.split("fittingvalidationfailed:", 1)[1].strip() if "fittingvalidationfailed:" in info_l else info_l
-        elif "modulename" in dvals:
-            return False, None
-        else:
-            m_fvf = re.search(r"fittingvalidationfailed\s*:\s*([^\n]+)", err_low)
-            if not m_fvf:
-                return False, None
-            reason_low = m_fvf.group(1).strip()
-
         mods_hit, mods_spec = cls._find_matching_ship_modules(
             ui_state, module_id=ctx.get("module_id"), target_hint=ctx.get("module_hint") or ""
         )
         m0 = mods_hit[0] if (mods_hit and mods_spec and len(mods_hit) == 1) else None
+
+        def _ok(precond: str, **kw: Any) -> Tuple[bool, Dict[str, Any]]:
+            det: Dict[str, Any] = {
+                "key": key,
+                "mechanism": "precondition_verified",
+                "precondition": precond,
+                "verified": True,
+                "detail": str(raw_err or "")[:240],
+            }
+            if extra_fields:
+                det.update(extra_fields)
+            det.update(kw)
+            return True, det
 
         if re.search(
             r"\b(?:missing\s+(?:required\s+)?skill|skill\s+prerequisite|requires?\s+(?:the\s+)?skill|does\s+not\s+have\s+(?:the\s+)?(?:required\s+)?skills?)\b",
@@ -11415,19 +11655,19 @@ class PlaytesterBugOracle:
             req_sk = cls._extract_required_skills_mapping(raw_err, ui_state, ctx, matched_mod=m0)
             missing, _ = cls._verify_skill_prerequisites_against_live_skills(req_sk, ui_state)
             if missing:
-                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "missing_fitting_skill", "verified": True, "missing_skills": missing, "detail": raw_err[:240]}
+                return _ok("missing_fitting_skill", missing_skills=missing)
             return False, None
 
-        if re.search(r"\b(?:turret\s+hardpoints?|no\s+(?:free\s+)?turret\s+slots?(?:\s+left)?|insufficient\s+turrets?)\b", reason_low):
+        if re.search(r"\b(?:turret\s+hardpoints?|no\s+(?:free\s+)?turret\s+(?:hardpoints?|slots?)(?:\s+left)?|insufficient\s+turrets?)\b", reason_low):
             t_left = cls._coerce_int(ship_state.get("turret_slots_left"))
             if t_left is not None and t_left <= 0:
-                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "no_turret_hardpoints", "verified": True, "detail": raw_err[:240]}
+                return _ok("no_turret_hardpoints", turret_slots_left=t_left)
             return False, None
 
-        if re.search(r"\b(?:launcher\s+hardpoints?|no\s+(?:free\s+)?launcher\s+slots?(?:\s+left)?|insufficient\s+launchers?)\b", reason_low):
+        if re.search(r"\b(?:launcher\s+hardpoints?|no\s+(?:free\s+)?launcher\s+(?:hardpoints?|slots?)(?:\s+left)?|insufficient\s+launchers?)\b", reason_low):
             l_left = cls._coerce_int(ship_state.get("launcher_slots_left"))
             if l_left is not None and l_left <= 0:
-                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "no_launcher_hardpoints", "verified": True, "detail": raw_err[:240]}
+                return _ok("no_launcher_hardpoints", launcher_slots_left=l_left)
             return False, None
 
         if re.search(r"\bcalibration\b|\bupgrade\s+(?:capacity|load)\b", reason_low):
@@ -11445,7 +11685,7 @@ class PlaytesterBugOracle:
                 meta_cost if meta_cost is not None else ((m0 or {}).get("upgrade_cost") if (m0 or {}).get("upgrade_cost") is not None else (ctx.get("action") or {}).get("upgrade_cost"))
             )
             if (need_u is not None and rem_u + 1e-6 < need_u) or (need_u is None and rem_u <= 0.1):
-                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "insufficient_calibration", "verified": True, "detail": raw_err[:240]}
+                return _ok("insufficient_calibration")
             return False, None
 
         is_cpu_err = bool(
@@ -11466,9 +11706,37 @@ class PlaytesterBugOracle:
             pg_out = cls._coerce_finite_float(ship_state.get("power_output"))
             pg_ld = cls._coerce_finite_float(ship_state.get("power_load"))
             if is_cpu_err and cpu_out is not None and cpu_ld is not None and cpu_out - cpu_ld <= 0.1:
-                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "insufficient_cpu", "verified": True, "detail": raw_err[:240]}
+                return _ok("insufficient_cpu")
             if is_pg_err and pg_out is not None and pg_ld is not None and pg_out - pg_ld <= 0.1:
-                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "insufficient_powergrid", "verified": True, "detail": raw_err[:240]}
+                return _ok("insufficient_powergrid")
+            return False, None
+
+        rack_caps = {
+            "hi": ship_state.get("hi_slots"),
+            "med": ship_state.get("med_slots"),
+            "low": ship_state.get("low_slots"),
+            "rig": ship_state.get("rig_slots"),
+            "sub": ship_state.get("subsystem_slots"),
+        }
+        m_slot_idx = re.match(
+            r"^\s*slot\s+flag\s+(\d+)\s*\(\s*index\s+(\d+)\s*\)\s+exceeds\s+hull\s+slot\s+capacity\s*\(\s*(\d+)\s*\)",
+            reason_low,
+        )
+        if m_slot_idx:
+            flag_n = int(m_slot_idx.group(1))
+            idx_n = int(m_slot_idx.group(2))
+            rep_cap = int(m_slot_idx.group(3))
+            slot_rack = None
+            exp_idx = None
+            for lo, hi, rname in cls._SHIP_SLOT_FLAG_RACK_BASES:
+                if lo <= flag_n <= hi:
+                    slot_rack = rname
+                    exp_idx = flag_n - lo
+                    break
+            if slot_rack is not None and idx_n == exp_idx:
+                live_cap = cls._coerce_nonneg_int(rack_caps.get(slot_rack))
+                if live_cap is not None and live_cap == rep_cap and idx_n >= live_cap:
+                    return _ok(f"{slot_rack}_slot_index_exceeds_capacity", slot_flag=flag_n, slot_index=idx_n, capacity=live_cap)
             return False, None
 
         raw_mods = ship_state.get("modules")
@@ -11479,36 +11747,15 @@ class PlaytesterBugOracle:
         def _mod_rack(m: Dict[str, Any]) -> str:
             fid = cls._coerce_positive_int(m.get("flag_id"))
             if fid is not None:
-                if 27 <= fid <= 34:
-                    return "hi"
-                if 19 <= fid <= 26:
-                    return "med"
-                if 11 <= fid <= 18:
-                    return "low"
-                if 92 <= fid <= 99:
-                    return "rig"
-                if 125 <= fid <= 132:
-                    return "sub"
+                for lo, hi, rname in cls._SHIP_SLOT_FLAG_RACK_BASES:
+                    if lo <= fid <= hi:
+                        return rname
             sname = str(m.get("slot_name") or "").lower()
-            if "high" in sname:
-                return "hi"
-            if "med" in sname:
-                return "med"
-            if "low" in sname:
-                return "low"
-            if "rig" in sname:
-                return "rig"
-            if "sub" in sname:
-                return "sub"
+            for rname, cue in (("hi", "high"), ("med", "med"), ("low", "low"), ("rig", "rig"), ("sub", "sub")):
+                if cue in sname:
+                    return rname
             return ""
 
-        rack_caps = {
-            "hi": ship_state.get("hi_slots"),
-            "med": ship_state.get("med_slots"),
-            "low": ship_state.get("low_slots"),
-            "rig": ship_state.get("rig_slots"),
-            "sub": ship_state.get("subsystem_slots"),
-        }
         rack_counts = {"hi": 0, "med": 0, "low": 0, "rig": 0, "sub": 0}
         for m in mods:
             rk = _mod_rack(m)
@@ -11518,16 +11765,10 @@ class PlaytesterBugOracle:
         bay_rack = None
         if ctx.get("bay_flag") is not None:
             bf = int(ctx["bay_flag"])
-            if 27 <= bf <= 34:
-                bay_rack = "hi"
-            elif 19 <= bf <= 26:
-                bay_rack = "med"
-            elif 11 <= bf <= 18:
-                bay_rack = "low"
-            elif 92 <= bf <= 99:
-                bay_rack = "rig"
-            elif 125 <= bf <= 132:
-                bay_rack = "sub"
+            for lo, hi, rname in cls._SHIP_SLOT_FLAG_RACK_BASES:
+                if lo <= bf <= hi:
+                    bay_rack = rname
+                    break
 
         inv_state_f = ui_state.get("inventory_state") if isinstance(ui_state.get("inventory_state"), dict) else {}
         imeta_f = inv_state_f.get("item_metadata_by_id") if isinstance(inv_state_f.get("item_metadata_by_id"), dict) else {}
@@ -11551,7 +11792,7 @@ class PlaytesterBugOracle:
 
         if "invalid slot" in reason_low and bay_rack is not None and item_rack and bay_rack != item_rack:
             if err_rack is None or err_rack == bay_rack or err_rack == item_rack:
-                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "incompatible_slot_rack", "verified": True, "detail": raw_err[:240]}
+                return _ok("incompatible_slot_rack")
             return False, None
 
         has_slot_cue = (
@@ -11569,13 +11810,10 @@ class PlaytesterBugOracle:
                 and (has_slot_cue or ("invalid slot" in reason_low and cap_v == 0))
                 and (cap_v == 0 or rack_counts[client_rack] >= cap_v)
             ):
-                return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": f"{client_rack}_slots_full", "verified": True, "detail": raw_err[:240]}
+                return _ok(f"{client_rack}_slots_full")
             return False, None
 
-        if "invalid slot" in reason_low:
-            return False, None
-
-        if not has_slot_cue:
+        if "invalid slot" in reason_low or not has_slot_cue:
             return False, None
         req_racks = ["hi", "med", "low", "rig"]
         ship_grp = cls._coerce_positive_int(ship_state.get("ship_group_id"))
@@ -11586,8 +11824,35 @@ class PlaytesterBugOracle:
             return False, None
         capable_racks = [(rk, cv) for rk, cv in core_caps.items() if cv is not None and cv > 0]
         if capable_racks and all(rack_counts[rk] >= cv for rk, cv in capable_racks):
-            return True, {"key": "FittingValidationFailed", "mechanism": "precondition_verified", "precondition": "all_populated_racks_full", "verified": True, "detail": raw_err[:240]}
+            return _ok("all_populated_racks_full")
         return False, None
+
+    @classmethod
+    def _verify_fitting_validation_failed(
+        cls,
+        raw_err: str,
+        ui_state: Optional[Dict[str, Any]],
+        ctx: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Exempt `FittingValidationFailed` ONLY when live ship/skill telemetry confirms the fitting rejection."""
+        err_low = str(raw_err or "").lower()
+        dvals = ctx["dict_vals"]
+        reason_raw = dvals.get("reason")
+        if isinstance(reason_raw, str) and reason_raw.strip():
+            reason_low = reason_raw.strip().lower()
+        elif isinstance(dvals.get("info"), str) and dvals["info"].strip():
+            info_l = dvals["info"].strip().lower()
+            reason_low = info_l.split("fittingvalidationfailed:", 1)[1].strip() if "fittingvalidationfailed:" in info_l else info_l
+        elif "modulename" in dvals:
+            return False, None
+        else:
+            m_fvf = re.search(r"fittingvalidationfailed\s*:\s*([^\n]+)", err_low)
+            if not m_fvf:
+                return False, None
+            reason_low = m_fvf.group(1).strip()
+        return cls._verify_fitting_reason_against_ship_state(
+            "FittingValidationFailed", reason_low, raw_err, ui_state, ctx
+        )
 
     @classmethod
     def _verify_fitting_has_skill_prerequisites(
@@ -16046,6 +16311,9 @@ class PlaytesterBugOracle:
             "UnknownSlashCommand": cls._verify_unknown_slash_command,
             "InvalidSlashArgument": cls._verify_invalid_slash_argument,
             "WindowBlockedFromOpening": cls._verify_window_blocked_from_opening,
+            "NotEnoughMoney": cls._verify_not_enough_money,
+            "DockTargetWrongSystem": cls._verify_dock_target_wrong_system,
+            "NoActiveScannerProbes": cls._verify_no_active_scanner_probes,
         }
         fn = verifiers.get(canonical_key)
         if fn is None:
@@ -16339,8 +16607,16 @@ class PlaytesterBugOracle:
                 "fitmodule",
             )
         ):
+            fit_tasklet_ctx = cls._extract_rpc_and_action_context(
+                {"error": raised_exc_text, "trace": trace},
+                "ModuleFitFailed",
+                raised_exc_text,
+                raw_trace=trace,
+                action=action,
+                flight_recorder=flight_recorder,
+            )
             ok_fit, fit_det = cls._verify_module_fit_failed_precondition(
-                raised_exc_text, ui_state=ui_state
+                raised_exc_text, ui_state=ui_state, ctx=fit_tasklet_ctx
             )
             if ok_fit and fit_det is not None:
                 enriched = dict(fit_det)
@@ -16505,7 +16781,15 @@ class PlaytesterBugOracle:
         if "modulefitfailed" in err_low:
             if not ue_key or ue_key.lower() != "modulefitfailed":
                 return False, None
-            return cls._verify_module_fit_failed_precondition(raw_err, ui_state=ui_state)
+            fit_ctx = cls._extract_rpc_and_action_context(
+                err_obj,
+                "ModuleFitFailed",
+                raw_err,
+                raw_trace=raw_trace,
+                action=action,
+                flight_recorder=flight_recorder,
+            )
+            return cls._verify_module_fit_failed_precondition(raw_err, ui_state=ui_state, ctx=fit_ctx)
         state_canon_key = cls._resolve_state_checked_canonical_key(ue_key, raw_err)
         if state_canon_key is not None:
             return cls._verify_state_checked_user_error(
@@ -16891,6 +17175,74 @@ class PlaytesterBugOracle:
                     )
         return collected
 
+    def _absorb_step_item_metadata(
+        self, ui_state: Optional[Dict[str, Any]]
+    ) -> Optional[Dict[str, Any]]:
+        """Cache live `item_metadata_by_id` across steps and supply missing entries without mutating `ui_state`."""
+        if not isinstance(ui_state, dict):
+            return ui_state
+        cache = getattr(self, "_known_item_metadata_by_id", None)
+        if cache is None:
+            cache = {}
+            self._known_item_metadata_by_id = cache
+        inv_state = ui_state.get("inventory_state")
+        if not isinstance(inv_state, dict):
+            return ui_state
+        live_meta = inv_state.get("item_metadata_by_id")
+        if isinstance(live_meta, dict) and live_meta:
+            for k, v in live_meta.items():
+                if isinstance(v, dict):
+                    ks = str(k)
+                    cache.pop(ks, None)
+                    cache[ks] = dict(v)
+            while len(cache) > self.MAX_CACHED_ITEM_METADATA:
+                cache.pop(next(iter(cache)))
+        if not cache:
+            return ui_state
+        if isinstance(live_meta, dict) and live_meta and all(str(k) in live_meta for k in cache):
+            return ui_state
+        merged_meta = dict(cache)
+        if isinstance(live_meta, dict):
+            merged_meta.update(live_meta)
+        out_inv = dict(inv_state)
+        out_inv["item_metadata_by_id"] = merged_meta
+        out_state = dict(ui_state)
+        out_state["inventory_state"] = out_inv
+        return out_state
+
+    @staticmethod
+    def _text_mentions_invalid_bound_or_macho_overlap(
+        br: Dict[str, Any],
+        prev_quasar_errs: List[Any],
+        prev_macho_excs: List[Any],
+    ) -> bool:
+        """Return True when a follow-up AI bug_report overlaps previous step Macho/Quasar errors."""
+        txt = "\n".join(
+            str(br.get(k) or "")
+            for k in ("title", "actual_behavior", "expected_behavior", "subsystem")
+        ).lower()
+        if any(
+            tok in txt
+            for tok in ("unmachodestination", "invalidboundobject", "bound object", "machonet", "usererror")
+        ):
+            return True
+        for item in list(prev_quasar_errs or ()) + list(prev_macho_excs or ()):
+            if not isinstance(item, dict):
+                continue
+            svc = str(item.get("service") or "").strip().lower()
+            meth = str(item.get("method") or "").strip().lower()
+            if svc and meth and f"{svc}.{meth}" in txt:
+                return True
+        return False
+
+    @staticmethod
+    def _incident_has_invalid_bound(inc: Dict[str, Any]) -> bool:
+        blob = "\n".join(
+            str(inc.get(k) or "")
+            for k in ("title", "summary", "action_error", "traceback")
+        ).lower()
+        return ("invalidboundobject" in blob) or ("unmachodestination" in blob)
+
     def evaluate_step(
         self,
         step_num: int,
@@ -16932,7 +17284,7 @@ class PlaytesterBugOracle:
         self.record_session_flight_calls(raw_fr.get("macho_calls") or [], server_log_chunk=new_srv)
         step_action = decision.get("action") if isinstance(decision.get("action"), dict) else None
         expected_text = str((step_action or {}).get("expected_ui_and_state_change") or "")
-        step_ui_state = _select_live_skill_state(post_state, ui_snapshot)
+        step_ui_state = self._absorb_step_item_metadata(_select_live_skill_state(post_state, ui_snapshot))
         step_exemptions: List[Dict[str, Any]] = []
         fr_fallback_trace = new_tb if len(fr_log_excs) == 1 else ""
         fr_non_benign_log_excs, fr_ignorable_log_excs = self.partition_log_exceptions(
@@ -17306,13 +17658,21 @@ class PlaytesterBugOracle:
                 (prev_quasar_errs or prev_non_benign_macho_excs)
                 and not (fr_quasar_errs or fr_macho_excs)
                 and not prev_tb_unexplained
-                and cat
-                in (
-                    "protocol_error",
-                    "broken_game_mechanic",
-                    "ui_state_desync",
-                    "agent_diagnosed_bug",
-                    "none",
+                and (
+                    cat
+                    in (
+                        "protocol_error",
+                        "broken_game_mechanic",
+                        "ui_state_desync",
+                        "agent_diagnosed_bug",
+                        "none",
+                    )
+                    or (
+                        cat in ("client_exception", "protocol_timeout")
+                        and self._text_mentions_invalid_bound_or_macho_overlap(
+                            br, prev_quasar_errs, prev_non_benign_macho_excs
+                        )
+                    )
                 )
             ):
                 log_info(
@@ -17426,6 +17786,14 @@ class PlaytesterBugOracle:
                 )
 
         created_files: List[Path] = []
+        sess_raw_for_key = ui_snapshot.get("session") or {}
+        fr_raw_for_key = (exec_res.get("flight_recorder") or {}) if isinstance(exec_res, dict) else {}
+        fr_calls_for_key = [
+            self._serialize_flight_call(mc)
+            for mc in fr_raw_for_key.get("macho_calls") or []
+            if isinstance(mc, dict)
+        ]
+        telemetry_for_key = self._session_telemetry_payload(ui_snapshot=ui_snapshot)
         for inc in incidents:
             act_err_txt = str(inc.get("action_error") or "").strip()
             tb_txt = str(inc.get("traceback") or "")
@@ -17445,10 +17813,84 @@ class PlaytesterBugOracle:
             err_fp = ""
             if act_err_txt:
                 err_fp = "err:" + hashlib.sha256(f"{tb_fp}:{act_err_txt[:140]}".encode("utf-8")).hexdigest()[:16]
+
+            clean_title_for_key = inc["title"].replace("[Playtester]", "").strip()
+            bundle_view = {
+                "fingerprint": fingerprint,
+                "stack_key": f"playtester:{inc['subsystem']}:{inc['kind']}",
+                "trace": inc["traceback"] or "",
+                "report_source": "f12_manual",
+                "kind": inc["kind"],
+                "title": inc["title"],
+                "subsystem": inc["subsystem"],
+                "summary": inc["summary"],
+                "traceback": inc["traceback"],
+                "action_error": act_err_txt,
+                "flight_recorder": fr_calls_for_key,
+                **telemetry_for_key,
+                "manual_report": {
+                    "category_id": inc["subsystem"],
+                    "category_name": inc["kind"],
+                    "title": clean_title_for_key,
+                    "description": inc["summary"],
+                },
+                "session": sess_raw_for_key,
+            }
+            canon_dedup_key = (
+                sync_bugs_to_github.canonical_incident_dedup_key(bundle_view, include_env_fault=False) or ""
+            )
+            canon_fp = ""
+            if canon_dedup_key and not canon_dedup_key.startswith("ui:"):
+                canon_fp = "canon:" + hashlib.sha256(canon_dedup_key.encode("utf-8")).hexdigest()[:16]
+            storm_sig = canon_dedup_key or f"fp:{fingerprint}"
+
+            # Per-session / per-signature storm brake: suppress repeat filing and request clean relog on >= 3 hits.
+            invalid_bound_hit = self._incident_has_invalid_bound(inc)
+            if invalid_bound_hit:
+                self._session_invalid_bound_hits = getattr(self, "_session_invalid_bound_hits", 0) + 1
+            sig_counts = getattr(self, "_session_canonical_sig_counts", None)
+            if sig_counts is None:
+                sig_counts = {}
+                self._session_canonical_sig_counts = sig_counts
+            sig_hit_count = sig_counts.get(storm_sig, 0) + 1
+            sig_counts[storm_sig] = sig_hit_count
+            suppressed_sigs = getattr(self, "_session_suppressed_storm_sigs", None)
+            if suppressed_sigs is None:
+                suppressed_sigs = set()
+                self._session_suppressed_storm_sigs = suppressed_sigs
+            brake_threshold = max(1, int(getattr(self, "storm_brake_threshold", self.DEFAULT_STORM_BRAKE_THRESHOLD)))
+
+            if invalid_bound_hit and self._session_invalid_bound_hits >= brake_threshold:
+                if not getattr(self, "_session_storm_brake_reason", None):
+                    self._session_storm_brake_reason = (
+                        f"InvalidBoundObject/UnMachoDestination storm ({self._session_invalid_bound_hits} hits in session)"
+                    )
+                suppressed_sigs.add(storm_sig)
+                log_warn(
+                    f"Session storm brake active ({self._session_storm_brake_reason}); suppressing filing: {inc['title']}"
+                )
+                continue
+            if sig_hit_count >= brake_threshold:
+                if not getattr(self, "_session_storm_brake_reason", None):
+                    self._session_storm_brake_reason = (
+                        f"Repeated signature storm '{storm_sig[:90]}' ({sig_hit_count} hits in session)"
+                    )
+                suppressed_sigs.add(storm_sig)
+                log_warn(
+                    f"Session storm brake active ({self._session_storm_brake_reason}); suppressing filing: {inc['title']}"
+                )
+                continue
+            if storm_sig in suppressed_sigs:
+                log_info(f"Skipping storm-suppressed incident ({storm_sig}): {inc['title']}")
+                continue
+
             known = self.memory.data.setdefault("filed_incident_fingerprints", [])
             matched_fp = (
                 fingerprint if fingerprint in known
-                else (tb_fp if tb_fp and tb_fp in known else (err_fp if err_fp and err_fp in known else ""))
+                else (
+                    canon_fp if canon_fp and canon_fp in known
+                    else (tb_fp if tb_fp and tb_fp in known else (err_fp if err_fp and err_fp in known else ""))
+                )
             )
             if matched_fp:
                 log_info(f"Skipping duplicate incident ({matched_fp}): {inc['title']}")
@@ -17466,9 +17908,16 @@ class PlaytesterBugOracle:
                     )
                     matched_manual_fp = ""
                     for prior in known_manual:
+                        if not isinstance(prior, dict):
+                            continue
+                        raw_pg = str(prior.get("group") or "")
+                        norm_pg = raw_pg
+                        if ":" in raw_pg:
+                            pg_parts = raw_pg.split(":", 2)
+                            if len(pg_parts) == 3:
+                                norm_pg = f"{sync_bugs_to_github.normalize_ui_component(pg_parts[0])}:{pg_parts[1]}:{pg_parts[2]}"
                         if (
-                            isinstance(prior, dict)
-                            and prior.get("group") == sem_group
+                            norm_pg == sem_group
                             and sync_bugs_to_github.manual_semantic_match(prior.get("tokens") or (), sem_tokens)
                         ):
                             matched_manual_fp = str(prior.get("fingerprint") or "manual_semantic")
@@ -17489,6 +17938,8 @@ class PlaytesterBugOracle:
                 except Exception:
                     pass
             known.append(fingerprint)
+            if canon_fp and canon_fp not in known:
+                known.append(canon_fp)
             if tb_fp and tb_fp not in known:
                 known.append(tb_fp)
             if err_fp and err_fp not in known:
@@ -18641,6 +19092,24 @@ class PlaytesterRunner:
         log_warn(
             f"Persistent client viewstate/ballpark desync ({reason}, streak={self.corrupted_viewstate_streak}) "
             f"-> restarting live EVE.app client cleanly (keeping eve-server + harness_world.sqlite intact; likely GH #802)."
+        )
+        self.corrupted_viewstate_streak = 0
+        self.reset_batch_state()
+        self.stop_client()
+        self.start_client()
+        return reason
+
+    def maybe_recover_session_error_storm(self) -> Optional[str]:
+        """Restart only EVE.app when the per-session/per-signature storm brake trips."""
+        oracle = getattr(self, "oracle", None)
+        if oracle is None or not hasattr(oracle, "consume_session_storm_brake"):
+            return None
+        reason = oracle.consume_session_storm_brake()
+        if not reason:
+            return None
+        log_warn(
+            f"Session error storm brake triggered ({reason}) "
+            f"-> performing clean client relog (stop_client + start_client, resetting session counters)."
         )
         self.corrupted_viewstate_streak = 0
         self.reset_batch_state()
@@ -20945,10 +21414,15 @@ class PlaytesterRunner:
                         last_fr = resumed_fr if resumed_fr is not None else {}
                         last_burst = []
                         continue
-                    recovery_reason = self.maybe_recover_corrupted_viewstate(self.last_ui_snapshot)
-                    if recovery_reason:
-                        last_fr = {"client_restarted_for_desync": recovery_reason}
+                    storm_reason = self.maybe_recover_session_error_storm()
+                    if storm_reason:
+                        last_fr = {"client_restarted_for_error_storm": storm_reason}
                         last_burst = []
+                    else:
+                        recovery_reason = self.maybe_recover_corrupted_viewstate(self.last_ui_snapshot)
+                        if recovery_reason:
+                            last_fr = {"client_restarted_for_desync": recovery_reason}
+                            last_burst = []
 
                 if not self.args.continuous and self.args.max_steps <= 0:
                     break

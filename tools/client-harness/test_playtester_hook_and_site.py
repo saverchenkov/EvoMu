@@ -10558,6 +10558,38 @@ class TestHookTrack3dStructureAndDeployTelemetry(unittest.TestCase):
         self.assertNotIn("created_unix", cs_only_stale)
         self.assertNotIn("corp_age_s", cs_only_stale)
 
+    def test_dock_resolver_rejects_jita_i_planet_prefix_and_weak_non_dockables(self):
+        """Regression test (#1742): dock('Jita IV - Moon 4 - ...') must never resolve Planet Jita I (40009077)."""
+        hook = _load_hook_with_py2_stubs()
+        dists = {
+            40009077: 2.0e11,
+            40009002: 4.0e3,
+        }
+        bp_no_station = types.SimpleNamespace(
+            slimItems={
+                40009077: types.SimpleNamespace(groupID=7, categoryID=2, typeID=11, name="Jita I"),
+                40009002: types.SimpleNamespace(groupID=7, categoryID=2, typeID=11, name="Jita IV"),
+            },
+            GetBall=lambda bid: types.SimpleNamespace(surfaceDist=dists.get(int(bid), 0.0), mode=2),
+            GetSurfaceDist=lambda _sid, bid: dists.get(int(bid), 0.0),
+        )
+        bid, err = hook._resolve_space_command_item_id(
+            bp_no_station, 1001, "dock", "Jita IV - Moon 4 - Caldari Navy Assembly Plant"
+        )
+        self.assertEqual(bid, 0)
+        self.assertIsNotNone(err)
+
+        # When station 60003760 IS in slimItems, dock resolves it cleanly.
+        bp_no_station.slimItems[60003760] = types.SimpleNamespace(
+            groupID=15, categoryID=3, typeID=57, name="Jita IV - Moon 4 - Caldari Navy Assembly Plant"
+        )
+        dists[60003760] = 5000.0
+        bid_ok, err_ok = hook._resolve_space_command_item_id(
+            bp_no_station, 1001, "dock", "Jita IV - Moon 4 - Caldari Navy Assembly Plant"
+        )
+        self.assertIsNone(err_ok)
+        self.assertEqual(bid_ok, 60003760)
+
 
 if __name__ == "__main__":
     unittest.main()

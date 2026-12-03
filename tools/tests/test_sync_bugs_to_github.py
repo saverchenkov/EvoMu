@@ -2840,7 +2840,9 @@ class TestTT29AndProc10FailureModesAndDedup(unittest.TestCase):
                     with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
                         sync_mod.subprocess, "run", side_effect=lag_gh
                     ):
-                        rc = sync_mod.main(["--queue-dir", str(qdir), "--uploaded-dir", str(udir)])
+                        rc = sync_mod.main(
+                            ["--queue-dir", str(qdir), "--uploaded-dir", str(udir), "--comment-cooldown-sec", "0"]
+                        )
                     self.assertEqual(rc, 0)
             self.assertEqual(len(lag_gh.created_issues), 1)
             self.assertEqual(len(lag_gh.comments), 2)
@@ -4152,6 +4154,356 @@ class TestTT29AndProc10FailureModesAndDedup(unittest.TestCase):
                 },
             )
         )
+
+
+class PlaytesterCanonicalDedupCooldownAndHygieneTests(unittest.TestCase):
+    def test_rpc_canonical_dedup_across_oracle_ai_subsystems_args_and_actions(self) -> None:
+        base_sess = {"character_id": 90000001, "solar_system_id": 30000142}
+        oracle_click = {
+            "report_source": "f12_manual",
+            "stack_hash": 1110001,
+            "stack_key": "playtester:macho:protocol_error",
+            "trace": "",
+            "kind": "protocol_error",
+            "subsystem": "macho",
+            "session": base_sess,
+            "server_request_count": 40,
+            "gateway_request_count": 2,
+            "action_error": "fleetObjectHandler.UpdateMemberInfo: UserError('UnMachoDestination', {'what': 'InvalidBoundObject: Bound object 10045 does not exist'})",
+            "flight_recorder": [
+                {
+                    "kind": "macho",
+                    "service": "fleetObjectHandler",
+                    "method": "UpdateMemberInfo",
+                    "args_summary": "(32880,)",
+                    "status": "ERR",
+                    "error": "UserError('UnMachoDestination', {'what': 'InvalidBoundObject: Bound object 10045 does not exist'})",
+                }
+            ],
+            "manual_report": {
+                "report_key": "playtester_step128366_a",
+                "category_id": "macho",
+                "category_name": "protocol_error",
+                "title": "MachoNet error on open_neocom (fleetObjectHandler.UpdateMemberInfo): UserError('UnMachoDestination', {'what': 'InvalidBoundObject: Bound object 10045'})",
+            },
+        }
+        oracle_other_action_arg = {
+            "report_source": "f12_manual",
+            "stack_hash": 1110002,
+            "stack_key": "playtester:macho:protocol_error",
+            "trace": "",
+            "kind": "protocol_error",
+            "subsystem": "macho",
+            "session": base_sess,
+            "server_request_count": 42,
+            "gateway_request_count": 2,
+            "action_error": "fleetObjectHandler.UpdateMemberInfo: UserError('UnMachoDestination', {'what': 'InvalidBoundObject: Bound object 10006 does not exist'})",
+            "flight_recorder": [
+                {
+                    "kind": "macho",
+                    "service": "fleetObjectHandler",
+                    "method": "UpdateMemberInfo",
+                    "args_summary": "(657,)",
+                    "status": "ERR",
+                    "error": "UserError('UnMachoDestination', {'what': 'InvalidBoundObject: Bound object 10006 does not exist'})",
+                }
+            ],
+            "manual_report": {
+                "report_key": "playtester_step128367_b",
+                "category_id": "macho",
+                "category_name": "protocol_error",
+                "title": "MachoNet error on drag_widget (fleetObjectHandler.UpdateMemberInfo): UserError('UnMachoDestination', {})",
+            },
+        }
+        ai_client_exc = {
+            "report_source": "f12_manual",
+            "stack_hash": 1110003,
+            "stack_key": "playtester:fleetSvc / fleetObjectHandler:client_exception",
+            "trace": "",
+            "kind": "client_exception",
+            "subsystem": "fleetSvc / fleetObjectHandler",
+            "session": base_sess,
+            "server_request_count": 45,
+            "gateway_request_count": 2,
+            "flight_recorder": [{"kind": "macho", "service": "marketProxy", "method": "GetRegionBest", "status": "OK()"}],
+            "manual_report": {
+                "report_key": "playtester_step129683_c",
+                "category_id": "fleetSvc / fleetObjectHandler",
+                "category_name": "client_exception",
+                "title": "Docking triggers fleetObjectHandler.UpdateMemberInfo UnMachoDestination (bound object 10045) and blocking modal",
+                "description": "Category: client_exception\nActual: fleetObjectHandler.UpdateMemberInfo(32880,) raised InvalidBoundObject",
+            },
+        }
+        ai_1709_variant = {
+            "report_source": "f12_manual",
+            "stack_hash": 1110004,
+            "stack_key": "playtester:fleet:broken_game_mechanic",
+            "trace": "",
+            "kind": "broken_game_mechanic",
+            "subsystem": "fleet",
+            "session": base_sess,
+            "server_request_count": 48,
+            "gateway_request_count": 2,
+            "flight_recorder": [],
+            "manual_report": {
+                "report_key": "playtester_step128057_d",
+                "category_id": "fleet",
+                "category_name": "broken_game_mechanic",
+                "title": "Background UpdateFleetInfoThread calls UpdateMemberInfo on stale bound object",
+                "description": "Actual: background fleetSvc.UpdateFleetInfoThread called fleetObjectHandler.UpdateMemberInfo(32880) raising UserError('UnMachoDestination', {'what': 'InvalidBoundObject: Bound object 10045 does not exist'})",
+            },
+        }
+        hashes = {sync_mod._effective_bundle_hash(b) for b in (oracle_click, oracle_other_action_arg, ai_client_exc, ai_1709_variant)}
+        canon_keys = {sync_mod.canonical_incident_dedup_key(b) for b in (oracle_click, oracle_other_action_arg, ai_client_exc, ai_1709_variant)}
+        self.assertEqual(len(hashes), 1)
+        self.assertEqual(canon_keys, {"rpc:fleetobjecthandler:updatememberinfo:UserError:unmachodestination"})
+
+        # Distinct RPC method stays distinct, while subsystem phrasing variants collapse.
+        skill_save_a = {
+            "report_source": "f12_manual",
+            "stack_hash": 2220001,
+            "stack_key": "playtester:skills / skillMgr2:broken_game_mechanic",
+            "trace": "",
+            "kind": "broken_game_mechanic",
+            "subsystem": "skills / skillMgr2",
+            "session": base_sess,
+            "server_request_count": 50,
+            "gateway_request_count": 2,
+            "manual_report": {
+                "report_key": "playtester_step129740_s1",
+                "category_id": "skills / skillMgr2",
+                "category_name": "broken_game_mechanic",
+                "title": "Closing SkillPlanner calls skillMgr2.SaveNewQueue on stale bound object 10006 (UnMachoDestination)",
+            },
+        }
+        skill_save_b = {
+            "report_source": "f12_manual",
+            "stack_hash": 2220002,
+            "stack_key": "playtester:skillMgr2 / SkillPlanWindow:broken_game_mechanic",
+            "trace": "",
+            "kind": "broken_game_mechanic",
+            "subsystem": "skillMgr2 / SkillPlanWindow",
+            "session": base_sess,
+            "server_request_count": 51,
+            "gateway_request_count": 2,
+            "manual_report": {
+                "report_key": "playtester_step129520_s2",
+                "category_id": "skillMgr2 / SkillPlanWindow",
+                "category_name": "broken_game_mechanic",
+                "title": "open_neocom('skills') fails with skillMgr2.SaveNewQueue UnMachoDestination (Bound object 10006 does not exist)",
+            },
+        }
+        skill_get = {
+            "report_source": "f12_manual",
+            "stack_hash": 2220003,
+            "stack_key": "playtester:skillMgr2:broken_game_mechanic",
+            "trace": "",
+            "kind": "broken_game_mechanic",
+            "subsystem": "skillMgr2",
+            "session": base_sess,
+            "server_request_count": 52,
+            "gateway_request_count": 2,
+            "manual_report": {
+                "report_key": "playtester_step129123_s3",
+                "category_id": "skillMgr2",
+                "category_name": "broken_game_mechanic",
+                "title": "Neocom skillsBtn fails to open Skills window due to skillMgr2.GetSkillQueueAndFreePoints InvalidBoundObject 10006",
+            },
+        }
+        self.assertEqual(sync_mod._effective_bundle_hash(skill_save_a), sync_mod._effective_bundle_hash(skill_save_b))
+        self.assertNotEqual(sync_mod._effective_bundle_hash(skill_save_a), sync_mod._effective_bundle_hash(skill_get))
+        self.assertEqual(
+            sync_mod.canonical_incident_dedup_key(skill_get),
+            "rpc:skillmgr2:getskillqueueandfreepoints:UserError:unmachodestination",
+        )
+
+        # Sequential sync creates 1 issue for all 4 fleetObjectHandler reports + 1 sighting comment (cooldown-gated).
+        fake_gh = FakeGitHubCLI()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            qdir = root / "queue"
+            udir = root / "uploaded"
+            qdir.mkdir(parents=True)
+            for idx, b in enumerate((oracle_click, oracle_other_action_arg, ai_client_exc, ai_1709_variant)):
+                (qdir / f"0{idx}.json").write_text(json.dumps(b), encoding="utf-8")
+                with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+                    sync_mod.subprocess, "run", side_effect=fake_gh
+                ):
+                    rc = sync_mod.main(["--queue-dir", str(qdir), "--uploaded-dir", str(udir)])
+                self.assertEqual(rc, 0)
+        self.assertEqual(len(fake_gh.created_issues), 1)
+        self.assertEqual(len(fake_gh.comments), 1)
+        self.assertIn("+1 Sighting", fake_gh.comments[0]["body"])
+
+    def test_ui_and_client_python_canonical_dedup_and_open_issue_search(self) -> None:
+        base_sess = {"character_id": 90000001, "solar_system_id": 30000142}
+        neocom_a = {
+            "report_source": "f12_manual",
+            "stack_hash": 3330001,
+            "stack_key": "playtester:neocom:ui_state_desync",
+            "trace": "",
+            "kind": "ui_state_desync",
+            "subsystem": "neocom",
+            "session": base_sess,
+            "server_request_count": 20,
+            "manual_report": {
+                "report_key": "playtester_step1704",
+                "category_id": "neocom",
+                "category_name": "ui_state_desync",
+                "title": "Neocom Menu click at (24, 20) after closing Structure Browser fails to open menu",
+            },
+        }
+        neocom_b = {
+            "report_source": "f12_manual",
+            "stack_hash": 3330002,
+            "stack_key": "playtester:ui.neocom:ui_state_desync",
+            "trace": "",
+            "kind": "ui_state_desync",
+            "subsystem": "ui.neocom",
+            "session": base_sess,
+            "server_request_count": 21,
+            "manual_report": {
+                "report_key": "playtester_step1705",
+                "category_id": "ui.neocom",
+                "category_name": "ui_state_desync",
+                "title": "Neocom menu button click_xy(24, 20) silently fails to open menu popup after closing Structure Browser",
+            },
+        }
+        mkt_a = {
+            "report_source": "f12_manual",
+            "stack_hash": 4440001,
+            "stack_key": "playtester:RegionalMarket / MarketBase:ui_state_desync",
+            "trace": "",
+            "kind": "ui_state_desync",
+            "subsystem": "RegionalMarket / MarketBase",
+            "session": base_sess,
+            "server_request_count": 22,
+            "manual_report": {
+                "report_key": "playtester_step1711",
+                "category_id": "RegionalMarket / MarketBase",
+                "category_name": "ui_state_desync",
+                "title": "MarketBase search typescroll renders overlapping duplicate entries",
+            },
+        }
+        mkt_b = {
+            "report_source": "f12_manual",
+            "stack_hash": 4440002,
+            "stack_key": "playtester:RegionalMarket (market / typescroll):ui_state_desync",
+            "trace": "",
+            "kind": "ui_state_desync",
+            "subsystem": "RegionalMarket (market / typescroll)",
+            "session": base_sess,
+            "server_request_count": 23,
+            "manual_report": {
+                "report_key": "playtester_step1745",
+                "category_id": "RegionalMarket (market / typescroll)",
+                "category_name": "ui_state_desync",
+                "title": "RegionalMarket search typescroll renders duplicate overlapping entries and click on Pilot's Services fails to expand",
+            },
+        }
+        py_1714 = _make_crash_bundle(
+            stack_hash=-1714,
+            trace=(
+                "Traceback (most recent call last):\n"
+                '  File "eve/client/script/ui/skillPlan/skillPlanDockablePanel.py", line 52, in IsClosable\n'
+                "AttributeError: 'SkillPlanDockablePanel' object has no attribute 'skillPlanPanel'\n"
+            ),
+            extra={"server_request_count": 30},
+        )
+        py_1716 = _make_crash_bundle(
+            stack_hash=-1716,
+            trace=(
+                "Traceback (most recent call last):\n"
+                '  File "script/ui/skillPlan/skillPlanDockablePanel.py", line 43, in FinalizeModeChange\n'
+                "AttributeError: 'SkillPlanDockablePanel' object has no attribute 'skillPlanPanel'\n"
+            ),
+            extra={"server_request_count": 31},
+        )
+        self.assertEqual(
+            sync_mod.canonical_client_python_component_hash(py_1714),
+            sync_mod.canonical_client_python_component_hash(py_1716),
+        )
+        self.assertEqual(
+            sync_mod.canonical_incident_dedup_key(py_1714),
+            sync_mod.canonical_incident_dedup_key(py_1716),
+        )
+
+        # Simulate fresh run without local cache (`cache_file=""`) for #1711 -> #1745 via OPEN GitHub search.
+        fake_gh = FakeGitHubCLI()
+        with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+            sync_mod.subprocess, "run", side_effect=fake_gh
+        ):
+            id_04 = sync_mod.create_or_update_issue("saverchenkov/EvoMu", neocom_a, cache_file="")
+            id_05 = sync_mod.create_or_update_issue("saverchenkov/EvoMu", neocom_b, cache_file="")
+            id_11 = sync_mod.create_or_update_issue("saverchenkov/EvoMu", mkt_a, cache_file="")
+            id_45 = sync_mod.create_or_update_issue("saverchenkov/EvoMu", mkt_b, cache_file="")
+            id_14 = sync_mod.create_or_update_issue("saverchenkov/EvoMu", py_1714, cache_file="")
+            id_16 = sync_mod.create_or_update_issue("saverchenkov/EvoMu", py_1716, cache_file="")
+        self.assertEqual(id_04, id_05)
+        self.assertEqual(id_11, id_45)
+        self.assertEqual(id_14, id_16)
+        self.assertEqual(len(fake_gh.created_issues), 3)
+        self.assertEqual(len(fake_gh.comments), 3)
+
+    def test_open_issue_comment_rate_limit_cooldown_and_denylist_hygiene_scan(self) -> None:
+        tb = (
+            "Traceback (most recent call last):\n"
+            '  File "eve/client/script/ui/inflight/cooldown_test.py", line 10, in Tick\n'
+            "RuntimeError: boom at super_internal_secret_host\n"
+        )
+        b = _make_crash_bundle(stack_hash=-77001, trace=tb, extra={"server_request_count": 20})
+        fake_gh = FakeGitHubCLI()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache_p = root / "issue_cache.json"
+            deny_p = root / "denylist.txt"
+            deny_p.write_text("# test secrets\nsuper_internal_secret_host\n", encoding="utf-8")
+
+            with mock.patch.dict(os.environ, {"EVOMU_PUBLIC_DENYLIST_FILE": str(deny_p)}), mock.patch.object(
+                sync_mod, "check_gh_installed", return_value=True
+            ), mock.patch.object(sync_mod.subprocess, "run", side_effect=fake_gh):
+                # 1. Create issue (#101) — denylist token sanitized to <redacted>.
+                num1 = sync_mod.create_or_update_issue("saverchenkov/EvoMu", b, cache_file=cache_p)
+                self.assertEqual(num1, 101)
+                self.assertEqual(len(fake_gh.created_issues), 1)
+                self.assertNotIn("super_internal_secret_host", fake_gh.created_issues[0]["body"])
+                self.assertIn("<redacted>", fake_gh.created_issues[0]["body"])
+
+                # 2. First sighting appends sanitized `+1 Sighting` comment.
+                num2 = sync_mod.create_or_update_issue(
+                    "saverchenkov/EvoMu", b, cache_file=cache_p, comment_cooldown_sec=3600.0
+                )
+                self.assertEqual(num2, 101)
+                self.assertEqual(len(fake_gh.comments), 1)
+                self.assertIn("+1 Sighting", fake_gh.comments[0]["body"])
+                self.assertNotIn("super_internal_secret_host", fake_gh.comments[0]["body"])
+
+                # 3. Repeated hits within 3600s cooldown do NOT post duplicate comments.
+                num3 = sync_mod.create_or_update_issue(
+                    "saverchenkov/EvoMu", b, cache_file=cache_p, comment_cooldown_sec=3600.0
+                )
+                self.assertEqual(num3, 101)
+                self.assertEqual(len(fake_gh.comments), 1)
+
+                # 4. After cooldown elapses (simulated via cache timestamp), next sighting posts cleanly.
+                cdata = json.loads(cache_p.read_text(encoding="utf-8"))
+                cdata["comment_cooldowns"]["saverchenkov/EvoMu"]["101"] = sync_mod.time.time() - 3605.0
+                cache_p.write_text(json.dumps(cdata), encoding="utf-8")
+                num4 = sync_mod.create_or_update_issue(
+                    "saverchenkov/EvoMu", b, cache_file=cache_p, comment_cooldown_sec=3600.0
+                )
+                self.assertEqual(num4, 101)
+                self.assertEqual(len(fake_gh.comments), 2)
+
+                # 5. Residual denylist violation check fails closed if a token survives sanitization.
+                self.assertEqual(sync_mod.find_public_denylist_violations("clean text", denylist_path=deny_p), [])
+                self.assertEqual(
+                    sync_mod.find_public_denylist_violations("leak super_internal_secret_host", denylist_path=deny_p),
+                    ["super_internal_secret_host"],
+                )
+                with mock.patch.object(sync_mod, "sanitize_github_text", side_effect=lambda txt, **kw: txt):
+                    with self.assertRaises(RuntimeError):
+                        sync_mod._run_gh_with_body_file(["gh", "issue", "comment", "101"], "contains super_internal_secret_host")
 
 
 if __name__ == "__main__":

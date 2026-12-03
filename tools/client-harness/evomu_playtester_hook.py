@@ -4843,6 +4843,23 @@ def _match_stargate_target_tier(slim, gname, q_lc, raw_lc=""):
     return None
 
 
+def _contains_bounded_phrase(haystack, needle):
+    if not haystack or not needle:
+        return False
+    nlen = len(needle)
+    start = 0
+    while True:
+        idx = haystack.find(needle, start)
+        if idx < 0:
+            return False
+        before_ok = (idx == 0) or (not haystack[idx - 1].isalnum())
+        end_idx = idx + nlen
+        after_ok = (end_idx >= len(haystack)) or (not haystack[end_idx].isalnum())
+        if before_ok and after_ok:
+            return True
+        start = idx + 1
+
+
 def _resolve_space_command_item_id(bp, sid, sub, query_target):
     q_raw = _to_utf8(query_target or "").strip()
     slims = getattr(bp, "slimItems", {}) or {}
@@ -4898,7 +4915,9 @@ def _resolve_space_command_item_id(bp, sid, sub, query_target):
             tier = 1
         elif bname_lc and q_lc in bname_lc:
             tier = 2
-        elif bname_lc and bname_lc in raw_lc:
+        elif bname_lc and _contains_bounded_phrase(raw_lc, bname_lc):
+            if sub == "dock" and bcat not in (3, 65):
+                continue
             tier = 3
             is_weak_match = 1
         if tier is None:
