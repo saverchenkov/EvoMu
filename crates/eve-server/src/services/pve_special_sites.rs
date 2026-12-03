@@ -33,6 +33,46 @@ pub use eve_db::{
 
 pub type PveSpecialSitesRegistry = PveSpecialSitesState;
 
+const LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID: i64 = -8_300_000_000_003;
+const TRIGLAVIAN_DESTROYED_ESCORT_DOMAIN: &str = "triglavian_destroyed_escort";
+const SANSHA_INCURSION_FACTION_ID: i64 = 500_019;
+const SANSHA_INCURSION_TYPE: &str = "Incursion";
+
+fn sync_incursions_projection_in_snap(snap: &mut eve_db::WorldStateSnapshot) {
+    for (&cid, inc) in &snap.pve_special_sites.incursions {
+        if inc.state == "Ended" {
+            snap.incursions.remove(&cid);
+        } else {
+            let mut infested = vec![inc.staging_solar_system_id];
+            for &s in inc
+                .vanguard_solar_system_ids
+                .iter()
+                .chain(inc.assault_solar_system_ids.iter())
+            {
+                if !infested.contains(&s) {
+                    infested.push(s);
+                }
+            }
+            if !infested.contains(&inc.hq_solar_system_id) {
+                infested.push(inc.hq_solar_system_id);
+            }
+            snap.incursions.insert(
+                cid,
+                eve_db::IncursionRecord {
+                    constellation_id: cid,
+                    faction_id: SANSHA_INCURSION_FACTION_ID,
+                    has_boss: inc.mothership_spawned && !inc.mothership_defeated,
+                    infested_solar_systems: infested,
+                    influence: inc.influence,
+                    staging_solar_system_id: inc.staging_solar_system_id,
+                    state: inc.state.to_lowercase(),
+                    incursion_type: SANSHA_INCURSION_TYPE.to_string(),
+                },
+            );
+        }
+    }
+}
+
 pub fn with_pve_special_reg_db<R>(
     db: &Arc<WorldRepository>,
     now_sec: u64,
@@ -42,39 +82,20 @@ pub fn with_pve_special_reg_db<R>(
         if snap.pve_special_sites.sim_clock_sec < now_sec {
             snap.pve_special_sites.sim_clock_sec = now_sec;
         }
-        let out = f(&mut snap.pve_special_sites);
-        for (&cid, inc) in &snap.pve_special_sites.incursions {
-            if inc.state == "Ended" {
-                snap.incursions.remove(&cid);
+        // Only snapshot and diff incursions when non-empty so non-incursion callers never rebuild `snap.incursions`.
+        let prev_incursions =
+            if !snap.pve_special_sites.incursions.is_empty() || !snap.incursions.is_empty() {
+                Some(snap.pve_special_sites.incursions.clone())
             } else {
-                let mut infested = vec![inc.staging_solar_system_id];
-                for &s in &inc.vanguard_solar_system_ids {
-                    if !infested.contains(&s) {
-                        infested.push(s);
-                    }
-                }
-                for &s in &inc.assault_solar_system_ids {
-                    if !infested.contains(&s) {
-                        infested.push(s);
-                    }
-                }
-                if !infested.contains(&inc.hq_solar_system_id) {
-                    infested.push(inc.hq_solar_system_id);
-                }
-                snap.incursions.insert(
-                    cid,
-                    eve_db::IncursionRecord {
-                        constellation_id: cid,
-                        faction_id: 500_019,
-                        has_boss: inc.mothership_spawned && !inc.mothership_defeated,
-                        infested_solar_systems: infested,
-                        influence: inc.influence,
-                        staging_solar_system_id: inc.staging_solar_system_id,
-                        state: inc.state.to_lowercase(),
-                        incursion_type: "Incursion".to_string(),
-                    },
-                );
-            }
+                None
+            };
+        let out = f(&mut snap.pve_special_sites);
+        let incursions_changed = match prev_incursions {
+            None => !snap.pve_special_sites.incursions.is_empty(),
+            Some(ref prev) => prev != &snap.pve_special_sites.incursions,
+        };
+        if incursions_changed {
+            sync_incursions_projection_in_snap(snap);
         }
         out
     })
@@ -167,18 +188,35 @@ pub fn with_pve_special_reg<R>(
     with_pve_special_reg_db(&ctx.db, ctx.now_unix(), f)
 }
 
-/// Loads a JSON-serialized helper map stored in `snap.owner_notes`.
+/// Loads a JSON-serialized helper value stored in `snap.owner_notes`, reporting parse corruption.
+pub(crate) fn try_load_json_owner_note<T: serde::de::DeserializeOwned>(
+    snap: &eve_db::WorldStateSnapshot,
+    note_id: i64,
+) -> Result<Option<T>, String> {
+    let Some(rec) = snap.owner_notes.get(&note_id) else {
+        return Ok(None);
+    };
+    serde_json::from_str::<T>(&rec.note)
+        .map(Some)
+        .map_err(|err| format!("corrupt JSON in owner_notes[{note_id}]: {err}"))
+}
+
+/// Legacy non-fallible owner-note loader retained for external out-of-scope callers; logs parse errors loudly.
 pub(crate) fn load_json_owner_note<T: Default + serde::de::DeserializeOwned>(
     snap: &eve_db::WorldStateSnapshot,
     note_id: i64,
 ) -> T {
-    snap.owner_notes
-        .get(&note_id)
-        .and_then(|rec| serde_json::from_str(&rec.note).ok())
-        .unwrap_or_default()
+    match try_load_json_owner_note(snap, note_id) {
+        Ok(Some(v)) => v,
+        Ok(None) => T::default(),
+        Err(err) => {
+            tracing::error!(note_id, error = %err, "Failed decoding owner note JSON payload");
+            T::default()
+        }
+    }
 }
 
-/// Saves or removes a JSON-serialized helper map in `snap.owner_notes`.
+/// Saves or removes a JSON-serialized helper map in `snap.owner_notes`, logging serialization errors loudly.
 pub(crate) fn save_json_owner_note<T: serde::Serialize>(
     snap: &mut eve_db::WorldStateSnapshot,
     note_id: i64,
@@ -188,40 +226,86 @@ pub(crate) fn save_json_owner_note<T: serde::Serialize>(
 ) {
     if empty {
         snap.owner_notes.remove(&note_id);
-    } else if let Ok(json) = serde_json::to_string(val) {
-        snap.owner_notes.insert(
-            note_id,
-            eve_db::OwnerNoteRecord {
+        return;
+    }
+    match serde_json::to_string(val) {
+        Ok(json) => {
+            snap.owner_notes.insert(
                 note_id,
-                character_id: -1,
-                item_id: note_id,
-                label: label.to_string(),
-                note: json,
-                timestamp_unix: 0,
-            },
-        );
+                eve_db::OwnerNoteRecord {
+                    note_id,
+                    character_id: -1,
+                    item_id: note_id,
+                    label: label.to_string(),
+                    note: json,
+                    timestamp_unix: 0,
+                },
+            );
+        }
+        Err(err) => {
+            tracing::error!(note_id, label, error = %err, "Failed serializing owner note JSON payload");
+        }
     }
 }
 
-pub(crate) const TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID: i64 = -8_300_000_000_003;
+pub(crate) fn quasar_blob_key(domain: &str, key: &impl std::fmt::Display) -> String {
+    format!("{domain}:{key}")
+}
+
+pub(crate) fn iter_quasar_domain_blobs<'a>(
+    snap: &'a eve_db::WorldStateSnapshot,
+    domain: &'a str,
+) -> impl Iterator<Item = (&'a str, &'a String)> {
+    snap.quasar_state_blobs.iter().filter_map(move |(k, v)| {
+        let rest = k.strip_prefix(domain)?;
+        let item_key = rest.strip_prefix(':')?;
+        Some((item_key, v))
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn clear_quasar_domain_blobs(snap: &mut eve_db::WorldStateSnapshot, domain: &str) {
+    let prefix = format!("{domain}:");
+    snap.quasar_state_blobs.retain(|k, _| !k.starts_with(&prefix));
+}
+
+pub(crate) fn record_triglavian_destroyed_escort(
+    snap: &mut eve_db::WorldStateSnapshot,
+    escort_ball_id: i64,
+) {
+    if escort_ball_id <= 0 {
+        return;
+    }
+    snap.quasar_state_blobs.insert(
+        quasar_blob_key(TRIGLAVIAN_DESTROYED_ESCORT_DOMAIN, &escort_ball_id),
+        "1".to_string(),
+    );
+}
 
 pub(crate) fn load_triglavian_destroyed_escorts(
     snap: &eve_db::WorldStateSnapshot,
 ) -> std::collections::BTreeSet<i64> {
-    load_json_owner_note(snap, TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID)
-}
-
-pub(crate) fn save_triglavian_destroyed_escorts(
-    snap: &mut eve_db::WorldStateSnapshot,
-    destroyed: &std::collections::BTreeSet<i64>,
-) {
-    save_json_owner_note(
+    let mut destroyed = std::collections::BTreeSet::new();
+    for (key, _) in iter_quasar_domain_blobs(snap, TRIGLAVIAN_DESTROYED_ESCORT_DOMAIN) {
+        if let Ok(bid) = key.parse::<i64>() {
+            destroyed.insert(bid);
+        }
+    }
+    match try_load_json_owner_note::<std::collections::BTreeSet<i64>>(
         snap,
-        TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID,
-        "triglavian_destroyed_escorts",
-        destroyed.is_empty(),
-        destroyed,
-    );
+        LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID,
+    ) {
+        Ok(Some(legacy)) => destroyed.extend(legacy),
+        Ok(None) => {}
+        Err(err) => {
+            tracing::error!(
+                note_id = LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID,
+                error = %err,
+                "Failed reading legacy Triglavian destroyed escorts note"
+            );
+        }
+    }
+    destroyed
 }
 
 pub(crate) fn prune_triglavian_destroyed_escorts(
@@ -231,13 +315,32 @@ pub(crate) fn prune_triglavian_destroyed_escorts(
     if escort_ball_ids.is_empty() {
         return;
     }
-    let mut destroyed = load_triglavian_destroyed_escorts(snap);
-    let before = destroyed.len();
     for &ebid in escort_ball_ids {
-        destroyed.remove(&ebid);
+        snap.quasar_state_blobs
+            .remove(&quasar_blob_key(TRIGLAVIAN_DESTROYED_ESCORT_DOMAIN, &ebid));
     }
-    if destroyed.len() != before {
-        save_triglavian_destroyed_escorts(snap, &destroyed);
+    // Migrate surviving entries from any legacy owner_note without clearing newer quasar_state_blobs rows.
+    match try_load_json_owner_note::<std::collections::BTreeSet<i64>>(
+        snap,
+        LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID,
+    ) {
+        Ok(Some(legacy)) => {
+            snap.owner_notes
+                .remove(&LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID);
+            for bid in legacy {
+                if !escort_ball_ids.contains(&bid) {
+                    record_triglavian_destroyed_escort(snap, bid);
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::error!(
+                note_id = LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID,
+                error = %err,
+                "Failed decoding legacy Triglavian destroyed escorts note during prune; preserving legacy payload"
+            );
+        }
     }
 }
 
@@ -523,6 +626,7 @@ pub fn ensure_special_sites_initialized(ctx: &ServerContext) {
 }
 
 fn collect_activation_special_site_balls(
+    sde: &eve_sde::SdeRegistry,
     reg: &PveSpecialSitesRegistry,
     sys_id: SolarSystemId,
 ) -> (
@@ -561,7 +665,7 @@ fn collect_activation_special_site_balls(
     let t_list = reg
         .triglavian_sites
         .get(&sys_id)
-        .map(|sites| collect_triglavian_site_balls(sites))
+        .map(|sites| collect_triglavian_site_balls(sde, sites))
         .unwrap_or_default();
     (g_list, t_list)
 }
@@ -595,7 +699,7 @@ pub(crate) fn seed_special_sites_in_activation(
             let (g_list, t_list) = if needs_hive || needs_trig {
                 (Vec::new(), Vec::new())
             } else {
-                collect_activation_special_site_balls(reg, sys_id)
+                collect_activation_special_site_balls(sde, reg, sys_id)
             };
             (
                 needs_hive || needs_trig,
@@ -616,7 +720,7 @@ pub(crate) fn seed_special_sites_in_activation(
                 populate_special_sites_static_system_lists(reg);
                 persist_triglavian_sites_for_system_sde(sde, reg, sys_id);
             }
-            collect_activation_special_site_balls(reg, sys_id)
+            collect_activation_special_site_balls(sde, reg, sys_id)
         })
     } else {
         (ro_general_balls, ro_trig_balls)
@@ -632,8 +736,9 @@ pub(crate) fn seed_special_sites_in_activation(
         if target.has_ball(bid) {
             continue;
         }
-        let ball = make_site_npc_ball(bid, tid, pos);
+        let mut ball = make_site_npc_ball(bid, tid, pos);
         if tid == 42_538 {
+            ball.mode = eve_destiny::MovementMode::Rigid;
             target.spawn_ball(ball);
         } else {
             let cs = build_special_site_npc_combat_state(sde, tid);
@@ -729,24 +834,14 @@ pub(crate) fn build_special_site_npc_combat_state(
     }
 }
 
-pub(crate) fn deposit_loot_into_ship_or_container_in_snapshot(
+fn deposit_loot_into_target_in_snapshot(
     snap: &mut eve_db::WorldStateSnapshot,
     sde: &eve_sde::SdeRegistry,
     char_id: i64,
     solar_system_id: SolarSystemId,
     ship_id: i64,
-    items_to_award: &[(i64, u32, i32)],
-) -> Option<i64> {
-    let loot_vol: f64 = items_to_award
-        .iter()
-        .map(|&(_, tid, qty)| {
-            sde.types
-                .get(&tid)
-                .map(|t| t.volume.max(0.01))
-                .unwrap_or(0.1)
-                * f64::from(qty.max(1))
-        })
-        .sum();
+    loot_vol: f64,
+) -> (i64, Option<i64>, u32) {
     let ship_can_hold = if ship_id > 0 {
         if let Some(ship_item) = snap.items.get(&ship_id) {
             if let Some(st) = sde.types.get(&ship_item.type_id) {
@@ -780,15 +875,17 @@ pub(crate) fn deposit_loot_into_ship_or_container_in_snapshot(
         false
     };
 
-    let (target_loc_id, spawned_container_id) = if ship_can_hold {
-        (ship_id, None)
+    if ship_can_hold {
+        (ship_id, None, 0)
     } else {
+        let cont_type =
+            crate::services::pve_special_sites_combat::resolve_loot_container_type_id(sde);
         let cid = snap.alloc_entity_id();
         snap.items.insert(
             cid,
             InventoryItemRecord {
                 item_id: cid,
-                type_id: 23, // Cargo Container
+                type_id: cont_type,
                 owner_id: char_id,
                 location_id: solar_system_id as i64,
                 flag: InventoryFlag::Hangar,
@@ -798,8 +895,78 @@ pub(crate) fn deposit_loot_into_ship_or_container_in_snapshot(
                 ..Default::default()
             },
         );
-        (cid, Some(cid))
-    };
+        (cid, Some(cid), cont_type)
+    }
+}
+
+/// Deposits loot items allocating every item ID once via `snap.alloc_entity_id()`, avoiding
+/// wasted pre-allocations and caller/storage ID mismatches.
+pub(crate) fn deposit_loot_allocating_in_snapshot(
+    snap: &mut eve_db::WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
+    char_id: i64,
+    solar_system_id: SolarSystemId,
+    ship_id: i64,
+    items_to_award: &[(u32, i32)],
+) -> (Option<i64>, u32, Vec<i64>) {
+    if items_to_award.is_empty() {
+        return (None, 0, Vec::new());
+    }
+    let loot_vol: f64 = items_to_award
+        .iter()
+        .map(|&(tid, qty)| {
+            sde.types
+                .get(&tid)
+                .map(|t| t.volume.max(0.01))
+                .unwrap_or(0.1)
+                * f64::from(qty.max(1))
+        })
+        .sum();
+    let (target_loc_id, spawned_container_id, cont_type) =
+        deposit_loot_into_target_in_snapshot(snap, sde, char_id, solar_system_id, ship_id, loot_vol);
+
+    let mut allocated_ids = Vec::with_capacity(items_to_award.len());
+    for &(tid, qty) in items_to_award {
+        let item_id = snap.alloc_entity_id();
+        snap.items.insert(
+            item_id,
+            InventoryItemRecord {
+                item_id,
+                type_id: tid,
+                owner_id: char_id,
+                location_id: target_loc_id,
+                flag: InventoryFlag::Cargo,
+                quantity: qty,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+        allocated_ids.push(item_id);
+    }
+    (spawned_container_id, cont_type, allocated_ids)
+}
+
+#[cfg(test)]
+pub(crate) fn deposit_loot_into_ship_or_container_in_snapshot(
+    snap: &mut eve_db::WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
+    char_id: i64,
+    solar_system_id: SolarSystemId,
+    ship_id: i64,
+    items_to_award: &[(i64, u32, i32)],
+) -> Option<i64> {
+    let loot_vol: f64 = items_to_award
+        .iter()
+        .map(|&(_, tid, qty)| {
+            sde.types
+                .get(&tid)
+                .map(|t| t.volume.max(0.01))
+                .unwrap_or(0.1)
+                * f64::from(qty.max(1))
+        })
+        .sum();
+    let (target_loc_id, spawned_container_id, _) =
+        deposit_loot_into_target_in_snapshot(snap, sde, char_id, solar_system_id, ship_id, loot_vol);
 
     for &(iid, tid, qty) in items_to_award {
         let item_id = if iid > 0 && !snap.items.contains_key(&iid) {
@@ -859,23 +1026,75 @@ pub(crate) async fn ensure_special_sites_spawned_if_live_for_system(
     }
 }
 
-fn collect_triglavian_site_balls(sites: &[TriglavianSiteRecord]) -> Vec<(SolarSystemId, i64, u32, DVec3)> {
+pub(crate) fn triglavian_site_position(
+    sde: &eve_sde::SdeRegistry,
+    site: &TriglavianSiteRecord,
+) -> DVec3 {
+    let slot = (site.instance_id.unsigned_abs() % 1_000) as usize;
+    let au_scale = 0.25 + 0.15 * ((slot % 4) as f64);
+    DVec3::from_array(
+        crate::services::sov_fw_insurgency::derive_system_site_position(
+            sde,
+            site.solar_system_id,
+            slot,
+            au_scale,
+        ),
+    )
+}
+
+pub(crate) fn resolve_triglavian_loot_types(
+    sde: &eve_sde::SdeRegistry,
+) -> (Option<u32>, Option<u32>) {
+    let find_type = |needle: &str| {
+        sde.types
+            .values()
+            .filter(|t| t.published && t.name.eq_ignore_ascii_case(needle))
+            .map(|t| t.type_id)
+            .min()
+            .or_else(|| {
+                sde.types
+                    .values()
+                    .filter(|t| t.name.eq_ignore_ascii_case(needle))
+                    .map(|t| t.type_id)
+                    .min()
+            })
+    };
+    (
+        find_type("Triglavian Survey Database"),
+        find_type("Sleeper Drone AI Nexus"),
+    )
+}
+
+fn collect_triglavian_site_balls(
+    sde: &eve_sde::SdeRegistry,
+    sites: &[TriglavianSiteRecord],
+) -> Vec<(SolarSystemId, i64, u32, DVec3)> {
     let mut t_list = Vec::new();
-    for (s_idx, s) in sites.iter().enumerate() {
+    for s in sites {
         if !s.completed {
             let boss_tid = if s.boss_type_id != 0 { s.boss_type_id } else { 48_122 };
-            let base_x = 10_000.0 + (s_idx as f64) * 20_000.0;
+            let site_pos = triglavian_site_position(sde, s);
             if s.boss_npc_ball_id > 0 {
-                t_list.push((s.solar_system_id, s.boss_npc_ball_id, boss_tid, DVec3::new(base_x, 0.0, 0.0)));
+                t_list.push((s.solar_system_id, s.boss_npc_ball_id, boss_tid, site_pos));
             }
             if s.beacon_ball_id > 0 {
-                t_list.push((s.solar_system_id, s.beacon_ball_id, 42_538, DVec3::new(base_x - 500.0, 0.0, 0.0)));
+                t_list.push((
+                    s.solar_system_id,
+                    s.beacon_ball_id,
+                    42_538,
+                    site_pos - DVec3::new(500.0, 0.0, 0.0),
+                ));
             }
             for (e_idx, (&esc_bid, &esc_tid)) in s.escort_ball_ids.iter().zip(&s.escort_type_ids).enumerate() {
                 if esc_bid > 0 {
-                    let offset_x = base_x + 5_000.0 + (e_idx as f64) * 1_000.0;
+                    let offset_x = 5_000.0 + (e_idx as f64) * 1_000.0;
                     let offset_y = 2_000.0 + (e_idx as f64) * 1_500.0;
-                    t_list.push((s.solar_system_id, esc_bid, esc_tid, DVec3::new(offset_x, offset_y, 0.0)));
+                    t_list.push((
+                        s.solar_system_id,
+                        esc_bid,
+                        esc_tid,
+                        site_pos + DVec3::new(offset_x, offset_y, 0.0),
+                    ));
                 }
             }
         }
@@ -904,13 +1123,13 @@ async fn spawn_special_site_balls(
             ))
         })?;
         if snapshot.is_none() {
+            let mut ball = make_site_npc_ball(bid, tid, pos);
             let spawn_res = if tid == 42_538 {
-                sys_handle.spawn_ball(make_site_npc_ball(bid, tid, pos)).await
+                ball.mode = eve_destiny::MovementMode::Rigid;
+                sys_handle.spawn_ball(ball).await
             } else {
                 let cs = build_special_site_npc_combat_state(&ctx.sde, tid);
-                sys_handle
-                    .spawn_ball_with_combat(make_site_npc_ball(bid, tid, pos), cs)
-                    .await
+                sys_handle.spawn_ball_with_combat(ball, cs).await
             };
             spawn_res.map_err(|err| {
                 SpecialSiteRpcErrorCode::BallparkSpawnFailed.build(format!(
@@ -995,7 +1214,7 @@ async fn ensure_special_sites_spawned_for_systems(
         let mut t_list = Vec::new();
         for sites in reg.triglavian_sites.values() {
             if sites.first().is_some_and(|s| want_sys(s.solar_system_id)) {
-                t_list.extend(collect_triglavian_site_balls(sites));
+                t_list.extend(collect_triglavian_site_balls(&ctx.sde, sites));
             }
         }
         (g_list, hf_list, t_list)
@@ -1104,6 +1323,66 @@ async fn verify_triglavian_npcs_cleared(
     Ok(())
 }
 
+pub(crate) fn finalize_drifter_hive_clear_in_snapshot(
+    snap: &mut eve_db::WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
+    hive_sys_id: SolarSystemId,
+    char_id: i64,
+    caller_sys: SolarSystemId,
+    ship_id: i64,
+    now_sec: u64,
+) -> Result<(PyRep, Option<i64>, u32), BridgeRpcError> {
+    if snap.pve_special_sites.sim_clock_sec < now_sec {
+        snap.pve_special_sites.sim_clock_sec = now_sec;
+    }
+    let (kv, elem_tid) = {
+        let h = snap
+            .pve_special_sites
+            .drifter_hives
+            .get_mut(&hive_sys_id)
+            .ok_or_else(|| {
+                SpecialSiteRpcErrorCode::DungeonNotFound.build(format!(
+                    "Drifter Hive in system {hive_sys_id} not found"
+                ))
+            })?;
+        if h.cleared {
+            return Err(SpecialSiteRpcErrorCode::SiteAlreadyCompleted.build(format!(
+                "Drifter Hive {} is already cleared",
+                h.site_id
+            )));
+        }
+        h.cleared = true;
+        if let Some(r) = h.rooms.iter_mut().find(|r| r.room_index == h.total_rooms) {
+            r.cleared = true;
+        }
+        let kv = PyRep::keyval([
+            ("siteID", PyRep::String(h.site_id.clone())),
+            ("dungeonID", PyRep::Integer(h.dungeon_id as i64)),
+            ("dungeonName", PyRep::String(h.dungeon_name.clone())),
+            ("solarSystemID", PyRep::Integer(h.solar_system_id as i64)),
+            ("elementTypeID", PyRep::Integer(h.element_type_id as i64)),
+            ("elementName", PyRep::String(h.element_name.clone())),
+            ("wardenNpcBallID", PyRep::Integer(h.warden_npc_ball_id)),
+            ("currentRoom", PyRep::Integer(h.total_rooms as i64)),
+            ("totalRooms", PyRep::Integer(h.total_rooms as i64)),
+            ("cleared", PyRep::Bool(true)),
+        ]);
+        (kv, h.element_type_id)
+    };
+    let loot_entries = crate::services::pve_special_sites_ops::drifter_hive_bonus_loot_entries(
+        sde, elem_tid,
+    );
+    let (cid_opt, cont_type, _) = deposit_loot_allocating_in_snapshot(
+        snap,
+        sde,
+        char_id,
+        caller_sys,
+        ship_id,
+        &loot_entries,
+    );
+    Ok((kv, cid_opt, cont_type))
+}
+
 pub async fn complete_special_dungeon_instance(
     ctx: &ServerContext,
     session: &mut SessionState,
@@ -1147,8 +1426,21 @@ pub async fn complete_special_dungeon_instance(
                     }
                 }
             }
-            let (kv, next_to_spawn) = with_pve_special_reg(ctx, |reg| {
-                let h = reg.drifter_hives.get_mut(&hive.solar_system_id).unwrap();
+            let now_sec = ctx.now_unix();
+            let (kv, next_to_spawn) = ctx.db.try_with_mut_snapshot(|snap| {
+                if snap.pve_special_sites.sim_clock_sec < now_sec {
+                    snap.pve_special_sites.sim_clock_sec = now_sec;
+                }
+                let h = snap
+                    .pve_special_sites
+                    .drifter_hives
+                    .get_mut(&hive.solar_system_id)
+                    .ok_or_else(|| {
+                        SpecialSiteRpcErrorCode::DungeonNotFound.build(format!(
+                            "Drifter Hive in system {} not found",
+                            hive.solar_system_id
+                        ))
+                    })?;
                 if let Some(r) = h.rooms.iter_mut().find(|r| r.room_index == current_room_idx) {
                     r.cleared = true;
                 }
@@ -1166,8 +1458,8 @@ pub async fn complete_special_dungeon_instance(
                     ("totalRooms", PyRep::Integer(h.total_rooms as i64)),
                     ("cleared", PyRep::Bool(false)),
                 ]);
-                (kv, next_room_info)
-            });
+                Ok((kv, next_room_info))
+            })?;
             if let Some(next_room) = next_to_spawn {
                 for (&bid, &tid) in next_room.npc_ball_ids.iter().zip(&next_room.npc_type_ids) {
                     if bid <= 0 {
@@ -1201,13 +1493,13 @@ pub async fn complete_special_dungeon_instance(
                         .begin_special_site_ball_spawn(caller_sys, next_room.beacon_ball_id)
                         .await
                     {
-                        match sys_handle
-                            .spawn_ball(make_site_npc_ball(
-                                next_room.beacon_ball_id,
-                                42_538,
-                                DVec3::new(12_000.0, 0.0, 0.0),
-                            ))
-                            .await
+                        let mut beacon = make_site_npc_ball(
+                            next_room.beacon_ball_id,
+                            42_538,
+                            DVec3::new(12_000.0, 0.0, 0.0),
+                        );
+                        beacon.mode = eve_destiny::MovementMode::Rigid;
+                        match sys_handle.spawn_ball(beacon).await
                         {
                             Ok(_) => spawn_guard.confirm(),
                             Err(err) => tracing::warn!(
@@ -1229,42 +1521,22 @@ pub async fn complete_special_dungeon_instance(
         crate::services::r6_t1_p0_helpers::verify_special_site_caller_on_grid(
             ctx, session, &sys_handle, char_id, DVec3::new(10_000.0, 0.0, 0.0), &hive.dungeon_name,
         ).await?;
-        let (kv, loot_items) = with_pve_special_reg(ctx, |reg| {
-            let elem_t = reg.drifter_hives.get(&hive.solar_system_id).map(|h| h.element_type_id).unwrap_or(hive.element_type_id);
-            let items = crate::services::pve_special_sites_ops::allocate_drifter_hive_bonus_loot(reg, elem_t);
-            let h = reg.drifter_hives.get_mut(&hive.solar_system_id).unwrap();
-            h.cleared = true;
-            if let Some(r) = h.rooms.iter_mut().find(|r| r.room_index == h.total_rooms) {
-                r.cleared = true;
-            }
-            let kv = PyRep::keyval([
-                ("siteID", PyRep::String(h.site_id.clone())),
-                ("dungeonID", PyRep::Integer(h.dungeon_id as i64)),
-                ("dungeonName", PyRep::String(h.dungeon_name.clone())),
-                ("solarSystemID", PyRep::Integer(h.solar_system_id as i64)),
-                ("elementTypeID", PyRep::Integer(h.element_type_id as i64)),
-                ("elementName", PyRep::String(h.element_name.clone())),
-                ("wardenNpcBallID", PyRep::Integer(h.warden_npc_ball_id)),
-                ("currentRoom", PyRep::Integer(h.total_rooms as i64)),
-                ("totalRooms", PyRep::Integer(h.total_rooms as i64)),
-                ("cleared", PyRep::Bool(true)),
-            ]);
-            (kv, items)
-        });
         let ship_id = session.ship_id.unwrap_or(0);
-        let spawned_cid = ctx.db.with_mut_snapshot(|snap| {
-            deposit_loot_into_ship_or_container_in_snapshot(
+        let now_sec = ctx.now_unix();
+        let (kv, spawned_cid, cont_type) = ctx.db.try_with_mut_snapshot(|snap| {
+            finalize_drifter_hive_clear_in_snapshot(
                 snap,
                 &ctx.sde,
+                hive.solar_system_id,
                 char_id,
                 caller_sys,
                 ship_id,
-                &loot_items,
+                now_sec,
             )
-        });
+        })?;
         if let Some(cid) = spawned_cid {
             if let Err(err) = sys_handle
-                .spawn_ball(make_site_npc_ball(cid, 23, DVec3::new(10_500.0, 0.0, 0.0)))
+                .spawn_ball(make_site_npc_ball(cid, cont_type, DVec3::new(10_500.0, 0.0, 0.0)))
                 .await
             {
                 tracing::warn!(
@@ -1317,7 +1589,7 @@ pub async fn complete_special_dungeon_instance(
                     .map(|s| (0, s.clone()))
             })
     });
-    if let Some((trig_idx, trig)) = trig_lookup {
+    if let Some((_trig_idx, trig)) = trig_lookup {
         if caller_sys != trig.solar_system_id {
             return Err(SpecialSiteRpcErrorCode::NotInSiteSystem.build(format!(
                 "Must be in system {} to complete {}",
@@ -1335,10 +1607,10 @@ pub async fn complete_special_dungeon_instance(
                 "Triglavian site system {caller_sys} is not active"
             ))
         })?;
-        spawn_special_site_balls(ctx, collect_triglavian_site_balls(std::slice::from_ref(&trig)))
+        spawn_special_site_balls(ctx, collect_triglavian_site_balls(&ctx.sde, std::slice::from_ref(&trig)))
             .await?;
         verify_triglavian_npcs_cleared(ctx, &sys_handle, &trig).await?;
-        let trig_pos = DVec3::new(10_000.0 + (trig_idx as f64) * 20_000.0, 0.0, 0.0);
+        let trig_pos = triglavian_site_position(&ctx.sde, &trig);
         crate::services::r6_t1_p0_helpers::verify_special_site_caller_on_grid(
             ctx,
             session,
@@ -1351,7 +1623,7 @@ pub async fn complete_special_dungeon_instance(
 
         let ship_id = session.ship_id.unwrap_or(0);
         let now_sec = ctx.now_unix();
-        let (inst_id, base_isk, spawned_cid) =
+        let (inst_id, base_isk, spawned_cid, cont_type) =
             ctx.db.try_with_mut_snapshot(|snap| -> Result<_, BridgeRpcError> {
                 if snap.pve_special_sites.sim_clock_sec < now_sec {
                     snap.pve_special_sites.sim_clock_sec = now_sec;
@@ -1390,8 +1662,6 @@ pub async fn complete_special_dungeon_instance(
                     )
                 };
                 prune_triglavian_destroyed_escorts(snap, &escort_ids);
-                let loot_iid = 1_899_500_000 + next_spec_seq(&mut snap.pve_special_sites);
-                let nexus_iid = 1_899_600_000 + next_spec_seq(&mut snap.pve_special_sites);
                 let (gain_faction, lose_faction) = if faction_owner_id == 500_027 {
                     (500_026_i64, 500_027_i64)
                 } else {
@@ -1406,23 +1676,40 @@ pub async fn complete_special_dungeon_instance(
                         base_isk,
                         &dungeon_name,
                     );
-                let cid = deposit_loot_into_ship_or_container_in_snapshot(
-                    snap,
-                    &ctx.sde,
-                    char_id,
-                    caller_sys,
-                    ship_id,
-                    &[
-                        (loot_iid, 48_121, survey_db_drop as i32),
-                        (nexus_iid, 30_747, 2),
-                    ],
-                );
-                Ok((inst_id, base_isk, cid))
+                let (survey_tid_opt, nexus_tid_opt) = resolve_triglavian_loot_types(&ctx.sde);
+                let mut loot_entries = Vec::new();
+                if let Some(survey_tid) = survey_tid_opt {
+                    loot_entries.push((survey_tid, survey_db_drop as i32));
+                }
+                if let Some(nexus_tid) = nexus_tid_opt {
+                    loot_entries.push((nexus_tid, 2));
+                }
+                let (cid, cont_type, _) = if loot_entries.is_empty() {
+                    (
+                        None,
+                        crate::services::pve_special_sites_combat::resolve_loot_container_type_id(&ctx.sde),
+                        Vec::new(),
+                    )
+                } else {
+                    deposit_loot_allocating_in_snapshot(
+                        snap,
+                        &ctx.sde,
+                        char_id,
+                        caller_sys,
+                        ship_id,
+                        &loot_entries,
+                    )
+                };
+                Ok((inst_id, base_isk, cid, cont_type))
             })?;
 
         if let Some(cid) = spawned_cid {
             if let Err(err) = sys_handle
-                .spawn_ball(make_site_npc_ball(cid, 23, DVec3::new(10_500.0, 0.0, 0.0)))
+                .spawn_ball(make_site_npc_ball(
+                    cid,
+                    cont_type,
+                    trig_pos + DVec3::new(500.0, 0.0, 0.0),
+                ))
                 .await
             {
                 tracing::warn!(

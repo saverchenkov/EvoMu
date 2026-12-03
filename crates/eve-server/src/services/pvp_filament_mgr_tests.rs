@@ -887,3 +887,27 @@ fn two_distinct_sde_registries_isolate_pvp_events_and_match_specs() {
     assert!(load_sde_pvp_events(&empty_sde).is_empty());
     assert_eq!(load_sde_pvp_events(&sde_a)[0].event_id, 88_001);
 }
+
+#[test]
+fn seed_pvp_filament_events_if_needed_is_deterministic_and_idempotent() {
+    let ctx = test_ctx();
+    let mut store_a = PvpFilamentStore::default();
+    let mut store_b = PvpFilamentStore::default();
+    ensure_events_from_sde(&ctx.sde, &mut store_a);
+    ensure_events_from_sde(&ctx.sde, &mut store_b);
+    assert_eq!(store_a.events, store_b.events);
+    assert!(store_a.events.windows(2).all(|w| w[0].event_id < w[1].event_id));
+
+    let ep0 = ctx.db.state_epoch();
+    let tx0 = ctx.db.tx_commit_count();
+    seed_pvp_filament_events_if_needed(&ctx);
+    assert!(ctx.db.with_snapshot(|s| s.pvp_filament_state.seeded_default_events));
+    assert!(ctx.db.state_epoch() > ep0);
+    assert!(ctx.db.tx_commit_count() > tx0);
+
+    let ep1 = ctx.db.state_epoch();
+    let tx1 = ctx.db.tx_commit_count();
+    seed_pvp_filament_events_if_needed(&ctx);
+    assert_eq!(ctx.db.state_epoch(), ep1);
+    assert_eq!(ctx.db.tx_commit_count(), tx1);
+}

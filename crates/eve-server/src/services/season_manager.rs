@@ -89,6 +89,27 @@ fn lock_cluster_misc(
         .unwrap_or_else(|e| e.into_inner())
 }
 
+fn requires_space_presence_for_client_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "client_doubleClickInSpace"
+            | "client_selectSpaceBracket"
+            | "client_approach"
+            | "client_orbit"
+            | "client_orbitAsteroid"
+            | "client_lockAsteroid"
+            | "client_orbitHostileNPC"
+            | "client_lockHostileNPC"
+            | "client_lockTarget"
+            | "client_activateGun"
+            | "client_launchProbes"
+            | "client_reachPerfectScanResult"
+            | "client_bookmarkWormhole"
+            | "client_lootItems"
+            | "client_activateSalvager"
+    )
+}
+
 /// Marks `session_id` as holding initialized V24 `SeasonService` challenge state for `char_id`.
 pub(crate) fn mark_season_session_initialized(ctx: &ServerContext, char_id: i64, session_id: u64) {
     if char_id <= 0 {
@@ -128,15 +149,13 @@ struct SeasonCatalogActivity {
     active_for_char: bool,
 }
 
-/// Inspects whether `seasons_catalog` has any active season (`end_time_ft > now_ft`) and
-/// whether `st.selected_season_id` (if selected) has not already ended.
-fn inspect_season_activity(
+/// Inspects preloaded `catalog` to determine whether any season is active (`end_time_ft > now_ft`)
+/// and whether `st.selected_season_id` (if selected) has not already ended.
+fn inspect_season_activity_with_catalog(
     st: &CharacterSeasonState,
-    snap: &eve_db::WorldStateSnapshot,
-    sde: &eve_sde::SdeRegistry,
+    catalog: &std::collections::BTreeMap<i64, SeasonConfig>,
     now_ft: i64,
 ) -> SeasonCatalogActivity {
-    let catalog = load_seasons_catalog(snap, sde, now_ft);
     let has_any_season_entries = !catalog.is_empty();
     let any_active = catalog.values().any(|cfg| cfg.end_time_ft > now_ft);
     let selected_ended = st.selected_season_id > 0
@@ -147,6 +166,18 @@ fn inspect_season_activity(
         has_any_season_entries,
         active_for_char: any_active && !selected_ended,
     }
+}
+
+/// Inspects whether `seasons_catalog` has any active season (`end_time_ft > now_ft`) and
+/// whether `st.selected_season_id` (if selected) has not already ended.
+fn inspect_season_activity(
+    st: &CharacterSeasonState,
+    snap: &eve_db::WorldStateSnapshot,
+    sde: &eve_sde::SdeRegistry,
+    now_ft: i64,
+) -> SeasonCatalogActivity {
+    let catalog = load_seasons_catalog(snap, sde, now_ft);
+    inspect_season_activity_with_catalog(st, &catalog, now_ft)
 }
 
 /// Expires active challenges on cluster ticks for already-initialized online sessions and
@@ -168,40 +199,45 @@ pub(crate) fn sweep_expired_online_challenges(ctx: &ServerContext) {
 
     let now_ft = ctx.now_blueos_filetime_ticks();
     let inspected: Vec<(i64, u64, u64, bool, bool)> = ctx.db.with_snapshot(|snap| {
+        // Load the catalog once per tick instead of rebuilding per initialized character.
+        let catalog = load_seasons_catalog(snap, &ctx.sde, now_ft);
         let default_state = CharacterSeasonState::default();
         initialized
             .into_iter()
-            .filter_map(|(cid, init_sid)| {
-                let user_id = snap.characters.get(&cid)?.user_id;
+            .map(|(cid, init_sid)| {
+                let Some(user_id) = snap.characters.get(&cid).map(|c| c.user_id) else {
+                    return (cid, init_sid, 0, false, false);
+                };
                 let st = snap
                     .seasons_and_campaigns
                     .season_states
                     .get(&cid)
                     .unwrap_or(&default_state);
                 let active_for_char =
-                    inspect_season_activity(st, snap, &ctx.sde, now_ft).active_for_char;
+                    inspect_season_activity_with_catalog(st, &catalog, now_ft).active_for_char;
                 let has_expired = st.challenges.values().any(|ch| {
                     !ch.claimed
                         && !ch.is_dormant
                         && ch.expiration_date > 0
                         && now_ft >= ch.expiration_date
                 });
-                Some((cid, init_sid, user_id, active_for_char, has_expired))
+                (cid, init_sid, user_id, active_for_char, has_expired)
             })
             .collect()
     });
 
-    let mut active_candidates: Vec<(i64, u64, u64)> = Vec::new();
+    let mut active_candidates: Vec<(i64, u64)> = Vec::new();
     let mut stale_chars: Vec<(i64, u64)> = Vec::new();
     for (cid, init_sid, user_id, active_for_char, has_expired) in inspected {
-        let is_current = ctx
-            .db
-            .get_online_session(user_id)
-            .is_some_and(|s| s.character_id == Some(cid) && s.session_id == init_sid);
+        let is_current = user_id != 0
+            && ctx
+                .db
+                .get_online_session(user_id)
+                .is_some_and(|s| s.character_id == Some(cid) && s.session_id == init_sid);
         if !is_current || !active_for_char {
             stale_chars.push((cid, init_sid));
         } else if has_expired {
-            active_candidates.push((cid, init_sid, user_id));
+            active_candidates.push((cid, init_sid));
         }
     }
 
@@ -209,15 +245,24 @@ pub(crate) fn sweep_expired_online_challenges(ctx: &ServerContext) {
     if !active_candidates.is_empty() {
         ctx.db.with_mut_snapshot(|snap| {
             let mut_now_ft = ctx.now_blueos_filetime_ticks();
+            // Load catalogs and localized challenge definitions once for all candidates in this tick.
+            let activity_catalog = load_seasons_catalog(snap, &ctx.sde, mut_now_ft);
+            let bounds_catalog = ops::load_fsd_seasons_catalog_clean(snap, &ctx.sde, mut_now_ft);
             let defs = ops::load_localized_challenge_definitions(snap, &ctx.sde);
-            for (cid, init_sid, user_id) in active_candidates {
+            for (cid, init_sid) in active_candidates {
                 let mut st = load_season_state_from_blobs(snap, cid);
-                if !inspect_season_activity(&st, snap, &ctx.sde, mut_now_ft).active_for_char {
+                if !inspect_season_activity_with_catalog(&st, &activity_catalog, mut_now_ft)
+                    .active_for_char
+                {
                     stale_chars.push((cid, init_sid));
                     continue;
                 }
-                let (season_end_ft, max_active) =
-                    resolve_season_bounds(&st, snap, &ctx.sde, mut_now_ft);
+                let (season_end_ft, max_active) = ops::resolve_season_bounds_from_catalog(
+                    &st,
+                    snap,
+                    &bounds_catalog,
+                    mut_now_ft,
+                );
                 let expired = ops::fill_and_normalize_character_challenges(
                     &mut st,
                     &defs,
@@ -232,7 +277,6 @@ pub(crate) fn sweep_expired_online_challenges(ctx: &ServerContext) {
                 if !expired.is_empty() {
                     pending_emissions.push((cid, init_sid, st.season_points, expired));
                 }
-                let _ = user_id;
             }
         });
     }
@@ -938,7 +982,7 @@ pub fn handle_season_manager(
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            let rep = ctx.db.with_mut_snapshot(|snap| {
+            let (rep, has_active_season) = ctx.db.with_mut_snapshot(|snap| {
                 let st = load_season_state_from_blobs(snap, char_id);
                 let now_ft = ctx.now_blueos_filetime_ticks();
                 let unseeded = snap.seasons_and_campaigns.seasons_catalog.is_empty();
@@ -952,23 +996,26 @@ pub fn handle_season_manager(
                     .filter(|cfg| cfg.end_time_ft > now_ft)
                     .collect();
                 if active.is_empty() {
-                    PyRep::None
+                    (PyRep::None, false)
                 } else if st.selected_season_id == 0 && active.len() > 1 {
                     let list: Vec<PyRep> = active
                         .into_iter()
                         .map(|cfg| season_config_to_keyval(cfg, &defs))
                         .collect();
-                    PyRep::List(list)
+                    (PyRep::List(list), true)
                 } else if let Some(cfg) = catalog
                     .get(&st.selected_season_id)
                     .filter(|c| c.end_time_ft > now_ft)
                     .or_else(|| active.first().copied())
                 {
-                    season_config_to_keyval(cfg, &defs)
+                    (season_config_to_keyval(cfg, &defs), true)
                 } else {
-                    PyRep::None
+                    (PyRep::None, false)
                 }
             });
+            if !has_active_season {
+                clear_season_session_initialized(ctx, char_id);
+            }
             Some(Ok(rep))
         }
         ("seasonManager", "fill_up_and_return_challenges_for_character") => {
@@ -1116,41 +1163,55 @@ pub fn handle_season_manager(
                     client_error: None,
                 }));
             }
-            let amount = if let Some(v) = kwargs.get("amount").filter(|v| !matches!(v, PyRep::None)) {
-                let Some(n) = v.as_i64().filter(|&n| n > 0) else {
+            if let Some(raw_amt) = kwargs
+                .get("amount")
+                .filter(|v| !matches!(v, PyRep::None))
+                .or_else(|| {
+                    args.get(1)
+                        .filter(|v| !matches!(v, PyRep::None | PyRep::Dict(_) | PyRep::KeyVal(_)))
+                })
+            {
+                if raw_amt.as_i64().is_none_or(|n| n <= 0) {
                     return Some(Err(BridgeRpcError {
                         code: "InvalidEventProgress".into(),
                         message: "Event progress increment must be a positive integer".into(),
                         client_error: None,
                     }));
-                };
-                n
-            } else if let Some(v) = args.get(1).filter(|v| !matches!(v, PyRep::None | PyRep::Dict(_) | PyRep::KeyVal(_))) {
-                let Some(n) = v.as_i64().filter(|&n| n > 0) else {
-                    return Some(Err(BridgeRpcError {
-                        code: "InvalidEventProgress".into(),
-                        message: "Event progress increment must be a positive integer".into(),
-                        client_error: None,
-                    }));
-                };
-                n
-            } else {
-                1
-            };
-            let extra_data = kwargs
+                }
+            }
+            let extra_data_raw = kwargs
                 .get("extra_data")
                 .or_else(|| args.get(2))
                 .or_else(|| args.get(1).filter(|a| matches!(a, PyRep::Dict(_) | PyRep::KeyVal(_))))
                 .filter(|a| !matches!(a, PyRep::None));
+            if let Some(ed) = extra_data_raw {
+                if !matches!(ed, PyRep::Dict(_) | PyRep::KeyVal(_)) {
+                    return Some(Err(BridgeRpcError {
+                        code: "InvalidChallengeEvent".into(),
+                        message: "Client event extra_data must be a mapping or KeyVal".into(),
+                        client_error: None,
+                    }));
+                }
+            }
+            let extra_data = extra_data_raw;
             let cond_catalog = fsd_challenge_conditions(&ctx.sde);
             let res = with_season_state(ctx, char_id, |st, snap| {
+                // Every client UI event advances at most 1 step regardless of client-supplied amount.
+                const CLIENT_EVENT_STEP: i64 = 1;
                 let now_ft = ctx.now_blueos_filetime_ticks();
                 let activity = inspect_season_activity(st, snap, &ctx.sde, now_ft);
+                // Do not progress challenges when the configured season catalog has ended.
+                if !activity.active_for_char && activity.has_any_season_entries {
+                    return Ok((Vec::new(), st.season_points, Vec::new(), false, true));
+                }
                 let (season_end_ft, max_active) = resolve_season_bounds(st, snap, &ctx.sde, now_ft);
                 let defs = ops::load_localized_challenge_definitions(snap, &ctx.sde);
                 let expired = ops::fill_and_normalize_character_challenges(st, &defs, snap, char_id, now_ft, season_end_ft, max_active);
                 sync_character_challenges_with_defs(st, &defs, snap, char_id);
-                let step = amount.min(1);
+                let in_space = snap
+                    .characters
+                    .get(&char_id)
+                    .is_some_and(|ch| ch.station_id.is_none() && ch.structure_id.is_none() && ch.active_ship_id > 0);
                 let mut updates: Vec<(i64, i64, bool)> = Vec::new();
                 if let Some(ch_id) = arg0_int {
                     let def_opt = defs.iter().find(|d| d.challenge_id == ch_id);
@@ -1183,6 +1244,9 @@ pub fn handle_season_manager(
                             client_error: None,
                         });
                     }
+                    if def_opt.is_some_and(|d| requires_space_presence_for_client_event(&d.event_type) && !in_space) {
+                        return Ok((expired, st.season_points, updates, activity.active_for_char, activity.has_any_season_entries));
+                    }
                     if def_opt.is_some_and(|d| !matches_challenge_conditions(d, extra_data, &cond_catalog)) {
                         return Ok((expired, st.season_points, updates, activity.active_for_char, activity.has_any_season_entries));
                     }
@@ -1190,12 +1254,15 @@ pub fn handle_season_manager(
                         return Ok((expired, st.season_points, updates, activity.active_for_char, activity.has_any_season_entries));
                     }
                     let was_completed = ch.completed;
-                    ch.progress = ch.progress.saturating_add(step).min(ch.max_progress);
+                    ch.progress = ch.progress.saturating_add(CLIENT_EVENT_STEP).min(ch.max_progress);
                     if ch.progress >= ch.max_progress {
                         ch.completed = true;
                     }
                     updates.push((ch_id, ch.progress, !was_completed && ch.completed));
                 } else if let Some(ev_name) = arg0_str {
+                    if requires_space_presence_for_client_event(ev_name) && !in_space {
+                        return Ok((expired, st.season_points, updates, activity.active_for_char, activity.has_any_season_entries));
+                    }
                     let mut matching_ids: Vec<i64> = st
                         .challenges
                         .values()
@@ -1203,14 +1270,12 @@ pub fn handle_season_manager(
                             if ch.is_dormant || ch.claimed || ch.completed {
                                 return false;
                             }
-                            let def_opt = defs.iter().find(|d| d.challenge_id == ch.challenge_id);
-                            let is_client_driven = def_opt.map(|d| d.client_event_driven).unwrap_or(ch.client_event_driven);
-                            is_client_driven
-                                && (def_opt.is_some_and(|d| {
-                                    d.event_type == ev_name
-                                        || d.event_type.strip_prefix("client_") == Some(ev_name)
-                                }) || ch.title == ev_name)
-                                && def_opt.is_none_or(|d| matches_challenge_conditions(d, extra_data, &cond_catalog))
+                            let Some(def) = defs.iter().find(|d| d.challenge_id == ch.challenge_id) else {
+                                return false;
+                            };
+                            def.client_event_driven
+                                && def.event_type == ev_name
+                                && matches_challenge_conditions(def, extra_data, &cond_catalog)
                         })
                         .map(|ch| ch.challenge_id)
                         .collect();
@@ -1218,7 +1283,7 @@ pub fn handle_season_manager(
                     for cid in matching_ids {
                         if let Some(ch) = st.challenges.get_mut(&cid) {
                             let was_completed = ch.completed;
-                            ch.progress = ch.progress.saturating_add(step).min(ch.max_progress);
+                            ch.progress = ch.progress.saturating_add(CLIENT_EVENT_STEP).min(ch.max_progress);
                             if ch.progress >= ch.max_progress {
                                 ch.completed = true;
                             }
@@ -1230,6 +1295,9 @@ pub fn handle_season_manager(
             });
             match res {
                 Ok((expired, pts, updates, season_active, has_catalog_entries)) => {
+                    if !season_active && has_catalog_entries {
+                        clear_season_session_initialized(ctx, char_id);
+                    }
                     if season_active && is_season_session_initialized(ctx, char_id, session.session_id) {
                         emit_expired_challenges(ctx, char_id, pts, &expired);
                     }
@@ -1424,7 +1492,9 @@ pub fn handle_season_manager(
             });
             match res {
                 Ok((rep, season_id, prev_pts, pts, is_omega, expired, _new_balance_cents, enqueued_redeem, season_active)) => {
-                    if season_active && is_season_session_initialized(ctx, char_id, session.session_id) {
+                    if !season_active {
+                        clear_season_session_initialized(ctx, char_id);
+                    } else if is_season_session_initialized(ctx, char_id, session.session_id) {
                         emit_expired_challenges(ctx, char_id, pts, &expired);
                     }
                     if enqueued_redeem {

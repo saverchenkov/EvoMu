@@ -11,7 +11,7 @@ use crate::services::pve_metaliminal_storms::{
     compute_storm_footprint, storm_move_interval_secs, storm_weather_beacons, RoamingStormRecord,
 };
 use crate::services::pve_special_sites::{
-    next_spec_seq, spec_now_sec, AbyssalWeatherKind, DrifterHiveRecord, DrifterHiveRoom,
+    spec_now_sec, AbyssalWeatherKind, DrifterHiveRecord, DrifterHiveRoom,
     PveSpecialSitesRegistry, TriglavianSiteRecord,
 };
 use eve_db::IskCents;
@@ -1603,19 +1603,40 @@ pub fn build_triglavian_sites_from_sde(
     }
 }
 
-/// Resolves extra Drifter Hive completion loot (`Antikythera Element` `34_575` + Sleeper blue loot).
-pub fn allocate_drifter_hive_bonus_loot(
-    reg: &mut PveSpecialSitesRegistry,
+/// Returns `(TypeId, quantity)` pairs for Drifter Hive completion bonus loot
+/// (`elem_tid`, `Antikythera Element`, and `Sleeper Data Library`), resolving type IDs from `sde`.
+pub fn drifter_hive_bonus_loot_entries(sde: &SdeRegistry, elem_tid: TypeId) -> Vec<(TypeId, i32)> {
+    let find_type = |name: &str, canonical: TypeId| {
+        sde.types
+            .values()
+            .filter(|t| t.published && t.name.eq_ignore_ascii_case(name))
+            .map(|t| t.type_id)
+            .min()
+            .or_else(|| sde.types.contains_key(&canonical).then_some(canonical))
+    };
+    let mut entries = Vec::new();
+    if elem_tid > 0 {
+        entries.push((elem_tid, 1));
+    }
+    if let Some(antikythera_tid) = find_type("Antikythera Element", 34_575) {
+        entries.push((antikythera_tid, 2));
+    }
+    if let Some(blue_tid) = find_type("Sleeper Data Library", 30_745) {
+        entries.push((blue_tid, 5));
+    }
+    entries
+}
+
+/// Allocates Drifter Hive completion bonus loot IDs from the snapshot entity-ID allocator.
+pub fn allocate_drifter_hive_bonus_loot_in_snap(
+    snap: &mut eve_db::WorldStateSnapshot,
+    sde: &SdeRegistry,
     elem_tid: TypeId,
 ) -> Vec<(i64, TypeId, i32)> {
-    let elem_iid = 1_899_000_000 + next_spec_seq(reg);
-    let blue_iid = 1_899_100_000 + next_spec_seq(reg);
-    let antikythera_iid = 1_899_200_000 + next_spec_seq(reg);
-    vec![
-        (elem_iid, elem_tid, 1),
-        (antikythera_iid, 34_575, 2),
-        (blue_iid, 30_745, 5),
-    ]
+    drifter_hive_bonus_loot_entries(sde, elem_tid)
+        .into_iter()
+        .map(|(tid, qty)| (snap.alloc_entity_id(), tid, qty))
+        .collect()
 }
 
 #[cfg(test)]

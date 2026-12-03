@@ -1355,4 +1355,276 @@ fn issue_1348_ended_season_and_broadcast_resets_suppress_challenge_expired_and_c
         }),
         "ended season process_client_event must not emit challenge UI mutations: {pce_notifs:?}"
     );
+    let progressed_ended = ctx
+        .db
+        .with_snapshot(|snap| load_season_state_from_blobs(snap, cid_a).challenges.get(&client_def.challenge_id).map(|c| c.progress));
+    assert_eq!(
+        progressed_ended,
+        Some(0),
+        "ended season process_client_event must not mutate DB challenge progress"
+    );
+}
+
+#[test]
+fn process_client_event_validates_extra_data_space_presence_and_canonical_match() {
+    let ctx = test_ctx();
+    let cid = 970_255_i64;
+    let kw = HashMap::new();
+    let mut sess = season_session(cid, false);
+    sess.station_id = Some(60_003_760);
+    let uid = ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().unwrap().clone();
+        ch.character_id = cid;
+        ch.station_id = Some(60_003_760);
+        ch.structure_id = None;
+        snap.characters.insert(cid, ch.clone());
+        ch.user_id
+    });
+    let _ = ctx.db.acquire_online_lock(uid, 1, Some(cid), true, ctx.now_unix());
+
+    let now_ft = ctx.now_blueos_filetime_ticks();
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.seasons_and_campaigns.challenge_definitions = vec![eve_db::SeasonalChallengeDef {
+            challenge_id: 9_220_001,
+            season_id: 1,
+            event_type: "client_orbit".into(),
+            title: "Orbit Space Target".into(),
+            description: "Orbit in space".into(),
+            points: 15,
+            max_progress: 2,
+            client_event_driven: true,
+            expiration_time_minutes: 60,
+            ..Default::default()
+        }];
+        let mut st = CharacterSeasonState::default();
+        st.selected_season_id = 1;
+        let mut ch = default_challenge(9_220_001, 1, now_ft);
+        ch.max_progress = 2;
+        st.challenges.insert(9_220_001, ch);
+        save_season_state_to_blobs(snap, cid, &st);
+    });
+
+    // Non-mapping extra_data is rejected.
+    let bad_kw = HashMap::from([("extra_data".to_string(), PyRep::Integer(42))]);
+    let bad_ed = handle_season_manager(
+        &ctx,
+        &mut sess,
+        "seasonManager",
+        "process_client_event",
+        &[PyRep::String("client_orbit".into())],
+        &bad_kw,
+    )
+    .unwrap()
+    .unwrap_err();
+    // rpc-lint: allow BridgeRpcError error code returned by process_client_event, not a client RPC name
+    assert_eq!(bad_ed.code, "InvalidChallengeEvent");
+
+    // Docked pilot cannot progress space-only `client_orbit`.
+    let _ = handle_season_manager(
+        &ctx,
+        &mut sess,
+        "seasonManager",
+        "process_client_event",
+        &[PyRep::String("client_orbit".into())],
+        &kw,
+    )
+    .unwrap()
+    .expect("docked space-only event ignored without mutation");
+    let prog_docked = ctx.db.with_snapshot(|snap| {
+        load_season_state_from_blobs(snap, cid).challenges[&9_220_001].progress
+    });
+    assert_eq!(prog_docked, 0);
+
+    // Move character into space -> canonical `client_orbit` succeeds while `orbit` / title fail to match.
+    ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&cid).unwrap();
+        ch.station_id = None;
+        ch.structure_id = None;
+        ch.active_ship_id = 1_000_001;
+    });
+    sess.station_id = None;
+    for bad_name in ["orbit", "Orbit Space Target"] {
+        let _ = handle_season_manager(
+            &ctx,
+            &mut sess,
+            "seasonManager",
+            "process_client_event",
+            &[PyRep::String(bad_name.into())],
+            &kw,
+        )
+        .unwrap()
+        .expect("non-canonical event ignored");
+    }
+    let prog_after_bad = ctx.db.with_snapshot(|snap| {
+        load_season_state_from_blobs(snap, cid).challenges[&9_220_001].progress
+    });
+    assert_eq!(prog_after_bad, 0);
+
+    let _ = handle_season_manager(
+        &ctx,
+        &mut sess,
+        "seasonManager",
+        "process_client_event",
+        &[PyRep::String("client_orbit".into())],
+        &kw,
+    )
+    .unwrap()
+    .expect("in-space canonical event progresses");
+    let prog_after_ok = ctx.db.with_snapshot(|snap| {
+        load_season_state_from_blobs(snap, cid).challenges[&9_220_001].progress
+    });
+    assert_eq!(prog_after_ok, 1);
+}
+
+#[test]
+fn sweep_expired_online_challenges_processes_multiple_chars_and_clears_ended_sessions() {
+    const TICKS_PER_SEC: i64 = 10_000_000;
+    let ctx = test_ctx();
+    let uid_a = ctx.db.provision_player_account("sweep_pve143_a", "pw");
+    let cid_a = ctx
+        .db
+        .create_character(uid_a, "SweepPilotA", 1, 1, 11, 17, &ctx.sde)
+        .expect("char a")
+        .character_id;
+    let uid_b = ctx.db.provision_player_account("sweep_pve143_b", "pw");
+    let cid_b = ctx
+        .db
+        .create_character(uid_b, "SweepPilotB", 1, 1, 11, 17, &ctx.sde)
+        .expect("char b")
+        .character_id;
+    let now_sec = ctx.now_unix();
+    let now_ft = ctx.now_blueos_filetime_ticks();
+    let expired_ft = now_ft - 3_600 * TICKS_PER_SEC;
+    let end_ft = now_ft + 120 * TICKS_PER_SEC;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let season_cfg = SeasonConfig {
+            season_id: 889,
+            template_id: 889,
+            max_active_challenges: 4,
+            max_season_points: 100,
+            season_name: "MultiChar Sweep Season".into(),
+            start_time_ft: now_ft - 60 * TICKS_PER_SEC,
+            end_time_ft: end_ft,
+            ..Default::default()
+        };
+        snap.seasons_and_campaigns.season_configuration = Some(season_cfg.clone());
+        snap.seasons_and_campaigns.seasons_catalog =
+            std::collections::BTreeMap::from([(889, season_cfg)]);
+        snap.seasons_and_campaigns.announced_season_init = true;
+        snap.seasons_and_campaigns
+            .announced_season_states
+            .insert(889, "active".into());
+
+        for (idx, cid) in [(1_i64, cid_a), (2_i64, cid_b)] {
+            let mut st = CharacterSeasonState::default();
+            st.selected_season_id = 889;
+            let mut chall = default_challenge(9_310_000 + idx, 889, now_ft);
+            chall.expiration_date = expired_ft;
+            st.challenges.insert(chall.challenge_id, chall);
+            save_season_state_to_blobs(snap, cid, &st);
+        }
+        snap.seasons_and_campaigns.challenge_definitions = vec![
+            eve_db::SeasonalChallengeDef {
+                challenge_id: 9_310_001,
+                season_id: 889,
+                event_type: "client_open_map".into(),
+                title: "Map".into(),
+                description: "Map".into(),
+                points: 10,
+                max_progress: 1,
+                client_event_driven: true,
+                expiration_time_minutes: 60,
+                ..Default::default()
+            },
+            eve_db::SeasonalChallengeDef {
+                challenge_id: 9_310_002,
+                season_id: 889,
+                event_type: "client_open_map".into(),
+                title: "Map 2".into(),
+                description: "Map 2".into(),
+                points: 10,
+                max_progress: 1,
+                client_event_driven: true,
+                expiration_time_minutes: 60,
+                ..Default::default()
+            },
+            eve_db::SeasonalChallengeDef {
+                challenge_id: 9_310_003,
+                season_id: 889,
+                event_type: "kill_npc".into(),
+                title: "Kill NPC".into(),
+                description: "Kill".into(),
+                points: 20,
+                max_progress: 1,
+                expiration_time_minutes: 60,
+                ..Default::default()
+            },
+        ];
+    });
+    ctx.db
+        .acquire_online_lock(uid_a, 201, Some(cid_a), true, now_sec)
+        .expect("online lock a");
+    ctx.db
+        .acquire_online_lock(uid_b, 202, Some(cid_b), true, now_sec)
+        .expect("online lock b");
+
+    // Initialize both sessions so sweep inspects both in a single tick using shared catalogs.
+    let mut sess_a = season_session(cid_a, false);
+    sess_a.session_id = 201;
+    sess_a.user_id = Some(uid_a);
+    let mut sess_b = season_session(cid_b, false);
+    sess_b.session_id = 202;
+    sess_b.user_id = Some(uid_b);
+    let kw = HashMap::new();
+    let _ = handle_season_manager(&ctx, &mut sess_a, "seasonManager", "select_season", &[PyRep::Integer(889)], &kw).unwrap().unwrap();
+    let _ = handle_season_manager(&ctx, &mut sess_b, "seasonManager", "select_season", &[PyRep::Integer(889)], &kw).unwrap().unwrap();
+    let _ = handle_season_manager(&ctx, &mut sess_a, "seasonManager", "get_character_progress_by_character_id", &[], &kw).unwrap().unwrap();
+    let _ = handle_season_manager(&ctx, &mut sess_b, "seasonManager", "get_character_progress_by_character_id", &[], &kw).unwrap().unwrap();
+    let _ = ctx.drain_notifications_for_char(cid_a);
+    let _ = ctx.drain_notifications_for_char(cid_b);
+
+    // Expire challenges for both chars and sweep online characters in one tick.
+    ctx.db.with_mut_snapshot(|snap| {
+        for cid in [cid_a, cid_b] {
+            let mut st = load_season_state_from_blobs(snap, cid);
+            for ch in st.challenges.values_mut() {
+                ch.expiration_date = expired_ft;
+            }
+            save_season_state_to_blobs(snap, cid, &st);
+        }
+    });
+    sweep_expired_online_challenges(&ctx);
+    assert!(
+        ctx.drain_notifications_for_char(cid_a).iter().any(|n| n.event == "OnChallengeExpired"),
+        "initialized char A receives OnChallengeExpired from shared-catalog sweep"
+    );
+    assert!(
+        ctx.drain_notifications_for_char(cid_b).iter().any(|n| n.event == "OnChallengeExpired"),
+        "initialized char B receives OnChallengeExpired from shared-catalog sweep"
+    );
+
+    // Advance past season end; RPC calls directly clear each session's initialized marker (PVE-144).
+    assert!(is_season_session_initialized(&ctx, cid_a, sess_a.session_id));
+    assert!(is_season_session_initialized(&ctx, cid_b, sess_b.session_id));
+    ctx.advance_secs(180);
+    let _ = handle_season_manager(&ctx, &mut sess_a, "seasonManager", "get_season_data_for_character", &[], &kw).unwrap().unwrap();
+    assert!(
+        !is_season_session_initialized(&ctx, cid_a, sess_a.session_id),
+        "get_season_data_for_character when no season is active must clear initialized session flag"
+    );
+    let _ = handle_season_manager(
+        &ctx,
+        &mut sess_b,
+        "seasonManager",
+        "process_client_event",
+        &[PyRep::String("client_open_map".into())],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        !is_season_session_initialized(&ctx, cid_b, sess_b.session_id),
+        "process_client_event when no season is active must clear initialized session flag"
+    );
 }

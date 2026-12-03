@@ -209,7 +209,13 @@ fn select_season_get_season_data_and_process_client_event_edge_cases() {
     assert_eq!(err.code, "ChallengeDormant");
 
     let _ = ctx.drain_notifications_for_char(char_id);
+    // Stripped prefix and title-equality guesses must NOT progress `client_open_map`.
     assert!(call_sm(&ctx, &mut sess, "process_client_event", &[PyRep::String("open_map".into()), PyRep::Integer(1)]).is_ok());
+    assert!(call_sm(&ctx, &mut sess, "process_client_event", &[PyRep::String("Open Star Map".into()), PyRep::Integer(1)]).is_ok());
+    assert!(ctx.drain_notifications_for_char(char_id).is_empty());
+
+    // Exact canonical `client_*` event type progresses and completes the challenge.
+    assert!(call_sm(&ctx, &mut sess, "process_client_event", &[PyRep::String("client_open_map".into()), PyRep::Integer(1)]).is_ok());
     let ev_notifs = ctx.drain_notifications_for_char(char_id);
     assert!(ev_notifs.iter().any(|n| n.event == "OnChallengeProgressUpdate") && ev_notifs.iter().any(|n| n.event == "OnChallengeCompleted"));
     assert_eq!(

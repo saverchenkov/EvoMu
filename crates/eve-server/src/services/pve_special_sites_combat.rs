@@ -7,9 +7,13 @@
 
 use crate::router::ServerContext;
 use crate::services::pve_incursion_sites::make_site_npc_ball;
+#[cfg(test)]
+use crate::services::pve_special_sites::clear_quasar_domain_blobs;
 use crate::services::pve_special_sites::{
-    build_special_site_npc_combat_state, deposit_loot_into_ship_or_container_in_snapshot,
-    with_pve_special_reg, with_pve_special_reg_db, DrifterHiveRecord,
+    build_special_site_npc_combat_state, deposit_loot_allocating_in_snapshot,
+    iter_quasar_domain_blobs, quasar_blob_key, record_triglavian_destroyed_escort,
+    resolve_triglavian_loot_types, triglavian_site_position, with_pve_special_reg,
+    with_pve_special_reg_db, DrifterHiveRecord,
 };
 use eve_db::{IskCents, WorldRepository};
 use eve_sde::SolarSystemId;
@@ -24,12 +28,55 @@ use std::sync::Weak;
 
 type CharacterId = i64;
 
-const SEASONAL_DETAILS_NOTE_ID: i64 = -8_300_000_000_001;
-const SEASONAL_COOLDOWN_NOTE_ID: i64 = -8_300_000_000_002;
+const LEGACY_SEASONAL_DETAILS_NOTE_ID: i64 = -8_300_000_000_001;
+const LEGACY_SEASONAL_COOLDOWN_NOTE_ID: i64 = -8_300_000_000_002;
+const SEASONAL_DETAILS_DOMAIN: &str = "seasonal_site_details";
+const SEASONAL_COOLDOWN_DOMAIN: &str = "seasonal_site_cooldown";
 pub const SEASONAL_RESPAWN_COOLDOWN_SECS: u64 = 1_800;
 
-pub(crate) fn default_seasonal_site_position() -> [f64; 3] {
-    [1.5e11, 2.0e10, -1.0e11]
+pub(crate) const LEGACY_FIXED_SEASONAL_SITE_POSITION: [f64; 3] = [1.5e11, 2.0e10, -1.0e11];
+
+pub(crate) fn is_unmigrated_seasonal_site_position(pos: [f64; 3]) -> bool {
+    !pos.iter().all(|v| v.is_finite())
+        || pos == [0.0, 0.0, 0.0]
+        || pos == LEGACY_FIXED_SEASONAL_SITE_POSITION
+}
+
+pub(crate) fn find_seasonal_anomaly_position_in_snap(
+    snap: &eve_db::WorldStateSnapshot,
+    sys_id: SolarSystemId,
+    dungeon_id: u32,
+    instance_id: i64,
+) -> Option<[f64; 3]> {
+    let anom_id = format!("dng-{dungeon_id}-{instance_id}");
+    snap.cosmic_anomalies
+        .get(&sys_id)
+        .and_then(|list| list.iter().find(|a| a.anomaly_id == anom_id))
+        .map(|a| a.position)
+}
+
+pub(crate) fn derive_fallback_seasonal_site_position(
+    sde: &eve_sde::SdeRegistry,
+    sys_id: SolarSystemId,
+    instance_id: i64,
+) -> [f64; 3] {
+    let slot = (instance_id.unsigned_abs() % 1_000) as usize;
+    let au_scale = 0.35 + 0.15 * ((slot % 3) as f64);
+    crate::services::sov_fw_insurgency::derive_system_site_position(sde, sys_id, slot, au_scale)
+}
+
+pub(crate) fn resolve_canonical_seasonal_site_position(
+    sde: &eve_sde::SdeRegistry,
+    sys_id: SolarSystemId,
+    instance_id: i64,
+    details: Option<&SeasonalSiteDetails>,
+    anom_position: Option<[f64; 3]>,
+) -> [f64; 3] {
+    details
+        .map(|d| d.site_position)
+        .filter(|pos| !is_unmigrated_seasonal_site_position(*pos))
+        .or_else(|| anom_position.filter(|pos| !is_unmigrated_seasonal_site_position(*pos)))
+        .unwrap_or_else(|| derive_fallback_seasonal_site_position(sde, sys_id, instance_id))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -52,8 +99,16 @@ pub struct SeasonalSiteDetails {
     pub boss_defeated: bool,
     #[serde(default)]
     pub defeated_escort_ball_ids: Vec<i64>,
-    #[serde(default = "default_seasonal_site_position")]
+    #[serde(default)]
     pub site_position: [f64; 3],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub(crate) struct SeasonalSystemCooldown {
+    #[serde(default)]
+    pub(crate) until_sec: u64,
+    #[serde(default)]
+    pub(crate) spawn_seq: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -64,50 +119,340 @@ pub(crate) struct SeasonalCooldownStore {
     pub(crate) spawn_seq_by_system: BTreeMap<SolarSystemId, usize>,
 }
 
+fn try_load_legacy_seasonal_cooldown_store(
+    snap: &eve_db::WorldStateSnapshot,
+) -> Result<Option<SeasonalCooldownStore>, String> {
+    crate::services::pve_special_sites::try_load_json_owner_note(
+        snap,
+        LEGACY_SEASONAL_COOLDOWN_NOTE_ID,
+    )
+}
+
+pub(crate) fn try_load_seasonal_system_cooldown(
+    snap: &eve_db::WorldStateSnapshot,
+    sys_id: SolarSystemId,
+) -> Result<SeasonalSystemCooldown, String> {
+    if let Some(raw) = snap
+        .quasar_state_blobs
+        .get(&quasar_blob_key(SEASONAL_COOLDOWN_DOMAIN, &sys_id))
+    {
+        return serde_json::from_str::<SeasonalSystemCooldown>(raw)
+            .map_err(|err| format!("corrupt seasonal cooldown for system {sys_id}: {err}"));
+    }
+    if let Some(legacy) = try_load_legacy_seasonal_cooldown_store(snap)? {
+        let until_sec = legacy.until_by_system.get(&sys_id).copied().unwrap_or(0);
+        let spawn_seq = legacy.spawn_seq_by_system.get(&sys_id).copied().unwrap_or(0);
+        if until_sec > 0 || spawn_seq > 0 {
+            return Ok(SeasonalSystemCooldown {
+                until_sec,
+                spawn_seq,
+            });
+        }
+    }
+    Ok(SeasonalSystemCooldown::default())
+}
+
+pub(crate) fn try_save_seasonal_system_cooldown(
+    snap: &mut eve_db::WorldStateSnapshot,
+    sys_id: SolarSystemId,
+    entry: &SeasonalSystemCooldown,
+) -> Result<(), String> {
+    let key = quasar_blob_key(SEASONAL_COOLDOWN_DOMAIN, &sys_id);
+    let entry_json = if entry.until_sec == 0 && entry.spawn_seq == 0 {
+        None
+    } else {
+        Some(serde_json::to_string(entry).map_err(|err| {
+            format!("failed serializing seasonal cooldown for system {sys_id}: {err}")
+        })?)
+    };
+
+    // Parse and serialize any legacy owner_note siblings BEFORE mutating `snap.quasar_state_blobs`.
+    let mut migrated_siblings: Vec<(String, String)> = Vec::new();
+    let has_legacy_note = snap.owner_notes.contains_key(&LEGACY_SEASONAL_COOLDOWN_NOTE_ID);
+    if has_legacy_note {
+        if let Some(legacy) = try_load_legacy_seasonal_cooldown_store(snap)? {
+            let mut systems: Vec<SolarSystemId> = legacy
+                .until_by_system
+                .keys()
+                .chain(legacy.spawn_seq_by_system.keys())
+                .copied()
+                .filter(|&rem_sys| rem_sys != sys_id)
+                .collect();
+            systems.sort_unstable();
+            systems.dedup();
+            for rem_sys in systems {
+                let rem_key = quasar_blob_key(SEASONAL_COOLDOWN_DOMAIN, &rem_sys);
+                if snap.quasar_state_blobs.contains_key(&rem_key) {
+                    continue;
+                }
+                let rem_entry = SeasonalSystemCooldown {
+                    until_sec: legacy.until_by_system.get(&rem_sys).copied().unwrap_or(0),
+                    spawn_seq: legacy.spawn_seq_by_system.get(&rem_sys).copied().unwrap_or(0),
+                };
+                if rem_entry.until_sec > 0 || rem_entry.spawn_seq > 0 {
+                    let rem_json = serde_json::to_string(&rem_entry).map_err(|err| {
+                        format!("failed migrating seasonal cooldown for system {rem_sys}: {err}")
+                    })?;
+                    migrated_siblings.push((rem_key, rem_json));
+                }
+            }
+        }
+    }
+
+    match entry_json {
+        Some(json) => {
+            snap.quasar_state_blobs.insert(key, json);
+        }
+        None => {
+            snap.quasar_state_blobs.remove(&key);
+        }
+    }
+    if has_legacy_note {
+        snap.owner_notes.remove(&LEGACY_SEASONAL_COOLDOWN_NOTE_ID);
+        for (sib_key, sib_json) in migrated_siblings {
+            snap.quasar_state_blobs.entry(sib_key).or_insert(sib_json);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn load_seasonal_cooldown_store(
     snap: &eve_db::WorldStateSnapshot,
 ) -> SeasonalCooldownStore {
-    crate::services::pve_special_sites::load_json_owner_note(snap, SEASONAL_COOLDOWN_NOTE_ID)
+    let mut store = match try_load_legacy_seasonal_cooldown_store(snap) {
+        Ok(Some(legacy)) => legacy,
+        Ok(None) => SeasonalCooldownStore::default(),
+        Err(err) => {
+            tracing::error!(error = %err, "Failed decoding legacy seasonal cooldown note");
+            SeasonalCooldownStore::default()
+        }
+    };
+    for (key, raw) in iter_quasar_domain_blobs(snap, SEASONAL_COOLDOWN_DOMAIN) {
+        let Ok(sys_id) = key.parse::<SolarSystemId>() else {
+            continue;
+        };
+        match serde_json::from_str::<SeasonalSystemCooldown>(raw) {
+            Ok(entry) => {
+                if entry.until_sec > 0 {
+                    store.until_by_system.insert(sys_id, entry.until_sec);
+                } else {
+                    store.until_by_system.remove(&sys_id);
+                }
+                if entry.spawn_seq > 0 {
+                    store.spawn_seq_by_system.insert(sys_id, entry.spawn_seq);
+                } else {
+                    store.spawn_seq_by_system.remove(&sys_id);
+                }
+            }
+            Err(err) => {
+                tracing::error!(system_id = sys_id, error = %err, "Failed decoding seasonal cooldown row");
+            }
+        }
+    }
+    store
 }
 
+#[cfg(test)]
 pub(crate) fn save_seasonal_cooldown_store(
     snap: &mut eve_db::WorldStateSnapshot,
     store: &SeasonalCooldownStore,
 ) {
-    crate::services::pve_special_sites::save_json_owner_note(
-        snap,
-        SEASONAL_COOLDOWN_NOTE_ID,
-        "seasonal_cooldowns",
-        store.until_by_system.is_empty() && store.spawn_seq_by_system.is_empty(),
-        store,
+    snap.owner_notes.remove(&LEGACY_SEASONAL_COOLDOWN_NOTE_ID);
+    clear_quasar_domain_blobs(snap, SEASONAL_COOLDOWN_DOMAIN);
+    let mut systems: Vec<SolarSystemId> = store
+        .until_by_system
+        .keys()
+        .chain(store.spawn_seq_by_system.keys())
+        .copied()
+        .collect();
+    systems.sort_unstable();
+    systems.dedup();
+    for sys_id in systems {
+        let entry = SeasonalSystemCooldown {
+            until_sec: store.until_by_system.get(&sys_id).copied().unwrap_or(0),
+            spawn_seq: store.spawn_seq_by_system.get(&sys_id).copied().unwrap_or(0),
+        };
+        if let Err(err) = try_save_seasonal_system_cooldown(snap, sys_id, &entry) {
+            tracing::error!(system_id = sys_id, error = %err, "Failed saving seasonal cooldown row");
+        }
+    }
+}
+
+pub(crate) fn try_load_seasonal_site_detail(
+    snap: &eve_db::WorldStateSnapshot,
+    instance_id: i64,
+) -> Result<Option<SeasonalSiteDetails>, String> {
+    if let Some(raw) = snap
+        .quasar_state_blobs
+        .get(&quasar_blob_key(SEASONAL_DETAILS_DOMAIN, &instance_id))
+    {
+        return serde_json::from_str::<SeasonalSiteDetails>(raw)
+            .map(Some)
+            .map_err(|err| format!("corrupt seasonal details for instance {instance_id}: {err}"));
+    }
+    if let Some(legacy) = crate::services::pve_special_sites::try_load_json_owner_note::<
+        BTreeMap<i64, SeasonalSiteDetails>,
+    >(snap, LEGACY_SEASONAL_DETAILS_NOTE_ID)?
+    {
+        return Ok(legacy.get(&instance_id).cloned());
+    }
+    Ok(None)
+}
+
+fn prepare_legacy_seasonal_details_migration(
+    snap: &eve_db::WorldStateSnapshot,
+    exclude_instance_id: Option<i64>,
+) -> Result<(bool, Vec<(String, String)>), String> {
+    if !snap.owner_notes.contains_key(&LEGACY_SEASONAL_DETAILS_NOTE_ID) {
+        return Ok((false, Vec::new()));
+    }
+    let Some(legacy) = crate::services::pve_special_sites::try_load_json_owner_note::<
+        BTreeMap<i64, SeasonalSiteDetails>,
+    >(snap, LEGACY_SEASONAL_DETAILS_NOTE_ID)?
+    else {
+        return Ok((true, Vec::new()));
+    };
+    let mut migrated = Vec::new();
+    for (map_key, d) in &legacy {
+        if exclude_instance_id == Some(*map_key) {
+            continue;
+        }
+        let sib_key = quasar_blob_key(SEASONAL_DETAILS_DOMAIN, map_key);
+        // Never overwrite newer per-site quasar_state_blobs rows with older legacy owner_notes entries.
+        if !snap.quasar_state_blobs.contains_key(&sib_key) {
+            let sib_json = serde_json::to_string(d).map_err(|err| {
+                format!("failed migrating seasonal details for instance {map_key}: {err}")
+            })?;
+            migrated.push((sib_key, sib_json));
+        }
+    }
+    Ok((true, migrated))
+}
+
+pub(crate) fn try_save_seasonal_site_detail(
+    snap: &mut eve_db::WorldStateSnapshot,
+    details: &SeasonalSiteDetails,
+) -> Result<(), String> {
+    let json = serde_json::to_string(details).map_err(|err| {
+        format!(
+            "failed serializing seasonal details for instance {}: {err}",
+            details.instance_id
+        )
+    })?;
+    let (has_legacy, migrated) =
+        prepare_legacy_seasonal_details_migration(snap, Some(details.instance_id))?;
+    if has_legacy {
+        snap.owner_notes.remove(&LEGACY_SEASONAL_DETAILS_NOTE_ID);
+        for (sib_key, sib_json) in migrated {
+            snap.quasar_state_blobs.entry(sib_key).or_insert(sib_json);
+        }
+    }
+    snap.quasar_state_blobs.insert(
+        quasar_blob_key(SEASONAL_DETAILS_DOMAIN, &details.instance_id),
+        json,
     );
+    Ok(())
+}
+
+pub(crate) fn remove_seasonal_site_detail(
+    snap: &mut eve_db::WorldStateSnapshot,
+    instance_id: i64,
+) -> Result<Option<SeasonalSiteDetails>, String> {
+    let existing = try_load_seasonal_site_detail(snap, instance_id)?;
+    let (has_legacy, migrated) =
+        prepare_legacy_seasonal_details_migration(snap, Some(instance_id))?;
+    snap.quasar_state_blobs
+        .remove(&quasar_blob_key(SEASONAL_DETAILS_DOMAIN, &instance_id));
+    if has_legacy {
+        snap.owner_notes.remove(&LEGACY_SEASONAL_DETAILS_NOTE_ID);
+        for (sib_key, sib_json) in migrated {
+            snap.quasar_state_blobs.entry(sib_key).or_insert(sib_json);
+        }
+    }
+    Ok(existing)
+}
+
+#[cfg(test)]
+pub(crate) fn try_load_seasonal_site_details_map(
+    snap: &eve_db::WorldStateSnapshot,
+) -> Result<BTreeMap<i64, SeasonalSiteDetails>, String> {
+    let mut map = crate::services::pve_special_sites::try_load_json_owner_note::<
+        BTreeMap<i64, SeasonalSiteDetails>,
+    >(snap, LEGACY_SEASONAL_DETAILS_NOTE_ID)?
+    .unwrap_or_default();
+    for (key, raw) in iter_quasar_domain_blobs(snap, SEASONAL_DETAILS_DOMAIN) {
+        let iid = key
+            .parse::<i64>()
+            .map_err(|err| format!("invalid seasonal details key '{key}': {err}"))?;
+        let details = serde_json::from_str::<SeasonalSiteDetails>(raw)
+            .map_err(|err| format!("corrupt seasonal details for instance {iid}: {err}"))?;
+        map.insert(iid, details);
+    }
+    Ok(map)
 }
 
 pub fn load_seasonal_site_details_map(
     snap: &eve_db::WorldStateSnapshot,
 ) -> BTreeMap<i64, SeasonalSiteDetails> {
-    crate::services::pve_special_sites::load_json_owner_note(snap, SEASONAL_DETAILS_NOTE_ID)
+    let mut map = match crate::services::pve_special_sites::try_load_json_owner_note::<
+        BTreeMap<i64, SeasonalSiteDetails>,
+    >(snap, LEGACY_SEASONAL_DETAILS_NOTE_ID)
+    {
+        Ok(Some(legacy)) => legacy,
+        Ok(None) => BTreeMap::new(),
+        Err(err) => {
+            tracing::error!(error = %err, "Failed decoding legacy seasonal details note");
+            BTreeMap::new()
+        }
+    };
+    for (key, raw) in iter_quasar_domain_blobs(snap, SEASONAL_DETAILS_DOMAIN) {
+        let Ok(iid) = key.parse::<i64>() else {
+            continue;
+        };
+        match serde_json::from_str::<SeasonalSiteDetails>(raw) {
+            Ok(details) => {
+                map.insert(iid, details);
+            }
+            Err(err) => {
+                tracing::error!(instance_id = iid, error = %err, "Failed decoding seasonal site details row");
+            }
+        }
+    }
+    map
 }
 
+#[cfg(test)]
 pub(crate) fn save_seasonal_site_details_map(
     snap: &mut eve_db::WorldStateSnapshot,
     map: &BTreeMap<i64, SeasonalSiteDetails>,
 ) {
-    crate::services::pve_special_sites::save_json_owner_note(
-        snap,
-        SEASONAL_DETAILS_NOTE_ID,
-        "seasonal_site_details",
-        map.is_empty(),
-        map,
-    );
+    snap.owner_notes.remove(&LEGACY_SEASONAL_DETAILS_NOTE_ID);
+    clear_quasar_domain_blobs(snap, SEASONAL_DETAILS_DOMAIN);
+    for details in map.values() {
+        if let Err(err) = try_save_seasonal_site_detail(snap, details) {
+            tracing::error!(
+                instance_id = details.instance_id,
+                error = %err,
+                "Failed saving seasonal site details row"
+            );
+        }
+    }
 }
 
 pub fn get_seasonal_site_details(
     ctx: &ServerContext,
     instance_id: i64,
 ) -> Option<SeasonalSiteDetails> {
-    ctx.db
-        .with_snapshot(|snap| load_seasonal_site_details_map(snap).remove(&instance_id))
+    ctx.db.with_snapshot(|snap| {
+        match try_load_seasonal_site_detail(snap, instance_id) {
+            Ok(opt) => opt,
+            Err(err) => {
+                tracing::error!(instance_id, error = %err, "Failed loading seasonal site details");
+                None
+            }
+        }
+    })
 }
 
 pub(crate) fn mutate_seasonal_exploration_reg_in_snap(
@@ -442,7 +787,7 @@ fn resolve_seasonal_booster_type_id(
     theme_preferred.or(combat_preferred).or(fallback)
 }
 
-fn resolve_loot_container_type_id(sde: &eve_sde::SdeRegistry) -> u32 {
+pub(crate) fn resolve_loot_container_type_id(sde: &eve_sde::SdeRegistry) -> u32 {
     if let Some(tid) = sde
         .types
         .values()
@@ -550,77 +895,65 @@ pub(crate) fn resolve_seasonal_event_spec(
     let relay_type_id = find_sde_relay_type(sde, relay_keywords)
         .unwrap_or_else(|| first_known_type(sde, &[23]).unwrap_or(23));
 
-    // Avoid poisoning OnceLock tables inside `season_fsd` when synthetic unit-test SDEs omit full FSD data.
-    let (crate_type_id, crate_loot_pool, reward_points) = if sde.types.len() > 100 {
-        let crate_tables = crate::services::season_fsd::fsd_crate_loot_tables(sde);
-        let crate_kws = theme.crate_keywords();
-        let picked_crate = crate_tables
-            .keys()
-            .copied()
-            .find(|tid| {
-                sde.types.get(tid).is_some_and(|t| {
-                    let lower = t.name.to_lowercase();
+    let crate_tables = crate::services::season_fsd::fsd_crate_loot_tables(sde);
+    let crate_kws = theme.crate_keywords();
+    let picked_crate = crate_tables
+        .keys()
+        .copied()
+        .find(|tid| {
+            sde.types.get(tid).is_some_and(|t| {
+                let lower = t.name.to_lowercase();
+                t.published
+                    && !lower.contains("expired")
+                    && crate_kws.iter().any(|kw| lower.contains(kw))
+            })
+        })
+        .or_else(|| crate_tables.keys().copied().next())
+        .or_else(|| {
+            sde.types
+                .values()
+                .filter(|t| {
                     t.published
-                        && !lower.contains("expired")
-                        && crate_kws.iter().any(|kw| lower.contains(kw))
+                        && t.group_id == 1194
+                        && !t.name.to_lowercase().contains("expired")
                 })
-            })
-            .or_else(|| crate_tables.keys().copied().next())
-            .or_else(|| {
-                sde.types
+                .map(|t| t.type_id)
+                .min()
+        })
+        .or_else(|| first_known_type(sde, &[2048, 34]))
+        .unwrap_or(34);
+    let crate_loot_pool: Vec<(u32, i64)> = crate_tables
+        .get(&picked_crate)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter(|(tid, qty, _)| *qty > 0 && sde.types.contains_key(tid))
+                .take(2)
+                .map(|(tid, qty, _)| (*tid, *qty))
+                .collect()
+        })
+        .unwrap_or_default();
+    let fsd_defs = crate::services::season_fsd::fsd_challenge_definitions(sde);
+    let did_i64 = i64::from(dungeon_id);
+    let reward_points = fsd_defs
+        .iter()
+        .find(|d| {
+            d.points > 0
+                && d.event_conditions
                     .values()
-                    .filter(|t| {
-                        t.published
-                            && t.group_id == 1194
-                            && !t.name.to_lowercase().contains("expired")
-                    })
-                    .map(|t| t.type_id)
-                    .min()
+                    .any(|vals| vals.contains(&did_i64))
+        })
+        .or_else(|| {
+            fsd_defs.iter().find(|d| {
+                !d.is_dormant
+                    && d.points > 0
+                    && matches!(d.event_type.as_str(), "destroyHostileNPC" | "completeDungeon")
             })
-            .unwrap_or(34);
-        let pool: Vec<(u32, i64)> = crate_tables
-            .get(&picked_crate)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter(|(tid, qty, _)| *qty > 0 && sde.types.contains_key(tid))
-                    .take(2)
-                    .map(|(tid, qty, _)| (*tid, *qty))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let fsd_defs = crate::services::season_fsd::fsd_challenge_definitions(sde);
-        let did_i64 = i64::from(dungeon_id);
-        let pts = fsd_defs
-            .iter()
-            .find(|d| {
-                d.points > 0
-                    && d.event_conditions
-                        .values()
-                        .any(|vals| vals.contains(&did_i64))
-            })
-            .or_else(|| {
-                fsd_defs.iter().find(|d| {
-                    !d.is_dormant
-                        && d.points > 0
-                        && matches!(d.event_type.as_str(), "destroyHostileNPC" | "completeDungeon")
-                })
-            })
-            .or_else(|| fsd_defs.iter().find(|d| !d.is_dormant && d.points > 0))
-            .map(|d| d.points)
-            .unwrap_or(30);
-        (picked_crate, pool, pts)
-    } else {
-        let picked_crate = sde
-            .types
-            .values()
-            .filter(|t| t.published && t.group_id == 1194)
-            .map(|t| t.type_id)
-            .min()
-            .or_else(|| first_known_type(sde, &[2048, 34]))
-            .unwrap_or(34);
-        (picked_crate, Vec::new(), 30)
-    };
+        })
+        .or_else(|| fsd_defs.iter().find(|d| !d.is_dormant && d.points > 0))
+        .map(|d| d.points)
+        .unwrap_or(30);
+    let crate_type_id = picked_crate;
 
     // DERIVED: Integer security-band multipliers (highsec 1x, lowsec 3/2x, null/WH 2x),
     // baseline completion ISK payout (1.5M + difficulty * 250k ISK), archetype difficulty
@@ -726,7 +1059,14 @@ pub async fn on_special_site_npc_destroyed_core(
                     } else {
                         (500_027_i64, 500_026_i64)
                     };
-                    found = Some((site.instance_id, site.base_isk, site.survey_db_drop, g_fac, l_fac));
+                    found = Some((
+                        site.instance_id,
+                        site.base_isk,
+                        site.survey_db_drop,
+                        g_fac,
+                        l_fac,
+                        triglavian_site_position(_sde, site),
+                    ));
                     break;
                 }
             }
@@ -744,22 +1084,12 @@ pub async fn on_special_site_npc_destroyed_core(
                 &completed_escorts_to_prune,
             );
         } else if let Some(esc_id) = killed_escort_id {
-            let mut destroyed =
-                crate::services::pve_special_sites::load_triglavian_destroyed_escorts(snap);
-            if destroyed.insert(esc_id) {
-                crate::services::pve_special_sites::save_triglavian_destroyed_escorts(
-                    snap, &destroyed,
-                );
-            }
+            record_triglavian_destroyed_escort(snap, esc_id);
         }
-        found.map(|(inst_id, base_isk, survey_db_drop, g_fac, l_fac)| {
-            snap.pve_special_sites.next_seq += 1;
-            let loot_id = 1_899_500_000 + snap.pve_special_sites.next_seq;
-            (inst_id, base_isk, survey_db_drop, g_fac, l_fac, loot_id)
-        })
+        found
     });
 
-    if let Some((_inst_id, base_isk, db_drop, g_fac, l_fac, loot_id)) = trig_res {
+    if let Some((_inst_id, base_isk, db_drop, g_fac, l_fac, site_pos)) = trig_res {
         if !trig_escorts_to_remove.is_empty() {
             if let Some(sys_handle) = _systems.get_handle(solar_system_id) {
                 for ebid in trig_escorts_to_remove {
@@ -768,7 +1098,7 @@ pub async fn on_special_site_npc_destroyed_core(
             }
         }
         if let Some(cid) = killer_char_id {
-            let spawned_cid = db.with_mut_snapshot(|snap| {
+            let spawned_cont = db.with_mut_snapshot(|snap| {
                 let (new_bal_opt, _) =
                     crate::services::pve_special_sites_ops::apply_triglavian_standings_and_isk(
                         snap,
@@ -786,23 +1116,45 @@ pub async fn on_special_site_npc_destroyed_core(
                     .get(&cid)
                     .map(|c| c.active_ship_id)
                     .unwrap_or(0);
-                deposit_loot_into_ship_or_container_in_snapshot(
-                    snap,
-                    _sde,
-                    cid,
-                    solar_system_id,
-                    ship_id,
-                    &[
-                        (loot_id, 48_121, db_drop as i32),
-                        (loot_id + 1_000_000, 30_747, 2),
-                    ],
-                )
+                let (survey_tid_opt, nexus_tid_opt) = resolve_triglavian_loot_types(_sde);
+                let mut loot_entries = Vec::new();
+                if let Some(survey_tid) = survey_tid_opt {
+                    loot_entries.push((survey_tid, db_drop as i32));
+                }
+                if let Some(nexus_tid) = nexus_tid_opt {
+                    loot_entries.push((nexus_tid, 2));
+                }
+                if loot_entries.is_empty() {
+                    None
+                } else {
+                    let (cont_opt, cont_type, _) = deposit_loot_allocating_in_snapshot(
+                        snap,
+                        _sde,
+                        cid,
+                        solar_system_id,
+                        ship_id,
+                        &loot_entries,
+                    );
+                    cont_opt.map(|cont_id| (cont_id, cont_type))
+                }
             });
-            if let Some(container_id) = spawned_cid {
+            if let Some((container_id, cont_type)) = spawned_cont {
                 if let Some(sys_handle) = _systems.get_handle(solar_system_id) {
-                    let _ = sys_handle
-                        .spawn_ball(make_site_npc_ball(container_id, 23, DVec3::new(10_500.0, 0.0, 0.0)))
-                        .await;
+                    if let Err(err) = sys_handle
+                        .spawn_ball(make_site_npc_ball(
+                            container_id,
+                            cont_type,
+                            site_pos + DVec3::new(500.0, 0.0, 0.0),
+                        ))
+                        .await
+                    {
+                        tracing::warn!(
+                            system_id = solar_system_id,
+                            container_id,
+                            error = %err,
+                            "Failed spawning Triglavian site loot container ball"
+                        );
+                    }
                 }
             }
         }
@@ -856,14 +1208,7 @@ pub async fn on_special_site_npc_destroyed_core(
                 }
             }
         }
-        (
-            spawn_next,
-            hive_loot.map(|elem_tid| {
-                crate::services::pve_special_sites_ops::allocate_drifter_hive_bonus_loot(
-                    reg, elem_tid,
-                )
-            }),
-        )
+        (spawn_next, hive_loot)
     });
 
     // Abyssal Bioadaptive Cache destroyed: wreck + loot transfer
@@ -885,54 +1230,98 @@ pub async fn on_special_site_npc_destroyed_core(
     )
     .await;
 
-    let (spawn_next, hive_loot) = drifter_res;
+    let (spawn_next, hive_loot_elem) = drifter_res;
     if let Some(next_room) = spawn_next {
         if let Some(sys_handle) = _systems.get_handle(solar_system_id) {
             for (&bid, &tid) in next_room.npc_ball_ids.iter().zip(&next_room.npc_type_ids) {
-                _systems.claim_special_site_ball(solar_system_id, bid);
+                let Some(spawn_guard) = _systems
+                    .begin_special_site_ball_spawn(solar_system_id, bid)
+                    .await
+                else {
+                    continue;
+                };
                 let cs = build_special_site_npc_combat_state(_sde, tid);
-                let _ = sys_handle
+                match sys_handle
                     .spawn_ball_with_combat(
                         make_site_npc_ball(bid, tid, DVec3::new(10_000.0, 0.0, 0.0)),
                         cs,
                     )
-                    .await;
+                    .await
+                {
+                    Ok(_) => spawn_guard.confirm(),
+                    Err(err) => tracing::warn!(
+                        system_id = solar_system_id,
+                        ball_id = bid,
+                        error = %err,
+                        "Failed spawning next Drifter Hive wave NPC ball"
+                    ),
+                }
             }
             if next_room.beacon_ball_id != 0 {
-                _systems.claim_special_site_ball(solar_system_id, next_room.beacon_ball_id);
-                let _ = sys_handle
-                    .spawn_ball(make_site_npc_ball(
+                if let Some(spawn_guard) = _systems
+                    .begin_special_site_ball_spawn(solar_system_id, next_room.beacon_ball_id)
+                    .await
+                {
+                    let mut beacon = make_site_npc_ball(
                         next_room.beacon_ball_id,
                         42_538,
                         DVec3::new(12_000.0, 0.0, 0.0),
-                    ))
-                    .await;
+                    );
+                    beacon.mode = eve_destiny::MovementMode::Rigid;
+                    match sys_handle.spawn_ball(beacon).await
+                    {
+                        Ok(_) => spawn_guard.confirm(),
+                        Err(err) => tracing::warn!(
+                            system_id = solar_system_id,
+                            ball_id = next_room.beacon_ball_id,
+                            error = %err,
+                            "Failed spawning next Drifter Hive wave beacon ball"
+                        ),
+                    }
+                }
             }
         }
     }
 
-    if let Some(hive_items) = hive_loot {
+    if let Some(elem_tid) = hive_loot_elem {
         if let Some(cid) = killer_char_id {
-            let spawned_cid = db.with_mut_snapshot(|snap| {
+            let spawned_cont = db.with_mut_snapshot(|snap| {
                 let ship_id = snap
                     .characters
                     .get(&cid)
                     .map(|c| c.active_ship_id)
                     .unwrap_or(0);
-                deposit_loot_into_ship_or_container_in_snapshot(
+                let entries =
+                    crate::services::pve_special_sites_ops::drifter_hive_bonus_loot_entries(
+                        _sde, elem_tid,
+                    );
+                let (cont_opt, cont_type, _) = deposit_loot_allocating_in_snapshot(
                     snap,
                     _sde,
                     cid,
                     solar_system_id,
                     ship_id,
-                    &hive_items,
-                )
+                    &entries,
+                );
+                cont_opt.map(|cont_id| (cont_id, cont_type))
             });
-            if let Some(container_id) = spawned_cid {
+            if let Some((container_id, cont_type)) = spawned_cont {
                 if let Some(sys_handle) = _systems.get_handle(solar_system_id) {
-                    let _ = sys_handle
-                        .spawn_ball(make_site_npc_ball(container_id, 23, DVec3::new(10_500.0, 0.0, 0.0)))
-                        .await;
+                    if let Err(err) = sys_handle
+                        .spawn_ball(make_site_npc_ball(
+                            container_id,
+                            cont_type,
+                            DVec3::new(10_500.0, 0.0, 0.0),
+                        ))
+                        .await
+                    {
+                        tracing::warn!(
+                            system_id = solar_system_id,
+                            container_id,
+                            error = %err,
+                            "Failed spawning Drifter Hive bonus loot container ball"
+                        );
+                    }
                 }
             }
         }
@@ -973,7 +1362,6 @@ pub async fn on_special_site_npc_destroyed_core(
             return Ok(None);
         };
 
-        let mut details_map = load_seasonal_site_details_map(snap);
         let active_season_id = active_season_in_snapshot(snap, now_ft).map(|s| s.season_id);
         let site_valid = {
             let site_ref = &snap
@@ -1001,7 +1389,7 @@ pub async fn on_special_site_npc_destroyed_core(
             balls_to_remove.extend_from_slice(&stale_site.escort_ball_ids);
             let mut exp_ids = vec![format!("SHK-{}-{}", stale_site.dungeon_id, stale_site.instance_id)];
             let mut extra_cans = Vec::new();
-            if let Some(stale_details) = details_map.remove(&stale_site.instance_id) {
+            if let Some(stale_details) = remove_seasonal_site_detail(snap, stale_site.instance_id)? {
                 if stale_details.relay_ball_id != 0 {
                     balls_to_remove.push(stale_details.relay_ball_id);
                     extra_cans.push(stale_details.relay_ball_id);
@@ -1014,20 +1402,13 @@ pub async fn on_special_site_npc_destroyed_core(
                     exp_ids.push(stale_details.exploration_site_id);
                 }
             }
-            if let Err(err) = remove_seasonal_exploration_sites_in_snap(
+            remove_seasonal_exploration_sites_in_snap(
                 snap,
                 solar_system_id,
                 now_sec,
                 &exp_ids,
                 &extra_cans,
-            ) {
-                tracing::warn!(
-                    solar_system_id,
-                    error = %err,
-                    "Failed to prune expired seasonal exploration sites"
-                );
-            }
-            save_seasonal_site_details_map(snap, &details_map);
+            )?;
             let anom_key = format!("dng-{}-{}", stale_site.dungeon_id, stale_site.instance_id);
             if let Some(list) = snap.cosmic_anomalies.get_mut(&solar_system_id) {
                 list.retain(|a| a.anomaly_id != anom_key);
@@ -1038,31 +1419,53 @@ pub async fn on_special_site_npc_destroyed_core(
             return Ok(Some(SeasonalKillOutcome::ExpiredCleanup { balls_to_remove }));
         }
 
+        let (site_iid, site_did) = {
+            let site_ref = &snap
+                .pve_special_sites
+                .seasonal_event_sites
+                .get(&solar_system_id)
+                .ok_or_else(|| "missing seasonal site list".to_string())?[idx];
+            (site_ref.instance_id, site_ref.dungeon_id)
+        };
+        let anom_pos = find_seasonal_anomaly_position_in_snap(
+            snap,
+            solar_system_id,
+            site_did,
+            site_iid,
+        );
+        let existing_details = try_load_seasonal_site_detail(snap, site_iid)?;
+        let canonical_site_pos = resolve_canonical_seasonal_site_position(
+            _sde,
+            solar_system_id,
+            site_iid,
+            existing_details.as_ref(),
+            anom_pos,
+        );
         let site = &mut snap
             .pve_special_sites
             .seasonal_event_sites
             .get_mut(&solar_system_id)
             .ok_or_else(|| "missing seasonal site list".to_string())?[idx];
-        let mut details = details_map.remove(&site.instance_id).unwrap_or_else(|| SeasonalSiteDetails {
+        let mut details = existing_details.unwrap_or_else(|| SeasonalSiteDetails {
             instance_id: site.instance_id,
             dungeon_id: site.dungeon_id,
             dungeon_name: site.dungeon_name.clone(),
             boss_type_id: site.boss_type_id,
             crate_type_id: site.loot_type_id,
+            site_position: canonical_site_pos,
             ..Default::default()
         });
+        if details.site_position != canonical_site_pos {
+            details.site_position = canonical_site_pos;
+        }
 
         if site.boss_npc_ball_id == npc_ball_id {
             if details.boss_defeated {
-                details_map.insert(site.instance_id, details);
-                save_seasonal_site_details_map(snap, &details_map);
                 return Ok(None);
             }
             details.boss_defeated = true;
         } else if site.escort_ball_ids.contains(&npc_ball_id) {
             if details.defeated_escort_ball_ids.contains(&npc_ball_id) {
-                details_map.insert(site.instance_id, details);
-                save_seasonal_site_details_map(snap, &details_map);
                 return Ok(None);
             }
             details.defeated_escort_ball_ids.push(npc_ball_id);
@@ -1073,8 +1476,7 @@ pub async fn on_special_site_npc_destroyed_core(
             .iter()
             .all(|ebid| details.defeated_escort_ball_ids.contains(ebid));
         if !(details.boss_defeated && all_escorts_defeated) {
-            details_map.insert(site.instance_id, details);
-            save_seasonal_site_details_map(snap, &details_map);
+            try_save_seasonal_site_detail(snap, &details)?;
             let cw = snap.combat_crimewatch_state.as_inner_mut();
             cw.record_destroyed_item_id(npc_ball_id);
             cw.bounty_credited_balls.insert(npc_ball_id);
@@ -1089,16 +1491,13 @@ pub async fn on_special_site_npc_destroyed_core(
         let reward_isk = site.reward_isk.max(0);
         let reward_points = site.reward_points.max(0);
         let loot_tid = site.loot_type_id;
-        let site_position = details.site_position;
+        let site_position = canonical_site_pos;
         site.completed = true;
 
-        let mut cooldowns = load_seasonal_cooldown_store(snap);
-        cooldowns.until_by_system.insert(
-            solar_system_id,
-            now_sec.saturating_add(SEASONAL_RESPAWN_COOLDOWN_SECS),
-        );
-        save_seasonal_cooldown_store(snap, &cooldowns);
-        save_seasonal_site_details_map(snap, &details_map);
+        let mut sys_cd = try_load_seasonal_system_cooldown(snap, solar_system_id)?;
+        sys_cd.until_sec = now_sec.saturating_add(SEASONAL_RESPAWN_COOLDOWN_SECS);
+        try_save_seasonal_system_cooldown(snap, solar_system_id, &sys_cd)?;
+        let _ = remove_seasonal_site_detail(snap, iid)?;
         let cw = snap.combat_crimewatch_state.as_inner_mut();
         cw.record_destroyed_item_id(npc_ball_id);
         cw.bounty_credited_balls.insert(npc_ball_id);
@@ -1114,19 +1513,13 @@ pub async fn on_special_site_npc_destroyed_core(
         } else {
             Vec::new()
         };
-        if let Err(err) = remove_seasonal_exploration_sites_in_snap(
+        remove_seasonal_exploration_sites_in_snap(
             snap,
             solar_system_id,
             now_sec,
             &completed_exp_ids,
             &completed_can_ids,
-        ) {
-            tracing::warn!(
-                solar_system_id,
-                error = %err,
-                "Failed to prune completed seasonal exploration sites"
-            );
-        }
+        )?;
 
         let anom_key = format!("dng-{did}-{iid}");
         if let Some(list) = snap.cosmic_anomalies.get_mut(&solar_system_id) {
@@ -1181,15 +1574,15 @@ pub async fn on_special_site_npc_destroyed_core(
             st.season_points = st.season_points.saturating_add(reward_points);
             crate::services::season_manager::save_season_state_to_blobs(snap, cid, &st);
 
-            let mut loot_specs = Vec::new();
+            let mut loot_entries = Vec::new();
             if loot_tid != 0 && _sde.types.contains_key(&loot_tid) {
-                loot_specs.push((snap.alloc_entity_id(), loot_tid, 1));
+                loot_entries.push((loot_tid, 1));
             }
             if details.relay_hacked {
                 for &(ptid, pqty) in &details.crate_loot_pool {
                     if ptid != loot_tid && pqty > 0 && _sde.types.contains_key(&ptid) {
                         let qty = pqty.clamp(1, i64::from(i32::MAX)) as i32;
-                        loot_specs.push((snap.alloc_entity_id(), ptid, qty));
+                        loot_entries.push((ptid, qty));
                     }
                 }
             }
@@ -1200,19 +1593,18 @@ pub async fn on_special_site_npc_destroyed_core(
             };
             if let Some(booster_tid) = resolve_seasonal_booster_type_id(_sde, theme_hint) {
                 if booster_tid != loot_tid {
-                    loot_specs.push((snap.alloc_entity_id(), booster_tid, 1));
+                    loot_entries.push((booster_tid, 1));
                 }
             }
-            if !loot_specs.is_empty() {
-                let container_opt = deposit_loot_into_ship_or_container_in_snapshot(
+            if !loot_entries.is_empty() {
+                let (container_opt, cont_type, _) = deposit_loot_allocating_in_snapshot(
                     snap,
                     _sde,
                     cid,
                     solar_system_id,
                     ship_id,
-                    &loot_specs,
+                    &loot_entries,
                 );
-                let cont_type = resolve_loot_container_type_id(_sde);
                 let drop_pos = [
                     site_position[0] + 500.0,
                     site_position[1],
@@ -1220,7 +1612,6 @@ pub async fn on_special_site_npc_destroyed_core(
                 ];
                 if let Some(cid_container) = container_opt {
                     if let Some(cont_item) = snap.get_any_item_mut(cid_container) {
-                        cont_item.type_id = cont_type;
                         cont_item.flag = eve_db::InventoryFlag::None;
                     }
                     snap.item_positions.insert(cid_container, drop_pos);
@@ -1345,44 +1736,54 @@ pub async fn on_special_site_npc_destroyed_core(
 }
 
 /// Live `hackingMgr` win callback for seasonal `SHK-*` Data relays.
-/// Marks `relay_hacked = true` once per valid, non-expired seasonal site and weakens boss shield (~45%).
+/// Validates `char_id` in-system in space, marks `relay_hacked = true` once per valid, non-expired
+/// seasonal site inside an atomic transaction, and suppresses boss `shield_hp` directly (~45%)
+/// without EM-resistance distortion or unattributed damage events.
 pub(crate) async fn on_seasonal_relay_hacked(
     ctx: &ServerContext,
     sys_id: SolarSystemId,
     site_id: &str,
-    _char_id: CharacterId,
+    char_id: CharacterId,
 ) {
+    if char_id <= 0 {
+        return;
+    }
     let now_ft = ctx.now_blueos_filetime_ticks();
     let now_sec = ctx.now_unix();
-    let hack_target = ctx.db.with_mut_snapshot(|snap| {
+    let hack_res = ctx.db.try_with_mut_snapshot(|snap| -> Result<Option<(i64, bool)>, String> {
+        let Some(hacker) = snap.characters.get(&char_id) else {
+            return Ok(None);
+        };
+        if hacker.solar_system_id != sys_id || hacker.station_id.is_some() || hacker.structure_id.is_some() {
+            return Ok(None);
+        }
         let active_season_id = active_season_in_snapshot(snap, now_ft).map(|s| s.season_id);
-        let mut map = load_seasonal_site_details_map(snap);
-        let matched = map.iter().find_map(|(&iid, d)| {
-            if d.exploration_site_id != site_id || d.relay_hacked {
-                return None;
+        let site_ids: Vec<(i64, i64)> = snap
+            .pve_special_sites
+            .seasonal_event_sites
+            .get(&sys_id)
+            .into_iter()
+            .flatten()
+            .filter(|s| {
+                seasonal_site_valid_in_snap(snap, sys_id, s, active_season_id, now_ft, now_sec)
+            })
+            .map(|s| (s.instance_id, s.boss_npc_ball_id))
+            .collect();
+        for (iid, boss_bid) in site_ids {
+            if let Some(mut details) = try_load_seasonal_site_detail(snap, iid)? {
+                if details.exploration_site_id == site_id && !details.relay_hacked {
+                    details.relay_hacked = true;
+                    try_save_seasonal_site_detail(snap, &details)?;
+                    return Ok(Some((boss_bid, details.boss_defeated)));
+                }
             }
-            let site_rec = snap
-                .pve_special_sites
-                .seasonal_event_sites
-                .get(&sys_id)
-                .and_then(|list| list.iter().find(|s| s.instance_id == iid))?;
-            seasonal_site_valid_in_snap(
-                snap,
-                sys_id,
-                site_rec,
-                active_season_id,
-                now_ft,
-                now_sec,
-            )
-            .then_some((iid, site_rec.boss_npc_ball_id, d.boss_defeated))
-        });
-        let (iid, boss_bid, boss_defeated) = matched?;
-        let details = map.get_mut(&iid)?;
-        details.relay_hacked = true;
-        save_seasonal_site_details_map(snap, &map);
-        Some((boss_bid, boss_defeated))
+        }
+        Ok(None)
     });
-    let Some((boss_bid, boss_defeated)) = hack_target else {
+    let Ok(Some((boss_bid, boss_defeated))) = hack_res else {
+        if let Err(err) = hack_res {
+            tracing::error!(system_id = sys_id, site_id, char_id, error = %err, "Failed recording seasonal relay hack");
+        }
         return;
     };
     if boss_defeated {
@@ -1391,14 +1792,31 @@ pub(crate) async fn on_seasonal_relay_hacked(
     let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
         return;
     };
-    if let Ok(Some(cs)) = sys_handle.get_combat_state(boss_bid).await {
-        if cs.shield_hp > 20.0 {
-            let drain_em = (cs.shield_hp * 0.45).min(cs.shield_hp - 1.0).max(0.0);
+    let shield_lowered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = std::sync::Arc::clone(&shield_lowered);
+    if let Ok(Some(updated)) = sys_handle
+        .modify_combat_state(boss_bid, move |cs| {
+            if cs.shield_hp > 20.0 {
+                cs.shield_hp = (cs.shield_hp * 0.55).max(1.0);
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .await
+    {
+        if shield_lowered.load(std::sync::atomic::Ordering::Relaxed) {
             let _ = sys_handle
-                .apply_damage_with_attacker(
+                .emit_destiny_event(
                     boss_bid,
-                    eve_destiny::DamageVector::new(drain_em, 0.0, 0.0, 0.0),
-                    None,
+                    eve_destiny::DestinyEvent::OnDamageStateChange {
+                        ball_id: boss_bid,
+                        shield_ratio: (updated.shield_hp / updated.max_shield_hp.max(1.0))
+                            .clamp(0.0, 1.0),
+                        armor_ratio: (updated.armor_hp / updated.max_armor_hp.max(1.0))
+                            .clamp(0.0, 1.0),
+                        structure_ratio: (updated.structure_hp
+                            / updated.max_structure_hp.max(1.0))
+                            .clamp(0.0, 1.0),
+                    },
                 )
                 .await;
         }

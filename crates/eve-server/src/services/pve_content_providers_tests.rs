@@ -564,10 +564,18 @@ async fn bf02_partial_triglavian_escort_kill_survives_stop_reactivation_and_comp
     let pochven_sys = first_pochven_system(&ctx.sde);
     let mut sess = provision_space_gm_session(&ctx, "bf02_pilot", 90_542_091, pochven_sys);
     let ship_id = sess.ship_id.expect("ship_id");
-    ctx.db.with_mut_snapshot(|snap| { snap.item_positions.insert(ship_id, [10_000.0, 0.0, 0.0]); });
 
     let h1 = ctx.systems.get_or_spawn(pochven_sys);
     let trig = read_pve_special_reg(&ctx, |reg| reg.triglavian_sites.get(&pochven_sys).and_then(|v| v.first()).cloned()).expect("triglavian site");
+    let boss_pos = h1
+        .view()
+        .balls
+        .get(&trig.boss_npc_ball_id)
+        .expect("triglavian boss ball")
+        .position;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.item_positions.insert(ship_id, [boss_pos.x, boss_pos.y, boss_pos.z]);
+    });
     let killed_escort = trig.escort_ball_ids[0];
     let _ = h1.remove_ball(killed_escort).await;
     let _ = crate::services::pve_special_sites_combat::on_special_site_npc_destroyed_core(&ctx.systems, &ctx.db, &ctx.sde, pochven_sys, killed_escort, Some(90_542_091)).await;

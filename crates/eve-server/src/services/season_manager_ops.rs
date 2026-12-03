@@ -508,11 +508,12 @@ pub fn resolve_season_end_time_readonly(
     cfg.and_then(|c| (c.end_time_ft > now_ft).then_some(c.end_time_ft))
 }
 
-/// Resolve active `(season_end_ft, max_active_challenges)` for challenge generation and progress tracking.
-pub fn resolve_season_bounds_clean(
+/// Resolve active `(season_end_ft, max_active_challenges)` from a preloaded FSD/snapshot catalog
+/// so per-tick sweeps avoid rebuilding the catalog for every online character.
+pub fn resolve_season_bounds_from_catalog(
     st: &CharacterSeasonState,
     snap: &WorldStateSnapshot,
-    sde: &SdeRegistry,
+    catalog: &BTreeMap<i64, SeasonConfig>,
     now_ft: i64,
 ) -> (i64, usize) {
     let max_override = snap
@@ -520,7 +521,6 @@ pub fn resolve_season_bounds_clean(
         .season_configuration
         .as_ref()
         .map(|cfg| cfg.max_active_challenges.max(1));
-    let catalog = load_fsd_seasons_catalog_clean(snap, sde, now_ft);
     let cfg = catalog
         .get(&st.selected_season_id)
         .or_else(|| catalog.values().find(|c| c.end_time_ft > now_ft))
@@ -535,6 +535,17 @@ pub fn resolve_season_bounds_clean(
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(4);
     (end_ft, max_ch)
+}
+
+/// Resolve active `(season_end_ft, max_active_challenges)` for challenge generation and progress tracking.
+pub fn resolve_season_bounds_clean(
+    st: &CharacterSeasonState,
+    snap: &WorldStateSnapshot,
+    sde: &SdeRegistry,
+    now_ft: i64,
+) -> (i64, usize) {
+    let catalog = load_fsd_seasons_catalog_clean(snap, sde, now_ft);
+    resolve_season_bounds_from_catalog(st, snap, &catalog, now_ft)
 }
 
 /// Compute effective expiration FILETIME for a challenge based on its FSD `expiration_time_minutes`,
