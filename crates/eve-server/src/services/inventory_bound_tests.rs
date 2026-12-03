@@ -6613,6 +6613,71 @@ fn authz_31_32_entity_registry_and_unknown_stub_type_error() {
             .clear_entity(probe_id);
     });
 
+    // R2-01 regression: a dynamic ship destroyed via `execute_death_pipeline_sync` unconditionally
+    // bumps `snap.sp6_lifecycle.self_destruct_generations` (and may leave unpurged `damaged_items`,
+    // `cloak_activated_unix`, `item_velocities`, `deathzone_active_ships` metadata); it must remain
+    // reserved against stub-ID allocation while still resolving its GH #803 teardown stub type.
+    let dyn_ship_id = 250_503_803_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            dyn_ship_id,
+            InventoryItemRecord {
+                item_id: dyn_ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: 30_000_142,
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.item_positions.insert(dyn_ship_id, [1_000.0, 0.0, 0.0]);
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.solar_system_id = 30_000_142;
+            ch.active_ship_id = dyn_ship_id;
+        }
+        snap.deployable_state.damaged_items.insert(
+            dyn_ship_id,
+            eve_db::PersistedDamageRecord {
+                shield_hp: 10.0,
+                max_shield_hp: 100.0,
+                armor_hp: 50.0,
+                max_armor_hp: 100.0,
+                structure_hp: 50.0,
+                max_structure_hp: 100.0,
+            },
+        );
+        snap.deployable_state.cloak_activated_unix.insert(dyn_ship_id, 1_799_999_000);
+        snap.sp6_lifecycle.item_velocities.insert(dyn_ship_id, [10.0, 0.0, 0.0]);
+        snap.abyssal_state.deathzone_active_ships.insert(dyn_ship_id);
+    });
+    let death_res = crate::combat::death_pipeline::execute_death_pipeline_sync(
+        &ctx,
+        30_000_142,
+        char_id,
+        dyn_ship_id,
+        90_000_002,
+        DVec3::new(1_000.0, 0.0, 0.0),
+        42,
+    )
+    .expect("execute_death_pipeline_sync succeeds for dynamic ship");
+    assert!(death_res.killmail_id > 0);
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.items.contains_key(&dyn_ship_id));
+        assert_eq!(snap.sp6_lifecycle.self_destruct_generations.get(&dyn_ship_id), Some(&1));
+    });
+    assert!(!is_stub_candidate_free_in_snap(&ctx, dyn_ship_id));
+    assert_eq!(
+        crate::services::fitting_containers_ships::resolve_missing_dynamic_ship_stub_type_id(
+            &ctx, char_id, dyn_ship_id,
+        ),
+        Some(587),
+        "GH #803 teardown stub must still resolve ship_type_id after execute_death_pipeline_sync"
+    );
+
     // 2. AUTHZ-32: `build_ship_stub_self_inv_row` returns an error (not fabricated group 29/cat 6)
     //    when `stub_type_id` is absent from `ctx.sde.types`, and succeeds for known SDE ship types.
     let header = DBRowDescriptor::inv_item_header();

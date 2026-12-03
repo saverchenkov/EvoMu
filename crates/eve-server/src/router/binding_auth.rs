@@ -859,6 +859,15 @@ pub(crate) fn has_corp_role_for_inventory_item_in_snap(
         let Some(parent) = snap.items.get(&cur_loc) else {
             break;
         };
+        if parent.type_id == crate::services::fitting_containers_ships::TYPE_CORP_OFFICE {
+            // Stop at corp offices (type_id 27) after advancing to the station/structure so an
+            // office item's own flag (e.g. CorpSAG1/CorpHangar) never overrides a nested child
+            // container's CorpSAG2..=CorpSAG7 division flag (R2-02).
+            if parent.location_id > 0 && parent.location_id != cur_loc {
+                cur_loc = parent.location_id;
+            }
+            break;
+        }
         if is_corp_division_or_deliveries_flag(parent.flag) {
             enclosing_flag = Some(parent.flag);
         }
@@ -874,7 +883,18 @@ pub(crate) fn has_corp_role_for_inventory_item_in_snap(
     } else {
         docked.or((it.location_id > 0).then_some(it.location_id))
     };
-    let (is_ceo, role_mask) = snap.effective_corp_roles_at_db(corp_id, char_id, role_loc, now_unix);
+    let actor = eve_db::CorpActor::resolve_for_corp(
+        snap,
+        &ctx.sde,
+        corp_id,
+        char_id,
+        role_loc,
+        now_unix,
+    );
+    if !actor.is_player_corp_member() {
+        return false;
+    }
+    let (is_ceo, role_mask) = (actor.is_ceo, actor.effective_roles);
     if is_ceo || eve_db::corp_roles::has_role(role_mask, eve_db::corp_roles::ROLE_DIRECTOR) {
         return true;
     }

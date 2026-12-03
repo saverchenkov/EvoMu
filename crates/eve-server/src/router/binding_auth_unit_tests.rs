@@ -2686,13 +2686,20 @@ fn authz_48_per_division_corp_item_binding_and_get_inventory_from_id() {
     let div1_member = 90_503_148_i64;
     let div7_member = 90_503_248_i64;
     let roleless_member = 90_503_348_i64;
+    let excluded_member = 90_503_448_i64;
+    let npc_char = 90_503_548_i64;
+    let npc_corp_id = 1_000_002_i64;
 
     let office_id = 890_503_100_i64;
     let sag1_cont = 890_503_101_i64;
     let sag7_cont = 890_503_102_i64;
     let sag7_nested = 890_503_103_i64;
     let sag7_nested_sag1_flag = 890_503_105_i64;
+    let office_sag1_flag_id = 890_503_106_i64;
+    let sag7_in_sag1_office = 890_503_107_i64;
+    let sag7_in_sag1_office_nested = 890_503_108_i64;
     let deliveries_cont = 890_503_104_i64;
+    let npc_corp_cont = 890_503_109_i64;
 
     ctx.db.with_mut_snapshot(|snap| {
         let mut corp = eve_db::CorporationRecord::new(corp_id, "PerDiv Corp", "PDIV", ceo_id);
@@ -2704,31 +2711,48 @@ fn authz_48_per_division_corp_item_binding_and_get_inventory_from_id() {
             .insert(div1_member, eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[0]);
         corp.member_roles
             .insert(div7_member, eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[6]);
+        // Excluded member has stale DB role entries and stale ch.corporation_id, omitted from corp.members (R2-03).
+        corp.member_roles.insert(
+            excluded_member,
+            eve_db::corp_roles::ROLE_DIRECTOR | eve_db::corp_roles::ROLE_HANGAR_CAN_QUERY[6],
+        );
         snap.corporations.insert(corp_id, corp);
 
-        for cid in [ceo_id, div1_member, div7_member, roleless_member] {
+        for (cid, char_corp) in [
+            (ceo_id, corp_id),
+            (div1_member, corp_id),
+            (div7_member, corp_id),
+            (roleless_member, corp_id),
+            (excluded_member, corp_id),
+            (npc_char, npc_corp_id),
+        ] {
             let mut ch = snap.characters[&90_000_001].clone();
             ch.character_id = cid;
             ch.user_id = cid as u64;
-            ch.corporation_id = corp_id;
+            ch.corporation_id = char_corp;
             ch.station_id = Some(st_id);
             ch.solar_system_id = sys_id;
             snap.characters.insert(cid, ch);
         }
-        for (iid, tid, loc, flag) in [
-            (office_id, 27_u32, st_id, InventoryFlag::Hangar),
-            (sag1_cont, 17_366, office_id, InventoryFlag::CorpSAG1),
-            (sag7_cont, 17_366, office_id, InventoryFlag::CorpSAG7),
-            (sag7_nested, 17_366, sag7_cont, InventoryFlag::Cargo),
-            (sag7_nested_sag1_flag, 17_366, sag7_cont, InventoryFlag::CorpSAG1),
-            (deliveries_cont, 17_366, st_id, InventoryFlag::CorpDeliveries),
+        for (iid, tid, owner, loc, flag) in [
+            (office_id, 27_u32, corp_id, st_id, InventoryFlag::Hangar),
+            (sag1_cont, 17_366, corp_id, office_id, InventoryFlag::CorpSAG1),
+            (sag7_cont, 17_366, corp_id, office_id, InventoryFlag::CorpSAG7),
+            (sag7_nested, 17_366, corp_id, sag7_cont, InventoryFlag::Cargo),
+            (sag7_nested_sag1_flag, 17_366, corp_id, sag7_cont, InventoryFlag::CorpSAG1),
+            // Corp office carrying CorpSAG1/CorpHangar flag (R2-02) with nested CorpSAG7 containers
+            (office_sag1_flag_id, 27_u32, corp_id, st_id, InventoryFlag::CorpSAG1),
+            (sag7_in_sag1_office, 17_366, corp_id, office_sag1_flag_id, InventoryFlag::CorpSAG7),
+            (sag7_in_sag1_office_nested, 17_366, corp_id, sag7_in_sag1_office, InventoryFlag::Cargo),
+            (deliveries_cont, 17_366, corp_id, st_id, InventoryFlag::CorpDeliveries),
+            (npc_corp_cont, 17_366, npc_corp_id, st_id, InventoryFlag::Hangar),
         ] {
             snap.items.insert(
                 iid,
                 InventoryItemRecord {
                     item_id: iid,
                     type_id: tid,
-                    owner_id: corp_id,
+                    owner_id: owner,
                     location_id: loc,
                     flag,
                     quantity: 1,
@@ -2761,14 +2785,27 @@ fn authz_48_per_division_corp_item_binding_and_get_inventory_from_id() {
     assert!(!authorize_service_binding(&ctx, &div1_sess, div1_member, "invbroker", sag7_cont));
     assert!(!authorize_service_binding(&ctx, &div1_sess, div1_member, "invbroker", sag7_nested));
     assert!(!authorize_service_binding(&ctx, &div1_sess, div1_member, "invbroker", sag7_nested_sag1_flag));
+    assert!(!authorize_service_binding(&ctx, &div1_sess, div1_member, "invbroker", sag7_in_sag1_office));
+    assert!(!authorize_service_binding(&ctx, &div1_sess, div1_member, "invbroker", sag7_in_sag1_office_nested));
     assert!(!authorize_service_binding(&ctx, &div1_sess, div1_member, "invbroker", deliveries_cont));
 
-    // Div 7 member: allowed on CorpSAG7 + nested CorpSAG7; DENIED on CorpSAG1 and CorpDeliveries.
+    // Div 7 member: allowed on CorpSAG7 + nested CorpSAG7 (even inside CorpSAG1-flagged TYPE_CORP_OFFICE, R2-02).
     assert!(authorize_service_binding(&ctx, &div7_sess, div7_member, "invbroker", sag7_cont));
     assert!(authorize_service_binding(&ctx, &div7_sess, div7_member, "invbroker", sag7_nested));
     assert!(authorize_service_binding(&ctx, &div7_sess, div7_member, "invbroker", sag7_nested_sag1_flag));
+    assert!(authorize_service_binding(&ctx, &div7_sess, div7_member, "invbroker", sag7_in_sag1_office));
+    assert!(authorize_service_binding(&ctx, &div7_sess, div7_member, "invbroker", sag7_in_sag1_office_nested));
     assert!(!authorize_service_binding(&ctx, &div7_sess, div7_member, "invbroker", sag1_cont));
     assert!(!authorize_service_binding(&ctx, &div7_sess, div7_member, "invbroker", deliveries_cont));
+
+    // Excluded corp member & NPC corp character: DENIED on corp office and division containers (R2-03).
+    let excluded_sess = make_sess(excluded_member);
+    let mut npc_sess = make_sess(npc_char);
+    npc_sess.corporation_id = Some(npc_corp_id);
+    for target in [office_id, sag7_cont, sag7_in_sag1_office] {
+        assert!(!authorize_service_binding(&ctx, &excluded_sess, excluded_member, "invbroker", target));
+    }
+    assert!(!authorize_service_binding(&ctx, &npc_sess, npc_char, "invbroker", npc_corp_cont));
 
     // Roleless member: DENIED on office and all division containers.
     for target in [office_id, sag1_cont, sag7_cont, sag7_nested, sag7_nested_sag1_flag, deliveries_cont] {
@@ -2840,6 +2877,51 @@ fn authz_48_per_division_corp_item_binding_and_get_inventory_from_id() {
         .code,
         "InventoryNotAccessible",
         "AUTHZ-48: Div 1 member must be rejected on CorpSAG7 via GetInventoryFromId"
+    );
+    assert!(
+        crate::services::inventory_bound::handle(
+            &ctx,
+            &div7_sess,
+            Some(&st_entry_7),
+            "invbroker",
+            "GetInventoryFromId",
+            &[PyRep::Integer(sag7_in_sag1_office_nested), PyRep::Integer(0)],
+        )
+        .unwrap()
+        .is_ok(),
+        "R2-02: Div 7 member must open CorpSAG7 container inside CorpSAG1-flagged office"
+    );
+    assert_eq!(
+        crate::services::inventory_bound::handle(
+            &ctx,
+            &div1_sess,
+            Some(&st_entry),
+            "invbroker",
+            "GetInventoryFromId",
+            &[PyRep::Integer(sag7_in_sag1_office), PyRep::Integer(0)],
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "InventoryNotAccessible",
+        "R2-02: Div 1 member must be rejected on CorpSAG7 container inside CorpSAG1-flagged office"
+    );
+    let st_bid_excl = ctx.bind_object(&excluded_sess, "invbroker", st_id).expect("bind excluded station");
+    let st_entry_excl = ctx.verify_bound_object(&excluded_sess, st_bid_excl).expect("verify excluded station");
+    assert_eq!(
+        crate::services::inventory_bound::handle(
+            &ctx,
+            &excluded_sess,
+            Some(&st_entry_excl),
+            "invbroker",
+            "GetInventoryFromId",
+            &[PyRep::Integer(sag7_cont), PyRep::Integer(0)],
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "InventoryNotAccessible",
+        "R2-03: Excluded corp member with stale member_roles/corporation_id must be rejected"
     );
 }
 

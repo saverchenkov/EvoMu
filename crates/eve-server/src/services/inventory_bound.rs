@@ -1072,7 +1072,7 @@ fn self_inv_item(
 
 /// Checks extra live-entity collections on `WorldStateSnapshot` not yet included in
 /// `WorldStateSnapshot::is_entity_id_referenced` (`AUTHZ-31`).
-fn snapshot_contains_extra_live_entity_id(snap: &eve_db::WorldStateSnapshot, id: i64) -> bool {
+fn snapshot_contains_extra_live_world_entity_id(snap: &eve_db::WorldStateSnapshot, id: i64) -> bool {
     if id <= 0 {
         return false;
     }
@@ -1103,13 +1103,7 @@ fn snapshot_contains_extra_live_entity_id(snap: &eve_db::WorldStateSnapshot, id:
             .planetary_colony_layouts
             .keys()
             .any(|&(_, planet_id)| planet_id == id)
-        || snap.insurance_contracts.contains_key(&id)
         || snap.deployable_state.deployables.contains_key(&id)
-        || snap.deployable_state.damaged_items.contains_key(&id)
-        || snap.deployable_state.observatory_pings_done.contains_key(&id)
-        || snap.deployable_state.cloak_activated_unix.contains_key(&id)
-        || snap.deployable_state.mmju_spools.contains_key(&id)
-        || snap.deployable_state.siphon_last_cycle_unix.contains_key(&id)
         || snap
             .corp_customs_offices
             .values()
@@ -1118,28 +1112,18 @@ fn snapshot_contains_extra_live_entity_id(snap: &eve_db::WorldStateSnapshot, id:
         || snap.tourney_state.tournaments.contains_key(&id)
         || snap.tourney_state.arena_systems.contains_key(&id)
         || snap.sp6_lifecycle.safe_logoffs.contains_key(&id)
-        || snap.sp6_lifecycle.disconnected_ships.contains_key(&id)
-        || snap.sp6_lifecycle.self_destructs.contains_key(&id)
-        || snap.sp6_lifecycle.self_destruct_generations.contains_key(&id)
         || snap.sp6_lifecycle.abyssal_sessions.contains_key(&id)
-        || snap.sp6_lifecycle.ship_combat_hp.contains_key(&id)
-        || snap.sp6_lifecycle.space_object_meta.contains_key(&id)
         || snap.sp6_lifecycle.active_scanner_probes.contains_key(&id)
-        || snap.sp6_lifecycle.item_velocities.contains_key(&id)
-        || snap.sp6_lifecycle.session_change_timers.contains_key(&id)
         || snap.abyssal_state.pockets.contains_key(&id)
         || snap.abyssal_state.traces.contains_key(&id)
         || snap.abyssal_state.void_space_sessions.contains_key(&id)
         || snap.abyssal_state.active_clouds.contains_key(&id)
-        || snap.abyssal_state.boundary_ticks.contains_key(&id)
-        || snap.abyssal_state.deathzone_active_ships.contains(&id)
         || snap.dungeon_runtime.instances.contains_key(&id)
         || snap.dungeon_runtime.homefront_runtimes.contains_key(&id)
         || snap.fob_observatory_state.observatory_sites.contains_key(&id)
         || snap.fob_observatory_state.fob_combatants.contains_key(&id)
         || snap.fob_observatory_state.fob_factions.contains_key(&id)
         || snap.fob_observatory_state.fob_defense_triggered.contains(&id)
-        || snap.mining_and_ess_state.belt_respawn_due_unix.contains_key(&id)
         || snap
             .mining_and_ess_state
             .moon_fractured_fields
@@ -1150,7 +1134,6 @@ fn snapshot_contains_extra_live_entity_id(snap: &eve_db::WorldStateSnapshot, id:
         || snap.pvp_filament_state.match_eliminated.contains_key(&id)
         || snap.pvp_filament_state.queue_tickets.contains_key(&id)
         || snap.orbital_provision_types.contains_key(&id)
-        || snap.station_office_rental_costs.contains_key(&id)
         || snap.sov_campaign_scores.contains_key(&id)
         || snap.war_lifecycle_meta.contains_key(&id)
         || snap.alliance_lifecycle_meta.contains_key(&id)
@@ -1158,12 +1141,36 @@ fn snapshot_contains_extra_live_entity_id(snap: &eve_db::WorldStateSnapshot, id:
         || snap.bookmark_folder_acls.contains_key(&id)
 }
 
-/// Authoritative registry check returning `true` when `id` identifies any live world entity
-/// across all `WorldStateSnapshot::is_entity_id_referenced` tables and supplementary snapshot
-/// collections (`AUTHZ-31`, used for simulated stub-ID collision avoidance).
-pub(crate) fn snapshot_contains_entity_id(snap: &eve_db::WorldStateSnapshot, id: i64) -> bool {
-    snap.is_entity_id_referenced(id)
-        || snapshot_contains_extra_live_entity_id(snap, id)
+/// Residual per-item / per-ship lifecycle and metadata maps excluded from
+/// [`snapshot_contains_live_entity_id`] so non-purged destruction records (such as
+/// `self_destruct_generations` bumped unconditionally by `execute_death_pipeline_sync`,
+/// `damaged_items`, `cloak_activated_unix`, `item_velocities`, and `deathzone_active_ships`)
+/// never mask GH #803 destroyed-ship teardown stubs, while still blocking simulated stub-ID
+/// allocation collisions (`AUTHZ-31`, `R2-01`).
+fn snapshot_contains_residual_or_meta_entity_id(
+    snap: &eve_db::WorldStateSnapshot,
+    id: i64,
+) -> bool {
+    if id <= 0 {
+        return false;
+    }
+    snap.insurance_contracts.contains_key(&id)
+        || snap.deployable_state.damaged_items.contains_key(&id)
+        || snap.deployable_state.observatory_pings_done.contains_key(&id)
+        || snap.deployable_state.cloak_activated_unix.contains_key(&id)
+        || snap.deployable_state.mmju_spools.contains_key(&id)
+        || snap.deployable_state.siphon_last_cycle_unix.contains_key(&id)
+        || snap.sp6_lifecycle.disconnected_ships.contains_key(&id)
+        || snap.sp6_lifecycle.self_destructs.contains_key(&id)
+        || snap.sp6_lifecycle.self_destruct_generations.contains_key(&id)
+        || snap.sp6_lifecycle.ship_combat_hp.contains_key(&id)
+        || snap.sp6_lifecycle.space_object_meta.contains_key(&id)
+        || snap.sp6_lifecycle.item_velocities.contains_key(&id)
+        || snap.sp6_lifecycle.session_change_timers.contains_key(&id)
+        || snap.abyssal_state.boundary_ticks.contains_key(&id)
+        || snap.abyssal_state.deathzone_active_ships.contains(&id)
+        || snap.mining_and_ess_state.belt_respawn_due_unix.contains_key(&id)
+        || snap.station_office_rental_costs.contains_key(&id)
         || snap.transient_item_attributes.contains_key(&id)
         || snap.module_online_states.contains_key(&id)
         || snap.module_active_charges.contains_key(&id)
@@ -1174,10 +1181,20 @@ pub(crate) fn snapshot_contains_entity_id(snap: &eve_db::WorldStateSnapshot, id:
         || snap.wallet_journal_timestamps.contains_key(&id)
 }
 
+/// Authoritative registry check returning `true` when `id` identifies any live or referenced world
+/// entity across all `WorldStateSnapshot::is_entity_id_referenced` tables and supplementary snapshot
+/// collections (`AUTHZ-31`, used for simulated stub-ID collision avoidance).
+pub(crate) fn snapshot_contains_entity_id(snap: &eve_db::WorldStateSnapshot, id: i64) -> bool {
+    snap.is_entity_id_referenced(id)
+        || snapshot_contains_extra_live_world_entity_id(snap, id)
+        || snapshot_contains_residual_or_meta_entity_id(snap, id)
+}
+
 /// Checks whether `id` identifies a currently live world entity (excluding auxiliary per-item
-/// metadata tables like `entity_kv`, `item_custom_names`, `item_positions`, and `applied_ship_skins`
-/// that can outlive item deletion, since `remove_system_cleanup_item` does not purge `entity_kv`).
-/// Used by GH #803 destroyed-ship teardown stub lookup (`AUTHZ-31`).
+/// metadata and unpurged destruction tables such as `self_destruct_generations`, `damaged_items`,
+/// `cloak_activated_unix`, `item_velocities`, `deathzone_active_ships`, `entity_kv`,
+/// `item_custom_names`, `item_positions`, and `applied_ship_skins`).
+/// Used by GH #803 destroyed-ship teardown stub lookup (`AUTHZ-31`, `R2-01`).
 pub(crate) fn snapshot_contains_live_entity_id(snap: &eve_db::WorldStateSnapshot, id: i64) -> bool {
     if id <= 0 {
         return false;
@@ -1206,6 +1223,12 @@ pub(crate) fn snapshot_contains_live_entity_id(snap: &eve_db::WorldStateSnapshot
         || snap.alliances.contains_key(&id)
         || snap.access_groups.contains_key(&id)
         || snap.owner_notes.contains_key(&id)
+        || (-7_900_000_000_000_i64)
+            .checked_sub(id)
+            .is_some_and(|k| snap.owner_notes.contains_key(&k))
+        || 780_000_000_i64
+            .checked_add(id)
+            .is_some_and(|k| snap.owner_notes.contains_key(&k))
         || snap.mails.contains_id(id)
         || snap.wallet_journal.contains_id(id)
         || snap.char_lp_logs.contains_log_id(id)
@@ -1213,7 +1236,7 @@ pub(crate) fn snapshot_contains_live_entity_id(snap: &eve_db::WorldStateSnapshot
         || snap.missions.contains_history_id(id)
         || snap.missions.contains_spawned_npc_id(id)
         || snap.missions.contains_asteroid_entity_id(id)
-        || snapshot_contains_extra_live_entity_id(snap, id)
+        || snapshot_contains_extra_live_world_entity_id(snap, id)
 }
 
 /// Registered read-only synthetic ship/structure inventory handle (`GH #1631`).
