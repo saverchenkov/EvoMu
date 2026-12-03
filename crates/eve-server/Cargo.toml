@@ -43,13 +43,5 @@ eve-proto = { path = "../eve-proto", features = ["testkit"] }
 eve-server = { path = ".", features = ["demo-seed", "testkit"] }
 eve-testkit = { path = "../eve-testkit" }
 
-[[test]]
-name = "it"
-path = "tests/it/main.rs"
-
-[[test]]
-name = "abyssal_real_client_sync"
-path = "tests/it/abyssal_real_client_sync.rs"
-
 [lints]
 workspace = true

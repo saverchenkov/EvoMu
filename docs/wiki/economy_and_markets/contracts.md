@@ -286,10 +286,10 @@ Parity ledger rows:
 
 Tests:
 
-- [`economy_contracts.rs`](../../../crates/eve-server/tests/it/economy_contracts.rs) — item exchange, auction and courier lifecycles over the RPC path.
-- [`contracts_blueprints_and_plastic_wrap.rs`](../../../crates/eve-server/tests/it/contracts_blueprints_and_plastic_wrap.rs) — blueprint metadata and `BreakPlasticWrap`.
-- [`corp_market_divisions_contracts_and_wars.rs`](../../../crates/eve-server/tests/it/corp_market_divisions_contracts_and_wars.rs) — corporation contracts and wallet divisions.
-- [`esi_contracts_and_market_orders_live.rs`](../../../crates/eve-server/tests/it/esi_contracts_and_market_orders_live.rs) — ESI contract routes.
+- [`economy_contracts.rs`](../../../crates/eve-server-it/tests/it/economy_contracts.rs) — item exchange, auction and courier lifecycles over the RPC path.
+- [`contracts_blueprints_and_plastic_wrap.rs`](../../../crates/eve-server-it/tests/it/contracts_blueprints_and_plastic_wrap.rs) — blueprint metadata and `BreakPlasticWrap`.
+- [`corp_market_divisions_contracts_and_wars.rs`](../../../crates/eve-server-it/tests/it/corp_market_divisions_contracts_and_wars.rs) — corporation contracts and wallet divisions.
+- [`esi_contracts_and_market_orders_live.rs`](../../../crates/eve-server-it/tests/it/esi_contracts_and_market_orders_live.rs) — ESI contract routes.
 - Unit tests next to the service: [`contracts_service_tests.rs`](../../../crates/eve-server/src/services/contracts_service_tests.rs), [`contracts_service_edges_tests.rs`](../../../crates/eve-server/src/services/contracts_service_edges_tests.rs), [`contracts_courier_and_auction_unit_tests.rs`](../../../crates/eve-server/src/services/contracts_courier_and_auction_unit_tests.rs), [`contracts_wtb_and_auction_lifecycle_unit_tests.rs`](../../../crates/eve-server/src/services/contracts_wtb_and_auction_lifecycle_unit_tests.rs).
 
 ---

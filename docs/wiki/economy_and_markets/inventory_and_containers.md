@@ -290,10 +290,10 @@ Parity ledger rows:
 Tests:
 
 - [`inventory_unit_tests.rs`](../../../crates/eve-db/src/inventory_unit_tests.rs) — repository primitives and lock predicates in `eve-db`.
-- [`station_entry_inventory.rs`](../../../crates/eve-server/tests/it/station_entry_inventory.rs) — bound inventories on station entry (`GetInventoryFromId`).
-- [`inventory_ships_ledger_rows.rs`](../../../crates/eve-server/tests/it/inventory_ships_ledger_rows.rs) — `Add`, containers and trashing against ledger rows.
-- [`inventory_containers_and_anchoring.rs`](../../../crates/eve-server/tests/it/inventory_containers_and_anchoring.rs) — containers.
-- [`rpc_space_inventory_entity.rs`](../../../crates/eve-server/tests/it/rpc_space_inventory_entity.rs) — inventory RPCs in space.
+- [`station_entry_inventory.rs`](../../../crates/eve-server-it/tests/it/station_entry_inventory.rs) — bound inventories on station entry (`GetInventoryFromId`).
+- [`inventory_ships_ledger_rows.rs`](../../../crates/eve-server-it/tests/it/inventory_ships_ledger_rows.rs) — `Add`, containers and trashing against ledger rows.
+- [`inventory_containers_and_anchoring.rs`](../../../crates/eve-server-it/tests/it/inventory_containers_and_anchoring.rs) — containers.
+- [`rpc_space_inventory_entity.rs`](../../../crates/eve-server-it/tests/it/rpc_space_inventory_entity.rs) — inventory RPCs in space.
 - Unit tests next to the services: [`inventory_bound_tests.rs`](../../../crates/eve-server/src/services/inventory_bound_tests.rs), [`inventory_stacking_tests.rs`](../../../crates/eve-server/src/services/inventory_stacking_tests.rs), [`inventory_fitting_moves_and_stacks_unit_tests.rs`](../../../crates/eve-server/src/services/inventory_fitting_moves_and_stacks_unit_tests.rs).
 
 ---

@@ -590,7 +590,7 @@ mod tests {
         assert_eq!(servers[0].src_dir, root.join("crates/eve-server/src"));
 
         let it_dir = resolve_it_tests_dir(&root).expect("resolve live IT dir");
-        assert_eq!(it_dir, root.join("crates/eve-server/tests/it"));
+        assert_eq!(it_dir, root.join("crates/eve-server-it/tests/it"));
     }
 
     #[test]

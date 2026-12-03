@@ -282,11 +282,11 @@ Ledger rows: `feat:account.native-handshake`, `feat:account.sso-login`, `feat:ac
 | Test file | Covers |
 |---|---|
 | [`handshake_machine.rs`](../../../crates/eve-machonet/tests/handshake_machine.rs), [`handshake_unit_tests.rs`](../../../crates/eve-machonet/src/handshake_unit_tests.rs) | Handshake phases and failure codes |
-| [`client_handshake_v24.rs`](../../../crates/eve-server/tests/it/client_handshake_v24.rs), [`client_login_rpcs.rs`](../../../crates/eve-server/tests/it/client_login_rpcs.rs) | Listener handshake and the login-time RPCs |
+| [`client_handshake_v24.rs`](../../../crates/eve-server-it/tests/it/client_handshake_v24.rs), [`client_login_rpcs.rs`](../../../crates/eve-server-it/tests/it/client_login_rpcs.rs) | Listener handshake and the login-time RPCs |
 | [`outbound_sequencer.rs`](../../../crates/eve-server/src/outbound_sequencer.rs) (tests in the same file) | Frame ordering rules |
 | [`session_transition.rs`](../../../crates/eve-server/src/router/session_transition.rs) (tests in the same file), [`session_tests.rs`](../../../crates/eve-server/src/router/session_tests.rs) | Transitions and session sync |
-| [`sp6_logoff_and_server_tick.rs`](../../../crates/eve-server/tests/it/sp6_logoff_and_server_tick.rs), [`sp6_lifecycle_unit_tests.rs`](../../../crates/eve-server/src/sp6_lifecycle_unit_tests.rs) | Safe logoff, disconnect timers, reconnect |
-| [`disconnect_emergency_warp_and_cyno.rs`](../../../crates/eve-server/tests/it/disconnect_emergency_warp_and_cyno.rs), [`disconnect_hold_edges_tests.rs`](../../../crates/eve-server/src/sp6_lifecycle/disconnect_hold_edges_tests.rs) | Emergency warp and hold timers |
+| [`sp6_logoff_and_server_tick.rs`](../../../crates/eve-server-it/tests/it/sp6_logoff_and_server_tick.rs), [`sp6_lifecycle_unit_tests.rs`](../../../crates/eve-server/src/sp6_lifecycle_unit_tests.rs) | Safe logoff, disconnect timers, reconnect |
+| [`disconnect_emergency_warp_and_cyno.rs`](../../../crates/eve-server-it/tests/it/disconnect_emergency_warp_and_cyno.rs), [`disconnect_hold_edges_tests.rs`](../../../crates/eve-server/src/sp6_lifecycle/disconnect_hold_edges_tests.rs) | Emergency warp and hold timers |
 
 ---
 

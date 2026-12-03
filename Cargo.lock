@@ -374,6 +374,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "eve-server-it"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "eve-db",
+ "eve-destiny",
+ "eve-dogma",
+ "eve-machonet",
+ "eve-proto",
+ "eve-sde",
+ "eve-server",
+ "eve-testkit",
+ "flate2",
+ "glam",
+ "h2",
+ "http",
+ "miniz_oxide",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "eve-testkit"
 version = "0.1.0"
 dependencies = [

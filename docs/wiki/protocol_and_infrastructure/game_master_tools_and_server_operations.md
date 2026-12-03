@@ -345,11 +345,11 @@ Ledger rows: `feat:serverops.config-file`, `feat:serverops.downtime`, `feat:serv
 | Test file | Covers |
 |---|---|
 | [`config_tests.rs`](../../../crates/eve-server/src/config_tests.rs), [`config_edges_tests.rs`](../../../crates/eve-server/src/config_edges_tests.rs) | Parsing, defaults, validation, environment overrides |
-| [`character_gm_tools_unit_tests.rs`](../../../crates/eve-server/src/services/character_gm_tools_unit_tests.rs), [`account_admin_complete.rs`](../../../crates/eve-server/tests/it/account_admin_complete.rs) | Slash commands, bans, roles |
-| [`gm_soak_commands_tests.rs`](../../../crates/eve-server/src/services/gm_soak_commands_tests.rs), [`gm_soak_repro_ops.rs`](../../../crates/eve-server/tests/it/gm_soak_repro_ops.rs) | Soak logi ring, deadwarp round-trip, sysjunkclear, session wire dump, backintime, spawnwreck |
-| [`gm_admin_and_attribute_notices.rs`](../../../crates/eve-server/tests/it/notify_events/gm_admin_and_attribute_notices.rs) | Notifications sent by GM commands |
-| [`serverops_cluster_tests.rs`](../../../crates/eve-server/src/services/serverops_cluster_tests.rs), [`serverops_cluster_complete.rs`](../../../crates/eve-server/tests/it/serverops_cluster_complete.rs) | Downtime, shutdown, node balancing |
-| [`serverops_tidi_nodes_and_industry_pause_live.rs`](../../../crates/eve-server/tests/it/serverops_tidi_nodes_and_industry_pause_live.rs) | Time dilation |
+| [`character_gm_tools_unit_tests.rs`](../../../crates/eve-server/src/services/character_gm_tools_unit_tests.rs), [`account_admin_complete.rs`](../../../crates/eve-server-it/tests/it/account_admin_complete.rs) | Slash commands, bans, roles |
+| [`gm_soak_commands_tests.rs`](../../../crates/eve-server/src/services/gm_soak_commands_tests.rs), [`gm_soak_repro_ops.rs`](../../../crates/eve-server-it/tests/it/gm_soak_repro_ops.rs) | Soak logi ring, deadwarp round-trip, sysjunkclear, session wire dump, backintime, spawnwreck |
+| [`gm_admin_and_attribute_notices.rs`](../../../crates/eve-server-it/tests/it/notify_events/gm_admin_and_attribute_notices.rs) | Notifications sent by GM commands |
+| [`serverops_cluster_tests.rs`](../../../crates/eve-server/src/services/serverops_cluster_tests.rs), [`serverops_cluster_complete.rs`](../../../crates/eve-server-it/tests/it/serverops_cluster_complete.rs) | Downtime, shutdown, node balancing |
+| [`serverops_tidi_nodes_and_industry_pause_live.rs`](../../../crates/eve-server-it/tests/it/serverops_tidi_nodes_and_industry_pause_live.rs) | Time dilation |
 | [`downtime_cleanup_tests.rs`](../../../crates/eve-server/src/sp6_lifecycle/downtime_cleanup_tests.rs) | Wreck and mission cleanup at downtime |
 | [`clock_unit_tests.rs`](../../../crates/eve-db/src/clock_unit_tests.rs) | Clock offset, multiplier, pause |
 

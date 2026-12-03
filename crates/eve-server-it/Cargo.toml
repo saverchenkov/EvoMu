@@ -1,0 +1,45 @@
+[package]
+name = "eve-server-it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+autotests = false
+
+[features]
+default = []
+lock-rank = ["eve-server/lock-rank"]
+
+[dev-dependencies]
+eve-proto = { path = "../eve-proto", features = ["testkit"] }
+eve-db = { path = "../eve-db", features = ["demo-seed", "testkit"] }
+eve-server = { path = "../eve-server", features = ["demo-seed", "testkit"] }
+eve-testkit = { path = "../eve-testkit" }
+eve-machonet = { path = "../eve-machonet" }
+eve-sde = { path = "../eve-sde" }
+eve-dogma = { path = "../eve-dogma" }
+eve-destiny = { path = "../eve-destiny" }
+bytes.workspace = true
+flate2.workspace = true
+glam.workspace = true
+h2.workspace = true
+http.workspace = true
+miniz_oxide = "0.9"
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid = { version = "1.29.0", features = ["v4"] }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[[test]]
+name = "abyssal_real_client_sync"
+path = "tests/it/abyssal_real_client_sync.rs"
+
+[lints]
+workspace = true
