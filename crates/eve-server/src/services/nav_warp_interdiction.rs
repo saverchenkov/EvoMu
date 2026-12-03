@@ -238,6 +238,15 @@ pub(crate) async fn commit_warp_with_capacitor(
                         e,
                     )
                 }
+                crate::services::inventory_fitting::fitting_module_cycles::ActorRejectionKind::ActorUnavailable => {
+                    BridgeRpcError::with_client_error(
+                        "SystemUnavailable",
+                        e,
+                        eve_proto::ClientError::CustomInfo(
+                            "Solar system simulation is temporarily unavailable".to_owned(),
+                        ),
+                    )
+                }
                 _ => BridgeRpcError {
                     code: ERR_DESTINY_COMMAND_FAILED.into(),
                     message: e,

@@ -726,7 +726,34 @@ async fn issue_1509_rt72_rt73_rt74_rt76_salvage_refund_structure_info_and_infall
     let clamped = sys.add_capacitor_clamped(ship_id, 500.0).await.unwrap();
     assert!((clamped - 100.0).abs() < 1e-6);
 
-    // RT-72: post-commit aggression/assistance recording is infallible.
+    // RT-72: pre-commit safety passes when Red, then pilot races SetSafetyLevel(Green) before commit;
+    // post-commit recorder MUST unconditionally apply Criminal/Weapon/PvP/CONCORD/KillRight and criminal logi.
+    let victim_char_id = 91_509_202_i64;
+    let helper_char_id = 91_509_203_i64;
+    let helper_ship_id = 1_509_200_003_i64;
+    db_provision_and_spawn_victim_and_helper(
+        &ctx,
+        &sys,
+        sys_id,
+        victim_char_id,
+        target_ship_id,
+        helper_char_id,
+        helper_ship_id,
+    )
+    .await;
+
+    // 1. High-sec PvP aggression (Warp Scrambler group 52) after Red -> Green mid-flight race.
+    set_char_safety_level(&ctx, char_id, SafetyLevel::Red);
+    precheck_module_cycle_aggression_or_assistance_safety(
+        &ctx,
+        &sys,
+        sys_id,
+        char_id,
+        52,
+        Some(target_ship_id),
+    )
+    .await
+    .expect("Red safety passes precheck");
     set_char_safety_level(&ctx, char_id, SafetyLevel::Green);
     record_committed_module_cycle_aggression_or_assistance(
         &ctx,
@@ -738,4 +765,313 @@ async fn issue_1509_rt72_rt73_rt74_rt76_salvage_refund_structure_info_and_infall
         Some(target_ship_id),
     )
     .await;
+    let now = ctx.now_unix();
+    {
+        let cw = ctx.crimewatch.read().unwrap();
+        let st = cw.states.get(&char_id).expect("attacker crimewatch state");
+        assert!(st.is_criminal(now), "RT-72: Green switch must not suppress Criminal flag");
+        assert!(st.is_weapon_timer_active(now), "RT-72: must set Weapon timer");
+        assert!(st.is_pvp_active(now), "RT-72: must set PvP timer");
+        assert_eq!(
+            st.pending_concord_arrival.map(|(s, _, sh, v)| (s, sh, v)),
+            Some((sys_id, ship_id, victim_char_id)),
+            "RT-72: must schedule CONCORD arrival despite Green safety"
+        );
+    }
+    assert!(
+        ctx.db.with_snapshot(|snap| {
+            snap.kill_rights
+                .values()
+                .any(|kr| kr.owner_id == victim_char_id && kr.target_id == char_id)
+        }),
+        "RT-72: illegal high-sec aggression must grant kill right"
+    );
+
+    // 2. High-sec criminal remote assistance (Remote Shield Booster group 41) after Red -> Green race.
+    set_char_safety_level(&ctx, helper_char_id, SafetyLevel::Red);
+    precheck_module_cycle_aggression_or_assistance_safety(
+        &ctx,
+        &sys,
+        sys_id,
+        helper_char_id,
+        41,
+        Some(ship_id),
+    )
+    .await
+    .expect("Red safety passes remote-assistance precheck");
+    set_char_safety_level(&ctx, helper_char_id, SafetyLevel::Green);
+    record_committed_module_cycle_aggression_or_assistance(
+        &ctx,
+        &sys,
+        sys_id,
+        helper_char_id,
+        helper_ship_id,
+        41,
+        Some(ship_id),
+    )
+    .await;
+    {
+        let cw = ctx.crimewatch.read().unwrap();
+        let st = cw.states.get(&helper_char_id).expect("helper crimewatch state");
+        assert!(
+            st.is_criminal(now),
+            "RT-72: Green switch must not suppress Criminal flag on committed criminal logi"
+        );
+        assert!(st.is_weapon_timer_active(now));
+        assert!(st.is_pvp_active(now));
+        assert!(
+            st.pending_concord_arrival.is_some(),
+            "RT-72: criminal remote assistance must still trigger CONCORD"
+        );
+    }
+
+    // 3. Low-sec PvP aggression after Red -> Green race still sets Suspect + timers (no early return).
+    let low_sys_id = sde
+        .solar_systems
+        .values()
+        .find(|s| s.solar_system_id < 31_000_000 && s.security_status > 0.05 && s.security_status < 0.44)
+        .map(|s| s.solar_system_id)
+        .expect("SDE has lowsec system");
+    let low_atk = 91_509_204_i64;
+    let low_atk_ship = 1_509_200_004_i64;
+    let low_vic = 91_509_205_i64;
+    let low_vic_ship = 1_509_200_005_i64;
+    ensure_char(&ctx, low_atk, low_sys_id, low_atk_ship, SafetyLevel::Red);
+    ensure_char(&ctx, low_vic, low_sys_id, low_vic_ship, SafetyLevel::Green);
+    insert_item(&ctx, low_atk_ship, 587, low_atk, i64::from(low_sys_id), InventoryFlag::None, 1, true);
+    insert_item(&ctx, low_vic_ship, 587, low_vic, i64::from(low_sys_id), InventoryFlag::None, 1, true);
+    spawn_ship(&ctx, low_sys_id, low_atk_ship, 587, low_atk, DVec3::ZERO, false).await;
+    spawn_ship(&ctx, low_sys_id, low_vic_ship, 587, low_vic, DVec3::new(1_000.0, 0.0, 0.0), false).await;
+    let low_sys = ctx.systems.get_or_spawn(low_sys_id);
+    set_char_safety_level(&ctx, low_atk, SafetyLevel::Green);
+    record_committed_module_cycle_aggression_or_assistance(
+        &ctx,
+        &low_sys,
+        low_sys_id,
+        low_atk,
+        low_atk_ship,
+        52,
+        Some(low_vic_ship),
+    )
+    .await;
+    {
+        let cw = ctx.crimewatch.read().unwrap();
+        let st = cw.states.get(&low_atk).expect("lowsec attacker crimewatch state");
+        assert!(st.is_suspect(now));
+        assert!(st.is_weapon_timer_active(now));
+        assert!(st.is_pvp_active(now));
+    }
+}
+
+async fn db_provision_and_spawn_victim_and_helper(
+    ctx: &ServerContext,
+    sys: &crate::system_actor::SystemHandle,
+    sys_id: u32,
+    victim_char_id: i64,
+    victim_ship_id: i64,
+    helper_char_id: i64,
+    helper_ship_id: i64,
+) {
+    ctx.db.provision_gm_account("rt72_victim", "pw", victim_char_id, "Rt72Victim");
+    ctx.db.provision_gm_account("rt72_helper", "pw", helper_char_id, "Rt72Helper");
+    ctx.db.with_mut_snapshot(|snap| {
+        for (cid, sid) in [(victim_char_id, victim_ship_id), (helper_char_id, helper_ship_id)] {
+            if let Some(ch) = snap.characters.get_mut(&cid) {
+                ch.solar_system_id = sys_id;
+                ch.station_id = None;
+                ch.active_ship_id = sid;
+            }
+            snap.items.insert(
+                sid,
+                InventoryItemRecord {
+                    item_id: sid,
+                    type_id: 587,
+                    owner_id: cid,
+                    location_id: i64::from(sys_id),
+                    flag: InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    for sid in [victim_ship_id, helper_ship_id] {
+        sys.spawn_ball_with_combat(
+            Ball {
+                id: sid,
+                type_id: 587,
+                position: DVec3::new(1_000.0, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 1.0,
+                mass: 1e6,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState::default(),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_1509_mercden_remote_repair_handles_missing_ball_stopped_actor_overcharge_and_refund() {
+    let ctx = test_ctx_with_sde(|sde| {
+        sde.types.insert(
+            999_231,
+            custom_inv_type(
+                sde,
+                999_231,
+                41,
+                7,
+                5.0,
+                &[(attr_ids::MAX_RANGE, 10_000.0), (attr_ids::CAPACITOR_NEED, 50.0)],
+            ),
+        );
+    });
+    let sys_id = 30_000_142_u32;
+    let char_id = 93_100_040_i64;
+    let ship_id = 1_000_400_401_i64;
+    let mod_id = 1_000_400_402_i64;
+    let den_id = 1_000_400_499_i64;
+
+    ensure_char(&ctx, char_id, sys_id, ship_id, SafetyLevel::Red);
+    insert_item(&ctx, ship_id, 587, char_id, i64::from(sys_id), InventoryFlag::None, 1, true);
+    insert_item(&ctx, mod_id, 999_231, char_id, ship_id, InventoryFlag::MedSlot0, 1, true);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.structures.insert(
+            den_id,
+            eve_db::types::UpwellStructureRecord {
+                structure_id: den_id,
+                type_id: 85_230,
+                owner_corp_id: 98_000_001,
+                solar_system_id: sys_id,
+                name: "Test Mercenary Den".into(),
+                position: [2_000.0, 0.0, 0.0],
+                state: "Reinforced".into(),
+                quantum_core_installed: false,
+                fuel_blocks: 0,
+                shield_hp: 50.0,
+                armor_hp: 100.0,
+                hull_hp: 100.0,
+                reinforced_until_unix: ctx.now_unix().saturating_add(3_600),
+                last_damage_tick: 0,
+                last_damage_unix: 0,
+                self_destruct_at_unix: None,
+            },
+        );
+        snap.sov_runtime
+            .mercenary_den_reinforcement
+            .insert(den_id, (ctx.now_unix().saturating_add(3_600), 0, 100));
+    });
+    let sys_h = ctx.systems.get_or_spawn(sys_id);
+    let rsb_type = ctx.sde.types.get(&999_231).unwrap();
+    let fm = resolve_snapshot_fitted_module(&ctx, ship_id, mod_id).unwrap();
+    let fit = ShipFittingEngine::from_sde(ship_id, 587, &ctx.sde);
+
+    // 1. Missing ship ball (Ok(None) from modify_combat_state) maps to ShipNotInSpace, NOT NotEnoughCapacitor.
+    sys_h
+        .test_with_ballpark_mut_async(move |bp| {
+            bp.target_locks.insert(
+                ship_id,
+                vec![TargetLock {
+                    target_id: den_id,
+                    lock_time_ms: 1_000.0,
+                    remaining_lock_ms: 0.0,
+                    locked: true,
+                    max_range_m: Some(100_000.0),
+                }],
+            );
+        })
+        .await;
+    let err_missing = try_handle_mercden_remote_shield_repair(
+        &ctx, &sys_h, sys_id, char_id, ship_id, mod_id, &fm, rsb_type, &fit, "Activate", den_id,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_missing.code, "ShipNotInSpace");
+
+    // 2. Overcharged capacitor debit does NOT inflate max_capacitor, and Err from
+    //    apply_mercenary_den_shield_repair (Reinforced) refunds the debited 50 GJ.
+    sys_h
+        .spawn_ball_with_combat(
+            Ball {
+                id: ship_id,
+                type_id: 587,
+                position: DVec3::ZERO,
+                velocity: DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 1.0,
+                mass: 1e6,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState {
+                capacitor: 100.0,
+                max_capacitor: 100.0,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    sys_h.set_capacitor(ship_id, 180.0).await.unwrap();
+    sys_h
+        .add_target_lock(
+            ship_id,
+            TargetLock {
+                target_id: den_id,
+                lock_time_ms: 1_000.0,
+                remaining_lock_ms: 0.0,
+                locked: true,
+                max_range_m: Some(100_000.0),
+            },
+        )
+        .await
+        .unwrap();
+    let err_reinf = try_handle_mercden_remote_shield_repair(
+        &ctx, &sys_h, sys_id, char_id, ship_id, mod_id, &fm, rsb_type, &fit, "Activate", den_id,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_reinf.code, "SovStructureReinforcedCantPerformOperation");
+    let cs_after_reinf = sys_h.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!(
+        (cs_after_reinf.max_capacitor - 100.0).abs() < 1e-6,
+        "max_capacitor must remain 100.0, got {}",
+        cs_after_reinf.max_capacitor
+    );
+
+    // 3. Normal capacitor debit refunds back up to max_capacitor when repair fails.
+    sys_h
+        .modify_combat_state(ship_id, |cs| {
+            cs.capacitor = 90.0;
+            cs.max_capacitor = 100.0;
+        })
+        .await
+        .unwrap();
+    let _ = try_handle_mercden_remote_shield_repair(
+        &ctx, &sys_h, sys_id, char_id, ship_id, mod_id, &fm, rsb_type, &fit, "Activate", den_id,
+    )
+    .await
+    .unwrap_err();
+    let cs_refunded = sys_h.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!(
+        (cs_refunded.capacitor - 90.0).abs() < 1e-6,
+        "failed MercDen repair must refund 50 GJ back to 90.0 GJ, got {}",
+        cs_refunded.capacitor
+    );
+
+    // 4. Stopped actor (Err(_)) maps to SystemUnavailable, NOT NotEnoughCapacitor.
+    let stopped_sys = sys_h.clone();
+    assert!(ctx.systems.stop_system(sys_id).await);
+    let err_stopped = try_handle_mercden_remote_shield_repair(
+        &ctx, &stopped_sys, sys_id, char_id, ship_id, mod_id, &fm, rsb_type, &fit, "Activate", den_id,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_stopped.code, "SystemUnavailable");
 }

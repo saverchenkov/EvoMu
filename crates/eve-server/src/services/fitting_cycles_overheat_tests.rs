@@ -1421,6 +1421,14 @@ async fn issue_1509_rt69_eco93_reconcile_avoids_db_write_on_clean_or_stale_cache
     assert_eq!(m.state, ModuleState::Online);
     assert_eq!(fit.modules[&mod_id].state, ModuleState::Online);
     assert_eq!(
+        ctx.get_or_rebuild_ship_fitting(char_id, ship_id)
+            .unwrap()
+            .modules[&mod_id]
+            .state,
+        ModuleState::Online,
+        "RT-69: cached ShipFittingEngine must also clear stale Active -> Online"
+    );
+    assert_eq!(
         ctx.db.tx_commit_count(),
         commits_before,
         "RT-69: reconciling stale cache when DB has no active state must perform 0 DB writes"

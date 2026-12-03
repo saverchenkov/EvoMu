@@ -769,7 +769,7 @@ pub async fn check_ess_module_activation_allowed(
     let class = crate::services::inventory_fitting::fitting_module_cycles::classify_module_cycle(
         &ctx.sde, mod_type,
     );
-    let action = if mod_type.group_id == 330 {
+    let action = if class.is_cloaking_device {
         Some("cloak")
     } else if class.is_cyno_generator {
         Some("cyno")

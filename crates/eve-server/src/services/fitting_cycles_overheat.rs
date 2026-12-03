@@ -544,6 +544,19 @@ pub(crate) fn reconcile_module_active_state(
             fm.state = eve_dogma::ModuleState::Online;
         }
         fit.recalculate_stats(&ctx.sde);
+        if let Some(cached_fit) = ctx
+            .ship_fittings
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&ship_id)
+        {
+            if let Some(cfm) = cached_fit.modules.get_mut(&module_id) {
+                if cfm.state == eve_dogma::ModuleState::Active {
+                    cfm.state = eve_dogma::ModuleState::Online;
+                    cached_fit.recalculate_stats(&ctx.sde);
+                }
+            }
+        }
     }
     let already_active = m.state == eve_dogma::ModuleState::Active
         || in_db_active

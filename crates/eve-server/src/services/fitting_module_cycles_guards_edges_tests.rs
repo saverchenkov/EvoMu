@@ -1424,8 +1424,8 @@ async fn map_atomic_cycle_activation_error_for_ship_populates_cap_warp_and_ship_
     );
 }
 
-#[test]
-fn issue_1509_actor_rejection_classification_never_misreports_stopped_actor_as_capacitor() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_1509_actor_rejection_classification_never_misreports_stopped_actor_as_capacitor() {
     let ctx = make_ctx();
     let err_ctx = AtomicCycleErrorContext {
         ship_id: 1_050_099_001,
@@ -1436,17 +1436,71 @@ fn issue_1509_actor_rejection_classification_never_misreports_stopped_actor_as_c
         warp_phase: None,
     };
 
-    // RT-64 / RT-84: stopped actor / dropped reply must map to SystemUnavailable, NEVER NotEnoughCapacitor.
+    // RT-64 / RT-84: real SystemActor transport errors (call_actor_reply / ball_ops) AND
+    // legacy strings must map to SystemUnavailable, NEVER NotEnoughCapacitor or ModuleActivationFailed.
     for msg in [
+        "system 30000142 actor closed",
+        "system 30000142 actor dropped ActivateModuleCycleAtomic reply",
+        "system 30000142 actor timed out queuing ActivateModuleCycleAtomic after 5000ms",
+        "system 30000142 actor timed out awaiting SetWarpMovementModeBreakingProtection after 5000ms",
         "Solar system actor stopped",
         "Solar system reply dropped",
         "actor channel closed unexpectedly",
     ] {
         assert_eq!(classify_actor_rejection(msg), ActorRejectionKind::ActorUnavailable);
         let mapped = map_atomic_cycle_activation_error_with_ctx(&ctx, 439, &err_ctx, msg.into());
-        assert_eq!(mapped.code, "SystemUnavailable", "stopped actor msg={msg}");
+        assert_eq!(mapped.code, "SystemUnavailable", "stopped/timed-out actor msg={msg}");
         assert_ne!(mapped.code, "NotEnoughCapacitor");
+        assert_ne!(mapped.code, "ModuleActivationFailed");
     }
+
+    // Real shut-down SystemHandle end-to-end: activate_module_cycle_atomic error maps to SystemUnavailable.
+    let sys_id = 30_000_142_u32;
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    assert!(ctx.systems.stop_system(sys_id).await);
+    let real_err = sys
+        .activate_module_cycle_atomic(crate::system_actor::AtomicActivateCycleRequest {
+            char_id: 90_000_001,
+            cycle: crate::system_actor::ActiveModuleCycle {
+                ship_id: err_ctx.ship_id,
+                module_id: 9_999_001,
+                module_type_id: 439,
+                owner_char_id: Some(90_000_001),
+                effect_name: "moduleBonusAfterburner".into(),
+                duration_s: 10.0,
+                cap_need_per_cycle: 50.0,
+                effective_max_capacitor: Some(100.0),
+                rack_idx: 1,
+                ..Default::default()
+            },
+            allow_while_warping: false,
+            allow_while_cloaked: false,
+            replace_existing_cycle: false,
+            break_protection: true,
+            break_reason: crate::system_actor::ProtectionBreakReason::ModuleActivation,
+            require_ball_in_space: true,
+            real_now_unix: 1_776_200_000,
+        })
+        .await
+        .expect_err("stopped SystemHandle must reject");
+    let mapped_real = map_atomic_cycle_activation_error_for_ship(
+        &ctx,
+        &sys,
+        90_000_001,
+        err_ctx.ship_id,
+        439,
+        Some(50.0),
+        Some(100.0),
+        real_err,
+    )
+    .await;
+    assert_eq!(mapped_real.code, "SystemUnavailable");
+
+    // Verify 2008 (Mass Entanglers) vs 2018 (Mutadaptive Remote Armor Repairer) SDE group split.
+    assert!(classify_module_group(2018).is_remote_armor_repairer);
+    assert!(!classify_module_group(2008).is_remote_armor_repairer);
+    assert!(classify_module_group(2008).excludes_weapon_bank_linking);
+    assert!(classify_module_group(2018).excludes_weapon_bank_linking);
 
     // Missing ball maps to ShipNotInSpace, NEVER NotEnoughCapacitor.
     let missing_err = map_atomic_cycle_activation_error_with_ctx(

@@ -1601,15 +1601,24 @@ pub(crate) async fn commit_single_module_nanite_repair(
                 error = %err,
                 "InitiateModuleRepairMany failed to start actor nanite repair; refunding deducted paste"
             );
-            ctx.db.with_mut_snapshot(|snap| {
-                let _ = crate::services::tactical_module_mechanics::refund_paste_to_cargo_capped_in_snap(
+            let restored = ctx.db.with_mut_snapshot(|snap| {
+                crate::services::tactical_module_mechanics::restore_paste_to_cargo_in_snap(
                     snap,
-                    &ctx.sde,
                     char_id,
                     ship_id,
                     initial_paste,
-                );
+                )
             });
+            if restored != initial_paste {
+                tracing::error!(
+                    char_id,
+                    ship_id,
+                    module_id,
+                    initial_paste,
+                    restored,
+                    "InitiateModuleRepairMany could not restore all deducted Nanite Repair Paste after start failure"
+                );
+            }
             false
         }
     }

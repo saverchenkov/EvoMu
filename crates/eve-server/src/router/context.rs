@@ -35,6 +35,15 @@ pub const EMBEDDED_RPC_CATALOG_JSON: &str =
 pub const EMBEDDED_QUASAR_CATALOG_JSON: &str =
     include_str!("../../../../docs/index/quasar_protobuf_catalog.json");
 
+/// System-actor-sourced external fitting inputs collected prior to borrowing [`eve_db::WorldStateSnapshot`]
+/// so [`ServerContext::build_ship_fitting_from_snapshot`] preserves lock hierarchy (`Systems -> DB`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ShipFittingExternalInputs {
+    pub(crate) projected_ewar: Vec<eve_dogma::ProjectedEwarEffect>,
+    pub(crate) gang_bursts: Vec<eve_dogma::GangBurstEffect>,
+    pub(crate) drones_and_probes: Vec<(i64, u32)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct BoundObjectEntry {
     pub bound_id: u64,
@@ -1392,41 +1401,48 @@ impl ServerContext {
             .unwrap_or(sig.signal_strength)
     }
 
-    pub fn character_skill_levels(&self, char_id: i64) -> HashMap<u32, u8> {
+    pub(crate) fn character_skill_levels_in_snap(
+        &self,
+        snap: &eve_db::WorldStateSnapshot,
+        char_id: i64,
+    ) -> HashMap<u32, u8> {
         let now_ft = self.now_blueos_filetime_ticks();
-        self.db.with_snapshot(|snap| {
-            let ch = snap.characters.get(&char_id);
-            let is_alpha = ch.map(|c| c.clone_grade <= 1).unwrap_or(false);
-            let race_id = ch.map(|c| c.race_id).unwrap_or(1);
-            let mut levels: HashMap<u32, u8> = snap
-                .skills
-                .get(&char_id)
-                .map(|m| {
-                    m.iter()
-                        .map(|(&tid, rec)| {
-                            let lvl = if is_alpha {
-                                let cap = crate::services::character_skills::alpha_skill_cap_for_character(
-                                    &self.sde, race_id, tid,
-                                );
-                                rec.level.min(cap)
-                            } else {
-                                rec.level
-                            };
-                            (tid, lvl)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+        let ch = snap.characters.get(&char_id);
+        let is_alpha = ch.map(|c| c.clone_grade <= 1).unwrap_or(false);
+        let race_id = ch.map(|c| c.race_id).unwrap_or(1);
+        let mut levels: HashMap<u32, u8> = snap
+            .skills
+            .get(&char_id)
+            .map(|m| {
+                m.iter()
+                    .map(|(&tid, rec)| {
+                        let lvl = if is_alpha {
+                            let cap = crate::services::character_skills::alpha_skill_cap_for_character(
+                                &self.sde, race_id, tid,
+                            );
+                            rec.level.min(cap)
+                        } else {
+                            rec.level
+                        };
+                        (tid, lvl)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
-            let es_skills = crate::services::character_expert_systems::get_active_expert_system_skills(
-                snap, char_id, now_ft,
-            );
-            for (skill_id, level) in es_skills {
-                let entry = levels.entry(skill_id).or_insert(0);
-                *entry = (*entry).max(level);
-            }
-            levels
-        })
+        let es_skills = crate::services::character_expert_systems::get_active_expert_system_skills(
+            snap, char_id, now_ft,
+        );
+        for (skill_id, level) in es_skills {
+            let entry = levels.entry(skill_id).or_insert(0);
+            *entry = (*entry).max(level);
+        }
+        levels
+    }
+
+    pub fn character_skill_levels(&self, char_id: i64) -> HashMap<u32, u8> {
+        self.db
+            .with_snapshot(|snap| self.character_skill_levels_in_snap(snap, char_id))
     }
 
     /// Returns the character's current Brain-in-a-Jar monotonic version counter (`0` before first update).
@@ -2765,6 +2781,15 @@ impl ServerContext {
 
     /// Verifies that `char_id` owns or is currently piloting `ship_id` (or `ship_id` is a valid
     /// structure item) before serving any cached or rebuilt fit (`#861`, `#922`).
+    /// Builds a consistent `ShipNotFound` RPC error for fitting lookups.
+    fn ship_not_found_err(char_id: i64, ship_id: i64) -> BridgeRpcError {
+        BridgeRpcError {
+            code: "ShipNotFound".into(),
+            message: format!("Ship item {ship_id} not found for character {char_id}"),
+            client_error: None,
+        }
+    }
+
     fn verify_ship_fit_access(&self, char_id: i64, ship_id: i64) -> Result<(), BridgeRpcError> {
         let allowed = self.db.with_snapshot(|s| {
             let Some(item) = s.items.get(&ship_id) else {
@@ -2779,11 +2804,7 @@ impl ServerContext {
         if allowed {
             Ok(())
         } else {
-            Err(BridgeRpcError {
-                code: "ShipNotFound".into(),
-                message: format!("Ship item {ship_id} not found for character {char_id}"),
-                client_error: None,
-            })
+            Err(Self::ship_not_found_err(char_id, ship_id))
         }
     }
 
@@ -2798,6 +2819,281 @@ impl ServerContext {
         ship_id: i64,
     ) -> Result<ShipFittingEngine, BridgeRpcError> {
         self.fit(char_id, ship_id)
+    }
+
+    pub(crate) fn collect_ship_fitting_external_inputs(
+        &self,
+        char_id: i64,
+        ship_id: i64,
+        ship_type_id: u32,
+        extra_fleet_bursts: &[eve_dogma::GangBurstEffect],
+    ) -> ShipFittingExternalInputs {
+        let projected_ewar = self.systems.ship_ewar_projections(ship_id);
+        let mut gang_bursts: Vec<eve_dogma::GangBurstEffect> = extra_fleet_bursts
+            .iter()
+            .filter(|b| b.dbuff_id.is_none())
+            .cloned()
+            .collect();
+        gang_bursts.extend(
+            crate::services::insurgency_complex_ops::active_insurgency_pocket_dbuffs(
+                self,
+                char_id,
+                ship_id,
+                ship_type_id,
+            ),
+        );
+        gang_bursts.extend(
+            crate::services::inventory_fitting::fitting_scanners_superweapons::active_ship_dbuff_gang_bursts(
+                self,
+                ship_id,
+                self.now_unix_secs(),
+            ),
+        );
+        let mut drones_and_probes = Vec::new();
+        for (_, d) in self.systems.all_active_drones() {
+            if d.ball_id > 0 && d.parent_ship_id == ship_id && !d.is_abandoned {
+                for id in [d.drone_item_id, d.ball_id] {
+                    if !drones_and_probes.iter().any(|&(eid, _)| eid == id) {
+                        drones_and_probes.push((id, d.type_id));
+                    }
+                }
+            }
+        }
+        let mut active_probes: Vec<(i64, u32)> = self
+            .systems
+            .active_scanner_probes_for_char(char_id)
+            .into_iter()
+            .map(|p| (p.probe_id, p.probe_type_id))
+            .collect();
+        active_probes.sort_by_key(|&(id, _)| id);
+        for (probe_id, probe_type_id) in active_probes {
+            if !drones_and_probes.iter().any(|&(id, _)| id == probe_id) {
+                drones_and_probes.push((probe_id, probe_type_id));
+            }
+        }
+        ShipFittingExternalInputs {
+            projected_ewar,
+            gang_bursts,
+            drones_and_probes,
+        }
+    }
+
+    /// Rebuilds a [`ShipFittingEngine`] purely from a borrowed [`eve_db::WorldStateSnapshot`] and
+    /// pre-collected system-actor [`ShipFittingExternalInputs`], ensuring canonical parity between
+    /// cached fit rebuilds and transactional commit recomputations (`ECO-97`).
+    pub(crate) fn build_ship_fitting_from_snapshot(
+        &self,
+        snap: &eve_db::WorldStateSnapshot,
+        char_id: i64,
+        ship_id: i64,
+        external: &ShipFittingExternalInputs,
+    ) -> Result<(ShipFittingEngine, Vec<i64>), BridgeRpcError> {
+        let Some(ship_item) = snap.items.get(&ship_id).filter(|it| {
+            it.owner_id == char_id
+                || snap.structures.contains_key(&ship_id)
+                || snap
+                    .characters
+                    .get(&char_id)
+                    .is_some_and(|c| c.active_ship_id == ship_id)
+        }) else {
+            return Err(Self::ship_not_found_err(char_id, ship_id));
+        };
+
+        let skill_levels = self.character_skill_levels_in_snap(snap, char_id);
+        let active_implants = snap
+            .active_implants
+            .get(&char_id)
+            .cloned()
+            .unwrap_or_default();
+        let (active_boosters, active_booster_side_effects) =
+            crate::services::implant_plugging::active_combat_boosters_in_snap(
+                snap,
+                char_id,
+                self.now_unix(),
+            );
+
+        let mut fit = ShipFittingEngine::from_sde(ship_id, ship_item.type_id, &self.sde)
+            .with_character_skills(skill_levels)
+            .with_implants(active_implants)
+            .with_boosters(active_boosters);
+        fit.booster_side_effects = active_booster_side_effects;
+        fit.projected_ewar = external.projected_ewar.clone();
+        fit.gang_bursts = external.gang_bursts.clone();
+        for (&attr_id, &val) in &ship_item.dynamic_attributes {
+            fit.ship.base_attributes.insert(attr_id, val);
+        }
+
+        let mut owned_ship_items: Vec<&eve_db::InventoryItemRecord> = snap
+            .items
+            .items_in_location(ship_id)
+            .filter(|item| item.owner_id == char_id)
+            .collect();
+        owned_ship_items.sort_by_key(|item| item.item_id);
+
+        let mut fittable_items: Vec<&eve_db::InventoryItemRecord> = owned_ship_items
+            .iter()
+            .copied()
+            .filter(|item| {
+                (item.flag as u16) >= 11 && {
+                    let cat = self.sde.types.get(&item.type_id).map(|t| t.category_id);
+                    cat == Some(7) || cat == Some(32)
+                }
+            })
+            .collect();
+
+        // Subsystems (125..=129), Rigs (92..=94), and Low-slot fitting mods (11..=18) first
+        fittable_items.sort_by_key(|i| {
+            (
+                match i.flag as u16 {
+                    125..=129 => 0,
+                    92..=94 => 1,
+                    11..=18 => 2,
+                    _ => 3,
+                },
+                i.item_id,
+            )
+        });
+
+        let mut auto_offlined = Vec::new();
+        let mut fitted_items = Vec::with_capacity(fittable_items.len());
+        for item in fittable_items {
+            let flag_u16 = item.flag as u16;
+            let is_toggleable = eve_dogma::is_toggleable_module_slot_flag(flag_u16);
+            if fit
+                .fit_module_with_state(
+                    item.item_id,
+                    item.type_id,
+                    flag_u16,
+                    false,
+                    &self.sde,
+                )
+                .is_err()
+            {
+                continue;
+            }
+            if let Some(m) = fit.modules.get_mut(&item.item_id) {
+                if let Some(&dmg) = item.dynamic_attributes.get(&eve_sde::attr_ids::DAMAGE) {
+                    m.damage_hp = dmg;
+                }
+                if let Some(&hp) = item.dynamic_attributes.get(&eve_sde::attr_ids::HP_STRUCT) {
+                    m.max_hp = hp;
+                }
+                let mut overrides = item.dynamic_attributes.clone();
+                overrides.remove(&eve_sde::attr_ids::DAMAGE);
+                overrides.remove(&eve_sde::attr_ids::HP_STRUCT);
+                if !overrides.is_empty() {
+                    m.dynamic_attribute_overrides = overrides;
+                }
+                if let Some(&active_charge) = snap.module_active_charges.get(&item.item_id) {
+                    m.charge_type_id = Some(active_charge);
+                    m.charge_quantity = m.charge_quantity.max(1);
+                }
+            }
+            let want_online = snap
+                .module_online_states
+                .get(&item.item_id)
+                .copied()
+                .unwrap_or(true);
+            if !is_toggleable {
+                if want_online {
+                    let check_skills = matches!(
+                        eve_sde::classification::classify_slot_flag(flag_u16),
+                        eve_sde::classification::SlotKind::Subsystem
+                    );
+                    let _ = fit.online_fitted_slot_for_fit_or_rebuild(
+                        item.item_id,
+                        check_skills,
+                        &self.sde,
+                    );
+                }
+            } else {
+                fitted_items.push((item.item_id, item.type_id, want_online));
+            }
+        }
+        fit.recalculate_stats(&self.sde);
+        let active_states = &snap.module_active_states;
+        // Pass 1: Online fitted modules whose skill prerequisites are met so skilled modules
+        // receive hull CPU/PG priority, and record genuine post-unfit CPU/PG overloads.
+        let mut unskilled_want_online = Vec::new();
+        for (item_id, type_id, want_online) in fitted_items {
+            if !want_online {
+                continue;
+            }
+            if !fit.has_required_skills_for_type(type_id, &self.sde) {
+                unskilled_want_online.push(item_id);
+                continue;
+            }
+            match fit.online_fitted_slot_for_fit_or_rebuild(item_id, true, &self.sde) {
+                Ok(()) => {
+                    if active_states.contains(&item_id) {
+                        let _ = fit.activate_module(item_id, false, &self.sde);
+                    }
+                }
+                Err(ref err_msg) => {
+                    if err_msg.contains("Insufficient CPU")
+                        || err_msg.contains("Insufficient Powergrid")
+                    {
+                        auto_offlined.push(item_id);
+                    }
+                }
+            }
+        }
+        if !unskilled_want_online.is_empty() {
+            fit.recalculate_stats(&self.sde);
+            // Pass 2: DB-seeded modules with `want_online == true` but missing pilot skills come
+            // online if remaining CPU/PG permits; otherwise drop them from `fit.modules` without
+            // mutating `snap.module_online_states` (matching pre-fit skill rejection for seeded items
+            // while keeping explicitly offline `want_online == false` modules in `fit.modules` for `GetAllInfo`).
+            for item_id in unskilled_want_online {
+                match fit.online_fitted_slot_for_fit_or_rebuild(item_id, false, &self.sde) {
+                    Ok(()) => {
+                        if active_states.contains(&item_id) {
+                            let _ = fit.activate_module(item_id, false, &self.sde);
+                        }
+                    }
+                    Err(_) => {
+                        let _ = fit.unfit_module(item_id, &self.sde);
+                    }
+                }
+            }
+        }
+        fit.recalculate_stats(&self.sde);
+        let post_offlined = fit.enforce_post_unfit_or_offline_constraints(&self.sde);
+        auto_offlined.extend(post_offlined);
+
+        // Attach loaded charges / scripts, scanner probes, and owned drones
+        for item in owned_ship_items {
+            let t_opt = self.sde.types.get(&item.type_id);
+            let cat = t_opt.map(|t| t.category_id);
+            if cat == Some(8) {
+                let slot_flag = item.flag as u16;
+                if let Some(m) = fit.modules.values_mut().find(|m| m.flag_id == slot_flag) {
+                    m.charge_type_id = Some(item.type_id);
+                    m.charge_quantity = item.quantity.max(0) as u32;
+                } else if t_opt.is_some_and(|t| t.group_id == 479) {
+                    fit.drones.push((item.item_id, item.type_id));
+                }
+            } else if cat == Some(18) {
+                fit.drones.push((item.item_id, item.type_id));
+            }
+        }
+        for &(id, type_id) in &external.drones_and_probes {
+            if !fit.drones.iter().any(|&(eid, _)| eid == id) {
+                fit.drones.push((id, type_id));
+            }
+        }
+        if let Some(pfi) = snap.ship_fit_inputs.get(&ship_id) {
+            fit.apply_persisted_inputs(
+                &eve_dogma::PersistedFitInputs {
+                    active_stance_type_id: pfi.active_stance_type_id,
+                    last_stance_switch_ms: pfi.last_stance_switch_ms,
+                    overloaded_modules: pfi.overloaded_modules.clone(),
+                },
+                &self.sde,
+            );
+        }
+        fit.recalculate_stats(&self.sde);
+        Ok((fit, auto_offlined))
     }
 
     pub fn fit(
@@ -2941,168 +3237,25 @@ impl ServerContext {
             return Ok(existing);
         }
 
-        let items = self.db.get_items_for_character(char_id);
-        let ship_item = items.iter().find(|i| i.item_id == ship_id).cloned().or_else(|| {
-            self.db.with_snapshot(|s| {
-                (s.structures.contains_key(&ship_id)
-                    || s.characters
-                        .get(&char_id)
-                        .is_some_and(|c| c.active_ship_id == ship_id))
-                    .then(|| s.items.get(&ship_id).cloned())
-                    .flatten()
+        let ship_type_id = self
+            .db
+            .with_snapshot(|s| {
+                s.items
+                    .get(&ship_id)
+                    .filter(|it| {
+                        it.owner_id == char_id
+                            || s.structures.contains_key(&ship_id)
+                            || s.characters
+                                .get(&char_id)
+                                .is_some_and(|c| c.active_ship_id == ship_id)
+                    })
+                    .map(|it| it.type_id)
             })
-        });
-        let Some(ship_item) = ship_item else {
-            return Err(BridgeRpcError { code: "ShipNotFound".into(), message: format!("Ship item {ship_id} not found for character {char_id}"), client_error: None });
-        };
-
-        let mut fit = ShipFittingEngine::from_sde(ship_id, ship_item.type_id, &self.sde)
-            .with_character_skills(skill_levels)
-            .with_implants(active_implants)
-            .with_boosters(active_boosters);
-        fit.booster_side_effects = active_booster_side_effects;
-        fit.projected_ewar = active_projected;
-        let mut gang_bursts = crate::services::insurgency_complex_ops::active_insurgency_pocket_dbuffs(
-            self,
-            char_id,
-            ship_id,
-            ship_item.type_id,
-        );
-        gang_bursts.extend(active_ship_dbuffs);
-        fit.gang_bursts = gang_bursts;
-        for (&attr_id, &val) in &ship_item.dynamic_attributes {
-            fit.ship.base_attributes.insert(attr_id, val);
-        }
-        let (online_states, active_states, active_charges, persisted_fit_inputs) =
-            self.db.with_snapshot(|s| {
-                (
-                    s.module_online_states.clone(),
-                    s.module_active_states.clone(),
-                    s.module_active_charges.clone(),
-                    s.ship_fit_inputs.get(&ship_id).cloned(),
-                )
-            });
-
-        let mut fittable_items: Vec<_> = items
-            .iter()
-            .filter(|item| {
-                item.location_id == ship_id && (item.flag as u16) >= 11 && {
-                    let cat = self.sde.types.get(&item.type_id).map(|t| t.category_id);
-                    cat == Some(7) || cat == Some(32)
-                }
-            })
-            .cloned()
-            .collect();
-
-        // Subsystems (125..=129), Rigs (92..=94), and Low-slot fitting mods (11..=18) first
-        fittable_items.sort_by_key(|i| match i.flag as u16 {
-            125..=129 => 0,
-            92..=94 => 1,
-            11..=18 => 2,
-            _ => 3,
-        });
-
-        let mut auto_offlined = Vec::new();
-        let mut fitted_items = Vec::with_capacity(fittable_items.len());
-        for item in fittable_items {
-            let flag_u16 = item.flag as u16;
-            let is_toggleable = eve_dogma::is_toggleable_module_slot_flag(flag_u16);
-            if fit
-                .fit_module_with_state(
-                    item.item_id,
-                    item.type_id,
-                    flag_u16,
-                    false,
-                    &self.sde,
-                )
-                .is_err()
-            {
-                continue;
-            }
-            if let Some(m) = fit.modules.get_mut(&item.item_id) {
-                if let Some(&dmg) = item.dynamic_attributes.get(&eve_sde::attr_ids::DAMAGE) {
-                    m.damage_hp = dmg;
-                }
-                if let Some(&hp) = item.dynamic_attributes.get(&eve_sde::attr_ids::HP_STRUCT) {
-                    m.max_hp = hp;
-                }
-                let mut overrides = item.dynamic_attributes.clone();
-                overrides.remove(&eve_sde::attr_ids::DAMAGE);
-                overrides.remove(&eve_sde::attr_ids::HP_STRUCT);
-                if !overrides.is_empty() {
-                    m.dynamic_attribute_overrides = overrides;
-                }
-                if let Some(&active_charge) = active_charges.get(&item.item_id) {
-                    m.charge_type_id = Some(active_charge);
-                    m.charge_quantity = m.charge_quantity.max(1);
-                }
-            }
-            let want_online = online_states.get(&item.item_id).copied().unwrap_or(true);
-            if !is_toggleable {
-                if want_online {
-                    let check_skills = matches!(
-                        eve_sde::classification::classify_slot_flag(flag_u16),
-                        eve_sde::classification::SlotKind::Subsystem
-                    );
-                    let _ = fit.online_fitted_slot_for_fit_or_rebuild(
-                        item.item_id,
-                        check_skills,
-                        &self.sde,
-                    );
-                }
-            } else {
-                fitted_items.push((item.item_id, item.type_id, want_online));
-            }
-        }
-        fit.recalculate_stats(&self.sde);
-        // Pass 1: Online fitted modules whose skill prerequisites are met so skilled modules
-        // receive hull CPU/PG priority, and record genuine post-unfit CPU/PG overloads.
-        let mut unskilled_want_online = Vec::new();
-        for (item_id, type_id, want_online) in fitted_items {
-            if !want_online {
-                continue;
-            }
-            if !fit.has_required_skills_for_type(type_id, &self.sde) {
-                unskilled_want_online.push(item_id);
-                continue;
-            }
-            match fit.online_fitted_slot_for_fit_or_rebuild(item_id, true, &self.sde) {
-                Ok(()) => {
-                    if active_states.contains(&item_id) {
-                        let _ = fit.activate_module(item_id, false, &self.sde);
-                    }
-                }
-                Err(ref err_msg) => {
-                    if err_msg.contains("Insufficient CPU")
-                        || err_msg.contains("Insufficient Powergrid")
-                    {
-                        auto_offlined.push(item_id);
-                    }
-                }
-            }
-        }
-        if !unskilled_want_online.is_empty() {
-            fit.recalculate_stats(&self.sde);
-            // Pass 2: DB-seeded modules with `want_online == true` but missing pilot skills come
-            // online if remaining CPU/PG permits; otherwise drop them from `fit.modules` without
-            // mutating `snap.module_online_states` (matching pre-fit skill rejection for seeded items
-            // while keeping explicitly offline `want_online == false` modules in `fit.modules` for `GetAllInfo`).
-            for item_id in unskilled_want_online {
-                match fit.online_fitted_slot_for_fit_or_rebuild(item_id, false, &self.sde) {
-                    Ok(()) => {
-                        if active_states.contains(&item_id) {
-                            let _ = fit.activate_module(item_id, false, &self.sde);
-                        }
-                    }
-                    Err(_) => {
-                        let _ = fit.unfit_module(item_id, &self.sde);
-                    }
-                }
-            }
-        }
-        fit.recalculate_stats(&self.sde);
-        let post_offlined = fit.enforce_post_unfit_or_offline_constraints(&self.sde);
-        auto_offlined.extend(post_offlined);
+            .ok_or_else(|| Self::ship_not_found_err(char_id, ship_id))?;
+        let external = self.collect_ship_fitting_external_inputs(char_id, ship_id, ship_type_id, &[]);
+        let (fit, auto_offlined) = self
+            .db
+            .with_snapshot(|snap| self.build_ship_fitting_from_snapshot(snap, char_id, ship_id, &external))?;
         if !auto_offlined.is_empty() {
             self.db.with_mut_snapshot(|snap| {
                 for mid in auto_offlined {
@@ -3111,48 +3264,6 @@ impl ServerContext {
                 }
             });
         }
-
-        // Attach loaded charges / scripts, scanner probes, and owned drones
-        for item in &items {
-            let t_opt = self.sde.types.get(&item.type_id);
-            let cat = t_opt.map(|t| t.category_id);
-            if item.location_id == ship_id && cat == Some(8) {
-                let slot_flag = item.flag as u16;
-                if let Some(m) = fit.modules.values_mut().find(|m| m.flag_id == slot_flag) {
-                    m.charge_type_id = Some(item.type_id);
-                    m.charge_quantity = item.quantity.max(0) as u32;
-                } else if t_opt.is_some_and(|t| t.group_id == 479) {
-                    fit.drones.push((item.item_id, item.type_id));
-                }
-            } else if item.location_id == ship_id && cat == Some(18) {
-                fit.drones.push((item.item_id, item.type_id));
-            }
-        }
-        for (_, d) in self.systems.all_active_drones() {
-            if d.ball_id > 0 && d.parent_ship_id == ship_id && !d.is_abandoned {
-                for id in [d.drone_item_id, d.ball_id] {
-                    if !fit.drones.iter().any(|&(eid, _)| eid == id) {
-                        fit.drones.push((id, d.type_id));
-                    }
-                }
-            }
-        }
-        for &(probe_id, probe_type_id) in &active_probes {
-            if !fit.drones.iter().any(|&(id, _)| id == probe_id) {
-                fit.drones.push((probe_id, probe_type_id));
-            }
-        }
-        if let Some(pfi) = persisted_fit_inputs {
-            fit.apply_persisted_inputs(
-                &eve_dogma::PersistedFitInputs {
-                    active_stance_type_id: pfi.active_stance_type_id,
-                    last_stance_switch_ms: pfi.last_stance_switch_ms,
-                    overloaded_modules: pfi.overloaded_modules,
-                },
-                &self.sde,
-            );
-        }
-        fit.recalculate_stats(&self.sde);
 
         self.ship_fittings
             .write()

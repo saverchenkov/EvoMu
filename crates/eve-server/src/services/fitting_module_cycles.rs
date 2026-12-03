@@ -2138,7 +2138,7 @@ async fn commit_cycle_to_actor_and_effects(
     let cycle = build_active_module_cycle_sync(ctx, sys_id, char_id, ship_id, module_id, m, mod_type, mod_state, fit, target_id_opt, is_overloaded, is_mwd_or_mjd, effect_name, prep, params, kin);
     let required_cap_gj = cycle.cap_need_per_cycle;
     let effective_max_cap = cycle.effective_max_capacitor;
-    let allow_while_warping = mod_type.group_id == 4117 || mod_class.is_warp_safe_cloak;
+    let allow_while_warping = mod_class.is_interdiction_nullifier || mod_class.is_warp_safe_cloak;
     let allow_while_cloaked = mod_class.is_allow_while_cloaked;
     let replace_existing_cycle = mod_class.is_smartbomb;
     let outcome = commit_module_cycle_atomic_with_options_notifications(

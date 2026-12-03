@@ -1351,6 +1351,52 @@ async fn issue_1509_cmb79_eco95_nanite_repair_refunds_paste_on_actor_failure_and
         paste_after, 5,
         "CMB-79: failed start_nanite_repair must refund initial deducted Nanite Repair Paste"
     );
+
+    // CMB-79 overfilled cargo: failed start_nanite_repair MUST restore full initial_paste uncapped
+    // even when cargo hold already exceeds hull cargo capacity (0 m3 free).
+    let filler_id = 1_509_100_021_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            filler_id,
+            InventoryItemRecord {
+                item_id: filler_id,
+                type_id: 439, // 5 m3 each * 1000 = 5000 m3 >> Rifter cargo capacity
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::Cargo,
+                quantity: 1_000,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    });
+    let overfill_ok = super::commit_single_module_nanite_repair(
+        &ctx,
+        &stopped_sys,
+        char_id,
+        ship_id,
+        mod_id,
+        3,
+        10.0,
+        3,
+        15.0,
+    )
+    .await;
+    assert!(!overfill_ok, "stopped actor must fail even when cargo is overfilled");
+    let paste_overfilled: i32 = ctx.db.with_snapshot(|snap| {
+        snap.items
+            .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
+            .filter(|i| {
+                i.type_id
+                    == crate::services::inventory_fitting::fitting_module_cycles::TYPE_NANITE_REPAIR_PASTE
+            })
+            .map(|i| i.quantity)
+            .sum()
+    });
+    assert_eq!(
+        paste_overfilled, 5,
+        "CMB-79: overfilled cargo hold must never destroy refunded Nanite Repair Paste on actor failure"
+    );
 }
 
 #[cfg(test)]

@@ -370,8 +370,8 @@ fn validate_ship_module_online_offline_in_snap(
 pub(crate) struct PreparedTakeModuleOffline {
     fit: eve_dogma::ShipFittingEngine,
     mod_type_id: u32,
-    solar_system_id: u32,
     was_active_type: Option<u32>,
+    #[allow(dead_code)]
     offline_mod_ids: Vec<i64>,
 }
 
@@ -397,8 +397,9 @@ fn fitting_validation_err_for_module(
 }
 
 /// Re-derives the live ship fitting and CPU/PG offline cascade directly from the commit
-/// transaction snapshot (`ECO-97`) so concurrent fitting changes between prepare and commit
-/// cannot offline unintended modules or skip newly dependent ones.
+/// transaction snapshot (`ECO-97`) using [`ServerContext::build_ship_fitting_from_snapshot`] so
+/// concurrent fitting changes, active states, loaded charges, stances, overload, and fresh skills
+/// are evaluated identically to `get_or_rebuild_ship_fitting`.
 #[allow(clippy::type_complexity)]
 fn recompute_take_module_offline_in_snap(
     snap: &WorldStateSnapshot,
@@ -407,7 +408,7 @@ fn recompute_take_module_offline_in_snap(
     ship_id: i64,
     module_id: i64,
     fallback_mod_type_id: u32,
-    prepared_fit: &eve_dogma::ShipFittingEngine,
+    external: &crate::router::ShipFittingExternalInputs,
 ) -> Result<
     (
         eve_dogma::ShipFittingEngine,
@@ -417,123 +418,8 @@ fn recompute_take_module_offline_in_snap(
     ),
     BridgeRpcError,
 > {
-    let Some(ship_item) = snap.items.get(&ship_id) else {
-        return Err(ship_ownership_err(format!(
-            "Ship {ship_id} is not owned by character {char_id}"
-        )));
-    };
-    let active_implants = snap
-        .active_implants
-        .get(&char_id)
-        .cloned()
-        .unwrap_or_default();
-    let mut live_fit = eve_dogma::ShipFittingEngine::from_sde(ship_id, ship_item.type_id, &ctx.sde)
-        .with_character_skills(prepared_fit.character_skills.clone())
-        .with_implants(active_implants)
-        .with_boosters(prepared_fit.boosters.clone());
-    live_fit.booster_side_effects = prepared_fit.booster_side_effects.clone();
-    live_fit.projected_ewar = prepared_fit.projected_ewar.clone();
-    live_fit.gang_bursts = prepared_fit.gang_bursts.clone();
-    live_fit.drones = prepared_fit.drones.clone();
-    for (&attr_id, &val) in &ship_item.dynamic_attributes {
-        live_fit.ship.base_attributes.insert(attr_id, val);
-    }
-
-    let mut fittable_items: Vec<&InventoryItemRecord> = snap
-        .items
-        .items_in_location(ship_id)
-        .filter(|item| {
-            (item.flag as u16) >= 11
-                && ctx.sde.types.get(&item.type_id).is_some_and(|t| {
-                    matches!(
-                        t.category_id,
-                        eve_sde::classification::cat_ids::MODULE
-                            | eve_sde::classification::cat_ids::SUBSYSTEM
-                    )
-                })
-        })
-        .collect();
-    fittable_items.sort_by_key(|i| match i.flag as u16 {
-        125..=129 => 0,
-        92..=94 => 1,
-        11..=18 => 2,
-        _ => 3,
-    });
-
-    let mut fitted_items = Vec::with_capacity(fittable_items.len());
-    for item in fittable_items {
-        let flag_u16 = item.flag as u16;
-        let is_toggleable = eve_dogma::is_toggleable_module_slot_flag(flag_u16);
-        if live_fit
-            .fit_module_with_state(item.item_id, item.type_id, flag_u16, false, &ctx.sde)
-            .is_err()
-        {
-            continue;
-        }
-        if let Some(m) = live_fit.modules.get_mut(&item.item_id) {
-            if let Some(&dmg) = item.dynamic_attributes.get(&eve_sde::attr_ids::DAMAGE) {
-                m.damage_hp = dmg;
-            }
-            if let Some(&hp) = item.dynamic_attributes.get(&eve_sde::attr_ids::HP_STRUCT) {
-                m.max_hp = hp;
-            }
-            let mut overrides = item.dynamic_attributes.clone();
-            overrides.remove(&eve_sde::attr_ids::DAMAGE);
-            overrides.remove(&eve_sde::attr_ids::HP_STRUCT);
-            if !overrides.is_empty() {
-                m.dynamic_attribute_overrides = overrides;
-            }
-            if let Some(&active_charge) = snap.module_active_charges.get(&item.item_id) {
-                m.charge_type_id = Some(active_charge);
-                m.charge_quantity = m.charge_quantity.max(1);
-            }
-        }
-        let want_online = snap
-            .module_online_states
-            .get(&item.item_id)
-            .copied()
-            .unwrap_or(true);
-        if !is_toggleable {
-            if want_online {
-                let check_skills = matches!(
-                    eve_sde::classification::classify_slot_flag(flag_u16),
-                    eve_sde::classification::SlotKind::Subsystem
-                );
-                let _ = live_fit.online_fitted_slot_for_fit_or_rebuild(
-                    item.item_id,
-                    check_skills,
-                    &ctx.sde,
-                );
-            }
-        } else {
-            fitted_items.push((item.item_id, item.type_id, want_online));
-        }
-    }
-    live_fit.recalculate_stats(&ctx.sde);
-    let mut unskilled_want_online = Vec::new();
-    for (item_id, type_id, want_online) in fitted_items {
-        if !want_online {
-            continue;
-        }
-        if !live_fit.has_required_skills_for_type(type_id, &ctx.sde) {
-            unskilled_want_online.push(item_id);
-            continue;
-        }
-        let _ = live_fit.online_fitted_slot_for_fit_or_rebuild(item_id, true, &ctx.sde);
-    }
-    if !unskilled_want_online.is_empty() {
-        live_fit.recalculate_stats(&ctx.sde);
-        for item_id in unskilled_want_online {
-            if live_fit
-                .online_fitted_slot_for_fit_or_rebuild(item_id, false, &ctx.sde)
-                .is_err()
-            {
-                let _ = live_fit.unfit_module(item_id, &ctx.sde);
-            }
-        }
-    }
-    live_fit.recalculate_stats(&ctx.sde);
-
+    let (mut live_fit, auto_offlined) =
+        ctx.build_ship_fitting_from_snapshot(snap, char_id, ship_id, external)?;
     let before_ship_attrs = snapshot_ship_fitting_attrs(ctx, &live_fit);
     let previously_not_offline: HashSet<i64> = live_fit
         .modules
@@ -558,13 +444,21 @@ fn recompute_take_module_offline_in_snap(
         .values()
         .filter(|m| {
             m.item_id != module_id
-                && previously_not_offline.contains(&m.item_id)
                 && m.state == eve_dogma::ModuleState::Offline
+                && (previously_not_offline.contains(&m.item_id)
+                    || auto_offlined.contains(&m.item_id))
                 && is_valid_fitted_ship_module_in_snap(snap, ctx, char_id, ship_id, m.item_id)
                     .is_some()
         })
         .map(|m| m.item_id)
         .collect();
+    for mid in auto_offlined {
+        if mid != module_id
+            && is_valid_fitted_ship_module_in_snap(snap, ctx, char_id, ship_id, mid).is_some()
+        {
+            cascade_offline_ids.push(mid);
+        }
+    }
     cascade_offline_ids.sort_unstable();
     cascade_offline_ids.dedup();
     Ok((
@@ -645,7 +539,6 @@ pub(crate) async fn prepare_dogma_take_module_offline(
     Ok(PreparedTakeModuleOffline {
         fit,
         mod_type_id,
-        solar_system_id: validated.solar_system_id,
         was_active_type,
         offline_mod_ids,
     })
@@ -658,31 +551,37 @@ async fn stop_cycles_before_offline_commit(
     ship_id: i64,
     primary_module_id: i64,
     module_ids: &[i64],
-    stopped_actor_mods: &mut HashSet<i64>,
+    stopped_mining_mods: &mut HashSet<i64>,
+    stopped_actor_mods: &mut HashSet<(u32, i64)>,
     primary_rem_delay: &mut Option<f64>,
 ) -> Result<(), BridgeRpcError> {
     for &mid in module_ids {
-        if !stopped_actor_mods.insert(mid) {
-            continue;
-        }
-        if let Some(Err(err)) =
-            crate::services::mining_cycle::deactivate(ctx, char_id, Some(ship_id), mid).await
-        {
-            tracing::warn!(
-                char_id,
-                ship_id,
-                module_id = mid,
-                code = %err.code,
-                error = %err.message,
-                "TakeModuleOffline failed to deactivate mining cycle before DB commit"
-            );
+        if stopped_mining_mods.insert(mid) {
+            if let Some(Err(err)) =
+                crate::services::mining_cycle::deactivate(ctx, char_id, Some(ship_id), mid).await
+            {
+                tracing::warn!(
+                    char_id,
+                    ship_id,
+                    module_id = mid,
+                    code = %err.code,
+                    error = %err.message,
+                    "TakeModuleOffline failed to deactivate mining cycle before DB commit"
+                );
+            }
         }
         if let Some(sys) = sys_opt {
+            if stopped_actor_mods.contains(&(sys.solar_system_id, mid)) {
+                continue;
+            }
             match sys.remove_module_cycle(ship_id, mid).await {
                 Ok(Some(rem_delay)) if mid == primary_module_id => {
                     *primary_rem_delay = Some(rem_delay);
+                    stopped_actor_mods.insert((sys.solar_system_id, mid));
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    stopped_actor_mods.insert((sys.solar_system_id, mid));
+                }
                 Err(err) => {
                     return Err(system_unavailable_err(format!(
                         "Failed to stop active cycle for module {mid} on ship {ship_id} before offlining: {err}"
@@ -703,41 +602,17 @@ pub(crate) async fn commit_dogma_take_module_offline(
     module_id: i64,
     prepared: PreparedTakeModuleOffline,
 ) -> Result<PyRep, BridgeRpcError> {
+    const MAX_OFFLINE_COMMIT_ATTEMPTS: u8 = 4;
     let PreparedTakeModuleOffline {
         fit,
         mod_type_id,
-        solar_system_id,
         was_active_type,
-        offline_mod_ids,
+        offline_mod_ids: _,
     } = prepared;
-
-    let initial_sys_id = session
-        .solar_system_id
-        .or((solar_system_id > 0).then_some(solar_system_id));
-    let initial_sys_handle = initial_sys_id.and_then(|sys_id| ctx.systems.get_handle(sys_id));
-
-    // ECO-94: stop active actor/mining cycles BEFORE committing DB offline state, surfacing
-    // actor errors instead of leaving a running cycle on an offline module.
-    let mut prestop_ids = Vec::with_capacity(1 + offline_mod_ids.len());
-    prestop_ids.push(module_id);
-    prestop_ids.extend(offline_mod_ids.iter().copied());
-    let mut stopped_actor_mods = HashSet::new();
-    let mut primary_rem_delay: Option<f64> = None;
-    stop_cycles_before_offline_commit(
-        ctx,
-        initial_sys_handle.as_ref(),
-        char_id,
-        ship_id,
-        module_id,
-        &prestop_ids,
-        &mut stopped_actor_mods,
-        &mut primary_rem_delay,
-    )
-    .await?;
 
     enum OfflineCommitOutcome {
         NeedsActorStop {
-            extra_mod_ids: Vec<i64>,
+            stop_mod_ids: Vec<i64>,
             eff_sys_id: Option<u32>,
         },
         Committed {
@@ -749,10 +624,27 @@ pub(crate) async fn commit_dogma_take_module_offline(
         },
     }
 
+    let mut stopped_mining_mods: HashSet<i64> = HashSet::new();
+    let mut stopped_actor_mods: HashSet<(u32, i64)> = HashSet::new();
+    let mut last_checked_absent_sys_id: Option<u32> = None;
+    let mut primary_rem_delay: Option<f64> = None;
     let mut attempt = 0_u8;
     let (committed, live_fit, before_ship_attrs, after_ship_attrs, committed_offline_ids) = loop {
+        if let Some(absent_sid) = last_checked_absent_sys_id {
+            if ctx.systems.get_handle(absent_sid).is_some() {
+                last_checked_absent_sys_id = None;
+            }
+        }
+        let external = ctx.collect_ship_fitting_external_inputs(
+            char_id,
+            ship_id,
+            fit.ship.type_id,
+            &fit.gang_bursts,
+        );
         let outcome = ctx.db.try_with_mut_snapshot(
             |snap| -> Result<OfflineCommitOutcome, BridgeRpcError> {
+                // ECO-94 / ECO-97: validate and recompute the live cascade BEFORE stopping any
+                // mining or actor cycles so failed commits and resolved cascades never kill live cycles.
                 let v = validate_ship_module_online_offline_in_snap(
                     snap, ctx, session, char_id, ship_id, module_id,
                 )?;
@@ -769,23 +661,36 @@ pub(crate) async fn commit_dogma_take_module_offline(
                         ship_id,
                         module_id,
                         v.mod_type_id,
-                        &fit,
+                        &external,
                     )?;
                 let commit_sys_id = session
                     .solar_system_id
                     .or((v.solar_system_id > 0).then_some(v.solar_system_id));
-                if attempt == 0 {
-                    let missing: Vec<i64> = live_offline_ids
-                        .iter()
-                        .copied()
-                        .filter(|mid| !stopped_actor_mods.contains(mid))
-                        .collect();
-                    if !missing.is_empty() {
-                        return Ok(OfflineCommitOutcome::NeedsActorStop {
-                            extra_mod_ids: missing,
-                            eff_sys_id: commit_sys_id,
-                        });
+                let missing: Vec<i64> = std::iter::once(module_id)
+                    .chain(live_offline_ids.iter().copied())
+                    .filter(|mid| {
+                        !stopped_mining_mods.contains(mid)
+                            || commit_sys_id.is_some_and(|sid| {
+                                last_checked_absent_sys_id != Some(sid)
+                                    && !stopped_actor_mods.contains(&(sid, *mid))
+                            })
+                    })
+                    .collect();
+                if !missing.is_empty() {
+                    if attempt + 1 >= MAX_OFFLINE_COMMIT_ATTEMPTS {
+                        let msg = format!(
+                            "Ship {ship_id} fitting changed concurrently while stopping cycles for module {module_id}; please retry"
+                        );
+                        return Err(BridgeRpcError::with_client_error(
+                            "FittingConflictRetry",
+                            msg.clone(),
+                            ClientError::CustomInfo(msg),
+                        ));
                     }
+                    return Ok(OfflineCommitOutcome::NeedsActorStop {
+                        stop_mod_ids: missing,
+                        eff_sys_id: commit_sys_id,
+                    });
                 }
                 snap.module_online_states.insert(module_id, false);
                 snap.clear_module_active_state(module_id);
@@ -820,17 +725,21 @@ pub(crate) async fn commit_dogma_take_module_offline(
         )?;
         match outcome {
             OfflineCommitOutcome::NeedsActorStop {
-                extra_mod_ids,
+                stop_mod_ids,
                 eff_sys_id,
             } => {
-                let extra_sys = eff_sys_id.and_then(|sys_id| ctx.systems.get_handle(sys_id));
+                let sys_opt = eff_sys_id.and_then(|sys_id| ctx.systems.get_handle(sys_id));
+                if eff_sys_id.is_some() && sys_opt.is_none() {
+                    last_checked_absent_sys_id = eff_sys_id;
+                }
                 stop_cycles_before_offline_commit(
                     ctx,
-                    extra_sys.as_ref(),
+                    sys_opt.as_ref(),
                     char_id,
                     ship_id,
                     module_id,
-                    &extra_mod_ids,
+                    &stop_mod_ids,
+                    &mut stopped_mining_mods,
                     &mut stopped_actor_mods,
                     &mut primary_rem_delay,
                 )

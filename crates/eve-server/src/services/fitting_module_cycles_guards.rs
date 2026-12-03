@@ -90,6 +90,8 @@ pub(crate) struct ModuleCycleClass {
     pub(crate) excludes_weapon_bank_linking: bool,
     pub(crate) is_non_volley_utility: bool,
     pub(crate) is_warp_safe_cloak: bool,
+    pub(crate) is_cloaking_device: bool,
+    pub(crate) is_interdiction_nullifier: bool,
 }
 
 /// Canonical EVE V24 `invGroups` IDs used by [`classify_module_group`] and [`classify_module_cycle`]
@@ -124,6 +126,16 @@ mod module_group_ids {
     pub(super) const TARGET_PAINTER: u32 = 379;
     pub(super) const PROBE_LAUNCHER: u32 = 481;
     pub(super) const DEFENDER_LAUNCHER: u32 = 512;
+    pub(super) const MISSILE_LAUNCHER_CRUISE: u32 = 506;
+    pub(super) const MISSILE_LAUNCHER_ROCKET: u32 = 507;
+    pub(super) const MISSILE_LAUNCHER_TORPEDO: u32 = 508;
+    pub(super) const MISSILE_LAUNCHER_LIGHT: u32 = 509;
+    pub(super) const MISSILE_LAUNCHER_HEAVY: u32 = 510;
+    pub(super) const MISSILE_LAUNCHER_RAPID_LIGHT: u32 = 511;
+    pub(super) const MISSILE_LAUNCHER_XL_TORPEDO: u32 = 524;
+    pub(super) const MISSILE_LAUNCHER_HEAVY_ASSAULT: u32 = 771;
+    pub(super) const MISSILE_LAUNCHER_RAPID_HEAVY: u32 = 1245;
+    pub(super) const MISSILE_LAUNCHER_XL_CRUISE: u32 = 1674;
     pub(super) const SIEGE_MODULE: u32 = 515;
     pub(super) const DATA_RELIC_ANALYZER: u32 = 538;
     pub(super) const REMOTE_HULL_REPAIRER: u32 = 585;
@@ -152,8 +164,8 @@ mod module_group_ids {
     pub(super) const ANCILLARY_REMOTE_ARMOR_REPAIRER: u32 = 1698;
     pub(super) const COMMAND_BURST: u32 = 1770;
     pub(super) const PRECURSOR_WEAPON: u32 = 1986;
-    pub(super) const MUTADAPTIVE_REMOTE_ARMOR_REPAIRER: u32 = 2008;
-    pub(super) const TRIGLAVIAN_REMOTE_ARMOR_REPAIRER: u32 = 2018;
+    pub(super) const MASS_ENTANGLER: u32 = 2008;
+    pub(super) const MUTADAPTIVE_REMOTE_ARMOR_REPAIRER: u32 = 2018;
     pub(super) const VORTON_PROJECTOR: u32 = 4060;
     pub(super) const INTERDICTION_NULLIFIER: u32 = 4117;
     pub(super) const COMPRESSOR_OR_INDUSTRIAL_UTILITY: u32 = 4174;
@@ -161,12 +173,24 @@ mod module_group_ids {
     pub(super) const CAPITAL_MICRO_JUMP_DRIVE: u32 = 4769;
     pub(super) const DOT_LAUNCHER_4805: u32 = 4805;
     pub(super) const DOT_LAUNCHER_4807: u32 = 4807;
+    pub(super) const TYPE_COVERT_OPS_CLOAKING_DEVICE_II: u32 = 11_578;
 
     pub(super) const TURRET_GROUPS: &[u32] =
         &[ENERGY_WEAPON, PROJECTILE_WEAPON, HYBRID_WEAPON, PRECURSOR_WEAPON];
     pub(super) const MISSILE_LAUNCHER_GROUPS: &[u32] = &[
-        506, 507, 508, 509, 510, 511, 524, 771, 1245, 1674, BREACHER_POD_LAUNCHER,
-        DOT_LAUNCHER_4805, DOT_LAUNCHER_4807,
+        MISSILE_LAUNCHER_CRUISE,
+        MISSILE_LAUNCHER_ROCKET,
+        MISSILE_LAUNCHER_TORPEDO,
+        MISSILE_LAUNCHER_LIGHT,
+        MISSILE_LAUNCHER_HEAVY,
+        MISSILE_LAUNCHER_RAPID_LIGHT,
+        MISSILE_LAUNCHER_XL_TORPEDO,
+        MISSILE_LAUNCHER_HEAVY_ASSAULT,
+        MISSILE_LAUNCHER_RAPID_HEAVY,
+        MISSILE_LAUNCHER_XL_CRUISE,
+        BREACHER_POD_LAUNCHER,
+        DOT_LAUNCHER_4805,
+        DOT_LAUNCHER_4807,
     ];
     pub(super) const AOE_OR_BOMB_LAUNCHER_GROUPS: &[u32] = &[DEFENDER_LAUNCHER, BOMB_LAUNCHER];
     pub(super) const TARGETED_EWAR_GROUPS: &[u32] = &[
@@ -186,7 +210,7 @@ mod module_group_ids {
     pub(super) const REMOTE_ARMOR_GROUPS: &[u32] = &[
         REMOTE_ARMOR_REPAIRER,
         ANCILLARY_REMOTE_ARMOR_REPAIRER,
-        TRIGLAVIAN_REMOTE_ARMOR_REPAIRER,
+        MUTADAPTIVE_REMOTE_ARMOR_REPAIRER,
     ];
     pub(super) const REMOTE_LINK_GROUPS: &[u32] = &[REMOTE_TRACKING_COMPUTER, REMOTE_SENSOR_BOOSTER];
     pub(super) const ANCILLARY_SHIELD_GROUPS: &[u32] =
@@ -252,7 +276,7 @@ mod module_group_ids {
     pub(super) const EXTRA_UNLINKABLE_GROUPS: &[u32] = &[
         CAPACITOR_BOOSTER,
         WARP_DISRUPT_SPHERE_OR_INTERDICTOR,
-        MUTADAPTIVE_REMOTE_ARMOR_REPAIRER,
+        MASS_ENTANGLER,
     ];
     pub(super) const NON_VOLLEY_UTILITY_GROUPS: &[u32] = &[
         WARP_DISRUPT_SPHERE_OR_INTERDICTOR,
@@ -377,6 +401,8 @@ pub(crate) fn classify_module_group(group_id: u32) -> ModuleCycleClass {
         excludes_weapon_bank_linking,
         is_non_volley_utility,
         is_warp_safe_cloak: false,
+        is_cloaking_device: group_id == g::CLOAKING_DEVICE,
+        is_interdiction_nullifier: group_id == g::INTERDICTION_NULLIFIER,
     }
 }
 
@@ -407,7 +433,7 @@ pub(crate) fn classify_module_cycle(
                 .effect_ids
                 .iter()
                 .any(|eid| sde.effects.get(eid).is_some_and(|e| e.is_warp_safe))
-            || mod_type.type_id == 11_578);
+            || mod_type.type_id == module_group_ids::TYPE_COVERT_OPS_CLOAKING_DEVICE_II);
     class
 }
 
@@ -432,9 +458,9 @@ pub(crate) fn is_weapon_group(group_id: u32) -> bool {
 /// [`enforce_ship_not_cloaked_sync`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CloakGuardScope {
-    /// Active non-gate cloak only (module activation, online/offline, nanite repair).
+    /// Active non-gate cloak only (module activation, online/offline).
     ActiveModuleCloak,
-    /// Any active cloak including gate/jump cloak (POS control, moon cycle, space container/siphon inspect).
+    /// Any active cloak including gate/jump cloak (nanite repair, POS control, moon cycle, space container/siphon inspect).
     AnyCloakIncludingGate,
 }
 
@@ -1040,10 +1066,14 @@ pub(crate) fn classify_actor_rejection(raw_err: &str) -> ActorRejectionKind {
             return ActorRejectionKind::WarpRejection;
         }
         "NotEnoughCapacitor" => return ActorRejectionKind::NotEnoughCapacitor,
+        "SystemUnavailable" => return ActorRejectionKind::ActorUnavailable,
         _ => {}
     }
     if raw_err.contains("actor stopped")
+        || raw_err.contains("actor closed")
         || raw_err.contains("reply dropped")
+        || (raw_err.contains("actor dropped ") && raw_err.contains(" reply"))
+        || raw_err.contains("actor timed out")
         || raw_err.contains("channel closed")
     {
         return ActorRejectionKind::ActorUnavailable;

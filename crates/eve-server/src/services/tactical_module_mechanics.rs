@@ -781,6 +781,59 @@ pub(crate) fn ship_free_cargo_m3_in_snap(
     (cap_m3 - used_m3).max(0.0)
 }
 
+/// Unconditionally restores `amount` units of Nanite Repair Paste (`type_id == 28668`) back into
+/// `ship_id`'s cargo hold on transactional failure/rollback, bypassing cargo volume caps because the
+/// paste was already inside cargo prior to the failed deduction (`CMB-79`).
+pub(crate) fn restore_paste_to_cargo_in_snap(
+    snap: &mut WorldStateSnapshot,
+    char_id: i64,
+    ship_id: i64,
+    amount: i32,
+) -> i32 {
+    if amount <= 0 || !snap.items.contains_key(&ship_id) {
+        return 0;
+    }
+    let existing_stack_id = snap
+        .items
+        .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
+        .filter(|i| {
+            i.owner_id == char_id
+                && i.type_id == 28668
+                && !i.singleton
+                && !snap.is_item_locked_in_contract_or_job(i.item_id)
+        })
+        .map(|i| i.item_id)
+        .min();
+    if let Some(pid) = existing_stack_id {
+        if let Some(p_item) = snap.items.get_mut(&pid) {
+            p_item.quantity += amount;
+            p_item.version += 1;
+            return amount;
+        }
+    }
+    snap.next_entity_id += 1;
+    let new_id = snap.next_entity_id;
+    snap.items.insert(
+        new_id,
+        InventoryItemRecord {
+            item_id: new_id,
+            type_id: 28668,
+            owner_id: char_id,
+            location_id: ship_id,
+            flag: InventoryFlag::Cargo,
+            quantity: amount,
+            singleton: false,
+            version: 1,
+            dynamic_attributes: HashMap::new(),
+            source_mutaplasmid_id: None,
+            insured_payout_isk: 0.0,
+            is_blueprint_copy: false,
+            blueprint_runs_remaining: None,
+        },
+    );
+    amount
+}
+
 /// Refunds unconsumed Nanite Repair Paste (`type_id == 28668`) back into the ship's cargo hold,
 /// capping refunded quantity to remaining ship hull cargo capacity (`m3`) so cargo volume can never overflow.
 pub(crate) fn refund_paste_to_cargo_capped_in_snap(
@@ -801,49 +854,7 @@ pub(crate) fn refund_paste_to_cargo_capped_in_snap(
     let free_m3 = ship_free_cargo_m3_in_snap(snap, sde, ship_id);
     let max_fit = ((free_m3 + 1e-9) / paste_vol).floor().max(0.0) as i32;
     let refund_qty = amount.min(max_fit);
-    if refund_qty <= 0 {
-        return 0;
-    }
-    let existing_stack_id = snap
-        .items
-        .values()
-        .find(|i| {
-            i.owner_id == char_id
-                && i.location_id == ship_id
-                && i.flag == InventoryFlag::Cargo
-                && i.type_id == 28668
-                && !i.singleton
-                && !snap.is_item_locked_in_contract_or_job(i.item_id)
-        })
-        .map(|i| i.item_id);
-    if let Some(pid) = existing_stack_id {
-        if let Some(p_item) = snap.items.get_mut(&pid) {
-            p_item.quantity += refund_qty;
-            p_item.version += 1;
-        }
-    } else {
-        snap.next_entity_id += 1;
-        let new_id = snap.next_entity_id;
-        snap.items.insert(
-            new_id,
-            InventoryItemRecord {
-                item_id: new_id,
-                type_id: 28668,
-                owner_id: char_id,
-                location_id: ship_id,
-                flag: InventoryFlag::Cargo,
-                quantity: refund_qty,
-                singleton: false,
-                version: 1,
-                dynamic_attributes: HashMap::new(),
-                source_mutaplasmid_id: None,
-                insured_payout_isk: 0.0,
-                is_blueprint_copy: false,
-                blueprint_runs_remaining: None,
-            },
-        );
-    }
-    refund_qty
+    restore_paste_to_cargo_in_snap(snap, char_id, ship_id, refund_qty)
 }
 
 /// Canonical ship rack heat Dogma attribute IDs: `[heatHi (1175), heatMed (1176), heatLow (1177)]`.

@@ -2273,19 +2273,9 @@ pub(crate) async fn record_committed_module_cycle_aggression_or_assistance(
                 }
             };
         let is_pod = is_target_pod(ctx, sys, target_id).await;
-        if let Err(err) = crate::services::combat_crimewatch::crimewatch_timers::evaluate_and_record_pvp_aggression(
+        crate::services::combat_crimewatch::crimewatch_timers::record_committed_pvp_aggression(
             ctx, char_id, ship_id, sys_id, target_id, is_pod,
-        ) {
-            tracing::warn!(
-                char_id,
-                ship_id,
-                sys_id,
-                target_id,
-                code = %err.code,
-                "post-commit aggression recorder rejected after pre-commit safety pass"
-            );
-            return;
-        }
+        );
         if trigger_lowsec_sentry {
             if let Some((_, ab)) = sys.get_ball_snapshot(ship_id).await.ok().flatten() {
                 if let Some(origin) =
@@ -2299,18 +2289,9 @@ pub(crate) async fn record_committed_module_cycle_aggression_or_assistance(
             }
         }
     } else if is_remote_assistance_cycle_group(group_id) {
-        if let Err(err) = crate::services::combat_crimewatch::crimewatch_timers::evaluate_and_record_remote_assistance(
+        crate::services::combat_crimewatch::crimewatch_timers::record_committed_remote_assistance(
             ctx, char_id, ship_id, sys_id, target_id,
-        ) {
-            tracing::warn!(
-                char_id,
-                ship_id,
-                sys_id,
-                target_id,
-                code = %err.code,
-                "post-commit remote-assistance recorder rejected after pre-commit safety pass"
-            );
-        }
+        );
     }
 }
 
@@ -2349,6 +2330,21 @@ pub(crate) async fn evaluate_module_cycle_aggression_or_assistance(
     Ok(())
 }
 
+fn map_mercden_actor_err(ship_id: i64, char_id: i64, sys_id: u32, err: String) -> BridgeRpcError {
+    match crate::services::inventory_fitting::fitting_module_cycles::classify_actor_rejection(&err) {
+        crate::services::inventory_fitting::fitting_module_cycles::ActorRejectionKind::ShipNotInSpace => {
+            BridgeRpcError::ship_not_in_space(ship_id, Some(char_id), Some(sys_id), "Activate", err)
+        }
+        _ => BridgeRpcError::with_client_error(
+            "SystemUnavailable",
+            format!("System actor unavailable during Mercenary Den remote shield repair for ship {ship_id}: {err}"),
+            eve_proto::ClientError::CustomInfo(
+                "Solar system simulation is temporarily unavailable".to_owned(),
+            ),
+        ),
+    }
+}
+
 pub(crate) async fn try_handle_mercden_remote_shield_repair(
     ctx: &ServerContext,
     sys: &SystemHandle,
@@ -2362,7 +2358,10 @@ pub(crate) async fn try_handle_mercden_remote_shield_repair(
     method: &str,
     target_id: i64,
 ) -> Result<Option<PyRep>, BridgeRpcError> {
-    let locks = sys.get_target_locks(ship_id).await.unwrap_or_default();
+    let locks = sys
+        .get_target_locks(ship_id)
+        .await
+        .map_err(|err| map_mercden_actor_err(ship_id, char_id, sys_id, err))?;
     if !locks.iter().any(|l| l.target_id == target_id && l.locked) {
         return Err(crate::services::inventory_fitting::fitting_module_cycles::target_not_locked_rpc_error(format!(
             "Target {target_id} is not locked"
@@ -2377,7 +2376,12 @@ pub(crate) async fn try_handle_mercden_remote_shield_repair(
             eve_proto::ClientError::user(eve_proto::UserErrorKey::ShipCloaked),
         ));
     }
-    if sys.get_combat_state(ship_id).await.ok().flatten().is_some_and(|cs| cs.is_tethered) {
+    if sys
+        .get_combat_state(ship_id)
+        .await
+        .map_err(|err| map_mercden_actor_err(ship_id, char_id, sys_id, err))?
+        .is_some_and(|cs| cs.is_tethered)
+    {
         return Err(BridgeRpcError { code: "Tethered".into(), message: "Cannot activate remote assistance module while tethered".into(), client_error: None });
     }
     let (is_overloaded, max_range, cap_need) = {
@@ -2414,11 +2418,7 @@ pub(crate) async fn try_handle_mercden_remote_shield_repair(
                 if cs.capacitor + 1e-4 < cap_need {
                     *debit_slot.lock().unwrap_or_else(|e| e.into_inner()) = Err(cs.capacitor);
                 } else {
-                    let new_cap = (cs.capacitor - cap_need).max(0.0);
-                    cs.capacitor = new_cap;
-                    if cs.max_capacitor > 0.0 && new_cap > cs.max_capacitor {
-                        cs.max_capacitor = new_cap;
-                    }
+                    cs.capacitor = (cs.capacitor - cap_need).max(0.0);
                     *debit_slot.lock().unwrap_or_else(|e| e.into_inner()) = Ok(());
                 }
             })
@@ -2435,19 +2435,61 @@ pub(crate) async fn try_handle_mercden_remote_shield_repair(
                     ));
                 }
             }
-            Ok(None) | Err(_) => {
-                return Err(BridgeRpcError::not_enough_capacitor(
-                    Some(ship_id),
-                    &mod_type.name,
-                    cap_need,
-                    0.0,
-                    "Not enough capacitor to activate module",
+            Ok(None) => {
+                return Err(BridgeRpcError::ship_not_in_space(
+                    ship_id,
+                    Some(char_id),
+                    Some(sys_id),
+                    "Activate",
+                    format!("Ship {ship_id} is not spawned in solar system {sys_id}"),
                 ));
+            }
+            Err(err) => {
+                return Err(match crate::services::inventory_fitting::fitting_module_cycles::classify_actor_rejection(&err) {
+                    crate::services::inventory_fitting::fitting_module_cycles::ActorRejectionKind::ShipNotInSpace => {
+                        BridgeRpcError::ship_not_in_space(
+                            ship_id,
+                            Some(char_id),
+                            Some(sys_id),
+                            "Activate",
+                            err,
+                        )
+                    }
+                    _ => BridgeRpcError::with_client_error(
+                        "SystemUnavailable",
+                        format!("System actor unavailable while debiting Mercenary Den repair capacitor for ship {ship_id}: {err}"),
+                        eve_proto::ClientError::CustomInfo(
+                            "Solar system simulation is temporarily unavailable".to_owned(),
+                        ),
+                    ),
+                });
             }
         }
     }
     let rep_hp = mod_type.default_attributes.get(&68).copied().unwrap_or(1_500.0);
-    let (pct, enabled) = crate::services::sov_gameplay::apply_mercenary_den_shield_repair(ctx, sys_id, ship_id, target_id, rep_hp).await?;
+    let (pct, enabled) = match crate::services::sov_gameplay::apply_mercenary_den_shield_repair(
+        ctx, sys_id, ship_id, target_id, rep_hp,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            if cap_need > 0.0 {
+                if let Err(refund_err) = sys.add_capacitor_clamped(ship_id, cap_need).await {
+                    tracing::warn!(
+                        char_id,
+                        ship_id,
+                        sys_id,
+                        target_id,
+                        cap_need,
+                        error = %refund_err,
+                        "failed to refund Mercenary Den remote repair capacitor after repair failure"
+                    );
+                }
+            }
+            return Err(err);
+        }
+    };
     if is_overloaded {
         let mut updated_fit = fit.clone();
         if updated_fit.activate_module(module_id, true, &ctx.sde).is_ok() {
