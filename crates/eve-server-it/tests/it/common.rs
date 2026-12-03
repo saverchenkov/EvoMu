@@ -736,7 +736,7 @@ fn run_strict_quasar_tap_hook(
         payload: response_payload.cloned(),
         ..Default::default()
     };
-    eve_server::quasar_grpc::normalize_quasar_client_response(descriptors, &mut rsp_for_norm);
+    eve_quasar_grpc::quasar_grpc::normalize_quasar_client_response(descriptors, &mut rsp_for_norm);
     let violations = eve_testkit::quasar_tap::tap_exchange(
         descriptors,
         request_type,

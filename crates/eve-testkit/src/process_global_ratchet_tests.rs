@@ -74,6 +74,7 @@ fn live_workspace_scan_matches_process_global_ratchet_cleanly() {
             "eve-dogma".to_string(),
             "eve-machonet".to_string(),
             "eve-proto".to_string(),
+            "eve-quasar-grpc".to_string(),
             "eve-sde".to_string(),
             "eve-server".to_string(),
             "eve-server-bin".to_string(),

@@ -216,6 +216,15 @@
       "rationale": "Process-wide mutex serializing one-time default QuasarDescriptorRegistry initialization."
     },
     {
+      "crate_name": "eve-quasar-grpc",
+      "rel_file": "quasar_grpc/mod.rs",
+      "symbol": "LAST_REJECTED_BEARER_WARN_UNIX",
+      "kind": "static_sync",
+      "group": "G_process_wide_allowlist",
+      "max_count": 1,
+      "rationale": "Log rate-limiter timestamp throttling repeated rejected gRPC bearer token warnings."
+    },
+    {
       "crate_name": "eve-server",
       "rel_file": "combat/npc_ai_weapons_loot.rs",
       "symbol": "LOGGED_FALLBACK_NPC_TYPES",
@@ -304,15 +313,6 @@
       "group": "set_once_infra",
       "max_count": 1,
       "rationale": "Process-wide bounded tick summary ring buffer for operational diagnostics."
-    },
-    {
-      "crate_name": "eve-server",
-      "rel_file": "quasar_grpc/mod.rs",
-      "symbol": "LAST_REJECTED_BEARER_WARN_UNIX",
-      "kind": "static_sync",
-      "group": "G_process_wide_allowlist",
-      "max_count": 1,
-      "rationale": "Log rate-limiter timestamp throttling repeated rejected gRPC bearer token warnings."
     },
     {
       "crate_name": "eve-server",

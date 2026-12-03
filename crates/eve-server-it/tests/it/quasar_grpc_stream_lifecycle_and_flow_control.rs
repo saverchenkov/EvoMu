@@ -20,7 +20,7 @@ use eve_server::macho_listener::handle_macho_client;
 use eve_server::quasar_gateway::{
     NoticeScope, MAX_GATEWAY_SUBSCRIBERS, STATUS_FORBIDDEN, STATUS_OK,
 };
-use eve_server::quasar_grpc::{
+use eve_quasar_grpc::quasar_grpc::{
     frame_grpc_message, handle_quasar_grpc_connection, handle_quasar_grpc_connection_with_limits,
     H2_INITIAL_CONNECTION_WINDOW_BYTES, H2_INITIAL_STREAM_WINDOW_BYTES, H2_MAX_CONCURRENT_STREAMS,
     H2_MAX_FRAME_SIZE_BYTES, H2_MAX_HEADER_LIST_BYTES, MAX_GRPC_MESSAGE_BYTES,

@@ -15,7 +15,6 @@ pub mod living_world;
 pub mod living_world_haulers;
 pub mod log_ring_buffer;
 pub mod quasar_gateway;
-pub mod quasar_grpc;
 pub mod rng;
 pub mod macho_listener;
 pub mod ops_metrics;
@@ -73,13 +72,7 @@ mod macho_listener_deep_extra_unit_tests;
 #[cfg(test)]
 mod quasar_gateway_deep_extra_unit_tests;
 #[cfg(test)]
-mod quasar_grpc_extra_unit_tests;
-#[cfg(test)]
-mod quasar_grpc_payload_and_jwt_unit_tests;
-#[cfg(test)]
 mod quasar_grpc_unit_tests;
-#[cfg(test)]
-mod quasar_grpc_notifications_and_errors_unit_tests;
 #[cfg(test)]
 mod bug_reporting_cluster_salvage_security_tests;
 #[cfg(test)]

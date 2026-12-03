@@ -1002,6 +1002,7 @@
       "regex": "\\bthread_local\\s*!|(?<!')\\bstatic\\s+(?:mut\\b|[^;=]*\\b(?:OnceLock|LazyLock|Mutex|RwLock|Atomic[A-Za-z0-9_]*)\\b)",
       "description": "Process-global mutable state (static mut, thread_local!, and static OnceLock/LazyLock/Mutex/RwLock/Atomic* globals) bypassing per-runtime/per-actor isolation (#1541).",
       "files": {
+        "crates/eve-quasar-grpc/src/quasar_grpc/mod.rs": 1,
         "crates/eve-server/src/combat/npc_ai.rs": 1,
         "crates/eve-server/src/combat/npc_ai_weapons_loot.rs": 1,
         "crates/eve-server/src/esi/char_social_routes.rs": 1,
@@ -1011,7 +1012,6 @@
         "crates/eve-server/src/macho_listener.rs": 1,
         "crates/eve-server/src/ops_telemetry.rs": 2,
         "crates/eve-server/src/quasar_gateway.rs": 4,
-        "crates/eve-server/src/quasar_grpc/mod.rs": 1,
         "crates/eve-server/src/router/binding.rs": 2,
         "crates/eve-server/src/router/cache_notifications.rs": 2,
         "crates/eve-server/src/router/context.rs": 4,

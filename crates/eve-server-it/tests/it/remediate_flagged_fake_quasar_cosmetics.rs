@@ -21,7 +21,7 @@ use eve_server::quasar_gateway::{
     STATUS_BAD_REQUEST, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_OK,
     STATUS_PRECONDITION_FAILED,
 };
-use eve_server::quasar_grpc::{frame_grpc_message, handle_quasar_grpc_connection};
+use eve_quasar_grpc::quasar_grpc::{frame_grpc_message, handle_quasar_grpc_connection};
 use eve_server::router::ServerContext;
 use eve_server::services::lp_store::PARAGON_CORP_ID;
 use eve_server::services::quasar_achievements::AchievementManager;

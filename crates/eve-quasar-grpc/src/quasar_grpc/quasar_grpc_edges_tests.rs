@@ -745,7 +745,7 @@ async fn grpc_bf1344_03_gateway_telemetry_and_unauthenticated_warn_paths() {
     let ring = Arc::new(LogRingBuffer::new(512));
     let dispatch = tracing::Dispatch::new(
         tracing_subscriber::registry()
-            .with(Targets::new().with_target("eve_server", tracing::Level::WARN))
+            .with(Targets::new().with_target("eve_quasar_grpc", tracing::Level::WARN))
             .with(LogRingLayer::new(Arc::clone(&ring))),
     );
     let _log_guard = tracing::dispatcher::set_default(&dispatch);
@@ -931,7 +931,7 @@ async fn grpc_bf1344_03_notices_consume_teardown_does_not_repopulate_telemetry_a
     let ring = Arc::new(LogRingBuffer::new(256));
     let dispatch = tracing::Dispatch::new(
         tracing_subscriber::registry()
-            .with(Targets::new().with_target("eve_server", tracing::Level::WARN))
+            .with(Targets::new().with_target("eve_quasar_grpc", tracing::Level::WARN))
             .with(LogRingLayer::new(Arc::clone(&ring))),
     );
     let _log_guard = tracing::dispatcher::set_default(&dispatch);
