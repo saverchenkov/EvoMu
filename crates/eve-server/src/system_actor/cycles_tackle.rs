@@ -802,9 +802,10 @@ pub(crate) fn on_target_unlocked_in_actor_collecting(
     }
 }
 
-pub(super) fn projected_capacitor_values(
+pub(super) fn projected_capacitor_values_with_unhydrated(
     cs: &eve_destiny::CombatState,
     effective_max_capacitor: Option<f64>,
+    allow_unhydrated_fill: bool,
 ) -> (f64, f64) {
     let mut max_cap = cs.max_capacitor;
     let mut cap = cs.capacitor;
@@ -812,11 +813,8 @@ pub(super) fn projected_capacitor_values(
         if !max_cap.is_finite() || max_cap <= 0.0 {
             max_cap = eff_cap_max;
         }
-        if !cap.is_finite() {
-            cap = eff_cap_max;
-        } else if (max_cap - 250.0).abs() <= 1e-6
-            && (cap - 250.0).abs() <= 1e-6
-            && eff_cap_max > 250.0
+        if !cap.is_finite()
+            || (allow_unhydrated_fill && (max_cap - cap).abs() <= 1e-6)
         {
             max_cap = eff_cap_max;
             cap = eff_cap_max;
@@ -828,6 +826,7 @@ pub(super) fn projected_capacitor_values(
     (cap, max_cap)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_add_module_cycle_collecting(
     solar_system_id: SolarSystemId, ballpark: &mut Ballpark,
@@ -851,6 +850,7 @@ pub(crate) fn handle_add_module_cycle_collecting(
         cycle,
         true,
         false,
+        None,
         post_unlock,
     )
     .map(|_| ())
@@ -864,6 +864,7 @@ pub(in crate::system_actor) fn validate_add_module_cycle_preconditions(
     active_module_cycles: &[ActiveModuleCycle],
     cycle: &mut ActiveModuleCycle,
     replace_existing_cycle: bool,
+    allow_unhydrated_cap_fill: bool,
 ) -> Result<(), String> {
     if !replace_existing_cycle {
         if let Some(existing) = active_module_cycles
@@ -898,7 +899,11 @@ pub(in crate::system_actor) fn validate_add_module_cycle_preconditions(
     }
     if cycle.cap_need_per_cycle > 0.0 {
         if let Some(cs) = ballpark.combat_states.get(&cycle.ship_id) {
-            let (proj_cap, _) = projected_capacitor_values(cs, cycle.effective_max_capacitor);
+            let (proj_cap, _) = projected_capacitor_values_with_unhydrated(
+                cs,
+                cycle.effective_max_capacitor,
+                allow_unhydrated_cap_fill && cs.base_max_capacitor.is_none(),
+            );
             if proj_cap < cycle.cap_need_per_cycle {
                 return Err("Insufficient capacitor to activate module".to_string());
             }
@@ -919,13 +924,19 @@ pub(in crate::system_actor) fn handle_add_module_cycle_with_options_collecting(
     mut cycle: ActiveModuleCycle,
     clear_undock_invuln: bool,
     replace_existing_cycle: bool,
+    mut baseline_provenance_opt: Option<&mut HashMap<BallId, CombatBaselineProvenance>>,
     post_unlock: &mut super::post_unlock::PostUnlockOps,
 ) -> Result<(f64, f64), String> {
+    let cap_prov_allows_fill = baseline_provenance_opt.as_deref().is_none_or(|map| {
+        map.get(&cycle.ship_id)
+            .is_none_or(|p| p.max_capacitor == BaselineProvenance::Uninitialized)
+    });
     validate_add_module_cycle_preconditions(
         ballpark,
         active_module_cycles,
         &mut cycle,
         replace_existing_cycle,
+        cap_prov_allows_fill,
     )?;
     // Remove any existing mutadaptive-spool or replaced cycle for this (ship_id, module_id) before re-adding.
     if let Some(pos) = active_module_cycles
@@ -940,10 +951,22 @@ pub(in crate::system_actor) fn handle_add_module_cycle_with_options_collecting(
     }
     if cycle.effective_max_capacitor.is_some() {
         if let Some(cs) = ballpark.combat_states.get_mut(&cycle.ship_id) {
-            let (proj_cap, proj_max_cap) =
-                projected_capacitor_values(cs, cycle.effective_max_capacitor);
+            let allow_unhydrated = cap_prov_allows_fill && cs.base_max_capacitor.is_none();
+            let (proj_cap, proj_max_cap) = projected_capacitor_values_with_unhydrated(
+                cs,
+                cycle.effective_max_capacitor,
+                allow_unhydrated,
+            );
             cs.max_capacitor = proj_max_cap;
             cs.capacitor = proj_cap;
+            if allow_unhydrated {
+                let env_c = cs.env_max_cap_multiplier.unwrap_or(1.0).max(1e-6);
+                cs.base_max_capacitor = Some((proj_max_cap / env_c).max(0.0));
+                if let Some(map) = baseline_provenance_opt.as_deref_mut() {
+                    map.entry(cycle.ship_id).or_default().max_capacitor =
+                        BaselineProvenance::ModuleCapHydration;
+                }
+            }
         }
     }
     if cycle.cap_need_per_cycle > 0.0 {
@@ -1078,6 +1101,7 @@ pub(in crate::system_actor) fn handle_add_module_cycle_with_options_collecting(
             .map(|db| db.clock().now_unix_secs())
             .unwrap_or(0);
     }
+    cycle.classify_special_module_kind_if_unset(sde_opt.as_deref());
     active_module_cycles.push(cycle);
     reconcile_tackle_and_bubbles_collecting(
         solar_system_id, ballpark,
@@ -1501,7 +1525,7 @@ impl SystemHandle {
         {
             return Some(dest);
         }
-        self.view().balls.get(&ship_id).and_then(|b| match b.mode {
+        self.view().movement_mode(ship_id).and_then(|mode| match *mode {
             MovementMode::Warp { destination, phase, .. }
                 if phase != eve_destiny::WarpPhase::Aligning =>
             {
@@ -1512,8 +1536,8 @@ impl SystemHandle {
     }
 
     pub fn is_ball_aligning_warp_sync(&self, ship_id: BallId) -> bool {
-        self.view().balls.get(&ship_id).is_some_and(|b| {
-            matches!(b.mode, MovementMode::Warp { phase: eve_destiny::WarpPhase::Aligning, .. })
+        self.view().movement_mode(ship_id).is_some_and(|mode| {
+            matches!(mode, MovementMode::Warp { phase: eve_destiny::WarpPhase::Aligning, .. })
         })
     }
 
@@ -1778,6 +1802,8 @@ pub(in crate::system_actor) fn spawn_static_ball_with_meta_in_actor(
     exec_ctx.ballpark.combat_states.remove(&ball_id);
     exec_ctx.actor_st.base_scramble_strengths.remove(&ball_id);
     exec_ctx.actor_st.base_core_strengths.remove(&ball_id);
+    exec_ctx.actor_st.combat_baseline_provenance.remove(&ball_id);
+    exec_ctx.actor_st.fit_projections.remove(&ball_id);
     exec_ctx.actor_st.warp_state.clear_ball(ball_id, true);
     ball.velocity = DVec3::ZERO;
     ball.max_velocity = 0.0;

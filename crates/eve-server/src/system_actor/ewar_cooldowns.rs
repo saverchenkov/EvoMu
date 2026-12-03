@@ -1380,7 +1380,7 @@ impl SystemHandle {
 impl SystemRegistry {
     /// Finds a currently loaded system handle whose [`SystemView`] contains ball `ship_id` lock-free.
     pub fn find_ship_live_handle(&self, ship_id: i64) -> Option<SystemHandle> {
-        self.active_system_handles().into_iter().find(|(_, h)| h.view().balls.contains_key(&ship_id)).map(|(_, h)| h)
+        self.active_system_handles().into_iter().find(|(_, h)| h.view().contains_ball(ship_id)).map(|(_, h)| h)
     }
 
     /// Reads projected EWAR targeting `target_ship_id` lock-free across live [`SystemView`]s.

@@ -692,6 +692,7 @@ fn handle_launch_op(exec_ctx: &mut ActorExecCtx<'_>, op: FighterLaunchActorOp) -
             for s in spawns {
                 let bid = s.squadron.ball_id;
                 exec_ctx.actor_st.fighters.active_fighters.insert(bid, s.squadron);
+                exec_ctx.actor_st.combat_baseline_provenance.remove(&bid);
                 let token = cycles_tackle::spawn_ball_with_combat_in_actor_collecting(
                     exec_ctx.solar_system_id, exec_ctx.ballpark, &mut exec_ctx.actor_st.active_module_cycles,
                     &mut exec_ctx.actor_st.base_scramble_strengths, &mut exec_ctx.actor_st.base_core_strengths,

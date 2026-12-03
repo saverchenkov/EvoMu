@@ -486,12 +486,21 @@ fn set_combat_state_hp_bounds_in_actor(
     let Some(cs) = ctx.ballpark.combat_states.get_mut(&ball_id) else {
         return Ok(false);
     };
+    let env_s = cs.env_max_shield_multiplier.unwrap_or(1.0).max(1e-6);
+    let env_a = cs.env_max_armor_multiplier.unwrap_or(1.0).max(1e-6);
     cs.shield_hp = shield_hp;
     cs.max_shield_hp = max_shield_hp;
+    cs.base_max_shield_hp = Some((max_shield_hp / env_s).max(0.0));
     cs.armor_hp = armor_hp;
     cs.max_armor_hp = max_armor_hp;
+    cs.base_max_armor_hp = Some((max_armor_hp / env_a).max(0.0));
     cs.structure_hp = structure_hp;
     cs.max_structure_hp = max_structure_hp;
+    cs.base_max_structure_hp = Some(max_structure_hp.max(0.0));
+    let prov = ctx.actor_st.combat_baseline_provenance.entry(ball_id).or_default();
+    prov.max_shield_hp = super::BaselineProvenance::ExternalOverride;
+    prov.max_armor_hp = super::BaselineProvenance::ExternalOverride;
+    prov.max_structure_hp = super::BaselineProvenance::ExternalOverride;
     Ok(true)
 }
 
@@ -1066,6 +1075,7 @@ fn clear_removed_ball_actor_state(
     ctx.actor_st.base_core_strengths.remove(&ball_id);
     ctx.actor_st.asteroids.remove(&ball_id);
     ctx.actor_st.fit_projections.remove(&ball_id);
+    ctx.actor_st.combat_baseline_provenance.remove(&ball_id);
     ctx.actor_st
         .tactical
         .active_wubble_debuffs
@@ -2228,6 +2238,7 @@ fn spawn_ball_with_combat_meta_in_actor(
         Some(MovementMode::Warp { .. })
     );
     let is_warp = matches!(ball.mode, MovementMode::Warp { .. });
+    ctx.actor_st.combat_baseline_provenance.remove(&ball_id);
     let deact_guard = ctx.read_deact_hook();
     let tick = super::cycles_tackle::spawn_ball_with_combat_in_actor_collecting(
         ctx.solar_system_id,

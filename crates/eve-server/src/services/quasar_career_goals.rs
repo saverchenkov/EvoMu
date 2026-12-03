@@ -2322,15 +2322,10 @@ pub(crate) fn is_capsuleer_ship_ball_target(
 }
 
 /// Maps `ewar_jamming_type` string labels to AIR Career Program `ewar` `sub_kind` discriminators.
+#[cfg(test)]
 pub(crate) fn ewar_sub_kind_from_jam_type(jam_type: &str) -> Option<&'static str> {
-    match jam_type {
-        "webify" => Some("webify"),
-        "ewTargetPaint" => Some("target_paint"),
-        "warpScramblerMWD" => Some("warp_scramble"),
-        "warpScrambler" | "focusedWarpScrambler" => Some("warp_disrupt"),
-        "ewTrackingDisrupt" | "ewGuidanceDisrupt" => Some("weapon_disrupt"),
-        _ => None,
-    }
+    crate::system_actor::EwarCareerKind::from_jam_type(jam_type)
+        .map(crate::system_actor::EwarCareerKind::as_goal_sub_kind)
 }
 
 /// Records `ewar` career seconds when targeting another capsuleer's ship.
@@ -2338,29 +2333,26 @@ pub(crate) fn record_ewar_career_seconds(
     ctx: &crate::router::ServerContext,
     actor_char_id: i64,
     target_id: i64,
-    jam_type: &str,
+    kind: crate::system_actor::EwarCareerKind,
     duration_s: f64,
 ) {
     if duration_s <= 0.0 || !duration_s.is_finite() {
         return;
     }
-    let Some(sub_kind) = ewar_sub_kind_from_jam_type(jam_type) else {
-        return;
-    };
     if !is_capsuleer_ship_ball_target(&ctx.db, &ctx.sde, target_id, actor_char_id) {
         return;
     }
     let secs = duration_s.round().max(1.0) as u64;
-    record_career_sub_kind(ctx, actor_char_id, "ewar", Some(sub_kind), secs);
+    record_career_sub_kind(ctx, actor_char_id, "ewar", Some(kind.as_goal_sub_kind()), secs);
 }
 
-/// Records `cap_warfare` (`nosferatu` / `neutralizer`) career GJ against another capsuleer's ship.
+/// Records `cap_warfare` (`nosferatu` / `neutralizer` / `cap_transfer`) career GJ against another capsuleer's ship.
 pub(crate) fn record_cap_warfare_career(
     ctx: &crate::router::ServerContext,
     actor_char_id: i64,
     source_ship_id: i64,
     target_id: i64,
-    sub_kind: &str,
+    kind: crate::system_actor::CapWarfareCareerKind,
     gj_amount: f64,
 ) {
     if actor_char_id <= 0
@@ -2377,14 +2369,20 @@ pub(crate) fn record_cap_warfare_career(
         None,
         target_id,
         gj_amount,
-        matches!(sub_kind, "cap_transfer" | "capacitor_transfer"),
+        kind.is_cap_transfer(),
     );
     if !is_capsuleer_ship_ball_target(&ctx.db, &ctx.sde, target_id, actor_char_id) {
         return;
     }
     let gj = gj_amount.round() as u64;
     if gj > 0 {
-        record_career_sub_kind(ctx, actor_char_id, "cap_warfare", Some(sub_kind), gj);
+        record_career_sub_kind(
+            ctx,
+            actor_char_id,
+            "cap_warfare",
+            Some(kind.as_goal_sub_kind()),
+            gj,
+        );
     }
 }
 
@@ -2393,7 +2391,7 @@ pub(crate) fn record_remote_repair_career(
     ctx: &crate::router::ServerContext,
     actor_char_id: i64,
     target_id: i64,
-    sub_kind: &str,
+    kind: crate::system_actor::RemoteRepairCareerKind,
     hp_amount: f64,
 ) {
     if !hp_amount.is_finite() || hp_amount <= 0.0 {
@@ -2411,7 +2409,13 @@ pub(crate) fn record_remote_repair_career(
     }
     let hp = hp_amount.round() as u64;
     if hp > 0 {
-        record_career_sub_kind(ctx, actor_char_id, "remote_repair", Some(sub_kind), hp);
+        record_career_sub_kind(
+            ctx,
+            actor_char_id,
+            "remote_repair",
+            Some(kind.as_goal_sub_kind()),
+            hp,
+        );
     }
 }
 

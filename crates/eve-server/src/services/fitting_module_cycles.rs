@@ -2097,6 +2097,10 @@ fn build_active_module_cycle_sync(
         auto_target_scan_res: params.auto_target_scan_res, crystal_volatility_chance: params.crystal_volatility_chance,
         crystal_volatility_damage: params.crystal_volatility_damage, max_effective_range_m, started_at_unix: ctx.now_unix_secs(),
         origin_scene_epoch: None,
+        special_module_kind: crate::system_actor::SpecialModuleKind::from_sde_type(
+            mod_type,
+            prep.mjd_jump_distance_m.is_some() || prep.mjfg_field_params.is_some(),
+        ),
     }
 }
 
@@ -2389,7 +2393,7 @@ fn finalize_target_combat_hooks(
             char_id,
             ship_id,
             target_id,
-            "neutralizer",
+            crate::system_actor::CapWarfareCareerKind::Neutralizer,
             drained,
         );
     }
@@ -2398,7 +2402,7 @@ fn finalize_target_combat_hooks(
             ctx,
             char_id,
             target_id,
-            "shield_boost",
+            crate::system_actor::RemoteRepairCareerKind::ShieldBoost,
             boosted,
         );
     }

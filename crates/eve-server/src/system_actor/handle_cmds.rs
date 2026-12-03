@@ -276,6 +276,8 @@ pub(in crate::system_actor) fn remove_ball_sync_in_ctx(
     ctx.actor_st.mining_cycles.retain(|_, c| c.ship_id != ball_id);
     ctx.actor_st.base_scramble_strengths.remove(&ball_id);
     ctx.actor_st.base_core_strengths.remove(&ball_id);
+    ctx.actor_st.fit_projections.remove(&ball_id);
+    ctx.actor_st.combat_baseline_provenance.remove(&ball_id);
     ctx.actor_st.protection_registry.remove(&ball_id);
     if !ctx.actor_st.asteroid_templates.contains_key(&ball_id)
         && ctx.actor_st.asteroids.get(&ball_id).is_some_and(|a| a.belt_id <= 0)
@@ -372,6 +374,11 @@ pub(in crate::system_actor) fn spawn_ball_with_meta_in_ctx(
     if ctx.ballpark.balls.contains_key(&ball_id) {
         let _ = ctx.ballpark.remove_ball(ball_id);
     }
+    super::activation_ops::init_provenance_for_spawn_combat_state(
+        &mut ctx.actor_st.combat_baseline_provenance,
+        ball_id,
+        &combat_state,
+    );
     if matches!(ball.mode, MovementMode::Rigid) {
         ctx.ballpark.add_static_ball_with_meta(ball.clone(), slim_meta);
         ctx.ballpark.combat_states.insert(ball_id, combat_state);
@@ -394,6 +401,11 @@ pub(in crate::system_actor) fn spawn_ball_with_combat_in_ctx(ctx: &mut BallOpsCt
     if ctx.ballpark.balls.contains_key(&ball_id) {
         let _ = ctx.ballpark.remove_ball(ball_id);
     }
+    super::activation_ops::init_provenance_for_spawn_combat_state(
+        &mut ctx.actor_st.combat_baseline_provenance,
+        ball_id,
+        &combat_state,
+    );
     if let Some(meta) = existing_meta {
         ctx.ballpark.set_ball_slim_meta(ball_id, meta);
     } else {
@@ -418,9 +430,16 @@ pub(in crate::system_actor) fn update_combat_state_in_ctx(
         let Some(cs) = ctx.ballpark.combat_states.get_mut(&ball_id) else {
             return false;
         };
+        let prev_cs = cs.clone();
         let prev_scram = cs.warp_scramble_strength;
         let prev_core = cs.warp_core_strength;
         mutator(cs);
+        super::activation_ops::update_provenance_for_combat_state_write(
+            &mut ctx.actor_st.combat_baseline_provenance,
+            ball_id,
+            Some(&prev_cs),
+            cs,
+        );
         (prev_scram, prev_core, cs.warp_scramble_strength, cs.warp_core_strength)
     };
     if updated_scram != prev_scram || updated_core != prev_core {
@@ -498,19 +517,26 @@ pub(in crate::system_actor) fn apply_direct_combat_damage_in_ctx(
 
 pub(in crate::system_actor) fn sync_ship_ballpark_stats_in_ctx(ctx: &mut BallOpsCtx<'_>, ball_id: BallId, fresh: &CombatState) -> bool {
     let prev_max_vel = ctx.ballpark.balls.get(&ball_id).map(|b| b.max_velocity);
+    let prov = ctx.actor_st.combat_baseline_provenance.entry(ball_id).or_default();
     let Some(cs) = ctx.ballpark.combat_states.get_mut(&ball_id) else {
         return false;
     };
-    cs.base_max_velocity = fresh.base_max_velocity;
-    cs.base_mass = fresh.base_mass;
-    cs.base_inertia = fresh.base_inertia;
-    cs.base_signature_radius = fresh.base_signature_radius;
-    cs.base_max_shield_hp = fresh.base_max_shield_hp;
-    cs.base_max_armor_hp = fresh.base_max_armor_hp;
-    cs.base_max_structure_hp = fresh.base_max_structure_hp;
-    cs.base_max_capacitor = fresh.base_max_capacitor;
+    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_max_velocity, 0.0, &mut prov.max_velocity, fresh.base_max_velocity, 0.0);
+    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_mass, 0.0, &mut prov.mass, fresh.base_mass, 0.0);
+    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_inertia, 0.0, &mut prov.inertia, fresh.base_inertia, 0.0);
+    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_signature_radius, cs.signature_radius, &mut prov.signature_radius, fresh.base_signature_radius, 0.0);
+    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_max_shield_hp, cs.max_shield_hp, &mut prov.max_shield_hp, fresh.base_max_shield_hp, 0.0);
+    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_max_armor_hp, cs.max_armor_hp, &mut prov.max_armor_hp, fresh.base_max_armor_hp, 0.0);
+    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_max_structure_hp, cs.max_structure_hp, &mut prov.max_structure_hp, fresh.base_max_structure_hp, 0.0);
+    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_max_capacitor, cs.max_capacitor, &mut prov.max_capacitor, fresh.base_max_capacitor, 0.0);
     cs.shield_recharge_time_ms = fresh.shield_recharge_time_ms;
-    cs.base_capacitor_recharge_time_ms = fresh.base_capacitor_recharge_time_ms;
+    super::activation_ops::apply_provenance_baseline_opt(
+        &mut cs.base_capacitor_recharge_time_ms,
+        cs.capacitor_recharge_time_ms,
+        &mut prov.capacitor_recharge_time_ms,
+        fresh.base_capacitor_recharge_time_ms,
+        0.0,
+    );
     cs.base_shield_resonance = fresh.base_shield_resonance;
     cs.base_armor_resonance = fresh.base_armor_resonance;
     cs.base_structure_resonance = fresh.base_structure_resonance;
@@ -2232,10 +2258,12 @@ impl SystemHandle {
         ).unwrap_or_default()
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare_disconnected_warp_sync(
-        &self, ship_id: BallId, _type_id: u32, _radius: f64, _mass: f64,
-        _inertia: f64, _max_velocity: f64, warp_speed_au_s: f64, current_pos: DVec3, dest: DVec3,
+        &self,
+        ship_id: BallId,
+        warp_speed_au_s: f64,
+        current_pos: DVec3,
+        dest: DVec3,
     ) {
         let _ = ball_ops::dispatch_actor_sync_reply_with_deadline(
             self, "PrepareDisconnectedWarp", ACTOR_CMD_TIMEOUT, (),

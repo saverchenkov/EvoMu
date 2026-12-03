@@ -576,6 +576,7 @@ impl SystemContentSeedContext<'_> {
         let ball_id = ball.id;
         let sde_opt = self.sde.cloned();
         let db_opt = self.db.cloned();
+        self.actor_state.combat_baseline_provenance.remove(&ball_id);
         super::cycles_tackle::spawn_ball_with_combat_in_actor_collecting(
             self.ballpark.solar_system_id,
             self.ballpark,

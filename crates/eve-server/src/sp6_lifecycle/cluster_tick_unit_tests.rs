@@ -4183,7 +4183,7 @@ async fn finalize_expired_disconnected_ship_aborts_when_consumed_or_held_for_rec
         pre_warp_position: Some([pos.x, pos.y, pos.z]),
         last_velocity: [0.0, 0.0, 0.0],
         remove_at_unix: now.saturating_sub(1),
-        removed_from_space: true,
+        removed_from_space: false,
     };
     with_mut_sp6_state(&ctx.db, |st| {
         st.disconnected_ships.insert(char_id, disc.clone());
@@ -4210,7 +4210,24 @@ async fn finalize_expired_disconnected_ship_aborts_when_consumed_or_held_for_rec
         "aborted finalization under ReconnectHoldGuard must reset removed_from_space = false"
     );
 
-    // Case 2: `reconnect_character_in_space_sync` has already consumed `disconnected_ships[char_id]`
+    // Case 2: Already-claimed `removed_from_space: true` entry is idempotently ignored without touching live ball.
+    with_mut_sp6_state(&ctx.db, |st| {
+        if let Some(d) = st.disconnected_ships.get_mut(&char_id) {
+            d.removed_from_space = true;
+        }
+    });
+    super::super::disconnect_hold::finalize_expired_disconnected_ship(&ctx, disc.clone());
+    assert!(
+        sys.get_ball_snapshot(ship_id).await.unwrap().is_some(),
+        "already-claimed removed_from_space=true entry must not touch live ship ball"
+    );
+    with_mut_sp6_state(&ctx.db, |st| {
+        if let Some(d) = st.disconnected_ships.get_mut(&char_id) {
+            d.removed_from_space = false;
+        }
+    });
+
+    // Case 3: `reconnect_character_in_space_sync` has already consumed `disconnected_ships[char_id]`
     // while `ReconnectHoldGuard` is still held -> finalization must abort before touching the live ball or `leave_space_in_snap`.
     crate::sp6_lifecycle::reconnect_character_in_space_sync(&ctx, char_id)
         .expect("reconnect succeeds");
@@ -4297,7 +4314,6 @@ async fn is_disconnected_ship_valid_queries_reconnect_hold_post_session_read() {
             Some(&ctx),
             char_id,
             &disc,
-            true,
         );
         let tx = super::super::disconnect_hold::is_disconnected_ship_valid(
             snap.items.contains_key(&ship_id),
@@ -4309,7 +4325,6 @@ async fn is_disconnected_ship_valid_queries_reconnect_hold_post_session_read() {
             Some(&ctx),
             char_id,
             &disc,
-            true,
         );
         (r, tx)
     });
@@ -5262,4 +5277,74 @@ fn populate_persisted_space_objects_mid_warp_advances_tick_and_tracks_warp_finis
         "DisconnectedEmergencyWarp must not populate pending_warp_finished upon landing"
     );
 }
+
+#[tokio::test]
+async fn cluster_tick_avoids_sp6_cow_clone_when_lifecycle_entries_require_no_mutation() {
+    let ctx = ServerContext::with_repository(Arc::new(eve_db::WorldRepository::with_demo_seed()));
+    ctx.set_clock(Arc::new(eve_db::VirtualServerClock::with_fixed_base(
+        1_800_000_000,
+    )));
+    let char_id = 90_000_001_i64;
+    let sys_id = 30_000_142_u32;
+    let now = ctx.now_unix();
+    let dt_sec = ctx.systems.downtime_utc_secs_of_day();
+    let ship_id = ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&char_id).unwrap();
+        ch.solar_system_id = sys_id;
+        ch.station_id = None;
+        ch.structure_id = None;
+        let sid = ch.active_ship_id;
+        if let Some(it) = snap.items.get_mut(&sid) {
+            it.location_id = i64::from(sys_id);
+        }
+        let st = snap.sp6_lifecycle.as_inner_mut();
+        st.last_downtime_day_idx = Some(now.saturating_sub(dt_sec) / 86_400);
+        st.disconnected_ships.insert(
+            char_id,
+            DisconnectedShipEntry {
+                char_id,
+                ship_id: sid,
+                ship_type_id: 587,
+                solar_system_id: sys_id,
+                disconnected_at_unix: now,
+                last_position: [100_000.0, 0.0, 0.0],
+                emergency_warp_dest: None,
+                pre_warp_position: None,
+                last_velocity: [0.0, 0.0, 0.0],
+                remove_at_unix: now + 60,
+                removed_from_space: false,
+            },
+        );
+        sid
+    });
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    sys.spawn_ball(eve_destiny::Ball {
+        id: ship_id,
+        type_id: 587,
+        position: eve_destiny::DVec3::new(100_000.0, 0.0, 0.0),
+        velocity: eve_destiny::DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 2.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: eve_destiny::MovementMode::Stop,
+    })
+    .await
+    .expect("spawn ball");
+
+    let ptr_before = ctx
+        .db
+        .with_snapshot(|snap| std::ptr::from_ref(&*snap.sp6_lifecycle) as usize);
+    ctx.advance_secs(5);
+    tick_background_cluster_with_step(&ctx, 5).await;
+    let ptr_after = ctx
+        .db
+        .with_snapshot(|snap| std::ptr::from_ref(&*snap.sp6_lifecycle) as usize);
+    assert_eq!(
+        ptr_before, ptr_after,
+        "idle cluster tick over valid unexpired disconnected ship must not CoW-clone Sp6PersistedState (`RT-97`)"
+    );
+}
+
 

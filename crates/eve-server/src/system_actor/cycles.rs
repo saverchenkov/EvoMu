@@ -1129,8 +1129,9 @@ pub(crate) fn step_cycles_with_reservations_collecting(
                                 char_id: cid,
                                 source_ship_id: cycle.ship_id,
                                 target_id,
-                                activity_kind: "cap_warfare",
-                                sub_kind: "nosferatu",
+                                kind: super::CareerProgressKind::CapWarfare(
+                                    super::CapWarfareCareerKind::Nosferatu,
+                                ),
                                 amount: nos_transferred,
                             });
                         }
@@ -1142,26 +1143,28 @@ pub(crate) fn step_cycles_with_reservations_collecting(
                             char_id: cid,
                             source_ship_id: cycle.ship_id,
                             target_id,
-                            activity_kind: "remote_repair",
-                            sub_kind: "armor_repair",
+                            kind: super::CareerProgressKind::RemoteRepair(
+                                super::RemoteRepairCareerKind::ArmorRepair,
+                            ),
                             amount: remote_armor_repaired,
                         });
                     }
                 }
                 if let Some(cid) = cycle.owner_char_id {
                     if let Some(mt) = sde_opt.as_ref().and_then(|s| s.types.get(&cycle.module_type_id)) {
-                        if let Some(jam_t) = crate::services::inventory_fitting::fitting_ewar_capital::ewar_jamming_type(
+                        if let Some(ewar_kind) = crate::services::inventory_fitting::fitting_ewar_capital::ewar_jamming_type(
                             mt,
                             cycle.ammo_type_id,
                             cycle.disables_target_mwd_mjd,
                             cycle.hic_bubble_radius_m,
-                        ) {
+                        )
+                        .and_then(super::EwarCareerKind::from_jam_type)
+                        {
                             pending_cycle_actions.push(PendingCycleAction::CareerProgressEvent {
                                 char_id: cid,
                                 source_ship_id: cycle.ship_id,
                                 target_id,
-                                activity_kind: "ewar",
-                                sub_kind: jam_t,
+                                kind: super::CareerProgressKind::Ewar(ewar_kind),
                                 amount: cycle.duration_s,
                             });
                         }
@@ -1476,8 +1479,9 @@ pub(crate) fn step_cycles_with_reservations_collecting(
                                     char_id: cid,
                                     source_ship_id: cycle.ship_id,
                                     target_id,
-                                    activity_kind: "cap_warfare",
-                                    sub_kind: "neutralizer",
+                                    kind: super::CareerProgressKind::CapWarfare(
+                                        super::CapWarfareCareerKind::Neutralizer,
+                                    ),
                                     amount: rollover_cap_drained,
                                 });
                             }
@@ -1486,8 +1490,9 @@ pub(crate) fn step_cycles_with_reservations_collecting(
                                     char_id: cid,
                                     source_ship_id: cycle.ship_id,
                                     target_id,
-                                    activity_kind: "cap_warfare",
-                                    sub_kind: "cap_transfer",
+                                    kind: super::CareerProgressKind::CapWarfare(
+                                        super::CapWarfareCareerKind::CapTransfer,
+                                    ),
                                     amount: rollover_cap_transferred,
                                 });
                             }
@@ -1496,8 +1501,9 @@ pub(crate) fn step_cycles_with_reservations_collecting(
                                     char_id: cid,
                                     source_ship_id: cycle.ship_id,
                                     target_id,
-                                    activity_kind: "remote_repair",
-                                    sub_kind: "shield_boost",
+                                    kind: super::CareerProgressKind::RemoteRepair(
+                                        super::RemoteRepairCareerKind::ShieldBoost,
+                                    ),
                                     amount: rollover_shield_repaired,
                                 });
                             }
@@ -2926,137 +2932,3 @@ fn flush_pending_cycle_damage_notifications_in_scene(
 #[cfg(test)]
 #[path = "cycles_tests.rs"]
 mod cycles_tests;
-
-#[cfg(test)]
-mod remote_cap_transfer_tests {
-    use super::*;
-    use eve_destiny::{Ball, Ballpark, CombatState, MovementMode};
-    use eve_sde::SdeRegistry;
-    use glam::DVec3;
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    #[test]
-    fn remote_cap_transfer_rollover_emits_career_progress_event() {
-        let mut bp = Ballpark::new(30_000_142);
-        let src_ship = 91_001_i64;
-        let tgt_dread = 91_002_i64;
-        let blocked_tgt = 91_003_i64;
-        for (id, tid, pos) in [
-            (src_ship, 587_u32, DVec3::ZERO),
-            (tgt_dread, 19_720_u32, DVec3::new(1_000.0, 0.0, 0.0)),
-            (blocked_tgt, 19_720_u32, DVec3::new(1_500.0, 0.0, 0.0)),
-        ] {
-            bp.add_ball(Ball {
-                id,
-                type_id: tid,
-                position: pos,
-                velocity: DVec3::ZERO,
-                max_velocity: 350.0,
-                inertia: 1.0,
-                mass: 1_000_000.0,
-                radius: 40.0,
-                speed_fraction: 0.0,
-                mode: MovementMode::Stop,
-            });
-        }
-        bp.combat_states.insert(
-            src_ship,
-            CombatState {
-                capacitor: 5_000.0,
-                max_capacitor: 5_000.0,
-                ..CombatState::default()
-            },
-        );
-        bp.combat_states.insert(
-            tgt_dread,
-            CombatState {
-                capacitor: 0.0,
-                max_capacitor: 120_000.0,
-                ..CombatState::default()
-            },
-        );
-        bp.combat_states.insert(
-            blocked_tgt,
-            CombatState {
-                capacitor: 0.0,
-                max_capacitor: 120_000.0,
-                disallow_assistance: true,
-                ..CombatState::default()
-            },
-        );
-        let mut cycles = vec![
-            ActiveModuleCycle {
-                ship_id: src_ship,
-                owner_char_id: Some(90_000_001),
-                module_id: 92_001,
-                module_type_id: 3558,
-                target_id: Some(tgt_dread),
-                remote_cap_amount: 500.0,
-                remote_optimal: 10_000.0,
-                remote_falloff: 5_000.0,
-                duration_s: 1.0,
-                repeat: 1,
-                ..Default::default()
-            },
-            ActiveModuleCycle {
-                ship_id: src_ship,
-                owner_char_id: Some(90_000_001),
-                module_id: 92_002,
-                module_type_id: 3558,
-                target_id: Some(blocked_tgt),
-                remote_cap_amount: 500.0,
-                remote_optimal: 10_000.0,
-                remote_falloff: 5_000.0,
-                duration_s: 1.0,
-                repeat: 1,
-                ..Default::default()
-            },
-        ];
-        let mut pending_disruptors = Vec::new();
-        let mut nanite_repairs = Vec::new();
-        let mut heat = HashMap::new();
-        let mut rah_accum = HashMap::new();
-        let mut pending_actions = Vec::new();
-        let sde_opt: Option<Arc<SdeRegistry>> = None;
-        let db_opt: Option<Arc<eve_db::WorldRepository>> = None;
-        let rng_opt: Option<Arc<crate::rng::MechanicRng>> = None;
-        step_cycles_and_capacitor(
-            bp.solar_system_id,
-            &mut bp,
-            &mut cycles,
-            &mut pending_disruptors,
-            &mut nanite_repairs,
-            &mut heat,
-            &mut rah_accum,
-            &HashMap::new(),
-            &HashMap::new(),
-            &sde_opt,
-            &db_opt,
-            &rng_opt,
-            &mut crate::services::tactical_modules::TacticalSystemRuntime::default(),
-            &mut pending_actions,
-            1.0,
-            None,
-        );
-        assert!(pending_actions.iter().any(|a| matches!(
-            a,
-            PendingCycleAction::CareerProgressEvent {
-                char_id: 90_000_001,
-                source_ship_id,
-                target_id,
-                activity_kind: "cap_warfare",
-                sub_kind: "cap_transfer",
-                amount,
-            } if *source_ship_id == src_ship && *target_id == tgt_dread && *amount > 400.0
-        )));
-        assert!(!pending_actions.iter().any(|a| matches!(
-            a,
-            PendingCycleAction::CareerProgressEvent {
-                target_id,
-                sub_kind: "cap_transfer",
-                ..
-            } if *target_id == blocked_tgt
-        )));
-    }
-}

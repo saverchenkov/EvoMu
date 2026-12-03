@@ -553,18 +553,14 @@ async fn system_registry_actor_commands_tidi_ecm_burst_warp_reconcile_and_hooks(
 
     // Disconnected warp sync: already within <= 5000m threshold vs distant target (> 5000m initiates warp & stays in warp)
     let arrived_dest = DVec3::new(1_000.0, 0.0, 0.0);
-    handle.prepare_disconnected_warp_sync(
-        ship_1, 587, 60.0, 2_000_000.0, 2.0, 400.0, 3.0, DVec3::ZERO, arrived_dest,
-    );
+    handle.prepare_disconnected_warp_sync(ship_1, 3.0, DVec3::ZERO, arrived_dest);
     let (pos1, arrived1) = handle.reconcile_disconnected_warp_sync(ship_1, arrived_dest);
     assert!(arrived1 && (pos1 - arrived_dest).length() < 1e-6);
     assert!(matches!(handle.get_ball_snapshot(ship_1).await.unwrap().unwrap().1.mode, MovementMode::Stop));
 
     let far_dest = DVec3::new(500_000_000.0, 0.0, 0.0);
     let pre_warp_pos2 = handle.get_ball_snapshot(ship_2).await.unwrap().unwrap().1.position;
-    handle.prepare_disconnected_warp_sync(
-        ship_2, 587, 60.0, 2_000_000.0, 2.0, 400.0, 3.0, pre_warp_pos2, far_dest,
-    );
+    handle.prepare_disconnected_warp_sync(ship_2, 3.0, pre_warp_pos2, far_dest);
     let (pos2, arrived2) = handle.reconcile_disconnected_warp_sync(ship_2, far_dest);
     assert!(!arrived2 && (pos2 - pre_warp_pos2).length() < 1e-6);
 

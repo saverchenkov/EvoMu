@@ -3963,3 +3963,107 @@ async fn spawn_static_ball_with_meta_inserts_rigid_static_without_combat_state()
     let _ = handle.query_current_tick().await;
     assert!(handle.get_ball_snapshot(cancelled_id).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn fit_projection_baseline_provenance_handles_equal_refits_magic_overrides_and_cap_hydration() {
+    let reg = SystemRegistry::new();
+    let handle = reg.get_or_spawn(30_000_142);
+    let ship_id: BallId = 920_101;
+    let mod_id: ItemId = 920_201;
+    handle
+        .spawn_ball(make_tackle_ball(ship_id, 587, DVec3::ZERO))
+        .await
+        .unwrap();
+    handle
+        .set_combat_state(ship_id, CombatState::default())
+        .await
+        .unwrap();
+
+    let mk_proj = |rev: u64, ship_type_id: u32, max_cap: f64, shield_hp: f64, cap_rech: f64| eve_dogma::FitProjection {
+        rev: eve_dogma::FitRev(rev),
+        ship_id,
+        ship_type_id,
+        active_stance_type_id: None,
+        last_stance_switch_ms: None,
+        baseline: eve_dogma::CombatBaseline {
+            max_velocity: 350.0,
+            mass: 1_200_000.0,
+            agility: 2.5,
+            signature_radius: 40.0,
+            max_shield_hp: shield_hp,
+            max_armor_hp: 500.0,
+            max_structure_hp: 400.0,
+            max_capacitor: max_cap,
+            shield_recharge_time_ms: 100_000.0,
+            capacitor_recharge_time_ms: cap_rech,
+            shield_resonance: [1.0; 4],
+            armor_resonance: [1.0; 4],
+            structure_resonance: [1.0; 4],
+            warp_speed_au_s: 5.0,
+            max_locked_targets: 4,
+            max_target_range: 25_000.0,
+            scan_resolution: 500.0,
+        },
+        propulsion: None,
+        modules: HashMap::new(),
+    };
+
+    // 1. Module hydration before fit projection (ModuleCapHydration, not ExternalOverride)
+    // is cleanly replaced when the first FitProjection arrives (even if cap < 250 or == 250).
+    handle
+        .add_module_cycle(ActiveModuleCycle {
+            ship_id,
+            module_id: mod_id,
+            module_type_id: 484,
+            duration_s: 5.0,
+            effective_max_capacitor: Some(600.0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!((handle.get_combat_state(ship_id).await.unwrap().unwrap().max_capacitor - 600.0).abs() < 1e-6);
+    assert!(handle.apply_fit_projection(ship_id, mk_proj(1, 587, 320.0, 400.0, 90_000.0)).await);
+    let cs1 = handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!((cs1.base_max_capacitor.unwrap() - 320.0).abs() < 1e-6);
+    assert!((cs1.max_capacitor - 320.0).abs() < 1e-6);
+
+    // 2. Active environment multiplier while provenance is FitOrHull must NOT be misread as an override
+    // when a subsequent refit has the exact same baseline (or updates it).
+    handle
+        .modify_combat_state(ship_id, |cs| {
+            cs.env_max_shield_multiplier = Some(1.5);
+            cs.env_max_cap_multiplier = Some(1.25);
+            cs.recompute_combat_attributes();
+        })
+        .await
+        .unwrap();
+    assert!(handle.apply_fit_projection(ship_id, mk_proj(2, 587, 320.0, 400.0, 90_000.0)).await);
+    let cs2 = handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!((cs2.base_max_shield_hp.unwrap() - 400.0).abs() < 1e-6);
+    assert!((cs2.max_shield_hp - 600.0).abs() < 1e-6);
+    assert!((cs2.base_max_capacitor.unwrap() - 320.0).abs() < 1e-6);
+    assert!((cs2.max_capacitor - 400.0).abs() < 1e-6);
+
+    // 3. Explicit ExternalOverride (even lowering cap to magic 250.0 and recharge to 120_000.0)
+    // persists across refits on the same hull until hull changes.
+    handle
+        .modify_combat_state(ship_id, |cs| {
+            cs.env_max_cap_multiplier = None;
+            cs.base_max_capacitor = Some(250.0);
+            cs.base_capacitor_recharge_time_ms = Some(120_000.0);
+            cs.recompute_combat_attributes();
+        })
+        .await
+        .unwrap();
+    assert!(handle.apply_fit_projection(ship_id, mk_proj(3, 587, 320.0, 450.0, 90_000.0)).await);
+    let cs3 = handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!((cs3.base_max_capacitor.unwrap() - 250.0).abs() < 1e-6);
+    assert!((cs3.base_capacitor_recharge_time_ms.unwrap() - 120_000.0).abs() < 1e-6);
+    assert!((cs3.base_max_shield_hp.unwrap() - 450.0).abs() < 1e-6);
+
+    // 4. Hull change clears ExternalOverride provenance and adopts new hull baselines.
+    assert!(handle.apply_fit_projection(ship_id, mk_proj(4, 588, 700.0, 800.0, 80_000.0)).await);
+    let cs4 = handle.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!((cs4.base_max_capacitor.unwrap() - 700.0).abs() < 1e-6);
+    assert!((cs4.base_capacitor_recharge_time_ms.unwrap() - 80_000.0).abs() < 1e-6);
+}

@@ -2,8 +2,8 @@
 
 use super::{
     ActiveModuleCycle, ActiveNaniteRepair, AsteroidState, ClusterNodeRegistry,
-    MiningExtractionResult, PendingAnchoringDisruptor, PendingCycleAction, SystemActorState,
-    SystemCommand, TestAccessOp, TickBroadcast, DEFAULT_NODE_LOAD_TIDI_THRESHOLD,
+    MiningExtractionResult, PendingAnchoringDisruptor, PendingCycleAction, SpecialModuleKind,
+    SystemActorState, SystemCommand, TestAccessOp, TickBroadcast, DEFAULT_NODE_LOAD_TIDI_THRESHOLD,
 };
 use crate::system_actor::{NpcRuntimeMutOp, ScannerProbeMutOp};
 use glam::DVec3;
@@ -2732,6 +2732,7 @@ fn system_view_from_ballpark_captures_kinematics_flags_damage_modules_and_grids(
         module_id: 1,
         module_type_id: 33400,
         effect_name: "bastion".into(),
+        special_module_kind: SpecialModuleKind::Bastion,
         ..ActiveModuleCycle::default()
     });
     st.active_module_cycles.push(ActiveModuleCycle {
@@ -2739,6 +2740,7 @@ fn system_view_from_ballpark_captures_kinematics_flags_damage_modules_and_grids(
         module_id: 2,
         module_type_id: 27951,
         effect_name: "triage".into(),
+        special_module_kind: SpecialModuleKind::Triage,
         ..ActiveModuleCycle::default()
     });
     st.active_module_cycles.push(ActiveModuleCycle {
@@ -2746,6 +2748,7 @@ fn system_view_from_ballpark_captures_kinematics_flags_damage_modules_and_grids(
         module_id: 3,
         module_type_id: 20280,
         effect_name: "siege".into(),
+        special_module_kind: SpecialModuleKind::Siege,
         ..ActiveModuleCycle::default()
     });
     st.active_module_cycles.push(ActiveModuleCycle {
@@ -2753,6 +2756,7 @@ fn system_view_from_ballpark_captures_kinematics_flags_damage_modules_and_grids(
         module_id: 4,
         module_type_id: 28583,
         effect_name: "industrialCore".into(),
+        special_module_kind: SpecialModuleKind::IndustrialCore,
         ..ActiveModuleCycle::default()
     });
     st.active_module_cycles.push(ActiveModuleCycle {
@@ -2761,8 +2765,47 @@ fn system_view_from_ballpark_captures_kinematics_flags_damage_modules_and_grids(
         module_type_id: 4383,
         effect_name: "microJumpDrive".into(),
         mjd_jump_distance_m: Some(100_000.0),
+        special_module_kind: SpecialModuleKind::MicroJump,
         ..ActiveModuleCycle::default()
     });
+
+    // Verify effect-ID classification works independent of hardcoded type_ids or effect strings (`RT-50`).
+    let custom_inv = |eff_id: u16| eve_sde::InvType {
+        type_id: 999_999,
+        group_id: 0,
+        category_id: 7,
+        name: "CustomModule".into(),
+        mass: 0.0,
+        volume: 5.0,
+        capacity: 0.0,
+        radius: 0.0,
+        base_price: 0.0,
+        published: true,
+        portion_size: 1,
+        market_group_id: None,
+        race_id: None,
+        faction_id: None,
+        variation_parent_type_id: None,
+        description_id: None,
+        icon_id: None,
+        graphic_id: None,
+        sound_id: None,
+        meta_group_id: None,
+        meta_level: None,
+        tech_level: None,
+        default_effect_id: None,
+        description: String::new(),
+        effect_ids: vec![12, 16, eff_id],
+        default_attributes: std::collections::HashMap::new(),
+    };
+    assert_eq!(SpecialModuleKind::from_sde_type(&custom_inv(6658), false), SpecialModuleKind::Bastion);
+    assert_eq!(SpecialModuleKind::from_sde_type(&custom_inv(6581), false), SpecialModuleKind::Triage);
+    assert_eq!(SpecialModuleKind::from_sde_type(&custom_inv(6582), false), SpecialModuleKind::Siege);
+    assert_eq!(SpecialModuleKind::from_sde_type(&custom_inv(4575), false), SpecialModuleKind::IndustrialCore);
+    assert_eq!(SpecialModuleKind::from_sde_type(&custom_inv(8119), false), SpecialModuleKind::IndustrialCore);
+    assert_eq!(SpecialModuleKind::from_sde_type(&custom_inv(4921), false), SpecialModuleKind::MicroJump);
+    assert_eq!(SpecialModuleKind::from_sde_type(&custom_inv(6208), false), SpecialModuleKind::MicroJump);
+    assert_eq!(SpecialModuleKind::from_sde_type(&custom_inv(12126), false), SpecialModuleKind::MicroJump);
 
     let view = SystemView::from_ballpark(&bp, Some(&st), 0.5, None);
     assert_eq!(view.solar_system_id, 30_000_142);

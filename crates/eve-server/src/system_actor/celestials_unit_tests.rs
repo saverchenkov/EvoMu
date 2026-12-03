@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::router::ServerContext;
-use crate::system_actor::{ActiveModuleCycle, ActiveNaniteRepair, AsteroidState};
+use crate::system_actor::{ActiveModuleCycle, ActiveNaniteRepair, AsteroidState, SpecialModuleKind};
 use eve_db::{InventoryFlag, InventoryItemRecord, WorldRepository};
 use eve_destiny::{Ball, CombatState, DamageVector, DestinyEvent, MovementMode, SlimItemMeta, TargetLock};
 use eve_sde::SdeRegistry;
@@ -257,6 +257,7 @@ async fn module_cycle_queries_nanite_repairs_and_try_remove_ball_cleanup_work() 
             module_type_id: 28583,
             duration_s: 60.0,
             repeat: 1,
+            special_module_kind: SpecialModuleKind::IndustrialCore,
             ..Default::default()
         };
         st.active_module_cycles.push(c_ind);
@@ -1266,6 +1267,7 @@ async fn system_handle_async_commands_asteroids_ecm_nanite_bubbles_and_hooks() {
             module_id: 715_001,
             module_type_id: 42_890, // Industrial Core variant
             target_id: Some(b2),
+            special_module_kind: SpecialModuleKind::IndustrialCore,
             damage_vector: DamageVector {
                 em: 50.0,
                 thermal: 0.0,

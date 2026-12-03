@@ -826,11 +826,6 @@ async fn update_state_request_respects_warp_provenance_and_clears_landed_or_canc
     sys_h.insert_active_warp_for_test(88701, 9421);
     sys_h.prepare_disconnected_warp_sync(
         88701,
-        588,
-        40.0,
-        1_000_000.0,
-        1.0,
-        300.0,
         3.0,
         DVec3::ZERO,
         DVec3::new(1_000_000.0, 0.0, 0.0),

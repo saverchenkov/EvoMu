@@ -219,9 +219,71 @@ pub struct ActiveModuleCycle {
     /// Captured session `scene_epoch` of the owning pilot when this cycle was accepted (`#1190`).
     /// `None` for NPCs, structures, or synthetically constructed cycles without a pilot session.
     pub origin_scene_epoch: Option<u64>,
+    /// Pre-classified special self-module category populated on cycle creation from SDE dogma effect IDs (`RT-50`).
+    pub special_module_kind: SpecialModuleKind,
+}
+
+/// Pre-classified special self-module category stored on [`ActiveModuleCycle`] (`RT-50`),
+/// avoiding per-rebuild string lowercasing/matching and hardcoded type-ID checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SpecialModuleKind {
+    #[default]
+    None,
+    Bastion,
+    Triage,
+    Siege,
+    IndustrialCore,
+    MicroJump,
+}
+
+impl SpecialModuleKind {
+    /// Classifies a module type once at cycle creation using SDE dogma effect IDs.
+    pub fn from_sde_type(inv_type: &eve_sde::InvType, has_mjd_or_mjfg_params: bool) -> Self {
+        const EFFECT_BASTION: u16 = 6658;
+        const EFFECT_TRIAGE: u16 = 6581;
+        const EFFECT_SIEGE: u16 = 6582;
+        const EFFECT_NPC_SIEGE: u16 = 6885;
+        const EFFECT_INDUSTRIAL_CORE: u16 = 4575;
+        const EFFECT_COMPACT_INDUSTRIAL_CORE: u16 = 8119;
+        const EFFECT_NPC_INDUSTRIAL_CORE: u16 = 12002;
+        const EFFECT_MJD: u16 = 4921;
+        const EFFECT_MJFD: u16 = 6208;
+        const EFFECT_CAPITAL_MJFD: u16 = 12126;
+
+        for &eff_id in &inv_type.effect_ids {
+            match eff_id {
+                EFFECT_BASTION => return Self::Bastion,
+                EFFECT_TRIAGE => return Self::Triage,
+                EFFECT_SIEGE | EFFECT_NPC_SIEGE => return Self::Siege,
+                EFFECT_INDUSTRIAL_CORE | EFFECT_COMPACT_INDUSTRIAL_CORE | EFFECT_NPC_INDUSTRIAL_CORE => {
+                    return Self::IndustrialCore;
+                }
+                EFFECT_MJD | EFFECT_MJFD | EFFECT_CAPITAL_MJFD => return Self::MicroJump,
+                _ => {}
+            }
+        }
+        if has_mjd_or_mjfg_params {
+            Self::MicroJump
+        } else {
+            Self::None
+        }
+    }
 }
 
 impl ActiveModuleCycle {
+    /// Populates `special_module_kind` once from SDE effect IDs or MJD/MJFG parameters if still `None`.
+    pub(crate) fn classify_special_module_kind_if_unset(&mut self, sde: Option<&eve_sde::SdeRegistry>) {
+        if self.special_module_kind != SpecialModuleKind::None {
+            return;
+        }
+        let has_jump_params = self.mjd_jump_distance_m.is_some() || self.mjfg_field_params.is_some();
+        if let Some(inv_type) = sde.and_then(|s| s.types.get(&self.module_type_id)) {
+            self.special_module_kind = SpecialModuleKind::from_sde_type(inv_type, has_jump_params);
+        } else if has_jump_params {
+            self.special_module_kind = SpecialModuleKind::MicroJump;
+        }
+    }
+
     /// Returns `true` when this cycle paid upfront at activation for an end-of-cycle
     /// repair or capacitor-vampire transfer (`#890`) that must finish its current cycle
     /// on `Deactivate` rather than being dropped mid-cycle.
@@ -349,10 +411,93 @@ pub enum PendingCycleAction {
         char_id: CharacterId,
         source_ship_id: BallId,
         target_id: BallId,
-        activity_kind: &'static str,
-        sub_kind: &'static str,
+        kind: CareerProgressKind,
         amount: f64,
     },
+}
+
+/// Typed EWAR category mapped directly to AIR Career Program sub-kinds (`RT-102`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EwarCareerKind {
+    Webify,
+    TargetPaint,
+    WarpScramble,
+    WarpDisrupt,
+    WeaponDisrupt,
+}
+
+impl EwarCareerKind {
+    /// Maps an EWAR special-FX jamming label to its typed career category.
+    pub fn from_jam_type(jam_type: &str) -> Option<Self> {
+        match jam_type {
+            "webify" => Some(Self::Webify),
+            "ewTargetPaint" => Some(Self::TargetPaint),
+            "warpScramblerMWD" => Some(Self::WarpScramble),
+            "warpScrambler" | "focusedWarpScrambler" => Some(Self::WarpDisrupt),
+            "ewTrackingDisrupt" | "ewGuidanceDisrupt" => Some(Self::WeaponDisrupt),
+            _ => None,
+        }
+    }
+
+    /// Returns the AIR Career Program `sub_kind` discriminator stored in DB goal progress.
+    pub const fn as_goal_sub_kind(self) -> &'static str {
+        match self {
+            Self::Webify => "webify",
+            Self::TargetPaint => "target_paint",
+            Self::WarpScramble => "warp_scramble",
+            Self::WarpDisrupt => "warp_disrupt",
+            Self::WeaponDisrupt => "weapon_disrupt",
+        }
+    }
+}
+
+/// Typed capacitor warfare category emitted by neut/nos/remote-cap cycles (`RT-102`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapWarfareCareerKind {
+    Nosferatu,
+    Neutralizer,
+    CapTransfer,
+}
+
+impl CapWarfareCareerKind {
+    /// Returns `true` when this capacitor event represents friendly transfer rather than hostile drain.
+    pub const fn is_cap_transfer(self) -> bool {
+        matches!(self, Self::CapTransfer)
+    }
+
+    /// Returns the AIR Career Program `sub_kind` discriminator stored in DB goal progress.
+    pub const fn as_goal_sub_kind(self) -> &'static str {
+        match self {
+            Self::Nosferatu => "nosferatu",
+            Self::Neutralizer => "neutralizer",
+            Self::CapTransfer => "cap_transfer",
+        }
+    }
+}
+
+/// Typed remote repair category emitted by armor/shield logistics cycles (`RT-102`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteRepairCareerKind {
+    ArmorRepair,
+    ShieldBoost,
+}
+
+impl RemoteRepairCareerKind {
+    /// Returns the AIR Career Program `sub_kind` discriminator stored in DB goal progress.
+    pub const fn as_goal_sub_kind(self) -> &'static str {
+        match self {
+            Self::ArmorRepair => "armor_repair",
+            Self::ShieldBoost => "shield_boost",
+        }
+    }
+}
+
+/// Typed career-goal and Homefront progress event emitted by the system actor (`RT-102`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CareerProgressKind {
+    Ewar(EwarCareerKind),
+    CapWarfare(CapWarfareCareerKind),
+    RemoteRepair(RemoteRepairCareerKind),
 }
 
 /// Queued guided missile launch awaiting next-tick `AddBalls2` acquisition batching.
@@ -810,6 +955,39 @@ impl ProtectionBreakEvents {
     }
 }
 
+/// Explicit owner/cause for each runtime baseline field stored on a ship ball (`RT-44`),
+/// replacing float-comparison and magic-default (`250.0` / `120_000.0`) heuristics during `ApplyFitProjection`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum BaselineProvenance {
+    /// Default unhydrated placeholder (`CombatState::default()`).
+    #[default]
+    Uninitialized,
+    /// Derived from hull defaults, active fit projection, or `sync_ship_ballpark_stats`.
+    FitOrHull,
+    /// Capacitor baseline hydrated from an active module cycle before fit projection ran.
+    ModuleCapHydration,
+    /// Custom baseline supplied directly in a ball-spawn `CombatState` (without `base_*`);
+    /// preserved as a floor if higher than the initial fit baseline, or promoted to `FitOrHull`
+    /// if the initial fit provides a higher value.
+    SpawnCustomMin,
+    /// Explicitly overridden outside the fitting engine (`SetCombatState`, `ModifyCombatState`,
+    /// or `SetCombatStateHpBounds`).
+    ExternalOverride,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CombatBaselineProvenance {
+    pub max_velocity: BaselineProvenance,
+    pub mass: BaselineProvenance,
+    pub inertia: BaselineProvenance,
+    pub signature_radius: BaselineProvenance,
+    pub max_shield_hp: BaselineProvenance,
+    pub max_armor_hp: BaselineProvenance,
+    pub max_structure_hp: BaselineProvenance,
+    pub max_capacitor: BaselineProvenance,
+    pub capacitor_recharge_time_ms: BaselineProvenance,
+}
+
 /// Actor-owned unified protection record tracked per ship ball on the actor sim clock (`#1486`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActorShipProtection {
@@ -945,6 +1123,7 @@ pub(crate) struct SystemActorState {
     pub notify_tx_opt: Option<tokio::sync::broadcast::Sender<(i64, crate::router::PendingMachoNotification)>>,
     pub ball_space_entry_epochs: HashMap<BallId, u64>,
     pub fit_projections: HashMap<BallId, eve_dogma::FitProjection>,
+    pub(crate) combat_baseline_provenance: HashMap<BallId, CombatBaselineProvenance>,
     pub weapon_cycle_start_modules: std::collections::HashSet<(BallId, i64)>,
     /// Active sim-clock-governed turret/launcher reload countdowns (`#1081`).
     pub module_reload_sim_remaining: HashMap<i64, ModuleReloadSimEntry>,

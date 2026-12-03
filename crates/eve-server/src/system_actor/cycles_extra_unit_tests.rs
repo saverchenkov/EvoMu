@@ -1242,11 +1242,6 @@ async fn system_handle_warp_module_removal_auto_step_and_full_tick_hooks() {
 
     handle.prepare_disconnected_warp_sync(
         71_009,
-        587,
-        40.0,
-        1_000_000.0,
-        2.0,
-        300.0,
         3.0,
         DVec3::ZERO,
         DVec3::new(1_000_000.0, 0.0, 0.0),

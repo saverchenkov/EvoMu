@@ -2326,7 +2326,6 @@ pub(crate) fn is_disconnected_ship_valid_for_snap(
         Some(ctx),
         cid,
         disc,
-        true,
     )
 }
 

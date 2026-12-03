@@ -812,28 +812,30 @@ fn handle_career_progress_event_action(
     char_id: i64,
     source_ship_id: i64,
     target_id: i64,
-    activity_kind: &'static str,
-    sub_kind: &'static str,
+    kind: crate::system_actor::CareerProgressKind,
     amount: f64,
 ) {
-    match activity_kind {
-        "ewar" => crate::services::quasar_career_goals::record_ewar_career_seconds(
-            ctx, char_id, target_id, sub_kind, amount,
-        ),
-        "cap_warfare" => crate::services::quasar_career_goals::record_cap_warfare_career(
-            ctx,
-            char_id,
-            source_ship_id,
-            target_id,
-            sub_kind,
-            amount,
-        ),
-        "remote_repair" => {
-            crate::services::quasar_career_goals::record_remote_repair_career(
-                ctx, char_id, target_id, sub_kind, amount,
+    match kind {
+        crate::system_actor::CareerProgressKind::Ewar(ewar_kind) => {
+            crate::services::quasar_career_goals::record_ewar_career_seconds(
+                ctx, char_id, target_id, ewar_kind, amount,
             );
         }
-        _ => {}
+        crate::system_actor::CareerProgressKind::CapWarfare(cap_kind) => {
+            crate::services::quasar_career_goals::record_cap_warfare_career(
+                ctx,
+                char_id,
+                source_ship_id,
+                target_id,
+                cap_kind,
+                amount,
+            );
+        }
+        crate::system_actor::CareerProgressKind::RemoteRepair(rep_kind) => {
+            crate::services::quasar_career_goals::record_remote_repair_career(
+                ctx, char_id, target_id, rep_kind, amount,
+            );
+        }
     }
 }
 
@@ -1040,8 +1042,7 @@ pub(crate) async fn execute_pending_cycle_actions_list(
                 char_id,
                 source_ship_id,
                 target_id,
-                activity_kind,
-                sub_kind,
+                kind,
                 amount,
             } => {
                 handle_career_progress_event_action(
@@ -1049,8 +1050,7 @@ pub(crate) async fn execute_pending_cycle_actions_list(
                     char_id,
                     source_ship_id,
                     target_id,
-                    activity_kind,
-                    sub_kind,
+                    kind,
                     amount,
                 );
             }

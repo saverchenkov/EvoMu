@@ -416,8 +416,8 @@ impl SystemHandle {
 #[cfg(test)]
 mod tests {
     use super::super::{
-        ActiveModuleCycle, ActiveNaniteRepair, ActorShipProtection, AsteroidState, SystemRegistry,
-        WarpProvenance,
+        ActiveModuleCycle, ActiveNaniteRepair, ActorShipProtection, AsteroidState,
+        SpecialModuleKind, SystemRegistry, WarpProvenance,
     };
     use eve_destiny::{Ball, CombatState, MovementMode, SlimItemMeta};
     use eve_sde::SdeRegistry;
@@ -695,6 +695,7 @@ mod tests {
                 target_id: Some(target_ship),
                 remote_shield_amount: 10.0,
                 duration_s: 60.0,
+                special_module_kind: SpecialModuleKind::IndustrialCore,
                 ..Default::default()
             });
             st.active_module_cycles.push(ActiveModuleCycle {

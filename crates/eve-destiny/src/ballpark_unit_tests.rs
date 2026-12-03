@@ -1868,3 +1868,91 @@ fn undrained_add_balls_across_step_and_queue_set_state_preserve_next_tick_remove
     );
 }
 
+#[test]
+fn owner_receives_distinct_headings_when_prior_echo_was_drained_and_suppresses_only_while_undrained() {
+    let mut bp = Ballpark::new(30_000_142);
+    bp.add_ball(make_ship(101, DVec3::ZERO));
+    bp.add_ball(make_ship(102, DVec3::new(1_000.0, 0.0, 0.0)));
+    let _ = bp.drain_observer_events(101);
+    let _ = bp.drain_observer_events(102);
+
+    let start_tick = bp.current_tick;
+    // 1. Live drain case (e.g. macho_listener post-RPC drain after first CmdGotoDirection):
+    bp.set_mode(101, MovementMode::GotoDirection { direction: DVec3::Y })
+        .unwrap();
+    let ev1 = bp.drain_observer_events(101);
+    assert_eq!(ev1.len(), 1);
+
+    // Even with zero or fractional `sim_tick_accum` inside `start_tick`, once prior echo is drained
+    // a new distinct heading still reaches the owner client.
+    bp.step(0.1);
+    bp.step(0.1);
+    assert_eq!(bp.current_tick, start_tick);
+
+    bp.set_mode(101, MovementMode::GotoDirection { direction: DVec3::Z })
+        .unwrap();
+    let ev2 = bp.drain_observer_events(101);
+    assert_eq!(ev2.len(), 1);
+    assert!(matches!(
+        ev2[0],
+        DestinyEvent::GotoDirection { ball_id: 101, direction }
+            if (DVec3::from_array(direction) - DVec3::Z).length() < 1e-9
+    ));
+
+    // Advance whole simulated seconds and verify zero-accum second steer after drain still pushes.
+    bp.step(0.8);
+    assert_eq!(bp.current_tick, start_tick + 1);
+    let _ = bp.drain_observer_events(102);
+    bp.set_mode(101, MovementMode::GotoDirection { direction: DVec3::X })
+        .unwrap();
+    let _ = bp.drain_observer_events(101);
+    bp.set_mode(101, MovementMode::GotoDirection { direction: DVec3::Y })
+        .unwrap();
+    let ev_zero_accum = bp.drain_observer_events(101);
+    assert_eq!(ev_zero_accum.len(), 1);
+    assert!(matches!(
+        ev_zero_accum[0],
+        DestinyEvent::GotoDirection { ball_id: 101, direction }
+            if (DVec3::from_array(direction) - DVec3::Y).length() < 1e-9
+    ));
+
+    // 2. While owner still has an un-drained GotoDirection, a second un-drained steer suppresses
+    // duplicate owner echoes (keeping the first queued heading) while other observers get latest.
+    let _ = bp.drain_observer_events(102);
+    bp.set_mode(101, MovementMode::GotoDirection { direction: DVec3::X })
+        .unwrap();
+    bp.set_mode(101, MovementMode::GotoDirection { direction: DVec3::NEG_Y })
+        .unwrap();
+    let ev3 = bp.drain_observer_events(101);
+    assert_eq!(ev3.len(), 1);
+    assert!(matches!(
+        ev3[0],
+        DestinyEvent::GotoDirection { ball_id: 101, direction }
+            if (DVec3::from_array(direction) - DVec3::X).length() < 1e-9
+    ));
+    let peer_ev3 = bp.drain_observer_events(102);
+    let peer_goto: Vec<_> = peer_ev3
+        .iter()
+        .filter_map(|e| match e {
+            DestinyEvent::GotoDirection { ball_id: 101, direction } => Some(*direction),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(peer_goto.len(), 1);
+    assert!((DVec3::from_array(peer_goto[0]) - DVec3::NEG_Y).length() < 1e-9);
+
+    // Non-barrier events do not defeat undrained GotoDirection check.
+    assert!(!Ballpark::is_goto_coalesce_barrier(
+        &DestinyEvent::OnDamageStateChange {
+            ball_id: 101,
+            shield_ratio: 0.9,
+            armor_ratio: 1.0,
+            structure_ratio: 1.0,
+        },
+        101,
+    ));
+    assert!(Ballpark::is_goto_coalesce_barrier(&DestinyEvent::Stop { ball_id: 101 }, 101));
+    assert!(!Ballpark::is_goto_coalesce_barrier(&DestinyEvent::Stop { ball_id: 102 }, 101));
+}
+
+
