@@ -10,12 +10,12 @@ use crate::services::pve_homefront_sites::{
     collect_and_cleanup_homefront_balls_in_snap, count_valid_raid_depot_crates_in_snap,
     despawn_homefront_balls_sync, effective_homefront_despawn_at_sec, ensure_contribution_fields,
     insert_scene_item_in_snap, mark_homefront_failed_and_cleanup_in_snap, raid_hauler_ball,
-    register_homefront_npc_entity, resolve_runtime_record_in_snap,
-    runtime_record_objective_complete, set_homefront_relay_tethered, spawn_aar_basileus_in_space,
-    spawn_aar_cache_in_space, spawn_ball_sync_with_claim, spawn_homefront_outer_entry_sync,
-    spawn_next_aar_wave_in_space, spawn_or_reconcile_pocket_entities_with_handle,
-    try_settle_completed_homefront_live, HOMEFRONT_TRAFFIC_CONTRABAND_TYPE_ID,
-    HOMEFRONT_TRAFFIC_TIMER_SECS,
+    register_homefront_npc_entity, remove_children_in_location_in_snap,
+    resolve_runtime_record_in_snap, runtime_record_objective_complete,
+    set_homefront_relay_tethered, spawn_aar_basileus_in_space, spawn_aar_cache_in_space,
+    spawn_ball_sync_with_claim, spawn_homefront_outer_entry_sync, spawn_next_aar_wave_in_space,
+    spawn_or_reconcile_pocket_entities_with_handle, try_settle_completed_homefront_live,
+    HOMEFRONT_TRAFFIC_CONTRABAND_TYPE_ID, HOMEFRONT_TRAFFIC_TIMER_SECS,
 };
 use crate::system_actor::{SystemHandle, SystemView};
 use eve_db::{
@@ -801,9 +801,21 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
             (sys_id, hostile_faction_id)
         };
 
+        if let Some((_, ref escaped_balls)) = fx.despawn_escaped_balls {
+            for &eid in escaped_balls {
+                remove_children_in_location_in_snap(snap, eid);
+            }
+        }
+
         if let Some(reason) = fail_reason {
-            let balls = mark_homefront_failed_and_cleanup_in_snap(snap, inst_id, now, reason);
-            fx.despawn_escaped_balls = None;
+            let mut balls = mark_homefront_failed_and_cleanup_in_snap(snap, inst_id, now, reason);
+            if let Some((_, escaped_balls)) = fx.despawn_escaped_balls.take() {
+                for bid in escaped_balls {
+                    if !balls.contains(&bid) {
+                        balls.push(bid);
+                    }
+                }
+            }
             fx.despawn_fail = Some((sys_id, balls));
             return Ok(fx);
         }

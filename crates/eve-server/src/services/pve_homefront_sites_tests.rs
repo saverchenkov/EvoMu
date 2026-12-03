@@ -3724,6 +3724,462 @@ mod multi_role_unit_tests {
         expected_remaining.insert(ship_id);
         assert_eq!(after_balls, expected_remaining);
     }
+
+    #[tokio::test]
+    async fn homefront_noop_combat_repair_scan_and_outer_sync_avoid_write_txs() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let entered_id = 991_801_i64;
+        let entered_ship = 891_801_i64;
+        let outsider_id = 991_802_i64;
+        let outsider_ship = 891_802_i64;
+        let entered_sess =
+            seed_hf_pilot(&ctx, 7981, entered_id, entered_ship, 16_236, sys_id, &[]).await;
+        let _outsider_sess =
+            seed_hf_pilot(&ctx, 7982, outsider_id, outsider_ship, 16_236, sys_id, &[]).await;
+        let sys_h = ctx.systems.get_or_spawn(sys_id);
+
+        let raid = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_347).expect("spawn Raid");
+        let dread =
+            spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_320).expect("spawn DreadAssault");
+        let sig =
+            spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_309).expect("spawn Signal");
+        let traf =
+            spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_705).expect("spawn TrafficStop");
+        for site in [&raid, &dread, &sig, &traf] {
+            enter_hf_gate_at_site(&ctx, &entered_sess, site.instance_id)
+                .await
+                .expect("entered pilot joins site");
+        }
+
+        let (raid_boss, dread_id, dread_base, sig_relay, smuggler0) = ctx.db.with_snapshot(|snap| {
+            let hr = &snap.dungeon_runtime.homefront_runtimes;
+            let (did, bid) = match &hr[&dread.instance_id].progress {
+                HomefrontProgressRecord::DreadAssault {
+                    dread_ball_id,
+                    base_ball_id,
+                    ..
+                } => (*dread_ball_id, *base_ball_id),
+                _ => unreachable!(),
+            };
+            let rel = match &hr[&sig.instance_id].progress {
+                HomefrontProgressRecord::SuspiciousSignal { relay_ball_id, .. } => *relay_ball_id,
+                _ => unreachable!(),
+            };
+            let sm0 = match &hr[&traf.instance_id].progress {
+                HomefrontProgressRecord::TrafficStop {
+                    smuggler_ball_ids, ..
+                } => smuggler_ball_ids[0],
+                _ => unreachable!(),
+            };
+            (hr[&raid.instance_id].dispatch_boss_ball_id, did, bid, rel, sm0)
+        });
+
+        // Pre-scan `smuggler0` once so subsequent unentered rescan is a true no-op.
+        on_homefront_cargo_scanned(
+            &ctx,
+            outsider_id,
+            sys_id,
+            smuggler0,
+            &[(HOMEFRONT_TRAFFIC_CONTRABAND_TYPE_ID as i32, 1)],
+        )
+        .await;
+
+        let salv_unstarted =
+            spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_713).expect("spawn unstarted Salvage");
+        // Verify `salv_unstarted` is already in `homefront_runtimes` and settle initial
+        // system-seeded site materialization before measuring steady-state zero-TX behavior.
+        assert!(ctx.db.with_snapshot(|snap| snap
+            .dungeon_runtime
+            .homefront_runtimes
+            .contains_key(&salv_unstarted.instance_id)));
+        ensure_homefront_outer_entries_sync(&ctx, Some(sys_id), None);
+
+        let tx0 = ctx.db.tx_commit_count();
+
+        // NPC-to-allied-Dreadnought hits, unentered hits on NPCs/locked relay/unsieged base,
+        // unentered remote repair on Dreadnought, unentered rescan, and read-only outer-entry
+        // reconciliation (including respawning an unstarted site's missing beacon) must commit 0 DB writes.
+        on_homefront_combat_damage_event_sync(&ctx, None, 0, dread_id, 500.0);
+        on_homefront_combat_damage_event_sync(&ctx, Some(outsider_id), outsider_ship, raid_boss, 500.0);
+        on_homefront_combat_damage_event_sync(&ctx, Some(outsider_id), outsider_ship, sig_relay, 500.0);
+        on_homefront_combat_damage_event_sync(&ctx, Some(outsider_id), outsider_ship, dread_base, 500.0);
+        on_homefront_remote_repair_event_sync(&ctx, outsider_id, Some(sys_id), dread_id, 500.0);
+        on_homefront_cargo_scanned(
+            &ctx,
+            outsider_id,
+            sys_id,
+            smuggler0,
+            &[(HOMEFRONT_TRAFFIC_CONTRABAND_TYPE_ID as i32, 1)],
+        )
+        .await;
+
+        ensure_homefront_outer_entries_sync(&ctx, Some(sys_id), None);
+        assert_eq!(
+            ctx.db.tx_commit_count(),
+            tx0,
+            "already-materialized outer sync and no-op combat/repair/scan hooks must perform 0 DB writes"
+        );
+
+        sys_h.try_remove_ball(salv_unstarted.beacon_ball_id);
+        let _ = sys_h.get_ball_snapshot(salv_unstarted.beacon_ball_id).await;
+        ensure_homefront_outer_entries_sync(&ctx, Some(sys_id), None);
+        let _ = sys_h.get_ball_snapshot(salv_unstarted.beacon_ball_id).await;
+
+        assert_eq!(
+            ctx.db.tx_commit_count(),
+            tx0,
+            "read-only outer sync must perform 0 DB writes even when respawning an unstarted beacon"
+        );
+        assert!(
+            sys_h.view().balls.contains_key(&salv_unstarted.beacon_ball_id),
+            "read-only outer sync must respawn missing outer beacon for unstarted runtime site"
+        );
+    }
+
+    #[tokio::test]
+    async fn homefront_non_raid_site_cleanup_removes_asteroids_wrecks_and_contraband() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let pilot_id = 991_901_i64;
+        let ship_id = 891_901_i64;
+        let pilot = seed_hf_pilot(&ctx, 7991, pilot_id, ship_id, 16_236, sys_id, &[]).await;
+        let sys_h = ctx.systems.get_or_spawn(sys_id);
+        // Keep the unfitted test ship alive while stepping SystemActor timers inside hostile pockets.
+        let _ = sys_h.try_update_combat_state(ship_id, |cs| {
+            cs.shield_hp = 50_000_000.0;
+            cs.max_shield_hp = 50_000_000.0;
+            cs.armor_hp = 50_000_000.0;
+            cs.max_armor_hp = 50_000_000.0;
+            cs.structure_hp = 50_000_000.0;
+            cs.max_structure_hp = 50_000_000.0;
+        });
+
+        let unrelated_id = 9_919_999_i64;
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.items.insert(
+                unrelated_id,
+                InventoryItemRecord {
+                    item_id: unrelated_id,
+                    type_id: 34,
+                    owner_id: pilot_id,
+                    location_id: 60_003_760,
+                    flag: InventoryFlag::Hangar,
+                    quantity: 5,
+                    ..Default::default()
+                },
+            );
+        });
+
+        // 1. TrafficStop contraband cleanup on smuggler kill, escape tick, and site failure.
+        let traf = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_705).expect("spawn TrafficStop");
+        enter_hf_gate_at_site(&ctx, &pilot, traf.instance_id)
+            .await
+            .expect("enter TrafficStop");
+        let (smugglers, traf_limit) = ctx.db.with_snapshot(|snap| {
+            let r = &snap.dungeon_runtime.homefront_runtimes[&traf.instance_id];
+            match &r.progress {
+                HomefrontProgressRecord::TrafficStop {
+                    smuggler_ball_ids, ..
+                } => (smuggler_ball_ids.clone(), r.blueprint.time_limit_secs),
+                _ => unreachable!(),
+            }
+        });
+        assert_eq!(smugglers.len(), 6);
+        ctx.db.with_snapshot(|snap| {
+            for &sid in &smugglers {
+                assert_eq!(snap.items.ids_in_location(sid).count(), 1);
+            }
+        });
+        let _ = on_homefront_entity_destroyed_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            sys_id,
+            smugglers[0],
+            Some(pilot_id),
+        )
+        .await;
+        ctx.db.with_snapshot(|snap| {
+            assert!(snap.items.contains_key(&ship_id));
+            assert_eq!(snap.items.ids_in_location(smugglers[0]).count(), 0);
+        });
+
+        // Advance 90s to trigger the 1st escape checkpoint for another smuggler.
+        sys_h.step_manual(91.0).await.unwrap();
+        ctx.advance_secs(91);
+        tick_homefront_operations_sync(&ctx);
+        ctx.db.with_snapshot(|snap| {
+            assert_eq!(snap.items.ids_in_location(smugglers[1]).count(), 0);
+        });
+
+        // Advance past the 5th escape checkpoint (390s) -> site fails, removes remaining
+        // contraband, and despawns even the 5th escaped smuggler ball from SystemActor.
+        sys_h.step_manual(300.0).await.unwrap();
+        ctx.advance_secs(300);
+        tick_homefront_operations_sync(&ctx);
+        let _ = sys_h.get_ball_snapshot(smugglers[5]).await;
+        ctx.db.with_snapshot(|snap| {
+            assert!(snap.items.contains_key(&ship_id));
+            let rec = &snap.dungeon_runtime.homefront_runtimes[&traf.instance_id];
+            assert!(rec.failed);
+            for &sid in &smugglers {
+                assert_eq!(snap.items.ids_in_location(sid).count(), 0);
+            }
+            for &sid in &smugglers[1..] {
+                assert!(!sys_h.view().balls.contains_key(&sid));
+            }
+        });
+
+        // 2. MetaliminalMeteoroid asteroid cleanup on failure.
+        let met = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_312).expect("spawn Metaliminal");
+        enter_hf_gate_at_site(&ctx, &pilot, met.instance_id)
+            .await
+            .expect("enter Metaliminal");
+        let (met_rock, met_limit) = ctx.db.with_snapshot(|snap| {
+            let r = &snap.dungeon_runtime.homefront_runtimes[&met.instance_id];
+            match &r.progress {
+                HomefrontProgressRecord::MetaliminalMeteoroid {
+                    meteoroid_ball_id, ..
+                } => (*meteoroid_ball_id, r.blueprint.time_limit_secs),
+                _ => unreachable!(),
+            }
+        });
+        assert!(ctx.db.with_snapshot(|snap| snap.asteroids.contains_key(&met_rock)));
+        sys_h.step_manual((met_limit + 5) as f64).await.unwrap();
+        ctx.advance_secs(met_limit + 5);
+        tick_homefront_operations_sync(&ctx);
+        assert!(
+            !ctx.db.with_snapshot(|snap| snap.asteroids.contains_key(&met_rock)),
+            "Metaliminal asteroid record must be removed on site failure"
+        );
+
+        // 3. SalvageResearch wreck item & space_object_meta cleanup on kill and failure.
+        let sal = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_713).expect("spawn Salvage");
+        enter_hf_gate_at_site(&ctx, &pilot, sal.instance_id)
+            .await
+            .expect("enter Salvage");
+        let (sal_wrecks, sal_limit) = ctx.db.with_snapshot(|snap| {
+            let r = &snap.dungeon_runtime.homefront_runtimes[&sal.instance_id];
+            match &r.progress {
+                HomefrontProgressRecord::SalvageResearch { wreck_ball_ids, .. } => {
+                    (wreck_ball_ids.clone(), r.blueprint.time_limit_secs)
+                }
+                _ => unreachable!(),
+            }
+        });
+        let _ = on_homefront_entity_destroyed_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            sys_id,
+            sal_wrecks[0],
+            None,
+        )
+        .await;
+        ctx.db.with_snapshot(|snap| {
+            assert!(!snap.items.contains_key(&sal_wrecks[0]));
+            assert!(!snap.sp6_lifecycle.space_object_meta.contains_key(&sal_wrecks[0]));
+            assert!(snap.items.contains_key(&sal_wrecks[1]));
+        });
+        sys_h.step_manual((sal_limit + 5) as f64).await.unwrap();
+        ctx.advance_secs(sal_limit + 5);
+        tick_homefront_operations_sync(&ctx);
+        ctx.db.with_snapshot(|snap| {
+            for wid in &sal_wrecks {
+                assert!(!snap.items.contains_key(wid));
+                assert!(!snap.item_positions.contains_key(wid));
+                assert!(!snap.sp6_lifecycle.space_object_meta.contains_key(wid));
+            }
+            assert!(snap.items.contains_key(&unrelated_id));
+        });
+
+        // 4. AAR depleted rock cleanup, prior-wave/timeout asteroid cleanup, and cache wreck cleanup.
+        let aar = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_346).expect("spawn AAR");
+        enter_hf_gate_at_site(&ctx, &pilot, aar.instance_id)
+            .await
+            .expect("enter AAR");
+        let (aar_rocks, aar_limit) = ctx.db.with_snapshot(|snap| {
+            let r = &snap.dungeon_runtime.homefront_runtimes[&aar.instance_id];
+            let rocks = match &r.progress {
+                HomefrontProgressRecord::AbyssalArtifactRecovery { rock_ball_ids, .. } => {
+                    rock_ball_ids.clone()
+                }
+                _ => unreachable!(),
+            };
+            (rocks, r.blueprint.time_limit_secs)
+        });
+        // Depleting an AAR rock removes it immediately from snap.asteroids, spawned_ball_ids, and space.
+        super::on_homefront_ore_mined(
+            &ctx,
+            pilot_id,
+            ship_id,
+            sys_id,
+            aar_rocks[0],
+            77_524,
+            27,
+            0,
+            0,
+        )
+        .await;
+        let _ = sys_h.get_ball_snapshot(aar_rocks[0]).await;
+        ctx.db.with_snapshot(|snap| {
+            let r = &snap.dungeon_runtime.homefront_runtimes[&aar.instance_id];
+            assert!(!snap.asteroids.contains_key(&aar_rocks[0]));
+            assert!(!r.spawned_ball_ids.contains(&aar_rocks[0]));
+            assert!(!sys_h.view().balls.contains_key(&aar_rocks[0]));
+        });
+
+        // Also ensure a quantity-0 prior-wave asteroid only present in spawned_ball_ids is cleaned on teardown.
+        let depleted_prior_rock = 1_897_899_100_i64;
+        let cache_id = 1_897_899_101_i64;
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.asteroids.insert(
+                depleted_prior_rock,
+                eve_db::AsteroidRecord {
+                    asteroid_id: depleted_prior_rock,
+                    type_id: 77_524,
+                    solar_system_id: sys_id,
+                    belt_id: 0,
+                    quantity: 0,
+                    initial_quantity: 27,
+                    position: (0.0, 0.0, 0.0),
+                    radius: 120.0,
+                },
+            );
+            let rec = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&aar.instance_id)
+                .unwrap();
+            rec.spawned_ball_ids.push(depleted_prior_rock);
+            rec.spawned_ball_ids.push(cache_id);
+            if let HomefrontProgressRecord::AbyssalArtifactRecovery {
+                cache_ball_id, ..
+            } = &mut rec.progress
+            {
+                *cache_ball_id = Some(cache_id);
+            }
+        });
+        let _ = on_homefront_entity_destroyed_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            sys_id,
+            cache_id,
+            Some(pilot_id),
+        )
+        .await;
+        let cache_wreck_id = ctx.db.with_snapshot(|snap| {
+            let r = &snap.dungeon_runtime.homefront_runtimes[&aar.instance_id];
+            r.spawned_ball_ids
+                .iter()
+                .copied()
+                .find(|bid| {
+                    snap.items
+                        .get(bid)
+                        .is_some_and(|it| it.type_id == HOMEFRONT_AAR_CACHE_WRECK_TYPE_ID)
+                })
+                .expect("AAR cache wreck tracked in spawned_ball_ids")
+        });
+        assert!(sys_h.get_ball_snapshot(cache_wreck_id).await.unwrap().is_some());
+        sys_h.step_manual((aar_limit + 5) as f64).await.unwrap();
+        ctx.advance_secs(aar_limit + 5);
+        tick_homefront_operations_sync(&ctx);
+        let _ = sys_h.get_ball_snapshot(cache_wreck_id).await;
+        ctx.db.with_snapshot(|snap| {
+            assert!(!snap.asteroids.contains_key(&depleted_prior_rock));
+            for rid in &aar_rocks {
+                assert!(!snap.asteroids.contains_key(rid));
+            }
+            assert!(!snap.items.contains_key(&cache_wreck_id));
+            assert!(!snap.item_positions.contains_key(&cache_wreck_id));
+            assert!(!sys_h.view().balls.contains_key(&cache_wreck_id));
+        });
+
+        // 5. Destroying an active AAR cache wreck directly cleans up its snap.items & snap.item_positions.
+        let aar2 = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_346).expect("spawn AAR2");
+        enter_hf_gate_at_site(&ctx, &pilot, aar2.instance_id)
+            .await
+            .expect("enter AAR2");
+        let cache2_id = 1_897_899_102_i64;
+        ctx.db.with_mut_snapshot(|snap| {
+            let rec = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&aar2.instance_id)
+                .unwrap();
+            rec.spawned_ball_ids.push(cache2_id);
+            if let HomefrontProgressRecord::AbyssalArtifactRecovery {
+                cache_ball_id, ..
+            } = &mut rec.progress
+            {
+                *cache_ball_id = Some(cache2_id);
+            }
+        });
+        let _ = on_homefront_entity_destroyed_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            sys_id,
+            cache2_id,
+            Some(pilot_id),
+        )
+        .await;
+        let cache2_wreck_id = ctx.db.with_snapshot(|snap| {
+            let r = &snap.dungeon_runtime.homefront_runtimes[&aar2.instance_id];
+            r.spawned_ball_ids
+                .iter()
+                .copied()
+                .find(|bid| {
+                    snap.items
+                        .get(bid)
+                        .is_some_and(|it| it.type_id == HOMEFRONT_AAR_CACHE_WRECK_TYPE_ID)
+                })
+                .expect("AAR2 cache wreck tracked")
+        });
+        let _ = on_homefront_entity_destroyed_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            sys_id,
+            cache2_wreck_id,
+            Some(pilot_id),
+        )
+        .await;
+        ctx.db.with_snapshot(|snap| {
+            let r = &snap.dungeon_runtime.homefront_runtimes[&aar2.instance_id];
+            assert!(!r.completed && !r.failed);
+            assert!(!r.spawned_ball_ids.contains(&cache2_wreck_id));
+            assert!(!snap.items.contains_key(&cache2_wreck_id));
+            assert!(!snap.item_positions.contains_key(&cache2_wreck_id));
+        });
+        let _ = traf_limit;
+    }
+
+    #[test]
+    fn homefront_build_runtime_record_preserves_sde_dungeon_difficulty() {
+        let mut sde = (*super::shared_sde()).clone();
+        if let Some(d) = sde.dungeons.get_mut(&10_347) {
+            d.difficulty = Some(4);
+        }
+        let sde = Arc::new(sde);
+        let db = Arc::new(WorldRepository::new_empty());
+        let site = HomefrontSiteRecord {
+            instance_id: 950_777,
+            dungeon_id: 10_347,
+            dungeon_name: "Raid".into(),
+            solar_system_id: 30_000_142,
+            optimal_fleet_size: 5,
+            base_pilot_isk: 15_000_000,
+            completed: false,
+            reward_paid_isk: 0,
+            boss_npc_ball_id: 1_897_700_001,
+            boss_type_id: 77_066,
+        };
+        let rt = db.with_mut_snapshot(|snap| build_runtime_record_in_snap(snap, &sde, &site, 0));
+        assert_eq!(rt.blueprint.difficulty, 4);
+    }
 }
 
 #[test]
