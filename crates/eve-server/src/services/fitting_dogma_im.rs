@@ -1840,13 +1840,6 @@ pub(crate) async fn handle_dogma_im(
                 }
             }
 
-            let max_range = fit.ship.get_attribute(attr_ids::MAX_TARGET_RANGE, &ctx.sde);
-            let surface_offset = ship_ball.radius + target_ball.radius;
-            let dist = ((ship_ball.position - target_ball.position).length() - surface_offset).max(0.0);
-            if dist > max_range {
-                return Some(Err(BridgeRpcError::targeting_too_far(Some(ship_id), Some(target_id), resolve_target_display_name(ctx, target_id), fit.ship.type_id as i64, dist, max_range, format!("Target distance ({dist:.1} m) exceeds maxTargetRange ({max_range:.1} m)"))));
-            }
-
             let unapplied_triage_ship_bonus: usize = fit
                 .modules
                 .values()
@@ -1865,8 +1858,33 @@ pub(crate) async fn handle_dogma_im(
                     _ => 0usize,
                 })
                 .sum();
-            let ship_max = (fit.ship.get_attribute(attr_ids::MAX_LOCKED_TARGETS, &ctx.sde).max(1.0) as usize)
-                + unapplied_triage_ship_bonus;
+            let raw_ship_max_locked = fit
+                .ship
+                .get_attribute(attr_ids::MAX_LOCKED_TARGETS, &ctx.sde);
+            let ship_max = (if raw_ship_max_locked.is_finite() {
+                raw_ship_max_locked.floor().max(0.0) as usize
+            } else {
+                0
+            }) + unapplied_triage_ship_bonus;
+            let max_range = fit.ship.get_attribute(attr_ids::MAX_TARGET_RANGE, &ctx.sde);
+            if ship_max == 0 || !max_range.is_finite() || max_range <= 0.0 {
+                return Some(Err(BridgeRpcError::targeting_failed(
+                    Some(ship_id),
+                    Some(target_id),
+                    eve_proto::UserErrorKey::TargetingSystemsNotInstalled,
+                    "no_targeting_systems",
+                    format!(
+                        "Ship type {} has no targeting systems installed (maxLockedTargets={ship_max}, maxTargetRange={max_range:.1} m)",
+                        fit.ship.type_id
+                    ),
+                )));
+            }
+
+            let surface_offset = ship_ball.radius + target_ball.radius;
+            let dist = ((ship_ball.position - target_ball.position).length() - surface_offset).max(0.0);
+            if dist > max_range {
+                return Some(Err(BridgeRpcError::targeting_too_far(Some(ship_id), Some(target_id), resolve_target_display_name(ctx, target_id), fit.ship.type_id as i64, dist, max_range, format!("Target distance ({dist:.1} m) exceeds maxTargetRange ({max_range:.1} m)"))));
+            }
             let tm_lvl = ctx.character_skill_levels(char_id).get(&3429).copied().unwrap_or(0);
             let atm_lvl = ctx.character_skill_levels(char_id).get(&3430).copied().unwrap_or(0);
             let char_eval = fit

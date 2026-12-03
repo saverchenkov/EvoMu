@@ -4871,3 +4871,238 @@ fn dogma_session_check_store_is_isolated_per_server_context() {
         .expect("ctx_b still tracks session check");
     assert_eq!(second_b.dict_get("checkCount"), Some(&PyRep::Integer(2)));
 }
+
+#[tokio::test]
+async fn gh1743_add_target_capsule_no_targeting_systems_and_venture_range_regression() {
+    let ctx = ServerContext::with_sde_and_repository(
+        shared_sde(),
+        Arc::new(WorldRepository::with_demo_seed()),
+    );
+    let char_id = 96_400_001i64;
+    let sys_id = 30_000_144u32;
+    let capsule_id = 96_400_100i64;
+    let genolution_capsule_id = 96_400_101i64;
+    let venture_id = 96_400_102i64;
+    let zero_m_target_id = 96_400_200i64;
+    let belt_npc_target_id = 96_400_201i64;
+    let far_target_id = 96_400_202i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut ch = snap.characters.values().next().cloned().expect("seed char");
+        ch.character_id = char_id;
+        ch.user_id = 96_400_1;
+        ch.name = "CapsuleVenturePilot".into();
+        ch.corporation_id = 1_000_009;
+        ch.station_id = None;
+        ch.structure_id = None;
+        ch.solar_system_id = sys_id;
+        ch.active_ship_id = capsule_id;
+        snap.characters.insert(char_id, ch);
+        // Long Range Targeting II (3428 -> +10% to Venture 15 km base = 16.5 km)
+        snap.skills.entry(char_id).or_default().insert(
+            3428,
+            eve_db::TrainedSkillRecord {
+                type_id: 3428,
+                level: 2,
+                skill_points: 2_829.0,
+            },
+        );
+        for (iid, owner, tid) in [
+            (capsule_id, char_id, 670u32),
+            (genolution_capsule_id, char_id, 33_328u32),
+            (venture_id, char_id, 32_880u32),
+            (zero_m_target_id, 96_400_888i64, 587u32),
+            (belt_npc_target_id, 96_400_889i64, 587u32),
+            (far_target_id, 96_400_890i64, 587u32),
+        ] {
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: tid,
+                    owner_id: owner,
+                    location_id: sys_id as i64,
+                    flag: InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    for (bid, tid, pos, radius, owner, grp) in [
+        (capsule_id, 670u32, DVec3::ZERO, 2.0, char_id, 29u32),
+        (genolution_capsule_id, 33_328u32, DVec3::ZERO, 2.0, char_id, 29u32),
+        (venture_id, 32_880u32, DVec3::ZERO, 41.0, char_id, 25u32),
+        // Touching/0 m surface distance from origin (`center=20 m < radius 2 + 50`).
+        (zero_m_target_id, 587u32, DVec3::new(20.0, 0.0, 0.0), 50.0, 96_400_888i64, 25u32),
+        // ~1,433 m surface distance from Capsule (2 m + 50 m radii -> 1485 - 52 = 1433 m).
+        (belt_npc_target_id, 587u32, DVec3::new(1_485.0, 0.0, 0.0), 50.0, 96_400_889i64, 25u32),
+        // Beyond Venture's 16.5 km maxTargetRange (`20_000 - 91 = 19_909 m`).
+        (far_target_id, 587u32, DVec3::new(20_000.0, 0.0, 0.0), 50.0, 96_400_890i64, 25u32),
+    ] {
+        let _ = sys
+            .spawn_ball_with_meta(
+                Ball {
+                    id: bid,
+                    type_id: tid,
+                    position: pos,
+                    velocity: DVec3::ZERO,
+                    max_velocity: 300.0,
+                    inertia: 1.0,
+                    mass: 1_200_000.0,
+                    radius,
+                    speed_fraction: 0.0,
+                    mode: MovementMode::Stop,
+                },
+                CombatState::default(),
+                SlimItemMeta {
+                    group_id: grp,
+                    category_id: 6,
+                    owner_id: owner,
+                    char_id: Some(owner),
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+
+    let mut sess = SessionState::default();
+    sess.user_id = Some(96_400_1);
+    sess.character_id = Some(char_id);
+    sess.corporation_id = Some(1_000_009);
+    sess.solar_system_id = Some(sys_id);
+    sess.ship_id = Some(capsule_id);
+
+    // 1. Capsule (670) at 0 m surface distance MUST NOT lock (prevents `.max(1.0)` 0 m bypass)
+    //    and MUST emit canonical V24 `TargetingSystemsNotInstalled` (dialog 1638).
+    for (label, tgt_id) in [
+        ("capsule at 0 m", zero_m_target_id),
+        ("capsule at 1,433 m", belt_npc_target_id),
+    ] {
+        let err = handle_dogma_im(
+            &ctx,
+            &mut sess,
+            None,
+            "dogmaIM",
+            "AddTarget",
+            &[PyRep::Integer(tgt_id)],
+            &HashMap::new(),
+        )
+        .await
+        .expect("handled")
+        .expect_err(label);
+        assert_eq!(err.code, "TargetingFailed", "{label}");
+        let ce = err.to_client_error("dogmaIM", "AddTarget");
+        let (key, args) = ce.as_user_error().expect("typed UserError");
+        assert_eq!(key, eve_proto::UserErrorKey::TargetingSystemsNotInstalled, "{label}");
+        assert!(args.is_empty(), "{label} args must be empty, got {args:?}");
+        assert!(matches!(
+            err.rejection_facts(),
+            Some(eve_proto::RejectionFacts::TargetingFailed {
+                ship_id: Some(s),
+                target_id: Some(t),
+                reason,
+                distance_m: None,
+                max_range_m: None,
+            }) if *s == capsule_id && *t == tgt_id && reason == "no_targeting_systems"
+        ));
+    }
+    assert!(
+        sys.get_target_locks(capsule_id).await.unwrap_or_default().is_empty(),
+        "capsule must never acquire a target lock even at 0 m"
+    );
+
+    // 2. Genolution Capsule (33328: maxTargetRange=60 km, maxLockedTargets=0) must also fail
+    //    closed with `TargetingSystemsNotInstalled`, never clamped up to 1 target slot.
+    sess.ship_id = Some(genolution_capsule_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().active_ship_id = genolution_capsule_id;
+    });
+    let geno_err = handle_dogma_im(
+        &ctx,
+        &mut sess,
+        None,
+        "dogmaIM",
+        "AddTarget",
+        &[PyRep::Integer(belt_npc_target_id)],
+        &HashMap::new(),
+    )
+    .await
+    .expect("handled")
+    .expect_err("genolution capsule has 0 maxLockedTargets");
+    assert_eq!(geno_err.code, "TargetingFailed");
+    assert_eq!(
+        geno_err.to_client_error("dogmaIM", "AddTarget").as_user_error().map(|(k, _)| k),
+        Some(eve_proto::UserErrorKey::TargetingSystemsNotInstalled)
+    );
+    assert!(sys.get_target_locks(genolution_capsule_id).await.unwrap_or_default().is_empty());
+
+    // 3. Pilot boards Venture (32880, 16.5 km range with LRT II): AddTarget at 1,433 m succeeds.
+    sess.ship_id = Some(venture_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.characters.get_mut(&char_id).unwrap().active_ship_id = venture_id;
+    });
+    let ok_rep = handle_dogma_im(
+        &ctx,
+        &mut sess,
+        None,
+        "dogmaIM",
+        "AddTarget",
+        &[PyRep::Integer(belt_npc_target_id)],
+        &HashMap::new(),
+    )
+    .await
+    .expect("handled")
+    .expect("Venture must lock target at 1,433 m");
+    assert_eq!(ok_rep, PyRep::Tuple(vec![PyRep::Integer(1), PyRep::List(Vec::new())]));
+    let venture_locks = sys.get_target_locks(venture_id).await.unwrap_or_default();
+    assert!(
+        venture_locks.iter().any(|l| l.target_id == belt_npc_target_id),
+        "Venture lock must be recorded in ballpark"
+    );
+
+    // 4. Venture locking target beyond 16.5 km fails with TargetTooFar carrying module=32880 (NOT 670).
+    let far_err = handle_dogma_im(
+        &ctx,
+        &mut sess,
+        None,
+        "dogmaIM",
+        "AddTarget",
+        &[PyRep::Integer(far_target_id)],
+        &HashMap::new(),
+    )
+    .await
+    .expect("handled")
+    .expect_err("Venture beyond 16.5 km must fail with TargetTooFar");
+    assert_eq!(far_err.code, "TargetingFailed");
+    let far_ce = far_err.to_client_error("dogmaIM", "AddTarget");
+    let (far_key, far_args) = far_ce.as_user_error().expect("typed TargetTooFar");
+    assert_eq!(far_key, eve_proto::UserErrorKey::TargetTooFar);
+    assert!(
+        far_args.iter().any(|(k, v)| k == "module" && *v == PyRep::Integer(32_880)),
+        "TargetTooFar module must be Venture 32880, got {far_args:?}"
+    );
+    assert!(matches!(
+        far_err.rejection_facts(),
+        Some(eve_proto::RejectionFacts::TargetingFailed {
+            ship_id: Some(s),
+            target_id: Some(t),
+            reason,
+            distance_m: Some(d),
+            max_range_m: Some(max_r),
+        }) if *s == venture_id
+            && *t == far_target_id
+            && reason == "exceeds_max_target_range"
+            && *d > *max_r
+            && (*max_r - 16_500.0).abs() < 1.0
+    ));
+    let venture_locks_after = sys.get_target_locks(venture_id).await.unwrap_or_default();
+    assert!(
+        !venture_locks_after.iter().any(|l| l.target_id == far_target_id),
+        "out-of-range target must not be locked"
+    );
+}
