@@ -1000,8 +1000,23 @@ fn cmb69_cmb70_cmb71_password_hashing_fleet_on_grid_config_access_and_rpc_args()
         fitting_containers_ships::ship_access_config_snap(snap, owner_ship).allow_corp_smb
     }));
 
+    // ConfigureShip(shipID) with omitted dict preserves persisted flags and returns current config.
+    let cfg_noop = ship_configuration(
+        &ctx,
+        &owner_sess,
+        "ConfigureShip",
+        &[PyRep::Integer(owner_ship)],
+    )
+    .expect("ConfigureShip(shipID) with omitted dict must return current config");
+    assert_eq!(
+        cfg_noop.dict_get(CFG_SMB_CORP).and_then(|v| v.as_bool()),
+        Some(true)
+    );
+
     for bad_args in [
         vec![],
+        vec![PyRep::None],
+        vec![PyRep::None, PyRep::None],
         vec![
             PyRep::Bool(true),
             PyRep::Dict(vec![(
@@ -1018,7 +1033,7 @@ fn cmb69_cmb70_cmb71_password_hashing_fleet_on_grid_config_access_and_rpc_args()
         ],
         vec![PyRep::Integer(owner_ship), PyRep::String("not-a-dict".into())],
         vec![PyRep::None, PyRep::Integer(123)],
-        vec![PyRep::Integer(owner_ship)],
+        vec![PyRep::Integer(owner_ship), PyRep::None],
         vec![PyRep::Bool(true)],
     ] {
         assert_eq!(

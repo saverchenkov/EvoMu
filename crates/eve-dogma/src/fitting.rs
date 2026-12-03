@@ -436,25 +436,29 @@ pub const fn is_toggleable_module_slot_flag(flag_id: u16) -> bool {
 }
 
 impl ShipFittingEngine {
-    /// Returns the ship's remaining available calibration (`UPGRADE_CAPACITY`), accounting for
-    /// hull/skill/implant/booster/dbuff/subsystem/module modifiers (`CMB-81`) in strict Dogma
-    /// operator order (`ModSub` before `PostMul`/`PostPercent`) while avoiding double-counting
-    /// fitted rigs already deducted by dogma effect `2663` (`rigSlot`) and excluding
-    /// `exclude_item_id` for in-place refits.
-    fn evaluated_available_calibration_excluding(
+    /// Evaluates `(available_calibration, incoming_cal_need)` for fitting `module_item_id`
+    /// (`CMB-81`), matching EVE's `upgradeLoad <= upgradeCapacity` rule:
+    ///
+    /// 1. Evaluates total ship `UPGRADE_CAPACITY` with all effect-`2663` (`rigSlot`) `ModSub`
+    ///    modifiers stripped (`(base + mod_add) * post_mul`) while reusing `self.ship` only when
+    ///    `has_fresh_evaluation()` holds or no evaluation has ever run (`has_never_evaluated()`).
+    /// 2. Evaluates all other fitted rigs (online or offline) and the incoming candidate rig
+    ///    (with its `dynamic_attributes`, in `ModuleState::Online`) through Dogma on a trial clone
+    ///    so every `UPGRADE_COST` reflects active Dogma modifiers.
+    /// 3. Returns `(total_capacity - other_rigs_evaluated_load, incoming_evaluated_cal_need)`.
+    fn evaluated_calibration_budget_and_cost(
         &self,
-        exclude_item_id: i64,
+        module_item_id: i64,
+        module_type_id: TypeId,
+        flag_id: u16,
+        dynamic_attributes: &HashMap<AttributeId, f64>,
         sde: &SdeRegistry,
-    ) -> f64 {
+    ) -> (f64, f64) {
         let manual_pre_eval_ship = self.has_never_evaluated() && !self.ship.modifiers.is_empty();
 
-        // Only reuse `self.ship` when `self.has_fresh_evaluation()` holds or when no evaluation
-        // has ever run yet and manual modifiers were injected directly on `self.ship`.
-        // For in-place refits (`exclude_item_id` currently fitted), evaluate a trial clone with
-        // `exclude_item_id` removed so all of its modifiers are excluded cleanly before `PostMul`/`PostPercent`.
-        let mut cal_ship = if !manual_pre_eval_ship && self.modules.contains_key(&exclude_item_id) {
+        let mut cal_ship = if !manual_pre_eval_ship && self.modules.contains_key(&module_item_id) {
             let mut excl_trial = self.clone_for_trial();
-            excl_trial.modules.remove(&exclude_item_id);
+            excl_trial.modules.remove(&module_item_id);
             excl_trial.evaluated_context(sde).ship
         } else if self.has_fresh_evaluation() || manual_pre_eval_ship {
             self.ship.clone()
@@ -462,63 +466,56 @@ impl ShipFittingEngine {
             self.evaluated_context(sde).ship
         };
 
-        // Strip any remaining effect-2663 (`rigSlot`) calibration deduction for `exclude_item_id`
-        // BEFORE evaluating `UPGRADE_CAPACITY` so `PostMul`/`PostPercent` run after `ModSub`.
+        // Strip all effect-2663 (`rigSlot`) `ModSub` modifiers so `total_capacity` computes
+        // `(base + mod_add) * post_mul` independently of rig count or fitting order.
         cal_ship.modifiers.retain(|md| {
-            !(md.source_item_id == exclude_item_id
-                && md.target_attribute_id == attr_ids::UPGRADE_CAPACITY
+            !(md.target_attribute_id == attr_ids::UPGRADE_CAPACITY
                 && md.effect_id == Some(2663)
                 && md.operator == ModifierOperator::ModSub)
         });
+        let total_capacity = cal_ship.get_attribute(attr_ids::UPGRADE_CAPACITY, sde);
 
-        // For any other fitted rigs whose calibration cost was NOT already deducted via effect
-        // `2663` (e.g., offline rigs or pre-evaluation manual states), evaluate their Dogma
-        // `UPGRADE_COST` and apply it as a `ModSub` modifier BEFORE `PostMul`/`PostPercent`.
-        let uncounted_rig_ids: Vec<i64> = self
+        // Evaluate Dogma `UPGRADE_COST` for all other fitted rigs (promoting offline rigs to
+        // `Online`) AND for the incoming candidate rig with its `dynamic_attributes`.
+        let mut cost_trial = self.clone_for_trial();
+        let other_rig_ids: Vec<i64> = cost_trial
             .modules
             .values()
-            .filter(|m| {
-                m.item_id != exclude_item_id
-                    && RIG_SLOT_FLAG_RANGE.contains(&m.flag_id)
-                    && !cal_ship.modifiers.iter().any(|md| {
-                        md.source_item_id == m.item_id
-                            && md.target_attribute_id == attr_ids::UPGRADE_CAPACITY
-                            && md.effect_id == Some(2663)
-                    })
-            })
+            .filter(|m| m.item_id != module_item_id && RIG_SLOT_FLAG_RANGE.contains(&m.flag_id))
             .map(|m| m.item_id)
             .collect();
-
-        if !uncounted_rig_ids.is_empty() {
-            let mut cost_trial = self.clone_for_trial();
-            cost_trial.modules.remove(&exclude_item_id);
-            for &rid in &uncounted_rig_ids {
-                if let Some(m) = cost_trial.modules.get_mut(&rid) {
-                    m.state = ModuleState::Online;
-                }
+        for &rid in &other_rig_ids {
+            if let Some(m) = cost_trial.modules.get_mut(&rid) {
+                m.state = ModuleState::Online;
             }
-            let cost_ctx = cost_trial.evaluated_context(sde);
-            for rid in uncounted_rig_ids {
-                let cost = cost_ctx
-                    .ship_located_items
-                    .iter()
-                    .find(|item| item.item_id == rid)
-                    .map(|item| item.get_attribute(attr_ids::UPGRADE_COST, sde))
-                    .unwrap_or(0.0);
-                if cost > 0.0 {
-                    cal_ship.add_modifier(AttributeModifier {
-                        source_item_id: rid,
-                        effect_id: Some(2663),
-                        target_attribute_id: attr_ids::UPGRADE_CAPACITY,
-                        operator: ModifierOperator::ModSub,
-                        value: cost,
-                        stacking_penalized: false,
-                    });
-                }
+        }
+        cost_trial.modules.insert(
+            module_item_id,
+            FittedModule {
+                item_id: module_item_id,
+                type_id: module_type_id,
+                flag_id,
+                state: ModuleState::Online,
+                damage_hp: 0.0,
+                max_hp: DEFAULT_MODULE_MAX_HP,
+                charge_type_id: None,
+                charge_quantity: 0,
+                dynamic_attribute_overrides: dynamic_attributes.clone(),
+            },
+        );
+        let cost_ctx = cost_trial.evaluated_context(sde);
+
+        let mut other_rig_load = 0.0_f64;
+        let mut incoming_cal_need = 0.0_f64;
+        for item in &cost_ctx.ship_located_items {
+            if item.item_id == module_item_id {
+                incoming_cal_need = item.get_attribute(attr_ids::UPGRADE_COST, sde);
+            } else if other_rig_ids.contains(&item.item_id) {
+                other_rig_load += item.get_attribute(attr_ids::UPGRADE_COST, sde);
             }
         }
 
-        cal_ship.get_attribute(attr_ids::UPGRADE_CAPACITY, sde)
+        (total_capacity - other_rig_load, incoming_cal_need)
     }
 
     /// Typed counterpart to [`Self::fit_module_with_state`] returning [`FittingError`] (`CMB-58`).
@@ -852,15 +849,20 @@ impl ShipFittingEngine {
             )?;
         }
 
-        // Validate calibration (for rigs) using evaluated UPGRADE_CAPACITY (`CMB-81`)
-        let cal_need = dynamic_attributes
-            .get(&attr_ids::UPGRADE_COST)
-            .copied()
-            .or_else(|| mod_type.default_attributes.get(&attr_ids::UPGRADE_COST).copied())
-            .unwrap_or(0.0);
-        if cal_need > 0.0 {
-            let available = self.evaluated_available_calibration_excluding(module_item_id, sde);
-            if cal_need > available + 1e-6 {
+        // Validate calibration (for rigs) using evaluated UPGRADE_CAPACITY and Dogma-evaluated UPGRADE_COST (`CMB-81`)
+        let check_calibration = RIG_SLOT_FLAG_RANGE.contains(&flag_id)
+            || mod_type.effect_ids.contains(&2663)
+            || dynamic_attributes.contains_key(&attr_ids::UPGRADE_COST)
+            || mod_type.default_attributes.contains_key(&attr_ids::UPGRADE_COST);
+        if check_calibration {
+            let (available, cal_need) = self.evaluated_calibration_budget_and_cost(
+                module_item_id,
+                module_type_id,
+                flag_id,
+                dynamic_attributes,
+                sde,
+            );
+            if cal_need > 0.0 && cal_need > available + 1e-6 {
                 return Err(FittingError::InsufficientCalibration {
                     need: cal_need,
                     available,
@@ -2717,29 +2719,102 @@ mod tests {
             ),
         );
 
-        // Part A: In-place refit under PostPercent (+50%) preserves ModSub-before-PostPercent ordering.
-        // After fitting online rig 501 (100 cal), ship remaining = (300 - 100) * 1.5 = 300.0.
-        // Refitting rig 501 in place removes its ModSub BEFORE PostPercent => available = 300 * 1.5 = 450.0 (NOT 300 + 100 = 400.0).
-        let mut eng = ShipFittingEngine::from_sde(1, 99_320, &sde);
-        eng.fit_module_with_state_typed(501, 99_322, 92, true, &sde)
-            .expect("initial 100-cal rig fits");
-        assert!((eng.ship.get_attribute(attr_ids::UPGRADE_CAPACITY, &sde) - 300.0).abs() < 1e-9);
+        // Hull with -50% PostPercent on UPGRADE_CAPACITY -> total evaluated capacity 150.0
+        sde.types.insert(
+            99_324,
+            make_t(
+                99_324,
+                25,
+                6,
+                &[
+                    (attr_ids::RIG_SLOTS, 3.0),
+                    (attr_ids::RIG_SIZE, 1.0),
+                    (attr_ids::UPGRADE_CAPACITY, 300.0),
+                    (attr_ids::CPU_OUTPUT, 100.0),
+                    (attr_ids::POWER_OUTPUT, 100.0),
+                    (202, -50.0), // -50% PostPercent -> 150.0 total capacity
+                ],
+                &[cal_pct_eff],
+            ),
+        );
+        // Plain hull with base UPGRADE_CAPACITY = 300.0 (no ship PostPercent)
+        sde.types.insert(
+            99_325,
+            make_t(
+                99_325,
+                25,
+                6,
+                &[
+                    (attr_ids::RIG_SLOTS, 3.0),
+                    (attr_ids::RIG_SIZE, 1.0),
+                    (attr_ids::UPGRADE_CAPACITY, 300.0),
+                    (attr_ids::CPU_OUTPUT, 100.0),
+                    (attr_ids::POWER_OUTPUT, 100.0),
+                ],
+                &[],
+            ),
+        );
+        // Skill giving +25% UPGRADE_COST penalty on group 773 rigs
+        sde.types.insert(
+            99_326,
+            make_t(99_326, 255, 16, &[(202, 25.0)], &[rig_cost_discount_eff]),
+        );
 
+        // Part A: Under PostPercent +50% on base 300.0 (total capacity = 450.0), fitting two 200-cal
+        // rigs succeeds order-independently (400 <= 450), leaving exact 50.0 available, and in-place
+        // refitting either rig sees exact remaining 250.0.
+        let mut eng = ShipFittingEngine::from_sde(1, 99_320, &sde);
+        eng.fit_module_with_dynamic_attributes_typed(
+            501,
+            99_322,
+            92,
+            true,
+            HashMap::from([(attr_ids::UPGRADE_COST, 200.0)]),
+            &sde,
+        )
+        .expect("first 200-cal rig fits in 450.0");
+        eng.fit_module_with_dynamic_attributes_typed(
+            502,
+            99_322,
+            93,
+            true,
+            HashMap::from([(attr_ids::UPGRADE_COST, 200.0)]),
+            &sde,
+        )
+        .expect("second 200-cal rig must fit in remaining 250.0 (200 + 200 <= 450)");
+        let err_third = eng
+            .fit_module_with_dynamic_attributes_typed(
+                503,
+                99_322,
+                94,
+                true,
+                HashMap::from([(attr_ids::UPGRADE_COST, 60.0)]),
+                &sde,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err_third,
+            FittingError::InsufficientCalibration {
+                need: 60.0,
+                available: 50.0,
+            }
+        );
+        // In-place refit of rig 501 while rig 502 (200 cal) is fitted sees exact 250.0 available.
         let err_refit = eng
             .fit_module_with_dynamic_attributes_typed(
                 501,
                 99_322,
                 92,
                 true,
-                HashMap::from([(attr_ids::UPGRADE_COST, 460.0)]),
+                HashMap::from([(attr_ids::UPGRADE_COST, 260.0)]),
                 &sde,
             )
             .unwrap_err();
         assert_eq!(
             err_refit,
             FittingError::InsufficientCalibration {
-                need: 460.0,
-                available: 450.0,
+                need: 260.0,
+                available: 250.0,
             }
         );
         eng.fit_module_with_dynamic_attributes_typed(
@@ -2747,44 +2822,316 @@ mod tests {
             99_322,
             92,
             true,
-            HashMap::from([(attr_ids::UPGRADE_COST, 420.0)]),
+            HashMap::from([(attr_ids::UPGRADE_COST, 250.0)]),
             &sde,
         )
-        .expect("in-place refit of 420 cal must fit within evaluated 450.0 (300 * 1.5)");
+        .expect("in-place refit to 250.0 fits exact remaining 250.0");
 
-        // Part B: Offline rig deducts Dogma-evaluated UPGRADE_COST (100 * 0.8 = 80.0) via ModSub
-        // BEFORE PostPercent (+50%) => available = (300 - 80) * 1.5 = 330.0.
-        let mut eng2 = ShipFittingEngine::from_sde(2, 99_320, &sde);
-        eng2.set_character_skills(HashMap::from([(99_321, 1)]));
-        eng2.fit_module_with_state_typed(502, 99_322, 92, false, &sde)
+        // Part B: Under PostPercent -50% on base 300.0 (total capacity = 150.0), calibration is
+        // strictly capped at 150.0 (150 + 75 fails, and 75 + 75 + 37.5 fails).
+        let mut eng_neg = ShipFittingEngine::from_sde(2, 99_324, &sde);
+        eng_neg
+            .fit_module_with_dynamic_attributes_typed(
+                510,
+                99_322,
+                92,
+                true,
+                HashMap::from([(attr_ids::UPGRADE_COST, 150.0)]),
+                &sde,
+            )
+            .expect("150-cal rig fits exact 150.0 cap");
+        let err_neg_over = eng_neg
+            .fit_module_with_dynamic_attributes_typed(
+                511,
+                99_322,
+                93,
+                true,
+                HashMap::from([(attr_ids::UPGRADE_COST, 75.0)]),
+                &sde,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err_neg_over,
+            FittingError::InsufficientCalibration {
+                need: 75.0,
+                available: 0.0,
+            }
+        );
+
+        let mut eng_neg2 = ShipFittingEngine::from_sde(3, 99_324, &sde);
+        eng_neg2
+            .fit_module_with_dynamic_attributes_typed(
+                512,
+                99_322,
+                92,
+                true,
+                HashMap::from([(attr_ids::UPGRADE_COST, 75.0)]),
+                &sde,
+            )
+            .expect("first 75-cal rig fits");
+        eng_neg2
+            .fit_module_with_dynamic_attributes_typed(
+                513,
+                99_322,
+                93,
+                true,
+                HashMap::from([(attr_ids::UPGRADE_COST, 75.0)]),
+                &sde,
+            )
+            .expect("second 75-cal rig hits exact 150.0 cap");
+        let err_neg2_third = eng_neg2
+            .fit_module_with_dynamic_attributes_typed(
+                514,
+                99_322,
+                94,
+                true,
+                HashMap::from([(attr_ids::UPGRADE_COST, 37.5)]),
+                &sde,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err_neg2_third,
+            FittingError::InsufficientCalibration {
+                need: 37.5,
+                available: 0.0,
+            }
+        );
+
+        // Part C: Incoming rig's UPGRADE_COST is Dogma-evaluated (both discount and penalty).
+        // Discount (-20%): raw 350.0 -> evaluated 280.0 <= 300.0 fits; next raw 30.0 -> evaluated 24.0 > 20.0 fails.
+        let mut eng_disc = ShipFittingEngine::from_sde(4, 99_325, &sde);
+        eng_disc.set_character_skills(HashMap::from([(99_321, 1)]));
+        eng_disc
+            .fit_module_with_dynamic_attributes_typed(
+                520,
+                99_322,
+                92,
+                true,
+                HashMap::from([(attr_ids::UPGRADE_COST, 350.0)]),
+                &sde,
+            )
+            .expect("raw 350.0 discounted by -20% to 280.0 must fit within 300.0");
+        let err_disc_next = eng_disc
+            .fit_module_with_dynamic_attributes_typed(
+                521,
+                99_322,
+                93,
+                true,
+                HashMap::from([(attr_ids::UPGRADE_COST, 30.0)]),
+                &sde,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err_disc_next,
+            FittingError::InsufficientCalibration {
+                need: 24.0,
+                available: 20.0,
+            }
+        );
+
+        // Penalty (+25%): raw 260.0 <= 300.0 -> evaluated 325.0 > 300.0 must be rejected.
+        let mut eng_pen = ShipFittingEngine::from_sde(5, 99_325, &sde);
+        eng_pen.set_character_skills(HashMap::from([(99_326, 1)]));
+        let err_pen = eng_pen
+            .fit_module_with_dynamic_attributes_typed(
+                522,
+                99_322,
+                92,
+                true,
+                HashMap::from([(attr_ids::UPGRADE_COST, 260.0)]),
+                &sde,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err_pen,
+            FittingError::InsufficientCalibration {
+                need: 325.0,
+                available: 300.0,
+            }
+        );
+
+        // Part D: Offline rig deducts Dogma-evaluated UPGRADE_COST (100 * 0.8 = 80.0) from
+        // evaluated UPGRADE_CAPACITY (300 * 1.5 = 450.0) => available = 370.0.
+        let mut eng_off = ShipFittingEngine::from_sde(6, 99_320, &sde);
+        eng_off.set_character_skills(HashMap::from([(99_321, 1)]));
+        eng_off
+            .fit_module_with_state_typed(530, 99_322, 92, false, &sde)
             .expect("offline 100-cal rig fits");
 
-        let err_offline = eng2
+        let err_offline = eng_off
             .fit_module_with_dynamic_attributes_typed(
-                503,
+                531,
                 99_323,
                 93,
                 true,
-                HashMap::from([(attr_ids::UPGRADE_COST, 335.0)]),
+                HashMap::from([(attr_ids::UPGRADE_COST, 375.0)]),
                 &sde,
             )
             .unwrap_err();
         assert_eq!(
             err_offline,
             FittingError::InsufficientCalibration {
-                need: 335.0,
-                available: 330.0,
+                need: 375.0,
+                available: 370.0,
             }
         );
-        eng2.fit_module_with_dynamic_attributes_typed(
-            503,
-            99_323,
-            93,
-            true,
-            HashMap::from([(attr_ids::UPGRADE_COST, 325.0)]),
-            &sde,
-        )
-        .expect("325 cal rig must fit within (300 - 80) * 1.5 = 330.0 available");
+        eng_off
+            .fit_module_with_dynamic_attributes_typed(
+                531,
+                99_323,
+                93,
+                true,
+                HashMap::from([(attr_ids::UPGRADE_COST, 365.0)]),
+                &sde,
+            )
+            .expect("365 cal rig must fit within 450 - 80 = 370.0 available");
+    }
+
+    #[test]
+    fn cmb81_serde_roundtrip_preserves_has_evaluated_and_refreshes_calibration() {
+        let mut sde = SdeRegistry::with_canonical_seed();
+        let template = sde.types.get(&587).unwrap().clone();
+        let make_t = |tid: u32, gid: u32, cid: u32, attrs: &[(u16, f64)], effs: &[u16]| {
+            let mut t = template.clone();
+            t.type_id = tid;
+            t.group_id = gid;
+            t.category_id = cid;
+            t.name = format!("TestCalSerde{tid}");
+            t.default_attributes = attrs.iter().copied().collect();
+            t.effect_ids = effs.to_vec();
+            t
+        };
+
+        let hull_cpu_eff = 9987_u16;
+        let cal_add_eff = 9988_u16;
+        sde.effects.insert(
+            hull_cpu_eff,
+            eve_sde::DogmaEffectType {
+                effect_id: hull_cpu_eff,
+                name: "testSerdeHullCpuMod".into(),
+                effect_category: 0,
+                modifiers: vec![EffectModifierSpec {
+                    domain: "shipID".into(),
+                    func: "ItemModifier".into(),
+                    modified_attribute_id: attr_ids::CPU_OUTPUT,
+                    modifying_attribute_id: 202,
+                    operator: 2,
+                    group_id: None,
+                    skill_type_id: None,
+                    effect_id: Some(hull_cpu_eff),
+                }],
+                ..eve_sde::DogmaEffectType::default()
+            },
+        );
+        sde.effects.insert(
+            cal_add_eff,
+            eve_sde::DogmaEffectType {
+                effect_id: cal_add_eff,
+                name: "testSerdeCalAdd".into(),
+                effect_category: 0,
+                modifiers: vec![EffectModifierSpec {
+                    domain: "shipID".into(),
+                    func: "ItemModifier".into(),
+                    modified_attribute_id: attr_ids::UPGRADE_CAPACITY,
+                    modifying_attribute_id: 202,
+                    operator: 2,
+                    group_id: None,
+                    skill_type_id: None,
+                    effect_id: Some(cal_add_eff),
+                }],
+                ..eve_sde::DogmaEffectType::default()
+            },
+        );
+        sde.types.insert(
+            99_330,
+            make_t(
+                99_330,
+                25,
+                6,
+                &[
+                    (attr_ids::RIG_SLOTS, 3.0),
+                    (attr_ids::RIG_SIZE, 1.0),
+                    (attr_ids::UPGRADE_CAPACITY, 300.0),
+                    (attr_ids::CPU_OUTPUT, 100.0),
+                    (attr_ids::POWER_OUTPUT, 100.0),
+                    (202, 10.0),
+                ],
+                &[hull_cpu_eff],
+            ),
+        );
+        sde.types.insert(99_331, make_t(99_331, 255, 16, &[(202, 50.0)], &[cal_add_eff]));
+        sde.types.insert(99_332, make_t(99_332, 300, 20, &[(202, 50.0)], &[cal_add_eff]));
+        sde.types.insert(99_333, make_t(99_333, 303, 20, &[(202, 50.0)], &[cal_add_eff]));
+        sde.types.insert(
+            99_334,
+            make_t(
+                99_334,
+                773,
+                7,
+                &[(attr_ids::RIG_SIZE, 1.0), (attr_ids::UPGRADE_COST, 100.0)],
+                &[2663],
+            ),
+        );
+
+        // Fit an initial 100-cal rig and run recalculate_stats so `ship.modifiers` is populated.
+        let mut eng = ShipFittingEngine::from_sde(10, 99_330, &sde);
+        eng.fit_module_with_state_typed(601, 99_334, 92, true, &sde).unwrap();
+        assert!(!eng.ship.modifiers.is_empty());
+        assert!(!eng.has_never_evaluated());
+
+        // Round-trip through serde_json: skipped caches reset to None, `has_evaluated` persists as true.
+        let json = serde_json::to_string(&eng).expect("serialize ShipFittingEngine");
+        let mut restored: ShipFittingEngine =
+            serde_json::from_str(&json).expect("deserialize ShipFittingEngine");
+        assert!(restored.evaluated_context_cache.is_none());
+        assert!(!restored.ship.modifiers.is_empty());
+        assert!(
+            !restored.has_never_evaluated(),
+            "deserialized evaluated engine must NOT report has_never_evaluated() == true"
+        );
+
+        // Post-deserialization skill + implant + booster updates (+150 cal => 450 total, 350 free)
+        // must trigger fresh calibration evaluation without calling recalculate_stats.
+        restored.set_character_skills(HashMap::from([(99_331, 1)]));
+        restored.set_implants(vec![99_332]);
+        restored.set_boosters(vec![99_333]);
+        restored
+            .fit_module_with_dynamic_attributes_typed(
+                602,
+                99_334,
+                93,
+                true,
+                HashMap::from([(attr_ids::UPGRADE_COST, 340.0)]),
+                &sde,
+            )
+            .expect("post-deserialization skill/implant/booster bonuses must refresh calibration");
+
+        // Second round-trip followed by removing bonuses and refitting rig 601 in place:
+        // must re-evaluate down to 300 total (already using 340 on rig 602 -> -40 available),
+        // rejecting even a 10-cal in-place refit of rig 601.
+        let json2 = serde_json::to_string(&restored).expect("serialize restored engine");
+        let mut restored2: ShipFittingEngine =
+            serde_json::from_str(&json2).expect("deserialize restored engine");
+        restored2.set_character_skills(HashMap::new());
+        restored2.set_implants(Vec::new());
+        restored2.set_boosters(Vec::new());
+        let err_refit_after_serde = restored2
+            .fit_module_with_dynamic_attributes_typed(
+                601,
+                99_334,
+                92,
+                true,
+                HashMap::from([(attr_ids::UPGRADE_COST, 10.0)]),
+                &sde,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err_refit_after_serde,
+            FittingError::InsufficientCalibration {
+                need: 10.0,
+                available: -40.0,
+            }
+        );
     }
 }
 

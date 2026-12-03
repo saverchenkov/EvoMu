@@ -585,8 +585,13 @@ fn parse_set_ship_password_args<'a>(
     Ok((session.ship_id.unwrap_or(0), pw))
 }
 
-/// Parses `ship.ConfigureShip(config)`, `ship.ConfigureShip(shipID, config)`, or
-/// `ship.ConfigureShip(None, config)` via [`RpcArgs`] (`CMB-71`).
+/// Parses `ship.ConfigureShip(config)`, `ship.ConfigureShip(shipID)`,
+/// `ship.ConfigureShip(shipID, config)`, or `ship.ConfigureShip(None, config)` via
+/// [`RpcArgs`] (`CMB-71`).
+///
+/// An omitted config dict after a valid integer `shipID` (e.g. `ConfigureShip(shipID)`)
+/// is treated as an empty update returning the current configuration, while malformed
+/// non-integer `shipID` or non-`Dict` config payloads return `InvalidArgument`.
 fn parse_configure_ship_args<'a>(
     session: &eve_machonet::SessionState,
     rpc: RpcArgs<'a>,
@@ -594,25 +599,33 @@ fn parse_configure_ship_args<'a>(
     if rpc.is_empty() {
         return Err(RpcFault::internal(
             InternalFaultKind::InvalidArgument,
-            "ConfigureShip requires a configuration dict argument",
+            "ConfigureShip requires a shipID or configuration dict argument",
         )
         .into_bridge_rpc_error());
     }
-    let (ship_id, config_arg) = match rpc.get_raw(0, "shipID") {
-        Some(eve_proto::PyRep::Dict(_)) => (session.ship_id.unwrap_or(0), rpc.get_raw(0, "config")),
-        _ => {
-            let sid = rpc.opt_i64(0, "shipID")?.or(session.ship_id).unwrap_or(0);
-            (sid, rpc.get_raw(1, "config"))
-        }
-    };
-    let Some(eve_proto::PyRep::Dict(entries)) = config_arg else {
-        return Err(RpcFault::internal(
+    let (ship_id, config_arg, config_provided, has_explicit_ship_id) =
+        match rpc.get_raw(0, "shipID") {
+            Some(eve_proto::PyRep::Dict(_)) => (
+                session.ship_id.unwrap_or(0),
+                rpc.get_raw(0, "config"),
+                true,
+                false,
+            ),
+            raw0 => {
+                let explicit_sid = rpc.opt_i64(0, "shipID")?;
+                let sid = explicit_sid.or(session.ship_id).unwrap_or(0);
+                (sid, rpc.get_raw(1, "config"), rpc.len() >= 2, raw0.is_some())
+            }
+        };
+    match config_arg {
+        Some(eve_proto::PyRep::Dict(entries)) => Ok((ship_id, entries)),
+        None if !config_provided && has_explicit_ship_id => Ok((ship_id, &[])),
+        _ => Err(RpcFault::internal(
             InternalFaultKind::InvalidArgument,
             "ConfigureShip requires a configuration dict",
         )
-        .into_bridge_rpc_error());
-    };
-    Ok((ship_id, entries))
+        .into_bridge_rpc_error()),
+    }
 }
 
 pub fn ship_configuration(

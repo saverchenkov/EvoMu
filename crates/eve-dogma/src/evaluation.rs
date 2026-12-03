@@ -232,6 +232,10 @@ pub struct ShipFittingEngine {
     /// kept distinct from an active overload cycle so `effectCategory` 1..=3 and 5 stay inactive until `Activate`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pending_overload_modules: BTreeSet<i64>,
+    /// Tracks whether `recalculate_stats` has ever evaluated this engine (persisted across
+    /// serde round-trips unlike `evaluated_context_cache` / `eval_inputs_snapshot`, `CMB-81`).
+    #[serde(default)]
+    has_evaluated: bool,
     /// Internal fingerprint of the inputs evaluated into `evaluated_context_cache`.
     #[serde(skip)]
     eval_inputs_snapshot: Option<Box<EvalInputsSnapshot>>,
@@ -618,6 +622,7 @@ impl ShipFittingEngine {
             evaluated_charges: HashMap::new(),
             evaluated_drones: HashMap::new(),
             pending_overload_modules: BTreeSet::new(),
+            has_evaluated: false,
             eval_inputs_snapshot: None,
         }
     }
@@ -633,7 +638,9 @@ impl ShipFittingEngine {
 
     #[inline]
     pub(crate) fn has_never_evaluated(&self) -> bool {
-        self.eval_inputs_snapshot.is_none() && self.evaluated_context_cache.is_none()
+        !self.has_evaluated
+            && self.eval_inputs_snapshot.is_none()
+            && self.evaluated_context_cache.is_none()
     }
 
     /// Clones fitting inputs for atomic trial-and-swap validation (`CMB-57`) without
@@ -657,6 +664,7 @@ impl ShipFittingEngine {
             evaluated_charges: HashMap::new(),
             evaluated_drones: HashMap::new(),
             pending_overload_modules: self.pending_overload_modules.clone(),
+            has_evaluated: self.has_evaluated,
             eval_inputs_snapshot: None,
         }
     }
@@ -1859,6 +1867,7 @@ impl ShipFittingEngine {
             .map(|c| (c.item_id, c.clone()))
             .collect();
         self.evaluated_context_cache = Some(Box::new(ctx));
+        self.has_evaluated = true;
         self.eval_inputs_snapshot = Some(Box::new(EvalInputsSnapshot::from_engine(self)));
     }
 
