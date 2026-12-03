@@ -489,12 +489,16 @@ mod tests {
 
         let spawn_obs = &report.rules[RULE_GET_OR_SPAWN].observed;
         assert!(
-            !spawn_obs.contains_key("system_actor/lifecycle.rs"),
-            "system_actor/lifecycle.rs must never call legacy get_or_spawn"
+            !spawn_obs.contains_key("crates/eve-server/src/system_actor/lifecycle.rs"),
+            "crates/eve-server/src/system_actor/lifecycle.rs must never call legacy get_or_spawn"
         );
         assert!(
-            spawn_obs.get("system_actor.rs").copied().unwrap_or(0) <= 2,
-            "system_actor.rs must have at most the unmigrated stargate-intent and get_or_spawn_if_runtime callers"
+            spawn_obs
+                .get("crates/eve-server/src/system_actor.rs")
+                .copied()
+                .unwrap_or(0)
+                <= 2,
+            "crates/eve-server/src/system_actor.rs must have at most the unmigrated stargate-intent and get_or_spawn_if_runtime callers"
         );
     }
 
@@ -566,16 +570,31 @@ fn cfg_test_helper(ctx: &Ctx) {
         );
 
         let mut spawn_baseline = BTreeMap::new();
-        spawn_baseline.insert("mod_a.rs".to_string(), 5);
+        spawn_baseline.insert("crates/eve-server/src/mod_a.rs".to_string(), 5);
         let mut seed_baseline = BTreeMap::new();
-        seed_baseline.insert("services/helper_caller.rs".to_string(), 3);
+        seed_baseline.insert(
+            "crates/eve-server/src/services/helper_caller.rs".to_string(),
+            3,
+        );
 
         let ratchet = synthetic_ratchet(spawn_baseline, seed_baseline);
         let report = ratchet
             .verify_dir(temp.path())
             .expect("synthetic disguised-call baseline should match exact counts");
         assert_eq!(report.rules[RULE_GET_OR_SPAWN].observed_total, 5);
+        assert_eq!(
+            report.rules[RULE_GET_OR_SPAWN]
+                .observed
+                .get("crates/eve-server/src/mod_a.rs"),
+            Some(&5)
+        );
         assert_eq!(report.rules[RULE_SEED_IF_MISSING].observed_total, 3);
+        assert_eq!(
+            report.rules[RULE_SEED_IF_MISSING]
+                .observed
+                .get("crates/eve-server/src/services/helper_caller.rs"),
+            Some(&3)
+        );
     }
 
     #[test]
@@ -598,16 +617,16 @@ pub fn wake_for_session_arrival(&self, id: u32) {
 
         // Baseline allows 1 in system_actor.rs? No, say baseline dropped to 0, or test +1 increase:
         let mut spawn_exact = BTreeMap::new();
-        spawn_exact.insert("system_actor.rs".to_string(), 1);
+        spawn_exact.insert("crates/eve-server/src/system_actor.rs".to_string(), 1);
         let mut seed_exact = BTreeMap::new();
-        seed_exact.insert("services/pve_svc.rs".to_string(), 1);
+        seed_exact.insert("crates/eve-server/src/services/pve_svc.rs".to_string(), 1);
 
         // 1. Reduction succeeds when baseline has higher counts.
         let mut higher_spawn = BTreeMap::new();
-        higher_spawn.insert("system_actor.rs".to_string(), 2);
-        higher_spawn.insert("removed_caller.rs".to_string(), 1);
+        higher_spawn.insert("crates/eve-server/src/system_actor.rs".to_string(), 2);
+        higher_spawn.insert("crates/eve-server/src/removed_caller.rs".to_string(), 1);
         let mut higher_seed = BTreeMap::new();
-        higher_seed.insert("services/pve_svc.rs".to_string(), 3);
+        higher_seed.insert("crates/eve-server/src/services/pve_svc.rs".to_string(), 3);
         let higher_ratchet = synthetic_ratchet(higher_spawn, higher_seed);
         assert!(higher_ratchet.verify_dir(temp.path()).is_ok());
 
@@ -626,7 +645,7 @@ pub fn wake_for_session_arrival(&self, id: u32) {
             .verify_dir(temp.path())
             .expect_err("+1 get_or_spawn call must fail ratchet");
         assert!(err.contains(RULE_GET_OR_SPAWN));
-        assert!(err.contains("system_actor.rs"));
+        assert!(err.contains("crates/eve-server/src/system_actor.rs"));
 
         // 3. New file not present in seed baseline is rejected.
         write_rel(
@@ -643,7 +662,7 @@ pub fn wake_for_session_arrival(&self, id: u32) {
             .verify_dir(temp.path())
             .expect_err("new seed-if-missing file must fail ratchet");
         assert!(err2.contains(RULE_SEED_IF_MISSING));
-        assert!(err2.contains("services/new_handler.rs"));
+        assert!(err2.contains("crates/eve-server/src/services/new_handler.rs"));
     }
 
     #[test]

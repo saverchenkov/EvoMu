@@ -1090,6 +1090,13 @@ mod tests {
         );
 
         let ratchet = synthetic_ratchet(BTreeMap::new(), BTreeMap::new());
+        let scan = scan_services_dir_for_quantity_casts(temp.path())
+            .expect("scan clamped service");
+        assert_eq!(
+            scan.clamped_counts
+                .get("crates/eve-server/src/services/clamped_svc.rs"),
+            Some(&1)
+        );
         let err = ratchet
             .verify_dir(temp.path())
             .expect_err("unratcheted clamped quantity cast must fail");

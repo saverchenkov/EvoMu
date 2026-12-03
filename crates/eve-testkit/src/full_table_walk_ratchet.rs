@@ -781,8 +781,8 @@ mod tests {
     #[test]
     fn schema_validation() {
         let valid = make_ratchet(
-            BTreeMap::from([("services/sample.rs".to_string(), 2)]),
-            BTreeMap::from([("router/sample.rs".to_string(), 1)]),
+            BTreeMap::from([("crates/eve-server/src/services/sample.rs".to_string(), 2)]),
+            BTreeMap::from([("crates/eve-server/src/router/sample.rs".to_string(), 1)]),
         );
         valid.validate_schema().expect("valid schema passes");
 
@@ -928,10 +928,15 @@ mod inline_tests {
 
         // 1. Tracked file exceeds its baseline (observed 2 > max 1).
         let ratchet = make_ratchet(
-            BTreeMap::from([("services/tracked.rs".to_string(), 1)]),
+            BTreeMap::from([("crates/eve-server/src/services/tracked.rs".to_string(), 1)]),
             BTreeMap::new(),
         );
-        ratchet.verify_dir(&dir).expect("baseline at 1 passes");
+        let pass_report = ratchet.verify_dir(&dir).expect("baseline at 1 passes");
+        assert_eq!(
+            pass_report.per_rule_files[RULE_ITEM_TABLE_WALKS]
+                .get("crates/eve-server/src/services/tracked.rs"),
+            Some(&1)
+        );
 
         std::fs::write(
             dir.join("services/tracked.rs"),
@@ -984,8 +989,8 @@ mod inline_tests {
         .expect("write b.rs");
 
         let ratchet = make_ratchet(
-            BTreeMap::from([("services/a.rs".to_string(), 2)]),
-            BTreeMap::from([("services/b.rs".to_string(), 1)]),
+            BTreeMap::from([("crates/eve-server/src/services/a.rs".to_string(), 2)]),
+            BTreeMap::from([("crates/eve-server/src/services/b.rs".to_string(), 1)]),
         );
         ratchet.verify_dir(&dir).expect("exact baseline passes");
 

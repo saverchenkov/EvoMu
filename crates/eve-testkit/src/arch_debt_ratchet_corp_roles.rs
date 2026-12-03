@@ -169,11 +169,17 @@ mod tests {
         let report = scan_arch_debt_in_dir(&src).expect("scan 1194 f3 helpers");
         let npc_entry = &report.patterns["duplicate_is_npc_corp_helpers"];
         assert_eq!(npc_entry.occurrences, 4);
-        assert_eq!(npc_entry.per_file.get("services/bad.rs"), Some(&4));
+        assert_eq!(
+            npc_entry.per_file.get("crates/eve-server/src/services/bad.rs"),
+            Some(&4)
+        );
 
         let excl_entry = &report.patterns["duplicate_is_excluded_corp_member_helpers"];
         assert_eq!(excl_entry.occurrences, 2);
-        assert_eq!(excl_entry.per_file.get("services/bad.rs"), Some(&2));
+        assert_eq!(
+            excl_entry.per_file.get("crates/eve-server/src/services/bad.rs"),
+            Some(&2)
+        );
 
         let err = ratchet
             .assert_ratchet(&report)
@@ -233,7 +239,10 @@ mod tests {
         let report = scan_arch_debt_in_dir(&src).expect("scan 1194 f1 legacy fallback");
         let entry = &report.patterns["legacy_effective_corp_roles_at_fallback"];
         assert_eq!(entry.occurrences, 2);
-        assert_eq!(entry.per_file.get("services/bad.rs"), Some(&2));
+        assert_eq!(
+            entry.per_file.get("crates/eve-server/src/services/bad.rs"),
+            Some(&2)
+        );
 
         let err = ratchet
             .assert_ratchet(&report)
@@ -291,7 +300,10 @@ mod tests {
         let report = scan_arch_debt_in_dir(&src).expect("scan effective_corp_member_roles");
         let entry = &report.patterns["effective_corp_member_roles_call_sites"];
         assert_eq!(entry.occurrences, 2);
-        assert_eq!(entry.per_file.get("domain/corp_governance.rs"), Some(&2));
+        assert_eq!(
+            entry.per_file.get("crates/eve-server/src/domain/corp_governance.rs"),
+            Some(&2)
+        );
 
         let err = ratchet
             .assert_ratchet(&report)
@@ -347,12 +359,19 @@ mod tests {
         let rule = &ratchet.patterns["request_corp_role_mask_reads"];
         assert!(!rule.zero_required);
         assert_eq!(rule.owning_issue, Some(1194));
-        assert!(!rule.files.contains_key("services/quasar_extra.rs"));
+        assert!(!rule
+            .files
+            .contains_key("crates/eve-server/src/services/quasar_extra.rs"));
 
         let report = scan_arch_debt_in_dir(&src).expect("scan request_corp_role_mask_reads");
         let entry = &report.patterns["request_corp_role_mask_reads"];
         assert_eq!(entry.occurrences, 2);
-        assert_eq!(entry.per_file.get("services/quasar_extra.rs"), Some(&2));
+        assert_eq!(
+            entry
+                .per_file
+                .get("crates/eve-server/src/services/quasar_extra.rs"),
+            Some(&2)
+        );
 
         let err = ratchet
             .assert_ratchet(&report)
@@ -408,14 +427,21 @@ mod tests {
         let rule = &ratchet.patterns["corp_role_table_reads"];
         assert!(!rule.zero_required);
         assert_eq!(rule.owning_issue, Some(1194));
-        assert!(!rule.files.contains_key("domain/corp_governance.rs"));
-        assert!(!rule.files.contains_key("services/character_clones_implants.rs"));
-        assert!(!rule.files.contains_key("macho_listener.rs"));
+        assert!(!rule
+            .files
+            .contains_key("crates/eve-server/src/domain/corp_governance.rs"));
+        assert!(!rule
+            .files
+            .contains_key("crates/eve-server/src/services/character_clones_implants.rs"));
+        assert!(!rule.files.contains_key("crates/eve-server/src/macho_listener.rs"));
 
         let report = scan_arch_debt_in_dir(&src).expect("scan corp_role_table_reads");
         let entry = &report.patterns["corp_role_table_reads"];
         assert_eq!(entry.occurrences, 5);
-        assert_eq!(entry.per_file.get("domain/corp_governance.rs"), Some(&5));
+        assert_eq!(
+            entry.per_file.get("crates/eve-server/src/domain/corp_governance.rs"),
+            Some(&5)
+        );
 
         let err = ratchet
             .assert_ratchet(&report)
