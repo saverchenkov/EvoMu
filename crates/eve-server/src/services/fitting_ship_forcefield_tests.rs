@@ -729,3 +729,374 @@ async fn indexed_pos_forcefield_queries_isolate_system_and_fuel_bay() {
             .is_ok()
     );
 }
+
+#[test]
+fn cmb69_cmb70_cmb71_password_hashing_fleet_on_grid_config_access_and_rpc_args() {
+    let ctx = test_ctx_with_custom(|sde| {
+        sde.types.insert(
+            12235,
+            custom_inv_type(sde, 12235, 365, 23, "Amarr Control Tower", &[(680, 30_000.0)]),
+        );
+    });
+    let sys_id = 30_000_142_u32;
+    let other_sys_id = 30_000_144_u32;
+    let owner_id = 91_512_001_i64;
+    let fleetmate_id = 91_512_002_i64;
+    let outsider_id = 91_512_003_i64;
+    let owner_ship = 1_512_100_001_i64;
+    let fleetmate_ship = 1_512_100_002_i64;
+    let outsider_ship = 1_512_100_003_i64;
+    let tower_id = 1_512_100_010_i64;
+
+    // CMB-69: Domain-separated SHA-256 hashing & constant-time comparison without prefix sniffing
+    let hashed = hash_ship_password("top-secret-pw");
+    assert!(hashed.starts_with(SHIP_PASSWORD_HASH_PREFIX));
+    assert!(!hashed.contains("top-secret-pw"));
+    assert!(ship_passwords_match("top-secret-pw", "top-secret-pw"));
+    assert!(
+        !ship_passwords_match(&hashed, "top-secret-pw"),
+        "raw digest passed as ship password must be rejected (no pass-the-hash)"
+    );
+    assert!(
+        !ship_passwords_match("top-secret-pw", &hashed),
+        "raw digest passed as tower password must not match plaintext"
+    );
+    let literal_prefix_pw = format!("{SHIP_PASSWORD_HASH_PREFIX}literal-plaintext-pass");
+    let literal_prefix_hashed = hash_ship_password(&literal_prefix_pw);
+    assert!(
+        ship_passwords_match(&literal_prefix_pw, &literal_prefix_pw),
+        "plaintext password literally starting with hash prefix must verify"
+    );
+    assert!(
+        !ship_passwords_match(&literal_prefix_hashed, &literal_prefix_pw),
+        "raw digest of literal-prefix password must be rejected"
+    );
+    assert!(!ship_passwords_match("top-secret-pw", "wrong-pw"));
+    assert!(!ship_passwords_match("top-secret-pw", "short"));
+
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_ch = snap.characters.values().next().cloned().expect("seed char");
+        for (cid, sid) in [
+            (owner_id, owner_ship),
+            (fleetmate_id, fleetmate_ship),
+            (outsider_id, outsider_ship),
+        ] {
+            let mut ch = base_ch.clone();
+            ch.character_id = cid;
+            ch.user_id = cid as u64;
+            ch.corporation_id = 98_512_000 + (cid % 10);
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.structure_id = None;
+            ch.active_ship_id = sid;
+            snap.characters.insert(cid, ch);
+            snap.items.insert(
+                sid,
+                InventoryItemRecord {
+                    item_id: sid,
+                    type_id: 587,
+                    owner_id: cid,
+                    location_id: i64::from(sys_id),
+                    flag: InventoryFlag::None,
+                    quantity: 1,
+                    singleton: true,
+                    version: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        snap.item_positions.insert(owner_ship, [1_000.0, 0.0, 0.0]);
+        snap.item_positions.insert(fleetmate_ship, [5_000.0, 0.0, 0.0]);
+        snap.item_positions.insert(outsider_ship, [1_500.0, 0.0, 0.0]);
+        snap.fleets.insert(
+            77_512,
+            eve_db::FleetRecord {
+                fleet_id: 77_512,
+                boss_id: owner_id,
+                members: vec![owner_id, fleetmate_id],
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            tower_id,
+            InventoryItemRecord {
+                item_id: tower_id,
+                type_id: 12235,
+                owner_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.starbase_settings.insert(
+            tower_id,
+            StarbaseDetailSettings {
+                allow_corporation_members: false,
+                allow_alliance_members: false,
+                password: Some("top-secret-pw".into()),
+                ..Default::default()
+            },
+        );
+    });
+    let outsider_sess = SessionState {
+        user_id: Some(outsider_id as u64),
+        character_id: Some(outsider_id),
+        solar_system_id: Some(sys_id),
+        ship_id: Some(outsider_ship),
+        ..Default::default()
+    };
+    // Pass-the-hash regression: setting ship password to the raw `sha256$shippw$...` digest
+    // via `SetShipPassword` must be denied forcefield entry.
+    ship_configuration(
+        &ctx,
+        &outsider_sess,
+        "SetShipPassword",
+        &[PyRep::String(hashed.clone())],
+    )
+    .expect("SetShipPassword accepts string payload");
+    assert!(
+        !can_enter_forcefield(&ctx, outsider_id, outsider_ship, tower_id),
+        "outsider using raw sha256$shippw$ digest must be denied POS forcefield entry"
+    );
+    // Legitimate plaintext password enters forcefield end-to-end.
+    ship_configuration(
+        &ctx,
+        &outsider_sess,
+        "SetShipPassword",
+        &[PyRep::String("top-secret-pw".into())],
+    )
+    .expect("SetShipPassword plaintext");
+    assert!(can_enter_forcefield(&ctx, outsider_id, outsider_ship, tower_id));
+
+    // Literal-prefix tower password regression: a tower password starting with
+    // `sha256$shippw$` must accept the exact literal plaintext via SetShipPassword
+    // while still rejecting a digest of that literal password.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.starbase_settings
+            .get_mut(&tower_id)
+            .expect("tower settings")
+            .password = Some(literal_prefix_pw.clone());
+    });
+    ship_configuration(
+        &ctx,
+        &outsider_sess,
+        "SetShipPassword",
+        &[PyRep::String(literal_prefix_hashed.clone())],
+    )
+    .expect("SetShipPassword digest of literal-prefix password");
+    assert!(
+        !can_enter_forcefield(&ctx, outsider_id, outsider_ship, tower_id),
+        "digest of literal-prefix password must be rejected"
+    );
+    ship_configuration(
+        &ctx,
+        &outsider_sess,
+        "SetShipPassword",
+        &[PyRep::String(literal_prefix_pw.clone())],
+    )
+    .expect("SetShipPassword literal-prefix plaintext");
+    assert!(
+        can_enter_forcefield(&ctx, outsider_id, outsider_ship, tower_id),
+        "literal-prefix plaintext tower password must be accepted end-to-end"
+    );
+
+    // CMB-70: GetShipConfiguration allows owner and on-grid fleetmate, rejects off-grid fleetmate,
+    // docked fleetmate, wrong-system fleetmate, and on-grid non-fleet outsider.
+    let owner_sess = SessionState {
+        user_id: Some(owner_id as u64),
+        character_id: Some(owner_id),
+        solar_system_id: Some(sys_id),
+        ship_id: Some(owner_ship),
+        ..Default::default()
+    };
+    ship_configuration(
+        &ctx,
+        &owner_sess,
+        "ConfigureShip",
+        &[
+            PyRep::Integer(owner_ship),
+            PyRep::Dict(vec![(
+                PyRep::String(CFG_FLEET_HANGAR_FLEET.into()),
+                PyRep::Bool(true),
+            )]),
+        ],
+    )
+    .expect("owner ConfigureShip");
+
+    let mut fleet_sess = SessionState {
+        user_id: Some(fleetmate_id as u64),
+        character_id: Some(fleetmate_id),
+        solar_system_id: Some(sys_id),
+        ship_id: Some(fleetmate_ship),
+        ..Default::default()
+    };
+    let fleet_cfg = ship_configuration(
+        &ctx,
+        &fleet_sess,
+        "GetShipConfiguration",
+        &[PyRep::Integer(owner_ship)],
+    )
+    .expect("fleetmate on grid may read GetShipConfiguration");
+    assert_eq!(
+        fleet_cfg
+            .dict_get(CFG_FLEET_HANGAR_FLEET)
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+
+    // Non-fleet outsider even on grid -> OwnershipViolation
+    assert_eq!(
+        ship_configuration(
+            &ctx,
+            &outsider_sess,
+            "GetShipConfiguration",
+            &[PyRep::Integer(owner_ship)],
+        )
+        .unwrap_err()
+        .code,
+        "OwnershipViolation"
+    );
+
+    // Fleetmate docked -> OwnershipViolation
+    fleet_sess.station_id = Some(60_003_760);
+    assert_eq!(
+        ship_configuration(
+            &ctx,
+            &fleet_sess,
+            "GetShipConfiguration",
+            &[PyRep::Integer(owner_ship)],
+        )
+        .unwrap_err()
+        .code,
+        "OwnershipViolation"
+    );
+    fleet_sess.station_id = None;
+
+    // Fleetmate in another solar system -> OwnershipViolation
+    fleet_sess.solar_system_id = Some(other_sys_id);
+    assert_eq!(
+        ship_configuration(
+            &ctx,
+            &fleet_sess,
+            "GetShipConfiguration",
+            &[PyRep::Integer(owner_ship)],
+        )
+        .unwrap_err()
+        .code,
+        "OwnershipViolation"
+    );
+    fleet_sess.solar_system_id = Some(sys_id);
+
+    // Fleetmate off-grid (> BUBBLE_RADIUS_METERS) -> OwnershipViolation
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.item_positions
+            .insert(fleetmate_ship, [eve_destiny::BUBBLE_RADIUS_METERS + 50_000.0, 0.0, 0.0]);
+    });
+    assert_eq!(
+        ship_configuration(
+            &ctx,
+            &fleet_sess,
+            "GetShipConfiguration",
+            &[PyRep::Integer(owner_ship)],
+        )
+        .unwrap_err()
+        .code,
+        "OwnershipViolation"
+    );
+
+    // CMB-71: RpcArgs parsing for SetShipPassword accepts None / (ship_id, None) and rejects Bool
+    assert_eq!(
+        ship_configuration(&ctx, &owner_sess, "SetShipPassword", &[PyRep::Bool(true)])
+            .unwrap_err()
+            .code,
+        "InvalidArgument"
+    );
+    assert_eq!(
+        ship_configuration(&ctx, &owner_sess, "SetShipPassword", &[PyRep::None]).unwrap(),
+        PyRep::None
+    );
+    assert_eq!(
+        ship_configuration(
+            &ctx,
+            &owner_sess,
+            "SetShipPassword",
+            &[PyRep::Integer(owner_ship), PyRep::None],
+        )
+        .unwrap(),
+        PyRep::None
+    );
+
+    // CMB-71: ConfigureShip(None, dict) updates active ship; malformed shipID or non-dict config -> InvalidArgument
+    let cfg_via_none = ship_configuration(
+        &ctx,
+        &owner_sess,
+        "ConfigureShip",
+        &[
+            PyRep::None,
+            PyRep::Dict(vec![(
+                PyRep::String(CFG_SMB_CORP.into()),
+                PyRep::Bool(true),
+            )]),
+        ],
+    )
+    .expect("ConfigureShip(None, dict) must apply dict to session ship");
+    assert_eq!(
+        cfg_via_none.dict_get(CFG_SMB_CORP).and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert!(ctx.db.with_snapshot(|snap| {
+        fitting_containers_ships::ship_access_config_snap(snap, owner_ship).allow_corp_smb
+    }));
+
+    // ConfigureShip(shipID) with omitted dict preserves persisted flags and returns current config.
+    let cfg_noop = ship_configuration(
+        &ctx,
+        &owner_sess,
+        "ConfigureShip",
+        &[PyRep::Integer(owner_ship)],
+    )
+    .expect("ConfigureShip(shipID) with omitted dict must return current config");
+    assert_eq!(
+        cfg_noop.dict_get(CFG_SMB_CORP).and_then(|v| v.as_bool()),
+        Some(true)
+    );
+
+    for bad_args in [
+        vec![],
+        vec![PyRep::None],
+        vec![PyRep::None, PyRep::None],
+        vec![
+            PyRep::Bool(true),
+            PyRep::Dict(vec![(
+                PyRep::String(CFG_SMB_CORP.into()),
+                PyRep::Bool(false),
+            )]),
+        ],
+        vec![
+            PyRep::String("bad-ship-id".into()),
+            PyRep::Dict(vec![(
+                PyRep::String(CFG_SMB_CORP.into()),
+                PyRep::Bool(false),
+            )]),
+        ],
+        vec![PyRep::Integer(owner_ship), PyRep::String("not-a-dict".into())],
+        vec![PyRep::None, PyRep::Integer(123)],
+        vec![PyRep::Integer(owner_ship), PyRep::None],
+        vec![PyRep::Bool(true)],
+    ] {
+        assert_eq!(
+            ship_configuration(&ctx, &owner_sess, "ConfigureShip", &bad_args)
+                .expect_err("malformed ConfigureShip args must return InvalidArgument")
+                .code,
+            "InvalidArgument",
+            "expected InvalidArgument for ConfigureShip args: {bad_args:?}"
+        );
+    }
+    // Verify malformed calls did not mutate persisted config
+    assert!(ctx.db.with_snapshot(|snap| {
+        fitting_containers_ships::ship_access_config_snap(snap, owner_ship).allow_corp_smb
+    }));
+}

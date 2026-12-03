@@ -1017,7 +1017,8 @@ async fn in_space_board_wakes_cold_system_with_login_in_space_and_fails_closed_o
     assert_eq!(wake_err.code, "SystemTransitionFailed");
     assert!(ctx.systems.get_handle(sys_id).is_none());
 
-    // 2. Clearing wake failure wakes cold sys_id with SessionArrival(LoginInSpace) and materializes pod_id.
+    // 2. Clearing wake failure wakes cold sys_id with SessionArrival(LoginInSpace), returns
+    //    ShipNotInSpace, and does NOT silently spawn a missing pod ball as a side effect (CMB-108).
     should_fail.store(false, Ordering::Release);
     let ship_err = handle_ships_mastery_and_fitting_ext(
         &ctx,
@@ -1030,7 +1031,7 @@ async fn in_space_board_wakes_cold_system_with_login_in_space_and_fails_closed_o
     )
     .await
     .expect("Board route handled")
-    .expect_err("absent target ship ball returns ShipNotInSpace");
+    .expect_err("absent active ship ball returns ShipNotInSpace");
     assert_eq!(ship_err.code, "ShipNotInSpace");
     assert_eq!(
         ctx.systems.last_wake_reason(sys_id),
@@ -1038,12 +1039,14 @@ async fn in_space_board_wakes_cold_system_with_login_in_space_and_fails_closed_o
             crate::system_actor::SessionArrivalWakeReason::LoginInSpace,
         ))
     );
-    assert!(ctx
-        .systems
-        .get_handle(sys_id)
-        .expect("sys_id live after Board")
-        .get_ball_snapshot(pod_id)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        ctx.systems
+            .get_handle(sys_id)
+            .expect("sys_id live after Board")
+            .get_ball_snapshot(pod_id)
+            .await
+            .unwrap()
+            .is_none(),
+        "CMB-108: Board precondition check must not silently spawn missing pod ball"
+    );
 }

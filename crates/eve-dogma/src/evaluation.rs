@@ -232,6 +232,10 @@ pub struct ShipFittingEngine {
     /// kept distinct from an active overload cycle so `effectCategory` 1..=3 and 5 stay inactive until `Activate`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pending_overload_modules: BTreeSet<i64>,
+    /// Tracks whether `recalculate_stats` has ever evaluated this engine (persisted across
+    /// serde round-trips unlike `evaluated_context_cache` / `eval_inputs_snapshot`, `CMB-81`).
+    #[serde(default)]
+    has_evaluated: bool,
     /// Internal fingerprint of the inputs evaluated into `evaluated_context_cache`.
     #[serde(skip)]
     eval_inputs_snapshot: Option<Box<EvalInputsSnapshot>>,
@@ -618,17 +622,51 @@ impl ShipFittingEngine {
             evaluated_charges: HashMap::new(),
             evaluated_drones: HashMap::new(),
             pending_overload_modules: BTreeSet::new(),
+            has_evaluated: false,
             eval_inputs_snapshot: None,
         }
     }
 
     #[inline]
-    fn has_fresh_evaluation(&self) -> bool {
+    pub(crate) fn has_fresh_evaluation(&self) -> bool {
         self.evaluated_context_cache.is_some()
             && self
                 .eval_inputs_snapshot
                 .as_ref()
                 .is_some_and(|snap| snap.matches(self))
+    }
+
+    #[inline]
+    pub(crate) fn has_never_evaluated(&self) -> bool {
+        !self.has_evaluated
+            && self.eval_inputs_snapshot.is_none()
+            && self.evaluated_context_cache.is_none()
+    }
+
+    /// Clones fitting inputs for atomic trial-and-swap validation (`CMB-57`) without
+    /// duplicating derived evaluation caches that `recalculate_stats` immediately rebuilds.
+    pub(crate) fn clone_for_trial(&self) -> Self {
+        Self {
+            ship: self.ship.clone(),
+            modules: self.modules.clone(),
+            rack_heat: self.rack_heat,
+            character_skills: self.character_skills.clone(),
+            implants: self.implants.clone(),
+            boosters: self.boosters.clone(),
+            booster_side_effects: self.booster_side_effects.clone(),
+            projected_ewar: self.projected_ewar.clone(),
+            gang_bursts: self.gang_bursts.clone(),
+            active_stance_type_id: self.active_stance_type_id,
+            last_stance_switch_ms: self.last_stance_switch_ms,
+            drones: self.drones.clone(),
+            evaluated_context_cache: None,
+            evaluated_modules: HashMap::new(),
+            evaluated_charges: HashMap::new(),
+            evaluated_drones: HashMap::new(),
+            pending_overload_modules: self.pending_overload_modules.clone(),
+            has_evaluated: self.has_evaluated,
+            eval_inputs_snapshot: None,
+        }
     }
 
     /// Returns a reference to the persisted [`DogmaEffectContext`] when `recalculate_stats` is up-to-date.
@@ -778,7 +816,9 @@ impl ShipFittingEngine {
             let mut tur_mod = 0.0;
             let mut lch_mod = 0.0;
             for m in self.modules.values() {
-                if (125..=132).contains(&m.flag_id) && m.state != ModuleState::Offline {
+                if SUBSYSTEM_SLOT_FLAG_RANGE.contains(&m.flag_id)
+                    && m.state != ModuleState::Offline
+                {
                     if let Some(t) = sde.types.get(&m.type_id) {
                         if let Some(&v) = t.default_attributes.get(&1374) {
                             hi_mod += v;
@@ -819,7 +859,7 @@ impl ShipFittingEngine {
         // `LocationRequiredSkillModifier` / `LocationGroupModifier` bonuses modify fitted modules
         // before active module effects (e.g. MWD/AB `6730`/`6731` or Covert Cloak `5261`) read module attributes.
         sorted_modules.sort_by_key(|m| {
-            let is_subsystem = (125..=132).contains(&m.flag_id);
+            let is_subsystem = SUBSYSTEM_SLOT_FLAG_RANGE.contains(&m.flag_id);
             (!is_subsystem, m.flag_id, m.item_id)
         });
 
@@ -1258,7 +1298,8 @@ impl ShipFittingEngine {
             let Some(mod_type) = sde.types.get(&m.type_id) else {
                 continue;
             };
-            let is_pending_pre_overload = self.pending_overload_modules.contains(&m.item_id);
+            let is_pending_pre_overload =
+                m.state == ModuleState::Overloaded && self.pending_overload_modules.contains(&m.item_id);
             let is_active =
                 matches!(m.state, ModuleState::Active | ModuleState::Overloaded) && !is_pending_pre_overload;
             let is_actively_overloaded = m.state == ModuleState::Overloaded && !is_pending_pre_overload;
@@ -1758,19 +1799,17 @@ impl ShipFittingEngine {
     /// and fitted module passive/online/active/overload effects through [`DogmaEffectContext`]
     /// over real V24.01 SDE `modifierInfo` records, persisting the evaluated
     /// context, module states, charge states, and drone states on `self`.
+    ///
+    /// Does not mutate `pending_overload_modules` (`CMB-57`); module state transitions
+    /// maintain queued overload membership explicitly.
     pub fn recalculate_stats(&mut self, sde: &SdeRegistry) {
-        self.pending_overload_modules.retain(|id| {
-            self.modules
-                .get(id)
-                .is_some_and(|m| m.state == ModuleState::Overloaded)
-        });
         let mut hi_mod = 0.0;
         let mut med_mod = 0.0;
         let mut low_mod = 0.0;
         let mut tur_mod = 0.0;
         let mut lch_mod = 0.0;
         for m in self.modules.values() {
-            if (125..=128).contains(&m.flag_id) {
+            if SUBSYSTEM_SLOT_FLAG_RANGE.contains(&m.flag_id) {
                 if let Some(t) = sde.types.get(&m.type_id) {
                     if let Some(&v) = t.default_attributes.get(&1374) {
                         hi_mod += v;
@@ -1828,6 +1867,7 @@ impl ShipFittingEngine {
             .map(|c| (c.item_id, c.clone()))
             .collect();
         self.evaluated_context_cache = Some(Box::new(ctx));
+        self.has_evaluated = true;
         self.eval_inputs_snapshot = Some(Box::new(EvalInputsSnapshot::from_engine(self)));
     }
 
@@ -1924,11 +1964,10 @@ impl ShipFittingEngine {
         sde: &SdeRegistry,
     ) -> DogmaItemState {
         if overloaded
-            && (self.pending_overload_modules.contains(&module_item_id)
-                || self
-                    .modules
-                    .get(&module_item_id)
-                    .is_some_and(|m| m.state != ModuleState::Overloaded))
+            && self.modules.get(&module_item_id).is_some_and(|m| {
+                m.state != ModuleState::Overloaded
+                    || self.pending_overload_modules.contains(&module_item_id)
+            })
         {
             let mut tmp = self.clone();
             tmp.pending_overload_modules.remove(&module_item_id);
@@ -2353,7 +2392,8 @@ impl ShipFittingEngine {
                 0.0
             };
 
-            let is_pending_pre_overload = self.pending_overload_modules.contains(&module_id);
+            let is_pending_pre_overload = fitted.state == ModuleState::Overloaded
+                && self.pending_overload_modules.contains(&module_id);
             let is_overloaded =
                 fitted.state == ModuleState::Overloaded && !is_pending_pre_overload;
             let is_active =

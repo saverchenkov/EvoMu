@@ -145,34 +145,26 @@ pub struct EnergyNeutralizerResult {
     pub target_remaining_cap: f64,
 }
 
-/// Helper to extract range falloff for modules (checking falloffEffectiveness attr 2044 first, then falloff attr 158),
-/// evaluating any active Dogma modifiers on the resolved attribute (`#1363`).
+/// EVE Dogma attribute ID for `falloffEffectiveness` (`2044`, used by EWAR / energy warfare modules).
+pub const ATTR_FALLOFF_EFFECTIVENESS: AttributeId = 2044;
+
+/// Helper to extract range falloff for modules (checking `falloffEffectiveness` attr `2044` first,
+/// then `falloff` attr `158`), evaluating any active Dogma modifiers against the resolved base
+/// attribute without cloning `DogmaItemState` (`#1363`, `CMB-60`).
 #[inline]
 pub fn get_module_falloff(module: &DogmaItemState, sde: &SdeRegistry) -> f64 {
-    let eval_with_fallback = |attr_id: u16, fallback_val: f64| -> f64 {
-        if module.base_attributes.contains_key(&attr_id) {
-            return module.get_attribute(attr_id, sde);
-        }
-        if module.modifiers.iter().any(|m| m.target_attribute_id == attr_id) {
-            let mut tmp = module.clone();
-            tmp.base_attributes.insert(attr_id, fallback_val);
-            return tmp.get_attribute(attr_id, sde);
-        }
-        fallback_val
-    };
-
-    if let Some(&f) = module.base_attributes.get(&2044) {
-        return eval_with_fallback(2044, f);
+    if let Some(&f) = module.base_attributes.get(&ATTR_FALLOFF_EFFECTIVENESS) {
+        return module.evaluate_attribute_with_base(ATTR_FALLOFF_EFFECTIVENESS, f, sde);
     }
     if let Some(t) = sde.types.get(&module.type_id) {
-        if let Some(&f) = t.default_attributes.get(&2044) {
-            return eval_with_fallback(2044, f);
+        if let Some(&f) = t.default_attributes.get(&ATTR_FALLOFF_EFFECTIVENESS) {
+            return module.evaluate_attribute_with_base(ATTR_FALLOFF_EFFECTIVENESS, f, sde);
         }
         if let Some(&f) = module.base_attributes.get(&attr_ids::FALLOFF) {
-            return eval_with_fallback(attr_ids::FALLOFF, f);
+            return module.evaluate_attribute_with_base(attr_ids::FALLOFF, f, sde);
         }
         if let Some(&f) = t.default_attributes.get(&attr_ids::FALLOFF) {
-            return eval_with_fallback(attr_ids::FALLOFF, f);
+            return module.evaluate_attribute_with_base(attr_ids::FALLOFF, f, sde);
         }
     }
     0.0
