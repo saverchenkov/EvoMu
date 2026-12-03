@@ -897,7 +897,7 @@ _RE_CLIENT_HEADLINE_PREFIX = re.compile(
     re.IGNORECASE,
 )
 _RE_EXCEPTION_LABEL = re.compile(
-    r"\b([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Exit|Interrupt))\s*:"
+    r"\b([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning|Exit|Interrupt)|(?:[A-Za-z_][A-Za-z0-9_.]*\.)?UnimplementedRPC)\s*:"
 )
 _RE_TRACEBACK_INDICATORS = re.compile(
     r"(?:^|\n)\s*(?:Traceback \(most recent call last\):|Formatted exception info:|EXCEPTION #|STACKTRACE #|Thread Locals:|Local variables:|EXCEPTION END|CALLSTACK:|INNER TRACEBACK:|File \"|logmodule\.|log\.Log|stdlogutils\.|service\.CoreMixIn\.|blue\.pyos\.exceptionHandler:|sys\.excepthook:)",
@@ -1668,7 +1668,11 @@ def _render_markdown_issue(
             args = _s(str(call.get("args_summary", "()"))).replace("|", "\\|")
             if trim_sections and len(args) > 120:
                 args = args[:117] + "..."
-            status = _s(str(call.get("status", "-"))).replace("|", "\\|")
+            raw_status = str(call.get("status", "-")).strip()
+            raw_err = str(call.get("error") or "").strip()
+            if raw_err and raw_status.lower() in ("", "-", "err", "error", "fail", "failure"):
+                raw_status = f"{raw_status if raw_status and raw_status != '-' else 'ERR'}({raw_err})"
+            status = _s(raw_status).replace("|", "\\|")
             duration_us = call.get("duration_micros", 0)
             dur_str = f"{duration_us / 1000.0:.2f}ms" if duration_us else "-"
             body_lines.append(f"| `{offset_str}` | `{svc}` | `{method}` | `{args}` | `{status}` | `{dur_str}` |")
@@ -1814,7 +1818,11 @@ def format_occurrence_comment(
             offset_str = f"{call.get('offset_ms', 0):+d}ms" if "offset_ms" in call else "-"
             svc = _s(str(call.get("service", "-")))
             method = _s(str(call.get("method", "-")))
-            status = _s(str(call.get("status", "-"))).replace("|", "\\|")
+            raw_status = str(call.get("status", "-")).strip()
+            raw_err = str(call.get("error") or "").strip()
+            if raw_err and raw_status.lower() in ("", "-", "err", "error", "fail", "failure"):
+                raw_status = f"{raw_status if raw_status and raw_status != '-' else 'ERR'}({raw_err})"
+            status = _s(raw_status).replace("|", "\\|")
             duration_us = call.get("duration_micros", 0)
             dur_str = f"{duration_us / 1000.0:.2f}ms" if duration_us else "-"
             lines.append(f"| `{offset_str}` | `{svc}` | `{method}` | `{status}` | `{dur_str}` |")
@@ -2535,7 +2543,9 @@ _RPC_STATUS_CODE_RE = re.compile(
 _GENERIC_RPC_EXC_CLASSES = frozenset({"RPCError", "ProtocolError", "ServerError"})
 _GENERIC_RPC_FIELD_TOKENS = frozenset({"", "-", "err", "err()", "error", "fail", "failure", "none", "null", "()", "{}"})
 _STATUS_ENVELOPE_PREFIX_RE = re.compile(r"^(?:ERR|ERROR|FAIL|FAILURE|EXCEPTION)\s*\(", re.IGNORECASE)
-_BARE_EXCEPTION_NAME_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Timeout))\b")
+_BARE_EXCEPTION_NAME_RE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Timeout)|UnimplementedRPC)\b"
+)
 _ISSUE_TB_BLOCK_RE = re.compile(r"```python\s*\n(.*?)```", re.DOTALL)
 
 
@@ -2605,8 +2615,8 @@ def _extract_rpc_error_class_and_detail(
     """Extract normalized `(exc_class, detail_norm)` for a single RPC/protocol error field."""
     raw = _unwrap_status_envelope(err_text)
     if raw:
-        ue_key = extract_user_error_key(raw)
-        if ue_key:
+        ue_key, non_ue = _inspect_client_text_for_user_error(raw)
+        if ue_key and not non_ue:
             return "UserError", ue_key.lower()
         m_exc = _RE_EXCEPTION_LABEL.search(raw)
         if m_exc:
@@ -2866,6 +2876,53 @@ def _titles_compatible_with_gh_truncation(exp_title: str, cand_title: str) -> bo
     return False
 
 
+def _extract_client_crash_title_msg(issue_title: str) -> str:
+    """Return the raw message portion of a `[Client Crash] <Exc>: <msg>` title, or empty string."""
+    m = re.match(
+        r"^\[Client Crash\]\s*(?:[A-Za-z_][A-Za-z0-9_.]*\.)?"
+        r"(?:[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Warning|Exit|Interrupt|Timeout)|UnimplementedRPC)"
+        r"\s*:\s*(.+)$",
+        str(issue_title or "").strip(),
+        re.IGNORECASE,
+    )
+    return m.group(1) if m else ""
+
+
+def _is_crash_title_60_truncated(issue_title: str) -> bool:
+    """Return True when a `[Client Crash]` title hit `build_issue_title_and_labels`'s 60-char message cap."""
+    raw_msg = _extract_client_crash_title_msg(issue_title)
+    if not raw_msg:
+        return False
+    if len(raw_msg) == 60:
+        return True
+    if 55 <= len(raw_msg) < 60:
+        # Handle `s_msg[:60]` ending on whitespace that `.strip()` trimmed off.
+        if (
+            raw_msg.count("'") % 2 == 1
+            or raw_msg.count('"') % 2 == 1
+            or raw_msg.count("(") > raw_msg.count(")")
+            or raw_msg.count("[") > raw_msg.count("]")
+            or raw_msg.count("{") > raw_msg.count("}")
+        ):
+            return True
+    return False
+
+
+def _extract_title_rpc_error(issue_title: str) -> Tuple[str, str]:
+    """Extract `(exc_class, detail)` from an issue title without mistaking lowercase prose for status codes."""
+    has_delim = "):" in issue_title
+    title_probe = issue_title.split("):", 1)[1].strip() if has_delim else issue_title
+    cls_name, detail = _extract_rpc_error_class_and_detail(title_probe)
+    if (
+        not has_delim
+        and _RPC_STATUS_CODE_RE.fullmatch(cls_name)
+        and not cls_name.startswith(("HTTP", "STATUS"))
+        and not re.search(rf"\b{re.escape(cls_name)}\b", title_probe)
+    ):
+        return "RPCError", ""
+    return cls_name, detail
+
+
 def _rpc_detail_matches_truncated_title(
     rpc_exc: str,
     rpc_detail: str,
@@ -2875,6 +2932,8 @@ def _rpc_detail_matches_truncated_title(
     """Compare RPC exception details while honoring GitHub 100-char `...` and 60-char crash title truncation."""
     if not rpc_detail or not cand_rpc_detail or cand_rpc_detail == rpc_detail:
         return True
+    is_gh_100_trunc = len(issue_title.strip()) >= 98 and issue_title.strip().endswith("...")
+    is_crash_60_trunc = _is_crash_title_60_truncated(issue_title)
     cand_variants = [cand_rpc_detail]
     prefix_call = f"{rpc_exc.lower()}("
     if cand_rpc_detail.startswith(prefix_call):
@@ -2884,11 +2943,115 @@ def _rpc_detail_matches_truncated_title(
             continue
         if cv == rpc_detail:
             return True
-        if len(issue_title.strip()) >= 98 and cv.endswith("...") and rpc_detail.startswith(cv[:-3]):
+        if is_gh_100_trunc and cv.endswith("...") and rpc_detail.startswith(cv[:-3]):
             return True
-        if len(cand_rpc_detail) == 60 and rpc_detail.startswith(cv):
+        if (is_crash_60_trunc or len(cand_rpc_detail) == 60) and rpc_detail.startswith(cv):
             return True
     return False
+
+
+def _user_error_key_matches_truncated_title(
+    expected_key: Optional[str],
+    cand_ue: Optional[str],
+    issue_title: str,
+) -> bool:
+    """
+    Compare `UserError` keys when falling back to a title-only / cached closed issue.
+
+    Honors 60-char `[Client Crash]` and `>=98`-char `...` title truncation on `CustomInfo:`
+    subkeys while continuing to reject untruncated bare `UserError('CustomInfo')` against
+    `CustomInfo:*` subkeys.
+    """
+    exp_low = str(expected_key or "").strip().lower()
+    cand_low = str(cand_ue or "").strip().lower()
+    if not exp_low:
+        return False
+    if cand_low and _user_error_keys_compatible(exp_low, cand_low):
+        return True
+
+    title_stripped = str(issue_title or "").strip()
+    is_gh_100_trunc = len(title_stripped) >= 98 and title_stripped.endswith("...")
+    is_crash_60_trunc = _is_crash_title_60_truncated(title_stripped)
+    if not (is_gh_100_trunc or is_crash_60_trunc):
+        return False
+
+    if exp_low.startswith("custominfo:"):
+        if cand_low.startswith("custominfo:"):
+            if is_gh_100_trunc and cand_low.endswith("..."):
+                prefix = cand_low[:-3]
+                if re.search(r"[a-z0-9]", prefix[len("custominfo:") :]) and exp_low.startswith(prefix):
+                    return True
+            if (
+                is_crash_60_trunc
+                and re.search(r"[a-z0-9]", cand_low[len("custominfo:") :])
+                and exp_low.startswith(cand_low)
+            ):
+                return True
+        if cand_low == "custominfo":
+            # Recover truncated `'info': '<prefix>` where the closing quote was cut off by
+            # the 60-char crash cap or 100-char GitHub title cap.
+            m_trunc_info = re.search(r"['\"]info['\"]\s*:\s*u?['\"](.+)$", title_stripped)
+            if m_trunc_info:
+                raw_frag = m_trunc_info.group(1)
+                if is_gh_100_trunc and raw_frag.endswith("..."):
+                    raw_frag = raw_frag[:-3]
+                raw_frag = raw_frag.replace("\\'", "'").replace('\\"', '"').strip()
+                if raw_frag:
+                    norm_frag = _normalize_custom_info_hint(raw_frag)
+                    if norm_frag:
+                        norm_low = norm_frag.lower()
+                        if _RE_CUSTOM_INFO_SUBKEY.match(raw_frag):
+                            if _user_error_keys_compatible(exp_low, norm_low):
+                                return True
+                        elif len(norm_low) > len("custominfo:") and exp_low.startswith(norm_low):
+                            return True
+    return False
+
+
+def _extract_structured_body_user_error(
+    issue_body: str,
+    svc: str = "",
+    meth: str = "",
+) -> Tuple[Optional[str], bool, bool]:
+    """
+    Extract `(user_error_key, has_user_error, mismatched_concrete_traceback)` strictly from
+    untruncated structured body sources: embedded ` ```python ` traceback blocks and non-OK
+    Flight Recorder status cells for `(svc, meth)`. Never scans arbitrary body prose/logs.
+    """
+    tb_ue: Optional[str] = None
+    tb_has_ue = False
+    body_tb = _extract_issue_body_traceback(issue_body)
+    if body_tb:
+        cand_tb_exc, cand_tb_msg, _ = parse_traceback_summary(body_tb, "")
+        cand_tb_cls = cand_tb_exc.split(".")[-1].strip()
+        if cand_tb_cls not in ("", "UnknownException", "UserError"):
+            return None, False, True
+        if cand_tb_cls == "UserError":
+            tb_has_ue = True
+            tb_ue = extract_user_error_key(f"{cand_tb_exc}: {cand_tb_msg}")
+
+    fr_ue: Optional[str] = None
+    fr_has_ue = False
+    if svc and meth:
+        for st in reversed(_closed_issue_failing_rpc_statuses(issue_body, svc, meth)):
+            st_cls, _ = _extract_rpc_error_class_and_detail(st)
+            if st_cls == "UserError":
+                fr_has_ue = True
+                st_ue = extract_user_error_key(_unwrap_status_envelope(st))
+                if st_ue and fr_ue is None:
+                    fr_ue = st_ue
+                elif st_ue and fr_ue and fr_ue.lower() == "custominfo" and st_ue.lower().startswith("custominfo:"):
+                    fr_ue = st_ue
+
+    if tb_ue:
+        body_ue = (
+            fr_ue
+            if (tb_ue.lower() == "custominfo" and fr_ue and fr_ue.lower().startswith("custominfo:"))
+            else tb_ue
+        )
+    else:
+        body_ue = fr_ue
+    return body_ue, (tb_has_ue or fr_has_ue), False
 
 
 def _closed_issue_failing_rpc_statuses(
@@ -3061,20 +3224,79 @@ def is_closed_issue_compatible(
             if cand_svc != svc or cand_meth != meth:
                 return False
         if _closed_issue_has_failing_rpc(issue_title, issue_body, svc, meth):
+            cand_rpc_cls, cand_rpc_detail = _extract_title_rpc_error(issue_title)
+            if (
+                rpc_exc not in _GENERIC_RPC_EXC_CLASSES
+                and cand_rpc_cls not in _GENERIC_RPC_EXC_CLASSES
+                and cand_rpc_cls.lower() != rpc_exc.lower()
+            ):
+                return False
+
+            body_tb_rpc = _extract_issue_body_traceback(issue_body)
+            cand_tb_cls = ""
+            cand_tb_msg = ""
+            if body_tb_rpc:
+                cand_tb_exc, cand_tb_msg, _ = parse_traceback_summary(body_tb_rpc, "")
+                cand_tb_cls = cand_tb_exc.split(".")[-1].strip()
+                if cand_tb_cls not in ("", "UnknownException"):
+                    if rpc_exc in _GENERIC_RPC_EXC_CLASSES or cand_tb_cls.lower() != rpc_exc.lower():
+                        return False
+
             rpc_matched = False
             if rpc_exc == "UserError":
-                cand_ue = extract_user_error_key(issue_title) or extract_user_error_key(issue_body)
-                if rpc_detail:
-                    if not cand_ue or not _user_error_keys_compatible(rpc_detail, cand_ue):
-                        return False
-                    rpc_matched = True
-                elif cand_ue:
+                body_ue, body_has_ue, body_tb_mismatch = _extract_structured_body_user_error(
+                    issue_body, svc, meth
+                )
+                if body_tb_mismatch:
                     return False
-                elif re.search(r"\buser\s*error\b", combined_text, re.IGNORECASE):
+                title_probe = issue_title.split("):", 1)[1].strip() if "):" in issue_title else issue_title
+                title_ue = extract_user_error_key(title_probe)
+                title_stripped = issue_title.strip()
+                title_is_trunc = (
+                    (len(title_stripped) >= 98 and title_stripped.endswith("..."))
+                    or _is_crash_title_60_truncated(title_stripped)
+                )
+                prefer_title_over_bare_body = bool(
+                    body_ue
+                    and body_ue.lower() == "custominfo"
+                    and title_ue
+                    and (
+                        title_ue.lower().startswith("custominfo:")
+                        or (title_ue.lower() == "custominfo" and title_is_trunc)
+                    )
+                )
+                if rpc_detail:
+                    if body_ue and not prefer_title_over_bare_body:
+                        if not _user_error_keys_compatible(rpc_detail, body_ue):
+                            return False
+                        if (
+                            title_ue
+                            and title_ue.lower() != "custominfo"
+                            and not _user_error_key_matches_truncated_title(
+                                rpc_detail, title_ue, issue_title
+                            )
+                        ):
+                            return False
+                        rpc_matched = True
+                    else:
+                        if not _user_error_key_matches_truncated_title(
+                            rpc_detail, title_ue, issue_title
+                        ):
+                            return False
+                        rpc_matched = True
+                elif body_ue or title_ue:
+                    return False
+                elif (
+                    body_has_ue
+                    or cand_rpc_cls == "UserError"
+                    or re.search(r"\buser\s*error\b", issue_title, re.IGNORECASE)
+                ):
                     rpc_matched = True
                 else:
                     return False
             elif rpc_exc in _GENERIC_RPC_EXC_CLASSES:
+                if cand_rpc_cls not in _GENERIC_RPC_EXC_CLASSES:
+                    return False
                 for pat in (_RE_EXCEPTION_LABEL, _BARE_EXCEPTION_NAME_RE):
                     m_cand_exc = pat.search(issue_title)
                     if m_cand_exc:
@@ -3098,34 +3320,45 @@ def is_closed_issue_compatible(
                 ):
                     rpc_matched = True
             else:
-                title_probe = issue_title.split("):", 1)[1].strip() if "):" in issue_title else issue_title
-                cand_rpc_cls, cand_rpc_detail = _extract_rpc_error_class_and_detail(title_probe)
-                if (
-                    cand_rpc_cls not in _GENERIC_RPC_EXC_CLASSES
-                    and cand_rpc_cls.lower() != rpc_exc.lower()
-                ):
-                    return False
-
                 exc_pat = re.compile(rf"\b{re.escape(rpc_exc)}\b", re.IGNORECASE)
                 failing_statuses = _closed_issue_failing_rpc_statuses(issue_body, svc, meth)
                 status_matched = False
+                matched_concrete_detail = False
+                saw_contradictory_detail = False
                 for st in failing_statuses:
                     st_cls, st_detail = _extract_rpc_error_class_and_detail(st)
-                    if st_cls.lower() == rpc_exc.lower() or exc_pat.search(st):
-                        if rpc_detail and st_detail and st_detail != rpc_detail:
-                            continue
-                        status_matched = True
-                        break
-                title_matched = bool(exc_pat.search(issue_title))
+                    if st_cls not in _GENERIC_RPC_EXC_CLASSES and st_cls.lower() != rpc_exc.lower():
+                        continue
+                    if st_cls.lower() == rpc_exc.lower() or (
+                        st_cls in _GENERIC_RPC_EXC_CLASSES and exc_pat.search(st)
+                    ):
+                        if rpc_detail and st_detail:
+                            if st_detail == rpc_detail:
+                                matched_concrete_detail = True
+                                status_matched = True
+                            else:
+                                saw_contradictory_detail = True
+                                continue
+                        else:
+                            status_matched = True
+
+                if _RPC_STATUS_CODE_RE.fullmatch(rpc_exc) and "):" not in issue_title:
+                    title_matched = bool(re.search(rf"\b{re.escape(rpc_exc)}\b", issue_title))
+                else:
+                    title_matched = bool(exc_pat.search(issue_title))
+
                 tb_exc_matched = False
-                if not _RPC_STATUS_CODE_RE.fullmatch(rpc_exc):
-                    body_tb_rpc = _extract_issue_body_traceback(issue_body)
-                    if body_tb_rpc:
-                        cand_tb_exc, cand_tb_msg, _ = parse_traceback_summary(body_tb_rpc, "")
-                        if cand_tb_exc.split(".")[-1].strip().lower() == rpc_exc.lower():
-                            cand_tb_detail = _normalize_rpc_exc_detail(rpc_exc, cand_tb_msg)
-                            if not rpc_detail or not cand_tb_detail or cand_tb_detail == rpc_detail:
+                if not _RPC_STATUS_CODE_RE.fullmatch(rpc_exc) and body_tb_rpc:
+                    if cand_tb_cls.lower() == rpc_exc.lower():
+                        cand_tb_detail = _normalize_rpc_exc_detail(rpc_exc, cand_tb_msg)
+                        if rpc_detail and cand_tb_detail:
+                            if cand_tb_detail == rpc_detail:
+                                matched_concrete_detail = True
                                 tb_exc_matched = True
+                            else:
+                                saw_contradictory_detail = True
+                        else:
+                            tb_exc_matched = True
 
                 if title_matched or status_matched or tb_exc_matched:
                     if (
@@ -3136,6 +3369,8 @@ def is_closed_issue_compatible(
                             rpc_exc, rpc_detail, cand_rpc_detail, issue_title
                         )
                     ):
+                        return False
+                    if rpc_detail and saw_contradictory_detail and not matched_concrete_detail:
                         return False
                     rpc_matched = True
             if rpc_matched:
@@ -3178,16 +3413,57 @@ def is_closed_issue_compatible(
                 return bool(inc_norm_msg and cand_norm_msg and inc_norm_msg == cand_norm_msg)
 
         if cls_short != "UnknownException":
+            cand_title_cls, _ = _extract_title_rpc_error(issue_title)
+            if (
+                cand_title_cls not in _GENERIC_RPC_EXC_CLASSES
+                and cand_title_cls.lower() != cls_short.lower()
+            ):
+                return False
             cls_pat = re.compile(rf"\b{re.escape(cls_short)}\b", re.IGNORECASE)
             exc_matched = bool(cls_pat.search(issue_title))
             if cls_short == "UserError":
                 inc_ue = extract_user_error_key(f"{exc_class}: {msg}")
-                cand_ue = extract_user_error_key(issue_title) or extract_user_error_key(issue_body)
+                body_ue, _, body_tb_mismatch = (
+                    _extract_structured_body_user_error(issue_body, rpc_id[0], rpc_id[1])
+                    if rpc_id is not None
+                    else (None, False, False)
+                )
+                if body_tb_mismatch:
+                    return False
+                title_probe = issue_title.split("):", 1)[1].strip() if "):" in issue_title else issue_title
+                title_ue = extract_user_error_key(title_probe)
+                title_stripped = issue_title.strip()
+                title_is_trunc = (
+                    (len(title_stripped) >= 98 and title_stripped.endswith("..."))
+                    or _is_crash_title_60_truncated(title_stripped)
+                )
+                prefer_title_over_bare_body = bool(
+                    body_ue
+                    and body_ue.lower() == "custominfo"
+                    and title_ue
+                    and (
+                        title_ue.lower().startswith("custominfo:")
+                        or (title_ue.lower() == "custominfo" and title_is_trunc)
+                    )
+                )
                 if inc_ue:
-                    if not cand_ue or not _user_error_keys_compatible(inc_ue, cand_ue):
+                    if body_ue and not prefer_title_over_bare_body:
+                        if not _user_error_keys_compatible(inc_ue, body_ue):
+                            return False
+                        if (
+                            title_ue
+                            and title_ue.lower() != "custominfo"
+                            and not _user_error_key_matches_truncated_title(
+                                inc_ue, title_ue, issue_title
+                            )
+                        ):
+                            return False
+                    elif not _user_error_key_matches_truncated_title(
+                        inc_ue, title_ue, issue_title
+                    ):
                         return False
                     exc_matched = True
-                elif cand_ue:
+                elif body_ue or title_ue:
                     return False
             if not exc_matched:
                 return False
@@ -3203,7 +3479,7 @@ def is_closed_issue_compatible(
             if norm_msg and cand_title_msg and cand_title_msg != norm_msg:
                 gh_trunc_match = (
                     (len(issue_title.strip()) >= 98 and cand_title_msg.endswith("...") and norm_msg.startswith(cand_title_msg[:-3]))
-                    or (len(cand_title_msg) == 60 and norm_msg.startswith(cand_title_msg))
+                    or ((_is_crash_title_60_truncated(issue_title) or len(cand_title_msg) == 60) and norm_msg.startswith(cand_title_msg))
                 )
                 if not gh_trunc_match:
                     title_msg_conflicts = True
