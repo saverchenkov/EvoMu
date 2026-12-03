@@ -2359,6 +2359,327 @@ fn dogma_station_or_structure_accessible_checks_all_sources() {
     assert!(!is_dogma_station_or_structure_accessible(&ctx, &session, char_id, 999_999_999));
 }
 
+fn seed_fleet_member(ctx: &ServerContext, char_id: i64, fleet_id: i64) {
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.fleet_id = Some(fleet_id);
+        }
+        snap.fleets.insert(
+            fleet_id,
+            eve_db::FleetRecord {
+                fleet_id,
+                boss_id: char_id,
+                members: vec![char_id],
+                ..Default::default()
+            },
+        );
+    });
+}
+
+#[test]
+fn v24_wire_client_has_released_these_objects_notification_decodes_and_releases_bounds() {
+    use eve_machonet::{
+        MachoAddress, MachoPacket, MachoPacketType, ADDRESS_TYPE_NODE, MACHO_ADDRESS_CLASS,
+        MACHO_PROXY_NODE_ID,
+    };
+
+    let invalid_bound_code = "InvalidBoundObject";
+    let ctx = test_ctx();
+    let sid = 888_444_001_u64;
+    let user_id = 1_u64;
+    let char_id = 90_000_001_i64;
+    let st_id = 60_003_760_i64;
+    let fleet_id = 77_001_707_i64;
+    let ship_id = ctx.db.with_snapshot(|s| s.characters[&char_id].active_ship_id);
+    seed_fleet_member(&ctx, char_id, fleet_id);
+
+    let mut sess = SessionState::new(sid);
+    sess.user_id = Some(user_id);
+    sess.character_id = Some(char_id);
+    sess.solar_system_id = Some(30_000_142);
+    sess.station_id = Some(st_id);
+    sess.ship_id = Some(ship_id);
+    sess.fleet_id = Some(fleet_id);
+
+    let bid_payload_only = ctx
+        .bind_object(&sess, "fleetObjectHandler", fleet_id)
+        .expect("bind fleetObjectHandler");
+    let bid_both = ctx
+        .bind_object(&sess, "invbroker", st_id)
+        .expect("bind invbroker");
+    let bid_keep = ctx
+        .bind_object(&sess, "skillMgr2", char_id)
+        .expect("bind skillMgr2");
+
+    let build_v24_release_wire = |oids: Vec<(u64, i64)>, oob: PyRep| -> PyRep {
+        let oid_entries: Vec<PyRep> = oids
+            .into_iter()
+            .map(|(bid, ref_id)| {
+                PyRep::Tuple(vec![
+                    PyRep::ascii_bytes(format!("N={MACHO_PROXY_NODE_ID}:{bid}")),
+                    PyRep::Integer(ref_id),
+                ])
+            })
+            .collect();
+        // Real V24 5-layer GPCS Notification wrapping `(targets, b"ClientHasReleasedTheseObjects", (), {"machoVersion": 1})`.
+        let payload = PyRep::Tuple(vec![PyRep::Tuple(vec![
+            PyRep::Integer(0),
+            PyRep::Tuple(vec![
+                PyRep::Integer(0),
+                PyRep::Tuple(vec![
+                    PyRep::Integer(1),
+                    PyRep::SubStream(Box::new(PyRep::Tuple(vec![
+                        PyRep::List(oid_entries),
+                        PyRep::ascii_bytes("ClientHasReleasedTheseObjects"),
+                        PyRep::Tuple(Vec::new()),
+                        PyRep::Dict(vec![(PyRep::ascii_bytes("machoVersion"), PyRep::Integer(1))]),
+                    ]))),
+                ]),
+            ]),
+        ])]);
+        PyRep::Object {
+            type_name: MachoPacket::class_name(MachoPacketType::Notification).into(),
+            args: Box::new(PyRep::Tuple(vec![
+                PyRep::Integer(MachoPacketType::Notification as i64),
+                PyRep::Object {
+                    type_name: MACHO_ADDRESS_CLASS.into(),
+                    args: Box::new(PyRep::Tuple(vec![
+                        PyRep::Integer(ADDRESS_TYPE_NODE),
+                        PyRep::None,
+                        PyRep::None,
+                        PyRep::None,
+                    ])),
+                },
+                MachoAddress::Node {
+                    node_id: MACHO_PROXY_NODE_ID,
+                    service: Some("machoNet".into()),
+                    call_id: 0,
+                }
+                .to_pyrep(),
+                PyRep::Integer(user_id as i64),
+                payload,
+                oob,
+            ])),
+        }
+    };
+
+    let ref_id = 134_144_000_000_000_000_i64;
+    // Include `ref_id == bid_keep as i64` in `(oid_str, refID)` to prove `refID` is never
+    // misinterpreted as a bound object ID to release.
+    let wire_with_oob = build_v24_release_wire(
+        vec![
+            (bid_payload_only, bid_keep as i64),
+            (bid_both, ref_id),
+        ],
+        PyRep::Dict(vec![(
+            PyRep::ascii_bytes("OID-"),
+            PyRep::Dict(vec![(
+                PyRep::ascii_bytes(format!("N={MACHO_PROXY_NODE_ID}:{bid_both}")),
+                PyRep::Integer(ref_id),
+            )]),
+        )]),
+    );
+    let pkt = MachoPacket::from_pyrep(&wire_with_oob)
+        .expect("V24 release notification with source node_id=None must decode");
+    assert_eq!(
+        pkt.source,
+        MachoAddress::Node {
+            node_id: 0,
+            service: None,
+            call_id: 0,
+        }
+    );
+    let (released, is_dedicated) = ctx.process_client_bound_object_releases(sid, &pkt);
+    assert_eq!(released, 2);
+    assert!(is_dedicated);
+    assert_eq!(
+        ctx.verify_bound_object(&sess, bid_payload_only).unwrap_err().code,
+        invalid_bound_code
+    );
+    assert_eq!(
+        ctx.verify_bound_object(&sess, bid_both).unwrap_err().code,
+        invalid_bound_code
+    );
+    assert!(
+        ctx.verify_bound_object(&sess, bid_keep).is_ok(),
+        "unrelated bound object matching refID / machoVersion must remain live"
+    );
+
+    // Payload-only V24 release notification (no `OID-` OOB) still releases `items[0]` and consumes packet.
+    let wire_payload_only = build_v24_release_wire(vec![(bid_keep, ref_id)], PyRep::None);
+    let pkt2 = MachoPacket::from_pyrep(&wire_payload_only).expect("decode payload-only V24 release");
+    let (released2, is_dedicated2) = ctx.process_client_bound_object_releases(sid, &pkt2);
+    assert_eq!(released2, 1);
+    assert!(is_dedicated2);
+    assert_eq!(
+        ctx.verify_bound_object(&sess, bid_keep).unwrap_err().code,
+        invalid_bound_code
+    );
+
+    // Empty V24 release notification still returns `is_dedicated == true` so listener consumes cleanly.
+    let wire_empty = build_v24_release_wire(Vec::new(), PyRep::None);
+    let pkt3 = MachoPacket::from_pyrep(&wire_empty).expect("decode empty V24 release");
+    let (released3, is_dedicated3) = ctx.process_client_bound_object_releases(sid, &pkt3);
+    assert_eq!(released3, 0);
+    assert!(is_dedicated3);
+}
+
+#[test]
+fn bound_object_cap_evicts_duplicates_and_cold_lru_while_protecting_singletons() {
+    let invalid_bound_code = "InvalidBoundObject";
+    let ctx = test_ctx();
+    let sid = 888_444_002_u64;
+    let user_id = 1_u64;
+    let char_id = 90_000_001_i64;
+    let st_id = 60_003_760_i64;
+    let fleet_id = 77_001_708_i64;
+    let ship_id = ctx.db.with_snapshot(|s| s.characters[&char_id].active_ship_id);
+    seed_fleet_member(&ctx, char_id, fleet_id);
+
+    let mut sess = SessionState::new(sid);
+    sess.user_id = Some(user_id);
+    sess.character_id = Some(char_id);
+    sess.solar_system_id = Some(30_000_142);
+    sess.station_id = Some(st_id);
+    sess.ship_id = Some(ship_id);
+    sess.fleet_id = Some(fleet_id);
+
+    // 1. Bind earliest session singletons first, mirroring real V24 login/fleet creation.
+    let skill_bid = ctx
+        .bind_object(&sess, "skillMgr2", char_id)
+        .expect("bind skillMgr2");
+    let fleet_bid = ctx
+        .bind_object(&sess, "fleetObjectHandler", fleet_id)
+        .expect("bind fleetObjectHandler");
+
+    // 2. Bind a duplicate `(invbroker, st_id)` pair (`inv_dup_old` superseded by `inv_dup_new`),
+    //    plus a cold `ship` binding and a hot `dogmaIM` binding.
+    let inv_dup_old = ctx
+        .bind_object(&sess, "invbroker", st_id)
+        .expect("bind older duplicate invbroker");
+    let inv_dup_new = ctx
+        .bind_object(&sess, "invbroker", st_id)
+        .expect("bind newer duplicate invbroker");
+    let ship_cold = ctx
+        .bind_object(&sess, "ship", ship_id)
+        .expect("bind cold ship");
+    let dogma_hot = ctx
+        .bind_object(&sess, "dogmaIM", ship_id)
+        .expect("bind hot dogmaIM");
+
+    // Touch `inv_dup_old`, `dogma_hot`, `skill_bid`, and `fleet_bid` AFTER `ship_cold`,
+    // proving `inv_dup_old` still evicts BEFORE `ship_cold` because it is superseded!
+    assert!(ctx.verify_bound_object(&sess, inv_dup_old).is_ok());
+    assert!(ctx.verify_bound_object(&sess, dogma_hot).is_ok());
+    assert!(ctx.verify_bound_object(&sess, skill_bid).is_ok());
+    assert!(ctx.verify_bound_object(&sess, fleet_bid).is_ok());
+
+    // Fill remaining slots up to MAX_BOUND_OBJECTS_PER_SESSION with distinct container sub-objects.
+    // Current count = 6 (`skill_bid`, `fleet_bid`, `inv_dup_old`, `inv_dup_new`, `ship_cold`, `dogma_hot`).
+    let mut filler_bids = Vec::new();
+    for idx in 0..(super::MAX_BOUND_OBJECTS_PER_SESSION - 6) {
+        let bid = ctx
+            .bind_verified_sub_object(&sess, "invbroker", 950_000_000 + idx as i64)
+            .expect("fill session bound cap");
+        filler_bids.push(bid);
+    }
+
+    // Overflow by 1 -> superseded duplicate `inv_dup_old` must be evicted first.
+    let overflow_1 = ctx
+        .bind_verified_sub_object(&sess, "invbroker", 951_000_001)
+        .expect("overflow 1");
+    assert_eq!(
+        ctx.verify_bound_object(&sess, inv_dup_old).unwrap_err().code,
+        invalid_bound_code
+    );
+    assert!(ctx.verify_bound_object(&sess, inv_dup_new).is_ok());
+    assert!(ctx.verify_bound_object(&sess, ship_cold).is_ok());
+    assert!(ctx.verify_bound_object(&sess, dogma_hot).is_ok());
+    assert!(ctx.verify_bound_object(&sess, skill_bid).is_ok());
+    assert!(ctx.verify_bound_object(&sess, fleet_bid).is_ok());
+    assert!(ctx.verify_bound_object(&sess, overflow_1).is_ok());
+
+    // Note `ship_cold` was verified above during assertions (bumping its LRU seq past `filler_bids`),
+    // so let's bind a fresh cold `ship` binding (`fresh_cold_ship`) while keeping `dogma_hot` hot,
+    // then fill past cap to verify LRU picks `fresh_cold_ship` over `dogma_hot` and singletons.
+    let sid_lru = 888_444_003_u64;
+    let mut sess_lru = sess.clone();
+    sess_lru.session_id = sid_lru;
+
+    let lru_skill = ctx
+        .bind_object(&sess_lru, "skillMgr2", char_id)
+        .expect("bind lru skillMgr2");
+    let lru_fleet = ctx
+        .bind_object(&sess_lru, "fleetObjectHandler", fleet_id)
+        .expect("bind lru fleetObjectHandler");
+    // Bound first (lowest bound_id among non-singletons), then warmed via verify_bound_object:
+    let lru_dogma_warm = ctx
+        .bind_object(&sess_lru, "dogmaIM", ship_id)
+        .expect("bind warm dogmaIM");
+    // Bound second, never verified afterwards -> coldest non-singleton:
+    let lru_ship_cold = ctx
+        .bind_object(&sess_lru, "ship", ship_id)
+        .expect("bind cold ship");
+
+    // Fill the rest of the session with unique `invbroker` / `dogmaIM` / `ship` bindings
+    // and touch `lru_dogma_warm` AFTER the first batch so `lru_ship_cold` is strictly coldest.
+    for idx in 0..(super::MAX_BOUND_OBJECTS_PER_SESSION - 4) {
+        let bid = ctx
+            .bind_verified_sub_object(&sess_lru, "invbroker", 960_000_000 + idx as i64)
+            .expect("fill lru session");
+        if idx == 10 {
+            assert!(ctx.verify_bound_object(&sess_lru, lru_dogma_warm).is_ok());
+        }
+        let _ = bid;
+    }
+
+    // Notice we intentionally do NOT touch `lru_skill` or `lru_fleet` during the next overflow wave:
+    // protected singletons must survive regardless of age when non-singleton slots exist.
+    for idx in 0..32 {
+        let svc = match idx % 3 {
+            0 => "invbroker",
+            1 => "dogmaIM",
+            _ => "ship",
+        };
+        ctx.bind_verified_sub_object(&sess_lru, svc, 970_000_000 + idx as i64)
+            .expect("overflow wave non-singleton");
+        if idx == 0 {
+            assert_eq!(
+                ctx.verify_bound_object(&sess_lru, lru_ship_cold)
+                    .unwrap_err()
+                    .code,
+                invalid_bound_code,
+                "coldest unused non-singleton must evict first"
+            );
+            assert!(
+                ctx.verify_bound_object(&sess_lru, lru_dogma_warm).is_ok(),
+                "actively-used non-singleton must outlive colder unused bindings"
+            );
+        }
+    }
+
+    assert!(
+        ctx.verify_bound_object(&sess_lru, lru_skill).is_ok(),
+        "skillMgr2 singleton must never be evicted while non-singleton slots exist"
+    );
+    assert!(
+        ctx.verify_bound_object(&sess_lru, lru_fleet).is_ok(),
+        "fleetObjectHandler singleton must never be evicted while non-singleton slots exist"
+    );
+
+    // Releasing session bindings prunes both bound_objects and transient LRU tracking cleanly.
+    ctx.release_session_bindings(sid);
+    ctx.release_session_bindings(sid_lru);
+    let session_remaining = ctx
+        .bound_objects
+        .read()
+        .unwrap()
+        .values()
+        .filter(|e| e.session_id == sid || e.session_id == sid_lru)
+        .count();
+    assert_eq!(session_remaining, 0);
+}
+
 #[cfg(test)]
 #[path = "binding_auth_unit_tests.rs"]
 mod binding_auth_unit_tests;

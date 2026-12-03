@@ -49,8 +49,8 @@ pub(crate) fn session_revoked_error(code: String, message: String) -> BridgeRpcE
     }
 }
 
-/// Maximum concurrent bound objects retained per client session (`#882` / `C20`).
-pub const MAX_BOUND_OBJECTS_PER_SESSION: usize = 256;
+/// Maximum concurrent bound objects retained per client session (`#882` / `C20`, raised to 512 for V24 GC headroom).
+pub const MAX_BOUND_OBJECTS_PER_SESSION: usize = 512;
 
 /// Separate per-`(session_id, service)` quota for notification-pushed sub-object bindings
 /// (e.g., incoming `trademgr` trade sessions) so cross-session notifications never evict
@@ -62,13 +62,20 @@ const MAX_OFFLINE_BOUND_OBJECTS_TOTAL: usize = 256;
 
 const NOTIFICATION_BOUND_IDS_SLOT_KEY: &str = "router_notification_bound_ids";
 
+#[derive(Default)]
+struct CtxBoundTracking {
+    notif_ids: HashSet<u64>,
+    last_used_seq: HashMap<u64, u64>,
+}
+
 struct NotificationBoundIdsSlot {
+    next_seq: std::sync::atomic::AtomicU64,
     by_ctx: RwLock<
         HashMap<
             u64,
             (
                 Weak<RankedRwLock<HashMap<u64, BoundObjectEntry>, RANK_LEAF>>,
-                HashSet<u64>,
+                CtxBoundTracking,
             ),
         >,
     >,
@@ -77,16 +84,132 @@ struct NotificationBoundIdsSlot {
 impl NotificationBoundIdsSlot {
     fn new() -> Self {
         Self {
+            next_seq: std::sync::atomic::AtomicU64::new(1),
             by_ctx: RwLock::new(HashMap::new()),
         }
     }
 
-    fn snapshot_for(&self, ctx_instance_id: u64) -> HashSet<u64> {
+    fn snapshot_tracking_for(&self, ctx_instance_id: u64) -> (HashSet<u64>, HashMap<u64, u64>) {
         let guard = self.by_ctx.read().unwrap_or_else(|e| e.into_inner());
         guard
             .get(&ctx_instance_id)
-            .map(|(_, ids)| ids.clone())
+            .map(|(_, t)| (t.notif_ids.clone(), t.last_used_seq.clone()))
             .unwrap_or_default()
+    }
+
+    fn record_usage(
+        &self,
+        ctx_instance_id: u64,
+        owner: Weak<RankedRwLock<HashMap<u64, BoundObjectEntry>, RANK_LEAF>>,
+        live_map: Option<&HashMap<u64, BoundObjectEntry>>,
+        bound_id: u64,
+        is_notification: bool,
+    ) {
+        let seq = self
+            .next_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut guard = self.by_ctx.write().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, (w, _)| w.strong_count() > 0);
+        let (_, tracking) = guard
+            .entry(ctx_instance_id)
+            .or_insert_with(|| (owner, CtxBoundTracking::default()));
+        if let Some(live) = live_map {
+            tracking.notif_ids.retain(|id| live.contains_key(id));
+            tracking.last_used_seq.retain(|id, _| live.contains_key(id));
+        }
+        if is_notification {
+            tracking.notif_ids.insert(bound_id);
+        }
+        tracking.last_used_seq.insert(bound_id, seq);
+    }
+
+    fn prune_to_live(&self, ctx_instance_id: u64, live_map: &HashMap<u64, BoundObjectEntry>) {
+        let mut guard = self.by_ctx.write().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, (w, _)| w.strong_count() > 0);
+        if let Some((_, tracking)) = guard.get_mut(&ctx_instance_id) {
+            tracking.notif_ids.retain(|id| live_map.contains_key(id));
+            tracking
+                .last_used_seq
+                .retain(|id, _| live_map.contains_key(id));
+            if tracking.notif_ids.is_empty() && tracking.last_used_seq.is_empty() {
+                guard.remove(&ctx_instance_id);
+            }
+        }
+    }
+}
+
+/// Session-lifetime singleton bound objects returned once by non-moniker RPCs
+/// (`skillMgr2.GetMySkillHandler`, `fleetObjectHandler.CreateFleet`) that clients
+/// cannot transparently rebind via `MachoBindObject` after eviction (`#1707`, `#1708`).
+fn is_protected_singleton_service(service: &str) -> bool {
+    matches!(service, "skillMgr2" | "fleetObjectHandler")
+}
+
+/// Evicts excess bound objects for `incoming.session_id` before inserting `incoming`, ordering
+/// candidates by `(is_protected_singleton, has_newer_duplicate_false, last_used_seq, bound_id)`
+/// so superseded duplicate bindings evict first, active LRU bindings stay warm, and
+/// non-rebindable singletons (`skillMgr2`, `fleetObjectHandler`) evict strictly last.
+fn evict_excess_bound_objects_for_insert(
+    map: &mut HashMap<u64, BoundObjectEntry>,
+    notif_ids: &HashSet<u64>,
+    last_used: &HashMap<u64, u64>,
+    incoming: &BoundObjectEntry,
+    cap: usize,
+) {
+    let ranked = {
+        let candidates: Vec<(u64, &str, i64, bool)> = map
+            .values()
+            .filter(|e| e.session_id == incoming.session_id && !notif_ids.contains(&e.bound_id))
+            .map(|e| {
+                (
+                    e.bound_id,
+                    e.service.as_str(),
+                    e.object_id,
+                    e.is_simulated_stub,
+                )
+            })
+            .collect();
+        if candidates.len() < cap {
+            return;
+        }
+        let excess = candidates.len() - cap + 1;
+
+        let mut newest_by_target: HashMap<(&str, i64, bool), u64> =
+            HashMap::with_capacity(candidates.len() + 1);
+        newest_by_target.insert(
+            (
+                incoming.service.as_str(),
+                incoming.object_id,
+                incoming.is_simulated_stub,
+            ),
+            incoming.bound_id,
+        );
+        for &(bid, svc, oid, is_stub) in &candidates {
+            newest_by_target
+                .entry((svc, oid, is_stub))
+                .and_modify(|max_bid| *max_bid = (*max_bid).max(bid))
+                .or_insert(bid);
+        }
+
+        let mut ranked: Vec<((bool, bool, u64, u64), u64)> = candidates
+            .into_iter()
+            .map(|(bid, svc, oid, is_stub)| {
+                let is_protected = is_protected_singleton_service(svc);
+                let has_newer_duplicate = newest_by_target
+                    .get(&(svc, oid, is_stub))
+                    .is_some_and(|&max_bid| max_bid > bid);
+                let has_newer_duplicate_false = !has_newer_duplicate;
+                let seq = last_used.get(&bid).copied().unwrap_or(0);
+                ((is_protected, has_newer_duplicate_false, seq, bid), bid)
+            })
+            .collect();
+        ranked.sort_unstable_by_key(|(key, _)| *key);
+        ranked.truncate(excess);
+        ranked
+    };
+
+    for (_, old_bid) in ranked {
+        map.remove(&old_bid);
     }
 }
 
@@ -559,7 +682,7 @@ impl ServerContext {
                 NOTIFICATION_BOUND_IDS_SLOT_KEY,
             )
             .flatten()
-            .map(|slot| slot.snapshot_for(self.instance_id))
+            .map(|slot| slot.snapshot_tracking_for(self.instance_id).0)
             .unwrap_or_default()
     }
 
@@ -584,14 +707,13 @@ impl ServerContext {
         live_map: &HashMap<u64, BoundObjectEntry>,
         bound_id: u64,
     ) {
-        let owner = Arc::downgrade(&self.bound_objects);
-        let mut guard = slot.by_ctx.write().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, (w, _)| w.strong_count() > 0);
-        let (_, ids) = guard
-            .entry(self.instance_id)
-            .or_insert_with(|| (owner, HashSet::new()));
-        ids.retain(|id| live_map.contains_key(id));
-        ids.insert(bound_id);
+        slot.record_usage(
+            self.instance_id,
+            Arc::downgrade(&self.bound_objects),
+            Some(live_map),
+            bound_id,
+            true,
+        );
     }
 
     fn prune_notification_bound_ids_locked(
@@ -599,61 +721,44 @@ impl ServerContext {
         slot: &NotificationBoundIdsSlot,
         live_map: &HashMap<u64, BoundObjectEntry>,
     ) {
-        let mut guard = slot.by_ctx.write().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, (w, _)| w.strong_count() > 0);
-        if let Some((_, ids)) = guard.get_mut(&self.instance_id) {
-            ids.retain(|id| live_map.contains_key(id));
-            if ids.is_empty() {
-                guard.remove(&self.instance_id);
-            }
-        }
+        slot.prune_to_live(self.instance_id, live_map);
+    }
+
+    fn touch_bound_object_lru(&self, bound_id: u64) {
+        // Acquired strictly outside any `bound_objects` lock so `RANK_LEAF` lock order stays clean.
+        let notif_slot = self.notification_bound_ids_slot();
+        notif_slot.record_usage(
+            self.instance_id,
+            Arc::downgrade(&self.bound_objects),
+            None,
+            bound_id,
+            false,
+        );
     }
 
     fn insert_bound_entry_record(&self, entry: BoundObjectEntry) {
+        // Fetch transient slot before acquiring `bound_objects.write()` (`RANK_LEAF` discipline).
         let notif_slot = self.notification_bound_ids_slot();
         let mut map = self
             .bound_objects
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        let notif_ids = notif_slot.snapshot_for(self.instance_id);
-        if entry.session_id != 0 {
-            let session_count = map
-                .values()
-                .filter(|e| e.session_id == entry.session_id && !notif_ids.contains(&e.bound_id))
-                .count();
-            if session_count >= MAX_BOUND_OBJECTS_PER_SESSION {
-                let excess = session_count - MAX_BOUND_OBJECTS_PER_SESSION + 1;
-                let mut session_bids: Vec<u64> = map
-                    .values()
-                    .filter(|e| {
-                        e.session_id == entry.session_id && !notif_ids.contains(&e.bound_id)
-                    })
-                    .map(|e| e.bound_id)
-                    .collect();
-                session_bids.sort_unstable();
-                for old_bid in session_bids.into_iter().take(excess) {
-                    map.remove(&old_bid);
-                }
-            }
+        let (notif_ids, last_used) = notif_slot.snapshot_tracking_for(self.instance_id);
+        let cap = if entry.session_id != 0 {
+            MAX_BOUND_OBJECTS_PER_SESSION
         } else {
-            let offline_count = map
-                .values()
-                .filter(|e| e.session_id == 0 && !notif_ids.contains(&e.bound_id))
-                .count();
-            if offline_count >= MAX_OFFLINE_BOUND_OBJECTS_TOTAL {
-                let excess = offline_count - MAX_OFFLINE_BOUND_OBJECTS_TOTAL + 1;
-                let mut offline_bids: Vec<u64> = map
-                    .values()
-                    .filter(|e| e.session_id == 0 && !notif_ids.contains(&e.bound_id))
-                    .map(|e| e.bound_id)
-                    .collect();
-                offline_bids.sort_unstable();
-                for old_bid in offline_bids.into_iter().take(excess) {
-                    map.remove(&old_bid);
-                }
-            }
-        }
-        map.insert(entry.bound_id, entry);
+            MAX_OFFLINE_BOUND_OBJECTS_TOTAL
+        };
+        evict_excess_bound_objects_for_insert(&mut map, &notif_ids, &last_used, &entry, cap);
+        let inserted_bid = entry.bound_id;
+        map.insert(inserted_bid, entry);
+        notif_slot.record_usage(
+            self.instance_id,
+            Arc::downgrade(&self.bound_objects),
+            Some(&map),
+            inserted_bid,
+            false,
+        );
     }
 
     fn insert_bound_entry(
@@ -792,6 +897,18 @@ impl ServerContext {
             return;
         }
         match rep {
+            PyRep::Tuple(items)
+                if items.len() == 2
+                    && items[0].as_str().is_some_and(|s| s.contains(':'))
+                    && Self::parse_bound_id_rep(&items[0]).is_some()
+                    && matches!(items[1], PyRep::Integer(_)) =>
+            {
+                // V24 GPCS `(oid_str, refID)` pairs carry a BlueOS FILETIME `refID` in `items[1]`,
+                // not a second bound object ID.
+                if let Some(bid) = Self::parse_bound_id_rep(&items[0]) {
+                    out.push(bid);
+                }
+            }
             PyRep::List(items) | PyRep::Tuple(items) => {
                 for item in items {
                     Self::collect_bound_ids_from_pyrep(item, out);
@@ -799,6 +916,9 @@ impl ServerContext {
             }
             PyRep::Dict(entries) => {
                 for (k, v) in entries {
+                    if k.as_str() == Some("machoVersion") {
+                        continue;
+                    }
                     if let Some(bid) = Self::parse_bound_id_rep(k) {
                         out.push(bid);
                     } else {
@@ -901,9 +1021,11 @@ impl ServerContext {
         (released, false)
     }
 
-    fn extract_release_notification_args(payload: &PyRep) -> Option<&[PyRep]> {
+    fn extract_release_notification_args(payload: &PyRep) -> Option<Vec<&PyRep>> {
         let mut cur = payload;
-        for _ in 0..4 {
+        // V24 GPCS notifications wrap `(target, method, args, kwargs)` in up to 5 envelope layers
+        // before `SubStream` (`Tuple -> (0, (0, (1, SubStream(...))))`).
+        for _ in 0..8 {
             match cur {
                 PyRep::SubStream(inner) | PyRep::SubStruct(inner) => {
                     cur = inner.as_ref();
@@ -930,7 +1052,7 @@ impl ServerContext {
             } else {
                 items.len()
             };
-            return Some(&items[1..end]);
+            return Some(items[1..end].iter().collect());
         }
         if items.len() >= 2 && items[1].as_str() == Some("ClientHasReleasedTheseObjects") {
             let end = if items.len() > 3 && matches!(items.last(), Some(PyRep::Dict(_))) {
@@ -938,7 +1060,10 @@ impl ServerContext {
             } else {
                 items.len()
             };
-            return Some(&items[2..end]);
+            let mut out = Vec::with_capacity(1 + end.saturating_sub(2));
+            out.push(&items[0]);
+            out.extend(items[2..end].iter());
+            return Some(out);
         }
         None
     }
@@ -1014,6 +1139,8 @@ impl ServerContext {
                 client_error: None,
             });
         }
+        // `bound_objects.read()` was already dropped above, so bumping LRU preserves `RANK_LEAF` order.
+        self.touch_bound_object_lru(bound_id);
         Ok(entry)
     }
 

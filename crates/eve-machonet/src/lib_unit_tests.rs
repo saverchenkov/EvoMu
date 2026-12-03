@@ -714,3 +714,116 @@ fn recover_call_req_source_from_pyrep_handles_partial_and_malformed_calls() {
     assert_eq!(recover_call_req_source_from_pyrep(&PyRep::Integer(999)), None);
 }
 
+#[test]
+fn v24_notification_with_none_node_and_client_ids_decodes_while_malformed_types_reject() {
+    let ref_id = 134_144_000_000_000_000_i64;
+    let oid_key = PyRep::ascii_bytes("N=888444:10045");
+    let v24_notif = PyRep::Object {
+        type_name: MachoPacket::class_name(MachoPacketType::Notification).into(),
+        args: Box::new(PyRep::Tuple(vec![
+            PyRep::Integer(MachoPacketType::Notification as i64),
+            // V24 `MachoTransport.Write` uses `source = MachoAddress(ADDRESS_TYPE_NODE, None, None, None)`
+            PyRep::Object {
+                type_name: MACHO_ADDRESS_CLASS.into(),
+                args: Box::new(PyRep::Tuple(vec![
+                    PyRep::Integer(ADDRESS_TYPE_NODE),
+                    PyRep::None,
+                    PyRep::None,
+                    PyRep::None,
+                ])),
+            },
+            MachoAddress::Node {
+                node_id: MACHO_PROXY_NODE_ID,
+                service: Some("machoNet".into()),
+                call_id: 0,
+            }
+            .to_pyrep(),
+            PyRep::Integer(42),
+            PyRep::Tuple(vec![PyRep::Tuple(vec![
+                PyRep::Integer(0),
+                PyRep::Tuple(vec![
+                    PyRep::Integer(0),
+                    PyRep::Tuple(vec![
+                        PyRep::Integer(1),
+                        PyRep::SubStream(Box::new(PyRep::Tuple(vec![
+                            PyRep::List(vec![PyRep::Tuple(vec![
+                                oid_key.clone(),
+                                PyRep::Integer(ref_id),
+                            ])]),
+                            PyRep::ascii_bytes("ClientHasReleasedTheseObjects"),
+                            PyRep::Tuple(Vec::new()),
+                            PyRep::Dict(vec![(PyRep::ascii_bytes("machoVersion"), PyRep::Integer(1))]),
+                        ]))),
+                    ]),
+                ]),
+            ])]),
+            PyRep::Dict(vec![(
+                PyRep::ascii_bytes("OID-"),
+                PyRep::Dict(vec![(oid_key.clone(), PyRep::Integer(ref_id))]),
+            )]),
+        ])),
+    };
+
+    let decoded = MachoPacket::from_pyrep(&v24_notif)
+        .expect("V24 Notification with source node_id=None must decode");
+    assert_eq!(decoded.packet_type, MachoPacketType::Notification);
+    assert_eq!(
+        decoded.source,
+        MachoAddress::Node {
+            node_id: 0,
+            service: None,
+            call_id: 0,
+        }
+    );
+    assert_eq!(decoded.user_id, Some(42));
+    assert_eq!(
+        decoded.named_payload.get("OID-"),
+        Some(&PyRep::Dict(vec![(oid_key, PyRep::Integer(ref_id))]))
+    );
+
+    // Symmetrically, `ADDRESS_TYPE_CLIENT` with `client_id = None` decodes as `client_id = 0`.
+    let client_none = PyRep::Object {
+        type_name: MACHO_ADDRESS_CLASS.into(),
+        args: Box::new(PyRep::Tuple(vec![
+            PyRep::Integer(ADDRESS_TYPE_CLIENT),
+            PyRep::None,
+            PyRep::None,
+            PyRep::None,
+        ])),
+    };
+    assert_eq!(
+        MachoAddress::from_pyrep(&client_none),
+        Some(MachoAddress::Client {
+            client_id: 0,
+            call_id: 0,
+            service: None,
+        })
+    );
+
+    // Missing element or non-integer/non-None types for node_id / client_id stay rejected.
+    for addr_tag in [
+        PyRep::Integer(ADDRESS_TYPE_NODE),
+        PyRep::Integer(ADDRESS_TYPE_CLIENT),
+        PyRep::String("N".into()),
+        PyRep::String("C".into()),
+    ] {
+        assert_eq!(
+            MachoAddress::from_pyrep(&PyRep::Tuple(vec![addr_tag.clone()])),
+            None
+        );
+        for bad_id in [
+            PyRep::String("888444".into()),
+            PyRep::List(vec![PyRep::Integer(1)]),
+            PyRep::Bool(true),
+            PyRep::Real(1.5),
+            PyRep::Dict(Vec::new()),
+        ] {
+            assert_eq!(
+                MachoAddress::from_pyrep(&PyRep::Tuple(vec![addr_tag.clone(), bad_id])),
+                None
+            );
+        }
+    }
+}
+
+
