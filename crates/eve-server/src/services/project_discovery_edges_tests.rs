@@ -424,21 +424,31 @@ fn project_discovery_tutorial_crates_url_classification_and_slash_edges() {
     let mut sess_p1 = auth_session(1, p1_cid, 98_888_001, 30_000_142);
     let mut sess_p2 = auth_session(2, p2_cid, 98_888_002, 30_000_142);
 
-    // Advance Pilot 1 to task 1 (standard) and submit valid gate to persist crowd_consensus_polygons
+    // Advance Pilot 1 & Pilot 2 to task 1 (standard) and submit valid curated gate to reach 2-player quorum
     let t1 = handle_project_discovery(&f03_ctx, &mut sess_p1, "ProjectDiscovery", "get_new_task", &[], &kw)
         .unwrap()
         .unwrap();
     let t1_url = t1.dict_get("url").and_then(|v| v.as_str()).unwrap().to_string();
-    let [c1x, c1y] = ops::sample_target_center_norm(1);
-    let box1 = PyRep::List(vec![PyRep::List(vec![
-        PyRep::Tuple(vec![PyRep::Real(c1x - 0.12), PyRep::Real(c1y - 0.12)]),
-        PyRep::Tuple(vec![PyRep::Real(c1x + 0.12), PyRep::Real(c1y - 0.12)]),
-        PyRep::Tuple(vec![PyRep::Real(c1x + 0.12), PyRep::Real(c1y + 0.12)]),
-        PyRep::Tuple(vec![PyRep::Real(c1x - 0.12), PyRep::Real(c1y + 0.12)]),
-    ])]);
+    let gt1 = ops::dataset_reference_polygons(1);
+    let box1 = PyRep::String(serde_json::json!({ "polygons": gt1 }).to_string());
     handle_project_discovery(
         &f03_ctx,
         &mut sess_p1,
+        "ProjectDiscovery",
+        "post_classification",
+        &[PyRep::Integer(1), box1.clone()],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    let p3_cid = 90_888_003_i64;
+    let mut sess_p3 = auth_session(3, p3_cid, 98_888_003, 30_000_142);
+    handle_project_discovery(&f03_ctx, &mut sess_p3, "ProjectDiscovery", "get_new_task", &[], &kw)
+        .unwrap()
+        .unwrap();
+    handle_project_discovery(
+        &f03_ctx,
+        &mut sess_p3,
         "ProjectDiscovery",
         "post_classification",
         &[PyRep::Integer(1), box1],
@@ -465,6 +475,30 @@ fn project_discovery_tutorial_crates_url_classification_and_slash_edges() {
     .unwrap();
     let p2_json1: serde_json::Value = serde_json::from_str(p2_url1.as_str().unwrap()).unwrap();
     assert!(p2_json1.get("crowd_consensus_polygons").is_none());
+    assert!(p2_json1.get("reference_polygons").is_none());
+    assert!(p2_json1.get("ground_truth_polygons").is_none());
+    let p2_clusters = p2_json1["clusters"].as_array().expect("clusters array");
+    assert!(p2_clusters.len() >= 2);
+    for c in p2_clusters {
+        assert!(c.get("center_norm").is_none());
+        assert!(c.get("center").is_none());
+        assert!(c.get("radius").is_none());
+    }
+    assert_eq!(p2_json1["dataset_source"], dataset::OFFLINE_DATASET_SOURCE);
+    assert_eq!(p2_json1["offline_mock_dataset"], true);
+    // Offline URI resolution via get_data_from_url works too
+    let offline_url = format!("{}mcgill-polyseg/tasks/1", dataset::OFFLINE_URI_PREFIX);
+    let p2_offline = handle_project_discovery(
+        &f03_ctx,
+        &mut sess_p2,
+        "ProjectDiscovery",
+        "get_data_from_url",
+        &[PyRep::String(offline_url)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(p2_offline.as_str().unwrap().contains("\"task_number\":1"));
     f03_ctx.db.with_snapshot(|snap| {
         let store = load_discovery_store(snap);
         let persisted_pl = store.tasks.get(&1).and_then(|t| t.payload_json.as_deref()).unwrap();
@@ -525,26 +559,25 @@ fn project_discovery_precomputed_grading_detects_stale_reference_and_rejects_gua
     ));
     let p1_cid = 90_990_001_i64;
     let p2_cid = 90_990_002_i64;
+    let p3_cid = 90_990_003_i64;
     let mut sess_p1 = auth_session(1, p1_cid, 98_990_001, 30_000_142);
     let mut sess_p2 = auth_session(2, p2_cid, 98_990_002, 30_000_142);
+    let mut sess_p3 = auth_session(3, p3_cid, 98_990_003, 30_000_142);
     let kw = HashMap::new();
 
-    // Both pilots fetch standard task 1.
+    // All three pilots fetch standard task 1.
     handle_project_discovery(&ctx, &mut sess_p1, "ProjectDiscovery", "get_new_task", &[], &kw)
         .unwrap()
         .unwrap();
     handle_project_discovery(&ctx, &mut sess_p2, "ProjectDiscovery", "get_new_task", &[], &kw)
         .unwrap()
         .unwrap();
+    handle_project_discovery(&ctx, &mut sess_p3, "ProjectDiscovery", "get_new_task", &[], &kw)
+        .unwrap()
+        .unwrap();
 
-    let [cx, cy] = ops::sample_target_center_norm(1);
-    let p1_poly = vec![vec![
-        [cx - 0.12, cy - 0.12],
-        [cx + 0.12, cy - 0.12],
-        [cx + 0.12, cy + 0.12],
-        [cx - 0.12, cy + 0.12],
-    ]];
-    let p2_far_poly = vec![vec![
+    let p1_poly = ops::dataset_reference_polygons(1);
+    let p3_far_poly = vec![vec![
         [0.01, 0.01],
         [0.09, 0.01],
         [0.09, 0.09],
@@ -564,12 +597,12 @@ fn project_discovery_precomputed_grading_detects_stale_reference_and_rejects_gua
                 PyRep::String("polygons".into()),
                 PyRep::List(vec![PyRep::Dict(vec![(
                     PyRep::String("vertices".into()),
-                    PyRep::List(vec![
-                        PyRep::List(vec![PyRep::Real(cx - 0.12), PyRep::Real(cy - 0.12)]),
-                        PyRep::List(vec![PyRep::Real(cx + 0.12), PyRep::Real(cy - 0.12)]),
-                        PyRep::List(vec![PyRep::Real(cx + 0.12), PyRep::Real(cy + 0.12)]),
-                        PyRep::List(vec![PyRep::Real(cx - 0.12), PyRep::Real(cy + 0.12)]),
-                    ]),
+                    PyRep::List(
+                        p1_poly[0]
+                            .iter()
+                            .map(|&[vx, vy]| PyRep::List(vec![PyRep::Real(vx), PyRep::Real(vy)]))
+                            .collect(),
+                    ),
                 )])]),
             )]),
         ],
@@ -584,45 +617,122 @@ fn project_discovery_precomputed_grading_detects_stale_reference_and_rejects_gua
         "pre-tx guard rejection must not open a write transaction"
     );
 
-    // Simulate concurrent TOCTOU: Pilot 2 snapshots FirstResponder before Pilot 1 commits.
-    let stale_ref = ctx
-        .db
-        .with_snapshot(|snap| ops::snapshot_grading_reference(snap, 1));
-    assert_eq!(stale_ref, ops::GradingReference::FirstResponder);
+    // Simulate concurrent TOCTOU: Pilot 3 snapshots StandardWithGroundTruth(None) before Pilot 1 + 2 confirm crowd consensus.
+    let (stale_ref, stale_pending) = ctx.db.with_snapshot(|snap| {
+        (
+            ops::snapshot_grading_reference(snap, 1),
+            ops::snapshot_pending_candidates(snap, 1),
+        )
+    });
+    assert_eq!(stale_ref, ops::GradingReference::StandardWithGroundTruth(None));
+    assert!(stale_pending.is_empty());
 
-    let p2_prepared = ops::prepare_submission(p2_far_poly);
-    let p2_stale_grade = ops::evaluate_prepared_against_reference(&p2_prepared, 1, &stale_ref);
+    let p3_prepared = ops::prepare_submission(p3_far_poly);
+    let p3_stale_pre = rewards::precompute_classification(
+        &p3_prepared,
+        &stale_ref,
+        &stale_pending,
+        ops::ProjectDiscoveryVoterKey::Account(3),
+        p3_cid,
+        1,
+    );
 
-    // Pilot 1 now commits first and establishes crowd consensus on task 1.
+    // Pilot 1 commits first; Pilot 2 took a pre-Pilot-1 snapshot of pending_candidates ([])
+    // and therefore detects StaleReference when committing, rolls back, refreshes outside the
+    // write lock, and locks crowd consensus on retry without running pairwise IoU inside the lock.
     let p1_prepared = ops::prepare_submission(p1_poly.clone());
-    let p1_grade = ops::evaluate_prepared_against_reference(&p1_prepared, 1, &stale_ref);
-    let p1_pre = rewards::PrecomputedClassification {
-        prepared: &p1_prepared,
-        grading_ref: &stale_ref,
-        grade: p1_grade,
-    };
-    let p1_out = super::commit_precomputed_classification(&ctx, p1_cid, 1, &p1_pre, ctx.now_unix(), true)
-        .expect("pilot 1 commits first");
+    let p2_stale_pre = rewards::precompute_classification(
+        &p1_prepared,
+        &stale_ref,
+        &stale_pending,
+        ops::ProjectDiscoveryVoterKey::Account(2),
+        p2_cid,
+        1,
+    );
+    let p1_pre = rewards::precompute_classification(
+        &p1_prepared,
+        &stale_ref,
+        &stale_pending,
+        ops::ProjectDiscoveryVoterKey::Account(1),
+        p1_cid,
+        1,
+    );
+    let p1_out = super::commit_precomputed_classification(
+        &ctx,
+        p1_cid,
+        Some(1),
+        1,
+        &p1_pre,
+        ctx.now_unix(),
+        true,
+    )
+    .expect("pilot 1 commits first");
     assert_eq!(p1_out.ak_gain, rewards::DEFAULT_CLASSIFICATION_AK_REWARD);
 
-    // Pilot 2 attempts to commit with its stale FirstResponder reference -> must roll back with StaleReference.
-    let commits_before_stale = ctx.db.tx_commit_count();
-    let p2_stale_pre = rewards::PrecomputedClassification {
-        prepared: &p2_prepared,
-        grading_ref: &stale_ref,
-        grade: p2_stale_grade,
-    };
-    let stale_err = super::commit_precomputed_classification(
+    let commits_before_p2_stale = ctx.db.tx_commit_count();
+    let p2_stale_err = super::commit_precomputed_classification(
         &ctx,
         p2_cid,
+        Some(2),
         1,
         &p2_stale_pre,
         ctx.now_unix(),
         true,
     )
     .unwrap_err();
-    let fresh_ref = match stale_err {
-        super::ClassificationTxError::StaleReference(r) => r,
+    let (p2_ref, p2_pending) = match p2_stale_err {
+        super::ClassificationTxError::StaleReference {
+            grading_ref,
+            pending_candidates,
+            legacy_crowd: _,
+        } => (grading_ref, pending_candidates),
+        other => panic!("expected StaleReference on pending_candidates change, got {other:?}"),
+    };
+    assert_eq!(
+        ctx.db.tx_commit_count(),
+        commits_before_p2_stale,
+        "stale pending_candidates snapshot must roll back without committing"
+    );
+    assert_eq!(p2_pending.len(), 1);
+    let p2_pre = rewards::precompute_classification(
+        &p1_prepared,
+        &p2_ref,
+        &p2_pending,
+        ops::ProjectDiscoveryVoterKey::Account(2),
+        p2_cid,
+        1,
+    );
+    assert!(p2_pre.precomputed_winner.is_some());
+    let p2_out = super::commit_precomputed_classification(
+        &ctx,
+        p2_cid,
+        Some(2),
+        1,
+        &p2_pre,
+        ctx.now_unix(),
+        true,
+    )
+    .expect("pilot 2 reaches quorum");
+    assert_eq!(p2_out.ak_gain, rewards::DEFAULT_CLASSIFICATION_AK_REWARD);
+
+    // Pilot 3 attempts to commit with its stale StandardWithGroundTruth(None) reference -> must roll back with StaleReference.
+    let commits_before_stale = ctx.db.tx_commit_count();
+    let stale_err = super::commit_precomputed_classification(
+        &ctx,
+        p3_cid,
+        Some(3),
+        1,
+        &p3_stale_pre,
+        ctx.now_unix(),
+        true,
+    )
+    .unwrap_err();
+    let (fresh_ref, fresh_pending) = match stale_err {
+        super::ClassificationTxError::StaleReference {
+            grading_ref,
+            pending_candidates,
+            legacy_crowd: _,
+        } => (grading_ref, pending_candidates),
         other => panic!("expected StaleReference rollback, got {other:?}"),
     };
     assert_eq!(
@@ -630,18 +740,28 @@ fn project_discovery_precomputed_grading_detects_stale_reference_and_rejects_gua
         commits_before_stale,
         "StaleReference must roll back without committing"
     );
-    assert_eq!(fresh_ref, ops::GradingReference::CrowdReference(p1_poly));
+    assert_eq!(fresh_ref, ops::GradingReference::StandardWithGroundTruth(Some(p1_poly)));
+    assert!(fresh_pending.is_empty());
 
-    // Re-evaluating outside the lock against the fresh CrowdReference grades Pilot 2's disjoint box as 0.0 / inaccurate.
-    let p2_fresh_grade = ops::evaluate_prepared_against_reference(&p2_prepared, 1, &fresh_ref);
-    assert_eq!(p2_fresh_grade, (0.0, false));
-    let p2_fresh_pre = rewards::PrecomputedClassification {
-        prepared: &p2_prepared,
-        grading_ref: &fresh_ref,
-        grade: p2_fresh_grade,
-    };
-    let p2_out =
-        super::commit_precomputed_classification(&ctx, p2_cid, 1, &p2_fresh_pre, ctx.now_unix(), true)
-            .expect("pilot 2 commits cleanly after refreshing reference");
-    assert_eq!(p2_out.ak_gain, 0);
+    // Re-evaluating outside the lock against the fresh reference grades Pilot 3's disjoint box as 0.0 / inaccurate.
+    let p3_fresh_pre = rewards::precompute_classification(
+        &p3_prepared,
+        &fresh_ref,
+        &fresh_pending,
+        ops::ProjectDiscoveryVoterKey::Account(3),
+        p3_cid,
+        1,
+    );
+    assert_eq!(p3_fresh_pre.grade, (0.0, false));
+    let p3_out = super::commit_precomputed_classification(
+        &ctx,
+        p3_cid,
+        Some(3),
+        1,
+        &p3_fresh_pre,
+        ctx.now_unix(),
+        true,
+    )
+    .expect("pilot 3 commits cleanly after refreshing reference");
+    assert_eq!(p3_out.ak_gain, 0);
 }

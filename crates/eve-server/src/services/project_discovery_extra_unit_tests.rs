@@ -318,17 +318,23 @@ fn ops_crowd_consensus_control_grading_payload_centroids_omega_bonus_and_url_fal
     // 3. Omega clone gets 20 daily bonus samples vs Alpha 10
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(c) = snap.characters.get_mut(&cid_a) {
+            c.user_id = 1;
             c.clone_grade = 2;
         } else {
             let mut ch = snap.characters.values().next().unwrap().clone();
             ch.character_id = cid_a;
+            ch.user_id = 1;
             ch.clone_grade = 2;
             snap.characters.insert(cid_a, ch);
         }
-        for id in [cid_b, cid_c] {
-            if !snap.characters.contains_key(&id) {
+        for (uid, id) in [(2_u64, cid_b), (3_u64, cid_c)] {
+            if let Some(c) = snap.characters.get_mut(&id) {
+                c.user_id = uid;
+                c.clone_grade = 1;
+            } else {
                 let mut ch = snap.characters.values().next().unwrap().clone();
                 ch.character_id = id;
+                ch.user_id = uid;
                 ch.clone_grade = 1;
                 snap.characters.insert(id, ch);
             }
@@ -436,13 +442,19 @@ fn ops_crowd_consensus_control_grading_payload_centroids_omega_bonus_and_url_fal
         [arr[0].as_f64().unwrap(), arr[1].as_f64().unwrap()]
     };
     let sample_box = |idx: i64| -> PyRep {
-        let [cx, cy] = sample_center(idx);
-        PyRep::List(vec![PyRep::List(vec![
-            PyRep::Tuple(vec![PyRep::Real(cx - 0.12), PyRep::Real(cy - 0.12)]),
-            PyRep::Tuple(vec![PyRep::Real(cx + 0.12), PyRep::Real(cy - 0.12)]),
-            PyRep::Tuple(vec![PyRep::Real(cx + 0.12), PyRep::Real(cy + 0.12)]),
-            PyRep::Tuple(vec![PyRep::Real(cx - 0.12), PyRep::Real(cy + 0.12)]),
-        ])])
+        let polys = dataset_reference_polygons(idx);
+        PyRep::List(
+            polys
+                .into_iter()
+                .map(|poly| {
+                    PyRep::List(
+                        poly.into_iter()
+                            .map(|[px, py]| PyRep::Tuple(vec![PyRep::Real(px), PyRep::Real(py)]))
+                            .collect(),
+                    )
+                })
+                .collect(),
+        )
     };
     // Valid inside-canvas polygon strictly disjoint from `sample_center(idx) +- 0.12` and > 0.65 away
     let far_poly_for = |idx: i64| -> PyRep {
@@ -463,20 +475,10 @@ fn ops_crowd_consensus_control_grading_payload_centroids_omega_bonus_and_url_fal
     };
 
     // 6. Rate-limit TooFast + TaskAlreadySubmitted + non-control multi-player 2D polygon IoU consensus
-    let target_1 = sample_center(1);
+    let gt1_polys = dataset_reference_polygons(1);
     let concordant_json_obj = PyRep::Object {
         type_name: "Classification".into(),
-        args: Box::new(PyRep::String(format!(
-            "{{\"polygons\":[[[{:.4},{:.4}],[{:.4},{:.4}],[{:.4},{:.4}],[{:.4},{:.4}]]]}}",
-            target_1[0] - 0.12,
-            target_1[1] - 0.12,
-            target_1[0] + 0.12,
-            target_1[1] - 0.12,
-            target_1[0] + 0.12,
-            target_1[1] + 0.12,
-            target_1[0] - 0.12,
-            target_1[1] + 0.12
-        ))),
+        args: Box::new(PyRep::String(serde_json::json!({ "polygons": gt1_polys }).to_string())),
     };
     let sub_a1 = call_pd(&ctx, &mut sess_a, "submit_classification", &[PyRep::Integer(1), concordant_json_obj]).unwrap();
     assert_eq!(sub_a1.dict_get("accuracy").and_then(|v| v.as_f64()), Some(1.0));
@@ -501,6 +503,7 @@ fn ops_crowd_consensus_control_grading_payload_centroids_omega_bonus_and_url_fal
 
     // Pilot B joins task 1: unnormalized pixel coords are rejected (PVE-163), then authentic V24
     // normalized `{'skip': False, 'polygons': [{'vertices': [...]}]}` confirms crowd consensus.
+    let target_1 = sample_center(1);
     call_pd(&ctx, &mut sess_b, "get_new_task", &[]).unwrap(); // task 1
     let px0 = ((target_1[0] - 0.12) * 512.0).round();
     let px1 = ((target_1[0] + 0.12) * 512.0).round();
@@ -524,12 +527,12 @@ fn ops_crowd_consensus_control_grading_payload_centroids_omega_bonus_and_url_fal
             PyRep::String("polygons".into()),
             PyRep::List(vec![PyRep::Dict(vec![(
                 PyRep::String("vertices".into()),
-                PyRep::List(vec![
-                    PyRep::List(vec![PyRep::Real(target_1[0] - 0.12), PyRep::Real(target_1[1] - 0.12)]),
-                    PyRep::List(vec![PyRep::Real(target_1[0] + 0.12), PyRep::Real(target_1[1] - 0.12)]),
-                    PyRep::List(vec![PyRep::Real(target_1[0] + 0.12), PyRep::Real(target_1[1] + 0.12)]),
-                    PyRep::List(vec![PyRep::Real(target_1[0] - 0.12), PyRep::Real(target_1[1] + 0.12)]),
-                ]),
+                PyRep::List(
+                    gt1_polys[0]
+                        .iter()
+                        .map(|&[px, py]| PyRep::List(vec![PyRep::Real(px), PyRep::Real(py)]))
+                        .collect(),
+                ),
             )])]),
         ),
     ]);

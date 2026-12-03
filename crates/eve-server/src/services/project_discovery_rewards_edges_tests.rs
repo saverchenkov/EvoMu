@@ -219,7 +219,9 @@ fn execute_post_classification_exercises_guards_rewards_tiers_crates_and_mmos() 
             .unwrap();
         assert_eq!(out.xp_gain, 300.0); // 150.0 * 2.0 bonus
         assert_eq!(out.ak_gain, 20);
-        assert_eq!(out.new_bal, Some(IskCents::from_isk(2_000)));
+        // Bounding-box approximation yields IoU ~0.71 against curated Entry #1 -> 800 ISK multiplier
+        // tier (`800 * rank 1 * 2 bonus = 1_600` ISK) rather than rubber-stamp `1.0` (`2_000` ISK).
+        assert_eq!(out.new_bal, Some(IskCents::from_isk(1_600)));
     });
 }
 

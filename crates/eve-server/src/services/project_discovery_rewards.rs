@@ -2,9 +2,12 @@
 //! reward crate spawning, and classification reward execution helpers.
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-use super::ops::grade_and_record_classification_in_parts;
-use super::ops::{record_graded_submission, GradingReference, PreparedSubmission};
+use super::ops::{
+    evaluate_prepared_with_gt, precompute_consensus_winner_with_legacy, record_graded_submission,
+    resolve_legacy_crowd_outside_lock, resolve_voter_account_key, GradingReference,
+    LegacyCrowdResolution, PendingConsensusCandidate, PreparedSubmission, ProjectDiscoveryVoterKey,
+    UnconfirmedLegacyCrowd,
+};
 use crate::services::project_discovery::{
     PlayerProjectState, ProjectDiscoveryStore, ACTIVE_PROJECT_ID, ISK_MULTIPLIERS,
     LOOT_CRATE_TYPE_ID, MIN_SUBMISSION_INTERVAL_SECS, NEEDED_LEVEL_FOR_SUPERIOR_CRATES,
@@ -220,11 +223,59 @@ impl Default for PostClassificationOutcome {
     }
 }
 
-/// Precomputed classification grading payload computed outside the global write transaction.
+/// Precomputed classification grading & consensus payload computed outside the global write transaction.
 pub(crate) struct PrecomputedClassification<'a> {
     pub(crate) prepared: &'a PreparedSubmission,
     pub(crate) grading_ref: &'a GradingReference,
     pub(crate) grade: (f64, bool),
+    pub(crate) iou_gt: f64,
+    pub(crate) pending_candidates: &'a [PendingConsensusCandidate],
+    pub(crate) legacy_crowd: &'a UnconfirmedLegacyCrowd,
+    pub(crate) legacy_resolution: LegacyCrowdResolution,
+    pub(crate) precomputed_winner: Option<Vec<Vec<[f64; 2]>>>,
+}
+
+/// Evaluate submission IoU, unconfirmed legacy consensus validity, and pairwise crowd-consensus
+/// winner strictly outside the global DB write lock.
+pub(crate) fn precompute_classification_with_legacy<'a>(
+    prepared: &'a PreparedSubmission,
+    grading_ref: &'a GradingReference,
+    pending_candidates: &'a [PendingConsensusCandidate],
+    legacy_crowd: &'a UnconfirmedLegacyCrowd,
+    voter_key: ProjectDiscoveryVoterKey,
+    char_id: i64,
+    req_task_index: i64,
+) -> PrecomputedClassification<'a> {
+    let (grade, iou_gt) = evaluate_prepared_with_gt(prepared, req_task_index, grading_ref);
+    let (legacy_resolution, legacy_cand) =
+        if matches!(grading_ref, GradingReference::StandardWithGroundTruth(None)) {
+            resolve_legacy_crowd_outside_lock(legacy_crowd, req_task_index)
+        } else {
+            (LegacyCrowdResolution::Noop, None)
+        };
+    let precomputed_winner =
+        if grade.1 && matches!(grading_ref, GradingReference::StandardWithGroundTruth(None)) {
+            precompute_consensus_winner_with_legacy(
+                pending_candidates,
+                legacy_cand.as_ref(),
+                voter_key,
+                char_id,
+                prepared,
+                iou_gt,
+            )
+        } else {
+            None
+        };
+    PrecomputedClassification {
+        prepared,
+        grading_ref,
+        grade,
+        iou_gt,
+        pending_candidates,
+        legacy_crowd,
+        legacy_resolution,
+        precomputed_winner,
+    }
 }
 
 /// Validate submission cooldown, active task index match, and duplicate-submit guards.
@@ -411,26 +462,33 @@ fn finalize_post_classification(
     }
 }
 
-/// Apply a classification whose polygon geometry and IoU were precomputed outside the write lock.
+/// Apply a classification whose polygon geometry and consensus selection were precomputed outside the write lock.
 pub(crate) fn apply_precomputed_post_classification(
     snap: &mut WorldStateSnapshot,
     st: &mut PlayerProjectState,
     char_id: i64,
+    session_user_id: Option<u64>,
     req_task_index: i64,
     precomputed: &PrecomputedClassification<'_>,
     now_unix: u64,
 ) -> Result<PostClassificationOutcome, BridgeRpcError> {
     validate_submission_guards(st, req_task_index, now_unix)?;
+    let voter_key = resolve_voter_account_key(&snap.characters, session_user_id, char_id);
     let (sample_acc, is_accurate) = {
         let sc = &mut *snap.seasons_and_campaigns;
         record_graded_submission(
             &mut sc.project_discovery_votes,
             &mut sc.project_discovery_store,
+            &snap.characters,
             char_id,
+            voter_key,
             req_task_index,
             precomputed.prepared,
             precomputed.grading_ref,
             precomputed.grade,
+            precomputed.iou_gt,
+            precomputed.precomputed_winner.clone(),
+            precomputed.legacy_resolution.clone(),
         )
     };
     Ok(finalize_post_classification(
@@ -445,6 +503,27 @@ pub(crate) fn apply_precomputed_post_classification(
 
 /// Process a citizen-science classification submission end-to-end inside a snapshot transaction.
 #[cfg(test)]
+pub(crate) fn precompute_classification<'a>(
+    prepared: &'a PreparedSubmission,
+    grading_ref: &'a GradingReference,
+    pending_candidates: &'a [PendingConsensusCandidate],
+    voter_key: ProjectDiscoveryVoterKey,
+    char_id: i64,
+    req_task_index: i64,
+) -> PrecomputedClassification<'a> {
+    static ABSENT_LEGACY: UnconfirmedLegacyCrowd = UnconfirmedLegacyCrowd::Absent;
+    precompute_classification_with_legacy(
+        prepared,
+        grading_ref,
+        pending_candidates,
+        &ABSENT_LEGACY,
+        voter_key,
+        char_id,
+        req_task_index,
+    )
+}
+
+#[cfg(test)]
 pub fn execute_post_classification(
     snap: &mut WorldStateSnapshot,
     st: &mut PlayerProjectState,
@@ -454,12 +533,15 @@ pub fn execute_post_classification(
     now_unix: u64,
 ) -> Result<PostClassificationOutcome, BridgeRpcError> {
     validate_submission_guards(st, req_task_index, now_unix)?;
+    let voter_key = resolve_voter_account_key(&snap.characters, None, char_id);
     let (sample_acc, is_accurate) = {
         let sc = &mut *snap.seasons_and_campaigns;
-        grade_and_record_classification_in_parts(
+        super::ops::grade_and_record_classification_in_parts(
             &mut sc.project_discovery_votes,
             &mut sc.project_discovery_store,
+            &snap.characters,
             char_id,
+            voter_key,
             req_task_index,
             classification_arg,
         )

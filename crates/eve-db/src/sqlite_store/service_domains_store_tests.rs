@@ -1883,6 +1883,16 @@ fn all_17_service_domains_survive_tx_commit_restart_and_scalar_reset() {
             TaskVoteBucket {
                 submissions: vec![(90_000_001, [0.5, 0.5], true)],
                 consensus_centroid: Some([0.5, 0.5]),
+                submission_voters: HashMap::from([(
+                    90_000_001,
+                    ProjectDiscoveryVoterKey::Account(1),
+                )]),
+                pending_candidates: vec![PendingConsensusCandidate {
+                    voter_key: ProjectDiscoveryVoterKey::Account(1),
+                    char_id: 90_000_001,
+                    polys: vec![vec![[0.4, 0.4], [0.6, 0.4], [0.6, 0.6], [0.4, 0.6]]],
+                    iou_gt: 0.9,
+                }],
             },
         )]),
         character_activities: HashMap::from([(

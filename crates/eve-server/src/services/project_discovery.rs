@@ -8,6 +8,8 @@ use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use std::collections::HashMap;
 
+#[path = "project_discovery_dataset.rs"]
+mod dataset;
 #[path = "project_discovery_ops.rs"]
 mod ops;
 #[path = "project_discovery_rewards.rs"]
@@ -143,7 +145,7 @@ pub fn sync_bonus_samples(
     rewards::sync_player_bonus_samples(st, store, 1, now_unix);
 }
 
-/// Generates authentic citizen science task data matching authentic V24 MMOS flow cytometry payloads.
+/// Build a deterministic offline cytometry task record backed by `project_discovery_dataset`.
 pub fn generate_authentic_task_data(
     task_idx: i64,
     project_id: &str,
@@ -178,6 +180,30 @@ pub fn rank_for_xp(store: &ProjectDiscoveryStore, experience: f64, current_rank:
 }
 
 pub use eve_db::PlayerProjectState;
+
+fn invalid_task_url_error() -> BridgeRpcError {
+    BridgeRpcError::user_error("InvalidTaskUrl")
+}
+
+fn build_offline_training_url_json(url: &str, task_num: i64, matched_uuid: &str) -> String {
+    let (image_url, thumbnail_url) =
+        dataset::offline_asset_uris(ACTIVE_PROJECT_ID, matched_uuid);
+    serde_json::json!({
+        "task_id": matched_uuid,
+        "task_number": task_num,
+        "project_id": ACTIVE_PROJECT_ID,
+        "url": url,
+        "task_type": "training",
+        "dataset_source": dataset::OFFLINE_DATASET_SOURCE,
+        "offline_mock_dataset": true,
+        "assets": {
+            "image_url": image_url,
+            "thumbnail_url": thumbnail_url,
+        },
+        "fetch_count": 1,
+    })
+    .to_string()
+}
 
 fn invalid_classification_error() -> BridgeRpcError {
     BridgeRpcError::with_client_error(
@@ -288,7 +314,11 @@ where
 
 #[derive(Debug)]
 enum ClassificationTxError {
-    StaleReference(ops::GradingReference),
+    StaleReference {
+        grading_ref: ops::GradingReference,
+        pending_candidates: Vec<ops::PendingConsensusCandidate>,
+        legacy_crowd: ops::UnconfirmedLegacyCrowd,
+    },
     Rpc(BridgeRpcError),
 }
 
@@ -301,6 +331,7 @@ impl eve_db::FromWalError for ClassificationTxError {
 fn commit_precomputed_classification(
     ctx: &ServerContext,
     char_id: i64,
+    session_user_id: Option<u64>,
     req_task_index: i64,
     precomputed: &rewards::PrecomputedClassification<'_>,
     now_unix: u64,
@@ -316,33 +347,60 @@ fn commit_precomputed_classification(
         rewards::validate_submission_guards(&state, req_task_index, now_unix)
             .map_err(ClassificationTxError::Rpc)?;
         let current_ref = ops::snapshot_grading_reference(snap, req_task_index);
-        let out = if &current_ref == precomputed.grading_ref {
+        let current_pending = ops::snapshot_pending_candidates(snap, req_task_index);
+        let current_legacy = ops::snapshot_unconfirmed_legacy_crowd(snap, req_task_index);
+        let pending_stale = matches!(current_ref, ops::GradingReference::StandardWithGroundTruth(None))
+            && ((precomputed.grade.1 && current_pending.as_slice() != precomputed.pending_candidates)
+                || &current_legacy != precomputed.legacy_crowd);
+        let out = if &current_ref == precomputed.grading_ref && !pending_stale {
             rewards::apply_precomputed_post_classification(
                 snap,
                 &mut state,
                 char_id,
+                session_user_id,
                 req_task_index,
                 precomputed,
                 now_unix,
             )
             .map_err(ClassificationTxError::Rpc)?
         } else if allow_stale_retry {
-            return Err(ClassificationTxError::StaleReference(current_ref));
+            return Err(ClassificationTxError::StaleReference {
+                grading_ref: current_ref,
+                pending_candidates: current_pending,
+                legacy_crowd: current_legacy,
+            });
         } else {
-            let fallback_grade = ops::evaluate_prepared_against_reference(
-                precomputed.prepared,
-                req_task_index,
-                &current_ref,
-            );
+            let (fallback_grade, fallback_iou_gt) = if &current_ref == precomputed.grading_ref {
+                (precomputed.grade, precomputed.iou_gt)
+            } else {
+                ops::evaluate_prepared_with_gt(precomputed.prepared, req_task_index, &current_ref)
+            };
+            let fallback_legacy_resolution =
+                if !matches!(current_ref, ops::GradingReference::StandardWithGroundTruth(None)) {
+                    ops::LegacyCrowdResolution::Noop
+                } else if &current_legacy == precomputed.legacy_crowd {
+                    precomputed.legacy_resolution.clone()
+                } else if matches!(current_legacy, ops::UnconfirmedLegacyCrowd::InvalidOrUnowned) {
+                    ops::LegacyCrowdResolution::DropFromStore
+                } else {
+                    ops::LegacyCrowdResolution::Noop
+                };
             let refreshed = rewards::PrecomputedClassification {
                 prepared: precomputed.prepared,
                 grading_ref: &current_ref,
                 grade: fallback_grade,
+                iou_gt: fallback_iou_gt,
+                pending_candidates: &current_pending,
+                legacy_crowd: &current_legacy,
+                legacy_resolution: fallback_legacy_resolution,
+                // Do not execute O(N) pairwise polygon IoU under the global DB write lock on retry exhaustion.
+                precomputed_winner: None,
             };
             rewards::apply_precomputed_post_classification(
                 snap,
                 &mut state,
                 char_id,
+                session_user_id,
                 req_task_index,
                 &refreshed,
                 now_unix,
@@ -402,7 +460,7 @@ pub fn handle_project_discovery(
         return None;
     }
 
-    let (_, char_id) = match ServerContext::require_character(session) {
+    let (session_user_id, char_id) = match ServerContext::require_character(session) {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
     };
@@ -720,58 +778,78 @@ pub fn handle_project_discovery(
             };
 
             let now_unix = ctx.now_unix();
-            // Fast read-only guard check & grading reference snapshot before heavy geometry or write lock.
-            let initial_ref: Result<ops::GradingReference, BridgeRpcError> =
-                ctx.db.with_snapshot(|snap| {
-                    if let Some(st) = snap
-                        .seasons_and_campaigns
-                        .project_discovery_players
-                        .get(&char_id)
-                    {
-                        rewards::validate_submission_guards(st, req_task_index, now_unix)?;
-                    } else {
-                        rewards::validate_submission_guards(
-                            &PlayerProjectState::default(),
-                            req_task_index,
-                            now_unix,
-                        )?;
-                    }
-                    Ok(ops::snapshot_grading_reference(snap, req_task_index))
-                });
-            let mut grading_ref = match initial_ref {
-                Ok(r) => r,
-                Err(e) => return Some(Err(e)),
-            };
+            // Fast read-only guard check, grading reference, pending candidate, and voter key snapshot
+            // before heavy geometry or write lock.
+            let initial_snapshot: Result<
+                (
+                    ops::GradingReference,
+                    Vec<ops::PendingConsensusCandidate>,
+                    ops::UnconfirmedLegacyCrowd,
+                    ops::ProjectDiscoveryVoterKey,
+                ),
+                BridgeRpcError,
+            > = ctx.db.with_snapshot(|snap| {
+                if let Some(st) = snap
+                    .seasons_and_campaigns
+                    .project_discovery_players
+                    .get(&char_id)
+                {
+                    rewards::validate_submission_guards(st, req_task_index, now_unix)?;
+                } else {
+                    rewards::validate_submission_guards(
+                        &PlayerProjectState::default(),
+                        req_task_index,
+                        now_unix,
+                    )?;
+                }
+                Ok((
+                    ops::snapshot_grading_reference(snap, req_task_index),
+                    ops::snapshot_pending_candidates(snap, req_task_index),
+                    ops::snapshot_unconfirmed_legacy_crowd(snap, req_task_index),
+                    ops::resolve_voter_account_key(&snap.characters, Some(session_user_id), char_id),
+                ))
+            });
+            let (mut grading_ref, mut pending_candidates, mut legacy_crowd, voter_key) =
+                match initial_snapshot {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
 
             // Precompute self-intersection, ear-clipping triangulation, union area, centroid,
-            // and IoU completely outside the global write transaction.
+            // ground-truth IoU, and pairwise consensus selection completely outside the global write lock.
             let prepared = ops::prepare_submission(parsed_polys);
 
             const MAX_CONCURRENT_REF_RETRIES: usize = 3;
             let mut attempt = 0usize;
             let res = loop {
-                let precomputed_grade = ops::evaluate_prepared_against_reference(
+                let precomputed = rewards::precompute_classification_with_legacy(
                     &prepared,
-                    req_task_index,
                     &grading_ref,
+                    &pending_candidates,
+                    &legacy_crowd,
+                    voter_key,
+                    char_id,
+                    req_task_index,
                 );
-                let precomputed = rewards::PrecomputedClassification {
-                    prepared: &prepared,
-                    grading_ref: &grading_ref,
-                    grade: precomputed_grade,
-                };
                 let allow_retry = attempt + 1 < MAX_CONCURRENT_REF_RETRIES;
                 match commit_precomputed_classification(
                     ctx,
                     char_id,
+                    Some(session_user_id),
                     req_task_index,
                     &precomputed,
                     now_unix,
                     allow_retry,
                 ) {
                     Ok(out) => break Ok(out),
-                    Err(ClassificationTxError::StaleReference(fresh_ref)) => {
+                    Err(ClassificationTxError::StaleReference {
+                        grading_ref: fresh_ref,
+                        pending_candidates: fresh_pending,
+                        legacy_crowd: fresh_legacy,
+                    }) => {
                         grading_ref = fresh_ref;
+                        pending_candidates = fresh_pending;
+                        legacy_crowd = fresh_legacy;
                         attempt += 1;
                     }
                     Err(ClassificationTxError::Rpc(e)) => break Err(e),
@@ -909,20 +987,82 @@ pub fn handle_project_discovery(
                 .and_then(|a| a.as_str())
                 .map(str::trim)
                 .unwrap_or("");
-            if !url.starts_with("https://projectdiscovery.eveonline.com/") {
-                return Some(Err(BridgeRpcError::user_error("InvalidTaskUrl")));
+            if !url.starts_with("https://projectdiscovery.eveonline.com/")
+                && !url.starts_with(dataset::OFFLINE_URI_PREFIX)
+            {
+                return Some(Err(invalid_task_url_error()));
             }
-            let task_seg = url
+            let raw_seg = url
                 .trim_end_matches('/')
                 .rsplit('/')
                 .next()
                 .unwrap_or("");
-            let parsed_num = task_seg
-                .strip_prefix("task_")
-                .unwrap_or(task_seg)
-                .parse::<i64>()
-                .ok()
-                .filter(|&n| n > 0);
+            let task_seg = raw_seg
+                .strip_suffix("_thumb.png")
+                .or_else(|| raw_seg.strip_suffix(".png"))
+                .unwrap_or(raw_seg);
+            let mut is_offline_asset = false;
+            if let Some(rel) = url.strip_prefix(dataset::OFFLINE_URI_PREFIX) {
+                if let Some((proj_part, uuid_part)) = rel.split_once("/training/") {
+                    let u = uuid_part.trim_end_matches('/');
+                    if proj_part == ACTIVE_PROJECT_ID && !u.is_empty() && !u.contains('/') {
+                        if let Some((task_num, matched_uuid)) =
+                            ops::resolve_offline_training_slot(u)
+                        {
+                            let out = build_offline_training_url_json(url, task_num, &matched_uuid);
+                            return Some(Ok(PyRep::String(out)));
+                        }
+                    }
+                    return Some(Err(invalid_task_url_error()));
+                }
+                if rel.starts_with("assets/") {
+                    let (player_pid, has_live_char_task) = ctx.db.with_snapshot(|snap| {
+                        let pid = snap
+                            .seasons_and_campaigns
+                            .project_discovery_players
+                            .get(&char_id)
+                            .map_or(ACTIVE_PROJECT_ID, |st| st.project_id.as_str())
+                            .to_string();
+                        let store = &snap.seasons_and_campaigns.project_discovery_store;
+                        let prefix = format!("{char_id}:");
+                        let has_live = store.char_tasks.iter().any(|(k, v)| {
+                            k.starts_with(&prefix)
+                                && (v.url == url
+                                    || ops::sample_uuid_for_index(v.task_number) == task_seg)
+                        });
+                        (pid, has_live)
+                    });
+                    let matches_project_asset = [player_pid.as_str(), ACTIVE_PROJECT_ID]
+                        .into_iter()
+                        .any(|pid| {
+                            let asset_prefix = format!("assets/{pid}/");
+                            rel.strip_prefix(&asset_prefix)
+                                .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".png"))
+                        });
+                    is_offline_asset = matches_project_asset;
+                    if !is_offline_asset {
+                        return Some(Err(invalid_task_url_error()));
+                    }
+                    if !has_live_char_task {
+                        if let Some((task_num, matched_uuid)) =
+                            ops::resolve_offline_training_slot(task_seg)
+                        {
+                            let out = build_offline_training_url_json(url, task_num, &matched_uuid);
+                            return Some(Ok(PyRep::String(out)));
+                        }
+                    }
+                }
+            }
+            let parsed_num = if is_offline_asset {
+                None
+            } else {
+                task_seg
+                    .strip_prefix("task_")
+                    .unwrap_or(task_seg)
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&n| n > 0)
+            };
             let res = try_with_player_state(ctx, char_id, |st, snap| {
                 let mut store = load_discovery_store(snap);
                 let clone_grade = snap
@@ -978,6 +1118,21 @@ pub fn handle_project_discovery(
                     if let Some(obj) = val.as_object_mut() {
                         obj.remove("crowd_consensus_polygons");
                         obj.remove("control_solution");
+                        obj.remove("reference_polygons");
+                        obj.remove("ground_truth_polygons");
+                        // Strip cluster centers and radii so clients cannot scrape target gate
+                        // bounding geometry from task metadata while keeping cluster descriptors.
+                        if let Some(clusters) =
+                            obj.get_mut("clusters").and_then(|v| v.as_array_mut())
+                        {
+                            for cluster in clusters.iter_mut() {
+                                if let Some(cobj) = cluster.as_object_mut() {
+                                    cobj.remove("center_norm");
+                                    cobj.remove("center");
+                                    cobj.remove("radius");
+                                }
+                            }
+                        }
                         obj.insert("fetch_count".into(), serde_json::json!(fetch_cnt));
                         obj.insert("url".into(), serde_json::json!(entry.url));
                         obj.insert("task_id".into(), serde_json::json!(entry.task_id));
@@ -1112,6 +1267,8 @@ pub(crate) fn dispatch_pd_slash(
     execute_pd_slash(ctx, inv.rest)
 }
 
+#[cfg(test)]
+pub use ops::dataset_reference_polygons;
 #[cfg(test)] #[path = "project_discovery_tests.rs"] mod project_discovery_tests;
 #[cfg(test)]
 #[path = "project_discovery_edges_tests.rs"]
