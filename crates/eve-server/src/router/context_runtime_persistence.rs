@@ -341,6 +341,8 @@ struct PersistedSocialExtrasRuntimePayload {
     active_probes: HashMap<i64, Vec<(i64, [f64; 3], f64, u64)>>,
     #[serde(default)]
     active_probe_entry_systems: HashMap<i64, Vec<(i64, u32, u32)>>,
+    #[serde(default)]
+    active_probe_ships: HashMap<i64, i64>,
     forced_session_corp_sync: HashMap<i64, (i64, Option<i64>, u64)>,
     forced_session_ship_sync: HashMap<i64, (i64, Option<i64>)>,
 }
@@ -352,6 +354,7 @@ impl PersistedSocialExtrasRuntimePayload {
             delayed_local_speakers: se.delayed_local_speakers.clone(),
             active_probes: se.active_probes.clone(),
             active_probe_entry_systems: se.active_probe_entry_systems.clone(),
+            active_probe_ships: se.active_probe_ships.clone(),
             forced_session_corp_sync: se.forced_session_corp_sync.clone(),
             forced_session_ship_sync: se.forced_session_ship_sync.clone(),
         }
@@ -361,6 +364,7 @@ impl PersistedSocialExtrasRuntimePayload {
         self.delayed_local_speakers.is_empty()
             && self.active_probes.is_empty()
             && self.active_probe_entry_systems.is_empty()
+            && self.active_probe_ships.is_empty()
             && self.forced_session_corp_sync.is_empty()
             && self.forced_session_ship_sync.is_empty()
     }
@@ -370,6 +374,7 @@ impl PersistedSocialExtrasRuntimePayload {
         se.delayed_local_speakers = self.delayed_local_speakers;
         se.active_probes = self.active_probes;
         se.active_probe_entry_systems = self.active_probe_entry_systems;
+        se.active_probe_ships = self.active_probe_ships;
         se.forced_session_corp_sync = self.forced_session_corp_sync;
         se.forced_session_ship_sync = self.forced_session_ship_sync;
     }

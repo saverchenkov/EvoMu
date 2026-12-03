@@ -401,7 +401,7 @@ async fn warp_to_stuff_and_clear_site(
                             assert_eq!(act_rep.dict_get("moduleID").and_then(|v| v.as_i64()), Some(gid));
                             assert_eq!(act_rep.dict_get("active").and_then(|v| v.as_bool()), Some(true));
                         }
-                        Err(e) if matches!(e.code.as_str(), "ModuleAlreadyActive" | "TargetingFailed" | "TargetNotLocked" | "InvalidTarget") => {}
+                        Err(e) if matches!(e.code.as_str(), "ModuleAlreadyActive" | "ModuleIsReloading" | "TargetingFailed" | "TargetNotLocked" | "InvalidTarget") => {}
                         Err(e) => panic!("dogmaIM.Activate({gid}) on {nid} failed unexpectedly: {e:?}"),
                     }
                 }

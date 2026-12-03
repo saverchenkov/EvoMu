@@ -375,9 +375,26 @@ pub use crate::services::r6_t1_p0_helpers::{
     expire_all_overdue_probes, expire_overdue_probes_for_char,
 };
 
-/// Core-only probe launchers cannot accept Combat Scanner Probes (`typeID` 30028, etc.).
-pub(crate) fn is_core_only_scan_probe_launcher(type_id: u32) -> bool {
-    matches!(type_id, 17938 | 28758 | 30651)
+/// Checks SDE launcher charge capacity against probe volume so Core Probe Launchers (0.8 m3)
+/// reject Combat Scanner Probes (1.0 m3) uniformly across Tech I/II/Faction/Storyline variants.
+pub(crate) fn is_probe_compatible_with_launcher(
+    sde: &eve_sde::SdeRegistry,
+    launcher_type_id: u32,
+    probe_type_id: u32,
+) -> bool {
+    if !is_combat_scanner_probe(sde, probe_type_id) {
+        return true;
+    }
+    if matches!(launcher_type_id, 17938 | 28758 | 30651) {
+        return false;
+    }
+    match (
+        sde.types.get(&launcher_type_id).map(|t| t.capacity),
+        sde.types.get(&probe_type_id).map(|t| t.volume),
+    ) {
+        (Some(cap), Some(vol)) if cap > 0.0 && vol > 0.0 => cap + 1e-6 >= vol,
+        _ => true,
+    }
 }
 
 /// Snapshot of online probe launchers and valid assembled scanner probes loaded in fitting slots.
@@ -418,7 +435,15 @@ pub(crate) fn collect_online_launcher_loaded_probes(
         {
             continue;
         }
-        if eve_sde::classification::is_scan_probe_launcher_type(&ctx.sde, item.type_id) {
+        if eve_sde::classification::is_scan_probe_launcher_type(&ctx.sde, item.type_id)
+            && item.singleton
+            && crate::services::fitting_cycles_overheat::is_valid_loaded_assembled_charge(
+                snap,
+                Some(char_id),
+                Some(ship_id),
+                item,
+            )
+        {
             result.has_online_launcher = true;
             launcher_by_flag
                 .entry(item.flag as u16)
@@ -460,9 +485,7 @@ pub(crate) fn collect_online_launcher_loaded_probes(
         {
             continue;
         }
-        if is_combat_scanner_probe(&ctx.sde, i.type_id)
-            && is_core_only_scan_probe_launcher(launcher_type_id)
-        {
+        if !is_probe_compatible_with_launcher(&ctx.sde, launcher_type_id, i.type_id) {
             result.incompat_combat_in_core = true;
             continue;
         }
@@ -528,7 +551,7 @@ pub async fn activate_scan_probe_launcher(
         });
     };
 
-    if is_combat_scanner_probe(&ctx.sde, probe_type_id) && is_core_only_scan_probe_launcher(module_type_id) {
+    if !is_probe_compatible_with_launcher(&ctx.sde, module_type_id, probe_type_id) {
         return Err(BridgeRpcError {
             code: "InvalidProbeForLauncher".into(),
             message: "Combat scanner probes require an Expanded Probe Launcher".into(),
@@ -1862,8 +1885,12 @@ async fn handle_coordinate_request_scans(
     }
 
     let now_unix = ctx.now_unix();
-    let launched_entries: Vec<(DVec3, u32)> = {
+    let launched_positions: Vec<DVec3> = {
         let mut st = ctx.social_extras.lock().unwrap_or_else(|e| e.into_inner());
+        let same_ship = st
+            .active_probe_ships
+            .get(&char_id)
+            .is_none_or(|&sid| sid == ship_id_for_scan);
         let meta_for_char = st
             .active_probe_entry_systems
             .get(&char_id)
@@ -1876,26 +1903,29 @@ async fn handle_coordinate_request_scans(
         let mut valid = Vec::new();
         let mut keep_probes = Vec::new();
         let mut keep_meta = Vec::new();
-        if let Some(launched) = st.active_probes.get(&char_id) {
-            for entry in launched {
-                let (pid, pos, _, exp) = *entry;
-                if exp <= now_unix {
-                    continue;
-                }
-                if let Some(&(entry_sys, ptid)) = meta_by_pid.get(&pid) {
-                    if entry_sys == sys_id {
-                        valid.push((DVec3::new(pos[0], pos[1], pos[2]), ptid));
-                        keep_probes.push(*entry);
-                        keep_meta.push((pid, entry_sys, ptid));
+        if same_ship {
+            if let Some(launched) = st.active_probes.get(&char_id) {
+                for entry in launched {
+                    let (pid, pos, _, exp) = *entry;
+                    if exp <= now_unix {
+                        continue;
+                    }
+                    if let Some(&(entry_sys, ptid)) = meta_by_pid.get(&pid) {
+                        if entry_sys == sys_id {
+                            valid.push(DVec3::new(pos[0], pos[1], pos[2]));
+                            keep_probes.push(*entry);
+                            keep_meta.push((pid, entry_sys, ptid));
+                        }
                     }
                 }
             }
         }
-        // Drop expired or cross-system `LaunchProbes` state for `char_id` so probes launched
-        // in another system can never replay here.
+        // Drop expired, cross-system, or prior-ship `LaunchProbes` state for `char_id` so
+        // cached probes never replay across systems or ships.
         if keep_probes.is_empty() {
             st.active_probes.remove(&char_id);
             st.active_probe_entry_systems.remove(&char_id);
+            st.active_probe_ships.remove(&char_id);
         } else {
             st.active_probes.insert(char_id, keep_probes);
             st.active_probe_entry_systems.insert(char_id, keep_meta);
@@ -1910,11 +1940,11 @@ async fn handle_coordinate_request_scans(
         ));
     }
 
-    // Because `LaunchProbes` does not consume probe items out of the launcher stack, always bound
-    // coordinate scans by current live loaded probe capacity even if `launched_entries` exist.
+    // Because `LaunchProbes` does not consume probe items out of the launcher stack, bound both
+    // probe counts and per-probe `type_id`s by the ship's current live loaded launcher probes.
     let live_loaded_cap = loaded_probes.loaded_probe_type_ids.len().min(max_probes);
-    let available_probe_cap = if !launched_entries.is_empty() {
-        launched_entries.len().min(live_loaded_cap)
+    let available_probe_cap = if !launched_positions.is_empty() {
+        launched_positions.len().min(live_loaded_cap)
     } else {
         live_loaded_cap
     };
@@ -1934,10 +1964,10 @@ async fn handle_coordinate_request_scans(
             ));
         }
         for (idx, pos) in coords.into_iter().enumerate() {
-            let tid = launched_entries
+            let tid = loaded_probes
+                .loaded_probe_type_ids
                 .get(idx)
-                .map(|(_, ptid)| *ptid)
-                .or_else(|| loaded_probes.loaded_probe_type_ids.get(idx).copied())
+                .copied()
                 .unwrap_or(30_013);
             probes.push((pos, tid));
         }
@@ -1966,10 +1996,19 @@ async fn handle_coordinate_request_scans(
         }
     }
 
-    if probes.is_empty() && !launched_entries.is_empty() {
-        probes = launched_entries
+    if probes.is_empty() && !launched_positions.is_empty() {
+        probes = launched_positions
             .into_iter()
             .take(available_probe_cap)
+            .enumerate()
+            .map(|(idx, pos)| {
+                let tid = loaded_probes
+                    .loaded_probe_type_ids
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(30_013);
+                (pos, tid)
+            })
             .collect();
     }
     if probes.is_empty() {

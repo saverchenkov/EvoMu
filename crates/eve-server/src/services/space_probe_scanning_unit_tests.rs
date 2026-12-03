@@ -5238,7 +5238,7 @@ async fn coordinate_request_scans_preserves_expired_wh_caps_probes_derives_stren
             &[
                 PyRep::Real(16.0 * AU_IN_METERS),
                 PyRep::Real(40.0),
-                eight_probes_at_sig,
+                eight_probes_at_sig.clone(),
             ],
             &kw,
             None,
@@ -5385,4 +5385,380 @@ async fn coordinate_request_scans_preserves_expired_wh_caps_probes_derives_stren
         .await
         .expect_err("Combat probe in Core launcher must reject RequestScans");
     assert_eq!(combat_rs_err.code, "InvalidProbeForLauncher");
+
+    // 7. R4-BF-01 & R4-P2:
+    //    (a) Core Probe Launcher II (4258, capacity 0.8 m3) also rejects Combat probes via SDE capacity check.
+    //    (b) Un-assembled (singleton=false) or foreign-owner launchers do not qualify.
+    //    (c) Launching 8x Sisters (30_488) and swapping to 8x Core (30_013) or Expanded+Combat (30_028)
+    //        scores strictly using the ship's live loaded probes on both fallback & explicit paths.
+    //    (d) Launching [1 Sisters (lower item_id), 7 Core] and unloading the 1 Sisters probe yields
+    //        exact 7x Core gain (no stale cached Sisters at index 0).
+    //    (e) Switching to a second ship in the same system invalidates Ship A's cached active_probes.
+    let mut hi0_launcher_id_opt = None;
+    ctx.db.with_mut_snapshot(|snap| {
+        for item in snap.items.values_mut() {
+            if item.location_id == ship_id && item.type_id == 17_938 && item.flag == InventoryFlag::HiSlot0 {
+                item.type_id = 4258; // Core Probe Launcher II (0.8 m3)
+                hi0_launcher_id_opt = Some(item.item_id);
+            }
+        }
+    });
+    let hi0_launcher_id = hi0_launcher_id_opt.expect("hi0 launcher");
+    let t2_core_combat_err = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "scanMgr",
+            None,
+            "RequestScans",
+            &[PyRep::Real(16.0 * AU_IN_METERS), PyRep::Real(40.0)],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("Core Probe Launcher II must reject Combat probes by SDE capacity");
+    assert_eq!(t2_core_combat_err.code, "InvalidProbeForLauncher");
+
+    // Unassembled / packaged launcher (`singleton = false`) with Core probes -> rejected
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(c) = snap.items.get_mut(&991_000_012) {
+            c.flag = InventoryFlag::Cargo;
+        }
+        if let Some(l2) = snap.items.get_mut(&launcher2_id) {
+            l2.flag = InventoryFlag::Cargo;
+        }
+        if let Some(l0) = snap.items.get_mut(&hi0_launcher_id) {
+            l0.type_id = 17_938;
+            l0.singleton = false;
+        }
+        if let Some(core) = snap.items.get_mut(&core_stack_id) {
+            core.flag = InventoryFlag::HiSlot0;
+            core.quantity = 8;
+        }
+    });
+    let packaged_lp_err = crate::services::fleet_social::handle(
+        &ctx,
+        &mut sess,
+        "scanMgr",
+        "LaunchProbes",
+        &[PyRep::Integer(4)],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect_err("packaged launcher must fail NoProbeLauncher");
+    assert_eq!(packaged_lp_err.code, "NoProbeLauncher");
+    let packaged_rs_err = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "scanMgr",
+            None,
+            "RequestScans",
+            &[PyRep::Real(16.0 * AU_IN_METERS), PyRep::Real(40.0)],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("packaged launcher must fail NoActiveProbes");
+    assert_eq!(packaged_rs_err.code, "NoActiveProbes");
+
+    // Restore assembled launcher, launch 8x Sisters at sig_pos, swap to 8x Core -> must yield core_8_gain
+    let sig_pos_list = PyRep::List(vec![
+        PyRep::Real(sig_pos[0]),
+        PyRep::Real(sig_pos[1]),
+        PyRep::Real(sig_pos[2]),
+    ]);
+    let zero_offsets_8 = PyRep::List(
+        (0..8)
+            .map(|_| PyRep::List(vec![PyRep::Real(0.0), PyRep::Real(0.0), PyRep::Real(0.0)]))
+            .collect(),
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(l0) = snap.items.get_mut(&hi0_launcher_id) {
+            l0.singleton = true;
+        }
+        if let Some(core) = snap.items.get_mut(&core_stack_id) {
+            core.flag = InventoryFlag::Cargo;
+        }
+        if let Some(sis) = snap.items.get_mut(&sisters_stack_id) {
+            sis.flag = InventoryFlag::HiSlot0;
+            sis.quantity = 8;
+        }
+    });
+    crate::services::fleet_social::handle(
+        &ctx,
+        &mut sess,
+        "scanMgr",
+        "LaunchProbes",
+        &[PyRep::Integer(8), PyRep::Integer(2), sig_pos_list.clone(), zero_offsets_8.clone()],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect("8x Sisters LaunchProbes");
+
+    // Swap out Sisters for 8x Core without re-launching
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(sis) = snap.items.get_mut(&sisters_stack_id) {
+            sis.flag = InventoryFlag::Cargo;
+        }
+        if let Some(core) = snap.items.get_mut(&core_stack_id) {
+            core.flag = InventoryFlag::HiSlot0;
+            core.quantity = 8;
+        }
+        snap.character_scan_progress
+            .remove(&(char_id, sys_id, "GHS-BF02".into()));
+    });
+    let swap_core_fallback_gain = extract_ghs_strength(
+        ctx.dispatch_rpc(
+            &mut sess,
+            "scanMgr",
+            None,
+            "RequestScans",
+            &[PyRep::Real(16.0 * AU_IN_METERS), PyRep::Real(40.0)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("fallback after Sisters->Core swap"),
+    );
+    assert!(
+        (swap_core_fallback_gain - core_8_gain).abs() < 1e-6,
+        "fallback RequestScans after Sisters->Core swap must score {core_8_gain}, got {swap_core_fallback_gain}"
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.character_scan_progress
+            .remove(&(char_id, sys_id, "GHS-BF02".into()));
+    });
+    let swap_core_explicit_gain = extract_ghs_strength(
+        ctx.dispatch_rpc(
+            &mut sess,
+            "scanMgr",
+            None,
+            "RequestScans",
+            &[PyRep::Real(16.0 * AU_IN_METERS), PyRep::Real(40.0), eight_probes_at_sig.clone()],
+            &kw,
+            None,
+        )
+        .await
+        .expect("explicit after Sisters->Core swap"),
+    );
+    assert!(
+        (swap_core_explicit_gain - core_8_gain).abs() < 1e-6,
+        "explicit RequestScans after Sisters->Core swap must score {core_8_gain}, got {swap_core_explicit_gain}"
+    );
+
+    // Swap launcher to Expanded Probe Launcher I (18_639) + 8x Combat probes (30_028) without relaunching
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(l0) = snap.items.get_mut(&hi0_launcher_id) {
+            l0.type_id = 18_639;
+        }
+        if let Some(core) = snap.items.get_mut(&core_stack_id) {
+            core.flag = InventoryFlag::Cargo;
+        }
+        if let Some(cmb) = snap.items.get_mut(&991_000_012) {
+            cmb.flag = InventoryFlag::HiSlot0;
+            cmb.quantity = 8;
+        }
+        snap.character_scan_progress
+            .remove(&(char_id, sys_id, "GHS-BF02".into()));
+    });
+    let swap_combat_gain = extract_ghs_strength(
+        ctx.dispatch_rpc(
+            &mut sess,
+            "scanMgr",
+            None,
+            "RequestScans",
+            &[PyRep::Real(16.0 * AU_IN_METERS), PyRep::Real(40.0)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("fallback after swapping to Expanded+Combat"),
+    );
+    assert!(
+        swap_combat_gain > 0.0 && swap_combat_gain < core_8_gain,
+        "Combat probes after Sisters LaunchProbes must score below Core ({core_8_gain}), got {swap_combat_gain}"
+    );
+
+    // Mixed-stack unload where Sisters has LOWER item_id (index 0) -> unloading Sisters leaves pure 7x Core
+    let low_sis_id = 991_000_040_i64;
+    let high_core_id = 991_000_050_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(l0) = snap.items.get_mut(&hi0_launcher_id) {
+            l0.type_id = 17_938;
+        }
+        if let Some(cmb) = snap.items.get_mut(&991_000_012) {
+            cmb.flag = InventoryFlag::Cargo;
+        }
+        if let Some(l2) = snap.items.get_mut(&launcher2_id) {
+            l2.flag = InventoryFlag::HiSlot1;
+            l2.singleton = true;
+        }
+        snap.items.insert(
+            low_sis_id,
+            InventoryItemRecord {
+                item_id: low_sis_id,
+                type_id: 30_488,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            high_core_id,
+            InventoryItemRecord {
+                item_id: high_core_id,
+                type_id: 30_013,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot1,
+                quantity: 7,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    });
+    crate::services::fleet_social::handle(
+        &ctx,
+        &mut sess,
+        "scanMgr",
+        "LaunchProbes",
+        &[PyRep::Integer(8), PyRep::Integer(2), sig_pos_list.clone(), zero_offsets_8],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .expect("LaunchProbes [1 low-id Sisters, 7 high-id Core]");
+    assert_eq!(
+        ctx.social_extras.lock().unwrap().active_probe_entry_systems[&char_id][0].2,
+        30_488,
+        "low item_id Sisters must occupy index 0 in cached LaunchProbes metadata"
+    );
+
+    // Unload only the low-item_id Sisters probe, leaving 7 Core probes loaded
+    let seven_probes_at_sig = PyRep::List(
+        (0..7)
+            .map(|_| sig_pos_list.clone())
+            .collect(),
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(sis) = snap.items.get_mut(&low_sis_id) {
+            sis.flag = InventoryFlag::Cargo;
+        }
+        snap.character_scan_progress
+            .remove(&(char_id, sys_id, "GHS-BF02".into()));
+    });
+    let expected_core_7 = 7.0 * (core_8_gain / 8.0);
+    let after_unload_fallback = extract_ghs_strength(
+        ctx.dispatch_rpc(
+            &mut sess,
+            "scanMgr",
+            None,
+            "RequestScans",
+            &[PyRep::Real(16.0 * AU_IN_METERS), PyRep::Real(40.0)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("fallback after unloading index-0 Sisters"),
+    );
+    assert!(
+        (after_unload_fallback - expected_core_7).abs() < 1e-6,
+        "fallback after unloading index-0 Sisters must score 7x Core ({expected_core_7}), got {after_unload_fallback}"
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.character_scan_progress
+            .remove(&(char_id, sys_id, "GHS-BF02".into()));
+    });
+    let after_unload_explicit = extract_ghs_strength(
+        ctx.dispatch_rpc(
+            &mut sess,
+            "scanMgr",
+            None,
+            "RequestScans",
+            &[PyRep::Real(16.0 * AU_IN_METERS), PyRep::Real(40.0), seven_probes_at_sig],
+            &kw,
+            None,
+        )
+        .await
+        .expect("explicit after unloading index-0 Sisters"),
+    );
+    assert!(
+        (after_unload_explicit - expected_core_7).abs() < 1e-6,
+        "explicit after unloading index-0 Sisters must score 7x Core ({expected_core_7}), got {after_unload_explicit}"
+    );
+
+    // Same-system ship switch invalidates Ship A's cached active_probes/ships
+    let ship_b_id = 991_000_060_i64;
+    let ship_b_launcher_id = 991_000_061_i64;
+    let ship_b_probes_id = 991_000_062_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            ship_b_id,
+            InventoryItemRecord {
+                item_id: ship_b_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: sys_id as i64,
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            ship_b_launcher_id,
+            InventoryItemRecord {
+                item_id: ship_b_launcher_id,
+                type_id: 17_938,
+                owner_id: char_id,
+                location_id: ship_b_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            ship_b_probes_id,
+            InventoryItemRecord {
+                item_id: ship_b_probes_id,
+                type_id: 30_013,
+                owner_id: char_id,
+                location_id: ship_b_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 4,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.active_ship_id = ship_b_id;
+        }
+        snap.character_scan_progress
+            .remove(&(char_id, sys_id, "GHS-BF02".into()));
+    });
+    sess.ship_id = Some(ship_b_id);
+    let _ = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "scanMgr",
+            None,
+            "RequestScans",
+            &[PyRep::Real(16.0 * AU_IN_METERS), PyRep::Real(40.0)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("Ship B fallback RequestScans succeeds with Ship B probes");
+    {
+        let st = ctx.social_extras.lock().unwrap();
+        assert!(
+            !st.active_probes.contains_key(&char_id) && !st.active_probe_ships.contains_key(&char_id),
+            "switching ships in the same system must invalidate Ship A cached active_probes"
+        );
+    }
 }

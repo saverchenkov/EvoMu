@@ -680,6 +680,7 @@ pub(crate) async fn handle_scanning_and_wormholes(
                 for (i, &probe_tid) in launched_probe_types.iter().enumerate() {
                     meta_list.push((900_000 + i as i64, sys_id, probe_tid));
                 }
+                st.active_probe_ships.insert(char_id, ship_id);
             }
             let expiry_ft = ctx.now_blueos_filetime_ticks().saturating_add(3_600 * 10_000_000);
             let scan_bonuses = PyRep::Dict(vec![
