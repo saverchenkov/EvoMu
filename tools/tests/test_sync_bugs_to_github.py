@@ -3032,6 +3032,7 @@ class TestTT29AndProc10FailureModesAndDedup(unittest.TestCase):
             sys.path.insert(0, str(harness_dir))
         import playtester as pt_mod  # noqa: E402
 
+        zero_gw_hash = sync_mod._fnv1a_i64("env:zero_gateway_requests")
         for exc_text in (
             "RuntimeError: gate closed",
             "ServerException: ServerException(status_code=500, status_message=invalid character)",
@@ -3073,6 +3074,7 @@ class TestTT29AndProc10FailureModesAndDedup(unittest.TestCase):
                 "stack_hash": -777001,
                 "trace": "",
                 "summary": json.dumps(call_serialized),
+                "gateway_request_count": 1,
                 "manual_report": {"category_id": "macho", "title": f"MachoNet error (beyonce.CmdStargateJump): {exc_text}"},
                 "flight_recorder": [],
                 "session": {"character_id": 2100000001},
@@ -3086,6 +3088,7 @@ class TestTT29AndProc10FailureModesAndDedup(unittest.TestCase):
                     flight_recorder=[call],
                     extra={
                         "report_source": "f12_manual",
+                        "gateway_request_count": 1,
                         "manual_report": {
                             "category_id": "macho",
                             "category_name": "protocol_error",
@@ -3093,15 +3096,22 @@ class TestTT29AndProc10FailureModesAndDedup(unittest.TestCase):
                         },
                     },
                 )
-                hashes.append(sync_mod._effective_bundle_hash(b))
-            hashes.append(sync_mod._effective_bundle_hash(call_json_summary))
+                self.assertIsNone(sync_mod.classify_environment_fault(b))
+                h = sync_mod._effective_bundle_hash(b)
+                self.assertNotEqual(h, zero_gw_hash)
+                hashes.append(h)
+            self.assertIsNone(sync_mod.classify_environment_fault(call_json_summary))
+            h_json = sync_mod._effective_bundle_hash(call_json_summary)
+            self.assertNotEqual(h_json, zero_gw_hash)
+            hashes.append(h_json)
             self.assertEqual(
                 len(set(hashes)),
                 1,
                 f"Expected identical hash across all representations for {exc_text!r}, got {hashes}",
             )
 
-        # Verify `ServerException: ServerException(...)` and bare `ServerException(...)` also normalize identically.
+        # Verify `ServerException: ServerException(...)` and bare `ServerException(...)` normalize identically
+        # without short-circuiting to `env:zero_gateway_requests`, while a different `status_message` differs.
         b_wrapped = _make_crash_bundle(
             stack_hash=-61001,
             trace="",
@@ -3112,7 +3122,11 @@ class TestTT29AndProc10FailureModesAndDedup(unittest.TestCase):
                     "status": "ERR(ServerException: ServerException(status_code=500, status_message=invalid character))",
                 }
             ],
-            extra={"report_source": "f12_manual", "manual_report": {"category_id": "quasar", "title": "err"}},
+            extra={
+                "report_source": "f12_manual",
+                "gateway_request_count": 1,
+                "manual_report": {"category_id": "quasar", "title": "err"},
+            },
         )
         b_bare = _make_crash_bundle(
             stack_hash=-61002,
@@ -3125,9 +3139,37 @@ class TestTT29AndProc10FailureModesAndDedup(unittest.TestCase):
                     "error": "ServerException(status_code=500, status_message=invalid character)",
                 }
             ],
-            extra={"report_source": "f12_manual", "manual_report": {"category_id": "quasar", "title": "err"}},
+            extra={
+                "report_source": "f12_manual",
+                "gateway_request_count": 1,
+                "manual_report": {"category_id": "quasar", "title": "err"},
+            },
         )
-        self.assertEqual(sync_mod._effective_bundle_hash(b_wrapped), sync_mod._effective_bundle_hash(b_bare))
+        b_different_msg = _make_crash_bundle(
+            stack_hash=-61003,
+            trace="",
+            flight_recorder=[
+                {
+                    "service": "quasar",
+                    "method": "GetBalance",
+                    "status": "ERR",
+                    "error": "ServerException(status_code=500, status_message=insufficient funds)",
+                }
+            ],
+            extra={
+                "report_source": "f12_manual",
+                "gateway_request_count": 1,
+                "manual_report": {"category_id": "quasar", "title": "err"},
+            },
+        )
+        for b_srv in (b_wrapped, b_bare, b_different_msg):
+            self.assertIsNone(sync_mod.classify_environment_fault(b_srv))
+        h_wrapped = sync_mod._effective_bundle_hash(b_wrapped)
+        h_bare = sync_mod._effective_bundle_hash(b_bare)
+        h_diff = sync_mod._effective_bundle_hash(b_different_msg)
+        self.assertNotEqual(h_wrapped, zero_gw_hash)
+        self.assertEqual(h_wrapped, h_bare)
+        self.assertNotEqual(h_wrapped, h_diff)
 
     def test_bf02_unrelated_trailing_rpc_failures_do_not_hijack_or_split_tracebacks_and_legacy_hash_kept(self) -> None:
         # 1. ServerException / TimeoutException following an unrelated earlier ERR(UNAVAILABLE) must NOT
@@ -3383,6 +3425,235 @@ class TestTT29AndProc10FailureModesAndDedup(unittest.TestCase):
         }
         self.assertFalse(sync_mod.is_closed_issue_compatible(bm_new, closed_bm_old_builds))
         self.assertTrue(sync_mod.is_closed_issue_compatible(bm_new, closed_bm_same_builds))
+
+    def test_r2_bf01_closed_issue_uses_matched_trace_exc_and_detail_over_raw_rpc_id(self) -> None:
+        # 1. `ch1_gate_closed` (`ERR(UserError(CustomInfo))` + detailed GateClosed trace) matches `closed_gate_issue`.
+        ch1_gate_closed = _make_crash_bundle(
+            stack_hash=-64001,
+            trace=(
+                "Traceback (most recent call last):\n"
+                '  File "eve/client/script/parklife/states.py", line 112, in JumpGate\n'
+                "UserError: User error, msg=CustomInfo, dict={'info': (101, 'UI/GateIcons/GateClosed')}\n"
+            ),
+            flight_recorder=[
+                {
+                    "kind": "macho",
+                    "service": "beyonce",
+                    "method": "CmdStargateJump",
+                    "status": "ERR(UserError(CustomInfo))",
+                }
+            ],
+        )
+        self.assertIsNone(sync_mod.classify_environment_fault(ch1_gate_closed))
+        closed_gate_issue = {
+            "number": 2101,
+            "title": "[Bug Report][macho] MachoNet error on jump_gate (beyonce.CmdStargateJump): UserError('CustomInfo', {'info': (101, u'UI/GateIcons/GateClosed')})",
+            "body": "",
+            "state": "CLOSED",
+        }
+        self.assertTrue(sync_mod.is_closed_issue_compatible(ch1_gate_closed, closed_gate_issue))
+
+        # 2. `CustomInfo:Alpha` trace + bare `ERR(UserError(CustomInfo))` must NOT match a closed bare `CustomInfo` issue.
+        ci_alpha_rpc = _make_crash_bundle(
+            stack_hash=-64002,
+            trace=(
+                "Traceback (most recent call last):\n"
+                '  File "eve/client/script/parklife/states.py", line 112, in JumpGate\n'
+                "UserError: User error, msg=CustomInfo, dict={'info': 'Alpha'}\n"
+            ),
+            flight_recorder=[
+                {
+                    "kind": "macho",
+                    "service": "beyonce",
+                    "method": "CmdStargateJump",
+                    "status": "ERR(UserError(CustomInfo))",
+                }
+            ],
+        )
+        self.assertIsNone(sync_mod.classify_environment_fault(ci_alpha_rpc))
+        closed_bare_ci = {
+            "number": 2102,
+            "title": "[Bug Report][macho] MachoNet error on jump_gate (beyonce.CmdStargateJump): UserError('CustomInfo')",
+            "body": "",
+            "state": "CLOSED",
+        }
+        self.assertFalse(sync_mod.is_closed_issue_compatible(ci_alpha_rpc, closed_bare_ci))
+
+        # 3. Bare `ERR(ServerException)` + concrete `ServerException: boom alpha` trace rejects mismatched closed `boom beta`.
+        bare_srv_exc_alpha = _make_crash_bundle(
+            stack_hash=-64003,
+            trace=(
+                "Traceback (most recent call last):\n"
+                '  File "packages/vgs/store.py", line 44, in Fetch\n'
+                "ServerException: status_code=500, status_message=boom alpha\n"
+            ),
+            flight_recorder=[{"service": "quasar", "method": "GetBalance", "status": "ERR(ServerException)"}],
+            extra={"gateway_request_count": 1},
+        )
+        self.assertIsNone(sync_mod.classify_environment_fault(bare_srv_exc_alpha))
+        closed_srv_exc_beta = {
+            "number": 2103,
+            "title": "[Bug Report][quasar] Quasar error on open (quasar.GetBalance): ServerException: status_code=500, status_message=boom beta",
+            "body": "",
+            "state": "CLOSED",
+        }
+        closed_srv_exc_alpha = {
+            "number": 2104,
+            "title": "[Bug Report][quasar] Quasar error on open (quasar.GetBalance): ServerException: status_code=500, status_message=boom alpha",
+            "body": "",
+            "state": "CLOSED",
+        }
+        self.assertFalse(sync_mod.is_closed_issue_compatible(bare_srv_exc_alpha, closed_srv_exc_beta))
+        self.assertTrue(sync_mod.is_closed_issue_compatible(bare_srv_exc_alpha, closed_srv_exc_alpha))
+
+        # 4. Generic `ERR(ServerError)` + concrete `UserError: ModuleFitFailed` trace uses `UserError`/`modulefitfailed`,
+        #    not generic `ServerError`.
+        generic_srv_with_ue = _make_crash_bundle(
+            stack_hash=-64004,
+            trace=(
+                "Traceback (most recent call last):\n"
+                '  File "packages/fitting/ui/fittingSlotController.py", line 91, in FitModule\n'
+                "UserError: User error, msg=ModuleFitFailed\n"
+            ),
+            flight_recorder=[{"service": "dogmaIM", "method": "Fit", "status": "ERR(ServerError)"}],
+        )
+        self.assertIsNone(sync_mod.classify_environment_fault(generic_srv_with_ue))
+        closed_generic_srv = {
+            "number": 2105,
+            "title": "[Bug Report][eve-server] Server ERROR on click_widget (dogmaIM.Fit)",
+            "body": "| `-10ms` | `dogmaIM` | `Fit` | `()` | `ERR(ServerError)` | `2.00ms` |\n",
+            "state": "CLOSED",
+        }
+        closed_wrong_ue = {
+            "number": 2106,
+            "title": "[Bug Report][macho] MachoNet error on click_widget (dogmaIM.Fit): UserError('OtherError')",
+            "body": "",
+            "state": "CLOSED",
+        }
+        closed_right_ue = {
+            "number": 2107,
+            "title": "[Bug Report][macho] MachoNet error on click_widget (dogmaIM.Fit): UserError('ModuleFitFailed')",
+            "body": "",
+            "state": "CLOSED",
+        }
+        self.assertFalse(sync_mod.is_closed_issue_compatible(generic_srv_with_ue, closed_generic_srv))
+        self.assertFalse(sync_mod.is_closed_issue_compatible(generic_srv_with_ue, closed_wrong_ue))
+        self.assertTrue(sync_mod.is_closed_issue_compatible(generic_srv_with_ue, closed_right_ue))
+
+    def test_r2_bf02_closed_issue_blocks_cross_exception_prose_and_supports_60_char_crash_title(self) -> None:
+        # 1. Closed issue for a different concrete exception class (KeyError) whose body logs mention
+        #    RuntimeError / INTERNAL / UNAVAILABLE must NEVER match.
+        closed_keyerr_with_noisy_logs = {
+            "number": 2201,
+            "title": "[Bug Report][macho] MachoNet error on click (beyonce.CmdStargateJump): KeyError: 'gateID'",
+            "body": (
+                "| `-10ms` | `beyonce` | `CmdStargateJump` | `()` | `ERR(KeyError: 'gateID')` | `1.00ms` |\n"
+                "Server log: WARN internal retry after service unavailable; RuntimeError logged in background worker.\n"
+            ),
+            "state": "CLOSED",
+        }
+        for err_val in ("RuntimeError: gate closed", "UNAVAILABLE", "INTERNAL"):
+            b = _make_crash_bundle(
+                stack_hash=-65001,
+                trace="",
+                flight_recorder=[
+                    {"service": "beyonce", "method": "CmdStargateJump", "status": f"ERR({err_val})"}
+                ],
+                extra={
+                    "report_source": "f12_manual",
+                    "gateway_request_count": 1,
+                    "manual_report": {
+                        "category_id": "macho",
+                        "title": f"MachoNet error (beyonce.CmdStargateJump): {err_val}",
+                    },
+                },
+            )
+            self.assertIsNone(sync_mod.classify_environment_fault(b))
+            self.assertFalse(
+                sync_mod.is_closed_issue_compatible(b, closed_keyerr_with_noisy_logs),
+                f"Closed KeyError issue must not match incoming {err_val!r}",
+            )
+
+        # 2. Closed generic RPC issue whose body prose/logs casually contain INTERNAL / UNAVAILABLE / ABORTED / NOT_FOUND
+        #    or RuntimeError must NOT match unless those appear in issue_title or a non-OK Flight Recorder status cell.
+        closed_generic_with_prose = {
+            "number": 2202,
+            "title": "[Bug Report][eve-server] Server ERROR on click_widget (market.GetOrders)",
+            "body": (
+                "| `-10ms` | `market` | `GetOrders` | `()` | `ERR(ServerError)` | `5.00ms` |\n"
+                "Logs: internal cache miss; upstream unavailable; scan aborted; item not found; RuntimeError ignored.\n"
+            ),
+            "state": "CLOSED",
+        }
+        for code_or_exc in ("INTERNAL", "UNAVAILABLE", "ABORTED", "NOT_FOUND", "RuntimeError: failed"):
+            b = _make_crash_bundle(
+                stack_hash=-65002,
+                trace="",
+                flight_recorder=[{"service": "market", "method": "GetOrders", "status": f"ERR({code_or_exc})"}],
+                extra={
+                    "report_source": "f12_manual",
+                    "gateway_request_count": 1,
+                    "manual_report": {
+                        "category_id": "macho",
+                        "title": f"MachoNet error (market.GetOrders): {code_or_exc}",
+                    },
+                },
+            )
+            self.assertIsNone(sync_mod.classify_environment_fault(b))
+            self.assertFalse(
+                sync_mod.is_closed_issue_compatible(b, closed_generic_with_prose),
+                f"Prose log mention of {code_or_exc!r} must not match closed generic issue",
+            )
+
+        # Matching actual non-OK Flight Recorder status cell for UNAVAILABLE DOES match.
+        closed_real_unavail = {
+            "number": 2203,
+            "title": "[Bug Report][eve-server] Server ERROR on click_widget (market.GetOrders)",
+            "body": "| `-10ms` | `market` | `GetOrders` | `()` | `ERR(UNAVAILABLE)` | `5.00ms` |\n",
+            "state": "CLOSED",
+        }
+        b_unavail = _make_crash_bundle(
+            stack_hash=-65003,
+            trace="",
+            flight_recorder=[{"service": "market", "method": "GetOrders", "status": "ERR(UNAVAILABLE)"}],
+            extra={
+                "report_source": "f12_manual",
+                "gateway_request_count": 1,
+                "manual_report": {"category_id": "macho", "title": "MachoNet error (market.GetOrders): UNAVAILABLE"},
+            },
+        )
+        self.assertIsNone(sync_mod.classify_environment_fault(b_unavail))
+        self.assertTrue(sync_mod.is_closed_issue_compatible(b_unavail, closed_real_unavail))
+
+        # 3. 60-char `[Client Crash]` title truncation in RPC detail comparison (matches section 3).
+        long_msg_a = "status_code=500, status_message=extremely long failure detail alpha_one_two"
+        long_msg_b = "status_code=500, status_message=completely different long failure detail"
+        b_long_a = _make_crash_bundle(
+            stack_hash=-65004,
+            trace=(
+                "Traceback (most recent call last):\n"
+                '  File "packages/vgs/store.py", line 44, in Fetch\n'
+                f"ServerException: {long_msg_a}\n"
+            ),
+            flight_recorder=[{"service": "quasar", "method": "GetBalance", "status": f"ERR(ServerException: {long_msg_a})"}],
+            extra={"gateway_request_count": 1},
+        )
+        self.assertIsNone(sync_mod.classify_environment_fault(b_long_a))
+        trunc_title_a, _ = sync_mod.build_issue_title_and_labels(b_long_a)
+        closed_trunc_a = {
+            "number": 2204,
+            "title": trunc_title_a,
+            "body": "| `-5ms` | `quasar` | `GetBalance` | `()` | `ERR(ServerException)` | `2.00ms` |\n",
+            "state": "CLOSED",
+        }
+        closed_trunc_b = {
+            "number": 2205,
+            "title": f"[Client Crash] ServerException: {long_msg_b[:60]}",
+            "body": "| `-5ms` | `quasar` | `GetBalance` | `()` | `ERR(ServerException)` | `2.00ms` |\n",
+            "state": "CLOSED",
+        }
+        self.assertTrue(sync_mod.is_closed_issue_compatible(b_long_a, closed_trunc_a))
+        self.assertFalse(sync_mod.is_closed_issue_compatible(b_long_a, closed_trunc_b))
 
 
 if __name__ == "__main__":

@@ -2866,6 +2866,57 @@ def _titles_compatible_with_gh_truncation(exp_title: str, cand_title: str) -> bo
     return False
 
 
+def _rpc_detail_matches_truncated_title(
+    rpc_exc: str,
+    rpc_detail: str,
+    cand_rpc_detail: str,
+    issue_title: str,
+) -> bool:
+    """Compare RPC exception details while honoring GitHub 100-char `...` and 60-char crash title truncation."""
+    if not rpc_detail or not cand_rpc_detail or cand_rpc_detail == rpc_detail:
+        return True
+    cand_variants = [cand_rpc_detail]
+    prefix_call = f"{rpc_exc.lower()}("
+    if cand_rpc_detail.startswith(prefix_call):
+        cand_variants.append(cand_rpc_detail[len(prefix_call) :].strip())
+    for cv in cand_variants:
+        if not cv:
+            continue
+        if cv == rpc_detail:
+            return True
+        if len(issue_title.strip()) >= 98 and cv.endswith("...") and rpc_detail.startswith(cv[:-3]):
+            return True
+        if len(cand_rpc_detail) == 60 and rpc_detail.startswith(cv):
+            return True
+    return False
+
+
+def _closed_issue_failing_rpc_statuses(
+    issue_body: str,
+    svc: str,
+    meth: str,
+) -> List[str]:
+    """Return status cell texts of non-OK 5/6-column Flight Recorder Markdown rows matching `(svc, meth)`."""
+    svc_low = svc.lower()
+    meth_low = meth.lower()
+    statuses: List[str] = []
+    for line in issue_body.splitlines():
+        s_line = line.strip()
+        if not (s_line.startswith("|") and s_line.endswith("|")):
+            continue
+        raw_cells = re.split(r"(?<!\\)\|", s_line[1:-1])
+        if len(raw_cells) not in (5, 6):
+            continue
+        cells = [c.strip().strip("`").replace("\\|", "|").strip() for c in raw_cells]
+        row_svc = cells[1]
+        row_meth = cells[2]
+        row_status = cells[-2]
+        if row_svc.lower() == svc_low and row_meth.lower() == meth_low:
+            if _is_failing_flight_call({"service": row_svc, "method": row_meth, "status": row_status}):
+                statuses.append(row_status)
+    return statuses
+
+
 def _closed_issue_has_failing_rpc(
     issue_title: str,
     issue_body: str,
@@ -2894,22 +2945,7 @@ def _closed_issue_has_failing_rpc(
         return True
 
     # Non-OK Flight Recorder Markdown table rows in issue body (both 5-col and 6-col formats).
-    for line in issue_body.splitlines():
-        s_line = line.strip()
-        if not (s_line.startswith("|") and s_line.endswith("|")):
-            continue
-        raw_cells = re.split(r"(?<!\\)\|", s_line[1:-1])
-        if len(raw_cells) not in (5, 6):
-            continue
-        cells = [c.strip().strip("`").replace("\\|", "|").strip() for c in raw_cells]
-        row_svc = cells[1]
-        row_meth = cells[2]
-        row_status = cells[-2]
-        if row_svc.lower() == svc_low and row_meth.lower() == meth_low:
-            if _is_failing_flight_call({"service": row_svc, "method": row_meth, "status": row_status}):
-                return True
-
-    return False
+    return bool(_closed_issue_failing_rpc_statuses(issue_body, svc, meth))
 
 
 def _extract_location_stem_and_func(location: str) -> Tuple[str, str]:
@@ -3004,13 +3040,20 @@ def is_closed_issue_compatible(
     trace = _get_bundle_trace(bundle).strip()
     stack_key = str(bundle.get("stack_key") or "")
     rpc_id = _extract_failing_rpc_identity(bundle)
-    trace_binds_to_rpc = False
+    matched_trace_exc: Optional[str] = None
+    matched_trace_detail: Optional[str] = None
     if trace and rpc_id is not None:
         t_exc, t_msg, _ = parse_traceback_summary(trace, stack_key)
-        trace_binds_to_rpc = _traceback_matches_rpc_identity(t_exc, t_msg, rpc_id) is not None
+        matched_detail = _traceback_matches_rpc_identity(t_exc, t_msg, rpc_id)
+        if matched_detail is not None:
+            matched_trace_exc = t_exc.split(".")[-1].strip()
+            matched_trace_detail = matched_detail
 
-    if rpc_id is not None and (not trace or trace_binds_to_rpc):
+    if rpc_id is not None and (not trace or matched_trace_detail is not None):
         svc, meth, rpc_exc, rpc_detail = rpc_id
+        if matched_trace_exc is not None and matched_trace_detail is not None:
+            rpc_exc = matched_trace_exc
+            rpc_detail = matched_trace_detail
         m_title_rpc = _TITLE_SVC_METHOD_RE.search(issue_title)
         if m_title_rpc:
             cand_svc = m_title_rpc.group(1).lower()
@@ -3054,22 +3097,47 @@ def is_closed_issue_compatible(
                     or "server error" in title_low
                 ):
                     rpc_matched = True
-            elif re.search(rf"\b{re.escape(rpc_exc)}\b", combined_text, re.IGNORECASE):
+            else:
                 title_probe = issue_title.split("):", 1)[1].strip() if "):" in issue_title else issue_title
                 cand_rpc_cls, cand_rpc_detail = _extract_rpc_error_class_and_detail(title_probe)
                 if (
-                    rpc_detail
-                    and cand_rpc_cls.lower() == rpc_exc.lower()
-                    and cand_rpc_detail
-                    and cand_rpc_detail != rpc_detail
+                    cand_rpc_cls not in _GENERIC_RPC_EXC_CLASSES
+                    and cand_rpc_cls.lower() != rpc_exc.lower()
                 ):
-                    if not (
-                        len(issue_title.strip()) >= 98
-                        and cand_rpc_detail.endswith("...")
-                        and rpc_detail.startswith(cand_rpc_detail[:-3])
+                    return False
+
+                exc_pat = re.compile(rf"\b{re.escape(rpc_exc)}\b", re.IGNORECASE)
+                failing_statuses = _closed_issue_failing_rpc_statuses(issue_body, svc, meth)
+                status_matched = False
+                for st in failing_statuses:
+                    st_cls, st_detail = _extract_rpc_error_class_and_detail(st)
+                    if st_cls.lower() == rpc_exc.lower() or exc_pat.search(st):
+                        if rpc_detail and st_detail and st_detail != rpc_detail:
+                            continue
+                        status_matched = True
+                        break
+                title_matched = bool(exc_pat.search(issue_title))
+                tb_exc_matched = False
+                if not _RPC_STATUS_CODE_RE.fullmatch(rpc_exc):
+                    body_tb_rpc = _extract_issue_body_traceback(issue_body)
+                    if body_tb_rpc:
+                        cand_tb_exc, cand_tb_msg, _ = parse_traceback_summary(body_tb_rpc, "")
+                        if cand_tb_exc.split(".")[-1].strip().lower() == rpc_exc.lower():
+                            cand_tb_detail = _normalize_rpc_exc_detail(rpc_exc, cand_tb_msg)
+                            if not rpc_detail or not cand_tb_detail or cand_tb_detail == rpc_detail:
+                                tb_exc_matched = True
+
+                if title_matched or status_matched or tb_exc_matched:
+                    if (
+                        rpc_detail
+                        and cand_rpc_cls.lower() == rpc_exc.lower()
+                        and cand_rpc_detail
+                        and not _rpc_detail_matches_truncated_title(
+                            rpc_exc, rpc_detail, cand_rpc_detail, issue_title
+                        )
                     ):
                         return False
-                rpc_matched = True
+                    rpc_matched = True
             if rpc_matched:
                 return True
             if not trace:
