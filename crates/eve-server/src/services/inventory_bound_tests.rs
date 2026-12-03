@@ -6317,6 +6317,10 @@ fn authz_31_32_entity_registry_and_unknown_stub_type_error() {
     for table in [
         "bookmarks",
         "bookmark_folders",
+        "bookmark_subfolders",
+        "mailing_lists",
+        "calendar_events",
+        "access_groups",
         "contracts",
         "market_orders",
         "industry_jobs",
@@ -6329,7 +6333,14 @@ fn authz_31_32_entity_registry_and_unknown_stub_type_error() {
         "starbase_settings",
         "corp_vote_cases",
         "owner_notes",
+        "owner_notes_notif_sentinel",
         "planetary_colonies",
+        "insurance_contracts",
+        "deployable_state",
+        "tourney_state",
+        "sp6_lifecycle",
+        "entity_kv",
+        "item_custom_names",
     ] {
         ctx.db.with_mut_snapshot(|snap| match table {
             "bookmarks" => {
@@ -6338,6 +6349,20 @@ fn authz_31_32_entity_registry_and_unknown_stub_type_error() {
             "bookmark_folders" => {
                 snap.bookmark_folders
                     .insert(probe_id, eve_db::BookmarkFolderRecord::default());
+            }
+            "bookmark_subfolders" => {
+                snap.bookmark_subfolders.insert(probe_id, 1);
+            }
+            "mailing_lists" => {
+                snap.mailing_lists
+                    .insert(probe_id, eve_db::MailingListRecord::default());
+            }
+            "calendar_events" => {
+                snap.calendar_events
+                    .insert(probe_id, eve_db::CalendarEventRecord::default());
+            }
+            "access_groups" => {
+                snap.access_groups.insert(probe_id, vec![char_id]);
             }
             "contracts" => {
                 snap.contracts.insert(probe_id, eve_db::ContractRecord::default());
@@ -6405,6 +6430,10 @@ fn authz_31_32_entity_registry_and_unknown_stub_type_error() {
                 snap.owner_notes
                     .insert(probe_id, eve_db::OwnerNoteRecord::default());
             }
+            "owner_notes_notif_sentinel" => {
+                snap.owner_notes
+                    .insert(-7_900_000_000_000 - probe_id, eve_db::OwnerNoteRecord::default());
+            }
             "planetary_colonies" => {
                 snap.planetary_colonies.insert(
                     (char_id, probe_id),
@@ -6418,6 +6447,55 @@ fn authz_31_32_entity_registry_and_unknown_stub_type_error() {
                         last_extracted_unix: 0,
                     },
                 );
+            }
+            "insurance_contracts" => {
+                snap.insurance_contracts.insert(
+                    probe_id,
+                    eve_db::PersistedInsuranceContractRecord {
+                        ship_id: probe_id,
+                        ship_type_id: 587,
+                        owner_id: char_id,
+                        ..Default::default()
+                    },
+                );
+            }
+            "deployable_state" => {
+                snap.deployable_state.deployables.insert(
+                    probe_id,
+                    eve_db::MobileDeployableRecord {
+                        item_id: probe_id,
+                        type_id: 33474,
+                        group_id: 1246,
+                        owner_id: char_id,
+                        solar_system_id: 30_000_142,
+                        ..Default::default()
+                    },
+                );
+            }
+            "tourney_state" => {
+                snap.tourney_state.matches.insert(
+                    probe_id,
+                    eve_db::TourneyMatch::new(probe_id, 1, 30_000_142, 0, 100, 10, 1),
+                );
+            }
+            "sp6_lifecycle" => {
+                snap.sp6_lifecycle
+                    .disconnected_ships
+                    .insert(probe_id, eve_db::DisconnectedShipEntry::default());
+            }
+            "entity_kv" => {
+                snap.kv_mut(eve_db::Ns::ShipAccessConfig)
+                    .set_with_unix(
+                        probe_id,
+                        "",
+                        &eve_db::ShipAccessConfigRecord::default(),
+                        0,
+                    )
+                    .unwrap();
+            }
+            "item_custom_names" => {
+                snap.item_custom_names
+                    .insert(probe_id, "Named Entity".into());
             }
             _ => unreachable!(),
         });
@@ -6437,6 +6515,18 @@ fn authz_31_32_entity_registry_and_unknown_stub_type_error() {
             }
             "bookmark_folders" => {
                 snap.bookmark_folders.remove(&probe_id);
+            }
+            "bookmark_subfolders" => {
+                snap.bookmark_subfolders.remove(&probe_id);
+            }
+            "mailing_lists" => {
+                snap.mailing_lists.remove(&probe_id);
+            }
+            "calendar_events" => {
+                snap.calendar_events.remove(&probe_id);
+            }
+            "access_groups" => {
+                snap.access_groups.remove(&probe_id);
             }
             "contracts" => {
                 snap.contracts.remove(&probe_id);
@@ -6474,12 +6564,54 @@ fn authz_31_32_entity_registry_and_unknown_stub_type_error() {
             "owner_notes" => {
                 snap.owner_notes.remove(&probe_id);
             }
+            "owner_notes_notif_sentinel" => {
+                snap.owner_notes.remove(&(-7_900_000_000_000 - probe_id));
+            }
             "planetary_colonies" => {
                 snap.planetary_colonies.remove(&(char_id, probe_id));
+            }
+            "insurance_contracts" => {
+                snap.insurance_contracts.remove(&probe_id);
+            }
+            "deployable_state" => {
+                snap.deployable_state.deployables.remove(&probe_id);
+            }
+            "tourney_state" => {
+                snap.tourney_state.matches.remove(&probe_id);
+            }
+            "sp6_lifecycle" => {
+                snap.sp6_lifecycle.disconnected_ships.remove(&probe_id);
+            }
+            "entity_kv" => {
+                snap.kv_mut(eve_db::Ns::ShipAccessConfig)
+                    .clear_entity(probe_id);
+            }
+            "item_custom_names" => {
+                snap.item_custom_names.remove(&probe_id);
             }
             _ => unreachable!(),
         });
     }
+
+    // Lingering `entity_kv` ship-access metadata on a destroyed ship ID must block stub-ID
+    // allocation (`snapshot_contains_entity_id`) while NOT suppressing GH #803 destroyed-ship
+    // teardown stubs (`resolve_missing_dynamic_ship_stub_type_id`).
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.kv_mut(eve_db::Ns::ShipAccessConfig)
+            .set_with_unix(probe_id, "", &eve_db::ShipAccessConfigRecord::default(), 0)
+            .unwrap();
+    });
+    assert!(!is_stub_candidate_free_in_snap(&ctx, probe_id));
+    assert_eq!(
+        crate::services::fitting_containers_ships::resolve_missing_dynamic_ship_stub_type_id(
+            &ctx, char_id, probe_id,
+        ),
+        Some(670)
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.kv_mut(eve_db::Ns::ShipAccessConfig)
+            .clear_entity(probe_id);
+    });
 
     // 2. AUTHZ-32: `build_ship_stub_self_inv_row` returns an error (not fabricated group 29/cat 6)
     //    when `stub_type_id` is absent from `ctx.sde.types`, and succeeds for known SDE ship types.

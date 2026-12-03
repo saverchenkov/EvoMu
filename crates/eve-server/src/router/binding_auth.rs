@@ -35,45 +35,24 @@ pub(crate) fn is_dogma_station_or_structure_accessible(
 
 /// Single authoritative fleet-membership accessor (`AUTHZ-52`).
 ///
-/// Prefers live `snap.fleets` membership unconditionally (so moving fleets or being kicked from an
-/// existing `FleetRecord` takes effect immediately even if `session.fleet_id` or `char.fleet_id`
-/// is stale). Only when the character is not in any live `FleetRecord` and no `FleetRecord` exists
-/// for the hinted fleet ID does it fall back to `session.fleet_id` / `snap.characters[char_id].fleet_id`.
+/// Strictly requires membership in a live `FleetRecord` in `snap.fleets` (`members` or
+/// `member_details`) with zero fallback to stale `session.fleet_id` or `char.fleet_id` hints.
 pub(crate) fn character_fleet_id_in_snap(
     snap: &eve_db::WorldStateSnapshot,
-    session: Option<&SessionState>,
     char_id: i64,
 ) -> Option<i64> {
     if char_id <= 0 {
         return None;
     }
-    if let Some(fl) = snap
-        .fleets
+    snap.fleets
         .values()
-        .find(|fl| fl.members.contains(&char_id))
-    {
-        return Some(fl.fleet_id);
-    }
-    let hint_fid = session
-        .filter(|s| s.character_id == Some(char_id))
-        .and_then(|s| s.fleet_id)
-        .filter(|&fid| fid > 0)
-        .or_else(|| {
-            snap.characters
-                .get(&char_id)
-                .and_then(|c| c.fleet_id)
-                .filter(|&fid| fid > 0)
-        })?;
-    if snap.fleets.contains_key(&hint_fid) {
-        return None;
-    }
-    Some(hint_fid)
+        .find(|fl| fl.members.contains(&char_id) || fl.member_details.contains_key(&char_id))
+        .map(|fl| fl.fleet_id)
 }
 
 /// Returns `true` iff `char_a` and `char_b` belong to the same live fleet (`AUTHZ-52`).
 pub(crate) fn are_characters_in_same_fleet_in_snap(
     snap: &eve_db::WorldStateSnapshot,
-    session_a: Option<&SessionState>,
     char_a: i64,
     char_b: i64,
 ) -> bool {
@@ -81,12 +60,12 @@ pub(crate) fn are_characters_in_same_fleet_in_snap(
         return false;
     }
     if char_a == char_b {
-        return character_fleet_id_in_snap(snap, session_a, char_a).is_some();
+        return character_fleet_id_in_snap(snap, char_a).is_some();
     }
-    let Some(fid_a) = character_fleet_id_in_snap(snap, session_a, char_a) else {
+    let Some(fid_a) = character_fleet_id_in_snap(snap, char_a) else {
         return false;
     };
-    character_fleet_id_in_snap(snap, None, char_b) == Some(fid_a)
+    character_fleet_id_in_snap(snap, char_b) == Some(fid_a)
 }
 
 /// Authoritative per-service descriptor driving bind, verify, and transition invalidation for all
@@ -327,7 +306,7 @@ impl BindableService {
             Self::FleetObjectHandler => {
                 object_id > 0
                     && ctx.db.with_snapshot(|snap| {
-                        character_fleet_id_in_snap(snap, Some(session), char_id) == Some(object_id)
+                        character_fleet_id_in_snap(snap, char_id) == Some(object_id)
                     })
             }
             Self::PlanetMgr => authorize_planet_binding(ctx, session, char_id, object_id),
@@ -712,7 +691,7 @@ pub(super) fn should_invalidate_bound_object(
         let ship_id = ch.map(|c| c.active_ship_id).filter(|&id| id > 0);
         let corp_id = ch.map(|c| c.corporation_id).filter(|&id| id > 0);
         let alliance_id = ch.and_then(|c| c.alliance_id);
-        let fleet_id = character_fleet_id_in_snap(snap, None, char_id);
+        let fleet_id = character_fleet_id_in_snap(snap, char_id);
         let dock_is_structure =
             active_dock_id.is_some_and(|did| snap.structures.contains_key(&did));
         let oid_is_structure = snap.structures.contains_key(&oid);
@@ -880,7 +859,7 @@ pub(crate) fn has_corp_role_for_inventory_item_in_snap(
         let Some(parent) = snap.items.get(&cur_loc) else {
             break;
         };
-        if enclosing_flag.is_none() && is_corp_division_or_deliveries_flag(parent.flag) {
+        if is_corp_division_or_deliveries_flag(parent.flag) {
             enclosing_flag = Some(parent.flag);
         }
         if parent.location_id <= 0 || parent.location_id == cur_loc {
@@ -906,7 +885,7 @@ pub(crate) fn has_corp_role_for_inventory_item_in_snap(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn is_item_chain_in_reach(
+pub(crate) fn is_item_chain_in_reach(
     ctx: &ServerContext,
     snap: &eve_db::WorldStateSnapshot,
     session: &SessionState,
@@ -1169,20 +1148,24 @@ fn authorize_invbroker_binding(
         if let Some(st) = snap.structures.get(&object_id) {
             return Some(st.solar_system_id) == session.solar_system_id;
         }
-        if let Some(rec) = snap.crab_beacons.beacons.get(&object_id) {
-            return docked.is_none()
-                && Some(rec.solar_system_id) == session.solar_system_id
-                && matches!(
-                    crate::services::pve_crab_beacons::check_crab_loot_access_in_snap(
-                        snap,
-                        &ctx.sde,
-                        object_id,
-                        char_id,
-                        session.has_gm_role(),
-                        now_unix,
-                    ),
-                    Ok(Some(true))
-                );
+        match crate::services::pve_crab_beacons::check_crab_loot_access_in_snap(
+            snap,
+            &ctx.sde,
+            object_id,
+            char_id,
+            session.has_gm_role(),
+            now_unix,
+        ) {
+            Ok(Some(true)) => {
+                let in_sys = snap
+                    .crab_beacons
+                    .beacons
+                    .get(&object_id)
+                    .is_some_and(|rec| Some(rec.solar_system_id) == session.solar_system_id);
+                return docked.is_none() && in_sys;
+            }
+            Ok(Some(false)) | Err(_) => return false,
+            Ok(None) => {}
         }
         snap.items.get(&object_id).is_some_and(|it| {
             authorize_invbroker_item_in_snap(

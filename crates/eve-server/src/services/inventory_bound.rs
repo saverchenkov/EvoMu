@@ -455,15 +455,19 @@ pub fn handle(
                             || is_open_space_container
                             || session.has_gm_role()
                         {
-                            let in_corp_office_here = at_location
-                                && snap
-                                    .items
-                                    .get(&it.location_id)
-                                    .is_some_and(|p| p.location_id == hangar_loc_id);
                             let in_reach = it.item_id == session.ship_id.unwrap_or(0)
-                                || (it.location_id == hangar_loc_id && at_location)
-                                || in_corp_office_here
-                                || Some(it.location_id) == session.ship_id;
+                                || Some(it.location_id) == session.ship_id
+                                || (at_location
+                                    && crate::router::binding_auth::is_item_chain_in_reach(
+                                        ctx,
+                                        snap,
+                                        session,
+                                        char_id,
+                                        it,
+                                        docked,
+                                        hangar_loc_id,
+                                        now_unix,
+                                    ));
                             in_reach
                         } else {
                             false
@@ -587,7 +591,6 @@ pub(crate) fn is_authorized_shipping_storage_in_space(
             || owner == 0
             || crate::router::binding_auth::are_characters_in_same_fleet_in_snap(
                 snap,
-                Some(session),
                 char_id,
                 owner,
             );
@@ -786,7 +789,6 @@ pub(crate) fn is_foreign_ship_bay_or_nested_container_reachable_in_snap(
             cfg.password.as_deref().is_some_and(|p| !p.is_empty()) && {
                 let in_same_fleet = crate::router::binding_auth::are_characters_in_same_fleet_in_snap(
                     snap,
-                    Some(session),
                     char_id,
                     host_ship.owner_id,
                 );
@@ -1068,40 +1070,151 @@ fn self_inv_item(
     })
 }
 
-/// Authoritative registry check returning `true` when `id` identifies any live world entity
-/// across all entity-ID tables in `WorldStateSnapshot` (`AUTHZ-31`).
-pub(crate) fn snapshot_contains_entity_id(snap: &eve_db::WorldStateSnapshot, id: i64) -> bool {
-    snap.items.contains_key(&id)
-        || snap.transient_items.contains_key(&id)
-        || snap.structures.contains_key(&id)
-        || snap.characters.contains_key(&id)
-        || snap.corporations.contains_key(&id)
-        || snap.alliances.contains_key(&id)
-        || snap.wars.contains_key(&id)
-        || snap.fleets.contains_key(&id)
-        || snap.bookmarks.contains_key(&id)
-        || snap.bookmark_folders.contains_key(&id)
-        || snap.contracts.contains_key(&id)
-        || snap.market_orders.contains_key(&id)
-        || snap.market_transactions.contains_key(&id)
-        || snap.industry_jobs.contains_key(&id)
-        || snap.saved_fittings.contains_key(&id)
-        || snap.corp_projects.contains_key(&id)
-        || snap.killmails.contains_key(&id)
-        || snap.kill_rights.contains_key(&id)
-        || snap.asteroids.contains_key(&id)
-        || snap.moon_extractions.contains_key(&id)
+/// Checks extra live-entity collections on `WorldStateSnapshot` not yet included in
+/// `WorldStateSnapshot::is_entity_id_referenced` (`AUTHZ-31`).
+fn snapshot_contains_extra_live_entity_id(snap: &eve_db::WorldStateSnapshot, id: i64) -> bool {
+    if id <= 0 {
+        return false;
+    }
+    snap.moon_extractions.contains_key(&id)
+        || snap
+            .moon_extractions
+            .values()
+            .any(|m| m.event_id == id || m.spawned_asteroid_ids.contains(&id))
         || snap.auto_moon_miners.contains_key(&id)
+        || snap.observer_mining_ledger.contains_key(&id)
         || snap.crab_beacons.beacons.contains_key(&id)
+        || snap
+            .crab_beacons
+            .beacons
+            .values()
+            .any(|b| b.open_container_id == Some(id))
         || snap.starbase_settings.contains_key(&id)
         || snap.corp_vote_cases.contains_key(&id)
-        || snap.owner_notes.contains_key(&id)
-        || snap.mails.contains_id(id)
-        || snap.wallet_journal.contains_id(id)
+        || snap
+            .corp_vote_ballots
+            .keys()
+            .any(|&(case_id, _)| case_id == id)
         || snap
             .planetary_colonies
             .keys()
             .any(|&(_, planet_id)| planet_id == id)
+        || snap
+            .planetary_colony_layouts
+            .keys()
+            .any(|&(_, planet_id)| planet_id == id)
+        || snap.insurance_contracts.contains_key(&id)
+        || snap.deployable_state.deployables.contains_key(&id)
+        || snap.deployable_state.damaged_items.contains_key(&id)
+        || snap.deployable_state.observatory_pings_done.contains_key(&id)
+        || snap.deployable_state.cloak_activated_unix.contains_key(&id)
+        || snap.deployable_state.mmju_spools.contains_key(&id)
+        || snap.deployable_state.siphon_last_cycle_unix.contains_key(&id)
+        || snap
+            .corp_customs_offices
+            .values()
+            .any(|offices| offices.iter().any(|o| o.office_id == id))
+        || snap.tourney_state.matches.contains_key(&id)
+        || snap.tourney_state.tournaments.contains_key(&id)
+        || snap.tourney_state.arena_systems.contains_key(&id)
+        || snap.sp6_lifecycle.safe_logoffs.contains_key(&id)
+        || snap.sp6_lifecycle.disconnected_ships.contains_key(&id)
+        || snap.sp6_lifecycle.self_destructs.contains_key(&id)
+        || snap.sp6_lifecycle.self_destruct_generations.contains_key(&id)
+        || snap.sp6_lifecycle.abyssal_sessions.contains_key(&id)
+        || snap.sp6_lifecycle.ship_combat_hp.contains_key(&id)
+        || snap.sp6_lifecycle.space_object_meta.contains_key(&id)
+        || snap.sp6_lifecycle.active_scanner_probes.contains_key(&id)
+        || snap.sp6_lifecycle.item_velocities.contains_key(&id)
+        || snap.sp6_lifecycle.session_change_timers.contains_key(&id)
+        || snap.abyssal_state.pockets.contains_key(&id)
+        || snap.abyssal_state.traces.contains_key(&id)
+        || snap.abyssal_state.void_space_sessions.contains_key(&id)
+        || snap.abyssal_state.active_clouds.contains_key(&id)
+        || snap.abyssal_state.boundary_ticks.contains_key(&id)
+        || snap.abyssal_state.deathzone_active_ships.contains(&id)
+        || snap.dungeon_runtime.instances.contains_key(&id)
+        || snap.dungeon_runtime.homefront_runtimes.contains_key(&id)
+        || snap.fob_observatory_state.observatory_sites.contains_key(&id)
+        || snap.fob_observatory_state.fob_combatants.contains_key(&id)
+        || snap.fob_observatory_state.fob_factions.contains_key(&id)
+        || snap.fob_observatory_state.fob_defense_triggered.contains(&id)
+        || snap.mining_and_ess_state.belt_respawn_due_unix.contains_key(&id)
+        || snap
+            .mining_and_ess_state
+            .moon_fractured_fields
+            .iter()
+            .any(|(st_id, _, _, roids)| *st_id == id || roids.contains(&id))
+        || snap.pvp_filament_state.active_matches.contains_key(&id)
+        || snap.pvp_filament_state.match_teams.contains_key(&id)
+        || snap.pvp_filament_state.match_eliminated.contains_key(&id)
+        || snap.pvp_filament_state.queue_tickets.contains_key(&id)
+        || snap.orbital_provision_types.contains_key(&id)
+        || snap.station_office_rental_costs.contains_key(&id)
+        || snap.sov_campaign_scores.contains_key(&id)
+        || snap.war_lifecycle_meta.contains_key(&id)
+        || snap.alliance_lifecycle_meta.contains_key(&id)
+        || snap.bookmark_subfolder_parents.contains_key(&id)
+        || snap.bookmark_folder_acls.contains_key(&id)
+}
+
+/// Authoritative registry check returning `true` when `id` identifies any live world entity
+/// across all `WorldStateSnapshot::is_entity_id_referenced` tables and supplementary snapshot
+/// collections (`AUTHZ-31`, used for simulated stub-ID collision avoidance).
+pub(crate) fn snapshot_contains_entity_id(snap: &eve_db::WorldStateSnapshot, id: i64) -> bool {
+    snap.is_entity_id_referenced(id)
+        || snapshot_contains_extra_live_entity_id(snap, id)
+        || snap.transient_item_attributes.contains_key(&id)
+        || snap.module_online_states.contains_key(&id)
+        || snap.module_active_states.contains(&id)
+        || snap.module_active_charges.contains_key(&id)
+        || snap.ship_fit_inputs.contains_key(&id)
+        || snap.weapon_banks.contains_key(&id)
+        || snap.killmail_details.contains_key(&id)
+        || snap.market_order_meta.contains_key(&id)
+        || snap.wallet_journal_timestamps.contains_key(&id)
+}
+
+/// Checks whether `id` identifies a currently live world entity (excluding auxiliary per-item
+/// metadata tables like `entity_kv`, `item_custom_names`, `item_positions`, and `applied_ship_skins`
+/// that can outlive item deletion, since `remove_system_cleanup_item` does not purge `entity_kv`).
+/// Used by GH #803 destroyed-ship teardown stub lookup (`AUTHZ-31`).
+pub(crate) fn snapshot_contains_live_entity_id(snap: &eve_db::WorldStateSnapshot, id: i64) -> bool {
+    if id <= 0 {
+        return false;
+    }
+    snap.characters.contains_key(&id)
+        || snap.items.contains_key(&id)
+        || snap.transient_items.contains_key(&id)
+        || snap.structures.contains_key(&id)
+        || snap.saved_fittings.contains_key(&id)
+        || snap.market_orders.contains_key(&id)
+        || snap.contracts.contains_key(&id)
+        || snap.industry_jobs.contains_key(&id)
+        || snap.bookmarks.contains_key(&id)
+        || snap.bookmark_folders.contains_key(&id)
+        || snap.bookmark_subfolders.contains_key(&id)
+        || snap.mailing_lists.contains_key(&id)
+        || snap.calendar_events.contains_key(&id)
+        || snap.fleets.contains_key(&id)
+        || snap.wars.contains_key(&id)
+        || snap.corp_projects.contains_key(&id)
+        || snap.killmails.contains_key(&id)
+        || snap.kill_rights.contains_key(&id)
+        || snap.market_transactions.contains_key(&id)
+        || snap.asteroids.contains_key(&id)
+        || snap.corporations.contains_key(&id)
+        || snap.alliances.contains_key(&id)
+        || snap.access_groups.contains_key(&id)
+        || snap.owner_notes.contains_key(&id)
+        || snap.mails.contains_id(id)
+        || snap.wallet_journal.contains_id(id)
+        || snap.char_lp_logs.contains_log_id(id)
+        || snap.missions.contains_instance_id(id)
+        || snap.missions.contains_history_id(id)
+        || snap.missions.contains_spawned_npc_id(id)
+        || snap.missions.contains_asteroid_entity_id(id)
+        || snapshot_contains_extra_live_entity_id(snap, id)
 }
 
 /// Registered read-only synthetic ship/structure inventory handle (`GH #1631`).

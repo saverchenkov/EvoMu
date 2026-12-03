@@ -184,6 +184,15 @@ fn authorize_and_verify_binding_cover_every_service_and_edge_case() {
         .unwrap_or(10_000_002);
 
     ctx.db.with_mut_snapshot(|snap| {
+        snap.fleets.insert(
+            fleet_id,
+            eve_db::FleetRecord {
+                fleet_id,
+                boss_id: char_id,
+                members: vec![char_id],
+                ..Default::default()
+            },
+        );
         snap.structures.insert(
             struct_here,
             UpwellStructureRecord {
@@ -513,6 +522,15 @@ fn should_invalidate_bound_object_covers_all_reasons_and_services() {
         let ch = snap.characters.get_mut(&char_id).unwrap();
         ch.alliance_id = Some(99_000_001);
         ch.fleet_id = Some(77_000_001);
+        snap.fleets.insert(
+            77_000_001,
+            eve_db::FleetRecord {
+                fleet_id: 77_000_001,
+                boss_id: char_id,
+                members: vec![char_id],
+                ..Default::default()
+            },
+        );
         snap.structures.insert(
             struct_here,
             UpwellStructureRecord {
@@ -2520,6 +2538,80 @@ fn authz_46_52_verify_foreign_ship_bay_rejects_revoked_fleet_and_disabled_access
         !verify_service_binding_context(&ctx, &guest_sess, &inv_entry),
         "AUTHZ-46: verify must reject foreign ship bay after owner disables fleet hangar access"
     );
+
+    // AUTHZ-52: Re-enable fleet hangar, remove live FleetRecord while leaving stale `ch.fleet_id`
+    // and `guest_sess.fleet_id` -> strict live-fleet access must reject dissolved/pruned fleets,
+    // `prune_offline_fleets_and_channels` clears `ch.fleet_id`, and `member_details`-only membership
+    // is still recognized when the fleet is live.
+    ctx.db.with_mut_snapshot(|snap| {
+        crate::services::fitting_containers_ships::set_ship_access_config_snap(
+            snap,
+            orca_id,
+            &crate::services::fitting_containers_ships::ShipAccessConfig {
+                allow_fleet_hangar: true,
+                allow_fleet_smb: false,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+        snap.fleets.remove(&fleet_id);
+        assert!(crate::router::binding_auth::character_fleet_id_in_snap(snap, guest_char).is_none());
+        assert!(!crate::router::binding_auth::are_characters_in_same_fleet_in_snap(
+            snap,
+            owner_char,
+            guest_char
+        ));
+    });
+    assert!(!authorize_service_binding(&ctx, &guest_sess, guest_char, "fleetObjectHandler", fleet_id));
+    assert!(!verify_service_binding_context(&ctx, &guest_sess, &flt_entry));
+    assert!(!authorize_service_binding(&ctx, &guest_sess, guest_char, "invbroker", orca_id));
+    assert!(!verify_service_binding_context(&ctx, &guest_sess, &inv_entry));
+
+    // Re-seed live fleet via `member_details` only -> recognized cleanly, then `prune_offline_fleets_and_channels`
+    // clears both `snap.fleets` and stale `ch.fleet_id` on offline characters.
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut fl = eve_db::FleetRecord {
+            fleet_id,
+            boss_id: owner_char,
+            ..Default::default()
+        };
+        fl.member_details.insert(
+            owner_char,
+            eve_db::FleetMemberRecord {
+                character_id: owner_char,
+                ..Default::default()
+            },
+        );
+        fl.member_details.insert(
+            guest_char,
+            eve_db::FleetMemberRecord {
+                character_id: guest_char,
+                ..Default::default()
+            },
+        );
+        snap.fleets.insert(fleet_id, fl);
+        assert_eq!(
+            crate::router::binding_auth::character_fleet_id_in_snap(snap, guest_char),
+            Some(fleet_id)
+        );
+        assert!(crate::router::binding_auth::are_characters_in_same_fleet_in_snap(
+            snap,
+            owner_char,
+            guest_char
+        ));
+    });
+    assert!(verify_service_binding_context(&ctx, &guest_sess, &flt_entry));
+    assert!(verify_service_binding_context(&ctx, &guest_sess, &inv_entry));
+
+    crate::services::fleet_social::fleet_social_notify::prune_offline_fleets_and_channels(&ctx);
+    ctx.db.with_snapshot(|snap| {
+        assert!(!snap.fleets.contains_key(&fleet_id));
+        assert_eq!(snap.characters[&owner_char].fleet_id, None);
+        assert_eq!(snap.characters[&guest_char].fleet_id, None);
+    });
+    assert!(!verify_service_binding_context(&ctx, &guest_sess, &flt_entry));
+    assert!(!verify_service_binding_context(&ctx, &guest_sess, &inv_entry));
 }
 
 #[test]
@@ -2599,6 +2691,7 @@ fn authz_48_per_division_corp_item_binding_and_get_inventory_from_id() {
     let sag1_cont = 890_503_101_i64;
     let sag7_cont = 890_503_102_i64;
     let sag7_nested = 890_503_103_i64;
+    let sag7_nested_sag1_flag = 890_503_105_i64;
     let deliveries_cont = 890_503_104_i64;
 
     ctx.db.with_mut_snapshot(|snap| {
@@ -2627,6 +2720,7 @@ fn authz_48_per_division_corp_item_binding_and_get_inventory_from_id() {
             (sag1_cont, 17_366, office_id, InventoryFlag::CorpSAG1),
             (sag7_cont, 17_366, office_id, InventoryFlag::CorpSAG7),
             (sag7_nested, 17_366, sag7_cont, InventoryFlag::Cargo),
+            (sag7_nested_sag1_flag, 17_366, sag7_cont, InventoryFlag::CorpSAG1),
             (deliveries_cont, 17_366, st_id, InventoryFlag::CorpDeliveries),
         ] {
             snap.items.insert(
@@ -2660,32 +2754,37 @@ fn authz_48_per_division_corp_item_binding_and_get_inventory_from_id() {
     let roleless_sess = make_sess(roleless_member);
     let ceo_sess = make_sess(ceo_id);
 
-    // Div 1 member: allowed on office + CorpSAG1; DENIED on CorpSAG7, nested CorpSAG7, and CorpDeliveries (AUTHZ-48).
+    // Div 1 member: allowed on office + CorpSAG1; DENIED on CorpSAG7, nested CorpSAG7 (even with
+    // inner CorpSAG1 flag — outermost division wins), and CorpDeliveries (AUTHZ-48).
     assert!(authorize_service_binding(&ctx, &div1_sess, div1_member, "invbroker", office_id));
     assert!(authorize_service_binding(&ctx, &div1_sess, div1_member, "invbroker", sag1_cont));
     assert!(!authorize_service_binding(&ctx, &div1_sess, div1_member, "invbroker", sag7_cont));
     assert!(!authorize_service_binding(&ctx, &div1_sess, div1_member, "invbroker", sag7_nested));
+    assert!(!authorize_service_binding(&ctx, &div1_sess, div1_member, "invbroker", sag7_nested_sag1_flag));
     assert!(!authorize_service_binding(&ctx, &div1_sess, div1_member, "invbroker", deliveries_cont));
 
     // Div 7 member: allowed on CorpSAG7 + nested CorpSAG7; DENIED on CorpSAG1 and CorpDeliveries.
     assert!(authorize_service_binding(&ctx, &div7_sess, div7_member, "invbroker", sag7_cont));
     assert!(authorize_service_binding(&ctx, &div7_sess, div7_member, "invbroker", sag7_nested));
+    assert!(authorize_service_binding(&ctx, &div7_sess, div7_member, "invbroker", sag7_nested_sag1_flag));
     assert!(!authorize_service_binding(&ctx, &div7_sess, div7_member, "invbroker", sag1_cont));
     assert!(!authorize_service_binding(&ctx, &div7_sess, div7_member, "invbroker", deliveries_cont));
 
     // Roleless member: DENIED on office and all division containers.
-    for target in [office_id, sag1_cont, sag7_cont, sag7_nested, deliveries_cont] {
+    for target in [office_id, sag1_cont, sag7_cont, sag7_nested, sag7_nested_sag1_flag, deliveries_cont] {
         assert!(!authorize_service_binding(&ctx, &roleless_sess, roleless_member, "invbroker", target));
     }
 
     // CEO: allowed across office, all divisions, and deliveries.
-    for target in [office_id, sag1_cont, sag7_cont, sag7_nested, deliveries_cont] {
+    for target in [office_id, sag1_cont, sag7_cont, sag7_nested, sag7_nested_sag1_flag, deliveries_cont] {
         assert!(authorize_service_binding(&ctx, &ceo_sess, ceo_id, "invbroker", target));
     }
 
-    // `GetInventoryFromId` enforces the exact same per-division rule.
+    // `GetInventoryFromId` enforces the exact same per-division and multi-hop chain rule.
     let st_bid = ctx.bind_object(&div1_sess, "invbroker", st_id).expect("bind station");
     let st_entry = ctx.verify_bound_object(&div1_sess, st_bid).expect("verify station");
+    let st_bid_7 = ctx.bind_object(&div7_sess, "invbroker", st_id).expect("bind div7 station");
+    let st_entry_7 = ctx.verify_bound_object(&div7_sess, st_bid_7).expect("verify div7 station");
     assert!(
         crate::services::inventory_bound::handle(
             &ctx,
@@ -2698,6 +2797,34 @@ fn authz_48_per_division_corp_item_binding_and_get_inventory_from_id() {
         .unwrap()
         .is_ok(),
         "Div 1 member must open CorpSAG1 container via GetInventoryFromId"
+    );
+    assert!(
+        crate::services::inventory_bound::handle(
+            &ctx,
+            &div7_sess,
+            Some(&st_entry_7),
+            "invbroker",
+            "GetInventoryFromId",
+            &[PyRep::Integer(sag7_nested), PyRep::Integer(0)],
+        )
+        .unwrap()
+        .is_ok(),
+        "Div 7 member must open multi-hop nested container in CorpSAG7 via GetInventoryFromId"
+    );
+    assert_eq!(
+        crate::services::inventory_bound::handle(
+            &ctx,
+            &div1_sess,
+            Some(&st_entry),
+            "invbroker",
+            "GetInventoryFromId",
+            &[PyRep::Integer(sag7_nested_sag1_flag), PyRep::Integer(0)],
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "InventoryNotAccessible",
+        "AUTHZ-48: Div 1 member must be rejected on nested CorpSAG7 container even with inner CorpSAG1 flag"
     );
     assert_eq!(
         crate::services::inventory_bound::handle(
@@ -2802,6 +2929,13 @@ fn authz_49_crab_beacon_single_clock_and_pve_crab_beacons_rule() {
     // Once expired (self_destruct_at_sec <= now_unix), deployer is also denied.
     ctx.db.with_mut_snapshot(|snap| {
         snap.crab_beacons.beacons.get_mut(&beacon_id).unwrap().self_destruct_at_sec = now_u;
+    });
+    assert!(!authorize_service_binding(&ctx, &deployer_sess, deployer_id, "invbroker", beacon_id));
+
+    // Unregistered CRAB beacon item in `snap.items` lacking a `crab_beacons.beacons` record
+    // must also be rejected (matching `check_crab_loot_access_in_snap` returning `CrabScanInProgress`).
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.crab_beacons.beacons.remove(&beacon_id);
     });
     assert!(!authorize_service_binding(&ctx, &deployer_sess, deployer_id, "invbroker", beacon_id));
 }

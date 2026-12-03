@@ -1663,7 +1663,8 @@ async fn avatar_upwell_keepstar_and_venture_station_overfilled_cargo_and_bays() 
     assert_eq!(item(&ctx, fh_stack_1).unwrap().owner_id, C1);
     assert_eq!(item(&ctx, fh_stack_1).unwrap().quantity, 1_750);
 
-    // Kicked from fleet: C2 loses FleetHangar ListByFlags & Add/extract access immediately.
+    // Kicked from fleet: C2 loses FleetHangar ListByFlags (immediate AUTHZ-46 bound-object
+    // revocation on avatar_inv_2) & Add/extract access immediately.
     ctx.db.with_mut_snapshot(|snap| {
         snap.fleets.get_mut(&777_790).unwrap().members.retain(|&m| m != C2);
     });
@@ -1679,7 +1680,7 @@ async fn avatar_upwell_keepstar_and_venture_station_overfilled_cargo_and_bays() 
         )
         .await
         .expect_err("kicked pilot ListByFlags([155]) denied");
-    assert_eq!(kicked_list_err.code, "FleetHangarAccessDenied");
+    assert_eq!(kicked_list_err.code, "BoundObjectOwnershipViolation");
     let kicked_extract_err = ctx
         .dispatch_rpc(
             &mut s2,

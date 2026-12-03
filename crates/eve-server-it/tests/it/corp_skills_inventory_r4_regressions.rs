@@ -377,6 +377,7 @@ async fn r4_176_180_181_183_ship_bay_passwords_alsc_locks_and_container_roles() 
     .await
     .expect("SetPassword on ALSC");
 
+    // Unauthorized non-owner cannot verify a bound handle on another pilot's personal docked ALSC (`AUTHZ-47`).
     let bound_alsc = BoundObjectEntry::new(
         99991,
         mate_sess.session_id,
@@ -388,12 +389,28 @@ async fn r4_176_180_181_183_ship_bay_passwords_alsc_locks_and_container_roles() 
         133_000_000_000_000_000,
     );
     ctx.bound_objects.write().unwrap().insert(99991, bound_alsc);
-    let list_no_pw = ctx
+    let list_unauthorized = ctx
         .dispatch_rpc(&mut mate_sess, "invbroker", Some(99991), "List", &[], &kw, None)
         .await;
     assert!(
+        matches!(&list_unauthorized, Err(e) if e.code == "BoundObjectOwnershipViolation"),
+        "expected BoundObjectOwnershipViolation for unauthorized personal ALSC, got {list_unauthorized:?}"
+    );
+
+    // Authorized owner bound List without password (after clearing unlock set by SetPassword) requires password.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.kv_mut(eve_db::Ns::ContainerUnlockedChar)
+            .clear_entity(alsc_id);
+    });
+    let owner_alsc_bid = ctx
+        .bind_verified_sub_object(&owner_sess, "invbroker", alsc_id)
+        .expect("owner bind personal ALSC");
+    let list_no_pw = ctx
+        .dispatch_rpc(&mut owner_sess, "invbroker", Some(owner_alsc_bid), "List", &[], &kw, None)
+        .await;
+    assert!(
         matches!(&list_no_pw, Err(e) if e.code == "ALSCPasswordRequired"),
-        "expected ALSCPasswordRequired on bound List without password, got {list_no_pw:?}"
+        "expected ALSCPasswordRequired on authorized bound List without password, got {list_no_pw:?}"
     );
 
     let take_no_cont_role = ctx

@@ -6349,23 +6349,69 @@ async fn authz_28_get_container_contents_rejects_positional_password_in_location
     .expect_err("string password in args[1] locationID slot must be rejected");
     assert_eq!(err.code, "InvalidArgument");
 
-    // Non-string in args[2] (password slot) must also fail typed parsing with InvalidArgument.
-    let err_bad_pw = handle_get_container_contents(
+    // Non-string/non-integer (e.g. bool/list) in args[2] and non-string in kwargs["password"]
+    // must fail typed parsing with InvalidArgument.
+    let err_bad_pos2 = handle_get_container_contents(
         &ctx,
         &sess,
         None,
         &[
             PyRep::Integer(alsc_id),
             PyRep::Integer(station_id),
-            PyRep::Integer(12345),
+            PyRep::Bool(true),
         ],
         &kw,
     )
     .await
-    .expect_err("integer in args[2] password slot must be rejected");
-    assert_eq!(err_bad_pw.code, "InvalidArgument");
+    .expect_err("bool in args[2] must be rejected");
+    assert_eq!(err_bad_pos2.code, "InvalidArgument");
 
-    // Canonical 3-arg wire shape (containerID, locationID, password) succeeds.
+    let bad_kw = HashMap::from([("password".to_string(), PyRep::Integer(12345))]);
+    let err_bad_kw = handle_get_container_contents(
+        &ctx,
+        &sess,
+        None,
+        &[PyRep::Integer(alsc_id), PyRep::Integer(station_id)],
+        &bad_kw,
+    )
+    .await
+    .expect_err("non-string kwargs password must be rejected");
+    assert_eq!(err_bad_kw.code, "InvalidArgument");
+
+    // V24 client 3-integer signature (containerID, dockableLocationID, solarSystemID) succeeds on
+    // unlocked ships/containers (FittingDictForRemoteShip) and still requires password on locked ALSC.
+    assert!(
+        handle_get_container_contents(
+            &ctx,
+            &sess,
+            None,
+            &[
+                PyRep::Integer(ship_id),
+                PyRep::Integer(station_id),
+                PyRep::Integer(30_000_142),
+            ],
+            &kw,
+        )
+        .await
+        .is_ok(),
+        "V24 (shipID, dockableLocationID, solarSystemID) must succeed"
+    );
+    let err_locked_sys = handle_get_container_contents(
+        &ctx,
+        &sess,
+        None,
+        &[
+            PyRep::Integer(alsc_id),
+            PyRep::Integer(station_id),
+            PyRep::Integer(30_000_142),
+        ],
+        &kw,
+    )
+    .await
+    .expect_err("integer solarSystemID in args[2] must not unlock passworded ALSC");
+    assert_eq!(err_locked_sys.code, "ALSCPasswordRequired");
+
+    // Canonical 3-arg test wire shape (containerID, locationID, password) succeeds.
     assert!(
         handle_get_container_contents(
             &ctx,

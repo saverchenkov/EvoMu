@@ -715,6 +715,19 @@ pub fn prune_offline_fleets_and_channels(ctx: &ServerContext) {
             snap.fleets.remove(&fid);
             snap.chat_channels.remove(&format!("fleetid:{fid}"));
         }
+        // Clear `ch.fleet_id` for characters whose fleet was pruned or who were removed as offline
+        // so stale DB character hints never linger after server restart or downtime (`AUTHZ-52`).
+        for ch in snap.characters.values_mut() {
+            if let Some(fid) = ch.fleet_id {
+                let still_in_live_fleet = snap.fleets.get(&fid).is_some_and(|f| {
+                    f.members.contains(&ch.character_id)
+                        || f.member_details.contains_key(&ch.character_id)
+                });
+                if !still_in_live_fleet {
+                    ch.fleet_id = None;
+                }
+            }
+        }
         for chan in snap.chat_channels.values_mut() {
             if chan.channel_id.starts_with("solarsystemid2:") {
                 chan.members.retain(|cid| online_chars.contains(cid));

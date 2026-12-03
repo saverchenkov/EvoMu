@@ -84,7 +84,7 @@ pub(crate) fn resolve_missing_dynamic_ship_stub_type_id(
         return None;
     }
     ctx.db.with_snapshot(|snap| {
-        if crate::services::inventory_bound::snapshot_contains_entity_id(snap, item_id) {
+        if crate::services::inventory_bound::snapshot_contains_live_entity_id(snap, item_id) {
             return None;
         }
         snap.killmails
@@ -224,7 +224,6 @@ pub(crate) fn can_character_access_ship_bay_with_password_snap(
         });
     let in_same_fleet = crate::router::binding_auth::are_characters_in_same_fleet_in_snap(
         snap,
-        None,
         char_id,
         host_owner_id,
     );

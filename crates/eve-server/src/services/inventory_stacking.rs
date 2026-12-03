@@ -1457,15 +1457,11 @@ pub(crate) fn evaluate_space_wreck_or_jetcan_loot(
         let c2 = snap.characters.get(&owner_id).map(|c| c.corporation_id);
         let same_player_corp = (c1 == c2 && c1.is_some_and(|cid| is_player_corporation(&ctx.sde, cid)))
             || (is_player_corporation(&ctx.sde, owner_id) && c1 == Some(owner_id));
-        let same_fleet = snap
-            .fleets
-            .values()
-            .any(|f| f.members.contains(&char_id) && f.members.contains(&owner_id))
-            || snap
-                .characters
-                .get(&char_id)
-                .and_then(|c| c.fleet_id)
-                .is_some_and(|fid| snap.characters.get(&owner_id).and_then(|c| c.fleet_id) == Some(fid));
+        let same_fleet = crate::router::binding_auth::are_characters_in_same_fleet_in_snap(
+            snap,
+            char_id,
+            owner_id,
+        );
         let rt_abandoned = snap
             .combat_crimewatch_state
             .container_lifetimes
@@ -1561,9 +1557,25 @@ pub(super) async fn handle_get_container_contents(
             client_error: None,
         });
     };
-    // Single typed V24 wire shape: `(containerID, locationID=None, password=None)` (`AUTHZ-28`).
+    // V24 client sends `(containerID, dockableLocationID, solarSystemID)` on ship/fitting calls and
+    // `(containerID, stationID)` on container windows, while test/admin callers may pass a password
+    // string in `args[2]` or `kwargs["password"]`. Never guess `args[1]` (`locationID`) as a
+    // password string (`AUTHZ-28`).
     let _location_id = rpc.opt_i64(1, "locationID")?;
-    let supplied_pw = rpc.opt_str(2, "password")?;
+    let kw_pw = crate::router::RpcArgs::new(&[], kwargs).opt_str(0, "password")?;
+    let pos_pw = match args.get(2) {
+        None | Some(PyRep::None) => None,
+        Some(PyRep::Integer(_)) => None,
+        Some(PyRep::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err(BridgeRpcError {
+                code: "InvalidArgument".into(),
+                message: "GetContainerContents arg 2 expected solarSystemID (integer) or password (string)".into(),
+                client_error: None,
+            });
+        }
+    };
+    let supplied_pw = kw_pw.or(pos_pw);
     crate::services::pve_crab_beacons::check_crab_loot_access(
         ctx,
         container_id,
@@ -1787,7 +1799,6 @@ fn handle_list_impl(
             let is_fleet_auth = !is_personal
                 && crate::router::binding_auth::are_characters_in_same_fleet_in_snap(
                     snap,
-                    Some(session),
                     char_id,
                     it.owner_id,
                 )
