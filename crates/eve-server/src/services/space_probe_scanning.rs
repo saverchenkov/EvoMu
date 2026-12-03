@@ -232,7 +232,11 @@ pub(crate) fn system_signatures_ready(
         let any_expired = sigs
             .iter()
             .any(|s| !s.collapsed && !s.is_active(now_unix));
-        has_native && !any_expired
+        let any_anom_expired = snap
+            .cosmic_anomalies
+            .get(&sys_id)
+            .is_some_and(|anoms| anoms.iter().any(|a| !a.cleared && !a.is_active(now_unix)));
+        has_native && !any_expired && !any_anom_expired
     })
 }
 
@@ -1688,20 +1692,46 @@ async fn handle_coordinate_request_scans(
     let scan_radius_meters = r.max(0.25 * AU_IN_METERS);
 
     let now_unix = ctx.now_unix();
-    let launched_probes: Vec<DVec3> = ctx
-        .social_extras
-        .lock()
-        .unwrap()
-        .active_probes
-        .get(&char_id)
-        .map(|launched| {
-            launched
-                .iter()
-                .filter(|(_, _, _, exp)| *exp > now_unix)
-                .map(|(_, pos, _, _)| DVec3::new(pos[0], pos[1], pos[2]))
-                .collect()
-        })
-        .unwrap_or_default();
+    let (launched_probes, launched_probe_type_id): (Vec<DVec3>, Option<u32>) = {
+        let mut st = ctx.social_extras.lock().unwrap();
+        let meta_for_char = st.active_probe_entry_systems.get(&char_id).cloned().unwrap_or_default();
+        let meta_by_pid: HashMap<i64, (u32, u32)> = meta_for_char
+            .into_iter()
+            .map(|(pid, sid, ptid)| (pid, (sid, ptid)))
+            .collect();
+        let mut valid_positions = Vec::new();
+        let mut first_type_id = None;
+        let mut keep_probes = Vec::new();
+        let mut keep_meta = Vec::new();
+        if let Some(launched) = st.active_probes.get(&char_id) {
+            for entry in launched {
+                let (pid, pos, _, exp) = *entry;
+                if exp <= now_unix {
+                    continue;
+                }
+                if let Some(&(entry_sys, ptid)) = meta_by_pid.get(&pid) {
+                    if entry_sys == sys_id {
+                        valid_positions.push(DVec3::new(pos[0], pos[1], pos[2]));
+                        if first_type_id.is_none() {
+                            first_type_id = Some(ptid);
+                        }
+                        keep_probes.push(*entry);
+                        keep_meta.push((pid, entry_sys, ptid));
+                    }
+                }
+            }
+        }
+        // Drop expired or cross-system `LaunchProbes` state for `char_id` so probes launched
+        // in another system can never replay here.
+        if keep_probes.is_empty() {
+            st.active_probes.remove(&char_id);
+            st.active_probe_entry_systems.remove(&char_id);
+        } else {
+            st.active_probes.insert(char_id, keep_probes);
+            st.active_probe_entry_systems.insert(char_id, keep_meta);
+        }
+        (valid_positions, first_type_id)
+    };
 
     let (
         astrometrics_lvl,
@@ -1711,6 +1741,7 @@ async fn handle_coordinate_request_scans(
         acquisition_lvl,
         ship_id_for_scan,
         has_fitted_launcher,
+        loaded_probe_count,
         loaded_probe_type_id,
         fitted_scan_mods_1136,
     ) = ctx.db.with_snapshot(|snap| {
@@ -1756,23 +1787,25 @@ async fn handle_coordinate_request_scans(
                 }
             }
         }
-        let probe_tid = if ship_id > 0 && !launcher_flags.is_empty() {
-            snap.items
-                .items_in_location(ship_id)
-                .filter(|i| {
-                    i.quantity > 0
-                        && eve_sde::classification::is_scanner_probe_type(&ctx.sde, i.type_id)
-                        && (launcher_flags.contains(&(i.flag as u16))
-                            || matches!(i.flag, InventoryFlag::Cargo))
-                })
-                .min_by_key(|i| {
-                    let loaded = launcher_flags.contains(&(i.flag as u16));
-                    (if loaded { 0 } else { 1 }, i.item_id)
-                })
-                .map(|i| i.type_id)
-        } else {
-            None
-        };
+        // Only scanner probes actually loaded into an online launcher slot qualify for
+        // direct coordinate scans — unlaunched Cargo probes do not satisfy hardware launch.
+        let mut loaded_count = 0_usize;
+        let mut loaded_tid = None;
+        let mut lowest_iid = i64::MAX;
+        if ship_id > 0 && !launcher_flags.is_empty() {
+            for i in snap.items.items_in_location(ship_id) {
+                if i.quantity > 0
+                    && launcher_flags.contains(&(i.flag as u16))
+                    && eve_sde::classification::is_scanner_probe_type(&ctx.sde, i.type_id)
+                {
+                    loaded_count = loaded_count.saturating_add(i.quantity as usize);
+                    if i.item_id < lowest_iid {
+                        lowest_iid = i.item_id;
+                        loaded_tid = Some(i.type_id);
+                    }
+                }
+            }
+        }
         (
             astro,
             rf_real,
@@ -1781,18 +1814,24 @@ async fn handle_coordinate_request_scans(
             acq,
             ship_id,
             !launcher_flags.is_empty(),
-            probe_tid,
+            loaded_count,
+            loaded_tid,
             mod_1136,
         )
     });
 
-    // Require active launched probes or an online probe launcher with scanner probes so pilots
-    // without probe hardware cannot resolve signatures via legacy coordinate calls.
-    if launched_probes.is_empty() && !(has_fitted_launcher && loaded_probe_type_id.is_some()) {
+    // Require an online scan probe launcher on the active ship AND non-zero launched (same-system)
+    // or launcher-loaded scanner probes; unlaunched Cargo probes cannot resolve signatures.
+    let max_probes = (4 + usize::from(astrometrics_lvl)).min(MAX_ACTIVE_SCANNER_PROBES);
+    let available_probe_cap = if !launched_probes.is_empty() {
+        launched_probes.len().min(max_probes)
+    } else {
+        loaded_probe_count.min(max_probes)
+    };
+    if !has_fitted_launcher || available_probe_cap == 0 {
         return Err(no_active_probes_err());
     }
 
-    let max_probes = (4 + usize::from(astrometrics_lvl)).min(MAX_ACTIVE_SCANNER_PROBES);
     let mut probes = Vec::new();
     if let Some(rep) = arg2.filter(|a| !matches!(a, PyRep::None)) {
         let (PyRep::List(list) | PyRep::Tuple(list)) = rep else {
@@ -1802,6 +1841,15 @@ async fn handle_coordinate_request_scans(
             return Err(BridgeRpcError::new(
                 "MaxProbesExceeded",
                 format!("Astrometrics skill allows at most {max_probes} active probes"),
+            ));
+        }
+        if list.len() > available_probe_cap {
+            return Err(BridgeRpcError::new(
+                "InsufficientProbes",
+                format!(
+                    "Coordinate scan requested {} probes, only {available_probe_cap} launched or loaded",
+                    list.len()
+                ),
             ));
         }
         for item in list {
@@ -1818,9 +1866,26 @@ async fn handle_coordinate_request_scans(
         let _ = tick_seed_and_expire_system_signatures(ctx, sys_id).await;
     }
 
+    let balls = match ctx.systems.get_handle(sys_id) {
+        Some(sys_handle) => sys_handle.list_balls().await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let inhibitor_positions =
+        crate::services::space_destiny::space_cyno_filaments::active_scan_inhibitor_positions(
+            ctx, sys_id, &balls,
+        );
+    if let Some(cb) = balls.iter().find(|b| b.id == ship_id_for_scan) {
+        if inhibitor_positions
+            .iter()
+            .any(|pos| cb.position.distance(*pos) <= 30_000.0)
+        {
+            return Ok(PyRep::List(Vec::new()));
+        }
+    }
+
     if probes.is_empty() && !launched_probes.is_empty() {
         probes = launched_probes;
-        probes.truncate(max_probes);
+        probes.truncate(available_probe_cap);
     }
     if probes.is_empty() {
         let center = DVec3::new(12.0 * AU_IN_METERS, 2.5 * AU_IN_METERS, -4.0 * AU_IN_METERS);
@@ -1835,11 +1900,11 @@ async fn handle_coordinate_request_scans(
             center + DVec3::new(0.0, 0.0, -d),
             center + DVec3::new(d * 0.5, d * 0.5, d * 0.5),
         ];
-        probes.truncate(max_probes);
+        probes.truncate(available_probe_cap);
     }
 
     // Derive probe strength strictly from server-side SDE/dogma state, never from client RPC args.
-    let probe_type_id = loaded_probe_type_id.unwrap_or(30_013);
+    let probe_type_id = loaded_probe_type_id.or(launched_probe_type_id).unwrap_or(30_013);
     let scan_fit_opt = (ship_id_for_scan > 0)
         .then(|| ctx.get_or_rebuild_ship_fitting(char_id, ship_id_for_scan).ok())
         .flatten();

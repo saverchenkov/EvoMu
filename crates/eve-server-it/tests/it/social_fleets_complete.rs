@@ -1244,12 +1244,24 @@ async fn test_so_bookmarks_expiry_copy_move_corp_bookmarks_and_scanning_features
     assert!(tr_notifs.iter().any(|n| n.event == "OnSignalTrackerStructureUpdate" && n.args.len() == 3 && n.args[0] == PyRep::Integer(i64::from(scan_sys_id)) && matches!(&n.args[1], PyRep::Dict(d) if d.iter().any(|(k, _)| k == &PyRep::Integer(anchored_id))) && n.args[2] == PyRep::List(vec![])));
 
     // Probe Formations & Scan Skills (`feat:scanning.probe-formations`, `feat:scanning.scan-skills`)
+    let scan_ship_id = sess1.ship_id.unwrap();
     ctx.db.with_mut_snapshot(|snap| {
         let sk = snap.skills.entry(90_000_001).or_default();
         sk.insert(3412, eve_db::TrainedSkillRecord { type_id: 3412, level: 2, skill_points: 1_415.0 });
         sk.insert(25810, eve_db::TrainedSkillRecord { type_id: 25810, level: 4, skill_points: 90_510.0 });
         sk.insert(25811, eve_db::TrainedSkillRecord { type_id: 25811, level: 4, skill_points: 90_510.0 });
         sk.insert(25812, eve_db::TrainedSkillRecord { type_id: 25812, level: 4, skill_points: 90_510.0 });
+        let lid = snap.next_entity_id + 1;
+        let pid = snap.next_entity_id + 2;
+        snap.next_entity_id += 2;
+        snap.items.insert(lid, eve_db::InventoryItemRecord {
+            item_id: lid, type_id: 17938, owner_id: 90_000_001, location_id: scan_ship_id,
+            flag: eve_db::InventoryFlag::HiSlot0, quantity: 1, singleton: true, ..Default::default()
+        });
+        snap.items.insert(pid, eve_db::InventoryItemRecord {
+            item_id: pid, type_id: 30013, owner_id: 90_000_001, location_id: scan_ship_id,
+            flag: eve_db::InventoryFlag::HiSlot0, quantity: 8, singleton: false, ..Default::default()
+        });
     });
     assert_eq!(ctx.dispatch_rpc(&mut sess1, "scanMgr", None, "LaunchProbes", &[PyRep::Integer(8), PyRep::Integer(0)], &kw, None).await.unwrap_err().code, "MaxProbesExceeded");
     let lp_spread = ctx.dispatch_rpc(&mut sess1, "scanMgr", None, "LaunchProbes", &[PyRep::Integer(6), PyRep::Integer(1), PyRep::List(vec![PyRep::Real(1_000.0), PyRep::Real(2_000.0), PyRep::Real(3_000.0)])], &kw, None).await.unwrap();

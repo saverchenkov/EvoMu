@@ -56,6 +56,8 @@ pub(crate) struct SocialExtrasState {
     pub(crate) delayed_local_speakers: HashMap<String, HashSet<i64>>,
     pub(crate) chat_rate_window: HashMap<i64, (u64, u32)>,
     pub(crate) active_probes: HashMap<i64, Vec<(i64, [f64; 3], f64, u64)>>,
+    /// Per-probe `(probe_id, solar_system_id, probe_type_id)` metadata preventing cross-system replay.
+    pub(crate) active_probe_entry_systems: HashMap<i64, Vec<(i64, u32, u32)>>,
     pub(crate) forced_session_corp_sync: HashMap<i64, (i64, Option<i64>, u64)>,
     pub(crate) forced_session_corp_sync_db_baseline: HashMap<i64, (i64, Option<i64>, u64)>,
     pub(crate) forced_war_faction_sync_db_baseline: HashMap<i64, Option<i64>>,

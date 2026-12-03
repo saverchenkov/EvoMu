@@ -124,6 +124,34 @@ async fn launch_probes_formations_request_scans_and_wormhole_polarization() {
                 skill_points: 8_000.0,
             },
         );
+        let base_id = snap.next_entity_id + 100;
+        snap.next_entity_id += 110;
+        snap.items.insert(
+            base_id,
+            InventoryItemRecord {
+                item_id: base_id,
+                type_id: 17938,
+                owner_id: char_id,
+                location_id: 100_000_001,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            base_id + 1,
+            InventoryItemRecord {
+                item_id: base_id + 1,
+                type_id: 30013,
+                owner_id: char_id,
+                location_id: 100_000_001,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 8,
+                singleton: false,
+                ..Default::default()
+            },
+        );
     });
 
     let mut sess = make_session(char_id, Some(sys_id), Some(100_000_001));

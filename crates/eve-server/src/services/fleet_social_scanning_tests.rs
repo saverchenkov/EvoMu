@@ -186,6 +186,36 @@ async fn scanning_cone_scan_launch_probes_and_signatures_strength_edges() {
     let char_id = 90_000_001_i64;
     let sys_id = 30_000_142_u32;
     let ship_id = 100_000_001_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_id = snap.next_entity_id + 100;
+        snap.next_entity_id += 110;
+        snap.items.insert(
+            base_id,
+            eve_db::InventoryItemRecord {
+                item_id: base_id,
+                type_id: 17938,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: eve_db::InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            base_id + 1,
+            eve_db::InventoryItemRecord {
+                item_id: base_id + 1,
+                type_id: 30013,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: eve_db::InventoryFlag::HiSlot0,
+                quantity: 8,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    });
     let mut sess = SessionState {
         user_id: Some(1),
         character_id: Some(char_id),
@@ -1340,6 +1370,36 @@ async fn scan_and_wormhole_prechecks_and_docked_read_purity() {
     let mut docked = make_session(char_id, sys_id);
     docked.station_id = Some(60_003_760);
     docked.ship_id = Some(ship_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_id = snap.next_entity_id + 100;
+        snap.next_entity_id += 110;
+        snap.items.insert(
+            base_id,
+            eve_db::InventoryItemRecord {
+                item_id: base_id,
+                type_id: 17938,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: eve_db::InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            base_id + 1,
+            eve_db::InventoryItemRecord {
+                item_id: base_id + 1,
+                type_id: 30013,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: eve_db::InventoryFlag::HiSlot0,
+                quantity: 8,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    });
 
     let e0 = ctx.db.state_epoch();
     let c0 = ctx.db.tx_commit_count();
@@ -1972,6 +2032,34 @@ async fn scanning_single_owner_handlers_untrained_astrometrics_and_read_pure_exp
             sk.remove(&25_811);
             sk.remove(&25_812);
         }
+        let base_id = snap.next_entity_id + 100;
+        snap.next_entity_id += 110;
+        snap.items.insert(
+            base_id,
+            eve_db::InventoryItemRecord {
+                item_id: base_id,
+                type_id: 17938,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: eve_db::InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            base_id + 1,
+            eve_db::InventoryItemRecord {
+                item_id: base_id + 1,
+                type_id: 30013,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: eve_db::InventoryFlag::HiSlot0,
+                quantity: 8,
+                singleton: false,
+                ..Default::default()
+            },
+        );
     });
     let over_err = handle_scanning_and_wormholes(
         &ctx,

@@ -1006,4 +1006,81 @@ async fn undock_validates_sde_before_write_rolls_back_module_states_and_uses_one
             "unregistered high ID must not be treated as a structure"
         );
     });
+
+    // 4. AUTHZ-125: Upwell structure `Dock` fails closed with `ShipWarpScrambled` when
+    //    `handle.is_ball_scrambled(ship_id).await` returns an actor error.
+    let dock_struct_id = 1_000_000_998_001_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.structures.insert(
+            dock_struct_id,
+            eve_db::UpwellStructureRecord {
+                structure_id: dock_struct_id,
+                type_id: 35_832,
+                owner_corp_id: corp_id,
+                solar_system_id: jita_sys,
+                name: "FailClosedDockCitadel".into(),
+                state: "ShieldVulnerable".into(),
+                position: [0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+        );
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.station_id = None;
+            ch.structure_id = None;
+        }
+        if let Some(ship) = snap.items.get_mut(&good_ship_id) {
+            ship.location_id = i64::from(jita_sys);
+            ship.flag = InventoryFlag::None;
+        }
+    });
+    session.station_id = None;
+    session.structure_id = None;
+    let _ = sys_handle
+        .spawn_ball(eve_destiny::Ball {
+            id: dock_struct_id,
+            type_id: 35_832,
+            position: glam::DVec3::ZERO,
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 1.0,
+            mass: 1_000_000_000.0,
+            radius: 1_000.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        })
+        .await;
+    let _ = sys_handle
+        .spawn_ball(eve_destiny::Ball {
+            id: good_ship_id,
+            type_id: 587,
+            position: glam::DVec3::ZERO,
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 350.0,
+            inertia: 2.5,
+            mass: 1_200_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        })
+        .await;
+    // Dock actor commands: #1 get_ball_snapshot(ship_id), #2 get_ball_snapshot(dock_id),
+    // #3 is_ball_scrambled(ship_id).
+    sys_handle
+        .panic_on_command_countdown_for_test
+        .store(3, std::sync::atomic::Ordering::SeqCst);
+    let dock_err = handle(
+        &ctx,
+        &mut session,
+        "structureDocking",
+        "Dock",
+        &[PyRep::Integer(dock_struct_id)],
+        &HashMap::new(),
+    )
+    .await
+    .expect("Dock handled")
+    .expect_err("Upwell Dock must fail closed on is_ball_scrambled actor error");
+    assert_eq!(dock_err.code, "ShipWarpScrambled");
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(snap.characters[&char_id].structure_id, None);
+    });
 }

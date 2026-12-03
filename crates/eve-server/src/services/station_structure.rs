@@ -462,7 +462,7 @@ pub async fn handle(
                     }
                 }
             }
-            let (preflight_sys_id, preflight_is_controlling, preflight_was_structure) = match ctx.db.with_snapshot(|snap| -> Result<(u32, bool, bool), UndockFault> {
+            let (preflight_sys_id, preflight_docked_id, preflight_is_controlling, preflight_was_structure) = match ctx.db.with_snapshot(|snap| -> Result<(u32, i64, bool, bool), UndockFault> {
                 let Some(ch) = snap.characters.get(&char_id) else {
                     return Err(UndockFault::UndockFailed(format!("character {char_id} not found")));
                 };
@@ -527,7 +527,7 @@ pub async fn handle(
                         return Err(UndockFault::UnknownShipType(preview_type_id));
                     }
                 }
-                Ok((ch.solar_system_id, is_controlling, was_structure))
+                Ok((ch.solar_system_id, docked_id, is_controlling, was_structure))
             }) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e.into_rpc_error())),
@@ -571,9 +571,9 @@ pub async fn handle(
                     return Some(Err(UndockFault::UndockFailed(e.to_string()).into_rpc_error()));
                 }
             };
-            let is_structure = preflight_was_structure
+            let is_structure = (station_id == preflight_docked_id && preflight_was_structure)
                 || ctx.db.with_snapshot(|snap| is_structure_location_in_snap(snap, station_id));
-            if ch.solar_system_id != preflight_sys_id {
+            if ch.solar_system_id != preflight_sys_id || station_id != preflight_docked_id {
                 ctx.db
                     .rollback_undock_at(char_id, station_id, ship.item_id, is_structure);
                 if let Some(sid) = controlled_sid {
@@ -582,8 +582,8 @@ pub async fn handle(
                     );
                 }
                 return Some(Err(UndockFault::UndockFailed(format!(
-                    "solar system changed during undock preflight ({} -> {})",
-                    preflight_sys_id, ch.solar_system_id
+                    "docked context changed during undock preflight ((sys {}, loc {}) -> (sys {}, loc {}))",
+                    preflight_sys_id, preflight_docked_id, ch.solar_system_id, station_id
                 ))
                 .into_rpc_error()));
             }

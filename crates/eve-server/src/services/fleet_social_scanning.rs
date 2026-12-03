@@ -2,11 +2,14 @@
 
 use crate::router::{cache_notifications::NotificationTarget, ServerContext};
 use eve_db::lock_rank::AnyRwLock;
-use eve_db::CosmicSignatureRecord;
+use eve_db::{CosmicSignatureRecord, InventoryFlag};
 use eve_machonet::SessionState;
 use eve_proto::{BridgeRpcError, PyRep};
 use eve_destiny::MovementMode;
-use eve_sde::classification::{classify_system, is_solar_system_id, SystemClass};
+use eve_sde::classification::{
+    classify_system, is_scan_probe_launcher_type, is_scanner_probe_type, is_solar_system_id,
+    SystemClass,
+};
 use glam::DVec3;
 use std::collections::HashMap;
 
@@ -499,7 +502,7 @@ pub(crate) async fn handle_scanning_and_wormholes(
         }
 
         ("scanMgr", "LaunchProbes") => {
-            let (char_id, _sys_id, _) = match ctx.require_undocked_space_ship(
+            let (char_id, sys_id, ship_id) = match ctx.require_undocked_space_ship(
                 session,
                 "NotInSpace",
                 "Cannot launch scanner probes while docked",
@@ -517,7 +520,7 @@ pub(crate) async fn handle_scanning_and_wormholes(
                     eve_proto::ClientError::CustomInfo(msg.into()),
                 )));
             }
-            let max_probes = ctx.db.with_snapshot(|snap| {
+            let (max_probes, launcher_probe_check) = ctx.db.with_snapshot(|snap| {
                 // Untrained Astrometrics (`3412`) defaults strictly to level 0 (base 4 probes).
                 let astro_lvl = snap
                     .skills
@@ -525,13 +528,45 @@ pub(crate) async fn handle_scanning_and_wormholes(
                     .and_then(|m| m.get(&3412))
                     .map(|s| s.level)
                     .unwrap_or(0);
-                (4 + i64::from(astro_lvl)).min(8)
+                let max_p = (4 + i64::from(astro_lvl)).min(8);
+                let launcher_flags: Vec<u16> = snap
+                    .items
+                    .items_in_location(ship_id)
+                    .filter(|i| {
+                        crate::domain::fitting::is_ship_fitting_slot_flag(i.flag)
+                            && snap
+                                .module_online_states
+                                .get(&i.item_id)
+                                .copied()
+                                .unwrap_or(true)
+                            && is_scan_probe_launcher_type(&ctx.sde, i.type_id)
+                    })
+                    .map(|i| i.flag as u16)
+                    .collect();
+                let mut total_probe_qty = 0_i64;
+                let mut best_probe: Option<(bool, i64, u32)> = None;
+                if !launcher_flags.is_empty() {
+                    for i in snap.items.items_in_location(ship_id) {
+                        if i.quantity <= 0 || !is_scanner_probe_type(&ctx.sde, i.type_id) {
+                            continue;
+                        }
+                        let loaded = launcher_flags.contains(&(i.flag as u16));
+                        if loaded || matches!(i.flag, InventoryFlag::Cargo) {
+                            total_probe_qty += i64::from(i.quantity);
+                            let rank = (!loaded, i.item_id, i.type_id);
+                            if best_probe.is_none_or(|cur| (!cur.0, cur.1) > (rank.0, rank.1)) {
+                                best_probe = Some((loaded, i.item_id, i.type_id));
+                            }
+                        }
+                    }
+                }
+                (max_p, (!launcher_flags.is_empty(), total_probe_qty, best_probe.map(|b| b.2)))
             });
-            let requested = match args.first() {
-                None | Some(PyRep::None) => max_probes,
-                Some(PyRep::String(s)) if !s.trim().is_empty() => max_probes,
+            let (requested, requested_explicit) = match args.first() {
+                None | Some(PyRep::None) => (max_probes, false),
+                Some(PyRep::String(s)) if !s.trim().is_empty() => (max_probes, false),
                 Some(a) => match exact_int_arg(a).filter(|&v| v > 0) {
-                    Some(v) => v,
+                    Some(v) => (v, true),
                     None => {
                         let msg = "Invalid probe count requested";
                         return Some(Err(BridgeRpcError::with_client_error(
@@ -549,7 +584,6 @@ pub(crate) async fn handle_scanning_and_wormholes(
                     client_error: None,
                 }));
             }
-            let probe_count = requested.clamp(1, max_probes);
             let formation_id = match args.get(1) {
                 None | Some(PyRep::None) => 0,
                 Some(a) => match exact_int_arg(a) {
@@ -617,24 +651,53 @@ pub(crate) async fn handle_scanning_and_wormholes(
                     custom_offsets.push(coords);
                 }
             }
+            let (has_online_launcher, available_probe_qty, probe_tid_opt) = launcher_probe_check;
+            if !has_online_launcher {
+                return Some(Err(BridgeRpcError::new(
+                    "NoProbeLauncher",
+                    "No online scan probe launcher fitted on active ship",
+                )));
+            }
+            let Some(launched_probe_tid) = probe_tid_opt.filter(|_| available_probe_qty > 0) else {
+                return Some(Err(BridgeRpcError::new(
+                    "NoProbesLoaded",
+                    "Scan probe launcher has no scanner probes loaded or in cargo",
+                )));
+            };
+            if requested_explicit && requested > available_probe_qty {
+                return Some(Err(BridgeRpcError::new(
+                    "InsufficientProbes",
+                    format!(
+                        "Requested {requested} probes, only {available_probe_qty} available on ship"
+                    ),
+                )));
+            }
+            let probe_count = requested.clamp(1, max_probes.min(available_probe_qty));
             let mut pos_reps = Vec::new();
             {
                 let mut st = ctx.social_extras.lock().unwrap();
-                let list = st.active_probes.entry(char_id).or_default();
-                list.clear();
+                {
+                    let list = st.active_probes.entry(char_id).or_default();
+                    list.clear();
+                    for i in 0..probe_count {
+                        let off = custom_offsets
+                            .get(i as usize)
+                            .copied()
+                            .or_else(|| base_offsets.get(i as usize).copied())
+                            .unwrap_or([0.0, 0.0, 0.0]);
+                        let pos = [center[0] + off[0], center[1] + off[1], center[2] + off[2]];
+                        list.push((900_000 + i, pos, scan_radius_m, now_unix + 3600));
+                        pos_reps.push(PyRep::List(vec![
+                            PyRep::Real(pos[0]),
+                            PyRep::Real(pos[1]),
+                            PyRep::Real(pos[2]),
+                        ]));
+                    }
+                }
+                let meta_list = st.active_probe_entry_systems.entry(char_id).or_default();
+                meta_list.clear();
                 for i in 0..probe_count {
-                    let off = custom_offsets
-                        .get(i as usize)
-                        .copied()
-                        .or_else(|| base_offsets.get(i as usize).copied())
-                        .unwrap_or([0.0, 0.0, 0.0]);
-                    let pos = [center[0] + off[0], center[1] + off[1], center[2] + off[2]];
-                    list.push((900_000 + i, pos, scan_radius_m, now_unix + 3600));
-                    pos_reps.push(PyRep::List(vec![
-                        PyRep::Real(pos[0]),
-                        PyRep::Real(pos[1]),
-                        PyRep::Real(pos[2]),
-                    ]));
+                    meta_list.push((900_000 + i, sys_id, launched_probe_tid));
                 }
             }
             let expiry_ft = ctx.now_blueos_filetime_ticks().saturating_add(3_600 * 10_000_000);
