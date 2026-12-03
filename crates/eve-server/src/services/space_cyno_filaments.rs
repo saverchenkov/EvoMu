@@ -97,11 +97,13 @@ pub(crate) async fn handle(
     match (service, method) {
         // parity: feat:navigation.wormhole-jump, feat:navigation.wormhole-lifetime, feat:navigation.wormhole-statics, feat:navigation.wormhole-thera
         // parity: rpc:wormholeMgr.WormholeJump
-        ("wormholeMgr", "WormholeJump") => Some(handle_wormhole_jump(ctx, session, args).await),
+        ("wormholeMgr", "WormholeJump") => {
+            Some(Box::pin(handle_wormhole_jump(ctx, session, args)).await)
+        }
 
         // parity: feat:navigation.filament-needlejack
         ("randomJumpMgr", "ActivateRandomJumpFilament") => {
-            Some(handle_random_jump_filament(ctx, session, args).await)
+            Some(Box::pin(handle_random_jump_filament(ctx, session, args)).await)
         }
 
         // parity: plan:S-3, feat:navigation.pharolux-beacon
@@ -110,29 +112,35 @@ pub(crate) async fn handle(
             Some(handle_get_beacon_structures(ctx, session))
         }
         ("structureCynoBeaconMgr", "CmdJumpToStructureBeacon") => {
-            Some(handle_cmd_jump_to_structure_beacon(ctx, session, args).await)
+            Some(Box::pin(handle_cmd_jump_to_structure_beacon(ctx, session, args)).await)
         }
         ("structureCynoBeaconMgr", "CmdBridgeToStructureBeacon") => {
-            Some(handle_cmd_bridge_to_structure_beacon(ctx, session, args).await)
+            Some(Box::pin(handle_cmd_bridge_to_structure_beacon(ctx, session, args)).await)
         }
         ("structureCynoBeaconMgr", "CmdGroupJumpToStructureBeacon") => {
-            Some(handle_cmd_group_jump_to_structure_beacon(ctx, session, args).await)
+            Some(Box::pin(handle_cmd_group_jump_to_structure_beacon(ctx, session, args)).await)
         }
         // rpc-lint: allow live crucible:src/eve-server/ship/BeyonceService.h CmdBeaconJumpFleet
         ("beyonce", "CmdBeaconJumpFleet") => {
-            Some(handle_cmd_beacon_jump_fleet(ctx, session, args).await)
+            Some(Box::pin(handle_cmd_beacon_jump_fleet(ctx, session, args)).await)
         }
 
         // parity: feat:scanning.dscan
         ("scanMgr", "ConeScan") | ("scanMgr", "DirectionalScan") => {
-            handle_cone_scan(ctx, session, bound_entry, method, args).await
+            Box::pin(handle_cone_scan(ctx, session, bound_entry, method, args)).await
         }
 
         ("entity", "CmdMineRepeatedly")
         | ("beyonce", "CmdMineRepeatedly")
-        | ("dogmaIM", "Mine") => {
-            Some(crate::services::space_entity_mining::handle_mine(ctx, session, bound_entry, args).await)
-        }
+        | ("dogmaIM", "Mine") => Some(
+            Box::pin(crate::services::space_entity_mining::handle_mine(
+                ctx,
+                session,
+                bound_entry,
+                args,
+            ))
+            .await,
+        ),
 
         _ => None,
     }
@@ -432,7 +440,7 @@ async fn execute_legacy_wormhole_jump(
     };
 
     let arrival_pos = dest_sig_pos + DVec3::new(2_000.0, 0.0, 0.0);
-    let outcome = crate::domain::transitions::relocate_character_in_space(
+    let outcome = Box::pin(crate::domain::transitions::relocate_character_in_space(
         ctx,
         Some(session),
         crate::domain::transitions::RelocateInSpaceRequest {
@@ -466,7 +474,7 @@ async fn execute_legacy_wormhole_jump(
             bind_beyonce: false,
             push_set_state: true,
         },
-    )
+    ))
     .await
     .map_err(crate::services::domain_err_to_rpc)?;
 

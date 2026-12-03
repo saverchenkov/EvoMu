@@ -911,7 +911,7 @@ async fn handle_slash_teleport(
         .map(|id| (id, false))
         .or_else(|| old_structure_id.map(|id| (id, true)));
     let sess_target = (target_cid == cid).then_some(session);
-    let outcome = crate::domain::transitions::relocate_character_in_space(
+    let outcome = Box::pin(crate::domain::transitions::relocate_character_in_space(
         ctx,
         sess_target,
         crate::domain::transitions::RelocateInSpaceRequest {
@@ -952,7 +952,7 @@ async fn handle_slash_teleport(
             bind_beyonce: false,
             push_set_state: false,
         },
-    )
+    ))
     .await
     .map_err(crate::services::domain_err_to_rpc)?;
     let updated_ch = outcome.updated_ch;

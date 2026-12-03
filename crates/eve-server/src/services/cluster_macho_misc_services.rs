@@ -883,7 +883,10 @@ pub async fn handle(
             ) {
                 return Some(res);
             }
-            crate::services::shipcaster_ops::handle(ctx, session, service, method, args, _kwargs).await
+            Box::pin(crate::services::shipcaster_ops::handle(
+                ctx, session, service, method, args, _kwargs,
+            ))
+            .await
         }
     }
 }
