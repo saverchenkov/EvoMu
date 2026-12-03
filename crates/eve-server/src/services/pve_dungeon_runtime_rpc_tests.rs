@@ -1088,6 +1088,28 @@ async fn t1_1515_pve193_strict_parser_rejects_all_malformed_inputs() {
             ])]))]),
         ),
         (
+            "zero trigger radius (0.0)",
+            PyRep::keyval([("triggers", PyRep::List(vec![PyRep::keyval([
+                ("kind", PyRep::String("approach".into())),
+                ("radius", PyRep::Real(0.0)),
+                ("action", PyRep::String("UnlockGate".into())),
+            ])]))]),
+        ),
+        (
+            "zero object radius (0.0)",
+            PyRep::keyval([("objects", PyRep::List(vec![PyRep::keyval([
+                ("typeID", PyRep::Integer(23)),
+                ("radius", PyRep::Real(0.0)),
+            ])]))]),
+        ),
+        (
+            "negative object radius (-1.0)",
+            PyRep::keyval([("objects", PyRep::List(vec![PyRep::keyval([
+                ("typeID", PyRep::Integer(23)),
+                ("radius", PyRep::Real(-1.0)),
+            ])]))]),
+        ),
+        (
             "out-of-bounds targetObjectIndex on OnApproach",
             PyRep::keyval([
                 ("objects", valid_obj.clone()),
@@ -1144,6 +1166,8 @@ async fn t1_1515_pve193_strict_parser_rejects_all_malformed_inputs() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t1_1515_pve204_multi_pilot_position_mwd_gate_lookup_and_transition_error_propagation() {
+    use crate::services::pve_dungeon_runtime::has_runtime_gate_target_for_ship;
+
     let sys_id: SolarSystemId = 30_000_142;
     let pilot_a: i64 = 90_151_570;
     let pilot_b: i64 = 90_151_571;
@@ -1165,20 +1189,26 @@ async fn t1_1515_pve204_multi_pilot_position_mwd_gate_lookup_and_transition_erro
 
     let sys_h = ctx.systems.get_or_spawn(sys_id);
     let r1_pos = [30_000_000.0, 0.0, 0.0];
-    let r1_gate_pos = [30_005_000.0, 0.0, 0.0];
+    let r1_gate_to_r2_pos = [30_005_000.0, 0.0, 0.0];
+    let r1_gate_to_r3_pos = [30_009_000.0, 0.0, 0.0];
     let r2_pos = [31_000_000.0, 0.0, 0.0];
     let r2_dest = [30_990_000.0, 0.0, 0.0];
+    let r3_pos = [32_000_000.0, 0.0, 0.0];
+    let r3_dest = [31_990_000.0, 0.0, 0.0];
     let inst_id: i64 = 959_204;
-    let r1_gate_id: i64 = 889_204_001;
+    let r1_gate_to_r2_id: i64 = 889_204_001;
+    let r1_gate_to_r3_id: i64 = 889_204_002;
     let (diff1_did, _) = find_difficulty1_and_any_dungeon(&ctx.sde);
 
+    // 3-room branching instance: Room 1 links to Room 2 (index 1, unentered sibling branch with
+    // disallow_mwd=true) and Room 3 (index 2, final room with disallow_mwd=false).
     with_dungeon_runtime_store(&ctx, |store| {
         store.instances.insert(
             inst_id,
             DungeonRuntimeInstance {
                 instance_id: inst_id,
                 dungeon_id: diff1_did,
-                dungeon_name: "Two Pilot Complex".into(),
+                dungeon_name: "Three Room Branching Complex".into(),
                 category: "Deadspace".into(),
                 archetype: "Deadspace".into(),
                 solar_system_id: sys_id,
@@ -1195,8 +1225,30 @@ async fn t1_1515_pve204_multi_pilot_position_mwd_gate_lookup_and_transition_erro
                         gate_destination_pos: [r1_pos[0] - 10_000.0, 0.0, 0.0],
                         gated: false,
                         disallow_mwd: Some(true),
-                        gate_ball_id: Some(r1_gate_id),
+                        gate_ball_id: Some(r1_gate_to_r2_id),
                         gate_locked: false,
+                        gate_links: vec![
+                            DungeonGateLink {
+                                gate_ball_id: Some(r1_gate_to_r2_id),
+                                gate_position: r1_gate_to_r2_pos,
+                                target_room_index: 1,
+                                destination_pos: r2_dest,
+                                locked: false,
+                                spawned: true,
+                                label: "Branch 2".into(),
+                                ..Default::default()
+                            },
+                            DungeonGateLink {
+                                gate_ball_id: Some(r1_gate_to_r3_id),
+                                gate_position: r1_gate_to_r3_pos,
+                                target_room_index: 2,
+                                destination_pos: r3_dest,
+                                locked: false,
+                                spawned: true,
+                                label: "Branch 3".into(),
+                                ..Default::default()
+                            },
+                        ],
                         spawned: true,
                         entered: true,
                         ..Default::default()
@@ -1204,9 +1256,23 @@ async fn t1_1515_pve204_multi_pilot_position_mwd_gate_lookup_and_transition_erro
                     DungeonRuntimeRoom {
                         room_index: 2,
                         room_id: 959_204_02,
-                        room_name: "MWD-Allowed Room 2".into(),
+                        room_name: "Unentered Sibling Room 2".into(),
                         position: r2_pos,
                         gate_destination_pos: r2_dest,
+                        gated: true,
+                        disallow_mwd: Some(true),
+                        gate_ball_id: None,
+                        gate_locked: false,
+                        spawned: false,
+                        entered: false,
+                        ..Default::default()
+                    },
+                    DungeonRuntimeRoom {
+                        room_index: 3,
+                        room_id: 959_204_03,
+                        room_name: "MWD-Allowed Final Room 3".into(),
+                        position: r3_pos,
+                        gate_destination_pos: r3_dest,
                         gated: true,
                         disallow_mwd: Some(false),
                         gate_ball_id: None,
@@ -1221,25 +1287,30 @@ async fn t1_1515_pve204_multi_pilot_position_mwd_gate_lookup_and_transition_erro
             },
         );
     });
-    let _ = sys_h
-        .spawn_ball(Ball {
-            id: r1_gate_id,
-            type_id: 17831,
-            position: DVec3::from_array(r1_gate_pos),
-            velocity: DVec3::ZERO,
-            max_velocity: 0.0,
-            inertia: 1.0,
-            mass: 1e7,
-            radius: 1_500.0,
-            speed_fraction: 0.0,
-            mode: MovementMode::Stop,
-        })
-        .await;
+    for (gid, gpos) in [
+        (r1_gate_to_r2_id, r1_gate_to_r2_pos),
+        (r1_gate_to_r3_id, r1_gate_to_r3_pos),
+    ] {
+        let _ = sys_h
+            .spawn_ball(Ball {
+                id: gid,
+                type_id: 17831,
+                position: DVec3::from_array(gpos),
+                velocity: DVec3::ZERO,
+                max_velocity: 0.0,
+                inertia: 1.0,
+                mass: 1e7,
+                radius: 1_500.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            })
+            .await;
+    }
     let _ = sys_h
         .spawn_ball(Ball {
             id: ship_b,
             type_id: 587,
-            position: DVec3::from_array(r1_gate_pos),
+            position: DVec3::from_array(r1_gate_to_r3_pos),
             velocity: DVec3::ZERO,
             max_velocity: 100.0,
             inertia: 1.0,
@@ -1249,7 +1320,7 @@ async fn t1_1515_pve204_multi_pilot_position_mwd_gate_lookup_and_transition_erro
             mode: MovementMode::Stop,
         })
         .await;
-    assert!(sys_h.set_ball_position(ship_a, DVec3::from_array(r1_gate_pos)).await);
+    assert!(sys_h.set_ball_position(ship_a, DVec3::from_array(r1_gate_to_r2_pos)).await);
 
     // PVE-204: Ship not in space fails cleanly with ShipNotInSpace and leaves DB state untouched.
     let mut sess_missing = sess_b.clone();
@@ -1258,7 +1329,7 @@ async fn t1_1515_pve204_multi_pilot_position_mwd_gate_lookup_and_transition_erro
         &ctx,
         &mut sess_missing,
         sys_id,
-        &[PyRep::Integer(r1_gate_id)],
+        &[PyRep::Integer(r1_gate_to_r2_id)],
     )
     .await
     .expect("gate target recognized")
@@ -1270,37 +1341,116 @@ async fn t1_1515_pve204_multi_pilot_position_mwd_gate_lookup_and_transition_erro
         "PVE-204: failed gate transition must not advance current_room_index"
     );
 
-    // Pilot B takes DNG-INST-<id> gate from Room 1 -> Room 2, advancing instance current_room_index to 2.
-    let dng_tag = [PyRep::String(format!("DNG-INST-{inst_id}"))];
+    // Pilot B takes DNG-INST-<id> gate from Room 1 -> Room 3 (jumping over Room 2), advancing
+    // instance current_room_index to 3 while leaving Room 2 unentered.
+    let dng_tag_str = format!("DNG-INST-{inst_id}");
+    let dng_tag = [PyRep::String(dng_tag_str.clone())];
     let b_rep = try_activate_dungeon_runtime_gate(&ctx, &mut sess_b, sys_id, &dng_tag)
         .await
         .expect("Pilot B gate handled")
-        .expect("Pilot B transitions to Room 2");
-    assert_eq!(b_rep.dict_get("roomIndex").and_then(|v| v.as_i64()), Some(2));
-
-    // PVE-204: Pilot A is STILL in Room 1 -> MWD MUST stay disallowed for Pilot A while ALLOWED for Pilot B in Room 2!
-    assert!(
-        is_ship_in_mwd_disallowed_dungeon_pocket(&ctx, sys_id, DVec3::from_array(r1_gate_pos)),
-        "PVE-204: Pilot A in Room 1 must still obey Room 1's disallow_mwd=true after Pilot B enters Room 2"
-    );
-    assert!(
-        !is_ship_in_mwd_disallowed_dungeon_pocket(&ctx, sys_id, DVec3::from_array(r2_dest)),
-        "PVE-204: Pilot B in Room 2 must obey Room 2's disallow_mwd=false"
+        .expect("Pilot B transitions to Room 3");
+    assert_eq!(b_rep.dict_get("roomIndex").and_then(|v| v.as_i64()), Some(3));
+    assert_eq!(
+        read_dungeon_runtime_store(&ctx, |s| s.instances[&inst_id].current_room_index),
+        3
     );
 
-    // PVE-204: Pilot A near Room 1's gate can STILL activate DNG-INST-<id> to enter Room 2 even though current_room_index==2!
+    // PVE-204: Unentered sibling branch Room 2 (`idx + 1 = 2 <= 3`, `entered == false`) MUST stay inactive.
+    assert!(
+        !is_ship_in_mwd_disallowed_dungeon_pocket(&ctx, sys_id, DVec3::from_array(r2_pos)),
+        "PVE-204: unentered sibling branch must remain inactive instead of matching idx + 1 <= current_room_index"
+    );
+
+    // PVE-204: Pilot A is STILL in Room 1 -> MWD stays disallowed for Pilot A while ALLOWED for Pilot B in Room 3!
+    assert!(
+        is_ship_in_mwd_disallowed_dungeon_pocket(&ctx, sys_id, DVec3::from_array(r1_gate_to_r2_pos)),
+        "PVE-204: Pilot A in Room 1 must still obey Room 1's disallow_mwd=true after Pilot B enters Room 3"
+    );
+    assert!(
+        !is_ship_in_mwd_disallowed_dungeon_pocket(&ctx, sys_id, DVec3::from_array(r3_dest)),
+        "PVE-204: Pilot B in Room 3 must obey Room 3's disallow_mwd=false"
+    );
+
+    // PVE-204: Position-aware has_runtime_gate_target_for_ship returns true for Pilot A in Room 1
+    // and false for Pilot B in final Room 3.
+    assert!(
+        has_runtime_gate_target_for_ship(&ctx, sys_id, None, Some(&dng_tag_str), Some(r1_gate_to_r2_pos)),
+        "PVE-204: trailing Pilot A in Room 1 must pass has_runtime_gate_target_for_ship"
+    );
+    assert!(
+        !has_runtime_gate_target_for_ship(&ctx, sys_id, None, Some(&dng_tag_str), Some(r3_dest)),
+        "PVE-204: lead Pilot B in final Room 3 must see no gate in has_runtime_gate_target_for_ship"
+    );
+
+    // PVE-204: Pilot A near Room 1's gate can STILL activate DNG-INST-<id> to enter Room 2 even though
+    // current_room_index==3, and current_room_index MUST NOT regress backwards from 3 to 2!
     let a_rep = try_activate_dungeon_runtime_gate(&ctx, &mut sess_a, sys_id, &dng_tag)
         .await
         .expect("PVE-204: Pilot A in Room 1 resolves Room 1 gate by ship position")
         .expect("Pilot A transitions to Room 2");
     assert_eq!(a_rep.dict_get("roomIndex").and_then(|v| v.as_i64()), Some(2));
-    // Pilot B in final Room 2 resolves None (no phantom gate).
+    assert_eq!(
+        read_dungeon_runtime_store(&ctx, |s| s.instances[&inst_id].current_room_index),
+        3,
+        "PVE-204: trailing pilot entering Room 2 must not regress current_room_index backwards from 3"
+    );
+    // Pilot B in final Room 3 resolves None (no phantom gate).
     assert!(
         try_activate_dungeon_runtime_gate(&ctx, &mut sess_b, sys_id, &dng_tag)
             .await
             .is_none(),
-        "Pilot B already in final Room 2 must see no exit gate"
+        "Pilot B already in final Room 3 must see no exit gate"
     );
+
+    // PVE-204: Nearby entry_gate_pos (base_pos[0] - 25_000, inside POCKET_RADIUS_M of Room 1) must
+    // preserve entry gate OutsideGateActivationRange when ship stands 3_000m outside entry gate on
+    // both 1-room and 2-room unentered dungeons (and for a trailing pilot after Room 1 is entered).
+    for (num_rooms, x_base) in [(1usize, 40_000_000.0), (2usize, 45_000_000.0)] {
+        let mut rooms_def = vec![PyRep::keyval([
+            ("roomName", PyRep::String("Entry Room 1".into())),
+            ("gateLocked", PyRep::Bool(false)),
+        ])];
+        if num_rooms == 2 {
+            rooms_def.push(PyRep::keyval([("roomName", PyRep::String("Inner Room 2".into()))]));
+        }
+        let mut kw = HashMap::new();
+        kw.insert("solarSystemID".into(), PyRep::Integer(i64::from(sys_id)));
+        kw.insert("dungeonID".into(), PyRep::Integer(i64::from(diff1_did)));
+        kw.insert("hasEntryGate".into(), PyRep::Bool(true));
+        kw.insert(
+            "position".into(),
+            PyRep::List(vec![PyRep::Real(x_base), PyRep::Real(0.0), PyRep::Real(0.0)]),
+        );
+        kw.insert("rooms".into(), PyRep::List(rooms_def));
+        let spawned = spawn_dungeon_instance(&ctx, pilot_a, Some(sys_id), &[], &kw)
+            .await
+            .expect("spawn entry-gated dungeon");
+        let entry_inst_id = spawned.dict_get("instanceID").and_then(|v| v.as_i64()).unwrap();
+        let entry_pos = read_dungeon_runtime_store(&ctx, |s| s.instances[&entry_inst_id].entry_gate_pos.unwrap());
+        let outside_pos = DVec3::new(entry_pos[0] - 3_000.0, entry_pos[1], entry_pos[2]);
+        assert!(sys_h.set_ball_position(ship_a, outside_pos).await);
+        let entry_tag = [PyRep::String(format!("DNG-INST-{entry_inst_id}"))];
+        let range_err = try_activate_dungeon_runtime_gate(&ctx, &mut sess_a, sys_id, &entry_tag)
+            .await
+            .expect("PVE-204: 3km outside nearby entry gate must resolve entry gate, not drop it")
+            .expect_err("3km outside entry gate must return OutsideGateActivationRange");
+        assert_eq!(range_err.code, "OutsideGateActivationRange");
+
+        // Move within range -> enters Room 1; trailing Pilot B 3km outside entry gate still gets OutsideGateActivationRange.
+        assert!(sys_h.set_ball_position(ship_a, DVec3::from_array(entry_pos)).await);
+        let entered_rep = try_activate_dungeon_runtime_gate(&ctx, &mut sess_a, sys_id, &entry_tag)
+            .await
+            .expect("entry gate activation handled")
+            .expect("Pilot A enters Room 1 via entry gate");
+        assert_eq!(entered_rep.dict_get("roomIndex").and_then(|v| v.as_i64()), Some(1));
+
+        assert!(sys_h.set_ball_position(ship_b, outside_pos).await);
+        let trailing_range_err = try_activate_dungeon_runtime_gate(&ctx, &mut sess_b, sys_id, &entry_tag)
+            .await
+            .expect("PVE-204: trailing pilot 3km outside entry gate must still resolve entry gate")
+            .expect_err("trailing pilot 3km outside entry gate must return OutsideGateActivationRange");
+        assert_eq!(trailing_range_err.code, "OutsideGateActivationRange");
+    }
 }
 
 #[cfg(test)]

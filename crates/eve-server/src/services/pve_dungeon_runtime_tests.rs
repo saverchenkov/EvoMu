@@ -2898,6 +2898,11 @@ fn t1_1515_r16_unified_deadspace_pocket_predicate_covers_homefront_missions_and_
     assert!(is_ship_in_deadspace_pocket(&ctx, sys_id, m_edge_in));
     assert!(!is_ship_in_deadspace_pocket(&ctx, sys_id, m_edge_out));
     assert_eq!(
+        find_active_dungeon_id_at_position(&ctx, sys_id, m_edge_in),
+        Some(995_101)
+    );
+    assert_eq!(find_active_dungeon_id_at_position(&ctx, sys_id, m_edge_out), None);
+    assert_eq!(
         check_deadspace_mwd_allowed(&ctx, sys_id, m_edge_in).unwrap_err().code,
         "ModuleNotAllowedInDeadspace"
     );
@@ -2985,6 +2990,20 @@ fn t1_1515_pve095_typed_warp_target_disambiguation_and_collision_rejection() {
     )
     .expect_err("PVE-095: colliding flat integer must fail closed");
     assert_eq!(ambig_err.code, EXPECTED_AMBIGUOUS_CODE);
+    assert!(
+        ambig_err.message.contains("DNG-INST-42001")
+            && ambig_err.message.contains("DNG-ROOM-42001")
+            && ambig_err.message.contains("DNG-TPL-42001"),
+        "PVE-095: ambiguity error must direct callers to working DNG-* prefixes under dungeon/location: {}",
+        ambig_err.message
+    );
+    assert!(
+        !ambig_err.message.contains("dungeon_instance")
+            && !ambig_err.message.contains("dungeon_room")
+            && !ambig_err.message.contains("dungeon_template"),
+        "PVE-095: ambiguity error must not advertise unwired CmdWarpToStuff stuff_type names: {}",
+        ambig_err.message
+    );
 
     // Typed resolver and explicit prefixes/stuff_types resolve strictly to the exact target namespace.
     assert_eq!(
@@ -3065,6 +3084,184 @@ fn t1_1515_pve095_typed_warp_target_disambiguation_and_collision_rejection() {
         .unwrap(),
         Some(glam::DVec3::new(20_000_000.0, 0.0, 0.0))
     );
+
+    // PVE-095: DungeonWarpTarget::Template must strictly match dungeon_id, never FW gate,
+    // insurgency/homefront/triglavian instance_id, drifter solar_system_id, or beacon_ball_id.
+    {
+        use crate::services::pve_incursion_sites::{IncursionSiteEntry, IncursionTaleRecord};
+        use crate::services::pve_special_sites::{
+            with_pve_special_reg, DrifterHiveRecord, DrifterHiveRoom, HomefrontSiteRecord,
+            TriglavianSiteRecord,
+        };
+        use eve_db::{PersistedInsurgencySiteRecord, SystemDynamicState};
+
+        let fw_gate_id: u32 = 61_001;
+        let ins_inst_id: u32 = 61_002;
+        let hf_inst_id: u32 = 61_003;
+        let trig_inst_id: u32 = 61_004;
+        let hive_beacon_id: u32 = 61_006;
+        let hf_tpl_id: u32 = 62_003;
+        let trig_tpl_id: u32 = 62_004;
+        let inc_tpl_id: u32 = 62_005;
+        let hive_tpl_id: u32 = 62_006;
+
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.system_states.insert(
+                sys_id,
+                SystemDynamicState {
+                    solar_system_id: sys_id,
+                    fw_complex_position: Some([99_000.0, 0.0, 0.0]),
+                    ..Default::default()
+                },
+            );
+            snap.fw_runtime.fw_complexes.insert(
+                i64::from(fw_gate_id),
+                (sys_id, "Small".into(), 500_001, 0.0, false),
+            );
+            snap.insurgency_runtime.insurgency_instances.push(
+                PersistedInsurgencySiteRecord {
+                    instance_id: i64::from(ins_inst_id),
+                    solar_system_id: sys_id,
+                    site_type: "Raid".into(),
+                    name: "Raid".into(),
+                    corruption_reward: 50.0,
+                    completed: false,
+                },
+            );
+        });
+        with_pve_special_reg(&ctx, |reg| {
+            reg.homefront_sites.insert(
+                sys_id,
+                vec![HomefrontSiteRecord {
+                    instance_id: i64::from(hf_inst_id),
+                    dungeon_id: hf_tpl_id,
+                    dungeon_name: "HF Isolation".into(),
+                    solar_system_id: sys_id,
+                    optimal_fleet_size: 5,
+                    base_pilot_isk: 1_000_000,
+                    completed: false,
+                    reward_paid_isk: 0,
+                    boss_npc_ball_id: 1,
+                    boss_type_id: 0,
+                }],
+            );
+            reg.triglavian_sites.insert(
+                sys_id,
+                vec![TriglavianSiteRecord {
+                    instance_id: i64::from(trig_inst_id),
+                    dungeon_id: trig_tpl_id,
+                    dungeon_name: "Trig Isolation".into(),
+                    solar_system_id: sys_id,
+                    faction_owner_id: 500_026,
+                    base_isk: 1_000_000,
+                    survey_db_drop: 0,
+                    completed: false,
+                    boss_npc_ball_id: 2,
+                    boss_type_id: 0,
+                    escort_ball_ids: vec![],
+                    escort_type_ids: vec![],
+                    beacon_ball_id: 0,
+                }],
+            );
+            reg.incursions.insert(
+                20_000_095,
+                IncursionTaleRecord {
+                    tale_id: 95,
+                    constellation_id: 20_000_095,
+                    constellation_name: "IsolationCon".into(),
+                    staging_solar_system_id: sys_id,
+                    vanguard_solar_system_ids: vec![sys_id],
+                    assault_solar_system_ids: vec![],
+                    hq_solar_system_id: sys_id,
+                    influence: 0.5,
+                    state: "Mobilizing".into(),
+                    mothership_spawned: false,
+                    mothership_defeated: false,
+                    sites: vec![IncursionSiteEntry {
+                        site_id: "INC-ISO-1".into(),
+                        dungeon_id: inc_tpl_id,
+                        dungeon_name: "Inc Isolation".into(),
+                        solar_system_id: sys_id,
+                        tier: "Vanguard".into(),
+                        min_pilots: 5,
+                        max_optimal_pilots: 10,
+                        base_isk: 10_000_000,
+                        base_concord_lp: 1_400,
+                        influence_delta: 0.01,
+                        locked_until_low_influence: false,
+                        completed_count: 0,
+                        boss_npc_ball_id: 3,
+                        boss_type_id: 2933,
+                        position: [77_000.0, 0.0, 0.0],
+                        escort_spawns: vec![],
+                        boss_destroyed: false,
+                        killer_char_id: None,
+                        killer_fleet_id: None,
+                    }],
+                    lockout_until_filetime: None,
+                    tale_stop_published: false,
+                },
+            );
+            reg.drifter_hives.insert(
+                sys_id,
+                DrifterHiveRecord {
+                    site_id: "HIVE-ISO".into(),
+                    dungeon_id: hive_tpl_id,
+                    dungeon_name: "Hive Isolation".into(),
+                    solar_system_id: sys_id,
+                    element_type_id: 34_575,
+                    element_name: "Antikythera".into(),
+                    current_room: 1,
+                    total_rooms: 3,
+                    warden_npc_ball_id: 9,
+                    cleared: false,
+                    rooms: vec![DrifterHiveRoom {
+                        room_index: 1,
+                        room_name: "Entry".into(),
+                        npc_ball_ids: vec![],
+                        npc_type_ids: vec![],
+                        beacon_ball_id: i64::from(hive_beacon_id),
+                        cleared: false,
+                        destroyed_npc_ball_ids: vec![],
+                    }],
+                },
+            );
+        });
+
+        for leaked_id in [
+            fw_gate_id,
+            ins_inst_id,
+            hf_inst_id,
+            trig_inst_id,
+            sys_id,
+            hive_beacon_id,
+        ] {
+            assert_eq!(
+                resolve_typed_dungeon_warp_target(
+                    &ctx,
+                    char_id,
+                    sys_id,
+                    DungeonWarpTarget::Template(DungeonTemplateId::new(leaked_id)),
+                )
+                .unwrap(),
+                None,
+                "PVE-095: Template({leaked_id}) must not leak into gate/instance/system/beacon namespaces"
+            );
+        }
+        for valid_tpl_id in [hf_tpl_id, trig_tpl_id, inc_tpl_id, hive_tpl_id] {
+            assert!(
+                resolve_typed_dungeon_warp_target(
+                    &ctx,
+                    char_id,
+                    sys_id,
+                    DungeonWarpTarget::Template(DungeonTemplateId::new(valid_tpl_id)),
+                )
+                .unwrap()
+                .is_some(),
+                "PVE-095: Template({valid_tpl_id}) must still resolve matching special-site dungeon_id"
+            );
+        }
+    }
 }
 
 #[test]

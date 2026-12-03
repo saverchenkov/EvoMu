@@ -185,6 +185,23 @@ pub(crate) fn room_is_entered(room: &DungeonRuntimeRoom) -> bool {
     room.spawned && room.entered
 }
 
+/// Returns `true` when `room` is active for pilot position/gate resolution (`PVE-204`):
+/// either the room has been physically entered, `inst.current_room_index` specifically
+/// points to `room.room_index`, or `inst.current_room_index == 1` points to a 0-indexed
+/// outer room (`r_idx == 0 && room.room_index == 0`) before `entered` is flagged
+/// (preserving unentered sibling branches as inactive).
+#[inline]
+pub(crate) fn is_dungeon_room_active(
+    inst: &DungeonRuntimeInstance,
+    r_idx: usize,
+    room: &DungeonRuntimeRoom,
+) -> bool {
+    room.entered
+        || (inst.current_room_index > 0
+            && (room.room_index == inst.current_room_index
+                || (r_idx == 0 && room.room_index == 0 && inst.current_room_index == 1)))
+}
+
 pub(crate) fn record_dungeon_actor(inst: &mut DungeonRuntimeInstance, char_id: i64) {
     if char_id > 0 { inst.last_actor_char_id = char_id; }
 }
@@ -365,8 +382,8 @@ fn gate_match_from_spec(instance_id: i64, src_idx: usize, spec: RoomGateSpec, fa
     }
 }
 
-/// Single authoritative gate lookup used by both `pve_exploration::ActivateAccelerationGate`
-/// dispatch and `try_activate_dungeon_runtime_gate` (`I4`, `OWN-R5-03`).
+/// Single authoritative gate lookup used by unit tests (`I4`, `OWN-R5-03`).
+#[cfg(test)]
 pub(crate) fn resolve_runtime_gate_in_snap(
     snap: &WorldStateSnapshot, sys_id: SolarSystemId, arg_int: Option<i64>, arg_str: Option<&str>,
 ) -> Option<RuntimeGateMatch> {
@@ -429,6 +446,9 @@ pub(crate) fn resolve_runtime_gate_for_ship_in_snap(
                     }
                     let mut containing_room: Option<(f64, usize)> = None;
                     for (r_idx, r) in inst.rooms.iter().enumerate() {
+                        if !is_dungeon_room_active(inst, r_idx, r) {
+                            continue;
+                        }
                         let room_d = dist3(ship_pos, r.position);
                         if room_contains_pocket_pos(inst, r_idx, r, ship_pos, POCKET_RADIUS_M)
                             && containing_room.is_none_or(|(bd, _)| room_d < bd)
@@ -443,20 +463,26 @@ pub(crate) fn resolve_runtime_gate_for_ship_in_snap(
                         }
                     }
                     if let Some((d, m)) = best_gate {
-                        if d <= GATE_ACTIVATION_RANGE_M || containing_room.is_none() {
+                        let unentered_dungeon = inst.current_room_index == 0
+                            && !inst.rooms.first().is_some_and(|r| r.entered);
+                        let is_closer_entry_gate = m.source_room_vec_idx.is_none()
+                            && (unentered_dungeon
+                                || containing_room.is_none_or(|(room_d, _)| d < room_d));
+                        if d <= GATE_ACTIVATION_RANGE_M
+                            || containing_room.is_none()
+                            || is_closer_entry_gate
+                        {
                             return Some(m);
                         }
-                        if let Some((_, r_idx)) = containing_room {
-                            let specs = collect_room_gate_specs(inst, r_idx);
-                            if let Some(spec) = specs.into_iter().min_by(|a, b| {
-                                dist3(ship_pos, a.gate_position)
-                                    .total_cmp(&dist3(ship_pos, b.gate_position))
-                            }) {
-                                return Some(gate_match_from_spec(inst.instance_id, r_idx, spec, 0));
-                            }
-                            return None;
+                        let (_, r_idx) = containing_room.expect("checked is_none above");
+                        let specs = collect_room_gate_specs(inst, r_idx);
+                        if let Some(spec) = specs.into_iter().min_by(|a, b| {
+                            dist3(ship_pos, a.gate_position)
+                                .total_cmp(&dist3(ship_pos, b.gate_position))
+                        }) {
+                            return Some(gate_match_from_spec(inst.instance_id, r_idx, spec, 0));
                         }
-                        return Some(m);
+                        return None;
                     }
                     if let Some((_, r_idx)) = containing_room {
                         if let Some(spec) = collect_room_gate_specs(inst, r_idx).into_iter().next() {
@@ -496,11 +522,33 @@ pub(crate) fn resolve_runtime_gate_for_ship_in_snap(
 pub fn has_runtime_gate_target(
     ctx: &ServerContext, sys_id: SolarSystemId, gate_ball_arg: Option<i64>, gate_str_arg: Option<&str>,
 ) -> bool {
+    has_runtime_gate_target_for_ship(ctx, sys_id, gate_ball_arg, gate_str_arg, None)
+}
+
+/// Position-aware variant of [`has_runtime_gate_target`] (`PVE-204`) so multi-pilot instances
+/// evaluate `DNG-INST-<id>` gate eligibility at the activating pilot's live coordinates.
+pub fn has_runtime_gate_target_for_ship(
+    ctx: &ServerContext,
+    sys_id: SolarSystemId,
+    gate_ball_arg: Option<i64>,
+    gate_str_arg: Option<&str>,
+    ship_pos_opt: Option<[f64; 3]>,
+) -> bool {
     ctx.db.with_snapshot(|snap| {
-        resolve_runtime_gate_in_snap(snap, sys_id, gate_ball_arg, gate_str_arg).is_some()
+        resolve_runtime_gate_for_ship_in_snap(
+            snap,
+            sys_id,
+            gate_ball_arg,
+            gate_str_arg,
+            ship_pos_opt,
+        )
+        .is_some()
             || gate_ball_arg.is_some_and(|gate_id| {
                 snap.dungeon_runtime.homefront_runtimes.values().any(|r| {
-                    r.solar_system_id == sys_id && r.outer_gate_ball_id == gate_id && !r.completed && !r.failed
+                    r.solar_system_id == sys_id
+                        && r.outer_gate_ball_id == gate_id
+                        && !r.completed
+                        && !r.failed
                 })
             })
     })
@@ -1313,11 +1361,10 @@ pub fn resolve_typed_dungeon_warp_target(
             ) {
                 return Ok(Some(pos));
             }
-            Ok(ops::resolve_fw_or_special_warp_target(
+            Ok(ops::resolve_special_site_warp_target_by_template(
                 ctx,
                 sys_id,
-                i64::from(tpl_id.as_u32()),
-                None,
+                tpl_id,
             ))
         }
         DungeonWarpTarget::SiteKey(key) => {
@@ -1546,7 +1593,7 @@ pub fn resolve_deadspace_or_escalation_warp_target(
             let distinct_instances: HashSet<i64> = accessible.iter().map(|(_, iid, _)| *iid).collect();
             if distinct_namespaces.len() > 1 && distinct_instances.len() > 1 {
                 let msg = format!(
-                    "Warp target {target_id} matches multiple dungeon namespaces; specify a typed stuff_type (dungeon_instance, dungeon_room, or dungeon_template)"
+                    "Warp target {target_id} matches multiple dungeon namespaces; specify DNG-INST-{target_id}, DNG-ROOM-{target_id}, or DNG-TPL-{target_id} under stuff_type 'dungeon' or 'location'"
                 );
                 return Err(BridgeRpcError::with_client_error(
                     "AmbiguousDungeonWarpTarget",

@@ -111,33 +111,64 @@ pub(crate) fn resolve_fw_or_special_warp_target(
     target_id: i64,
     target_str_opt: Option<&str>,
 ) -> Option<DVec3> {
-    let fw_pos = ctx.db.with_snapshot(|snap| {
-        let has_fw = snap
-            .fw_runtime
-            .fw_complexes
-            .iter()
-            .any(|(&gid, (csys, _, _, _, done))| gid == target_id && *csys == sys_id && !*done)
-            || snap
-                .insurgency_runtime
-                .insurgency_instances
+    resolve_fw_or_special_warp_target_inner(ctx, sys_id, target_id, target_str_opt, false)
+}
+
+/// Resolves special-site warp coordinates strictly by `DungeonTemplateId` (`dungeon_id`)
+/// so `DungeonWarpTarget::Template` never matches FW gate, instance, system, or beacon IDs (`PVE-095`).
+pub(super) fn resolve_special_site_warp_target_by_template(
+    ctx: &ServerContext,
+    sys_id: SolarSystemId,
+    tpl_id: DungeonTemplateId,
+) -> Option<DVec3> {
+    resolve_fw_or_special_warp_target_inner(
+        ctx,
+        sys_id,
+        i64::from(tpl_id.as_u32()),
+        None,
+        true,
+    )
+}
+
+fn resolve_fw_or_special_warp_target_inner(
+    ctx: &ServerContext,
+    sys_id: SolarSystemId,
+    target_id: i64,
+    target_str_opt: Option<&str>,
+    template_only: bool,
+) -> Option<DVec3> {
+    if !template_only {
+        let fw_pos = ctx.db.with_snapshot(|snap| {
+            let has_fw = snap
+                .fw_runtime
+                .fw_complexes
                 .iter()
-                .any(|s| s.instance_id == target_id && s.solar_system_id == sys_id && !s.completed);
-        has_fw
-            .then(|| {
-                snap.system_states
-                    .get(&sys_id)
-                    .and_then(|st| st.fw_complex_position)
-                    .map(DVec3::from_array)
-            })
-            .flatten()
-    });
-    if fw_pos.is_some() {
-        return fw_pos;
+                .any(|(&gid, (csys, _, _, _, done))| gid == target_id && *csys == sys_id && !*done)
+                || snap
+                    .insurgency_runtime
+                    .insurgency_instances
+                    .iter()
+                    .any(|s| s.instance_id == target_id && s.solar_system_id == sys_id && !s.completed);
+            has_fw
+                .then(|| {
+                    snap.system_states
+                        .get(&sys_id)
+                        .and_then(|st| st.fw_complex_position)
+                        .map(DVec3::from_array)
+                })
+                .flatten()
+        });
+        if fw_pos.is_some() {
+            return fw_pos;
+        }
     }
     let matched_special = crate::services::pve_special_sites::read_pve_special_reg(ctx, |reg| {
         if let Some(hf) = reg.homefront_sites.get(&sys_id).and_then(|v| {
-            v.iter()
-                .find(|s| !s.completed && (s.instance_id == target_id || i64::from(s.dungeon_id) == target_id))
+            v.iter().find(|s| {
+                !s.completed
+                    && (i64::from(s.dungeon_id) == target_id
+                        || (!template_only && s.instance_id == target_id))
+            })
         }) {
             return (
                 Some(DVec3::new(
@@ -149,8 +180,11 @@ pub(crate) fn resolve_fw_or_special_warp_target(
             );
         }
         if let Some(tr) = reg.triglavian_sites.get(&sys_id).and_then(|v| {
-            v.iter()
-                .find(|s| !s.completed && (s.instance_id == target_id || i64::from(s.dungeon_id) == target_id))
+            v.iter().find(|s| {
+                !s.completed
+                    && (i64::from(s.dungeon_id) == target_id
+                        || (!template_only && s.instance_id == target_id))
+            })
         }) {
             return (
                 Some(crate::services::pve_special_sites::triglavian_site_position(
@@ -166,8 +200,8 @@ pub(crate) fn resolve_fw_or_special_warp_target(
         {
             if let Some(s) = inc.sites.iter().find(|s| {
                 s.solar_system_id == sys_id
-                    && (target_str_opt == Some(s.site_id.as_str())
-                        || i64::from(s.dungeon_id) == target_id)
+                    && (i64::from(s.dungeon_id) == target_id
+                        || (!template_only && target_str_opt == Some(s.site_id.as_str())))
             }) {
                 return (Some(DVec3::from_array(s.position)), None);
             }
@@ -176,11 +210,12 @@ pub(crate) fn resolve_fw_or_special_warp_target(
             !h.cleared
                 && ((target_id > 0
                     && (i64::from(h.dungeon_id) == target_id
-                        || i64::from(h.solar_system_id) == target_id
-                        || h.rooms.first().is_some_and(|r| {
-                            r.beacon_ball_id > 0 && r.beacon_ball_id == target_id
-                        })))
-                    || target_str_opt == Some(h.site_id.as_str()))
+                        || (!template_only
+                            && (i64::from(h.solar_system_id) == target_id
+                                || h.rooms.first().is_some_and(|r| {
+                                    r.beacon_ball_id > 0 && r.beacon_ball_id == target_id
+                                })))))
+                    || (!template_only && target_str_opt == Some(h.site_id.as_str())))
         }) {
             return (None, Some(h.clone()));
         }
@@ -199,30 +234,33 @@ pub(super) fn find_active_dungeon_id_at_position(
     sys_id: SolarSystemId,
     pos: [f64; 3],
 ) -> Option<u32> {
-    let runtime_did = read_dungeon_runtime_store(ctx, |store| {
-        if let Some(did) = store.instances.values().find_map(|inst| {
-            if instance_is_finished(inst) || inst.solar_system_id != sys_id {
-                return None;
-            }
-            let near_entry = inst
-                .entry_gate_pos
-                .is_some_and(|ep| dist3(pos, ep) <= POCKET_RADIUS_M);
-            let near_room = inst
-                .rooms
-                .iter()
-                .enumerate()
-                .any(|(r_idx, r)| room_contains_pocket_pos(inst, r_idx, r, pos, POCKET_RADIUS_M));
-            (near_entry || near_room).then_some(inst.dungeon_id)
+    let now_unix = ctx.now_unix();
+    let runtime_did = ctx.db.with_snapshot(|snap| {
+        if let Some(did) = snap.dungeon_runtime.instances.values().find_map(|inst| {
+            (!instance_is_finished(inst)
+                && inst.solar_system_id == sys_id
+                && inst
+                    .entry_gate_pos
+                    .is_some_and(|ep| dist3(pos, ep) <= POCKET_RADIUS_M))
+            .then_some(inst.dungeon_id)
         }) {
             return Some(did);
         }
-        store.homefront_runtimes.values().find_map(|hf| {
-            (!hf.completed
-                && !hf.failed
-                && hf.solar_system_id == sys_id
-                && dist3(pos, hf.pocket_position) <= POCKET_RADIUS_M)
-                .then_some(hf.blueprint.dungeon_id)
-        })
+        match find_deadspace_pocket_in_snap(snap, sys_id, pos, now_unix) {
+            Some(DeadspacePocketMatch::DungeonRoom { instance_id, .. }) => snap
+                .dungeon_runtime
+                .instances
+                .get(&instance_id)
+                .map(|inst| inst.dungeon_id),
+            Some(DeadspacePocketMatch::HomefrontPocket { dungeon_id, .. }) => Some(dungeon_id),
+            Some(DeadspacePocketMatch::MissionPocket { template_id, .. }) => ctx
+                .sde
+                .missions
+                .get(&template_id)
+                .and_then(|t| t.dungeon_id)
+                .filter(|&d| d > 0),
+            None => None,
+        }
     });
     if runtime_did.is_some() {
         return runtime_did;

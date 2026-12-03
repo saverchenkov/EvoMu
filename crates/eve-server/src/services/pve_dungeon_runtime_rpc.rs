@@ -256,6 +256,7 @@ pub async fn try_activate_dungeon_runtime_gate(
     };
 
     // Move ship ball to the acceleration gate's landing destination and propagate transition errors (`PVE-204`).
+    let prev_ship_pos = ship_ball.position;
     let dest_vec = DVec3::from_array(dest_pos);
     if !sys_handle.set_ball_position(ship_id, dest_vec).await {
         return Some(Err(BridgeRpcError::ship_not_in_space(
@@ -271,6 +272,7 @@ pub async fn try_activate_dungeon_runtime_gate(
         .await
         .is_err()
     {
+        let _ = sys_handle.set_ball_position(ship_id, prev_ship_pos).await;
         return Some(Err(BridgeRpcError::ship_not_in_space(
             ship_id,
             Some(char_id),
@@ -283,8 +285,10 @@ pub async fn try_activate_dungeon_runtime_gate(
         if let Some(inst) = snap.dungeon_runtime.instances.get_mut(&instance_id) {
             if !instance_is_finished(inst) {
                 record_dungeon_actor(inst, char_id);
-                inst.current_room_index = next_room_index;
-                inst.active_objective_id = room_obj_id;
+                if next_room_index >= inst.current_room_index {
+                    inst.active_objective_id = room_obj_id;
+                }
+                inst.current_room_index = inst.current_room_index.max(next_room_index);
             }
         }
         snap.item_positions.insert(ship_id, dest_pos);
@@ -401,12 +405,12 @@ fn parse_strict_finite_radius(
             let Some(val) = rep.as_f64() else {
                 return Err(invalid_dungeon_def(format!("{field} must be numeric")));
             };
-            if !val.is_finite() || val < 0.0 {
+            if !val.is_finite() || val <= 0.0 {
                 return Err(invalid_dungeon_def(format!(
-                    "{field} must be finite and non-negative"
+                    "{field} must be finite and positive"
                 )));
             }
-            Ok(val.clamp(0.0, 1_000_000.0))
+            Ok(val.min(1_000_000.0))
         }
     }
 }
@@ -984,7 +988,7 @@ pub(crate) fn resolve_rooms_and_objectives_with_content_fallback_db(
         source = "SDE synthetic fallback (no authored wiki entry matched)",
         dungeon_id,
         dungeon_name = %dungeon_name,
-        "Using synthetic SDE 2-room deadspace dungeon template"
+        "Using synthetic SDE deadspace dungeon template"
     );
     (
         build_sde_deadspace_rooms_db(sde, db, sys_id, dungeon_id, dungeon_name, base_pos, has_entry_gate),
@@ -1120,6 +1124,8 @@ fn sde_gas_cloud_radius_m(sde: &eve_sde::SdeRegistry, gas_type_id: u32) -> f64 {
 /// (`sde.dungeon_gas_types`) into their corresponding rooms (`PVE-099`, `PVE-206`), honoring full
 /// SDE `asteroid_count`s, exact SDE `room_id` assignments without 2-room folding, and SDE-derived
 /// radii while preserving index `0` beacon/container objects.
+/// DERIVED: golden-angle spiral placement offsets, `ore_units = 5_000`, `DEFAULT_SDE_GAS_CLOUD_UNITS = 2_000`,
+/// and `* 18.0` / `* 15.0` visual radius scaling are server-derived geometry approximations over SDE type fields.
 fn append_sde_dungeon_environmental_objects(
     sde: &eve_sde::SdeRegistry,
     dungeon_id: u32,
@@ -2268,11 +2274,8 @@ fn resolve_current_pocket_room_at_pos(
         .iter()
         .enumerate()
         .filter(|&(idx, r)| {
-            let room_active = r.entered
-                || (inst.current_room_index > 0
-                    && (r.room_index == inst.current_room_index
-                        || idx + 1 <= inst.current_room_index));
-            room_active && room_contains_ship_pos(inst, idx, r, ship_pos)
+            super::pve_dungeon_runtime::is_dungeon_room_active(inst, idx, r)
+                && room_contains_ship_pos(inst, idx, r, ship_pos)
         })
         .min_by(|(_, a), (_, b)| {
             dist3(ship_arr, a.position).total_cmp(&dist3(ship_arr, b.position))
