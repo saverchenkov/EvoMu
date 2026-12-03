@@ -116,7 +116,7 @@ pub async fn handle(
             let Some(sys_id) = session.solar_system_id else {
                 return Some(Err(BridgeRpcError { code: "NoSolarSystem".into(), message: "Session has no active solar system".into(), client_error: None }));
             };
-            let res: Result<Vec<(i64, u32, u32, u32, bool, i64)>, BridgeRpcError> = ctx.db.try_with_mut_snapshot(|snap| {
+            let res: Result<Vec<(i64, u32, u32, u32, bool, i64, Option<String>)>, BridgeRpcError> = ctx.db.try_with_mut_snapshot(|snap| {
                 let mut metas = Vec::new();
                 for &tid in &target_ids {
                     let Some(it) = snap.items.get(&tid).cloned() else {
@@ -133,9 +133,11 @@ pub async fn handle(
                         return Err(BridgeRpcError { code: "InvalidItemType".into(), message: "Only wrecks and containers in space can be abandoned".into(), client_error: None });
                     }
                     let is_empty = !snap.items.values().any(|c| c.location_id == tid);
-                    metas.push((tid, it.type_id, grp, cat, is_empty, it.owner_id));
+                    let display_name =
+                        crate::sp6_lifecycle::resolve_space_item_display_name(snap, &ctx.sde, tid, it.type_id);
+                    metas.push((tid, it.type_id, grp, cat, is_empty, it.owner_id, display_name));
                 }
-                for &(tid, _, _, _, _, _) in &metas {
+                for &(tid, _, _, _, _, _, _) in &metas {
                     if let Some(it) = snap.items.get_mut(&tid) {
                         it.owner_id = 0;
                         it.version += 1;
@@ -162,7 +164,7 @@ pub async fn handle(
             match res {
                 Ok(metas) => {
                     let sys_handle_opt = ctx.systems.get_handle(sys_id);
-                    for &(tid, type_id, grp, cat, is_empty, prev_owner_id) in &metas {
+                    for (tid, type_id, grp, cat, is_empty, prev_owner_id, display_name) in metas {
                         if let Some(ref sys_handle) = sys_handle_opt {
                             let _ = sys_handle
                                 .change_slim_item(
@@ -175,11 +177,14 @@ pub async fn handle(
                                         corp_id: 0,
                                         alliance_id: 0,
                                         security_status: 0.0,
-                                        is_cloaked: false, ..Default::default()
+                                        is_cloaked: false,
+                                        name: display_name.clone(),
+                                        ..Default::default()
                                     },
                                 )
                                 .await;
                         }
+                        let slim_name = display_name.unwrap_or_default();
                         let build_slim_kv = |owner: i64| {
                             crate::router::notify_registry::SlimItemKeyVal::for_space_ship(
                                 crate::router::notify_registry::SpaceShipSlimFields {
@@ -191,7 +196,7 @@ pub async fn handle(
                                     char_id: None,
                                     corp_id: None,
                                     alliance_id: None,
-                                    name: String::new(),
+                                    name: slim_name.clone(),
                                 },
                             )
                             .with_extra_pairs([

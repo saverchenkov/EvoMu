@@ -261,12 +261,31 @@ async fn spawn_sleeper_sentry_tower_and_drop_site_loot_into_space_core_work() {
         25,
     )
     .await;
-    ctx.db.with_snapshot(|snap| {
+    let container_id = ctx.db.with_snapshot(|snap| {
         let loot_item = &snap.items[&loot_id];
         assert_eq!(loot_item.type_id, 34);
         assert_eq!(loot_item.quantity, 25);
         assert_eq!(snap.items[&loot_item.location_id].type_id, 3293);
+        loot_item.location_id
     });
+    let expected_container_name = ctx
+        .sde
+        .types
+        .get(&3293)
+        .expect("container type 3293 in SDE")
+        .name
+        .clone();
+    assert!(!expected_container_name.is_empty());
+    let sys_handle = ctx.systems.get_handle(sys_id).expect("live system");
+    let slim = sys_handle
+        .get_ball_slim_item(container_id)
+        .await
+        .unwrap()
+        .expect("container SlimItem");
+    assert_eq!(
+        slim.dict_get("name"),
+        Some(&eve_proto::PyRep::String(expected_container_name))
+    );
 }
 
 #[tokio::test]

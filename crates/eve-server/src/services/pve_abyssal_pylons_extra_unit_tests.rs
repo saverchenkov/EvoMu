@@ -971,3 +971,70 @@ async fn fitted_ship_ball_sde_zero_filter_boundary_escalation_defer_and_death_ho
     assert_eq!(sup_hits, 2);
     assert_eq!(trk_hits, 2);
 }
+
+#[test]
+fn abyssal_boundary_non_db_pod_fallback_populates_sde_capsule_name() {
+    let sde = shared_sde();
+    let expected_cap_name = sde
+        .types
+        .get(&670)
+        .expect("Capsule 670 in SDE")
+        .name
+        .clone();
+    assert_eq!(expected_cap_name, "Capsule");
+
+    let ab_sys = 32_000_004_u32;
+    let ship_id = 1_090_000_001_i64;
+    let cap_id = ship_id + 900_000_000;
+    let mut bp = Ballpark::new(ab_sys);
+    bp.set_ball_slim_meta(
+        ship_id,
+        eve_destiny::SlimItemMeta {
+            group_id: 25,
+            category_id: 6,
+            owner_id: 90_000_001,
+            char_id: Some(90_000_001),
+            ..Default::default()
+        },
+    );
+    bp.add_ball(Ball {
+        id: ship_id,
+        type_id: 587,
+        position: DVec3::new(-3_000_000.0, 0.0, 0.0),
+        velocity: DVec3::ZERO,
+        max_velocity: 300.0,
+        inertia: 1.0,
+        mass: 1_000_000.0,
+        radius: 40.0,
+        speed_fraction: 0.0,
+        mode: MovementMode::Stop,
+    });
+    bp.combat_states.insert(
+        ship_id,
+        CombatState {
+            structure_hp: 100.0,
+            max_structure_hp: 100.0,
+            structure_resonance: [0.2, 0.4, 0.6, 0.8],
+            ..Default::default()
+        },
+    );
+
+    let destroyed = step_abyssal_hazards_and_pylons_in_ballpark_for_tick(
+        &mut bp,
+        Some(sde.as_ref()),
+        None,
+        ab_sys,
+    );
+    assert_eq!(destroyed, vec![ship_id]);
+    let cap_meta = bp
+        .ball_slim_meta
+        .get(&cap_id)
+        .expect("fallback boundary capsule SlimItemMeta");
+    assert_eq!(cap_meta.name.as_deref(), Some("Capsule"));
+    let cap_ball = bp.balls.get(&cap_id).expect("fallback boundary capsule ball");
+    let cap_slim = eve_destiny::wire::encode_slim_item_with_park(Some(&bp), cap_ball, cap_meta);
+    assert_eq!(
+        cap_slim.dict_get("name"),
+        Some(&eve_proto::PyRep::String("Capsule".into()))
+    );
+}
