@@ -385,15 +385,12 @@ pub(crate) fn is_probe_compatible_with_launcher(
     if !is_combat_scanner_probe(sde, probe_type_id) {
         return true;
     }
-    if matches!(launcher_type_id, 17938 | 28758 | 30651) {
-        return false;
-    }
     match (
         sde.types.get(&launcher_type_id).map(|t| t.capacity),
         sde.types.get(&probe_type_id).map(|t| t.volume),
     ) {
         (Some(cap), Some(vol)) if cap > 0.0 && vol > 0.0 => cap + 1e-6 >= vol,
-        _ => true,
+        _ => false,
     }
 }
 
