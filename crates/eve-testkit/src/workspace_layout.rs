@@ -51,26 +51,17 @@ impl CrateSourceRoot {
         self.crate_name == PRIMARY_SERVER_CRATE
     }
 
-    /// Formats the canonical ratchet/report key for a file relative to `src/`:
-    /// - for `eve-server`, `<rel_in_src>` (matching pre-Step-5b baselines and `tighten_ratchets.py`);
-    /// - for any split sibling crate, `crates/<crate_name>/src/<rel_in_src>`.
+    /// Formats the canonical repo-relative ratchet/report key for a file relative to `src/`:
+    /// always `crates/<crate_name>/src/<rel_in_src>` (including for `eve-server`, `#1679` Step 5b).
     pub fn ratchet_key_for_src_rel(&self, rel_in_src: &str) -> String {
-        if self.is_primary_server() {
-            rel_in_src.to_string()
-        } else {
-            self.repo_rel_for_src_rel(rel_in_src)
-        }
+        self.repo_rel_for_src_rel(rel_in_src)
     }
 
-    /// Formats the canonical ratchet/report key for a file under `src/services/`:
-    /// - for `eve-server`, `<rel_in_services>` (matching `quantity_cast_ratchet.json`);
-    /// - for any split sibling crate, `crates/<crate_name>/src/services/<rel_in_services>`.
+    /// Formats the canonical repo-relative ratchet/report key for a file under `src/services/`:
+    /// always `crates/<crate_name>/src/services/<rel_in_services>` (including for `eve-server`,
+    /// `#1679` Step 5b).
     pub fn ratchet_key_for_services_rel(&self, rel_in_services: &str) -> String {
-        if self.is_primary_server() {
-            rel_in_services.to_string()
-        } else {
-            format!("crates/{}/src/services/{rel_in_services}", self.crate_name)
-        }
+        format!("crates/{}/src/services/{rel_in_services}", self.crate_name)
     }
 
     /// Always formats the repo-relative `crates/<crate_name>/src/<rel_in_src>` path.
@@ -691,6 +682,29 @@ mod tests {
         let scan_err =
             resolve_it_scan_roots(&missing.0).expect_err("missing IT scan roots must fail loudly");
         assert!(scan_err.contains("eve-server-it") && scan_err.contains("eve-server"));
+    }
+
+    #[test]
+    fn ratchet_keys_are_always_repo_relative_for_primary_and_sibling_crates() {
+        for crate_name in ["eve-server", "eve-quasar-grpc", "eve-esi", "eve-server-bin"] {
+            let root = CrateSourceRoot {
+                crate_name: crate_name.to_string(),
+                crate_dir: PathBuf::from(format!("crates/{crate_name}")),
+                src_dir: PathBuf::from(format!("crates/{crate_name}/src")),
+            };
+            assert_eq!(
+                root.ratchet_key_for_src_rel("services/market_orders.rs"),
+                format!("crates/{crate_name}/src/services/market_orders.rs")
+            );
+            assert_eq!(
+                root.ratchet_key_for_src_rel("main.rs"),
+                format!("crates/{crate_name}/src/main.rs")
+            );
+            assert_eq!(
+                root.ratchet_key_for_services_rel("market_orders.rs"),
+                format!("crates/{crate_name}/src/services/market_orders.rs")
+            );
+        }
     }
 
     #[test]

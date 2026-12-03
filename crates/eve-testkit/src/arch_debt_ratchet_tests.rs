@@ -47,11 +47,11 @@ mod tests {
     assert!(!fold_rule.zero_required);
     assert_eq!(fold_rule.owning_issue, Some(1194));
     let expected_fold_files: std::collections::BTreeSet<&str> = [
-        "services/corp_registry_ops.rs",
-        "services/fleet_social_corp_gov.rs",
-        "services/fleet_social_corp_tail.rs",
-        "services/fleet_social_corp_tail_dispatch.rs",
-        "services/fleet_social_corps.rs",
+        "crates/eve-server/src/services/corp_registry_ops.rs",
+        "crates/eve-server/src/services/fleet_social_corp_gov.rs",
+        "crates/eve-server/src/services/fleet_social_corp_tail.rs",
+        "crates/eve-server/src/services/fleet_social_corp_tail_dispatch.rs",
+        "crates/eve-server/src/services/fleet_social_corps.rs",
     ]
     .into_iter()
     .collect();
@@ -64,14 +64,14 @@ mod tests {
     assert_eq!(
         report.patterns["handler_corp_grant_promotion"]
             .per_file
-            .get("services/bad.rs"),
+            .get("crates/eve-server/src/services/bad.rs"),
         Some(&2)
     );
     assert_eq!(report.patterns["corp_grant_fold_call_sites"].occurrences, 1);
     assert_eq!(
         report.patterns["corp_grant_fold_call_sites"]
             .per_file
-            .get("services/bad.rs"),
+            .get("crates/eve-server/src/services/bad.rs"),
         Some(&1)
     );
 
@@ -255,13 +255,28 @@ mod tests {
     let report = scan_arch_debt_in_dir(&src).expect("scan 1342 ratchets");
     let ext_rule = &report.patterns["actor_state_locks_outside_system_actor"];
     assert_eq!(ext_rule.occurrences, 2);
-    assert_eq!(ext_rule.per_file.get("services/ext.rs"), Some(&2));
-    assert!(!ext_rule.per_file.contains_key("system_actor/sample.rs"));
+    assert_eq!(
+        ext_rule.per_file.get("crates/eve-server/src/services/ext.rs"),
+        Some(&2)
+    );
+    assert!(!ext_rule
+        .per_file
+        .contains_key("crates/eve-server/src/system_actor/sample.rs"));
 
     let sync_rule = &report.patterns["system_handle_sync_lock_helpers"];
     assert_eq!(sync_rule.occurrences, 4);
-    assert_eq!(sync_rule.per_file.get("services/ext.rs"), Some(&2));
-    assert_eq!(sync_rule.per_file.get("system_actor/sample.rs"), Some(&2));
+    assert_eq!(
+        sync_rule
+            .per_file
+            .get("crates/eve-server/src/services/ext.rs"),
+        Some(&2)
+    );
+    assert_eq!(
+        sync_rule
+            .per_file
+            .get("crates/eve-server/src/system_actor/sample.rs"),
+        Some(&2)
+    );
 
     let live = ArchDebtRatchet::load_default().expect("load live arch_debt_ratchet.json");
     let ext_live = &live.patterns["actor_state_locks_outside_system_actor"];
@@ -325,7 +340,7 @@ mod tests {
     assert_eq!(
         report.patterns["raw_filetime_conversions"]
             .per_file
-            .get("services/new_bad.rs"),
+            .get("crates/eve-server/src/services/new_bad.rs"),
         Some(&3)
     );
     let err = ratchet

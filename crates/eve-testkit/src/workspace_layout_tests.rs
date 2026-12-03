@@ -873,7 +873,7 @@ impl SlashRouter {
             .violations
             .iter()
             .any(|v| v.rule == "domain_missing_non_gm_caller"
-                && v.file == "domain/slash_only.rs"),
+                && v.file == "crates/eve-server/src/domain/slash_only.rs"),
         "domain::slash_only called only from split slash_registry.rs must fail Rule 1, got: {:?}",
         rep_only_slash.violations
     );
@@ -1437,6 +1437,485 @@ members = [
                 "crates/eve-server-economy/src/macho_listener.rs".to_string(),
                 1
             ),
+        ])
+    );
+}
+
+fn assert_all_canonical_src_keys<'a>(label: &str, keys: impl IntoIterator<Item = &'a str>) {
+    for key in keys {
+        assert!(
+            key.starts_with("crates/") && key.contains("/src/"),
+            "{label}: expected canonical repo-relative crates/<pkg>/src/<rel> key, got {key:?}"
+        );
+    }
+}
+
+#[test]
+fn live_ratchet_baselines_and_scanners_use_canonical_repo_relative_src_keys() {
+    let root = default_workspace_root();
+
+    // 1. Live JSON baselines must contain ONLY canonical repo-relative `crates/<pkg>/src/...` keys.
+    let arch = crate::arch_debt_ratchet::ArchDebtRatchet::load_default().unwrap();
+    let arch_key_count: usize = arch.patterns.values().map(|r| r.files.len()).sum();
+    assert!(arch_key_count > 100, "expected populated arch_debt baseline");
+    for (rule, spec) in &arch.patterns {
+        assert_all_canonical_src_keys(
+            &format!("arch_debt_ratchet.json[{rule}]"),
+            spec.files.keys().map(String::as_str),
+        );
+    }
+
+    let cls = crate::classification_ratchet::ClassificationRatchet::load_default().unwrap();
+    let cls_key_count: usize = cls.rules.values().map(|r| r.files.len()).sum();
+    assert!(cls_key_count > 100, "expected populated classification baseline");
+    for (rule, spec) in &cls.rules {
+        assert_all_canonical_src_keys(
+            &format!("classification_ratchet.json[{rule}]"),
+            spec.files.keys().map(String::as_str),
+        );
+    }
+
+    let walk = crate::full_table_walk_ratchet::FullTableWalkRatchet::load_default().unwrap();
+    let walk_key_count: usize = walk.rules.values().map(|r| r.files.len()).sum();
+    assert!(walk_key_count > 100, "expected populated full_table_walk baseline");
+    for (rule, spec) in &walk.rules {
+        assert_all_canonical_src_keys(
+            &format!("full_table_walk_ratchet.json[{rule}]"),
+            spec.files.keys().map(String::as_str),
+        );
+    }
+
+    let qty = crate::quantity_cast_ratchet::QuantityCastRatchet::load_default().unwrap();
+    let qty_key_count: usize = qty.rules.values().map(|r| r.files.len()).sum();
+    assert!(qty_key_count > 0, "expected populated quantity_cast baseline");
+    for (rule, spec) in &qty.rules {
+        for key in spec.files.keys() {
+            assert!(
+                key.starts_with("crates/") && key.contains("/src/services/"),
+                "quantity_cast_ratchet.json[{rule}]: expected crates/<pkg>/src/services/<rel>, got {key:?}"
+            );
+        }
+    }
+
+    let life = crate::system_lifecycle_ratchet::SystemLifecycleRatchet::load_default().unwrap();
+    for (rule, spec) in &life.rules {
+        assert_all_canonical_src_keys(
+            &format!("system_lifecycle_ratchet.json[{rule}]"),
+            spec.files.keys().map(String::as_str),
+        );
+    }
+
+    let uerr = crate::client_contract::UntypedUserErrorRatchet::load_default().unwrap();
+    assert!(!uerr.files.is_empty(), "expected populated untyped_user_error baseline");
+    assert_all_canonical_src_keys(
+        "untyped_user_error_ratchet.json",
+        uerr.files.keys().map(String::as_str),
+    );
+
+    // 2. Live workspace scanners must emit canonical `crates/eve-server/src/...` keys everywhere.
+    let arch_rep = arch.verify_workspace(&root).expect("live arch_debt passes");
+    for (rule, pat) in &arch_rep.patterns {
+        assert_all_canonical_src_keys(
+            &format!("arch_debt scan[{rule}]"),
+            pat.per_file.keys().map(String::as_str),
+        );
+    }
+
+    let cls_rep = cls.verify_workspace(&root).expect("live classification passes");
+    for (rule, files) in &cls_rep.per_rule_files {
+        assert_all_canonical_src_keys(
+            &format!("classification scan[{rule}]"),
+            files.keys().map(String::as_str),
+        );
+    }
+
+    let walk_rep = walk.verify_workspace(&root).expect("live full_table_walk passes");
+    for (rule, files) in &walk_rep.per_rule_files {
+        assert_all_canonical_src_keys(
+            &format!("full_table_walk scan[{rule}]"),
+            files.keys().map(String::as_str),
+        );
+    }
+
+    let qty_rep = qty.verify_workspace(&root).expect("live quantity_cast passes");
+    for (rule, rep) in &qty_rep.rules {
+        assert_all_canonical_src_keys(
+            &format!("quantity_cast scan[{rule}]"),
+            rep.observed.keys().map(String::as_str),
+        );
+    }
+
+    let life_rep = life.verify_workspace(&root).expect("live system_lifecycle passes");
+    for (rule, rep) in &life_rep.rules {
+        assert_all_canonical_src_keys(
+            &format!("system_lifecycle scan[{rule}]"),
+            rep.observed.keys().map(String::as_str),
+        );
+    }
+
+    let uerr_obs = crate::client_contract::scan_untyped_user_error_in_workspace(&root)
+        .expect("live untyped_user_error scan");
+    assert!(!uerr_obs.is_empty());
+    assert_all_canonical_src_keys(
+        "untyped_user_error scan",
+        uerr_obs.keys().map(String::as_str),
+    );
+    uerr.assert_ratchet(&uerr_obs)
+        .expect("live untyped_user_error passes");
+
+    let layer_rep = crate::layer_ratchet::LayerRatchet::load_default()
+        .unwrap()
+        .scan_workspace(&root)
+        .expect("live layer_ratchet scan");
+    assert!(layer_rep.production.files_scanned > 0);
+    assert_all_canonical_src_keys(
+        "layer_ratchet production file_layers",
+        layer_rep.production.file_layers.keys().map(String::as_str),
+    );
+    assert_all_canonical_src_keys(
+        "layer_ratchet test file_layers",
+        layer_rep.test.file_layers.keys().map(String::as_str),
+    );
+}
+
+#[test]
+fn step5b_canonical_repo_relative_keys_emitted_and_enforced_for_eve_server_and_sibling_crates() {
+    let ws = TempDirGuard::new("step5b_canonical_keys");
+    write_rel(
+        ws.path(),
+        "Cargo.toml",
+        r#"
+[workspace]
+resolver = "2"
+members = [
+    "crates/eve-server",
+    "crates/eve-quasar-grpc",
+    "crates/eve-esi",
+    "crates/eve-server-bin",
+]
+"#,
+    );
+
+    let shared_violation_body = r#"
+pub fn mixed(group_id: u32, qty: i64, snap: &WorldStateSnapshot, sys: &mut SysMgr, s: &Session) -> Result<i32, BridgeRpcError> {
+    let _now = std::time::SystemTime::now();
+    let _is_ship = group_id == 53;
+    let _items = snap.items.values().count();
+    let _sys = sys.get_or_spawn(30_000_142);
+    s.push_notification("OnRaw", vec![]);
+    let _ = ensure_sde_initialized(snap);
+    let _clamped = qty.max(1) as i32;
+    Err(BridgeRpcError::user_error("Synthetic"))
+}
+"#;
+
+    // Put the exact same relative file path `services/shared.rs` in BOTH `eve-server` AND three
+    // split server crates (`eve-quasar-grpc`, `eve-esi`, `eve-server-bin`) to prove keys never
+    // collide and always carry their canonical `crates/<pkg>/src/...` prefix.
+    for crate_name in ["eve-server", "eve-quasar-grpc", "eve-esi", "eve-server-bin"] {
+        write_rel(
+            ws.path(),
+            &format!("crates/{crate_name}/src/services/shared.rs"),
+            shared_violation_body,
+        );
+    }
+    write_rel(
+        ws.path(),
+        "crates/eve-server/src/domain/orphan.rs",
+        "pub fn alone() {}\n",
+    );
+    write_rel(
+        ws.path(),
+        "crates/eve-esi/src/domain/orphan_esi.rs",
+        "pub fn alone() {}\n",
+    );
+
+    let expected_keys: BTreeMap<String, usize> = [
+        "crates/eve-esi/src/services/shared.rs",
+        "crates/eve-quasar-grpc/src/services/shared.rs",
+        "crates/eve-server-bin/src/services/shared.rs",
+        "crates/eve-server/src/services/shared.rs",
+    ]
+    .into_iter()
+    .map(|k| (k.to_string(), 1usize))
+    .collect();
+
+    // 1. arch_debt_ratchet: emits canonical keys for all 4 crates and enforces per-crate ceilings.
+    let arch_rep = crate::arch_debt_ratchet::scan_arch_debt_in_workspace(ws.path()).unwrap();
+    assert_eq!(
+        arch_rep.patterns["system_time_now_in_gameplay"].per_file,
+        expected_keys
+    );
+    let arch_exact = crate::arch_debt_ratchet::ArchDebtRatchet {
+        version: 2,
+        description: None,
+        patterns: BTreeMap::from([(
+            "system_time_now_in_gameplay".to_string(),
+            crate::arch_debt_ratchet::ArchDebtRule {
+                zero_required: false,
+                owning_issue: Some(1196),
+                strip_literals: None,
+                path_include: None,
+                path_exclude_substring: None,
+                regex: None,
+                description: None,
+                files: expected_keys.clone(),
+            },
+        )]),
+    };
+    arch_exact
+        .verify_workspace(ws.path())
+        .expect("canonical 4-crate arch_debt baseline passes");
+    let mut arch_missing_grpc = arch_exact;
+    arch_missing_grpc
+        .patterns
+        .get_mut("system_time_now_in_gameplay")
+        .unwrap()
+        .files
+        .remove("crates/eve-quasar-grpc/src/services/shared.rs");
+    let arch_err = arch_missing_grpc
+        .verify_workspace(ws.path())
+        .expect_err("eve-server baseline must never cover eve-quasar-grpc");
+    assert!(
+        arch_err.contains("crates/eve-quasar-grpc/src/services/shared.rs: observed 1 > max 0"),
+        "got:\n{arch_err}"
+    );
+
+    // 2. classification_ratchet: emits canonical keys for all 4 crates and enforces exact ceilings.
+    let cls_rep = crate::classification_ratchet::scan_workspace(ws.path()).unwrap();
+    assert_eq!(
+        cls_rep.per_rule_files[crate::classification_ratchet::RULE_GROUP_OR_CATEGORY_LITERAL_CMP],
+        expected_keys
+    );
+    let mut cls_rules = BTreeMap::new();
+    for key in crate::classification_ratchet::CLASSIFICATION_RATCHET_RULE_KEYS {
+        cls_rules.insert(
+            key.to_string(),
+            crate::classification_ratchet::ClassificationRuleSpec {
+                zero_required: false,
+                owning_issue: 1544,
+                description: key.to_string(),
+                files: if key == crate::classification_ratchet::RULE_GROUP_OR_CATEGORY_LITERAL_CMP {
+                    expected_keys.clone()
+                } else {
+                    BTreeMap::new()
+                },
+            },
+        );
+    }
+    let mut cls_ratchet = crate::classification_ratchet::ClassificationRatchet {
+        version: 2,
+        description: "step5b".to_string(),
+        rules: cls_rules,
+    };
+    cls_ratchet
+        .verify_workspace(ws.path())
+        .expect("canonical 4-crate classification baseline passes");
+    cls_ratchet
+        .rules
+        .get_mut(crate::classification_ratchet::RULE_GROUP_OR_CATEGORY_LITERAL_CMP)
+        .unwrap()
+        .files
+        .remove("crates/eve-server-bin/src/services/shared.rs");
+    let cls_err = cls_ratchet
+        .verify_workspace(ws.path())
+        .expect_err("missing eve-server-bin classification key must fail");
+    assert!(
+        cls_err.contains("crates/eve-server-bin/src/services/shared.rs: observed 1 > max 0"),
+        "got:\n{cls_err}"
+    );
+
+    // 3. full_table_walk_ratchet: emits canonical keys for all 4 crates and enforces exact ceilings.
+    let walk_rep = crate::full_table_walk_ratchet::scan_workspace(ws.path()).unwrap();
+    assert_eq!(
+        walk_rep.per_rule_files[crate::full_table_walk_ratchet::RULE_ITEM_TABLE_WALKS],
+        expected_keys
+    );
+    let mut walk_ratchet = crate::full_table_walk_ratchet::FullTableWalkRatchet {
+        version: 1,
+        owning_issue: 1543,
+        description: "step5b".to_string(),
+        rules: BTreeMap::from([
+            (
+                crate::full_table_walk_ratchet::RULE_ITEM_TABLE_WALKS.to_string(),
+                crate::full_table_walk_ratchet::FullTableWalkRuleSpec {
+                    zero_required: false,
+                    owning_issue: 1543,
+                    description: "items".to_string(),
+                    total: Some(4),
+                    files: expected_keys.clone(),
+                },
+            ),
+            (
+                crate::full_table_walk_ratchet::RULE_CHARACTER_TABLE_WALKS.to_string(),
+                crate::full_table_walk_ratchet::FullTableWalkRuleSpec {
+                    zero_required: false,
+                    owning_issue: 1543,
+                    description: "chars".to_string(),
+                    total: Some(0),
+                    files: BTreeMap::new(),
+                },
+            ),
+        ]),
+    };
+    walk_ratchet
+        .verify_workspace(ws.path())
+        .expect("canonical 4-crate full_table_walk baseline passes");
+    let item_rule = walk_ratchet
+        .rules
+        .get_mut(crate::full_table_walk_ratchet::RULE_ITEM_TABLE_WALKS)
+        .unwrap();
+    item_rule.files.remove("crates/eve-esi/src/services/shared.rs");
+    item_rule.total = Some(3);
+    let walk_err = walk_ratchet
+        .verify_workspace(ws.path())
+        .expect_err("missing eve-esi full_table_walk key must fail");
+    assert!(
+        walk_err.contains("crates/eve-esi/src/services/shared.rs: observed 1 > max 0"),
+        "got:\n{walk_err}"
+    );
+
+    // 4. quantity_cast_ratchet: emits canonical `crates/<pkg>/src/services/<rel>` keys for all 4 crates.
+    let qty_rep = crate::quantity_cast_ratchet::scan_workspace_for_quantity_casts(ws.path()).unwrap();
+    assert_eq!(qty_rep.clamped_counts, expected_keys);
+    let mut qty_ratchet = crate::quantity_cast_ratchet::QuantityCastRatchet {
+        version: 2,
+        description: "step5b".to_string(),
+        rules: BTreeMap::from([
+            (
+                crate::quantity_cast_ratchet::RULE_DIRECT_QUANTITY_CASTS.to_string(),
+                crate::quantity_cast_ratchet::QuantityCastRuleRatchet {
+                    zero_required: true,
+                    owning_issue: 1186,
+                    description: "direct".to_string(),
+                    files: BTreeMap::new(),
+                },
+            ),
+            (
+                crate::quantity_cast_ratchet::RULE_CLAMPED_QUANTITY_CASTS.to_string(),
+                crate::quantity_cast_ratchet::QuantityCastRuleRatchet {
+                    zero_required: false,
+                    owning_issue: 1186,
+                    description: "clamped".to_string(),
+                    files: expected_keys.clone(),
+                },
+            ),
+        ]),
+    };
+    qty_ratchet
+        .verify_workspace(ws.path())
+        .expect("canonical 4-crate quantity_cast baseline passes");
+    qty_ratchet
+        .rules
+        .get_mut(crate::quantity_cast_ratchet::RULE_CLAMPED_QUANTITY_CASTS)
+        .unwrap()
+        .files
+        .remove("crates/eve-server/src/services/shared.rs");
+    let qty_err = qty_ratchet
+        .verify_workspace(ws.path())
+        .expect_err("missing eve-server quantity_cast key must fail");
+    assert!(
+        qty_err.contains("crates/eve-server/src/services/shared.rs: observed 1 > max 0"),
+        "got:\n{qty_err}"
+    );
+
+    // 5. system_lifecycle_ratchet: emits canonical keys for all 4 crates on both rules.
+    let mut life_ratchet = crate::system_lifecycle_ratchet::SystemLifecycleRatchet {
+        version: 2,
+        description: "step5b".to_string(),
+        rules: BTreeMap::from([
+            (
+                crate::system_lifecycle_ratchet::RULE_GET_OR_SPAWN.to_string(),
+                crate::system_lifecycle_ratchet::LifecycleRuleRatchet {
+                    zero_required: false,
+                    owning_issue: 1542,
+                    path_include: None,
+                    regex: "\\bget_or_spawn\\(".to_string(),
+                    description: "spawn".to_string(),
+                    files: expected_keys.clone(),
+                },
+            ),
+            (
+                crate::system_lifecycle_ratchet::RULE_SEED_IF_MISSING.to_string(),
+                crate::system_lifecycle_ratchet::LifecycleRuleRatchet {
+                    zero_required: false,
+                    owning_issue: 1542,
+                    path_include: Some("services/".to_string()),
+                    regex: "ensure_sde_initialized".to_string(),
+                    description: "seed".to_string(),
+                    files: expected_keys.clone(),
+                },
+            ),
+        ]),
+    };
+    let life_rep = life_ratchet
+        .verify_workspace(ws.path())
+        .expect("canonical 4-crate system_lifecycle baseline passes");
+    assert_eq!(
+        life_rep.rules[crate::system_lifecycle_ratchet::RULE_GET_OR_SPAWN].observed,
+        expected_keys
+    );
+    assert_eq!(
+        life_rep.rules[crate::system_lifecycle_ratchet::RULE_SEED_IF_MISSING].observed,
+        expected_keys
+    );
+    life_ratchet
+        .rules
+        .get_mut(crate::system_lifecycle_ratchet::RULE_SEED_IF_MISSING)
+        .unwrap()
+        .files
+        .remove("crates/eve-quasar-grpc/src/services/shared.rs");
+    let life_err = life_ratchet
+        .verify_workspace(ws.path())
+        .expect_err("missing eve-quasar-grpc system_lifecycle key must fail");
+    assert!(
+        life_err.contains("crates/eve-quasar-grpc/src/services/shared.rs: observed 1 > max 0"),
+        "got:\n{life_err}"
+    );
+
+    // 6. untyped_user_error_ratchet: emits canonical keys for all 4 crates and enforces ceilings.
+    let uerr_obs = crate::client_contract::scan_untyped_user_error_in_workspace(ws.path()).unwrap();
+    assert_eq!(uerr_obs, expected_keys);
+    let mut uerr_ratchet = crate::client_contract::UntypedUserErrorRatchet {
+        version: 2,
+        owning_issue: Some(929),
+        description: Some("step5b".to_string()),
+        files: expected_keys.clone(),
+    };
+    assert_eq!(
+        uerr_ratchet
+            .verify_workspace(ws.path())
+            .expect("canonical 4-crate untyped_user_error passes"),
+        4
+    );
+    uerr_ratchet
+        .files
+        .remove("crates/eve-server-bin/src/services/shared.rs");
+    let uerr_err = uerr_ratchet
+        .verify_workspace(ws.path())
+        .expect_err("missing eve-server-bin untyped_user_error key must fail");
+    assert!(
+        uerr_err.contains("crates/eve-server-bin/src/services/shared.rs: observed 1 > max 0"),
+        "got:\n{uerr_err}"
+    );
+
+    // 7. notify_ratchet & slash_domain_guard: emit canonical keys for both eve-server & siblings.
+    let notify_rep = crate::notify_ratchet::scan_raw_notify_calls_in_workspace(ws.path()).unwrap();
+    assert_eq!(notify_rep.per_file_raw_notify, expected_keys);
+
+    let slash_rep =
+        crate::slash_domain_guard::scan_workspace_slash_domain_closure(ws.path()).unwrap();
+    let orphan_files: BTreeSet<&str> = slash_rep
+        .violations
+        .iter()
+        .filter(|v| v.rule == "domain_missing_non_gm_caller")
+        .map(|v| v.file.as_str())
+        .collect();
+    assert_eq!(
+        orphan_files,
+        BTreeSet::from([
+            "crates/eve-esi/src/domain/orphan_esi.rs",
+            "crates/eve-server/src/domain/orphan.rs",
         ])
     );
 }

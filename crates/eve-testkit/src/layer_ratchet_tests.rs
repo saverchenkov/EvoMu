@@ -89,7 +89,13 @@ fn rule_1_crate_top_level_module_references() {
     assert_eq!(report.production.count_pair("runtime", "esi"), 1);
     assert_eq!(report.production.count_pair("runtime", "runtime"), 0);
     assert_eq!(report.production.wrong_direction_total, 3);
-    assert_eq!(report.production.per_file_wrong_direction.get("router.rs"), Some(&3));
+    assert_eq!(
+        report
+            .production
+            .per_file_wrong_direction
+            .get("crates/eve-server/src/router.rs"),
+        Some(&3)
+    );
 }
 
 #[test]
@@ -261,9 +267,27 @@ mod nested_test_mod {
     // Test: account_services_extra_unit_tests.rs (`foundation`), account_services_custom_shim.rs (`foundation`),
     // pve_missions_test_helpers.rs (`pve`)
     assert_eq!(report.test.files_scanned, 3);
-    assert_eq!(file_layer(&report.test, "services/account_services_extra_unit_tests.rs"), Some("foundation"));
-    assert_eq!(file_layer(&report.test, "services/account_services_custom_shim.rs"), Some("foundation"));
-    assert_eq!(file_layer(&report.test, "services/pve_missions_test_helpers.rs"), Some("pve"));
+    assert_eq!(
+        file_layer(
+            &report.test,
+            "crates/eve-server/src/services/account_services_extra_unit_tests.rs"
+        ),
+        Some("foundation")
+    );
+    assert_eq!(
+        file_layer(
+            &report.test,
+            "crates/eve-server/src/services/account_services_custom_shim.rs"
+        ),
+        Some("foundation")
+    );
+    assert_eq!(
+        file_layer(
+            &report.test,
+            "crates/eve-server/src/services/pve_missions_test_helpers.rs"
+        ),
+        Some("pve")
+    );
     assert_eq!(report.test.count_pair("foundation", "esi"), 1);
     assert_eq!(report.test.count_pair("foundation", "pve"), 1);
     assert_eq!(report.test.count_pair("foundation", "social"), 1);
@@ -301,9 +325,24 @@ fn unknown_service_module_falls_back_to_default_layer_without_error() {
     let report = synthetic_ratchet(false)
         .verify_dir(tmp.path())
         .expect("unknown service modules default cleanly to service_default");
-    assert_eq!(file_layer(&report.production, "services/brand_new_svc.rs"), Some("meta"));
-    assert_eq!(file_layer(&report.test, "services/brand_new_svc_tests.rs"), Some("meta"));
-    assert_eq!(file_layer(&report.test, "router_extra_tests.rs"), Some("runtime"));
+    assert_eq!(
+        file_layer(
+            &report.production,
+            "crates/eve-server/src/services/brand_new_svc.rs"
+        ),
+        Some("meta")
+    );
+    assert_eq!(
+        file_layer(
+            &report.test,
+            "crates/eve-server/src/services/brand_new_svc_tests.rs"
+        ),
+        Some("meta")
+    );
+    assert_eq!(
+        file_layer(&report.test, "crates/eve-server/src/router_extra_tests.rs"),
+        Some("runtime")
+    );
     assert_eq!(report.production.count_pair("runtime", "meta"), 1);
     assert_eq!(report.test.count_pair("meta", "esi"), 1);
 }
@@ -410,11 +449,29 @@ fn main_eve_server_paths_and_bare_services_or_root_reexports_and_service_mod_dir
 
     let report = synthetic_ratchet(false).scan(tmp.path()).expect("scan F-01/F-02/subdir");
     // main.rs -> domain(1), combat(1), services/pve_ops/mod.rs(1); services/mod.rs is same-layer runtime
-    assert_eq!(report.production.per_file_wrong_direction.get("main.rs"), Some(&3));
+    assert_eq!(
+        report
+            .production
+            .per_file_wrong_direction
+            .get("crates/eve-server/src/main.rs"),
+        Some(&3)
+    );
     // lib.rs -> services::inventory_fitting::{a,b}(2 economy) + combat(1 space) + domain(1 foundation)
-    assert_eq!(report.production.per_file_wrong_direction.get("lib.rs"), Some(&4));
+    assert_eq!(
+        report
+            .production
+            .per_file_wrong_direction
+            .get("crates/eve-server/src/lib.rs"),
+        Some(&4)
+    );
     // router/dispatch.rs -> services::pve_ops::run(1 pve); services::domain_err_to_rpc is same-layer runtime
-    assert_eq!(report.production.per_file_wrong_direction.get("router/dispatch.rs"), Some(&1));
+    assert_eq!(
+        report
+            .production
+            .per_file_wrong_direction
+            .get("crates/eve-server/src/router/dispatch.rs"),
+        Some(&1)
+    );
     assert_eq!(report.production.count_pair("runtime", "foundation"), 2);
     assert_eq!(report.production.count_pair("runtime", "space"), 2);
     assert_eq!(report.production.count_pair("runtime", "economy"), 2);

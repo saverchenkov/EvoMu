@@ -1421,16 +1421,26 @@ mod unit_tests {
             .get_mut(RULE_GROUP_OR_CATEGORY_LITERAL_CMP)
             .unwrap()
             .files
-            .insert("sample.rs".to_string(), 1);
+            .insert("crates/eve-server/src/sample.rs".to_string(), 1);
         ratcheted
             .rules
             .get_mut(RULE_STRUCTURE_ID_THRESHOLD)
             .unwrap()
             .files
-            .insert("sample.rs".to_string(), 1);
-        ratcheted
+            .insert("crates/eve-server/src/sample.rs".to_string(), 1);
+        let pass_report = ratcheted
             .verify_dir(&dir)
             .expect("exact baseline must pass");
+        assert_eq!(
+            pass_report.per_rule_files[RULE_GROUP_OR_CATEGORY_LITERAL_CMP]
+                .get("crates/eve-server/src/sample.rs"),
+            Some(&1)
+        );
+        assert_eq!(
+            pass_report.per_rule_files[RULE_STRUCTURE_ID_THRESHOLD]
+                .get("crates/eve-server/src/sample.rs"),
+            Some(&1)
+        );
 
         std::fs::write(&target, "pub fn f() -> bool { true }\n").expect("shrink sample.rs");
         let shrunk_report = ratcheted

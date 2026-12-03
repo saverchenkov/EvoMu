@@ -1887,17 +1887,17 @@ pub fn grace_bound_object_for_inflight_invbroker() {}
         rules.insert("direct_member_roles_get".into(), mk_rule(&[], true));
         rules.insert(
             "hardcoded_fallback_entity_ids".into(),
-            mk_rule(&[("services/sample.rs", 1)], false),
+            mk_rule(&[("crates/eve-server/src/services/sample.rs", 1)], false),
         );
         rules.insert(
             "positional_rpc_args_index".into(),
-            mk_rule(&[("services/sample.rs", 1)], false),
+            mk_rule(&[("crates/eve-server/src/services/sample.rs", 1)], false),
         );
         rules.insert(
             "slash_command_prefix_parse".into(),
-            mk_rule(&[("services/sample.rs", 1)], false),
+            mk_rule(&[("crates/eve-server/src/services/sample.rs", 1)], false),
         );
-        let mut grace_rule = mk_rule(&[("router/binding.rs", 1)], false);
+        let mut grace_rule = mk_rule(&[("crates/eve-server/src/router/binding.rs", 1)], false);
         grace_rule.path_include = Some("router/binding.rs".into());
         rules.insert("router_binding_grace_helpers".into(), grace_rule);
         let mut bp_rule = mk_rule(&[], false);
@@ -1921,7 +1921,7 @@ pub fn grace_bound_object_for_inflight_invbroker() {}
         .expect("write extra.rs");
         let err = synth_ratchet.verify_dir(&src).unwrap_err();
         assert!(err.contains("ballpark_locks_outside_system_actor"), "{err}");
-        assert!(err.contains("services/extra.rs"), "{err}");
+        assert!(err.contains("crates/eve-server/src/services/extra.rs"), "{err}");
         std::fs::remove_file(src.join("services/extra.rs")).expect("remove extra.rs");
 
         // Adding a site to a zero_required rule must fail immediately.
@@ -1944,7 +1944,10 @@ pub fn grace_bound_object_for_inflight_invbroker() {}
         let per_file_rules = BTreeMap::from([(
             "hardcoded_fallback_entity_ids".into(),
             mk_rule(
-                &[("services/sample.rs", 2), ("services/sample2.rs", 1)],
+                &[
+                    ("crates/eve-server/src/services/sample.rs", 2),
+                    ("crates/eve-server/src/services/sample2.rs", 1),
+                ],
                 false,
             ),
         )]);
@@ -1960,7 +1963,7 @@ pub fn grace_bound_object_for_inflight_invbroker() {}
         .expect("bump sample2.rs");
         let split_err = per_file_ratchet.verify_dir(&src).unwrap_err();
         assert!(
-            split_err.contains("services/sample2.rs: observed 2 > max 1"),
+            split_err.contains("crates/eve-server/src/services/sample2.rs: observed 2 > max 1"),
             "{split_err}"
         );
         std::fs::remove_file(src.join("services/sample2.rs")).expect("remove sample2.rs");
@@ -1978,7 +1981,7 @@ pub fn grace_bound_object_for_inflight_invbroker() {}
             description: None,
             patterns: BTreeMap::from([(
                 "master_wallet".into(),
-                mk_rule(&[("services/sample.rs", 1)], true),
+                mk_rule(&[("crates/eve-server/src/services/sample.rs", 1)], true),
             )]),
         };
         let zero_err = bad_zero.verify_dir(&src).unwrap_err();
@@ -1990,7 +1993,7 @@ pub fn grace_bound_object_for_inflight_invbroker() {}
             description: None,
             patterns: BTreeMap::from([(
                 "hardcoded_fallback_entity_ids".into(),
-                mk_rule(&[("services/sample.rs", 0)], false),
+                mk_rule(&[("crates/eve-server/src/services/sample.rs", 0)], false),
             )]),
         };
         let entry_err = zero_entry.verify_dir(&src).unwrap_err();
@@ -2066,8 +2069,8 @@ pub fn corp_member_base_roles() {}
                 regex: None,
                 description: None,
                 files: BTreeMap::from([
-                    ("services/lit_only.rs".to_string(), 1),
-                    ("services/variants.rs".to_string(), 1),
+                    ("crates/eve-server/src/services/lit_only.rs".to_string(), 1),
+                    ("crates/eve-server/src/services/variants.rs".to_string(), 1),
                 ]),
             },
         )]);
@@ -2207,32 +2210,46 @@ pub fn notify_special_site_account_changes(ctx: &Ctx) {
         assert_eq!(report.patterns["handwritten_item_change_emitters"].occurrences, 21);
         assert_eq!(report.patterns["handwritten_item_change_emitters"].files, 2);
         assert_eq!(
-            report.patterns["handwritten_item_change_emitters"].per_file.get("services/item_emitters.rs"),
+            report.patterns["handwritten_item_change_emitters"]
+                .per_file
+                .get("crates/eve-server/src/services/item_emitters.rs"),
             Some(&20)
         );
         assert_eq!(
-            report.patterns["handwritten_item_change_emitters"].per_file.get("router/cache_notifications.rs"),
+            report.patterns["handwritten_item_change_emitters"]
+                .per_file
+                .get("crates/eve-server/src/router/cache_notifications.rs"),
             Some(&1)
         );
         assert!(
-            !report.patterns["handwritten_item_change_emitters"].per_file.contains_key("router/delta_projection.rs")
+            !report.patterns["handwritten_item_change_emitters"]
+                .per_file
+                .contains_key("crates/eve-server/src/router/delta_projection.rs")
         );
 
         assert_eq!(report.patterns["handwritten_account_change_emitters"].occurrences, 5);
         assert_eq!(report.patterns["handwritten_account_change_emitters"].files, 2);
         assert_eq!(
-            report.patterns["handwritten_account_change_emitters"].per_file.get("services/wallet_emitters.rs"),
+            report.patterns["handwritten_account_change_emitters"]
+                .per_file
+                .get("crates/eve-server/src/services/wallet_emitters.rs"),
             Some(&4)
         );
         assert_eq!(
-            report.patterns["handwritten_account_change_emitters"].per_file.get("router/context.rs"),
+            report.patterns["handwritten_account_change_emitters"]
+                .per_file
+                .get("crates/eve-server/src/router/context.rs"),
             Some(&1)
         );
         assert!(
-            !report.patterns["handwritten_account_change_emitters"].per_file.contains_key("router/delta_commit_listener.rs")
+            !report.patterns["handwritten_account_change_emitters"]
+                .per_file
+                .contains_key("crates/eve-server/src/router/delta_commit_listener.rs")
         );
         assert!(
-            !report.patterns["handwritten_account_change_emitters"].per_file.contains_key("router/delta_projection.rs")
+            !report.patterns["handwritten_account_change_emitters"]
+                .per_file
+                .contains_key("crates/eve-server/src/router/delta_projection.rs")
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -2314,8 +2331,10 @@ mod tests {
         let entry = &report.patterns["process_global_mutable_state"];
         assert_eq!(entry.occurrences, 11);
         assert_eq!(entry.files, 1);
-        assert_eq!(entry.per_file.get("globals.rs"), Some(&11));
-        assert!(!entry.per_file.contains_key("services/global_helper_tests.rs"));
+        assert_eq!(entry.per_file.get("crates/eve-server/src/globals.rs"), Some(&11));
+        assert!(!entry
+            .per_file
+            .contains_key("crates/eve-server/src/services/global_helper_tests.rs"));
 
         // Direct boundary / non-overlapping edge-case parity with regex engine.
         assert_eq!(
@@ -2392,9 +2411,9 @@ mod tests {
         let entry = &report.patterns["raw_ballpark_notify_emits"];
         assert_eq!(entry.occurrences, 5);
         assert_eq!(entry.files, 1);
-        assert_eq!(entry.per_file.get("bad.rs"), Some(&5));
-        assert!(!entry.per_file.contains_key("services/good.rs"));
-        assert!(!entry.per_file.contains_key("services/unit_tests.rs"));
+        assert_eq!(entry.per_file.get("crates/eve-server/src/bad.rs"), Some(&5));
+        assert!(!entry.per_file.contains_key("crates/eve-server/src/services/good.rs"));
+        assert!(!entry.per_file.contains_key("crates/eve-server/src/services/unit_tests.rs"));
         assert!(!PatternKind::RawBallparkNotifyEmits.default_strip_literals());
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -2465,8 +2484,11 @@ mod tests {
         let report = scan_arch_debt_in_dir(&src).expect("scan 1194 undocked");
         let entry = &report.patterns["duplicate_require_undocked_helpers"];
         assert_eq!(entry.occurrences, 1);
-        assert_eq!(entry.per_file.get("services/sample.rs"), Some(&1));
-        assert!(!entry.per_file.contains_key("router/session.rs"));
+        assert_eq!(
+            entry.per_file.get("crates/eve-server/src/services/sample.rs"),
+            Some(&1)
+        );
+        assert!(!entry.per_file.contains_key("crates/eve-server/src/router/session.rs"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -2633,8 +2633,8 @@ fn scan_untyped_user_error_roots(
 }
 
 /// Scans non-test `.rs` files under `eve_server_src_dir` for raw `BridgeRpcError::user_error(`
-/// call sites and returns positive per-file counts keyed relative to `eve_server_src_dir` with `/`
-/// separators.
+/// call sites and returns positive per-file counts keyed by canonical repo-relative
+/// `crates/eve-server/src/<rel>` paths with `/` separators.
 pub fn scan_untyped_user_error_per_file(
     eve_server_src_dir: &Path,
 ) -> Result<BTreeMap<String, usize>, String> {
@@ -3174,8 +3174,8 @@ mod tests {
             owning_issue: Some(929),
             description: None,
             files: BTreeMap::from([
-                ("services/alpha.rs".to_string(), 2),
-                ("services/beta.rs".to_string(), 1),
+                ("crates/eve-server/src/services/alpha.rs".to_string(), 2),
+                ("crates/eve-server/src/services/beta.rs".to_string(), 1),
             ]),
         };
         assert_eq!(ratchet.verify_dir(&tmp).expect("baseline passes"), 3);
@@ -3196,7 +3196,10 @@ mod tests {
         )
         .expect("bump beta");
         let bump_err = ratchet.verify_dir(&tmp).unwrap_err();
-        assert!(bump_err.contains("services/beta.rs: observed 2 > max 1"), "{bump_err}");
+        assert!(
+            bump_err.contains("crates/eve-server/src/services/beta.rs: observed 2 > max 1"),
+            "{bump_err}"
+        );
         std::fs::write(tmp.join("services/beta.rs"), "fn b() {}\n").expect("restore beta");
 
         // Adding a call site in an unlisted file fails.
@@ -3207,7 +3210,7 @@ mod tests {
         .expect("write gamma");
         let unlisted_err = ratchet.verify_dir(&tmp).unwrap_err();
         assert!(
-            unlisted_err.contains("services/gamma.rs: observed 1 > max 0"),
+            unlisted_err.contains("crates/eve-server/src/services/gamma.rs: observed 1 > max 0"),
             "{unlisted_err}"
         );
         std::fs::remove_file(tmp.join("services/gamma.rs")).expect("rm gamma");
@@ -3217,7 +3220,7 @@ mod tests {
             version: 2,
             owning_issue: Some(929),
             description: None,
-            files: BTreeMap::from([("services/alpha.rs".to_string(), 0)]),
+            files: BTreeMap::from([("crates/eve-server/src/services/alpha.rs".to_string(), 0)]),
         };
         assert!(bad_zero.verify_dir(&tmp).is_err());
 
