@@ -27,14 +27,18 @@ fn rpc_err(code: &str, message: impl Into<String>) -> BridgeRpcError {
     BridgeRpcError { code: code.into(), message: message.into(), client_error: None }
 }
 
-fn is_caller_ship_cloaked(ctx: &ServerContext, session: &SessionState) -> bool {
-    let (Some(sys_id), Some(ship_id)) = (session.solar_system_id, session.ship_id) else {
-        return false;
-    };
-    let Some(sys_handle) = ctx.systems.get_handle(sys_id) else {
-        return false;
-    };
-    sys_handle.view().is_ball_cloaked(ship_id)
+fn enforce_caller_ship_not_cloaked(
+    ctx: &ServerContext,
+    session: &SessionState,
+    message: &str,
+) -> Result<(), BridgeRpcError> {
+    crate::services::inventory_fitting::fitting_module_cycles::enforce_ship_not_cloaked_sync(
+        ctx,
+        session.solar_system_id,
+        session.ship_id,
+        crate::services::inventory_fitting::fitting_module_cycles::CloakGuardScope::AnyCloakIncludingGate,
+        message,
+    )
 }
 
 fn check_starbase_corp_role(
@@ -351,12 +355,7 @@ fn handle_run_moon_process_cycle_for_tower(
     let (_, char_id) = ServerContext::require_character(session)?;
     let rpc = RpcArgs::new(args, kwargs);
     let tower_id = rpc.req_positive_i64(0, "towerID")?;
-    if is_caller_ship_cloaked(ctx, session) {
-        return Err(rpc_err(
-            "ActionBlockedWhileCloaked",
-            "Cannot run moon process cycle while cloaked",
-        ));
-    }
+    enforce_caller_ship_not_cloaked(ctx, session, "Cannot run moon process cycle while cloaked")?;
     let harvest_raw = ctx
         .sde
         .types
@@ -917,11 +916,12 @@ pub fn handle(
             let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
             let rpc = RpcArgs::new(args, kwargs);
             let item_id = match rpc.req_positive_i64(0, "itemID") { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            if is_caller_ship_cloaked(ctx, session) {
-                return Some(Err(rpc_err(
-                    "ActionBlockedWhileCloaked",
-                    "Cannot assume structure control while cloaked",
-                )));
+            if let Err(e) = enforce_caller_ship_not_cloaked(
+                ctx,
+                session,
+                "Cannot assume structure control while cloaked",
+            ) {
+                return Some(Err(e));
             }
             let is_tower_owner = ctx.db.with_snapshot(|snap| {
                 let owner_id = snap.items.get(&item_id).map(|i| i.owner_id).or_else(|| snap.structures.get(&item_id).map(|s| s.owner_corp_id));
@@ -959,11 +959,12 @@ pub fn handle(
             let (_, char_id) = match ServerContext::require_character(session) { Ok(v) => v, Err(e) => return Some(Err(e)) };
             let rpc = RpcArgs::new(args, kwargs);
             let item_id = match rpc.req_positive_i64(0, "itemID") { Ok(v) => v, Err(e) => return Some(Err(e)) };
-            if is_caller_ship_cloaked(ctx, session) {
-                return Some(Err(rpc_err(
-                    "ActionBlockedWhileCloaked",
-                    "Cannot relinquish structure control while cloaked",
-                )));
+            if let Err(e) = enforce_caller_ship_not_cloaked(
+                ctx,
+                session,
+                "Cannot relinquish structure control while cloaked",
+            ) {
+                return Some(Err(e));
             }
             let now_unix = ctx.now_unix();
             let res = ctx.db.try_with_mut_snapshot(|snap| -> Result<u32, BridgeRpcError> {

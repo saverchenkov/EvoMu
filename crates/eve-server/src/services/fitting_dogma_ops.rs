@@ -659,27 +659,33 @@ pub(crate) async fn handle_dogma_ops(
                         client_error: None,
                     }));
                 }
-            } else if let Some(sys_id) = session.solar_system_id {
-                if let Some(sys) = ctx.systems.get_handle(sys_id) {
-                    if let Ok(Some(cs)) = sys.get_combat_state(ship_id).await {
-                        if cs.max_capacitor > 0.0 && cs.capacitor < 0.75 * cs.max_capacitor {
-                            return Some(Err(BridgeRpcError {
-                                code: "NotEnoughCapacitorToOnline".into(),
-                                message: format!(
-                                    "Capacitor level ({:.1} GJ / {:.1} GJ) is below 75% requirement to online modules in space",
-                                    cs.capacitor, cs.max_capacitor
-                                ),
-                                client_error: None,
-                            }));
-                        }
-                    }
+            } else {
+                let space_sys_id = session.solar_system_id.unwrap_or_else(|| {
+                    ctx.db.with_snapshot(|snap| {
+                        snap.characters
+                            .get(&char_id)
+                            .map(|c| c.solar_system_id)
+                            .unwrap_or(0)
+                    })
+                });
+                if let Err(err) =
+                    crate::services::fitting_module_online::enforce_space_online_capacitor(
+                        ctx,
+                        char_id,
+                        ship_id,
+                        space_sys_id,
+                        "ShipOnlineModules",
+                    )
+                    .await
+                {
+                    return Some(Err(err));
                 }
             }
 
             let mod_ids: Vec<i64> = ctx.db.with_snapshot(|snap| {
                 snap.items
-                    .values()
-                    .filter(|i| i.location_id == ship_id && eve_dogma::is_toggleable_module_slot_flag(i.flag as u16))
+                    .items_in_location(ship_id)
+                    .filter(|i| eve_dogma::is_toggleable_module_slot_flag(i.flag as u16))
                     .map(|i| i.item_id)
                     .collect()
             });
@@ -796,14 +802,17 @@ pub(crate) async fn handle_dogma_ops(
                 )));
             };
             let _ = sys.wait_for_post_unlock_barrier().await;
-            let is_cloaked = sys.view().is_ball_cloaked(ship_id);
-            if is_cloaked {
-                return Some(Err(
-                    crate::services::inventory_fitting::fitting_containers_ships::rpc_err(
-                        "CannotRepairWhileCloaked",
-                        "Cannot initiate module repair while cloaked",
-                    ),
-                ));
+            if let Err(err) =
+                crate::services::inventory_fitting::fitting_module_cycles::enforce_ship_not_cloaked_async(
+                    ctx,
+                    &sys,
+                    ship_id,
+                    crate::services::inventory_fitting::fitting_module_cycles::CloakGuardScope::AnyCloakIncludingGate,
+                    "Cannot initiate module repair while cloaked",
+                )
+                .await
+            {
+                return Some(Err(err));
             }
 
             let mut mod_ids = Vec::new();
@@ -868,12 +877,10 @@ pub(crate) async fn handle_dogma_ops(
                         let active = snap.module_active_states.contains(&module_id);
                         let m_opt = snap.items.get(&module_id);
                         let is_valid = m_opt.map_or(false, |it| {
-                            let is_ehe = matches!(it.type_id, 40714..=40718)
-                                || ctx
-                                    .sde
-                                    .types
-                                    .get(&it.type_id)
-                                    .is_some_and(|t| t.effect_ids.contains(&6484));
+                            let is_ehe = crate::services::inventory_fitting::fitting_module_cycles::is_capital_emergency_hull_energizer(
+                                &ctx.sde,
+                                it.type_id,
+                            );
                             it.owner_id == char_id
                                 && it.location_id == ship_id
                                 && crate::domain::fitting::is_fitting_slot_flag(it.flag)
@@ -882,19 +889,9 @@ pub(crate) async fn handle_dogma_ops(
                         let dmg = m_opt
                             .and_then(|i| i.dynamic_attributes.get(&attr_ids::DAMAGE).copied())
                             .unwrap_or(0.0);
-                        let hp = m_opt
-                            .and_then(|i| {
-                                i.dynamic_attributes
-                                    .get(&attr_ids::HP_STRUCT)
-                                    .copied()
-                                    .or_else(|| {
-                                        ctx.sde
-                                            .types
-                                            .get(&i.type_id)
-                                            .and_then(|t| t.default_attributes.get(&attr_ids::HP_STRUCT).copied())
-                                    })
-                            })
-                            .unwrap_or(40.0);
+                        let hp = crate::services::fitting_cycles_overheat::module_structure_hp(
+                            &ctx.sde, m_opt, None,
+                        );
                         let mod_tid = m_opt.map(|i| i.type_id).unwrap_or(0);
                         let sk = snap.skills.get(&char_id);
                         let thermo_lvl = sk.and_then(|m| m.get(&28164)).map(|r| r.level).unwrap_or(0);
@@ -928,46 +925,19 @@ pub(crate) async fn handle_dogma_ops(
                     );
 
                 let initial_paste = 1_i32.min(paste_needed.max(1));
-                let deduct_ok = ctx.db.try_with_mut_snapshot(|snap| {
-                    let avail: i32 = snap
-                        .items
-                        .values()
-                        .filter(|i| {
-                            i.owner_id == char_id
-                                && i.location_id == ship_id
-                                && i.flag == InventoryFlag::Cargo
-                                && i.type_id == 28668
-                                && i.quantity > 0
-                                && !snap.is_item_locked_in_contract_or_job(i.item_id)
-                        })
-                        .map(|i| i.quantity)
-                        .sum();
-                    if avail < initial_paste {
-                        return Err(());
-                    }
-                    crate::services::tactical_module_mechanics::deduct_paste_from_cargo_in_snap(
-                        snap,
-                        char_id,
-                        ship_id,
-                        initial_paste,
-                    );
-                    snap.sp6_lifecycle.nanite_paste_shortfall.remove(&(ship_id, module_id));
-                    Ok(())
-                });
-
-                if deduct_ok.is_ok() {
-                    let _ = sys
-                        .start_nanite_repair(crate::system_actor::ActiveNaniteRepair {
-                            char_id,
-                            ship_id,
-                            module_id,
-                            initial_damage_hp: cur_dmg,
-                            paste_total_needed: paste_needed.max(1),
-                            paste_consumed_so_far: initial_paste,
-                            duration_s,
-                            elapsed_s: 0.0,
-                        })
-                        .await;
+                if commit_single_module_nanite_repair(
+                    ctx,
+                    &sys,
+                    char_id,
+                    ship_id,
+                    module_id,
+                    initial_paste,
+                    cur_dmg,
+                    paste_needed,
+                    duration_s,
+                )
+                .await
+                {
                     repaired.push(PyRep::Integer(module_id));
                 } else {
                     failed.push(PyRep::Integer(module_id));
@@ -1561,6 +1531,87 @@ fn check_dogma_item_access(
             message: format!("Character {char_id} is not authorized to query attributes for item {item_id}"),
             client_error: None,
         })
+    }
+}
+
+/// Atomically deducts initial Nanite Repair Paste and registers `ActiveNaniteRepair` on `sys`,
+/// refunding the deducted paste back to cargo if the actor rejects or drops the command (`CMB-79`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn commit_single_module_nanite_repair(
+    ctx: &ServerContext,
+    sys: &crate::system_actor::SystemHandle,
+    char_id: i64,
+    ship_id: i64,
+    module_id: i64,
+    initial_paste: i32,
+    cur_dmg: f64,
+    paste_needed: i32,
+    duration_s: f64,
+) -> bool {
+    let deduct_ok = ctx.db.try_with_mut_snapshot(|snap| {
+        let avail: i32 = snap
+            .items
+            .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
+            .filter(|i| {
+                i.owner_id == char_id
+                    && i.type_id
+                        == crate::services::inventory_fitting::fitting_module_cycles::TYPE_NANITE_REPAIR_PASTE
+                    && i.quantity > 0
+                    && !snap.is_item_locked_in_contract_or_job(i.item_id)
+            })
+            .map(|i| i.quantity)
+            .sum();
+        if avail < initial_paste {
+            return Err(());
+        }
+        crate::services::tactical_module_mechanics::deduct_paste_from_cargo_in_snap(
+            snap,
+            char_id,
+            ship_id,
+            initial_paste,
+        );
+        snap.sp6_lifecycle
+            .nanite_paste_shortfall
+            .remove(&(ship_id, module_id));
+        Ok(())
+    });
+    if deduct_ok.is_err() {
+        return false;
+    }
+    match sys
+        .start_nanite_repair(crate::system_actor::ActiveNaniteRepair {
+            char_id,
+            ship_id,
+            module_id,
+            initial_damage_hp: cur_dmg,
+            paste_total_needed: paste_needed.max(1),
+            paste_consumed_so_far: initial_paste,
+            duration_s,
+            elapsed_s: 0.0,
+        })
+        .await
+    {
+        Ok(()) => true,
+        Err(err) => {
+            tracing::warn!(
+                char_id,
+                ship_id,
+                module_id,
+                initial_paste,
+                error = %err,
+                "InitiateModuleRepairMany failed to start actor nanite repair; refunding deducted paste"
+            );
+            ctx.db.with_mut_snapshot(|snap| {
+                let _ = crate::services::tactical_module_mechanics::refund_paste_to_cargo_capped_in_snap(
+                    snap,
+                    &ctx.sde,
+                    char_id,
+                    ship_id,
+                    initial_paste,
+                );
+            });
+            false
+        }
     }
 }
 

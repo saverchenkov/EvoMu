@@ -1209,23 +1209,24 @@ async fn initiate_module_repair_many_rejects_cloaked_and_undamaged_or_ship_targe
         );
     }
 
-    // Cloak ship -> rejects with CannotRepairWhileCloaked even for damaged fitted module.
+    // Cloak ship -> rejects with unified CannotActivateCloaked + ShipCloaked even for damaged fitted module (RT-71/CMB-72).
     let _ = sys.try_update_combat_state(ship_id, |cs| cs.is_cloaked = true);
+    let cloak_err = handle_dogma_ops(
+        &ctx,
+        &mut session,
+        None,
+        "dogmaIM",
+        "InitiateModuleRepairMany",
+        &[PyRep::List(vec![PyRep::Integer(damaged_mod_id)])],
+        &kw,
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(cloak_err.code, "CannotActivateCloaked");
     assert_eq!(
-        handle_dogma_ops(
-            &ctx,
-            &mut session,
-            None,
-            "dogmaIM",
-            "InitiateModuleRepairMany",
-            &[PyRep::List(vec![PyRep::Integer(damaged_mod_id)])],
-            &kw,
-        )
-        .await
-        .unwrap()
-        .unwrap_err()
-        .code,
-        "CannotRepairWhileCloaked"
+        cloak_err.to_client_error("dogmaIM", "InitiateModuleRepairMany").as_user_error().map(|(k, _)| k),
+        Some(eve_proto::UserErrorKey::ShipCloaked)
     );
 
     // Uncloaked + damaged fitted module -> succeeds.
@@ -1243,6 +1244,112 @@ async fn initiate_module_repair_many_rejects_cloaked_and_undamaged_or_ship_targe
         .await
         .unwrap()
         .is_ok()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_1509_cmb79_eco95_nanite_repair_refunds_paste_on_actor_failure_and_ship_online_fails_closed() {
+    let sde = shared_sde();
+    let db = Arc::new(WorldRepository::new_empty());
+    let char_id = 96_509_001_i64;
+    let ship_id = 1_509_100_001_i64;
+    let mod_id = 1_509_100_010_i64;
+    let paste_id = 1_509_100_020_i64;
+    let sys_id = 30_000_142_u32;
+    db.provision_gm_account("cmb79_pilot", "pw", char_id, "Cmb79Pilot");
+    db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        let mut damaged_mod = InventoryItemRecord {
+            item_id: mod_id,
+            type_id: 439,
+            owner_id: char_id,
+            location_id: ship_id,
+            flag: InventoryFlag::MedSlot0,
+            quantity: 1,
+            singleton: true,
+            ..Default::default()
+        };
+        damaged_mod.dynamic_attributes.insert(attr_ids::DAMAGE, 10.0);
+        snap.items.insert(mod_id, damaged_mod);
+        snap.items.insert(
+            paste_id,
+            InventoryItemRecord {
+                item_id: paste_id,
+                type_id: crate::services::inventory_fitting::fitting_module_cycles::TYPE_NANITE_REPAIR_PASTE,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::Cargo,
+                quantity: 5,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    });
+    let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), db);
+    let kw = HashMap::new();
+    let mut sess = SessionState {
+        user_id: Some(1),
+        character_id: Some(char_id),
+        corporation_id: Some(1_000_009),
+        solar_system_id: Some(sys_id),
+        ship_id: Some(ship_id),
+        ..Default::default()
+    };
+
+    // ECO-95: ShipOnlineModules while undocked without spawned ball fails closed with ShipNotInSpace.
+    let err = handle_dogma_ops(&ctx, &mut sess, None, "dogmaIM", "ShipOnlineModules", &[], &kw)
+        .await
+        .expect("handled")
+        .expect_err("undocked ShipOnlineModules without active system/ball must fail closed");
+    assert_eq!(err.code, "ShipNotInSpace");
+
+    // CMB-79: commit_single_module_nanite_repair refunds deducted paste and returns false when actor is stopped.
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    let stopped_sys = sys.clone();
+    assert!(ctx.systems.stop_system(sys_id).await);
+    let ok = super::commit_single_module_nanite_repair(
+        &ctx,
+        &stopped_sys,
+        char_id,
+        ship_id,
+        mod_id,
+        1,
+        10.0,
+        3,
+        15.0,
+    )
+    .await;
+    assert!(!ok, "stopped actor must report failure rather than repaired");
+    let paste_after: i32 = ctx.db.with_snapshot(|snap| {
+        snap.items
+            .items_in_location_with_flag(ship_id, InventoryFlag::Cargo)
+            .filter(|i| {
+                i.type_id
+                    == crate::services::inventory_fitting::fitting_module_cycles::TYPE_NANITE_REPAIR_PASTE
+            })
+            .map(|i| i.quantity)
+            .sum()
+    });
+    assert_eq!(
+        paste_after, 5,
+        "CMB-79: failed start_nanite_repair must refund initial deducted Nanite Repair Paste"
     );
 }
 

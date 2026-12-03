@@ -5,7 +5,6 @@
 
 use crate::router::ServerContext;
 use crate::system_actor::{PendingCycleAction, SystemHandle};
-use eve_db::InventoryFlag;
 use eve_dogma::{DogmaItemState, FittedModule, ModuleState};
 use eve_proto::PyRep;
 use std::collections::HashMap;
@@ -14,6 +13,42 @@ use super::{
     emit_charge_sublocation_quantity_change, emit_godma_charge_sublocation_prime,
     run_pre_notify_instant_module_effects,
 };
+
+/// Controls whether `deactivate_repeating_cycle_after_action_with_policy` emits
+/// `OnGodmaShipEffect(false)` when the actor cycle was already absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CycleStopNotifyPolicy {
+    Always,
+    OnlyIfRemovedFromActor,
+}
+
+/// Typed classification of a completed wreck-salvage cycle result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SalvageCycleOutcome {
+    /// Wreck remains intact and roll failed; repeating salvager continues into the next cycle.
+    RepeatAfterRollFailure,
+    /// Salvage succeeded or terminated; repeating cycle must stop.
+    Stopped { notify_policy: CycleStopNotifyPolicy },
+}
+
+pub(super) fn classify_salvage_cycle_result(
+    res: &Result<(PyRep, bool), eve_proto::BridgeRpcError>,
+) -> SalvageCycleOutcome {
+    match res {
+        Ok((rep, _))
+            if rep.dict_get("salvaged").and_then(|v| v.as_bool()) == Some(false)
+                && rep.dict_get("reason").and_then(|v| v.as_str()) == Some("CycleRollFailed") =>
+        {
+            SalvageCycleOutcome::RepeatAfterRollFailure
+        }
+        Ok((_, true)) => SalvageCycleOutcome::Stopped {
+            notify_policy: CycleStopNotifyPolicy::Always,
+        },
+        _ => SalvageCycleOutcome::Stopped {
+            notify_policy: CycleStopNotifyPolicy::OnlyIfRemovedFromActor,
+        },
+    }
+}
 
 #[inline(never)]
 pub(crate) async fn deactivate_repeating_cycle_after_action(
@@ -31,15 +66,15 @@ pub(crate) async fn deactivate_repeating_cycle_after_action(
         ship_id,
         module_id,
         effect_name,
-        false,
+        CycleStopNotifyPolicy::Always,
         None,
     )
     .await;
 }
 
-/// Stops a repeating module cycle after an action completes, optionally suppressing duplicate
-/// `OnGodmaShipEffect(false)` notifications if the actor already removed the cycle. Returns the
-/// resolved SDE effect ID when `OnGodmaShipEffect(false)` was emitted.
+/// Stops a repeating module cycle after an action completes, respecting `notify_policy` to avoid
+/// duplicate `OnGodmaShipEffect(false)` notifications if the actor already removed the cycle.
+/// Returns the resolved real SDE effect ID when `OnGodmaShipEffect(false)` was emitted.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 async fn deactivate_repeating_cycle_after_action_with_policy(
@@ -49,7 +84,7 @@ async fn deactivate_repeating_cycle_after_action_with_policy(
     ship_id: i64,
     module_id: i64,
     effect_name: &str,
-    skip_notify_if_absent: bool,
+    notify_policy: CycleStopNotifyPolicy,
     module_type_id_opt: Option<u32>,
 ) -> Option<i64> {
     let removed_from_actor = sys
@@ -73,7 +108,7 @@ async fn deactivate_repeating_cycle_after_action_with_policy(
     });
     let cid = owner_char_id?;
     ctx.invalidate_and_push_fit(ship_id);
-    if skip_notify_if_absent && !removed_from_actor {
+    if notify_policy == CycleStopNotifyPolicy::OnlyIfRemovedFromActor && !removed_from_actor {
         return None;
     }
     let mod_type_id = module_type_id_opt.unwrap_or_else(|| {
@@ -85,16 +120,20 @@ async fn deactivate_repeating_cycle_after_action_with_policy(
         &ctx.sde,
         mod_type_id,
         Some(effect_name),
-    );
-    let effect_id = if effect_name.starts_with("superWeapon") {
-        resolved_effect_id
-            .or_else(|| crate::router::binding::fallback_effect_id_for_name(effect_name))
-            .unwrap_or(4489)
-    } else {
-        resolved_effect_id
-            .filter(|&id| id > 0)
-            .or_else(|| crate::router::binding::fallback_effect_id_for_name(effect_name))
-            .unwrap_or(0)
+    )
+    .filter(|&id| id > 0)
+    .or_else(|| {
+        crate::router::binding::fallback_effect_id_for_name(effect_name).filter(|&id| id > 0)
+    });
+    let Some(effect_id) = resolved_effect_id else {
+        tracing::warn!(
+            ship_id,
+            module_id,
+            mod_type_id,
+            effect_name,
+            "skipping OnGodmaShipEffect(false): no valid SDE effect ID resolved for repeating cycle stop"
+        );
+        return None;
     };
     let now = ctx.now_system_sim_filetime(Some(sys.solar_system_id));
     let environment = PyRep::Tuple(vec![
@@ -122,7 +161,7 @@ async fn deactivate_repeating_cycle_after_action_with_policy(
             actual_stop_time: None,
         },
     );
-    Some(resolved_effect_id.unwrap_or(effect_id))
+    Some(effect_id)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -213,25 +252,35 @@ async fn handle_salvage_end_action(
         ctx.invalidate_and_push_fit(ship_id);
         return;
     }
-    let cycle_pre_removed = matches!(&res, Ok((_, true)));
-    let keep_repeating = matches!(
-        &res,
-        Ok((rep, _))
-            if rep.dict_get("salvaged").and_then(|v| v.as_bool()) == Some(false)
-                && rep.dict_get("reason").and_then(|v| v.as_str()) == Some("CycleRollFailed")
-    );
+    let outcome = classify_salvage_cycle_result(&res);
     drop(res);
-    if keep_repeating {
-        let dur_s = ctx
-            .sde
-            .types
-            .get(&module_type_id)
-            .and_then(|t| t.default_attributes.get(&73).copied())
-            .unwrap_or(10_000.0)
-            / 1000.0;
-        ctx.record_module_reactivation_delay(ship_id, module_id, dur_s);
-        return;
-    }
+    let notify_policy = match outcome {
+        SalvageCycleOutcome::RepeatAfterRollFailure => {
+            if let Some(dur_ms) = ctx
+                .sde
+                .types
+                .get(&module_type_id)
+                .and_then(|t| {
+                    t.default_attributes
+                        .get(&eve_sde::attr_ids::DURATION)
+                        .or_else(|| t.default_attributes.get(&eve_sde::attr_ids::SPEED))
+                        .copied()
+                })
+                .filter(|&v| v.is_finite() && v > 0.0)
+            {
+                ctx.record_module_reactivation_delay(ship_id, module_id, dur_ms / 1000.0);
+            } else {
+                tracing::warn!(
+                    ship_id,
+                    module_id,
+                    module_type_id,
+                    "salvager type missing positive SDE duration; skipping reactivation delay"
+                );
+            }
+            return;
+        }
+        SalvageCycleOutcome::Stopped { notify_policy } => notify_policy,
+    };
     if let Some(eff_id) = deactivate_repeating_cycle_after_action_with_policy(
         ctx,
         sys,
@@ -239,7 +288,7 @@ async fn handle_salvage_end_action(
         ship_id,
         module_id,
         &effect_name,
-        !cycle_pre_removed,
+        notify_policy,
         Some(module_type_id),
     )
     .await
@@ -257,10 +306,15 @@ async fn handle_salvage_end_action(
         );
     }
     if next_cycle_cap_deducted && deducted_cap_gj > 0.0 {
-        if let Ok(Some(cs)) = sys.get_combat_state(ship_id).await {
-            let _ = sys
-                .set_capacitor(ship_id, (cs.capacitor + deducted_cap_gj).min(cs.max_capacitor))
-                .await;
+        // Atomic delta refund inside the system actor preserves concurrent drains/cycles.
+        if let Err(err) = sys.add_capacitor_clamped(ship_id, deducted_cap_gj).await {
+            tracing::warn!(
+                ship_id,
+                module_id,
+                deducted_cap_gj,
+                error = %err,
+                "failed to refund pre-deducted salvage capacitor atomically"
+            );
         }
     }
 }
@@ -281,7 +335,7 @@ pub(crate) fn emit_ship_charge_sublocation_diffs(
         Option<eve_db::InventoryItemRecord>,
     )],
 ) {
-    let is_fitted_slot = |f: InventoryFlag| matches!(f as u16, 11..=34 | 125..=132);
+    let is_fitted_slot = crate::domain::fitting::is_ship_module_or_subsystem_slot_flag;
     for (pre, post) in diffs {
         match (pre, post) {
             (Some(old_it), Some(new_it)) if is_fitted_slot(new_it.flag) => {
@@ -625,7 +679,7 @@ fn prepare_repeat_cycle_effects(
             charge_type_id: None,
             charge_quantity: 0,
             damage_hp: 0.0,
-            max_hp: 40.0,
+            max_hp: crate::services::inventory_fitting::fitting_module_cycles::DEFAULT_MODULE_STRUCTURE_HP,
             dynamic_attribute_overrides: HashMap::new(),
         });
     Box::new(PreparedRepeatCycleEffects {

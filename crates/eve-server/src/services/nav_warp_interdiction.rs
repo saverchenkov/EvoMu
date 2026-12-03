@@ -214,17 +214,35 @@ pub(crate) async fn commit_warp_with_capacitor(
             ) {
                 return warp_err;
             }
-            let code = if e.contains("WarpScrambled") {
-                "WarpScrambled"
-            } else if e.contains("CloakedCannotWarp") {
-                "CloakedCannotWarp"
-            } else {
-                ERR_DESTINY_COMMAND_FAILED
-            };
-            BridgeRpcError {
-                code: code.into(),
-                message: e,
-                client_error: None,
+            match crate::services::inventory_fitting::fitting_module_cycles::classify_actor_rejection(&e) {
+                crate::services::inventory_fitting::fitting_module_cycles::ActorRejectionKind::WarpScrambled => {
+                    BridgeRpcError::with_client_error(
+                        "WarpScrambled",
+                        e,
+                        eve_proto::ClientError::user(eve_proto::UserErrorKey::WarpScrambled),
+                    )
+                }
+                crate::services::inventory_fitting::fitting_module_cycles::ActorRejectionKind::CloakedCannotWarp => {
+                    BridgeRpcError::with_client_error(
+                        "CloakedCannotWarp",
+                        e,
+                        eve_proto::ClientError::user(eve_proto::UserErrorKey::ShipCloaked),
+                    )
+                }
+                crate::services::inventory_fitting::fitting_module_cycles::ActorRejectionKind::ShipNotInSpace => {
+                    BridgeRpcError::ship_not_in_space(
+                        ship_id,
+                        Some(char_id),
+                        Some(sys_id),
+                        "WarpTo",
+                        e,
+                    )
+                }
+                _ => BridgeRpcError {
+                    code: ERR_DESTINY_COMMAND_FAILED.into(),
+                    message: e,
+                    client_error: None,
+                },
             }
         })?;
 

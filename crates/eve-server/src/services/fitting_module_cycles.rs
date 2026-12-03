@@ -37,21 +37,7 @@ pub(crate) fn module_already_active_rpc_error(
 /// Active module groups that are gated on natural cycle end (`RequestCycleDeactivation`
 /// instead of immediate removal, plus reactivation delay on manual deactivate/offline).
 pub(crate) fn is_cycle_gated_module_group(group_id: u32) -> bool {
-    matches!(
-        group_id,
-        40 | 1156
-            | 41
-            | 1697
-            | 67
-            | 71
-            | 76
-            | 72
-            | 1122
-            | 650
-            | 80
-            | 201
-            | 353
-    )
+    classify_module_group(group_id).is_cycle_gated
 }
 
 /// Builds a `TargetNotLocked` error carrying V24 `UserError::TargetNotLocked` (`1627`).
@@ -265,7 +251,13 @@ async fn try_start_or_resolve_cycle<'a>(
     } else {
         fit.modules.values().find(|m| ctx.sde.types.get(&m.type_id).is_some_and(|t| t.group_id == 481)).map(|m| m.item_id)
             .or_else(|| ctx.db.with_snapshot(|s| {
-                s.items.items_in_location(ship_id).find(|i| (11..=34).contains(&(i.flag as u16)) && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.group_id == 481)).map(|i| i.item_id)
+                s.items
+                    .items_in_location(ship_id)
+                    .find(|i| {
+                        eve_dogma::is_toggleable_module_slot_flag(i.flag as u16)
+                            && ctx.sde.types.get(&i.type_id).is_some_and(|t| t.group_id == 481)
+                    })
+                    .map(|i| i.item_id)
             })).unwrap_or(0)
     };
     let Some(mut m) = fit.modules.get(&module_id).cloned().or_else(|| resolve_snapshot_fitted_module(ctx, ship_id, module_id)) else {
@@ -291,8 +283,9 @@ async fn try_start_or_resolve_cycle<'a>(
     let Some(mod_type) = ctx.sde.types.get(&m.type_id) else {
         return std::ops::ControlFlow::Break(Some(Err(BridgeRpcError::module_not_found(module_id, Some(ship_id), Some(m.type_id as i64), false, format!("Module type {} not found in SDE", m.type_id)))));
     };
-    let is_weapon = is_weapon_group(mod_type.group_id);
-    if method == "Overload" && matches!(mod_type.group_id, 1327 | 1328 | 1330 | 1331 | 1333 | 1562) {
+    let mod_class = classify_module_cycle(&ctx.sde, mod_type);
+    let is_weapon = mod_class.is_weapon;
+    if method == "Overload" && mod_class.is_structure_module {
         return std::ops::ControlFlow::Break(Some(Err(crate::services::structure_weapons_ops::cannot_overload_structure_module_error())));
     }
     // Module activation/overload must never wake a cold solar system; pure-DB checks above run first.
@@ -349,6 +342,7 @@ async fn check_cycle_safety_and_weapon_routing(
     effect_name: &str,
     target_id_opt: Option<i64>,
 ) -> CycleSafetyRouting {
+    let mod_class = classify_module_cycle(&ctx.sde, mod_type);
     if is_in_space {
         if let Err(e) = check_space_module_cloak_and_warp_readonly(ctx, sys, ship_id, mod_type).await {
             return CycleSafetyRouting::Ready(Some(Err(e)));
@@ -362,7 +356,8 @@ async fn check_cycle_safety_and_weapon_routing(
                         && !s.characters.contains_key(&tid) && s.characters.character_by_active_ship(tid).is_none())
             })
     }) && is_weapon)
-        || (matches!(mod_type.group_id, 72 | 862) && ctx.db.with_snapshot(|s| s.structures.values().any(|st| st.solar_system_id == sys_id && st.state != "Destroyed")));
+        || ((mod_class.is_smartbomb || mod_type.group_id == 862)
+            && ctx.db.with_snapshot(|s| s.structures.values().any(|st| st.solar_system_id == sys_id && st.state != "Destroyed")));
     let is_fw_pvp = is_weapon && target_id_opt.is_some_and(|tid| {
         ctx.db.with_snapshot(|s| {
             s.fw_system_occupations.contains_key(&sys_id) && {
@@ -375,18 +370,14 @@ async fn check_cycle_safety_and_weapon_routing(
             }
         })
     });
-    if matches!(mod_type.group_id, 1328 | 1330 | 1333) {
+    if mod_class.is_standup_weapon {
         return CycleSafetyRouting::Ready(Some(Err(standup_module_requires_structure_error(
             module_id,
         ))));
     }
-    let is_combat_or_ewar_module = is_weapon
-        || matches!(
-            mod_type.group_id,
-            52 | 65 | 72 | 201 | 208 | 291 | 379 | 512 | 862
-        );
+    let is_combat_or_ewar_module = mod_class.is_convoy_or_container_combat_ewar;
     let is_special_target = !matches!(mod_type.group_id, 1122 | 650)
-        && (matches!(mod_type.group_id, 862 | 1986 | 4060 | 4500 | 4805 | 4807)
+        && (mod_class.is_special_weapon_route
             || (is_combat_or_ewar_module
                 && target_id_opt.is_some_and(|tid| {
                     ctx.living_world.get_convoy(tid).is_some()
@@ -407,8 +398,7 @@ async fn check_cycle_safety_and_weapon_routing(
             ctx, Some(module_type_id), format!("Module {module_id} is already active in a cycle"),
         ))));
     }
-    if (matches!(mod_type.group_id, 52 | 65 | 68 | 71 | 72 | 201 | 208 | 291 | 379 | 588 | 862)
-        || is_weapon || matches!(effect_name, "empWave" | "useMissiles" | "targetAttack" | "projectileFired"))
+    if mod_class.is_blocked_while_tethered(effect_name)
         && sys.get_combat_state(ship_id).await.ok().flatten().is_some_and(|cs| cs.is_tethered)
     {
         return CycleSafetyRouting::Ready(Some(Err(BridgeRpcError {
@@ -417,7 +407,7 @@ async fn check_cycle_safety_and_weapon_routing(
             client_error: None,
         })));
     }
-    if matches!(mod_type.group_id, 72 | 80 | 353 | 842) {
+    if mod_class.is_highsec_red_safety_aoe {
         let sys_sec = ctx
             .db
             .with_snapshot(|s| s.combat_crimewatch_state.modified_system_securities.get(&sys_id).copied())
@@ -622,7 +612,8 @@ async fn try_activate_early_special_modules(
         }
     }
 
-    if matches!(mod_type.group_id, 1770 | 538 | 47 | 48 | 1313 | 815) {
+    let mod_class = classify_module_cycle(&ctx.sde, mod_type);
+    if mod_class.is_burst_or_scanner {
         if let Some(res) = try_activate_burst_or_scanner(
             ctx,
             sys,
@@ -643,7 +634,7 @@ async fn try_activate_early_special_modules(
         }
     }
 
-    if matches!(mod_type.group_id, 41 | 1697) {
+    if mod_class.is_remote_shield_booster {
         if let Some(tid) = target_id_opt.filter(|&t| t > 0) {
             if ctx
                 .db
@@ -712,10 +703,8 @@ async fn activate_interdiction_sphere_module(
         target_id_opt,
     )
     .await;
+    let res = finish_space_action_result(ctx, sys, is_in_space, char_id, ship_id, res).await;
     if res.is_ok() {
-        if is_in_space {
-            break_gate_cloak_on_space_action(ctx, sys, char_id, ship_id).await;
-        }
         ctx.db.with_mut_snapshot(|s| {
             s.module_active_states.remove(&module_id);
         });
@@ -915,16 +904,28 @@ pub(crate) async fn activate_survey_probe_launcher(
     ctx.emit_typed(crate::router::NotificationTarget::Character(char_id), crate::router::notify_registry::OnNewMoonProbe {
         probe: PyRep::keyval([("probeID", PyRep::Integer(probe_id)), ("typeID", PyRep::Integer(probe_type_id as i64)), ("moonID", hit_moon_id.map(PyRep::Integer).unwrap_or(PyRep::None)), ("expiry", PyRep::Integer(arrival_unix_secs as i64))]),
     });
-    if is_in_space {
-        break_gate_cloak_on_space_action(ctx, sys, char_id, ship_id).await;
-    }
-    Ok(PyRep::keyval([
-        ("moduleID", PyRep::Integer(module_id)), ("launcherID", PyRep::Integer(module_id)),
-        ("probeID", PyRep::Integer(probe_id)), ("probeTypeID", PyRep::Integer(probe_type_id as i64)),
-        ("moonID", hit_moon_id.map(PyRep::Integer).unwrap_or(PyRep::None)),
-        ("scanDelayMs", PyRep::Integer(scan_delay_ms)), ("flightTimeSec", PyRep::Integer(flight_secs as i64)),
-        ("remainingInLauncher", PyRep::Integer(remaining_in_launcher as i64)), ("autoReloadedCount", PyRep::Integer(auto_reloaded as i64)),
-    ]))
+    finish_space_action_result(
+        ctx,
+        sys,
+        is_in_space,
+        char_id,
+        ship_id,
+        Ok(PyRep::keyval([
+            ("moduleID", PyRep::Integer(module_id)),
+            ("launcherID", PyRep::Integer(module_id)),
+            ("probeID", PyRep::Integer(probe_id)),
+            ("probeTypeID", PyRep::Integer(probe_type_id as i64)),
+            ("moonID", hit_moon_id.map(PyRep::Integer).unwrap_or(PyRep::None)),
+            ("scanDelayMs", PyRep::Integer(scan_delay_ms)),
+            ("flightTimeSec", PyRep::Integer(flight_secs as i64)),
+            (
+                "remainingInLauncher",
+                PyRep::Integer(remaining_in_launcher as i64),
+            ),
+            ("autoReloadedCount", PyRep::Integer(auto_reloaded as i64)),
+        ])),
+    )
+    .await
 }
 
 #[inline(never)]
@@ -948,7 +949,8 @@ async fn reconcile_and_validate_cycle_activation(
         .reconcile_module_cycle_before_activate(ship_id, module_id, ctx.now_unix_secs())
         .await;
     let in_actor_cycle = actor_cycle_state.is_some();
-    let is_entropic = mod_type.group_id == 1986;
+    let mod_class = classify_module_cycle(&ctx.sde, mod_type);
+    let is_entropic = mod_class.is_entropic;
     let (in_delay, already_active) = if method == "Overload" {
         match crate::services::fitting_cycles_overheat::check_overload_cycle_or_delay(
             ctx,
@@ -964,7 +966,7 @@ async fn reconcile_and_validate_cycle_activation(
         ) {
             Ok(true) => {
                 let overload_fit = fit.clone();
-                let rep =                 crate::services::fitting_cycles_overheat::handle_active_overload_toggle(
+                let rep = crate::services::fitting_cycles_overheat::handle_active_overload_toggle(
                     ctx,
                     sys,
                     char_id,
@@ -974,10 +976,16 @@ async fn reconcile_and_validate_cycle_activation(
                     true,
                 )
                 .await;
-                if is_in_space {
-                    break_gate_cloak_on_space_action(ctx, sys, char_id, ship_id).await;
-                }
-                return std::ops::ControlFlow::Break(Some(Ok(rep)));
+                let finished = finish_space_action_result(
+                    ctx,
+                    sys,
+                    is_in_space,
+                    char_id,
+                    ship_id,
+                    Ok(rep),
+                )
+                .await;
+                return std::ops::ControlFlow::Break(Some(finished));
             }
             Ok(false) => (false, false),
             Err(e) => return std::ops::ControlFlow::Break(Some(Err(e))),
@@ -1011,15 +1019,13 @@ async fn reconcile_and_validate_cycle_activation(
     let allow_mutadaptive_retarget = mod_type.group_id == 2018
         && target_id_opt.is_some()
         && actor_cycle_state.is_some_and(|(_, cur_t)| cur_t != target_id_opt);
-    let allow_smartbomb_retrigger = mod_type.group_id == 72;
+    let allow_smartbomb_retrigger = mod_class.is_smartbomb;
     if method == "Activate"
         && already_active
         && !allow_mutadaptive_retarget
         && !allow_smartbomb_retrigger
     {
-        if actor_cycle_state.is_some_and(|(rep, _)| rep == 0)
-            && matches!(mod_type.group_id, 41 | 67 | 325 | 585 | 1697 | 1698 | 2018)
-        {
+        if actor_cycle_state.is_some_and(|(rep, _)| rep == 0) && mod_class.is_remote_logistics {
             if let Some(tid) = target_id_opt {
                 if let Err(e) = crate::services::combat_crimewatch::crimewatch_timers::can_perform_remote_assistance_in_safety(
                     ctx, char_id, sys_id, tid,
@@ -1058,26 +1064,7 @@ async fn reconcile_and_validate_cycle_activation(
                 "Interdiction probes cannot be targeted directly; use area-of-effect weapons",
             ))));
         }
-        if target_id == ship_id
-            && matches!(
-                mod_type.group_id,
-                41 | 325
-                    | 2018
-                    | 585
-                    | 67
-                    | 1697
-                    | 1698
-                    | 52
-                    | 65
-                    | 68
-                    | 71
-                    | 201
-                    | 208
-                    | 291
-                    | 379
-                    | 1672
-            )
-        {
+        if target_id == ship_id && mod_class.forbids_self_target {
             return std::ops::ControlFlow::Break(Some(Err(BridgeRpcError {
                 code: "CannotActivateOnSelf".into(),
                 message: "Cannot activate remote assistance or offensive module on self".into(),
@@ -1085,8 +1072,8 @@ async fn reconcile_and_validate_cycle_activation(
             })));
         }
         if mod_type.group_id == 82 {
-            match             validate_passive_targeter_activation(ctx, sys, char_id, ship_id, target_id, fit)
-            .await
+            match validate_passive_targeter_activation(ctx, sys, char_id, ship_id, target_id, fit)
+                .await
             {
                 Ok(lock) => passive_targeter_lock_opt = Some(lock),
                 Err(e) => return std::ops::ControlFlow::Break(Some(Err(e))),
@@ -1107,12 +1094,12 @@ async fn reconcile_and_validate_cycle_activation(
                 ))));
             }
         }
-        if (matches!(
-            mod_type.group_id,
-            52 | 65 | 68 | 71 | 201 | 208 | 291 | 379 | 1672
-        ) && ctx.db.with_snapshot(|s| {
-            crate::services::structure_acl_defense_rules::is_structure_immune_to_ewar(s, target_id)
-        }))
+        if (mod_class.is_targeted_ewar
+            && ctx.db.with_snapshot(|s| {
+                crate::services::structure_acl_defense_rules::is_structure_immune_to_ewar(
+                    s, target_id,
+                )
+            }))
             || (mod_type.group_id == 65
                 && sys
                     .get_combat_state(target_id)
@@ -1121,26 +1108,27 @@ async fn reconcile_and_validate_cycle_activation(
                     .flatten()
                     .is_some_and(|cs| cs.is_web_immune))
         {
-            if is_in_space {
-                break_gate_cloak_on_space_action(ctx, sys, char_id, ship_id).await;
-            }
-            return std::ops::ControlFlow::Break(Some(Ok(PyRep::keyval([
-                ("moduleID", PyRep::Integer(module_id)),
-                ("targetID", PyRep::Integer(target_id)),
-                ("ewarAssistRecorded", PyRep::Bool(false)),
-                ("immune", PyRep::Bool(true)),
-                ("damageDealt", PyRep::Real(0.0)),
-            ]))));
+            let finished = finish_space_action_result(
+                ctx,
+                sys,
+                is_in_space,
+                char_id,
+                ship_id,
+                Ok(PyRep::keyval([
+                    ("moduleID", PyRep::Integer(module_id)),
+                    ("targetID", PyRep::Integer(target_id)),
+                    ("ewarAssistRecorded", PyRep::Bool(false)),
+                    ("immune", PyRep::Bool(true)),
+                    ("damageDealt", PyRep::Real(0.0)),
+                ])),
+            )
+            .await;
+            return std::ops::ControlFlow::Break(Some(finished));
         }
     }
     let is_overloaded = method == "Overload" || m.state == eve_dogma::ModuleState::Overloaded;
-    let is_mwd = mod_type.group_id == 46
-        && (mod_type.effect_ids.contains(&6730)
-            || mod_type.default_attributes.get(&554).copied().unwrap_or(0.0) > 0.0
-            || mod_type.name.contains("Microwarpdrive"));
-    let is_mjd = matches!(mod_type.group_id, 1189 | 1533 | 4769)
-        || mod_type.name.contains("Micro Jump Drive")
-        || mod_type.name.contains("Micro Jump Field Generator");
+    let is_mwd = mod_class.is_mwd;
+    let is_mjd = mod_class.is_mjd;
     let is_mwd_or_mjd = is_mwd || is_mjd;
 
     if is_mwd {
@@ -1531,7 +1519,7 @@ async fn prepare_committed_cycle_work<'a>(
             return std::ops::ControlFlow::Break(Some(Err(e)));
         }
     }
-    if matches!(mod_type.group_id, 80 | 353) {
+    if classify_module_group(mod_type.group_id).is_burst_jammer {
         let burst_plan = match prepare_burst_jammer_plan(
             ctx, &sys, sys_id, char_id, ship_id, mod_type, &mod_state, params.duration_s,
         ).await {
@@ -1653,17 +1641,21 @@ fn prepare_cycle_params_sync(
     m: &eve_dogma::FittedModule, mod_type: &eve_sde::InvType, mod_state: &eve_dogma::DogmaItemState, fit: &eve_dogma::ShipFittingEngine,
     target_id_opt: Option<i64>, is_overloaded: bool, is_mjd: bool, effect_name: &mut String, repeat: i32, prep: &mut EwarCapitalPrep,
 ) -> Result<PreparedCycleParams, BridgeRpcError> {
+    let mod_class = classify_module_cycle(&ctx.sde, mod_type);
     let duration_ms = [mod_state.get_attribute(attr_ids::DURATION, &ctx.sde), mod_state.get_attribute(3115, &ctx.sde), mod_state.get_attribute(attr_ids::SPEED, &ctx.sde)]
         .into_iter().find(|&v| v > 0.0).unwrap_or(if prep.mjd_jump_distance_m.is_some() { 12_000.0 } else { 0.0 });
     let duration_s = if duration_ms > 0.0 { duration_ms / 1000.0 } else { 1.0 };
     let mut cap_need = mod_state.get_attribute(attr_ids::CAPACITOR_NEED, &ctx.sde);
     let speed_factor = mod_state.get_attribute(attr_ids::SPEED_FACTOR, &ctx.sde);
     let has_speed_factor_attr = mod_type.group_id == 46
-        || mod_type.effect_ids.iter().any(|&eid| matches!(eid, 6730 | 6731))
+        || mod_type
+            .effect_ids
+            .iter()
+            .any(|&eid| matches!(eid, EFFECT_MODULE_BONUS_MWD | EFFECT_MODULE_BONUS_AB))
         || mod_type.default_attributes.contains_key(&attr_ids::SPEED_FACTOR)
         || mod_state.base_attributes.contains_key(&attr_ids::SPEED_FACTOR);
     let speed_boost_factor = if mod_type.group_id == 330 {
-        let is_covert_cloak = mod_type.effect_ids.iter().any(|&eid| ctx.sde.effects.get(&eid).is_some_and(|e| e.name == "cloakingWarpSafe" || e.is_warp_safe));
+        let is_covert_cloak = mod_class.is_warp_safe_cloak;
         if is_covert_cloak && fit.ship.get_attribute(906, &ctx.sde) <= 0.0 && !matches!(ship_group_id, 830 | 833 | 898 | 963 | 1202 | 1283 | 1527 | 1972) {
             return Err(BridgeRpcError { code: "ShipCannotUseCovertCloak".into(), message: "Ship cannot activate Covert Ops Cloaking Device".into(), client_error: None });
         }
@@ -1685,15 +1677,15 @@ fn prepare_cycle_params_sync(
         0.0
     };
     let overload_mult = crate::services::fitting_cycles_overheat::compute_overload_multiplier(is_overloaded, mod_type, &ctx.sde);
-    let shield_boost_amount = if matches!(mod_type.group_id, 41 | 1697) { 0.0 } else { mod_state.get_attribute(68, &ctx.sde) * overload_mult };
+    let shield_boost_amount = if mod_class.is_remote_shield_booster { 0.0 } else { mod_state.get_attribute(68, &ctx.sde) * overload_mult };
     let duration_s = if shield_boost_amount > 0.0 {
         let boost_mult = sys.view().combat_state(ship_id).map(|cs| cs.shield_boost_multiplier).filter(|&m| m > 0.0).unwrap_or(1.0);
         duration_s * boost_mult
     } else {
         duration_s
     };
-    let initial_armor_repair = if matches!(mod_type.group_id, 325 | 2018 | 1698) { 0.0 } else { mod_state.get_attribute(84, &ctx.sde) * overload_mult };
-    let hull_repair_amount = if mod_type.group_id == 585 { 0.0 } else { mod_state.get_attribute(83, &ctx.sde) * overload_mult };
+    let initial_armor_repair = if mod_class.is_remote_armor_repairer { 0.0 } else { mod_state.get_attribute(84, &ctx.sde) * overload_mult };
+    let hull_repair_amount = if mod_class.is_remote_hull_repairer { 0.0 } else { mod_state.get_attribute(83, &ctx.sde) * overload_mult };
     let remote_armor_amount = if mod_type.group_id == 2018 && prep.remote_armor_amount <= 0.0 { mod_type.default_attributes.get(&84).copied().unwrap_or(0.0) } else { prep.remote_armor_amount };
     let mutadaptive_spool_step = if mod_type.group_id == 2018 && prep.mutadaptive_spool_step <= 0.0 { mod_type.default_attributes.get(&2796).copied().unwrap_or(0.0) } else { prep.mutadaptive_spool_step };
     let mutadaptive_spool_max = if mod_type.group_id == 2018 && prep.mutadaptive_spool_max <= 0.0 { mod_type.default_attributes.get(&2797).copied().unwrap_or(0.0) } else { prep.mutadaptive_spool_max };
@@ -1747,7 +1739,7 @@ fn prepare_cycle_params_sync(
     let auto_target_max_locks = eve_dogma::compute_effective_max_locked_targets(ship_max_locks, skills.get(&3429).copied().unwrap_or(0), skills.get(&3430).copied().unwrap_or(0));
     let auto_target_scan_res = fit.ship.get_attribute(attr_ids::SCAN_RESOLUTION, &ctx.sde).max(1.0);
 
-    let react_delay_ms = mod_state.get_attribute(669, &ctx.sde);
+    let react_delay_ms = mod_state.get_attribute(ATTR_REACTIVATION_DELAY, &ctx.sde);
     let reactivation_delay_s = if react_delay_ms > 0.0 { react_delay_ms / 1000.0 } else { 0.0 };
     let (duration_s, reactivation_delay_s) = if prep.grants_interdiction_nullification {
         let null_skill_lvl = skills.get(&57319).copied().unwrap_or(0);
@@ -1764,7 +1756,7 @@ fn prepare_cycle_params_sync(
         if hd > 0.0 { hd } else { 3.4 }
     };
 
-    let linked_turrets: Vec<i64> = if is_asb || is_aar || matches!(mod_type.group_id, 41 | 67 | 76 | 325 | 585 | 899 | 2008 | 2018) {
+    let linked_turrets: Vec<i64> = if mod_class.excludes_weapon_bank_linking {
         Vec::new()
     } else {
         ctx.db.with_snapshot(|snap| {
@@ -1851,7 +1843,7 @@ fn prepare_cycle_params_sync(
             (raw_cap_drain, raw_cap_transfer, 0.0, 0.0)
         };
     let nosferatu_blood_raider_override = fit.ship.get_attribute(1945, &ctx.sde) > 0.0 || eve_dogma::is_blood_raider_nosferatu_hull(fit.ship.type_id, &ctx.sde);
-    let is_cehe = matches!(m.type_id, 40714..=40718) || mod_type.effect_ids.contains(&6484);
+    let is_cehe = is_capital_emergency_hull_energizer(&ctx.sde, m.type_id);
     let ehe_hull_resists = is_cehe.then(|| {
         [974, 975, 976, 977].map(|aid| mod_type.default_attributes.get(&aid).copied().unwrap_or(0.05))
     });
@@ -1881,11 +1873,12 @@ fn prepare_weapon_kinematics_sync(
         }
     }
     let mod_state = fit.build_effective_module_state(module_id, m.type_id, is_overloaded, &ctx.sde);
-    let is_turret_group = matches!(mod_type.group_id, 53 | 55 | 74 | 1986);
-    let is_missile_group = is_missile_launcher_group(mod_type.group_id) || matches!(mod_type.group_id, 512 | 862);
+    let mod_class = classify_module_cycle(&ctx.sde, mod_type);
+    let is_turret_group = mod_class.is_turret;
+    let is_missile_group = mod_class.is_missile_or_bomb_group();
     let planned_autoload_slots = deferred_post_cycle.weapon_autoload.as_ref().map_or(0, |plan| plan.slot_allocations.len());
     let is_guided_missile = crate::system_actor::is_guided_missile_launcher_group(i64::from(mod_type.group_id));
-    let is_vorton_group = mod_type.group_id == 4060;
+    let is_vorton_group = mod_class.is_vorton;
     if is_guided_missile
         && (params.active_burst_charge_tid.is_none()
             || (!params.linked_turrets.is_empty() && deferred_post_cycle.turret_charge_consumptions.len() + planned_autoload_slots < params.linked_turrets.len()))
@@ -2104,6 +2097,35 @@ fn build_active_module_cycle_sync(
     }
 }
 
+/// Canonical V24 SDE achievement event (`sde_achievement_events` ID `25`: `moduleActivate`).
+const OPERATION_EVENT_MODULE_ACTIVATE: &str = "moduleActivate";
+
+/// Guard ensuring any post-commit error removes the committed actor cycle through one cleanup path.
+struct CommittedCycleGuard<'a> {
+    sys: &'a crate::system_actor::SystemHandle,
+    ship_id: i64,
+    module_id: i64,
+}
+
+impl<'a> CommittedCycleGuard<'a> {
+    async fn finish<T>(
+        self,
+        res: Result<T, BridgeRpcError>,
+    ) -> Result<T, BridgeRpcError> {
+        if res.is_err() {
+            if let Err(err) = self.sys.remove_module_cycle(self.ship_id, self.module_id).await {
+                tracing::warn!(
+                    ship_id = self.ship_id,
+                    module_id = self.module_id,
+                    error = %err,
+                    "failed to remove actor cycle after post-commit activation failure"
+                );
+            }
+        }
+        res
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 async fn commit_cycle_to_actor_and_effects(
@@ -2112,12 +2134,13 @@ async fn commit_cycle_to_actor_and_effects(
     target_id_opt: Option<i64>, is_overloaded: bool, is_mwd_or_mjd: bool, effect_name: &str, is_in_space: bool,
     kwargs: &HashMap<String, PyRep>, prep: &mut EwarCapitalPrep, params: &PreparedCycleParams, kin: &WeaponKinematics,
 ) -> Result<((f64, f64), Option<PyRep>), BridgeRpcError> {
+    let mod_class = classify_module_cycle(&ctx.sde, mod_type);
     let cycle = build_active_module_cycle_sync(ctx, sys_id, char_id, ship_id, module_id, m, mod_type, mod_state, fit, target_id_opt, is_overloaded, is_mwd_or_mjd, effect_name, prep, params, kin);
     let required_cap_gj = cycle.cap_need_per_cycle;
     let effective_max_cap = cycle.effective_max_capacitor;
-    let allow_while_warping = mod_type.group_id == 4117 || is_warp_safe_cloak_module(ctx, mod_type);
-    let allow_while_cloaked = matches!(mod_type.group_id, 330 | 481 | 4117);
-    let replace_existing_cycle = mod_type.group_id == 72;
+    let allow_while_warping = mod_type.group_id == 4117 || mod_class.is_warp_safe_cloak;
+    let allow_while_cloaked = mod_class.is_allow_while_cloaked;
+    let replace_existing_cycle = mod_class.is_smartbomb;
     let outcome = commit_module_cycle_atomic_with_options_notifications(
         ctx,
         sys,
@@ -2148,28 +2171,71 @@ async fn commit_cycle_to_actor_and_effects(
         Ok(o) => o,
         Err(fut) => return Err(fut.await),
     };
-    if let Err(e) = evaluate_module_cycle_aggression_or_assistance(ctx, sys, sys_id, char_id, ship_id, mod_type.group_id, target_id_opt).await {
-        let _ = sys.remove_module_cycle(ship_id, module_id).await;
-        return Err(e);
-    }
+    let cycle_guard = CommittedCycleGuard {
+        sys,
+        ship_id,
+        module_id,
+    };
+    // Crimewatch safety was already validated read-only in `reconcile_and_validate_cycle_activation`;
+    // apply committed aggression / remote-assistance timers infallibly without triggering post-commit undo.
+    record_committed_module_cycle_aggression_or_assistance(
+        ctx,
+        sys,
+        sys_id,
+        char_id,
+        ship_id,
+        mod_type.group_id,
+        target_id_opt,
+    )
+    .await;
     let deferred = std::mem::take(&mut prep.deferred_post_cycle);
     let burst_already_handled = deferred.burst_jammer_plan.is_some();
-    if let Err(e) = commit_post_cycle_activation_effects(ctx, sys, char_id, ship_id, module_id, m, mod_type, mod_state, target_id_opt, deferred).await {
-        let _ = sys.remove_module_cycle(ship_id, module_id).await;
-        return Err(e);
+    if let Err(e) = commit_post_cycle_activation_effects(
+        ctx,
+        sys,
+        char_id,
+        ship_id,
+        module_id,
+        m,
+        mod_type,
+        mod_state,
+        target_id_opt,
+        deferred,
+    )
+    .await
+    {
+        return cycle_guard.finish(Err(e)).await;
     }
     let instant_rep_opt = if burst_already_handled {
         None
     } else {
-        match run_pre_notify_instant_module_effects(ctx, sys, sys_id, char_id, ship_id, module_id, m, mod_type, mod_state, is_overloaded, target_id_opt, params.duration_s, kwargs).await {
+        match run_pre_notify_instant_module_effects(
+            ctx,
+            sys,
+            sys_id,
+            char_id,
+            ship_id,
+            module_id,
+            m,
+            mod_type,
+            mod_state,
+            is_overloaded,
+            target_id_opt,
+            params.duration_s,
+            kwargs,
+        )
+        .await
+        {
             Ok(rep_opt) => rep_opt,
-            Err(e) => {
-                let _ = sys.remove_module_cycle(ship_id, module_id).await;
-                return Err(e);
-            }
+            Err(e) => return cycle_guard.finish(Err(e)).await,
         }
     };
-    Ok(((outcome.target_cap_drained, outcome.target_shield_boosted), instant_rep_opt))
+    cycle_guard
+        .finish(Ok((
+            (outcome.target_cap_drained, outcome.target_shield_boosted),
+            instant_rep_opt,
+        )))
+        .await
 }
 
 #[inline(never)]
@@ -2186,10 +2252,22 @@ fn activate_post_cycle_snapshot_and_fit_sync(
     params: &PreparedCycleParams,
 ) -> bool {
     let m_params = [("typeID", m.type_id.to_string()), ("groupID", mod_type.group_id.to_string())];
-    for ev in ["moduleActivate", "activateModule", "moduleActivated", "activateShipModule"] {
-        crate::services::operations_manager_helpers::record_server_operation_event(ctx, char_id, ev, &m_params, 1);
-    }
-    if matches!(mod_type.group_id, 72 | 80 | 353 | 862) {
+    crate::services::operations_manager_helpers::record_server_operation_event(
+        ctx,
+        char_id,
+        OPERATION_EVENT_MODULE_ACTIVATE,
+        &m_params,
+        1,
+    );
+    // Bridge active AIR NPE node-graph checkpoints (`air_npe_nodegraph_runner` currently matches
+    // `activatemodule` until Track 2 aligns its matcher with canonical SDE `moduleActivate`).
+    crate::services::air_npe_nodegraph_runner::on_server_gameplay_event(
+        ctx,
+        char_id,
+        "activateModule",
+        &m_params,
+    );
+    if classify_module_group(mod_type.group_id).triggers_aoe_weapon_timer {
         ctx.crimewatch.write().unwrap_or_else(|e| e.into_inner()).trigger_weapon_timer(char_id, ctx.now_unix());
     }
     let mut slot_still_has_charge = true;
@@ -2322,9 +2400,8 @@ async fn finalize_cycle_activation_and_response(
         (kin.is_turret_group || kin.is_missile_group || kin.is_vorton_group) && target_id_opt.is_some();
     if is_weapon_volley
         && instant_rep_opt.is_none()
-        && !matches!(mod_type.group_id, 899 | 515 | 1770 | 4174)
+        && !classify_module_group(mod_type.group_id).is_non_volley_utility
         && !params.is_auto_targeter
-        && mod_type.group_id != 49
         && !mod_type.default_attributes.contains_key(&197)
     {
         let is_overload_only_resp = method == "Overload";
@@ -2417,10 +2494,7 @@ async fn finish_space_activation(
     ship_id: i64,
     res: Result<PyRep, BridgeRpcError>,
 ) -> Option<Result<PyRep, BridgeRpcError>> {
-    if is_in_space && res.is_ok() {
-        break_gate_cloak_on_space_action(ctx, sys, char_id, ship_id).await;
-    }
-    Some(res)
+    Some(finish_space_action_result(ctx, sys, is_in_space, char_id, ship_id, res).await)
 }
 
 /// Returns `true` when `dogmaIM.Activate` requires an explicit target (`TargetRequired`),
@@ -2432,15 +2506,11 @@ fn activation_requires_explicit_target(
     mod_group_id: u32,
     is_weapon: bool,
 ) -> bool {
-    if matches!(
-        mod_group_id,
-        1122 | 650 | 82
-            | 52 | 65 | 68 | 71 | 201 | 208 | 291 | 379 | 1672
-            | 41 | 67 | 209 | 290 | 325 | 585 | 1697 | 1698 | 2018
-    ) {
+    let class = classify_module_group(mod_group_id);
+    if class.requires_explicit_target_without_fof {
         return true;
     }
-    let is_missile_launcher = is_missile_launcher_group(mod_group_id);
+    let is_missile_launcher = class.is_missile_launcher;
     if !is_weapon && !is_missile_launcher {
         return false;
     }

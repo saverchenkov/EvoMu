@@ -599,4 +599,143 @@ async fn deactivate_repeating_cycle_after_action_superweapon_emits_real_effect_i
         vec![(mod_amarr, 4489), (mod_lance, 6472), (mod_unknown, 4489)],
         "superweapon cycle-stop OnGodmaShipEffect must emit real SDE effect IDs, never 0 or synthetic strings (#1019)"
     );
+
+    // RT-76: when effect_id_for_module returns None (unknown type + non-superWeapon effect),
+    // deactivate_repeating_cycle_after_action must NOT fabricate 4489 or 0.
+    deactivate_repeating_cycle_after_action(
+        &ctx,
+        &sys_h,
+        Some(char_id),
+        ship_id,
+        mod_unknown,
+        "unresolvableSyntheticEffect",
+    )
+    .await;
+    let unknown_effects: Vec<(i64, i64)> = ctx
+        .drain_notifications_for_char(char_id)
+        .into_iter()
+        .filter(|n| n.event == "OnGodmaShipEffect")
+        .filter_map(|n| Some((n.args.first()?.as_i64()?, n.args.get(1)?.as_i64()?)))
+        .collect();
+    assert!(
+        unknown_effects.is_empty(),
+        "RT-76: unresolvable module/effect must not fabricate OnGodmaShipEffect(4489/0): {unknown_effects:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_1509_rt72_rt73_rt74_rt76_salvage_refund_structure_info_and_infallible_aggression() {
+    let sde = shared_sde();
+    let db = Arc::new(WorldRepository::new_empty());
+    let char_id = 91_509_201_i64;
+    let ship_id = 1_509_200_001_i64;
+    let target_ship_id = 1_509_200_002_i64;
+    let sys_id = 30_000_142_u32;
+    db.provision_gm_account("rt73_pilot", "pw", char_id, "Rt73Pilot");
+    db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+    });
+    let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), db);
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    sys.spawn_ball_with_combat(
+        Ball {
+            id: ship_id,
+            type_id: 587,
+            position: DVec3::ZERO,
+            velocity: DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 1.0,
+            mass: 1e6,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        },
+        CombatState {
+            capacitor: 60.0,
+            max_capacitor: 100.0,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // RT-76 negative: unresolvable structure ID returns None instead of fabricating from session system.
+    let header = eve_proto::DBRowDescriptor::new([("itemID", eve_proto::DbColumnType::I8)]);
+    assert!(
+        build_structure_info_entries(&ctx, 999_888_777_666, 0, &header).is_none(),
+        "unknown structure must not fabricate structureInfo entries"
+    );
+
+    // RT-74: typed salvage cycle outcome classification distinguishes repeat vs stop policies.
+    let roll_fail = Ok((
+        PyRep::keyval([
+            ("salvaged", PyRep::Bool(false)),
+            ("reason", PyRep::String("CycleRollFailed".into())),
+        ]),
+        false,
+    ));
+    assert_eq!(
+        pending_actions::classify_salvage_cycle_result(&roll_fail),
+        pending_actions::SalvageCycleOutcome::RepeatAfterRollFailure
+    );
+    let destroyed = Ok((PyRep::keyval([("salvaged", PyRep::Bool(true))]), true));
+    assert_eq!(
+        pending_actions::classify_salvage_cycle_result(&destroyed),
+        pending_actions::SalvageCycleOutcome::Stopped {
+            notify_policy: pending_actions::CycleStopNotifyPolicy::Always,
+        }
+    );
+    let err_res = Err(eve_proto::BridgeRpcError::user_error("TargetNotFound"));
+    assert_eq!(
+        pending_actions::classify_salvage_cycle_result(&err_res),
+        pending_actions::SalvageCycleOutcome::Stopped {
+            notify_policy: pending_actions::CycleStopNotifyPolicy::OnlyIfRemovedFromActor,
+        }
+    );
+
+    // RT-73: atomic salvage capacitor refund preserves concurrent capacitor drains & clamps to max.
+    let (r1, r2) = tokio::join!(
+        sys.modify_combat_state(ship_id, |cs| cs.capacitor = (cs.capacitor - 25.0).max(0.0)),
+        sys.add_capacitor_clamped(ship_id, 15.0),
+    );
+    r1.unwrap();
+    r2.unwrap();
+    let post_cs = sys.get_combat_state(ship_id).await.unwrap().unwrap();
+    assert!(
+        (post_cs.capacitor - 50.0).abs() < 1e-6,
+        "atomic cap delta must preserve both -25 and +15 => 50.0, got {}",
+        post_cs.capacitor
+    );
+    let clamped = sys.add_capacitor_clamped(ship_id, 500.0).await.unwrap();
+    assert!((clamped - 100.0).abs() < 1e-6);
+
+    // RT-72: post-commit aggression/assistance recording is infallible.
+    set_char_safety_level(&ctx, char_id, SafetyLevel::Green);
+    record_committed_module_cycle_aggression_or_assistance(
+        &ctx,
+        &sys,
+        sys_id,
+        char_id,
+        ship_id,
+        52,
+        Some(target_ship_id),
+    )
+    .await;
 }

@@ -1362,3 +1362,93 @@ async fn idle_hardener_pre_overload_leaves_combat_state_resonances_untouched_unt
     let cs_after = sys.get_combat_state(ship_id).await.unwrap().unwrap();
     assert!(cs_after.shield_resonance[0] < base_res[0], "live CombatState resonance must update after Activate");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_1509_rt69_eco93_reconcile_avoids_db_write_on_clean_or_stale_cache_and_unifies_hp() {
+    let sde = shared_sde();
+    let db = Arc::new(WorldRepository::new_empty());
+    let char_id = 91_509_001_i64;
+    let ship_id = 1_509_000_001_i64;
+    let mod_id = 1_509_000_010_i64;
+    let sys_id = 30_000_142_u32;
+    db.provision_gm_account("rt69_pilot", "pw", char_id, "Rt69Pilot");
+    db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+            ch.station_id = None;
+            ch.active_ship_id = ship_id;
+        }
+        snap.items.insert(
+            ship_id,
+            InventoryItemRecord {
+                item_id: ship_id,
+                type_id: 587,
+                owner_id: char_id,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            mod_id,
+            InventoryItemRecord {
+                item_id: mod_id,
+                type_id: 439,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::MedSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+    });
+    let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), db);
+
+    // Seed stale cached ModuleState::Active while DB module_active_states is clean.
+    let mut fit = ctx.get_or_rebuild_ship_fitting(char_id, ship_id).unwrap();
+    fit.modules.get_mut(&mod_id).unwrap().state = ModuleState::Active;
+    ctx.store_ship_fitting(ship_id, fit.clone());
+    let mut m = fit.modules[&mod_id].clone();
+
+    let commits_before = ctx.db.tx_commit_count();
+    let (in_delay, already_active) =
+        reconcile_module_active_state(&ctx, ship_id, mod_id, false, false, true, &mut m, &mut fit);
+    assert!(!in_delay);
+    assert!(!already_active);
+    assert_eq!(m.state, ModuleState::Online);
+    assert_eq!(fit.modules[&mod_id].state, ModuleState::Online);
+    assert_eq!(
+        ctx.db.tx_commit_count(),
+        commits_before,
+        "RT-69: reconciling stale cache when DB has no active state must perform 0 DB writes"
+    );
+
+    // When DB DOES hold a stale module_active_states entry, reconcile clears it in 1 DB write.
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.module_active_states.insert(mod_id);
+    });
+    let commits_before_clear = ctx.db.tx_commit_count();
+    let (in_delay2, already_active2) =
+        reconcile_module_active_state(&ctx, ship_id, mod_id, false, false, true, &mut m, &mut fit);
+    assert!(!in_delay2);
+    assert!(!already_active2);
+    assert!(!ctx.db.with_snapshot(|s| s.module_active_states.contains(&mod_id)));
+    assert_eq!(ctx.db.tx_commit_count(), commits_before_clear + 1);
+
+    // ECO-93: shared module_structure_hp / is_item_record_burned_out use consistent HP precedence.
+    let undamaged = InventoryItemRecord {
+        item_id: 1,
+        type_id: 999_999,
+        ..Default::default()
+    };
+    assert!((module_structure_hp(&sde, Some(&undamaged), None) - 40.0).abs() < 1e-6);
+    assert!(!is_item_record_burned_out(&sde, Some(&undamaged), None));
+    let mut burned = undamaged.clone();
+    burned.dynamic_attributes.insert(eve_sde::attr_ids::HP_STRUCT, 25.0);
+    burned.dynamic_attributes.insert(eve_sde::attr_ids::DAMAGE, 25.0);
+    assert!((module_structure_hp(&sde, Some(&burned), None) - 25.0).abs() < 1e-6);
+    assert!(is_item_record_burned_out(&sde, Some(&burned), None));
+}

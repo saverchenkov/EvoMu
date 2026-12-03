@@ -1710,13 +1710,14 @@ fn authorize_space_siphon_or_container(
             "Solar system runtime is not active",
         ));
     };
+    crate::services::inventory_fitting::fitting_module_cycles::enforce_ship_not_cloaked_sync(
+        ctx,
+        Some(caller_sys),
+        Some(ship_id),
+        crate::services::inventory_fitting::fitting_module_cycles::CloakGuardScope::AnyCloakIncludingGate,
+        "Cannot inspect siphon or container while cloaked",
+    )?;
     let view = sys_handle.view();
-    if view.is_ball_cloaked(ship_id) {
-        return Err(rpc_err(
-            "ActionBlockedWhileCloaked",
-            "Cannot inspect siphon or container while cloaked",
-        ));
-    }
     let Some(ship_pos) = view.ball_position(ship_id) else {
         return Err(BridgeRpcError::ship_not_in_space(
             ship_id,

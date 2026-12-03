@@ -1118,3 +1118,133 @@ async fn superweapons_rpc_args_and_jump_clone_cancel_offerer_target_state_edges(
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_1509_cmb74_pve135_scanner_slot_filtering_and_tether_dbuff_constants() {
+    let mut sde = (*shared_sde()).clone();
+    let cargo_scan_t = custom_inv_type(&sde, 999_509_47, 47, 7, "Test Cargo Scanner", &[(125, 30_000.0)]);
+    let ship_scan_t = custom_inv_type(&sde, 999_509_48, 48, 7, "Test Ship Scanner", &[(125, 30_000.0)]);
+    let rig_t = custom_inv_type(&sde, 999_509_92, 773, 7, "Test Rig", &[]);
+    let sub_t = custom_inv_type(&sde, 999_509_25, 958, 32, "Test Subsystem", &[]);
+    let mod_t = custom_inv_type(&sde, 999_509_11, 53, 7, "Test Laser", &[]);
+    let chg_t = custom_inv_type(&sde, 999_509_08, 83, 8, "Test Charge", &[]);
+    for t in [&cargo_scan_t, &ship_scan_t, &rig_t, &sub_t, &mod_t, &chg_t] {
+        sde.types.insert(t.type_id, t.clone());
+    }
+    let sde = Arc::new(sde);
+    let db = Arc::new(WorldRepository::new_empty());
+    let char_id = 91_509_740_i64;
+    let ship_id = 1_509_740_001_i64;
+    let target_id = 1_509_740_002_i64;
+    let sys_id = 30_000_142_u32;
+    let now_unix = 1_776_000_000_u64;
+    db.provision_gm_account("scan_pilot", "pw", char_id, "ScanPilot");
+    db.with_mut_snapshot(|snap| {
+        for (iid, tid, flag, qty) in [
+            (1_509_740_101_i64, 999_509_11, InventoryFlag::HiSlot0, 1),
+            (1_509_740_102, 999_509_08, InventoryFlag::HiSlot0, 20),
+            (1_509_740_103, 999_509_92, InventoryFlag::RigSlot0, 1),
+            (1_509_740_104, 999_509_25, InventoryFlag::SubSystemSlot0, 1),
+            (1_509_740_105, 34, InventoryFlag::Cargo, 500),
+        ] {
+            snap.items.insert(
+                iid,
+                InventoryItemRecord {
+                    item_id: iid,
+                    type_id: tid,
+                    owner_id: char_id,
+                    location_id: target_id,
+                    flag,
+                    quantity: qty,
+                    singleton: qty == 1,
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    let ctx = ServerContext::with_sde_and_repository(Arc::clone(&sde), db);
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    for (id, x, tethered) in [(ship_id, 0.0, true), (target_id, 5_000.0, false)] {
+        sys.spawn_ball_with_meta(
+            Ball {
+                id,
+                type_id: 587,
+                position: DVec3::new(x, 0.0, 0.0),
+                velocity: DVec3::ZERO,
+                max_velocity: 300.0,
+                inertia: 1.0,
+                mass: 1e6,
+                radius: 40.0,
+                speed_fraction: 0.0,
+                mode: MovementMode::Stop,
+            },
+            CombatState {
+                is_tethered: tethered,
+                ..Default::default()
+            },
+            SlimItemMeta::default(),
+        )
+        .await
+        .unwrap();
+    }
+
+    // CMB-74: tether dbuff uses named constants (60, 3_600 s).
+    assert_eq!(DBUFF_TETHER_INVULNERABILITY_ID, 60);
+    assert_eq!(SYSTEM_EFFECT_DBUFF_TTL_SECS, 3_600);
+    let dbuffs = collect_ship_destiny_dbuffs(&ctx, Some(&sys), ship_id, now_unix);
+    assert!(
+        dbuffs.iter().any(|&(id, val, exp)| {
+            id == DBUFF_TETHER_INVULNERABILITY_ID
+                && (val - 1.0).abs() < 1e-6
+                && exp == eve_destiny::unix_to_filetime(now_unix + SYSTEM_EFFECT_DBUFF_TTL_SECS)
+        }),
+        "tethered ship must expose DBUFF_TETHER_INVULNERABILITY_ID with SYSTEM_EFFECT_DBUFF_TTL_SECS: {dbuffs:?}"
+    );
+
+    // PVE-135 / RT-67: Cargo Scanner excludes all ship fitting slots (hi/rig/subsystem) with 0 full-table walks;
+    // Ship Scanner includes fitted modules + charges and excludes cargo.
+    ctx.db.with_snapshot(|s| s.reset_full_table_walk_counts());
+    let cargo_state = DogmaItemState::from_sde(1, cargo_scan_t.type_id, &sde);
+    let cargo_rep = handle_scanner_analyzer_entosis_activation(
+        &ctx,
+        &sys,
+        char_id,
+        ship_id,
+        1,
+        &cargo_scan_t,
+        &cargo_state,
+        Some(target_id),
+    )
+    .await
+    .unwrap()
+    .expect("cargo scan ok");
+    assert_eq!(cargo_rep.dict_get("totalScannedQuantity"), Some(&PyRep::Integer(500)));
+
+    let ship_state = DogmaItemState::from_sde(2, ship_scan_t.type_id, &sde);
+    let ship_rep = handle_scanner_analyzer_entosis_activation(
+        &ctx,
+        &sys,
+        char_id,
+        ship_id,
+        2,
+        &ship_scan_t,
+        &ship_state,
+        Some(target_id),
+    )
+    .await
+    .unwrap()
+    .expect("ship scan ok");
+    let PyRep::List(fitted_mods) = ship_rep.dict_get("fittedModules").expect("fittedModules") else {
+        panic!("fittedModules must be List");
+    };
+    let PyRep::List(fitted_charges) = ship_rep.dict_get("charges").expect("charges") else {
+        panic!("charges must be List");
+    };
+    assert_eq!(fitted_mods.len(), 3, "hi + rig + subsystem must be reported by Ship Scanner");
+    assert_eq!(fitted_charges.len(), 1, "loaded charge in HiSlot0 must be reported");
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.full_table_walk_counts()),
+        (0, 0),
+        "Cargo and Ship Scanners must use indexed items_in_location with zero full-table walks"
+    );
+}
+

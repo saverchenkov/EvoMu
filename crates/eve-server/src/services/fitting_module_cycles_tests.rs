@@ -725,7 +725,7 @@ async fn guards_warp_gate_cloak_fallback_weapon_and_module_cycles_error_paths() 
     assert!(!is_warp_safe_cloak_module(&ctx, &ctx.sde.types[&SYN_NULLIFIER]));
     let mut non_980_cov_name = ctx.sde.types[&SYN_PLAIN_CLOAK].clone();
     non_980_cov_name.name = "Synthetic Covert Ops Cloak".into();
-    assert!(is_warp_safe_cloak_module(&ctx, &non_980_cov_name));
+    assert!(!is_warp_safe_cloak_module(&ctx, &non_980_cov_name));
 
     let char_id = 97_100_001i64;
     let sys_id = 30_000_142u32; // highsec 0.9
@@ -5891,6 +5891,20 @@ fn indexed_module_cycle_charge_and_pilot_lookups_avoid_full_table_walks() {
         (0, 0),
         "converted fitting_module_cycles indexed lookups must perform zero full-table walks"
     );
+}
+
+#[test]
+fn issue_1509_rt68_canonical_module_activate_event_matches_sde() {
+    let sde = shared_sde();
+    assert_eq!(OPERATION_EVENT_MODULE_ACTIVATE, "moduleActivate");
+    if !sde.achievement_events_static.is_empty() {
+        assert!(
+            sde.achievement_events_static
+                .values()
+                .any(|ev| ev.name == OPERATION_EVENT_MODULE_ACTIVATE),
+            "canonical OPERATION_EVENT_MODULE_ACTIVATE must match SDE sde_achievement_events"
+        );
+    }
 }
 
 

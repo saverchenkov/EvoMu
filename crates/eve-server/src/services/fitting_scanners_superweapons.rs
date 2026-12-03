@@ -7,6 +7,11 @@
 use super::*;
 use eve_db::lock_rank::{RankedRwLock, RANK_LEAF};
 
+/// Canonical V24 `dbuffCollectionID` representing Upwell structure tether invulnerability (`CMB-74`).
+pub(crate) const DBUFF_TETHER_INVULNERABILITY_ID: i64 = 60;
+/// Sliding TTL (`1 hour`) reported for persistent system-wide / tether dbuff entries (`CMB-74`).
+pub(crate) const SYSTEM_EFFECT_DBUFF_TTL_SECS: u64 = 3_600;
+
 #[derive(Debug, Clone)]
 pub struct ActiveDbuffEntry {
     pub dbuff_id: u32,
@@ -248,9 +253,10 @@ pub(crate) fn get_aggregated_ship_dbuffs(
     if let Some(sys_id) = sys_id_opt {
         for (dbuff_id, val) in crate::services::pve_incursion_lifecycle::get_incursion_system_wide_dbuffs(ctx, sys_id) {
             if val.abs() > 1e-9 {
-                let slot = by_id.entry(dbuff_id).or_insert_with(|| (Vec::new(), now_unix + 3600));
+                let exp = now_unix + SYSTEM_EFFECT_DBUFF_TTL_SECS;
+                let slot = by_id.entry(dbuff_id).or_insert_with(|| (Vec::new(), exp));
                 slot.0.push(val);
-                slot.1 = slot.1.max(now_unix + 3600);
+                slot.1 = slot.1.max(exp);
             }
         }
     }
@@ -261,14 +267,12 @@ pub(crate) fn get_aggregated_ship_dbuffs(
             .filter(|s| ctx.sde.solar_systems.contains_key(s))?;
         let tids: Vec<u32> = snap
             .items
-            .values()
+            .items_in_location(i64::from(sys_id))
             .filter(|i| {
-                i.location_id == sys_id as i64
-                    && ctx
-                        .sde
-                        .types
-                        .get(&i.type_id)
-                        .is_some_and(|t| matches!(t.group_id, 920 | 1975))
+                ctx.sde
+                    .types
+                    .get(&i.type_id)
+                    .is_some_and(|t| matches!(t.group_id, 920 | 1975))
             })
             .map(|i| i.type_id)
             .collect();
@@ -297,9 +301,10 @@ pub(crate) fn get_aggregated_ship_dbuffs(
                 let dbuff_id = t.default_attributes.get(&id_attr).copied().unwrap_or(0.0) as u32;
                 let val = t.default_attributes.get(&val_attr).copied().unwrap_or(0.0);
                 if dbuff_id > 0 && val.abs() > 1e-9 {
-                    let slot = by_id.entry(dbuff_id).or_insert_with(|| (Vec::new(), now_unix + 3600));
+                    let exp = now_unix + SYSTEM_EFFECT_DBUFF_TTL_SECS;
+                    let slot = by_id.entry(dbuff_id).or_insert_with(|| (Vec::new(), exp));
                     slot.0.push(val);
-                    slot.1 = slot.1.max(now_unix + 3600);
+                    slot.1 = slot.1.max(exp);
                 }
             }
         }
@@ -349,8 +354,16 @@ pub(crate) fn collect_ship_destiny_dbuffs(
         .collect();
     if let Some(sys) = sys_opt {
         let tethered = sys.view().is_ball_tethered(ship_id);
-        if tethered && !dbuffs.iter().any(|&(id, _, _)| id == 60) {
-            dbuffs.push((60, 1.0, eve_destiny::unix_to_filetime(now_unix + 3600)));
+        if tethered
+            && !dbuffs
+                .iter()
+                .any(|&(id, _, _)| id == DBUFF_TETHER_INVULNERABILITY_ID)
+        {
+            dbuffs.push((
+                DBUFF_TETHER_INVULNERABILITY_ID,
+                1.0,
+                eve_destiny::unix_to_filetime(now_unix + SYSTEM_EFFECT_DBUFF_TTL_SECS),
+            ));
         }
     }
     dbuffs.sort_unstable_by_key(|&(id, _, _)| id);
@@ -648,6 +661,25 @@ async fn scanner_range_check(
     Ok(())
 }
 
+/// Post-scan observer dispatch seam invoked after Cargo Scanner (`group_id == 47`) completes so
+/// PvE site observers stay decoupled from the scanner RPC handler (`CMB-74`).
+async fn dispatch_cargo_scan_site_observers(
+    ctx: &ServerContext,
+    char_id: i64,
+    solar_system_id: u32,
+    target_id: i64,
+    cargo_list: &[(i32, i64)],
+) {
+    crate::services::pve_homefront_sites::on_homefront_cargo_scanned(
+        ctx,
+        char_id,
+        solar_system_id,
+        target_id,
+        cargo_list,
+    )
+    .await;
+}
+
 /// Handles Data/Relic Analyzer (`538`), Cargo Scanner (`47`), Ship Scanner (`48`),
 /// Entosis Link (`1313`), and Clone Vat Bay (`815`) activation in `dogmaIM.Activate`.
 #[allow(clippy::too_many_arguments)]
@@ -813,12 +845,12 @@ pub(crate) async fn handle_scanner_analyzer_entosis_activation(
             let (scanned_items, total_qty) = ctx.db.with_snapshot(|snap| {
                 let mut list = Vec::new();
                 let mut sum_qty = 0_i64;
-                for item in snap.items.values() {
-                    if item.location_id == target_id && item.quantity > 0 {
-                        let flg = item.flag as u16;
-                        if matches!(flg, 11..=34 | 92..=94 | 125..=132) {
+                for item in snap.items.items_in_location(target_id) {
+                    if item.quantity > 0 {
+                        if crate::domain::fitting::is_ship_fitting_slot_flag(item.flag) {
                             continue;
                         }
+                        let flg = item.flag as u16;
                         sum_qty += item.quantity as i64;
                         list.push(PyRep::keyval([
                             ("itemID", PyRep::Integer(item.item_id)),
@@ -840,7 +872,7 @@ pub(crate) async fn handle_scanner_analyzer_entosis_activation(
                     )
                 })
                 .collect();
-            crate::services::pve_homefront_sites::on_homefront_cargo_scanned(
+            dispatch_cargo_scan_site_observers(
                 ctx,
                 char_id,
                 sys.solar_system_id,
@@ -878,30 +910,30 @@ pub(crate) async fn handle_scanner_analyzer_entosis_activation(
             let (fitted_mods, charges) = ctx.db.with_snapshot(|snap| {
                 let mut mods = Vec::new();
                 let mut chgs = Vec::new();
-                for item in snap.items.values() {
-                    if item.location_id == target_id && item.quantity > 0 {
+                for item in snap.items.items_in_location(target_id) {
+                    if item.quantity > 0
+                        && crate::domain::fitting::is_ship_fitting_slot_flag(item.flag)
+                    {
                         let flg = item.flag as u16;
-                        if matches!(flg, 11..=34 | 92..=94 | 125..=132) {
-                            let cat = ctx
-                                .sde
-                                .types
-                                .get(&item.type_id)
-                                .map(|t| t.category_id)
-                                .unwrap_or(7);
-                            if cat == 8 {
-                                chgs.push(PyRep::keyval([
-                                    ("itemID", PyRep::Integer(item.item_id)),
-                                    ("typeID", PyRep::Integer(item.type_id as i64)),
-                                    ("flagID", PyRep::Integer(flg as i64)),
-                                    ("quantity", PyRep::Integer(item.quantity as i64)),
-                                ]));
-                            } else {
-                                mods.push(PyRep::keyval([
-                                    ("itemID", PyRep::Integer(item.item_id)),
-                                    ("typeID", PyRep::Integer(item.type_id as i64)),
-                                    ("flagID", PyRep::Integer(flg as i64)),
-                                ]));
-                            }
+                        let cat = ctx
+                            .sde
+                            .types
+                            .get(&item.type_id)
+                            .map(|t| t.category_id)
+                            .unwrap_or(7);
+                        if cat == 8 {
+                            chgs.push(PyRep::keyval([
+                                ("itemID", PyRep::Integer(item.item_id)),
+                                ("typeID", PyRep::Integer(item.type_id as i64)),
+                                ("flagID", PyRep::Integer(flg as i64)),
+                                ("quantity", PyRep::Integer(item.quantity as i64)),
+                            ]));
+                        } else {
+                            mods.push(PyRep::keyval([
+                                ("itemID", PyRep::Integer(item.item_id)),
+                                ("typeID", PyRep::Integer(item.type_id as i64)),
+                                ("flagID", PyRep::Integer(flg as i64)),
+                            ]));
                         }
                     }
                 }
