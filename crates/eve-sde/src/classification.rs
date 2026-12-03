@@ -130,6 +130,8 @@ pub mod group_ids {
     pub const CLOAKING_DEVICE: GroupId = 330;
     pub const DATACORES: GroupId = 333;
     pub const COMBAT_BATTLECRUISER: GroupId = 419;
+    pub const SCANNER_PROBE: GroupId = 479;
+    pub const SCAN_PROBE_LAUNCHER: GroupId = 481;
     pub const DREADNOUGHT: GroupId = 485;
     pub const CARRIER: GroupId = 547;
     pub const SUPERCARRIER: GroupId = 659;
@@ -908,6 +910,20 @@ pub fn is_container_type(sde: &SdeRegistry, type_id: TypeId) -> bool {
     sde.types
         .get(&type_id)
         .is_some_and(|ty| sde.group_sets().is_container_group(ty.group_id))
+}
+
+/// Returns `true` when `type_id` belongs to SDE `Scanner Probe` group (`479`).
+pub fn is_scanner_probe_type(sde: &SdeRegistry, type_id: TypeId) -> bool {
+    sde.types
+        .get(&type_id)
+        .is_some_and(|ty| ty.group_id == group_ids::SCANNER_PROBE)
+}
+
+/// Returns `true` when `type_id` belongs to SDE `Scan Probe Launcher` group (`481`).
+pub fn is_scan_probe_launcher_type(sde: &SdeRegistry, type_id: TypeId) -> bool {
+    sde.types
+        .get(&type_id)
+        .is_some_and(|ty| ty.group_id == group_ids::SCAN_PROBE_LAUNCHER)
 }
 
 /// Classifies a Category `11` (`Entity`) group into [`NpcKind`], returning `None` for non-`Entity`

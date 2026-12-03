@@ -976,6 +976,28 @@ async fn undock_validates_sde_before_write_rolls_back_module_states_and_uses_one
         assert!(!snap.item_positions.contains_key(&good_ship_id));
     });
 
+    // Also verify prior `item_positions` entry is preserved (not erased by `leave_space_in_snap`)
+    // when `spawn_ball_with_meta` fails on undock.
+    let prior_pos = [123.0, 456.0, 789.0];
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.item_positions.insert(good_ship_id, prior_pos);
+    });
+    sys_handle
+        .panic_on_command_countdown_for_test
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let err_spawn2 = handle(&ctx, &mut session, "stationSvc", "Undock", &[], &online_kw)
+        .await
+        .expect("handled")
+        .expect_err("second spawn_ball_with_meta failure must fail Undock");
+    assert_eq!(err_spawn2.code, "SystemActorError");
+    ctx.db.with_snapshot(|snap| {
+        assert_eq!(
+            snap.item_positions.get(&good_ship_id).copied(),
+            Some(prior_pos),
+            "failed undock must preserve prior item_positions across leave_space_in_snap"
+        );
+    });
+
     // 3. AUTHZ-122: single structure predicate depends solely on `snap.structures` (no ID threshold or service-name drift).
     ctx.db.with_snapshot(|snap| {
         assert!(!is_structure_location_in_snap(snap, jita_station));

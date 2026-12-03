@@ -1066,7 +1066,7 @@ async fn test_strip_fitting_jetcan_capacity_despawn_and_secure_container_anchori
     ctx.dispatch_rpc(&mut s1, "posMgr", None, "AnchorStructure", &[PyRep::Integer(sec_cont_id)], &kw, None).await.expect("Anchor secure container in <= 0.7 system");
 
     // Anchored secure containers cannot be found with probes
-    let scan_res = ctx.dispatch_rpc(&mut s1, "scanMgr", None, "RequestScans", &[PyRep::Real(149_597_870_700.0), PyRep::Real(100.0)], &kw, None).await.expect("RequestScans");
+    let scan_res = crate::common::probe_scan(&ctx, &mut s1, DVec3::ZERO, 149_597_870_700.0).await;
     assert!(!format!("{scan_res:?}").contains(&sec_cont_id.to_string()), "Anchored secure container must not be found with probes");
 
     // Advance 20 days, open container -> 30-day decay timer resets so advancing another 20 days (40 days total) keeps it alive!

@@ -1324,8 +1324,38 @@ async fn no_solar_system_rejected_purely_across_probe_rpcs_and_multi_arg_unbound
     assert_eq!(ctx.db.tx_commit_count(), c0);
 
     // Unbound multi-arg RequestScans([Real, Real]) is handled directly by the single canonical
-    // space_probe_scanning handler (AUTHZ-116: no duplicate fallthrough).
+    // space_probe_scanning handler (AUTHZ-116: no duplicate fallthrough) once probe hardware is fitted.
     let (ctx_space, mut undocked) = make_scan_ctx_and_session();
+    ctx_space.db.with_mut_snapshot(|snap| {
+        let base_id = snap.next_entity_id + 100;
+        snap.next_entity_id += 110;
+        snap.items.insert(
+            base_id,
+            InventoryItemRecord {
+                item_id: base_id,
+                type_id: 17938,
+                owner_id: 90_000_001,
+                location_id: 100_000_001,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            base_id + 1,
+            InventoryItemRecord {
+                item_id: base_id + 1,
+                type_id: 30013,
+                owner_id: 90_000_001,
+                location_id: 100_000_001,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 8,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    });
     let res = handle_scan_and_wormhole_extras(
         &ctx_space,
         &mut undocked,
@@ -4274,10 +4304,39 @@ async fn docked_and_shipless_get_anomalies_returns_empty_and_untrained_coord_sca
     ctx.db.with_mut_snapshot(|snap| {
         if let Some(sk) = snap.skills.get_mut(&char_id) {
             sk.remove(&3412);
+            sk.remove(&25_739);
             sk.remove(&25_810);
             sk.remove(&25_811);
             sk.remove(&25_812);
         }
+        let base_id = snap.next_entity_id + 100;
+        snap.next_entity_id += 110;
+        snap.items.insert(
+            base_id,
+            InventoryItemRecord {
+                item_id: base_id,
+                type_id: 17938,
+                owner_id: char_id,
+                location_id: 100_000_001,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            base_id + 1,
+            InventoryItemRecord {
+                item_id: base_id + 1,
+                type_id: 30013,
+                owner_id: char_id,
+                location_id: 100_000_001,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 8,
+                singleton: false,
+                ..Default::default()
+            },
+        );
         snap.cosmic_signatures.insert(
             sys_id,
             vec![CosmicSignatureRecord {
@@ -4314,7 +4373,14 @@ async fn docked_and_shipless_get_anomalies_returns_empty_and_untrained_coord_sca
     .await
     .expect("RequestScans handled")
     .expect("RequestScans level 0");
-    let strength_lvl0 = ctx.db.with_snapshot(|s| s.cosmic_signatures[&sys_id][0].signal_strength);
+    let strength_lvl0 = ctx
+        .get_character_scan_progress(char_id, sys_id, "UNT-001")
+        .expect("per-character scan progress recorded");
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.cosmic_signatures[&sys_id][0].signal_strength),
+        0.0,
+        "shared signature record must remain unmutated"
+    );
     let started_lvl0 = ctx
         .drain_notifications_for_char(char_id)
         .into_iter()
@@ -4337,7 +4403,8 @@ async fn docked_and_shipless_get_anomalies_returns_empty_and_untrained_coord_sca
                 skill_points: 24_000.0,
             },
         );
-        snap.cosmic_signatures.get_mut(&sys_id).unwrap()[0].signal_strength = 0.0;
+        snap.character_scan_progress
+            .remove(&(char_id, sys_id, "UNT-001".to_string()));
     });
     let _ = handle_scan_and_wormhole_extras(
         &ctx,
@@ -4351,7 +4418,9 @@ async fn docked_and_shipless_get_anomalies_returns_empty_and_untrained_coord_sca
     .await
     .expect("RequestScans handled")
     .expect("RequestScans level 3");
-    let strength_lvl3 = ctx.db.with_snapshot(|s| s.cosmic_signatures[&sys_id][0].signal_strength);
+    let strength_lvl3 = ctx
+        .get_character_scan_progress(char_id, sys_id, "UNT-001")
+        .expect("per-character scan progress recorded for level 3");
     let started_lvl3 = ctx
         .drain_notifications_for_char(char_id)
         .into_iter()
@@ -4361,5 +4430,371 @@ async fn docked_and_shipless_get_anomalies_returns_empty_and_untrained_coord_sca
     assert!(
         strength_lvl3 > strength_lvl0,
         "Astrometrics III ({strength_lvl3}) must strictly exceed untrained level 0 ({strength_lvl0})"
+    );
+}
+
+#[tokio::test]
+async fn coordinate_request_scans_preserves_expired_wh_caps_probes_derives_strength_and_routes_only_coord_shapes() {
+    use crate::services::space_destiny::{
+        wormhole_exit_item_id_for_signature, wormhole_item_id_for_signature, AU_IN_METERS,
+    };
+    use eve_destiny::{Ball, MovementMode};
+
+    let (ctx, mut sess) = make_scan_ctx_and_session();
+    let char_id = 90_000_001_i64;
+    let other_char_id = 90_000_002_i64;
+    let sys_id = 30_000_144_u32;
+    let dest_sys = 31_000_005_u32;
+    let ship_id = 100_000_001_i64;
+    let kw = HashMap::new();
+    let now = ctx.now_unix();
+    sess.solar_system_id = Some(sys_id);
+    ctx.db.with_mut_snapshot(|snap| {
+        if let Some(ch) = snap.characters.get_mut(&char_id) {
+            ch.solar_system_id = sys_id;
+        }
+        if let Some(sk) = snap.skills.get_mut(&char_id) {
+            sk.remove(&3412);
+            sk.remove(&25_739);
+            sk.remove(&25_810);
+            sk.remove(&25_811);
+            sk.remove(&25_812);
+        }
+        snap.cosmic_signatures.clear();
+    });
+    ctx.db
+        .acquire_online_lock(1, sess.session_id, Some(char_id), true, now)
+        .expect("online lock");
+
+    // 1. BF-03: With zero active probes, 2-arg tracked-probe shapes ([Dict|List, Integer])
+    //    must route to tracked-probe path and return NoActiveProbes; [List, Real] and
+    //    [List, Real, Real] must stay on tracked-probe validation (InvalidProbeCoordinates /
+    //    InvalidArguments), never executing a synthetic coordinate scan.
+    let dict_2arg = [
+        PyRep::Dict(vec![(
+            PyRep::Integer(700_001),
+            PyRep::keyval([("rangeStep", PyRep::Integer(4))]),
+        )]),
+        PyRep::Integer(4),
+    ];
+    let list_2arg = [
+        PyRep::List(vec![PyRep::List(vec![
+            PyRep::Real(0.0),
+            PyRep::Real(0.0),
+            PyRep::Real(0.0),
+        ])]),
+        PyRep::Integer(4),
+    ];
+    let list_2arg_real = [
+        PyRep::List(vec![PyRep::List(vec![
+            PyRep::Real(0.0),
+            PyRep::Real(0.0),
+            PyRep::Real(0.0),
+        ])]),
+        PyRep::Real(0.25 * AU_IN_METERS),
+    ];
+    let list_3arg = [
+        PyRep::List(vec![PyRep::List(vec![
+            PyRep::Real(0.0),
+            PyRep::Real(0.0),
+            PyRep::Real(0.0),
+        ])]),
+        PyRep::Real(0.25 * AU_IN_METERS),
+        PyRep::Real(1e12),
+    ];
+    for shape in [&dict_2arg[..], &list_2arg[..]] {
+        let err = ctx
+            .dispatch_rpc(&mut sess, "scanMgr", None, "RequestScans", shape, &kw, None)
+            .await
+            .expect_err("zero active probes must reject tracked 2-arg shapes with NoActiveProbes");
+        assert_eq!(err.code, "NoActiveProbes", "unexpected error for shape {shape:?}");
+    }
+    let list_2arg_real_err = ctx
+        .dispatch_rpc(&mut sess, "scanMgr", None, "RequestScans", &list_2arg_real, &kw, None)
+        .await
+        .expect_err("[List, Real] must stay on tracked-probe validation, not coordinate scan");
+    assert_eq!(list_2arg_real_err.code, "InvalidProbeCoordinates");
+    let list_3arg_err = ctx
+        .dispatch_rpc(&mut sess, "scanMgr", None, "RequestScans", &list_3arg, &kw, None)
+        .await
+        .expect_err("3-arg [List, Real, Real] must stay on tracked-probe validation, not coordinate scan");
+    assert_eq!(list_3arg_err.code, "InvalidArguments");
+
+    // 2. BF-02: Pilot with zero launcher and zero probes cannot use coordinate RequestScans.
+    let no_hw_err = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "scanMgr",
+            None,
+            "RequestScans",
+            &[
+                PyRep::Real(0.25 * AU_IN_METERS),
+                PyRep::Real(1e12),
+                PyRep::List(vec![PyRep::List(vec![
+                    PyRep::Real(0.0),
+                    PyRep::Real(0.0),
+                    PyRep::Real(0.0),
+                ])]),
+            ],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("zero launcher/probes must reject coordinate RequestScans");
+    assert_eq!(no_hw_err.code, "NoActiveProbes");
+
+    // Fit Core Probe Launcher I + Core Scanner Probe I, seed Ghost + expired wormhole + mirror + balls.
+    let exp_wh_id = "EXP-WH-1";
+    let ent_ball_id = wormhole_item_id_for_signature(sys_id, exp_wh_id);
+    let exit_ball_id = wormhole_exit_item_id_for_signature(dest_sys, exp_wh_id);
+    let src_h = ctx.systems.get_or_spawn(sys_id);
+    let dst_h = ctx.systems.get_or_spawn(dest_sys);
+    src_h
+        .spawn_ball(Ball {
+            id: ent_ball_id,
+            type_id: 26_272,
+            position: DVec3::new(10_000.0, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 1.0,
+            mass: 1_000_000.0,
+            radius: 1500.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Rigid,
+        })
+        .await
+        .unwrap();
+    dst_h
+        .spawn_ball(Ball {
+            id: exit_ball_id,
+            type_id: 26_272,
+            position: DVec3::new(20_000.0, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 0.0,
+            inertia: 1.0,
+            mass: 1_000_000.0,
+            radius: 1500.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Rigid,
+        })
+        .await
+        .unwrap();
+
+    let sig_pos = [100_000.0, 0.0, 0.0];
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_id = snap.next_entity_id + 200;
+        snap.next_entity_id += 210;
+        snap.items.insert(
+            base_id,
+            InventoryItemRecord {
+                item_id: base_id,
+                type_id: 17938,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            base_id + 1,
+            InventoryItemRecord {
+                item_id: base_id + 1,
+                type_id: 30013,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 8,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+        snap.cosmic_signatures.insert(
+            sys_id,
+            vec![
+                CosmicSignatureRecord {
+                    signature_id: "GHS-BF02".into(),
+                    solar_system_id: sys_id,
+                    sig_group: "Data Site".into(),
+                    type_name: "Lesser Guristas Covert Research Facility".into(),
+                    position: sig_pos,
+                    signal_strength: 0.0,
+                    created_unix: now,
+                    lifetime_seconds: 86_400,
+                    ..CosmicSignatureRecord::default()
+                },
+                CosmicSignatureRecord {
+                    signature_id: exp_wh_id.into(),
+                    solar_system_id: sys_id,
+                    sig_group: "Wormhole".into(),
+                    type_name: "Wormhole H121".into(),
+                    position: [10_000.0, 0.0, 0.0],
+                    wormhole_type_id: Some(26_272),
+                    destination_system_id: Some(dest_sys),
+                    created_unix: now.saturating_sub(86_400),
+                    lifetime_seconds: 3_600,
+                    collapsed: false,
+                    ..CosmicSignatureRecord::default()
+                },
+            ],
+        );
+        snap.cosmic_signatures.insert(
+            dest_sys,
+            vec![CosmicSignatureRecord {
+                signature_id: format!("K162-{exp_wh_id}"),
+                solar_system_id: dest_sys,
+                sig_group: "Wormhole".into(),
+                type_name: "Wormhole K162".into(),
+                position: [20_000.0, 0.0, 0.0],
+                wormhole_type_id: Some(26_272),
+                destination_system_id: Some(sys_id),
+                created_unix: now.saturating_sub(86_400),
+                lifetime_seconds: 3_600,
+                collapsed: false,
+                ..CosmicSignatureRecord::default()
+            }],
+        );
+    });
+    crate::services::pve_exploration::with_pve_exploration_reg(&ctx, |reg| {
+        reg.sites_by_system.entry(sys_id).or_default().push(
+            crate::services::pve_exploration::PveSiteInstance {
+                site_id: "GHS-BF02".into(),
+                solar_system_id: sys_id,
+                site_category: "Ghost".into(),
+                position: sig_pos,
+                signal_strength: 0.0,
+                ghost_timer_started_at: None,
+                ..Default::default()
+            },
+        );
+    });
+
+    // 3. BF-02: Untrained pilot (max 4 probes) submitting 6 explicit probes rejects with MaxProbesExceeded.
+    let six_probes: Vec<PyRep> = (0..6)
+        .map(|_| {
+            PyRep::List(vec![
+                PyRep::Real(sig_pos[0]),
+                PyRep::Real(sig_pos[1]),
+                PyRep::Real(sig_pos[2]),
+            ])
+        })
+        .collect();
+    let too_many_err = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "scanMgr",
+            None,
+            "RequestScans",
+            &[PyRep::Real(4.0 * AU_IN_METERS), PyRep::Real(1e12), PyRep::List(six_probes)],
+            &kw,
+            None,
+        )
+        .await
+        .expect_err("explicit >4 probes for untrained Astrometrics must reject");
+    assert_eq!(too_many_err.code, "MaxProbesExceeded");
+
+    // 4. BF-01 + BF-02: Valid 1-probe coordinate scan with forged client strength 1e12:
+    //    - ignores client strength 1e12 (derives Core Probe 40.0 server-side, yielding 0.05 < 1.0 at 1 AU)
+    //    - preserves & collapses expired wormhole + K162 mirror + despawns balls via lifecycle tick
+    //    - stores per-character progress (shared signature stays 0.0; other pilot sees 0.0; Ghost timer untouched)
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let one_probe = PyRep::List(vec![PyRep::List(vec![
+        PyRep::Real(sig_pos[0]),
+        PyRep::Real(sig_pos[1]),
+        PyRep::Real(sig_pos[2]),
+    ])]);
+    let scan_res = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "scanMgr",
+            None,
+            "RequestScans",
+            &[PyRep::Real(AU_IN_METERS), PyRep::Real(1e12), one_probe],
+            &kw,
+            None,
+        )
+        .await
+        .expect("1-probe coordinate scan succeeds");
+    let PyRep::Rowset { rows, .. } = scan_res else {
+        panic!("expected Rowset");
+    };
+    let ghs_row = rows
+        .iter()
+        .find(|r| r.first().and_then(PyRep::as_str) == Some("GHS-BF02"))
+        .expect("GHS-BF02 row");
+    assert!(
+        (ghs_row[3].as_f64().unwrap() - 0.05).abs() < 1e-6,
+        "client-supplied 1e12 strength must be ignored (expected 0.05, got {:?})",
+        ghs_row[3]
+    );
+    assert_eq!(ghs_row[4].as_bool(), Some(false));
+    assert_eq!(ghs_row[5], PyRep::None, "unresolved scan must redact coordinates");
+
+    ctx.db.with_snapshot(|snap| {
+        let ghs = snap.cosmic_signatures[&sys_id]
+            .iter()
+            .find(|s| s.signature_id == "GHS-BF02")
+            .unwrap();
+        assert_eq!(ghs.signal_strength, 0.0, "shared signature strength must not mutate");
+        assert_eq!(
+            ctx.effective_signature_signal_strength(other_char_id, sys_id, ghs),
+            0.0,
+            "other pilot must not inherit scanner's progress"
+        );
+        let exp_wh = snap.cosmic_signatures[&sys_id]
+            .iter()
+            .find(|s| s.signature_id == exp_wh_id)
+            .expect("expired wormhole record must NOT be hard-deleted without lifecycle cleanup");
+        assert!(exp_wh.collapsed, "lifecycle cleanup must mark expired wormhole collapsed");
+        let mirror = snap.cosmic_signatures[&dest_sys]
+            .iter()
+            .find(|s| s.signature_id == format!("K162-{exp_wh_id}"))
+            .expect("K162 mirror record preserved");
+        assert!(mirror.collapsed, "lifecycle cleanup must collapse destination K162 mirror");
+    });
+    assert!(src_h.get_ball_snapshot(ent_ball_id).await.unwrap().is_none(), "entrance wormhole ball despawned");
+    assert!(dst_h.get_ball_snapshot(exit_ball_id).await.unwrap().is_none(), "exit wormhole ball despawned");
+    crate::services::pve_exploration::with_pve_exploration_reg(&ctx, |reg| {
+        let g = reg.sites_by_system[&sys_id]
+            .iter()
+            .find(|s| s.site_id == "GHS-BF02")
+            .unwrap();
+        assert_eq!(g.signal_strength, 0.0);
+        assert_eq!(g.ghost_timer_started_at, None, "coordinate scan must not trip Ghost timer");
+    });
+
+    // 5. BF-02: Oversized `social_extras.active_probes` (>4) is bounded to `max_probes` (4).
+    ctx.social_extras.lock().unwrap().active_probes.insert(
+        char_id,
+        (0..7)
+            .map(|i| (800_000 + i, sig_pos, 100.0, now + 3600))
+            .collect(),
+    );
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let _ = ctx
+        .dispatch_rpc(
+            &mut sess,
+            "scanMgr",
+            None,
+            "RequestScans",
+            &[PyRep::Real(AU_IN_METERS), PyRep::Real(40.0)],
+            &kw,
+            None,
+        )
+        .await
+        .expect("active_probes fallback scan succeeds");
+    let started_capped = ctx
+        .drain_notifications_for_char(char_id)
+        .into_iter()
+        .find(|n| n.event == "OnSystemScanStarted")
+        .expect("OnSystemScanStarted emitted");
+    let Some(PyRep::Dict(started_probes)) = started_capped.args.get(2) else {
+        panic!("expected probe dict in OnSystemScanStarted");
+    };
+    assert_eq!(
+        started_probes.len(),
+        4,
+        "active_probes fallback must be capped at untrained Astrometrics limit (4)"
     );
 }

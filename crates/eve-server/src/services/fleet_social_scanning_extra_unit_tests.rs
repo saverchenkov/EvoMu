@@ -520,7 +520,7 @@ async fn coverage_sweep_scanning_probes_dscan_wh_gates_and_delta_edge_cases() {
             None,
             "scanMgr",
             "RequestScans",
-            &[PyRep::None, PyRep::None],
+            &[PyRep::Real(2.0 * AU_IN_METERS), PyRep::None],
             &kw,
         )
         .await
@@ -530,9 +530,39 @@ async fn coverage_sweep_scanning_probes_dscan_wh_gates_and_delta_edge_cases() {
         "NoSolarSystem"
     );
 
-    // fleet_social_scanning returns None for RequestScans; canonical space_probe_scanning handles all shapes.
+    // fleet_social_scanning returns None for RequestScans; canonical space_probe_scanning requires probe hardware.
     let mut sess = make_session(char_id, Some(30_000_003), Some(ship_id));
     assert!(handle(&ctx, &mut sess, "scanMgr", "RequestScans", &[], &kw).await.is_none());
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_id = snap.next_entity_id + 100;
+        snap.next_entity_id += 110;
+        snap.items.insert(
+            base_id,
+            InventoryItemRecord {
+                item_id: base_id,
+                type_id: 17938,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            base_id + 1,
+            InventoryItemRecord {
+                item_id: base_id + 1,
+                type_id: 30013,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 8,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    });
     assert!(
         crate::services::space_probe_scanning::handle_scan_and_wormhole_extras(
             &ctx,
@@ -540,7 +570,7 @@ async fn coverage_sweep_scanning_probes_dscan_wh_gates_and_delta_edge_cases() {
             None,
             "scanMgr",
             "RequestScans",
-            &[PyRep::None, PyRep::None],
+            &[PyRep::Real(2.0 * AU_IN_METERS), PyRep::None],
             &kw,
         )
         .await
@@ -640,7 +670,7 @@ async fn coverage_sweep_scanning_probes_dscan_wh_gates_and_delta_edge_cases() {
         .unwrap();
     assert!(format!("{reg_res:?}").contains("Live Astrahus"));
 
-    // RequestScans with 1 probe (0.05 mult), 2 probes (0.20 mult), then 4 probes (0.50 mult, resolving Ghost site L320-340)
+    // RequestScans with 1 probe (0.05 mult), 2 probes (0.20 mult), then 4 probes (0.50 mult, resolving Ghost site)
     let p1 = PyRep::List(vec![PyRep::Real(100.0), PyRep::Real(0.0), PyRep::Real(0.0)]);
     let _ = crate::services::space_probe_scanning::handle_scan_and_wormhole_extras(
         &ctx,
@@ -648,7 +678,7 @@ async fn coverage_sweep_scanning_probes_dscan_wh_gates_and_delta_edge_cases() {
         None,
         "scanMgr",
         "RequestScans",
-        &[PyRep::List(vec![p1.clone()]), PyRep::Real(0.25)],
+        &[PyRep::Real(0.25 * AU_IN_METERS), PyRep::Real(40.0), PyRep::List(vec![p1.clone()])],
         &kw,
     )
     .await
@@ -660,18 +690,14 @@ async fn coverage_sweep_scanning_probes_dscan_wh_gates_and_delta_edge_cases() {
         None,
         "scanMgr",
         "RequestScans",
-        &[PyRep::List(vec![p1.clone(), p1.clone()]), PyRep::Real(0.25)],
+        &[PyRep::Real(0.25 * AU_IN_METERS), PyRep::Real(40.0), PyRep::List(vec![p1.clone(), p1.clone()])],
         &kw,
     )
     .await
     .unwrap()
     .unwrap();
-    // Boost strength to 0.99 so 4 probes resolves >= 1.0 and triggers Ghost timer + tname
-    ctx.db.with_mut_snapshot(|s| {
-        if let Some(list) = s.cosmic_signatures.get_mut(&sys_id) {
-            list[0].signal_strength = 0.99;
-        }
-    });
+    // Boost per-character scan progress to 0.99 so 4 probes resolves >= 1.0 without mutating shared signature state
+    ctx.record_character_scan_progress(char_id, sys_id, "SIG-G1", 0.99);
     let scan4 = crate::services::space_probe_scanning::handle_scan_and_wormhole_extras(
         &ctx,
         &mut sess,
@@ -679,8 +705,9 @@ async fn coverage_sweep_scanning_probes_dscan_wh_gates_and_delta_edge_cases() {
         "scanMgr",
         "RequestScans",
         &[
+            PyRep::Real(0.25 * AU_IN_METERS),
+            PyRep::Real(40.0),
             PyRep::List(vec![p1.clone(), p1.clone(), p1.clone(), p1]),
-            PyRep::Real(0.25),
         ],
         &kw,
     )

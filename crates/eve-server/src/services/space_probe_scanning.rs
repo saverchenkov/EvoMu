@@ -215,15 +215,6 @@ fn parse_optional_sys_arg(
     Ok(Some(req_sys))
 }
 
-/// Returns `true` when `sys_id` already has at least one native probe-scannable signature seeded.
-pub(crate) fn has_native_system_signatures(ctx: &ServerContext, sys_id: SolarSystemId) -> bool {
-    ctx.db.with_snapshot(|snap| {
-        snap.cosmic_signatures
-            .get(&sys_id)
-            .is_some_and(|sigs| sigs.iter().any(CosmicSignatureRecord::is_native_scan_signature))
-    })
-}
-
 /// Single canonical readiness predicate for `sys_id` (`AUTHZ-117`): returns `true` iff native
 /// probe-scannable signatures are seeded and no non-collapsed signature is past its expiry.
 /// Track 2 removes the transitional read-path fallback once `sp6_lifecycle`/`system_actor`
@@ -1591,11 +1582,76 @@ fn validate_scan_probe_entry(rep: &PyRep) -> Option<[f64; 3]> {
     Some([x, y, z])
 }
 
+/// Evaluates server-side probe sensor strength from dogma attributes/modifiers on the ship fitting
+/// and SDE probe stats, avoiding any trust in client-supplied strength arguments.
+#[allow(clippy::too_many_arguments)]
+fn eval_probe_sensor_strength_for_ship(
+    sde: &eve_sde::SdeRegistry,
+    scan_fit_opt: Option<&eve_dogma::ShipFittingEngine>,
+    probe_id: i64,
+    probe_type_id: u32,
+    astro_lvl: u8,
+    real_rangefinding_lvl: u8,
+    legacy_rangefinding_lvl: u8,
+    fitted_scan_mods_1136: &[(i64, f64)],
+) -> f64 {
+    let sde_base_sensor = probe_base_sensor_strength(sde, probe_type_id);
+    let eff_rf_lvl = if real_rangefinding_lvl > 0 {
+        real_rangefinding_lvl
+    } else {
+        legacy_rangefinding_lvl
+    };
+    let total_1136_pct: f64 = fitted_scan_mods_1136.iter().map(|&(_, b)| b).sum();
+    let fallback_mult = (1.0 + 0.05 * astro_lvl as f64)
+        * (1.0 + 0.05 * eff_rf_lvl as f64)
+        * (1.0 + total_1136_pct / 100.0);
+    if let Some(p_state) = evaluate_probe_dogma_state(scan_fit_opt, probe_id, probe_type_id, sde) {
+        if p_state.base_attributes.contains_key(&1371)
+            || p_state.modifiers.iter().any(|m| m.target_attribute_id == 1371)
+        {
+            let mut s = p_state.get_attribute(1371, sde);
+            let has_3412 = p_state
+                .modifiers
+                .iter()
+                .any(|m| m.source_item_id == 3412 && m.target_attribute_id == 1371);
+            if !has_3412 && astro_lvl > 0 {
+                s *= 1.0 + 0.05 * (astro_lvl.min(5) as f64);
+            }
+            let has_25739 = p_state
+                .modifiers
+                .iter()
+                .any(|m| m.source_item_id == 25739 && m.target_attribute_id == 1371);
+            if !has_25739 && real_rangefinding_lvl == 0 && legacy_rangefinding_lvl > 0 {
+                s *= 1.0 + 0.05 * (legacy_rangefinding_lvl.min(5) as f64);
+            }
+            let unapplied_1136: f64 = fitted_scan_mods_1136
+                .iter()
+                .filter(|&&(mid, _)| {
+                    !p_state
+                        .modifiers
+                        .iter()
+                        .any(|m| m.source_item_id == mid && m.target_attribute_id == 1371)
+                })
+                .map(|&(_, b)| b)
+                .sum();
+            if unapplied_1136.abs() > 1e-9 {
+                s *= 1.0 + unapplied_1136 / 100.0;
+            }
+            return s;
+        }
+    }
+    sde_base_sensor * fallback_mult
+}
+
 /// Consolidated unbound coordinate/radius `scanMgr.RequestScans` handler (formerly split in
-/// `fleet_social_scanning.rs`). Uses level 0 (4 probes) when Astrometrics (`3412`) is untrained.
+/// `fleet_social_scanning.rs`). Uses level 0 (4 probes) when Astrometrics (`3412`) is untrained,
+/// enforces `max_probes` on every probe source, derives probe strength solely from server-side
+/// ship/launcher/probe dogma, preserves expired wormholes for lifecycle cleanup, and writes
+/// per-character scan progress without mutating shared signature state.
 async fn handle_coordinate_request_scans(
     ctx: &ServerContext,
     char_id: i64,
+    ship_id_opt: Option<i64>,
     sys_id: SolarSystemId,
     args: &[PyRep],
 ) -> Result<PyRep, BridgeRpcError> {
@@ -1607,10 +1663,8 @@ async fn handle_coordinate_request_scans(
         )
     };
     let (arg0, arg1, arg2) = match args {
-        [] => (None, None, None),
-        [a0] => (Some(a0), None, None),
-        [a0, a1] => (Some(a0), Some(a1), None),
-        [a0, a1, a2] => (Some(a0), Some(a1), Some(a2)),
+        [a0, a1] => (a0, Some(a1), None),
+        [a0, a1, a2] => (a0, Some(a1), Some(a2)),
         _ => {
             let msg = "RequestScans accepts at most 3 arguments";
             return Err(BridgeRpcError::with_client_error(
@@ -1620,53 +1674,136 @@ async fn handle_coordinate_request_scans(
             ));
         }
     };
-    let (probe_positions_rep, scan_radius_meters, base_probe_strength) =
-        if let Some(a0 @ PyRep::Real(_)) = arg0 {
-            let Some(r) = exact_float_arg(a0).filter(|v| v.is_finite() && *v > 0.0) else {
-                return Err(invalid_coords("Invalid scan radius argument"));
-            };
-            let s = match arg1 {
-                None | Some(PyRep::None) => 40.0,
-                Some(a) => match exact_float_arg(a).filter(|v| v.is_finite() && *v > 0.0) {
-                    Some(v) => v,
-                    None => return Err(invalid_coords("Invalid probe sensor strength argument")),
-                },
-            };
-            if let Some(pos_rep) = arg2.filter(|a| !matches!(a, PyRep::None)) {
-                if !matches!(pos_rep, PyRep::List(_) | PyRep::Tuple(_)) {
-                    return Err(invalid_coords("Probe coordinates must be a list or tuple"));
-                }
-            }
-            (arg2, r.max(0.25 * AU_IN_METERS), s)
-        } else {
-            if let Some(first) = arg0.filter(|a| !matches!(a, PyRep::None)) {
-                if !matches!(first, PyRep::List(_) | PyRep::Tuple(_)) {
-                    return Err(invalid_coords("Invalid scan request target argument"));
-                }
-            }
-            let r = match arg1 {
-                None | Some(PyRep::None) => 4.0 * AU_IN_METERS,
-                Some(a) => match exact_float_arg(a).filter(|v| v.is_finite() && *v > 0.0) {
-                    Some(v) => v,
-                    None => return Err(invalid_coords("Invalid scan radius argument")),
-                },
-            }
-            .max(0.25 * AU_IN_METERS);
-            let s = match arg2 {
-                None | Some(PyRep::None) => 40.0,
-                Some(a) => match exact_float_arg(a).filter(|v| v.is_finite() && *v > 0.0) {
-                    Some(v) => v,
-                    None => return Err(invalid_coords("Invalid probe sensor strength argument")),
-                },
-            };
-            (arg0, r, s)
-        };
+    let Some(r) = exact_float_arg(arg0).filter(|v| v.is_finite() && *v > 0.0) else {
+        return Err(invalid_coords("Invalid scan radius argument"));
+    };
+    if let Some(a) = arg1.filter(|a| !matches!(a, PyRep::None)) {
+        if exact_float_arg(a)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .is_none()
+        {
+            return Err(invalid_coords("Invalid probe sensor strength argument"));
+        }
+    }
+    let scan_radius_meters = r.max(0.25 * AU_IN_METERS);
 
+    let now_unix = ctx.now_unix();
+    let launched_probes: Vec<DVec3> = ctx
+        .social_extras
+        .lock()
+        .unwrap()
+        .active_probes
+        .get(&char_id)
+        .map(|launched| {
+            launched
+                .iter()
+                .filter(|(_, _, _, exp)| *exp > now_unix)
+                .map(|(_, pos, _, _)| DVec3::new(pos[0], pos[1], pos[2]))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let (
+        astrometrics_lvl,
+        real_rf_lvl,
+        legacy_rf_lvl,
+        pinpointing_lvl,
+        acquisition_lvl,
+        ship_id_for_scan,
+        has_fitted_launcher,
+        loaded_probe_type_id,
+        fitted_scan_mods_1136,
+    ) = ctx.db.with_snapshot(|snap| {
+        let sk = snap.skills.get(&char_id);
+        // Untrained Astrometrics (`3412`) defaults strictly to level 0 (base 4 probes).
+        let astro = sk.and_then(|m| m.get(&3412)).map(|s| s.level).unwrap_or(0);
+        let rf_real = sk.and_then(|m| m.get(&25739)).map(|s| s.level).unwrap_or(0);
+        let rf_legacy = sk.and_then(|m| m.get(&25810)).map(|s| s.level).unwrap_or(0);
+        let pp = sk.and_then(|m| m.get(&25811)).map(|s| s.level).unwrap_or(0);
+        let acq = sk.and_then(|m| m.get(&25812)).map(|s| s.level).unwrap_or(0);
+        let ship_id = ship_id_opt
+            .filter(|&sid| sid > 0)
+            .or_else(|| {
+                snap.characters
+                    .get(&char_id)
+                    .map(|c| c.active_ship_id)
+                    .filter(|&sid| sid > 0)
+            })
+            .unwrap_or(0);
+        let mut launcher_flags: Vec<u16> = Vec::new();
+        let mut mod_1136: Vec<(i64, f64)> = Vec::new();
+        if ship_id > 0 {
+            for item in snap.items.items_in_location(ship_id) {
+                if !crate::domain::fitting::is_ship_fitting_slot_flag(item.flag)
+                    || !snap
+                        .module_online_states
+                        .get(&item.item_id)
+                        .copied()
+                        .unwrap_or(true)
+                {
+                    continue;
+                }
+                if eve_sde::classification::is_scan_probe_launcher_type(&ctx.sde, item.type_id) {
+                    launcher_flags.push(item.flag as u16);
+                }
+                if let Some(b) = ctx
+                    .sde
+                    .types
+                    .get(&item.type_id)
+                    .and_then(|t| t.default_attributes.get(&1136).copied())
+                {
+                    mod_1136.push((item.item_id, b));
+                }
+            }
+        }
+        let probe_tid = if ship_id > 0 && !launcher_flags.is_empty() {
+            snap.items
+                .items_in_location(ship_id)
+                .filter(|i| {
+                    i.quantity > 0
+                        && eve_sde::classification::is_scanner_probe_type(&ctx.sde, i.type_id)
+                        && (launcher_flags.contains(&(i.flag as u16))
+                            || matches!(i.flag, InventoryFlag::Cargo))
+                })
+                .min_by_key(|i| {
+                    let loaded = launcher_flags.contains(&(i.flag as u16));
+                    (if loaded { 0 } else { 1 }, i.item_id)
+                })
+                .map(|i| i.type_id)
+        } else {
+            None
+        };
+        (
+            astro,
+            rf_real,
+            rf_legacy,
+            pp,
+            acq,
+            ship_id,
+            !launcher_flags.is_empty(),
+            probe_tid,
+            mod_1136,
+        )
+    });
+
+    // Require active launched probes or an online probe launcher with scanner probes so pilots
+    // without probe hardware cannot resolve signatures via legacy coordinate calls.
+    if launched_probes.is_empty() && !(has_fitted_launcher && loaded_probe_type_id.is_some()) {
+        return Err(no_active_probes_err());
+    }
+
+    let max_probes = (4 + usize::from(astrometrics_lvl)).min(MAX_ACTIVE_SCANNER_PROBES);
     let mut probes = Vec::new();
-    if let Some(rep) = probe_positions_rep.filter(|a| !matches!(a, PyRep::None)) {
+    if let Some(rep) = arg2.filter(|a| !matches!(a, PyRep::None)) {
         let (PyRep::List(list) | PyRep::Tuple(list)) = rep else {
             return Err(invalid_coords("Probe coordinates must be a list or tuple"));
         };
+        if list.len() > max_probes {
+            return Err(BridgeRpcError::new(
+                "MaxProbesExceeded",
+                format!("Astrometrics skill allows at most {max_probes} active probes"),
+            ));
+        }
         for item in list {
             let Some(coords) = validate_scan_probe_entry(item) else {
                 return Err(invalid_coords("Probe coordinate entry must contain 3 finite numbers"));
@@ -1675,30 +1812,15 @@ async fn handle_coordinate_request_scans(
         }
     }
 
-    let now_unix = ctx.now_unix();
-    if !has_native_system_signatures(ctx, sys_id) {
-        let _ = ensure_system_signatures_and_anomalies(ctx, sys_id).await;
+    // Use canonical readiness + lifecycle tick so expired wormhole signatures run mirror/ball
+    // cleanup rather than being hard-deleted out from under `ensure_system_signatures_and_anomalies`.
+    if !system_signatures_ready(ctx, sys_id, now_unix) {
+        let _ = tick_seed_and_expire_system_signatures(ctx, sys_id).await;
     }
-    let (astrometrics_lvl, rangefinding_lvl, pinpointing_lvl, acquisition_lvl) =
-        ctx.db.with_snapshot(|snap| {
-            let sk = snap.skills.get(&char_id);
-            (
-                // Untrained Astrometrics (`3412`) defaults strictly to level 0 (base 4 probes).
-                sk.and_then(|m| m.get(&3412)).map(|s| s.level).unwrap_or(0),
-                sk.and_then(|m| m.get(&25810)).map(|s| s.level).unwrap_or(0),
-                sk.and_then(|m| m.get(&25811)).map(|s| s.level).unwrap_or(0),
-                sk.and_then(|m| m.get(&25812)).map(|s| s.level).unwrap_or(0),
-            )
-        });
-    let max_probes = (4 + usize::from(astrometrics_lvl)).min(MAX_ACTIVE_SCANNER_PROBES);
-    if probes.is_empty() {
-        if let Some(launched) = ctx.social_extras.lock().unwrap().active_probes.get(&char_id) {
-            for (_, pos, _, exp) in launched {
-                if *exp > now_unix {
-                    probes.push(DVec3::new(pos[0], pos[1], pos[2]));
-                }
-            }
-        }
+
+    if probes.is_empty() && !launched_probes.is_empty() {
+        probes = launched_probes;
+        probes.truncate(max_probes);
     }
     if probes.is_empty() {
         let center = DVec3::new(12.0 * AU_IN_METERS, 2.5 * AU_IN_METERS, -4.0 * AU_IN_METERS);
@@ -1716,10 +1838,24 @@ async fn handle_coordinate_request_scans(
         probes.truncate(max_probes);
     }
 
-    let skill_mult = 1.0
-        + (astrometrics_lvl as f64 * 0.05)
-        + (rangefinding_lvl as f64 * 0.05)
-        + (pinpointing_lvl as f64 * 0.02);
+    // Derive probe strength strictly from server-side SDE/dogma state, never from client RPC args.
+    let probe_type_id = loaded_probe_type_id.unwrap_or(30_013);
+    let scan_fit_opt = (ship_id_for_scan > 0)
+        .then(|| ctx.get_or_rebuild_ship_fitting(char_id, ship_id_for_scan).ok())
+        .flatten();
+    let dogma_probe_strength = eval_probe_sensor_strength_for_ship(
+        &ctx.sde,
+        scan_fit_opt.as_ref(),
+        0,
+        probe_type_id,
+        astrometrics_lvl,
+        real_rf_lvl,
+        legacy_rf_lvl,
+        &fitted_scan_mods_1136,
+    );
+    let effective_strength_ratio =
+        (dogma_probe_strength / 40.0) * (1.0 + pinpointing_lvl as f64 * 0.02);
+
     let scan_time_ms = (10_000.0
         * (1.0 - 0.05 * astrometrics_lvl as f64).max(0.5)
         * (1.0 - 0.10 * acquisition_lvl as f64).max(0.5))
@@ -1732,26 +1868,27 @@ async fn handle_coordinate_request_scans(
         .map(|(i, p)| (900_000 + i as i64, [p.x, p.y, p.z]))
         .collect();
 
-    let results = ctx.db.try_with_mut_snapshot(|snap| {
+    let results = ctx.db.with_snapshot(|snap| -> Result<Vec<_>, BridgeRpcError> {
         let anom_ids_owned: Vec<String> = snap
             .cosmic_anomalies
             .get(&sys_id)
             .map(|l| l.iter().map(|a| a.anomaly_id.clone()).collect())
             .unwrap_or_default();
         let anom_ids: HashSet<&str> = anom_ids_owned.iter().map(String::as_str).collect();
-        let Some(sigs) = snap.cosmic_signatures.get_mut(&sys_id) else {
+        let Some(sigs) = snap.cosmic_signatures.get(&sys_id) else {
             return Err(BridgeRpcError {
                 code: "NoSignaturesInSystem".into(),
                 message: format!("No cosmic signatures initialized in solar system {sys_id}"),
                 client_error: None,
             });
         };
-        sigs.retain(|sig| sig.is_active(now_unix));
         let mut out = Vec::new();
-        for sig in sigs.iter_mut() {
-            if crate::services::fleet_social::fleet_social_scanning::is_anomaly_colliding_signature(
-                sig, &anom_ids,
-            ) {
+        for sig in sigs {
+            if !sig.is_active(now_unix)
+                || crate::services::fleet_social::fleet_social_scanning::is_anomaly_colliding_signature(
+                    sig, &anom_ids,
+                )
+            {
                 continue;
             }
             let sig_pos = DVec3::new(sig.position[0], sig.position[1], sig.position[2]);
@@ -1763,7 +1900,7 @@ async fn handle_coordinate_request_scans(
                     probes_in_range += 1;
                     let dist_factor = (1.0_f64 - (dist / scan_radius_meters)).max(0.0);
                     let probe_signal =
-                        dist_factor * (1.0 / radius_au) * (base_probe_strength / 40.0) * skill_mult;
+                        dist_factor * (1.0 / radius_au) * effective_strength_ratio;
                     total_probe_contrib += probe_signal;
                 }
             }
@@ -1777,15 +1914,22 @@ async fn handle_coordinate_request_scans(
                 0.0
             };
             let signal_gain = total_probe_contrib * coverage_mult;
-            sig.signal_strength = (sig.signal_strength + signal_gain).clamp(0.0, 1.0);
-            let resolved = sig.signal_strength >= 1.0;
+            let prev_strength = snap
+                .character_scan_progress
+                .get(&(char_id, sys_id, sig.signature_id.clone()))
+                .copied()
+                .unwrap_or(sig.signal_strength);
+            let new_strength = (prev_strength + signal_gain).clamp(0.0, 1.0);
+            let resolved = new_strength >= 1.0;
+            let wh_item_id = wormhole_item_id_for_signature(sys_id, &sig.signature_id);
             out.push((
                 sig.signature_id.clone(),
                 sig.sig_group.clone(),
                 sig.type_name.clone(),
-                sig.signal_strength,
+                new_strength,
                 resolved,
                 sig.position,
+                wh_item_id,
             ));
         }
         Ok(out)
@@ -1799,25 +1943,27 @@ async fn handle_coordinate_request_scans(
             probes: probe_scan_started_probes_dict(&probe_entries),
         },
     );
-    crate::services::pve_exploration::with_pve_exploration_reg(ctx, |reg| {
-        let now = crate::services::pve_exploration::now_sec(reg);
-        if let Some(sites) = reg.sites_by_system.get_mut(&sys_id) {
-            for (sid, _, _, strn, _, _) in &results {
-                if let Some(site) = sites.iter_mut().find(|s| &s.site_id == sid) {
-                    site.signal_strength = *strn;
-                    if site.signal_strength >= 1.0
-                        && site.site_category == "Ghost"
-                        && site.ghost_timer_started_at.is_none()
-                    {
-                        site.ghost_timer_started_at = Some(now);
-                    }
-                }
-            }
-        }
-    });
     let rows: Vec<Vec<PyRep>> = results
         .into_iter()
-        .map(|(id, grp, tname, strn, resolved, pos)| {
+        .map(|(id, grp, tname, strn, resolved, pos, wh_item_id)| {
+            ctx.record_character_scan_progress(char_id, sys_id, &id, strn);
+            if resolved
+                && ctx.mark_signature_scanned(char_id, sys_id, wh_item_id)
+                && grp.eq_ignore_ascii_case("Wormhole")
+            {
+                crate::quasar_gateway::isolate_side_effect(
+                    "space_probe_scanning.career_wormhole",
+                    || {
+                        crate::services::quasar_career_goals::record_career_sub_kind(
+                            ctx,
+                            char_id,
+                            "wormholes",
+                            None,
+                            1,
+                        );
+                    },
+                );
+            }
             vec![
                 PyRep::String(id),
                 PyRep::String(if strn >= 0.25 { grp } else { "Unknown".into() }),
@@ -1877,9 +2023,17 @@ async fn handle_request_scans(
         match args {
             [] => return Some(Err(no_active_probes_err())),
             [PyRep::Real(_)] => return Some(Err(invalid_probe_coords_err())),
-            [PyRep::None, PyRep::Integer(_)] => {}
-            [_, _, ..] => {
-                return Some(handle_coordinate_request_scans(ctx, char_id, caller_sys, args).await);
+            [PyRep::Real(_), _, ..] => {
+                return Some(
+                    handle_coordinate_request_scans(
+                        ctx,
+                        char_id,
+                        session.ship_id,
+                        caller_sys,
+                        args,
+                    )
+                    .await,
+                );
             }
             _ => {}
         }
@@ -2147,8 +2301,8 @@ async fn handle_request_scans(
     if active_probes.is_empty() {
         return Some(Err(BridgeRpcError { code: "NoActiveProbes".into(), message: "No active scanner probes in space".into(), client_error: None }));
     }
-    if !has_native_system_signatures(ctx, sys_id) {
-        let _ = ensure_system_signatures_and_anomalies(ctx, sys_id).await;
+    if !system_signatures_ready(ctx, sys_id, now_unix) {
+        let _ = tick_seed_and_expire_system_signatures(ctx, sys_id).await;
     }
     let balls = match sys_handle_opt.as_ref() {
         Some(sys_handle) => sys_handle.list_balls().await.unwrap_or_default(),
@@ -2196,67 +2350,30 @@ async fn handle_request_scans(
             .collect();
         (a, rf_real, rf_legacy, pp_real, pp_legacy, mod_bonuses)
     });
-    let eff_rf_lvl = if real_rangefinding_lvl > 0 {
-        real_rangefinding_lvl
-    } else {
-        legacy_rangefinding_lvl
-    };
     let eff_pp_lvl = if real_pinpointing_lvl > 0 {
         real_pinpointing_lvl
     } else {
         legacy_pinpointing_lvl
     };
-    let total_1136_pct: f64 = fitted_scan_mods_1136.iter().map(|&(_, b)| b).sum();
-    let skill_mult = (1.0 + 0.05 * astro_lvl as f64)
-        * (1.0 + 0.05 * eff_rf_lvl as f64)
-        * (1.0 + total_1136_pct / 100.0);
-
     let eval_probe_sensor_and_dev =
         |probe: &crate::router::ActiveScannerProbe, range_au: f64, base_au: f64| -> (f64, f64) {
-            let sde_base_sensor = probe_base_sensor_strength(&ctx.sde, probe.probe_type_id);
             let sde_base_dev = probe_base_max_deviation_au(&ctx.sde, probe.probe_type_id);
+            let sensor = eval_probe_sensor_strength_for_ship(
+                &ctx.sde,
+                scan_fit_opt.as_ref(),
+                probe.probe_id,
+                probe.probe_type_id,
+                astro_lvl,
+                real_rangefinding_lvl,
+                legacy_rangefinding_lvl,
+                &fitted_scan_mods_1136,
+            );
             if let Some(p_state) = evaluate_probe_dogma_state(
                 scan_fit_opt.as_ref(),
                 probe.probe_id,
                 probe.probe_type_id,
                 &ctx.sde,
             ) {
-                let sensor = if p_state.base_attributes.contains_key(&1371)
-                    || p_state.modifiers.iter().any(|m| m.target_attribute_id == 1371)
-                {
-                    let mut s = p_state.get_attribute(1371, &ctx.sde);
-                    let has_3412 = p_state
-                        .modifiers
-                        .iter()
-                        .any(|m| m.source_item_id == 3412 && m.target_attribute_id == 1371);
-                    if !has_3412 && astro_lvl > 0 {
-                        s *= 1.0 + 0.05 * (astro_lvl.min(5) as f64);
-                    }
-                    let has_25739 = p_state
-                        .modifiers
-                        .iter()
-                        .any(|m| m.source_item_id == 25739 && m.target_attribute_id == 1371);
-                    if !has_25739 && real_rangefinding_lvl == 0 && legacy_rangefinding_lvl > 0 {
-                        s *= 1.0 + 0.05 * (legacy_rangefinding_lvl.min(5) as f64);
-                    }
-                    let unapplied_1136: f64 = fitted_scan_mods_1136
-                        .iter()
-                        .filter(|&&(mid, _)| {
-                            !p_state
-                                .modifiers
-                                .iter()
-                                .any(|m| m.source_item_id == mid && m.target_attribute_id == 1371)
-                        })
-                        .map(|&(_, b)| b)
-                        .sum();
-                    if unapplied_1136.abs() > 1e-9 {
-                        s *= 1.0 + unapplied_1136 / 100.0;
-                    }
-                    s
-                } else {
-                    sde_base_sensor * skill_mult
-                };
-
                 let dev_au = if p_state.base_attributes.contains_key(&1372)
                     || p_state.modifiers.iter().any(|m| m.target_attribute_id == 1372)
                 {
@@ -2288,7 +2405,7 @@ async fn handle_request_scans(
                 return (sensor, dev_au);
             }
             (
-                sde_base_sensor * skill_mult,
+                sensor,
                 compute_probe_max_deviation_au(sde_base_dev, range_au, base_au, astro_lvl, eff_pp_lvl),
             )
         };

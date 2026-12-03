@@ -462,7 +462,7 @@ pub async fn handle(
                     }
                 }
             }
-            let (preflight_sys_id, preflight_is_controlling) = match ctx.db.with_snapshot(|snap| -> Result<(u32, bool), UndockFault> {
+            let (preflight_sys_id, preflight_is_controlling, preflight_was_structure) = match ctx.db.with_snapshot(|snap| -> Result<(u32, bool, bool), UndockFault> {
                 let Some(ch) = snap.characters.get(&char_id) else {
                     return Err(UndockFault::UndockFailed(format!("character {char_id} not found")));
                 };
@@ -474,6 +474,9 @@ pub async fn handle(
                 let Some(docked_id) = ch.station_id.or(ch.structure_id) else {
                     return Err(UndockFault::UndockFailed(format!("character {char_id} is not docked")));
                 };
+                let was_structure = ch.station_id.is_none()
+                    && ch.structure_id.is_some()
+                    || is_structure_location_in_snap(snap, docked_id);
                 let is_controlling = session.structure_id.is_some_and(|sid| {
                     structure_upwell_ops::load_ext_state(snap)
                         .active_pilot_by_structure
@@ -524,7 +527,7 @@ pub async fn handle(
                         return Err(UndockFault::UnknownShipType(preview_type_id));
                     }
                 }
-                Ok((ch.solar_system_id, is_controlling))
+                Ok((ch.solar_system_id, is_controlling, was_structure))
             }) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e.into_rpc_error())),
@@ -568,8 +571,22 @@ pub async fn handle(
                     return Some(Err(UndockFault::UndockFailed(e.to_string()).into_rpc_error()));
                 }
             };
-            let is_structure =
-                ctx.db.with_snapshot(|snap| is_structure_location_in_snap(snap, station_id));
+            let is_structure = preflight_was_structure
+                || ctx.db.with_snapshot(|snap| is_structure_location_in_snap(snap, station_id));
+            if ch.solar_system_id != preflight_sys_id {
+                ctx.db
+                    .rollback_undock_at(char_id, station_id, ship.item_id, is_structure);
+                if let Some(sid) = controlled_sid {
+                    crate::services::structure_control_ops::rollback_ship_after_failed_undock(
+                        ctx, sid, char_id,
+                    );
+                }
+                return Some(Err(UndockFault::UndockFailed(format!(
+                    "solar system changed during undock preflight ({} -> {})",
+                    preflight_sys_id, ch.solar_system_id
+                ))
+                .into_rpc_error()));
+            }
             let Some(ship_type) = ctx.sde.types.get(&ship.type_id) else {
                 ctx.db
                     .rollback_undock_at(char_id, station_id, ship.item_id, is_structure);
@@ -729,11 +746,6 @@ pub async fn handle(
                 Ok(t) => t,
                 Err(e) => {
                     ctx.db.with_mut_snapshot(|snap| {
-                        if let Some(prev) = prev_item_pos {
-                            snap.item_positions.insert(ship.item_id, prev);
-                        } else {
-                            snap.item_positions.remove(&ship.item_id);
-                        }
                         crate::sp6_lifecycle::leave_space_in_snap(
                             snap,
                             ship.item_id,
@@ -741,6 +753,13 @@ pub async fn handle(
                             None,
                             None,
                         );
+                        // Restore `prev_item_pos` AFTER `leave_space_in_snap` because leaving space
+                        // clears `snap.item_positions` when `persist_position` is `None`.
+                        if let Some(prev) = prev_item_pos {
+                            snap.item_positions.insert(ship.item_id, prev);
+                        } else {
+                            snap.item_positions.remove(&ship.item_id);
+                        }
                         for (mid, prior_online) in prev_online_states {
                             if let Some(was_online) = prior_online {
                                 snap.module_online_states.insert(mid, was_online);

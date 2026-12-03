@@ -1598,6 +1598,7 @@ fn default_structure_hp() -> f64 {
 pub enum StructureState {
     Unanchored,
     Unanchoring,
+    Anchored,
     AnchorVulnerable,
     Anchoring,
     OnlineDeprecated,
@@ -1627,6 +1628,8 @@ impl StructureState {
             Self::Unanchored
         } else if trimmed.eq_ignore_ascii_case("Unanchoring") {
             Self::Unanchoring
+        } else if trimmed.eq_ignore_ascii_case("Anchored") {
+            Self::Anchored
         } else if trimmed.eq_ignore_ascii_case("AnchorVulnerable") {
             Self::AnchorVulnerable
         } else if trimmed.eq_ignore_ascii_case("Anchoring") {
@@ -1677,6 +1680,7 @@ impl StructureState {
         match self {
             Self::Unanchored => "Unanchored",
             Self::Unanchoring => "Unanchoring",
+            Self::Anchored => "Anchored",
             Self::AnchorVulnerable => "AnchorVulnerable",
             Self::Anchoring => "Anchoring",
             Self::OnlineDeprecated => "OnlineDeprecated",
@@ -1697,6 +1701,11 @@ impl StructureState {
             Self::Destroyed => "Destroyed",
             Self::Unknown => "Unknown",
         }
+    }
+
+    /// Returns `true` when the structure is anchored or in any active/reinforced operational state.
+    pub const fn is_anchored_state(self) -> bool {
+        !matches!(self, Self::Unanchored | Self::Destroyed | Self::Unknown)
     }
 
     /// Returns `true` when the structure has been destroyed.

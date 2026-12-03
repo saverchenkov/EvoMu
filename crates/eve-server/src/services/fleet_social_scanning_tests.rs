@@ -37,13 +37,44 @@ async fn signal_tracker_signatures_and_request_scans() {
     // RequestScans is owned exclusively by space_probe_scanning (no duplicate arm in fleet_social_scanning).
     assert!(handle_scanning_and_wormholes(&ctx, &mut session, svc, "RequestScans", &[], &kw).await.is_none());
 
+    ctx.db.with_mut_snapshot(|snap| {
+        let ship_id = 500_000_001_i64;
+        let base_id = snap.next_entity_id + 100;
+        snap.next_entity_id += 110;
+        snap.items.insert(
+            base_id,
+            eve_db::InventoryItemRecord {
+                item_id: base_id,
+                type_id: 17938,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: eve_db::InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            base_id + 1,
+            eve_db::InventoryItemRecord {
+                item_id: base_id + 1,
+                type_id: 30013,
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: eve_db::InventoryFlag::HiSlot0,
+                quantity: 8,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    });
     let scans = crate::services::space_probe_scanning::handle_scan_and_wormhole_extras(
         &ctx,
         &mut session,
         None,
         svc,
         "RequestScans",
-        &[PyRep::List(vec![]), PyRep::Real(AU_IN_METERS), PyRep::Real(50.0)],
+        &[PyRep::Real(AU_IN_METERS), PyRep::Real(50.0), PyRep::List(vec![])],
         &kw,
     )
     .await
@@ -290,9 +321,9 @@ async fn scanning_cone_scan_launch_probes_and_signatures_strength_edges() {
         "scanMgr",
         "RequestScans",
         &[
-            PyRep::List(vec![PyRep::List(vec![PyRep::Real(0.0), PyRep::Real(0.0), PyRep::Real(0.0)])]),
             PyRep::Real(AU_IN_METERS),
             PyRep::Real(100.0),
+            PyRep::List(vec![PyRep::List(vec![PyRep::Real(0.0), PyRep::Real(0.0), PyRep::Real(0.0)])]),
         ],
         &kw,
     )
@@ -307,7 +338,8 @@ async fn scanning_cone_scan_launch_probes_and_signatures_strength_edges() {
             .iter()
             .find(|s| s.signature_id == "GHS-001")
             .unwrap();
-        assert!(g.signal_strength > 0.0);
+        assert_eq!(g.signal_strength, 0.0, "coordinate scan must not mutate shared signature strength");
+        assert!(ctx.effective_signature_signal_strength(char_id, sys_id, g) > 0.0);
     });
 
     // DirectionalScan: Zarzakh prohibition, 360 vs narrow cone with velocity direction, range filtering
@@ -2057,7 +2089,7 @@ async fn scanning_single_owner_handlers_untrained_astrometrics_and_read_pure_exp
         );
     });
     assert!(
-        !crate::services::space_probe_scanning::has_native_system_signatures(&ctx, dsg_sys),
+        !crate::services::space_probe_scanning::system_signatures_ready(&ctx, dsg_sys, now),
         "DSG- site must not count as native scan signature"
     );
 }

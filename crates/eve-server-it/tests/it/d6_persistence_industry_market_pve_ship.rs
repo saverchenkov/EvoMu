@@ -375,6 +375,9 @@ async fn test_d6_pve_progress_and_abyssal_restart_durable_across_sqlite_restart(
             snap.items.insert(920_001, make_item(920_001, 56134, P1, s1, InventoryFlag::Cargo, 5, false));
             snap.items.insert(920_002, make_item(920_002, 56134, P2, s2, InventoryFlag::Cargo, 5, false));
             snap.items.insert(920_003, make_item(920_003, 22175, P1, s1, InventoryFlag::MedSlot0, 1, true));
+            snap.items.insert(920_004, make_item(920_004, 17938, P1, s1, InventoryFlag::HiSlot0, 1, true));
+            snap.items.insert(920_005, make_item(920_005, 30013, P1, s1, InventoryFlag::HiSlot0, 8, false));
+            snap.skills.entry(P1).or_default().insert(3412, eve_db::TrainedSkillRecord { type_id: 3412, level: 5, skill_points: 256_000.0 });
             s2
         });
 

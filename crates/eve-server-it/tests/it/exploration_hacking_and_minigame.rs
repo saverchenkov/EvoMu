@@ -2169,8 +2169,7 @@ async fn test_pve_ghost_sites_sleeper_caches_and_wormhole_sites() {
     });
     assert_eq!((gho_did, gho_name.as_str()), (5541, "Lesser Guristas Covert Research Facility"));
     for pos in [gho_pos, slc_pos] {
-        let probes: Vec<PyRep> = (0..8).map(|_| PyRep::List(vec![PyRep::Real(pos[0]), PyRep::Real(pos[1]), PyRep::Real(pos[2])])).collect();
-        ctx.dispatch_rpc(&mut sess, "scanMgr", None, "RequestScans", &[PyRep::Real(600_000_000_000.0), PyRep::Real(120.0), PyRep::List(probes)], &kw, None).await.expect("RequestScans");
+        crate::common::probe_scan(&ctx, &mut sess, DVec3::from_array(pos), 0.5 * 149_597_870_700.0).await;
     }
 
     let site_cans = |sid: &str| with_pve_exploration_reg(&ctx, |reg| {

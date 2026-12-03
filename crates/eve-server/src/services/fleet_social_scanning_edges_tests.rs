@@ -321,9 +321,39 @@ async fn request_scans_delegate_none_explicit_probes_and_ghost_site_timer() {
         );
     });
 
-    // Clear active probes and scan with explicit List(probes) as arg 0:
+    // Clear active probes, fit a launcher + probes on ship_id, and scan with explicit List(probes):
     // Cover both Dict probe descriptor and bare [x, y, z] list descriptor.
     probe_test_helpers::clear_probes(&ctx);
+    ctx.db.with_mut_snapshot(|snap| {
+        let base_id = snap.next_entity_id + 100;
+        snap.next_entity_id += 110;
+        snap.items.insert(
+            base_id,
+            eve_db::InventoryItemRecord {
+                item_id: base_id,
+                type_id: 17938, // Core Probe Launcher I
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: eve_db::InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.items.insert(
+            base_id + 1,
+            eve_db::InventoryItemRecord {
+                item_id: base_id + 1,
+                type_id: 30013, // Core Scanner Probe I
+                owner_id: char_id,
+                location_id: ship_id,
+                flag: eve_db::InventoryFlag::HiSlot0,
+                quantity: 8,
+                singleton: false,
+                ..Default::default()
+            },
+        );
+    });
     let probe_dict = PyRep::Dict(vec![
         (PyRep::String("probeID".into()), PyRep::Integer(801)),
         (
@@ -349,9 +379,9 @@ async fn request_scans_delegate_none_explicit_probes_and_ghost_site_timer() {
         "scanMgr",
         "RequestScans",
         &[
-            PyRep::List(vec![probe_dict, probe_pos_list]),
             PyRep::Real(4.0 * AU_IN_METERS),
             PyRep::Real(90.0),
+            PyRep::List(vec![probe_dict, probe_pos_list]),
         ],
         &kw,
     )
@@ -367,7 +397,7 @@ async fn request_scans_delegate_none_explicit_probes_and_ghost_site_timer() {
         None,
         "scanMgr",
         "RequestScans",
-        &[PyRep::List(vec![]), PyRep::Real(2.0 * AU_IN_METERS), PyRep::Real(40.0)],
+        &[PyRep::Real(2.0 * AU_IN_METERS), PyRep::Real(40.0), PyRep::List(vec![])],
         &kw,
     )
     .await

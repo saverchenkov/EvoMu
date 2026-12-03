@@ -579,6 +579,9 @@ fn structure_state_parses_case_insensitively_and_signature_helpers_classify_unif
     }
     assert_eq!(StructureState::parse("armorreinforce"), StructureState::ArmorReinforced);
     assert_eq!(StructureState::parse("hullreinforce"), StructureState::HullReinforced);
+    assert_eq!(StructureState::parse("anchored"), StructureState::Anchored);
+    assert!(StructureState::Anchored.is_anchored_state());
+    assert!(!StructureState::Destroyed.is_anchored_state());
     assert!(StructureState::ArmorReinforced.blocks_corp_transfer());
     assert!(StructureState::HullReinforced.blocks_corp_transfer());
     assert!(!StructureState::Online.blocks_corp_transfer());
