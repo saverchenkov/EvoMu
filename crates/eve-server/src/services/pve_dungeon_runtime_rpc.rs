@@ -509,8 +509,8 @@ fn parse_dungeon_trigger_action(
         "SpawnNpcGroup" => Ok(DungeonTriggerAction::SpawnNpcGroup(action_grp)),
         "DespawnNpcGroup" => Ok(DungeonTriggerAction::DespawnNpcGroup(action_grp)),
         "SpawnObject" => {
-            // Never read trigger condition `targetObjectIndex` from the enclosing trigger wrapper dict
-            // (`BF-R2-02`); only fall back to `targetObjectIndex` on standalone `extraActions` dicts.
+            // Never read trigger condition `targetObjectIndex` from the enclosing trigger wrapper
+            // dict; only fall back to `targetObjectIndex` on standalone `extraActions` dicts.
             let obj_idx_rep = src.dict_get("actionObjectIndex").or_else(|| {
                 is_standalone_action_dict
                     .then(|| src.dict_get("targetObjectIndex"))
@@ -952,11 +952,36 @@ pub(crate) fn parse_rooms_and_objectives_from_pyrep(
             });
         }
         if !parsed.is_empty() {
+            // Validate every room-targeted trigger clause against the full parsed room count
+            // once all rooms are loaded so forward and compound references fail fast at parse
+            // time instead of becoming silent runtime no-ops.
+            fn validate_trigger_kind_room_bounds(
+                kind: &DungeonTriggerKind,
+                src_r_idx: usize,
+                room_count: usize,
+            ) -> Result<(), BridgeRpcError> {
+                match kind {
+                    DungeonTriggerKind::OnRoomEntered {
+                        target_room_index: Some(tri),
+                    } if *tri >= room_count => Err(invalid_dungeon_def(format!(
+                        "Room {src_r_idx} OnRoomEntered targetRoomIndex={tri} out of bounds for dungeon with {room_count} room(s)"
+                    ))),
+                    DungeonTriggerKind::CompoundAnd { clauses }
+                    | DungeonTriggerKind::CompoundOr { clauses } => {
+                        for clause in clauses {
+                            validate_trigger_kind_room_bounds(clause, src_r_idx, room_count)?;
+                        }
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            }
             let room_count = parsed.len();
             let room_obj_lens: Vec<usize> = parsed.iter().map(|r| r.objects.len()).collect();
             for (src_r_idx, room) in parsed.iter_mut().enumerate() {
                 room.gate_links.retain(|gl| gl.target_room_index < room_count);
                 for trig in &room.triggers {
+                    validate_trigger_kind_room_bounds(&trig.kind, src_r_idx, room_count)?;
                     if let Some(tri) = trig.target_room_index {
                         if tri >= room_count {
                             return Err(invalid_dungeon_def(format!(

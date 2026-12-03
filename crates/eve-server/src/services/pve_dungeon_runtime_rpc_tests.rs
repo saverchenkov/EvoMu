@@ -1171,6 +1171,42 @@ async fn t1_1515_pve193_strict_parser_rejects_all_malformed_inputs() {
                 ("actionTargetRoomIndex", PyRep::Integer(1)),
             ])]))]),
         ),
+        (
+            "out-of-bounds OnRoomEntered targetRoomIndex (5 on 1-room dungeon)",
+            PyRep::keyval([("triggers", PyRep::List(vec![PyRep::keyval([
+                ("kind", PyRep::String("room_entered".into())),
+                ("targetRoomIndex", PyRep::Integer(5)),
+                ("action", PyRep::String("UnlockGate".into())),
+            ])]))]),
+        ),
+        (
+            "out-of-bounds nested OnRoomEntered targetRoomIndex in CompoundAnd",
+            PyRep::keyval([("triggers", PyRep::List(vec![PyRep::keyval([
+                ("kind", PyRep::String("and".into())),
+                (
+                    "clauses",
+                    PyRep::List(vec![PyRep::keyval([
+                        ("kind", PyRep::String("room_entered".into())),
+                        ("targetRoomIndex", PyRep::Integer(2)),
+                    ])]),
+                ),
+                ("action", PyRep::String("UnlockGate".into())),
+            ])]))]),
+        ),
+        (
+            "out-of-bounds nested OnRoomEntered targetRoomIndex in CompoundOr",
+            PyRep::keyval([("triggers", PyRep::List(vec![PyRep::keyval([
+                ("kind", PyRep::String("or".into())),
+                (
+                    "clauses",
+                    PyRep::List(vec![PyRep::keyval([
+                        ("kind", PyRep::String("room_entered".into())),
+                        ("targetRoomIndex", PyRep::Integer(3)),
+                    ])]),
+                ),
+                ("action", PyRep::String("UnlockGate".into())),
+            ])]))]),
+        ),
     ];
 
     for (label, room_rep) in cases {
