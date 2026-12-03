@@ -2657,6 +2657,7 @@ async fn warp_to_content_emits_custom_info_and_enforces_ship_in_space_on_all_pat
     let ship_id: i64 = 100_000_001;
 
     // 1. PVE-084 / PVE-085: warp_to_content player-facing rejections carry ClientError::CustomInfo.
+    let expected_ship_not_in_space = "ShipNotInSpace";
     let mut sess = SessionState::new(71_517);
     sess.user_id = Some(1);
     sess.character_id = Some(char_id);
@@ -2665,7 +2666,7 @@ async fn warp_to_content_emits_custom_info_and_enforces_ship_in_space_on_all_pat
         .await
         .expect("handled")
         .expect_err("missing system");
-    assert_eq!(err_no_sys.code, "UnknownSolarSystem");
+    assert_eq!(err_no_sys.code, PveRpcErrorCode::UnknownSolarSystem.as_str());
     assert!(matches!(err_no_sys.client_error.as_deref(), Some(eve_proto::ClientError::CustomInfo(_))));
 
     sess.solar_system_id = Some(sys_id);
@@ -2674,7 +2675,7 @@ async fn warp_to_content_emits_custom_info_and_enforces_ship_in_space_on_all_pat
         .await
         .expect("handled")
         .expect_err("missing ship");
-    assert_eq!(err_no_ship.code, "NoActiveShip");
+    assert_eq!(err_no_ship.code, PveRpcErrorCode::NoActiveShip.as_str());
     assert!(matches!(err_no_ship.client_error.as_deref(), Some(eve_proto::ClientError::CustomInfo(_))));
 
     sess.ship_id = Some(ship_id);
@@ -2682,7 +2683,7 @@ async fn warp_to_content_emits_custom_info_and_enforces_ship_in_space_on_all_pat
         .await
         .expect("handled")
         .expect_err("missing arg");
-    assert_eq!(err_bad_arg.code, "InvalidArgument");
+    assert_eq!(err_bad_arg.code, PveRpcErrorCode::InvalidArgument.as_str());
     assert!(matches!(err_bad_arg.client_error.as_deref(), Some(eve_proto::ClientError::CustomInfo(_))));
 
     // Unscanned cosmic signature rejects with SignatureNotScanned + CustomInfo.
@@ -2715,7 +2716,7 @@ async fn warp_to_content_emits_custom_info_and_enforces_ship_in_space_on_all_pat
     .await
     .expect("handled")
     .expect_err("unscanned signature");
-    assert_eq!(err_unscanned.code, "SignatureNotScanned");
+    assert_eq!(err_unscanned.code, PveRpcErrorCode::SignatureNotScanned.as_str());
     assert!(matches!(
         err_unscanned.client_error.as_deref(),
         Some(eve_proto::ClientError::CustomInfo(_))
@@ -2748,7 +2749,7 @@ async fn warp_to_content_emits_custom_info_and_enforces_ship_in_space_on_all_pat
     .await
     .expect("handled")
     .expect_err("unseeded warp without ship ball must fail closed");
-    assert_eq!(err_unseeded_no_ball.code, "ShipNotInSpace");
+    assert_eq!(err_unseeded_no_ball.code, expected_ship_not_in_space);
     sess.solar_system_id = Some(sys_id);
 
     // Seed an exploration anomaly -> already-seeded branch also fails closed with ShipNotInSpace.
@@ -2781,5 +2782,5 @@ async fn warp_to_content_emits_custom_info_and_enforces_ship_in_space_on_all_pat
     .await
     .expect("handled")
     .expect_err("seeded warp without ship ball must fail closed");
-    assert_eq!(err_seeded_no_ball.code, "ShipNotInSpace");
+    assert_eq!(err_seeded_no_ball.code, expected_ship_not_in_space);
 }
