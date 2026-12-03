@@ -1317,13 +1317,39 @@ def derive_core_full_test_commands(root, base, cargo, head="HEAD", core_triggers
         _add([cargo, "test", "-p", server_bin_pkg, "--bins", "--no-fail-fast"])
         if _crate_targets(server_bin_pkg)["has_tests"]:
             _add([cargo, "test", "-p", server_bin_pkg, "--tests", "--no-fail-fast"])
+
+    # Cover all split server-family crates at `head` even when untouched by the diff
+    # (Option 1 `core_full` parity once `#1680`/`#1682` extract `eve-quasar-grpc`, `eve-esi`, etc.).
+    covered_split_server = set()
+    for crate in rl.discover_server_crate_names(root, head=head):
+        if crate == rl.PRIMARY_SERVER_CRATE or crate == server_bin_pkg:
+            continue
+        tinfo = _crate_targets(crate)
+        if not tinfo["has_manifest"]:
+            continue
+        if tinfo["is_bin_only"]:
+            bcmd = [cargo, "test", "-p", crate, "--bins"]
+            if tinfo["has_tests"]:
+                bcmd.append("--tests")
+            bcmd.append("--no-fail-fast")
+            _add(bcmd)
+        else:
+            lcmd = [cargo, "test", "-p", crate, "--lib"]
+            if tinfo["has_tests"]:
+                lcmd.append("--tests")
+            if tinfo["has_bins"]:
+                lcmd.append("--bins")
+            lcmd.append("--no-fail-fast")
+            _add(lcmd)
+        covered_split_server.add(crate)
+
     it_cmd = [cargo, "test", "-p", head_it_pkg, "--test", "it", "--no-fail-fast"]
     if apply_linux_skips:
         it_cmd.extend(LINUX_HOST_TOOLING_IT_SKIP_ARGS)
     _add(it_cmd)
     _add([cargo, "test", "-p", head_it_pkg, "--test", "abyssal_real_client_sync", "--no-fail-fast"])
     for crate in sorted(touched_non_server_crates):
-        if crate == server_bin_pkg and server_bin_pkg != rl.PRIMARY_SERVER_CRATE:
+        if crate in covered_split_server or (crate == server_bin_pkg and server_bin_pkg != rl.PRIMARY_SERVER_CRATE):
             continue
         tinfo = _crate_targets(crate)
         if tinfo["is_bin_only"]:
@@ -1338,7 +1364,7 @@ def derive_core_full_test_commands(root, base, cargo, head="HEAD", core_triggers
     # Keep `core_full` a strict superset of `scoped`: append any cross-crate surgical targets emitted
     # by `derive_affected_test_commands` for crates not already covered above.
     if diff_base and diff_base != head:
-        covered_crates = set(rl.SERVER_IT_PACKAGE_NAMES) | touched_non_server_crates
+        covered_crates = set(rl.SERVER_IT_PACKAGE_NAMES) | touched_non_server_crates | covered_split_server
         if server_bin_pkg != rl.PRIMARY_SERVER_CRATE:
             covered_crates.add(server_bin_pkg)
         scoped_cmds = derive_affected_test_commands(
@@ -1965,7 +1991,7 @@ def derive_affected_test_commands(root, base, cargo, head="HEAD", git_runner=Non
 
     all_lib_crates = sorted(set(direct_lib_filters_by_crate) | set(extra_lib_filters_by_crate))
     for crate in all_lib_crates:
-        if crate in whole_lib_crates or crate in whole_bin_crates or _crate_targets(crate)["is_bin_only"]:
+        if crate in whole_lib_crates or _crate_targets(crate)["is_bin_only"]:
             continue
         direct_f = [f for f in sorted(direct_lib_filters_by_crate.get(crate, set())) if f != "tests"] or sorted(
             direct_lib_filters_by_crate.get(crate, set())

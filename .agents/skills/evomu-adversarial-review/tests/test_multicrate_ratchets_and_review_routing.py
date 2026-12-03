@@ -786,6 +786,112 @@ class TestDualFormatMultiCrateRatchets(unittest.TestCase):
             counts_force_repo = tr.collect_all_counts(tmp, canonical_keys=True)
             self.assertIn("crates/eve-server/src/services/alpha.rs", counts_force_repo["untyped_user_error"])
 
+    def test_it_dispatch_allowlist_fallback_matches_rust_when_repo_rel_known(self):
+        # Direct predicate parity with `client_compat_ratchet.rs:243-245`:
+        # when `repo_rel` is known, ONLY `entry` or exact `repo_rel` matches (no stale-prefix fallback!).
+        self.assertFalse(
+            rc._it_dispatch_entry_allowed(
+                "foo_it.rs",
+                "crates/eve-server-it/tests/it/foo_it.rs",
+                {"crates/eve-server/tests/it/foo_it.rs"},
+            )
+        )
+        self.assertTrue(
+            rc._it_dispatch_entry_allowed(
+                "foo_it.rs",
+                "crates/eve-server-it/tests/it/foo_it.rs",
+                {"crates/eve-server-it/tests/it/foo_it.rs"},
+            )
+        )
+        self.assertTrue(
+            rc._it_dispatch_entry_allowed(
+                "foo_it.rs",
+                "crates/eve-server-it/tests/it/foo_it.rs",
+                {"foo_it.rs"},
+            )
+        )
+        # Fallback 3-prefix check applies ONLY when `repo_rel` is None
+        self.assertTrue(
+            rc._it_dispatch_entry_allowed(
+                "foo_it.rs",
+                None,
+                {"crates/eve-server/tests/it/foo_it.rs"},
+            )
+        )
+
+        # `_tighten_it_dispatch_list` rejects stale-only prefix and prunes stale prefix alongside current prefix
+        kept_stale, pruned_stale, regs_stale = tr._tighten_it_dispatch_list(
+            "allowed_it_dispatch_rpc_files",
+            ["crates/eve-server/tests/it/foo_it.rs"],
+            {"foo_it.rs"},
+            obs_repo_paths={"foo_it.rs": "crates/eve-server-it/tests/it/foo_it.rs"},
+        )
+        self.assertEqual(kept_stale, [])
+        self.assertEqual(pruned_stale, 1)
+        self.assertTrue(any("foo_it.rs" in r for r in regs_stale), regs_stale)
+
+        kept_both, pruned_both, regs_both = tr._tighten_it_dispatch_list(
+            "allowed_it_dispatch_rpc_files",
+            [
+                "crates/eve-server-it/tests/it/foo_it.rs",
+                "crates/eve-server/tests/it/foo_it.rs",
+            ],
+            {"foo_it.rs"},
+            obs_repo_paths={"foo_it.rs": "crates/eve-server-it/tests/it/foo_it.rs"},
+        )
+        self.assertEqual(regs_both, [])
+        self.assertEqual(pruned_both, 1)
+        self.assertEqual(kept_both, ["crates/eve-server-it/tests/it/foo_it.rs"])
+
+        # End-to-end check on disk: `check_all_ratchets` rejects stale legacy prefix and
+        # `tighten_ratchets` prunes stale legacy prefix when current repo_rel is also present.
+        with tempfile.TemporaryDirectory() as tmp:
+            self._seed_multicrate_workspace(tmp)
+            _write(
+                os.path.join(tmp, "crates/eve-server-it/tests/it/foo_it.rs"),
+                'fn t(ctx: &Ctx) { ctx.dispatch_rpc("svc", "m", vec![], Some(1)); }\n',
+            )
+            compat_path = os.path.join(tmp, "crates/eve-testkit/ratchets/client_compat_ratchet.json")
+            _write_json(
+                compat_path,
+                {
+                    "version": 2,
+                    "counters": {k: {} for k in rc.CLIENT_COMPAT_COUNTER_KEYS},
+                    "known_rules": [],
+                    "allowed_service_caller_trace_files": [],
+                    "allowed_it_dispatch_rpc_files": ["crates/eve-server/tests/it/foo_it.rs"],
+                },
+            )
+            viols = rc.check_all_ratchets(tmp, cache_path=os.path.join(tmp, "cache.json"))
+            self.assertTrue(
+                any(code == "RATCHET_CLIENT_COMPAT" and "foo_it.rs" in m for code, m, _, _ in viols),
+                viols,
+            )
+
+            _write_json(
+                compat_path,
+                {
+                    "version": 2,
+                    "counters": {k: {} for k in rc.CLIENT_COMPAT_COUNTER_KEYS},
+                    "known_rules": [],
+                    "allowed_service_caller_trace_files": [],
+                    "allowed_it_dispatch_rpc_files": [
+                        "crates/eve-server-it/tests/it/foo_it.rs",
+                        "crates/eve-server/tests/it/foo_it.rs",
+                    ],
+                },
+            )
+            changed, slack, regs = tr.tighten_ratchets(tmp, targets={"client_compat"}, write=True)
+            self.assertEqual(regs, [])
+            self.assertEqual(slack, 1)
+            self.assertEqual(changed, ["crates/eve-testkit/ratchets/client_compat_ratchet.json"])
+            with open(compat_path, encoding="utf-8") as fh:
+                updated = json.load(fh)
+            self.assertEqual(
+                updated["allowed_it_dispatch_rpc_files"],
+                ["crates/eve-server-it/tests/it/foo_it.rs"],
+            )
+
 
 class TestMultiCrateReviewRoutingAndCoreGate(unittest.TestCase):
     def test_bin_only_eve_server_bin_emits_bins_never_lib_and_routes_router_auth(self):
@@ -843,6 +949,8 @@ class TestMultiCrateReviewRoutingAndCoreGate(unittest.TestCase):
                 core_cmds = rr.derive_core_full_test_commands(tmp, base, "cargo")
             self.assertIn(["cargo", "test", "-j", "32", "-p", "eve-server", "--lib", "--no-fail-fast"], core_cmds)
             self.assertIn(["cargo", "test", "-j", "32", "-p", "eve-server-bin", "--bins", "--no-fail-fast"], core_cmds)
+            self.assertIn(["cargo", "test", "-j", "32", "-p", "eve-esi", "--lib", "--tests", "--no-fail-fast"], core_cmds)
+            self.assertIn(["cargo", "test", "-j", "32", "-p", "eve-quasar-grpc", "--lib", "--no-fail-fast"], core_cmds)
             self.assertNotIn(["cargo", "test", "-j", "32", "-p", "eve-server", "--bins", "--no-fail-fast"], core_cmds)
             self.assertFalse(any("eve-server-bin" in c and "--lib" in c for c in core_cmds), core_cmds)
 
@@ -854,6 +962,80 @@ class TestMultiCrateReviewRoutingAndCoreGate(unittest.TestCase):
             self.assertEqual(
                 coalesced,
                 [["cargo", "test", "-j", "4", "-p", "eve-server-bin", "--bins", "--", "foo", "bar"]],
+            )
+
+    def test_core_full_covers_untouched_split_server_family_crates_head_and_ref(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = _init_multicrate_git_repo(tmp, include_eve_server_bin=True, include_quasar_grpc=True, include_esi=True)
+            # Add a hybrid `lib` + `bin` split server crate (`eve-hybrid-svc`) to workspace members
+            with open(os.path.join(tmp, "Cargo.toml"), encoding="utf-8") as fh:
+                ws_toml = fh.read()
+            head_ws, tail_ws = ws_toml.rsplit("]\n", 1)
+            _write(
+                os.path.join(tmp, "Cargo.toml"),
+                head_ws + '  "crates/eve-hybrid-svc",\n]\n' + tail_ws,
+            )
+            _write(os.path.join(tmp, "crates/eve-hybrid-svc/Cargo.toml"), '[package]\nname = "eve-hybrid-svc"\n')
+            _write(os.path.join(tmp, "crates/eve-hybrid-svc/src/lib.rs"), "pub fn h() -> i32 { 1 }\n")
+            _write(os.path.join(tmp, "crates/eve-hybrid-svc/src/bin/helper.rs"), "fn main() {}\n")
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "add hybrid split server crate")
+            base2 = _git(tmp, "rev-parse", "HEAD")
+            _git(tmp, "update-ref", "refs/remotes/origin/main", base2)
+
+            # 1. Core edit touching ONLY `crates/eve-server/src/router/dispatch.rs`
+            #    MUST still test untouched `eve-esi`, `eve-quasar-grpc`, and `eve-hybrid-svc`!
+            _git(tmp, "checkout", "-b", "feat/core-dispatch-only", base2)
+            _write(os.path.join(tmp, "crates/eve-server/src/router/dispatch.rs"), "pub fn dispatch() -> i32 { 99 }\n")
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "core dispatch only")
+            core_sha = _git(tmp, "rev-parse", "HEAD")
+
+            # Verify BOTH `head="HEAD"` (disk) and `head=core_sha` (git ref) agree 100%!
+            for ref in ("HEAD", core_sha):
+                names = rl.discover_server_crate_names(tmp, head=ref)
+                self.assertIn("eve-esi", names)
+                self.assertIn("eve-quasar-grpc", names)
+                self.assertIn("eve-hybrid-svc", names)
+                self.assertIn("eve-server-bin", names)
+                for non_srv in rl.NON_SERVER_CRATES:
+                    self.assertNotIn(non_srv, names)
+
+                with mock.patch.object(rr, "_is_linux", return_value=True), \
+                     mock.patch.object(rr, "_review_build_jobs", return_value=32):
+                    core_cmds = rr.derive_core_full_test_commands(tmp, base2, "cargo", head=ref)
+
+                self.assertIn(["cargo", "test", "-j", "32", "-p", "eve-esi", "--lib", "--tests", "--no-fail-fast"], core_cmds)
+                self.assertIn(["cargo", "test", "-j", "32", "-p", "eve-quasar-grpc", "--lib", "--no-fail-fast"], core_cmds)
+                self.assertIn(["cargo", "test", "-j", "32", "-p", "eve-hybrid-svc", "--lib", "--bins", "--no-fail-fast"], core_cmds)
+                self.assertIn(["cargo", "test", "-j", "32", "-p", "eve-server-bin", "--bins", "--no-fail-fast"], core_cmds)
+                self.assertEqual(len(core_cmds), len({tuple(c) for c in core_cmds}), "Duplicate core_full cmds: %s" % (core_cmds,))
+
+            # 2. Core edit touching BOTH `router/dispatch.rs` AND `eve-esi/src/routes.rs` emits `eve-esi` ONCE (no dupes!)
+            _git(tmp, "checkout", "-b", "feat/core-plus-esi", base2)
+            _write(os.path.join(tmp, "crates/eve-server/src/router/dispatch.rs"), "pub fn dispatch() -> i32 { 100 }\n")
+            _write(os.path.join(tmp, "crates/eve-esi/src/routes.rs"), "pub fn handle_esi_route() -> i32 { 100 }\n")
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "core dispatch plus esi")
+            with mock.patch.object(rr, "_is_linux", return_value=True), \
+                 mock.patch.object(rr, "_review_build_jobs", return_value=32):
+                core_both = rr.derive_core_full_test_commands(tmp, base2, "cargo")
+            esi_cmds_in_core = [c for c in core_both if "-p" in c and c[c.index("-p") + 1] == "eve-esi"]
+            self.assertEqual(
+                esi_cmds_in_core,
+                [["cargo", "test", "-j", "32", "-p", "eve-esi", "--lib", "--tests", "--no-fail-fast"]],
+            )
+
+            # 3. Hybrid `lib`+`bin` crate editing a lib filter alongside a bin-only helper retains `--lib <filter>`
+            _git(tmp, "checkout", "-b", "feat/hybrid-lib-filter", base2)
+            _write(os.path.join(tmp, "crates/eve-db/src/main.rs"), "fn main() {}\n")
+            _write(os.path.join(tmp, "crates/eve-db/src/tx_engine.rs"), "pub fn tx() -> i32 { 42 }\n")
+            _git(tmp, "add", ".")
+            _git(tmp, "commit", "-m", "hybrid eve-db edit")
+            hyb_cmds = rr.derive_affected_test_commands(tmp, base2, "cargo")
+            self.assertTrue(
+                any("-p" in c and "eve-db" in c and "--lib" in c for c in hyb_cmds),
+                hyb_cmds,
             )
 
     def test_extracted_lib_crates_quasar_grpc_and_esi_routing_and_sentinels(self):

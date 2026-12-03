@@ -136,7 +136,7 @@ def _tighten_it_dispatch_list(label, allowed_list, observed_set, obs_repo_paths=
         repo_rel = obs_repo_paths.get(entry)
         if repo_rel:
             obs_match_keys.add(repo_rel)
-        if not str(entry).startswith("crates/"):
+        elif not str(entry).startswith("crates/"):
             obs_match_keys.add("crates/eve-server/tests/it/" + entry)
             obs_match_keys.add("crates/eve-server-it/tests/it/" + entry)
             obs_match_keys.add("crates/eve-server-it/src/" + entry)

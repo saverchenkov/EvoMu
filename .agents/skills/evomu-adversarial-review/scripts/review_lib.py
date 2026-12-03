@@ -876,6 +876,77 @@ def discover_server_source_roots(root, *, require_non_empty=False):
     return roots
 
 
+def discover_server_crate_names(root, head="HEAD"):
+    """Discover all server-family workspace crate names with a `Cargo.toml` at `head` (`0` Cargo).
+
+    Supports both working-tree inspection (`head == 'HEAD'`, via `discover_server_source_roots`)
+    and historical/detached git ref inspection (`head != 'HEAD'`, via `git show <head>:Cargo.toml`
+    + `inspect_crate_targets`). Always excludes `NON_SERVER_CRATES` (`workspace_layout.rs` parity)."""
+    if head == "HEAD":
+        return [
+            r["crate_name"]
+            for r in discover_server_source_roots(root, require_non_empty=False)
+            if os.path.isfile(os.path.join(r["crate_dir"], "Cargo.toml"))
+        ]
+
+    candidate_names = set()
+    show_proc = subprocess.run(
+        ["git", "show", "%s:Cargo.toml" % head],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    use_ls_tree = False
+    if show_proc.returncode == 0:
+        try:
+            parsed = _parse_toml_text(show_proc.stdout)
+        except Exception:
+            parsed = {}
+        ws = parsed.get("workspace") if isinstance(parsed, dict) else None
+        members = ws.get("members") if isinstance(ws, dict) else None
+        if isinstance(members, list) and members:
+            for member in members:
+                if not isinstance(member, str):
+                    continue
+                norm = member.replace("\\", "/")
+                while norm.startswith("./"):
+                    norm = norm[2:]
+                trimmed = norm.rstrip("/")
+                if trimmed == "crates/*":
+                    use_ls_tree = True
+                elif trimmed.startswith("crates/"):
+                    cname = trimmed[len("crates/"):]
+                    if cname and "/" not in cname:
+                        candidate_names.add(cname)
+        else:
+            use_ls_tree = True
+    else:
+        use_ls_tree = True
+
+    if use_ls_tree:
+        ls_proc = subprocess.run(
+            ["git", "ls-tree", "-d", "--name-only", head, "crates/"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        if ls_proc.returncode == 0:
+            for raw_l in ls_proc.stdout.splitlines():
+                norm = raw_l.strip().replace("\\", "/")
+                if norm.startswith("crates/"):
+                    cname = norm[len("crates/"):].rstrip("/")
+                    if cname and "/" not in cname:
+                        candidate_names.add(cname)
+
+    out = []
+    for cname in sorted(candidate_names):
+        if is_non_server_crate(cname):
+            continue
+        if inspect_crate_targets(root, cname, head=head)["has_manifest"]:
+            out.append(cname)
+    return out
+
+
 def server_service_rs_files(root):
     """Return sorted absolute paths to `src/services/*.rs` across all discovered server crates."""
     out = []

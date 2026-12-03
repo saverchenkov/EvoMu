@@ -3074,8 +3074,8 @@ def _it_dispatch_entry_allowed(entry, repo_rel, allowed_set):
     """Exact 1:1 mirror of `client_compat_ratchet.rs::assert_it_dispatch_allowlist_subset` predicate."""
     if entry in allowed_set:
         return True
-    if repo_rel and repo_rel in allowed_set:
-        return True
+    if repo_rel:
+        return repo_rel in allowed_set
     if not str(entry).startswith("crates/"):
         for cand in (
             "crates/eve-server/tests/it/" + entry,
