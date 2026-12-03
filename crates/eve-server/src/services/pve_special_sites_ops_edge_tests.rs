@@ -5,7 +5,7 @@
 use super::*;
 use crate::services::pve_metaliminal_storms::storm_weather_beacons;
 use crate::services::pve_special_sites_ops::{
-    allocate_drifter_hive_bonus_loot, apply_triglavian_standings_and_isk,
+    allocate_drifter_hive_bonus_loot_in_snap, apply_triglavian_standings_and_isk,
     build_triglavian_sites_from_sde, compute_homefront_combat_pilot_isk,
     compute_homefront_fleet_payouts, ensure_full_roaming_storm_set,
     init_drifter_hives_from_sde, is_homefront_exordium_system,
@@ -200,8 +200,12 @@ fn drifter_hives_storms_triglavian_sites_and_dogma_notifications() {
     init_drifter_hives_from_sde(&sde, &mut reg);
     assert_eq!(reg.drifter_hives.len(), 5);
 
-    let loot1 = allocate_drifter_hive_bonus_loot(&mut reg, 34_557);
-    let loot2 = allocate_drifter_hive_bonus_loot(&mut reg, 34_558);
+    let (loot1, loot2) = ctx.db.with_mut_snapshot(|snap| {
+        (
+            allocate_drifter_hive_bonus_loot_in_snap(snap, &sde, 34_557),
+            allocate_drifter_hive_bonus_loot_in_snap(snap, &sde, 34_558),
+        )
+    });
     assert_eq!(loot1.len(), 3);
     assert_eq!(loot1[0].1, 34_557);
     assert_eq!(loot1[1].1, 34_575);

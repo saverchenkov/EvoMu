@@ -537,14 +537,15 @@ async fn homefront_and_triglavian_site_workflows_and_errors() {
         reg.triglavian_sites.get(&trig_sys).and_then(|v| v.first().cloned())
     })
     .expect("seeded trig site");
+    let trig_pos = triglavian_site_position(&ctx.sde, &trig);
     ctx.db.with_mut_snapshot(|snap| {
-        snap.item_positions.insert(ship_id_hf, [10_500.0, 0.0, 0.0]);
+        snap.item_positions.insert(ship_id_hf, [trig_pos.x, trig_pos.y, trig_pos.z]);
     });
     let _ = trig_handle
         .spawn_ball(eve_destiny::Ball {
             id: ship_id_hf,
             type_id: ship_tid_hf,
-            position: glam::DVec3::new(10_500.0, 0.0, 0.0),
+            position: trig_pos,
             velocity: glam::DVec3::ZERO,
             max_velocity: 300.0,
             inertia: 1.0,
@@ -1182,15 +1183,16 @@ async fn drifter_hive_in_system_signature_query_is_read_pure_and_pochven_boss_ki
 
     // Manual completion via complete_special_dungeon_instance on site 1 succeeds as well.
     let site1 = &sites[1];
+    let site1_pos = triglavian_site_position(&ctx.sde, site1);
     let ship_tid = find_ship_type_id(&shared_sde());
     ctx.db.with_mut_snapshot(|snap| {
-        snap.item_positions.insert(ship_id, [30_500.0, 0.0, 0.0]);
+        snap.item_positions.insert(ship_id, [site1_pos.x, site1_pos.y, site1_pos.z]);
     });
     let _ = sys_handle
         .spawn_ball(eve_destiny::Ball {
             id: ship_id,
             type_id: ship_tid,
-            position: glam::DVec3::new(30_500.0, 0.0, 0.0),
+            position: site1_pos,
             velocity: glam::DVec3::ZERO,
             max_velocity: 300.0,
             inertia: 1.0,
@@ -1247,8 +1249,6 @@ async fn triglavian_site_concurrent_completion_pays_exactly_once() {
                 ..Default::default()
             },
         );
-        snap.item_positions.insert(ship1, [10_500.0, 0.0, 0.0]);
-        snap.item_positions.insert(ship2, [10_500.0, 0.0, 0.0]);
     });
     let uid2 = ctx.db.with_snapshot(|s| s.characters[&char2].user_id);
     ctx.db
@@ -1260,8 +1260,13 @@ async fn triglavian_site_concurrent_completion_pays_exactly_once() {
     sess2.solar_system_id = Some(pochven_sys);
     sess2.ship_id = Some(ship2);
 
-    // Activate Pochven system via lifecycle provider and confirm GetTriglavianSiteInstances exposes it.
     let sys_handle = ctx.systems.get_or_spawn(pochven_sys);
+    let site0 = read_pve_special_reg(&ctx, |reg| reg.triglavian_sites[&pochven_sys][0].clone());
+    let site0_pos = triglavian_site_position(&ctx.sde, &site0);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.item_positions.insert(ship1, [site0_pos.x, site0_pos.y, site0_pos.z]);
+        snap.item_positions.insert(ship2, [site0_pos.x, site0_pos.y, site0_pos.z]);
+    });
     let _ = handle_pve_special_sites(
         &ctx,
         &mut sess1,
@@ -1274,14 +1279,13 @@ async fn triglavian_site_concurrent_completion_pays_exactly_once() {
     .expect("handled")
     .expect("read Pochven sites");
 
-    let site0 = read_pve_special_reg(&ctx, |reg| reg.triglavian_sites[&pochven_sys][0].clone());
     for (sid, bid) in [(ship1, ship1), (ship2, ship2)] {
         let _ = sid;
         sys_handle
             .spawn_ball(eve_destiny::Ball {
                 id: bid,
                 type_id: ship_tid,
-                position: glam::DVec3::new(10_500.0, 0.0, 0.0),
+                position: site0_pos,
                 velocity: glam::DVec3::ZERO,
                 max_velocity: 300.0,
                 inertia: 1.0,
@@ -1406,15 +1410,19 @@ async fn triglavian_site_cannot_complete_unspawned_or_remotely_queried_without_k
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.solar_system_id = pochven_sys;
         }
-        snap.item_positions.insert(ship_id, [10_500.0, 0.0, 0.0]);
     });
     let sys_handle = ctx.systems.get_or_spawn(pochven_sys);
-    let active_inst_id = read_pve_special_reg(&ctx, |reg| reg.triglavian_sites[&pochven_sys][0].instance_id);
+    let active_site = read_pve_special_reg(&ctx, |reg| reg.triglavian_sites[&pochven_sys][0].clone());
+    let active_inst_id = active_site.instance_id;
+    let site_pos = triglavian_site_position(&ctx.sde, &active_site);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.item_positions.insert(ship_id, [site_pos.x, site_pos.y, site_pos.z]);
+    });
     sys_handle
         .spawn_ball(eve_destiny::Ball {
             id: ship_id,
             type_id: ship_tid,
-            position: glam::DVec3::new(10_500.0, 0.0, 0.0),
+            position: site_pos,
             velocity: glam::DVec3::ZERO,
             max_velocity: 300.0,
             inertia: 1.0,
@@ -1474,23 +1482,7 @@ async fn triglavian_site_cannot_complete_unspawned_or_remotely_queried_without_k
         if let Some(ch) = snap.characters.get_mut(&char_id) {
             ch.solar_system_id = pochven_sys_2;
         }
-        snap.item_positions.insert(ship_id, [10_500.0, 0.0, 0.0]);
     });
-    sys2_handle
-        .spawn_ball(eve_destiny::Ball {
-            id: ship_id,
-            type_id: ship_tid,
-            position: glam::DVec3::new(10_500.0, 0.0, 0.0),
-            velocity: glam::DVec3::ZERO,
-            max_velocity: 300.0,
-            inertia: 1.0,
-            mass: 1_000_000.0,
-            radius: 40.0,
-            speed_fraction: 0.0,
-            mode: eve_destiny::MovementMode::Stop,
-        })
-        .await
-        .expect("spawn pilot ship in sys2");
 
     // Persist a genuinely unspawned sys2 Triglavian site directly into the registry (with
     // non-colliding IDs because `get_or_spawn` already seeded & spawned the system defaults)
@@ -1508,6 +1500,25 @@ async fn triglavian_site_cannot_complete_unspawned_or_remotely_queried_without_k
     for ebid in &mut test_site.escort_ball_ids {
         *ebid += 5_000_000;
     }
+    let test_site_pos = triglavian_site_position(&ctx.sde, &test_site);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.item_positions.insert(ship_id, [test_site_pos.x, test_site_pos.y, test_site_pos.z]);
+    });
+    sys2_handle
+        .spawn_ball(eve_destiny::Ball {
+            id: ship_id,
+            type_id: ship_tid,
+            position: test_site_pos,
+            velocity: glam::DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 1.0,
+            mass: 1_000_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: eve_destiny::MovementMode::Stop,
+        })
+        .await
+        .expect("spawn pilot ship in sys2");
     let sys2_inst = test_site.instance_id;
     let sys2_boss = test_site.boss_npc_ball_id;
     let sys2_escorts = test_site.escort_ball_ids.clone();
@@ -1593,8 +1604,6 @@ async fn triglavian_cold_system_concurrent_spawn_synchronizes_via_notify() {
                 ..Default::default()
             },
         );
-        snap.item_positions.insert(ship1, [10_500.0, 0.0, 0.0]);
-        snap.item_positions.insert(ship2, [10_500.0, 0.0, 0.0]);
     });
     let uid2 = ctx.db.with_snapshot(|s| s.characters[&char2].user_id);
     ctx.db
@@ -1607,12 +1616,26 @@ async fn triglavian_cold_system_concurrent_spawn_synchronizes_via_notify() {
     sess2.ship_id = Some(ship2);
 
     let sys_handle = ctx.systems.get_or_spawn(mv_sys);
+
+    // Construct and persist an isolated unspawned site after `get_or_spawn` finished
+    // lifecycle seeding so `begin_special_site_ball_spawn` below starts from `Unspawned`.
+    let mut site0 = read_pve_special_reg(&ctx, |reg| reg.triglavian_sites[&mv_sys][0].clone());
+    site0.instance_id += 60_000;
+    site0.boss_npc_ball_id += 6_000_000;
+    for ebid in &mut site0.escort_ball_ids {
+        *ebid += 6_000_000;
+    }
+    let site0_pos = triglavian_site_position(&ctx.sde, &site0);
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.item_positions.insert(ship1, [site0_pos.x, site0_pos.y, site0_pos.z]);
+        snap.item_positions.insert(ship2, [site0_pos.x, site0_pos.y, site0_pos.z]);
+    });
     for bid in [ship1, ship2] {
         sys_handle
             .spawn_ball(eve_destiny::Ball {
                 id: bid,
                 type_id: ship_tid,
-                position: glam::DVec3::new(10_500.0, 0.0, 0.0),
+                position: site0_pos,
                 velocity: glam::DVec3::ZERO,
                 max_velocity: 300.0,
                 inertia: 1.0,
@@ -1623,15 +1646,6 @@ async fn triglavian_cold_system_concurrent_spawn_synchronizes_via_notify() {
             })
             .await
             .expect("spawn pilot ship");
-    }
-
-    // Construct and persist an isolated unspawned site after `get_or_spawn` finished
-    // lifecycle seeding so `begin_special_site_ball_spawn` below starts from `Unspawned`.
-    let mut site0 = read_pve_special_reg(&ctx, |reg| reg.triglavian_sites[&mv_sys][0].clone());
-    site0.instance_id += 60_000;
-    site0.boss_npc_ball_id += 6_000_000;
-    for ebid in &mut site0.escort_ball_ids {
-        *ebid += 6_000_000;
     }
     with_pve_special_reg(&ctx, |reg| {
         reg.triglavian_sites
@@ -1688,7 +1702,7 @@ async fn triglavian_cold_system_concurrent_spawn_synchronizes_via_notify() {
     let cs = build_special_site_npc_combat_state(&ctx.sde, boss_tid);
     sys_handle
         .spawn_ball_with_combat(
-            make_site_npc_ball(site0.boss_npc_ball_id, boss_tid, glam::DVec3::new(10_000.0, 0.0, 0.0)),
+            make_site_npc_ball(site0.boss_npc_ball_id, boss_tid, site0_pos),
             cs,
         )
         .await
@@ -1705,6 +1719,165 @@ async fn triglavian_cold_system_concurrent_spawn_synchronizes_via_notify() {
         "Notify-synchronized completion must observe WaveNpcsRemaining, never SiteNotSpawned"
     );
     let _ = sess1.character_id;
+}
+
+#[test]
+fn json_owner_note_corruption_is_reported_and_triglavian_escorts_use_quasar_blobs() {
+    let sde = shared_sde();
+    let sys_id = find_pochven_or_lowsec_system(&sde);
+    let (ctx, _sess, _cid, _sid) = make_ctx_and_pilot(sys_id, true);
+    let note_id = -8_300_000_000_999_i64;
+
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.owner_notes.insert(
+            note_id,
+            eve_db::OwnerNoteRecord {
+                note_id,
+                character_id: -1,
+                item_id: note_id,
+                label: "corrupt".to_string(),
+                note: "{not-valid-json".to_string(),
+                timestamp_unix: 0,
+            },
+        );
+        let err = try_load_json_owner_note::<std::collections::BTreeMap<i64, String>>(snap, note_id)
+            .expect_err("corrupt owner note JSON must return Err instead of silent default");
+        assert!(err.contains("corrupt JSON"), "unexpected error: {err}");
+
+        record_triglavian_destroyed_escort(snap, 777_001);
+        record_triglavian_destroyed_escort(snap, 777_002);
+        assert!(
+            !snap
+                .owner_notes
+                .contains_key(&LEGACY_TRIGLAVIAN_DESTROYED_ESCORTS_NOTE_ID),
+            "Triglavian destroyed escorts must persist in quasar_state_blobs, not owner_notes"
+        );
+        assert_eq!(
+            snap.quasar_state_blobs
+                .get(&quasar_blob_key(TRIGLAVIAN_DESTROYED_ESCORT_DOMAIN, &777_001))
+                .map(String::as_str),
+            Some("1")
+        );
+        let loaded = load_triglavian_destroyed_escorts(snap);
+        assert!(loaded.contains(&777_001) && loaded.contains(&777_002));
+    });
+}
+
+#[test]
+fn with_pve_special_reg_db_skips_incursion_rebuild_when_incursions_unchanged() {
+    let sde = shared_sde();
+    let sys_id = find_highsec_system(&sde);
+    let (ctx, _sess, _cid, _sid) = make_ctx_and_pilot(sys_id, true);
+    let elig = crate::services::pve_incursion_lifecycle::eligible_incursion_constellations(&ctx);
+    let cid = elig.first().expect("eligible incursion constellation").0;
+
+    with_pve_special_reg_db(&ctx.db, ctx.now_unix(), |reg| {
+        seed_incursion_for_constellation(&ctx, reg, cid);
+    });
+    ctx.db.with_mut_snapshot(|snap| {
+        let rec = snap
+            .incursions
+            .get_mut(&cid)
+            .expect("initial incursion projection must exist");
+        rec.influence = 999.0;
+    });
+
+    // Mutate only a non-incursion field; `snap.incursions` must NOT be rebuilt or overwritten.
+    with_pve_special_reg_db(&ctx.db, ctx.now_unix(), |reg| {
+        reg.next_seq += 1;
+    });
+    let sentinel = ctx
+        .db
+        .with_snapshot(|snap| snap.incursions.get(&cid).map(|r| r.influence));
+    assert_eq!(
+        sentinel,
+        Some(999.0),
+        "non-incursion registry access must not rebuild snap.incursions"
+    );
+
+    // Mutate `reg.incursions`; projection must now rebuild cleanly.
+    with_pve_special_reg_db(&ctx.db, ctx.now_unix(), |reg| {
+        reg.incursions.get_mut(&cid).expect("incursion entry").influence = 0.25;
+    });
+    let rebuilt = ctx
+        .db
+        .with_snapshot(|snap| snap.incursions.get(&cid).map(|r| r.influence));
+    assert_eq!(rebuilt, Some(0.25));
+}
+
+#[test]
+fn finalize_drifter_hive_clear_returns_dungeon_not_found_without_panicking() {
+    let sde = shared_sde();
+    let sys_id = find_highsec_system(&sde);
+    let (ctx, _sess, char_id, ship_id) = make_ctx_and_pilot(sys_id, true);
+
+    let err = ctx
+        .db
+        .try_with_mut_snapshot(|snap| {
+            finalize_drifter_hive_clear_in_snapshot(
+                snap,
+                &ctx.sde,
+                31_000_001,
+                char_id,
+                sys_id,
+                ship_id,
+                ctx.now_unix(),
+            )
+        })
+        .expect_err("missing Drifter Hive inside write tx must return DungeonNotFound");
+    assert_eq!(err.code, "DungeonNotFound");
+}
+
+#[test]
+fn triglavian_sites_use_system_derived_positions_and_sde_name_resolved_loot() {
+    let full = shared_sde();
+    let mut pochven_systems: Vec<SolarSystemId> = full
+        .solar_systems
+        .values()
+        .filter(|s| s.region_id == 10_000_070)
+        .map(|s| s.solar_system_id)
+        .collect();
+    pochven_systems.sort_unstable();
+    assert!(pochven_systems.len() >= 2);
+    let (sys_a, sys_b) = (pochven_systems[0], pochven_systems[1]);
+
+    let (ctx, _sess, _cid, _sid) = make_ctx_and_pilot(sys_a, true);
+    let sites_a = build_default_triglavian_sites_for_system(
+        &ctx,
+        sys_a,
+        &edencom_minor_victory_systems(),
+        &triglavian_minor_victory_systems(),
+    );
+    let sites_b = build_default_triglavian_sites_for_system(
+        &ctx,
+        sys_b,
+        &edencom_minor_victory_systems(),
+        &triglavian_minor_victory_systems(),
+    );
+    let pos_a = triglavian_site_position(&full, &sites_a[0]);
+    let pos_b = triglavian_site_position(&full, &sites_b[0]);
+    assert_ne!(pos_a, glam::DVec3::new(10_000.0, 0.0, 0.0));
+    assert_ne!(pos_a, pos_b);
+    assert!(pos_a.length() > 1e6);
+
+    let (survey_tid, nexus_tid) = resolve_triglavian_loot_types(&full);
+    assert!(survey_tid.is_some() && nexus_tid.is_some());
+    assert_ne!(survey_tid, nexus_tid);
+
+    // Prove loot resolution is purely name-driven in SDE rather than hardcoded 48121/30747 IDs.
+    let mut tiny_sde = eve_sde::SdeRegistry::default();
+    let mut t_survey = full.types[&survey_tid.unwrap()].clone();
+    t_survey.type_id = 9_900_001;
+    t_survey.published = true;
+    let mut t_nexus = full.types[&nexus_tid.unwrap()].clone();
+    t_nexus.type_id = 9_900_002;
+    t_nexus.published = true;
+    tiny_sde.types.insert(t_survey.type_id, t_survey);
+    tiny_sde.types.insert(t_nexus.type_id, t_nexus);
+    assert_eq!(
+        resolve_triglavian_loot_types(&tiny_sde),
+        (Some(9_900_001), Some(9_900_002))
+    );
 }
 
 #[cfg(test)]

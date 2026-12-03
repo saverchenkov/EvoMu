@@ -162,9 +162,13 @@ fn drifter_hives_and_bonus_loot_and_triglavian_sites_and_standings() {
     init_drifter_hives_from_sde(&ctx.sde, &mut reg);
     assert_eq!(reg.drifter_hives.len(), 5);
 
-    // Bonus loot allocates 3 distinct IDs
-    let loot1 = allocate_drifter_hive_bonus_loot(&mut reg, 34_557);
-    let loot2 = allocate_drifter_hive_bonus_loot(&mut reg, 34_558);
+    // Bonus loot allocates 3 distinct IDs from snap.alloc_entity_id()
+    let (loot1, loot2) = ctx.db.with_mut_snapshot(|snap| {
+        (
+            allocate_drifter_hive_bonus_loot_in_snap(snap, &ctx.sde, 34_557),
+            allocate_drifter_hive_bonus_loot_in_snap(snap, &ctx.sde, 34_558),
+        )
+    });
     assert_eq!(loot1.len(), 3);
     assert_eq!(loot1[0].1, 34_557);
     assert_eq!(loot1[0].2, 1);

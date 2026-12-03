@@ -97,12 +97,13 @@ fn build_sde_pvp_events(sde: &eve_sde::SdeRegistry) -> Option<(Vec<PvpEventSched
             type_ids,
         });
     }
+    out.sort_by_key(|e| e.event_id);
     Some((out, match_types_loaded))
 }
 
-fn load_sde_pvp_events(sde: &eve_sde::SdeRegistry) -> Vec<PvpEventSchedule> {
+fn with_sde_pvp_events_slice<R>(sde: &eve_sde::SdeRegistry, f: impl FnOnce(&[PvpEventSchedule]) -> R) -> R {
     if !sde.resources.contains_key(PVP_EVENT_DATES_RES) {
-        return Vec::new();
+        return f(&[]);
     }
     let mut uncached: Option<Vec<PvpEventSchedule>> = None;
     if let Some(cached) = sde.try_get_or_init_derived::<CachedSdePvpEvents>(|| {
@@ -114,9 +115,13 @@ fn load_sde_pvp_events(sde: &eve_sde::SdeRegistry) -> Vec<PvpEventSchedule> {
             None
         }
     }) {
-        return cached.0.clone();
+        return f(&cached.0);
     }
-    uncached.unwrap_or_default()
+    f(uncached.as_deref().unwrap_or(&[]))
+}
+
+fn load_sde_pvp_events(sde: &eve_sde::SdeRegistry) -> Vec<PvpEventSchedule> {
+    with_sde_pvp_events_slice(sde, |events| events.to_vec())
 }
 
 pub fn ensure_events_from_sde(sde: &eve_sde::SdeRegistry, store: &mut PvpFilamentStore) {
@@ -124,6 +129,24 @@ pub fn ensure_events_from_sde(sde: &eve_sde::SdeRegistry, store: &mut PvpFilamen
         store.seeded_default_events = true;
         store.events = load_sde_pvp_events(sde);
     }
+}
+
+/// Seeds default Proving Grounds event schedules into `snap.pvp_filament_state` once when
+/// unseeded so subsequent reads serve persisted rows directly without per-call fallback rebuilds.
+pub fn seed_pvp_filament_events_if_needed(ctx: &ServerContext) {
+    let needs_seed = ctx.db.with_snapshot(|snap| {
+        !snap.pvp_filament_state.seeded_default_events && snap.pvp_filament_state.events.is_empty()
+    });
+    if !needs_seed {
+        return;
+    }
+    ctx.db.with_mut_snapshot(|snap| {
+        if !snap.pvp_filament_state.seeded_default_events && snap.pvp_filament_state.events.is_empty() {
+            let mut store = load_pvp_store(snap);
+            ensure_events_from_sde(&ctx.sde, &mut store);
+            save_pvp_store(snap, &store);
+        }
+    });
 }
 
 pub fn lookup_sde_event_ids(sde: &eve_sde::SdeRegistry, event_id: i64) -> Option<(i64, i64)> {
@@ -433,15 +456,28 @@ fn event_to_keyval(e: &PvpEventSchedule) -> PyRep {
     ])
 }
 
-fn with_pvp_store_events<R, F>(ctx: &ServerContext, f: F) -> R
+fn with_pvp_events_slice<R, F>(ctx: &ServerContext, f: F) -> R
 where
-    F: FnOnce(&PvpFilamentStore) -> R,
+    F: FnOnce(&[PvpEventSchedule]) -> R,
 {
-    let mut store = ctx.db.with_snapshot(load_pvp_store);
-    if !store.seeded_default_events && store.events.is_empty() {
-        ensure_events_from_sde(&ctx.sde, &mut store);
+    let mut f_opt = Some(f);
+    let out = ctx.db.with_snapshot(|snap| {
+        if !snap.pvp_filament_state.seeded_default_events
+            && snap.pvp_filament_state.events.is_empty()
+        {
+            None
+        } else {
+            let func = f_opt.take().expect("pvp event slice callback invoked once");
+            Some(func(&snap.pvp_filament_state.events))
+        }
+    });
+    match out {
+        Some(res) => res,
+        None => with_sde_pvp_events_slice(
+            &ctx.sde,
+            f_opt.expect("pvp event slice callback preserved for SDE fallback"),
+        ),
     }
-    f(&store)
 }
 
 pub fn load_pvp_store(snap: &eve_db::WorldStateSnapshot) -> PvpFilamentStore {
@@ -1571,10 +1607,9 @@ pub async fn handle(
 }
 
 fn handle_get_all_events(ctx: &ServerContext) -> Option<Result<PyRep, BridgeRpcError>> {
-    let events_rep = with_pvp_store_events(ctx, |store| {
+    let events_rep = with_pvp_events_slice(ctx, |events| {
         PyRep::Dict(
-            store
-                .events
+            events
                 .iter()
                 .map(|e| (PyRep::Integer(e.event_id), event_to_keyval(e)))
                 .collect(),
@@ -1585,10 +1620,9 @@ fn handle_get_all_events(ctx: &ServerContext) -> Option<Result<PyRep, BridgeRpcE
 
 fn handle_get_active_events(ctx: &ServerContext, now_unix: u64) -> Option<Result<PyRep, BridgeRpcError>> {
     let now_i64 = now_unix as i64;
-    let active_rep = with_pvp_store_events(ctx, |store| {
+    let active_rep = with_pvp_events_slice(ctx, |events| {
         PyRep::Dict(
-            store
-                .events
+            events
                 .iter()
                 .filter(|e| e.start_unix <= now_i64 && now_i64 <= e.end_unix)
                 .map(|e| (PyRep::Integer(e.event_id), event_to_keyval(e)))
@@ -1600,13 +1634,12 @@ fn handle_get_active_events(ctx: &ServerContext, now_unix: u64) -> Option<Result
 
 fn handle_get_most_recent_event(ctx: &ServerContext, now_unix: u64) -> Option<Result<PyRep, BridgeRpcError>> {
     let now_i64 = now_unix as i64;
-    let recent_rep = with_pvp_store_events(ctx, |store| {
-        store
-            .events
+    let recent_rep = with_pvp_events_slice(ctx, |events| {
+        events
             .iter()
             .filter(|e| e.start_unix <= now_i64)
             .max_by_key(|e| (e.end_unix, e.start_unix, e.event_id))
-            .or_else(|| store.events.iter().max_by_key(|e| (e.end_unix, e.event_id)))
+            .or_else(|| events.iter().max_by_key(|e| (e.end_unix, e.event_id)))
             .map(event_to_keyval)
             .unwrap_or(PyRep::None)
     });
@@ -1615,9 +1648,8 @@ fn handle_get_most_recent_event(ctx: &ServerContext, now_unix: u64) -> Option<Re
 
 fn handle_get_next_event_date(ctx: &ServerContext, now_unix: u64) -> Option<Result<PyRep, BridgeRpcError>> {
     let now_i64 = now_unix as i64;
-    let next_date = with_pvp_store_events(ctx, |store| {
-        store
-            .events
+    let next_date = with_pvp_events_slice(ctx, |events| {
+        events
             .iter()
             .filter(|e| e.start_unix > now_i64)
             .map(|e| e.start_unix)
