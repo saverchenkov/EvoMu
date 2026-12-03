@@ -1989,11 +1989,14 @@ def _load_public_denylist_tokens(
                 candidates.append(Path.home() / ".evomu_public_denylist.txt")
             except (RuntimeError, OSError):
                 pass
+    fail_closed = (denylist_path is not None) or bool(str(os.environ.get("EVOMU_PUBLIC_DENYLIST_FILE") or "").strip())
     tokens: List[str] = []
     seen: Set[str] = set()
     for p in candidates:
         try:
             if not p.is_file():
+                if fail_closed:
+                    raise RuntimeError(f"Configured public denylist file is missing or not a file: {p}")
                 continue
             for raw_line in p.read_text(encoding="utf-8", errors="replace").splitlines():
                 tok = raw_line.strip()
@@ -2003,7 +2006,9 @@ def _load_public_denylist_tokens(
                 if low not in seen:
                     seen.add(low)
                     tokens.append(tok)
-        except OSError:
+        except OSError as exc:
+            if fail_closed:
+                raise RuntimeError(f"Failed reading configured public denylist file {p}: {exc}") from exc
             continue
     tokens.sort(key=len, reverse=True)
     return tokens
@@ -2789,6 +2794,8 @@ def _normalize_rpc_exc_detail(cls_short: str, raw_tail: str) -> str:
             tail = balanced[1:-1].strip()
     else:
         tail = tail.lstrip(": ").strip()
+    if len(tail) >= 2 and tail[0] == tail[-1] and tail[0] in ("'", '"') and tail[0] not in tail[1:-1]:
+        tail = tail[1:-1].strip()
     return _normalize_exception_message(tail).lower()[:120]
 
 
@@ -2948,8 +2955,17 @@ def _extract_failing_rpc_identity(bundle: Dict[str, Any]) -> Optional[Tuple[str,
         svc, meth = "", ""
         m_pair = _TITLE_SVC_METHOD_RE.search(title_src)
         if m_pair:
-            svc = m_pair.group(1).lower()
-            meth = m_pair.group(2).lower()
+            s_cand = m_pair.group(1)
+            m_cand = m_pair.group(2)
+            s_low = s_cand.lower()
+            m_low = m_cand.lower()
+            if (
+                s_low not in _NON_RPC_DOTTED_PREFIXES
+                and m_low not in _NON_RPC_FILE_SUFFIXES
+                and (is_rpc_manual or (has_rpc_error_cue and m_cand[0].isupper()))
+            ):
+                svc = s_low
+                meth = m_low
         if not (svc and meth):
             for scan_txt in (title_src, action_err, desc_src, summary_src):
                 if not scan_txt:
@@ -2962,8 +2978,6 @@ def _extract_failing_rpc_identity(bundle: Dict[str, Any]) -> Optional[Tuple[str,
                     if s_low in _NON_RPC_DOTTED_PREFIXES or m_low in _NON_RPC_FILE_SUFFIXES:
                         continue
                     if not is_rpc_manual and not (has_rpc_error_cue and m_cand[0].isupper()):
-                        continue
-                    if m_cand[0].islower() and s_low not in cat.lower() and not is_rpc_manual:
                         continue
                     svc = s_low
                     meth = m_low
@@ -2981,13 +2995,21 @@ def _extract_failing_rpc_identity(bundle: Dict[str, Any]) -> Optional[Tuple[str,
                 "ServerError" if (kind == "server_error" or cat == "eve-server") else "ProtocolError"
             )
             title_after = title_src.split("):", 1)[1].strip() if "):" in title_src else ""
+            title_clean_for_exc = title_src
+            if not title_after and svc and meth:
+                title_clean_for_exc = re.sub(
+                    rf"(?:\b(?:on|in|for|from|via|during|calling)\s+)?\b{re.escape(svc)}\.{re.escape(meth)}\b",
+                    "",
+                    title_src,
+                    flags=re.IGNORECASE,
+                )
             exc_cls, detail = fallback_cls, ""
             if title_after:
                 exc_cls, detail = _extract_rpc_error_class_and_detail(
                     title_after, fallback_class=fallback_cls
                 )
             if exc_cls == fallback_cls or not detail:
-                for cand_txt in (title_src, action_err, desc_src, summary_src):
+                for cand_txt in ((title_after or title_clean_for_exc), action_err, desc_src, summary_src):
                     if not cand_txt:
                         continue
                     c_cls, c_detail = _extract_rpc_error_class_and_detail(
@@ -3064,6 +3086,59 @@ def _traceback_matches_rpc_identity(
         return rpc_detail
     if trace_detail == rpc_detail or trace_detail in rpc_detail or rpc_detail in trace_detail:
         return trace_detail if len(trace_detail) >= len(rpc_detail) else rpc_detail
+
+
+def _bundle_matches_failing_rpc(
+    bundle: Dict[str, Any],
+    rpc_id: Optional[Tuple[str, str, str, str]],
+    *,
+    check_env_fault: bool = True,
+) -> Optional[Tuple[str, str, str, str]]:
+    """Verify `rpc_id` applies to `bundle` without env-fault or unrelated client-Python traceback hijacking."""
+    if rpc_id is None:
+        return None
+    if check_env_fault and classify_environment_fault(bundle) is not None:
+        return None
+    trace = _get_bundle_trace(bundle).strip()
+    if trace and _is_client_python_exception_bundle(bundle):
+        exc_class, msg, _ = parse_traceback_summary(trace, str(bundle.get("stack_key", "")))
+        eff_detail = _traceback_matches_rpc_identity(exc_class, msg, rpc_id)
+        if eff_detail is None:
+            return None
+        if eff_detail and not rpc_id[3]:
+            return rpc_id[0], rpc_id[1], rpc_id[2], eff_detail
+    return rpc_id
+
+
+def _extract_issue_raw_metadata(issue_body: str) -> Optional[Dict[str, Any]]:
+    """Extract the serialized Raw Session & Diagnostics JSON object from a rendered issue body."""
+    body = str(issue_body or "")
+    if not body:
+        return None
+    m_sec = re.search(
+        r"Raw Session (?:&amp;|&) Diagnostics Metadata.*?```json\s*\n(.*?)```",
+        body,
+        re.DOTALL | re.IGNORECASE,
+    )
+    if m_sec:
+        try:
+            parsed = json.loads(m_sec.group(1))
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    for raw_json in re.findall(r"```json\s*\n(.*?)```", body, re.DOTALL | re.IGNORECASE):
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict) and (
+                "manual_report" in parsed
+                or "flight_recorder" in parsed
+                or "action_error" in parsed
+                or "stack_key" in parsed
+            ):
+                return parsed
+        except Exception:
+            continue
     return None
 
 
@@ -3865,8 +3940,8 @@ def find_existing_issue(
         state_pri = 0 if state == "OPEN" else 1
         merged.append((state_pri, rank, 1_000_000 + num, num, state, cand_title))
 
-    if not merged and bundle is not None:
-        rpc_id = _extract_failing_rpc_identity(bundle)
+    if not merged and bundle is not None and classify_environment_fault(bundle) is None:
+        rpc_id = _bundle_matches_failing_rpc(bundle, _extract_failing_rpc_identity(bundle))
         if rpc_id is not None:
             fallback_rpc = _search_open_rpc_issue_fallback(repo, rpc_id)
             if fallback_rpc is not None:
@@ -3899,7 +3974,7 @@ def canonical_ui_error_signature(bundle: Dict[str, Any]) -> Optional[Tuple[str, 
     """Canonical `(category, normalized_component_or_stack_frame, normalized_error)` for UI / client-python bugs."""
     trace = _get_bundle_trace(bundle).strip()
     stack_key = str(bundle.get("stack_key", ""))
-    rpc_id = _extract_failing_rpc_identity(bundle)
+    rpc_id = _bundle_matches_failing_rpc(bundle, _extract_failing_rpc_identity(bundle))
     if _is_client_python_exception_bundle(bundle) and rpc_id is None:
         exc_class, msg, location = parse_traceback_summary(trace, stack_key)
         if exc_class != "UnknownException":
@@ -3952,6 +4027,61 @@ def canonical_incident_dedup_key(
     return None
 
 
+def _extract_failing_rpc_summary_from_rendered_body(cand_body: str) -> Tuple[List[Dict[str, str]], str, str]:
+    """Extract only structured failing RPC rows, Python tracebacks, and non-OK JSON lines from an issue body."""
+    body = str(cand_body or "")
+    failing_fr: List[Dict[str, str]] = []
+    for line in body.splitlines():
+        s_line = line.strip()
+        if not (s_line.startswith("|") and s_line.endswith("|")):
+            continue
+        raw_cells = re.split(r"(?<!\\)\|", s_line[1:-1])
+        if len(raw_cells) not in (5, 6):
+            continue
+        cells = [c.strip().strip("`").replace("\\|", "|").strip() for c in raw_cells]
+        row_svc, row_meth, row_status = cells[1], cells[2], cells[-2]
+        cand_row = {"service": row_svc, "method": row_meth, "status": row_status}
+        if _is_failing_flight_call(cand_row):
+            failing_fr.append(cand_row)
+    cand_tb = _extract_issue_body_traceback(body) or ""
+    failing_json = ""
+    for line in body.splitlines():
+        s_line = line.strip()
+        if not s_line.startswith("{"):
+            continue
+        try:
+            decoded, _ = json.JSONDecoder().raw_decode(s_line)
+        except Exception:
+            decoded = None
+        if isinstance(decoded, dict) and _is_failing_flight_call(decoded):
+            failing_json = s_line
+            break
+    if not failing_json:
+        in_report_sec = False
+        for line in body.splitlines():
+            s_line = line.strip()
+            if re.match(r"^#{2,4}\s*(?:📝\s*)?Player Bug Report\b", s_line, re.IGNORECASE):
+                in_report_sec = True
+                continue
+            if not in_report_sec:
+                continue
+            if s_line.startswith(("#", "<details", "---")):
+                break
+            if not s_line or re.search(r"\bOK\s*(?:\(\)|(?=$|\s))|\bstatus\s*=\s*2\d\d\b", s_line, re.IGNORECASE):
+                continue
+            ue_line, _ = _inspect_client_text_for_user_error(s_line)
+            if (
+                ue_line
+                or _RE_EXCEPTION_LABEL.search(s_line)
+                or _BARE_EXCEPTION_NAME_RE.search(s_line)
+                or _RPC_STATUS_CODE_RE.search(s_line)
+                or _STATUS_ENVELOPE_PREFIX_RE.match(s_line)
+            ):
+                failing_json = s_line
+                break
+    return failing_fr, cand_tb, failing_json
+
+
 def _search_open_rpc_issue_fallback(
     repo: str,
     rpc_id: Tuple[str, str, str, str],
@@ -3983,21 +4113,34 @@ def _search_open_rpc_issue_fallback(
         num = int(issue["number"])
         cand_title = str(issue.get("title") or "").strip()
         cand_body = str(issue.get("body") or "")
-        cand_bundle = {
-            "report_source": "f12_manual",
-            "trace": "",
-            "kind": "protocol_error",
-            "subsystem": "macho",
-            "title": cand_title,
-            "summary": cand_body[:3000],
-            "manual_report": {
-                "category_id": "macho",
-                "category_name": "protocol_error",
+        cand_sub, cand_kind, _ = _parse_open_issue_category_and_title(cand_title, cand_body)
+        if "[environment]" in cand_title.lower() or cand_sub.lower() == "environment" or cand_kind == "environment":
+            continue
+        meta = _extract_issue_raw_metadata(cand_body)
+        if isinstance(meta, dict):
+            cand_bundle = meta
+        else:
+            failing_fr, cand_tb, failing_json = _extract_failing_rpc_summary_from_rendered_body(cand_body)
+            cand_bundle = {
+                "report_source": "f12_manual",
+                "trace": cand_tb,
+                "kind": cand_kind or "protocol_error",
+                "subsystem": cand_sub or "macho",
                 "title": cand_title,
-                "description": cand_body[:3000],
-            },
-        }
-        cand_rpc = _extract_failing_rpc_identity(cand_bundle)
+                "summary": failing_json,
+                "flight_recorder": failing_fr,
+                "manual_report": {
+                    "category_id": cand_sub or "macho",
+                    "category_name": cand_kind or "protocol_error",
+                    "title": cand_title,
+                    "description": failing_json,
+                },
+            }
+        cand_rpc = _bundle_matches_failing_rpc(
+            cand_bundle,
+            _extract_failing_rpc_identity(cand_bundle),
+            check_env_fault=isinstance(meta, dict),
+        )
         if cand_rpc is None:
             continue
         c_svc, c_meth, c_exc, c_det = cand_rpc
@@ -4006,8 +4149,12 @@ def _search_open_rpc_issue_fallback(
         if exc_cls == "UserError" or c_exc == "UserError":
             if c_exc != exc_cls or not (c_det == detail or _user_error_keys_compatible(detail, c_det)):
                 continue
-        elif c_exc != exc_cls:
-            continue
+        else:
+            if c_exc != exc_cls:
+                continue
+            if detail != c_det:
+                if not (detail and c_det and _rpc_detail_matches_truncated_title(exc_cls, detail, c_det, cand_title)):
+                    continue
         return num, "OPEN", cand_title
     return None
 
@@ -4017,13 +4164,14 @@ def _parse_open_issue_category_and_title(cand_title: str, cand_body: str) -> Tup
     kind = "ui_state_desync"
     m_meta = re.search(r"\*\*Category:\*\*\s*`([^`]+)`\s*\(`([^`]+)`\)", cand_body or "")
     if m_meta:
-        kind = m_meta.group(1).strip()
+        kind = m_meta.group(1).strip().lower()
         sub = m_meta.group(2).strip()
     if not sub:
         tags = re.findall(r"\[([^\]]+)\]", cand_title or "")
         for tag in tags:
             if tag.lower() not in ("playtester", "bug report", "client crash", "environment"):
                 sub = tag.strip()
+                break
     clean_title = re.sub(r"^(?:\[[^\]]+\]\s*)+", "", cand_title or "").strip()
     return sub, kind, clean_title
 
@@ -4052,8 +4200,7 @@ def _search_open_manual_semantic_issue(
     except Exception as e:
         raise IssueLookupError(f"Failed to query gh open manual UI issues: {e}") from e
 
-    act_err_low = re.sub(r"\d+", "<num>", (action_error or "").strip().lower())
-    act_err_norm = " ".join(act_err_low.split())[:80]
+    has_incoming_action_err = bool((action_error or "").strip())
     for issue in issues:
         if not isinstance(issue, dict) or "number" not in issue:
             continue
@@ -4065,7 +4212,14 @@ def _search_open_manual_semantic_issue(
         cand_sub, cand_kind, cand_clean_title = _parse_open_issue_category_and_title(cand_title, cand_body)
         if cand_kind not in _MANUAL_SYMPTOM_KINDS:
             continue
-        cand_group = manual_semantic_group(cand_sub, cand_kind, act_err_norm)
+        meta = _extract_issue_raw_metadata(cand_body)
+        if isinstance(meta, dict):
+            cand_action_err = str(meta.get("action_error") or "")
+        elif has_incoming_action_err:
+            continue
+        else:
+            cand_action_err = ""
+        cand_group = manual_semantic_group(cand_sub, cand_kind, cand_action_err)
         if cand_group != group:
             continue
         cand_tokens = extract_manual_semantic_tokens(cand_clean_title)
@@ -4078,7 +4232,7 @@ def canonical_client_python_component_hash(bundle: Dict[str, Any]) -> Optional[i
     """Canonical hash across methods in the same Python UI component sharing exception class + message (#1714/#1716)."""
     if not _is_client_python_exception_bundle(bundle):
         return None
-    if _extract_failing_rpc_identity(bundle) is not None:
+    if _bundle_matches_failing_rpc(bundle, _extract_failing_rpc_identity(bundle)) is not None:
         return None
     trace = _get_bundle_trace(bundle)
     stack_key = str(bundle.get("stack_key", ""))
@@ -4656,21 +4810,33 @@ def main(argv: Optional[List[str]] = None) -> int:
             for occ_idx, (extra_path, extra_bundle) in enumerate(extra_files, start=2):
                 absorbed_extra = absorbed_by_macho_id.get(id(extra_bundle), ())
                 if _should_comment_extra_bundle(primary_bundle, extra_bundle, env_fault):
-                    comment_body = format_occurrence_comment(extra_bundle, occ_idx)
-                    comment_ok = _post_issue_comment(
-                        args.repo,
-                        issue_id,
-                        "OPEN",
-                        comment_body,
-                        dry_run=args.dry_run,
-                    )
-                    if not comment_ok:
-                        print(
-                            f"[error] Retaining '{os.path.basename(extra_path)}' in queue because commenting on #{issue_id} failed.",
-                            file=sys.stderr,
+                    skip_for_cooldown = False
+                    if (
+                        not args.dry_run
+                        and cache_path
+                        and float(args.comment_cooldown_sec or 0.0) > 0.0
+                    ):
+                        last_commented = _get_issue_last_commented_at(cache_path, args.repo, issue_id)
+                        if last_commented is not None and (time.time() - last_commented) < float(args.comment_cooldown_sec):
+                            skip_for_cooldown = True
+                    if not skip_for_cooldown:
+                        comment_body = format_occurrence_comment(extra_bundle, occ_idx)
+                        comment_ok = _post_issue_comment(
+                            args.repo,
+                            issue_id,
+                            "OPEN",
+                            comment_body,
+                            dry_run=args.dry_run,
                         )
-                        failed_count += 1 + len(absorbed_extra)
-                        continue
+                        if not comment_ok:
+                            print(
+                                f"[error] Retaining '{os.path.basename(extra_path)}' in queue because commenting on #{issue_id} failed.",
+                                file=sys.stderr,
+                            )
+                            failed_count += 1 + len(absorbed_extra)
+                            continue
+                        if not args.dry_run and cache_path:
+                            _record_issue_comment_timestamp(cache_path, args.repo, issue_id)
                 _dispose_processed_bundle(extra_path, extra_bundle)
                 success_count += 1
                 for abs_path, abs_bundle in absorbed_extra:

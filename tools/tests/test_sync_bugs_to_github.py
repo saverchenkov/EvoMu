@@ -1483,7 +1483,7 @@ class SyncBugsTriageDedupTests(unittest.TestCase):
                             raise subprocess.CalledProcessError(1, cmd, stderr="HTTP 502 rate limited")
                     return fake_gh(cmd, **kwargs)
 
-                argv = ["--queue-dir", str(qdir), "--uploaded-dir", str(udir)]
+                argv = ["--queue-dir", str(qdir), "--uploaded-dir", str(udir), "--comment-cooldown-sec", "0"]
                 if delete_mode:
                     argv.append("--delete")
                 with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
@@ -4504,6 +4504,203 @@ class PlaytesterCanonicalDedupCooldownAndHygieneTests(unittest.TestCase):
                 with mock.patch.object(sync_mod, "sanitize_github_text", side_effect=lambda txt, **kw: txt):
                     with self.assertRaises(RuntimeError):
                         sync_mod._run_gh_with_body_file(["gh", "issue", "comment", "101"], "contains super_internal_secret_host")
+
+    def test_r2_bf03_bf04_bf05_p2_fallback_isolation_metadata_and_denylist_fail_closed(self) -> None:
+        # 1. BF-03: non-UserError detail discrimination, [Environment]/prose ignore, and pure-client isolation.
+        open_rpc_issues = [
+            {
+                "number": 201,
+                "state": "OPEN",
+                "title": "[Bug Report][macho] ServerException on charMgr.GetPublicInfo: AlphaBoom",
+                "body": "### 📝 Player Bug Report\nServerException('AlphaBoom')\n",
+            },
+            {
+                "number": 202,
+                "state": "OPEN",
+                "title": "[Environment][client] Network reset during charMgr.GetPublicInfo",
+                "body": "Environment flake mentioning charMgr.GetPublicInfo",
+            },
+            {
+                "number": 203,
+                "state": "OPEN",
+                "title": "[Bug Report][ui] UI panel blank after charMgr.GetPublicInfo",
+                "body": "| `-` | `charMgr` | `GetPublicInfo` | `()` | `OK()` | `1.2ms` |\nWe called charMgr.GetPublicInfo cleanly.\n",
+            },
+        ]
+        # Different non-UserError detail (`BetaCrash`) must NOT match #201 (`AlphaBoom`), nor #202 [Environment], nor #203 OK prose.
+        fake_gh_diff = mock.MagicMock(
+            return_value=mock.MagicMock(stdout=json.dumps(open_rpc_issues))
+        )
+        with mock.patch.object(sync_mod.subprocess, "run", side_effect=fake_gh_diff):
+            self.assertIsNone(
+                sync_mod._search_open_rpc_issue_fallback(
+                    "saverchenkov/EvoMu",
+                    ("charmgr", "getpublicinfo", "ServerException", "betacrash"),
+                )
+            )
+            # Same detail (`AlphaBoom`) DOES match #201.
+            self.assertEqual(
+                sync_mod._search_open_rpc_issue_fallback(
+                    "saverchenkov/EvoMu",
+                    ("charmgr", "getpublicinfo", "ServerException", "alphaboom"),
+                ),
+                (201, "OPEN", "[Bug Report][macho] ServerException on charMgr.GetPublicInfo: AlphaBoom"),
+            )
+
+        # Pure-client Python traceback whose flight_recorder contains a prior unrelated RPC error must NOT hijack into #201
+        # or poison cache_file, and must still keep canonical UI / component signatures.
+        unrelated_trace = (
+            "Traceback (most recent call last):\n"
+            '  File "eve/client/script/ui/inflight/walletPanel.py", line 42, in Refresh\n'
+            "KeyError: 'balance'\n"
+        )
+        pure_client_bundle = _make_crash_bundle(
+            stack_hash=-88001,
+            trace=unrelated_trace,
+            extra={
+                "server_request_count": 25,
+                "flight_recorder": [
+                    {
+                        "service": "charMgr",
+                        "method": "GetPublicInfo",
+                        "status": "ERR(ServerException('AlphaBoom'))",
+                        "error": "ServerException('AlphaBoom')",
+                    }
+                ],
+            },
+        )
+        def _fake_gh_mixed(cmd, **kw):
+            if cmd[:3] == ["gh", "issue", "list"] and "--search" in cmd:
+                q_str = cmd[cmd.index("--search") + 1].lower()
+                if "charmgr.getpublicinfo" in q_str:
+                    return mock.MagicMock(stdout=json.dumps(open_rpc_issues))
+            return mock.MagicMock(stdout="[]")
+
+        fake_gh_mixed = mock.MagicMock(side_effect=_fake_gh_mixed)
+        with tempfile.TemporaryDirectory() as td:
+            cache_p = Path(td) / "issue_cache.json"
+            with mock.patch.object(sync_mod.subprocess, "run", side_effect=fake_gh_mixed):
+                self.assertIsNone(
+                    sync_mod.find_existing_issue(
+                        "saverchenkov/EvoMu",
+                        -88001,
+                        cache_file=cache_p,
+                        bundle=pure_client_bundle,
+                    )
+                )
+            self.assertEqual(json.loads(cache_p.read_text(encoding="utf-8")) if cache_p.exists() else {}, {})
+        self.assertIsNotNone(sync_mod.canonical_client_python_component_hash(pure_client_bundle))
+        self.assertEqual(sync_mod.canonical_ui_error_signature(pure_client_bundle)[0], "client-python")
+
+        # 2. BF-04: _search_open_manual_semantic_issue discriminates candidate metadata action_error and parses bracket/category case cleanly.
+        sub_p, kind_p, _ = sync_mod._parse_open_issue_category_and_title(
+            "[Playtester][neocom][retry] Neocom skill queue button frozen", ""
+        )
+        self.assertEqual(sub_p, "neocom")
+        sub_m, kind_m, _ = sync_mod._parse_open_issue_category_and_title(
+            "[Bug Report] Something", "**Category:** `UI_State_Desync` (`neocom`)"
+        )
+        self.assertEqual((sub_m, kind_m), ("neocom", "ui_state_desync"))
+
+        man_issues = [
+            {
+                "number": 301,
+                "state": "OPEN",
+                "title": "[Bug Report][neocom] Skill queue badge frozen after injection",
+                "body": (
+                    "**Category:** `ui_state_desync` (`neocom`)\n\n"
+                    "<details>\n<summary><b>🔍 Raw Session &amp; Diagnostics Metadata</b></summary>\n\n"
+                    "```json\n"
+                    '{"action_error": "stationSvc.Undock: ShipCloaked"}\n'
+                    "```\n</details>\n"
+                ),
+            }
+        ]
+        man_sig = sync_mod._bundle_manual_semantic_sig(
+            {
+                "report_source": "f12_manual",
+                "subsystem": "neocom",
+                "kind": "ui_state_desync",
+                "action_error": "dogmaIM.AddTarget: TargetTooFar",
+                "manual_report": {
+                    "category_id": "neocom",
+                    "category_name": "ui_state_desync",
+                    "title": "Skill queue badge frozen after injection",
+                },
+            }
+        )
+        self.assertIsNotNone(man_sig)
+        with mock.patch.object(
+            sync_mod.subprocess,
+            "run",
+            return_value=mock.MagicMock(stdout=json.dumps(man_issues)),
+        ):
+            self.assertIsNone(
+                sync_mod._search_open_manual_semantic_issue(
+                    "saverchenkov/EvoMu",
+                    man_sig,
+                    action_error="dogmaIM.AddTarget: TargetTooFar",
+                )
+            )
+            self.assertEqual(
+                sync_mod._search_open_manual_semantic_issue(
+                    "saverchenkov/EvoMu",
+                    sync_mod._bundle_manual_semantic_sig(
+                        {
+                            "report_source": "f12_manual",
+                            "subsystem": "neocom",
+                            "kind": "ui_state_desync",
+                            "action_error": "stationSvc.Undock: ShipCloaked",
+                            "manual_report": {
+                                "category_id": "neocom",
+                                "category_name": "ui_state_desync",
+                                "title": "Skill queue badge frozen after injection",
+                            },
+                        }
+                    ),
+                    action_error="stationSvc.Undock: ShipCloaked",
+                ),
+                (301, "OPEN"),
+            )
+
+        # 3. BF-05: _extract_failing_rpc_identity must ignore filenames (foo.py) and UI tokens (ui.neocom).
+        for bad_title in (
+            "[Bug Report][ui] Panel crash in (skillPlanDockablePanel.py) on TargetTooFar timeout",
+            "[Bug Report][ui] Broken button (ui.neocom) with InvalidArguments error",
+        ):
+            non_rpc = {
+                "report_source": "f12_manual",
+                "subsystem": "ui",
+                "kind": "ui_state_desync",
+                "title": bad_title,
+                "manual_report": {"category_id": "ui", "category_name": "ui_state_desync", "title": bad_title},
+            }
+            self.assertIsNone(sync_mod._extract_failing_rpc_identity(non_rpc), bad_title)
+
+        # 4. P2: extra_files loop respects comment_cooldown_sec and explicit denylist fails closed when missing.
+        with mock.patch.dict(os.environ, {"EVOMU_PUBLIC_DENYLIST_FILE": "/nonexistent/evomu_denylist_missing.txt"}):
+            with self.assertRaises(RuntimeError):
+                sync_mod.find_public_denylist_violations("hello")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            qdir = root / "queue"
+            udir = root / "uploaded"
+            qdir.mkdir(parents=True)
+            tb_p = 'Traceback (most recent call last):\n  File "mod_a.py", line 1, in F\nRuntimeError: x\n'
+            tb_b = 'Traceback (most recent call last):\n  File "mod_b.py", line 1, in F\nRuntimeError: y\n'
+            tb_c = 'Traceback (most recent call last):\n  File "mod_c.py", line 1, in F\nRuntimeError: z\n'
+            (qdir / "01.json").write_text(json.dumps(_make_crash_bundle(stack_hash=-9901, trace=tb_p, session={}, extra={"server_request_count": 0})), encoding="utf-8")
+            (qdir / "02.json").write_text(json.dumps(_make_crash_bundle(stack_hash=-9902, trace=tb_b, session={}, extra={"server_request_count": 0})), encoding="utf-8")
+            (qdir / "03.json").write_text(json.dumps(_make_crash_bundle(stack_hash=-9903, trace=tb_c, session={}, extra={"server_request_count": 0})), encoding="utf-8")
+            fake_gh_cd = FakeGitHubCLI()
+            with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+                sync_mod.subprocess, "run", side_effect=fake_gh_cd
+            ):
+                rc = sync_mod.main(["--queue-dir", str(qdir), "--uploaded-dir", str(udir), "--comment-cooldown-sec", "3600"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(fake_gh_cd.created_issues), 1)
+            self.assertEqual(len(fake_gh_cd.comments), 1)
 
 
 if __name__ == "__main__":

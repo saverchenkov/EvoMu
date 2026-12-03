@@ -362,7 +362,11 @@ def _extract_snapshot_session_ids(snap: Any) -> Dict[str, Any]:
         ),
         force=sess_populated,
     )
-    ship_type_val = _pick_int(ship.get("ship_type_id"), snap.get("ship_type_id"))
+    ship_type_val = _pick_int(
+        ship.get("ship_type_id"),
+        snap.get("ship_type_id"),
+        (space.get("ego") or {}).get("type_id") if isinstance(space.get("ego"), dict) else None,
+    )
     if ship_type_val is not None:
         ids["ship_type_id"] = ship_type_val
     _record(
@@ -7355,6 +7359,7 @@ class PlaytesterBugOracle:
         "notenoughmoney": "NotEnoughMoney",
         "docktargetwrongsystem": "DockTargetWrongSystem",
         "no active scanner probes in space": "NoActiveScannerProbes",
+        "noactivescannerprobes": "NoActiveScannerProbes",
         "noactivescannerprobesinspace": "NoActiveScannerProbes",
     }
     _MIN_WARP_DISTANCE_M = 150000.0
@@ -8877,28 +8882,36 @@ class PlaytesterBugOracle:
         meth_low = str(ctx.get("method") or "").strip().lower()
         args_t = ctx.get("args_tuple") or ()
         rpc_order_cost: Optional[float] = None
+        if svc_low == "marketproxy" and meth_low == "placebuyorder" and len(args_t) >= 8 and bool(args_t[7]):
+            return False, None
+        act = ctx.get("action") if isinstance(ctx.get("action"), dict) else {}
+        if bool(act.get("use_corp") or act.get("useCorp")):
+            return False, None
+        rpc_order_cost: Optional[float] = None
         if svc_low == "marketproxy" and meth_low in ("placebuyorder", "charbuy") and len(args_t) >= 4:
             unit_p = cls._coerce_finite_float(args_t[2])
             order_q = cls._coerce_finite_float(args_t[3])
             if unit_p is not None and order_q is not None and unit_p > 0.0 and order_q > 0.0:
                 rpc_order_cost = unit_p * order_q
-        if rpc_order_cost is None:
-            act = ctx.get("action") if isinstance(ctx.get("action"), dict) else {}
-            act_p = cls._coerce_finite_float(act.get("amount") or act.get("price") or act.get("isk"))
+        if rpc_order_cost is None and isinstance(act, dict):
+            raw_amt = cls._coerce_finite_float(act.get("amount"))
+            raw_price = cls._coerce_finite_float(act.get("price"))
+            raw_isk = cls._coerce_finite_float(act.get("isk"))
             act_q = cls._coerce_finite_float(act.get("quantity") or act.get("qty")) or 1.0
-            if act_p is not None and act_p > 0.0 and act_q > 0.0:
-                rpc_order_cost = act_p * act_q if act.get("price") is not None else act_p
+            if raw_amt is not None and raw_amt > 0.0:
+                rpc_order_cost = raw_amt
+            elif raw_price is not None and raw_price > 0.0 and act_q > 0.0:
+                rpc_order_cost = raw_price * act_q
+            elif raw_isk is not None and raw_isk > 0.0:
+                rpc_order_cost = raw_isk
 
-        if rpc_order_cost is not None:
-            if rep_amt is not None and (rpc_order_cost > rep_amt * 1.001 or rep_amt > rpc_order_cost * 1.25):
-                return False, None
-            eff_req = rep_amt if rep_amt is not None else rpc_order_cost
-            if live_isk + 0.01 >= eff_req:
-                return False, None
-        else:
-            if rep_bal is None or rep_amt is None or live_isk + 0.01 >= rep_amt:
-                return False, None
-            eff_req = rep_amt
+        if rpc_order_cost is None:
+            return False, None
+        if rep_amt is not None and (rpc_order_cost > rep_amt * 1.001 or rep_amt > rpc_order_cost * 1.25):
+            return False, None
+        eff_req = rpc_order_cost
+        if live_isk + 0.01 >= eff_req:
+            return False, None
 
         return True, {
             "key": "NotEnoughMoney",
@@ -8932,12 +8945,15 @@ class PlaytesterBugOracle:
             return False, None
 
         err_txt = str(raw_err or "")
+        args_t = ctx.get("args_tuple") or ()
+        client_tid = ctx.get("target_id")
+        if client_tid is None and args_t:
+            client_tid = cls._coerce_positive_int(args_t[0])
         m_st = re.search(r"\bStation\s+(\d+)\b", err_txt, re.IGNORECASE)
-        req_tid = cls._coerce_positive_int(m_st.group(1)) if m_st else ctx.get("target_id")
-        if req_tid is None:
-            args_t = ctx.get("args_tuple") or ()
-            if args_t:
-                req_tid = cls._coerce_positive_int(args_t[0])
+        m_st_tid = cls._coerce_positive_int(m_st.group(1)) if m_st else None
+        if m_st_tid is not None and client_tid is not None and m_st_tid != client_tid:
+            return False, None
+        req_tid = client_tid if client_tid is not None else m_st_tid
         if req_tid is None:
             return False, None
         m_sys = re.search(r"\bsolar\s+system\s+(\d+)\b", err_txt, re.IGNORECASE)
@@ -8946,26 +8962,70 @@ class PlaytesterBugOracle:
             if rep_sys is not None and rep_sys != live_sys:
                 return False, None
 
-        structs_map = (ui_state.get("structures_state") or {}) if isinstance(ui_state.get("structures_state"), dict) else {}
-        if str(req_tid) in structs_map or cls._coerce_positive_int(sess.get("stationid")) == req_tid:
+        structs_state = (ui_state.get("structures_state") or {}) if isinstance(ui_state.get("structures_state"), dict) else {}
+        structs_by_id = structs_state.get("structures_by_id") if isinstance(structs_state.get("structures_by_id"), dict) else {}
+        dockable_sids = structs_state.get("dockable_structure_ids") if isinstance(structs_state.get("dockable_structure_ids"), list) else []
+        _wrapper_struct_keys = {
+            "current_structure_id",
+            "solar_system_id",
+            "dockable_structures_loaded",
+            "dockable_structure_ids",
+            "structures_by_id",
+            "xlarge_citadel_ids_in_system",
+        }
+        has_flat_struct_entry = any(
+            k not in _wrapper_struct_keys and cls._coerce_positive_int(k) == req_tid
+            for k in structs_state.keys()
+        )
+        if (
+            req_tid in structs_by_id
+            or str(req_tid) in structs_by_id
+            or any(cls._coerce_positive_int(sid) == req_tid for sid in dockable_sids)
+            or cls._coerce_positive_int(structs_state.get("current_structure_id")) == req_tid
+            or has_flat_struct_entry
+            or cls._coerce_positive_int(sess.get("stationid")) == req_tid
+            or cls._coerce_positive_int(sess.get("structureid")) == req_tid
+        ):
             return False, None
 
+        ov_entries = space.get("overview_entries") if isinstance(space.get("overview_entries"), list) else []
         matched_non_dockable = False
-        has_loaded_system_context = len(balls) >= 3
         for b in balls:
             if not isinstance(b, dict):
                 continue
             bid = cls._coerce_positive_int(b.get("item_id"))
             bcat = cls._coerce_nonneg_int(b.get("category_id"))
             bgrp = cls._coerce_nonneg_int(b.get("group_id"))
-            if bcat in (3, 65) or bgrp in (10, 15):
-                has_loaded_system_context = True
             if bid == req_tid:
                 if bcat in (3, 65) or bgrp == 15:
                     return False, None
                 matched_non_dockable = True
-        if not matched_non_dockable and not has_loaded_system_context:
-            return False, None
+
+        in_overview = False
+        for oe in ov_entries:
+            if not isinstance(oe, dict):
+                continue
+            if cls._coerce_positive_int(oe.get("item_id")) == req_tid:
+                in_overview = True
+                ocat = cls._coerce_nonneg_int(oe.get("category_id"))
+                ogrp = cls._coerce_nonneg_int(oe.get("group_id"))
+                if ocat in (3, 65) or ogrp == 15:
+                    return False, None
+                if ocat is not None or ogrp is not None:
+                    matched_non_dockable = True
+
+        if not matched_non_dockable:
+            if not cls._is_space_grid_complete(space, by_id=True):
+                return False, None
+            bp_ids = space.get("ballpark_item_ids") if isinstance(space.get("ballpark_item_ids"), list) else []
+            if in_overview or any(cls._coerce_positive_int(x) == req_tid for x in bp_ids):
+                return False, None
+            has_loaded_system_context = len(balls) >= 3 or any(
+                isinstance(b, dict) and (cls._coerce_nonneg_int(b.get("category_id")) in (3, 65) or cls._coerce_nonneg_int(b.get("group_id")) in (10, 15))
+                for b in balls
+            )
+            if not has_loaded_system_context:
+                return False, None
 
         return True, {
             "key": "DockTargetWrongSystem",
@@ -9121,7 +9181,11 @@ class PlaytesterBugOracle:
 
         dvals = ctx["dict_vals"]
         ship_state = ui_state.get("ship_state") if isinstance(ui_state.get("ship_state"), dict) else ui_state
-        ship_type_id = cls._coerce_positive_int(ship_state.get("ship_type_id") or ui_state.get("ship_type_id"))
+        ego = space.get("ego") if isinstance(space.get("ego"), dict) else {}
+        ship_type_id = cls._coerce_positive_int(
+            ship_state.get("ship_type_id") or ui_state.get("ship_type_id") or ego.get("type_id")
+        )
+        ship_group_id = cls._coerce_nonneg_int(ship_state.get("ship_group_id") or ego.get("group_id"))
         max_tgt_range = cls._coerce_finite_float(ship_state.get("max_target_range_m"))
         is_lock_call = bool(ctx.get("is_lock_call"))
 
@@ -9180,8 +9244,17 @@ class PlaytesterBugOracle:
         allowed_range_m: Optional[float] = None
         range_source = ""
         if is_lock_call or not is_module_context:
-            allowed_range_m = max_tgt_range
-            range_source = "max_target_range_m"
+            if is_lock_call and (ship_type_id == 670 or ship_group_id == 29):
+                max_locked = cls._coerce_nonneg_int(ship_state.get("max_locked_targets"))
+                if max_locked in (None, 0) and (max_tgt_range is None or max_tgt_range == 0.0):
+                    allowed_range_m = 0.0
+                    range_source = "capsule_zero_target_range"
+                else:
+                    allowed_range_m = max_tgt_range
+                    range_source = "max_target_range_m"
+            else:
+                allowed_range_m = max_tgt_range
+                range_source = "max_target_range_m"
         else:
             mods, is_specific = cls._find_matching_ship_modules(
                 ui_state,
@@ -9225,7 +9298,7 @@ class PlaytesterBugOracle:
                     allowed_range_m = cand_ranges[0]
                     range_source = "module_max_range_m"
 
-        if allowed_range_m is None or allowed_range_m <= 0.0:
+        if allowed_range_m is None or (allowed_range_m <= 0.0 and range_source != "capsule_zero_target_range"):
             return False, None
         if target_dist_m <= allowed_range_m:
             return False, None

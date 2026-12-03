@@ -9793,6 +9793,204 @@ class TestVirtualClockDowntimeGuards(unittest.TestCase):
             self.assertEqual(oracle._session_canonical_sig_counts, {})
             self.assertIsNone(oracle._session_storm_brake_reason)
 
+    def test_r2_bf01_bf02_p2_and_gh1743_precondition_verifiers(self):
+        oracle = playtester.PlaytesterBugOracle(
+            worktree_dir=playtester.REPO_ROOT,
+            bug_queue_dir=Path("/tmp"),
+            memory=None,
+            sync_github=False,
+        )
+
+        # 1. BF-01: _verify_dock_target_wrong_system checks wrapped structures_state, cross-checks m_st vs RPC target_id,
+        # and fails closed on truncated nearby_balls / ballpark_item_ids / overview_entries.
+        upwell_err = {
+            "service": "stationSvc",
+            "method": "Dock",
+            "args_summary": "(1000000000001,)",
+            "error": "UserError('CustomInfo', {'info': 'DockTargetWrongSystem: Station 1000000000001 does not exist in current solar system 30000142'})",
+        }
+        upwell_wrapped_state = {
+            "session": {"solarsystemid2": 30000142},
+            "structures_state": {
+                "current_structure_id": None,
+                "dockable_structures_loaded": True,
+                "dockable_structure_ids": [1000000000001],
+                "structures_by_id": {"1000000000001": {"item_id": 1000000000001, "docking_allowed": True}},
+            },
+            "space": {
+                "solar_system_id": 30000142,
+                "ballpark_ready": True,
+                "nearby_balls_truncated": False,
+                "nearby_balls": [{"item_id": 40009077, "category_id": 2, "group_id": 7, "name": "Jita I"}],
+            },
+        }
+        self.assertFalse(oracle.is_expected_user_error(upwell_err, "", ui_state=upwell_wrapped_state))
+
+        # Absence-based exemption must FAIL CLOSED when nearby_balls is truncated or target is in ballpark_item_ids/overview_entries.
+        missing_dock_err = {
+            "service": "stationSvc",
+            "method": "Dock",
+            "args_summary": "(60003769,)",
+            "error": "UserError('CustomInfo', {'info': 'DockTargetWrongSystem: Station 60003769 does not exist in current solar system 30000142'})",
+        }
+        truncated_grid_state = {
+            "session": {"solarsystemid2": 30000142},
+            "structures_state": {"structures_by_id": {}, "dockable_structure_ids": []},
+            "space": {
+                "solar_system_id": 30000142,
+                "ballpark_ready": True,
+                "nearby_balls_truncated": True,
+                "ballpark_ids_truncated": False,
+                "ballpark_item_ids": [60003760, 60003769],
+                "nearby_balls": [{"item_id": 60003760, "category_id": 3, "group_id": 15, "name": "Jita 4-4"}],
+            },
+        }
+        self.assertFalse(oracle.is_expected_user_error(missing_dock_err, "", ui_state=truncated_grid_state))
+        complete_grid_missing_target = {
+            "session": {"solarsystemid2": 30000142},
+            "structures_state": {"structures_by_id": {}, "dockable_structure_ids": []},
+            "space": {
+                "solar_system_id": 30000142,
+                "ballpark_ready": True,
+                "nearby_balls_truncated": False,
+                "ballpark_ids_truncated": False,
+                "ballpark_item_ids": [60003760, 40009077],
+                "nearby_balls": [
+                    {"item_id": 60003760, "category_id": 3, "group_id": 15, "name": "Jita 4-4"},
+                    {"item_id": 40009077, "category_id": 2, "group_id": 7, "name": "Jita I"},
+                ],
+            },
+        }
+        self.assertTrue(oracle.is_expected_user_error(missing_dock_err, "", ui_state=complete_grid_missing_target))
+
+        # Server Station <id> mismatch vs client RPC target_id fails closed.
+        mismatch_dock_err = {
+            "service": "stationSvc",
+            "method": "Dock",
+            "args_summary": "(60004423,)",
+            "error": "UserError('CustomInfo', {'info': 'DockTargetWrongSystem: Station 60003769 does not exist in current solar system 30000142'})",
+        }
+        self.assertFalse(oracle.is_expected_user_error(mismatch_dock_err, "", ui_state=complete_grid_missing_target))
+
+        # 2. BF-02: _verify_not_enough_money fails closed without local client order cost, on useCorp=True,
+        # and does not multiply act['amount'] by qty.
+        unverified_cost_err = {
+            "service": "contractMgr",
+            "method": "AcceptContract",
+            "args_summary": "(555001,)",
+            "error": "UserError('NotEnoughMoney', {'amount': 50000000.0, 'balance': 1000.0})",
+        }
+        self.assertFalse(
+            oracle.is_expected_user_error(unverified_cost_err, "", ui_state={"wallet_state": {"isk_balance": 1000.0}})
+        )
+        corp_buy_err = {
+            "service": "marketProxy",
+            "method": "PlaceBuyOrder",
+            "args_summary": "(60003760, 35825, 759600000.0, 1, -1, 1, 0, 1, None)",
+            "error": "UserError('NotEnoughMoney', {'amount': 759600000.0, 'balance': 609905487.37})",
+        }
+        self.assertFalse(
+            oracle.is_expected_user_error(corp_buy_err, "", ui_state={"wallet_state": {"isk_balance": 609905487.37}})
+        )
+        amt_not_unit_price_err = {
+            "service": "marketProxy",
+            "method": "ModifyOrder",
+            "args_summary": "(9001,)",
+            "error": "UserError('NotEnoughMoney', {'amount': 500.0, 'balance': 1000.0})",
+        }
+        self.assertFalse(
+            oracle.is_expected_user_error(
+                amt_not_unit_price_err,
+                "",
+                ui_state={"wallet_state": {"isk_balance": 1000.0}},
+                action={"type": "click_widget", "amount": 500.0, "quantity": 10},
+            )
+        )
+        self.assertTrue(
+            oracle.is_expected_user_error(
+                {
+                    "service": "marketProxy",
+                    "method": "ModifyOrder",
+                    "args_summary": "(9001,)",
+                    "error": "UserError('NotEnoughMoney', {'amount': 5000.0, 'balance': 1000.0})",
+                },
+                "",
+                ui_state={"wallet_state": {"isk_balance": 1000.0}},
+                action={"type": "click_widget", "price": 500.0, "quantity": 10},
+            )
+        )
+
+        # 3. P2: NoActiveScannerProbes precondition verification.
+        probe_err = {
+            "service": "scanMgr",
+            "method": "ReconnectToLostProbes",
+            "args_summary": "()",
+            "error": "UserError('NoActiveScannerProbes', {})",
+        }
+        self.assertFalse(oracle.is_expected_user_error(probe_err, "", ui_state={}))
+        self.assertFalse(oracle.is_expected_user_error(probe_err, "", ui_state={"probe_state": {"active_probes": 2}}))
+        self.assertTrue(oracle.is_expected_user_error(probe_err, "", ui_state={"probe_state": {"active_probes": 0}}))
+
+        # 4. #1743: Venture destroyed during think window -> post-action Capsule (type_id=670) must never inherit stale Venture 16.5km range.
+        pre_venture = {
+            "session": {"charid": 90000001, "solarsystemid": 30000144, "shipid": 1896914317},
+            "space": {
+                "in_space": True,
+                "ego": {"type_id": 32880, "group_id": 25},
+                "nearby_balls": [{"item_id": 1896914048, "distance_m": 1440.3}],
+            },
+            "ship_state": {
+                "ship_id": 1896914317,
+                "ship_type_id": None,
+                "max_target_range_m": 16500.0,
+                "max_locked_targets": 5,
+            },
+        }
+        post_capsule = {
+            "session": {"charid": 90000001, "solarsystemid": 30000144, "shipid": 1896915248},
+            "space": {
+                "in_space": True,
+                "ego": {"type_id": 670, "group_id": 29},
+                "nearby_balls": [{"item_id": 1896914048, "distance_m": 1433.3}],
+            },
+            "ship_state": {
+                "ship_id": 1896915248,
+                "ship_type_id": None,
+                "max_target_range_m": None,
+                "max_locked_targets": 0,
+            },
+        }
+        merged_eval = playtester._select_live_skill_state(post_capsule, pre_venture)
+        self.assertIsNone((merged_eval.get("ship_state") or {}).get("max_target_range_m"))
+        cap_lock_err = {
+            "service": "dogmaIM",
+            "method": "AddTarget",
+            "args_summary": "(1896914048,)",
+            "error": "UserError('TargetTooFar', {'distance': 1432.97, 'targetname': 'Target', 'module': 670})",
+        }
+        self.assertTrue(
+            oracle.is_expected_user_error(
+                cap_lock_err,
+                "",
+                ui_state=merged_eval,
+                action={"type": "lock_target", "target": "1896914048"},
+            )
+        )
+        # Normal ship with 0.0 / None max_target_range_m still fails closed!
+        non_cap_zero = dict(post_capsule)
+        non_cap_zero["space"] = {
+            "in_space": True,
+            "ego": {"type_id": 32880, "group_id": 25},
+            "nearby_balls": [{"item_id": 1896914048, "distance_m": 1433.3}],
+        }
+        non_cap_zero["ship_state"] = {
+            "ship_id": 1896914317,
+            "ship_type_id": 32880,
+            "max_target_range_m": 0.0,
+            "max_locked_targets": 5,
+        }
+        self.assertFalse(oracle.is_expected_user_error(cap_lock_err, "", ui_state=non_cap_zero))
+
 
 if __name__ == "__main__":
     unittest.main()
