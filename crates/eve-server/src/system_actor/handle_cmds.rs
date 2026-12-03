@@ -278,6 +278,7 @@ pub(in crate::system_actor) fn remove_ball_sync_in_ctx(
     ctx.actor_st.base_core_strengths.remove(&ball_id);
     ctx.actor_st.fit_projections.remove(&ball_id);
     ctx.actor_st.combat_baseline_provenance.remove(&ball_id);
+    ctx.actor_st.ship_despawn_epochs.remove(&ball_id);
     ctx.actor_st.protection_registry.remove(&ball_id);
     if !ctx.actor_st.asteroid_templates.contains_key(&ball_id)
         && ctx.actor_st.asteroids.get(&ball_id).is_some_and(|a| a.belt_id <= 0)
@@ -374,7 +375,11 @@ pub(in crate::system_actor) fn spawn_ball_with_meta_in_ctx(
     if ctx.ballpark.balls.contains_key(&ball_id) {
         let _ = ctx.ballpark.remove_ball(ball_id);
     }
-    super::ball_ops::bump_ship_despawn_epoch(&mut ctx.actor_st.ship_despawn_epochs, ball_id);
+    super::ball_ops::bump_ship_despawn_epoch(
+        &mut ctx.actor_st.next_ship_despawn_epoch,
+        &mut ctx.actor_st.ship_despawn_epochs,
+        ball_id,
+    );
     super::activation_ops::init_provenance_for_spawn_combat_state(
         &mut ctx.actor_st.combat_baseline_provenance,
         ball_id,
@@ -402,7 +407,11 @@ pub(in crate::system_actor) fn spawn_ball_with_combat_in_ctx(ctx: &mut BallOpsCt
     if ctx.ballpark.balls.contains_key(&ball_id) {
         let _ = ctx.ballpark.remove_ball(ball_id);
     }
-    super::ball_ops::bump_ship_despawn_epoch(&mut ctx.actor_st.ship_despawn_epochs, ball_id);
+    super::ball_ops::bump_ship_despawn_epoch(
+        &mut ctx.actor_st.next_ship_despawn_epoch,
+        &mut ctx.actor_st.ship_despawn_epochs,
+        ball_id,
+    );
     super::activation_ops::init_provenance_for_spawn_combat_state(
         &mut ctx.actor_st.combat_baseline_provenance,
         ball_id,
@@ -428,6 +437,11 @@ pub(in crate::system_actor) fn update_combat_state_in_ctx(
     mutator: Box<dyn FnOnce(&mut CombatState) + Send>,
     event_rx_count: usize,
 ) -> bool {
+    let ball_kinematics = ctx
+        .ballpark
+        .balls
+        .get(&ball_id)
+        .map(|b| (b.max_velocity, b.mass, b.inertia));
     let (prev_scram, prev_core, updated_scram, updated_core) = {
         let Some(cs) = ctx.ballpark.combat_states.get_mut(&ball_id) else {
             return false;
@@ -436,12 +450,13 @@ pub(in crate::system_actor) fn update_combat_state_in_ctx(
         let prev_scram = cs.warp_scramble_strength;
         let prev_core = cs.warp_core_strength;
         mutator(cs);
-        cycles_tackle::realign_scaled_combat_baselines(Some(&prev_cs), cs);
+        cycles_tackle::realign_scaled_combat_baselines(Some(&prev_cs), cs, recompute_attrs);
         super::activation_ops::update_provenance_for_combat_state_write(
             &mut ctx.actor_st.combat_baseline_provenance,
             ball_id,
             Some(&prev_cs),
             cs,
+            ball_kinematics,
         );
         (prev_scram, prev_core, cs.warp_scramble_strength, cs.warp_core_strength)
     };
@@ -539,8 +554,8 @@ pub(in crate::system_actor) fn sync_ship_ballpark_stats_in_ctx(ctx: &mut BallOps
     let cap_rech_unscaled =
         cs.capacitor_recharge_time_ms / cs.cloud_cap_recharge_multiplier.unwrap_or(1.0).max(1e-6);
     super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_max_velocity, 0.0, &mut prov.max_velocity, prev_b.map(|b| b.max_velocity), fresh.base_max_velocity, 0.0);
-    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_mass, 0.0, &mut prov.mass, prev_b.map(|b| b.mass), fresh.base_mass, 0.0);
-    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_inertia, 0.0, &mut prov.inertia, prev_b.map(|b| b.agility), fresh.base_inertia, 0.0);
+    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_mass, 0.0, &mut prov.mass, prev_b.map(|b| b.mass), fresh.base_mass, 1.0);
+    super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_inertia, 0.0, &mut prov.inertia, prev_b.map(|b| b.agility), fresh.base_inertia, 0.001);
     super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_signature_radius, sig_unscaled, &mut prov.signature_radius, prev_b.map(|b| b.signature_radius), fresh.base_signature_radius, 0.0);
     super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_max_shield_hp, shield_unscaled, &mut prov.max_shield_hp, prev_b.map(|b| b.max_shield_hp), fresh.base_max_shield_hp, 0.0);
     super::activation_ops::apply_provenance_baseline_opt(&mut cs.base_max_armor_hp, armor_unscaled, &mut prov.max_armor_hp, prev_b.map(|b| b.max_armor_hp), fresh.base_max_armor_hp, 0.0);
@@ -553,7 +568,7 @@ pub(in crate::system_actor) fn sync_ship_ballpark_stats_in_ctx(ctx: &mut BallOps
         &mut prov.capacitor_recharge_time_ms,
         prev_b.map(|b| b.capacitor_recharge_time_ms),
         fresh.base_capacitor_recharge_time_ms,
-        0.0,
+        1.0,
     );
     cs.base_shield_resonance = fresh.base_shield_resonance;
     cs.base_armor_resonance = fresh.base_armor_resonance;

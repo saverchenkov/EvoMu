@@ -783,12 +783,14 @@ fn advance_tick_above_active_warp_if_solo(ballpark: &mut eve_destiny::Ballpark, 
 }
 
 pub(in crate::system_actor) fn bump_ship_despawn_epoch(
+    next_epoch: &mut u64,
     epochs: &mut HashMap<BallId, u64>,
     ball_id: BallId,
 ) -> u64 {
-    let entry = epochs.entry(ball_id).or_insert(0);
-    *entry = entry.wrapping_add(1).max(1);
-    *entry
+    *next_epoch = next_epoch.wrapping_add(1).max(1);
+    let epoch = *next_epoch;
+    epochs.insert(ball_id, epoch);
+    epoch
 }
 
 fn reconnect_live_ship_in_space_in_actor(
@@ -799,7 +801,11 @@ fn reconnect_live_ship_in_space_in_actor(
     let Some(initial_pos) = ctx.ballpark.balls.get(&ship_id).map(|b| b.position) else {
         return Ok(None);
     };
-    bump_ship_despawn_epoch(&mut ctx.actor_st.ship_despawn_epochs, ship_id);
+    bump_ship_despawn_epoch(
+        &mut ctx.actor_st.next_ship_despawn_epoch,
+        &mut ctx.actor_st.ship_despawn_epochs,
+        ship_id,
+    );
     let existing_pos = initial_pos;
     if let Some(cs) = ctx.ballpark.combat_states.get_mut(&ship_id) {
         cs.is_emergency_warping = false;
@@ -876,7 +882,11 @@ fn spawn_reconnected_ship_in_space_in_actor(
     } = req;
     let ship_id = ball.id;
     let final_pos = ball.position;
-    bump_ship_despawn_epoch(&mut ctx.actor_st.ship_despawn_epochs, ship_id);
+    bump_ship_despawn_epoch(
+        &mut ctx.actor_st.next_ship_despawn_epoch,
+        &mut ctx.actor_st.ship_despawn_epochs,
+        ship_id,
+    );
     super::activation_ops::init_provenance_for_spawn_combat_state(
         &mut ctx.actor_st.combat_baseline_provenance,
         ship_id,
@@ -1093,6 +1103,7 @@ fn clear_removed_ball_actor_state(
     ctx.actor_st.asteroids.remove(&ball_id);
     ctx.actor_st.fit_projections.remove(&ball_id);
     ctx.actor_st.combat_baseline_provenance.remove(&ball_id);
+    ctx.actor_st.ship_despawn_epochs.remove(&ball_id);
     ctx.actor_st
         .tactical
         .active_wubble_debuffs
@@ -2249,8 +2260,13 @@ impl SystemHandle {
 
 fn spawn_ball_in_actor(ctx: &mut BallOpsCtx<'_>, ball: Ball) -> Result<u64, String> {
     let ball_id = ball.id;
-    bump_ship_despawn_epoch(&mut ctx.actor_st.ship_despawn_epochs, ball_id);
+    bump_ship_despawn_epoch(
+        &mut ctx.actor_st.next_ship_despawn_epoch,
+        &mut ctx.actor_st.ship_despawn_epochs,
+        ball_id,
+    );
     ctx.actor_st.combat_baseline_provenance.remove(&ball_id);
+    ctx.actor_st.ship_despawn_epochs.remove(&ball_id);
     if let Some(tokens) = ctx.ball_spawn_tokens.as_deref_mut() {
         tokens.remove(&ball_id);
     }
@@ -2295,7 +2311,11 @@ fn spawn_ball_with_combat_meta_in_actor(
         Some(MovementMode::Warp { .. })
     );
     let is_warp = matches!(ball.mode, MovementMode::Warp { .. });
-    bump_ship_despawn_epoch(&mut ctx.actor_st.ship_despawn_epochs, ball_id);
+    bump_ship_despawn_epoch(
+        &mut ctx.actor_st.next_ship_despawn_epoch,
+        &mut ctx.actor_st.ship_despawn_epochs,
+        ball_id,
+    );
     let deact_guard = ctx.read_deact_hook();
     let tick = super::cycles_tackle::spawn_ball_with_combat_in_actor_collecting(
         ctx.solar_system_id,

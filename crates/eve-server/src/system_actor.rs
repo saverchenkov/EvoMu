@@ -1203,6 +1203,7 @@ fn handle_remaining_actor_command(
                                     weapon_effects_removed_pre_hydration, weapon_effects_seq,
                                     weapon_effects_dirty, weapon_effects_coord,
                                     ship_despawn_epochs,
+                                    next_ship_despawn_epoch,
                                     combat_baseline_provenance,
                                     next_post_unlock_seq,
                                     post_unlock_shadows,
@@ -1213,7 +1214,11 @@ fn handle_remaining_actor_command(
                                 let ball_id = ball.id;
                                 ball_spawn_tokens.remove(&ball_id);
                                 combat_baseline_provenance.remove(&ball_id);
-                                ball_ops::bump_ship_despawn_epoch(ship_despawn_epochs, ball_id);
+                                ball_ops::bump_ship_despawn_epoch(
+                                    next_ship_despawn_epoch,
+                                    ship_despawn_epochs,
+                                    ball_id,
+                                );
                                 let was_warping = matches!(
                                     ballpark.balls.get(&ball_id).map(|b| &b.mode),
                                     Some(eve_destiny::MovementMode::Warp { .. })

@@ -1979,6 +1979,12 @@ fn owner_receives_distinct_headings_when_prior_echo_was_drained_and_coalesces_un
     ));
     assert!(Ballpark::is_goto_coalesce_barrier(&DestinyEvent::Stop { ball_id: 101 }, 101));
     assert!(!Ballpark::is_goto_coalesce_barrier(&DestinyEvent::Stop { ball_id: 102 }, 101));
+    assert!(Ballpark::is_goto_coalesce_barrier(
+        &DestinyEvent::PackagedAction {
+            actions_bytes: vec![1, 2, 3],
+        },
+        101,
+    ));
 }
 
 

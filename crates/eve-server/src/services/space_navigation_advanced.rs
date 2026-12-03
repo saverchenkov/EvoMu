@@ -379,8 +379,21 @@ pub(crate) fn finish_deactivate_ship_modules_effects(
     if invalidate_cache && (!active_mods.is_empty() || cleared_overloads) {
         ctx.invalidate_ship_fitting(ship_id);
     }
+    cleanup_deactivated_module_effects(ctx, char_id, solar_system_id, ship_id, &active_mods);
+}
+
+/// Cleans up per-module phenomena dbuffs, EWAR end notices, projected remote assistance, and
+/// godma deactivation notices for `active_mods` (shared across full leave-space teardown and
+/// post-claim concurrent reconnect cleanup in `disconnect_hold`).
+pub(crate) fn cleanup_deactivated_module_effects(
+    ctx: &ServerContext,
+    char_id: i64,
+    solar_system_id: Option<u32>,
+    ship_id: i64,
+    active_mods: &[i64],
+) {
     if !active_mods.is_empty() {
-        for mid in active_mods {
+        for &mid in active_mods {
             let is_phenomena = ctx.db.with_snapshot(|snap| {
                 snap.items
                     .get(&mid)

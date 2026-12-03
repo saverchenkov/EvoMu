@@ -902,7 +902,8 @@ impl Ballpark {
             DestinyEvent::AddBalls { balls } | DestinyEvent::AddBalls2 { balls } => {
                 balls.iter().any(|b| b.id == ball_id)
             }
-            DestinyEvent::SetState { .. } => true,
+            | DestinyEvent::SetState { .. }
+            | DestinyEvent::PackagedAction { .. } => true,
             DestinyEvent::GotoDirection { .. }
             | DestinyEvent::SetBallMassive { .. }
             | DestinyEvent::OnDamageStateChange { .. }
@@ -921,7 +922,6 @@ impl Ballpark {
             | DestinyEvent::OnShipStateUpdate { .. }
             | DestinyEvent::OnSlimItemChange { .. }
             | DestinyEvent::OnSovereigntyChanged { .. }
-            | DestinyEvent::PackagedAction { .. }
             | DestinyEvent::SetBallFree { .. }
             | DestinyEvent::SetBallHarmonic { .. }
             | DestinyEvent::SetBallInteractive { .. }

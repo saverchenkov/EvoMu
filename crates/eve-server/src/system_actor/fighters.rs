@@ -693,6 +693,7 @@ fn handle_launch_op(exec_ctx: &mut ActorExecCtx<'_>, op: FighterLaunchActorOp) -
                 let bid = s.squadron.ball_id;
                 exec_ctx.actor_st.fighters.active_fighters.insert(bid, s.squadron);
                 super::ball_ops::bump_ship_despawn_epoch(
+                    &mut exec_ctx.actor_st.next_ship_despawn_epoch,
                     &mut exec_ctx.actor_st.ship_despawn_epochs,
                     bid,
                 );

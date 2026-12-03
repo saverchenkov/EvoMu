@@ -249,91 +249,127 @@ pub(crate) fn spawn_ball_with_combat_in_actor_collecting(
     ballpark.current_tick
 }
 
-/// Realigns `cs.base_*` when a caller mutated scaled HP, capacitor, recharge, or signature radius
-/// without updating `base_*` (with no overriding multiplier shift relative to `prev_opt`) (`#584`, `BF-03`).
+fn realign_scaled_field(
+    scaled: f64,
+    base: &mut Option<f64>,
+    mult: f64,
+    floor: f64,
+    prev: Option<(f64, Option<f64>, f64)>,
+) {
+    let Some(cur_base) = *base else {
+        return;
+    };
+    let target = (scaled / mult.max(1e-6)).max(floor);
+    match prev {
+        None => {
+            if (cur_base - target).abs() > 1e-6 {
+                *base = Some(target);
+            }
+        }
+        Some((prev_scaled, prev_base, prev_mult)) => {
+            if (mult - prev_mult).abs() > 1e-9 || (scaled - prev_scaled).abs() <= 1e-6 {
+                return;
+            }
+            let base_unchanged = prev_base.is_some_and(|pb| (pb - cur_base).abs() <= 1e-6);
+            if base_unchanged && (cur_base - target).abs() > 1e-6 {
+                *base = Some(target);
+            }
+        }
+    }
+}
+
+fn sig_mult_total(cs: &CombatState) -> f64 {
+    (cs.module_sig_multiplier
+        * cs.mjfg_sig_multiplier.unwrap_or(1.0)
+        * cs.tp_sig_multiplier.unwrap_or(1.0)
+        * cs.external_sig_multiplier.unwrap_or(1.0)
+        * cs.cloud_sig_multiplier.unwrap_or(1.0)
+        * cs.env_sig_multiplier.unwrap_or(1.0))
+    .max(1e-6)
+}
+
+/// Realigns `cs.base_*` when a whole-struct `set_combat_state` supplies a scaled value differing
+/// from `base_* * mult`, or when an in-place mutator changed a scaled field directly without a
+/// multiplier change or pending attribute recompute (`#584`, `RT-44`).
 pub(in crate::system_actor) fn realign_scaled_combat_baselines(
     prev_opt: Option<&CombatState>,
     cs: &mut CombatState,
+    recompute_attrs: bool,
 ) {
-    if cs.env_max_shield_multiplier.is_none()
-        && cs.base_max_shield_hp.is_some_and(|b| (cs.max_shield_hp - b).abs() > 1e-6)
-    {
-        cs.base_max_shield_hp = Some(cs.max_shield_hp.max(0.0));
-    } else if let Some(prev_cs) = prev_opt {
-        if (cs.max_shield_hp - prev_cs.max_shield_hp).abs() > 1e-6
-            && cs.base_max_shield_hp == prev_cs.base_max_shield_hp
-        {
-            let m = cs.env_max_shield_multiplier.unwrap_or(1.0).max(1e-6);
-            cs.base_max_shield_hp = Some((cs.max_shield_hp / m).max(0.0));
-        }
+    if prev_opt.is_some() && recompute_attrs {
+        return;
     }
-    if cs.env_max_armor_multiplier.is_none()
-        && cs.base_max_armor_hp.is_some_and(|b| (cs.max_armor_hp - b).abs() > 1e-6)
-    {
-        cs.base_max_armor_hp = Some(cs.max_armor_hp.max(0.0));
-    } else if let Some(prev_cs) = prev_opt {
-        if (cs.max_armor_hp - prev_cs.max_armor_hp).abs() > 1e-6
-            && cs.base_max_armor_hp == prev_cs.base_max_armor_hp
-        {
-            let m = cs.env_max_armor_multiplier.unwrap_or(1.0).max(1e-6);
-            cs.base_max_armor_hp = Some((cs.max_armor_hp / m).max(0.0));
-        }
-    }
-    if cs.base_max_structure_hp.is_some_and(|b| (cs.max_structure_hp - b).abs() > 1e-6) {
-        cs.base_max_structure_hp = Some(cs.max_structure_hp.max(0.0));
-    }
-    if cs.env_max_cap_multiplier.is_none()
-        && cs.base_max_capacitor.is_some_and(|b| (cs.max_capacitor - b).abs() > 1e-6)
-    {
-        cs.base_max_capacitor = Some(cs.max_capacitor.max(0.0));
-    } else if let Some(prev_cs) = prev_opt {
-        if (cs.max_capacitor - prev_cs.max_capacitor).abs() > 1e-6
-            && cs.base_max_capacitor == prev_cs.base_max_capacitor
-        {
-            let m = cs.env_max_cap_multiplier.unwrap_or(1.0).max(1e-6);
-            cs.base_max_capacitor = Some((cs.max_capacitor / m).max(0.0));
-        }
-    }
-    if cs.cloud_cap_recharge_multiplier.is_none()
-        && cs
-            .base_capacitor_recharge_time_ms
-            .is_some_and(|b| (cs.capacitor_recharge_time_ms - b).abs() > 1e-6)
-    {
-        cs.base_capacitor_recharge_time_ms = Some(cs.capacitor_recharge_time_ms.max(0.0));
-    } else if let Some(prev_cs) = prev_opt {
-        if (cs.capacitor_recharge_time_ms - prev_cs.capacitor_recharge_time_ms).abs() > 1e-6
-            && cs.base_capacitor_recharge_time_ms == prev_cs.base_capacitor_recharge_time_ms
-        {
-            let m = cs.cloud_cap_recharge_multiplier.unwrap_or(1.0).max(1e-6);
-            cs.base_capacitor_recharge_time_ms = Some((cs.capacitor_recharge_time_ms / m).max(0.0));
-        }
-    }
-    let has_sig_mults = (cs.module_sig_multiplier - 1.0).abs() > 1e-6
-        || cs.mjfg_sig_multiplier.is_some()
-        || cs.tp_sig_multiplier.is_some()
-        || cs.external_sig_multiplier.is_some()
-        || cs.cloud_sig_multiplier.is_some()
-        || cs.env_sig_multiplier.is_some();
-    if !has_sig_mults
-        && cs
-            .base_signature_radius
-            .is_some_and(|b| (cs.signature_radius - b).abs() > 1e-6)
-    {
-        cs.base_signature_radius = Some(cs.signature_radius.max(1.0));
-    } else if let Some(prev_cs) = prev_opt {
-        if (cs.signature_radius - prev_cs.signature_radius).abs() > 1e-6
-            && cs.base_signature_radius == prev_cs.base_signature_radius
-        {
-            let sig_m = (cs.module_sig_multiplier
-                * cs.mjfg_sig_multiplier.unwrap_or(1.0)
-                * cs.tp_sig_multiplier.unwrap_or(1.0)
-                * cs.external_sig_multiplier.unwrap_or(1.0)
-                * cs.cloud_sig_multiplier.unwrap_or(1.0)
-                * cs.env_sig_multiplier.unwrap_or(1.0))
-            .max(1e-6);
-            cs.base_signature_radius = Some((cs.signature_radius / sig_m).max(1.0));
-        }
-    }
+    let shield_m = cs.env_max_shield_multiplier.unwrap_or(1.0);
+    realign_scaled_field(
+        cs.max_shield_hp,
+        &mut cs.base_max_shield_hp,
+        shield_m,
+        0.0,
+        prev_opt.map(|p| {
+            (
+                p.max_shield_hp,
+                p.base_max_shield_hp,
+                p.env_max_shield_multiplier.unwrap_or(1.0),
+            )
+        }),
+    );
+    let armor_m = cs.env_max_armor_multiplier.unwrap_or(1.0);
+    realign_scaled_field(
+        cs.max_armor_hp,
+        &mut cs.base_max_armor_hp,
+        armor_m,
+        0.0,
+        prev_opt.map(|p| {
+            (
+                p.max_armor_hp,
+                p.base_max_armor_hp,
+                p.env_max_armor_multiplier.unwrap_or(1.0),
+            )
+        }),
+    );
+    realign_scaled_field(
+        cs.max_structure_hp,
+        &mut cs.base_max_structure_hp,
+        1.0,
+        0.0,
+        prev_opt.map(|p| (p.max_structure_hp, p.base_max_structure_hp, 1.0)),
+    );
+    let cap_m = cs.env_max_cap_multiplier.unwrap_or(1.0);
+    realign_scaled_field(
+        cs.max_capacitor,
+        &mut cs.base_max_capacitor,
+        cap_m,
+        0.0,
+        prev_opt.map(|p| {
+            (
+                p.max_capacitor,
+                p.base_max_capacitor,
+                p.env_max_cap_multiplier.unwrap_or(1.0),
+            )
+        }),
+    );
+    let cap_rech_m = cs.cloud_cap_recharge_multiplier.unwrap_or(1.0);
+    realign_scaled_field(
+        cs.capacitor_recharge_time_ms,
+        &mut cs.base_capacitor_recharge_time_ms,
+        cap_rech_m,
+        0.0,
+        prev_opt.map(|p| {
+            (
+                p.capacitor_recharge_time_ms,
+                p.base_capacitor_recharge_time_ms,
+                p.cloud_cap_recharge_multiplier.unwrap_or(1.0),
+            )
+        }),
+    );
+    let sig_m = sig_mult_total(cs);
+    realign_scaled_field(
+        cs.signature_radius,
+        &mut cs.base_signature_radius,
+        sig_m,
+        1.0,
+        prev_opt.map(|p| (p.signature_radius, p.base_signature_radius, sig_mult_total(p))),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -392,7 +428,7 @@ pub(crate) fn set_combat_state_in_actor_collecting(
     }
     let mut cs = combat_state;
     let prev_opt = ballpark.combat_states.get(&ball_id);
-    realign_scaled_combat_baselines(prev_opt, &mut cs);
+    realign_scaled_combat_baselines(None, &mut cs, false);
     if let Some(ball) = ballpark.balls.get(&ball_id) {
         cs.capture_missing_baselines(ball);
     }
@@ -1817,6 +1853,7 @@ pub(in crate::system_actor) fn spawn_static_ball_with_meta_in_actor(
     exec_ctx.actor_st.base_scramble_strengths.remove(&ball_id);
     exec_ctx.actor_st.base_core_strengths.remove(&ball_id);
     exec_ctx.actor_st.combat_baseline_provenance.remove(&ball_id);
+    exec_ctx.actor_st.ship_despawn_epochs.remove(&ball_id);
     exec_ctx.actor_st.fit_projections.remove(&ball_id);
     exec_ctx.actor_st.warp_state.clear_ball(ball_id, true);
     ball.velocity = DVec3::ZERO;

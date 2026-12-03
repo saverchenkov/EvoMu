@@ -560,13 +560,33 @@ fn unscaled_baseline_changed(
             // merely records the pre-existing unscaled value `prev_val / prev_mult`.
             (nb - prev_eff_base).abs() > 1e-6
         }
-        _ => {
-            if prev_base != next_base {
+        (Some(pb), Some(nb)) => {
+            if (pb - nb).abs() > 1e-6 {
                 return true;
             }
             let next_u = next_val / next_mult.max(1e-6);
             (next_val - prev_val).abs() > 1e-6 && (next_u - prev_eff_base).abs() > 1e-6
         }
+        (Some(_), None) => true,
+        (None, None) => {
+            let next_u = next_val / next_mult.max(1e-6);
+            (next_val - prev_val).abs() > 1e-6 && (next_u - prev_eff_base).abs() > 1e-6
+        }
+    }
+}
+
+fn kinematic_baseline_changed(
+    prev_base: Option<f64>,
+    next_base: Option<f64>,
+    ball_val_opt: Option<f64>,
+) -> bool {
+    match (prev_base, next_base) {
+        // Automatic `capture_missing_baselines(&ball)` or Abyssal lazy hydration when `base_*`
+        // was `None` records the ball's existing unscaled kinematic value, not an external override.
+        (None, Some(nb)) => ball_val_opt.is_none_or(|bv| (nb - bv).abs() > 1e-6),
+        (Some(pb), Some(nb)) => (pb - nb).abs() > 1e-6,
+        (Some(_), None) => true,
+        (None, None) => false,
     }
 }
 
@@ -738,6 +758,7 @@ pub(in crate::system_actor) fn update_provenance_for_combat_state_write(
     ball_id: BallId,
     prev_opt: Option<&eve_destiny::CombatState>,
     incoming: &eve_destiny::CombatState,
+    ball_kinematics: Option<(f64, f64, f64)>,
 ) {
     if is_default_combat_baselines(incoming) {
         provenance_map.remove(&ball_id);
@@ -749,13 +770,25 @@ pub(in crate::system_actor) fn update_provenance_for_combat_state_write(
     };
     let prov = provenance_map.entry(ball_id).or_default();
 
-    if incoming.base_max_velocity != prev.base_max_velocity {
+    if kinematic_baseline_changed(
+        prev.base_max_velocity,
+        incoming.base_max_velocity,
+        ball_kinematics.map(|k| k.0),
+    ) {
         prov.max_velocity = BaselineProvenance::ExternalOverride;
     }
-    if incoming.base_mass != prev.base_mass {
+    if kinematic_baseline_changed(
+        prev.base_mass,
+        incoming.base_mass,
+        ball_kinematics.map(|k| k.1),
+    ) {
         prov.mass = BaselineProvenance::ExternalOverride;
     }
-    if incoming.base_inertia != prev.base_inertia {
+    if kinematic_baseline_changed(
+        prev.base_inertia,
+        incoming.base_inertia,
+        ball_kinematics.map(|k| k.2),
+    ) {
         prov.inertia = BaselineProvenance::ExternalOverride;
     }
     if unscaled_baseline_changed(
@@ -826,11 +859,17 @@ fn commit_combat_state_update(
     combat_state: eve_destiny::CombatState,
 ) {
     let prev_opt = exec_ctx.ballpark.combat_states.get(&ball_id).cloned();
+    let ball_kinematics = exec_ctx
+        .ballpark
+        .balls
+        .get(&ball_id)
+        .map(|b| (b.max_velocity, b.mass, b.inertia));
     update_provenance_for_combat_state_write(
         &mut exec_ctx.actor_st.combat_baseline_provenance,
         ball_id,
         prev_opt.as_ref(),
         &combat_state,
+        ball_kinematics,
     );
     let deact_guard = super::protection::read_deact_hook(exec_ctx);
     cycles_tackle::set_combat_state_in_actor_collecting(

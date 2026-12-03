@@ -96,13 +96,15 @@ pub(super) fn collect_expired_disconnected_ships_filtered(
     });
     let mut extensions: Vec<(i64, u64)> = Vec::new();
     let mut expired: Vec<DisconnectedShipEntry> = Vec::new();
-    for disc in active {
+    for mut disc in active {
         let hold_until =
             compute_disconnect_hold_until_unix(ctx, disc.solar_system_id, disc.ship_id, now_unix);
         let eff_remove = disc.remove_at_unix.max(hold_until);
         if eff_remove > disc.remove_at_unix {
             extensions.push((disc.char_id, eff_remove));
-        } else if now_unix >= eff_remove {
+            disc.remove_at_unix = eff_remove;
+        }
+        if now_unix >= eff_remove {
             expired.push(disc);
         }
     }
@@ -201,7 +203,6 @@ fn disc_entry_matches(d: &DisconnectedShipEntry, disc: &DisconnectedShipEntry) -
 enum DespawnClaim {
     AlreadyConsumedOrMismatch,
     ExtendedHold,
-    NotYetExpired,
     HeldForReconnect,
     PrunedStale(Option<(u64, u64)>),
     Claimed {
@@ -216,7 +217,7 @@ enum DespawnClaim {
 /// active cycle/cyno/nav holds) in one DB transaction, marks `removed_from_space = true` plus
 /// `leave_space_in_snap` and `deactivate_ship_modules_in_snap`, and fences actor ball and
 /// post-claim cleanup against concurrent reconnect using `ship_despawn_epochs` and
-/// `ship_space_entry_epoch` (`RT-94`, `BF-01`, `BF-02`).
+/// `ship_space_entry_epoch` (`RT-94`).
 pub(super) fn finalize_expired_disconnected_ship(
     ctx: &ServerContext,
     disc: DisconnectedShipEntry,
@@ -280,10 +281,9 @@ pub(super) fn finalize_expired_disconnected_ship(
             {
                 d.remove_at_unix = d.remove_at_unix.max(eff_remove);
             }
-            return Ok(DespawnClaim::ExtendedHold);
         }
         if now_unix < eff_remove {
-            return Ok(DespawnClaim::NotYetExpired);
+            return Ok(DespawnClaim::ExtendedHold);
         }
         let solar_system_id = snap.characters.get(&disc.char_id).map(|c| c.solar_system_id);
         let st = snap.sp6_lifecycle.as_inner_mut();
@@ -341,6 +341,39 @@ pub(super) fn finalize_expired_disconnected_ship(
                     disc.solar_system_id,
                     disc.ship_id,
                 );
+            } else {
+                // Concurrent reconnect landed post-claim: still invalidate the fitting cache so
+                // `ctx.fit()` cannot serve stale active/overloaded bonuses, and clean per-module
+                // phenomena/EWAR/godma side effects for pre-despawn modules not re-activated (`RT-94`).
+                if !deact.active_mods.is_empty() || deact.cleared_overloads {
+                    ctx.invalidate_ship_fitting_cache_only(disc.ship_id);
+                }
+                if !deact.active_mods.is_empty() {
+                    let live_actor_mods: std::collections::HashSet<i64> = handle_opt
+                        .as_ref()
+                        .map(|h| {
+                            h.view()
+                                .active_module_cycles()
+                                .iter()
+                                .filter(|c| c.ship_id == disc.ship_id)
+                                .map(|c| c.module_id)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let stale_mods: Vec<i64> = deact
+                        .active_mods
+                        .iter()
+                        .copied()
+                        .filter(|mid| !live_actor_mods.contains(mid))
+                        .collect();
+                    crate::services::space_navigation_advanced::cleanup_deactivated_module_effects(
+                        ctx,
+                        disc.char_id,
+                        solar_system_id,
+                        disc.ship_id,
+                        &stale_mods,
+                    );
+                }
             }
             if let Some(pair) = prelogoff_session {
                 ctx.clear_prelogoff_hold_session_if_matches(disc.char_id, pair);
@@ -352,7 +385,6 @@ pub(super) fn finalize_expired_disconnected_ship(
         Ok(
             DespawnClaim::AlreadyConsumedOrMismatch
             | DespawnClaim::ExtendedHold
-            | DespawnClaim::NotYetExpired
             | DespawnClaim::HeldForReconnect
             | DespawnClaim::PrunedStale(None),
         )

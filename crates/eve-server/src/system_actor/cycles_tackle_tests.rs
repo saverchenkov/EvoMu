@@ -4061,7 +4061,7 @@ async fn fit_projection_baseline_provenance_handles_equal_refits_magic_overrides
     assert!((cs3.base_capacitor_recharge_time_ms.unwrap() - 120_000.0).abs() < 1e-6);
     assert!((cs3.base_max_shield_hp.unwrap() - 450.0).abs() < 1e-6);
 
-    // 3b. `BF-03`: Genuine same-hull refit delta updates the changed attribute while preserving
+    // Genuine same-hull refit delta updates the changed attribute while preserving
     // unrelated `ExternalOverride`s, and `try_update_combat_state` scaled mutation realigns `base_*`.
     assert!(handle.apply_fit_projection(ship_id, mk_proj(4, 587, 420.0, 450.0, 90_000.0)).await);
     let cs3b = handle.get_combat_state(ship_id).await.unwrap().unwrap();
@@ -4079,8 +4079,9 @@ async fn fit_projection_baseline_provenance_handles_equal_refits_magic_overrides
     assert!((cs4.base_max_capacitor.unwrap() - 700.0).abs() < 1e-6);
     assert!((cs4.base_capacitor_recharge_time_ms.unwrap() - 80_000.0).abs() < 1e-6);
 
-    // 5. `BF-03(3)`: Automatic `None -> Some(default)` capture via `recompute_combat_attributes()`
-    // on an unhydrated `CombatState::default()` must NOT lock baselines into `ExternalOverride`.
+    // 5. Automatic `None -> Some(default)` capture via `recompute_combat_attributes()` and
+    // `capture_missing_baselines(&ball)` on an unhydrated `CombatState::default()` must NOT lock
+    // baselines into `ExternalOverride`.
     let ship_b: BallId = 920_102;
     handle.spawn_ball(make_tackle_ball(ship_b, 587, DVec3::new(1_000.0, 0.0, 0.0))).await.unwrap();
     handle.set_combat_state(ship_b, CombatState::default()).await.unwrap();
@@ -4088,9 +4089,76 @@ async fn fit_projection_baseline_provenance_handles_equal_refits_magic_overrides
         cs.env_max_shield_multiplier = Some(1.5);
         cs.recompute_combat_attributes();
     }).await.unwrap();
+    let cap_ball = make_tackle_ball(ship_b, 587, DVec3::new(1_000.0, 0.0, 0.0));
+    handle.modify_combat_state(ship_b, move |cs| {
+        cs.capture_missing_baselines(&cap_ball);
+    }).await.unwrap();
     assert!(handle.apply_fit_projection(ship_b, mk_proj(1, 587, 360.0, 600.0, 85_000.0)).await);
     let cs_b = handle.get_combat_state(ship_b).await.unwrap().unwrap();
     assert!((cs_b.base_max_shield_hp.unwrap() - 600.0).abs() < 1e-6);
     assert!((cs_b.max_shield_hp - 900.0).abs() < 1e-6);
     assert!((cs_b.base_max_capacitor.unwrap() - 360.0).abs() < 1e-6);
+    assert!((cs_b.base_max_velocity.unwrap() - 350.0).abs() < 1e-6);
+    assert!((cs_b.base_mass.unwrap() - 1_200_000.0).abs() < 1e-6);
+    assert!((cs_b.base_inertia.unwrap() - 2.5).abs() < 1e-6);
+
+    // 6. Repeated non-power-of-two multiplier apply/clear cycles via `try_recompute_combat_attributes`
+    // must restore exact initial baselines across shield, armor, cap, cap recharge, and sig radius
+    // without baking multipliers into `base_*` or locking `ExternalOverride` (including 1-ULP tolerance).
+    for _ in 0..2 {
+        assert!(handle.try_recompute_combat_attributes(ship_b, |cs| {
+            cs.env_max_shield_multiplier = Some(1.3);
+            cs.env_max_armor_multiplier = Some(1.17);
+            cs.env_max_cap_multiplier = Some(1.3);
+            cs.cloud_cap_recharge_multiplier = Some(1.17);
+            cs.tp_sig_multiplier = Some(1.3);
+        }));
+        let buffed = handle.get_combat_state(ship_b).await.unwrap().unwrap();
+        assert!((buffed.base_max_shield_hp.unwrap() - 600.0).abs() < 1e-6);
+        assert!((buffed.max_shield_hp - 780.0).abs() < 1e-6);
+        assert!((buffed.max_armor_hp - 500.0 * 1.17).abs() < 1e-6);
+        assert!((buffed.max_capacitor - 360.0 * 1.3).abs() < 1e-6);
+        assert!((buffed.capacitor_recharge_time_ms - 85_000.0 * 1.17).abs() < 1e-6);
+        assert!((buffed.signature_radius - 40.0 * 1.3).abs() < 1e-6);
+
+        assert!(handle.try_recompute_combat_attributes(ship_b, |cs| {
+            cs.env_max_shield_multiplier = None;
+            cs.env_max_armor_multiplier = None;
+            cs.env_max_cap_multiplier = None;
+            cs.cloud_cap_recharge_multiplier = None;
+            cs.tp_sig_multiplier = None;
+        }));
+        let restored = handle.get_combat_state(ship_b).await.unwrap().unwrap();
+        assert!((restored.base_max_shield_hp.unwrap() - 600.0).abs() < 1e-6);
+        assert!((restored.max_shield_hp - 600.0).abs() < 1e-6);
+        assert!((restored.base_max_armor_hp.unwrap() - 500.0).abs() < 1e-6);
+        assert!((restored.max_armor_hp - 500.0).abs() < 1e-6);
+        assert!((restored.base_max_capacitor.unwrap() - 360.0).abs() < 1e-6);
+        assert!((restored.max_capacitor - 360.0).abs() < 1e-6);
+        assert!((restored.base_capacitor_recharge_time_ms.unwrap() - 85_000.0).abs() < 1e-6);
+        assert!((restored.capacitor_recharge_time_ms - 85_000.0).abs() < 1e-6);
+        assert!((restored.base_signature_radius.unwrap() - 40.0).abs() < 1e-6);
+        assert!((restored.signature_radius - 40.0).abs() < 1e-6);
+    }
+    // Simulate a 1-ULP `(40.0 * 1.3) / 1.3` write inside `modify_combat_state`, then verify equal-baseline refit still updates FitOrHull.
+    handle.modify_combat_state(ship_b, |cs| {
+        cs.base_signature_radius = Some(40.0 + 1e-13);
+    }).await.unwrap();
+    let mut fresh_sync = CombatState::default();
+    fresh_sync.base_max_velocity = Some(380.0);
+    fresh_sync.base_mass = Some(1_150_000.0);
+    fresh_sync.base_inertia = Some(2.2);
+    fresh_sync.base_signature_radius = Some(36.0);
+    fresh_sync.base_max_shield_hp = Some(620.0);
+    assert!(handle.try_sync_ship_ballpark_stats(ship_b, &fresh_sync));
+    let synced_b = handle.get_combat_state(ship_b).await.unwrap().unwrap();
+    assert!((synced_b.signature_radius - 36.0).abs() < 1e-6);
+    assert!((synced_b.base_max_velocity.unwrap() - 380.0).abs() < 1e-6);
+    assert!((synced_b.base_mass.unwrap() - 1_150_000.0).abs() < 1e-6);
+    assert!((synced_b.base_inertia.unwrap() - 2.2).abs() < 1e-6);
+    assert!((synced_b.max_shield_hp - 620.0).abs() < 1e-6);
+    let (_, synced_ball_b) = handle.get_ball_snapshot(ship_b).await.unwrap().unwrap();
+    assert!((synced_ball_b.max_velocity - 380.0).abs() < 1e-6);
+    assert!((synced_ball_b.mass - 1_150_000.0).abs() < 1e-6);
+    assert!((synced_ball_b.inertia - 2.2).abs() < 1e-6);
 }

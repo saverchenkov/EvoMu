@@ -2058,7 +2058,7 @@ impl SystemHandle {
 
     pub fn has_active_overloaded_cycle_sync(&self, ship_id: BallId) -> bool {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .any(|c| c.ship_id == ship_id && c.is_overloaded)
     }
@@ -2069,7 +2069,7 @@ impl SystemHandle {
         sde: Option<&eve_sde::SdeRegistry>,
     ) -> Vec<BallId> {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .filter(|c| {
                 c.target_id == Some(target_ship_id)
