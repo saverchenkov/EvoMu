@@ -1563,17 +1563,9 @@ pub(super) async fn handle_get_container_contents(
     // password string (`AUTHZ-28`).
     let _location_id = rpc.opt_i64(1, "locationID")?;
     let kw_pw = crate::router::RpcArgs::new(&[], kwargs).opt_str(0, "password")?;
-    let pos_pw = match args.get(2) {
-        None | Some(PyRep::None) => None,
-        Some(PyRep::Integer(_)) => None,
-        Some(PyRep::String(s)) => Some(s.as_str()),
-        Some(_) => {
-            return Err(BridgeRpcError {
-                code: "InvalidArgument".into(),
-                message: "GetContainerContents arg 2 expected solarSystemID (integer) or password (string)".into(),
-                client_error: None,
-            });
-        }
+    let pos_pw = match rpc.args().get(2) {
+        None | Some(PyRep::None) | Some(PyRep::Integer(_)) => None,
+        _ => rpc.opt_str(2, "password")?,
     };
     let supplied_pw = kw_pw.or(pos_pw);
     crate::services::pve_crab_beacons::check_crab_loot_access(

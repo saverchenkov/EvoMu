@@ -1166,7 +1166,6 @@ pub(crate) fn snapshot_contains_entity_id(snap: &eve_db::WorldStateSnapshot, id:
         || snapshot_contains_extra_live_entity_id(snap, id)
         || snap.transient_item_attributes.contains_key(&id)
         || snap.module_online_states.contains_key(&id)
-        || snap.module_active_states.contains(&id)
         || snap.module_active_charges.contains_key(&id)
         || snap.ship_fit_inputs.contains_key(&id)
         || snap.weapon_banks.contains_key(&id)
