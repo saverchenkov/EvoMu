@@ -2517,6 +2517,8 @@ def manual_semantic_match(tokens_a: Sequence[str], tokens_b: Sequence[str]) -> b
 def _bundle_manual_semantic_sig(bundle: Dict[str, Any]) -> Optional[Tuple[str, List[str]]]:
     if not is_manual_report(bundle):
         return None
+    if classify_environment_fault(bundle) is not None:
+        return None
     if _get_bundle_trace(bundle).strip():
         return None
     if _extract_failing_rpc_identity(bundle) is not None:
@@ -2551,7 +2553,11 @@ def _lookup_recent_manual_issue(
     for entry in entries:
         if not isinstance(entry, dict):
             continue
+        if bool(entry.get("environment_fault")) or "[environment]" in str(entry.get("title") or "").lower():
+            continue
         raw_entry_group = str(entry.get("group") or "")
+        if raw_entry_group.strip().lower().startswith("environment:"):
+            continue
         entry_group = raw_entry_group
         if ":" in raw_entry_group:
             eg_parts = raw_entry_group.split(":", 2)
@@ -3021,9 +3027,11 @@ def _extract_failing_rpc_identity(bundle: Dict[str, Any]) -> Optional[Tuple[str,
                     if c_cls != "RPCError":
                         if best_cls == fallback_cls:
                             best_cls = c_cls
-                            if c_detail and not best_detail:
-                                best_detail = c_detail
-                        elif c_detail and not best_detail and (c_cls == best_cls or cand_txt is action_err):
+                            best_detail = c_detail
+                        elif cand_txt is action_err and c_cls != best_cls:
+                            best_cls = c_cls
+                            best_detail = c_detail
+                        elif c_detail and not best_detail and c_cls == best_cls:
                             best_detail = c_detail
                     elif not best_detail and c_detail and cand_txt in (action_err, desc_src):
                         best_detail = _normalize_exception_message(cand_txt).lower()[:120]
@@ -4270,7 +4278,13 @@ def _search_open_manual_semantic_issue(
         num = int(issue["number"])
         cand_title = str(issue.get("title") or "").strip()
         cand_body = str(issue.get("body") or "")
+        if "[environment]" in cand_title.lower() or re.search(
+            r"^\*\*Environment Fault:\*\*", cand_body, re.MULTILINE
+        ):
+            continue
         cand_sub, cand_kind, cand_clean_title = _parse_open_issue_category_and_title(cand_title, cand_body)
+        if cand_sub.lower() == "environment" or cand_kind == "environment":
+            continue
         if cand_kind not in _MANUAL_SYMPTOM_KINDS:
             continue
         meta = _extract_issue_raw_metadata(cand_body)

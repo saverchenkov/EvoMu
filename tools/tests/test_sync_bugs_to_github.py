@@ -4911,6 +4911,147 @@ class PlaytesterCanonicalDedupCooldownAndHygieneTests(unittest.TestCase):
             ("stationsvc", "dock", "ServerException", "stationtoofarfromgate"),
         )
 
+    def test_r4_rpc_prose_upgrade_and_manual_semantic_environment_isolation(self):
+        # 1. BF-R3-03: Upgrading from fallback_cls clears stale fallback prose, and action_error upgrades class+detail together.
+        prose_title_bundle = {
+            "report_source": "f12_manual",
+            "subsystem": "station",
+            "kind": "protocol_error",
+            "title": "[Bug Report][station] stationSvc.Dock: dock failed unexpectedly",
+            "action_error": "stationSvc.Dock: UserError('OutsideDockingPerimeter')",
+            "manual_report": {
+                "category_id": "station",
+                "category_name": "protocol_error",
+                "title": "[Bug Report][station] stationSvc.Dock: dock failed unexpectedly",
+            },
+        }
+        self.assertEqual(
+            sync_mod._extract_failing_rpc_identity(prose_title_bundle),
+            ("stationsvc", "dock", "UserError", "outsidedockingperimeter"),
+        )
+
+        mismatched_cls_bundle = {
+            "report_source": "f12_manual",
+            "subsystem": "station",
+            "kind": "protocol_error",
+            "title": "[Bug Report][station] stationSvc.Dock failed with RuntimeError('')",
+            "action_error": "stationSvc.Dock: ServerException('DockingDenied')",
+            "manual_report": {
+                "category_id": "station",
+                "category_name": "protocol_error",
+                "title": "[Bug Report][station] stationSvc.Dock failed with RuntimeError('')",
+            },
+        }
+        self.assertEqual(
+            sync_mod._extract_failing_rpc_identity(mismatched_cls_bundle),
+            ("stationsvc", "dock", "ServerException", "dockingdenied"),
+        )
+
+        desc_mismatch_only = {
+            "report_source": "f12_manual",
+            "subsystem": "station",
+            "kind": "protocol_error",
+            "title": "[Bug Report][station] stationSvc.Dock failed with RuntimeError('')",
+            "manual_report": {
+                "category_id": "station",
+                "category_name": "protocol_error",
+                "title": "[Bug Report][station] stationSvc.Dock failed with RuntimeError('')",
+                "description": "ValueError('unrelated inner validation detail')",
+            },
+        }
+        self.assertEqual(
+            sync_mod._extract_failing_rpc_identity(desc_mismatch_only),
+            ("stationsvc", "dock", "RuntimeError", ""),
+        )
+
+        # 2. BF-R3-04: Manual semantic dedup rejects [Environment] faults and skips OPEN [Environment] candidates + manual_recent.
+        env_manual_bundle = {
+            "schema_version": 1,
+            "report_source": "f12_manual",
+            "stack_hash": -77301,
+            "stack_key": "playtester:neocom:ui_state_desync",
+            "subsystem": "neocom",
+            "kind": "ui_state_desync",
+            "title": "Skill queue panel stayed blank after click",
+            "trace": "",
+            "handshake": {"client_boot_build": 9999999, "server_build": 3698585, "build_mismatch": True},
+            "manual_report": {
+                "category_id": "neocom",
+                "category_name": "ui_state_desync",
+                "title": "Skill queue panel stayed blank after click",
+                "description": "UI remained blank",
+            },
+            "session": {"character_id": 90000001},
+        }
+        real_manual_bundle = {
+            "schema_version": 1,
+            "report_source": "f12_manual",
+            "stack_hash": -77302,
+            "stack_key": "playtester:neocom:ui_state_desync",
+            "subsystem": "neocom",
+            "kind": "ui_state_desync",
+            "title": "Skill queue panel stayed blank after click",
+            "trace": "",
+            "server_request_count": 5,
+            "gateway_request_count": 5,
+            "manual_report": {
+                "category_id": "neocom",
+                "category_name": "ui_state_desync",
+                "title": "Skill queue panel stayed blank after click",
+                "description": "UI remained blank",
+            },
+            "session": {"character_id": 90000001},
+        }
+        self.assertIsNone(sync_mod._bundle_manual_semantic_sig(env_manual_bundle))
+        real_sig = sync_mod._bundle_manual_semantic_sig(real_manual_bundle)
+        self.assertIsNotNone(real_sig)
+
+        mixed_open_manual = [
+            {
+                "number": 931,
+                "state": "OPEN",
+                "title": "[Environment] Client/server build mismatch (client=9999999, server=3698585)",
+                "body": (
+                    "**Environment Fault:** `build_mismatch` (`env:build_mismatch`)\n"
+                    "**Category:** `ui_state_desync` (`neocom`)\n\n"
+                    "Skill queue panel stayed blank after click"
+                ),
+            },
+            {
+                "number": 932,
+                "state": "OPEN",
+                "title": "[Bug Report][neocom] Skill queue panel stayed blank after click",
+                "body": (
+                    "**Category:** `ui_state_desync` (`neocom`)\n\n"
+                    "<details>\n<summary><b>🔍 Raw Session &amp; Diagnostics Metadata</b></summary>\n\n"
+                    "```json\n{}\n```\n</details>"
+                ),
+            },
+        ]
+        with mock.patch.object(sync_mod.subprocess, "run", return_value=mock.MagicMock(stdout=json.dumps(mixed_open_manual[:1]))):
+            self.assertIsNone(sync_mod._search_open_manual_semantic_issue("saverchenkov/EvoMu", real_sig))
+        with mock.patch.object(sync_mod.subprocess, "run", return_value=mock.MagicMock(stdout=json.dumps(mixed_open_manual))):
+            self.assertEqual(sync_mod._search_open_manual_semantic_issue("saverchenkov/EvoMu", real_sig), (932, "OPEN"))
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_p = Path(td) / "issue_cache.json"
+            fake_gh_env_man = FakeGitHubCLI()
+            with mock.patch.object(sync_mod, "check_gh_installed", return_value=True), mock.patch.object(
+                sync_mod.subprocess, "run", side_effect=fake_gh_env_man
+            ):
+                num_env = sync_mod.create_or_update_issue(
+                    "saverchenkov/EvoMu", env_manual_bundle, cache_file=cache_p
+                )
+                num_real = sync_mod.create_or_update_issue(
+                    "saverchenkov/EvoMu", real_manual_bundle, cache_file=cache_p
+                )
+            self.assertEqual(len(fake_gh_env_man.created_issues), 2)
+            self.assertNotEqual(num_env, num_real)
+            cache_data = json.loads(cache_p.read_text(encoding="utf-8"))
+            recent_nums = [e.get("number") for e in (cache_data.get("manual_recent") or {}).get("saverchenkov/EvoMu") or []]
+            self.assertNotIn(num_env, recent_nums)
+            self.assertIn(num_real, recent_nums)
+
 
 if __name__ == "__main__":
     unittest.main()

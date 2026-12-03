@@ -7596,6 +7596,7 @@ class PlaytesterBugOracle:
         # Recover RPC call details from step flight_recorder when evaluating a traceback or action_error string.
         picked_raw_err = ""
         picked_kwargs: Dict[str, Any] = {}
+        picked_from_fr = False
         need_rpc_meta = (not service or not method or raw_args is None)
         has_dict_vals = bool(cls._extract_user_error_dict(raw_err))
         if (need_rpc_meta or not has_dict_vals) and isinstance(flight_recorder, dict):
@@ -7605,7 +7606,12 @@ class PlaytesterBugOracle:
                 [
                     c
                     for c in (flight_recorder.get("macho_calls") or ())
-                    if isinstance(c, dict) and str(c.get("status") or "").upper() == "ERR"
+                    if isinstance(c, dict)
+                    and (
+                        str(c.get("status") or "").upper().startswith("ERR")
+                        or "USERERROR" in str(c.get("status") or "").upper()
+                        or bool(str(c.get("error") or "").strip())
+                    )
                 ],
             ):
                 for entry in seq_list:
@@ -7613,7 +7619,10 @@ class PlaytesterBugOracle:
                         continue
                     e_key = cls.extract_user_error_key(entry)
                     e_canon = cls._resolve_state_checked_canonical_key(e_key, str(entry.get("error") or ""))
-                    if e_canon == canonical_key:
+                    if (
+                        e_canon == canonical_key
+                        or (canonical_key == "ModuleFitFailed" and (e_key or "").strip().lower() == "modulefitfailed")
+                    ):
                         candidates.append(entry)
             populated_cands = [
                 c
@@ -7637,6 +7646,7 @@ class PlaytesterBugOracle:
             }
             if len(uniq_sigs) == 1 and populated_cands:
                 pick = populated_cands[0]
+                picked_from_fr = True
                 if not service:
                     service = str(pick.get("service") or "").strip()
                 if not method:
@@ -8609,6 +8619,18 @@ class PlaytesterBugOracle:
             "is_overload_rpc": is_overload_rpc,
             "is_module_context": is_module_context,
             "is_lock_call": is_lock_call,
+            "has_rpc_metadata": bool(
+                (service or method)
+                and (
+                    raw_args is not None
+                    or bool(kw_dict)
+                    or picked_from_fr
+                    or (
+                        isinstance(ctx_err, dict)
+                        and any(k in ctx_err for k in ("args", "args_summary", "kwargs", "flag", "flag_id"))
+                    )
+                )
+            ),
             "kwargs": dict(kw_dict) if isinstance(kw_dict, dict) else {},
             "action": act,
             "dict_vals": dict_vals,
@@ -9038,6 +9060,7 @@ class PlaytesterBugOracle:
             return False, None
 
         ov_entries = space.get("overview_entries") if isinstance(space.get("overview_entries"), list) else []
+        in_nearby = False
         matched_non_dockable = False
         for b in balls:
             if not isinstance(b, dict):
@@ -9046,7 +9069,8 @@ class PlaytesterBugOracle:
             bcat = cls._coerce_nonneg_int(b.get("category_id"))
             bgrp = cls._coerce_nonneg_int(b.get("group_id"))
             if bid == req_tid:
-                if bcat in (3, 65) or bgrp == 15:
+                in_nearby = True
+                if bcat in (3, 65) or bgrp in (15, 1657, 1404, 1406, 4644):
                     return False, None
                 if (bcat or 0) > 0 or (bgrp or 0) > 0:
                     matched_non_dockable = True
@@ -9059,7 +9083,7 @@ class PlaytesterBugOracle:
                 in_overview = True
                 ocat = cls._coerce_nonneg_int(oe.get("category_id"))
                 ogrp = cls._coerce_nonneg_int(oe.get("group_id"))
-                if ocat in (3, 65) or ogrp == 15:
+                if ocat in (3, 65) or ogrp in (15, 1657, 1404, 1406, 4644):
                     return False, None
                 if (ocat or 0) > 0 or (ogrp or 0) > 0:
                     matched_non_dockable = True
@@ -9070,7 +9094,7 @@ class PlaytesterBugOracle:
             if not cls._is_space_grid_complete(space, by_id=True):
                 return False, None
             bp_ids = space.get("ballpark_item_ids") if isinstance(space.get("ballpark_item_ids"), list) else []
-            if in_overview or any(cls._coerce_positive_int(x) == req_tid for x in bp_ids):
+            if in_nearby or in_overview or any(cls._coerce_positive_int(x) == req_tid for x in bp_ids):
                 return False, None
             has_loaded_system_context = len(balls) >= 3 or any(
                 isinstance(b, dict) and (cls._coerce_nonneg_int(b.get("category_id")) in (3, 65) or cls._coerce_nonneg_int(b.get("group_id")) in (10, 15))
@@ -11891,6 +11915,7 @@ class PlaytesterBugOracle:
                         ctx_flag == flag_n
                         or (
                             ctx_flag in (None, 0)
+                            and bool(ctx.get("has_rpc_metadata"))
                             and has_mods_list
                             and rack_counts[slot_rack] >= live_cap
                         )
@@ -17556,6 +17581,7 @@ class PlaytesterBugOracle:
         incidents: List[Dict[str, Any]] = []
         self.last_unseen_tracebacks = []
         self.last_suppressed_tracebacks = []
+        non_benign_macho_excs: List[Any] = []
 
         # 1. Hard client Python traceback (hook-reported deduplicated log_exceptions, plus any unseen
         # traceback block in client_tracebacks.log not already seen in this client session)
@@ -17665,6 +17691,12 @@ class PlaytesterBugOracle:
                 non_benign_macho_excs.append(e)
             if fr_quasar_errs or non_benign_macho_excs:
                 sample = (fr_quasar_errs + non_benign_macho_excs)[0]
+                scoped_sample_fr: List[Dict[str, Any]] = []
+                if isinstance(sample, dict):
+                    sample_norm = dict(sample)
+                    if not sample_norm.get("error") and sample_norm.get("message"):
+                        sample_norm["error"] = str(sample_norm.get("message") or "").strip()
+                    scoped_sample_fr = [self._serialize_flight_call(sample_norm)]
                 is_quasar_err = bool(fr_quasar_errs) or (
                     isinstance(sample, dict) and str(sample.get("kind") or "").lower() == "quasar"
                 )
@@ -17691,6 +17723,7 @@ class PlaytesterBugOracle:
                         "summary": json.dumps(sample),
                         "traceback": new_tb,
                         "action_error": act_err_s,
+                        "scoped_flight_recorder": scoped_sample_fr,
                     }
                 )
 
@@ -17977,6 +18010,25 @@ class PlaytesterBugOracle:
             for mc in fr_raw_for_key.get("macho_calls") or []
             if isinstance(mc, dict)
         ]
+        ok_fr_calls_for_key = [
+            c for c in fr_calls_for_key if not sync_bugs_to_github._is_failing_flight_call(c)
+        ]
+        fr_calls_non_exempt: List[Dict[str, Any]] = []
+        for mc in fr_raw_for_key.get("macho_calls") or []:
+            if not isinstance(mc, dict):
+                continue
+            ser_mc = self._serialize_flight_call(mc)
+            if sync_bugs_to_github._is_failing_flight_call(ser_mc):
+                ok_mc, _ = self.classify_expected_user_error(
+                    mc,
+                    expected_text,
+                    ui_state=step_ui_state,
+                    action=step_action,
+                    flight_recorder=fr,
+                )
+                if ok_mc:
+                    continue
+            fr_calls_non_exempt.append(ser_mc)
         telemetry_for_key = self._session_telemetry_payload(ui_snapshot=ui_snapshot)
         for inc in incidents:
             act_err_txt = str(inc.get("action_error") or "").strip()
@@ -17999,6 +18051,16 @@ class PlaytesterBugOracle:
                 err_fp = "err:" + hashlib.sha256(f"{tb_fp}:{act_err_txt[:140]}".encode("utf-8")).hexdigest()[:16]
 
             clean_title_for_key = inc["title"].replace("[Playtester]", "").strip()
+            inc_kind = str(inc.get("kind") or "").strip().lower()
+            if inc_kind == "protocol_error":
+                scoped_inc_fr = list(inc.get("scoped_flight_recorder") or [])
+                disk_inc_fr = ok_fr_calls_for_key + scoped_inc_fr
+            elif inc_kind == "client_traceback":
+                scoped_inc_fr = []
+                disk_inc_fr = fr_calls_non_exempt
+            else:
+                scoped_inc_fr = []
+                disk_inc_fr = ok_fr_calls_for_key
             bundle_view = {
                 "fingerprint": fingerprint,
                 "stack_key": f"playtester:{inc['subsystem']}:{inc['kind']}",
@@ -18010,7 +18072,7 @@ class PlaytesterBugOracle:
                 "summary": inc["summary"],
                 "traceback": inc["traceback"],
                 "action_error": act_err_txt,
-                "flight_recorder": fr_calls_for_key,
+                "flight_recorder": scoped_inc_fr,
                 **telemetry_for_key,
                 "manual_report": {
                     "category_id": inc["subsystem"],
@@ -18081,7 +18143,6 @@ class PlaytesterBugOracle:
                 continue
             manual_sem_entry: Optional[Dict[str, Any]] = None
             known_manual = self.memory.data.setdefault("filed_manual_signatures", [])
-            inc_kind = str(inc.get("kind") or "").strip().lower()
             if not chosen_frames and inc_kind in sync_bugs_to_github._MANUAL_SYMPTOM_KINDS:
                 sem_tokens = sync_bugs_to_github.extract_manual_semantic_tokens(norm_title)
                 if len(sem_tokens) >= 3:
@@ -18140,12 +18201,6 @@ class PlaytesterBugOracle:
             fp_i64 = fp_u64 - (1 << 64) if fp_u64 >= (1 << 63) else fp_u64
             clean_title = inc["title"].replace("[Playtester]", "").strip()
             sess_raw = ui_snapshot.get("session") or {}
-            fr_raw = (exec_res.get("flight_recorder") or {}) if isinstance(exec_res, dict) else {}
-            fr_calls = [
-                self._serialize_flight_call(mc)
-                for mc in fr_raw.get("macho_calls") or []
-                if isinstance(mc, dict)
-            ]
             telemetry_payload = self._session_telemetry_payload(ui_snapshot=ui_snapshot)
             manual_report: Dict[str, Any] = {
                 "report_key": f"playtester_step{step_num:04d}_{fingerprint}",
@@ -18169,7 +18224,7 @@ class PlaytesterBugOracle:
                 "trace": inc["traceback"] or "",
                 "report_source": "f12_manual",
                 "manual_report": manual_report,
-                "flight_recorder": fr_calls,
+                "flight_recorder": disk_inc_fr,
                 **telemetry_payload,
                 "timestamp": utc_now_iso(),
                 "git_head": git_head,
