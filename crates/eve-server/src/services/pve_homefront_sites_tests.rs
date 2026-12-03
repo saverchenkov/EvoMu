@@ -497,7 +497,7 @@ mod multi_role_unit_tests {
         // 5. Abyssal Artifact Recovery (10346): 9 waves + warp bubble disperse/respawn + (4/5)^3 scaling (n=2 -> 69,120,000)
         let aar_probe = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_346).expect("spawn Abyssal probe");
         enter_hf_gate_at_site(&ctx, &venture, aar_probe.instance_id).await.unwrap();
-        let probe_bubble_id = 1_897_800_000 + aar_probe.instance_id * 100 + 9;
+        let probe_bubble_id = aar_warp_bubble_id(aar_probe.instance_id);
         assert!(
             sys_h.remove_warp_bubble(probe_bubble_id).await.unwrap(),
             "AAR gate entry must spawn a live WarpBubble in SystemHandle"
@@ -525,7 +525,7 @@ mod multi_role_unit_tests {
         });
         let _ = ctx.drain_notifications_for_char(v_cid);
         let _ = ctx.drain_notifications_for_char(d_cid);
-        let bubble_id = 1_897_800_000 + aar_state.instance_id * 100 + 9;
+        let bubble_id = aar_warp_bubble_id(aar_state.instance_id);
         for w in 1..=9_u8 {
             let mid = abyssal_clear_wave(&ctx, &venture, aar_state.instance_id, 324, 0.0, w % 2 == 1)
                 .await
@@ -1722,9 +1722,8 @@ mod multi_role_unit_tests {
         let view1 = sys_h1.view();
         let pre_rec = get_homefront_runtime_record(&ctx1, raid.instance_id).unwrap();
         let boss_id = pre_rec.dispatch_boss_ball_id;
-        let base_obj = 1_897_800_000 + raid.instance_id.saturating_mul(100);
-        let escorts: Vec<i64> = (20_i64..30)
-            .map(|o| base_obj + o)
+        let escorts: Vec<i64> = pocket_escort_ball_ids_of(&pre_rec, None, Some(&view1))
+            .into_iter()
             .filter(|id| view1.balls.contains_key(id))
             .collect();
         assert!(view1.balls.contains_key(&boss_id));
@@ -2275,6 +2274,8 @@ mod multi_role_unit_tests {
                     role_hints: Vec::new(),
                 },
             );
+            // RT-30: Real recorded combat damage (not a synthetic kill-only credit) qualifies the pilot.
+            ensure_contribution(r, 990_001).damage_dealt += 2_000.0;
             let relay_id = match &mut r.progress {
                 HomefrontProgressRecord::SuspiciousSignal {
                     relay_ball_id,
@@ -3537,40 +3538,50 @@ mod multi_role_unit_tests {
             depot_id,
             outer_beacon_id,
             outer_gate_id,
-        ) = ctx.db.with_snapshot(|snap| {
-            let rec = &snap.dungeon_runtime.homefront_runtimes[&raid.instance_id];
-            let pos = DVec3::from_array(rec.pocket_position);
-            let base_obj = 1_897_800_000 + raid.instance_id.saturating_mul(100);
-            let escorts: Vec<(i64, TypeId, DVec3)> = rec
-                .blueprint
-                .escort_wave_type_ids
-                .iter()
+        ) = ctx.db.with_mut_snapshot(|snap| {
+            let (pos, esc_tids, boss_id, boss_tid, fid, did, ob_id, og_id) = {
+                let rec = &snap.dungeon_runtime.homefront_runtimes[&raid.instance_id];
+                let pos = DVec3::from_array(rec.pocket_position);
+                let (fid, did) = match &rec.progress {
+                    HomefrontProgressRecord::Raid {
+                        freighter_ball_id,
+                        delivery_depot_ball_id,
+                        ..
+                    } => (*freighter_ball_id, *delivery_depot_ball_id),
+                    _ => unreachable!(),
+                };
+                (
+                    pos,
+                    rec.blueprint.escort_wave_type_ids.clone(),
+                    rec.dispatch_boss_ball_id,
+                    rec.blueprint.dispatch_commander_type_id,
+                    fid,
+                    did,
+                    rec.outer_beacon_ball_id,
+                    rec.outer_gate_ball_id,
+                )
+            };
+            let escorts: Vec<(i64, TypeId, DVec3)> = esc_tids
+                .into_iter()
                 .enumerate()
-                .map(|(idx, &tid)| {
+                .map(|(idx, tid)| {
+                    snap.next_entity_id += 1;
                     (
-                        base_obj + 20 + (idx as i64),
+                        snap.next_entity_id,
                         tid,
                         pos + DVec3::new(3_000.0 + (idx as f64) * 1_500.0, -2_000.0, 0.0),
                     )
                 })
                 .collect();
-            let (fid, did) = match &rec.progress {
-                HomefrontProgressRecord::Raid {
-                    freighter_ball_id,
-                    delivery_depot_ball_id,
-                    ..
-                } => (*freighter_ball_id, *delivery_depot_ball_id),
-                _ => unreachable!(),
-            };
             (
-                rec.dispatch_boss_ball_id,
-                rec.blueprint.dispatch_commander_type_id,
+                boss_id,
+                boss_tid,
                 pos + DVec3::new(0.0, 0.0, 2_500.0),
                 escorts,
                 fid,
                 did,
-                rec.outer_beacon_ball_id,
-                rec.outer_gate_ball_id,
+                ob_id,
+                og_id,
             )
         });
         assert!(!escorts.is_empty(), "Raid blueprint must seed at least one escort");
@@ -3634,7 +3645,11 @@ mod multi_role_unit_tests {
                 .unwrap();
             rec.pocket_spawned = true;
             rec.pocket_spawn_in_flight = false;
-            rec.spawned_ball_ids.clear();
+            // Counter-allocated escorts and boss are recorded atomically in `claim_res` before
+            // balls spawn; keep only those partial IDs here to test recovery of missing anchors.
+            rec.spawned_ball_ids = std::iter::once(boss_id)
+                .chain(escorts.iter().map(|&(eid, _, _)| eid))
+                .collect();
         });
 
         crate::services::pve_homefront_runtime::reconcile_homefront_pocket_after_restart_sync(
@@ -3672,6 +3687,7 @@ mod multi_role_unit_tests {
         assert!((mid_rec.contributions[&pilot_id].damage_dealt - 500.0).abs() < 1e-6);
 
         if let Some(&(esc1_id, _, _)) = escorts.get(1) {
+            on_homefront_combat_damage_event_sync(&ctx, Some(pilot_id), ship_id, esc1_id, 500.0);
             let killed = on_homefront_entity_destroyed_core(
                 &ctx.systems,
                 &ctx.db,
@@ -4179,6 +4195,1109 @@ mod multi_role_unit_tests {
         };
         let rt = db.with_mut_snapshot(|snap| build_runtime_record_in_snap(snap, &sde, &site, 0));
         assert_eq!(rt.blueprint.difficulty, 4);
+    }
+
+    #[tokio::test]
+    async fn homefront_r17_failed_gate_relocation_never_records_pilot_entry() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let sys_h = ctx.systems.get_or_spawn(sys_id);
+        let pilot_id = 992_001_i64;
+        let ship_id = 892_001_i64;
+        let pilot = seed_hf_pilot(&ctx, 8101, pilot_id, ship_id, 621, sys_id, &[]).await;
+        let site = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_238).expect("spawn Aid");
+        sys_h
+            .set_ball_position(ship_id, site.site_position + DVec3::new(300.0, 0.0, 0.0))
+            .await;
+
+        let orig_item_pos = ctx
+            .db
+            .with_snapshot(|snap| snap.item_positions.get(&ship_id).copied());
+
+        // 1. Injected actor relocation error aborts gate activation BEFORE recording pilot entry.
+        let injected_err = activate_homefront_acceleration_gate_with_relocator(
+            &ctx,
+            &pilot,
+            site.instance_id,
+            |_sys_h, sid, cid, s_id, _inst, _orig, _landing| async move {
+                Err(BridgeRpcError::ship_not_in_space(
+                    sid,
+                    Some(cid),
+                    Some(s_id),
+                    "homefront_site",
+                    "simulated gate relocation failure",
+                ))
+            },
+        )
+        .await
+        .expect_err("failed relocation must fail gate activation");
+        assert_eq!(injected_err.code, "ShipNotInSpace");
+        let rec_after_inj = get_homefront_runtime_record(&ctx, site.instance_id).unwrap();
+        assert!(!rec_after_inj.started);
+        assert!(rec_after_inj.entered_pilots.is_empty());
+        assert!(rec_after_inj.contributions.is_empty());
+        assert!(!rec_after_inj.pocket_spawned);
+        assert_eq!(
+            ctx.db
+                .with_snapshot(|snap| snap.item_positions.get(&ship_id).copied()),
+            orig_item_pos
+        );
+
+        // 2. Real relocator fails cleanly when the pilot's ship ball is missing from SystemHandle.
+        sys_h.try_remove_ball(ship_id);
+        let _ = sys_h.get_ball_snapshot(ship_id).await;
+        let missing_err =
+            activate_homefront_acceleration_gate(&ctx, &pilot, site.instance_id)
+                .await
+                .expect_err("missing ship ball must fail gate activation");
+        assert_eq!(missing_err.code, "ShipNotInSpace");
+        let rec_after_missing = get_homefront_runtime_record(&ctx, site.instance_id).unwrap();
+        assert!(!rec_after_missing.started);
+        assert!(rec_after_missing.entered_pilots.is_empty());
+        assert!(rec_after_missing.contributions.is_empty());
+        assert!(!rec_after_missing.pocket_spawned);
+    }
+
+    #[tokio::test]
+    async fn homefront_rt21_failed_db_tx_spawns_zero_orphan_balls() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let sys_h = ctx.systems.get_or_spawn(sys_id);
+
+        // 1. Raid pocket spawn DB TX failure must spawn 0 depot/freighter/boss/escort balls.
+        let raid = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_347).expect("spawn Raid");
+        let before_raid_balls: std::collections::BTreeSet<i64> =
+            sys_h.view().balls.keys().copied().collect();
+        ctx.db
+            .set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
+        spawn_or_reconcile_pocket_entities_with_handle(&ctx, &sys_h, raid.instance_id, false);
+        let _ = sys_h.get_ball_snapshot(raid.beacon_ball_id).await;
+        let after_raid_balls: std::collections::BTreeSet<i64> =
+            sys_h.view().balls.keys().copied().collect();
+        assert_eq!(
+            after_raid_balls, before_raid_balls,
+            "failed Raid pocket DB TX must spawn 0 space balls"
+        );
+        let raid_rec = get_homefront_runtime_record(&ctx, raid.instance_id).unwrap();
+        assert!(!raid_rec.pocket_spawned);
+        assert!(!raid_rec.pocket_spawn_in_flight);
+
+        // 2. Salvage Research pocket spawn DB TX failure must spawn 0 wreck/werpost balls.
+        let sal = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_713).expect("spawn Salvage");
+        let before_sal_balls: std::collections::BTreeSet<i64> =
+            sys_h.view().balls.keys().copied().collect();
+        ctx.db
+            .set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
+        spawn_or_reconcile_pocket_entities_with_handle(&ctx, &sys_h, sal.instance_id, false);
+        let _ = sys_h.get_ball_snapshot(sal.beacon_ball_id).await;
+        let after_sal_balls: std::collections::BTreeSet<i64> =
+            sys_h.view().balls.keys().copied().collect();
+        assert_eq!(
+            after_sal_balls, before_sal_balls,
+            "failed Salvage pocket DB TX must spawn 0 space balls"
+        );
+
+        // 3. AAR Basileus/Cache tick DB TX failure must not spawn orphan balls or set basileus_spawned.
+        let pilot_id = 992_011_i64;
+        let ship_id = 892_011_i64;
+        let pilot = seed_hf_pilot(&ctx, 8111, pilot_id, ship_id, 32_880, sys_id, &[]).await;
+        let aar = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_346).expect("spawn AAR");
+        enter_hf_gate_at_site(&ctx, &pilot, aar.instance_id)
+            .await
+            .expect("enter AAR");
+        ctx.db.with_mut_snapshot(|snap| {
+            let rec = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&aar.instance_id)
+                .unwrap();
+            if let HomefrontProgressRecord::AbyssalArtifactRecovery {
+                setup_remaining_secs,
+                evacuation_active,
+                extraction_window_secs,
+                basileus_spawned,
+                ..
+            } = &mut rec.progress
+            {
+                *setup_remaining_secs = 0;
+                *evacuation_active = true;
+                *extraction_window_secs = 2;
+                *basileus_spawned = false;
+            }
+        });
+        sys_h.step_manual(5.0).await.unwrap();
+        let before_bas_balls: std::collections::BTreeSet<i64> =
+            sys_h.view().balls.keys().copied().collect();
+        ctx.db
+            .set_fault_plan_for_test(eve_db::TxFaultPlan::FailAtCommit);
+        tick_homefront_operations_sync(&ctx);
+        let _ = sys_h.get_ball_snapshot(ship_id).await;
+        let after_fail_balls: std::collections::BTreeSet<i64> =
+            sys_h.view().balls.keys().copied().collect();
+        assert_eq!(
+            after_fail_balls, before_bas_balls,
+            "failed AAR tick DB TX must spawn 0 Basileus/Cache balls"
+        );
+        let aar_after_fail = get_homefront_runtime_record(&ctx, aar.instance_id).unwrap();
+        assert!(matches!(
+            aar_after_fail.progress,
+            HomefrontProgressRecord::AbyssalArtifactRecovery {
+                basileus_spawned: false,
+                basileus_ball_id: None,
+                cache_ball_id: None,
+                ..
+            }
+        ));
+
+        // 4. Subsequent normal tick commits cleanly and spawns both Basileus and Cache.
+        tick_homefront_operations_sync(&ctx);
+        let _ = sys_h.get_ball_snapshot(ship_id).await;
+        let aar_ok = get_homefront_runtime_record(&ctx, aar.instance_id).unwrap();
+        let (bid, cid) = match aar_ok.progress {
+            HomefrontProgressRecord::AbyssalArtifactRecovery {
+                basileus_spawned: true,
+                basileus_ball_id: Some(b),
+                cache_ball_id: Some(c),
+                ..
+            } => (b, c),
+            other => panic!("expected committed Basileus + Cache, got {other:?}"),
+        };
+        let view = sys_h.view();
+        assert!(view.balls.contains_key(&bid));
+        assert!(view.balls.contains_key(&cid));
+    }
+
+    #[tokio::test]
+    async fn homefront_rt23_hauler_tackle_latched_before_death_prevents_escape_race() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let sys_h = ctx.systems.get_or_spawn(sys_id);
+        let pilot_id = 992_021_i64;
+        let ship_id = 892_021_i64;
+        let pilot = seed_hf_pilot(&ctx, 8121, pilot_id, ship_id, 621, sys_id, &[]).await;
+        let raid = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_347).expect("spawn Raid");
+        enter_hf_gate_at_site(&ctx, &pilot, raid.instance_id)
+            .await
+            .expect("enter Raid");
+
+        let hauler1 = match get_homefront_runtime_record(&ctx, raid.instance_id)
+            .unwrap()
+            .progress
+        {
+            HomefrontProgressRecord::Raid {
+                active_hauler_ball_id: Some(hid),
+                ..
+            } => hid,
+            other => panic!("expected active hauler, got {other:?}"),
+        };
+
+        // Scramble hauler in live ballpark, deal non-fatal damage BEFORE any 1 Hz tick, then
+        // remove the ball BEFORE destruction hook (simulating death-pipeline removal race).
+        let _ = sys_h
+            .modify_combat_state(hauler1, |cs| {
+                cs.warp_scramble_strength = 2;
+            })
+            .await;
+        on_homefront_combat_damage_event_sync(&ctx, Some(pilot_id), ship_id, hauler1, 500.0);
+        assert!(matches!(
+            get_homefront_runtime_record(&ctx, raid.instance_id)
+                .unwrap()
+                .progress,
+            HomefrontProgressRecord::Raid {
+                active_hauler_tackled: true,
+                ..
+            }
+        ));
+        sys_h.try_remove_ball(hauler1);
+        let _ = sys_h.get_ball_snapshot(hauler1).await;
+        assert!(on_homefront_entity_destroyed_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            sys_id,
+            hauler1,
+            Some(pilot_id),
+        )
+        .await
+        .is_some());
+
+        let (hauler2, destroyed1, escaped1, dropped1) =
+            match get_homefront_runtime_record(&ctx, raid.instance_id)
+                .unwrap()
+                .progress
+            {
+                HomefrontProgressRecord::Raid {
+                    active_hauler_ball_id: Some(h2),
+                    haulers_destroyed,
+                    haulers_escaped,
+                    cargo_dropped,
+                    ..
+                } => (h2, haulers_destroyed, haulers_escaped, cargo_dropped),
+                other => panic!("expected replacement hauler, got {other:?}"),
+            };
+        assert_eq!(destroyed1, 1);
+        assert_eq!(escaped1, 0);
+        assert_eq!(dropped1, 1);
+
+        // Untackled hauler killed without tackle counts as escaped and drops no crate.
+        sys_h.try_remove_ball(hauler2);
+        let _ = sys_h.get_ball_snapshot(hauler2).await;
+        assert!(on_homefront_entity_destroyed_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            sys_id,
+            hauler2,
+            Some(pilot_id),
+        )
+        .await
+        .is_some());
+        let (hauler3, escaped2) = match get_homefront_runtime_record(&ctx, raid.instance_id)
+            .unwrap()
+            .progress
+        {
+            HomefrontProgressRecord::Raid {
+                active_hauler_ball_id: Some(h3),
+                haulers_escaped,
+                ..
+            } => (h3, haulers_escaped),
+            other => panic!("expected hauler 3, got {other:?}"),
+        };
+        assert_eq!(escaped2, 1);
+
+        // Explicit tackle latch hook + idempotent 0-write repeat call + explicit pre-destroy flag.
+        on_homefront_hauler_tackled_sync(&ctx, sys_id, hauler3);
+        let tx_after_latch = ctx.db.tx_commit_count();
+        on_homefront_hauler_tackled_sync(&ctx, sys_id, hauler3);
+        assert_eq!(
+            ctx.db.tx_commit_count(),
+            tx_after_latch,
+            "repeat tackle latch on already-tackled hauler must commit 0 DB writes"
+        );
+        sys_h.try_remove_ball(hauler3);
+        let _ = sys_h.get_ball_snapshot(hauler3).await;
+        assert!(on_homefront_entity_destroyed_with_tackle_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            sys_id,
+            hauler3,
+            Some(pilot_id),
+            Some(true),
+        )
+        .await
+        .is_some());
+        assert!(matches!(
+            get_homefront_runtime_record(&ctx, raid.instance_id)
+                .unwrap()
+                .progress,
+            HomefrontProgressRecord::Raid {
+                haulers_destroyed: 2,
+                cargo_dropped: 2,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn homefront_rt24_kill_triggered_aar_wave_registers_all_escort_ai_immediately() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let _sys_h = ctx.systems.get_or_spawn(sys_id);
+        let pilot_id = 992_031_i64;
+        let ship_id = 892_031_i64;
+        let pilot = seed_hf_pilot(&ctx, 8131, pilot_id, ship_id, 32_880, sys_id, &[]).await;
+        let aar = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_346).expect("spawn AAR");
+        enter_hf_gate_at_site(&ctx, &pilot, aar.instance_id)
+            .await
+            .expect("enter AAR");
+
+        let (wave1_hostiles, hostile_faction_id, damage_profile) = ctx.db.with_mut_snapshot(|snap| {
+            let rec = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&aar.instance_id)
+                .unwrap();
+            let hostiles = match &mut rec.progress {
+                HomefrontProgressRecord::AbyssalArtifactRecovery {
+                    mutanite_units_remaining,
+                    wave_hostile_ball_ids,
+                    ..
+                } => {
+                    *mutanite_units_remaining = 0;
+                    wave_hostile_ball_ids.clone()
+                }
+                _ => unreachable!(),
+            };
+            (
+                hostiles,
+                rec.blueprint.hostile_faction_id,
+                rec.blueprint.damage_profile,
+            )
+        });
+        assert!(!wave1_hostiles.is_empty());
+
+        // Kill all wave 1 hostiles directly WITHOUT invoking tick_homefront_operations_sync.
+        for &hid in &wave1_hostiles {
+            on_homefront_combat_damage_event_sync(&ctx, Some(pilot_id), ship_id, hid, 1_500.0);
+            assert!(on_homefront_entity_destroyed_core(
+                &ctx.systems,
+                &ctx.db,
+                &ctx.sde,
+                sys_id,
+                hid,
+                Some(pilot_id),
+            )
+            .await
+            .is_some());
+        }
+
+        let wave2_rec = get_homefront_runtime_record(&ctx, aar.instance_id).unwrap();
+        let wave2_hostiles = match &wave2_rec.progress {
+            HomefrontProgressRecord::AbyssalArtifactRecovery {
+                current_wave: 2,
+                wave_hostile_ball_ids,
+                ..
+            } => wave_hostile_ball_ids.clone(),
+            other => panic!("expected wave 2 after kill-triggered clear, got {other:?}"),
+        };
+        assert!(!wave2_hostiles.is_empty());
+
+        let live_npcs = crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, sys_id);
+        for &old_id in &wave1_hostiles {
+            assert!(
+                !live_npcs.iter().any(|n| n.ball_id == old_id),
+                "prior wave escort AI {old_id} must be removed on wave transition"
+            );
+        }
+        for &new_id in &wave2_hostiles {
+            let npc = live_npcs
+                .iter()
+                .find(|n| n.ball_id == new_id)
+                .unwrap_or_else(|| {
+                    panic!("wave 2 escort {new_id} must have ExtendedNpcEntity AI registered immediately without waiting for tick")
+                });
+            assert_eq!(npc.faction_id, hostile_faction_id);
+            let expected_dv = DamageVector::new(
+                damage_profile[0] * HOMEFRONT_AAR_ESCORT_DPS,
+                damage_profile[1] * HOMEFRONT_AAR_ESCORT_DPS,
+                damage_profile[2] * HOMEFRONT_AAR_ESCORT_DPS,
+                damage_profile[3] * HOMEFRONT_AAR_ESCORT_DPS,
+            );
+            assert!((npc.damage_vector.em - expected_dv.em).abs() < 1e-6);
+            assert!((npc.damage_vector.thermal - expected_dv.thermal).abs() < 1e-6);
+            assert!((npc.damage_vector.kinetic - expected_dv.kinetic).abs() < 1e-6);
+            assert!((npc.damage_vector.explosive - expected_dv.explosive).abs() < 1e-6);
+        }
+    }
+
+    #[tokio::test]
+    async fn homefront_rt25_kill_and_non_kill_completions_emit_lp_change_and_clear_npc_ai() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let _sys_h = ctx.systems.get_or_spawn(sys_id);
+        let now = ctx.now_unix();
+
+        let pilot_id = 992_041_i64;
+        let ship_id = 892_041_i64;
+        let pilot = seed_hf_pilot(&ctx, 8141, pilot_id, ship_id, 621, sys_id, &[]).await;
+        let uid = pilot.user_id.unwrap();
+        ctx.db
+            .acquire_online_lock(uid, 8141, Some(pilot_id), true, now)
+            .expect("online lock");
+
+        // 1. Kill-triggered completion (Suspicious Signal relay destroyed).
+        let sig = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_367).expect("spawn Signal");
+        enter_hf_gate_at_site(&ctx, &pilot, sig.instance_id)
+            .await
+            .expect("enter Signal");
+        let sig_rec = get_homefront_runtime_record(&ctx, sig.instance_id).unwrap();
+        let relay_id = match sig_rec.progress {
+            HomefrontProgressRecord::SuspiciousSignal { relay_ball_id, .. } => relay_ball_id,
+            _ => unreachable!(),
+        };
+        let sig_ball_set: std::collections::HashSet<i64> =
+            sig_rec.spawned_ball_ids.iter().copied().collect();
+        assert!(
+            crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, sys_id)
+                .iter()
+                .any(|n| sig_ball_set.contains(&n.ball_id)),
+            "Suspicious Signal must have live NPC AI before completion"
+        );
+        ctx.db.with_mut_snapshot(|snap| {
+            let rec = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&sig.instance_id)
+                .unwrap();
+            rec.blueprint.base_pilot_lp = 2_500;
+            ensure_contribution(rec, pilot_id).damage_dealt += 2_500.0;
+            if let HomefrontProgressRecord::SuspiciousSignal {
+                arrays_hacked,
+                vulnerability_window_secs,
+                ..
+            } = &mut rec.progress
+            {
+                *arrays_hacked = [true; 3];
+                *vulnerability_window_secs = 90;
+            }
+        });
+        let _ = ctx.drain_notifications_for_char(pilot_id);
+        let accts = on_homefront_entity_destroyed_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            sys_id,
+            relay_id,
+            Some(pilot_id),
+        )
+        .await
+        .expect("kill-triggered Suspicious Signal completion");
+        assert_eq!(accts.len(), 1);
+        let kill_notifs = ctx.drain_notifications_for_char(pilot_id);
+        assert!(
+            kill_notifs.iter().any(|n| n.event == "OnLPChange"),
+            "kill-triggered completion must emit OnLPChange via unified tx.effects"
+        );
+        assert!(
+            !crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, sys_id)
+                .iter()
+                .any(|n| sig_ball_set.contains(&n.ball_id)),
+            "kill-triggered completion must remove all site NPC AI entities"
+        );
+
+        // 2. Non-kill completion (Emergency Aid complete_homefront_operation_and_pay).
+        let aid = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_238).expect("spawn Aid");
+        enter_hf_gate_at_site(&ctx, &pilot, aid.instance_id)
+            .await
+            .expect("enter Aid");
+        let aid_rec = get_homefront_runtime_record(&ctx, aid.instance_id).unwrap();
+        let aid_ball_set: std::collections::HashSet<i64> =
+            aid_rec.spawned_ball_ids.iter().copied().collect();
+        ctx.db.with_mut_snapshot(|snap| {
+            let rec = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&aid.instance_id)
+                .unwrap();
+            rec.blueprint.base_pilot_lp = 2_500;
+            ensure_contribution(rec, pilot_id).repair_hp += 3_000.0;
+            if let HomefrontProgressRecord::EmergencyAid {
+                survival_elapsed_secs,
+                required_survival_secs,
+                ..
+            } = &mut rec.progress
+            {
+                *survival_elapsed_secs = *required_survival_secs;
+            }
+        });
+        let _ = ctx.drain_notifications_for_char(pilot_id);
+        let summary = complete_homefront_operation_and_pay(&ctx, &pilot, aid.instance_id)
+            .await
+            .expect("non-kill Emergency Aid completion");
+        assert_eq!(summary.eligible_pilot_count, 1);
+        let non_kill_notifs = ctx.drain_notifications_for_char(pilot_id);
+        assert!(
+            non_kill_notifs.iter().any(|n| n.event == "OnLPChange"),
+            "non-kill completion must emit OnLPChange"
+        );
+        assert!(
+            !crate::services::combat_crimewatch::extended_npcs_in_system(&ctx, sys_id)
+                .iter()
+                .any(|n| aid_ball_set.contains(&n.ball_id)),
+            "non-kill completion must remove all site NPC AI entities"
+        );
+    }
+
+    #[tokio::test]
+    async fn homefront_rt28_empty_system_tick_completion_marks_completed_without_looping() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let sys_h = ctx.systems.get_or_spawn(sys_id);
+        let pilot_id = 992_051_i64;
+        let ship_id = 892_051_i64;
+        let pilot = seed_hf_pilot(&ctx, 8151, pilot_id, ship_id, 621, sys_id, &[]).await;
+        let aid = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_238).expect("spawn Aid");
+        enter_hf_gate_at_site(&ctx, &pilot, aid.instance_id)
+            .await
+            .expect("enter Aid");
+
+        let bal_before = ctx.db.with_snapshot(|s| s.characters[&pilot_id].balance);
+        ctx.db.with_mut_snapshot(|snap| {
+            let rec = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&aid.instance_id)
+                .unwrap();
+            rec.blueprint.base_pilot_lp = 2_500;
+            ensure_contribution(rec, pilot_id).repair_hp += 3_000.0;
+            if let HomefrontProgressRecord::EmergencyAid {
+                survival_elapsed_secs,
+                required_survival_secs,
+                ..
+            } = &mut rec.progress
+            {
+                *survival_elapsed_secs = required_survival_secs.saturating_sub(1);
+            }
+            if let Some(ch) = snap.characters.get_mut(&pilot_id) {
+                ch.station_id = Some(60_003_760);
+            }
+        });
+
+        sys_h.step_manual(2.0).await.unwrap();
+        tick_homefront_operations_sync(&ctx);
+        let _ = sys_h.get_ball_snapshot(aid.beacon_ball_id).await;
+
+        let post = get_homefront_runtime_record(&ctx, aid.instance_id).unwrap();
+        assert!(post.completed, "empty-system objective completion must mark completed");
+        assert!(!post.failed, "empty-system objective completion must not loop into failure");
+        assert_eq!(
+            ctx.db.with_snapshot(|s| s.characters[&pilot_id].balance),
+            bal_before,
+            "docked contributor receives zero payout"
+        );
+        assert!(!sys_h.view().balls.contains_key(&aid.beacon_ball_id));
+
+        // Subsequent ticks stay cleanly completed (no timer failure or error loop).
+        sys_h.step_manual(1_200.0).await.unwrap();
+        tick_homefront_operations_sync(&ctx);
+        let post2 = get_homefront_runtime_record(&ctx, aid.instance_id).unwrap();
+        assert!(post2.completed && !post2.failed);
+    }
+
+    #[tokio::test]
+    async fn homefront_rt29_payout_eligibility_rejects_unknown_unentered_and_docked_pilots() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let _sys_h = ctx.systems.get_or_spawn(sys_id);
+
+        let entered_id = 992_061_i64;
+        let docked_id = 992_062_i64;
+        let unentered_id = 992_063_i64;
+        let unknown_id = 999_999_064_i64;
+        let entered = seed_hf_pilot(&ctx, 8161, entered_id, 892_061, 621, sys_id, &[]).await;
+        let docked = seed_hf_pilot(&ctx, 8162, docked_id, 892_062, 621, sys_id, &[]).await;
+        let _unentered = seed_hf_pilot(&ctx, 8163, unentered_id, 892_063, 621, sys_id, &[]).await;
+
+        let aid = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_238).expect("spawn Aid");
+        enter_hf_gate_at_site(&ctx, &entered, aid.instance_id)
+            .await
+            .expect("entered joins");
+        enter_hf_gate_at_site(&ctx, &docked, aid.instance_id)
+            .await
+            .expect("docked joins");
+
+        ctx.db.with_mut_snapshot(|snap| {
+            let rec = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&aid.instance_id)
+                .unwrap();
+            rec.entered_pilots
+                .insert(unknown_id, HomefrontShipEligibilityRecord::default());
+            for cid in [entered_id, docked_id, unentered_id, unknown_id] {
+                ensure_contribution(rec, cid).repair_hp += 3_000.0;
+            }
+            if let HomefrontProgressRecord::EmergencyAid {
+                survival_elapsed_secs,
+                required_survival_secs,
+                ..
+            } = &mut rec.progress
+            {
+                *survival_elapsed_secs = *required_survival_secs;
+            }
+            if let Some(ch) = snap.characters.get_mut(&docked_id) {
+                ch.station_id = Some(60_003_760);
+            }
+            let rec_ro = &snap.dungeon_runtime.homefront_runtimes[&aid.instance_id];
+            assert!(is_contributor_eligible_for_payout_in_snap(snap, rec_ro, entered_id));
+            assert!(!is_contributor_eligible_for_payout_in_snap(snap, rec_ro, docked_id));
+            assert!(!is_contributor_eligible_for_payout_in_snap(snap, rec_ro, unentered_id));
+            assert!(!is_contributor_eligible_for_payout_in_snap(snap, rec_ro, unknown_id));
+        });
+
+        let summary = complete_homefront_operation_and_pay(&ctx, &entered, aid.instance_id)
+            .await
+            .expect("settle Aid");
+        assert_eq!(summary.eligible_pilot_count, 1);
+        assert_eq!(summary.payouts.len(), 1);
+        assert_eq!(summary.payouts[0].character_id, entered_id);
+    }
+
+    #[tokio::test]
+    async fn homefront_rt38_and_pve092_live_ballpark_authority_and_nan_inf_sanitization() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let sys_h = ctx.systems.get_or_spawn(sys_id);
+        let pilot_id = 992_071_i64;
+        let ship_id = 892_071_i64;
+        let pilot = seed_hf_pilot(&ctx, 8171, pilot_id, ship_id, 587, sys_id, &[]).await;
+
+        // 1. RT-38: DreadAssault live ballpark capacitor drops (e.g. hostile neut) are authoritative.
+        let dread = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_320).expect("spawn Dread");
+        enter_hf_gate_at_site(&ctx, &pilot, dread.instance_id)
+            .await
+            .expect("enter Dread");
+        let dread_id = match get_homefront_runtime_record(&ctx, dread.instance_id)
+            .unwrap()
+            .progress
+        {
+            HomefrontProgressRecord::DreadAssault { dread_ball_id, .. } => dread_ball_id,
+            _ => unreachable!(),
+        };
+        let _ = sys_h
+            .modify_combat_state(dread_id, |cs| {
+                cs.capacitor = 5_000.0;
+            })
+            .await;
+        sys_h.step_manual(1.5).await.unwrap();
+        tick_homefront_operations_sync(&ctx);
+        assert!(matches!(
+            get_homefront_runtime_record(&ctx, dread.instance_id)
+                .unwrap()
+                .progress,
+            HomefrontProgressRecord::DreadAssault { capacitor_gj, .. } if (capacitor_gj - 5_000.0).abs() < 1e-3
+        ));
+
+        // Drop live ballpark cap below persisted shadow -> immediate status read AND next tick agree.
+        let _ = sys_h
+            .modify_combat_state(dread_id, |cs| {
+                cs.capacitor = 1_200.0;
+            })
+            .await;
+        let live_state = get_homefront_runtime_state(&ctx, dread.instance_id).unwrap();
+        assert!(matches!(
+            live_state.progress,
+            HomefrontArchetypeProgress::DreadAssault { capacitor_gj, .. } if (capacitor_gj - 1_200.0).abs() < 1e-3
+        ));
+        sys_h.step_manual(1.5).await.unwrap();
+        tick_homefront_operations_sync(&ctx);
+        assert!(matches!(
+            get_homefront_runtime_record(&ctx, dread.instance_id)
+                .unwrap()
+                .progress,
+            HomefrontProgressRecord::DreadAssault { capacitor_gj, .. } if (capacitor_gj - 1_200.0).abs() < 1e-3
+        ));
+
+        // 2. PVE-092: Non-finite live ballpark values (NaN / +Inf / -Inf) must sanitize cleanly
+        // without panicking or poisoning WorldRepository.
+        let aid = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_238).expect("spawn Aid");
+        let rift = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_714).expect("spawn Rift");
+        enter_hf_gate_at_site(&ctx, &pilot, aid.instance_id)
+            .await
+            .expect("enter Aid");
+        enter_hf_gate_at_site(&ctx, &pilot, rift.instance_id)
+            .await
+            .expect("enter Rift");
+        let prot_id = match get_homefront_runtime_record(&ctx, aid.instance_id)
+            .unwrap()
+            .progress
+        {
+            HomefrontProgressRecord::EmergencyAid {
+                protectee_ball_id, ..
+            } => protectee_ball_id,
+            _ => unreachable!(),
+        };
+        let rift_arr0 = match get_homefront_runtime_record(&ctx, rift.instance_id)
+            .unwrap()
+            .progress
+        {
+            HomefrontProgressRecord::StabilizeRift { array_ball_ids, .. } => array_ball_ids[0],
+            _ => unreachable!(),
+        };
+        let _ = sys_h
+            .modify_combat_state(dread_id, |cs| {
+                cs.capacitor = f64::NAN;
+            })
+            .await;
+        let _ = sys_h
+            .modify_combat_state(prot_id, |cs| {
+                cs.shield_hp = f64::INFINITY;
+                cs.armor_hp = f64::NEG_INFINITY;
+            })
+            .await;
+        let _ = sys_h
+            .modify_combat_state(rift_arr0, |cs| {
+                cs.capacitor = f64::NAN;
+            })
+            .await;
+
+        sys_h.step_manual(1.5).await.unwrap();
+        tick_homefront_operations_sync(&ctx);
+        on_homefront_cap_warfare_event_sync(&ctx, pilot_id, Some(sys_id), dread_id, 500.0, true);
+        on_homefront_cap_warfare_event_sync(&ctx, pilot_id, Some(sys_id), rift_arr0, 500.0, false);
+        on_homefront_remote_repair_event_sync(&ctx, pilot_id, Some(sys_id), prot_id, 500.0);
+
+        for inst_id in [dread.instance_id, aid.instance_id, rift.instance_id] {
+            let rec = get_homefront_runtime_record(&ctx, inst_id).unwrap();
+            assert!(rec.elapsed_sim_secs.is_finite());
+            match rec.progress {
+                HomefrontProgressRecord::DreadAssault {
+                    capacitor_gj,
+                    enemy_base_hp,
+                    ..
+                } => {
+                    assert!(capacitor_gj.is_finite() && capacitor_gj >= 0.0);
+                    assert!(enemy_base_hp.is_finite() && enemy_base_hp >= 0.0);
+                }
+                HomefrontProgressRecord::EmergencyAid { protectee_hp, .. } => {
+                    assert!(protectee_hp.is_finite() && protectee_hp >= 0.0);
+                }
+                HomefrontProgressRecord::StabilizeRift { arrays_cap_pct, .. } => {
+                    assert!(arrays_cap_pct.iter().all(|p| p.is_finite() && *p >= 0.0 && *p <= 1.0));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn homefront_rt39_r15_counter_allocated_ids_never_use_formula_offsets() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let _sys_h = ctx.systems.get_or_spawn(sys_id);
+        let pilot = seed_hf_pilot(&ctx, 8181, 992_081, 892_081, 587, sys_id, &[]).await;
+
+        let mut all_ids = std::collections::HashSet::new();
+        for did in [10_347_u32, 10_238, 10_320, 10_367, 10_713, 10_714, 10_705] {
+            let st = spawn_homefront_site_for_dungeon(&ctx, sys_id, did).expect("spawn site");
+            enter_hf_gate_at_site(&ctx, &pilot, st.instance_id)
+                .await
+                .expect("enter site");
+            let rec = get_homefront_runtime_record(&ctx, st.instance_id).unwrap();
+            let legacy_base = 1_897_800_000 + rec.instance_id.saturating_mul(100);
+            let mut site_ids = vec![
+                rec.outer_beacon_ball_id,
+                rec.outer_gate_ball_id,
+                rec.dispatch_boss_ball_id,
+            ];
+            site_ids.extend(rec.spawned_ball_ids.iter().copied());
+            site_ids.sort_unstable();
+            site_ids.dedup();
+            for bid in site_ids {
+                assert!(
+                    !(legacy_base + 1..=legacy_base + 30).contains(&bid),
+                    "dungeon {did} ball {bid} must be counter-allocated, not legacy formula {legacy_base}+N"
+                );
+                assert!(
+                    all_ids.insert(bid),
+                    "counter-allocated ball ID {bid} must be globally unique across sites"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn homefront_rt27_wallet_overflow_caps_headroom_and_never_journals_uncredited_isk() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let _sys_h = ctx.systems.get_or_spawn(sys_id);
+        let now = ctx.now_unix();
+
+        let p_full_id = 992_091_i64;
+        let p_partial_id = 992_092_i64;
+        let p_norm_id = 992_093_i64;
+        let p_full = seed_hf_pilot(&ctx, 8191, p_full_id, 892_091, 621, sys_id, &[]).await;
+        let p_partial = seed_hf_pilot(&ctx, 8192, p_partial_id, 892_092, 621, sys_id, &[]).await;
+        let p_norm = seed_hf_pilot(&ctx, 8193, p_norm_id, 892_093, 621, sys_id, &[]).await;
+        for (sess, cid, sid) in [(&p_full, p_full_id, 8191), (&p_partial, p_partial_id, 8192)] {
+            ctx.db
+                .acquire_online_lock(sess.user_id.unwrap(), sid, Some(cid), true, now)
+                .expect("online lock");
+        }
+
+        let aid = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_238).expect("spawn Aid");
+        for sess in [&p_full, &p_partial, &p_norm] {
+            enter_hf_gate_at_site(&ctx, sess, aid.instance_id)
+                .await
+                .expect("enter Aid");
+        }
+        ctx.db.with_mut_snapshot(|snap| {
+            snap.characters.get_mut(&p_full_id).unwrap().balance =
+                IskCents::from_raw_cents(i64::MAX);
+            snap.characters.get_mut(&p_partial_id).unwrap().balance =
+                IskCents::from_raw_cents(i64::MAX - 500);
+            snap.characters.get_mut(&p_norm_id).unwrap().balance = IskCents::from_isk(1_000);
+            let rec = snap
+                .dungeon_runtime
+                .homefront_runtimes
+                .get_mut(&aid.instance_id)
+                .unwrap();
+            for cid in [p_full_id, p_partial_id, p_norm_id] {
+                ensure_contribution(rec, cid).repair_hp += 3_000.0;
+            }
+            if let HomefrontProgressRecord::EmergencyAid {
+                survival_elapsed_secs,
+                required_survival_secs,
+                ..
+            } = &mut rec.progress
+            {
+                *survival_elapsed_secs = *required_survival_secs;
+            }
+        });
+        let _ = ctx.drain_notifications_for_char(p_full_id);
+        let _ = ctx.drain_notifications_for_char(p_partial_id);
+
+        complete_homefront_operation_and_pay(&ctx, &p_norm, aid.instance_id)
+            .await
+            .expect("settle Aid with capped overflow");
+
+        ctx.db.with_snapshot(|snap| {
+            assert_eq!(snap.characters[&p_full_id].balance.raw_cents(), i64::MAX);
+            assert_eq!(snap.characters[&p_partial_id].balance.raw_cents(), i64::MAX);
+            assert!(snap.characters[&p_norm_id].balance > IskCents::from_isk(1_000));
+
+            let full_j: Vec<_> = snap
+                .wallet_journal
+                .iter()
+                .filter(|j| j.character_id == p_full_id && j.entry_type == "CorporateRewardPayout")
+                .collect();
+            assert!(
+                full_j.is_empty(),
+                "zero-headroom wallet must never write a phantom payout journal entry"
+            );
+
+            let partial_j: Vec<_> = snap
+                .wallet_journal
+                .iter()
+                .filter(|j| {
+                    j.character_id == p_partial_id && j.entry_type == "CorporateRewardPayout"
+                })
+                .collect();
+            assert_eq!(partial_j.len(), 1);
+            assert_eq!(
+                partial_j[0].amount,
+                IskCents::from_raw_cents(500),
+                "journal entry must record exact credited headroom (500 cents)"
+            );
+        });
+        assert!(
+            !ctx.drain_notifications_for_char(p_full_id)
+                .iter()
+                .any(|n| n.event == "OnAccountChange"),
+            "zero-headroom wallet must not emit OnAccountChange"
+        );
+    }
+
+    #[tokio::test]
+    async fn homefront_rt30_kill_without_prior_damage_does_not_fabricate_contribution() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let sys_h = ctx.systems.get_or_spawn(sys_id);
+        let pilot_id = 992_101_i64;
+        let pilot = seed_hf_pilot(&ctx, 8201, pilot_id, 892_101, 621, sys_id, &[]).await;
+        let raid = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_347).expect("spawn Raid");
+        enter_hf_gate_at_site(&ctx, &pilot, raid.instance_id)
+            .await
+            .expect("enter Raid");
+
+        let rec = get_homefront_runtime_record(&ctx, raid.instance_id).unwrap();
+        let view = sys_h.view();
+        let esc_id = pocket_escort_ball_ids_of(&rec, None, Some(&view))
+            .into_iter()
+            .next()
+            .expect("escort present");
+
+        assert!(on_homefront_entity_destroyed_core(
+            &ctx.systems,
+            &ctx.db,
+            &ctx.sde,
+            sys_id,
+            esc_id,
+            Some(pilot_id),
+        )
+        .await
+        .is_some());
+
+        let post = get_homefront_runtime_state(&ctx, raid.instance_id).unwrap();
+        let contrib = post.contributions.get(&pilot_id).expect("entry contrib");
+        assert_eq!(contrib.damage_dealt, 0.0);
+        assert!(
+            !contrib.qualifies(),
+            "kill without prior recorded damage must not fabricate synthetic 1,000 damage"
+        );
+    }
+
+    #[tokio::test]
+    async fn homefront_rt31_cargo_scan_deduplicates_per_hauler_with_zero_rescan_db_writes() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let _sys_h = ctx.systems.get_or_spawn(sys_id);
+        let pilot_id = 992_111_i64;
+        let pilot = seed_hf_pilot(&ctx, 8211, pilot_id, 892_111, 587, sys_id, &[]).await;
+        let traf = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_705).expect("spawn Traffic");
+        enter_hf_gate_at_site(&ctx, &pilot, traf.instance_id)
+            .await
+            .expect("enter Traffic");
+
+        let haulers = match get_homefront_runtime_record(&ctx, traf.instance_id)
+            .unwrap()
+            .progress
+        {
+            HomefrontProgressRecord::TrafficStop {
+                active_hauler_ball_ids,
+                ..
+            } => active_hauler_ball_ids,
+            _ => unreachable!(),
+        };
+        assert!(haulers.len() >= 2);
+        let cargo = &[(HOMEFRONT_TRAFFIC_CONTRABAND_TYPE_ID as i32, 1)];
+
+        on_homefront_cargo_scanned(&ctx, pilot_id, sys_id, haulers[0], cargo).await;
+        let after_first = get_homefront_runtime_record(&ctx, traf.instance_id).unwrap();
+        assert_eq!(after_first.contributions[&pilot_id].objective_actions, 1);
+
+        let tx_before_rescans = ctx.db.tx_commit_count();
+        on_homefront_cargo_scanned(&ctx, pilot_id, sys_id, haulers[0], cargo).await;
+        on_homefront_cargo_scanned(&ctx, pilot_id, sys_id, haulers[0], cargo).await;
+        assert_eq!(
+            ctx.db.tx_commit_count(),
+            tx_before_rescans,
+            "duplicate cargo scans on the same hauler must perform 0 DB writes"
+        );
+        let after_rescans = get_homefront_runtime_record(&ctx, traf.instance_id).unwrap();
+        assert_eq!(after_rescans.contributions[&pilot_id].objective_actions, 1);
+
+        on_homefront_cargo_scanned(&ctx, pilot_id, sys_id, haulers[1], cargo).await;
+        let after_second = get_homefront_runtime_record(&ctx, traf.instance_id).unwrap();
+        assert_eq!(after_second.contributions[&pilot_id].objective_actions, 2);
+    }
+
+    #[test]
+    fn homefront_rt40_fallback_type_resolution_uses_named_constants() {
+        assert_eq!(
+            resolve_homefront_type_id_or_fallback(
+                Some(77_066),
+                HOMEFRONT_FALLBACK_RAID_HAULER_TYPE_ID,
+                "raid_hauler",
+                1,
+                10_347,
+            ),
+            77_066
+        );
+        assert_eq!(
+            resolve_homefront_type_id_or_fallback(
+                None,
+                HOMEFRONT_FALLBACK_RAID_HAULER_TYPE_ID,
+                "raid_hauler",
+                1,
+                10_347,
+            ),
+            HOMEFRONT_FALLBACK_RAID_HAULER_TYPE_ID
+        );
+        assert_eq!(
+            resolve_homefront_type_id_or_fallback(
+                Some(0),
+                HOMEFRONT_FALLBACK_DREADNOUGHT_TYPE_ID,
+                "dreadnought",
+                1,
+                10_320,
+            ),
+            HOMEFRONT_FALLBACK_DREADNOUGHT_TYPE_ID
+        );
+    }
+
+    #[tokio::test]
+    async fn homefront_rt41_entry_order_landing_offsets_and_dread_frozen_cap() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let sys_h = ctx.systems.get_or_spawn(sys_id);
+
+        // Two characters with identical `char_id % 7` must land on distinct coordinates.
+        let p1_id = 992_120_i64; // 992_120 % 7 == 0
+        let p2_id = 992_127_i64; // 992_127 % 7 == 0
+        assert_eq!(p1_id % 7, p2_id % 7);
+        let p1 = seed_hf_pilot(&ctx, 8220, p1_id, 892_120, 621, sys_id, &[]).await;
+        let p2 = seed_hf_pilot(&ctx, 8221, p2_id, 892_127, 621, sys_id, &[]).await;
+
+        let dread = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_320).expect("spawn Dread");
+        enter_hf_gate_at_site(&ctx, &p1, dread.instance_id)
+            .await
+            .expect("p1 enters");
+        enter_hf_gate_at_site(&ctx, &p2, dread.instance_id)
+            .await
+            .expect("p2 enters");
+
+        let view = sys_h.view();
+        let pos1 = view.balls[&892_120].position;
+        let pos2 = view.balls[&892_127].position;
+        let pocket = dread.pocket_position;
+        assert!(
+            pos1.distance(pos2) > 100.0,
+            "pilots sharing char_id % 7 must land at distinct positions ({pos1:?} vs {pos2:?})"
+        );
+        assert!(pos1.distance(pocket) < 5_000.0 && pos2.distance(pocket) < 5_000.0);
+
+        let dread_id = match get_homefront_runtime_record(&ctx, dread.instance_id)
+            .unwrap()
+            .progress
+        {
+            HomefrontProgressRecord::DreadAssault { dread_ball_id, .. } => dread_ball_id,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            view.combat_states[&dread_id].capacitor_recharge_time_ms,
+            HOMEFRONT_DREAD_FROZEN_CAP_RECHARGE_MS
+        );
+    }
+
+    #[tokio::test]
+    async fn homefront_rt42_with_verified_active_pilot_err_rolls_back_snapshot_mutations() {
+        let ctx = fresh_homefront_ctx();
+        let sys_id: SolarSystemId = 30_000_142;
+        let _sys_h = ctx.systems.get_or_spawn(sys_id);
+        let pilot_id = 992_131_i64;
+        let pilot = seed_hf_pilot(&ctx, 8231, pilot_id, 892_131, 621, sys_id, &[]).await;
+        let aid = spawn_homefront_site_for_dungeon(&ctx, sys_id, 10_238).expect("spawn Aid");
+        enter_hf_gate_at_site(&ctx, &pilot, aid.instance_id)
+            .await
+            .expect("enter Aid");
+
+        let tx_before = ctx.db.tx_commit_count();
+        let (next_id_before, repair_before) = ctx.db.with_snapshot(|snap| {
+            let rec = &snap.dungeon_runtime.homefront_runtimes[&aid.instance_id];
+            (
+                snap.next_entity_id,
+                rec.contributions
+                    .get(&pilot_id)
+                    .map_or(0.0, |c| c.repair_hp),
+            )
+        });
+
+        let err = with_verified_active_pilot(
+            &ctx,
+            &pilot,
+            aid.instance_id,
+            |snap, cid, _now| {
+                snap.next_entity_id += 777;
+                if let Some(rec) = snap
+                    .dungeon_runtime
+                    .homefront_runtimes
+                    .get_mut(&aid.instance_id)
+                {
+                    ensure_contribution(rec, cid).repair_hp += 99_999.0;
+                }
+                Err(hf_err("SimulatedValidationError", "must roll back"))
+            },
+        )
+        .expect_err("ordinary Err must propagate");
+        assert_eq!(err.code, "SimulatedValidationError");
+        assert_eq!(
+            ctx.db.tx_commit_count(),
+            tx_before,
+            "ordinary Err from with_verified_active_pilot must abort without committing"
+        );
+        let (next_id_after, repair_after) = ctx.db.with_snapshot(|snap| {
+            let rec = &snap.dungeon_runtime.homefront_runtimes[&aid.instance_id];
+            (
+                snap.next_entity_id,
+                rec.contributions
+                    .get(&pilot_id)
+                    .map_or(0.0, |c| c.repair_hp),
+            )
+        });
+        assert_eq!(next_id_after, next_id_before);
+        assert_eq!(repair_after, repair_before);
     }
 }
 

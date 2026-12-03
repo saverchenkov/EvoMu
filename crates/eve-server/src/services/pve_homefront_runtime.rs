@@ -4,18 +4,21 @@
 #![forbid(unsafe_code)]
 
 use crate::router::ServerContext;
-use crate::services::combat_crimewatch::{extended_npcs_in_system, remove_extended_npc};
+use crate::services::combat_crimewatch::remove_extended_npc;
 use crate::services::pve_homefront_sites::{
     advance_next_raid_hauler, apply_homefront_direct_damage_in_space,
     collect_and_cleanup_homefront_balls_in_snap, count_valid_raid_depot_crates_in_snap,
     despawn_homefront_balls_sync, effective_homefront_despawn_at_sec, ensure_contribution_fields,
-    insert_scene_item_in_snap, mark_homefront_failed_and_cleanup_in_snap, raid_hauler_ball,
-    register_homefront_npc_entity, remove_children_in_location_in_snap,
-    resolve_runtime_record_in_snap, runtime_record_objective_complete,
+    insert_scene_item_in_snap, is_ball_tackled_in_view, mark_homefront_failed_and_cleanup_in_snap,
+    pocket_escort_ball_ids_of, raid_hauler_ball, remove_children_in_location_in_snap,
+    resolve_homefront_type_id_or_fallback, resolve_runtime_record_in_snap,
+    runtime_record_objective_complete, sample_live_homefront_ballpark_state, sanitize_clamped_f64,
+    sanitize_homefront_runtime_record_floats, sanitize_non_negative_f64,
     set_homefront_relay_tethered, spawn_aar_basileus_in_space, spawn_aar_cache_in_space,
     spawn_ball_sync_with_claim, spawn_homefront_outer_entry_sync, spawn_next_aar_wave_in_space,
     spawn_or_reconcile_pocket_entities_with_handle, try_settle_completed_homefront_live,
-    HOMEFRONT_TRAFFIC_CONTRABAND_TYPE_ID, HOMEFRONT_TRAFFIC_TIMER_SECS,
+    HOMEFRONT_FALLBACK_RAID_HAULER_TYPE_ID, HOMEFRONT_TRAFFIC_CONTRABAND_TYPE_ID,
+    HOMEFRONT_TRAFFIC_HAULER_TYPE_ID, HOMEFRONT_TRAFFIC_TIMER_SECS,
 };
 use crate::system_actor::{SystemHandle, SystemView};
 use eve_db::{
@@ -61,6 +64,7 @@ pub(super) fn update_homefront_expires_at_sec(rec: &mut HomefrontRuntimeRecord, 
     if !rec.started {
         return;
     }
+    rec.elapsed_sim_secs = sanitize_non_negative_f64(rec.elapsed_sim_secs, 0.0);
     let remaining_secs = (rec.blueprint.time_limit_secs as f64 - rec.elapsed_sim_secs)
         .max(0.0)
         .ceil() as u64;
@@ -69,9 +73,10 @@ pub(super) fn update_homefront_expires_at_sec(rec: &mut HomefrontRuntimeRecord, 
 
 /// Returns `true` when a started Homefront site has reached or exceeded its simulation-clock time limit.
 pub(super) fn is_homefront_sim_timer_expired(rec: &HomefrontRuntimeRecord) -> bool {
+    let elapsed = sanitize_non_negative_f64(rec.elapsed_sim_secs, 0.0);
     rec.started
         && rec.blueprint.time_limit_secs > 0
-        && (rec.elapsed_sim_secs + 1e-9) >= rec.blueprint.time_limit_secs as f64
+        && (elapsed + 1e-9) >= rec.blueprint.time_limit_secs as f64
 }
 
 /// Computes effective elapsed simulation seconds (`rec.elapsed_sim_secs + pending_dt_sim`) without
@@ -80,14 +85,17 @@ pub(super) fn effective_elapsed_sim_secs(
     rec: &HomefrontRuntimeRecord,
     cur_sim_opt: Option<f64>,
 ) -> f64 {
-    let Some(cur_sim) = cur_sim_opt else {
-        return rec.elapsed_sim_secs;
+    let base_elapsed = sanitize_non_negative_f64(rec.elapsed_sim_secs, 0.0);
+    let Some(cur_sim) = cur_sim_opt.filter(|v| v.is_finite() && *v >= 0.0) else {
+        return base_elapsed;
     };
     let dt_sim = match rec.last_sim_elapsed_secs {
-        Some(prev_sim) if cur_sim >= prev_sim => (cur_sim - prev_sim).max(0.0),
+        Some(prev_sim) if prev_sim.is_finite() && prev_sim >= 0.0 && cur_sim >= prev_sim => {
+            sanitize_non_negative_f64(cur_sim - prev_sim, 0.0)
+        }
         _ => 0.0,
     };
-    rec.elapsed_sim_secs + dt_sim
+    sanitize_non_negative_f64(base_elapsed + dt_sim, base_elapsed)
 }
 
 /// Advances `rec.elapsed_sim_secs` against the solar system's live `sim_elapsed_secs` clock (`R14`).
@@ -100,17 +108,20 @@ pub(super) fn advance_homefront_sim_clock(
     cur_sim_opt: Option<f64>,
     now: u64,
 ) -> (f64, u64) {
-    let Some(cur_sim) = cur_sim_opt else {
+    rec.elapsed_sim_secs = sanitize_non_negative_f64(rec.elapsed_sim_secs, 0.0);
+    let Some(cur_sim) = cur_sim_opt.filter(|v| v.is_finite() && *v >= 0.0) else {
         update_homefront_expires_at_sec(rec, now);
         return (0.0, 0);
     };
     let dt_sim = match rec.last_sim_elapsed_secs {
-        Some(prev_sim) if cur_sim >= prev_sim => (cur_sim - prev_sim).max(0.0),
+        Some(prev_sim) if prev_sim.is_finite() && prev_sim >= 0.0 && cur_sim >= prev_sim => {
+            sanitize_non_negative_f64(cur_sim - prev_sim, 0.0)
+        }
         _ => 0.0,
     };
     rec.last_sim_elapsed_secs = Some(cur_sim);
     let prev_whole = (rec.elapsed_sim_secs + 1e-9).floor() as u64;
-    rec.elapsed_sim_secs += dt_sim;
+    rec.elapsed_sim_secs = sanitize_non_negative_f64(rec.elapsed_sim_secs + dt_sim, rec.elapsed_sim_secs);
     let next_whole = (rec.elapsed_sim_secs + 1e-9).floor() as u64;
     let dt_whole_secs = next_whole.saturating_sub(prev_whole);
     update_homefront_expires_at_sec(rec, now);
@@ -136,10 +147,8 @@ pub(super) fn pocket_anchor_balls_present_in_view(
     {
         return false;
     }
-    let base_obj = 1_897_800_000 + rec.instance_id.saturating_mul(100);
-    for offset in 20_i64..30 {
-        let esc_id = base_obj + offset;
-        if rec.spawned_ball_ids.contains(&esc_id) && !view.balls.contains_key(&esc_id) {
+    for esc_id in pocket_escort_ball_ids_of(rec, None, Some(view)) {
+        if !view.balls.contains_key(&esc_id) {
             return false;
         }
     }
@@ -356,7 +365,7 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
         spawn_traffic_smugglers: Option<(SolarSystemId, Vec<(i64, DVec3)>)>,
         retether_relay: Option<(SolarSystemId, i64)>,
         spawn_aar_wave: Option<u8>,
-        spawn_basileus: Option<(SolarSystemId, DVec3)>,
+        spawn_basileus: Option<(SolarSystemId, DVec3, i64, i64)>,
         werpost_attack: Option<(SolarSystemId, i64, f64)>,
         dread_siege_dmg: Option<(SolarSystemId, i64, i64, f64)>,
         respawn_raid_hauler: Option<(SolarSystemId, i64, TypeId, DVec3, i64)>,
@@ -387,7 +396,8 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
 
     let cur_sim_opt = sys_h_opt.as_ref().map(|h| h.view().sim_elapsed_secs);
 
-    // Sample live ballpark CombatState outside DB write lock (strict lock order!)
+    // Sample live ballpark CombatState and tackle state outside DB write lock (strict lock order,
+    // `RT-23`, `RT-38`, `PVE-092`).
     let mut live_dread_cap: Option<f64> = None;
     let mut live_rift_caps: Option<[f64; 5]> = None;
     let mut live_protectee_hp: Option<f64> = None;
@@ -397,45 +407,20 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
 
     if let Some(sys_h) = sys_h_opt.as_ref() {
         let view = sys_h.view();
+        let sample = sample_live_homefront_ballpark_state(&view, &pre);
+        live_dread_cap = sample.dread_cap;
+        live_rift_caps = sample.rift_caps;
+        live_protectee_hp = sample.protectee_hp;
         match &pre.progress {
-            HomefrontProgressRecord::DreadAssault { dread_ball_id, .. } => {
-                if let Some(cs) = view.combat_states.get(dread_ball_id) {
-                    live_dread_cap = Some(cs.capacitor);
-                }
-            }
-            HomefrontProgressRecord::StabilizeRift { array_ball_ids, .. } => {
-                let mut caps = [1.0_f64; 5];
-                let mut any_ball = false;
-                for (i, aid) in array_ball_ids.iter().enumerate().take(5) {
-                    if let Some(cs) = view.combat_states.get(aid) {
-                        caps[i] = if cs.max_capacitor > 0.0 {
-                            (cs.capacitor / cs.max_capacitor).clamp(0.0, 1.0)
-                        } else {
-                            1.0
-                        };
-                        any_ball = true;
-                    }
-                }
-                if any_ball {
-                    live_rift_caps = Some(caps);
-                }
-            }
-            HomefrontProgressRecord::EmergencyAid {
-                protectee_ball_id, ..
-            } => {
-                if let Some(cs) = view.combat_states.get(protectee_ball_id) {
-                    live_protectee_hp = Some(cs.shield_hp + cs.armor_hp + cs.structure_hp);
-                }
-            }
             HomefrontProgressRecord::Raid {
                 active_hauler_ball_id: Some(hid),
                 ..
             } => {
-                live_raid_scrambled = sys_h.is_ball_scrambled_sync(*hid);
+                live_raid_scrambled = is_ball_tackled_in_view(&view, *hid);
             }
             HomefrontProgressRecord::TrafficStop { smuggler_ball_ids, .. } => {
                 for &sid in smuggler_ball_ids {
-                    if sys_h.is_ball_scrambled_sync(sid) {
+                    if is_ball_tackled_in_view(&view, sid) {
                         scrambled_traffic_smugglers.push(sid);
                     }
                 }
@@ -540,14 +525,18 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
                 }
 
                 if dt == 0 {
+                    sanitize_homefront_runtime_record_floats(rec);
                     return Ok(fx);
                 }
 
                 let pocket_pos = DVec3::from_array(rec.pocket_position);
-                let hauler_tid = rec
-                    .blueprint
-                    .objective_structure_type_id
-                    .unwrap_or(77_192);
+                let hauler_tid = resolve_homefront_type_id_or_fallback(
+                    rec.blueprint.objective_structure_type_id,
+                    HOMEFRONT_FALLBACK_RAID_HAULER_TYPE_ID,
+                    "raid_hauler",
+                    inst_id,
+                    rec.blueprint.dungeon_id,
+                );
 
                 match &mut rec.progress {
                 HomefrontProgressRecord::Raid {
@@ -591,13 +580,15 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
                 }
                 HomefrontProgressRecord::EmergencyAid {
                     protectee_hp,
+                    protectee_max_hp,
                     survival_elapsed_secs,
                     required_survival_secs,
                     waves_repelled,
                     ..
                 } => {
                     if let Some(lhp) = live_protectee_hp {
-                        *protectee_hp = lhp;
+                        *protectee_hp =
+                            sanitize_clamped_f64(lhp, 0.0, *protectee_max_hp, *protectee_hp);
                     }
                     if *protectee_hp <= 0.0 {
                         fail_reason = Some("Emergency Aid allied vessel was destroyed".into());
@@ -625,10 +616,15 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
                     ..
                 } => {
                     if !*in_siege_mode {
+                        // RT-38: Live ballpark CombatState is authoritative (no max-merge that
+                        // would mask neutralizers or live capacitor drops).
                         if let Some(dcap) = live_dread_cap {
-                            if dcap > *capacitor_gj {
-                                *capacitor_gj = dcap.clamp(0.0, *capacitor_target_gj);
-                            }
+                            *capacitor_gj = sanitize_clamped_f64(
+                                dcap,
+                                0.0,
+                                *capacitor_target_gj,
+                                *capacitor_gj,
+                            );
                         }
                         if *capacitor_gj >= *capacitor_target_gj {
                             *in_siege_mode = true;
@@ -662,6 +658,8 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
                     wave_time_remaining_secs,
                     evacuation_active,
                     basileus_spawned,
+                    basileus_ball_id,
+                    cache_ball_id,
                     extraction_window_secs,
                     mutanite_units_remaining,
                     ..
@@ -672,8 +670,19 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
                         if dt >= *extraction_window_secs {
                             *extraction_window_secs = 0;
                             if !*basileus_spawned {
+                                // RT-21: Reserve Basileus + Cache ball IDs atomically in the same
+                                // DB TX that sets `basileus_spawned = true` so space balls are
+                                // never spawned if the transaction fails.
+                                *next_entity_id += 1;
+                                let bid = *next_entity_id;
+                                *next_entity_id += 1;
+                                let cid = *next_entity_id;
                                 *basileus_spawned = true;
-                                fx.spawn_basileus = Some((sys_id, pocket_pos));
+                                *basileus_ball_id = Some(bid);
+                                *cache_ball_id = Some(cid);
+                                rec.spawned_ball_ids.push(bid);
+                                rec.spawned_ball_ids.push(cid);
+                                fx.spawn_basileus = Some((sys_id, pocket_pos, bid, cid));
                             }
                         } else {
                             *extraction_window_secs -= dt;
@@ -797,7 +806,7 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
                     fx.settle_complete = true;
                 }
             }
-            let _ = rec;
+            sanitize_homefront_runtime_record_floats(rec);
             (sys_id, hostile_faction_id)
         };
 
@@ -880,7 +889,7 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
                     sys_id,
                     Ball {
                         id: hid,
-                        type_id: 649_u32,
+                        type_id: HOMEFRONT_TRAFFIC_HAULER_TYPE_ID,
                         position: h_pos,
                         velocity: DVec3::ZERO,
                         max_velocity: 140.0,
@@ -941,34 +950,10 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
     if let Some(next_w) = fx.spawn_aar_wave {
         spawn_next_aar_wave_in_space(ctx, inst_id, next_w);
     }
-    if let Some((sys_id, pocket_pos)) = fx.spawn_basileus {
-        let mut basileus_ids = None;
-        let _ = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), BridgeRpcError> {
-            snap.next_entity_id += 1;
-            let bid = snap.next_entity_id;
-            snap.next_entity_id += 1;
-            let cid = snap.next_entity_id;
-            if let Some(rec) = snap.dungeon_runtime.homefront_runtimes.get_mut(&inst_id) {
-                rec.spawned_ball_ids.push(bid);
-                rec.spawned_ball_ids.push(cid);
-                if let HomefrontProgressRecord::AbyssalArtifactRecovery {
-                    basileus_ball_id,
-                    cache_ball_id,
-                    ..
-                } = &mut rec.progress
-                {
-                    *basileus_ball_id = Some(bid);
-                    *cache_ball_id = Some(cid);
-                }
-                basileus_ids = Some((bid, cid));
-            }
-            Ok(())
-        });
-        if let Some((bid, cid)) = basileus_ids {
-            if let Some(sys_h) = ctx.systems.get_handle(sys_id) {
-                spawn_aar_basileus_in_space(ctx, &sys_h, sys_id, bid, pocket_pos);
-                spawn_aar_cache_in_space(ctx, &sys_h, sys_id, cid, pocket_pos);
-            }
+    if let Some((sys_id, pocket_pos, bid, cid)) = fx.spawn_basileus {
+        if let Some(sys_h) = ctx.systems.get_handle(sys_id) {
+            spawn_aar_basileus_in_space(ctx, &sys_h, sys_id, bid, pocket_pos);
+            spawn_aar_cache_in_space(ctx, &sys_h, sys_id, cid, pocket_pos);
         }
     }
     if let Some((sys_id, balls)) = fx.despawn_fail {
@@ -976,45 +961,6 @@ fn tick_single_homefront_instance_sync(ctx: &ServerContext, inst_id: i64, now: u
     }
     if fx.settle_complete {
         try_settle_completed_homefront_live(ctx, inst_id);
-        return;
-    }
-
-    // Ensure AAR wave escorts spawned inside DB-only destruction hooks also have ExtendedNpcEntity AI.
-    if let HomefrontProgressRecord::AbyssalArtifactRecovery {
-        wave_hostile_ball_ids,
-        ..
-    } = &pre.progress
-    {
-        if !wave_hostile_ball_ids.is_empty() {
-            let live_npcs = extended_npcs_in_system(ctx, pre.solar_system_id);
-            let missing_ids: Vec<i64> = wave_hostile_ball_ids
-                .iter()
-                .copied()
-                .filter(|id| !live_npcs.iter().any(|e| e.ball_id == *id))
-                .collect();
-            if !missing_ids.is_empty() {
-                if let Some(sys_h) = ctx.systems.get_handle(pre.solar_system_id) {
-                    let view = sys_h.view();
-                    for (idx, eid) in missing_ids.into_iter().enumerate() {
-                        if let Some(ball) = view.balls.get(&eid) {
-                            register_homefront_npc_entity(
-                                ctx,
-                                pre.solar_system_id,
-                                eid,
-                                ball.type_id,
-                                pre.blueprint.hostile_faction_id,
-                                "HomefrontHostile",
-                                ball.position,
-                                [0.25, 0.25, 0.25, 0.25],
-                                100.0 + (idx as f64) * 5.0,
-                                3_500.0,
-                                20_000.0,
-                            );
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
