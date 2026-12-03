@@ -66,6 +66,7 @@ pub(in crate::system_actor) fn handle_activate_module_cycle_atomic(
     cycles_tackle::validate_add_module_cycle_preconditions(
         exec_ctx.ballpark,
         &exec_ctx.actor_st.active_module_cycles,
+        Some(&exec_ctx.actor_st.combat_baseline_provenance),
         &mut request.cycle,
         request.replace_existing_cycle,
     )?;
@@ -120,6 +121,7 @@ pub(in crate::system_actor) fn handle_activate_module_cycle_atomic(
         request.cycle,
         false,
         request.replace_existing_cycle,
+        Some(&mut exec_ctx.actor_st.combat_baseline_provenance),
         exec_ctx.post_unlock_ops,
     )?;
     exec_ctx
@@ -199,8 +201,19 @@ pub(crate) fn apply_fit_projection_in_actor(
 ) -> bool {
     let mut empty_cycles = Vec::new();
     let (empty_scram, empty_core) = (HashMap::new(), HashMap::new());
+    let mut empty_prov = HashMap::new();
     apply_fit_projection_with_cycles_in_actor_collecting(
-        ballpark.solar_system_id, ballpark, fit_projections, &mut empty_cycles, &empty_scram, &empty_core, &None, None, ship_id, projection,
+        ballpark.solar_system_id,
+        ballpark,
+        fit_projections,
+        &mut empty_prov,
+        &mut empty_cycles,
+        &empty_scram,
+        &empty_core,
+        &None,
+        None,
+        ship_id,
+        projection,
         &mut post_unlock::PostUnlockOps::default(),
     )
 }
@@ -219,11 +232,13 @@ pub(crate) fn apply_fit_projection_with_cycles_in_actor(
     ship_id: BallId,
     projection: eve_dogma::FitProjection,
 ) -> bool {
+    let mut empty_prov = HashMap::new();
     let mut ops = post_unlock::PostUnlockOps::default();
     let applied = apply_fit_projection_with_cycles_in_actor_collecting(
         solar_system_id,
         ballpark,
         fit_projections,
+        &mut empty_prov,
         active_module_cycles,
         base_scramble_strengths,
         base_core_strengths,
@@ -243,12 +258,13 @@ pub(crate) fn apply_fit_projection_with_cycles_in_actor(
 /// re-syncs active cycles whose overload state just converged via `SyncOverloadState` or whose
 /// active propulsion projection matches `(module_id, is_overloaded)`, and reconciles ship
 /// kinematics (`prop_velocity_multiplier`, `Ball::max_velocity`, `Ball::mass`, `signature_radius`)
-/// (`#922`, `#1364`).
+/// (`#922`, `#1364`, `RT-44`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_fit_projection_with_cycles_in_actor_collecting(
     solar_system_id: SolarSystemId,
     ballpark: &mut Ballpark,
     fit_projections: &mut HashMap<BallId, eve_dogma::FitProjection>,
+    baseline_provenance: &mut HashMap<BallId, CombatBaselineProvenance>,
     active_module_cycles: &mut Vec<ActiveModuleCycle>,
     base_scramble_strengths: &HashMap<BallId, i32>,
     base_core_strengths: &HashMap<BallId, i32>,
@@ -262,66 +278,40 @@ pub(crate) fn apply_fit_projection_with_cycles_in_actor_collecting(
         return false;
     }
     let prev_proj = fit_projections.get(&ship_id).cloned();
-    let prev_baseline = prev_proj.as_ref().map(|p| p.baseline);
     let hull_changed = prev_proj.as_ref().is_some_and(|p| p.ship_type_id != projection.ship_type_id);
     let baseline = projection.baseline;
     fit_projections.insert(ship_id, projection);
     let shield_boost_mult = {
         let Some(cs) = ballpark.combat_states.get_mut(&ship_id) else { return false; };
+        let prov = baseline_provenance.entry(ship_id).or_default();
+        if hull_changed {
+            *prov = CombatBaselineProvenance::default();
+        }
         let shield_regen_disabled = cs.shield_recharge_time_ms <= 0.0 || cs.shield_recharge_time_ms >= 1.0e12;
         let cap_regen_disabled = cs.capacitor_recharge_time_ms <= 0.0
             || cs.base_capacitor_recharge_time_ms.is_some_and(|b| b <= 0.0)
             || cs.capacitor_recharge_time_ms >= 1.0e12;
-        let keep_prev = |cur_base: Option<f64>, prev_val: Option<f64>, new_val: f64| -> bool {
-            !hull_changed && prev_val.is_some_and(|pv| (new_val - pv).abs() <= 1e-2 && cur_base.is_some_and(|cb| (cb - pv).abs() > 1e-2))
-        };
-        if !keep_prev(cs.base_max_velocity, prev_baseline.map(|p| p.max_velocity), baseline.max_velocity) {
-            cs.base_max_velocity = Some(baseline.max_velocity.max(0.0));
-        }
-        if !keep_prev(cs.base_mass, prev_baseline.map(|p| p.mass), baseline.mass) {
-            cs.base_mass = Some(baseline.mass.max(1.0));
-        }
-        if !keep_prev(cs.base_inertia, prev_baseline.map(|p| p.agility), baseline.agility) {
-            cs.base_inertia = Some(baseline.agility.max(0.001));
-        }
-        if !keep_prev(cs.base_signature_radius, prev_baseline.map(|p| p.signature_radius), baseline.signature_radius) {
-            cs.base_signature_radius = Some(baseline.signature_radius.max(0.0));
-        }
+        let prev_b = prev_proj.as_ref().map(|p| p.baseline);
+        let sig_unscaled = cs.signature_radius / sig_mult_product(cs);
+        let shield_unscaled = cs.max_shield_hp / cs.env_max_shield_multiplier.unwrap_or(1.0).max(1e-6);
+        let armor_unscaled = cs.max_armor_hp / cs.env_max_armor_multiplier.unwrap_or(1.0).max(1e-6);
+        let cap_unscaled = cs.max_capacitor / cs.env_max_cap_multiplier.unwrap_or(1.0).max(1e-6);
+        let cap_rech_unscaled =
+            cs.capacitor_recharge_time_ms / cs.cloud_cap_recharge_multiplier.unwrap_or(1.0).max(1e-6);
+        apply_provenance_baseline_opt(&mut cs.base_max_velocity, 0.0, &mut prov.max_velocity, prev_b.map(|b| b.max_velocity), Some(baseline.max_velocity), 0.0);
+        apply_provenance_baseline_opt(&mut cs.base_mass, 0.0, &mut prov.mass, prev_b.map(|b| b.mass), Some(baseline.mass), 1.0);
+        apply_provenance_baseline_opt(&mut cs.base_inertia, 0.0, &mut prov.inertia, prev_b.map(|b| b.agility), Some(baseline.agility), 0.001);
+        apply_provenance_baseline_opt(&mut cs.base_signature_radius, sig_unscaled, &mut prov.signature_radius, prev_b.map(|b| b.signature_radius), Some(baseline.signature_radius), 0.0);
         if !shield_regen_disabled {
-            let sync_hp_base = |cur_hp: f64, base_hp: &mut Option<f64>, new_b: f64, prev_b: Option<f64>, env: f64| {
-                let overridden = prev_b.is_some_and(|pb| !hull_changed && (new_b - pb).abs() <= 1e-2 && (cur_hp / env - pb).abs() > 1e-2);
-                if overridden { *base_hp = Some((cur_hp / env).max(0.0)); }
-                else if !(prev_b.is_none() && base_hp.is_some_and(|cb| cb > new_b + 1e-2)) { *base_hp = Some(new_b.max(0.0)); }
-            };
-            sync_hp_base(cs.max_shield_hp, &mut cs.base_max_shield_hp, baseline.max_shield_hp, prev_baseline.map(|p| p.max_shield_hp), cs.env_max_shield_multiplier.unwrap_or(1.0).max(1e-6));
-            sync_hp_base(cs.max_armor_hp, &mut cs.base_max_armor_hp, baseline.max_armor_hp, prev_baseline.map(|p| p.max_armor_hp), cs.env_max_armor_multiplier.unwrap_or(1.0).max(1e-6));
-            sync_hp_base(cs.max_structure_hp, &mut cs.base_max_structure_hp, baseline.max_structure_hp, prev_baseline.map(|p| p.max_structure_hp), 1.0);
+            apply_provenance_baseline_opt(&mut cs.base_max_shield_hp, shield_unscaled, &mut prov.max_shield_hp, prev_b.map(|b| b.max_shield_hp), Some(baseline.max_shield_hp), 0.0);
+            apply_provenance_baseline_opt(&mut cs.base_max_armor_hp, armor_unscaled, &mut prov.max_armor_hp, prev_b.map(|b| b.max_armor_hp), Some(baseline.max_armor_hp), 0.0);
+            apply_provenance_baseline_opt(&mut cs.base_max_structure_hp, cs.max_structure_hp, &mut prov.max_structure_hp, prev_b.map(|b| b.max_structure_hp), Some(baseline.max_structure_hp), 0.0);
             cs.shield_recharge_time_ms = baseline.shield_recharge_time_ms.max(1.0);
         }
         if !cap_regen_disabled {
-            let env_c = cs.env_max_cap_multiplier.unwrap_or(1.0).max(1e-6);
-            let prev_cap_overridden = prev_baseline.is_some_and(|pb| {
-                !hull_changed && (baseline.max_capacitor - pb.max_capacitor).abs() <= 1e-2
-                    && ((cs.max_capacitor / env_c - pb.max_capacitor).abs() > 1e-2
-                        || cs.base_max_capacitor.is_some_and(|cur_b| (cur_b - pb.max_capacitor).abs() > 1e-2))
-            });
-            if prev_cap_overridden {
-                if (cs.max_capacitor / env_c - prev_baseline.map(|p| p.max_capacitor).unwrap_or(0.0)).abs() > 1e-2 {
-                    cs.base_max_capacitor = Some((cs.max_capacitor / env_c).max(0.0));
-                }
-            } else if prev_baseline.is_none() && cs.base_max_capacitor.is_some_and(|cur_b| (cs.max_capacitor / env_c - cur_b).abs() > 1e-2 && cs.max_capacitor / env_c > baseline.max_capacitor + 1e-2) {
-                cs.base_max_capacitor = Some((cs.max_capacitor / env_c).max(0.0));
-            } else {
-                let init_cap_overridden = prev_baseline.is_none() && cs.base_max_capacitor.is_some_and(|cur_b| {
-                    (cur_b - baseline.max_capacitor).abs() > 1e-2 && (cur_b > baseline.max_capacitor + 1e-2
-                        || ((cs.capacitor_recharge_time_ms - 120_000.0).abs() < 1e-2 && (baseline.capacitor_recharge_time_ms - 120_000.0).abs() > 1e-2 && (cur_b - 250.0).abs() > 1e-2))
-                });
-                if !init_cap_overridden {
-                    let cap_floor = if hull_changed { cs.capacitor } else { 0.0 };
-                    cs.base_max_capacitor = Some(baseline.max_capacitor.max(cap_floor).max(0.0));
-                }
-            }
-            cs.base_capacitor_recharge_time_ms = Some(baseline.capacitor_recharge_time_ms.max(1.0));
+            let cap_floor = if hull_changed { cs.capacitor.max(0.0) } else { 0.0 };
+            apply_provenance_baseline_opt(&mut cs.base_max_capacitor, cap_unscaled, &mut prov.max_capacitor, prev_b.map(|b| b.max_capacitor), Some(baseline.max_capacitor), cap_floor);
+            apply_provenance_baseline_opt(&mut cs.base_capacitor_recharge_time_ms, cap_rech_unscaled, &mut prov.capacitor_recharge_time_ms, prev_b.map(|b| b.capacitor_recharge_time_ms), Some(baseline.capacitor_recharge_time_ms), 1.0);
         }
         cs.base_shield_resonance = Some(baseline.shield_resonance);
         cs.base_armor_resonance = Some(baseline.armor_resonance);
@@ -540,13 +530,382 @@ pub(in crate::system_actor) fn apply_set_speed_fraction_in_actor(
     Err(format!("Ball {ball_id} not in system {}", exec_ctx.solar_system_id))
 }
 
+fn sig_mult_product(cs: &eve_destiny::CombatState) -> f64 {
+    (cs.module_sig_multiplier
+        * cs.mjfg_sig_multiplier.unwrap_or(1.0)
+        * cs.tp_sig_multiplier.unwrap_or(1.0)
+        * cs.external_sig_multiplier.unwrap_or(1.0)
+        * cs.cloud_sig_multiplier.unwrap_or(1.0)
+        * cs.env_sig_multiplier.unwrap_or(1.0))
+    .max(1e-6)
+}
+
+pub(in crate::system_actor) fn scaled_combat_floor(
+    base: f64,
+    mult: f64,
+    floor: f64,
+    zero_stays_zero: bool,
+) -> f64 {
+    if zero_stays_zero && base <= 0.0 {
+        0.0
+    } else {
+        (base * mult).max(floor)
+    }
+}
+
+fn unscaled_baseline_changed(
+    prev_val: f64,
+    prev_base: Option<f64>,
+    prev_mult: f64,
+    next_val: f64,
+    next_base: Option<f64>,
+    next_mult: f64,
+    recompute_floor: f64,
+    zero_stays_zero: bool,
+) -> bool {
+    let prev_eff_base = prev_base.unwrap_or_else(|| prev_val / prev_mult.max(1e-6));
+    let expected_next = scaled_combat_floor(prev_eff_base, next_mult, recompute_floor, zero_stays_zero);
+    match (prev_base, next_base) {
+        (None, Some(nb)) => {
+            // Ignore automatic `recompute_combat_attributes` baseline capture when `base_*`
+            // merely records the pre-existing unscaled value `prev_val / prev_mult`.
+            (nb - prev_eff_base).abs() > 1e-6
+        }
+        (Some(pb), Some(nb)) => {
+            if (pb - nb).abs() > 1e-6 {
+                return true;
+            }
+            (next_val - prev_val).abs() > 1e-6 && (next_val - expected_next).abs() > 1e-6
+        }
+        (Some(_), None) => true,
+        (None, None) => {
+            (next_val - prev_val).abs() > 1e-6 && (next_val - expected_next).abs() > 1e-6
+        }
+    }
+}
+
+fn kinematic_baseline_changed(
+    prev_base: Option<f64>,
+    next_base: Option<f64>,
+    ball_val_opt: Option<f64>,
+) -> bool {
+    match (prev_base, next_base) {
+        // Automatic `capture_missing_baselines(&ball)` or Abyssal lazy hydration when `base_*`
+        // was `None` records the ball's existing unscaled kinematic value, not an external override.
+        (None, Some(nb)) => ball_val_opt.is_none_or(|bv| (nb - bv).abs() > 1e-6),
+        (Some(pb), Some(nb)) => (pb - nb).abs() > 1e-6,
+        (Some(_), None) => true,
+        (None, None) => false,
+    }
+}
+
+fn is_default_combat_baselines(cs: &eve_destiny::CombatState) -> bool {
+    let def = eve_destiny::CombatState::default();
+    cs.base_max_velocity.is_none()
+        && cs.base_mass.is_none()
+        && cs.base_inertia.is_none()
+        && cs.base_signature_radius.is_none()
+        && cs.base_max_shield_hp.is_none()
+        && cs.base_max_armor_hp.is_none()
+        && cs.base_max_structure_hp.is_none()
+        && cs.base_max_capacitor.is_none()
+        && cs.base_capacitor_recharge_time_ms.is_none()
+        && (cs.signature_radius - def.signature_radius).abs() <= 1e-6
+        && (cs.max_shield_hp - def.max_shield_hp).abs() <= 1e-6
+        && (cs.max_armor_hp - def.max_armor_hp).abs() <= 1e-6
+        && (cs.max_structure_hp - def.max_structure_hp).abs() <= 1e-6
+        && (cs.max_capacitor - def.max_capacitor).abs() <= 1e-6
+        && (cs.capacitor_recharge_time_ms - def.capacitor_recharge_time_ms).abs() <= 1e-6
+}
+
+/// Updates one runtime `base_*` baseline option according to its `BaselineProvenance` (`RT-44`).
+pub(in crate::system_actor) fn apply_provenance_baseline_opt(
+    base_field: &mut Option<f64>,
+    current_val: f64,
+    field_prov: &mut BaselineProvenance,
+    prev_fit_val: Option<f64>,
+    new_val: Option<f64>,
+    floor: f64,
+) {
+    let Some(v) = new_val else {
+        return;
+    };
+    let clamped = v.max(floor);
+    match *field_prov {
+        BaselineProvenance::ExternalOverride => {
+            if prev_fit_val.is_some_and(|pv| (clamped - pv).abs() > 1e-6) {
+                *base_field = Some(clamped);
+                *field_prov = BaselineProvenance::FitOrHull;
+            }
+        }
+        BaselineProvenance::SpawnCustomMin => {
+            let cur_base = base_field.unwrap_or(current_val);
+            if clamped > cur_base {
+                *base_field = Some(clamped);
+                *field_prov = BaselineProvenance::FitOrHull;
+            }
+        }
+        BaselineProvenance::Uninitialized
+        | BaselineProvenance::FitOrHull
+        | BaselineProvenance::ModuleCapHydration => {
+            *base_field = Some(clamped);
+            *field_prov = BaselineProvenance::FitOrHull;
+        }
+    }
+}
+
+fn spawn_field_provenance(
+    scaled: f64,
+    base: Option<f64>,
+    env_mult: Option<f64>,
+    default_val: f64,
+) -> BaselineProvenance {
+    match base {
+        Some(b) => {
+            if env_mult.is_none() && (scaled - b).abs() > 1e-6 {
+                BaselineProvenance::ExternalOverride
+            } else {
+                BaselineProvenance::FitOrHull
+            }
+        }
+        None => {
+            if (scaled - default_val).abs() > 1e-6 {
+                BaselineProvenance::SpawnCustomMin
+            } else {
+                BaselineProvenance::Uninitialized
+            }
+        }
+    }
+}
+
+/// Initializes baseline provenance when a ball is spawned with an explicit `CombatState`.
+/// Production ship/type builders populate `base_max_*` (`FitOrHull`), whereas synthetic test or
+/// GM payloads that set custom `max_*` fields without `base_max_*` record `SpawnCustomMin` (or
+/// `ExternalOverride` if pre-spawn callers mutated `max_*` away from `base_max_*`).
+pub(in crate::system_actor) fn init_provenance_for_spawn_combat_state(
+    provenance_map: &mut HashMap<BallId, CombatBaselineProvenance>,
+    ball_id: BallId,
+    incoming: &eve_destiny::CombatState,
+) {
+    let def = eve_destiny::CombatState::default();
+    let sig_aligned_mutated = incoming.base_signature_radius.is_some_and(|b| {
+        incoming.signature_radius > 0.0
+            && (incoming.module_sig_multiplier - 1.0).abs() <= 1e-6
+            && incoming.mjfg_sig_multiplier.is_none()
+            && incoming.tp_sig_multiplier.is_none()
+            && incoming.external_sig_multiplier.is_none()
+            && incoming.cloud_sig_multiplier.is_none()
+            && incoming.env_sig_multiplier.is_none()
+            && (incoming.signature_radius - b).abs() > 1e-6
+    });
+    let signature_radius = if sig_aligned_mutated {
+        BaselineProvenance::ExternalOverride
+    } else if incoming.base_signature_radius.is_some() {
+        BaselineProvenance::FitOrHull
+    } else if (incoming.signature_radius - def.signature_radius).abs() > 1e-6 {
+        BaselineProvenance::SpawnCustomMin
+    } else {
+        BaselineProvenance::Uninitialized
+    };
+    let prov = CombatBaselineProvenance {
+        max_velocity: if incoming.base_max_velocity.is_some() {
+            BaselineProvenance::FitOrHull
+        } else {
+            BaselineProvenance::Uninitialized
+        },
+        mass: if incoming.base_mass.is_some() {
+            BaselineProvenance::FitOrHull
+        } else {
+            BaselineProvenance::Uninitialized
+        },
+        inertia: if incoming.base_inertia.is_some() {
+            BaselineProvenance::FitOrHull
+        } else {
+            BaselineProvenance::Uninitialized
+        },
+        signature_radius,
+        max_shield_hp: spawn_field_provenance(
+            incoming.max_shield_hp,
+            incoming.base_max_shield_hp,
+            incoming.env_max_shield_multiplier,
+            def.max_shield_hp,
+        ),
+        max_armor_hp: spawn_field_provenance(
+            incoming.max_armor_hp,
+            incoming.base_max_armor_hp,
+            incoming.env_max_armor_multiplier,
+            def.max_armor_hp,
+        ),
+        max_structure_hp: spawn_field_provenance(
+            incoming.max_structure_hp,
+            incoming.base_max_structure_hp,
+            None,
+            def.max_structure_hp,
+        ),
+        max_capacitor: spawn_field_provenance(
+            incoming.max_capacitor,
+            incoming.base_max_capacitor,
+            incoming.env_max_cap_multiplier,
+            def.max_capacitor,
+        ),
+        capacitor_recharge_time_ms: spawn_field_provenance(
+            incoming.capacitor_recharge_time_ms,
+            incoming.base_capacitor_recharge_time_ms,
+            incoming.cloud_cap_recharge_multiplier,
+            def.capacitor_recharge_time_ms,
+        ),
+    };
+    provenance_map.insert(ball_id, prov);
+}
+
+/// Returns `true` when `ball_id` still has an unhydrated (`Uninitialized`) capacitor baseline
+/// and may adopt a module cycle's or fit's `effective_max_capacitor` (`RT-44`).
+/// Falls back to `cs.base_max_capacitor.is_none()` only when provenance tracking is absent.
+pub(in crate::system_actor) fn allows_unhydrated_cap_fill(
+    provenance_map_opt: Option<&HashMap<BallId, CombatBaselineProvenance>>,
+    ball_id: BallId,
+    cs: &eve_destiny::CombatState,
+) -> bool {
+    match provenance_map_opt.and_then(|m| m.get(&ball_id)) {
+        Some(p) => p.max_capacitor == BaselineProvenance::Uninitialized,
+        None => cs.base_max_capacitor.is_none(),
+    }
+}
+
+pub(in crate::system_actor) fn update_provenance_for_combat_state_write(
+    provenance_map: &mut HashMap<BallId, CombatBaselineProvenance>,
+    ball_id: BallId,
+    prev_opt: Option<&eve_destiny::CombatState>,
+    incoming: &eve_destiny::CombatState,
+    ball_kinematics: Option<(f64, f64, f64)>,
+) {
+    if is_default_combat_baselines(incoming) {
+        provenance_map.insert(ball_id, CombatBaselineProvenance::default());
+        return;
+    }
+    let Some(prev) = prev_opt else {
+        init_provenance_for_spawn_combat_state(provenance_map, ball_id, incoming);
+        return;
+    };
+    let prov = provenance_map.entry(ball_id).or_default();
+
+    if kinematic_baseline_changed(
+        prev.base_max_velocity,
+        incoming.base_max_velocity,
+        ball_kinematics.map(|k| k.0),
+    ) {
+        prov.max_velocity = BaselineProvenance::ExternalOverride;
+    }
+    if kinematic_baseline_changed(
+        prev.base_mass,
+        incoming.base_mass,
+        ball_kinematics.map(|k| k.1),
+    ) {
+        prov.mass = BaselineProvenance::ExternalOverride;
+    }
+    if kinematic_baseline_changed(
+        prev.base_inertia,
+        incoming.base_inertia,
+        ball_kinematics.map(|k| k.2),
+    ) {
+        prov.inertia = BaselineProvenance::ExternalOverride;
+    }
+    if unscaled_baseline_changed(
+        prev.signature_radius,
+        prev.base_signature_radius,
+        sig_mult_product(prev),
+        incoming.signature_radius,
+        incoming.base_signature_radius,
+        sig_mult_product(incoming),
+        1.0,
+        false,
+    ) {
+        prov.signature_radius = BaselineProvenance::ExternalOverride;
+    }
+    if unscaled_baseline_changed(
+        prev.max_shield_hp,
+        prev.base_max_shield_hp,
+        prev.env_max_shield_multiplier.unwrap_or(1.0),
+        incoming.max_shield_hp,
+        incoming.base_max_shield_hp,
+        incoming.env_max_shield_multiplier.unwrap_or(1.0),
+        0.0,
+        true,
+    ) {
+        prov.max_shield_hp = BaselineProvenance::ExternalOverride;
+    }
+    if unscaled_baseline_changed(
+        prev.max_armor_hp,
+        prev.base_max_armor_hp,
+        prev.env_max_armor_multiplier.unwrap_or(1.0),
+        incoming.max_armor_hp,
+        incoming.base_max_armor_hp,
+        incoming.env_max_armor_multiplier.unwrap_or(1.0),
+        0.0,
+        true,
+    ) {
+        prov.max_armor_hp = BaselineProvenance::ExternalOverride;
+    }
+    if unscaled_baseline_changed(
+        prev.max_structure_hp,
+        prev.base_max_structure_hp,
+        1.0,
+        incoming.max_structure_hp,
+        incoming.base_max_structure_hp,
+        1.0,
+        0.0,
+        true,
+    ) {
+        prov.max_structure_hp = BaselineProvenance::ExternalOverride;
+    }
+    if unscaled_baseline_changed(
+        prev.max_capacitor,
+        prev.base_max_capacitor,
+        prev.env_max_cap_multiplier.unwrap_or(1.0),
+        incoming.max_capacitor,
+        incoming.base_max_capacitor,
+        incoming.env_max_cap_multiplier.unwrap_or(1.0),
+        0.0,
+        true,
+    ) {
+        prov.max_capacitor = BaselineProvenance::ExternalOverride;
+    }
+    if unscaled_baseline_changed(
+        prev.capacitor_recharge_time_ms,
+        prev.base_capacitor_recharge_time_ms,
+        prev.cloud_cap_recharge_multiplier.unwrap_or(1.0),
+        incoming.capacitor_recharge_time_ms,
+        incoming.base_capacitor_recharge_time_ms,
+        incoming.cloud_cap_recharge_multiplier.unwrap_or(1.0),
+        1_000.0,
+        true,
+    ) {
+        prov.capacitor_recharge_time_ms = BaselineProvenance::ExternalOverride;
+    }
+}
+
 fn commit_combat_state_update(
     exec_ctx: &mut ActorExecCtx<'_>,
     ball_id: BallId,
     combat_state: eve_destiny::CombatState,
+    in_place_mutation: bool,
 ) {
+    let prev_opt = exec_ctx.ballpark.combat_states.get(&ball_id).cloned();
+    let ball_kinematics = exec_ctx
+        .ballpark
+        .balls
+        .get(&ball_id)
+        .map(|b| (b.max_velocity, b.mass, b.inertia));
+    let reset_to_default = is_default_combat_baselines(&combat_state);
+    if prev_opt.is_none() || reset_to_default {
+        init_provenance_for_spawn_combat_state(
+            &mut exec_ctx.actor_st.combat_baseline_provenance,
+            ball_id,
+            &combat_state,
+        );
+    }
     let deact_guard = super::protection::read_deact_hook(exec_ctx);
-    cycles_tackle::set_combat_state_in_actor_collecting(
+    cycles_tackle::set_combat_state_with_mode_in_actor_collecting(
         exec_ctx.solar_system_id,
         exec_ctx.ballpark,
         &mut exec_ctx.actor_st.active_module_cycles,
@@ -557,8 +916,22 @@ fn commit_combat_state_update(
         deact_guard.as_ref(),
         ball_id,
         combat_state,
+        in_place_mutation,
         exec_ctx.post_unlock_ops,
     );
+    if let Some(ref prev) = prev_opt {
+        if !reset_to_default {
+            if let Some(final_cs) = exec_ctx.ballpark.combat_states.get(&ball_id) {
+                update_provenance_for_combat_state_write(
+                    &mut exec_ctx.actor_st.combat_baseline_provenance,
+                    ball_id,
+                    Some(prev),
+                    final_cs,
+                    ball_kinematics,
+                );
+            }
+        }
+    }
     sync_ball_protection_in_actor(exec_ctx.ballpark, exec_ctx.actor_st, ball_id);
     super::protection::sync_positions_in_actor(exec_ctx);
 }
@@ -594,11 +967,22 @@ fn effective_cap_max_for_ball(
     ball_id: BallId,
     cs: &eve_destiny::CombatState,
 ) -> Option<f64> {
-    actor_st
+    let cap_prov = actor_st
+        .combat_baseline_provenance
+        .get(&ball_id)
+        .map(|p| p.max_capacitor);
+    if cap_prov == Some(BaselineProvenance::ExternalOverride) {
+        return None;
+    }
+    let fp_cap = actor_st
         .fit_projections
         .get(&ball_id)
         .map(|fp| fp.baseline.max_capacitor * cs.env_max_cap_multiplier.unwrap_or(1.0).max(1e-6))
-        .filter(|&m| m > 0.0 && ((cs.max_capacitor - 250.0).abs() <= 1e-6 || cs.max_capacitor <= m + 1e-2))
+        .filter(|&m| m > 0.0)?;
+    if cap_prov == Some(BaselineProvenance::SpawnCustomMin) && cs.max_capacitor >= fp_cap {
+        return None;
+    }
+    Some(fp_cap)
 }
 
 fn handle_commit_lancer_activation_atomic(
@@ -648,8 +1032,13 @@ fn handle_commit_lancer_activation_atomic(
     if cap_cost > 0.0 {
         if let Some(cs) = exec_ctx.ballpark.combat_states.get(&ship_id) {
             let eff_cap_max = effective_cap_max_for_ball(exec_ctx.actor_st, ship_id, cs);
+            let allow_unhydrated = allows_unhydrated_cap_fill(
+                Some(&exec_ctx.actor_st.combat_baseline_provenance),
+                ship_id,
+                cs,
+            );
             let (proj_cap, proj_max_cap) =
-                cycles_tackle::projected_capacitor_values(cs, eff_cap_max);
+                cycles_tackle::projected_capacitor_values_with_unhydrated(cs, eff_cap_max, allow_unhydrated);
             if proj_cap + 1e-4 < cap_cost {
                 return Err(
                     "NotEnoughCapacitor: Insufficient capacitor to activate module".to_string(),
@@ -658,6 +1047,16 @@ fn handle_commit_lancer_activation_atomic(
             if let Some(cs_mut) = exec_ctx.ballpark.combat_states.get_mut(&ship_id) {
                 if eff_cap_max.is_some() {
                     cs_mut.max_capacitor = proj_max_cap;
+                    if allow_unhydrated {
+                        let env_c = cs_mut.env_max_cap_multiplier.unwrap_or(1.0).max(1e-6);
+                        cs_mut.base_max_capacitor = Some((proj_max_cap / env_c).max(0.0));
+                        exec_ctx
+                            .actor_st
+                            .combat_baseline_provenance
+                            .entry(ship_id)
+                            .or_default()
+                            .max_capacitor = BaselineProvenance::ModuleCapHydration;
+                    }
                 }
                 cs_mut.capacitor = (proj_cap - cap_cost).max(0.0);
             }
@@ -706,12 +1105,34 @@ fn handle_add_capacitor_clamped(
         .combat_states
         .get(&ball_id)
         .and_then(|cs| effective_cap_max_for_ball(exec_ctx.actor_st, ball_id, cs));
+    let allow_unhydrated = exec_ctx
+        .ballpark
+        .combat_states
+        .get(&ball_id)
+        .is_some_and(|cs| {
+            allows_unhydrated_cap_fill(
+                Some(&exec_ctx.actor_st.combat_baseline_provenance),
+                ball_id,
+                cs,
+            )
+        });
     let Some(cs) = exec_ctx.ballpark.combat_states.get_mut(&ball_id) else {
         return Err(format!("Ball {ball_id} has no combat state"));
     };
-    let (_, proj_max_cap) = cycles_tackle::projected_capacitor_values(cs, eff_cap_max);
+    let (_, proj_max_cap) =
+        cycles_tackle::projected_capacitor_values_with_unhydrated(cs, eff_cap_max, allow_unhydrated);
     if eff_cap_max.is_some() {
         cs.max_capacitor = proj_max_cap;
+        if allow_unhydrated {
+            let env_c = cs.env_max_cap_multiplier.unwrap_or(1.0).max(1e-6);
+            cs.base_max_capacitor = Some((proj_max_cap / env_c).max(0.0));
+            exec_ctx
+                .actor_st
+                .combat_baseline_provenance
+                .entry(ball_id)
+                .or_default()
+                .max_capacitor = BaselineProvenance::ModuleCapHydration;
+        }
     }
     let ceiling = proj_max_cap.max(cs.capacitor).max(0.0);
     if delta > 0.0 {
@@ -902,7 +1323,7 @@ pub(in crate::system_actor) fn handle_activation_and_movement_command(
             None
         }
         SystemCommand::SetCombatState { ball_id, combat_state, reply } => {
-            commit_combat_state_update(exec_ctx, ball_id, combat_state);
+            commit_combat_state_update(exec_ctx, ball_id, combat_state, false);
             defer_barrier_cmd_reply(exec_ctx, reply, Ok(()));
             None
         }
@@ -916,7 +1337,7 @@ pub(in crate::system_actor) fn handle_activation_and_movement_command(
                 return None;
             };
             f(&mut cs);
-            commit_combat_state_update(exec_ctx, ball_id, cs);
+            commit_combat_state_update(exec_ctx, ball_id, cs, true);
             let updated = exec_ctx.ballpark.combat_states.get(&ball_id).cloned();
             defer_barrier_cmd_reply(exec_ctx, reply, updated);
             None
@@ -933,7 +1354,7 @@ pub(in crate::system_actor) fn handle_activation_and_movement_command(
                 );
             }
             let deact_guard = super::protection::read_deact_hook(exec_ctx);
-            let res = cycles_tackle::handle_add_module_cycle_collecting(
+            let res = cycles_tackle::handle_add_module_cycle_with_options_collecting(
                 exec_ctx.solar_system_id,
                 exec_ctx.ballpark,
                 &mut exec_ctx.actor_st.active_module_cycles,
@@ -943,8 +1364,12 @@ pub(in crate::system_actor) fn handle_activation_and_movement_command(
                 &exec_ctx.actor_st.db_opt,
                 deact_guard.as_ref(),
                 cycle,
+                true,
+                false,
+                Some(&mut exec_ctx.actor_st.combat_baseline_provenance),
                 exec_ctx.post_unlock_ops,
-            );
+            )
+            .map(|_| ());
             if res.is_ok() {
                 exec_ctx.actor_st.weapon_cycle_start_modules.remove(&cyc_key);
                 sync_ball_protection_in_actor(exec_ctx.ballpark, exec_ctx.actor_st, ship_id);
@@ -1087,6 +1512,7 @@ pub(in crate::system_actor) fn handle_activation_and_movement_command(
                 exec_ctx.solar_system_id,
                 exec_ctx.ballpark,
                 &mut exec_ctx.actor_st.fit_projections,
+                &mut exec_ctx.actor_st.combat_baseline_provenance,
                 &mut exec_ctx.actor_st.active_module_cycles,
                 &exec_ctx.actor_st.base_scramble_strengths,
                 &exec_ctx.actor_st.base_core_strengths,
@@ -1153,7 +1579,7 @@ impl SystemHandle {
     /// Returns active cycle module IDs currently running on `ship_id` (`#1342`).
     pub fn active_cycle_module_ids_for_ship(&self, ship_id: BallId) -> Vec<ItemId> {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .filter(|c| c.ship_id == ship_id)
             .map(|c| c.module_id)
@@ -1168,7 +1594,7 @@ impl SystemHandle {
         exclude_module: Option<(BallId, ItemId)>,
     ) -> Vec<super::ActiveModuleCycle> {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .filter(|c| {
                 (c.target_id == Some(ball_id) || c.ship_id == ball_id)
@@ -1181,7 +1607,7 @@ impl SystemHandle {
     /// Returns `true` if `ship_id` has an active module cycle granting self-EWAR immunity (`#1342`).
     pub fn has_self_ewar_immune_cycle(&self, ship_id: BallId) -> bool {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .any(|c| c.ship_id == ship_id && c.self_ewar_immune)
     }
@@ -1193,7 +1619,7 @@ impl SystemHandle {
         module_id: ItemId,
         target_id: BallId,
     ) -> bool {
-        self.view().active_module_cycles.iter().any(|c| {
+        self.view().active_module_cycles().iter().any(|c| {
             c.ship_id == ship_id && c.module_id == module_id && c.target_id == Some(target_id)
         })
     }
@@ -1204,7 +1630,7 @@ impl SystemHandle {
         ship_id: BallId,
     ) -> std::collections::HashMap<ItemId, (bool, Option<bool>)> {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .filter(|c| c.ship_id == ship_id)
             .map(|c| (c.module_id, (c.is_overloaded, c.pending_overloaded)))
@@ -1214,7 +1640,7 @@ impl SystemHandle {
     /// Returns `true` if `ship_id` currently has any active module cycle in actor state (`#1342`).
     pub fn has_any_active_module_cycle(&self, ship_id: BallId) -> bool {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .any(|c| c.ship_id == ship_id)
     }

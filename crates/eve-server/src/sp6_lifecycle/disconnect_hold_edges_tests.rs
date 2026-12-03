@@ -56,13 +56,20 @@ fn make_sde_with_siege() -> SdeRegistry {
             tech_level: None,
             default_effect_id: None,
             description: String::new(),
-            effect_ids: Vec::new(),
+            effect_ids: vec![12],
             default_attributes: attrs,
         },
     );
-    for (type_id, group_id, category_id, name) in [
-        (28_352_u32, 883_u32, 6_u32, "Rorqual"),
-        (23_735_u32, 815_u32, 7_u32, "Clone Vat Bay I"),
+    let mut ship_attrs = HashMap::new();
+    ship_attrs.insert(eve_sde::attr_ids::HI_SLOTS, 4.0);
+    ship_attrs.insert(eve_sde::attr_ids::MED_SLOTS, 4.0);
+    ship_attrs.insert(eve_sde::attr_ids::LOW_SLOTS, 4.0);
+    ship_attrs.insert(eve_sde::attr_ids::CPU_OUTPUT, 200.0);
+    ship_attrs.insert(eve_sde::attr_ids::POWER_OUTPUT, 100.0);
+    for (type_id, group_id, category_id, name, default_attributes) in [
+        (587_u32, 25_u32, 6_u32, "Rifter", ship_attrs),
+        (28_352_u32, 883_u32, 6_u32, "Rorqual", HashMap::new()),
+        (23_735_u32, 815_u32, 7_u32, "Clone Vat Bay I", HashMap::new()),
     ] {
         sde.types.insert(
             type_id,
@@ -92,7 +99,7 @@ fn make_sde_with_siege() -> SdeRegistry {
                 default_effect_id: None,
                 description: String::new(),
                 effect_ids: Vec::new(),
-                default_attributes: HashMap::new(),
+                default_attributes,
             },
         );
     }
@@ -312,14 +319,33 @@ async fn collect_expired_and_finalize_disconnected_ships_handle_filtering_extens
     let sh_held = 710_003_i64;
 
     ctx.db.with_mut_snapshot(|snap| {
-        for sh in [sh_warping, sh_stationary, sh_held] {
+        for (cid, sh) in [
+            (c_warping, sh_warping),
+            (c_stationary, sh_stationary),
+            (c_held, sh_held),
+            (c_already_removed, 710_004),
+        ] {
             let tid = if sh == sh_held { 28_352 } else { 587 };
+            snap.characters.insert(
+                cid,
+                eve_db::CharacterRecord {
+                    character_id: cid,
+                    user_id: cid as u64,
+                    name: format!("DiscTestPilot_{cid}"),
+                    corporation_id: 1_000_125,
+                    active_ship_id: sh,
+                    solar_system_id: sys_id,
+                    station_id: None,
+                    structure_id: None,
+                    ..Default::default()
+                },
+            );
             snap.items.insert(
                 sh,
                 InventoryItemRecord {
                     item_id: sh,
                     type_id: tid,
-                    owner_id: 1,
+                    owner_id: cid,
                     location_id: i64::from(sys_id),
                     flag: InventoryFlag::None,
                     quantity: 1,
@@ -439,6 +465,10 @@ async fn collect_expired_and_finalize_disconnected_ships_handle_filtering_extens
     let non_warping = collect_expired_disconnected_ships_filtered(&ctx, now, true);
     assert_eq!(non_warping.len(), 1);
     assert_eq!(non_warping[0].char_id, c_stationary);
+    assert!(
+        ctx.db.with_snapshot(|s| !s.sp6_lifecycle.disconnected_ships[&c_stationary].removed_from_space),
+        "collect_expired_disconnected_ships must not mark removed_from_space before atomic finalization claim"
+    );
 
     // c_held's remove_at_unix was extended to now + NPC_TIMER_SECS
     let held_remove = ctx.db.with_snapshot(|s| {
@@ -446,13 +476,15 @@ async fn collect_expired_and_finalize_disconnected_ships_handle_filtering_extens
     });
     assert!(held_remove >= now + NPC_TIMER_SECS);
 
-    // collect_expired_disconnected_ships expires c_warping now
+    // Finalize stationary first (matching cluster_tick step ordering): uses ball position (999,888,777)
+    finalize_expired_disconnected_ship(&ctx, non_warping.into_iter().next().unwrap());
+
+    // collect_expired_disconnected_ships expires c_warping now and skips already-finalized c_stationary
     let warping_expired = collect_expired_disconnected_ships(&ctx, now);
     assert_eq!(warping_expired.len(), 1);
     assert_eq!(warping_expired[0].char_id, c_warping);
 
-    // Finalize both: sh_stationary uses ball position (999,888,777); sh_warping falls back to last_position
-    finalize_expired_disconnected_ship(&ctx, non_warping.into_iter().next().unwrap());
+    // Finalize warping: sh_warping falls back to last_position
     finalize_expired_disconnected_ship(&ctx, warping_expired.into_iter().next().unwrap());
 
     ctx.db.with_snapshot(|snap| {
@@ -658,4 +690,260 @@ async fn build_disconnected_ship_entry_covers_emergency_warp_obstacle_deflection
     .await;
     assert_eq!(entry4.emergency_warp_dest, None);
     assert!(entry4.remove_at_unix >= now + NPC_TIMER_SECS);
+}
+
+#[tokio::test]
+async fn disconnect_hold_rejects_missing_character_and_finalizes_atomically_on_concurrent_login() {
+    let ctx = test_ctx();
+    let sys_id = 30_000_142_u32;
+    let sys = ctx.systems.get_or_spawn(sys_id);
+    let now = ctx.now_unix_secs();
+
+    // 1. Missing CharacterRecord (synthetic item-only entry) is rejected and pruned by finalize_expired_disconnected_ship (`RT-95`).
+    let missing_cid = 94_000_001_i64;
+    let missing_ship = 730_001_i64;
+    let _ = sys
+        .spawn_ball(Ball {
+            id: missing_ship,
+            type_id: 587,
+            position: DVec3::new(10_000.0, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 2.0,
+            mass: 1_000_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await;
+    let missing_disc = DisconnectedShipEntry {
+        char_id: missing_cid,
+        ship_id: missing_ship,
+        ship_type_id: 587,
+        solar_system_id: sys_id,
+        disconnected_at_unix: now - 100,
+        remove_at_unix: now - 1,
+        emergency_warp_dest: None,
+        last_position: [10_000.0, 0.0, 0.0],
+        last_velocity: [0.0, 0.0, 0.0],
+        removed_from_space: false,
+        pre_warp_position: None,
+    };
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            missing_ship,
+            InventoryItemRecord {
+                item_id: missing_ship,
+                type_id: 587,
+                owner_id: missing_cid,
+                location_id: i64::from(sys_id),
+                flag: InventoryFlag::None,
+                quantity: 1,
+                singleton: true,
+                version: 1,
+                ..Default::default()
+            },
+        );
+        snap.sp6_lifecycle.disconnected_ships.insert(missing_cid, missing_disc.clone());
+    });
+    finalize_expired_disconnected_ship(&ctx, missing_disc);
+    assert!(
+        ctx.db.with_snapshot(|s| !s.sp6_lifecycle.disconnected_ships.contains_key(&missing_cid)),
+        "entry without CharacterRecord must be pruned as stale (`RT-95`)"
+    );
+    assert!(
+        sys.get_ball_snapshot(missing_ship).await.unwrap().is_some(),
+        "pruning missing-character entry must not despawn an unrelated ball"
+    );
+
+    // 2. Concurrent active login landing before finalize transaction commits prunes hold without
+    //    touching the live ship ball or invoking leave_space_in_snap (`RT-94`).
+    let cid = 90_000_001_i64;
+    let (user_id, ship_id) = ctx.db.with_mut_snapshot(|snap| {
+        let ch = snap.characters.get_mut(&cid).unwrap();
+        ch.solar_system_id = sys_id;
+        ch.station_id = None;
+        ch.structure_id = None;
+        let uid = ch.user_id;
+        let sid = ch.active_ship_id;
+        if let Some(it) = snap.items.get_mut(&sid) {
+            it.location_id = i64::from(sys_id);
+        }
+        (uid, sid)
+    });
+    let _ = sys
+        .spawn_ball(Ball {
+            id: ship_id,
+            type_id: 587,
+            position: DVec3::new(20_000.0, 0.0, 0.0),
+            velocity: DVec3::ZERO,
+            max_velocity: 300.0,
+            inertia: 2.0,
+            mass: 1_000_000.0,
+            radius: 40.0,
+            speed_fraction: 0.0,
+            mode: MovementMode::Stop,
+        })
+        .await;
+    let disc = DisconnectedShipEntry {
+        char_id: cid,
+        ship_id,
+        ship_type_id: 587,
+        solar_system_id: sys_id,
+        disconnected_at_unix: now - 100,
+        remove_at_unix: now - 1,
+        emergency_warp_dest: None,
+        last_position: [20_000.0, 0.0, 0.0],
+        last_velocity: [0.0, 0.0, 0.0],
+        removed_from_space: false,
+        pre_warp_position: None,
+    };
+    with_mut_sp6_state(&ctx.db, |st| {
+        st.disconnected_ships.insert(cid, disc.clone());
+    });
+    let expired = collect_expired_disconnected_ships(&ctx, now);
+    assert_eq!(expired.len(), 1);
+    assert!(!ctx.db.with_snapshot(|s| s.sp6_lifecycle.disconnected_ships[&cid].removed_from_space));
+
+    ctx.db
+        .acquire_online_lock(user_id, 99_401, Some(cid), true, now)
+        .expect("reconnecting session claims pilot");
+    finalize_expired_disconnected_ship(&ctx, disc.clone());
+    assert!(
+        sys.get_ball_snapshot(ship_id).await.unwrap().is_some(),
+        "concurrent login must abort despawn before ball removal (`RT-94`)"
+    );
+    assert!(
+        ctx.db.with_snapshot(|s| !s.sp6_lifecycle.disconnected_ships.contains_key(&cid)),
+        "reconnected session invalidates and removes hold entry in single TX"
+    );
+
+    // 3. Re-check `disconnected_at_unix` and `remove_at_unix` inside the claim TX so an
+    // extended timer (e.g., NPC/PvP aggression) or a fresh reconnect-and-disconnect in the same
+    // ship is never despawned early using a stale `DisconnectedShipEntry`.
+    assert!(ctx.db.release_online_lock(user_id, 99_401));
+    let fresh_disc = DisconnectedShipEntry {
+        disconnected_at_unix: now - 10,
+        remove_at_unix: now + 300,
+        ..disc.clone()
+    };
+    with_mut_sp6_state(&ctx.db, |st| {
+        st.disconnected_ships.insert(cid, fresh_disc.clone());
+    });
+    finalize_expired_disconnected_ship(&ctx, disc.clone());
+    assert!(
+        sys.get_ball_snapshot(ship_id).await.unwrap().is_some(),
+        "stale disconnected_at_unix entry must not despawn newer disconnect session (`RT-94`)"
+    );
+    assert_eq!(
+        ctx.db.with_snapshot(|s| s.sp6_lifecycle.disconnected_ships.get(&cid).map(|d| d.remove_at_unix)),
+        Some(now + 300),
+        "live extended hold must remain intact in DB"
+    );
+
+    // 4. Post-claim `removed_from_space = true` reconnect invalidates any stale `ctx.fit()` cache,
+    // executes `enter_space_in_snap`, and fences stale pre-reconnect `ship_despawn_epochs`.
+    let pre_epoch = sys.get_ship_despawn_epoch_sync(ship_id);
+    let pre_entry_epoch = crate::sp6_lifecycle::current_ship_space_entry_epoch(&ctx.db, ship_id);
+    let module_id = 730_901_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            module_id,
+            InventoryItemRecord {
+                item_id: module_id,
+                type_id: 20_280,
+                owner_id: cid,
+                location_id: ship_id,
+                flag: InventoryFlag::HiSlot0,
+                quantity: 1,
+                singleton: true,
+                ..Default::default()
+            },
+        );
+        snap.module_active_states.insert(module_id);
+        snap.ship_fit_inputs
+            .entry(ship_id)
+            .or_default()
+            .overloaded_modules
+            .insert(module_id);
+    });
+    let warm_fit = ctx.fit(cid, ship_id).expect("warm fit cache before claim");
+    assert!(
+        warm_fit.persisted_inputs().overloaded_modules.contains(&module_id),
+        "pre-claim cached fit must observe overloaded module before claim deactivation"
+    );
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.module_active_states.remove(&module_id);
+        snap.ship_fit_inputs
+            .entry(ship_id)
+            .or_default()
+            .overloaded_modules
+            .remove(&module_id);
+        snap.sp6_lifecycle.as_inner_mut().disconnected_ships.insert(
+            cid,
+            DisconnectedShipEntry {
+                removed_from_space: true,
+                ..fresh_disc.clone()
+            },
+        );
+    });
+    let reconnected = crate::sp6_lifecycle::try_reconnect_character_in_space_sync(&ctx, cid)
+        .expect("reconnect after claim TX must respawn cleanly")
+        .expect("reconnected in space");
+    assert_eq!(reconnected, (sys_id, ship_id, DVec3::new(20_000.0, 0.0, 0.0)));
+    assert!(
+        crate::sp6_lifecycle::current_ship_space_entry_epoch(&ctx.db, ship_id) > pre_entry_epoch,
+        "reconnect after removed_from_space claim must execute enter_space_in_snap (`RT-94`)"
+    );
+    assert!(
+        !sys.try_remove_ball_if_despawn_epoch_sync(ship_id, pre_epoch),
+        "stale pre-reconnect epoch must not remove newly spawned live ball (`RT-94`)"
+    );
+    assert!(
+        sys.get_ball_snapshot(ship_id).await.unwrap().is_some(),
+        "reconnected pilot's live ship ball must remain in space"
+    );
+    let rebuilt_fit = ctx.fit(cid, ship_id).expect("rebuilt fit after post-claim reconnect");
+    assert!(
+        !rebuilt_fit.persisted_inputs().overloaded_modules.contains(&module_id),
+        "post-claim reconnect must invalidate cached overloaded module state (`RT-94`)"
+    );
+
+    // 5. Expired hold with `remove_at_unix < hold_until <= now_unix` (past nav lock + elapsed
+    // unstepped ActiveModuleCycle returning `hold_until == now_unix`) must expire without stalling.
+    let past_lock_disc = DisconnectedShipEntry {
+        disconnected_at_unix: now - 30,
+        remove_at_unix: now - 20,
+        ..fresh_disc.clone()
+    };
+    set_lance_caster_lock_until(&ctx, ship_id, now - 5);
+    with_mut_sp6_state(&ctx.db, |st| {
+        st.disconnected_ships.insert(cid, past_lock_disc);
+    });
+    sys.add_module_cycle(ActiveModuleCycle {
+        ship_id,
+        module_id,
+        module_type_id: 438,
+        duration_s: 10.0,
+        started_at_unix: now - 60,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let expired_past = collect_expired_disconnected_ships_filtered(&ctx, now, false);
+    assert_eq!(
+        expired_past.len(),
+        1,
+        "past hold_until <= now_unix and elapsed unstepped cycle must still be collected as expired (`RT-94`)"
+    );
+    finalize_expired_disconnected_ship(&ctx, expired_past.into_iter().next().unwrap());
+    assert!(
+        sys.get_ball_snapshot(ship_id).await.unwrap().is_none(),
+        "elapsed unstepped cycle and past lock must expire and remove ball cleanly (`RT-94`)"
+    );
+    assert_eq!(
+        sys.get_ship_despawn_epoch_sync(ship_id),
+        0,
+        "removed ball entry must be pruned from ship_despawn_epochs"
+    );
 }

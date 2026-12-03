@@ -27,7 +27,27 @@ macro_rules! ops_shim {
     };
 }
 
-ops_shim!(fn spawn_ball_with_combat_in_actor(sys_id: SolarSystemId, bp: &mut Ballpark, cycles: &mut Vec<ActiveModuleCycle>, scram: &mut HashMap<BallId, i32>, core: &mut HashMap<BallId, i32>, sde: &SdeOpt, db: &DbOpt, hook: Option<&ModuleDeactivationHook>, ball: Ball, cs: CombatState, meta: Option<SlimItemMeta>) -> u64 => spawn_ball_with_combat_in_actor_collecting(db, hook, None));
+pub(crate) fn spawn_ball_with_combat_in_actor(
+    sys_id: SolarSystemId,
+    bp: &mut Ballpark,
+    cycles: &mut Vec<ActiveModuleCycle>,
+    scram: &mut HashMap<BallId, i32>,
+    core: &mut HashMap<BallId, i32>,
+    sde: &SdeOpt,
+    db: &DbOpt,
+    hook: Option<&ModuleDeactivationHook>,
+    ball: Ball,
+    cs: CombatState,
+    meta: Option<SlimItemMeta>,
+) -> u64 {
+    let mut ops = PostUnlockOps::default();
+    let mut prov = HashMap::new();
+    let res = spawn_ball_with_combat_in_actor_collecting(
+        sys_id, bp, cycles, scram, core, &mut prov, sde, db, hook, ball, cs, meta, &mut ops,
+    );
+    drain_test_ops(db, ops, hook, None);
+    res
+}
 ops_shim!(fn set_combat_state_in_actor(sys_id: SolarSystemId, bp: &mut Ballpark, cycles: &mut Vec<ActiveModuleCycle>, scram: &mut HashMap<BallId, i32>, core: &mut HashMap<BallId, i32>, last_tot: &mut HashMap<BallId, (Option<i32>, Option<i32>)>, db: &DbOpt, hook: Option<&ModuleDeactivationHook>, ball_id: BallId, cs: CombatState) => set_combat_state_in_actor_collecting(db, hook, None));
 ops_shim!(fn reconcile_tackle_and_bubbles(sys_id: SolarSystemId, bp: &mut Ballpark, cycles: &mut Vec<ActiveModuleCycle>, scram: &HashMap<BallId, i32>, core: &HashMap<BallId, i32>, db: &DbOpt, hook: Option<&ModuleDeactivationHook>) => reconcile_tackle_and_bubbles_collecting(db, hook, None));
 ops_shim!(fn on_target_unlocked_in_actor(sys_id: SolarSystemId, bp: &mut Ballpark, cycles: &mut Vec<ActiveModuleCycle>, scram: &HashMap<BallId, i32>, core: &HashMap<BallId, i32>, db: &DbOpt, src: BallId, tgt: Option<BallId>, hook: Option<&ModuleDeactivationHook>) => on_target_unlocked_in_actor_collecting(db, hook, None));

@@ -1181,11 +1181,18 @@ pub(crate) fn populate_persisted_space_objects_with_warps(
 
     if !expired_item_ids.is_empty() || !expired_disconnected_chars.is_empty() {
         db.with_mut_snapshot(|snap| {
-            {
+            let needs_sp6_mut = !expired_disconnected_chars.is_empty()
+                || expired_item_ids.iter().any(|iid| {
+                    snap.sp6_lifecycle.space_object_meta.contains_key(iid)
+                        || snap.sp6_lifecycle.ship_combat_hp.contains_key(iid)
+                });
+            for iid in &expired_item_ids {
+                snap.items.remove(iid);
+                snap.item_positions.remove(iid);
+            }
+            if needs_sp6_mut {
                 let st = snap.sp6_lifecycle.as_inner_mut();
                 for iid in &expired_item_ids {
-                    snap.items.remove(iid);
-                    snap.item_positions.remove(iid);
                     st.space_object_meta.remove(iid);
                     st.ship_combat_hp.remove(iid);
                 }
@@ -1595,103 +1602,132 @@ pub fn on_advance_secs_internal(
         // reconnect holds are checked post-read via the leaf `TRANSITION_DISCONNECT_GRACE` lock (`BF-R6-02`).
         let prelogoff_holds = ctx.snapshot_prelogoff_hold_sessions();
         let mut pruned_hold_chars = Vec::new();
-        ctx.db.with_mut_snapshot(|snap| {
-            let st = snap.sp6_lifecycle.as_inner_mut();
-            st.disconnected_ships.retain(|&cid, disc| {
-                let keep = super::disconnect_hold::is_disconnected_ship_valid(
+        let has_pending_sync_mutations = |snap: &eve_db::WorldStateSnapshot, online_check: Option<&ServerContext>| -> (bool, bool, bool, bool) {
+            let st = &*snap.sp6_lifecycle;
+            let has_invalid_disc = st.disconnected_ships.iter().any(|(&cid, disc)| {
+                !super::disconnect_hold::is_disconnected_ship_valid(
                     snap.items.contains_key(&disc.ship_id),
                     snap.characters.get(&cid),
                     &*snap.sessions,
-                    Some(ctx),
+                    online_check,
                     prelogoff_holds.get(&cid).copied(),
                     None,
                     Some(ctx),
                     cid,
                     disc,
-                    true,
-                );
-                if !keep {
-                    pruned_hold_chars.push(cid);
-                }
-                keep
+                )
             });
+            let has_safe_mut = st.safe_logoffs.values().any(|entry| {
+                !entry.completed
+                    && (blocked_safe_char_ids.contains(&entry.char_id)
+                        || now_unix >= entry.complete_at_unix)
+            });
+            let has_disc_warp_clear = st.disconnected_ships.values().any(|disc| {
+                !disc.removed_from_space
+                    && disc.emergency_warp_dest.is_some()
+                    && scrambled_uncommitted_disc_ships.contains(&disc.ship_id)
+            });
+            let has_due_abyssal = st
+                .abyssal_sessions
+                .values()
+                .any(|ab| now_unix >= ab.collapse_at_unix);
+            (has_invalid_disc, has_safe_mut, has_disc_warp_clear, has_due_abyssal)
+        };
+
+        // Read-first pre-check (`RT-97`): avoid `with_mut_snapshot` and CoW cloning of `Sp6PersistedState`
+        // unless at least one disconnected hold, safe logoff, warp clear, or abyssal session requires mutation.
+        let needs_mut = ctx.db.with_snapshot(|snap| {
+            let (inv_d, safe_m, warp_m, ab_m) = has_pending_sync_mutations(snap, Some(ctx));
+            if inv_d || safe_m || warp_m || ab_m {
+                return true;
+            }
+            for disc in snap.sp6_lifecycle.disconnected_ships.values() {
+                if !disc.removed_from_space && disc.emergency_warp_dest.is_some() {
+                    active_warping_disconnected.push(disc.clone());
+                }
+            }
+            due_self_destructs = super::collect_due_self_destructs_in_tx(snap, None, now_unix);
+            false
         });
 
-        // Sync SP6 lifecycle state and collect due self-destruct entries atomically (`#1174`, `#1541`).
-        ctx.db.with_mut_snapshot(|snap| {
-            {
+        if needs_mut {
+            ctx.db.with_mut_snapshot(|snap| {
+                let (inv_d, safe_m, warp_m, ab_m) = has_pending_sync_mutations(snap, Some(ctx));
+                if inv_d || safe_m || warp_m || ab_m {
                     let st = snap.sp6_lifecycle.as_inner_mut();
-
-                    // Re-validate inside the TX so concurrent jumps, docks, ship switches, or
-                    // logins cannot slip past into emergency-warp preparation or hold expiry.
-                    st.disconnected_ships.retain(|&cid, disc| {
-                        let keep = super::disconnect_hold::is_disconnected_ship_valid(
-                            snap.items.contains_key(&disc.ship_id),
-                            snap.characters.get(&cid),
-                            &*snap.sessions,
-                            None,
-                            prelogoff_holds.get(&cid).copied(),
-                            None,
-                            Some(ctx),
-                            cid,
-                            disc,
-                            true,
-                        );
-                        if !keep {
-                            pruned_hold_chars.push(cid);
-                        }
-                        keep
-                    });
-
-                    let safe_keys: Vec<i64> = st.safe_logoffs.keys().copied().collect();
-                    for cid in safe_keys {
-                        let Some(entry) = st.safe_logoffs.get(&cid).cloned() else {
-                            continue;
-                        };
-                        if entry.completed {
-                            continue;
-                        }
-                        if blocked_safe_char_ids.contains(&cid) {
-                            st.safe_logoffs.remove(&cid);
-                            aborted_safe_logoffs.push((cid, "SAFE_LOGOFF_ABORT_MODULE"));
-                            continue;
-                        }
-                        if now_unix >= entry.complete_at_unix {
-                            if let Some(e) = st.safe_logoffs.get_mut(&cid) {
-                                e.completed = true;
+                    if inv_d {
+                        st.disconnected_ships.retain(|&cid, disc| {
+                            let keep = super::disconnect_hold::is_disconnected_ship_valid(
+                                snap.items.contains_key(&disc.ship_id),
+                                snap.characters.get(&cid),
+                                &*snap.sessions,
+                                Some(ctx),
+                                prelogoff_holds.get(&cid).copied(),
+                                None,
+                                Some(ctx),
+                                cid,
+                                disc,
+                            );
+                            if !keep {
+                                pruned_hold_chars.push(cid);
                             }
-                            completed_safe_logoffs.push(entry);
+                            keep
+                        });
+                    }
+                    if safe_m {
+                        let safe_keys: Vec<i64> = st.safe_logoffs.keys().copied().collect();
+                        for cid in safe_keys {
+                            let Some(entry) = st.safe_logoffs.get(&cid).cloned() else {
+                                continue;
+                            };
+                            if entry.completed {
+                                continue;
+                            }
+                            if blocked_safe_char_ids.contains(&cid) {
+                                st.safe_logoffs.remove(&cid);
+                                aborted_safe_logoffs.push((cid, "SAFE_LOGOFF_ABORT_MODULE"));
+                                continue;
+                            }
+                            if now_unix >= entry.complete_at_unix {
+                                if let Some(e) = st.safe_logoffs.get_mut(&cid) {
+                                    e.completed = true;
+                                }
+                                completed_safe_logoffs.push(entry);
+                            }
                         }
                     }
-
-                    for disc in st.disconnected_ships.values_mut() {
-                        if !disc.removed_from_space {
-                            if scrambled_uncommitted_disc_ships.contains(&disc.ship_id) {
+                    if warp_m {
+                        for disc in st.disconnected_ships.values_mut() {
+                            if !disc.removed_from_space
+                                && scrambled_uncommitted_disc_ships.contains(&disc.ship_id)
+                            {
                                 disc.emergency_warp_dest = None;
-                            } else if disc.emergency_warp_dest.is_some() {
-                                active_warping_disconnected.push(disc.clone());
                             }
                         }
                     }
-
-                    let ab_keys: Vec<i64> = st
-                        .abyssal_sessions
-                        .iter()
-                        .filter(|(_, ab)| now_unix >= ab.collapse_at_unix)
-                        .map(|(&cid, _)| cid)
-                        .collect();
-                    for cid in ab_keys {
-                        if let Some(ab) = st.abyssal_sessions.remove(&cid) {
-                            due_abyssal.push(ab);
+                    if ab_m {
+                        let ab_keys: Vec<i64> = st
+                            .abyssal_sessions
+                            .iter()
+                            .filter(|(_, ab)| now_unix >= ab.collapse_at_unix)
+                            .map(|(&cid, _)| cid)
+                            .collect();
+                        for cid in ab_keys {
+                            if let Some(ab) = st.abyssal_sessions.remove(&cid) {
+                                due_abyssal.push(ab);
+                            }
                         }
                     }
                 }
-
-                // Collect due self-destructs without removing them from `st.self_destructs` yet;
-                // the death commit transaction atomically validates & consumes them (`#1174`).
+                for disc in snap.sp6_lifecycle.disconnected_ships.values() {
+                    if !disc.removed_from_space && disc.emergency_warp_dest.is_some() {
+                        active_warping_disconnected.push(disc.clone());
+                    }
+                }
                 due_self_destructs =
                     super::collect_due_self_destructs_in_tx(snap, None, now_unix);
-        });
+            });
+        }
         for cid in pruned_hold_chars {
             if let Some(pair) = prelogoff_holds.get(&cid).copied() {
                 ctx.clear_prelogoff_hold_session_if_matches(cid, pair);
@@ -1735,18 +1771,13 @@ pub fn on_advance_secs_internal(
                 continue;
             };
             if !handle.is_ball_scrambled_sync(disc.ship_id) || handle.is_ball_warping_sync(disc.ship_id) {
-                let (_gid, _cid, mass, radius, max_vel, inertia, warp_speed_au_s) =
+                let (_, _, _, _, _, _, warp_speed_au_s) =
                     sde_ship_physics(&ctx.sde, disc.ship_type_id);
                 let cur_pos = handle
                     .get_ball_position_sync(disc.ship_id)
                     .unwrap_or_else(|| DVec3::from_array(disc.last_position));
                 handle.prepare_disconnected_warp_sync(
                     disc.ship_id,
-                    disc.ship_type_id,
-                    radius,
-                    mass,
-                    inertia,
-                    max_vel,
                     warp_speed_au_s,
                     cur_pos,
                     DVec3::from_array(dest_arr),
@@ -1838,18 +1869,43 @@ pub fn on_advance_secs_internal(
                     finished,
                 ));
             }
-            ctx.db.with_mut_snapshot(|snap| {
-                let st = snap.sp6_lifecycle.as_inner_mut();
-                for (cid, sid, pos_arr, finished) in warp_updates {
-                    snap.item_positions.insert(sid, pos_arr);
-                    if let Some(d) = st.disconnected_ships.get_mut(&cid) {
-                        d.last_position = pos_arr;
-                        if finished {
-                            d.emergency_warp_dest = None;
+            if !warp_updates.is_empty() {
+                let any_pos_or_warp_change = ctx.db.with_snapshot(|snap| {
+                    warp_updates.iter().any(|(cid, sid, pos_arr, finished)| {
+                        snap.item_positions.get(sid) != Some(pos_arr)
+                            || snap.sp6_lifecycle.disconnected_ships.get(cid).is_some_and(|d| {
+                                d.last_position != *pos_arr
+                                    || (*finished && d.emergency_warp_dest.is_some())
+                            })
+                    })
+                });
+                if any_pos_or_warp_change {
+                    ctx.db.with_mut_snapshot(|snap| {
+                        let any_disc_change = warp_updates.iter().any(|(cid, _, pos_arr, finished)| {
+                            snap.sp6_lifecycle.disconnected_ships.get(cid).is_some_and(|d| {
+                                d.last_position != *pos_arr
+                                    || (*finished && d.emergency_warp_dest.is_some())
+                            })
+                        });
+                        for &(_, sid, pos_arr, _) in &warp_updates {
+                            if snap.item_positions.get(&sid) != Some(&pos_arr) {
+                                snap.item_positions.insert(sid, pos_arr);
+                            }
                         }
-                    }
+                        if any_disc_change {
+                            let st = snap.sp6_lifecycle.as_inner_mut();
+                            for (cid, _, pos_arr, finished) in warp_updates {
+                                if let Some(d) = st.disconnected_ships.get_mut(&cid) {
+                                    d.last_position = pos_arr;
+                                    if finished {
+                                        d.emergency_warp_dest = None;
+                                    }
+                                }
+                            }
+                        }
+                    });
                 }
-            });
+            }
         }
     }
 

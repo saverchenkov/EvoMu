@@ -281,23 +281,20 @@ impl SystemView {
             let mut immobilize_or_no_assist = HashSet::new();
             for c in &st.active_module_cycles {
                 mods.insert(c.ship_id);
-                let eff_lower = c.effect_name.to_ascii_lowercase();
-                if c.module_type_id == 33400 || eff_lower.contains("bastion") {
-                    bastion.insert(c.ship_id);
-                }
-                if matches!(c.module_type_id, 27951 | 4294) || eff_lower.contains("triage") {
-                    triage.insert(c.ship_id);
-                }
-                if matches!(c.module_type_id, 20280 | 4292) || eff_lower.contains("siege") {
-                    siege.insert(c.ship_id);
-                }
-                if matches!(c.module_type_id, 28583 | 42890 | 58945 | 58950 | 62590 | 62591)
-                    || eff_lower.contains("industrial")
-                {
-                    ind_core.insert(c.ship_id);
-                }
-                if c.mjd_jump_distance_m.is_some() || eff_lower.contains("microjump") {
-                    microjump.insert(c.ship_id);
+                let kind = if c.special_module_kind != SpecialModuleKind::None {
+                    c.special_module_kind
+                } else if c.mjd_jump_distance_m.is_some() || c.mjfg_field_params.is_some() {
+                    SpecialModuleKind::MicroJump
+                } else {
+                    SpecialModuleKind::None
+                };
+                match kind {
+                    SpecialModuleKind::Bastion => { bastion.insert(c.ship_id); }
+                    SpecialModuleKind::Triage => { triage.insert(c.ship_id); }
+                    SpecialModuleKind::Siege => { siege.insert(c.ship_id); }
+                    SpecialModuleKind::IndustrialCore => { ind_core.insert(c.ship_id); }
+                    SpecialModuleKind::MicroJump => { microjump.insert(c.ship_id); }
+                    SpecialModuleKind::None => {}
                 }
                 if c.immobilize_self || c.self_disallow_assistance {
                     immobilize_or_no_assist.insert(c.ship_id);
@@ -643,6 +640,10 @@ impl SystemView {
 
     pub fn has_immobilize_or_no_assist_module(&self, ball_id: BallId) -> bool {
         self.active_immobilize_or_no_assist_ships.contains(&ball_id)
+    }
+
+    pub fn active_module_cycles(&self) -> &[ActiveModuleCycle] {
+        &self.active_module_cycles
     }
 
     pub fn warp_provenance(&self, ball_id: BallId) -> Option<WarpProvenance> {

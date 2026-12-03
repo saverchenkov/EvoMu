@@ -814,21 +814,21 @@ impl SystemHandle {
 
     pub fn has_active_module_cycle_sync(&self, ship_id: BallId, module_id: i64) -> bool {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .any(|c| c.ship_id == ship_id && c.module_id == module_id)
     }
 
     pub fn has_active_mjd_or_mjfg_spool_sync(&self, ship_id: BallId) -> bool {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .any(|c| c.ship_id == ship_id && c.mjd_jump_distance_m.is_some())
     }
 
     pub fn is_module_mjd_or_mjfg_spooling_sync(&self, ship_id: BallId, module_id: i64) -> bool {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .any(|c| c.ship_id == ship_id && c.module_id == module_id && c.mjd_jump_distance_m.is_some())
     }
@@ -2058,7 +2058,7 @@ impl SystemHandle {
 
     pub fn has_active_overloaded_cycle_sync(&self, ship_id: BallId) -> bool {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .any(|c| c.ship_id == ship_id && c.is_overloaded)
     }
@@ -2069,7 +2069,7 @@ impl SystemHandle {
         sde: Option<&eve_sde::SdeRegistry>,
     ) -> Vec<BallId> {
         self.view()
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .filter(|c| {
                 c.target_id == Some(target_ship_id)
@@ -2081,10 +2081,7 @@ impl SystemHandle {
     }
 
     pub fn has_active_industrial_core_sync(&self, ship_id: BallId) -> bool {
-        self.view().active_module_cycles.iter().any(|c| {
-            c.ship_id == ship_id
-                && matches!(c.module_type_id, 28583 | 42890 | 58945 | 58950 | 62590 | 62591)
-        })
+        self.view().has_active_industrial_core(ship_id)
     }
 
     pub async fn get_interdiction_launcher_last_fire(

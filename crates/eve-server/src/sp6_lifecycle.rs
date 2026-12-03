@@ -1906,6 +1906,7 @@ pub fn try_reconnect_character_in_space_sync(
                 .disconnected_ships
                 .remove(&char_id)
                 .filter(|d| d.ship_id == ship_id && snap.items.contains_key(&d.ship_id));
+            let disc_removed_from_space = disc_entry.as_ref().is_some_and(|d| d.removed_from_space);
             let pre_warp_pos_opt = disc_entry.as_ref().and_then(|d| d.pre_warp_position);
             let disc_warp_dest_opt = disc_entry.as_ref().and_then(|d| d.emergency_warp_dest);
             let disc_vel = disc_entry.as_ref().map(|d| d.last_velocity);
@@ -1997,6 +1998,7 @@ pub fn try_reconnect_character_in_space_sync(
                 pos_arr,
                 vel_arr,
                 disc_pos.is_some(),
+                disc_removed_from_space,
                 pre_warp_pos_opt,
                 disc_warp_dest_opt,
                 corp_id,
@@ -2026,6 +2028,7 @@ pub fn try_reconnect_character_in_space_sync(
         pos_arr,
         vel_arr,
         had_live_disc,
+        disc_removed_from_space,
         pre_warp_pos_opt,
         disc_warp_dest_opt,
         corp_id,
@@ -2049,34 +2052,36 @@ pub fn try_reconnect_character_in_space_sync(
     // If the ship emergency-warped off grid, automatically initiate a return warp back to the pre-disconnect grid spot.
     let pre_warp_eligible =
         crate::services::space_nav_movement_guard::check_sync_pre_warp_eligibility(ctx, ship_id);
-    match sys_handle.reconnect_live_ship_in_space_sync(
-        crate::system_actor::ReconnectLiveShipRequest {
-            ship_id,
-            char_id,
-            pre_warp_eligible,
-            pre_warp_pos_opt,
-            warp_speed,
-            keep_client_warp,
-        },
-    ) {
-        Ok(Some(existing_pos)) => {
-            let _ = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), String> {
-                snap.item_positions
-                    .insert(ship_id, [existing_pos.x, existing_pos.y, existing_pos.z]);
-                Ok(())
-            });
-            return Ok(Some((sys_id, ship_id, existing_pos)));
-        }
-        Ok(None) => {}
-        Err(err) => {
-            tracing::warn!(
-                char_id,
+    if !disc_removed_from_space {
+        match sys_handle.reconnect_live_ship_in_space_sync(
+            crate::system_actor::ReconnectLiveShipRequest {
                 ship_id,
-                solar_system_id = sys_id,
-                error = %err,
-                "reconnect_character_in_space_sync: ReconnectLiveShipInSpace failed"
-            );
-            return Ok(None);
+                char_id,
+                pre_warp_eligible,
+                pre_warp_pos_opt,
+                warp_speed,
+                keep_client_warp,
+            },
+        ) {
+            Ok(Some(existing_pos)) => {
+                let _ = ctx.db.try_with_mut_snapshot(|snap| -> Result<(), String> {
+                    snap.item_positions
+                        .insert(ship_id, [existing_pos.x, existing_pos.y, existing_pos.z]);
+                    Ok(())
+                });
+                return Ok(Some((sys_id, ship_id, existing_pos)));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    char_id,
+                    ship_id,
+                    solar_system_id = sys_id,
+                    error = %err,
+                    "reconnect_character_in_space_sync: ReconnectLiveShipInSpace failed"
+                );
+                return Ok(None);
+            }
         }
     }
 
@@ -2096,6 +2101,27 @@ pub fn try_reconnect_character_in_space_sync(
 
     // Remove any existing ball for `ship_id` so there are never duplicate ghost balls.
     sys_handle.try_remove_ball(ship_id);
+
+    if disc_removed_from_space {
+        // Post-claim reconnect (`RT-94`): ensure stale cached fitting bonuses and any
+        // pre-despawn transient state (AOE superweapon/nanite/EWAR/cyno/cloak/warp-settle) are
+        // cleared before computing respawn CombatState from the post-deactivation DB snapshot.
+        ctx.invalidate_ship_fitting_cache_only(ship_id);
+        crate::services::doomsday_aoe_ops::cancel_aoe_superweapon_cycles_for_ship(ctx, ship_id);
+        for (_, handle) in ctx.systems.active_system_handles() {
+            handle.cancel_ship_nanite_repairs_sync(ship_id, true);
+        }
+        let _ = crate::services::notify_emitters_space_dungeons::flush_ship_all_ewar_sync(
+            ctx,
+            char_id,
+            Some(sys_id),
+            ship_id,
+        );
+        crate::services::inventory_fitting::fitting_cyno_portal::on_cyno_ship_destroyed(
+            ctx, ship_id,
+        );
+        crate::router::clear_ship_cloak_and_warp_settle_for_ship(ctx, sys_id, ship_id);
+    }
 
     let cs = ctx.build_ship_combat_state(char_id, ship_id, ship_type_id);
     let effective_max_vel = cs.base_max_velocity.unwrap_or(max_vel);
@@ -2326,7 +2352,6 @@ pub(crate) fn is_disconnected_ship_valid_for_snap(
         Some(ctx),
         cid,
         disc,
-        true,
     )
 }
 

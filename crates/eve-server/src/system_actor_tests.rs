@@ -1050,6 +1050,7 @@ async fn system_view_updates_across_commands_steps_sync_mutators_and_lock_free_u
             effect_name: "bastion".to_string(),
             duration_s: 60.0,
             repeat: 1,
+            special_module_kind: SpecialModuleKind::Bastion,
             ..ActiveModuleCycle::default()
         })
         .await
@@ -1236,6 +1237,7 @@ async fn try_step_full_tick_refreshes_system_view_sim_elapsed_and_expired_bastio
             effect_name: "bastion".to_string(),
             duration_s: 1.0,
             repeat: 0,
+            special_module_kind: SpecialModuleKind::Bastion,
             ..ActiveModuleCycle::default()
         })
         .await
@@ -1845,7 +1847,7 @@ async fn protection_registry_syncs_across_remove_step_manual_disconnected_warp_a
         h.test_with_actor_state_async(move |st| st.protection_registry[&ship_d].snapshot.has_gate_cloak())
             .await
     );
-    h.prepare_disconnected_warp_sync(ship_d, 587, 40.0, 1_200_000.0, 2.5, 350.0, 3.0, DVec3::ZERO, DVec3::new(1_000_000.0, 0.0, 0.0));
+    h.prepare_disconnected_warp_sync(ship_d, 3.0, DVec3::ZERO, DVec3::new(1_000_000.0, 0.0, 0.0));
     let snap_d = h
         .test_with_actor_state_async(move |st| st.protection_registry[&ship_d])
         .await;

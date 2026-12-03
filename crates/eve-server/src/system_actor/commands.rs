@@ -1326,6 +1326,18 @@ pub enum SystemCommand {
         wait_for_post_unlock: bool,
         reply: oneshot::Sender<bool>,
     },
+    /// Reads the monotonic spawn/reconnect epoch for `ball_id` (`RT-94`).
+    GetShipDespawnEpoch {
+        ball_id: BallId,
+        reply: oneshot::Sender<u64>,
+    },
+    /// Atomically removes `ball_id` only if `ship_despawn_epochs[ball_id]` still matches `expected_epoch` (`RT-94`).
+    RemoveBallIfDespawnEpoch {
+        ball_id: BallId,
+        expected_epoch: u64,
+        wait_for_post_unlock: bool,
+        reply: oneshot::Sender<bool>,
+    },
     /// Test-only exclusive access to actor `Ballpark` and `SystemActorState` through the mailbox (`#1342`).
     #[cfg(any(test, feature = "testkit"))]
     TestAccess {
@@ -1484,6 +1496,7 @@ impl SystemCommand {
                 | Self::GetInterdictionLauncherLastFire { .. }
                 | Self::NpcSpawnsPlanBeltRats { .. }
                 | Self::NpcSpawnsPlanAiStep { .. }
+                | Self::GetShipDespawnEpoch { .. }
         )
     }
 
@@ -1800,6 +1813,8 @@ impl SystemCommand {
             MutateNpcRuntime,
             ReplaceNpcRuntime,
             QueuePostWarpAction,
+            GetShipDespawnEpoch,
+            RemoveBallIfDespawnEpoch,
         )
     }
 }

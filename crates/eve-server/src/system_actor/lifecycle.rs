@@ -576,12 +576,18 @@ impl SystemContentSeedContext<'_> {
         let ball_id = ball.id;
         let sde_opt = self.sde.cloned();
         let db_opt = self.db.cloned();
+        super::ball_ops::bump_ship_despawn_epoch(
+            &mut self.actor_state.next_ship_despawn_epoch,
+            &mut self.actor_state.ship_despawn_epochs,
+            ball_id,
+        );
         super::cycles_tackle::spawn_ball_with_combat_in_actor_collecting(
             self.ballpark.solar_system_id,
             self.ballpark,
             &mut self.actor_state.active_module_cycles,
             &mut self.actor_state.base_scramble_strengths,
             &mut self.actor_state.base_core_strengths,
+            &mut self.actor_state.combat_baseline_provenance,
             &sde_opt,
             &db_opt,
             None,

@@ -105,6 +105,7 @@ pub(crate) fn spawn_ball_with_combat_in_actor_collecting(
     active_module_cycles: &mut Vec<ActiveModuleCycle>,
     base_scramble_strengths: &mut HashMap<BallId, i32>,
     base_core_strengths: &mut HashMap<BallId, i32>,
+    baseline_provenance: &mut HashMap<BallId, super::CombatBaselineProvenance>,
     sde_opt: &Option<Arc<eve_sde::SdeRegistry>>,
     db_opt: &Option<Arc<eve_db::WorldRepository>>,
     deactivation_hook: Option<&ModuleDeactivationHook>,
@@ -119,6 +120,11 @@ pub(crate) fn spawn_ball_with_combat_in_actor_collecting(
     if ballpark.balls.contains_key(&ball_id) {
         let _ = ballpark.remove_ball(ball_id);
     }
+    super::activation_ops::init_provenance_for_spawn_combat_state(
+        baseline_provenance,
+        ball_id,
+        &combat_state,
+    );
     if let Some(meta) = slim_meta_opt.or(existing_meta) {
         ballpark.set_ball_slim_meta(ball_id, meta);
     } else {
@@ -243,6 +249,188 @@ pub(crate) fn spawn_ball_with_combat_in_actor_collecting(
     ballpark.current_tick
 }
 
+fn realign_scaled_field(
+    scaled: f64,
+    base: &mut Option<f64>,
+    mult: f64,
+    has_mult: bool,
+    floor: f64,
+    recompute_floor: f64,
+    zero_stays_zero: bool,
+    in_place_mutation: bool,
+    prev: Option<(f64, Option<f64>, f64)>,
+) {
+    let Some(cur_base) = *base else {
+        return;
+    };
+    let expected_cur =
+        super::activation_ops::scaled_combat_floor(cur_base, mult, recompute_floor, zero_stays_zero);
+    let target = (scaled / mult.max(1e-6)).max(floor);
+    match prev {
+        None => {
+            if !has_mult && (scaled - expected_cur).abs() > 1e-6 && (scaled - cur_base).abs() > 1e-6
+            {
+                *base = Some(scaled.max(floor));
+            }
+        }
+        Some((prev_scaled, prev_base, prev_mult)) => {
+            let base_unchanged = prev_base.is_some_and(|pb| (pb - cur_base).abs() <= 1e-6);
+            let prev_had_mult = (prev_mult - 1.0).abs() > 1e-9;
+            if !base_unchanged {
+                // Full-struct `SetCombatState` callers commonly reuse an older snapshot after
+                // mutating scaled fields without re-syncing `base_*`. In-place `ModifyCombatState`
+                // closures mutate `prev_cs` directly, so a changed `base_*` is always intentional.
+                if !in_place_mutation
+                    && !has_mult
+                    && !prev_had_mult
+                    && (scaled - expected_cur).abs() > 1e-6
+                    && (scaled - cur_base).abs() > 1e-6
+                {
+                    *base = Some(scaled.max(floor));
+                }
+                return;
+            }
+            if (scaled - prev_scaled).abs() > 1e-6 {
+                if (scaled - expected_cur).abs() > 1e-6 && (cur_base - target).abs() > 1e-6 {
+                    *base = Some(target);
+                }
+            } else if !has_mult
+                && !prev_had_mult
+                && (scaled - expected_cur).abs() > 1e-6
+                && (scaled - cur_base).abs() > 1e-6
+            {
+                *base = Some(scaled.max(floor));
+            }
+        }
+    }
+}
+
+fn sig_mult_total(cs: &CombatState) -> (bool, f64) {
+    let has_sig_mults = (cs.module_sig_multiplier - 1.0).abs() > 1e-6
+        || cs.mjfg_sig_multiplier.is_some()
+        || cs.tp_sig_multiplier.is_some()
+        || cs.external_sig_multiplier.is_some()
+        || cs.cloud_sig_multiplier.is_some()
+        || cs.env_sig_multiplier.is_some();
+    let mult = (cs.module_sig_multiplier
+        * cs.mjfg_sig_multiplier.unwrap_or(1.0)
+        * cs.tp_sig_multiplier.unwrap_or(1.0)
+        * cs.external_sig_multiplier.unwrap_or(1.0)
+        * cs.cloud_sig_multiplier.unwrap_or(1.0)
+        * cs.env_sig_multiplier.unwrap_or(1.0))
+    .max(1e-6);
+    (has_sig_mults, mult)
+}
+
+/// Realigns `cs.base_*` when a new unmultiplied state supplies `scaled != base_*`, or when an
+/// update mutates a scaled field directly with `base_*` untouched and no pending recompute (`#584`, `RT-44`).
+pub(in crate::system_actor) fn realign_scaled_combat_baselines(
+    prev_opt: Option<&CombatState>,
+    cs: &mut CombatState,
+    recompute_attrs: bool,
+    in_place_mutation: bool,
+) {
+    if prev_opt.is_some() && recompute_attrs {
+        return;
+    }
+    let shield_m = cs.env_max_shield_multiplier.unwrap_or(1.0);
+    realign_scaled_field(
+        cs.max_shield_hp,
+        &mut cs.base_max_shield_hp,
+        shield_m,
+        cs.env_max_shield_multiplier.is_some(),
+        0.0,
+        0.0,
+        true,
+        in_place_mutation,
+        prev_opt.map(|p| {
+            (
+                p.max_shield_hp,
+                p.base_max_shield_hp,
+                p.env_max_shield_multiplier.unwrap_or(1.0),
+            )
+        }),
+    );
+    let armor_m = cs.env_max_armor_multiplier.unwrap_or(1.0);
+    realign_scaled_field(
+        cs.max_armor_hp,
+        &mut cs.base_max_armor_hp,
+        armor_m,
+        cs.env_max_armor_multiplier.is_some(),
+        0.0,
+        0.0,
+        true,
+        in_place_mutation,
+        prev_opt.map(|p| {
+            (
+                p.max_armor_hp,
+                p.base_max_armor_hp,
+                p.env_max_armor_multiplier.unwrap_or(1.0),
+            )
+        }),
+    );
+    realign_scaled_field(
+        cs.max_structure_hp,
+        &mut cs.base_max_structure_hp,
+        1.0,
+        false,
+        0.0,
+        0.0,
+        true,
+        in_place_mutation,
+        prev_opt.map(|p| (p.max_structure_hp, p.base_max_structure_hp, 1.0)),
+    );
+    let cap_m = cs.env_max_cap_multiplier.unwrap_or(1.0);
+    realign_scaled_field(
+        cs.max_capacitor,
+        &mut cs.base_max_capacitor,
+        cap_m,
+        cs.env_max_cap_multiplier.is_some(),
+        0.0,
+        0.0,
+        true,
+        in_place_mutation,
+        prev_opt.map(|p| {
+            (
+                p.max_capacitor,
+                p.base_max_capacitor,
+                p.env_max_cap_multiplier.unwrap_or(1.0),
+            )
+        }),
+    );
+    let cap_rech_m = cs.cloud_cap_recharge_multiplier.unwrap_or(1.0);
+    realign_scaled_field(
+        cs.capacitor_recharge_time_ms,
+        &mut cs.base_capacitor_recharge_time_ms,
+        cap_rech_m,
+        cs.cloud_cap_recharge_multiplier.is_some(),
+        0.0,
+        1_000.0,
+        true,
+        in_place_mutation,
+        prev_opt.map(|p| {
+            (
+                p.capacitor_recharge_time_ms,
+                p.base_capacitor_recharge_time_ms,
+                p.cloud_cap_recharge_multiplier.unwrap_or(1.0),
+            )
+        }),
+    );
+    let (has_sig_mults, sig_m) = sig_mult_total(cs);
+    realign_scaled_field(
+        cs.signature_radius,
+        &mut cs.base_signature_radius,
+        sig_m,
+        has_sig_mults,
+        1.0,
+        1.0,
+        false,
+        in_place_mutation,
+        prev_opt.map(|p| (p.signature_radius, p.base_signature_radius, sig_mult_total(p).1)),
+    );
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn set_combat_state_in_actor_collecting(
     solar_system_id: SolarSystemId, ballpark: &mut Ballpark,
@@ -254,6 +442,36 @@ pub(crate) fn set_combat_state_in_actor_collecting(
     deactivation_hook: Option<&ModuleDeactivationHook>,
     ball_id: BallId,
     combat_state: CombatState,
+    post_unlock: &mut super::post_unlock::PostUnlockOps,
+) {
+    set_combat_state_with_mode_in_actor_collecting(
+        solar_system_id,
+        ballpark,
+        active_module_cycles,
+        base_scramble_strengths,
+        base_core_strengths,
+        last_active_totals,
+        db_opt,
+        deactivation_hook,
+        ball_id,
+        combat_state,
+        false,
+        post_unlock,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::system_actor) fn set_combat_state_with_mode_in_actor_collecting(
+    solar_system_id: SolarSystemId, ballpark: &mut Ballpark,
+    active_module_cycles: &mut Vec<ActiveModuleCycle>,
+    base_scramble_strengths: &mut HashMap<BallId, i32>,
+    base_core_strengths: &mut HashMap<BallId, i32>,
+    last_active_totals: &mut HashMap<BallId, (Option<i32>, Option<i32>)>,
+    db_opt: &Option<Arc<eve_db::WorldRepository>>,
+    deactivation_hook: Option<&ModuleDeactivationHook>,
+    ball_id: BallId,
+    combat_state: CombatState,
+    in_place_mutation: bool,
     post_unlock: &mut super::post_unlock::PostUnlockOps,
 ) {
     let (scram_delta, core_delta) =
@@ -299,85 +517,7 @@ pub(crate) fn set_combat_state_in_actor_collecting(
     }
     let mut cs = combat_state;
     let prev_opt = ballpark.combat_states.get(&ball_id);
-    if cs.env_max_shield_multiplier.is_none()
-        && cs.base_max_shield_hp.is_some_and(|b| (cs.max_shield_hp - b).abs() > 1e-6)
-    {
-        cs.base_max_shield_hp = Some(cs.max_shield_hp.max(0.0));
-    } else if let Some(prev_cs) = prev_opt {
-        if (cs.max_shield_hp - prev_cs.max_shield_hp).abs() > 1e-6
-            && cs.base_max_shield_hp == prev_cs.base_max_shield_hp
-        {
-            let m = cs.env_max_shield_multiplier.unwrap_or(1.0).max(1e-6);
-            cs.base_max_shield_hp = Some((cs.max_shield_hp / m).max(0.0));
-        }
-    }
-    if cs.env_max_armor_multiplier.is_none()
-        && cs.base_max_armor_hp.is_some_and(|b| (cs.max_armor_hp - b).abs() > 1e-6)
-    {
-        cs.base_max_armor_hp = Some(cs.max_armor_hp.max(0.0));
-    } else if let Some(prev_cs) = prev_opt {
-        if (cs.max_armor_hp - prev_cs.max_armor_hp).abs() > 1e-6
-            && cs.base_max_armor_hp == prev_cs.base_max_armor_hp
-        {
-            let m = cs.env_max_armor_multiplier.unwrap_or(1.0).max(1e-6);
-            cs.base_max_armor_hp = Some((cs.max_armor_hp / m).max(0.0));
-        }
-    }
-    if cs.base_max_structure_hp.is_some_and(|b| (cs.max_structure_hp - b).abs() > 1e-6) {
-        cs.base_max_structure_hp = Some(cs.max_structure_hp.max(0.0));
-    }
-    if cs.env_max_cap_multiplier.is_none()
-        && cs.base_max_capacitor.is_some_and(|b| (cs.max_capacitor - b).abs() > 1e-6)
-    {
-        cs.base_max_capacitor = Some(cs.max_capacitor.max(0.0));
-    } else if let Some(prev_cs) = prev_opt {
-        if (cs.max_capacitor - prev_cs.max_capacitor).abs() > 1e-6
-            && cs.base_max_capacitor == prev_cs.base_max_capacitor
-        {
-            let m = cs.env_max_cap_multiplier.unwrap_or(1.0).max(1e-6);
-            cs.base_max_capacitor = Some((cs.max_capacitor / m).max(0.0));
-        }
-    }
-    if cs.cloud_cap_recharge_multiplier.is_none()
-        && cs
-            .base_capacitor_recharge_time_ms
-            .is_some_and(|b| (cs.capacitor_recharge_time_ms - b).abs() > 1e-6)
-    {
-        cs.base_capacitor_recharge_time_ms = Some(cs.capacitor_recharge_time_ms.max(0.0));
-    } else if let Some(prev_cs) = prev_opt {
-        if (cs.capacitor_recharge_time_ms - prev_cs.capacitor_recharge_time_ms).abs() > 1e-6
-            && cs.base_capacitor_recharge_time_ms == prev_cs.base_capacitor_recharge_time_ms
-        {
-            let m = cs.cloud_cap_recharge_multiplier.unwrap_or(1.0).max(1e-6);
-            cs.base_capacitor_recharge_time_ms = Some((cs.capacitor_recharge_time_ms / m).max(0.0));
-        }
-    }
-    let has_sig_mults = (cs.module_sig_multiplier - 1.0).abs() > 1e-6
-        || cs.mjfg_sig_multiplier.is_some()
-        || cs.tp_sig_multiplier.is_some()
-        || cs.external_sig_multiplier.is_some()
-        || cs.cloud_sig_multiplier.is_some()
-        || cs.env_sig_multiplier.is_some();
-    if !has_sig_mults
-        && cs
-            .base_signature_radius
-            .is_some_and(|b| (cs.signature_radius - b).abs() > 1e-6)
-    {
-        cs.base_signature_radius = Some(cs.signature_radius.max(1.0));
-    } else if let Some(prev_cs) = prev_opt {
-        if (cs.signature_radius - prev_cs.signature_radius).abs() > 1e-6
-            && cs.base_signature_radius == prev_cs.base_signature_radius
-        {
-            let sig_m = (cs.module_sig_multiplier
-                * cs.mjfg_sig_multiplier.unwrap_or(1.0)
-                * cs.tp_sig_multiplier.unwrap_or(1.0)
-                * cs.external_sig_multiplier.unwrap_or(1.0)
-                * cs.cloud_sig_multiplier.unwrap_or(1.0)
-                * cs.env_sig_multiplier.unwrap_or(1.0))
-            .max(1e-6);
-            cs.base_signature_radius = Some((cs.signature_radius / sig_m).max(1.0));
-        }
-    }
+    realign_scaled_combat_baselines(prev_opt, &mut cs, false, in_place_mutation);
     if let Some(ball) = ballpark.balls.get(&ball_id) {
         cs.capture_missing_baselines(ball);
     }
@@ -802,9 +942,10 @@ pub(crate) fn on_target_unlocked_in_actor_collecting(
     }
 }
 
-pub(super) fn projected_capacitor_values(
+pub(super) fn projected_capacitor_values_with_unhydrated(
     cs: &eve_destiny::CombatState,
     effective_max_capacitor: Option<f64>,
+    allow_unhydrated_fill: bool,
 ) -> (f64, f64) {
     let mut max_cap = cs.max_capacitor;
     let mut cap = cs.capacitor;
@@ -812,11 +953,8 @@ pub(super) fn projected_capacitor_values(
         if !max_cap.is_finite() || max_cap <= 0.0 {
             max_cap = eff_cap_max;
         }
-        if !cap.is_finite() {
-            cap = eff_cap_max;
-        } else if (max_cap - 250.0).abs() <= 1e-6
-            && (cap - 250.0).abs() <= 1e-6
-            && eff_cap_max > 250.0
+        if !cap.is_finite()
+            || (allow_unhydrated_fill && (max_cap - cap).abs() <= 1e-6)
         {
             max_cap = eff_cap_max;
             cap = eff_cap_max;
@@ -828,6 +966,7 @@ pub(super) fn projected_capacitor_values(
     (cap, max_cap)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_add_module_cycle_collecting(
     solar_system_id: SolarSystemId, ballpark: &mut Ballpark,
@@ -851,6 +990,7 @@ pub(crate) fn handle_add_module_cycle_collecting(
         cycle,
         true,
         false,
+        None,
         post_unlock,
     )
     .map(|_| ())
@@ -862,6 +1002,7 @@ pub(crate) fn handle_add_module_cycle_collecting(
 pub(in crate::system_actor) fn validate_add_module_cycle_preconditions(
     ballpark: &Ballpark,
     active_module_cycles: &[ActiveModuleCycle],
+    baseline_provenance_opt: Option<&HashMap<BallId, CombatBaselineProvenance>>,
     cycle: &mut ActiveModuleCycle,
     replace_existing_cycle: bool,
 ) -> Result<(), String> {
@@ -898,7 +1039,16 @@ pub(in crate::system_actor) fn validate_add_module_cycle_preconditions(
     }
     if cycle.cap_need_per_cycle > 0.0 {
         if let Some(cs) = ballpark.combat_states.get(&cycle.ship_id) {
-            let (proj_cap, _) = projected_capacitor_values(cs, cycle.effective_max_capacitor);
+            let allow_unhydrated = super::activation_ops::allows_unhydrated_cap_fill(
+                baseline_provenance_opt,
+                cycle.ship_id,
+                cs,
+            );
+            let (proj_cap, _) = projected_capacitor_values_with_unhydrated(
+                cs,
+                cycle.effective_max_capacitor,
+                allow_unhydrated,
+            );
             if proj_cap < cycle.cap_need_per_cycle {
                 return Err("Insufficient capacitor to activate module".to_string());
             }
@@ -919,11 +1069,13 @@ pub(in crate::system_actor) fn handle_add_module_cycle_with_options_collecting(
     mut cycle: ActiveModuleCycle,
     clear_undock_invuln: bool,
     replace_existing_cycle: bool,
+    mut baseline_provenance_opt: Option<&mut HashMap<BallId, CombatBaselineProvenance>>,
     post_unlock: &mut super::post_unlock::PostUnlockOps,
 ) -> Result<(f64, f64), String> {
     validate_add_module_cycle_preconditions(
         ballpark,
         active_module_cycles,
+        baseline_provenance_opt.as_deref(),
         &mut cycle,
         replace_existing_cycle,
     )?;
@@ -939,11 +1091,29 @@ pub(in crate::system_actor) fn handle_add_module_cycle_with_options_collecting(
         cycles::cleanup_removed_module_cycle_collecting(ballpark, &prev, db_opt, post_unlock);
     }
     if cycle.effective_max_capacitor.is_some() {
+        let allow_unhydrated = ballpark.combat_states.get(&cycle.ship_id).is_some_and(|cs| {
+            super::activation_ops::allows_unhydrated_cap_fill(
+                baseline_provenance_opt.as_deref(),
+                cycle.ship_id,
+                cs,
+            )
+        });
         if let Some(cs) = ballpark.combat_states.get_mut(&cycle.ship_id) {
-            let (proj_cap, proj_max_cap) =
-                projected_capacitor_values(cs, cycle.effective_max_capacitor);
+            let (proj_cap, proj_max_cap) = projected_capacitor_values_with_unhydrated(
+                cs,
+                cycle.effective_max_capacitor,
+                allow_unhydrated,
+            );
             cs.max_capacitor = proj_max_cap;
             cs.capacitor = proj_cap;
+            if allow_unhydrated {
+                let env_c = cs.env_max_cap_multiplier.unwrap_or(1.0).max(1e-6);
+                cs.base_max_capacitor = Some((proj_max_cap / env_c).max(0.0));
+                if let Some(map) = baseline_provenance_opt.as_deref_mut() {
+                    map.entry(cycle.ship_id).or_default().max_capacitor =
+                        BaselineProvenance::ModuleCapHydration;
+                }
+            }
         }
     }
     if cycle.cap_need_per_cycle > 0.0 {
@@ -1078,6 +1248,7 @@ pub(in crate::system_actor) fn handle_add_module_cycle_with_options_collecting(
             .map(|db| db.clock().now_unix_secs())
             .unwrap_or(0);
     }
+    cycle.classify_special_module_kind_if_unset(sde_opt.as_deref());
     active_module_cycles.push(cycle);
     reconcile_tackle_and_bubbles_collecting(
         solar_system_id, ballpark,
@@ -1486,9 +1657,8 @@ pub(crate) use super::post_unlock_test_shims::{
 impl SystemHandle {
     pub fn is_ball_warping_sync(&self, ship_id: BallId) -> bool {
         self.view()
-            .balls
-            .get(&ship_id)
-            .is_some_and(|b| matches!(b.mode, MovementMode::Warp { .. }))
+            .movement_mode(ship_id)
+            .is_some_and(|m| matches!(m, MovementMode::Warp { .. }))
     }
 
     pub fn committed_warp_destination_sync(&self, ship_id: BallId) -> Option<DVec3> {
@@ -1501,7 +1671,7 @@ impl SystemHandle {
         {
             return Some(dest);
         }
-        self.view().balls.get(&ship_id).and_then(|b| match b.mode {
+        self.view().movement_mode(ship_id).and_then(|mode| match *mode {
             MovementMode::Warp { destination, phase, .. }
                 if phase != eve_destiny::WarpPhase::Aligning =>
             {
@@ -1512,8 +1682,8 @@ impl SystemHandle {
     }
 
     pub fn is_ball_aligning_warp_sync(&self, ship_id: BallId) -> bool {
-        self.view().balls.get(&ship_id).is_some_and(|b| {
-            matches!(b.mode, MovementMode::Warp { phase: eve_destiny::WarpPhase::Aligning, .. })
+        self.view().movement_mode(ship_id).is_some_and(|mode| {
+            matches!(mode, MovementMode::Warp { phase: eve_destiny::WarpPhase::Aligning, .. })
         })
     }
 
@@ -1526,7 +1696,7 @@ impl SystemHandle {
         let view = self.view();
         let mut max_exp = cyno_expiry_unix;
         for c in view
-            .active_module_cycles
+            .active_module_cycles()
             .iter()
             .filter(|c| c.ship_id == ship_id && c.duration_s > 0.0)
         {
@@ -1778,6 +1948,9 @@ pub(in crate::system_actor) fn spawn_static_ball_with_meta_in_actor(
     exec_ctx.ballpark.combat_states.remove(&ball_id);
     exec_ctx.actor_st.base_scramble_strengths.remove(&ball_id);
     exec_ctx.actor_st.base_core_strengths.remove(&ball_id);
+    exec_ctx.actor_st.combat_baseline_provenance.remove(&ball_id);
+    exec_ctx.actor_st.ship_despawn_epochs.remove(&ball_id);
+    exec_ctx.actor_st.fit_projections.remove(&ball_id);
     exec_ctx.actor_st.warp_state.clear_ball(ball_id, true);
     ball.velocity = DVec3::ZERO;
     ball.max_velocity = 0.0;

@@ -1634,9 +1634,6 @@ pub struct Ballpark {
     #[serde(skip, default)]
     pub(crate) pending_pruned_fx_meta:
         BTreeMap<(BallId, Option<i64>, String), (u64, SpecialFxWireMeta)>,
-    /// Tracks the latest `current_tick` at which each ball already received its direct owner `GotoDirection` echo (`#1078`).
-    #[serde(skip, default)]
-    pub(crate) same_tick_owner_goto_tick: BTreeMap<BallId, u64>,
     /// Live scene tick at which each dynamic ball was last acquired via `add_ball` or `AddBalls2` grid entry/decloak (`#1078`).
     #[serde(skip, default)]
     pub last_acquired_tick_by_ball: BTreeMap<BallId, u64>,

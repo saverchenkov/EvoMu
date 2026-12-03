@@ -730,6 +730,11 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
                 Some(eve_destiny::MovementMode::Warp { .. })
             );
             let is_warp = matches!(ball.mode, eve_destiny::MovementMode::Warp { .. });
+            super::ball_ops::bump_ship_despawn_epoch(
+                &mut exec_ctx.actor_st.next_ship_despawn_epoch,
+                &mut exec_ctx.actor_st.ship_despawn_epochs,
+                ball_id,
+            );
             let deact_guard = read_deact_hook(exec_ctx);
             let tick = cycles_tackle::spawn_ball_with_combat_in_actor_collecting(
                 exec_ctx.solar_system_id,
@@ -737,6 +742,7 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
                 &mut exec_ctx.actor_st.active_module_cycles,
                 &mut exec_ctx.actor_st.base_scramble_strengths,
                 &mut exec_ctx.actor_st.base_core_strengths,
+                &mut exec_ctx.actor_st.combat_baseline_provenance,
                 &exec_ctx.actor_st.sde_opt,
                 &exec_ctx.actor_st.db_opt,
                 deact_guard.as_ref(),
@@ -915,6 +921,8 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
             exec_ctx.actor_st.base_core_strengths.remove(&ball_id);
             exec_ctx.actor_st.asteroids.remove(&ball_id);
             exec_ctx.actor_st.fit_projections.remove(&ball_id);
+            exec_ctx.actor_st.combat_baseline_provenance.remove(&ball_id);
+            exec_ctx.actor_st.ship_despawn_epochs.remove(&ball_id);
             exec_ctx.actor_st.external_active_modules.retain(|&(sid, _)| sid != ball_id);
             exec_ctx.actor_st.mining_cycles.retain(|_, c| c.ship_id != ball_id);
             exec_ctx.actor_st.protection_registry.remove(&ball_id);
@@ -991,17 +999,24 @@ pub(in crate::system_actor) fn handle_protection_or_lifecycle_command(
                     .insert(ball_id, debuff.velocity_multiplier);
             }
             let deact_guard = read_deact_hook(exec_ctx);
+            let taken_combat_state = taken.combat_state.unwrap_or_default();
+            super::ball_ops::bump_ship_despawn_epoch(
+                &mut exec_ctx.actor_st.next_ship_despawn_epoch,
+                &mut exec_ctx.actor_st.ship_despawn_epochs,
+                ball_id,
+            );
             let tick = cycles_tackle::spawn_ball_with_combat_in_actor_collecting(
                 exec_ctx.solar_system_id,
                 exec_ctx.ballpark,
                 &mut exec_ctx.actor_st.active_module_cycles,
                 &mut exec_ctx.actor_st.base_scramble_strengths,
                 &mut exec_ctx.actor_st.base_core_strengths,
+                &mut exec_ctx.actor_st.combat_baseline_provenance,
                 &exec_ctx.actor_st.sde_opt,
                 &exec_ctx.actor_st.db_opt,
                 deact_guard.as_ref(),
                 taken.ball,
-                taken.combat_state.unwrap_or_default(),
+                taken_combat_state,
                 taken.slim_meta,
                 exec_ctx.post_unlock_ops,
             );

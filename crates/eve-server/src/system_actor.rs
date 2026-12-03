@@ -1202,6 +1202,9 @@ fn handle_remaining_actor_command(
                                     weapon_effects, weapon_effects_needs_sqlite_hydration,
                                     weapon_effects_removed_pre_hydration, weapon_effects_seq,
                                     weapon_effects_dirty, weapon_effects_coord,
+                                    ship_despawn_epochs,
+                                    next_ship_despawn_epoch,
+                                    combat_baseline_provenance,
                                     next_post_unlock_seq,
                                     post_unlock_shadows,
                                     ..
@@ -1210,6 +1213,12 @@ fn handle_remaining_actor_command(
                             SystemCommand::SpawnBall { ball, reply } => {
                                 let ball_id = ball.id;
                                 ball_spawn_tokens.remove(&ball_id);
+                                combat_baseline_provenance.remove(&ball_id);
+                                ball_ops::bump_ship_despawn_epoch(
+                                    next_ship_despawn_epoch,
+                                    ship_despawn_epochs,
+                                    ball_id,
+                                );
                                 let was_warping = matches!(
                                     ballpark.balls.get(&ball_id).map(|b| &b.mode),
                                     Some(eve_destiny::MovementMode::Warp { .. })
@@ -5431,6 +5440,18 @@ impl SystemRegistry {
             )
         };
         sync_ball_positions(&initial_ballpark, &ball_positions, &scrambled_balls);
+        for (&bid, cs) in &initial_ballpark.combat_states {
+            if !initial_actor_state
+                .combat_baseline_provenance
+                .contains_key(&bid)
+            {
+                activation_ops::init_provenance_for_spawn_combat_state(
+                    &mut initial_actor_state.combat_baseline_provenance,
+                    bid,
+                    cs,
+                );
+            }
+        }
         celestials::update_system_hibernation_flag(&initial_actor_state, &initial_ballpark, 0);
         protection::sync_all_protection_registry_in_actor(&initial_ballpark, &mut initial_actor_state);
         let initial_view = SystemView::from_ballpark(

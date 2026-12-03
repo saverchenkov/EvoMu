@@ -1307,26 +1307,27 @@ fn career_dispatcher_helpers_cover_market_lp_standings_missions_combat_and_sites
     assert!(!is_capsuleer_ship_ball_target(&ctx.db, &ctx.sde, genolution_pod_id, buyer_id));
     assert!(!is_capsuleer_ship_ball_target(&ctx.db, &ctx.sde, npc_ship_id, buyer_id));
 
-    record_ewar_career_seconds(&ctx, buyer_id, seller_ship_id, "webify", 10.0);
-    record_ewar_career_seconds(&ctx, buyer_id, npc_ship_id, "webify", 50.0);
-    record_ewar_career_seconds(&ctx, buyer_id, pod_id, "webify", 50.0);
-    record_ewar_career_seconds(&ctx, buyer_id, genolution_pod_id, "webify", 50.0);
+    use crate::system_actor::{CapWarfareCareerKind, EwarCareerKind, RemoteRepairCareerKind};
+    record_ewar_career_seconds(&ctx, buyer_id, seller_ship_id, EwarCareerKind::Webify, 10.0);
+    record_ewar_career_seconds(&ctx, buyer_id, npc_ship_id, EwarCareerKind::Webify, 50.0);
+    record_ewar_career_seconds(&ctx, buyer_id, pod_id, EwarCareerKind::Webify, 50.0);
+    record_ewar_career_seconds(&ctx, buyer_id, genolution_pod_id, EwarCareerKind::Webify, 50.0);
     assert_eq!(prog_of(buyer_id, "SofWebify"), 10);
 
     // NPC, capsules (670 and variant), self, and zero GJ MUST NOT progress cap warfare.
-    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, npc_ship_id, "neutralizer", 90.0);
-    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, npc_ship_id, "nosferatu", 80.0);
-    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, pod_id, "neutralizer", 90.0);
-    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, genolution_pod_id, "neutralizer", 90.0);
-    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, buyer_ship_id, "neutralizer", 90.0);
-    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, seller_ship_id, "neutralizer", 0.0);
+    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, npc_ship_id, CapWarfareCareerKind::Neutralizer, 90.0);
+    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, npc_ship_id, CapWarfareCareerKind::Nosferatu, 80.0);
+    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, pod_id, CapWarfareCareerKind::Neutralizer, 90.0);
+    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, genolution_pod_id, CapWarfareCareerKind::Neutralizer, 90.0);
+    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, buyer_ship_id, CapWarfareCareerKind::Neutralizer, 90.0);
+    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, seller_ship_id, CapWarfareCareerKind::Neutralizer, 0.0);
     assert_eq!(prog_of(buyer_id, "SofNeutralizeCapacitor100"), 0);
     assert_eq!(prog_of(buyer_id, "SofDrainCapacitor50"), 0);
 
     // Live capsuleer ship cap warfare (personal + corp-owned active ship) increments cleanly.
-    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, seller_ship_id, "nosferatu", 80.0);
-    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, seller_ship_id, "neutralizer", 80.0);
-    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, corp_ship_id, "neutralizer", 10.0);
+    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, seller_ship_id, CapWarfareCareerKind::Nosferatu, 80.0);
+    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, seller_ship_id, CapWarfareCareerKind::Neutralizer, 80.0);
+    record_cap_warfare_career(&ctx, buyer_id, buyer_ship_id, corp_ship_id, CapWarfareCareerKind::Neutralizer, 10.0);
     assert_eq!(prog_of(buyer_id, "EnforcerEarnLp500"), 350);
     assert_eq!(prog_of(buyer_id, "SofNeutralizeCapacitor100"), 90);
 
@@ -1358,9 +1359,9 @@ fn career_dispatcher_helpers_cover_market_lp_standings_missions_combat_and_sites
         .iter()
         .any(|g| g.def.goal_label.starts_with("SofNeutralizeCapacitor") && g.progress == 90));
 
-    record_remote_repair_career(&ctx, buyer_id, seller_ship_id, "armor_repair", 125.0);
-    record_remote_repair_career(&ctx, buyer_id, buyer_ship_id, "armor_repair", 200.0);
-    record_remote_repair_career(&ctx, buyer_id, npc_ship_id, "shield_boost", 200.0);
+    record_remote_repair_career(&ctx, buyer_id, seller_ship_id, RemoteRepairCareerKind::ArmorRepair, 125.0);
+    record_remote_repair_career(&ctx, buyer_id, buyer_ship_id, RemoteRepairCareerKind::ArmorRepair, 200.0);
+    record_remote_repair_career(&ctx, buyer_id, npc_ship_id, RemoteRepairCareerKind::ShieldBoost, 200.0);
     let rep_goals = ctx
         .quasar_gateway
         .progression
