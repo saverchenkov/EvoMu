@@ -814,6 +814,117 @@ fn extract_v24_launch_entry(rep: &PyRep, source_item_id: i64) -> &[PyRep] {
         .unwrap_or_else(|| panic!("missing source item {source_item_id} in {entries:?}"))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn assert_drone_item_change_and_multi(
+    notifs: &[crate::router::PendingMachoNotification],
+    item_id: i64,
+    expected_owner_id: i64,
+    expected_loc_id: i64,
+    expected_flag: InventoryFlag,
+    expected_wire_qty: i64,
+    expected_changes: &[(i64, i64)],
+    label: &str,
+) {
+    let matching_ic: Vec<_> = notifs
+        .iter()
+        .filter(|n| {
+            n.event == "OnItemChange"
+                && n.args
+                    .first()
+                    .and_then(|r| r.dbrow_get("itemID"))
+                    .and_then(PyRep::as_i64)
+                    == Some(item_id)
+        })
+        .collect();
+    assert_eq!(
+        matching_ic.len(),
+        1,
+        "{label}: expected exactly 1 OnItemChange for item {item_id}, got {matching_ic:?}"
+    );
+    let ic = matching_ic[0];
+    assert_eq!(ic.id_type, "charid", "{label}: OnItemChange id_type");
+    assert_eq!(ic.args.len(), 3, "{label}: OnItemChange arg count");
+    assert!(
+        matches!(ic.args.first(), Some(PyRep::DBRow { .. })),
+        "{label}: OnItemChange arg[0] must be canonical DBRow, got {:?}",
+        ic.args.first()
+    );
+    assert_eq!(ic.args[2], PyRep::None, "{label}: OnItemChange arg[2]");
+    assert_eq!(
+        ic.args[0].dbrow_get("ownerID").and_then(PyRep::as_i64),
+        Some(expected_owner_id),
+        "{label}: ownerID"
+    );
+    assert_eq!(
+        ic.args[0].dbrow_get("locationID").and_then(PyRep::as_i64),
+        Some(expected_loc_id),
+        "{label}: locationID"
+    );
+    assert_eq!(
+        ic.args[0].dbrow_get("flagID").and_then(PyRep::as_i64),
+        Some(expected_flag as i64),
+        "{label}: flagID"
+    );
+    assert_eq!(
+        ic.args[0].dbrow_get("quantity").and_then(PyRep::as_i64),
+        Some(expected_wire_qty),
+        "{label}: wire quantity"
+    );
+    assert_eq!(
+        ic.args[0].dbrow_get("categoryID").and_then(PyRep::as_i64),
+        Some(18),
+        "{label}: drone categoryID"
+    );
+
+    let assert_exact_change_dict = |dict_rep: Option<&PyRep>, ctx_kind: &str| {
+        let Some(PyRep::Dict(entries)) = dict_rep else {
+            panic!("{label} ({ctx_kind}): expected change PyRep::Dict, got {dict_rep:?}");
+        };
+        assert!(
+            entries.iter().all(|(k, _)| k.as_i64() != Some(5)),
+            "{label} ({ctx_kind}): legacy ixQuantity (5) must never be emitted: {entries:?}"
+        );
+        assert_eq!(
+            entries.len(),
+            expected_changes.len(),
+            "{label} ({ctx_kind}): unexpected change dict key count: expected {expected_changes:?}, got {entries:?}"
+        );
+        for &(col_ix, old_val) in expected_changes {
+            assert!(
+                entries
+                    .iter()
+                    .any(|(k, v)| k.as_i64() == Some(col_ix) && v.as_i64() == Some(old_val)),
+                "{label} ({ctx_kind}): missing ({col_ix}: {old_val}) in {entries:?}"
+            );
+        }
+    };
+    assert_exact_change_dict(ic.args.get(1), "OnItemChange");
+
+    let matching_multi: Vec<_> = notifs
+        .iter()
+        .filter(|n| {
+            n.event == "OnMultipleItemChange"
+                && matches!(
+                    n.args.first(),
+                    Some(PyRep::List(rows))
+                        if rows.iter().any(|r| {
+                            r.dbrow_get("itemID").and_then(PyRep::as_i64) == Some(item_id)
+                        })
+                )
+        })
+        .collect();
+    assert_eq!(
+        matching_multi.len(),
+        1,
+        "{label}: expected exactly 1 OnMultipleItemChange for item {item_id}, got {matching_multi:?}"
+    );
+    assert_eq!(
+        matching_multi[0].id_type, "charid",
+        "{label}: OnMultipleItemChange id_type"
+    );
+    assert_exact_change_dict(matching_multi[0].args.get(1), "OnMultipleItemChange");
+}
+
 async fn spawn_test_ship_ball(ctx: &ServerContext, sys_id: u32, ship_id: i64) {
     ctx.systems
         .get_or_spawn(sys_id)
@@ -905,6 +1016,28 @@ async fn v24_launch_drones_partial_stack_respects_active_cap_and_returns_per_ite
     let drone_state_count = notifs.iter().filter(|n| n.event == "OnDroneStateChange").count();
     assert_eq!(item_change_count, 6, "expected 1 bay stack decrement + 5 launched item OnItemChanges");
     assert_eq!(drone_state_count, 5, "expected 5 OnDroneStateChange notifications");
+    assert_drone_item_change_and_multi(
+        &notifs,
+        stack_id,
+        char_id,
+        ship_id,
+        InventoryFlag::DroneBay,
+        3,
+        &[(9, 8)],
+        "partial stack launch remaining bay stack",
+    );
+    for &id in &launched_ids {
+        assert_drone_item_change_and_multi(
+            &notifs,
+            id,
+            char_id,
+            sys_id as i64,
+            InventoryFlag::None,
+            -1,
+            &[(3, 0)],
+            "partial stack split launched drone",
+        );
+    }
 
     // Subsequent launch when already at 5/5 active cap must fail with top-level NoDroneManagementAbilitiesLeft.
     let err_full = handle_npcs_drones(
@@ -1186,7 +1319,8 @@ async fn v24_launch_drones_partial_with_existing_space_drones_and_boundary_input
     .expect("partial launch of remaining 2/5 slots must succeed");
     let seq = extract_v24_launch_entry(&res, stack_rem);
     assert_eq!(seq.len(), 3, "expected 2 launched IDs + 1 error tuple, got {seq:?}");
-    assert!(seq[0].as_i64().is_some() && seq[1].as_i64().is_some());
+    let launched_ids_2: Vec<i64> = seq[..2].iter().filter_map(|v| v.as_i64()).collect();
+    assert_eq!(launched_ids_2.len(), 2, "expected 2 integer drone IDs");
     assert_eq!(
         seq[2],
         PyRep::Tuple(vec![PyRep::String("NoDroneManagementAbilitiesLeft".into())])
@@ -1198,6 +1332,28 @@ async fn v24_launch_drones_partial_with_existing_space_drones_and_boundary_input
     let notifs = ctx.drain_notifications_for_char(char_id);
     assert_eq!(notifs.iter().filter(|n| n.event == "OnItemChange").count(), 3);
     assert_eq!(notifs.iter().filter(|n| n.event == "OnDroneStateChange").count(), 2);
+    assert_drone_item_change_and_multi(
+        &notifs,
+        stack_rem,
+        char_id,
+        ship_id,
+        InventoryFlag::DroneBay,
+        2,
+        &[(9, 4)],
+        "partial launch with existing space drones remaining bay stack",
+    );
+    for &id in &launched_ids_2 {
+        assert_drone_item_change_and_multi(
+            &notifs,
+            id,
+            char_id,
+            sys_id as i64,
+            InventoryFlag::None,
+            -1,
+            &[(3, 0)],
+            "partial launch with existing space drones split launched drone",
+        );
+    }
 
     // 2. Existing 10/25 Mbit/s bandwidth used (1x 10 Mbit/s) + launch 4x 10 Mbit/s -> launches 1, leaves 3, MaxBandwidthExceeded.
     let (mut ctx_bw, mut sess_bw, char_bw, ship_bw, sys_bw) = make_drone_test_ctx();
@@ -3011,4 +3167,234 @@ async fn scoop_to_drone_bay_cache_cold_over_cpu_ship_and_dogma_zero_capacity() {
     .unwrap()
     .unwrap_err();
     assert_eq!(zero_err.code, "InsufficientDroneBayCapacity");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v24_launch_drones_on_item_change_deltas_and_shadow_client_convergence() {
+    use eve_testkit::shadow_client::ShadowClient;
+
+    let (ctx, mut session, char_id, ship_id, sys_id) = make_drone_test_ctx();
+    session.session_id = 1_614;
+    spawn_test_ship_ball(&ctx, sys_id, ship_id).await;
+    ctx.db
+        .acquire_online_lock(1, session.session_id, Some(char_id), true, ctx.now_unix_secs())
+        .expect("online lock");
+    let kw = HashMap::new();
+
+    let stack_2 = 710_501_i64;
+    let single_unpackaged = 710_502_i64;
+    let partial_stack = 710_503_i64;
+    ctx.db.with_mut_snapshot(|snap| {
+        snap.items.insert(
+            stack_2,
+            make_fighter_item(stack_2, 2_456, char_id, ship_id, InventoryFlag::DroneBay, 2),
+        );
+        let mut unpackaged_single =
+            make_fighter_item(single_unpackaged, 2_456, char_id, ship_id, InventoryFlag::DroneBay, 1);
+        unpackaged_single.singleton = false;
+        snap.items.insert(single_unpackaged, unpackaged_single);
+        snap.items.insert(
+            partial_stack,
+            make_fighter_item(partial_stack, 2_456, char_id, ship_id, InventoryFlag::DroneBay, 5),
+        );
+    });
+    let _ = ctx.drain_notifications_for_char(char_id);
+    let mut shadow = ShadowClient::from_world(char_id, &ctx.db, Some(&ctx.sde));
+    shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+
+    async fn launch_v24_drones(
+        ctx: &ServerContext,
+        session: &mut SessionState,
+        kw: &HashMap<String, PyRep>,
+        stack_id: i64,
+        qty: i64,
+    ) -> Result<PyRep, BridgeRpcError> {
+        ctx.dispatch_rpc(
+            session,
+            "ship",
+            None,
+            "LaunchDrones",
+            &[
+                PyRep::List(vec![PyRep::Tuple(vec![
+                    PyRep::Integer(stack_id),
+                    PyRep::Integer(qty),
+                ])]),
+                PyRep::None,
+                PyRep::Bool(false),
+            ],
+            kw,
+            None,
+        )
+        .await
+    }
+    let apply_and_converge = |shadow: &mut ShadowClient, notifs: &[crate::router::PendingMachoNotification]| {
+        for n in notifs {
+            shadow.apply_notification(&n.event, &n.args);
+        }
+        shadow.assert_converged_with_world(&ctx.db, Some(&ctx.sde));
+    };
+
+    // 1. Exact #1614 live repro: launch all 2 drones from an unpackaged 2-unit bay stack.
+    //    - Split-created drone emits {3: 0}.
+    //    - Stack-depleted / unpackaged in-place drone emits {3: ship_id, 4: 87, 9: 2, 10: 0}.
+    let rep_2 = launch_v24_drones(&ctx, &mut session, &kw, stack_2, 2)
+        .await
+        .expect("LaunchDrones 2/2 from unpackaged bay stack");
+    let seq_2 = extract_v24_launch_entry(&rep_2, stack_2);
+    assert_eq!(seq_2.len(), 2, "expected 2 launched drone IDs, got {seq_2:?}");
+    let split_id = seq_2[0].as_i64().expect("split drone ID");
+    let depleted_id = seq_2[1].as_i64().expect("in-place depleted drone ID");
+    assert_ne!(split_id, stack_2);
+    assert_eq!(depleted_id, stack_2);
+
+    let notifs_2 = ctx.drain_notifications_for_char(char_id);
+    assert_eq!(
+        notifs_2.iter().filter(|n| n.event == "OnItemChange").count(),
+        2
+    );
+    assert_eq!(
+        notifs_2.iter().filter(|n| n.event == "OnDroneStateChange").count(),
+        2
+    );
+    let last_ic_pos = notifs_2
+        .iter()
+        .rposition(|n| n.event == "OnItemChange")
+        .expect("OnItemChange");
+    let first_ds_pos = notifs_2
+        .iter()
+        .position(|n| n.event == "OnDroneStateChange")
+        .expect("OnDroneStateChange");
+    assert!(
+        last_ic_pos < first_ds_pos,
+        "OnItemChange must be staged before OnDroneStateChange on dispatch_rpc"
+    );
+    assert_drone_item_change_and_multi(
+        &notifs_2,
+        split_id,
+        char_id,
+        sys_id as i64,
+        InventoryFlag::None,
+        -1,
+        &[(3, 0)],
+        "2-unit stack split-created drone",
+    );
+    assert_drone_item_change_and_multi(
+        &notifs_2,
+        stack_2,
+        char_id,
+        sys_id as i64,
+        InventoryFlag::None,
+        -1,
+        &[
+            (3, ship_id),
+            (4, InventoryFlag::DroneBay as i64),
+            (9, 2),
+            (10, 0),
+        ],
+        "2-unit stack depleted unpackaged in-place drone",
+    );
+    apply_and_converge(&mut shadow, &notifs_2);
+
+    // 2. Launching an unpackaged qty=1 bay stack (singleton=false -> true) emits {3: ship_id, 4: 87, 10: 0}.
+    let rep_single_unpack = launch_v24_drones(&ctx, &mut session, &kw, single_unpackaged, 1)
+        .await
+        .expect("LaunchDrones unpackaged qty=1 drone");
+    let seq_single_unpack = extract_v24_launch_entry(&rep_single_unpack, single_unpackaged);
+    assert_eq!(seq_single_unpack, &[PyRep::Integer(single_unpackaged)]);
+    let notifs_single_unpack = ctx.drain_notifications_for_char(char_id);
+    assert_drone_item_change_and_multi(
+        &notifs_single_unpack,
+        single_unpackaged,
+        char_id,
+        sys_id as i64,
+        InventoryFlag::None,
+        -1,
+        &[(3, ship_id), (4, InventoryFlag::DroneBay as i64), (10, 0)],
+        "unpackaged qty=1 in-place drone",
+    );
+    apply_and_converge(&mut shadow, &notifs_single_unpack);
+
+    // 3. Scoop single_unpackaged back to DroneBay (stays singleton=true) and re-launch:
+    //    - Scoop emits {3: sys_id, 4: 0}.
+    //    - Re-launch of already-singleton drone emits {3: ship_id, 4: 87} (no ixStackSize/ixSingleton).
+    ctx.dispatch_rpc(
+        &mut session,
+        "ship",
+        None,
+        "ScoopToDroneBay",
+        &[PyRep::Integer(single_unpackaged)],
+        &kw,
+        None,
+    )
+    .await
+    .expect("ScoopToDroneBay singleton drone");
+    let notifs_scoop = ctx.drain_notifications_for_char(char_id);
+    assert_drone_item_change_and_multi(
+        &notifs_scoop,
+        single_unpackaged,
+        char_id,
+        ship_id,
+        InventoryFlag::DroneBay,
+        -1,
+        &[(3, sys_id as i64), (4, InventoryFlag::None as i64)],
+        "scoop assembled drone to DroneBay",
+    );
+    apply_and_converge(&mut shadow, &notifs_scoop);
+
+    let rep_relaunch = launch_v24_drones(&ctx, &mut session, &kw, single_unpackaged, 1)
+        .await
+        .expect("re-launch singleton drone");
+    assert_eq!(
+        extract_v24_launch_entry(&rep_relaunch, single_unpackaged),
+        &[PyRep::Integer(single_unpackaged)]
+    );
+    let notifs_relaunch = ctx.drain_notifications_for_char(char_id);
+    assert_drone_item_change_and_multi(
+        &notifs_relaunch,
+        single_unpackaged,
+        char_id,
+        sys_id as i64,
+        InventoryFlag::None,
+        -1,
+        &[(3, ship_id), (4, InventoryFlag::DroneBay as i64)],
+        "already-singleton drone launch",
+    );
+    apply_and_converge(&mut shadow, &notifs_relaunch);
+
+    // 4. Partial launch (2 from 5-unit stack) emits {3: 0} for both split drones and {9: 5} for bay stack.
+    let rep_partial = launch_v24_drones(&ctx, &mut session, &kw, partial_stack, 2)
+        .await
+        .expect("partial launch 2/5 drones");
+    let seq_partial = extract_v24_launch_entry(&rep_partial, partial_stack);
+    assert_eq!(seq_partial.len(), 2);
+    let p_id0 = seq_partial[0].as_i64().expect("partial split 0");
+    let p_id1 = seq_partial[1].as_i64().expect("partial split 1");
+    let notifs_partial = ctx.drain_notifications_for_char(char_id);
+    assert_eq!(
+        notifs_partial.iter().filter(|n| n.event == "OnItemChange").count(),
+        3
+    );
+    assert_drone_item_change_and_multi(
+        &notifs_partial,
+        partial_stack,
+        char_id,
+        ship_id,
+        InventoryFlag::DroneBay,
+        3,
+        &[(9, 5)],
+        "partial 2/5 launch remaining bay stack",
+    );
+    for split_launched in [p_id0, p_id1] {
+        assert_drone_item_change_and_multi(
+            &notifs_partial,
+            split_launched,
+            char_id,
+            sys_id as i64,
+            InventoryFlag::None,
+            -1,
+            &[(3, 0)],
+            "partial 2/5 launch split-created drone",
+        );
+    }
+    apply_and_converge(&mut shadow, &notifs_partial);
 }
