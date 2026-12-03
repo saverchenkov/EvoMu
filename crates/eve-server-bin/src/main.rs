@@ -7,6 +7,7 @@
 //! - TCP Port `26005`: Native V24.01 Quasar Public Gateway HTTP/2 gRPC listener (`EVE_PUBLIC_GATEWAY_ADDRESS=127.0.0.1:26005`).
 
 #![forbid(unsafe_code)]
+#![deny(clippy::large_futures)]
 
 use anyhow::{bail, Result};
 use eve_machonet::SessionState;
@@ -32,13 +33,36 @@ const XMPP_STANZA_TIMEOUT: Duration = Duration::from_secs(15);
 const XMPP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_XMPP_STANZA_BYTES: usize = 64 * 1024;
 
+/// Default `tracing` crate targets enabled at `info` level when `RUST_LOG` is unset.
+/// Append each newly extracted server-family crate's snake_case target name here as crates
+/// split out of `eve-server` (`#1678`/`#1680`–`#1683`) so `module_path!()` changes never
+/// silently drop server logs (the `[[bin]] name = "eve-server"` target itself compiles with
+/// `CARGO_CRATE_NAME == "eve_server"`).
+const DEFAULT_TRACING_INFO_TARGETS: &[&str] = &[
+    "eve_server",
+    "eve_destiny",
+];
+
+fn default_tracing_env_filter_directive() -> String {
+    DEFAULT_TRACING_INFO_TARGETS
+        .iter()
+        .map(|target| format!("{target}=info"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn build_tracing_env_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new(default_tracing_env_filter_directive())
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "eve_server=info,eve_destiny=info".into());
+    let env_filter = build_tracing_env_filter();
     let fmt_layer = tracing_subscriber::fmt::layer();
     let ring_layer = eve_server::log_ring_buffer::LogRingLayer::new(
         eve_server::log_ring_buffer::global_log_ring(),
@@ -2040,6 +2064,36 @@ mod tests {
         );
         drop(b_stream_2);
         Ok(())
+    }
+
+    #[test]
+    fn default_tracing_env_filter_covers_binary_and_server_crates() {
+        use tracing_subscriber::layer::SubscriberExt;
+
+        assert_eq!(env!("CARGO_CRATE_NAME"), "eve_server");
+        assert!(DEFAULT_TRACING_INFO_TARGETS.contains(&env!("CARGO_CRATE_NAME")));
+        let directive = default_tracing_env_filter_directive();
+        assert_eq!(directive, "eve_server=info,eve_destiny=info");
+        let filter = tracing_subscriber::EnvFilter::try_new(&directive)
+            .expect("default tracing EnvFilter directive must parse cleanly");
+
+        let ring = Arc::new(eve_server::log_ring_buffer::LogRingBuffer::new(16));
+        let subscriber = tracing_subscriber::registry()
+            .with(filter)
+            .with(eve_server::log_ring_buffer::LogRingLayer::new(Arc::clone(&ring)));
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("bin_target_visible");
+            tracing::info!(target: "eve_server::startup", "server_target_visible");
+            tracing::info!(target: "eve_destiny::ballpark", "destiny_target_visible");
+            tracing::info!(target: "unrelated_noisy_crate", "unrelated_filtered_out");
+        });
+
+        let rendered = ring.snapshot_recent(16);
+        assert!(rendered.iter().any(|m| m.contains("bin_target_visible")));
+        assert!(rendered.iter().any(|m| m.contains("server_target_visible")));
+        assert!(rendered.iter().any(|m| m.contains("destiny_target_visible")));
+        assert!(!rendered.iter().any(|m| m.contains("unrelated_filtered_out")));
     }
 }
 

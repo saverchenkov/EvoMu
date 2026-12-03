@@ -109,7 +109,7 @@ def main():
         if not args.no_server_check and not server_is_listening(args.host, args.port):
             fail(
                 "no server is listening on %s:%d\n"
-                "       Start one first:  cargo run --release -p eve-server" % (args.host, args.port)
+                "       Start one first:  cargo run --release --bin eve-server" % (args.host, args.port)
             )
 
     build_dir = find_build_dir(args.client.expanduser())

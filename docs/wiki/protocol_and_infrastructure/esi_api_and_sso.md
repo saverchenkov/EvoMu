@@ -210,7 +210,7 @@ Authentication is optional: a request without an `Authorization` header is accep
 
 | File | Role |
 |---|---|
-| [`main.rs`](../../../crates/eve-server/src/main.rs) | Binds `esi_port`, limits connections, spawns `handle_http_connection` |
+| [`main.rs`](../../../crates/eve-server-bin/src/main.rs) | Binds `esi_port`, limits connections, spawns `handle_http_connection` |
 | [`sso.rs`](../../../crates/eve-server/src/sso.rs) | HTTP parsing, OAuth2 endpoints, `verify_esi_bearer_token`, `delegate_to_esi_router` |
 | [`esi/mod.rs`](../../../crates/eve-server/src/esi/mod.rs) | `EsiHttpRequest` / `EsiHttpResponse`, `compute_etag`, `EsiServer` |
 | [`esi/router.rs`](../../../crates/eve-server/src/esi/router.rs) | `EsiRouter::handle_request`, error-limit windows, scope / character / corporation / alliance guards |

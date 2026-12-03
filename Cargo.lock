@@ -373,6 +373,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "eve-server-bin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "eve-db",
+ "eve-destiny",
+ "eve-machonet",
+ "eve-proto",
+ "eve-sde",
+ "eve-server",
+ "eve-testkit",
+ "rusqlite",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "eve-server-it"
 version = "0.1.0"
 dependencies = [

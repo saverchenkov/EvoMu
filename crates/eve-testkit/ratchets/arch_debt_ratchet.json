@@ -974,7 +974,7 @@
       "regex": "\\bis_write_locked_by_current_thread\\b",
       "description": "Remaining is_write_locked_by_current_thread lock-reentrancy branches (#1238 follow-up).",
       "files": {
-        "crates/eve-server/src/main.rs": 2,
+        "crates/eve-server-bin/src/main.rs": 2,
         "crates/eve-server/src/quasar_gateway.rs": 1,
         "crates/eve-server/src/router/context.rs": 1,
         "crates/eve-server/src/router/context_runtime_persistence.rs": 3,
