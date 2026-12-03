@@ -3376,6 +3376,275 @@ class TestWikiPveImporter(unittest.TestCase):
         self.assertEqual(entries["Synthetic Raid#6"]["part_info"], {"part": 1, "of": 2})
         self.assertEqual(entries["Synthetic Raid#6"]["next_stage_entry_id"], "Synthetic Raid#7")
 
+    def test_tt29_empty_corpus_and_zero_npc_rows_verify_fails_closed(self) -> None:
+        # 1. Completely empty corpus (0 wiki pages) must not ZeroDivisionError and must fail --verify.
+        empty_wiki = self.root / "wiki_empty"
+        (empty_wiki / "wikitext").mkdir(parents=True)
+        (empty_wiki / "catalog.json").write_text(
+            json.dumps({"summary": {"article_count": 0}, "articles": {}}),
+            encoding="utf-8",
+        )
+        out_c = self.root / "empty_content.json"
+        out_r = self.root / "empty_report.json"
+        content_doc, report_doc = imp.run_import(
+            empty_wiki,
+            self.sde_db,
+            self.mission_ext,
+            out_c,
+            out_r,
+            apply_default_overrides=False,
+        )
+        self.assertEqual(content_doc["entries"], [])
+        self.assertEqual(report_doc["totals"]["pages_scanned"], 0)
+        self.assertEqual(report_doc["totals"]["content_units"], 0)
+        self.assertEqual(report_doc["totals"]["npc_rows_total"], 0)
+        self.assertEqual(report_doc["totals"]["npc_rows_resolved_percent"], 0.0)
+        self.assertEqual(report_doc["totals"]["npc_rows_candidate_mapped_percent"], 0.0)
+        self.assertEqual(report_doc["coverage"]["g4_npc_resolution"]["concrete_resolved_percent"], 0.0)
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc_empty = imp.main(
+                [
+                    "--wiki-dir", str(empty_wiki),
+                    "--sde-db", str(self.sde_db),
+                    "--mission-ext", str(self.mission_ext),
+                    "--out-content", str(out_c),
+                    "--out-report", str(out_r),
+                    "--no-overrides",
+                    "--no-coverage-ratchet",
+                    "--verify",
+                ]
+            )
+        self.assertEqual(rc_empty, 1)
+        self.assertIn("VERIFY FAIL: no PvE content units extracted", err_buf.getvalue())
+        self.assertIn("VERIFY FAIL: no NPC rows extracted", err_buf.getvalue())
+
+        # 2. Courier-only corpus (`content_units == 1`, `npc_rows_total == 0`) fails --verify cleanly.
+        courier_wiki = self.root / "wiki_courier_only"
+        (courier_wiki / "wikitext").mkdir(parents=True)
+        (courier_wiki / "wikitext" / "Courier_Only.wiki").write_text(
+            "{{Missiondetails|type=Courier|level=1|faction1=Amarr Empire|"
+            "objective=Deliver 5x Crate of Synth Supplies (100{{m3}}) to destination.}}\n",
+            encoding="utf-8",
+        )
+        (courier_wiki / "catalog.json").write_text(
+            json.dumps(
+                {
+                    "summary": {"article_count": 1},
+                    "articles": {
+                        "Courier_Only": {
+                            "title": "Synthetic Supply Run",
+                            "wikitext_path": "wikitext/Courier_Only.wiki",
+                            "categories": ["Distribution Missions"],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_buf2 = io.StringIO()
+        err_buf2 = io.StringIO()
+        with contextlib.redirect_stdout(out_buf2), contextlib.redirect_stderr(err_buf2):
+            rc_zero_npc = imp.main(
+                [
+                    "--wiki-dir", str(courier_wiki),
+                    "--sde-db", str(self.sde_db),
+                    "--mission-ext", str(self.mission_ext),
+                    "--out-content", str(self.root / "c_only_content.json"),
+                    "--out-report", str(self.root / "c_only_report.json"),
+                    "--no-overrides",
+                    "--no-coverage-ratchet",
+                    "--verify",
+                ]
+            )
+        self.assertEqual(rc_zero_npc, 1)
+        self.assertNotIn("no PvE content units extracted", err_buf2.getvalue())
+        self.assertIn("VERIFY FAIL: no NPC rows extracted", err_buf2.getvalue())
+
+    def test_tt29_nested_templates_and_unclosed_template_recovery(self) -> None:
+        # Multi-level nested inline templates must be stripped completely by clean_wiki_inline.
+        self.assertEqual(
+            imp.clean_wiki_inline("Alpha {{outer|nested {{inner|deep {{leaf}}}}}} Beta"),
+            "Alpha Beta",
+        )
+
+        # Deeply nested container templates + nested icon/link pipes inside NPCTableRow + unclosed {{ recovery.
+        nested_wiki = (
+            "{{Missiondetails|type=Encounter|level=3|faction1=Guristas Pirates|"
+            "objective=Destroy {{color|red|hostile {{tooltip|pirates|detail}}}} in pocket.}}\n"
+            "{{Tabber|Tab 1={{Box|title=Pocket|body=\n"
+            "{{NPCTableHead|Initial Defenders}}\n"
+            "{{NPCTableRow|Battlecruiser|2|Synth Pithatis Enforcer|ewar={{icon|web|24|Stasis webifier}}|note=See [[Guide|Nested {{icon|neut|16}} Note]]}}\n"
+            "}}}}\n"
+            "{{UnclosedContainer|arg=1\n"
+            "{{NPCTableRow|Frigate|3|Synth Gistii Ambusher}}\n"
+        )
+        parsed = imp.parse_wiki_page(
+            title="Synthetic Raid (Guristas Pirates) (Level 3)",
+            categories=["Security missions"],
+            wikitext=nested_wiki,
+            sde=self.sde,
+        )
+        assert parsed is not None
+        unit = parsed["units"][0]
+        self.assertNotIn("{{", unit["metadata"].get("objective", ""))
+        self.assertNotIn("}}", unit["metadata"].get("objective", ""))
+        spawns = unit["rooms"][0]["waves"][0]["spawns"]
+        self.assertEqual(len(spawns), 2)
+        self.assertEqual(spawns[0]["resolution"]["type_ids"], [10001])
+        self.assertEqual(spawns[0]["ewar"]["tags"], ["web"])
+        self.assertEqual(spawns[1]["resolution"]["type_ids"], [10005])
+
+    def test_tt29_html_comments_stripped_from_structure_and_inline_fields(self) -> None:
+        commented_wiki = (
+            "{{Missiondetails|type=Encounter|level=3|faction1=Angel Cartel|objective=Clear <!-- secret > hint --> camp.}}\n"
+            "<!--\n"
+            "=== Commented Out Room ===\n"
+            "{{NPCTableHead|Fake Group}}\n"
+            "{{NPCTableRow|Frigate|99|Synth Gistii Raider}}\n"
+            "-->\n"
+            "=== Pocket 1 <!-- verified --> ===\n"
+            "{{NPCTableHead|Initial Defenders}}\n"
+            "{{NPCTableRow|Frigate|2|Synth Gistii<!-- old > name --> Ambusher|trigger=Triggers next wave <!-- TODO: retest > 10s -->}}\n"
+            "<!-- unclosed trailing comment with {{NPCTableRow|Frigate|88|Synth Gistii Raider}}\n"
+        )
+        parsed = imp.parse_wiki_page(
+            title="Synthetic Raid (Angel Cartel) (Level 3)",
+            categories=["Security missions"],
+            wikitext=commented_wiki,
+            sde=self.sde,
+        )
+        assert parsed is not None
+        unit = parsed["units"][0]
+        self.assertEqual(len(unit["rooms"]), 1)
+        self.assertEqual(unit["rooms"][0]["room_name"], "Pocket 1")
+        spawns = unit["rooms"][0]["waves"][0]["spawns"]
+        self.assertEqual(len(spawns), 1)
+        self.assertEqual(spawns[0]["resolution"]["type_ids"], [10005])
+        self.assertEqual(spawns[0]["trigger"]["kind"], "this_ship_destroyed")
+        self.assertNotIn("<!--", spawns[0]["trigger"]["original_text"])
+        self.assertNotIn("<!--", unit["metadata"].get("objective", ""))
+        # Inline comments containing '>' or unclosed comments must be stripped cleanly without stray '-->',
+        # while non-tag HTML entities remain intact.
+        self.assertEqual(imp.clean_wiki_inline("Alpha <!-- a > b --> Beta"), "Alpha Beta")
+        self.assertEqual(imp.clean_wiki_inline("Alpha <!-- unclosed"), "Alpha")
+        self.assertEqual(imp.clean_wiki_inline("DPS &gt; 500"), "DPS > 500")
+
+    def test_tt29_corrupt_catalog_rejected_and_missing_files_skipped(self) -> None:
+        # 1. Malformed JSON syntax raises JSONDecodeError.
+        bad_json_dir = self.root / "bad_json"
+        bad_json_dir.mkdir()
+        (bad_json_dir / "catalog.json").write_text("{corrupt json", encoding="utf-8")
+        with self.assertRaises(json.JSONDecodeError):
+            imp._collect_wiki_articles(bad_json_dir)
+
+        # 2. Structural schema corruption raises ValueError.
+        bad_payloads = [
+            [],
+            {"summary": "not-a-dict", "articles": {}},
+            {"summary": {}, "articles": ["not-a-dict"]},
+            {"summary": {}, "articles": {"Bad_Entry": "not-a-dict"}},
+            {"summary": {}, "articles": {"Bad_Title": {"title": 123}}},
+            {"summary": {}, "articles": {"Bad_Cats": {"title": "Ok", "categories": "Security"}}},
+            {"summary": {}, "articles": {"Bad_Path": {"title": "Ok", "wikitext_path": 42}}},
+            {"summary": {}, "articles": {"Traversal": {"title": "Escape", "wikitext_path": "../outside.wiki"}}},
+        ]
+        for idx, payload in enumerate(bad_payloads):
+            cdir = self.root / f"corrupt_schema_{idx}"
+            (cdir / "wikitext").mkdir(parents=True)
+            (cdir / "wikitext" / "Ok.wiki").write_text("", encoding="utf-8")
+            (cdir / "wikitext" / "Bad_Cats.wiki").write_text("", encoding="utf-8")
+            (cdir / "catalog.json").write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaises(ValueError, msg=f"payload #{idx} should raise ValueError"):
+                imp._collect_wiki_articles(cdir)
+
+        # 3. Missing referenced .wiki files and Template:/Category: namespaces are cleanly skipped.
+        partial_dir = self.root / "partial_cat"
+        (partial_dir / "wikitext").mkdir(parents=True)
+        (partial_dir / "wikitext" / "Present.wiki").write_text(
+            "{{Missiondetails|type=Encounter|level=1|faction1=Angel Cartel}}\n",
+            encoding="utf-8",
+        )
+        (partial_dir / "catalog.json").write_text(
+            json.dumps(
+                {
+                    "summary": {"article_count": 3},
+                    "articles": {
+                        "Template_Noise": {"title": "Template:NPCTableRow", "wikitext_path": "wikitext/Present.wiki"},
+                        "Missing_File": {"title": "Missing Mission", "wikitext_path": "wikitext/DoesNotExist.wiki"},
+                        "Present": {"title": "Present Mission", "wikitext_path": "wikitext/Present.wiki", "categories": ["Security missions"]},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        arts, _ = imp._collect_wiki_articles(partial_dir)
+        self.assertEqual([a["slug"] for a in arts], ["Present"])
+
+    def test_tt29_license_boundary_gitignore_header_and_prose_stripping(self) -> None:
+        # 1. Generated CC BY-SA wiki outputs MUST remain gitignored in repository .gitignore.
+        gitignore = (imp.REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("/data/wiki_pve_content.json", gitignore)
+        self.assertIn("/data/wiki_pve_report.json", gitignore)
+
+        # 2. Default local wiki source dir must resolve outside tracked repo root.
+        default_dir = imp.default_wiki_dir().resolve()
+        repo_resolved = imp.REPO_ROOT.resolve()
+        with self.assertRaises(ValueError):
+            default_dir.relative_to(repo_resolved)
+
+        # 3. Generated runtime content JSON carries explicit CC BY-SA 4.0 never-commit header
+        #    and strips narrative wiki prose fields into report JSON only.
+        wiki_dir = self.root / "license_wiki"
+        (wiki_dir / "wikitext").mkdir(parents=True)
+        (wiki_dir / "wikitext" / "Prose_Test.wiki").write_text(
+            "{{Missiondetails|type=Encounter|level=3|faction1=Guristas Pirates|"
+            "objective=Long copyrighted wiki narrative objective.|"
+            "rewards=500,000 ISK and narrative bonus prose.|"
+            "extra=Narrative tip text.|"
+            "standing_loss=Lose standing prose.|"
+            "ship_suggestion=Bring a Drake narrative prose.}}\n"
+            "{{NPCTableHead|Initial}}\n"
+            "{{NPCTableRow|Battlecruiser|1|Synth Pithatis Enforcer}}\n",
+            encoding="utf-8",
+        )
+        (wiki_dir / "catalog.json").write_text(
+            json.dumps(
+                {
+                    "summary": {"article_count": 1},
+                    "articles": {
+                        "Prose_Test": {
+                            "title": "Synthetic Raid (Guristas Pirates) (Level 3)",
+                            "wikitext_path": "wikitext/Prose_Test.wiki",
+                            "categories": ["Security missions"],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        content_doc, report_doc = imp.run_import(
+            wiki_dir,
+            self.sde_db,
+            self.mission_ext,
+            self.root / "lic_content.json",
+            self.root / "lic_report.json",
+            apply_default_overrides=False,
+        )
+        for doc in (content_doc, report_doc):
+            lic = str(doc["header"].get("license") or "")
+            self.assertIn("CC BY-SA 4.0", lic)
+            self.assertIn("never commit", lic.lower())
+
+        self.assertEqual(len(content_doc["entries"]), 1)
+        runtime_meta = content_doc["entries"][0].get("metadata") or {}
+        for prose_key in ("objective", "rewards", "extra", "standing_loss", "ship_suggestion"):
+            self.assertNotIn(prose_key, runtime_meta)
+        self.assertEqual(len(report_doc["entry_metadata_prose"]), 1)
+        self.assertIn("objective", report_doc["entry_metadata_prose"][0])
+
 
 if __name__ == "__main__":
     unittest.main()
