@@ -21,8 +21,9 @@ fn training_tasks_grading_formats_control_and_multiplayer_consensus() {
     let t6 = build_training_task_response(6, 5);
     assert_eq!(
         t6.dict_get("task_id").and_then(|v| v.as_str()),
-        Some(sample_uuid_for_index(10_006).as_str())
+        Some(training_sample_uuid(6).as_str())
     );
+    assert_ne!(training_sample_uuid(6), sample_uuid_for_index(10_006));
 
     ctx.db.with_mut_snapshot(|snap| {
         let mut store = ProjectDiscoveryStore::default();

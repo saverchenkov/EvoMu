@@ -684,6 +684,7 @@ fn project_discovery_precomputed_grading_detects_stale_reference_and_rejects_gua
         super::ClassificationTxError::StaleReference {
             grading_ref,
             pending_candidates,
+            legacy_crowd: _,
         } => (grading_ref, pending_candidates),
         other => panic!("expected StaleReference on pending_candidates change, got {other:?}"),
     };
@@ -730,6 +731,7 @@ fn project_discovery_precomputed_grading_detects_stale_reference_and_rejects_gua
         super::ClassificationTxError::StaleReference {
             grading_ref,
             pending_candidates,
+            legacy_crowd: _,
         } => (grading_ref, pending_candidates),
         other => panic!("expected StaleReference rollback, got {other:?}"),
     };

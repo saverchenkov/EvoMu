@@ -185,6 +185,26 @@ fn invalid_task_url_error() -> BridgeRpcError {
     BridgeRpcError::user_error("InvalidTaskUrl")
 }
 
+fn build_offline_training_url_json(url: &str, task_num: i64, matched_uuid: &str) -> String {
+    let (image_url, thumbnail_url) =
+        dataset::offline_asset_uris(ACTIVE_PROJECT_ID, matched_uuid);
+    serde_json::json!({
+        "task_id": matched_uuid,
+        "task_number": task_num,
+        "project_id": ACTIVE_PROJECT_ID,
+        "url": url,
+        "task_type": "training",
+        "dataset_source": dataset::OFFLINE_DATASET_SOURCE,
+        "offline_mock_dataset": true,
+        "assets": {
+            "image_url": image_url,
+            "thumbnail_url": thumbnail_url,
+        },
+        "fetch_count": 1,
+    })
+    .to_string()
+}
+
 fn invalid_classification_error() -> BridgeRpcError {
     BridgeRpcError::with_client_error(
         "InvalidClassification",
@@ -297,6 +317,7 @@ enum ClassificationTxError {
     StaleReference {
         grading_ref: ops::GradingReference,
         pending_candidates: Vec<ops::PendingConsensusCandidate>,
+        legacy_crowd: ops::UnconfirmedLegacyCrowd,
     },
     Rpc(BridgeRpcError),
 }
@@ -327,9 +348,10 @@ fn commit_precomputed_classification(
             .map_err(ClassificationTxError::Rpc)?;
         let current_ref = ops::snapshot_grading_reference(snap, req_task_index);
         let current_pending = ops::snapshot_pending_candidates(snap, req_task_index);
+        let current_legacy = ops::snapshot_unconfirmed_legacy_crowd(snap, req_task_index);
         let pending_stale = matches!(current_ref, ops::GradingReference::StandardWithGroundTruth(None))
-            && precomputed.grade.1
-            && current_pending.as_slice() != precomputed.pending_candidates;
+            && ((precomputed.grade.1 && current_pending.as_slice() != precomputed.pending_candidates)
+                || &current_legacy != precomputed.legacy_crowd);
         let out = if &current_ref == precomputed.grading_ref && !pending_stale {
             rewards::apply_precomputed_post_classification(
                 snap,
@@ -345,24 +367,34 @@ fn commit_precomputed_classification(
             return Err(ClassificationTxError::StaleReference {
                 grading_ref: current_ref,
                 pending_candidates: current_pending,
+                legacy_crowd: current_legacy,
             });
         } else {
-            let voter_key = ops::resolve_voter_account_key(&snap.characters, session_user_id, char_id);
-            let (fallback_grade, fallback_iou_gt) =
-                ops::evaluate_prepared_with_gt(precomputed.prepared, req_task_index, &current_ref);
+            let (fallback_grade, fallback_iou_gt) = if &current_ref == precomputed.grading_ref {
+                (precomputed.grade, precomputed.iou_gt)
+            } else {
+                ops::evaluate_prepared_with_gt(precomputed.prepared, req_task_index, &current_ref)
+            };
+            let fallback_legacy_resolution =
+                if !matches!(current_ref, ops::GradingReference::StandardWithGroundTruth(None)) {
+                    ops::LegacyCrowdResolution::Noop
+                } else if &current_legacy == precomputed.legacy_crowd {
+                    precomputed.legacy_resolution.clone()
+                } else if matches!(current_legacy, ops::UnconfirmedLegacyCrowd::InvalidOrUnowned) {
+                    ops::LegacyCrowdResolution::DropFromStore
+                } else {
+                    ops::LegacyCrowdResolution::Noop
+                };
             let refreshed = rewards::PrecomputedClassification {
                 prepared: precomputed.prepared,
                 grading_ref: &current_ref,
                 grade: fallback_grade,
                 iou_gt: fallback_iou_gt,
                 pending_candidates: &current_pending,
+                legacy_crowd: &current_legacy,
+                legacy_resolution: fallback_legacy_resolution,
                 // Do not execute O(N) pairwise polygon IoU under the global DB write lock on retry exhaustion.
-                precomputed_winner: if pending_stale || &current_ref != precomputed.grading_ref {
-                    let _ = voter_key;
-                    None
-                } else {
-                    precomputed.precomputed_winner.clone()
-                },
+                precomputed_winner: None,
             };
             rewards::apply_precomputed_post_classification(
                 snap,
@@ -752,6 +784,7 @@ pub fn handle_project_discovery(
                 (
                     ops::GradingReference,
                     Vec<ops::PendingConsensusCandidate>,
+                    ops::UnconfirmedLegacyCrowd,
                     ops::ProjectDiscoveryVoterKey,
                 ),
                 BridgeRpcError,
@@ -772,13 +805,15 @@ pub fn handle_project_discovery(
                 Ok((
                     ops::snapshot_grading_reference(snap, req_task_index),
                     ops::snapshot_pending_candidates(snap, req_task_index),
+                    ops::snapshot_unconfirmed_legacy_crowd(snap, req_task_index),
                     ops::resolve_voter_account_key(&snap.characters, Some(session_user_id), char_id),
                 ))
             });
-            let (mut grading_ref, mut pending_candidates, voter_key) = match initial_snapshot {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
+            let (mut grading_ref, mut pending_candidates, mut legacy_crowd, voter_key) =
+                match initial_snapshot {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
 
             // Precompute self-intersection, ear-clipping triangulation, union area, centroid,
             // ground-truth IoU, and pairwise consensus selection completely outside the global write lock.
@@ -787,10 +822,11 @@ pub fn handle_project_discovery(
             const MAX_CONCURRENT_REF_RETRIES: usize = 3;
             let mut attempt = 0usize;
             let res = loop {
-                let precomputed = rewards::precompute_classification(
+                let precomputed = rewards::precompute_classification_with_legacy(
                     &prepared,
                     &grading_ref,
                     &pending_candidates,
+                    &legacy_crowd,
                     voter_key,
                     char_id,
                     req_task_index,
@@ -809,9 +845,11 @@ pub fn handle_project_discovery(
                     Err(ClassificationTxError::StaleReference {
                         grading_ref: fresh_ref,
                         pending_candidates: fresh_pending,
+                        legacy_crowd: fresh_legacy,
                     }) => {
                         grading_ref = fresh_ref;
                         pending_candidates = fresh_pending;
+                        legacy_crowd = fresh_legacy;
                         attempt += 1;
                     }
                     Err(ClassificationTxError::Rpc(e)) => break Err(e),
@@ -963,55 +1001,57 @@ pub fn handle_project_discovery(
                 .strip_suffix("_thumb.png")
                 .or_else(|| raw_seg.strip_suffix(".png"))
                 .unwrap_or(raw_seg);
+            let mut is_offline_asset = false;
             if let Some(rel) = url.strip_prefix(dataset::OFFLINE_URI_PREFIX) {
-                let training_uuid_opt = rel
-                    .split_once("/training/")
-                    .and_then(|(proj_part, uuid_part)| {
-                        let u = uuid_part.trim_end_matches('/');
-                        (proj_part == ACTIVE_PROJECT_ID && !u.is_empty()).then_some(u)
-                    })
-                    .or_else(|| {
-                        let asset_prefix = format!("assets/{ACTIVE_PROJECT_ID}/");
-                        (rel.starts_with(&asset_prefix)
-                            && (raw_seg.ends_with(".png") || raw_seg.ends_with("_thumb.png")))
-                        .then_some(task_seg)
-                    });
-                if let Some(training_uuid) = training_uuid_opt {
-                    if let Some((task_num, matched_uuid)) =
-                        ops::resolve_offline_training_slot(training_uuid)
-                    {
-                        let (image_url, thumbnail_url) =
-                            dataset::offline_asset_uris(ACTIVE_PROJECT_ID, &matched_uuid);
-                        let out = serde_json::json!({
-                            "task_id": matched_uuid,
-                            "task_number": task_num,
-                            "project_id": ACTIVE_PROJECT_ID,
-                            "url": url,
-                            "task_type": "training",
-                            "dataset_source": dataset::OFFLINE_DATASET_SOURCE,
-                            "offline_mock_dataset": true,
-                            "assets": {
-                                "image_url": image_url,
-                                "thumbnail_url": thumbnail_url,
-                            },
-                            "fetch_count": 1,
-                        })
-                        .to_string();
-                        return Some(Ok(PyRep::String(out)));
+                if let Some((proj_part, uuid_part)) = rel.split_once("/training/") {
+                    let u = uuid_part.trim_end_matches('/');
+                    if proj_part == ACTIVE_PROJECT_ID && !u.is_empty() && !u.contains('/') {
+                        if let Some((task_num, matched_uuid)) =
+                            ops::resolve_offline_training_slot(u)
+                        {
+                            let out = build_offline_training_url_json(url, task_num, &matched_uuid);
+                            return Some(Ok(PyRep::String(out)));
+                        }
                     }
-                    if rel.contains("/training/") {
-                        return Some(Err(invalid_task_url_error()));
-                    }
-                } else if rel.contains("/training/") {
                     return Some(Err(invalid_task_url_error()));
                 }
+                if rel.starts_with("assets/") {
+                    let asset_prefix = format!("assets/{ACTIVE_PROJECT_ID}/");
+                    is_offline_asset = rel
+                        .strip_prefix(&asset_prefix)
+                        .is_some_and(|rest| !rest.contains('/') && rest.ends_with(".png"));
+                    if !is_offline_asset {
+                        return Some(Err(invalid_task_url_error()));
+                    }
+                    let has_live_char_task = ctx.db.with_snapshot(|snap| {
+                        let store = load_discovery_store(snap);
+                        let prefix = format!("{char_id}:");
+                        store.char_tasks.iter().any(|(k, v)| {
+                            k.starts_with(&prefix)
+                                && (v.url == url
+                                    || ops::sample_uuid_for_index(v.task_number) == task_seg)
+                        })
+                    });
+                    if !has_live_char_task {
+                        if let Some((task_num, matched_uuid)) =
+                            ops::resolve_offline_training_slot(task_seg)
+                        {
+                            let out = build_offline_training_url_json(url, task_num, &matched_uuid);
+                            return Some(Ok(PyRep::String(out)));
+                        }
+                    }
+                }
             }
-            let parsed_num = task_seg
-                .strip_prefix("task_")
-                .unwrap_or(task_seg)
-                .parse::<i64>()
-                .ok()
-                .filter(|&n| n > 0);
+            let parsed_num = if is_offline_asset {
+                None
+            } else {
+                task_seg
+                    .strip_prefix("task_")
+                    .unwrap_or(task_seg)
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&n| n > 0)
+            };
             let res = try_with_player_state(ctx, char_id, |st, snap| {
                 let mut store = load_discovery_store(snap);
                 let clone_grade = snap

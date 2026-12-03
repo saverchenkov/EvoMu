@@ -535,12 +535,12 @@ fn get_data_from_url_strips_cluster_geometry_across_all_25_panels_and_resolves_o
     .unwrap_err();
     assert_eq!(spoof_err.code, err_invalid_task_url);
 
-    // Offline training URIs and training asset URIs resolve cleanly without leaking live solutions
-    // or live panel ground-truth polygons (PD-R2-01).
-    let live_panel_gt_reps: Vec<PyRep> = (1..=25)
-        .map(|panel_idx| ops::polygons_to_pyrep(&ops::dataset_reference_polygons(panel_idx)))
+    // Offline training URIs and training asset URIs resolve cleanly (even for task_num > 100)
+    // without leaking live panel ground-truth polygons (PD-R2-01, PD-R3-03).
+    let live_panel_gts: Vec<Vec<Vec<[f64; 2]>>> = (1..=25)
+        .map(ops::dataset_reference_polygons)
         .collect();
-    for slot in 1..=60 {
+    for slot in 1..=105 {
         let tr = handle_project_discovery(
             &ctx,
             &mut sess,
@@ -552,15 +552,27 @@ fn get_data_from_url_strips_cluster_geometry_across_all_25_panels_and_resolves_o
         .unwrap()
         .unwrap();
         let sol = tr.dict_get("solution").expect("training solution");
-        for (panel_idx, gt_rep) in live_panel_gt_reps.iter().enumerate() {
+        let decoded = ops::extract_submission_polygons(sol)
+            .expect("training solution must decode to valid polygons");
+        let expected_wrapped: Vec<Vec<[f64; 2]>> = dataset::V24_TRAINING_SAMPLES
+            [((slot - 1) as usize) % dataset::V24_TRAINING_SAMPLES.len()]
+        .ground_truth_polygons
+        .iter()
+        .map(|p| p.to_vec())
+        .collect();
+        assert_eq!(
+            decoded, expected_wrapped,
+            "new_training_task({slot}) must decode to wrapped V24_TRAINING_SAMPLES"
+        );
+        for (panel_idx, gt_polys) in live_panel_gts.iter().enumerate() {
             assert_ne!(
-                sol,
-                gt_rep,
+                &decoded,
+                gt_polys,
                 "new_training_task({slot}) must never expose live panel {} ground truth",
                 panel_idx + 1
             );
         }
-        if slot <= 6 {
+        if slot <= 6 || slot == 101 || slot == 105 {
             let tr_url = tr.dict_get("url").and_then(|v| v.as_str()).unwrap().to_string();
             assert!(tr_url.starts_with(dataset::OFFLINE_URI_PREFIX));
             let tr_data = handle_project_discovery(
@@ -611,7 +623,24 @@ fn get_data_from_url_strips_cluster_geometry_across_all_25_panels_and_resolves_o
             ACTIVE_PROJECT_ID
         ),
         format!(
+            "{}{}/training/{}/extra",
+            dataset::OFFLINE_URI_PREFIX,
+            ACTIVE_PROJECT_ID,
+            dataset::V24_TRAINING_SAMPLES[0].sample_uuid
+        ),
+        format!(
             "{}other-project/training/{}",
+            dataset::OFFLINE_URI_PREFIX,
+            dataset::V24_TRAINING_SAMPLES[0].sample_uuid
+        ),
+        format!(
+            "{}assets/{}/nested/{}.png",
+            dataset::OFFLINE_URI_PREFIX,
+            ACTIVE_PROJECT_ID,
+            dataset::V24_TRAINING_SAMPLES[0].sample_uuid
+        ),
+        format!(
+            "{}assets/other-project/{}.png",
             dataset::OFFLINE_URI_PREFIX,
             dataset::V24_TRAINING_SAMPLES[0].sample_uuid
         ),
@@ -627,6 +656,54 @@ fn get_data_from_url_strips_cluster_geometry_across_all_25_panels_and_resolves_o
         .unwrap()
         .unwrap_err();
         assert_eq!(bad_tr_err.code, err_invalid_task_url);
+    }
+
+    // Live task at task_idx = 10_006 must resolve its offline asset URIs as live "standard",
+    // never colliding with wrapped training slot 6.
+    let mut gm_sess = auth_session(2, 90_000_002, 98_000_001, 30_000_142);
+    gm_sess.role |= eve_machonet::service_roles::ROLE_GML;
+    handle_project_discovery(
+        &ctx,
+        &mut gm_sess,
+        "ProjectDiscovery",
+        "fix_task_id",
+        &[PyRep::Integer(10_006)],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    let live_10006_raw = handle_project_discovery(
+        &ctx,
+        &mut gm_sess,
+        "ProjectDiscovery",
+        "get_data_from_url",
+        &[PyRep::String(format!(
+            "https://projectdiscovery.eveonline.com/{ACTIVE_PROJECT_ID}/tasks/10006"
+        ))],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    let live_10006: serde_json::Value =
+        serde_json::from_str(live_10006_raw.as_str().unwrap()).unwrap();
+    assert_eq!(live_10006["task_type"], "standard");
+    assert_eq!(live_10006["task_number"], 10_006);
+    for asset_key in ["image_url", "thumbnail_url"] {
+        let asset_uri = live_10006["assets"][asset_key].as_str().unwrap().to_string();
+        let resolved_raw = handle_project_discovery(
+            &ctx,
+            &mut gm_sess,
+            "ProjectDiscovery",
+            "get_data_from_url",
+            &[PyRep::String(asset_uri)],
+            &kw,
+        )
+        .unwrap()
+        .unwrap();
+        let resolved: serde_json::Value =
+            serde_json::from_str(resolved_raw.as_str().unwrap()).unwrap();
+        assert_eq!(resolved["task_type"], "standard");
+        assert_eq!(resolved["task_number"], 10_006);
     }
 
     // Sweep all 25 curated panels: get_data_from_url must never leak clusters[*].{center_norm,center,radius}
@@ -814,5 +891,72 @@ fn project_discovery_crowd_consensus_enforces_account_quorum_via_rpc() {
             ops::load_crowd_consensus_polygons(&store, 1),
             Some(ops::dataset_reference_polygons(1))
         );
+    });
+
+    // PD-R3-01 RPC path: pre-upgrade disjoint crowd_consensus_polygons on task 3 is stripped
+    // when Account 2 (char_c) submits exact GT, without falsely locking on 1 valid vote.
+    ctx.advance_secs(MIN_SUBMISSION_INTERVAL_SECS);
+    ctx.db.with_mut_snapshot(|snap| {
+        let mut store = load_discovery_store(snap);
+        let mut legacy_task = ops::build_sample_task(3, ACTIVE_PROJECT_ID, 10);
+        let mut val: serde_json::Value =
+            serde_json::from_str(legacy_task.payload_json.as_deref().unwrap()).unwrap();
+        val["crowd_consensus_polygons"] =
+            serde_json::json!([[[0.02, 0.02], [0.09, 0.02], [0.09, 0.09], [0.02, 0.09]]]);
+        legacy_task.payload_json = Some(val.to_string());
+        store.tasks.insert(3, legacy_task);
+        save_discovery_store(snap, &store);
+        snap.seasons_and_campaigns.project_discovery_votes.insert(
+            3,
+            ops::TaskVoteBucket {
+                submissions: vec![(char_a, [0.055, 0.055], true)],
+                consensus_centroid: Some([0.055, 0.055]),
+                ..Default::default()
+            },
+        );
+    });
+    for s in [&mut sess_c, &mut sess_a] {
+        for _ in 0..2 {
+            let t = handle_project_discovery(&ctx, s, "ProjectDiscovery", "get_new_task", &[], &kw)
+                .unwrap()
+                .unwrap();
+            if t.dict_get("task_number").and_then(|v| v.as_i64()) == Some(3) {
+                break;
+            }
+        }
+    }
+    let gt3 = ops::dataset_reference_polygons(3);
+    let gt3_rep = PyRep::String(serde_json::json!({ "polygons": gt3 }).to_string());
+    let rpc_c3 = handle_project_discovery(
+        &ctx,
+        &mut sess_c,
+        "ProjectDiscovery",
+        "post_classification",
+        &[PyRep::Integer(3), gt3_rep.clone()],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(rpc_c3.dict_get("AK_Reward").and_then(|v| v.as_i64()), Some(20));
+    ctx.db.with_snapshot(|snap| {
+        let store = load_discovery_store(snap);
+        assert!(!store.task_consensus_by_index.contains_key(&3));
+        assert!(ops::load_crowd_consensus_polygons(&store, 3).is_none());
+    });
+    let rpc_a3 = handle_project_discovery(
+        &ctx,
+        &mut sess_a,
+        "ProjectDiscovery",
+        "post_classification",
+        &[PyRep::Integer(3), gt3_rep],
+        &kw,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(rpc_a3.dict_get("AK_Reward").and_then(|v| v.as_i64()), Some(20));
+    ctx.db.with_snapshot(|snap| {
+        let store = load_discovery_store(snap);
+        assert_eq!(store.task_consensus_by_index.get(&3), Some(&true));
+        assert_eq!(ops::load_crowd_consensus_polygons(&store, 3), Some(gt3));
     });
 }

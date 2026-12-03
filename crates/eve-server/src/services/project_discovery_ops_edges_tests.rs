@@ -107,7 +107,8 @@ fn build_sample_task_and_training_task_cover_control_standard_and_tutorial_slots
             .find(|(k, _)| *k == "task_id")
             .and_then(|(_, v)| v.as_str())
             .unwrap();
-        assert_eq!(tid, sample_uuid_for_index(10_006));
+        assert_eq!(tid, training_sample_uuid(6));
+        assert_ne!(tid, sample_uuid_for_index(10_006));
     } else {
         panic!("expected KeyVal");
     }
@@ -1054,11 +1055,134 @@ fn pve_102_account_dedup_and_pairwise_iou_consensus_lock() {
             !store.task_consensus_by_index.contains_key(&std_legacy),
             "legacy single-account bucket must not promote pre-upgrade crowd consensus alone"
         );
-        // Second distinct account (91_000_003) promotes consensus properly.
+        // Second distinct account (91_000_003) promotes consensus properly AND upgrades inferior left_half to gt1.
         assert!(
             grade_and_record_classification(snap, &mut store, 91_000_003, std_legacy, &gt1_rep).1
         );
         assert_eq!(store.task_consensus_by_index.get(&std_legacy), Some(&true));
+        assert_eq!(load_crowd_consensus_polygons(&store, std_legacy), Some(gt1.clone()));
+
+        // 2d. PD-R3-01: Valid legacy left_half + disagreeing Account 2 (right_half, pairwise IoU < 0.50)
+        // MUST NOT promote left_half; instead unconfirmed left_half is migrated into pending_candidates
+        // alongside right_half until Account 3 (gt1) agrees and locks the higher-iou_gt gt1.
+        let std_legacy_disagree = 151; // wraps to Panel 1 (standard)
+        save_crowd_consensus_polygons(&mut store, std_legacy_disagree, &left_half);
+        snap.seasons_and_campaigns.project_discovery_votes.insert(
+            std_legacy_disagree,
+            TaskVoteBucket {
+                submissions: vec![(91_000_001, [0.6, 0.36], true)],
+                consensus_centroid: Some([0.6, 0.36]),
+                ..Default::default()
+            },
+        );
+        assert!(
+            grade_and_record_classification(
+                snap,
+                &mut store,
+                91_000_003,
+                std_legacy_disagree,
+                &polygons_to_pyrep(&right_half),
+            )
+            .1
+        );
+        assert!(
+            !store.task_consensus_by_index.contains_key(&std_legacy_disagree),
+            "disagreeing second account must not promote pre-upgrade left_half"
+        );
+        assert!(
+            load_crowd_consensus_polygons(&store, std_legacy_disagree).is_none(),
+            "unconfirmed legacy left_half must be stripped from store.tasks into pending_candidates"
+        );
+        assert_eq!(
+            snap.seasons_and_campaigns
+                .project_discovery_votes
+                .get(&std_legacy_disagree)
+                .map(|b| b.pending_candidates.len()),
+            Some(2)
+        );
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 80_003, std_legacy_disagree, &gt1_rep),
+            (1.0, true)
+        );
+        assert_eq!(store.task_consensus_by_index.get(&std_legacy_disagree), Some(&true));
+        assert_eq!(
+            load_crowd_consensus_polygons(&store, std_legacy_disagree),
+            Some(gt1.clone())
+        );
+
+        // 2d-direct: Valid legacy left_half + agreeing gt1 directly from Account 2 upgrades to gt1.
+        let std_legacy_upgrade = 176; // wraps to Panel 1 (standard)
+        save_crowd_consensus_polygons(&mut store, std_legacy_upgrade, &left_half);
+        snap.seasons_and_campaigns.project_discovery_votes.insert(
+            std_legacy_upgrade,
+            TaskVoteBucket {
+                submissions: vec![(91_000_001, [0.6, 0.36], true)],
+                consensus_centroid: Some([0.6, 0.36]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 91_000_003, std_legacy_upgrade, &gt1_rep),
+            (1.0, true)
+        );
+        assert_eq!(store.task_consensus_by_index.get(&std_legacy_upgrade), Some(&true));
+        assert_eq!(
+            load_crowd_consensus_polygons(&store, std_legacy_upgrade),
+            Some(gt1.clone())
+        );
+
+        // 2e. PD-R3-01: Disjoint/invalid legacy crowd_consensus_polygons or corrupt JSON key must be
+        // stripped and routed through normal pending_candidates quorum instead of locking out exact GT.
+        let std_legacy_bad = 201; // wraps to Panel 1 (standard)
+        let disjoint_legacy = vec![square_polygon(0.08, 0.08, 0.04)];
+        save_crowd_consensus_polygons(&mut store, std_legacy_bad, &disjoint_legacy);
+        snap.seasons_and_campaigns.project_discovery_votes.insert(
+            std_legacy_bad,
+            TaskVoteBucket {
+                submissions: vec![(91_000_001, [0.08, 0.08], true)],
+                consensus_centroid: Some([0.08, 0.08]),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 91_000_003, std_legacy_bad, &gt1_rep),
+            (1.0, true)
+        );
+        assert!(
+            !store.task_consensus_by_index.contains_key(&std_legacy_bad),
+            "invalid disjoint legacy crowd polygon must not be locked on second account"
+        );
+        assert!(load_crowd_consensus_polygons(&store, std_legacy_bad).is_none());
+        // A second valid agreeing account locks exact gt1 cleanly.
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 80_003, std_legacy_bad, &gt1_rep),
+            (1.0, true)
+        );
+        assert_eq!(store.task_consensus_by_index.get(&std_legacy_bad), Some(&true));
+        assert_eq!(load_crowd_consensus_polygons(&store, std_legacy_bad), Some(gt1.clone()));
+
+        // Corrupt non-polygon JSON under CROWD_CONSENSUS_POLYGONS_KEY must report task_has_crowd_consensus == false
+        // and be cleanly replaced through normal quorum.
+        let std_legacy_corrupt = 226; // wraps to Panel 1 (standard)
+        let mut corrupt_task = build_sample_task(std_legacy_corrupt, ACTIVE_PROJECT_ID, 10);
+        let mut val: serde_json::Value =
+            serde_json::from_str(corrupt_task.payload_json.as_deref().unwrap()).unwrap();
+        val["crowd_consensus_polygons"] = serde_json::json!("corrupt_legacy_payload");
+        corrupt_task.payload_json = Some(val.to_string());
+        assert!(!task_has_crowd_consensus(&corrupt_task));
+        store.tasks.insert(std_legacy_corrupt, corrupt_task);
+        assert!(load_crowd_consensus_polygons(&store, std_legacy_corrupt).is_none());
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 91_000_001, std_legacy_corrupt, &gt1_rep),
+            (1.0, true)
+        );
+        assert!(!store.task_consensus_by_index.contains_key(&std_legacy_corrupt));
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 91_000_003, std_legacy_corrupt, &gt1_rep),
+            (1.0, true)
+        );
+        assert_eq!(store.task_consensus_by_index.get(&std_legacy_corrupt), Some(&true));
+        assert_eq!(load_crowd_consensus_polygons(&store, std_legacy_corrupt), Some(gt1.clone()));
 
         // 3. PD-02 arrival order independence: lower-IoU Pilot 1 followed by exact-GT Pilot 2 locks exact GT,
         // AND exact-GT Pilot 1 followed by lower-IoU Pilot 2 also locks exact GT, so Pilot 3 gets 1.0!
@@ -1109,22 +1233,95 @@ fn pve_102_account_dedup_and_pairwise_iou_consensus_lock() {
             "exact GT Pilot 2 must beat lower-IoU Pilot 1"
         );
 
-        // 4. PD-R2-01: build_training_task_response must never leak live panel ground truth for any k in 1..=60.
-        let live_panel_reps: Vec<PyRep> = (1..=25)
-            .map(|idx| polygons_to_pyrep(&dataset_reference_polygons(idx)))
-            .collect();
-        for k in 1..=60 {
+        // 4. PD-R2-01 / PD-R3-03: build_training_task_response must decode to the wrapped
+        // V24_TRAINING_SAMPLES[(k - 1) % 5] geometry and never match any live panel ground truth.
+        let live_panels: Vec<Vec<Vec<[f64; 2]>>> = (1..=25).map(dataset_reference_polygons).collect();
+        for k in 1..=105 {
             let rep = build_training_task_response(k, 1);
             let sol = rep.dict_get("solution").expect("training solution");
-            for (idx0, live_rep) in live_panel_reps.iter().enumerate() {
+            let decoded = extract_submission_polygons(sol)
+                .expect("training solution must decode to valid normalized gate polygons");
+            let expected_wrapped: Vec<Vec<[f64; 2]>> = crate::services::project_discovery::dataset::V24_TRAINING_SAMPLES
+                [((k - 1) as usize) % crate::services::project_discovery::dataset::V24_TRAINING_SAMPLES.len()]
+            .ground_truth_polygons
+            .iter()
+            .map(|p| p.to_vec())
+            .collect();
+            assert_eq!(
+                decoded, expected_wrapped,
+                "build_training_task_response({k}) must match wrapped V24_TRAINING_SAMPLES slot"
+            );
+            for (idx0, live_polys) in live_panels.iter().enumerate() {
                 assert_ne!(
-                    sol,
-                    live_rep,
+                    &decoded,
+                    live_polys,
                     "build_training_task_response({k}) must not expose panel {} ground truth",
                     idx0 + 1
                 );
             }
         }
+
+        // 5. PD-R3-02: Unconfirmed pending_candidates across distinct task keys must be bounded at
+        // MAX_PENDING_CANDIDATE_TASKS by evicting lowest unconfirmed task indices.
+        let mut spam_indices = Vec::new();
+        let mut cand_idx = 2_001_i64;
+        while spam_indices.len() < MAX_PENDING_CANDIDATE_TASKS + 20 {
+            if !is_control_task(cand_idx) {
+                spam_indices.push(cand_idx);
+            }
+            cand_idx += 1;
+        }
+        for &idx in &spam_indices {
+            let gt_rep = polygons_to_pyrep(&dataset_reference_polygons(idx));
+            assert_eq!(
+                grade_and_record_classification(snap, &mut store, 91_000_001, idx, &gt_rep),
+                (1.0, true)
+            );
+        }
+        let non_empty_buckets = snap
+            .seasons_and_campaigns
+            .project_discovery_votes
+            .values()
+            .filter(|b| !b.pending_candidates.is_empty())
+            .count();
+        assert!(
+            non_empty_buckets <= MAX_PENDING_CANDIDATE_TASKS,
+            "unconfirmed pending_candidates buckets ({non_empty_buckets}) exceeded cap {MAX_PENDING_CANDIDATE_TASKS}"
+        );
+        let evicted_idx = spam_indices[0];
+        let retained_idx = *spam_indices.last().unwrap();
+        assert!(
+            snap.seasons_and_campaigns
+                .project_discovery_votes
+                .get(&evicted_idx)
+                .is_some_and(|b| b.pending_candidates.is_empty()),
+            "lowest unconfirmed task index {evicted_idx} must have pending_candidates cleared"
+        );
+        assert!(
+            snap.seasons_and_campaigns
+                .project_discovery_votes
+                .get(&retained_idx)
+                .is_some_and(|b| !b.pending_candidates.is_empty()),
+            "most recent unconfirmed task index {retained_idx} must retain pending_candidates"
+        );
+        // Evicted bucket cannot falsely lock consensus from a single second-account submission;
+        // two fresh agreeing accounts still establish consensus properly.
+        let evicted_gt = dataset_reference_polygons(evicted_idx);
+        let evicted_rep = polygons_to_pyrep(&evicted_gt);
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 91_000_003, evicted_idx, &evicted_rep),
+            (1.0, true)
+        );
+        assert!(
+            !store.task_consensus_by_index.contains_key(&evicted_idx),
+            "evicted bucket must not lock with only 1 fresh pending candidate"
+        );
+        assert_eq!(
+            grade_and_record_classification(snap, &mut store, 80_003, evicted_idx, &evicted_rep),
+            (1.0, true)
+        );
+        assert_eq!(store.task_consensus_by_index.get(&evicted_idx), Some(&true));
+        assert_eq!(load_crowd_consensus_polygons(&store, evicted_idx), Some(evicted_gt));
     });
 }
 
