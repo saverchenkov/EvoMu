@@ -1,9 +1,11 @@
 """Counts (service, method) pairs that share a single handler body with many other methods.
 Large shared arms are where name-padding (adding unrelated method names to inflate coverage) hides."""
-import os, re, glob, subprocess, collections
+import os, re, subprocess, collections, sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import review_lib as rl
 ROOT = os.environ.get("EVOMU_ROOT") or subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, cwd=os.path.dirname(os.path.abspath(__file__))).stdout.strip()
 dist = collections.Counter(); big = []
-for f in sorted(glob.glob(ROOT + "/crates/eve-server/src/services/*.rs")):
+for f in rl.server_service_rs_files(ROOT):
     src = open(f).read()
     for m in re.finditer(r'((?:\s*\|?\s*\("[A-Za-z_0-9]+",\s*"[A-Za-z_0-9]+"\))+)\s*=>', src):
         pats = re.findall(r'\("([A-Za-z_0-9]+)",\s*"([A-Za-z_0-9]+)"\)', m.group(1))

@@ -12,6 +12,11 @@ import re
 import subprocess
 import tempfile
 
+try:
+    import tomllib as _tomllib
+except ImportError:  # pragma: no cover - Python < 3.11 fallback
+    _tomllib = None
+
 STATE_DIRNAME = ".evomu-reviews"
 # Written by the orchestrator after gap audits; excluded from the fingerprint so an audit does not
 # itself invalidate the tree it just reviewed.
@@ -633,6 +638,512 @@ def resolve_server_it_layout(root, *, require_exists=True, require_if_workspace=
         "it_main_path": os.path.join(it_dir, "main.rs"),
         "exists": exists,
     }
+
+
+# ---------------------------------------------------------------------------
+# Multi-server-crate discovery, ratchet-key bridging, and Cargo target layout
+# (1:1 mirror of `crates/eve-testkit/src/workspace_layout.rs`, #1679 / #1680)
+# ---------------------------------------------------------------------------
+
+PRIMARY_SERVER_CRATE = "eve-server"
+SERVER_BIN_CRATE = "eve-server-bin"
+LEGACY_EVE_SERVER_SRC_PREFIX = "crates/eve-server/src/"
+
+NON_SERVER_CRATES = frozenset({
+    "eve-db",
+    "eve-destiny",
+    "eve-dogma",
+    "eve-machonet",
+    "eve-proto",
+    "eve-sde",
+    "eve-server-it",
+    "eve-testkit",
+})
+
+ROUTER_RUNTIME_CRATES = frozenset({
+    "eve-router",
+    "eve-server-router",
+    "eve-server-runtime",
+    "eve-runtime",
+})
+
+SYSTEM_ACTOR_CRATES = frozenset({
+    "eve-system-actor",
+    "eve-server-system-actor",
+})
+
+
+def is_non_server_crate(crate_name):
+    """Return True if `crate_name` is a foundation library, testkit, or integration-test crate."""
+    return str(crate_name or "") in NON_SERVER_CRATES
+
+
+def is_router_runtime_crate(crate_name):
+    """Return True for designated split router/runtime crates (mirroring `workspace_layout.rs`)."""
+    return str(crate_name or "") in ROUTER_RUNTIME_CRATES
+
+
+def is_system_actor_crate(crate_name):
+    """Return True for designated split system-actor crates (mirroring `workspace_layout.rs`)."""
+    return str(crate_name or "") in SYSTEM_ACTOR_CRATES
+
+
+def _strip_toml_comments(raw):
+    """Strip `#` line comments outside TOML quotes (mirroring `workspace_layout.rs::strip_toml_comments`)."""
+    out = []
+    in_double = False
+    in_single = False
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if in_double:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(raw[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        elif in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+        elif ch == "#":
+            while i < n and raw[i] != "\n":
+                i += 1
+            if i < n:
+                out.append("\n")
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _parse_toml_fallback(raw):
+    """Minimal fallback Cargo.toml parser for Python < 3.11 without stdlib `tomllib`."""
+    cleaned = _strip_toml_comments(raw)
+    doc = {}
+    cur_table = doc
+    lines = cleaned.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx].strip()
+        idx += 1
+        if not line:
+            continue
+        if line.startswith("[[") and line.endswith("]]"):
+            sec = line[2:-2].strip()
+            arr = doc.setdefault(sec, [])
+            if isinstance(arr, list):
+                cur_table = {}
+                arr.append(cur_table)
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            sec = line[1:-1].strip()
+            parts = [p.strip() for p in sec.split(".") if p.strip()]
+            node = doc
+            for p in parts:
+                nxt = node.get(p)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    node[p] = nxt
+                node = nxt
+            cur_table = node
+            continue
+        if "=" not in line:
+            continue
+        key, rhs = line.split("=", 1)
+        key = key.strip()
+        rhs = rhs.strip()
+        if rhs.startswith("["):
+            buf = [rhs]
+            depth = rhs.count("[") - rhs.count("]")
+            while depth > 0 and idx < len(lines):
+                nxt_line = lines[idx].strip()
+                idx += 1
+                buf.append(nxt_line)
+                depth += nxt_line.count("[") - nxt_line.count("]")
+            joined = " ".join(buf)
+            cur_table[key] = [
+                m.group(1) if m.group(1) is not None else m.group(2)
+                for m in re.finditer(r'"((?:\\.|[^"\\])*)"|\'([^\']*)\'', joined)
+            ]
+        elif rhs in ("true", "false"):
+            cur_table[key] = (rhs == "true")
+        elif (rhs.startswith('"') and rhs.endswith('"')) or (rhs.startswith("'") and rhs.endswith("'")):
+            cur_table[key] = rhs[1:-1]
+    return doc
+
+
+def _parse_toml_text(raw):
+    if _tomllib is not None:
+        return _tomllib.loads(raw)
+    return _parse_toml_fallback(raw)
+
+
+def _collect_crate_dir_names(crates_dir):
+    names = set()
+    if not os.path.isdir(crates_dir):
+        return names
+    for name in os.listdir(crates_dir):
+        if os.path.isdir(os.path.join(crates_dir, name)):
+            names.add(name)
+    return names
+
+
+def _workspace_member_crate_names(root, crates_dir=None):
+    """Return `set[str]` of `crates/<name>` members listed in `<root>/Cargo.toml`, or `None` if absent.
+
+    Mirrors `workspace_layout.rs::workspace_member_crate_names`."""
+    cargo_toml_path = os.path.join(root, "Cargo.toml")
+    if not os.path.isfile(cargo_toml_path):
+        return None
+    if crates_dir is None:
+        crates_dir = os.path.join(root, "crates")
+    with open(cargo_toml_path, encoding="utf-8", errors="replace") as fh:
+        raw = fh.read()
+    try:
+        parsed = _parse_toml_text(raw)
+    except Exception as exc:
+        raise ValueError("failed to parse %s: %s" % (cargo_toml_path, exc))
+    ws = parsed.get("workspace") if isinstance(parsed, dict) else None
+    members = ws.get("members") if isinstance(ws, dict) else None
+    if not isinstance(members, list) or not members:
+        raise ValueError("%s has no [workspace] members entries" % cargo_toml_path)
+    names = set()
+    for member in members:
+        if not isinstance(member, str):
+            continue
+        norm = member.replace("\\", "/")
+        while norm.startswith("./"):
+            norm = norm[2:]
+        trimmed = norm.rstrip("/")
+        if trimmed == "crates/*":
+            names |= _collect_crate_dir_names(crates_dir)
+        elif trimmed.startswith("crates/"):
+            crate_name = trimmed[len("crates/"):]
+            if crate_name and "/" not in crate_name:
+                names.add(crate_name)
+    return names
+
+
+def discover_server_source_roots(root, *, require_non_empty=False):
+    """Discover all server-family crate `src/` roots under `root/crates/`.
+
+    Exact 1:1 mirror of `crates/eve-testkit/src/workspace_layout.rs::server_source_roots`:
+      - When `<root>/Cargo.toml` exists, restricts candidates to listed `[workspace].members`
+        under `crates/*` so stray untracked directories cannot skew scans.
+      - When `<root>/Cargo.toml` is absent (minimal synthetic fixtures), considers all subdirs
+        under `<root>/crates/`.
+      - Always excludes `NON_SERVER_CRATES` (`eve-db`, `eve-destiny`, `eve-dogma`, `eve-machonet`,
+        `eve-proto`, `eve-sde`, `eve-server-it`, `eve-testkit`).
+      - Returns sorted list of dicts (`crate_name`, `crate_rel`, `crate_dir`, `src_rel`,
+        `src_prefix`, `src_dir`, `is_primary`).
+    """
+    crates_dir = os.path.join(root, "crates")
+    if not os.path.isdir(crates_dir):
+        if require_non_empty:
+            raise FileNotFoundError("Workspace crates directory not found at %s" % crates_dir)
+        return []
+
+    members = _workspace_member_crate_names(root, crates_dir=crates_dir)
+    candidate_names = _collect_crate_dir_names(crates_dir) if members is None else members
+
+    roots = []
+    for crate_name in sorted(candidate_names):
+        if is_non_server_crate(crate_name):
+            continue
+        crate_dir = os.path.join(crates_dir, crate_name)
+        src_dir = os.path.join(crate_dir, "src")
+        if os.path.isdir(src_dir):
+            roots.append({
+                "crate_name": crate_name,
+                "crate_rel": "crates/" + crate_name,
+                "crate_dir": crate_dir,
+                "src_rel": "crates/%s/src" % crate_name,
+                "src_prefix": "crates/%s/src/" % crate_name,
+                "src_dir": src_dir,
+                "is_primary": (crate_name == PRIMARY_SERVER_CRATE),
+            })
+
+    if not roots and require_non_empty:
+        raise FileNotFoundError("No server-family crate source roots found under %s" % crates_dir)
+    return roots
+
+
+def server_service_rs_files(root):
+    """Return sorted absolute paths to `src/services/*.rs` across all discovered server crates."""
+    out = []
+    for sr in discover_server_source_roots(root):
+        svc_dir = os.path.join(sr["src_dir"], "services")
+        if not os.path.isdir(svc_dir):
+            continue
+        for entry in sorted(os.listdir(svc_dir)):
+            if entry.endswith(".rs"):
+                full = os.path.join(svc_dir, entry)
+                if os.path.isfile(full):
+                    out.append(full)
+    return sorted(out)
+
+
+def resolve_server_it_scan_roots(root, *, it_layout=None, require_exists=False):
+    """Return ordered `[(repo_rel_prefix, abs_dir), ...]` across active server IT scan roots.
+
+    Mirrors `workspace_layout.rs::resolve_it_scan_roots`: includes `crates/eve-server-it/tests/it`,
+    `crates/eve-server/tests/it` (if present alongside extracted suites), and `crates/eve-server-it/src`
+    when the extracted IT crate is active."""
+    layout = it_layout if it_layout is not None else resolve_server_it_layout(
+        root, require_exists=require_exists, require_if_workspace=False
+    )
+    roots = []
+    extracted_it = os.path.join(root, "crates", "eve-server-it", "tests", "it")
+    extracted_src = os.path.join(root, "crates", "eve-server-it", "src")
+    legacy_it = os.path.join(root, "crates", "eve-server", "tests", "it")
+    if layout.get("extracted"):
+        if os.path.isdir(extracted_it):
+            roots.append((EXTRACTED_SERVER_IT_REL, extracted_it))
+        if os.path.isdir(legacy_it):
+            roots.append((LEGACY_SERVER_IT_REL, legacy_it))
+        if os.path.isdir(extracted_src):
+            roots.append(("crates/eve-server-it/src", extracted_src))
+    else:
+        if os.path.isdir(legacy_it):
+            roots.append((LEGACY_SERVER_IT_REL, legacy_it))
+    if not roots and require_exists:
+        raise FileNotFoundError(
+            "Server integration test scan roots not found under %s" % root
+        )
+    return roots
+
+
+def _strip_dot_slash(path_str):
+    norm = str(path_str or "").replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def repo_rel_for_src_rel(crate_name, rel_in_src):
+    """Always format repo-relative `crates/<crate_name>/src/<rel_in_src>`."""
+    return "crates/%s/src/%s" % (crate_name, _strip_dot_slash(rel_in_src))
+
+
+def ratchet_key_for_src_rel(crate_name, rel_in_src, *, canonical=False):
+    """Format the ratchet key for a file under `crates/<crate_name>/src/<rel_in_src>`.
+
+    When `canonical=False` (mirroring Step-5a `CrateSourceRoot::ratchet_key_for_src_rel`):
+      - for `eve-server`: `<rel_in_src>`
+      - for any split sibling crate: `crates/<crate_name>/src/<rel_in_src>`
+    When `canonical=True` (Step-5b repo-relative mode):
+      - always `crates/<crate_name>/src/<rel_in_src>`."""
+    rel_norm = _strip_dot_slash(rel_in_src)
+    if canonical or crate_name != PRIMARY_SERVER_CRATE:
+        return "crates/%s/src/%s" % (crate_name, rel_norm)
+    return rel_norm
+
+
+def normalize_ratchet_key(key, legacy_eve_server_prefix=LEGACY_EVE_SERVER_SRC_PREFIX):
+    """Normalize a ratchet file key to canonical repo-relative form (`crates/<pkg>/src/...`)."""
+    norm = _strip_dot_slash(key)
+    if legacy_eve_server_prefix and not norm.startswith("crates/"):
+        return legacy_eve_server_prefix + norm
+    return norm
+
+
+def strip_server_src_prefix(rel_key):
+    """Strip a leading `crates/<pkg>/src/` prefix if present (mirroring `system_lifecycle_ratchet.rs`)."""
+    norm = _strip_dot_slash(rel_key)
+    if norm.startswith("crates/"):
+        rest = norm[len("crates/"):]
+        if "/src/" in rest:
+            return rest.split("/src/", 1)[1]
+    return norm
+
+
+def lookup_baseline_count(baseline, rel_file, legacy_eve_server_prefix=None):
+    """Look up a baseline count for `rel_file` in `baseline`, bridging legacy crate-relative keys
+    (`services/foo.rs`) and repo-relative keys (`crates/eve-server/src/services/foo.rs`) without
+    ever leaking `eve-server` baselines into sibling crates (`workspace_layout.rs` parity)."""
+    if rel_file in baseline:
+        return baseline[rel_file]
+    if not legacy_eve_server_prefix:
+        return None
+    if rel_file.startswith(legacy_eve_server_prefix):
+        stripped = rel_file[len(legacy_eve_server_prefix):]
+        if stripped in baseline:
+            return baseline[stripped]
+        return None
+    if not rel_file.startswith("crates/"):
+        prefixed = legacy_eve_server_prefix + rel_file
+        if prefixed in baseline:
+            return baseline[prefixed]
+    return None
+
+
+def inspect_crate_targets(root, crate_name, head="HEAD"):
+    """Inspect a workspace crate's Cargo targets (`lib`, `bins`, `tests`) with ZERO `cargo` calls.
+
+    Reads `crates/<crate_name>/Cargo.toml` and checks `src/lib.rs`, `src/main.rs`, `src/bin/`,
+    and `tests/` (on disk when `head == 'HEAD'`, or via `git show` / `git ls-tree` otherwise).
+    Respects `autolib`, `autobins`, `autotests`, `[lib]`, `[[bin]]`, and `[[test]]`."""
+    manifest_raw = None
+    files = set()
+    exists = False
+    has_manifest = False
+
+    if head == "HEAD":
+        crate_dir = os.path.join(root, "crates", crate_name)
+        manifest_path = os.path.join(crate_dir, "Cargo.toml")
+        has_manifest = os.path.isfile(manifest_path)
+        exists = has_manifest or os.path.isdir(crate_dir)
+        if has_manifest:
+            try:
+                with open(manifest_path, encoding="utf-8", errors="replace") as fh:
+                    manifest_raw = fh.read()
+            except OSError:
+                manifest_raw = None
+        for rel_cand in ("src/lib.rs", "src/main.rs"):
+            if os.path.isfile(os.path.join(crate_dir, *rel_cand.split("/"))):
+                files.add(rel_cand)
+        for sub_rel in ("src/bin", "tests"):
+            sub_dir = os.path.join(crate_dir, *sub_rel.split("/"))
+            if not os.path.isdir(sub_dir):
+                continue
+            for entry in sorted(os.listdir(sub_dir)):
+                ep = os.path.join(sub_dir, entry)
+                if entry.endswith(".rs") and os.path.isfile(ep):
+                    files.add(sub_rel + "/" + entry)
+                elif os.path.isdir(ep) and os.path.isfile(os.path.join(ep, "main.rs")):
+                    files.add(sub_rel + "/" + entry + "/main.rs")
+    else:
+        show_proc = subprocess.run(
+            ["git", "show", "%s:crates/%s/Cargo.toml" % (head, crate_name)],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        if show_proc.returncode == 0:
+            has_manifest = True
+            exists = True
+            manifest_raw = show_proc.stdout
+        ls_proc = subprocess.run(
+            ["git", "ls-tree", "-r", "--name-only", head,
+             "crates/%s/src/" % crate_name, "crates/%s/tests/" % crate_name],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        pfx = "crates/%s/" % crate_name
+        if ls_proc.returncode == 0:
+            for ln in ls_proc.stdout.splitlines():
+                norm = ln.strip().replace("\\", "/")
+                if norm.startswith(pfx):
+                    files.add(norm[len(pfx):])
+            if files:
+                exists = True
+
+    parsed = {}
+    if manifest_raw:
+        try:
+            res = _parse_toml_text(manifest_raw)
+            if isinstance(res, dict):
+                parsed = res
+        except Exception:
+            parsed = {}
+
+    pkg = parsed.get("package") if isinstance(parsed.get("package"), dict) else {}
+    pkg_name = str(pkg.get("name") or crate_name)
+    autolib = pkg.get("autolib", True) is not False
+    autobins = pkg.get("autobins", True) is not False
+    autotests = pkg.get("autotests", True) is not False
+
+    explicit_lib = isinstance(parsed.get("lib"), dict)
+    has_lib = explicit_lib or (autolib and "src/lib.rs" in files)
+
+    bin_names = []
+    explicit_bin_paths = set()
+    raw_bins = parsed.get("bin")
+    if isinstance(raw_bins, list):
+        for entry in raw_bins:
+            if not isinstance(entry, dict):
+                continue
+            bname = entry.get("name")
+            if isinstance(bname, str) and bname and bname not in bin_names:
+                bin_names.append(bname)
+            bpath = entry.get("path")
+            if isinstance(bpath, str) and bpath:
+                explicit_bin_paths.add(_strip_dot_slash(bpath))
+    if autobins:
+        if "src/main.rs" in files and "src/main.rs" not in explicit_bin_paths:
+            if pkg_name not in bin_names:
+                bin_names.append(pkg_name)
+        for rel_f in sorted(files):
+            if not rel_f.startswith("src/bin/") or rel_f in explicit_bin_paths:
+                continue
+            parts = rel_f.split("/")
+            if len(parts) == 3 and parts[2].endswith(".rs"):
+                stem = parts[2][:-3]
+                if stem and stem not in bin_names:
+                    bin_names.append(stem)
+            elif len(parts) == 4 and parts[3] == "main.rs":
+                stem = parts[2]
+                if stem and stem not in bin_names:
+                    bin_names.append(stem)
+
+    test_names = []
+    explicit_test_paths = set()
+    raw_tests = parsed.get("test")
+    if isinstance(raw_tests, list):
+        for entry in raw_tests:
+            if not isinstance(entry, dict):
+                continue
+            tname = entry.get("name")
+            if isinstance(tname, str) and tname and tname not in test_names:
+                test_names.append(tname)
+            tpath = entry.get("path")
+            if isinstance(tpath, str) and tpath:
+                explicit_test_paths.add(_strip_dot_slash(tpath))
+    if autotests:
+        for rel_f in sorted(files):
+            if not rel_f.startswith("tests/") or rel_f in explicit_test_paths:
+                continue
+            parts = rel_f.split("/")
+            if len(parts) == 2 and parts[1].endswith(".rs"):
+                stem = parts[1][:-3]
+                if stem and stem not in test_names:
+                    test_names.append(stem)
+            elif len(parts) == 3 and parts[2] == "main.rs":
+                stem = parts[1]
+                if stem and stem not in test_names:
+                    test_names.append(stem)
+
+    has_bins = bool(bin_names)
+    has_tests = bool(test_names)
+    return {
+        "crate_name": crate_name,
+        "exists": exists,
+        "has_manifest": has_manifest,
+        "has_lib": has_lib,
+        "has_bins": has_bins,
+        "bin_names": sorted(bin_names),
+        "has_tests": has_tests,
+        "test_names": sorted(test_names),
+        "is_bin_only": (not has_lib) and has_bins,
+    }
+
+
+def resolve_server_bin_package(root, head="HEAD"):
+    """Return `'eve-server-bin'` when the extracted server binary crate exists with bin target(s),
+    or `'eve-server'` under the pre-`#1680` Track 2 layout."""
+    bin_info = inspect_crate_targets(root, SERVER_BIN_CRATE, head=head)
+    if bin_info["has_manifest"] and bin_info["has_bins"]:
+        return SERVER_BIN_CRATE
+    return PRIMARY_SERVER_CRATE
 
 
 if __name__ == "__main__":

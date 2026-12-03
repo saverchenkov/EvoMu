@@ -1,8 +1,10 @@
-import json, re, glob, collections
-import os, subprocess
+import json, re, collections
+import os, subprocess, sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import review_lib as rl
 ROOT = os.environ.get("EVOMU_ROOT") or subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, cwd=os.path.dirname(os.path.abspath(__file__))).stdout.strip()
 cat = json.load(open(f"{ROOT}/docs/index/rpc_service_catalog.json"))
-src = "\n".join(open(f).read() for f in glob.glob(f"{ROOT}/crates/eve-server/src/services/*.rs"))
+src = "\n".join(open(f).read() for f in rl.server_service_rs_files(ROOT))
 explicit = collections.defaultdict(set)
 wild = set()
 for svc, meth in re.findall(r'\("([A-Za-z_0-9]+)",\s*(?:"([A-Za-z_0-9]+)"|_)\)', src):

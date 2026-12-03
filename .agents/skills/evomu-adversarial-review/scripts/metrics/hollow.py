@@ -1,8 +1,10 @@
 """Better stub detector: a handler arm is 'hollow' if its body never touches server state
 (ctx.db / ctx.sde / ctx.systems / ctx.living_world / ctx.ship_fittings / helper fns taking ctx)
 and never assigns to session fields. Echoing session_id / method / args.len() does not count."""
-import re, glob, collections
-import os, subprocess
+import re, collections
+import os, subprocess, sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import review_lib as rl
 ROOT = os.environ.get("EVOMU_ROOT") or subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, cwd=os.path.dirname(os.path.abspath(__file__))).stdout.strip()
 
 STATE = re.compile(r'ctx\s*\.\s*(db|sde|systems|living_world|ship_fittings|bind_object|release_session|get_or_rebuild|cataloged)|'
@@ -10,7 +12,7 @@ STATE = re.compile(r'ctx\s*\.\s*(db|sde|systems|living_world|ship_fittings|bind_
 total_arms = hollow_arms = 0
 hollow_pairs = []
 per_file = collections.Counter()
-for f in sorted(glob.glob(ROOT + "/crates/eve-server/src/services/*.rs")):
+for f in rl.server_service_rs_files(ROOT):
     src = open(f).read()
     # find match arms: pattern block of ("svc","m") | ... => { body } ; use brace matching
     for m in re.finditer(r'((?:\s*\|?\s*\("[A-Za-z_0-9]+",\s*"[A-Za-z_0-9]+"\))+)\s*=>\s*', src):

@@ -431,8 +431,8 @@ def record_timing(root, wall, out):
 
 def lint_new_test_files(root, base):
     """Once server integration tests live in a single binary (`tests/it/main.rs`), new standalone
-    files under `crates/eve-server/tests/*.rs` or `crates/eve-server-it/tests/*.rs` would each
-    relink the whole server again. Block them."""
+    files under `crates/eve-server/tests/*.rs`, `crates/eve-server-it/tests/*.rs`, or
+    `crates/eve-server-bin/tests/*.rs` would each relink the whole server again. Block them."""
     it_layout = rl.resolve_server_it_layout(root, require_exists=True)
     if not os.path.exists(it_layout["it_main_path"]):
         return []
@@ -440,7 +440,7 @@ def lint_new_test_files(root, base):
     if base:
         new |= set(sh(["git", "diff", "--name-only", "--diff-filter=A", base], root)[1].split())
     new |= set(sh(["git", "ls-files", "--others", "--exclude-standard"], root)[1].split())
-    pat = re.compile(r"^crates/eve-server(?:-it)?/tests/[^/]+\.rs$")
+    pat = re.compile(r"^crates/eve-server(?:-it|-bin)?/tests/[^/]+\.rs$")
     return [("NEW_STANDALONE_TEST_BINARY",
              "%s adds a separate test binary that relinks eve_server; put it in %s and "
              "add `mod` to %s" % (f, it_layout["it_prefix"], it_layout["it_main_rel"]), f, 1)
